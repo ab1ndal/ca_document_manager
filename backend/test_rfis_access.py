@@ -446,24 +446,26 @@ def main():
         print("\nGot access token.")
 
     # Step 1: Check if user is recognized in RFIs API
+    print("Checking user in RFIs API...")
     get_rfi_user_me(access_token, PROJECT_ID)
-    get_all_users(access_token, PROJECT_ID)
+    #get_all_users(access_token, PROJECT_ID)
 
     # Print token scopes
     #print_token_scopes(access_token)
 
     # Step 2: Try searching RFIs in the project
-    #print(f"\nUsing project ID: {PROJECT_ID}")
-    #search_rfis(access_token, PROJECT_ID)
+    print(f"\nUsing project ID: {PROJECT_ID}")
+    search_rfis(access_token, PROJECT_ID)
 
     # Step 3: Try getting a specific RFI
-    #rfi_id = "9aa5b442-f532-4e1c-98c1-34b4c83ef246"
-    #get_rfi_by_id(access_token, PROJECT_ID, rfi_id)
+    print("Getting specific RFI...")
+    rfi_id = "9aa5b442-f532-4e1c-98c1-34b4c83ef246"
+    get_rfi_by_id(access_token, PROJECT_ID, rfi_id)
 
     # Step 4: Try finding an RFI by custom identifier
-    #identifier = "Test RFI"
-    #rfi_id = find_rfi_by_custom_identifier(access_token, PROJECT_ID, identifier)
-    #get_rfi_by_id(access_token, PROJECT_ID, rfi_id)
+    identifier = "Test RFI"
+    rfi_id = find_rfi_by_custom_identifier(access_token, PROJECT_ID, identifier)
+    get_rfi_by_id(access_token, PROJECT_ID, rfi_id)
 
     # Step 5: Try getting RFIs with attachments
     #rfis = get_rfis_with_attachments(PROJECT_ID, access_token)

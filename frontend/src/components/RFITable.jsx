@@ -54,48 +54,47 @@ const RFITable = ({ data, fields, userMap, onGridReadyApi }) => {
   }
 
   const DownloadCell = (props) => {
-    const { value } = props;
-    const [loading, setLoading] = useState(false);
+  const storageUrn = props.value; // this is virtualFolderUrn
+  const customIdentifier = props.data?.customIdentifier || "RFI";
+  const [loading, setLoading] = useState(false);
 
-    if (!value) return <span>-</span>;
+  if (!storageUrn) return <span>-</span>;
 
-    const handleDownload = async () => {
-      try {
-        setLoading(true);
-        const sessionId = localStorage.getItem("session_id");
+  const handleDownload = async () => {
+    try {
+      setLoading(true);
+      const sessionId = localStorage.getItem("session_id");
 
-        // Backend should return { url: "https://signed..." }
-        const res = await fetch(`${API_BASE}/api/acc/signed-download`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Session-Id": sessionId,
-          },
-          body: JSON.stringify({
-            storageUrn: value,
-            // optional: displayName if you have it in row data
-          }),
-        });
+      const res = await fetch(`${API_BASE}/api/acc/download-zip`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Session-Id": sessionId,
+        },
+        body: JSON.stringify({
+          storageUrn,
+          customIdentifier,
+        }),
+      });
 
-        if (!res.ok) return;
+      if (!res.ok) return;
 
-        const data = await res.json();
-        if (data?.url) {
-          window.open(data.url, "_blank", "noopener,noreferrer");
-        }
-      } finally {
-        setLoading(false);
-      }
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${customIdentifier}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (
-    <Button
-      type="button"
-      variant="outline"
-      size="sm"
-      onClick={handleDownload}
-      disabled={loading}
-    >
+    <Button type="button" variant="outline" size="sm" onClick={handleDownload} disabled={loading}>
       {loading ? "Preparing..." : "Download"}
     </Button>
   );
