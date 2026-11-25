@@ -94,7 +94,8 @@ class InMemoryStore:
         self._lock = threading.RLock()
         self._creds: Credentials | None = None
         self._identity: dict | None = None
-        self._conn_version = 0
+        self._cred_version = 0  # Credentials.version: bumps on every credential write
+        self._generation = 0  # connection generation: bumps on replace/clear only
         self._oauth: dict[str, tuple[str, str, datetime]] = {}  # state -> (nonce, oid, expires)
         self._config: dict[tuple[str, str], Any] = {}
         self._decisions: dict[tuple[str, int, str], Decision] = {}
@@ -112,20 +113,21 @@ class InMemoryStore:
 
     def replace_connection(self, access_token, refresh_token, expires_in, user_id, name) -> int:
         with self._lock:
-            self._conn_version += 1
+            self._generation += 1
+            self._cred_version += 1
             self._creds = Credentials(access_token, refresh_token,
                                       self.now() + timedelta(seconds=int(expires_in)),
-                                      self._conn_version)
+                                      self._cred_version)
             self._identity = {"user_id": user_id, "name": name}
             self._oauth.clear()
-            return self._conn_version
+            return self._generation
 
     def clear_connection(self) -> int:
         with self._lock:
-            self._conn_version += 1
+            self._generation += 1
             self._creds = None
             self._oauth.clear()
-            return self._conn_version
+            return self._generation
 
     def refresh_locked(self, stale_version: int, do_refresh: Callable[[str], dict]) -> Credentials:
         with self._lock:
@@ -135,11 +137,11 @@ class InMemoryStore:
             if creds.version != stale_version:
                 return creds  # someone else refreshed (or reconnected) already
             tok = do_refresh(creds.refresh_token)
-            self._conn_version += 1
+            self._cred_version += 1  # credential version only; the generation is unchanged
             self._creds = Credentials(tok["access_token"],
                                       tok.get("refresh_token") or creds.refresh_token,
                                       self.now() + timedelta(seconds=int(tok["expires_in"])),
-                                      self._conn_version)
+                                      self._cred_version)
             return self._creds
 
     def get_acc_identity(self) -> dict | None:
@@ -147,7 +149,7 @@ class InMemoryStore:
             if self._identity is None:
                 return None
             return {**self._identity, "connected": self._creds is not None,
-                    "version": self._conn_version}
+                    "version": self._generation}
 
     def _candidate_user(self) -> str | None:
         return self._identity["user_id"] if self._identity else None
@@ -482,7 +484,7 @@ class FakeAcc:
         self.rfis: dict[str, dict] = {}
         self.types = dict(types or {})
         self.now = now or (lambda: datetime.now(UTC))
-        self.cred_version = 1
+        self.cred_version = 1  # connection generation (see AccLike.credentials_version)
         self.fail_with: Exception | None = None  # raise this on every call when set
         self.calls: list[tuple[str, Any]] = []
         self.shift_events: list[tuple[str, str]] = []  # (deleted_id, added_id)

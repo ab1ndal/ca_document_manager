@@ -266,25 +266,51 @@ def test_oauth_state_single_use(memory_store, clock):
 
 def test_connection_lifecycle_and_refresh(memory_store):
     s, _ = memory_store.create_oauth_state("a")
-    v1 = memory_store.replace_connection("at1", "rt1", 3600, ME, "NYA")
+    g1 = memory_store.replace_connection("at1", "rt1", 3600, ME, "NYA")
     assert memory_store.consume_oauth_state(s, _) is None  # states cleared
+    assert memory_store.get_acc_identity()["version"] == g1
     creds = memory_store.get_credentials()
-    assert creds.version == v1 and creds.access_token == "at1"
+    assert creds.access_token == "at1"
+    cv1 = creds.version
     calls = []
 
     def do_refresh(rt):
         calls.append(rt)
         return {"access_token": "at2", "refresh_token": "rt2", "expires_in": 3600}
 
-    c2 = memory_store.refresh_locked(v1, do_refresh)
-    assert c2.access_token == "at2" and c2.version > v1 and calls == ["rt1"]
+    c2 = memory_store.refresh_locked(cv1, do_refresh)
+    assert c2.access_token == "at2" and c2.version > cv1 and calls == ["rt1"]
     # stale caller gets the already-refreshed creds without refreshing again
-    assert memory_store.refresh_locked(v1, do_refresh).access_token == "at2"
+    assert memory_store.refresh_locked(cv1, do_refresh).access_token == "at2"
     assert calls == ["rt1"]
-    v3 = memory_store.clear_connection()
+    g2 = memory_store.clear_connection()
+    assert g2 > g1
     assert memory_store.get_credentials() is None
     ident = memory_store.get_acc_identity()
-    assert ident == {"user_id": ME, "name": "NYA", "connected": False, "version": v3}
+    assert ident == {"user_id": ME, "name": "NYA", "connected": False, "version": g2}
+
+
+def test_refresh_does_not_bump_generation(memory_store):
+    """A routine token refresh must not fence a running sync: only replace/clear move the
+    connection generation, while Credentials.version moves on every credential write."""
+    g1 = memory_store.replace_connection("at1", "rt1", 3600, ME, "NYA")
+    cv1 = memory_store.get_credentials().version
+    refreshed = memory_store.refresh_locked(
+        cv1, lambda rt: {"access_token": "at2", "refresh_token": "rt2", "expires_in": 3600})
+    assert refreshed.version > cv1
+    assert memory_store.get_acc_identity()["version"] == g1
+    memory_store.refresh_locked(
+        refreshed.version,
+        lambda rt: {"access_token": "at3", "refresh_token": "rt3", "expires_in": 3600})
+    assert memory_store.get_acc_identity()["version"] == g1
+    # reconnect: new generation, and the credential version keeps increasing
+    g2 = memory_store.replace_connection("at4", "rt4", 3600, ME, "NYA")
+    assert g2 > g1 and memory_store.get_acc_identity()["version"] == g2
+    assert memory_store.get_credentials().version > refreshed.version
+    # a refresher holding a pre-reconnect credential version does not refresh again
+    assert memory_store.refresh_locked(cv1, lambda rt: 1 / 0).access_token == "at4"
+    g3 = memory_store.clear_connection()
+    assert g3 > g2 and memory_store.get_acc_identity()["version"] == g3
 
 
 def test_visits_keep_larger(memory_store, clock):

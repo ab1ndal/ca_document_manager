@@ -30,6 +30,13 @@ def is_candidate(columns: dict, deleted: bool, user_id: str | None) -> bool:
 
 @dataclass(frozen=True)
 class Credentials:
+    """Stored ACC OAuth tokens.
+
+    `version` is the credential version: it increases on every credential write
+    (`replace_connection` and each successful refresh in `refresh_locked`) and is used only
+    for refresh staleness. It is NOT the connection generation (`get_acc_identity()["version"]`).
+    """
+
     access_token: str
     refresh_token: str
     expires_at: datetime
@@ -66,19 +73,46 @@ class AccLike(Protocol):
     def search_rfis(self, body: dict) -> dict: ...
     def rfi_detail(self, rfi_id: str) -> dict: ...  # AccError(404) when gone
     def rfi_types(self) -> dict[str, str]: ...
-    def credentials_version(self) -> int: ...
+    def credentials_version(self) -> int:
+        """The connection generation (== `Store.get_acc_identity()["version"]`), NOT
+        `Credentials.version`. Unchanged by token refreshes; a change means an admin
+        reconnected or disconnected ACC, which fences a running sync."""
+        ...
 
 
 @runtime_checkable
 class Store(Protocol):
     # credentials and identity
+    #
+    # Two independent counters:
+    # - credential version (`Credentials.version`): bumps on every credential write, i.e.
+    #   replace_connection and each successful refresh. Used only for refresh staleness.
+    # - connection generation (`get_acc_identity()["version"]`): bumps ONLY in
+    #   replace_connection and clear_connection, never on refresh. Fences running syncs.
     def get_credentials(self) -> Credentials | None: ...
+
     def replace_connection(self, access_token: str, refresh_token: str, expires_in: int,
-                           user_id: str, name: str) -> int: ...
-    def clear_connection(self) -> int: ...
+                           user_id: str, name: str) -> int:
+        """Atomically save credentials, set acc_identity, delete pending oauth states and bump
+        both counters. Returns the new connection generation."""
+        ...
+
+    def clear_connection(self) -> int:
+        """Delete credentials and pending oauth states, keep the identity (connected=false),
+        bump the generation. Returns the new connection generation."""
+        ...
+
     def refresh_locked(self, stale_version: int,
-                       do_refresh: Callable[[str], dict]) -> Credentials: ...
-    def get_acc_identity(self) -> dict | None: ...
+                       do_refresh: Callable[[str], dict]) -> Credentials:
+        """Serialized refresh. If `Credentials.version != stale_version`, return the current
+        credentials untouched; otherwise call `do_refresh(refresh_token)` and save the result
+        with a bumped credential version. Never changes the connection generation."""
+        ...
+
+    def get_acc_identity(self) -> dict | None:
+        """`{user_id, name, connected, version}`; `version` is the connection generation."""
+        ...
+
 
     # oauth state
     def create_oauth_state(self, admin_oid: str) -> tuple[str, str]: ...
