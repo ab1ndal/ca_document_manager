@@ -11,7 +11,7 @@
 
 **Architecture:**
 - **Backend:** FastAPI reads views from Postgres (`nya-codesearch-cus`, Entra-token auth) and classifies at read time. Views never call ACC.
-- **Sync:** runs inside the API only while users are active (refresh-on-open + activity-gated ticks, Task 8b); `python -m backend.sync` remains for manual runs. It syncs new and changed RFIs and reconciles the pending set every run. It runs one copy at a time (advisory lock) and is fenced by the credential generation.
+- **Sync:** runs inside the API on a fixed interval, plus a fast delta when a user opens or queries a view (Task 8b); `python -m backend.sync` remains for manual runs. It syncs new and changed RFIs and reconciles the pending set every run. It runs one copy at a time (advisory lock) and is fenced by the credential generation.
 - **Frontend:** React signs in with MSAL (redirect flow) and calls the API with a bearer token.
 
 **Tech stack:**
@@ -687,12 +687,12 @@ User rule: "Show and then refresh, but it should happen fast so that it feels ne
   - Else `try_sync_lock`: got it → run incremental in a daemon thread and wait. Not got (another process) → poll `sync_state` every 0.5 s until it finishes or `max_wait`.
   - Never raises to the route; ACC errors become `{"done": true, "changed": 0, "error": ...}`.
 - `POST /api/views/refresh` (any signed-in user) → the coordinator result.
-- **Activity-gated scheduler (user rule 2026-11-25: "I don't want the scheduler to keep firing when users are not on the app").**
-  - Every authenticated request records `last_activity` (in-process, monotonic clock).
-  - A lifespan thread wakes every `SYNC_EVERY_SECONDS` (default 120; `0` disables) and runs an incremental **only if** `last_activity` is within `ACTIVE_WINDOW_SECONDS` (default 600) and no refresh is running. With nobody on the app, zero ACC calls.
-  - No external/nightly scheduler. Full sync is lazy: when a refresh or scheduled tick runs and the last full success is > 24 h old (or missing), it runs a full sync in the background after the incremental (same lock; users are never blocked on it).
+- **Fixed-interval scheduler (user rule 2026-11-25, final: "The scheduler should run constantly at set intervals, but when users are on the app and query, it should sync only the changes and refresh quickly").**
+  - A lifespan thread runs an incremental every `SYNC_EVERY_SECONDS` (default 600; `0` disables), regardless of user activity, skipped if a sync is already running (lock).
+  - Full sync every `FULL_SYNC_EVERY_SECONDS` (default 86400), run by the same thread when the last full success is older than that (or missing).
+  - On-open/query refresh (`/api/views/refresh`) always runs an **incremental delta only** (never full), with the debounce above.
   - The sync CLI stays for manual/admin use and first-time load.
-- Tests: `test_refresh_debounced`, `test_refresh_joins_running_sync`, `test_refresh_other_process_polls_state`, `test_refresh_never_raises`, `test_scheduler_disabled_with_zero`, `test_scheduler_idle_makes_no_acc_calls`, `test_scheduler_runs_while_active`, `test_lazy_full_when_older_than_24h`; sync: `test_overlap_does_not_refetch_unchanged_detail`, `test_types_snapshot_hourly`, `test_changed_count`.
+- Tests: `test_refresh_debounced`, `test_refresh_joins_running_sync`, `test_refresh_other_process_polls_state`, `test_refresh_never_raises`, `test_scheduler_disabled_with_zero`, `test_scheduler_runs_on_interval`, `test_scheduler_full_when_older_than_interval`, `test_refresh_never_runs_full`; sync: `test_overlap_does_not_refetch_unchanged_detail`, `test_types_snapshot_hourly`, `test_changed_count`.
 
 **UI (Task 10 additions):**
 - `useView.load` → render cached/DB data at once, then call `/api/views/refresh`; while pending show a small "Checking ACC…" indicator (no spinner over the table). If `changed > 0` → silent reload (no loading state, keep scroll/selection), changed rows get their New/Updated badge.
