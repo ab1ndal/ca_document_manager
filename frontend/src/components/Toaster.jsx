@@ -1,0 +1,31 @@
+import React from "react";
+import { X } from "lucide-react";
+import { cn } from "@/lib/utils";
+
+const KIND = {
+  info: "border-slate-200 bg-white text-slate-800",
+  success: "border-emerald-200 bg-emerald-50 text-emerald-900",
+  warning: "border-amber-200 bg-amber-50 text-amber-900",
+  error: "border-rose-200 bg-rose-50 text-rose-900",
+};
+
+/** Bottom-right stack of short, self-dismissing messages (state lives in MainPage). */
+export default function Toaster({ toasts, onDismiss }) {
+  if (!toasts.length) return null;
+  return (
+    <div className="pointer-events-none fixed bottom-4 right-4 z-[100] flex w-[360px] max-w-[calc(100vw-2rem)] flex-col gap-2" aria-live="polite">
+      {toasts.map((t) => (
+        <div
+          key={t.id}
+          role="status"
+          className={cn("pointer-events-auto flex items-start gap-3 rounded-xl border px-4 py-3 text-sm shadow-lg", KIND[t.kind] || KIND.info)}
+        >
+          <p className="flex-1">{t.message}</p>
+          <button type="button" className="text-slate-400 hover:text-slate-600" onClick={() => onDismiss(t.id)} aria-label="Dismiss">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}

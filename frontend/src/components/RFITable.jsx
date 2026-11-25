@@ -1,11 +1,17 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AllCommunityModule, ModuleRegistry, themeQuartz } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
+import { Undo2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Badge, NewStateBadge } from "@/components/Badges";
+import { formatDate } from "@/lib/dates";
+import { AccDisconnectedError, TimeoutError } from "@/lib/api";
 
 ModuleRegistry.registerModules([AllCommunityModule]);
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
+// Zip downloads stream a file from ACC/S3, so they get a longer (but still bounded) timeout.
+const DOWNLOAD_TIMEOUT_MS = 120000;
+const DECISION_COL = "__decision";
 
 const formatValue = (value, field, userMap) => {
   if (value === undefined || value === null || value === '') {
@@ -14,12 +20,7 @@ const formatValue = (value, field, userMap) => {
 
   const t = String(field?.type || 'string').toLowerCase();
 
-  if (t === 'date' || t === 'datetime') {
-    const d = new Date(value);
-    if (Number.isNaN(d.getTime())) return String(value);
-    return d.toLocaleDateString();
-  }
-  
+  if (t === 'date' || t === 'datetime') return formatDate(value);
   if (t === 'userid') return userMap[value] || `ID: ${value}`;
   if (t === 'number' || t === 'int') return Number(value);
   if (t === 'boolean') return value ? 'Yes' : 'No';
@@ -29,6 +30,7 @@ const formatValue = (value, field, userMap) => {
 const DownloadCell = (props) => {
   const storageUrn = props.value; // this is virtualFolderUrn
   const customIdentifier = props.data?.customIdentifier || "RFI";
+  const { api, onToast } = props.context || {};
   const [loading, setLoading] = useState(false);
 
   if (!storageUrn) return <span>-</span>;
@@ -36,23 +38,10 @@ const DownloadCell = (props) => {
   const handleDownload = async () => {
     try {
       setLoading(true);
-      const sessionId = localStorage.getItem("session_id");
-
-      const res = await fetch(`${API_BASE}/api/acc/download-zip`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Session-Id": sessionId,
-        },
-        body: JSON.stringify({
-          storageUrn,
-          customIdentifier,
-        }),
+      const blob = await api.blob("/api/acc/download-zip", {
+        body: { storageUrn, customIdentifier },
+        timeoutMs: DOWNLOAD_TIMEOUT_MS,
       });
-
-      if (!res.ok) return;
-
-      const blob = await res.blob();
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -61,6 +50,11 @@ const DownloadCell = (props) => {
       a.click();
       a.remove();
       window.URL.revokeObjectURL(url);
+    } catch (e) {
+      let msg = `Couldn't download ${customIdentifier}.`;
+      if (e instanceof TimeoutError) msg = `Download of ${customIdentifier} timed out — please try again.`;
+      else if (e instanceof AccDisconnectedError) msg = "ACC is disconnected — downloads need an admin to reconnect.";
+      onToast?.(msg, "error");
     } finally {
       setLoading(false);
     }
@@ -69,6 +63,39 @@ const DownloadCell = (props) => {
   return (
     <Button type="button" variant="outline" size="sm" onClick={handleDownload} disabled={loading}>
       {loading ? "Preparing..." : "Download"}
+    </Button>
+  );
+};
+
+const NewStateCell = (props) => <NewStateBadge state={props.data?.newState} />;
+
+// Included list: an "Accepted" badge with Undo, or Reject for automatic matches.
+const DecisionCell = (props) => {
+  const row = props.data;
+  const { onDecide, canDecide, pending } = props.context || {};
+  if (!row) return null;
+  const busy = !canDecide || !!pending?.[row.id];
+  if (row.decision === "accepted") {
+    return (
+      <div className="flex items-center gap-2">
+        <Badge className="border-emerald-200 bg-emerald-50 text-emerald-700">Accepted</Badge>
+        <Button type="button" variant="ghost" size="sm" className="h-7 px-2" disabled={busy} onClick={() => onDecide?.(row, null)}>
+          <Undo2 className="h-3.5 w-3.5" /> Undo
+        </Button>
+      </div>
+    );
+  }
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="sm"
+      className="h-7 px-2 text-rose-700"
+      disabled={busy}
+      onClick={() => onDecide?.(row, "rejected")}
+      title="Not part of this increment"
+    >
+      <X className="h-3.5 w-3.5" /> Reject
     </Button>
   );
 };
@@ -95,7 +122,7 @@ const ResponsesCell = (props) => {
 
   const formatLine = (item) => {
     const timeRaw = item.updatedAt || item.createdAt;
-    const time = timeRaw ? new Date(timeRaw).toLocaleDateString() : '';
+    const time = timeRaw ? formatDate(timeRaw) : '';
     const createdBy = item.createdBy || '';
     const name = userMap[createdBy] || createdBy;
     const status = item.status || '';
@@ -133,20 +160,36 @@ const ResponsesCell = (props) => {
   );
 };
 
-const RFITable = ({ data, fields, userMap, onGridReadyApi }) => {
+// Stable row identity: background reloads update rows in place (scroll/selection kept).
+const getRowId = (p) => String(p.data.id);
+
+const RFITable = ({
+  data,
+  fields,
+  userMap,
+  onGridReadyApi,
+  api,
+  onToast,
+  onDecide,
+  canDecide = true,
+  showDecision = false,
+  pending,
+}) => {
+  const [gridApi, setGridApi] = useState(null);
 
   const handleGridReady = (params) => {
+    setGridApi(params.api);
     onGridReadyApi?.(params.api);
   };
 
   const enabledFields = useMemo(() => {
-  if (!Array.isArray(fields)) return [];
-  return fields
-    .filter((f) => f?.enabled)
-    .slice()
-    .sort((a, b) => Number(a?.order ?? 0) - Number(b?.order ?? 0));
-}, [fields]);
-  
+    if (!Array.isArray(fields)) return [];
+    return fields
+      .filter((f) => f?.enabled)
+      .slice()
+      .sort((a, b) => Number(a?.order ?? 0) - Number(b?.order ?? 0));
+  }, [fields]);
+
   // Row colors
   const getRowStyle = (params) => {
     const status = (params.data.status || "").toLowerCase();
@@ -161,7 +204,7 @@ const RFITable = ({ data, fields, userMap, onGridReadyApi }) => {
   }
 
   const colDefs = useMemo(() => {
-    return enabledFields.map((field) => {
+    const fieldCols = enabledFields.map((field) => {
       const key = field.key;
       const t = String(field?.type || "string").toLowerCase();
 
@@ -207,12 +250,56 @@ const RFITable = ({ data, fields, userMap, onGridReadyApi }) => {
       col.valueFormatter = (p) => formatValue(p.value, field, userMap);
       return col;
     });
-  }, [enabledFields, userMap]);
 
-  const gridContext = useMemo(() => ({ userMap }), [userMap]);
+    const flagCol = {
+      colId: "__newState",
+      field: "newState",
+      headerName: "New?",
+      cellRenderer: NewStateCell,
+      width: 100,
+      minWidth: 100,
+      maxWidth: 120,
+      flex: 0,
+      autoHeight: false,
+      wrapText: false,
+    };
+    const matchedCol = {
+      colId: "matchedBy",
+      field: "matchedBy",
+      headerName: "Matched by",
+      minWidth: 140,
+      flex: 1,
+      valueFormatter: (p) => (p.value ? String(p.value) : "-"),
+    };
+    const cols = [flagCol, ...fieldCols, matchedCol];
+    if (showDecision) {
+      cols.push({
+        colId: DECISION_COL,
+        headerName: "Decision",
+        valueGetter: (p) => p.data?.decision || "",
+        cellRenderer: DecisionCell,
+        minWidth: 180,
+        flex: 0,
+        autoHeight: false,
+        wrapText: false,
+      });
+    }
+    return cols;
+  }, [enabledFields, userMap, showDecision]);
 
+  const gridContext = useMemo(
+    () => ({ userMap, api, onToast, onDecide, canDecide, pending }),
+    [userMap, api, onToast, onDecide, canDecide, pending]
+  );
 
-  const rowSelection = useMemo(() => { 
+  // Cell renderers read flags from the context; redraw the decision cells when they change.
+  useEffect(() => {
+    if (gridApi && showDecision && !gridApi.isDestroyed()) {
+      gridApi.refreshCells({ columns: [DECISION_COL], force: true });
+    }
+  }, [gridApi, showDecision, canDecide, pending]);
+
+  const rowSelection = useMemo(() => {
     return { mode: 'singleRow' };
   }, []);
 
@@ -224,7 +311,7 @@ const RFITable = ({ data, fields, userMap, onGridReadyApi }) => {
     wrapText: true,
     autoHeight: true,
     headerClass: "justify-center", // <--- Centers the Header Text
-    cellStyle: { wordBreak: 'normal', lineHeight: '1.6', paddingTop: '12px', paddingBottom: '12px', textAlign:'left', whiteSpace:'pre-wrap' } 
+    cellStyle: { wordBreak: 'normal', lineHeight: '1.6', paddingTop: '12px', paddingBottom: '12px', textAlign:'left', whiteSpace:'pre-wrap' }
   }), []);
 
   // Inline styles for the Legend Dots (Bypasses Tailwind issues)
@@ -243,43 +330,31 @@ const RFITable = ({ data, fields, userMap, onGridReadyApi }) => {
     marginRight: '24px' // Space between legend groups
   };
 
-  if (!data || data.length === 0) {
-    return (
-      <div className="flex h-full items-center justify-center text-slate-400">
-        No data to display
-      </div>
-    );
-  }
-
-  
-
-
   return (
     <div className="flex flex-col h-full gap-3">
-      
-      {/* 3. Legend Section */}
+
+      {/* Legend */}
       <div className="flex flex-wrap items-center text-xs px-2 pt-2 border-b border-slate-100 pb-2 shrink-0">
         <span className="font-bold text-slate-700 uppercase tracking-wider" style={{ marginRight: '16px' }}>
           Legend:
         </span>
-        
-        {/* Item 1: Open */}
+
         <div style={legendItemStyle}>
           <span style={{...legendDotStyle, background: '#ecfdf5', border: '1px solid #6ee7b7'}}></span>
           <span className="text-slate-600">Open / New</span>
         </div>
 
-        {/* Item 2: Revision */}
         <div style={legendItemStyle}>
           <span style={{...legendDotStyle, background: '#fffbeb', border: '1px solid #fcd34d'}}></span>
           <span className="text-slate-600">Revision Requested</span>
         </div>
       </div>
-    
+
       <div className="flex-1 min-h-0 w-full overflow-hidden">
         <AgGridReact
-          rowData={data}
+          rowData={data || []}
           columnDefs={colDefs}
+          getRowId={getRowId}
           defaultColDef={defaultColDef}
           enableCellTextSelection={true}
           ensureDomOrder={true}
@@ -290,6 +365,7 @@ const RFITable = ({ data, fields, userMap, onGridReadyApi }) => {
           getRowStyle={getRowStyle}
           onGridReady={handleGridReady}
           context={gridContext}
+          overlayNoRowsTemplate={'<span style="color:#94a3b8;font-size:14px">No RFIs in this list</span>'}
         />
       </div>
     </div>

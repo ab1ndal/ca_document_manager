@@ -76,4 +76,82 @@ describe("api", () => {
     expect(e).toBeInstanceOf(ApiError);
     expect(e.status).toBe(0);
   });
+
+  // fetch that never settles unless its signal aborts
+  const hangingFetch = () =>
+    vi.fn((url, init) => new Promise((_, reject) => {
+      init.signal.addEventListener("abort", () => {
+        const e = new Error("aborted");
+        e.name = "AbortError";
+        reject(e);
+      });
+    }));
+
+  it("times out with TimeoutError (status 0) and aborts the fetch", async () => {
+    vi.useFakeTimers();
+    try {
+      const { createApi, TimeoutError, ApiError } = await load();
+      const f = hangingFetch();
+      vi.stubGlobal("fetch", f);
+      const p = createApi(async () => "t").get("/x", { timeoutMs: 8000 }).catch((e) => e);
+      await vi.advanceTimersByTimeAsync(8000);
+      const e = await p;
+      expect(e).toBeInstanceOf(TimeoutError);
+      expect(e).toBeInstanceOf(ApiError);
+      expect(e.status).toBe(0);
+      expect(f.mock.calls[0][1].signal.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("times out even when token acquisition hangs", async () => {
+    vi.useFakeTimers();
+    try {
+      const { createApi, TimeoutError } = await load();
+      const p = createApi(() => new Promise(() => {})).post("/x", {}, { timeoutMs: 15000 }).catch((e) => e);
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(await p).toBeInstanceOf(TimeoutError);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("caller abort rejects with AbortError, not an ApiError", async () => {
+    const { createApi, ApiError, isAbortError } = await load();
+    vi.stubGlobal("fetch", hangingFetch());
+    const ctrl = new AbortController();
+    const p = createApi(async () => "t").get("/x", { signal: ctrl.signal }).catch((e) => e);
+    await Promise.resolve();
+    ctrl.abort();
+    const e = await p;
+    expect(isAbortError(e)).toBe(true);
+    expect(e).not.toBeInstanceOf(ApiError);
+  });
+
+  it("always passes an abort signal (default timeout)", async () => {
+    const { createApi } = await load();
+    fetch.mockResolvedValue(resp(200, {}));
+    await createApi(async () => "t").get("/x");
+    expect(fetch.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("blob POSTs JSON when a body is given", async () => {
+    const { createApi } = await load();
+    fetch.mockResolvedValue(resp(200, {}));
+    const b = await createApi(async () => "t").blob("/api/acc/download-zip", { body: { storageUrn: "u" } });
+    expect(b).toBeInstanceOf(Blob);
+    const init = fetch.mock.calls[0][1];
+    expect(init.method).toBe("POST");
+    expect(init.body).toBe('{"storageUrn":"u"}');
+    expect(init.headers["Content-Type"]).toBe("application/json");
+  });
+
+  it("blob without body is a GET", async () => {
+    const { createApi } = await load();
+    fetch.mockResolvedValue(resp(200, {}));
+    await createApi(async () => "t").blob("/f");
+    expect(fetch.mock.calls[0][1].method).toBeUndefined();
+  });
 });

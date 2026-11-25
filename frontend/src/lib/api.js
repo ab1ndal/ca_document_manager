@@ -23,6 +23,20 @@ export class ConflictError extends ApiError {
 export class NotFoundError extends ApiError {
   constructor(body) { super(404, body); this.name = "NotFoundError"; }
 }
+/** The request did not finish within its timeout. status 0 = treated like "offline". */
+export class TimeoutError extends ApiError {
+  constructor(timeoutMs) {
+    super(0, null);
+    this.name = "TimeoutError";
+    this.message = `Request timed out after ${timeoutMs} ms`;
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+/** Every request has a timeout; callers pass a shorter one where the UI waits on it. */
+export const DEFAULT_TIMEOUT_MS = 30000;
+
+export const isAbortError = (e) => e?.name === "AbortError";
 
 async function readBody(res) {
   try { return await res.json(); } catch { return null; }
@@ -39,30 +53,78 @@ function toError(status, body) {
   return new ApiError(status, body);
 }
 
+/**
+ * Run `work(signal)` with a timeout and an optional caller signal.
+ * Timeout -> TimeoutError; caller abort -> the AbortError propagates (callers ignore it).
+ */
+async function withDeadline(work, { timeoutMs = DEFAULT_TIMEOUT_MS, signal } = {}) {
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, timeoutMs);
+  const onAbort = () => ctrl.abort();
+  if (signal) {
+    if (signal.aborted) ctrl.abort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
+  // Resolves/rejects as soon as the controller aborts, even if `work` ignores the signal
+  // (e.g. token acquisition), so nothing the UI waits on can hang past the deadline.
+  const aborted = new Promise((_, reject) => {
+    const fail = () => reject(timedOut ? new TimeoutError(timeoutMs) : abortError());
+    if (ctrl.signal.aborted) fail();
+    else ctrl.signal.addEventListener("abort", fail, { once: true });
+  });
+  aborted.catch(() => {});
+  try {
+    return await Promise.race([work(ctrl.signal), aborted]);
+  } catch (e) {
+    if (timedOut) throw new TimeoutError(timeoutMs);
+    if (ctrl.signal.aborted) throw isAbortError(e) ? e : abortError();
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+function abortError() {
+  const e = new Error("Aborted");
+  e.name = "AbortError";
+  return e;
+}
+
 export function createApi(getToken) {
-  async function send(path, init = {}) {
-    const token = await getToken();
-    const headers = { ...(init.headers || {}), Authorization: `Bearer ${token}` };
-    let res;
-    try {
-      res = await fetch(`${API_BASE}${path}`, { ...init, headers });
-    } catch (e) {
-      if (e instanceof TypeError) throw new ApiError(0, null);
-      throw e;
-    }
-    if (!res.ok) throw toError(res.status, await readBody(res));
-    return res;
+  // read: how to consume the successful response (inside the deadline, so slow bodies time out too).
+  function send(path, init, opts, read) {
+    return withDeadline(async (signal) => {
+      const token = await getToken();
+      const headers = { ...(init.headers || {}), Authorization: `Bearer ${token}` };
+      let res;
+      try {
+        res = await fetch(`${API_BASE}${path}`, { ...init, headers, signal });
+      } catch (e) {
+        if (e instanceof TypeError) throw new ApiError(0, null);
+        throw e;
+      }
+      if (!res.ok) throw toError(res.status, await readBody(res));
+      return read(res);
+    }, opts);
   }
 
+  const jsonInit = (body) => ({
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body ?? {}),
+  });
+
   return {
-    get: async (path) => (await send(path)).json(),
-    post: async (path, body) =>
-      (await send(path, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body ?? {}),
-      })).json(),
-    blob: async (path) => (await send(path)).blob(),
+    /** opts: {timeoutMs, signal} */
+    get: (path, opts) => send(path, {}, opts, (res) => res.json()),
+    post: (path, body, opts) => send(path, jsonInit(body), opts, (res) => res.json()),
+    /** GET a blob, or POST `opts.body` as JSON when given (e.g. /api/acc/download-zip). */
+    blob: (path, opts = {}) => {
+      const { body, ...rest } = opts;
+      return send(path, body === undefined ? {} : jsonInit(body), rest, (res) => res.blob());
+    },
   };
 }
 

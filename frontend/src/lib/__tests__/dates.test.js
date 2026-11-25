@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { formatDate, formatDateTime } from "../dates.js";
+import { formatDate, formatDateTime, formatFileStamp } from "../dates.js";
 
 describe("dates (Pacific Time)", () => {
   it("formats UTC morning as same PT day", () => expect(formatDate("2026-03-01T09:00:00Z")).toBe("03/01/2026"));
@@ -11,5 +11,10 @@ describe("dates (Pacific Time)", () => {
     expect(formatDateTime("garbage")).toBe("garbage");
     expect(formatDate(null)).toBe("");
     expect(formatDateTime(undefined)).toBe("");
+  });
+
+  it("file stamp is Pacific and file-name safe", () => {
+    expect(formatFileStamp("2026-07-01T06:30:00Z")).toBe("2026-06-30_23-30");
+    expect(formatFileStamp("2026-03-01T20:05:00Z")).toBe("2026-03-01_12-05");
   });
 });
