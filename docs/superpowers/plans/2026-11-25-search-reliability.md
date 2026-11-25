@@ -95,6 +95,15 @@ SyncHealth = {"running": bool, "lastIncrementalSuccessAt": iso|null, "lastFullSu
 - The frontend keeps the last good response per view (`viewCache.js`, localStorage, try/catch) and shows it with an "Offline — showing data from <generatedAt>" banner on `ApiError(0)`/503.
 - The sync CLI never exits the scheduler loop on error (`--every` mode logs and continues).
 
+**Responsiveness (user rule 2026-11-25: "Users should not feel stuck or face an unresponsive system")**
+- No request the UI waits on may block for long. Server: view/decision/seen routes use a pool checkout timeout of 3 s and `SET statement_timeout = '5s'` (sync connections keep the 10 s pool timeout, no statement timeout). Failures go to the 503 path, which the UI turns into the cached view + banner.
+- ACC is never on a user-blocking path except `/api/views/refresh`, which is fired in the background by the UI and capped at 12 s server-side.
+- Frontend: every fetch has an `AbortController` timeout (views 8 s, decisions 8 s, refresh 15 s); a new view/query aborts the previous in-flight load.
+- No full-screen or table-covering spinner after the first load. First load shows a skeleton table; later loads keep the current rows visible with a thin progress bar.
+- Accept/Reject/Undo update the row optimistically at once; the server result settles it (existing reducer). Buttons never stay disabled waiting on the network beyond the request timeout.
+- Anything taking > 1 s shows what is happening ("Loading INC 3…", "Checking ACC for updates…"); on timeout, show a short message with Retry, never a silent hang.
+- Tests: Task 8 `test_view_statement_timeout_returns_503_fast`; Task 10 manual check with the API stopped and with a throttled network (DevTools "Slow 3G"): UI stays interactive, cached data + banner, Retry works.
+
 **Out of scope:** Azure hosting, scheduling, alerting wiring and networking; the desktop exe (untouched, unsupported); multi-project UI. Items marked **[infra]** need explicit user confirmation first.
 
 ## Review focus
