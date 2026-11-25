@@ -77,15 +77,26 @@ class PgSyncLock:
 
 
 class PostgresStore:
-    def __init__(self, pool: ConnectionPool, now: Callable[[], datetime] | None = None):
+    def __init__(self, pool: ConnectionPool, now: Callable[[], datetime] | None = None, *,
+                 checkout_timeout: float | None = None,
+                 statement_timeout_ms: int | None = None):
+        """`checkout_timeout` (seconds; None = the pool's timeout) and `statement_timeout_ms`
+        (`SET LOCAL statement_timeout` in every transaction; None = none) make a store for
+        user-facing request paths fail fast (PoolTimeout / QueryCanceled, both
+        `psycopg.OperationalError` -> 503). Sync paths use a store without them."""
         self._pool = pool
         self.now = now or (lambda: datetime.now(UTC))
         self._refresh_lock = threading.Lock()
+        self._checkout_timeout = checkout_timeout
+        self._statement_timeout_ms = (int(statement_timeout_ms)
+                                      if statement_timeout_ms is not None else None)
 
     @contextmanager
     def _tx(self):
-        with self._pool.connection() as conn:
+        with self._pool.connection(timeout=self._checkout_timeout) as conn:
             with conn.transaction():
+                if self._statement_timeout_ms is not None:
+                    conn.execute(f"SET LOCAL statement_timeout = {self._statement_timeout_ms}")
                 yield conn
 
     # ------------------------------------------------------------ credentials

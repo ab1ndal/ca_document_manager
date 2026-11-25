@@ -3,6 +3,8 @@
 Date: 2026-11-25. Research only. No app code or Azure resources were changed.
 Prices are rough list-price estimates (US East 2, pay-as-you-go). Check them on the Azure pricing pages before you commit.
 
+> **Update (v2, Task 8): the app is now ASGI.** The Bottle app, `backend/wsgi.py`, Redis (`token_store.py`, `redis_client.py`) and `backend/platforms/` were deleted. The API is FastAPI, built by the factory `backend.app:create_app`; locally `python -m backend.main` runs uvicorn. Read every Bottle/WSGI/Gunicorn/Redis detail below as historical. On App Service the startup command becomes, for example, `gunicorn -k uvicorn.workers.UvicornWorker --bind=0.0.0.0 --timeout 600 --workers 1 "backend.app:create_app()"` (add `gunicorn`), or `python -m uvicorn backend.app:create_app --factory --host 0.0.0.0 --port 8000 --proxy-headers`. Storage is Postgres (`nya-codesearch-cus`, Entra-token auth), not Table Storage; login is MSAL + bearer tokens, not Easy Auth. Each worker process runs its own in-process sync scheduler (`SYNC_EVERY_SECONDS`, default 600; set it to `0` on all but one worker or instance if you want exactly one), and the Postgres advisory lock keeps syncs from overlapping either way.
+
 ## Recommendation summary
 
 | # | Decision | Recommendation |
