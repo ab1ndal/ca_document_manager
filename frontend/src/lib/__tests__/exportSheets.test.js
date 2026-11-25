@@ -36,4 +36,18 @@ describe("buildSheets", () => {
     expect(about.find((r) => r.item === "View").value).toBe("INC 3");
     expect(about.find((r) => r.item === "Data generated at").value).toBe("03/01/2026 1:00 AM PT");
   });
+
+  it("rows carry readable status, matched-by and reason labels", () => {
+    const d = {
+      ...base,
+      items: [{ id: "1", status: "openRev1", matchedBy: "type, title~INC3x" }],
+      review: [{ id: "2", status: "answered", matchedBy: "dropdown", reason: "dropdown = INC 3; title disagrees" }],
+    };
+    const [included, review] = buildSheets(d, fields, { exportedAt: new Date("2026-03-02T00:00:00Z") });
+    expect(included.rows[0].status).toBe("Open (Rev. 1)");
+    expect(included.rows[0].matchedBy).toBe("RFI type, Title (near match: INC3x)");
+    expect(review.rows[0].status).toBe("Answered");
+    expect(review.rows[0].reason).toBe("Increment field: INC 3; Title disagrees");
+    expect(d.items[0].status).toBe("openRev1"); // source rows untouched
+  });
 });
