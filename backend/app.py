@@ -526,7 +526,9 @@ def create_app(settings: Settings | None = None, store=None, client=None, valida
             access.addFilter(RedactOAuthQuery())
         pool = None
         if app.state.store is None:
-            pool = db.make_pool(settings)
+            # 3 warm connections: opening one from cold (Entra token + TLS) can exceed the 3 s request
+            # checkout timeout during a sync, which would show users a needless 503.
+            pool = db.make_pool(settings, min_size=3)
             pool.open()  # wait=False: an unreachable DB does not block startup here
             app.state.db = DbState(pool, sleep=sleep, retry_seconds=migrate_retry_seconds)
             app.state.db.migrate_at_startup()

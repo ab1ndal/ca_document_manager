@@ -46,7 +46,7 @@ def _reset(conn) -> None:
     conn.commit()
 
 
-def make_pool(settings, max_size: int = 5) -> ConnectionPool:
+def make_pool(settings, max_size: int = 5, min_size: int = 1) -> ConnectionPool:
     conninfo = make_conninfo(
         host=settings.pg_host,
         dbname=settings.pg_db,
@@ -58,7 +58,7 @@ def make_pool(settings, max_size: int = 5) -> ConnectionPool:
     return ConnectionPool(
         conninfo,
         open=False,
-        min_size=1,
+        min_size=min(min_size, max_size),
         max_size=max_size,
         timeout=10,
         max_lifetime=2700,

@@ -592,3 +592,12 @@ def test_incremental_without_full_fallback_skips(clock):
     assert res["changed"] == 0
     assert [c for c in acc.calls if c[0] == "search_rfis"] == []
     assert store.get_sync_state(PID, "full") is None
+
+
+def test_strip_per_user_flags_from_detail():
+    detail = {"id": "x", "responses": [{"id": "r1", "text": "t", "isEditable": True}],
+              "permittedActions": ["edit"], "draftResponses": [{"id": "d", "isEditable": False}]}
+    out = sync.strip_per_user(detail)
+    assert out == {"id": "x", "responses": [{"id": "r1", "text": "t"}],
+                   "draftResponses": [{"id": "d"}]}
+    assert detail["responses"][0]["isEditable"] is True  # input not mutated

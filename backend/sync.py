@@ -63,6 +63,20 @@ def closed_range(start: datetime) -> str:
     return f"{start.astimezone(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')}..{OPEN_END}"
 
 
+# The detail call adds permission flags for the connected user ("isEditable" on each response,
+# "permittedActions"); search results omit them. Storing them would make every search/detail
+# pair look like a change (needless writes, false "changed" on refresh). They are not RFI data.
+PER_USER_KEYS = frozenset({"isEditable", "permittedActions"})
+
+
+def strip_per_user(value):
+    if isinstance(value, list):
+        return [strip_per_user(v) for v in value]
+    if isinstance(value, dict):
+        return {k: strip_per_user(v) for k, v in value.items() if k not in PER_USER_KEYS}
+    return value
+
+
 def _is_open(row: dict) -> bool:
     return row.get("status") in OPEN_STATUSES
 
@@ -181,7 +195,7 @@ class _Run:
             if results:
                 if snapshot:
                     self.snapshot_pre(results)
-                self.add("upserted", self.store.upsert_search_rows(self.pid, results))
+                self.add("upserted", self.store.upsert_search_rows(self.pid, [strip_per_user(r) for r in results]))
             for r in results:
                 rows[r["id"]] = r
             offset += len(page.get("results") or [])
@@ -239,7 +253,7 @@ class _Run:
                     logger.warning("sync %s: detail %s failed: %s", self.pid, rid, err)
                     failed.append(rid)
             if good:
-                self.add("detail_changed", self.store.upsert_detail_rows(self.pid, good))
+                self.add("detail_changed", self.store.upsert_detail_rows(self.pid, [strip_per_user(d) for d in good]))
                 self.add("details", len(good))
             if gone:
                 self.add("deleted", self.store.mark_deleted(self.pid, gone))
