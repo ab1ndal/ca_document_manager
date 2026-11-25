@@ -673,7 +673,7 @@ else review
 ### Task 9: Frontend auth and pure helpers
 
 **Files:**
-- Create: `frontend/redirect.html`, `frontend/src/lib/authConfig.js`, `frontend/src/lib/api.js`, `frontend/src/lib/viewState.js`, `frontend/src/lib/exportSheets.js`, `frontend/src/lib/viewCache.js` (`saveView(view, q, data)`, `loadView(view, q) -> data | null`; localStorage key `cadm:view:<view>:<q>`, every access in try/catch, max 10 entries, evict oldest; tests: round-trip, storage throwing → null, eviction)
+- Create: `frontend/redirect.html`, `frontend/src/lib/authConfig.js`, `frontend/src/lib/api.js`, `frontend/src/lib/viewState.js`, `frontend/src/lib/exportSheets.js`, `frontend/src/lib/dates.js` (user rule 2026-11-25: all dates shown in Pacific Time. `formatDate(value) -> "MM/DD/YYYY"` and `formatDateTime(value) -> "MM/DD/YYYY h:mm AM PT"` via `Intl.DateTimeFormat("en-US", {timeZone: "America/Los_Angeles"})`; a date-only string `YYYY-MM-DD` is formatted as that calendar date with no timezone shift; null/invalid → `""`/the raw string. Tests: `2026-03-01T09:00:00Z` → `03/01/2026`; `2026-03-01T05:00:00Z` → `02/28/2026` (PST shift); DST: `2026-07-01T06:30:00Z` → `06/30/2026 11:30 PM PT`; `2026-03-01` → `03/01/2026`; invalid → raw), `frontend/src/lib/viewCache.js` (`saveView(view, q, data)`, `loadView(view, q) -> data | null`; localStorage key `cadm:view:<view>:<q>`, every access in try/catch, max 10 entries, evict oldest; tests: round-trip, storage throwing → null, eviction)
 - Modify: `frontend/vite.config.js` (multi-page input `{main:"index.html", redirect:"redirect.html"}`)
 - Tests: `frontend/src/lib/__tests__/*.test.js`
 
@@ -727,6 +727,7 @@ else review
     - `ReviewPanel` **rendered even when items is empty**;
     - a `Matched by` column.
   - `RFITable.jsx`: download via `api.blob`; a Decision column (an "accepted" badge with **Undo**).
+  - Every displayed or exported date/time (table, responses, export cells, About sheet, SyncStatus, offline banner) goes through `dates.js` (Pacific Time). No `toLocaleDateString`/`toLocaleString` left in `src/` (grep check).
   - `ExportButton.jsx`: `buildSheets`; `formatCellForExport` reused for every sheet; enabled when items or review is non-empty.
   - `ConfigTab.jsx`: uses `api`.
   - `FiltersPanel.jsx`: remove "Updated After" (replaced by New/Updated) and the unused Assignee select.
