@@ -1,0 +1,632 @@
+"""Test doubles: InMemoryStore (full Store protocol), FakeHttp, FakeAcc, JWT helpers, FakeClock."""
+from __future__ import annotations
+
+import copy
+import hmac
+import json as jsonlib
+import secrets
+import threading
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Iterable
+
+import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+from backend.errors import AccAuthExpired, AccError, Conflict
+from backend.rfi_columns import extract_columns, parse_ts
+from backend.store import (
+    DECISIONS,
+    OAUTH_STATE_TTL_SECONDS,
+    OPEN_STATUSES,
+    RUNNING_HEARTBEAT_SECONDS,
+    STALE_FULL_SECONDS,
+    STALE_INCREMENTAL_SECONDS,
+    SYNC_KINDS,
+    Credentials,
+    Decision,
+    StoredRfi,
+    is_candidate,
+)
+
+UTC = timezone.utc
+
+
+# ====================================================================== clock
+
+class FakeClock:
+    """Callable clock: `clock()` / `clock.now()` return the current fake time."""
+
+    def __init__(self, start: datetime | None = None):
+        self._t = start or datetime(2026, 11, 25, 12, 0, 0, tzinfo=UTC)
+
+    def now(self) -> datetime:
+        return self._t
+
+    __call__ = now
+
+    def advance(self, **kwargs) -> datetime:
+        self._t += timedelta(**kwargs)
+        return self._t
+
+    def set(self, t: datetime) -> None:
+        self._t = t
+
+
+# ====================================================================== store
+
+@dataclass
+class _Row:
+    data: dict
+    columns: dict
+    first_seen_at: datetime
+    became_candidate_at: datetime | None
+    has_detail: bool
+    deleted_at: datetime | None
+
+    def frozen(self) -> StoredRfi:
+        return StoredRfi(
+            data=copy.deepcopy(self.data),
+            first_seen_at=self.first_seen_at,
+            became_candidate_at=self.became_candidate_at,
+            acc_updated_at=self.columns["acc_updated_at"],
+            has_detail=self.has_detail,
+            deleted_at=self.deleted_at,
+        )
+
+
+class InMemoryLock:
+    def __init__(self):
+        self.lost = False  # tests may flip this to simulate a dropped lock connection
+
+    def alive(self) -> bool:
+        return not self.lost
+
+
+class InMemoryStore:
+    """Full Store protocol in memory. One `threading.Lock` stands in for DB transactions."""
+
+    def __init__(self, now: Callable[[], datetime] | None = None):
+        self.now = now or (lambda: datetime.now(UTC))
+        self._lock = threading.RLock()
+        self._creds: Credentials | None = None
+        self._identity: dict | None = None
+        self._conn_version = 0
+        self._oauth: dict[str, tuple[str, str, datetime]] = {}  # state -> (nonce, oid, expires)
+        self._config: dict[tuple[str, str], Any] = {}
+        self._decisions: dict[tuple[str, int, str], Decision] = {}
+        self._rfis: dict[tuple[str, str], _Row] = {}
+        self._sync: dict[tuple[str, str], dict] = {}
+        self._visits: dict[tuple[str, str, str], datetime] = {}
+        self._sync_locks: dict[str, threading.Lock] = {}
+        self.sync_locks_held: dict[str, InMemoryLock] = {}
+
+    # ------------------------------------------------------------ credentials
+
+    def get_credentials(self) -> Credentials | None:
+        with self._lock:
+            return self._creds
+
+    def replace_connection(self, access_token, refresh_token, expires_in, user_id, name) -> int:
+        with self._lock:
+            self._conn_version += 1
+            self._creds = Credentials(access_token, refresh_token,
+                                      self.now() + timedelta(seconds=int(expires_in)),
+                                      self._conn_version)
+            self._identity = {"user_id": user_id, "name": name}
+            self._oauth.clear()
+            return self._conn_version
+
+    def clear_connection(self) -> int:
+        with self._lock:
+            self._conn_version += 1
+            self._creds = None
+            self._oauth.clear()
+            return self._conn_version
+
+    def refresh_locked(self, stale_version: int, do_refresh: Callable[[str], dict]) -> Credentials:
+        with self._lock:
+            creds = self._creds
+            if creds is None:
+                raise AccAuthExpired()
+            if creds.version != stale_version:
+                return creds  # someone else refreshed (or reconnected) already
+            tok = do_refresh(creds.refresh_token)
+            self._conn_version += 1
+            self._creds = Credentials(tok["access_token"],
+                                      tok.get("refresh_token") or creds.refresh_token,
+                                      self.now() + timedelta(seconds=int(tok["expires_in"])),
+                                      self._conn_version)
+            return self._creds
+
+    def get_acc_identity(self) -> dict | None:
+        with self._lock:
+            if self._identity is None:
+                return None
+            return {**self._identity, "connected": self._creds is not None,
+                    "version": self._conn_version}
+
+    def _candidate_user(self) -> str | None:
+        return self._identity["user_id"] if self._identity else None
+
+    # ------------------------------------------------------------ oauth state
+
+    def create_oauth_state(self, admin_oid: str) -> tuple[str, str]:
+        with self._lock:
+            state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+            self._oauth[state] = (nonce, admin_oid,
+                                  self.now() + timedelta(seconds=OAUTH_STATE_TTL_SECONDS))
+            return state, nonce
+
+    def consume_oauth_state(self, state: str, browser_nonce: str) -> str | None:
+        with self._lock:
+            entry = self._oauth.pop(state, None)  # single use, even on mismatch
+            if entry is None:
+                return None
+            nonce, oid, expires = entry
+            if self.now() > expires or not hmac.compare_digest(nonce, browser_nonce or ""):
+                return None
+            return oid
+
+    # ------------------------------------------------------------ config
+
+    def get_config(self, project_id, key):
+        with self._lock:
+            return copy.deepcopy(self._config.get((project_id, key)))
+
+    def set_config(self, project_id, key, value) -> None:
+        with self._lock:
+            self._config[(project_id, key)] = copy.deepcopy(value)
+
+    # ------------------------------------------------------------ decisions
+
+    def get_decisions(self, project_id, increment) -> dict[str, Decision]:
+        with self._lock:
+            return {rid: d for (p, inc, rid), d in self._decisions.items()
+                    if p == project_id and inc == increment}
+
+    def decide_atomic(self, project_id, increment, rfi_id, decision, expected_version,
+                      expected_signature, evaluate, decided_by) -> Decision:
+        if decision not in DECISIONS:
+            raise ValueError(f"invalid decision {decision!r}")
+        with self._lock:  # == one transaction with both rows locked
+            row = self._rfis.get((project_id, rfi_id))
+            sig, eligible = evaluate(row.frozen() if row else None)
+            if not eligible or sig != expected_signature:
+                raise Conflict()
+            key = (project_id, increment, rfi_id)
+            current = self._decisions.get(key)
+            current_version = current.version if current else None
+            if expected_version != current_version:
+                raise Conflict()
+            new = Decision(rfi_id=rfi_id, increment=increment, decision=decision,
+                           signature=expected_signature,
+                           version=(current_version or 0) + 1,
+                           decided_at=self.now(), decided_by=decided_by)
+            self._decisions[key] = new
+            return new
+
+    # ------------------------------------------------------------ rfis
+
+    def _upsert(self, project_id, rows: Iterable[dict], detail: bool) -> int:
+        user = self._candidate_user()
+        now = self.now()
+        written = 0
+        for rfi in rows:
+            key = (project_id, rfi["id"])
+            old = self._rfis.get(key)
+            if detail:
+                data = copy.deepcopy(rfi)
+            else:
+                data = {**(copy.deepcopy(old.data) if old else {}), **copy.deepcopy(rfi)}
+            cols = extract_columns(data)
+            cand = is_candidate(cols, False, user)
+            if old is None:
+                self._rfis[key] = _Row(data, cols, now, now if cand else None, detail, None)
+                written += 1
+                continue
+            was = is_candidate(old.columns, old.deleted_at is not None, user)
+            changed = (old.data != data or old.deleted_at is not None
+                       or (detail and not old.has_detail))
+            if not changed:
+                continue
+            old.data, old.columns, old.deleted_at = data, cols, None
+            old.has_detail = True if detail else old.has_detail
+            if cand and not was:
+                old.became_candidate_at = now
+            written += 1
+        return written
+
+    def upsert_search_rows(self, project_id, rows) -> int:
+        with self._lock:
+            return self._upsert(project_id, rows, detail=False)
+
+    def upsert_detail_rows(self, project_id, rows) -> int:
+        with self._lock:
+            return self._upsert(project_id, rows, detail=True)
+
+    def _live(self, project_id):
+        return [(rid, r) for (p, rid), r in sorted(self._rfis.items())
+                if p == project_id and r.deleted_at is None]
+
+    def open_without_detail(self, project_id) -> list[str]:
+        with self._lock:
+            return [rid for rid, r in self._live(project_id)
+                    if r.columns["status"] in OPEN_STATUSES and not r.has_detail]
+
+    def candidate_ids(self, project_id, user_id) -> set[str]:
+        with self._lock:
+            return {rid for rid, r in self._live(project_id)
+                    if is_candidate(r.columns, False, user_id)}
+
+    def open_candidates(self, project_id, user_id) -> list[StoredRfi]:
+        with self._lock:
+            return [r.frozen() for rid, r in self._live(project_id)
+                    if is_candidate(r.columns, False, user_id)]
+
+    def get_rfi(self, project_id, rfi_id) -> StoredRfi | None:
+        with self._lock:
+            r = self._rfis.get((project_id, rfi_id))
+            return r.frozen() if r else None
+
+    def all_ids(self, project_id) -> set[str]:
+        with self._lock:
+            return {rid for rid, _ in self._live(project_id)}
+
+    def mark_deleted(self, project_id, ids) -> int:
+        with self._lock:
+            n = 0
+            for rid in ids:
+                r = self._rfis.get((project_id, rid))
+                if r and r.deleted_at is None:
+                    r.deleted_at = self.now()
+                    n += 1
+            return n
+
+    # ------------------------------------------------------------ sync state
+
+    @staticmethod
+    def _check_kind(kind):
+        if kind not in SYNC_KINDS:
+            raise ValueError(f"invalid sync kind {kind!r}")
+
+    def get_sync_state(self, project_id, kind) -> dict | None:
+        self._check_kind(kind)
+        with self._lock:
+            st = self._sync.get((project_id, kind))
+            return copy.deepcopy(st) if st else None
+
+    def start_sync(self, project_id, kind) -> None:
+        self._check_kind(kind)
+        with self._lock:
+            now = self.now()
+            st = self._sync.get((project_id, kind))
+            if st is None:
+                st = {"last_started_at": None, "last_finished_at": None, "last_success_at": None,
+                      "heartbeat_at": None, "watermark": None, "status": None, "counts": {},
+                      "warnings": [], "error": None}
+                self._sync[(project_id, kind)] = st
+            elif st["status"] == "running":
+                # previous run never finished: record it, and keep the error visible
+                st.update(status="error", error="interrupted", last_finished_at=now)
+            st.update(last_started_at=now, heartbeat_at=now, status="running",
+                      counts={}, warnings=[])
+
+    def heartbeat(self, project_id, kind) -> None:
+        self._check_kind(kind)
+        with self._lock:
+            st = self._sync.get((project_id, kind))
+            if st is not None:
+                st["heartbeat_at"] = self.now()
+
+    def finish_sync(self, project_id, kind, status, counts, warnings, error, watermark) -> None:
+        self._check_kind(kind)
+        with self._lock:
+            now = self.now()
+            st = self._sync.setdefault((project_id, kind), {
+                "last_started_at": None, "last_success_at": None, "heartbeat_at": None,
+                "watermark": None})
+            st.update(last_finished_at=now, status=status, counts=copy.deepcopy(counts or {}),
+                      warnings=list(warnings or []), error=error)
+            if watermark is not None:
+                st["watermark"] = watermark
+            if status in ("ok", "warning"):
+                st["last_success_at"] = now
+
+    def sync_health(self, project_id) -> dict:
+        with self._lock:
+            now = self.now()
+            inc = self._sync.get((project_id, "incremental")) or {}
+            full = self._sync.get((project_id, "full")) or {}
+            running = any(
+                st.get("status") == "running" and st.get("heartbeat_at")
+                and now - st["heartbeat_at"] <= timedelta(seconds=RUNNING_HEARTBEAT_SECONDS)
+                for st in (inc, full))
+            inc_ok, full_ok = inc.get("last_success_at"), full.get("last_success_at")
+            stale = (inc_ok is None or now - inc_ok > timedelta(seconds=STALE_INCREMENTAL_SECONDS)
+                     or full_ok is None or now - full_ok > timedelta(seconds=STALE_FULL_SECONDS))
+            errs = [st for st in (inc, full) if st.get("error")]
+            errs.sort(key=lambda st: st.get("last_finished_at") or st.get("last_started_at")
+                      or datetime.min.replace(tzinfo=UTC))
+            return {
+                "running": bool(running),
+                "lastIncrementalSuccessAt": inc_ok.isoformat() if inc_ok else None,
+                "lastFullSuccessAt": full_ok.isoformat() if full_ok else None,
+                "lastError": errs[-1]["error"] if errs else None,
+                "stale": bool(stale),
+            }
+
+    # ------------------------------------------------------------ visits
+
+    def get_last_seen(self, project_id, user_oid, view) -> datetime | None:
+        with self._lock:
+            return self._visits.get((project_id, user_oid, view))
+
+    def set_last_seen(self, project_id, user_oid, view, cutoff) -> None:
+        with self._lock:
+            key = (project_id, user_oid, view)
+            cur = self._visits.get(key)
+            if cur is None or cutoff > cur:
+                self._visits[key] = cutoff
+
+    # ------------------------------------------------------------ locks
+
+    @contextmanager
+    def try_sync_lock(self, project_id):
+        with self._lock:
+            mutex = self._sync_locks.setdefault(project_id, threading.Lock())
+        if not mutex.acquire(blocking=False):
+            yield None
+            return
+        lock = InMemoryLock()
+        self.sync_locks_held[project_id] = lock
+        try:
+            yield lock
+        finally:
+            self.sync_locks_held.pop(project_id, None)
+            mutex.release()
+
+
+# ====================================================================== http
+
+class FakeResponse:
+    def __init__(self, status_code: int, body=None, headers: dict | None = None):
+        self.status_code = status_code
+        self.headers = dict(headers or {})
+        if body is None:
+            self.content = b""
+        elif isinstance(body, (bytes, bytearray)):
+            self.content = bytes(body)
+        elif isinstance(body, str):
+            self.content = body.encode()
+        else:
+            self.content = jsonlib.dumps(body).encode()
+            self.headers.setdefault("Content-Type", "application/json")
+        self.ok = 200 <= status_code < 400
+
+    @property
+    def text(self) -> str:
+        return self.content.decode("utf-8", errors="replace")
+
+    def json(self):
+        return jsonlib.loads(self.content or b"null")
+
+    def iter_content(self, chunk_size: int = 8192):
+        for i in range(0, len(self.content), chunk_size):
+            yield self.content[i:i + chunk_size]
+
+    def close(self):
+        pass
+
+
+class FakeHttp:
+    """Route-table HTTP session. Handler(method, url, headers, params, json, data) ->
+    (status, body: dict | bytes | None, headers). Handlers may raise (e.g. ConnectionError)."""
+
+    def __init__(self):
+        self._routes: list[tuple[str, str, Callable]] = []
+        self._lock = threading.Lock()
+        self.calls: list[dict] = []
+
+    def route(self, method: str, path_substr: str, handler: Callable) -> "FakeHttp":
+        with self._lock:
+            self._routes.append((method.upper(), path_substr, handler))
+        return self
+
+    def request(self, method, url, *, headers=None, params=None, json=None, data=None,
+                timeout=None, stream=False) -> FakeResponse:
+        method = method.upper()
+        with self._lock:
+            self.calls.append({"method": method, "url": url, "headers": dict(headers or {}),
+                               "params": params, "json": copy.deepcopy(json), "data": data,
+                               "timeout": timeout, "stream": stream})
+            handler = next((h for m, sub, h in self._routes if m == method and sub in url), None)
+        if handler is None:
+            raise AssertionError(f"FakeHttp: no route for {method} {url}")
+        result = handler(method, url, headers or {}, params, json, data)
+        if isinstance(result, FakeResponse):
+            return result
+        status, body, *rest = result
+        return FakeResponse(status, body, rest[0] if rest else None)
+
+
+# ====================================================================== ACC
+
+DETAIL_ONLY_KEYS = ("customAttributes", "draftResponses", "previousStatus", "openedAt")
+MAX_LIMIT = 200
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
+class FakeAcc:
+    """In-memory ACC RFI service implementing AccLike, with hooks to simulate change."""
+
+    def __init__(self, rfis: Iterable[dict] = (), types: dict[str, str] | None = None,
+                 now: Callable[[], datetime] | None = None):
+        self.rfis: dict[str, dict] = {}
+        self.types = dict(types or {})
+        self.now = now or (lambda: datetime.now(UTC))
+        self.cred_version = 1
+        self.fail_with: Exception | None = None  # raise this on every call when set
+        self.calls: list[tuple[str, Any]] = []
+        self.shift_events: list[tuple[str, str]] = []  # (deleted_id, added_id)
+        self._shift_pages: set[int] = set()
+        self._lock = threading.Lock()
+        for r in rfis:
+            self.add(r)
+
+    # ---- hooks
+    def add(self, rfi: dict) -> dict:
+        with self._lock:
+            self.rfis[rfi["id"]] = copy.deepcopy(rfi)
+        return rfi
+
+    def edit(self, rfi_id: str, bump: bool = True, **changes) -> dict:
+        with self._lock:
+            r = self.rfis[rfi_id]
+            r.update(copy.deepcopy(changes))
+            if bump and "updatedAt" not in changes:
+                prev = parse_ts(r.get("updatedAt"))
+                t = self.now()
+                if prev is not None and t <= prev:
+                    t = prev + timedelta(milliseconds=1)
+                r["updatedAt"] = _iso(t)
+            return copy.deepcopy(r)
+
+    def delete(self, rfi_id: str) -> None:
+        with self._lock:
+            self.rfis[rfi_id]["_deleted"] = True
+
+    def shift_on_page(self, n: int) -> None:
+        """When page index `n` (offset // limit) is next requested, first delete the first
+        matching row and add a brand-new one, so totals match but offset paging skips a row."""
+        self._shift_pages.add(n)
+
+    # ---- AccLike
+    def _enter(self, name: str, arg=None):
+        self.calls.append((name, copy.deepcopy(arg)))
+        if self.fail_with is not None:
+            raise self.fail_with
+
+    def credentials_version(self) -> int:
+        self._enter("credentials_version")
+        return self.cred_version
+
+    def rfi_types(self) -> dict[str, str]:
+        self._enter("rfi_types")
+        return dict(self.types)
+
+    def rfi_detail(self, rfi_id: str) -> dict:
+        self._enter("rfi_detail", rfi_id)
+        with self._lock:
+            r = self.rfis.get(rfi_id)
+            if r is None or r.get("_deleted"):
+                raise AccError(404, "RFI not found")
+            return self._public(r)
+
+    @staticmethod
+    def _public(r: dict) -> dict:
+        return {k: copy.deepcopy(v) for k, v in r.items() if not k.startswith("_")}
+
+    def _matches(self, r: dict, flt: dict, text: str | None) -> bool:
+        if r.get("_deleted"):
+            return False
+        if r.get("_hidden") and not flt.get("includeHidden"):
+            return False
+        if "status" in flt and r.get("status") not in flt["status"]:
+            return False
+        if "assignedTo" in flt:
+            ids = {a.get("id") for a in r.get("assignedTo") or []}
+            if not ids & set(flt["assignedTo"]):
+                return False
+        for fld in ("updatedAt", "createdAt"):
+            if fld in flt:
+                lo, _, hi = flt[fld].partition("..")
+                v = parse_ts(r.get(fld))
+                if v is None or (lo and v < parse_ts(lo)) or (hi and v > parse_ts(hi)):
+                    return False
+        if text:
+            hay = " ".join(str(r.get(k) or "") for k in
+                           ("customIdentifier", "title", "question")).lower()
+            if not all(w in hay for w in text.lower().split()):
+                return False
+        return True
+
+    def search_rfis(self, body: dict) -> dict:
+        self._enter("search_rfis", body)
+        flt = body.get("filter") or {}
+        limit = int(body.get("limit", 10))
+        offset = int(body.get("offset", 0))
+        if limit > MAX_LIMIT or limit < 1:
+            raise AccError(400, f"limit must be 1..{MAX_LIMIT}")
+        sort = (body.get("sort") or [{"field": "createdAt", "order": "ASC"}])[0]
+        key, desc = sort["field"], str(sort.get("order", "ASC")).upper() == "DESC"
+        with self._lock:
+            def ordered():
+                rows = [r for r in self.rfis.values() if self._matches(r, flt, body.get("search"))]
+                rows.sort(key=lambda r: (str(r.get(key) or ""), r["id"]), reverse=desc)
+                return rows
+
+            page = offset // limit
+            if page in self._shift_pages:
+                self._shift_pages.discard(page)
+                rows = ordered()
+                if rows:
+                    victim = rows[0]
+                    victim["_deleted"] = True
+                    t = self.now()
+                    newer = max([t] + [parse_ts(r.get("createdAt")) for r in self.rfis.values()
+                                       if r.get("createdAt")]) + timedelta(seconds=1)
+                    added = {**self._public(victim), "id": str(uuid.uuid4()),
+                             "customIdentifier": f"S{len(self.shift_events) + 1:04d}",
+                             "createdAt": _iso(newer), "updatedAt": _iso(newer)}
+                    self.rfis[added["id"]] = added
+                    self.shift_events.append((victim["id"], added["id"]))
+            rows = ordered()
+            out = []
+            for r in rows[offset:offset + limit]:
+                pub = self._public(r)
+                if body.get("fields"):
+                    pub = {k: v for k, v in pub.items() if k in set(body["fields"]) | {"id"}}
+                else:
+                    for k in DETAIL_ONLY_KEYS:
+                        pub.pop(k, None)
+                out.append(pub)
+            return {"results": out,
+                    "pagination": {"limit": limit, "offset": offset, "totalResults": len(rows)}}
+
+
+# ====================================================================== JWT
+
+TEST_KID = "test-kid-1"
+_TEST_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_KEYS: dict[str, Any] = {TEST_KID: _TEST_KEY}
+
+
+def new_signing_key(kid: str):
+    """Generate and register another key (it is included in jwks())."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    _KEYS[kid] = key
+    return key
+
+
+def make_jwt(claims: dict, key=None, kid: str | None = None) -> str:
+    """RS256 token. Defaults to the module test key/kid, which jwks() publishes."""
+    kid = kid or TEST_KID
+    key = key or _KEYS.get(kid) or _TEST_KEY
+    return jwt.encode(claims, key, algorithm="RS256", headers={"kid": kid})
+
+
+def jwks(kids: Iterable[str] | None = None) -> dict:
+    keys = []
+    for kid, key in _KEYS.items():
+        if kids is not None and kid not in kids:
+            continue
+        jwk = jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key(), as_dict=True)
+        jwk.update(kid=kid, use="sig", alg="RS256")
+        keys.append(jwk)
+    return {"keys": keys}
