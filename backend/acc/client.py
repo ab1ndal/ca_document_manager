@@ -185,10 +185,11 @@ class AccClient:
                 return types
 
     def credentials_version(self) -> int:
-        creds = self.store.get_credentials()
-        if creds is None:
+        """Connection generation (bumped only by replace/clear_connection, not by refresh)."""
+        ident = self.store.get_acc_identity()
+        if ident is None or not ident.get("connected"):
             raise AccAuthExpired()
-        return creds.version
+        return int(ident["version"])
 
     # ------------------------------------------------------------ OAuth
 

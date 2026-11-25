@@ -332,9 +332,12 @@ def test_rfi_types_paginates():
 def test_credentials_version():
     store = connected_store()
     client = make_client(FakeHttp(), store=store)
-    assert client.credentials_version() == store.get_credentials().version
+    assert client.credentials_version() == store.get_acc_identity()["version"]
     with pytest.raises(AccAuthExpired):
         make_client(FakeHttp(), store=InMemoryStore()).credentials_version()
+    store.clear_connection()  # identity kept, connected=False
+    with pytest.raises(AccAuthExpired):
+        client.credentials_version()
 
 
 # ---------------------------------------------------------------- download
