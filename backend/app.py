@@ -311,12 +311,12 @@ class RedactOAuthQuery(logging.Filter):
     """uvicorn's access log prints the full path. OAuth codes, states and nonces in
     /callback and /api/acc/connect/start are one-time secrets: mask their values."""
 
-    _RE = re.compile(r"(code|state|nonce)=[^&\s]*")
+    _RE = re.compile(r"\b(code|state|nonce)=[^&\s]*")
 
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.args, tuple) and len(record.args) >= 3:
             args = list(record.args)
-            args[2] = self._RE.sub(r"=***", str(args[2]))
+            args[2] = self._RE.sub(r"\1=***", str(args[2]))
             record.args = tuple(args)
         return True
 
