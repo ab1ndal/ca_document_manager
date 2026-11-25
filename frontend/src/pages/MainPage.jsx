@@ -1,16 +1,25 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
-import { ChevronLeft, ChevronRight, Settings } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight, CloudOff, Eye, RefreshCw, Settings } from "lucide-react";
 import FiltersPanel from "@/components/filters/FiltersPanel";
 import RFITable from "@/components/RFITable";
 import ExportButton from "@/components/ExportButton";
 import ConfigTab from "@/components/ConfigTab";
+import ReviewPanel from "@/components/ReviewPanel";
+import SyncStatus from "@/components/SyncStatus";
+import AccConnection from "@/components/AccConnection";
+import Toaster from "@/components/Toaster";
+import { Badge } from "@/components/Badges";
 import { getDefaultIncrementConfig } from "@/lib/fieldDefaults";
-
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
+import { formatDateTime } from "@/lib/dates";
+import { AuthError, ForbiddenError, NotFoundError, TimeoutError } from "@/lib/api";
+import { useView } from "@/hooks/useView";
 
 const DEFAULT_INCREMENT = "Custom Search";
+const CONFIG_TIMEOUT_MS = 8000;
+const CONFIG_CACHE_KEY = "cadm:config:increments";
+const TOAST_MS = 6000;
 
 // ACC user ID -> display name (module scope so the reference is stable)
 const USER_MAP = {
@@ -28,122 +37,198 @@ const USER_MAP = {
   "WSF2QNFAP6BDM75Y":"Tommy Thompson"
 };
 
+const isIncrementView = (name) => /^INC \d+$/.test(name || "");
 
-export default function MainPage({
-  isLoggedIn,
-  onLogin,
-  onLogout,
-  loginInProgress,
-  onAuthFailure
-}) {
-  const [gridApi, setGridApi] = useState(null);
-  const [results, setResults] = useState([]);
+const configFor = (configs, inc) => configs?.[inc] || getDefaultIncrementConfig();
+
+const fieldKeysOf = (cfg) =>
+  (cfg.fields || [])
+    .filter((f) => f.enabled)
+    .slice()
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+    .map((f) => f.key);
+
+// Increment configs are cached locally so the first view can load without waiting for them.
+function readCachedConfigs() {
+  try {
+    const raw = window.localStorage.getItem(CONFIG_CACHE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedConfigs(configs) {
+  try {
+    window.localStorage.setItem(CONFIG_CACHE_KEY, JSON.stringify(configs || {}));
+  } catch {
+    /* best-effort */
+  }
+}
+
+function describeLoadError(err, view) {
+  if (!err) return "";
+  if (err instanceof TimeoutError) return `${view} is taking too long to load.`;
+  if (err instanceof AuthError) return "Your sign-in has expired — please sign in again.";
+  if (err instanceof ForbiddenError) return "You don't have access to this app — ask an admin.";
+  if (err instanceof NotFoundError) return `${view} isn't a known view.`;
+  if (err.status === 0) return "Can't reach the server.";
+  if (err.status === 503) return "The database is unavailable right now.";
+  return `Couldn't load ${view}.`;
+}
+
+function Banner({ tone = "amber", icon = AlertTriangle, children, action }) {
+  const Icon = icon;
+  const tones = {
+    amber: "border-amber-200 bg-amber-50 text-amber-900",
+    slate: "border-slate-200 bg-slate-50 text-slate-700",
+    rose: "border-rose-200 bg-rose-50 text-rose-900",
+  };
+  return (
+    <div className={`flex items-center gap-3 rounded-xl border px-4 py-2 text-sm ${tones[tone]}`}>
+      <Icon className="h-4 w-4 shrink-0" />
+      <div className="flex-1">{children}</div>
+      {action}
+    </div>
+  );
+}
+
+function SkeletonTable() {
+  return (
+    <div className="flex h-full flex-col gap-3 p-4" aria-busy="true">
+      <div className="h-6 w-1/3 animate-pulse rounded bg-slate-100" />
+      {Array.from({ length: 8 }).map((_, i) => (
+        <div key={i} className="flex gap-3">
+          <div className="h-10 w-24 animate-pulse rounded bg-slate-100" />
+          <div className="h-10 flex-1 animate-pulse rounded bg-slate-100" />
+          <div className="h-10 w-1/3 animate-pulse rounded bg-slate-100" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export default function MainPage({ api, onLogout, initialNotice }) {
+  const [toasts, setToasts] = useState(() =>
+    initialNotice ? [{ id: 1, message: initialNotice.message, kind: initialNotice.kind }] : []
+  );
+  const toastIdRef = useRef(1);
+  const dismissToast = useCallback((id) => setToasts((t) => t.filter((x) => x.id !== id)), []);
+  const toast = useCallback(
+    (message, kind = "info") => {
+      const id = ++toastIdRef.current;
+      setToasts((t) => [...t.filter((x) => x.message !== message), { id, message, kind }].slice(-4));
+      setTimeout(() => dismissToast(id), TOAST_MS);
+    },
+    [dismissToast]
+  );
+  useEffect(() => {
+    if (!initialNotice) return undefined;
+    const timer = setTimeout(() => dismissToast(1), TOAST_MS);
+    return () => clearTimeout(timer);
+  }, [initialNotice, dismissToast]);
+
+  const v = useView(api, { onToast: toast });
+  const { load } = v;
+
+  const [me, setMe] = useState(null);
+  const [accConnected, setAccConnected] = useState(null);
   const [showSidebar, setShowSidebar] = useState(true);
   const [showConfig, setShowConfig] = useState(false);
-  const [loadingResults, setLoadingResults] = useState(false);
-  const [tableFields, setTableFields] = useState([]);
-  const [allConfigs, setAllConfigs] = useState({});
-  const [activeConfig, setActiveConfig] = useState(getDefaultIncrementConfig());
-  const [filters, setFilters] = useState({
-    searchText: "",
-    updatedAfter: "",
-    assignee: "NYA Team",
-    limit: 200,
-    increment: DEFAULT_INCREMENT
-  });
+  const [allConfigs, setAllConfigs] = useState(() => readCachedConfigs() || {});
+  const [filters, setFilters] = useState(() => ({
+    searchText: configFor(readCachedConfigs(), DEFAULT_INCREMENT).searchTerm || "",
+    increment: DEFAULT_INCREMENT,
+  }));
 
-  // Force light mode + soft background
+  const filtersRef = useRef(filters);
+  useEffect(() => {
+    filtersRef.current = filters;
+  }, [filters]);
+
+  const activeConfig = useMemo(() => configFor(allConfigs, filters.increment), [allConfigs, filters.increment]);
+  const tableFields = activeConfig.fields || [];
+
+  // Load `inc` with its saved search term and columns.
+  const openIncrement = useCallback(
+    (inc, configs) => {
+      const cfg = configFor(configs, inc);
+      const q = cfg.searchTerm || "";
+      setFilters({ increment: inc, searchText: q });
+      load(inc, q, fieldKeysOf(cfg));
+    },
+    [load]
+  );
+
+  // First paint: light background, start the view at once (cached configs if any), then
+  // fetch the saved configs and reload only if they differ from what we used.
   useEffect(() => {
     document.documentElement.classList.remove("dark");
     document.documentElement.style.backgroundColor = "#f7f9fc";
-    loadTableConfig();
+
+    // Filters were initialised from the same cache (useState initialiser), so only load here.
+    const cached = readCachedConfigs();
+    if (cached) {
+      const cfg = configFor(cached, DEFAULT_INCREMENT);
+      load(DEFAULT_INCREMENT, cfg.searchTerm || "", fieldKeysOf(cfg));
+    }
+
+    let cancelled = false;
+    api
+      .get("/api/config/increments", { timeoutMs: CONFIG_TIMEOUT_MS })
+      .then((configs) => {
+        if (cancelled) return;
+        const fresh = configs || {};
+        writeCachedConfigs(fresh);
+        setAllConfigs(fresh);
+        const inc = filtersRef.current.increment;
+        if (!cached || JSON.stringify(configFor(cached, inc)) !== JSON.stringify(configFor(fresh, inc))) {
+          openIncrement(inc, fresh);
+        }
+      })
+      .catch(() => {
+        if (!cancelled && !cached) openIncrement(filtersRef.current.increment, {});
+      });
+
+    api
+      .get("/api/me", { timeoutMs: CONFIG_TIMEOUT_MS })
+      .then((m) => !cancelled && setMe(m))
+      .catch(() => {});
+
     return () => {
+      cancelled = true;
       document.documentElement.style.backgroundColor = "";
     };
-  }, []);
+  }, [api, load, openIncrement]);
 
-  const loadTableConfig = async () => {
-    try{
-      // Set Session ID
-      const sessionId = localStorage.getItem("session_id");
-      // Get all configs
-      const configRes = await fetch(`${API_BASE}/api/config/increments`, {
-        headers: { "X-Session-Id": sessionId }
-      });
-      if (!configRes.ok) throw new Error("Backend API call failed");
-      const data = await configRes.json();
-      setAllConfigs(data || {});
-    } catch (err) {
-      console.error("Failed to load table config:", err);
-    }
+  const handleIncrementChange = (inc) => openIncrement(inc, allConfigs);
+
+  const handleSearch = () => {
+    load(filters.increment, filters.searchText, fieldKeysOf(activeConfig));
   };
 
-  const prevIncrementRef = useRef(filters.increment);
-
-  useEffect(() => {
-    const inc = filters.increment || DEFAULT_INCREMENT;
-    const cfg = allConfigs[inc] || getDefaultIncrementConfig();
-
-    // Results from a different increment don't match the new columns — clear them.
-    if (prevIncrementRef.current !== inc) {
-      setResults([]);
-      prevIncrementRef.current = inc;
-    }
-
-    setActiveConfig(cfg);
-
-    // Populate searchText initially from config searchTerm
-    setFilters((prev) => ({
-      ...prev,
-      increment: inc,
-      searchText: cfg.searchTerm || ""
-    }));
-    setTableFields(cfg.fields || []);
-  }, [filters.increment, allConfigs]);
-
   const handleConfigSave = (updatedConfigs) => {
-    // ConfigTab passes the saved configs; apply them so the table and
-    // search term update without a page reload.
+    // ConfigTab passes the saved configs; apply them so the table and search term update at once.
     if (updatedConfigs) {
       setAllConfigs(updatedConfigs);
-    } else {
-      loadTableConfig();
+      writeCachedConfigs(updatedConfigs);
+      openIncrement(filters.increment, updatedConfigs);
     }
     setShowConfig(false);
   };
 
-  const handleSearch = async () => {
-    try {
-      setLoadingResults(true);
-      const sessionId = localStorage.getItem("session_id");
-      const fieldIds = (activeConfig.fields || [])
-          .filter((f) => f.enabled)
-          .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
-          .map((f) => f.key);
+  // ------------------------------------------------------------------ derived view state
 
-      const res = await fetch(`${API_BASE}/api/rfis`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Session-Id": sessionId },
-        body: JSON.stringify({ ...filters, fields: fieldIds })
-      });
-
-      if (res.status === 401 || res.status === 403) {
-        onAuthFailure?.();
-        return;
-      }
-
-      if (!res.ok) {
-        throw new Error("Unable to fetch RFIs.");
-      }
-
-      const data = await res.json();
-      setResults(data.items || []);
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setLoadingResults(false);
-    }
-  };
+  const data = v.data;
+  const shownView = data?.view || v.view || filters.increment;
+  const isInc = isIncrementView(shownView);
+  const counts = data?.counts || {};
+  const warnings = data?.warnings || [];
+  const offline = v.fromCache && !!v.error;
+  const canDecide = isInc && !!data && !v.fromCache;
+  const newCount = (counts.new ?? 0) + (counts.updated ?? 0);
+  const errorText = describeLoadError(v.error, v.view || filters.increment);
+  const showAccBanner = accConnected === false && !warnings.some((w) => /disconnected/i.test(w));
 
   if (showConfig) {
     return (
@@ -159,46 +244,43 @@ export default function MainPage({
           </header>
           <div className="h-[calc(100vh-8rem)] relative">
             <ConfigTab
+              api={api}
               initialIncrement={filters.increment}
               onSave={handleConfigSave}
               onCancel={() => setShowConfig(false)}
             />
           </div>
         </div>
+        <Toaster toasts={toasts} onDismiss={dismissToast} />
       </div>
     );
   }
-
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
       <div className="flex w-full flex-col gap-4 px-4 py-4 lg:px-6">
 
         {/* TOP RIBBON */}
-        <header className="flex items-center justify-between rounded-2xl border border-slate-200 bg-white/80 px-6 py-4 shadow-sm backdrop-blur">
+        <header className="flex items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white/80 px-6 py-4 shadow-sm backdrop-blur">
           <div className="flex items-center gap-3 leading-tight">
-              <h1 className="text-xl font-semibold tracking-tight">CA Document Manager</h1>
+            <h1 className="text-xl font-semibold tracking-tight">CA Document Manager</h1>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center justify-end gap-3">
+            <AccConnection
+              api={api}
+              isAdmin={!!me?.isAdmin}
+              onStatus={setAccConnected}
+              onToast={toast}
+            />
             <Button variant="outline" onClick={() => setShowConfig(true)}>
               <Settings className="mr-2 h-4 w-4" />
               Configure Table
             </Button>
-            <div className="flex items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-3 py-1.5 text-sm shadow-inner">
-              <span className={`h-2.5 w-2.5 rounded-full ${isLoggedIn ? "bg-emerald-500" : "bg-slate-300"}`} />
-              <span className="font-medium">{isLoggedIn ? "Connected" : "Not connected"}</span>
-            </div>
-
-            {!isLoggedIn ? (
-              <Button onClick={onLogin} disabled={loginInProgress} className="shadow-sm">
-                {loginInProgress ? "Signing in..." : "Sign In"}
-              </Button>
-            ) : (
-              <Button variant="outline" onClick={onLogout} className="shadow-sm">
-                Logout
-              </Button>
-            )}
+            {me?.name ? <span className="hidden text-sm text-slate-500 md:inline">{me.name}</span> : null}
+            <Button variant="outline" onClick={onLogout} className="shadow-sm">
+              Logout
+            </Button>
           </div>
         </header>
 
@@ -232,8 +314,9 @@ export default function MainPage({
                   <FiltersPanel
                     filters={filters}
                     setFilters={setFilters}
+                    onIncrementChange={handleIncrementChange}
                     search={handleSearch}
-                    loadingResults={loadingResults}
+                    loadingResults={v.loading}
                   />
                 </div>
               </div>
@@ -243,58 +326,127 @@ export default function MainPage({
           </aside>
 
           {/* RESULTS */}
-          <main className="flex-1 min-w-0 relative">
-            {loadingResults && (
-              <div className="absolute inset-0 z-50 flex items-center justify-center bg-white/70 backdrop-blur-sm">
-                <div className="flex flex-col items-center gap-6">
-                  <div className="h-20 w-20 animate-spin rounded-full border-4 border-blue-600 border-t-transparent" />
-                  <div className="text-3xl font-bold text-slate-800">
-                    Fetching Results...
+          <main className="flex min-w-0 flex-1 flex-col gap-3">
+            {offline ? (
+              <Banner
+                tone="slate"
+                icon={CloudOff}
+                action={<Button size="sm" variant="outline" onClick={v.retry}>Retry</Button>}
+              >
+                {v.error instanceof TimeoutError ? "The server is slow" : "Offline"} — showing data from{" "}
+                {formatDateTime(data?.generatedAt) || "an earlier visit"}. Accept/Reject are paused.
+              </Banner>
+            ) : null}
+            {showAccBanner ? (
+              <Banner tone="rose">ACC is disconnected — showing the last synced data. An admin needs to reconnect.</Banner>
+            ) : null}
+            {warnings.length > 0 ? (
+              <Banner>
+                {warnings.map((w) => (
+                  <p key={w}>{w}</p>
+                ))}
+              </Banner>
+            ) : null}
+
+            <Card className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+              {/* Thin progress bar: later loads keep the rows visible. */}
+              {v.loading && data ? (
+                <div className="absolute inset-x-0 top-0 z-10 h-0.5 animate-pulse bg-sky-500" role="progressbar" aria-label="Loading" />
+              ) : null}
+
+              <CardHeader className="flex flex-col gap-2 pb-3">
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <p className="text-xs uppercase tracking-[0.08em] text-slate-400">{shownView}</p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <CardTitle className="text-xl">Included ({counts.items ?? (data?.items || []).length})</CardTitle>
+                      {counts.new ? <Badge className="border-sky-200 bg-sky-50 text-sky-700">{counts.new} new</Badge> : null}
+                      {counts.updated ? <Badge className="border-violet-200 bg-violet-50 text-violet-700">{counts.updated} updated</Badge> : null}
+                      {v.loading && v.slow ? (
+                        <span className="text-xs text-slate-500">Loading {v.view || filters.increment}…</span>
+                      ) : null}
+                      {v.fromCache && v.loading ? (
+                        <span className="text-xs text-slate-400">Saved copy from {formatDateTime(data?.generatedAt)}</span>
+                      ) : null}
+                    </div>
                   </div>
-                </div>
-              </div>
-            )}
-            <Card className="flex h-full flex-col rounded-2xl border border-slate-200 bg-white shadow-sm">
-              <CardHeader className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                <div>
-                  <p className="text-xs uppercase tracking-[0.08em] text-slate-400">Overview</p>
-                  <CardTitle className="text-xl">RFI Results ({results.length})</CardTitle>
-                </div>
 
-                <div className="flex items-center gap-2">
-                  <Button variant="outline" onClick={handleSearch} className="shadow-sm">
-                    Refresh
-                  </Button>
-                  <ExportButton data={results} fields={tableFields} gridApi={gridApi} userMap={USER_MAP} />
-                </div>
-              </CardHeader>
-
-              <CardContent className="relative flex-1 p-0 overflow-hidden"> 
-                 {/* 4. Render the Table if we have data, otherwise show placeholder */}
-                 <div
-                  className={`h-full w-full transition-all duration-200 ${
-                    loadingResults ? "blur-sm opacity-10 pointer-events-none" : ""
-                  }`}
-                >
-                  {results.length > 0 ? (
-                    <RFITable
-                      data={results}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="outline"
+                      className="shadow-sm"
+                      onClick={v.markSeen}
+                      disabled={!newCount || v.fromCache}
+                      title="Clear New/Updated flags up to this view's time"
+                    >
+                      <Eye className="mr-1 h-4 w-4" /> Mark all seen
+                    </Button>
+                    <Button variant="outline" onClick={handleSearch} className="shadow-sm">
+                      <RefreshCw className={`mr-1 h-4 w-4 ${v.loading ? "animate-spin" : ""}`} /> Refresh
+                    </Button>
+                    <ExportButton
+                      data={data}
                       fields={tableFields}
                       userMap={USER_MAP}
-                      onGridReadyApi={setGridApi}
+                      meta={{ view: shownView, q: filters.searchText }}
                     />
-                  ) : (
-                    <div className="m-6 flex h-[calc(100%-3rem)] flex-col gap-4 rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-6 py-10 text-center text-sm text-slate-500 justify-center items-center">
-                      <p className="text-base font-medium text-slate-700">RFIs will appear here</p>
-                      <p className="text-sm text-slate-500">Run a search or refresh to pull the latest results.</p>
-                    </div>
-                  )}
+                  </div>
                 </div>
+                <SyncStatus
+                  sync={data?.sync}
+                  refreshInfo={v.refreshInfo}
+                  onSyncNow={v.syncNow}
+                  isAdmin={!!me?.isAdmin}
+                />
+              </CardHeader>
+
+              <CardContent className="relative min-h-0 flex-1 overflow-hidden p-0">
+                {v.error && !offline ? (
+                  <div className="mx-4 mb-2">
+                    <Banner tone="rose" action={<Button size="sm" variant="outline" onClick={v.retry}>Retry</Button>}>
+                      {errorText}
+                      {data ? " Showing the last loaded data." : ""}
+                    </Banner>
+                  </div>
+                ) : null}
+                {data ? (
+                  <RFITable
+                    data={data.items}
+                    fields={tableFields}
+                    userMap={USER_MAP}
+                    api={api}
+                    onToast={toast}
+                    onDecide={v.decide}
+                    canDecide={canDecide}
+                    showDecision={isInc}
+                    pending={v.pending}
+                  />
+                ) : v.loading ? (
+                  <SkeletonTable />
+                ) : (
+                  <div className="m-6 flex h-[calc(100%-3rem)] flex-col items-center justify-center gap-4 rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-6 py-10 text-center text-sm text-slate-500">
+                    <p className="text-base font-medium text-slate-700">RFIs will appear here</p>
+                    <p className="text-sm text-slate-500">Pick an increment or run a search.</p>
+                  </div>
+                )}
               </CardContent>
             </Card>
+
+            {isInc && data ? (
+              <div className="max-h-[35%] min-h-0 shrink-0">
+                <ReviewPanel
+                  review={data.review}
+                  rejected={data.rejected}
+                  onDecide={v.decide}
+                  canDecide={canDecide}
+                  pending={v.pending}
+                />
+              </div>
+            ) : null}
           </main>
         </div>
       </div>
+      <Toaster toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 }

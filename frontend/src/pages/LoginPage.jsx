@@ -1,7 +1,6 @@
 import React from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
 
 function LoginPage({ onLogin, loading, error }) {
   return (
@@ -15,7 +14,7 @@ function LoginPage({ onLogin, loading, error }) {
           </div>
           <div className="hidden items-center gap-3 text-sm font-medium text-sky-50/80 sm:flex">
             <span className="h-2 w-2 rounded-full bg-emerald-300 animate-pulse" />
-            Secure Autodesk sign-in
+            Secure Microsoft sign-in
           </div>
         </header>
 
@@ -24,13 +23,13 @@ function LoginPage({ onLogin, loading, error }) {
           <Card className="border-white/15 bg-white/10 text-white shadow-xl shadow-slate-900/30 backdrop-blur-lg">
             <CardContent className="space-y-6 p-8">
               <div>
-                <p className="text-sm uppercase tracking-[0.14em] text-sky-100/80">Autodesk Sign-in</p>
+                <p className="text-sm uppercase tracking-[0.14em] text-sky-100/80">Microsoft Sign-in</p>
                 <h3 className="text-2xl font-semibold">Login to continue</h3>
               </div>
 
               <div className="space-y-3">
                 <p className="text-xs text-sky-100/70">
-                  You&apos;ll be redirected to Autodesk to approve the connection.
+                  Sign in with your work Microsoft account.
                 </p>
               </div>
 
@@ -46,12 +45,12 @@ function LoginPage({ onLogin, loading, error }) {
                 onClick={onLogin}
                 disabled={loading}
               >
-                {loading ? "Connecting…" : "Continue with Autodesk"}
+                {loading ? "Signing in…" : "Continue with Microsoft"}
               </Button>
 
               <div className="flex items-center justify-between text-xs text-sky-100/70">
-                <span>Secure OAuth 2.0 flow</span>
-                <span>Token stored locally</span>
+                <span>Microsoft Entra ID</span>
+                <span>Session ends when the tab closes</span>
               </div>
             </CardContent>
           </Card>

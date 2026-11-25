@@ -29,3 +29,15 @@ export function formatDateTime(value) {
   if (!d) return String(value);
   return `${dateFmt.format(d)} ${timeFmt.format(d).replace(/\u202f/g, " ")} PT`;
 }
+
+const stampFmt = new Intl.DateTimeFormat("en-US", {
+  timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+});
+
+/** File-name-safe Pacific timestamp: "YYYY-MM-DD_HH-MM". */
+export function formatFileStamp(value = new Date()) {
+  const d = valid(value) ?? new Date();
+  const p = Object.fromEntries(stampFmt.formatToParts(d).map((x) => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day}_${p.hour}-${p.minute}`;
+}

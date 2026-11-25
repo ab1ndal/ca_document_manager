@@ -1,0 +1,28 @@
+import { describe, it, expect } from "vitest";
+import { describeRefresh, describeSynced } from "../syncStatus.js";
+
+describe("syncStatus", () => {
+  it("maps known refresh errors and passes short ACC text through", () => {
+    expect(describeRefresh({ done: true, changed: 0, error: "full_sync_required" })).toMatch(/full sync/);
+    expect(describeRefresh({ done: true, changed: 0, error: "acc_disconnected" })).toMatch(/disconnected/);
+    expect(describeRefresh({ done: true, changed: 0, error: "db_unavailable" })).toMatch(/Database/);
+    expect(describeRefresh({ done: true, changed: 0, error: "fenced" })).toMatch(/superseded/);
+    expect(describeRefresh({ done: true, changed: 0, error: "429 Too Many" })).toBe("ACC check failed: 429 Too Many");
+  });
+
+  it("cap hit is reported, success is silent", () => {
+    expect(describeRefresh({ done: false, changed: 0, syncedAt: null })).toMatch(/still running/);
+    expect(describeRefresh({ done: true, changed: 3, syncedAt: "2026-03-01T20:00:00Z" })).toBeNull();
+    expect(describeRefresh(null)).toBeNull();
+  });
+
+  it("synced time is Pacific, refresh result wins over view health", () => {
+    expect(describeSynced({ lastIncrementalSuccessAt: "2026-03-01T20:00:00Z" }, null)).toBe(
+      "Synced with ACC 03/01/2026 12:00 PM PT"
+    );
+    expect(describeSynced({ lastIncrementalSuccessAt: "2026-03-01T20:00:00Z" }, { syncedAt: "2026-03-01T21:00:00Z" })).toBe(
+      "Synced with ACC 03/01/2026 1:00 PM PT"
+    );
+    expect(describeSynced(null, null)).toBe("Not synced yet");
+  });
+});

@@ -26,13 +26,13 @@ import {
 } from "@/components/ui/collapsible";
 import { DEFAULT_FIELDS } from "@/lib/fieldDefaults";
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
+const TIMEOUT_MS = 10000;
 const INCREMENTS = ["INC 1", "INC 2", "INC 3", "INC 4", "INC 5", "INC 6", "Custom Search"];
 
 const REQUIRED_KEYS = new Set(["customIdentifier", "title", "question", "createdAt", "dueDate"]);
 
 
-export default function ConfigTab({ onSave, onCancel, initialIncrement }) {
+export default function ConfigTab({ api, onSave, onCancel, initialIncrement }) {
   // Open on the increment the user is working in on the main page, so edits
   // are saved to the increment they expect.
   const [selectedIncrement, setSelectedIncrement] = useState(
@@ -60,6 +60,7 @@ export default function ConfigTab({ onSave, onCancel, initialIncrement }) {
   
   useEffect(() => {
     loadConfiguration();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- load once on mount
   }, []);
 
   useEffect(() => {
@@ -77,26 +78,14 @@ export default function ConfigTab({ onSave, onCancel, initialIncrement }) {
   const loadConfiguration = async () => {
     setLoading(true);
     try {
-      const sessionId = localStorage.getItem("session_id");
-      
-      // Load custom attributes from API
-      const attrsRes = await fetch(`${API_BASE}/api/rfis/attributes`, {
-        headers: { "X-Session-Id": sessionId }
-      });
-
-      const attrsData = await attrsRes.json();
-      const attributes = Array.isArray(attrsData) ? attrsData : (attrsData.attributes || []);
+      // Attributes and saved configs load in parallel.
+      const [attrsData, savedConfigs] = await Promise.all([
+        api.get("/api/rfis/attributes", { timeoutMs: TIMEOUT_MS }),
+        api.get("/api/config/increments", { timeoutMs: TIMEOUT_MS }),
+      ]);
+      const attributes = Array.isArray(attrsData) ? attrsData : (attrsData?.attributes || []);
       setAllAttributes(attributes);
-      
-      // Load all increment configs
-      const configRes = await fetch(`${API_BASE}/api/config/increments`, {
-        headers: { "X-Session-Id": sessionId }
-      });
-
-      if (configRes.ok) {
-        const savedConfigs = await configRes.json();
-        setConfigs(savedConfigs || {});
-      }
+      setConfigs(savedConfigs || {});
     } catch (err) {
       console.error("Failed to load configuration:", err);
     } finally {
@@ -198,31 +187,18 @@ export default function ConfigTab({ onSave, onCancel, initialIncrement }) {
     setSaving(true);
     setSaveError("");
     try {
-      const sessionId = localStorage.getItem("session_id");
-      
       // Update configs with current increment
       const updatedConfigs = {
         ...configs,
         [selectedIncrement]: currentConfig
       };
-      
-      const res = await fetch(`${API_BASE}/api/config/increments`, {
-        method: "POST",
-        headers: { 
-          "Content-Type": "application/json",
-          "X-Session-Id": sessionId 
-        },
-        body: JSON.stringify({ configs: updatedConfigs })
-      });
 
-      if (!res.ok) {
-        throw new Error(`Server returned ${res.status}`);
-      }
+      await api.post("/api/config/increments", { configs: updatedConfigs }, { timeoutMs: TIMEOUT_MS });
       setConfigs(updatedConfigs);
       onSave(updatedConfigs);
     } catch (err) {
       console.error("Failed to save configuration:", err);
-      setSaveError(`Couldn't save ${selectedIncrement}. ${err.message || ""}`.trim());
+      setSaveError(`Couldn't save ${selectedIncrement}. ${err.name === "TimeoutError" ? "The server took too long — please try again." : err.message || ""}`.trim());
     } finally {
       setSaving(false);
     }
