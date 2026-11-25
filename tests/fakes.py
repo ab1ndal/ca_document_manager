@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import hmac
 import json as jsonlib
+import re
 import secrets
 import threading
 import uuid
@@ -456,6 +457,17 @@ class FakeHttp:
 
 DETAIL_ONLY_KEYS = ("customAttributes", "draftResponses", "previousStatus", "openedAt")
 MAX_LIMIT = 200
+RANGE_FIELDS = ("updatedAt", "createdAt")
+_WHOLE_SECOND_TS = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+
+def _parse_range(value) -> tuple[datetime, datetime]:
+    """ACC date filters must be closed ranges 'YYYY-MM-DDTHH:MM:SSZ..YYYY-MM-DDTHH:MM:SSZ'
+    (whole seconds). Anything else is rejected like ACC does, with a 400."""
+    parts = value.split("..") if isinstance(value, str) else []
+    if len(parts) != 2 or not all(_WHOLE_SECOND_TS.match(p) for p in parts):
+        raise AccError(400, "PATTERN")
+    return parse_ts(parts[0]), parse_ts(parts[1])
 
 
 def _iso(dt: datetime) -> str:
@@ -543,11 +555,11 @@ class FakeAcc:
             ids = {a.get("id") for a in r.get("assignedTo") or []}
             if not ids & set(flt["assignedTo"]):
                 return False
-        for fld in ("updatedAt", "createdAt"):
+        for fld in RANGE_FIELDS:
             if fld in flt:
-                lo, _, hi = flt[fld].partition("..")
+                lo, hi = _parse_range(flt[fld])
                 v = parse_ts(r.get(fld))
-                if v is None or (lo and v < parse_ts(lo)) or (hi and v > parse_ts(hi)):
+                if v is None or v < lo or v > hi:
                     return False
         if text:
             hay = " ".join(str(r.get(k) or "") for k in
@@ -559,6 +571,9 @@ class FakeAcc:
     def search_rfis(self, body: dict) -> dict:
         self._enter("search_rfis", body)
         flt = body.get("filter") or {}
+        for fld in RANGE_FIELDS:
+            if fld in flt:
+                _parse_range(flt[fld])  # AccError(400) on open/sub-second ranges
         limit = int(body.get("limit", 10))
         offset = int(body.get("offset", 0))
         if limit > MAX_LIMIT or limit < 1:

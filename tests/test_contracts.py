@@ -348,6 +348,28 @@ def test_fake_acc_filters_and_edit(fake_acc, rfi_factory):
         fake_acc.rfi_types()
 
 
+@pytest.mark.parametrize("rng", [
+    "2026-11-01T00:00:00Z..",                          # open-ended high
+    "..2026-11-01T00:00:00Z",                          # open-ended low
+    "2026-11-01T00:00:00Z",                            # no range at all
+    "2026-11-01T00:00:00.500Z..9999-12-31T23:59:59Z",  # sub-second
+    "2026-11-01T00:00:00+00:00..9999-12-31T23:59:59Z",  # not Z form
+])
+def test_fake_acc_rejects_non_closed_ranges(fake_acc, rfi_factory, rng):
+    fake_acc.add(rfi_factory())
+    for fld in ("updatedAt", "createdAt"):
+        with pytest.raises(AccError) as e:
+            fake_acc.search_rfis({"filter": {fld: rng, "includeHidden": True}})
+        assert e.value.status == 400 and e.value.body == "PATTERN"
+
+
+def test_fake_acc_accepts_closed_range(fake_acc, rfi_factory):
+    fake_acc.add(rfi_factory())
+    res = fake_acc.search_rfis({"filter": {
+        "updatedAt": "2000-01-01T00:00:00Z..9999-12-31T23:59:59Z", "includeHidden": True}})
+    assert res["pagination"]["totalResults"] == 1
+
+
 def test_fake_http_routes():
     http = FakeHttp()
     http.route("GET", "/things", lambda m, u, h, p, j, d: (200, {"ok": True}, {"X": "1"}))

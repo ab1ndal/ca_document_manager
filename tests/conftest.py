@@ -1,3 +1,4 @@
+import dataclasses
 import os
 
 import pytest
@@ -38,19 +39,24 @@ def rfi_factory():
 
 @pytest.fixture
 def pg_store(clock):
-    """Real Postgres store against PG_TEST_DB (a conninfo string). Skipped when unset."""
-    conninfo = os.environ.get("PG_TEST_DB")
-    if not conninfo:
+    """Real Postgres store on the PG_TEST_DB database (Entra-token auth via Settings).
+    Skipped when PG_TEST_DB is unset or the Task 3 modules do not exist yet."""
+    test_db = os.environ.get("PG_TEST_DB")
+    if not test_db:
         pytest.skip("PG_TEST_DB not set")
     try:
         from backend import db
         from backend import pg_store as pg_store_mod
     except ImportError as e:  # Task 3 not implemented yet
         pytest.skip(f"Postgres store unavailable: {e}")
-    pool = db.make_pool(conninfo)
+    from backend.settings import Settings
+
+    settings = dataclasses.replace(Settings.from_env(require_entra=False), pg_db=test_db)
+    pool = db.make_pool(settings, max_size=2)
+    pool.open()
     try:
         db.migrate(pool)
         db.truncate_all(pool)
-        yield pg_store_mod.PgStore(pool, now=clock)
+        yield pg_store_mod.PostgresStore(pool, now=clock)
     finally:
         pool.close()

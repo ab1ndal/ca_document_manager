@@ -1,6 +1,6 @@
 """Storage contract (Store protocol), value types and the ACC client protocol.
 
-Implementations: `backend.pg_store.PgStore` (Postgres) and `tests.fakes.InMemoryStore`.
+Implementations: `backend.pg_store.PostgresStore` (Postgres) and `tests.fakes.InMemoryStore`.
 Every implementation takes an injectable clock `now: Callable[[], datetime]` in its constructor.
 """
 from __future__ import annotations
