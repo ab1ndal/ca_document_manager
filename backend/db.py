@@ -1,0 +1,208 @@
+"""Postgres connection pool (Entra-token auth) and versioned schema migrations."""
+from __future__ import annotations
+
+import threading
+import time
+
+from psycopg.conninfo import make_conninfo
+from psycopg_pool import ConnectionPool
+
+PG_SCOPE = "https://ossrdbms-aad.database.windows.net/.default"
+MIGRATION_LOCK_KEY = 2
+TOKEN_REFRESH_MARGIN_SECONDS = 300
+
+# One process-wide credential (created lazily so importing this module never touches Azure).
+_credential = None
+_token = None
+_token_lock = threading.Lock()
+
+
+def _get_credential():
+    global _credential
+    if _credential is None:
+        from azure.identity import DefaultAzureCredential
+
+        _credential = DefaultAzureCredential()
+    return _credential
+
+
+def _access_token() -> str:
+    """An Entra access token for Azure Database for PostgreSQL, cached until close to expiry."""
+    global _token
+    with _token_lock:
+        if _token is None or _token.expires_on - TOKEN_REFRESH_MARGIN_SECONDS <= time.time():
+            _token = _get_credential().get_token(PG_SCOPE)
+        return _token.token
+
+
+def _connect_kwargs() -> dict:
+    # Called by the pool for every new connection (psycopg-pool >= 3.3 accepts a callable).
+    return {"password": _access_token()}
+
+
+def _reset(conn) -> None:
+    """Pool reset hook: never hand out a connection that still holds a session advisory lock."""
+    conn.execute("SELECT pg_advisory_unlock_all()")
+    conn.commit()
+
+
+def make_pool(settings, max_size: int = 5) -> ConnectionPool:
+    conninfo = make_conninfo(
+        host=settings.pg_host,
+        dbname=settings.pg_db,
+        user=settings.pg_user,
+        sslmode="require",
+        application_name="ca-document-manager",
+        options="-c TimeZone=UTC",
+    )
+    return ConnectionPool(
+        conninfo,
+        open=False,
+        min_size=1,
+        max_size=max_size,
+        timeout=10,
+        max_lifetime=2700,
+        kwargs=_connect_kwargs,
+        reset=_reset,
+        name=f"cadocmgr-{settings.pg_db}",
+    )
+
+
+# ---------------------------------------------------------------------- migrations
+
+_MIGRATION_1 = """
+CREATE TABLE acc_credentials (
+    id            text PRIMARY KEY DEFAULT 'global' CHECK (id = 'global'),
+    access_token  text NOT NULL,
+    refresh_token text NOT NULL,
+    expires_at    timestamptz NOT NULL,
+    version       bigint NOT NULL
+);
+
+-- version = connection generation (bumps on replace/clear only).
+-- credentials_version = last credential version handed out; kept here (not on the
+-- credentials row, which is deleted on disconnect) so a version is never reused.
+CREATE TABLE acc_identity (
+    id                  text PRIMARY KEY DEFAULT 'global' CHECK (id = 'global'),
+    user_id             text,
+    name                text,
+    connected           boolean NOT NULL DEFAULT false,
+    version             bigint NOT NULL,
+    credentials_version bigint NOT NULL DEFAULT 0
+);
+
+CREATE TABLE oauth_states (
+    state         text PRIMARY KEY,
+    browser_nonce text NOT NULL,
+    admin_oid     text NOT NULL,
+    expires_at    timestamptz NOT NULL
+);
+
+CREATE TABLE app_config (
+    project_id     text NOT NULL,
+    key            text NOT NULL,
+    value          jsonb NOT NULL,
+    row_updated_at timestamptz NOT NULL,
+    PRIMARY KEY (project_id, key)
+);
+
+CREATE TABLE review_decisions (
+    project_id text NOT NULL,
+    increment  int NOT NULL CHECK (increment BETWEEN 1 AND 6),
+    rfi_id     text NOT NULL,
+    decision   text NULL CHECK (decision IN ('accepted', 'rejected')),
+    signature  text,
+    version    int NOT NULL,
+    decided_at timestamptz NOT NULL,
+    decided_by text NOT NULL,
+    PRIMARY KEY (project_id, increment, rfi_id)
+);
+
+CREATE TABLE rfis (
+    project_id          text NOT NULL,
+    id                  text NOT NULL,
+    custom_identifier   text,
+    status              text,
+    assigned_ids        text[] NOT NULL DEFAULT '{}',
+    rfi_type_id         text,
+    created_at          timestamptz,
+    acc_updated_at      timestamptz,
+    first_seen_at       timestamptz NOT NULL,
+    became_candidate_at timestamptz,
+    last_synced_at      timestamptz NOT NULL,
+    row_updated_at      timestamptz NOT NULL,
+    deleted_at          timestamptz,
+    has_detail          boolean NOT NULL DEFAULT false,
+    data                jsonb NOT NULL,
+    PRIMARY KEY (project_id, id)
+);
+CREATE INDEX rfis_project_status_live ON rfis (project_id, status) WHERE deleted_at IS NULL;
+CREATE INDEX rfis_assigned_ids_gin ON rfis USING gin (assigned_ids);
+
+CREATE TABLE sync_state (
+    project_id       text NOT NULL,
+    kind             text NOT NULL CHECK (kind IN ('incremental', 'full')),
+    last_started_at  timestamptz,
+    last_finished_at timestamptz,
+    last_success_at  timestamptz,
+    heartbeat_at     timestamptz,
+    watermark        timestamptz,
+    status           text,
+    counts           jsonb NOT NULL DEFAULT '{}',
+    warnings         jsonb NOT NULL DEFAULT '[]',
+    error            text,
+    PRIMARY KEY (project_id, kind)
+);
+
+CREATE TABLE user_visits (
+    project_id   text NOT NULL,
+    user_oid     text NOT NULL,
+    view         text NOT NULL,
+    last_seen_at timestamptz NOT NULL,
+    PRIMARY KEY (project_id, user_oid, view)
+);
+"""
+
+# (version, sql). Append only; never edit an applied migration.
+MIGRATIONS: list[tuple[int, str]] = [
+    (1, _MIGRATION_1),
+]
+
+DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
+               "review_decisions", "rfis", "sync_state", "user_visits")
+
+
+def migrate(pool: ConnectionPool) -> list[int]:
+    """Apply pending migrations under advisory lock 2 (safe to run concurrently from the API
+    and the sync CLI). Each migration runs in its own transaction. Returns the versions applied."""
+    applied_now: list[int] = []
+    with pool.connection() as conn:
+        conn.autocommit = True
+        try:
+            conn.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
+            try:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS schema_migrations ("
+                    " version int PRIMARY KEY,"
+                    " applied_at timestamptz NOT NULL DEFAULT now())")
+                done = {r[0] for r in conn.execute("SELECT version FROM schema_migrations")}
+                for version, sql in MIGRATIONS:
+                    if version in done:
+                        continue
+                    with conn.transaction():
+                        conn.execute(sql)
+                        conn.execute("INSERT INTO schema_migrations (version) VALUES (%s)",
+                                     (version,))
+                    applied_now.append(version)
+            finally:
+                conn.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_KEY,))
+        finally:
+            if not conn.closed:
+                conn.autocommit = False
+    return applied_now
+
+
+def truncate_all(pool: ConnectionPool) -> None:
+    """Empty every data table (tests only). Keeps schema_migrations."""
+    with pool.connection() as conn:
+        conn.execute("TRUNCATE " + ", ".join(DATA_TABLES))
