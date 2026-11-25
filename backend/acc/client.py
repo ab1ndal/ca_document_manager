@@ -15,7 +15,7 @@ import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 import requests
 
@@ -80,11 +80,27 @@ def _backoff(attempt: int, headers) -> float:
     return min(delay, MAX_DELAY)
 
 
+def redact_url(url: str) -> str:
+    """scheme://host/path only: drops the query (pre-signed URLs carry credentials there)."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "<unparseable url>"
+    return f"{parts.scheme}://{parts.hostname or ''}{parts.path}"
+
+
 def _body(resp) -> dict:
     if resp.status_code == 204 or not resp.content:
         return {}
-    data = resp.json()
-    return data if data is not None else {}
+    try:
+        data = resp.json()
+    except ValueError:
+        raise AccError(502, "non-JSON response body") from None
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise AccError(502, f"unexpected JSON body type {type(data).__name__}")
+    return data
 
 
 class AccClient:
@@ -125,12 +141,14 @@ class AccClient:
             if attempt == MAX_ATTEMPTS - 1:
                 break
             delay = _backoff(attempt, resp.headers if resp is not None else None)
-            logger.warning("ACC %s %s: %s; retry in %.1fs", method, url,
-                           resp.status_code if resp is not None else repr(last_exc), delay)
+            # Never log the raw URL or exception text: a pre-signed URL is a credential.
+            logger.warning("ACC %s %s: %s; retry in %.1fs", method, redact_url(url),
+                           resp.status_code if resp is not None else type(last_exc).__name__,
+                           delay)
             self.sleep(delay)
         if resp is not None:
             return resp
-        raise AccError(NO_RESPONSE, f"{type(last_exc).__name__}: {last_exc}")
+        raise AccError(NO_RESPONSE, f"{method} {redact_url(url)}: {type(last_exc).__name__}")
 
     @staticmethod
     def _auth_headers(token: str) -> dict:
@@ -199,7 +217,7 @@ class AccClient:
             return self.http.request("POST", TOKEN_URL, data=form, timeout=TIMEOUT,
                                      headers={"Content-Type": "application/x-www-form-urlencoded"})
         except _TRANSIENT_EXC as e:
-            raise AccError(NO_RESPONSE, f"token endpoint: {type(e).__name__}: {e}") from e
+            raise AccError(NO_RESPONSE, f"token endpoint: {type(e).__name__}") from None
 
     @staticmethod
     def _token_body(resp) -> dict:
@@ -250,6 +268,8 @@ class AccClient:
         if not (200 <= resp.status_code < 300):
             raise AccError(resp.status_code, resp.text)
         tok = self._token_body(resp)
+        if not tok.get("refresh_token"):
+            raise AccError(502, "token response missing refresh_token")
         headers = self._auth_headers(tok["access_token"])
 
         me = self._checked(self._send("GET", self._url(self._rfi_path("users/me")),
@@ -264,7 +284,7 @@ class AccClient:
                                  headers=headers,
                                  json={"limit": 1, "offset": 0, "filter": {"includeHidden": True}}))
 
-        self.store.replace_connection(tok["access_token"], tok.get("refresh_token") or "",
+        self.store.replace_connection(tok["access_token"], tok["refresh_token"],
                                       int(tok["expires_in"]), user_id, name)
 
     # ------------------------------------------------------------ download
@@ -299,5 +319,6 @@ class AccClient:
         # Pre-signed S3 URL: unauthenticated, outside the ACC semaphore.
         resp = self._send("GET", url, use_semaphore=False)
         if not (200 <= resp.status_code < 300):
-            raise AccError(resp.status_code, resp.text)
+            # S3 error bodies can echo the signature; keep them out of the exception.
+            raise AccError(resp.status_code, f"S3 download failed: GET {redact_url(url)}")
         return resp.content, safe_filename(display_name)

@@ -396,3 +396,49 @@ def test_download_missing_url_502():
         make_client(http).download_first_file(FOLDER)
     assert ei.value.status == 502
     assert not any("s3.example" in c["url"] for c in http.calls)
+
+
+# ---------------------------------------------------------------- secrets never leak
+
+def test_redact_url_drops_query():
+    from backend.acc.client import redact_url
+    assert redact_url("https://s3.example/a/b.pdf?X-Amz-Signature=SECRET&X-Amz-Credential=K") \
+        == "https://s3.example/a/b.pdf"
+
+
+def test_s3_failure_does_not_leak_signed_url(caplog):
+    http = download_http({"url": "https://s3.example/file?X-Amz-Signature=SECRET"})
+    http.route("GET", "s3.example", lambda *_: (403, b"<Error>SignatureDoesNotMatch SECRET</Error>", {}))
+    # first-match routing: put the failing S3 route ahead of the default one
+    http._routes.insert(0, http._routes.pop())
+    with caplog.at_level("DEBUG"), pytest.raises(AccError) as ei:
+        make_client(http).download_first_file(FOLDER)
+    assert "SECRET" not in str(ei.value) and "SECRET" not in (ei.value.body or "")
+    assert "SECRET" not in caplog.text
+
+
+def test_retry_log_and_error_do_not_leak_query(caplog):
+    http = FakeHttp().route("GET", "s3.example", sequence(*[requests.ConnectionError("SECRET")] * 3))
+    client = make_client(http)
+    with caplog.at_level("DEBUG"), pytest.raises(AccError) as ei:
+        client._send("GET", "https://s3.example/f?sig=SECRET", use_semaphore=False)
+    assert "SECRET" not in str(ei.value) and "SECRET" not in (ei.value.body or "")
+    assert "SECRET" not in caplog.text
+
+
+def test_connect_requires_refresh_token():
+    http = FakeHttp()
+    http.route("POST", "authentication/v2/token",
+               lambda *_: (200, {"access_token": "fresh", "expires_in": 3600}))
+    store = InMemoryStore()
+    with pytest.raises(AccError) as ei:
+        make_client(http, store=store).connect_with_code("code")
+    assert ei.value.status == 502
+    assert store.get_credentials() is None and store.get_acc_identity() is None
+
+
+def test_non_json_2xx_is_acc_error_502():
+    http = FakeHttp().route("GET", "/rfis/x", lambda *_: (200, b"<html>gateway</html>", {}))
+    with pytest.raises(AccError) as ei:
+        make_client(http).rfi_detail("x")
+    assert ei.value.status == 502
