@@ -1,0 +1,39 @@
+import { describe, it, expect } from "vitest";
+import { buildSheets } from "../exportSheets.js";
+
+const fields = [
+  { key: "title", label: "Title", type: "string", enabled: true, order: 2 },
+  { key: "customIdentifier", label: "RFI#", type: "string", enabled: true, order: 1 },
+  { key: "question", label: "Question", type: "string", enabled: false, order: 3 },
+];
+const base = {
+  view: "INC 3",
+  generatedAt: "2026-03-01T09:00:00Z",
+  items: [{ id: "1", title: "T", customIdentifier: "R1", matchedBy: "inc", newState: "new" }],
+  review: [],
+  rejected: [],
+  warnings: ["ACC disconnected"],
+  sync: { running: false, lastIncrementalSuccessAt: null, lastFullSuccessAt: null, lastError: "boom", stale: true },
+  counts: { items: 1, review: 0, rejected: 0, new: 1, updated: 0 },
+};
+
+describe("buildSheets", () => {
+  it("two sheets when review empty", () => {
+    const s = buildSheets(base, fields, { view: "INC 3", q: "x", exportedAt: "2026-03-02T00:00:00Z" });
+    expect(s.map((x) => x.name)).toEqual(["Included", "About"]);
+    expect(s[0].columns.map((c) => c.header)).toEqual(["RFI#", "Title", "Matched by", "New/Updated"]);
+    expect(s[0].columns.every((c) => c.type)).toBe(true);
+    expect(s[0].rows[0].newState).toBe("New");
+  });
+
+  it("three sheets with Reason when review non-empty; About carries warnings", () => {
+    const d = { ...base, review: [{ id: "2", title: "U", customIdentifier: "R2", reason: "no dropdown" }] };
+    const s = buildSheets(d, fields, { view: "INC 3", q: "" });
+    expect(s.map((x) => x.name)).toEqual(["Included", "Needs review", "About"]);
+    expect(s[1].columns.map((c) => c.header)).toContain("Reason");
+    const about = s[2].rows;
+    expect(about).toContainEqual({ item: "Warning", value: "ACC disconnected" });
+    expect(about.find((r) => r.item === "View").value).toBe("INC 3");
+    expect(about.find((r) => r.item === "Data generated at").value).toBe("03/01/2026 1:00 AM PT");
+  });
+});

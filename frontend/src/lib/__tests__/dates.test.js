@@ -1,0 +1,15 @@
+import { describe, it, expect } from "vitest";
+import { formatDate, formatDateTime } from "../dates.js";
+
+describe("dates (Pacific Time)", () => {
+  it("formats UTC morning as same PT day", () => expect(formatDate("2026-03-01T09:00:00Z")).toBe("03/01/2026"));
+  it("applies PST shift", () => expect(formatDate("2026-03-01T05:00:00Z")).toBe("02/28/2026"));
+  it("applies DST in datetime", () => expect(formatDateTime("2026-07-01T06:30:00Z")).toBe("06/30/2026 11:30 PM PT"));
+  it("date-only has no tz shift", () => expect(formatDate("2026-03-01")).toBe("03/01/2026"));
+  it("invalid returns raw, null returns empty", () => {
+    expect(formatDate("garbage")).toBe("garbage");
+    expect(formatDateTime("garbage")).toBe("garbage");
+    expect(formatDate(null)).toBe("");
+    expect(formatDateTime(undefined)).toBe("");
+  });
+});
