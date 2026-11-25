@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { ChevronLeft, ChevronRight, Settings } from "lucide-react";
@@ -6,22 +6,27 @@ import FiltersPanel from "@/components/filters/FiltersPanel";
 import RFITable from "@/components/RFITable";
 import ExportButton from "@/components/ExportButton";
 import ConfigTab from "@/components/ConfigTab";
+import { getDefaultIncrementConfig } from "@/lib/fieldDefaults";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
 
 const DEFAULT_INCREMENT = "Custom Search";
 
-const getDefaultIncrementConfig = () => ({
-  searchTerm: "",
-  fields: [
-    { key: "customIdentifier", label: "RFI Number", order: 1, enabled: true },
-    { key: "title", label: "Title", order: 2, enabled: true },
-    { key: "question", label: "Question", order: 3, enabled: true },
-    { key: "status", label: "Status", order: 4, enabled: true },
-    { key: "createdAt", label: "Created At", order: 5, enabled: true },
-    { key: "dueDate", label: "Due Date", order: 6, enabled: true }
-  ]
-});
+// ACC user ID -> display name (module scope so the reference is stable)
+const USER_MAP = {
+  SZ9TN643R2CC: "NYA Team",
+  P39CRYCKS2TG: "Lisa Mosconi (Side Plate)",
+  PE72SPAEJZXFD3Y4: "Jennifer Hernandez (Graywolf Construction)",
+  AAG2AFWZRCRTKCZB: "Vanessa Duran (HBW)",
+  D8724UHAJKJGEA8F: "Eddie Yu (HBW)",
+  "4KTQNYETFNLU": "Mario Ulloa (Schuff Steel)",
+  "6MM25VMBPCSXXKJF": "Brandon Marble",
+  "FQ7GLS46P9FP": "Daniel Avendano",
+  AXN2J883RVJNJG7Q: "Marvin Garliepp",
+  "9LV9RKMPLA27": "Sarah Wayland (HBW)",
+  "ZEFRLJTNSD4U": "Nahush Montadka",
+  "WSF2QNFAP6BDM75Y":"Tommy Thompson"
+};
 
 
 export default function MainPage({
@@ -46,21 +51,6 @@ export default function MainPage({
     limit: 200,
     increment: DEFAULT_INCREMENT
   });
-
-  const userMap = {
-      SZ9TN643R2CC: "NYA Team",
-      P39CRYCKS2TG: "Lisa Mosconi (Side Plate)",
-      PE72SPAEJZXFD3Y4: "Jennifer Hernandez (Graywolf Construction)",
-      AAG2AFWZRCRTKCZB: "Vanessa Duran (HBW)",
-      D8724UHAJKJGEA8F: "Eddie Yu (HBW)",
-      "4KTQNYETFNLU": "Mario Ulloa (Schuff Steel)",
-      "6MM25VMBPCSXXKJF": "Brandon Marble",
-      "FQ7GLS46P9FP": "Daniel Avendano",
-      AXN2J883RVJNJG7Q: "Marvin Garliepp",
-      "9LV9RKMPLA27": "Sarah Wayland (HBW)",
-      "ZEFRLJTNSD4U": "Nahush Montadka",
-      "WSF2QNFAP6BDM75Y":"Tommy Thompson"
-    };
 
   // Force light mode + soft background
   useEffect(() => {
@@ -88,9 +78,17 @@ export default function MainPage({
     }
   };
 
+  const prevIncrementRef = useRef(filters.increment);
+
   useEffect(() => {
     const inc = filters.increment || DEFAULT_INCREMENT;
     const cfg = allConfigs[inc] || getDefaultIncrementConfig();
+
+    // Results from a different increment don't match the new columns — clear them.
+    if (prevIncrementRef.current !== inc) {
+      setResults([]);
+      prevIncrementRef.current = inc;
+    }
 
     setActiveConfig(cfg);
 
@@ -100,12 +98,17 @@ export default function MainPage({
       increment: inc,
       searchText: cfg.searchTerm || ""
     }));
-    console.log("Active config:", cfg);
-    console.log("Filters:", filters);
     setTableFields(cfg.fields || []);
   }, [filters.increment, allConfigs]);
 
-  const handleConfigSave = () => {
+  const handleConfigSave = (updatedConfigs) => {
+    // ConfigTab passes the saved configs; apply them so the table and
+    // search term update without a page reload.
+    if (updatedConfigs) {
+      setAllConfigs(updatedConfigs);
+    } else {
+      loadTableConfig();
+    }
     setShowConfig(false);
   };
 
@@ -117,8 +120,6 @@ export default function MainPage({
           .filter((f) => f.enabled)
           .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
           .map((f) => f.key);
-
-      console.log("=== SEARCH REQUEST ===");
 
       const res = await fetch(`${API_BASE}/api/rfis`, {
         method: "POST",
@@ -137,9 +138,9 @@ export default function MainPage({
 
       const data = await res.json();
       setResults(data.items || []);
-      setLoadingResults(false);
     } catch (err) {
       console.error(err);
+    } finally {
       setLoadingResults(false);
     }
   };
@@ -147,7 +148,7 @@ export default function MainPage({
   if (showConfig) {
     return (
       <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
-        <div className="mx-auto flex max-w-7xl flex-col gap-6 px-6 py-6">
+        <div className="flex w-full flex-col gap-4 px-4 py-4 lg:px-6">
           <header className="flex items-center justify-between rounded-2xl border border-slate-200 bg-white/80 px-6 py-4 shadow-sm backdrop-blur">
             <div className="flex items-center gap-3 leading-tight">
               <h1 className="text-xl font-semibold tracking-tight">Table Configuration</h1>
@@ -156,8 +157,9 @@ export default function MainPage({
               Back to Main
             </Button>
           </header>
-          <div className="h-[calc(100vh-9rem)] relative">
-            <ConfigTab 
+          <div className="h-[calc(100vh-8rem)] relative">
+            <ConfigTab
+              initialIncrement={filters.increment}
               onSave={handleConfigSave}
               onCancel={() => setShowConfig(false)}
             />
@@ -170,7 +172,7 @@ export default function MainPage({
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
-      <div className="mx-auto flex max-w-7xl flex-col gap-6 px-6 py-6">
+      <div className="flex w-full flex-col gap-4 px-4 py-4 lg:px-6">
 
         {/* TOP RIBBON */}
         <header className="flex items-center justify-between rounded-2xl border border-slate-200 bg-white/80 px-6 py-4 shadow-sm backdrop-blur">
@@ -201,7 +203,7 @@ export default function MainPage({
         </header>
 
         {/* MAIN LAYOUT */}
-        <div className="flex h-[calc(100vh-9rem)] gap-4">
+        <div className="flex h-[calc(100vh-8rem)] gap-4">
 
           {/* FILTERS */}
           <aside
@@ -263,7 +265,7 @@ export default function MainPage({
                   <Button variant="outline" onClick={handleSearch} className="shadow-sm">
                     Refresh
                   </Button>
-                  <ExportButton data={results} fields={tableFields} gridApi={gridApi} userMap={userMap} />
+                  <ExportButton data={results} fields={tableFields} gridApi={gridApi} userMap={USER_MAP} />
                 </div>
               </CardHeader>
 
@@ -278,7 +280,7 @@ export default function MainPage({
                     <RFITable
                       data={results}
                       fields={tableFields}
-                      userMap={userMap}
+                      userMap={USER_MAP}
                       onGridReadyApi={setGridApi}
                     />
                   ) : (

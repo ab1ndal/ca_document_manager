@@ -24,23 +24,22 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
+import { DEFAULT_FIELDS } from "@/lib/fieldDefaults";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
 const INCREMENTS = ["INC 1", "INC 2", "INC 3", "INC 4", "INC 5", "INC 6", "Custom Search"];
-const DEFAULT_FIELDS = [
-  { key: "customIdentifier", label: "RFI#", order: 1, enabled: true, type: "string" },
-  { key: "title", label: "Title", order: 2, enabled: true, type: "string" },
-  { key: "question", label: "Question", order: 3, enabled: true, type: "string" },
-  { key: "createdAt", label: "Created At", order: 4, enabled: true, type: "datetime" },
-  { key: "dueDate", label: "Due (per ACC)", order: 5, enabled: true, type: "datetime" },
-  { key: "status", label: "Status", order: 6, enabled: true, type: "string" }
-];
 
 const REQUIRED_KEYS = new Set(["customIdentifier", "title", "question", "createdAt", "dueDate"]);
 
 
-export default function ConfigTab({ onSave, onCancel }) {
-  const [selectedIncrement, setSelectedIncrement] = useState("Custom Search");
+export default function ConfigTab({ onSave, onCancel, initialIncrement }) {
+  // Open on the increment the user is working in on the main page, so edits
+  // are saved to the increment they expect.
+  const [selectedIncrement, setSelectedIncrement] = useState(
+    INCREMENTS.includes(initialIncrement) ? initialIncrement : "Custom Search"
+  );
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
   const [allAttributes, setAllAttributes] = useState([]);
   const [configs, setConfigs] = useState({});
   const [currentConfig, setCurrentConfig] = useState({
@@ -180,7 +179,24 @@ export default function ConfigTab({ onSave, onCancel }) {
     }));
   };
 
+  const savedConfigFor = (inc) => configs[inc] || { searchTerm: "", fields: DEFAULT_FIELDS };
+  const isDirty = JSON.stringify(currentConfig) !== JSON.stringify(savedConfigFor(selectedIncrement));
+
+  const handleIncrementChange = (nextIncrement) => {
+    if (nextIncrement === selectedIncrement) return;
+    if (
+      isDirty &&
+      !window.confirm(`You have unsaved changes to ${selectedIncrement}. Discard them and switch to ${nextIncrement}?`)
+    ) {
+      return;
+    }
+    setSaveError("");
+    setSelectedIncrement(nextIncrement);
+  };
+
   const handleSave = async () => {
+    setSaving(true);
+    setSaveError("");
     try {
       const sessionId = localStorage.getItem("session_id");
       
@@ -199,12 +215,16 @@ export default function ConfigTab({ onSave, onCancel }) {
         body: JSON.stringify({ configs: updatedConfigs })
       });
 
-      if (res.ok) {
-        setConfigs(updatedConfigs);
-        onSave(updatedConfigs);
+      if (!res.ok) {
+        throw new Error(`Server returned ${res.status}`);
       }
+      setConfigs(updatedConfigs);
+      onSave(updatedConfigs);
     } catch (err) {
       console.error("Failed to save configuration:", err);
+      setSaveError(`Couldn't save ${selectedIncrement}. ${err.message || ""}`.trim());
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -269,7 +289,7 @@ export default function ConfigTab({ onSave, onCancel }) {
         </div>
         <div className="flex items-center gap-3">
           <Label className="text-sm font-medium text-slate-700">Increment:</Label>
-          <Select value={selectedIncrement} onValueChange={setSelectedIncrement}>
+          <Select value={selectedIncrement} onValueChange={handleIncrementChange}>
             <SelectTrigger className="w-48 bg-white">
               <SelectValue />
             </SelectTrigger>
@@ -416,6 +436,8 @@ export default function ConfigTab({ onSave, onCancel }) {
       <div className="flex justify-between items-center pt-4 border-t border-slate-200">
         <div className="text-sm text-slate-500">
           Configuration for: <span className="font-semibold text-slate-700">{selectedIncrement}</span>
+          {isDirty && <span className="ml-2 text-amber-600">• Unsaved changes</span>}
+          {saveError && <span className="ml-2 text-rose-600">{saveError}</span>}
         </div>
         <div className="flex gap-3">
           <Button variant="outline" onClick={handleReset} className="gap-2">
@@ -427,10 +449,11 @@ export default function ConfigTab({ onSave, onCancel }) {
           </Button>
           <Button 
             variant="default"
-            onClick={handleSave} 
+            onClick={handleSave}
+            disabled={saving}
             className="gap-2">
             <Save className="h-4 w-4" />
-            Save Configuration
+            {saving ? "Saving..." : `Save ${selectedIncrement}`}
           </Button>
         </div>
       </div>

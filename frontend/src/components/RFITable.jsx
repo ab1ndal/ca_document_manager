@@ -7,53 +7,26 @@ ModuleRegistry.registerModules([AllCommunityModule]);
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
 
-const RFITable = ({ data, fields, userMap, onGridReadyApi }) => {
+const formatValue = (value, field, userMap) => {
+  if (value === undefined || value === null || value === '') {
+    return '-';
+  }
 
-  const handleGridReady = (params) => {
-    onGridReadyApi?.(params.api);
-  };
+  const t = String(field?.type || 'string').toLowerCase();
 
-  const enabledFields = useMemo(() => {
-  if (!Array.isArray(fields)) return [];
-  return fields
-    .filter((f) => f?.enabled)
-    .slice()
-    .sort((a, b) => Number(a?.order ?? 0) - Number(b?.order ?? 0));
-}, [fields]);
+  if (t === 'date' || t === 'datetime') {
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) return String(value);
+    return d.toLocaleDateString();
+  }
   
-  // Row colors
-  const getRowStyle = (params) => {
-    const status = (params.data.status || "").toLowerCase();
-    if (!status) return null;
-    if (status == "open"){
-        return {background:'#ecfdf5'}
-    }
-    if (status === 'openrev1' || status === 'openrev2'){
-        return {background: '#fffbeb'}
-    }
-    return null;
-  }
+  if (t === 'userid') return userMap[value] || `ID: ${value}`;
+  if (t === 'number' || t === 'int') return Number(value);
+  if (t === 'boolean') return value ? 'Yes' : 'No';
+  return String(value);
+}
 
-  const formatValue = (value, field) => {
-    if (value === undefined || value === null || value === '') {
-      return '-';
-    }
-
-    const t = String(field?.type || 'string').toLowerCase();
-
-    if (t === 'date' || t === 'datetime') {
-      const d = new Date(value);
-      if (Number.isNaN(d.getTime())) return String(value);
-      return d.toLocaleDateString();
-    }
-    
-    if (t === 'userid') return userMap[value] || `ID: ${value}`;
-    if (t === 'number' || t === 'int') return Number(value);
-    if (t === 'boolean') return value ? 'Yes' : 'No';
-    return String(value);
-  }
-
-  const DownloadCell = (props) => {
+const DownloadCell = (props) => {
   const storageUrn = props.value; // this is virtualFolderUrn
   const customIdentifier = props.data?.customIdentifier || "RFI";
   const [loading, setLoading] = useState(false);
@@ -100,66 +73,92 @@ const RFITable = ({ data, fields, userMap, onGridReadyApi }) => {
   );
 };
 
+const ResponsesCell = (props) => {
+  const { value, context } = props;
+  const userMap = context?.userMap ?? {};
 
-  const ResponsesCell = (props) => {
-    const { value, context } = props;
+  const [expanded, setExpanded] = useState(false);
 
-    const [expanded, setExpanded] = useState(false);
+  if (!Array.isArray(value) || value.length === 0) return <span>-</span>;
 
-    if (!Array.isArray(value) || value.length === 0) return <span>-</span>;
-
-    const toTime = (v) => {
-      const d = new Date(v);
-      return Number.isNaN(d.getTime()) ? 0 : d.getTime();
-    };
-
-    const bestTime = (obj) => Math.max(toTime(obj?.updatedAt), toTime(obj?.createdAt));
-
-    const sorted = [...value].sort((a, b) => bestTime(b) - bestTime(a));
-
-    const maxShown = expanded ? sorted.length : 2;
-    const shown = sorted.slice(0, maxShown);
-
-    const formatLine = (item) => {
-      const timeRaw = item.updatedAt || item.createdAt;
-      const time = timeRaw ? new Date(timeRaw).toLocaleDateString() : '';
-      const createdBy = item.createdBy || '';
-      const name = userMap[createdBy] || createdBy;
-      const status = item.status || '';
-      const text = item.text || '';
-
-      return `${time ? `[${time}] ` : ''}${status ? `(${status}) ` : ''}${name ? `${name}: ` : ''}\n${text}`.trim();
-    };
-
-    return (
-      <div style={{ whiteSpace: "pre-wrap", lineHeight: "1.4" }}>
-        {shown.map((item, idx) => (
-          <div key={idx} style={{ marginBottom: 8 }}>
-            {formatLine(item)}
-          </div>
-        ))}
-
-        {sorted.length > 2 && (
-          <button
-            type="button"
-            onClick={() => setExpanded((v) => !v)}
-            style={{
-              fontSize: 12,
-              color: "#2563eb",
-              textDecoration: "underline",
-              background: "transparent",
-              border: "none",
-              padding: 0,
-              cursor: "pointer"
-            }}
-          >
-            {expanded ? "Show less" : `Show ${sorted.length - 2} more`}
-          </button>
-        )}
-      </div>
-    );
+  const toTime = (v) => {
+    const d = new Date(v);
+    return Number.isNaN(d.getTime()) ? 0 : d.getTime();
   };
 
+  const bestTime = (obj) => Math.max(toTime(obj?.updatedAt), toTime(obj?.createdAt));
+
+  const sorted = [...value].sort((a, b) => bestTime(b) - bestTime(a));
+
+  const maxShown = expanded ? sorted.length : 2;
+  const shown = sorted.slice(0, maxShown);
+
+  const formatLine = (item) => {
+    const timeRaw = item.updatedAt || item.createdAt;
+    const time = timeRaw ? new Date(timeRaw).toLocaleDateString() : '';
+    const createdBy = item.createdBy || '';
+    const name = userMap[createdBy] || createdBy;
+    const status = item.status || '';
+    const text = item.text || '';
+
+    return `${time ? `[${time}] ` : ''}${status ? `(${status}) ` : ''}${name ? `${name}: ` : ''}\n${text}`.trim();
+  };
+
+  return (
+    <div style={{ whiteSpace: "pre-wrap", lineHeight: "1.4" }}>
+      {shown.map((item, idx) => (
+        <div key={idx} style={{ marginBottom: 8 }}>
+          {formatLine(item)}
+        </div>
+      ))}
+
+      {sorted.length > 2 && (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          style={{
+            fontSize: 12,
+            color: "#2563eb",
+            textDecoration: "underline",
+            background: "transparent",
+            border: "none",
+            padding: 0,
+            cursor: "pointer"
+          }}
+        >
+          {expanded ? "Show less" : `Show ${sorted.length - 2} more`}
+        </button>
+      )}
+    </div>
+  );
+};
+
+const RFITable = ({ data, fields, userMap, onGridReadyApi }) => {
+
+  const handleGridReady = (params) => {
+    onGridReadyApi?.(params.api);
+  };
+
+  const enabledFields = useMemo(() => {
+  if (!Array.isArray(fields)) return [];
+  return fields
+    .filter((f) => f?.enabled)
+    .slice()
+    .sort((a, b) => Number(a?.order ?? 0) - Number(b?.order ?? 0));
+}, [fields]);
+  
+  // Row colors
+  const getRowStyle = (params) => {
+    const status = (params.data.status || "").toLowerCase();
+    if (!status) return null;
+    if (status == "open"){
+        return {background:'#ecfdf5'}
+    }
+    if (status === 'openrev1' || status === 'openrev2'){
+        return {background: '#fffbeb'}
+    }
+    return null;
+  }
 
   const colDefs = useMemo(() => {
     return enabledFields.map((field) => {
@@ -205,10 +204,12 @@ const RFITable = ({ data, fields, userMap, onGridReadyApi }) => {
         return col;
       }
 
-      col.valueFormatter = (p) => formatValue(p.value, field);
+      col.valueFormatter = (p) => formatValue(p.value, field, userMap);
       return col;
     });
-  }, [enabledFields]);
+  }, [enabledFields, userMap]);
+
+  const gridContext = useMemo(() => ({ userMap }), [userMap]);
 
 
   const rowSelection = useMemo(() => { 
@@ -275,10 +276,7 @@ const RFITable = ({ data, fields, userMap, onGridReadyApi }) => {
         </div>
       </div>
     
-      {/* FIX: Changed from height:'100%' to className="flex-1". 
-         This allows the grid to fill remaining space without pushing the Legend off-screen.
-      */}
-      <div className="h-full w-full overflow-hidden">
+      <div className="flex-1 min-h-0 w-full overflow-hidden">
         <AgGridReact
           rowData={data}
           columnDefs={colDefs}
@@ -291,6 +289,7 @@ const RFITable = ({ data, fields, userMap, onGridReadyApi }) => {
           rowSelection={rowSelection}
           getRowStyle={getRowStyle}
           onGridReady={handleGridReady}
+          context={gridContext}
         />
       </div>
     </div>
