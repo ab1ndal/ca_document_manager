@@ -215,11 +215,14 @@ export function useView(api, { onToast } = {}) {
         if (!res?.row) toast("This RFI no longer belongs in this view — removed from the list.", "info");
       } catch (e) {
         if (e instanceof ConflictError) {
-          // The 409 carries only the current row (or null): replace it in place, then
-          // reload quietly so it lands in the right bucket.
-          dispatch({ type: "decide/settled", rfiId: row.id, row: e.row, bucket: e.row ? undefined : null, viewGen });
+          // The 409 carries the current row and its bucket: settle it directly. Older servers
+          // without a bucket: replace in place, then reload quietly.
+          const bucket = e.row ? (e.bucket ?? undefined) : null;
+          dispatch({ type: "decide/settled", rfiId: row.id, row: e.row, bucket, viewGen });
           toast("This RFI changed — please re-check", "warning");
-          if (argsRef.current && stateRef.current.view === view) fetchView(argsRef.current, { silent: true });
+          if (bucket === undefined && argsRef.current && stateRef.current.view === view) {
+            fetchView(argsRef.current, { silent: true });
+          }
           return;
         }
         // Roll back just this row (other decisions or a reload may have happened meanwhile).

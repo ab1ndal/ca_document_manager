@@ -217,8 +217,8 @@ class ViewService:
             self.store.decide_atomic(self.project_id, n, rfi_id, decision, expected_version,
                                      signature, evaluate, f"{user.oid}|{user.upn}")
         except Conflict:
-            row, _ = self._current(name, n, rfi_id, user, ctx)
-            raise Conflict(row) from None
+            row, bucket = self._current(name, n, rfi_id, user, ctx)
+            raise Conflict(row, bucket) from None
         row, bucket = self._current(name, n, rfi_id, user, ctx)
         return {"row": row, "bucket": bucket}
 

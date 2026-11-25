@@ -18,7 +18,12 @@ export class AccDisconnectedError extends ApiError {
   constructor(body) { super(409, body); this.name = "AccDisconnectedError"; }
 }
 export class ConflictError extends ApiError {
-  constructor(row, body) { super(409, body); this.name = "ConflictError"; this.row = row ?? null; }
+  constructor(row, body) {
+    super(409, body);
+    this.name = "ConflictError";
+    this.row = row ?? null;
+    this.bucket = body?.bucket ?? null;
+  }
 }
 export class NotFoundError extends ApiError {
   constructor(body) { super(404, body); this.name = "NotFoundError"; }

@@ -307,6 +307,7 @@ def test_decision_conflict_409_with_row(env):
     r = env.http.post("/api/views/INC%203/decisions", json=body, headers=AUTH)
     assert r.status_code == 409
     assert r.json()["error"] == "conflict" and r.json()["row"]["id"] == row["id"]
+    assert r.json()["bucket"] == "items"  # UI can place the row without a reload
 
     body["expectedVersion"] = row["decisionVersion"]
     r = env.http.post("/api/views/INC%203/decisions", json=body, headers=AUTH)

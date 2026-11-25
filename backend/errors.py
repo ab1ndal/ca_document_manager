@@ -28,11 +28,12 @@ class AccError(Exception):
 
 
 class Conflict(Exception):
-    """409 {"error": "conflict", "row": Row | null}."""
+    """409 {"error": "conflict", "row": Row | null, "bucket": str | null}."""
 
-    def __init__(self, row: dict | None = None):
+    def __init__(self, row: dict | None = None, bucket: str | None = None):
         super().__init__("conflict")
         self.row = row
+        self.bucket = bucket
 
 
 class ServiceUnavailable(Exception):

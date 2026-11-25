@@ -67,6 +67,8 @@ describe("api", () => {
     }
     fetch.mockResolvedValueOnce(resp(409, { error: "conflict", row: { id: "r" } }));
     expect((await api.get("/x").catch((e) => e)).row).toEqual({ id: "r" });
+    fetch.mockResolvedValueOnce(resp(409, { error: "conflict", row: { id: "r" }, bucket: "review" }));
+    expect((await api.get("/x").catch((e) => e)).bucket).toBe("review");
   });
 
   it("network TypeError becomes ApiError(0)", async () => {

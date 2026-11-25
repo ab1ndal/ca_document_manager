@@ -565,7 +565,8 @@ def _add_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(AccError, handler(502, lambda e: {"error": "acc_error",
                                                                 "status": e.status}))
     app.add_exception_handler(Conflict, handler(409, lambda e: {"error": "conflict",
-                                                                "row": e.row}))
+                                                                "row": e.row,
+                                                                "bucket": e.bucket}))
 
     def db_down(request: Request, exc: Exception) -> JSONResponse:
         logger.warning("database unavailable on %s %s: %s", request.method, request.url.path, exc)
