@@ -815,3 +815,18 @@ def test_scheduler_full_when_older_than_interval(env, clock):
     assert env.store.get_sync_state(P, "full")["last_success_at"] == clock()
     clock.advance(minutes=10)
     assert sch.tick()["mode"] == "incremental"
+
+
+def test_access_log_redacts_oauth_query_values():
+    import logging
+    from backend.app import RedactOAuthQuery
+    rec = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1,
+                            '%s - "%s %s HTTP/%s" %d', ("127.0.0.1:1", "GET",
+                            "/callback?code=SECRET1&state=SECRET2", "1.1", 302), None)
+    assert RedactOAuthQuery().filter(rec) is True
+    line = rec.getMessage()
+    assert "SECRET" not in line and "/callback?code=***&state=***" in line
+    start = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
+                              ("127.0.0.1:1", "GET", "/api/acc/connect/start?state=S&nonce=N", "1.1", 302), None)
+    RedactOAuthQuery().filter(start)
+    assert "state=***&nonce=***" in start.getMessage()

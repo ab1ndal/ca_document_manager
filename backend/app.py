@@ -20,6 +20,7 @@ import io
 import logging
 import math
 import os
+import re
 import threading
 import time
 import zipfile
@@ -306,6 +307,20 @@ def _error_text(e: BaseException) -> str:
     return (str(e) or type(e).__name__)[:200]
 
 
+class RedactOAuthQuery(logging.Filter):
+    """uvicorn's access log prints the full path. OAuth codes, states and nonces in
+    /callback and /api/acc/connect/start are one-time secrets: mask their values."""
+
+    _RE = re.compile(r"(code|state|nonce)=[^&\s]*")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple) and len(record.args) >= 3:
+            args = list(record.args)
+            args[2] = self._RE.sub(r"=***", str(args[2]))
+            record.args = tuple(args)
+        return True
+
+
 class Scheduler:
     """Fixed-interval sync thread: every `every` seconds run an incremental, or a full sync
     when the last full success is missing, or older than `full_every` and the Pacific hour is in
@@ -506,6 +521,9 @@ def create_app(settings: Settings | None = None, store=None, client=None, valida
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        access = logging.getLogger("uvicorn.access")
+        if not any(isinstance(f, RedactOAuthQuery) for f in access.filters):
+            access.addFilter(RedactOAuthQuery())
         pool = None
         if app.state.store is None:
             pool = db.make_pool(settings)

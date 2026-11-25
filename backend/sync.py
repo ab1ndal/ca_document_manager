@@ -382,7 +382,7 @@ def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: Sy
         logger.error("sync %s %s fenced: %s", project_id, kind, e)
         error = "fenced"
     except AccAuthExpired:
-        logger.error("sync %s %s: ACC disconnected", project_id, kind)
+        logger.warning("sync %s %s: ACC disconnected (an admin must connect ACC)", project_id, kind)
         error = "acc_disconnected"
     except Exception as e:  # noqa: BLE001 - recorded in sync_state, never crashes the caller
         logger.exception("sync %s %s failed", project_id, kind)
