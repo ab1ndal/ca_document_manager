@@ -6,7 +6,7 @@ sync job, which runs (one at a time, under the advisory sync lock) from
 - `POST /api/views/refresh` - an incremental delta fired by the UI after showing DB data
   ("show, then refresh"), capped at 12 s wall time, never raises;
 - the in-process `Scheduler` - an incremental every `SYNC_EVERY_SECONDS` (default 600, 0
-  disables) and a full sync when the last full success is older than `FULL_SYNC_EVERY_SECONDS`
+  disables) and a full sync (01-05 PT only) when the last full success is older than `FULL_SYNC_EVERY_SECONDS`
   (default 86400);
 - `POST /api/sync` and an ACC (re)connect to a different account (full sync).
 
@@ -27,6 +27,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
 
 import psycopg
 import psycopg_pool
@@ -73,6 +74,11 @@ REFRESH_DEBOUNCE_SECONDS = 20.0
 REFRESH_POLL_SECONDS = 0.5
 DEFAULT_SYNC_EVERY = 600
 DEFAULT_FULL_SYNC_EVERY = 86400
+# The daily full sync holds the sync lock for minutes, during which on-open refreshes cannot run
+# a delta. Keep it out of the working day: only between these Pacific hours, unless it never ran
+# or is more than 2x overdue (window missed, e.g. host asleep).
+FULL_SYNC_TZ = ZoneInfo("America/Los_Angeles")
+DEFAULT_FULL_SYNC_HOURS = (1, 5)  # [start, end) local hour
 RECONNECT_SYNC_ATTEMPTS = 30
 RECONNECT_SYNC_DELAY = 2.0
 
@@ -302,11 +308,13 @@ def _error_text(e: BaseException) -> str:
 
 class Scheduler:
     """Fixed-interval sync thread: every `every` seconds run an incremental, or a full sync
-    when the last full success is older than `full_every` (or missing). Skips a tick while a
+    when the last full success is missing, or older than `full_every` and the Pacific hour is in
+    `full_hours`, or older than 2x `full_every`. Skips a tick while a
     sync is running anywhere (lock). Errors are logged; the loop never exits on its own."""
 
     def __init__(self, coordinator: RefreshCoordinator, store, project_id: str, *,
                  every: int, full_every: int, now: Callable[[], datetime] | None = None,
+                 full_hours: tuple[int, int] = DEFAULT_FULL_SYNC_HOURS,
                  wait: Callable[[float], bool] | None = None,
                  on_tick: Callable[[], None] | None = None):
         self.coord = coordinator
@@ -314,6 +322,7 @@ class Scheduler:
         self.pid = project_id
         self.every = every
         self.full_every = full_every
+        self.full_hours = full_hours
         self.now = now or _utcnow
         self._stop = threading.Event()
         self._wait = wait or self._stop.wait
@@ -323,7 +332,14 @@ class Scheduler:
     def full_due(self) -> bool:
         st = self.store.get_sync_state(self.pid, "full") or {}
         last = st.get("last_success_at")
-        return last is None or self.now() - last >= timedelta(seconds=self.full_every)
+        if last is None:
+            return True
+        age = self.now() - last
+        if age >= timedelta(seconds=2 * self.full_every):
+            return True
+        start, end = self.full_hours
+        return (age >= timedelta(seconds=self.full_every)
+                and start <= self.now().astimezone(FULL_SYNC_TZ).hour < end)
 
     def tick(self) -> dict | None:
         try:

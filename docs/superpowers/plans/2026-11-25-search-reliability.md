@@ -699,7 +699,7 @@ User rule: "Show and then refresh, but it should happen fast so that it feels ne
 - `POST /api/views/refresh` (any signed-in user) → the coordinator result.
 - **Fixed-interval scheduler (user rule 2026-11-25, final: "The scheduler should run constantly at set intervals, but when users are on the app and query, it should sync only the changes and refresh quickly").**
   - A lifespan thread runs an incremental every `SYNC_EVERY_SECONDS` (default 600; `0` disables), regardless of user activity, skipped if a sync is already running (lock).
-  - Full sync every `FULL_SYNC_EVERY_SECONDS` (default 86400), run by the same thread when the last full success is older than that (or missing).
+  - Full sync every `FULL_SYNC_EVERY_SECONDS` (default 86400), run by the same thread when the last full success is older than that **and** the Pacific hour is 01:00–05:00 (so it never blocks on-open deltas during the workday); immediately if it never ran or is > 2x overdue.
   - On-open/query refresh (`/api/views/refresh`) always runs an **incremental delta only** (never full), with the debounce above.
   - The sync CLI stays for manual/admin use and first-time load.
 - Tests: `test_refresh_debounced`, `test_refresh_joins_running_sync`, `test_refresh_other_process_polls_state`, `test_refresh_never_raises`, `test_scheduler_disabled_with_zero`, `test_scheduler_runs_on_interval`, `test_scheduler_full_when_older_than_interval`, `test_refresh_never_runs_full`; sync: `test_overlap_does_not_refetch_unchanged_detail`, `test_types_snapshot_hourly`, `test_changed_count`.

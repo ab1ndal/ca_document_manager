@@ -778,6 +778,24 @@ def test_scheduler_runs_on_interval(env, clock):
     assert len(waits) == 4
 
 
+def test_scheduler_full_only_in_offhours_window(env, clock):
+    """Daily full sync waits for 01:00-05:00 PT so on-open refreshes are not blocked during
+    the working day (user goal: speed + latest data when viewed)."""
+    sch = Scheduler(env.coord, env.store, P, every=600, full_every=86400, now=clock,
+                    wait=lambda t: True)
+    assert sch.tick()["mode"] == "full"  # first ever: runs immediately (04:00 PT)
+    clock.advance(hours=30)  # 10:00 PT next day, 30 h old
+    assert sch.tick()["mode"] == "incremental"
+
+
+def test_scheduler_full_overdue_runs_outside_window(env, clock):
+    sch = Scheduler(env.coord, env.store, P, every=600, full_every=86400, now=clock,
+                    wait=lambda t: True)
+    sch.tick()  # first full at 04:00 PT
+    clock.advance(hours=49)  # 05:00 PT, > 2x interval overdue (window missed, e.g. host asleep)
+    assert sch.tick()["mode"] == "full"
+
+
 def test_scheduler_full_when_older_than_interval(env, clock):
     sch = Scheduler(env.coord, env.store, P, every=600, full_every=86400, now=clock,
                     wait=lambda t: True)
@@ -787,7 +805,10 @@ def test_scheduler_full_when_older_than_interval(env, clock):
     clock.advance(hours=1)
     assert sch.tick()["mode"] == "incremental"
 
-    clock.advance(hours=24)  # last full success is now 25 h old
+    clock.advance(hours=24)  # 25 h old, but 05:00 PT is outside the 01-05 PT window
+    assert sch.tick()["mode"] == "incremental"
+
+    clock.advance(hours=20)  # 01:00 PT next night, inside the window
     res = sch.tick()
     assert res["mode"] == "full"
     assert env.store.get_sync_state(P, "full")["last_success_at"] == clock()
