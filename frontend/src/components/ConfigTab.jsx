@@ -25,6 +25,7 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
 import { DEFAULT_FIELDS } from "@/lib/fieldDefaults";
+import { withFieldTypes } from "@/lib/fieldTypes";
 
 const TIMEOUT_MS = 10000;
 const INCREMENTS = ["INC 1", "INC 2", "INC 3", "INC 4", "INC 5", "INC 6", "Custom Search"];
@@ -188,10 +189,14 @@ export default function ConfigTab({ api, onSave, onCancel, initialIncrement }) {
     setSaveError("");
     try {
       // Update configs with current increment
-      const updatedConfigs = {
-        ...configs,
-        [selectedIncrement]: currentConfig
-      };
+      // Persist each field's type (v1-imported configs lack it) for every increment.
+      const merged = { ...configs, [selectedIncrement]: currentConfig };
+      const updatedConfigs = Object.fromEntries(
+        Object.entries(merged).map(([inc, cfg]) => [
+          inc,
+          { ...cfg, fields: withFieldTypes(cfg?.fields, allAttributes) },
+        ])
+      );
 
       await api.post("/api/config/increments", { configs: updatedConfigs }, { timeoutMs: TIMEOUT_MS });
       setConfigs(updatedConfigs);

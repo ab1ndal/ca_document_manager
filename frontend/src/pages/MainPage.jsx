@@ -12,6 +12,7 @@ import AccConnection from "@/components/AccConnection";
 import Toaster from "@/components/Toaster";
 import { Badge } from "@/components/Badges";
 import { getDefaultIncrementConfig } from "@/lib/fieldDefaults";
+import { readCachedCatalog, saveCachedCatalog, withFieldTypes } from "@/lib/fieldTypes";
 import { formatDateTime } from "@/lib/dates";
 import { AuthError, ForbiddenError, NotFoundError, TimeoutError } from "@/lib/api";
 import { useView } from "@/hooks/useView";
@@ -147,7 +148,28 @@ export default function MainPage({ api, onLogout, initialNotice }) {
   }, [filters]);
 
   const activeConfig = useMemo(() => configFor(allConfigs, filters.increment), [allConfigs, filters.increment]);
-  const tableFields = activeConfig.fields || [];
+  // v1-imported configs carry no `type`; fill it from the field catalog so dates format in PT.
+  const [fieldCatalog, setFieldCatalog] = useState(readCachedCatalog);
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .get("/api/rfis/attributes", { timeoutMs: CONFIG_TIMEOUT_MS })
+      .then((res) => {
+        const list = Array.isArray(res) ? res : res?.attributes;
+        if (!cancelled && Array.isArray(list)) {
+          setFieldCatalog(list);
+          saveCachedCatalog(list);
+        }
+      })
+      .catch(() => {}); // the key-name guess in withFieldTypes still applies
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+  const tableFields = useMemo(
+    () => withFieldTypes(activeConfig.fields || [], fieldCatalog),
+    [activeConfig.fields, fieldCatalog]
+  );
 
   // Load `inc` with its saved search term and columns.
   const openIncrement = useCallback(
