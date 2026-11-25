@@ -23,14 +23,14 @@ export default function SyncStatus({ sync, refreshInfo, onSyncNow, isAdmin }) {
   };
 
   return (
-    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600" aria-live="polite">
       <span className="flex items-center gap-1.5">
-        <span className={`h-2 w-2 rounded-full ${problem || stale ? "bg-amber-400" : "bg-emerald-500"}`} />
+        <span className={`h-2 w-2 rounded-full ${problem || stale ? "bg-amber-400" : "bg-emerald-500"}`} aria-hidden="true" />
         {describeSynced(sync, result)}
       </span>
       {refreshInfo?.checking ? (
         <span className="flex items-center gap-1 text-sky-700">
-          <RefreshCw className="h-3 w-3 animate-spin" /> Checking ACC for updates…
+          <RefreshCw className="h-3 w-3 animate-spin motion-reduce:animate-none" aria-hidden="true" /> Checking ACC for updates…
         </span>
       ) : null}
       {!refreshInfo?.checking && sync?.running ? <span className="text-sky-700">Sync running…</span> : null}
@@ -38,11 +38,11 @@ export default function SyncStatus({ sync, refreshInfo, onSyncNow, isAdmin }) {
       {!problem && sync?.lastError ? (
         <span className="text-amber-700" title={sync.lastError}>Last sync error: {String(sync.lastError).slice(0, 80)}</span>
       ) : null}
-      <Button variant="link" size="sm" className="text-xs" onClick={() => run("incremental")} disabled={starting}>
+      <Button variant="link" size="sm" className="text-xs text-sky-700" onClick={() => run("incremental")} disabled={starting} title="Check ACC for changes now">
         {starting ? "Starting…" : "Sync now"}
       </Button>
       {isAdmin ? (
-        <Button variant="link" size="sm" className="text-xs text-slate-500" onClick={() => run("full")} disabled={starting} title="Re-read every RFI from ACC (slow)">
+        <Button variant="link" size="sm" className="text-xs text-slate-600" onClick={() => run("full")} disabled={starting} title="Re-read every RFI from ACC (slow)">
           Full sync
         </Button>
       ) : null}
