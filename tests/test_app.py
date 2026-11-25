@@ -1,0 +1,566 @@
+"""Task 8 (FastAPI app).
+
+FakeAcc-based client + InMemoryStore + TestClient; never live ACC. The Postgres variant of
+`test_view_statement_timeout_returns_503_fast` runs only with PG_TEST_DB.
+"""
+from __future__ import annotations
+
+import io
+import re
+import threading
+import time
+import zipfile
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlparse
+
+import psycopg
+import psycopg_pool
+import pytest
+from fastapi.testclient import TestClient
+
+from backend import app as app_mod
+from backend.app import create_app
+from backend.auth import User
+from backend.errors import AccAuthExpired, AccError, AuthRequired, ServiceUnavailable
+from backend.settings import Settings
+from tests import fixtures as fx
+from tests.fakes import FakeAcc, InMemoryStore
+
+P = fx.PROJECT_ID
+FRONT = "http://localhost:5173"
+SETTINGS = Settings(
+    app_env="dev", bind_host="127.0.0.1", aps_client_id="cid", aps_client_secret="secret",
+    aps_redirect_uri="http://localhost:8000/callback", project_id=P,
+    frontend_origins=(FRONT,), pg_host="pg.invalid", pg_db="cadocmgr_none", pg_user="nobody",
+    entra_tenant_id="tenant", entra_api_audience="aud-guid", auth_mode="entra")
+
+USER = User("oid-user", "user@nya.com", "Ursula", False)
+ADMIN = User("oid-admin", "admin@nya.com", "Ada", True)
+AUTH = {"Authorization": "Bearer user-token"}
+ADMIN_AUTH = {"Authorization": "Bearer admin-token"}
+
+
+class FakeValidator:
+    def validate(self, raw: str) -> User:
+        user = {"user-token": USER, "admin-token": ADMIN}.get(raw)
+        if user is None:
+            raise AuthRequired()
+        return user
+
+
+class FakeClient(FakeAcc):
+    """FakeAcc (AccLike) plus the OAuth / download surface of AccClient."""
+
+    def __init__(self, store, rfis=(), **kw):
+        super().__init__(rfis, types=fx.RFI_TYPES, **kw)
+        self.store = store
+        self.connect_codes: list[str] = []
+        self.next_user = (fx.NYA_USER_ID, "NYA")
+        self.download = (b"%PDF-1.7 sheet", "Sheet A-101.pdf")
+        self.download_error: Exception | None = None
+        self.download_urns: list[str] = []
+
+    def authorize_url(self, state: str) -> str:
+        return f"https://developer.api.autodesk.com/authentication/v2/authorize?state={state}"
+
+    def connect_with_code(self, code: str) -> None:
+        self.connect_codes.append(code)
+        uid, name = self.next_user
+        self.store.replace_connection("at-new", "rt-new", 3600, uid, name)
+
+    def download_first_file(self, folder_urn: str):
+        self.download_urns.append(folder_urn)
+        if self.download_error is not None:
+            raise self.download_error
+        return self.download
+
+
+def make(clock, *, store=None, rfis=None, connect=True, client_cls=FakeClient, **kw):
+    store = store if store is not None else InMemoryStore(now=clock)
+    rfis = fx.real_rfis() if rfis is None else rfis
+    if connect:
+        store.replace_connection("at", "rt", 3600, fx.NYA_USER_ID, "NYA")
+    store.set_config(P, "rfi_types", fx.RFI_TYPES)
+    if rfis:
+        store.upsert_detail_rows(P, rfis)
+    client = client_cls(store, rfis, now=clock)
+    app = create_app(settings=SETTINGS, store=store, client=client, validator=FakeValidator(),
+                     now=clock, **kw)
+    return SimpleNamespace(app=app, store=store, acc=client, http=TestClient(app),
+                           coord=app.state.sync)
+
+
+@pytest.fixture
+def env(clock):
+    return make(clock)
+
+
+# ====================================================================== auth gate
+
+PROTECTED = [
+    ("GET", "/api/me", None),
+    ("GET", "/api/acc/status", None),
+    ("POST", "/api/acc/connect", None),
+    ("POST", "/api/acc/disconnect", None),
+    ("GET", "/api/views/INC%203", None),
+    ("POST", "/api/views/INC%203/decisions",
+     {"rfiId": "x", "decision": "accepted", "expectedVersion": None, "signature": "s"}),
+    ("POST", "/api/views/INC%203/seen", {"cutoff": "2026-11-25T12:00:00+00:00"}),
+    ("POST", "/api/sync", None),
+    ("GET", "/api/rfis/attributes", None),
+    ("GET", "/api/config/increments", None),
+    ("POST", "/api/config/increments", {"configs": {"INC 1": {"searchTerm": "x"}}}),
+    ("POST", "/api/acc/download-zip", {"storageUrn": "urn:x", "customIdentifier": "05887"}),
+]
+PUBLIC = {"/api/acc/connect/start", "/callback", "/api/health"}
+
+
+def test_requires_bearer_except_oauth_routes(env):
+    # every API route is either protected (checked below) or one of the public ones
+    declared = {(m, r.path) for r in env.app.routes if hasattr(r, "methods")
+                for m in r.methods if m != "HEAD"
+                if r.path.startswith("/api") or r.path == "/callback"}
+    covered = {(m, re.sub(r"INC%203", "{view}", p)) for m, p, _ in PROTECTED}
+    assert {(m, p) for m, p in declared if p not in PUBLIC} == covered
+
+    for method, path, body in PROTECTED:
+        for headers in ({}, {"Authorization": "Bearer junk"}, {"Authorization": "Basic x"}):
+            r = env.http.request(method, path, json=body, headers=headers)
+            assert r.status_code == 401, (method, path, headers, r.text)
+            assert r.json() == {"error": "unauthenticated"}
+    # no side effects
+    assert env.acc.calls == [] and env.acc.download_urns == []
+    assert env.store.get_config(P, "increments") is None
+    assert env.store.get_acc_identity()["connected"] is True
+
+    # the bearer-less routes are guarded by state/nonce/cookie instead, never 401
+    assert env.http.get("/api/acc/connect/start", follow_redirects=False).status_code == 400
+    assert env.http.get("/callback?code=c&state=s", follow_redirects=False).status_code == 400
+    assert env.http.get("/api/health").status_code == 200
+
+    me = env.http.get("/api/me", headers=AUTH)
+    assert me.json() == {"oid": "oid-user", "upn": "user@nya.com", "name": "Ursula",
+                         "isAdmin": False}
+
+
+def test_admin_only_connect_disconnect(env):
+    assert env.http.post("/api/acc/connect", headers=AUTH).status_code == 403
+    assert env.http.post("/api/acc/disconnect", headers=AUTH).status_code == 403
+    assert env.store.get_acc_identity()["connected"] is True
+
+    r = env.http.post("/api/acc/connect", headers=ADMIN_AUTH)
+    assert r.status_code == 200
+    start = urlparse(r.json()["startUrl"])
+    assert start.path == "/api/acc/connect/start"
+    qs = parse_qs(start.query)
+    state, nonce = qs["state"][0], qs["nonce"][0]
+    assert env.store.consume_oauth_state(state, nonce) == "oid-admin"
+
+    r = env.http.post("/api/acc/disconnect", headers=ADMIN_AUTH)
+    assert r.status_code == 200
+    ident = env.store.get_acc_identity()
+    assert ident["connected"] is False and ident["user_id"] == fx.NYA_USER_ID
+    status = env.http.get("/api/acc/status", headers=AUTH).json()
+    assert status["connected"] is False and status["accountName"] == "NYA"
+    assert set(status["sync"]) >= {"running", "lastIncrementalSuccessAt", "stale"}
+
+
+# ====================================================================== OAuth
+
+def test_connect_start_sets_cookie_and_redirects(env):
+    r = env.http.get("/api/acc/connect/start?state=st-1&nonce=nonce-1", follow_redirects=False)
+    assert r.status_code == 302
+    assert r.headers["location"] == env.acc.authorize_url("st-1")
+    cookie = r.headers["set-cookie"]
+    assert cookie.startswith("acc_oauth_nonce=nonce-1;")
+    low = cookie.lower()
+    assert "httponly" in low and "path=/callback" in low and "samesite=lax" in low
+    assert "max-age=600" in low
+    assert "secure" not in low  # http redirect URI
+
+    https = make(env.store.now, store=InMemoryStore(now=env.store.now))
+    https.app.state.settings = SETTINGS.__class__(**{
+        **SETTINGS.__dict__, "aps_redirect_uri": "https://cadm.example.com/callback"})
+    r = https.http.get("/api/acc/connect/start?state=a&nonce=b", follow_redirects=False)
+    assert "secure" in r.headers["set-cookie"].lower()
+
+
+def test_callback_requires_state_and_matching_cookie_no_side_effects(env):
+    ident0 = env.store.get_acc_identity()
+
+    def cb(query, nonce=None):
+        headers = {"Cookie": f"acc_oauth_nonce={nonce}"} if nonce is not None else {}
+        return env.http.get(f"/callback?{query}", headers=headers, follow_redirects=False)
+
+    state, nonce = env.store.create_oauth_state("oid-admin")
+    assert cb(f"code=c&state={state}").status_code == 400  # no cookie
+    state, nonce = env.store.create_oauth_state("oid-admin")
+    assert cb(f"code=c&state={state}", "wrong").status_code == 400  # cookie mismatch
+    assert cb("code=c", nonce).status_code == 400  # no state
+    assert cb("code=c&state=unknown", nonce).status_code == 400  # unknown state
+    r = cb(f"code=c&state={state}", nonce)  # state consumed by the mismatch above
+    assert r.status_code == 400 and "text/html" in r.headers["content-type"]
+    assert env.acc.connect_codes == []
+    assert env.store.get_acc_identity() == ident0
+
+    state, nonce = env.store.create_oauth_state("oid-admin")
+    r = cb(f"code=good&state={state}", nonce)
+    assert r.status_code == 302 and r.headers["location"] == f"{FRONT}/?acc=connected"
+    assert env.acc.connect_codes == ["good"]
+    assert "acc_oauth_nonce=" in r.headers.get("set-cookie", "")  # cookie cleared
+    assert cb(f"code=again&state={state}", nonce).status_code == 400  # single use
+    assert env.acc.connect_codes == ["good"]
+
+
+def test_callback_error_param_redirects(env):
+    state, nonce = env.store.create_oauth_state("oid-admin")
+    r = env.http.get(f"/callback?error=access_denied&state={state}",
+                     headers={"Cookie": f"acc_oauth_nonce={nonce}"}, follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"] == f"{FRONT}/?acc=denied"
+    assert env.acc.connect_codes == []
+
+    # a connect failure is a redirect too (the browser is mid-navigation), nothing stored
+    state, nonce = env.store.create_oauth_state("oid-admin")
+    env.acc.connect_with_code = lambda code: (_ for _ in ()).throw(AccError(400, "bad code"))
+    r = env.http.get(f"/callback?code=x&state={state}",
+                     headers={"Cookie": f"acc_oauth_nonce={nonce}"}, follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"] == f"{FRONT}/?acc=error"
+
+
+def test_callback_identity_change_triggers_full_sync(env, clock):
+    def connect():
+        state, nonce = env.store.create_oauth_state("oid-admin")
+        r = env.http.get(f"/callback?code=c&state={state}",
+                         headers={"Cookie": f"acc_oauth_nonce={nonce}"}, follow_redirects=False)
+        assert r.status_code == 302 and r.headers["location"].endswith("acc=connected")
+
+    connect()  # same ACC user as before: no sync
+    assert env.coord.last_job is None
+
+    env.acc.next_user = ("NEWUSER0001", "Someone Else")
+    connect()
+    job = env.coord.last_job
+    assert job is not None and job.mode == "full"
+    assert job.done.wait(5)
+    assert job.result["status"] in ("ok", "warning") and job.result["mode"] == "full"
+    assert env.store.get_sync_state(P, "full")["status"] in ("ok", "warning")
+
+
+# ====================================================================== views
+
+def test_view_contract_and_url_encoded_name(env):
+    r = env.http.get("/api/views/INC%203", headers=AUTH)
+    assert r.status_code == 200
+    body = r.json()
+    assert set(body) == {"view", "increment", "generatedAt", "items", "review", "rejected",
+                         "warnings", "sync", "counts"}
+    assert body["view"] == "INC 3" and body["increment"] == 3
+    assert set(body["counts"]) == {"items", "review", "rejected", "new", "updated"}
+    assert set(body["sync"]) == {"running", "lastIncrementalSuccessAt", "lastFullSuccessAt",
+                                 "lastError", "stale"}
+    ids = {r["id"] for b in ("items", "review", "rejected") for r in body[b]}
+    assert fx.RFI_05887["id"] in ids
+    row = body["items"][0]
+    for k in ("id", "customIdentifier", "title", "status", "matchedBy", "reason", "signature",
+              "decision", "decisionVersion", "decisionStale", "newState"):
+        assert k in row
+
+    picked = env.http.get("/api/views/INC%203?fields=question,dueDate", headers=AUTH).json()
+    assert "question" in picked["items"][0] and "createdAt" not in picked["items"][0]
+    assert env.http.get("/api/views/Custom%20Search?q=Seq", headers=AUTH).status_code == 200
+    r = env.http.get("/api/views/INC%209", headers=AUTH)
+    assert r.status_code == 404 and r.json() == {"error": "not_found"}
+    assert env.acc.calls == []  # views never call ACC
+
+
+def test_server_timing_header(env):
+    r = env.http.get("/api/views/INC%203", headers=AUTH)
+    assert re.fullmatch(r"view;dur=\d+(\.\d+)?", r.headers["server-timing"])
+    assert "durationMs" not in r.json()
+
+
+def test_decision_conflict_409_with_row(env):
+    view = env.http.get("/api/views/INC%203", headers=AUTH).json()
+    row = next(r for r in view["items"] if r["id"] == fx.RFI_05887["id"])
+    body = {"rfiId": row["id"], "decision": "accepted", "expectedVersion": 7,
+            "signature": row["signature"]}
+    r = env.http.post("/api/views/INC%203/decisions", json=body, headers=AUTH)
+    assert r.status_code == 409
+    assert r.json()["error"] == "conflict" and r.json()["row"]["id"] == row["id"]
+
+    body["expectedVersion"] = row["decisionVersion"]
+    r = env.http.post("/api/views/INC%203/decisions", json=body, headers=AUTH)
+    assert r.status_code == 200
+    out = r.json()
+    assert out["bucket"] == "items" and out["row"]["decision"] == "accepted"
+    assert out["row"]["decisionVersion"] == 1
+    d = env.store.get_decisions(P, 3)[row["id"]]
+    assert d.decided_by == "oid-user|user@nya.com"
+
+    bad = env.http.post("/api/views/INC%203/decisions", headers=AUTH,
+                        json={**body, "decision": "maybe"})
+    assert bad.status_code == 422
+    seen = env.http.post("/api/views/INC%203/seen", headers=AUTH,
+                         json={"cutoff": view["generatedAt"]})
+    assert seen.status_code == 200
+    assert env.store.get_last_seen(P, "oid-user", "INC 3") is not None
+    assert env.http.post("/api/views/INC%203/seen", headers=AUTH,
+                         json={"cutoff": "not a date"}).status_code == 400
+
+
+def test_acc_disconnected_409(env):
+    env.acc.download_error = AccAuthExpired()
+    r = env.http.post("/api/acc/download-zip", headers=AUTH,
+                      json={"storageUrn": "urn:f", "customIdentifier": "05887"})
+    assert r.status_code == 409 and r.json() == {"error": "acc_disconnected"}
+
+
+def test_acc_error_502(env):
+    env.acc.download_error = AccError(503, "upstream down")
+    r = env.http.post("/api/acc/download-zip", headers=AUTH,
+                      json={"storageUrn": "urn:f", "customIdentifier": "05887"})
+    assert r.status_code == 502 and r.json() == {"error": "acc_error", "status": 503}
+
+
+def test_download_zip(env):
+    r = env.http.post("/api/acc/download-zip", headers=AUTH,
+                      json={"storageUrn": " urn:adsk.wipprod:fs.folder:co.abc ",
+                            "customIdentifier": "05887"})
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "application/zip"
+    assert r.headers["content-disposition"] == 'attachment; filename="05887.zip"'
+    assert env.acc.download_urns == ["urn:adsk.wipprod:fs.folder:co.abc"]
+    with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+        assert zf.namelist() == ["05887/Sheet A-101.pdf"]
+        assert zf.read("05887/Sheet A-101.pdf") == b"%PDF-1.7 sheet"
+    assert env.http.post("/api/acc/download-zip", headers=AUTH,
+                         json={"storageUrn": "  ", "customIdentifier": "1"}).status_code == 400
+
+
+def test_increments_config_unwraps_configs(env):
+    assert env.http.get("/api/config/increments", headers=AUTH).json() == {}
+    configs = {"INC 3": {"searchTerm": "INC 3 OR INC3", "fields": ["title", "question"]},
+               "Custom Search": {"searchTerm": "", "fields": []}}
+    r = env.http.post("/api/config/increments", headers=AUTH, json={"configs": configs})
+    assert r.status_code == 200
+    assert env.store.get_config(P, "increments") == configs  # inner map stored
+    assert env.http.get("/api/config/increments", headers=AUTH).json() == configs
+    assert env.http.post("/api/config/increments", headers=AUTH,
+                         json={"configs": ["no"]}).status_code == 422
+    attrs = env.http.get("/api/rfis/attributes", headers=AUTH).json()
+    assert isinstance(attrs["attributes"], list) and attrs["attributes"]
+
+
+def test_cors_preflight_post_allowed_and_foreign_origin_blocked(env):
+    pre = {"Access-Control-Request-Method": "POST",
+           "Access-Control-Request-Headers": "authorization,content-type"}
+    r = env.http.options("/api/views/INC%203/decisions", headers={"Origin": FRONT, **pre})
+    assert r.status_code == 200
+    assert r.headers["access-control-allow-origin"] == FRONT
+    assert "POST" in r.headers["access-control-allow-methods"]
+    assert "authorization" in r.headers["access-control-allow-headers"].lower()
+    assert "access-control-allow-credentials" not in r.headers
+
+    r = env.http.options("/api/views/INC%203/decisions",
+                         headers={"Origin": "https://evil.example", **pre})
+    assert r.status_code == 400
+    assert "access-control-allow-origin" not in r.headers
+    r = env.http.get("/api/me", headers={"Origin": "https://evil.example", **AUTH})
+    assert "access-control-allow-origin" not in r.headers
+    # error responses still carry CORS headers for the allowed origin
+    r = env.http.get("/api/me", headers={"Origin": FRONT})
+    assert r.status_code == 401 and r.headers["access-control-allow-origin"] == FRONT
+
+
+# ====================================================================== sync endpoint
+
+class BlockingClient(FakeClient):
+    """search_rfis blocks until `release` is set (signals `entered` first)."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.block = True
+
+    def search_rfis(self, body):
+        if self.block:
+            self.entered.set()
+            assert self.release.wait(10), "test never released the blocked search"
+        return super().search_rfis(body)
+
+
+def test_sync_endpoint_lock_handoff(clock):
+    env = make(clock, client_cls=BlockingClient)
+    r = env.http.post("/api/sync", headers=AUTH)
+    assert r.status_code == 200 and r.json() == {"started": True}
+    assert env.acc.entered.wait(5)
+    assert P in env.store.sync_locks_held  # the route's lock is held by the worker thread
+    assert env.http.post("/api/sync", headers=AUTH).json() == {"started": False}
+    env.acc.release.set()
+    job = env.coord.last_job
+    assert job.done.wait(5) and job.result["status"] in ("ok", "warning")
+    assert P not in env.store.sync_locks_held  # unlocked in the worker's finally
+    with env.store.try_sync_lock(P) as lock:
+        assert lock is not None
+
+    # another process holds the lock -> not started
+    env.acc.block = False
+    with env.store.try_sync_lock(P):
+        assert env.http.post("/api/sync", headers=AUTH).json() == {"started": False}
+    # full mode is admin-only
+    assert env.http.post("/api/sync", headers=AUTH, json={"mode": "full"}).status_code == 403
+    r = env.http.post("/api/sync", headers=ADMIN_AUTH, json={"mode": "full"})
+    assert r.json() == {"started": True}
+    assert env.coord.last_job.done.wait(5) and env.coord.last_job.result["mode"] == "full"
+
+
+# ====================================================================== lifespan / DB
+
+class FakePool:
+    def __init__(self):
+        self.opened = self.closed = False
+
+    def open(self, *a, **kw):
+        self.opened = True
+
+    def close(self, *a, **kw):
+        self.closed = True
+
+
+def test_lifespan_skips_migrate_with_injected_store(env, monkeypatch):
+    def boom(*a, **kw):
+        raise AssertionError("must not build a pool or migrate with an injected store")
+
+    monkeypatch.setattr(app_mod.db, "make_pool", boom)
+    monkeypatch.setattr(app_mod.db, "migrate", boom)
+    with TestClient(env.app) as c:
+        h = c.get("/api/health").json()
+        assert h["db"] is True and "version" in h
+        assert c.get("/api/views/INC%203", headers=AUTH).status_code == 200
+
+
+class DownStore(InMemoryStore):
+    """Every DB-backed call raises OperationalError while `down` is set."""
+
+    down = True
+
+    def __getattribute__(self, name):
+        attr = super().__getattribute__(name)
+        if (callable(attr) and not name.startswith("_") and name != "now"
+                and type(self).down):
+            def fail(*a, **kw):
+                raise psycopg.OperationalError("connection refused")
+            return fail
+        return attr
+
+
+def test_lifespan_starts_when_migrate_fails(monkeypatch, clock):
+    pool = FakePool()
+    migrations: list[int] = []
+    sleeps: list[float] = []
+    stores: list = []
+
+    def migrate(p):
+        migrations.append(1)
+        if DownStore.down:
+            raise psycopg.OperationalError("db unreachable")
+
+    def make_store(p, now=None, **kw):
+        s = DownStore(now=clock)
+        stores.append((s, kw))
+        return s
+
+    DownStore.down = True
+    monkeypatch.setattr(app_mod.db, "make_pool", lambda settings, **kw: pool)
+    monkeypatch.setattr(app_mod.db, "migrate", migrate)
+    monkeypatch.setattr(app_mod, "PostgresStore", make_store)
+    app = create_app(settings=SETTINGS, validator=FakeValidator(), sleep=sleeps.append, migrate_retry_seconds=0)
+    try:
+        with TestClient(app) as c:
+            assert pool.opened and len(migrations) == 3 and sleeps == [2, 4]
+            h = c.get("/api/health")
+            assert h.status_code == 200 and h.json()["db"] is False
+            r = c.get("/api/views/INC%203", headers=AUTH)
+            assert r.status_code == 503 and r.json() == {"error": "db_unavailable"}
+            # request store fails fast, the sync store keeps the pool defaults
+            kws = [kw for _, kw in stores]
+            assert {"checkout_timeout": 3.0, "statement_timeout_ms": 5000} in kws and {} in kws
+
+            DownStore.down = False  # the database comes back
+            deadline = time.monotonic() + 5
+            while c.get("/api/health").json()["db"] is not True:
+                assert time.monotonic() < deadline, "never recovered"
+                time.sleep(0.02)
+            assert c.get("/api/views/INC%203", headers=AUTH).status_code == 200
+        assert pool.closed
+    finally:
+        DownStore.down = True
+
+
+class FlakyStore(InMemoryStore):
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.fail_next: list[Exception] = []
+
+    def get_acc_identity(self):
+        if self.fail_next:
+            raise self.fail_next.pop(0)
+        return super().get_acc_identity()
+
+
+@pytest.mark.parametrize("exc", [psycopg.OperationalError("down"),
+                                 psycopg_pool.PoolTimeout("no connection in 3 s"),
+                                 ServiceUnavailable()])
+def test_db_down_returns_503_and_recovers(clock, exc):
+    env = make(clock, store=FlakyStore(now=clock))
+    env.store.fail_next.append(exc)
+    r = env.http.get("/api/views/INC%203", headers=AUTH)
+    assert r.status_code == 503 and r.json() == {"error": "db_unavailable"}
+    assert env.http.get("/api/views/INC%203", headers=AUTH).status_code == 200
+
+
+@pytest.mark.parametrize("backend", ["memory", "pg"])
+def test_view_statement_timeout_returns_503_fast(clock, backend, request):
+    if backend == "memory":
+        class SlowStore(InMemoryStore):
+            def open_candidates(self, project_id, user_id):
+                raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
+
+        env = make(clock, store=SlowStore(now=clock))
+        t0 = time.monotonic()
+        r = env.http.get("/api/views/INC%203", headers=AUTH)
+        assert r.status_code == 503 and r.json() == {"error": "db_unavailable"}
+        assert time.monotonic() - t0 < 1
+        return
+
+    pg = request.getfixturevalue("pg_store")  # skips without PG_TEST_DB
+    from backend.pg_store import PostgresStore
+
+    class SlowPg(PostgresStore):
+        def open_candidates(self, project_id, user_id):
+            with self._tx() as conn:
+                conn.execute("SELECT pg_sleep(10)")
+            return []
+
+    pool = pg._pool
+    store = SlowPg(pool, now=clock, checkout_timeout=0.5, statement_timeout_ms=300)
+    store.replace_connection("at", "rt", 3600, fx.NYA_USER_ID, "NYA")
+    client = FakeClient(store, now=clock)
+    app = create_app(settings=SETTINGS, store=store, client=client, validator=FakeValidator(),
+                     now=clock)
+    http = TestClient(app)
+    t0 = time.monotonic()
+    r = http.get("/api/views/INC%203", headers=AUTH)  # statement timeout
+    assert r.status_code == 503 and r.json() == {"error": "db_unavailable"}
+    assert time.monotonic() - t0 < 3
+
+    held = [pool.getconn() for _ in range(pool.max_size)]  # exhaust the pool
+    try:
+        t0 = time.monotonic()
+        r = http.get("/api/views/INC%203", headers=AUTH)  # checkout timeout
+        assert r.status_code == 503 and r.json() == {"error": "db_unavailable"}
+        assert time.monotonic() - t0 < 3
+    finally:
+        for conn in held:
+            pool.putconn(conn)
