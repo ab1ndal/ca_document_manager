@@ -3,9 +3,10 @@ import { viewReducer, initialViewState } from "../viewState.js";
 
 const row = (id, extra = {}) => ({ id, decision: null, decisionStale: false, newState: null, ...extra });
 const data = () => ({
+  generatedAt: "2026-03-10T00:00:00Z",
   items: [
-    row("a", { newState: "new", updatedAt: "2026-03-01T00:00:00Z" }),
-    row("b", { newState: "updated", updatedAt: "2026-03-05T00:00:00Z" }),
+    row("a", { newState: "new" }),
+    row("b", { newState: "updated" }),
   ],
   review: [row("c")],
   rejected: [],
@@ -68,12 +69,18 @@ describe("viewReducer", () => {
     expect(viewReducer(s, { type: "decide/failed", snapshot: null, viewGen: old }).data).toBe(before);
   });
 
-  it("seen clears newState only up to cutoff", () => {
+  it("seen clears all newState when cutoff >= generatedAt", () => {
     let s = loaded();
-    s = viewReducer(s, { type: "seen/success", cutoff: "2026-03-02T00:00:00Z" });
-    expect(s.data.items[0].newState).toBeNull();
-    expect(s.data.items[1].newState).toBe("updated");
+    s = viewReducer(s, { type: "seen/success", cutoff: "2026-03-10T00:00:00Z" });
+    expect(s.data.items.every((r) => r.newState === null)).toBe(true);
     expect(s.data.counts.new).toBe(0);
-    expect(s.data.counts.updated).toBe(1);
+    expect(s.data.counts.updated).toBe(0);
+  });
+
+  it("seen changes nothing when cutoff is older than generatedAt", () => {
+    const s = loaded();
+    const after = viewReducer(s, { type: "seen/success", cutoff: "2026-03-09T00:00:00Z" });
+    expect(after).toBe(s);
+    expect(after.data.items[0].newState).toBe("new");
   });
 });

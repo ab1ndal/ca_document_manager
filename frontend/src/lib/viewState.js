@@ -8,11 +8,6 @@ export const initialViewState = {
   data: null,
 };
 
-const ts = (row) => {
-  const t = new Date(row?.updatedAt ?? row?.createdAt ?? 0).getTime();
-  return Number.isNaN(t) ? 0 : t;
-};
-
 function withCounts(data) {
   const all = BUCKETS.flatMap((b) => data[b] || []);
   return {
@@ -73,10 +68,9 @@ export function viewReducer(state, action) {
       return { ...state, data: action.snapshot };
     case "seen/success": {
       if (!state.data) return state;
-      const cutoff = new Date(action.cutoff).getTime();
-      const data = mapRows(state.data, (r) =>
-        r.newState && ts(r) <= cutoff ? { ...r, newState: null } : r
-      );
+      const gen = state.data.generatedAt;
+      if (gen && new Date(action.cutoff).getTime() < new Date(gen).getTime()) return state;
+      const data = mapRows(state.data, (r) => (r.newState ? { ...r, newState: null } : r));
       return { ...state, data: withCounts(data) };
     }
     default:
