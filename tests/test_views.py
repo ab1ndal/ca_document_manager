@@ -1,0 +1,397 @@
+"""ViewService: Postgres-only reads, decision-first bucketing, newState, decisions, visits."""
+from __future__ import annotations
+
+from datetime import timedelta
+
+import pytest
+
+from backend.auth import User
+from backend.classify import collect_evidence, evidence_signature
+from backend.errors import Conflict, NotFound
+from backend.fields import ROW_META, increment_options
+from backend.views import ViewService
+from tests import fixtures as fx
+from tests.fakes import InMemoryStore
+
+P = fx.PROJECT_ID
+ALICE = User(oid="oid-alice", upn="alice@nya.com", name="Alice", is_admin=False)
+BOB = User(oid="oid-bob", upn="bob@nya.com", name="Bob", is_admin=False)
+
+ID_05887 = fx.RFI_05887["id"]
+ID_05891 = fx.RFI_05891["id"]
+ID_05819 = fx.RFI_05819["id"]
+ID_00928 = fx.RFI_00928["id"]
+
+
+def seed(store, rfis=None, *, types=True, connect=True):
+    if connect:
+        store.replace_connection("at", "rt", 3600, fx.NYA_USER_ID, "NYA")
+    if types:
+        store.set_config(P, "rfi_types", fx.RFI_TYPES)
+    store.upsert_detail_rows(P, fx.real_rfis() if rfis is None else rfis)
+    return store
+
+
+@pytest.fixture
+def store(memory_store):
+    return seed(memory_store)
+
+
+@pytest.fixture
+def svc(store):
+    return ViewService(store, P)
+
+
+def ids(rows):
+    return [r["id"] for r in rows]
+
+
+def row_of(result, rfi_id):
+    for bucket in ("items", "review", "rejected"):
+        for r in result[bucket]:
+            if r["id"] == rfi_id:
+                return bucket, r
+    return None, None
+
+
+def sig_of(rfi):
+    return evidence_signature(collect_evidence(rfi, fx.RFI_TYPES, increment_options()))
+
+
+# ====================================================================== bucketing
+
+def test_inc3_buckets_from_fixtures(svc):
+    res = svc.get_view("INC 3", ALICE)
+    assert res["view"] == "INC 3" and res["increment"] == 3
+    assert ids(res["items"]) == [ID_05891, ID_05887]  # customIdentifier desc
+    assert ids(res["review"]) == [ID_05819, ID_00928]
+    assert res["rejected"] == []
+    assert res["counts"]["items"] == 2 and res["counts"]["review"] == 2
+    assert res["counts"]["rejected"] == 0
+    _, r = row_of(res, ID_05887)
+    assert r["matchedBy"].startswith("type") and r["decision"] is None
+    assert r["decisionVersion"] is None and r["decisionStale"] is False
+    _, r = row_of(res, ID_05819)
+    assert r["matchedBy"] == "question" and "question only" in r["reason"]
+    assert "ACC disconnected — ask an admin" not in res["warnings"]
+    assert "RFI types not synced yet" not in res["warnings"]
+
+
+def test_accept_same_signature_items_matchedBy_unchanged(svc):
+    before = row_of(svc.get_view("INC 3", ALICE), ID_00928)[1]
+    out = svc.decide("INC 3", ID_00928, "accepted", None, before["signature"], ALICE)
+    assert out["bucket"] == "items"
+    assert out["row"]["decision"] == "accepted" and out["row"]["decisionVersion"] == 1
+    bucket, r = row_of(svc.get_view("INC 3", ALICE), ID_00928)
+    assert bucket == "items"
+    assert r["matchedBy"] == before["matchedBy"]  # evidence, never "accepted"
+    assert r["decision"] == "accepted" and r["decisionStale"] is False
+    d = svc.store.get_decisions(P, 3)[ID_00928]
+    assert d.decided_by == "oid-alice|alice@nya.com"
+
+
+def test_reject_then_high_stays_rejected(svc):
+    r = row_of(svc.get_view("INC 3", ALICE), ID_05887)[1]
+    out = svc.decide("INC 3", ID_05887, "rejected", None, r["signature"], ALICE)
+    assert out["bucket"] == "rejected"
+    res = svc.get_view("INC 3", ALICE)
+    assert ID_05887 in ids(res["rejected"]) and ID_05887 not in ids(res["items"])
+    assert res["counts"]["rejected"] == 1
+
+
+def test_accepted_then_signals_change_review_stale(svc, store):
+    r = row_of(svc.get_view("INC 3", ALICE), ID_00928)[1]
+    svc.decide("INC 3", ID_00928, "accepted", None, r["signature"], ALICE)
+    changed = {**fx.RFI_00928, "title": "INC2/3 - ALL - Box Column Corner Welds"}
+    store.upsert_detail_rows(P, [changed])
+    bucket, r2 = row_of(svc.get_view("INC 3", ALICE), ID_00928)
+    assert bucket == "review"
+    assert r2["decisionStale"] is True and r2["decision"] == "accepted"
+    assert r2["decisionVersion"] == 1
+    assert r2["reason"].endswith("; signals changed")
+    assert r2["signature"] != r["signature"]
+
+
+def test_signals_removed_resurfaces(svc, store):
+    r = row_of(svc.get_view("INC 3", ALICE), ID_05819)[1]
+    svc.decide("INC 3", ID_05819, "rejected", None, r["signature"], ALICE)
+    assert ID_05819 in ids(svc.get_view("INC 3", ALICE)["rejected"])
+    # the only INC 3 signal (the question) disappears
+    store.upsert_detail_rows(P, [{**fx.RFI_05819, "question": "Coordinate with slab edge."}])
+    bucket, r2 = row_of(svc.get_view("INC 3", ALICE), ID_05819)
+    assert bucket == "review"
+    assert r2["decisionStale"] is True and r2["decision"] == "rejected"
+    assert r2["reason"].endswith("signals removed")
+
+
+# ====================================================================== decide
+
+class RacingStore(InMemoryStore):
+    """A sync commit lands after the client read but before the decision transaction reads."""
+
+    race_rows: list[dict] | None = None
+
+    def decide_atomic(self, *args, **kwargs):
+        if self.race_rows:
+            self.upsert_detail_rows(P, self.race_rows)
+            self.race_rows = None
+        return super().decide_atomic(*args, **kwargs)
+
+
+def test_decide_rejects_when_row_changed_in_same_tx(clock):
+    store = seed(RacingStore(now=clock))
+    svc = ViewService(store, P)
+    r = row_of(svc.get_view("INC 3", ALICE), ID_00928)[1]
+    changed = {**fx.RFI_00928, "title": "INC 3 - ALL - Box Column Corner Welds"}
+    store.race_rows = [changed]
+    with pytest.raises(Conflict) as exc:
+        svc.decide("INC 3", ID_00928, "accepted", None, r["signature"], ALICE)
+    assert ID_00928 not in store.get_decisions(P, 3)
+    cur = exc.value.row
+    assert cur is not None and cur["id"] == ID_00928
+    assert cur["signature"] == sig_of(changed) != r["signature"]
+    assert cur["title"] == changed["title"]
+
+    # version conflict: Bob decides first, Alice still holds expectedVersion=None
+    r = row_of(svc.get_view("INC 3", BOB), ID_05819)[1]
+    svc.decide("INC 3", ID_05819, "accepted", None, r["signature"], BOB)
+    with pytest.raises(Conflict) as exc:
+        svc.decide("INC 3", ID_05819, "rejected", None, r["signature"], ALICE)
+    assert exc.value.row["decision"] == "accepted" and exc.value.row["decisionVersion"] == 1
+
+
+def test_decide_rejects_ineligible_row(svc, store):
+    # 05891 is not classified for INC 1, so a decision there is a conflict
+    r = row_of(svc.get_view("INC 3", ALICE), ID_05891)[1]
+    with pytest.raises(Conflict) as exc:
+        svc.decide("INC 1", ID_05891, "accepted", None, r["signature"], ALICE)
+    assert exc.value.row is None
+    # a row closed by sync is no longer a candidate
+    store.upsert_detail_rows(P, [{**fx.RFI_05891, "status": "closed"}])
+    with pytest.raises(Conflict):
+        svc.decide("INC 3", ID_05891, "accepted", None, r["signature"], ALICE)
+
+
+def test_decide_returns_reclassified_row_and_bucket(svc):
+    r = row_of(svc.get_view("INC 3", ALICE), ID_05819)[1]
+    out = svc.decide("INC 3", ID_05819, "accepted", None, r["signature"], ALICE)
+    assert set(out) == {"row", "bucket"}
+    assert out["bucket"] == "items"
+    row = out["row"]
+    assert row["id"] == ID_05819 and row["signature"] == r["signature"]
+    assert row["decision"] == "accepted" and row["decisionVersion"] == 1
+    assert row["decisionStale"] is False and row["matchedBy"] == "question"
+    for k in ROW_META:
+        assert k in row
+    out2 = svc.decide("INC 3", ID_05819, "rejected", 1, r["signature"], ALICE)
+    assert out2["bucket"] == "rejected" and out2["row"]["decisionVersion"] == 2
+
+
+def test_undo_returns_to_natural_bucket(svc):
+    r = row_of(svc.get_view("INC 3", ALICE), ID_05887)[1]
+    svc.decide("INC 3", ID_05887, "rejected", None, r["signature"], ALICE)
+    out = svc.decide("INC 3", ID_05887, None, 1, r["signature"], ALICE)
+    assert out["bucket"] == "items"
+    assert out["row"]["decision"] is None and out["row"]["decisionVersion"] == 2
+    assert out["row"]["decisionStale"] is False
+    bucket, r2 = row_of(svc.get_view("INC 3", ALICE), ID_05887)
+    assert bucket == "items" and r2["decisionVersion"] == 2  # tombstone version kept
+
+
+# ====================================================================== query
+
+def test_saved_inc_term_does_not_hide_typos(svc):
+    res = svc.get_view("INC 3", ALICE, q='"INC 3" OR "INC3"')
+    assert ID_05887 in ids(res["items"])  # title says "NC3", not "INC 3"
+    assert len(res["items"]) + len(res["review"]) == 4
+    # a real term still filters every bucket
+    res = svc.get_view("INC 3", ALICE, q='"INC 3" OR "Penthouse" OR "Box Column"')
+    assert ids(res["items"]) == [ID_05891] and ids(res["review"]) == [ID_00928]
+
+
+def test_custom_search_or_quotes(svc):
+    res = svc.get_view("Custom Search", ALICE, q='"North Penthouse" OR "Box Column"')
+    assert res["increment"] is None
+    assert ids(res["items"]) == [ID_05891, ID_00928]
+    assert res["review"] == [] and res["rejected"] == []
+    for r in res["items"]:
+        assert r["matchedBy"] == "text"
+        assert r["decision"] is None and r["decisionStale"] is False
+    assert res["items"][0]["signature"] == sig_of(fx.RFI_05891)
+    # no query → every candidate
+    assert len(svc.get_view("Custom Search", ALICE)["items"]) == 4
+    # an OR inside quotes is one literal term
+    assert svc.get_view("Custom Search", ALICE, q='"Penthouse OR Box"')["items"] == []
+
+
+# ====================================================================== newState / visits
+
+def test_new_vs_updated_vs_none(clock, memory_store):
+    store = memory_store
+    svc = ViewService(store, P)
+    old = fx.make_rfi(title="INC 3 - old untouched", rfiTypeId=fx.TYPE_INC3)
+    upd = fx.make_rfi(title="INC 3 - old then updated", rfiTypeId=fx.TYPE_INC3)
+    moved = fx.make_rfi(title="INC 3 - reassigned to NYA later", rfiTypeId=fx.TYPE_INC3,
+                        assignedTo=[{"id": fx.OTHER_USER_ID, "type": "user"}])
+    seed(store, [old, upd, moved])
+
+    # never visited → everything new
+    res = svc.get_view("INC 3", ALICE)
+    assert {r["newState"] for r in res["items"]} == {"new"}
+    assert res["counts"]["new"] == 2
+
+    last = clock.advance(hours=1)
+    store.set_last_seen(P, ALICE.oid, "INC 3", last)
+    clock.advance(hours=1)
+    fresh = fx.make_rfi(title="INC 3 - brand new", rfiTypeId=fx.TYPE_INC3)
+    store.upsert_detail_rows(P, [
+        fresh,
+        {**upd, "updatedAt": fx.iso(clock()), "question": "edited"},
+        {**moved, "assignedTo": [{"id": fx.NYA_USER_ID, "type": "user"}]},
+    ])
+    res = svc.get_view("INC 3", ALICE)
+    states = {r["id"]: r["newState"] for r in res["items"]}
+    assert states == {old["id"]: None, upd["id"]: "updated",
+                      fresh["id"]: "new", moved["id"]: "new"}
+    assert res["counts"]["new"] == 2 and res["counts"]["updated"] == 1
+    # per user: Bob never visited
+    assert {r["newState"] for r in svc.get_view("INC 3", BOB)["items"]} == {"new"}
+
+
+def test_mark_seen_cutoff_not_click_time(clock, svc, store):
+    res = svc.get_view("INC 3", ALICE)
+    cutoff = res["generatedAt"]
+    clock.advance(minutes=5)
+    # changed in ACC after the page was generated, before the user clicked "mark seen"
+    store.upsert_detail_rows(P, [{**fx.RFI_05891, "updatedAt": fx.iso(clock()),
+                                  "question": "changed"}])
+    clock.advance(minutes=5)
+    svc.mark_seen("INC 3", ALICE, cutoff)
+    states = {r["id"]: r["newState"] for r in svc.get_view("INC 3", ALICE)["items"]}
+    assert states == {ID_05891: "updated", ID_05887: None}
+
+    # monotonic: an older cutoff does not move it back
+    svc.mark_seen("INC 3", ALICE, clock() - timedelta(days=30))
+    assert store.get_last_seen(P, ALICE.oid, "INC 3").isoformat() == cutoff
+    # clamped to now: a future cutoff cannot hide later changes
+    svc.mark_seen("INC 3", ALICE, clock() + timedelta(days=1))
+    assert store.get_last_seen(P, ALICE.oid, "INC 3") == clock()
+
+
+# ====================================================================== isolation / health
+
+class ExplodingAcc:
+    def __getattr__(self, name):
+        raise AssertionError(f"ACC called: {name}")
+
+
+def test_no_acc_calls(clock, monkeypatch):
+    import requests
+
+    def boom(*a, **k):
+        raise AssertionError("network call from the view service")
+
+    monkeypatch.setattr(requests.Session, "request", boom)
+    store = seed(InMemoryStore(now=clock))
+    store.acc = ExplodingAcc()  # nothing in the view path may reach for a client
+    svc = ViewService(store, P)
+    assert not any(isinstance(v, ExplodingAcc) for v in vars(svc).values())
+    res = svc.get_view("INC 3", ALICE)
+    r = res["items"][0]
+    svc.decide("INC 3", r["id"], "rejected", None, r["signature"], ALICE)
+    svc.mark_seen("INC 3", ALICE, res["generatedAt"])
+    svc.get_view("Custom Search", ALICE, q="Penthouse")
+
+    # disconnected ACC and no type snapshot degrade to warnings, rows still served
+    store.clear_connection()
+    store.set_config(P, "rfi_types", {})
+    res = svc.get_view("INC 3", ALICE)
+    assert "ACC disconnected — ask an admin" in res["warnings"]
+    assert "RFI types not synced yet" in res["warnings"]
+    assert len(res["items"]) + len(res["review"]) + len(res["rejected"]) > 0
+
+
+def test_never_connected_serves_empty_with_warning(memory_store):
+    svc = ViewService(memory_store, P)
+    res = svc.get_view("INC 3", ALICE)
+    assert res["items"] == res["review"] == res["rejected"] == []
+    assert "ACC disconnected — ask an admin" in res["warnings"]
+    assert "RFI types not synced yet" in res["warnings"]
+
+
+def test_sync_health_warnings(clock, memory_store):
+    store = seed(memory_store)
+    store.upsert_search_rows(P, [fx.make_rfi(title="INC 3 - search only")])  # no detail yet
+    svc = ViewService(store, P)
+    res = svc.get_view("INC 3", ALICE)
+    assert res["sync"]["stale"] is True
+    assert any("stale" in w.lower() for w in res["warnings"])
+    assert "details pending for 1 RFIs" in res["warnings"]
+
+    for kind in ("incremental", "full"):
+        store.start_sync(P, kind)
+        store.finish_sync(P, kind, "ok", {}, [], None, clock())
+    (pending,) = store.open_without_detail(P)
+    store.upsert_detail_rows(P, [store.get_rfi(P, pending).data])
+    res = svc.get_view("INC 3", ALICE)
+    assert res["sync"]["stale"] is False
+    assert res["warnings"] == []
+    assert res["generatedAt"] == clock().isoformat()
+    assert isinstance(res["durationMs"], float)
+
+
+def test_contract_keys_always_present(svc, store):
+    r = row_of(svc.get_view("INC 3", ALICE), ID_00928)[1]
+    svc.decide("INC 3", ID_00928, "rejected", None, r["signature"], ALICE)
+    for view, fields in [("INC 3", None), ("INC 3", ["dueDate"]), ("INC 3", "title,nope"),
+                         ("Custom Search", []), ("INC 2", None)]:
+        res = svc.get_view(view, ALICE, fields=fields)
+        assert {"view", "increment", "generatedAt", "items", "review", "rejected",
+                "warnings", "sync", "counts"} <= set(res)
+        assert set(res["counts"]) == {"items", "review", "rejected", "new", "updated"}
+        assert set(res["sync"]) == {"running", "lastIncrementalSuccessAt", "lastFullSuccessAt",
+                                    "lastError", "stale"}
+        rows = res["items"] + res["review"] + res["rejected"]
+        assert rows
+        for row in rows:
+            for k in ROW_META:
+                assert k in row, (view, fields, k)
+            assert isinstance(row["decisionStale"], bool)
+            assert row["decision"] in ("accepted", "rejected", None)
+            assert row["newState"] in ("new", "updated", None)
+            assert row["matchedBy"] != "accepted"
+        if fields == ["dueDate"]:
+            assert all("dueDate" in row and "question" not in row for row in rows)
+        if fields == "title,nope":
+            assert all("nope" in row for row in rows)
+
+
+def test_custom_attributes_flattened(svc):
+    r = row_of(svc.get_view("INC 3", ALICE, fields=[fx.INCREMENT_ATTR]), ID_05887)[1]
+    assert r[fx.INCREMENT_ATTR] == "INC 3"
+
+
+def test_multi_increment_in_both_views(memory_store):
+    both = fx.make_rfi(title="INC2/3 - shared embed plates")
+    store = seed(memory_store, [both])
+    svc = ViewService(store, P)
+    for view in ("INC 2", "INC 3"):
+        res = svc.get_view(view, ALICE)
+        assert ids(res["review"]) == [both["id"]], view
+    r = svc.get_view("INC 3", ALICE)["review"][0]
+    svc.decide("INC 3", both["id"], "accepted", None, r["signature"], ALICE)
+    assert ids(svc.get_view("INC 3", ALICE)["items"]) == [both["id"]]
+    assert ids(svc.get_view("INC 2", ALICE)["review"]) == [both["id"]]  # per increment
+    assert svc.get_view("INC 4", ALICE)["review"] == []
+
+
+def test_unknown_view_404(svc):
+    with pytest.raises(NotFound):
+        svc.get_view("Bogus", ALICE)
+    with pytest.raises(NotFound):
+        svc.get_view("INC 7", ALICE)
+    with pytest.raises(NotFound):
+        svc.decide("Custom Search", ID_05887, "accepted", None, "x", ALICE)
+    with pytest.raises(NotFound):
+        svc.mark_seen("Bogus", ALICE, "2026-11-25T12:00:00+00:00")
+    assert svc.get_view("inc3", ALICE)["increment"] == 3
