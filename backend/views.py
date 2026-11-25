@@ -1,0 +1,230 @@
+"""View service: builds increment views from the store only (never calls ACC).
+
+Rows are classified at read time; shared Accept/Reject decisions are applied first
+("decision-first bucketing"), then the query filter, newState, field picking and sorting.
+"""
+from __future__ import annotations
+
+import logging
+import time
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+from backend.classify import classify, collect_evidence, evidence_signature, parse_view_increment
+from backend.errors import Conflict, NotFound
+from backend.fields import (
+    ROW_META,
+    flatten_custom_attributes,
+    increment_options,
+    matches_query,
+    parse_query,
+    pick_fields,
+    strip_increment_terms,
+)
+from backend.rfi_columns import extract_columns, parse_ts
+from backend.store import Decision, StoredRfi, is_candidate
+
+log = logging.getLogger(__name__)
+
+CUSTOM_SEARCH = "Custom Search"
+BUCKETS = ("items", "review", "rejected")
+
+WARN_DISCONNECTED = "ACC disconnected — ask an admin"
+WARN_NO_TYPES = "RFI types not synced yet"
+WARN_STALE = "Sync is stale — data may be out of date"
+
+
+class ViewService:
+    def __init__(self, store, project_id: str, now: Callable[[], datetime] | None = None):
+        self.store = store
+        self.project_id = project_id
+        self.now = now or getattr(store, "now", None) or (lambda: datetime.now(timezone.utc))
+
+    # ------------------------------------------------------------------ helpers
+
+    @staticmethod
+    def _resolve(view) -> tuple[str, int | None]:
+        """Canonical view name and increment; NotFound for anything but INC 1-6 / Custom Search."""
+        n = parse_view_increment(view)
+        if n is not None:
+            return f"INC {n}", n
+        if isinstance(view, str) and view.strip().lower() == CUSTOM_SEARCH.lower():
+            return CUSTOM_SEARCH, None
+        raise NotFound()
+
+    def _context(self) -> dict:
+        identity = self.store.get_acc_identity()
+        types = self.store.get_config(self.project_id, "rfi_types") or {}
+        return {
+            "identity": identity,
+            "user_id": identity.get("user_id") if identity else None,
+            "types": types,
+            "options": increment_options(),
+        }
+
+    @staticmethod
+    def _new_state(rfi: StoredRfi, last: datetime | None) -> str | None:
+        if last is None:
+            return "new"
+        arrived = max(t for t in (rfi.first_seen_at, rfi.became_candidate_at) if t is not None)
+        if arrived > last:
+            return "new"
+        if rfi.acc_updated_at is not None and rfi.acc_updated_at > last:
+            return "updated"
+        return None
+
+    def _bucket(self, rfi: StoredRfi, n: int | None, ctx: dict,
+                decisions: dict[str, Decision]) -> tuple[str | None, dict]:
+        """Decision-first bucketing. Returns (bucket or None = not shown, meta)."""
+        data = rfi.data
+        ev = collect_evidence(data, ctx["types"], ctx["options"])
+        sig = evidence_signature(ev)
+        meta = {"signature": sig, "decision": None, "decisionVersion": None,
+                "decisionStale": False}
+        if n is None:
+            return "items", {**meta, "matchedBy": "text", "reason": ""}
+
+        cls = classify(ev, n)
+        meta["matchedBy"] = cls.matched_by if cls else ""
+        meta["reason"] = cls.reason if cls else ""
+        d = decisions.get(data.get("id"))
+        if d is not None:
+            meta["decisionVersion"] = d.version  # tombstones too: the next expectedVersion
+        if d is not None and d.decision is not None:
+            meta["decision"] = d.decision
+            if d.signature == sig and cls is not None:
+                return ("items" if d.decision == "accepted" else "rejected"), meta
+            meta["decisionStale"] = True
+            suffix = "signals removed" if cls is None else "signals changed"
+            meta["reason"] = f"{meta['reason']}; {suffix}" if meta["reason"] else suffix
+            return "review", meta
+        if cls is None:
+            return None, meta
+        return ("items" if cls.tier == "high" else "review"), meta
+
+    @staticmethod
+    def _row(rfi: StoredRfi, meta: dict, new_state: str | None, fields) -> dict:
+        row = flatten_custom_attributes(rfi.data)
+        row.update(meta)
+        row["newState"] = new_state
+        if fields is None:
+            return pick_fields(row, None)
+        if fields == "*":
+            out = dict(row)
+            for k in ROW_META:
+                out.setdefault(k, None)
+            return out
+        return pick_fields(row, fields)
+
+    @staticmethod
+    def _parse_fields(fields):
+        if fields is None or fields == "*":
+            return fields
+        if isinstance(fields, str):
+            return [f.strip() for f in fields.split(",") if f.strip()]
+        return list(fields)
+
+    # ------------------------------------------------------------------ views
+
+    def get_view(self, view, user, q: str = "", fields=None) -> dict:
+        t0 = time.perf_counter()
+        name, n = self._resolve(view)
+        fields = self._parse_fields(fields)
+        ctx = self._context()
+        warnings: list[str] = []
+        identity = ctx["identity"]
+        if not identity or not identity.get("connected"):
+            warnings.append(WARN_DISCONNECTED)
+        if not ctx["types"]:
+            warnings.append(WARN_NO_TYPES)
+
+        rfis = (self.store.open_candidates(self.project_id, ctx["user_id"])
+                if ctx["user_id"] else [])
+        decisions = self.store.get_decisions(self.project_id, n) if n is not None else {}
+        terms = parse_query(q)
+        if n is not None:
+            terms = strip_increment_terms(terms, n)
+        last = self.store.get_last_seen(self.project_id, user.oid, name)
+
+        out: dict[str, list[dict]] = {b: [] for b in BUCKETS}
+        new = updated = pending = 0
+        for rfi in rfis:
+            if not rfi.has_detail:
+                pending += 1
+            bucket, meta = self._bucket(rfi, n, ctx, decisions)
+            if bucket is None or not matches_query(rfi.data, terms):
+                continue
+            state = self._new_state(rfi, last)
+            new += state == "new"
+            updated += state == "updated"
+            out[bucket].append(self._row(rfi, meta, state, fields))
+        for rows in out.values():
+            rows.sort(key=lambda r: str(r.get("customIdentifier") or ""), reverse=True)
+
+        sync = self.store.sync_health(self.project_id)
+        if sync.get("stale"):
+            warnings.append(WARN_STALE)
+        if pending:
+            warnings.append(f"details pending for {pending} RFIs")
+
+        duration_ms = (time.perf_counter() - t0) * 1000.0
+        log.info("view %s: %d candidates, %.1f ms", name, len(rfis), duration_ms)
+        return {
+            "view": name,
+            "increment": n,
+            "generatedAt": self.now().isoformat(),
+            **out,
+            "warnings": warnings,
+            "sync": sync,
+            "counts": {"items": len(out["items"]), "review": len(out["review"]),
+                       "rejected": len(out["rejected"]), "new": new, "updated": updated},
+            "durationMs": duration_ms,  # for Server-Timing; not part of the view contract
+        }
+
+    def _current(self, name: str, n: int, rfi_id: str, user, ctx: dict
+                 ) -> tuple[dict | None, str | None]:
+        """The current full row (all fields) and bucket for one RFI, or (None, None) if hidden."""
+        rfi = self.store.get_rfi(self.project_id, rfi_id)
+        if rfi is None or not is_candidate(extract_columns(rfi.data), rfi.deleted_at is not None,
+                                           ctx["user_id"]):
+            return None, None
+        decisions = self.store.get_decisions(self.project_id, n)
+        bucket, meta = self._bucket(rfi, n, ctx, decisions)
+        if bucket is None:
+            return None, None
+        last = self.store.get_last_seen(self.project_id, user.oid, name)
+        return self._row(rfi, meta, self._new_state(rfi, last), "*"), bucket
+
+    # ------------------------------------------------------------------ mutations
+
+    def decide(self, view, rfi_id: str, decision: str | None, expected_version: int | None,
+               signature: str, user) -> dict:
+        name, n = self._resolve(view)
+        if n is None:
+            raise NotFound()
+        ctx = self._context()
+
+        def evaluate(rfi: StoredRfi | None) -> tuple[str | None, bool]:
+            if rfi is None:
+                return None, decision is None
+            ev = collect_evidence(rfi.data, ctx["types"], ctx["options"])
+            candidate = is_candidate(extract_columns(rfi.data), rfi.deleted_at is not None,
+                                     ctx["user_id"])
+            eligible = (candidate and classify(ev, n) is not None) or decision is None
+            return evidence_signature(ev), eligible
+
+        try:
+            self.store.decide_atomic(self.project_id, n, rfi_id, decision, expected_version,
+                                     signature, evaluate, f"{user.oid}|{user.upn}")
+        except Conflict:
+            row, _ = self._current(name, n, rfi_id, user, ctx)
+            raise Conflict(row) from None
+        row, bucket = self._current(name, n, rfi_id, user, ctx)
+        return {"row": row, "bucket": bucket}
+
+    def mark_seen(self, view, user, cutoff: Any) -> None:
+        name, _ = self._resolve(view)
+        cutoff = parse_ts(cutoff)
+        if cutoff is None:
+            raise ValueError("cutoff required")
+        self.store.set_last_seen(self.project_id, user.oid, name, min(cutoff, self.now()))
