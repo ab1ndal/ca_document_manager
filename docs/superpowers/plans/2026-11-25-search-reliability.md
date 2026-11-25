@@ -670,6 +670,35 @@ else review
 
 ---
 
+### Task 8b: Near-real-time refresh on open (user decision 2026-11-25)
+
+User rule: "Show and then refresh, but it should happen fast so that it feels near real time." The view is served from Postgres immediately; a scoped ACC delta runs right after and the UI swaps in changed rows. RFIs that did not change are never re-fetched.
+
+**Sync speed (`backend/sync.py`):**
+- Skip the detail call for a row whose stored `has_detail` is true and stored `acc_updated_at` equals the search row's `updatedAt` (the 15-min overlap no longer re-fetches).
+- `rfi_types` snapshot at most once per hour (config key `"rfi_types_at"`); always when the snapshot is missing.
+- The window search and the candidate search run concurrently (2 threads; `guard()` still before every page).
+- The result gains `"changed": int` = rows whose stored data changed (search + detail upserts) + deletions.
+
+**API (`backend/app.py`):**
+- `RefreshCoordinator` (one per process): `refresh(max_wait=12) -> {"done": bool, "changed": int, "syncedAt": iso|null}`.
+  - If the last incremental *start* is < 20 s ago and nothing is running → return immediately with the last result (debounce).
+  - If this process is running a sync → join it (wait on its `Event`).
+  - Else `try_sync_lock`: got it → run incremental in a daemon thread and wait. Not got (another process) → poll `sync_state` every 0.5 s until it finishes or `max_wait`.
+  - Never raises to the route; ACC errors become `{"done": true, "changed": 0, "error": ...}`.
+- `POST /api/views/refresh` (any signed-in user) → the coordinator result.
+- Background scheduler thread in the lifespan: incremental every `SYNC_EVERY_SECONDS` (default 120; `0` disables; skipped while a refresh runs). Full sync nightly stays with the CLI/host scheduler.
+- Tests: `test_refresh_debounced`, `test_refresh_joins_running_sync`, `test_refresh_other_process_polls_state`, `test_refresh_never_raises`, `test_scheduler_disabled_with_zero`; sync: `test_overlap_does_not_refetch_unchanged_detail`, `test_types_snapshot_hourly`, `test_changed_count`.
+
+**UI (Task 10 additions):**
+- `useView.load` → render cached/DB data at once, then call `/api/views/refresh`; while pending show a small "Checking ACC…" indicator (no spinner over the table). If `changed > 0` → silent reload (no loading state, keep scroll/selection), changed rows get their New/Updated badge.
+- Also refresh on window focus / tab visible when the last refresh was > 30 s ago.
+- Refresh failure is silent apart from the SyncStatus line.
+
+**Target:** typical delta (≈50 changes/day) completes in ≤ 3 s; measure in Task 11 and record in `baseline.md`.
+
+---
+
 ### Task 9: Frontend auth and pure helpers
 
 **Files:**
