@@ -72,6 +72,7 @@
 | `AccError` | 502 `{"error":"acc_error","status":n}` |
 | `Conflict` | 409 `{"error":"conflict","row":Row\|null}` |
 | `NotFound` | 404 |
+| `ServiceUnavailable` / `psycopg.OperationalError` / `psycopg_pool.PoolTimeout` | 503 `{"error":"db_unavailable"}` |
 
 **View contract** (`GET /api/views/{view}?q=&fields=a,b`; `view` is URL-encoded, e.g. `INC%203`):
 ```
@@ -86,6 +87,13 @@ SyncHealth = {"running": bool, "lastIncrementalSuccessAt": iso|null, "lastFullSu
 - `matchedBy` always describes the evidence (never `"accepted"`). The UI shows acceptance from `decision`.
 
 **Decision mutation** (`POST /api/views/{view}/decisions` with body `{rfiId, decision, expectedVersion, signature}`): returns `{"row": Row, "bucket": "items"|"review"|"rejected"}`. That is the server-reclassified row after the write.
+
+**Availability (user rule, 2026-11-25: "The app should never stop functioning")**
+- v1 (`v1-legacy`, deployed from `main`) stays live until v2 passes a side-by-side run. Never merge to `main` before Render/Vercel are pinned to `v1-legacy`.
+- Views read Postgres only, so ACC outages, ACC disconnects and stalled syncs degrade to a warning banner, never an error page.
+- Postgres unreachable (`psycopg.OperationalError`, pool timeout) → 503 `{"error":"db_unavailable"}` (`ServiceUnavailable` in `errors.py`); the API process stays up and recovers when the DB returns. The lifespan retries `migrate` (3 attempts, 2/4/8 s) and starts anyway if it still fails, with `/api/health` reporting `{"db": false}`.
+- The frontend keeps the last good response per view (`viewCache.js`, localStorage, try/catch) and shows it with an "Offline — showing data from <generatedAt>" banner on `ApiError(0)`/503.
+- The sync CLI never exits the scheduler loop on error (`--every` mode logs and continues).
 
 **Out of scope:** Azure hosting, scheduling, alerting wiring and networking; the desktop exe (untouched, unsupported); multi-project UI. Items marked **[infra]** need explicit user confirmation first.
 
@@ -150,7 +158,7 @@ A task is done when its tests pass and a reviewer approves it. If a contract tes
 - Test: `tests/test_contracts.py`
 
 **Interfaces (final):**
-- **`errors.py`:** `AuthRequired`, `Forbidden`, `NotFound`, `AccAuthExpired`, `AccError(status: int, body: str = "")`, `Conflict(row: dict | None = None)`.
+- **`errors.py`:** `AuthRequired`, `Forbidden`, `NotFound`, `AccAuthExpired`, `AccError(status: int, body: str = "")`, `Conflict(row: dict | None = None)`, `ServiceUnavailable`.
 - **`settings.py`:** `Settings` (frozen) with `from_env(require_entra: bool = True)`. It calls `load_dotenv()`.
   - Fields: `app_env: Literal["dev","prod"]`, `bind_host: str` (default `127.0.0.1` when dev, `0.0.0.0` when prod), `aps_client_id, aps_client_secret, aps_redirect_uri, project_id, frontend_origins: tuple[str,...]` (`FRONTEND_URL`, comma-separated; the first one is used for redirects), `pg_host, pg_db, pg_user, entra_tenant_id, entra_api_audience, auth_mode: Literal["entra","dev"]`.
   - Missing values → `RuntimeError` naming them.
@@ -650,8 +658,10 @@ else review
   - `test_download_zip`
   - `test_lifespan_skips_migrate_with_injected_store`
   - `test_server_timing_header`
+  - `test_db_down_returns_503_and_recovers` (store raising `psycopg.OperationalError` → 503 `db_unavailable`; next call succeeds)
+  - `test_lifespan_starts_when_migrate_fails` (`/api/health` → `db: false`)
 - [ ] **Step 2:** FAIL.
-- [ ] **Step 3:** Implement and delete the old modules.
+- [ ] **Step 3:** Implement and delete the old modules. `poetry remove redis` here (kept until now so the P5 baseline could run v1).
 - [ ] **Step 4:** Verify:
   - `poetry run pytest -v` passes.
   - `grep -rn "bottle\|redis\|token_store" backend` returns nothing.
@@ -663,7 +673,7 @@ else review
 ### Task 9: Frontend auth and pure helpers
 
 **Files:**
-- Create: `frontend/redirect.html`, `frontend/src/lib/authConfig.js`, `frontend/src/lib/api.js`, `frontend/src/lib/viewState.js`, `frontend/src/lib/exportSheets.js`
+- Create: `frontend/redirect.html`, `frontend/src/lib/authConfig.js`, `frontend/src/lib/api.js`, `frontend/src/lib/viewState.js`, `frontend/src/lib/exportSheets.js`, `frontend/src/lib/viewCache.js` (`saveView(view, q, data)`, `loadView(view, q) -> data | null`; localStorage key `cadm:view:<view>:<q>`, every access in try/catch, max 10 entries, evict oldest; tests: round-trip, storage throwing → null, eviction)
 - Modify: `frontend/vite.config.js` (multi-page input `{main:"index.html", redirect:"redirect.html"}`)
 - Tests: `frontend/src/lib/__tests__/*.test.js`
 
@@ -726,6 +736,7 @@ else review
   - Every mutation settles from the server's `{row, bucket}`.
   - `ConflictError` → settle with `err.row` and toast "This RFI changed — please re-check".
   - Other errors → rollback + toast.
+  - `load` success → `saveView`. `load` failure with `ApiError(0)` or status 503 → `loadView`; if found, show it with banner "Offline — showing data from <generatedAt>" and disable Accept/Reject; else the error state.
 - `ReviewPanel({review, rejected, onDecide})`:
   - "Needs review (n)": rows with reason, a "signals changed" tag when `decisionStale`, and Accept/Reject buttons.
   - A collapsed "Rejected (n)" list with Undo.
