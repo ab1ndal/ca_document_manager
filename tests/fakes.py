@@ -136,7 +136,11 @@ class InMemoryStore:
                 raise AccAuthExpired()
             if creds.version != stale_version:
                 return creds  # someone else refreshed (or reconnected) already
-            tok = do_refresh(creds.refresh_token)
+            try:
+                tok = do_refresh(creds.refresh_token)
+            except AccAuthExpired:
+                self._creds = None  # refresh token is dead: disconnect, keep identity
+                raise
             self._cred_version += 1  # credential version only; the generation is unchanged
             self._creds = Credentials(tok["access_token"],
                                       tok.get("refresh_token") or creds.refresh_token,
