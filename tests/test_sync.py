@@ -1,0 +1,472 @@
+"""Task 6: sync job (FakeAcc + InMemoryStore only; never live ACC or a real database)."""
+from __future__ import annotations
+
+import json
+import re
+from datetime import timedelta
+
+import pytest
+
+from backend import sync
+from backend.errors import AccAuthExpired, AccError
+from backend.sync import run_sync
+from tests import fixtures as fx
+from tests.fakes import FakeAcc, InMemoryLock, InMemoryStore
+
+PID = fx.PROJECT_ID
+CLOSED_RANGE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\.\.9999-12-31T23:59:59Z$")
+
+
+# ---------------------------------------------------------------- helpers
+
+def make_env(clock, rfis=()):
+    store = InMemoryStore(now=clock)
+    store.replace_connection("access", "refresh", 3600, fx.NYA_USER_ID, "NYA")
+    acc = FakeAcc(rfis, types=fx.RFI_TYPES, now=clock)
+    return store, acc
+
+
+def other(**kw):
+    return fx.make_rfi(assignedTo=[{"id": fx.OTHER_USER_ID, "type": "user"}], **kw)
+
+
+def sync_(acc, store, mode, clock, **kw):
+    return run_sync(acc, store, PID, mode, now=clock, **kw)
+
+
+def searches(acc):
+    return [arg for name, arg in acc.calls if name == "search_rfis"]
+
+
+def window_searches(acc):
+    return [b for b in searches(acc) if "updatedAt" in (b.get("filter") or {})]
+
+
+def detail_ids(acc):
+    return [arg for name, arg in acc.calls if name == "rfi_detail"]
+
+
+class WrappedAcc:
+    """Delegates to a FakeAcc; tests override individual methods to inject faults."""
+
+    def __init__(self, inner: FakeAcc):
+        self.inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def search_rfis(self, body):
+        return self.inner.search_rfis(body)
+
+    def rfi_detail(self, rfi_id):
+        return self.inner.rfi_detail(rfi_id)
+
+    def rfi_types(self):
+        return self.inner.rfi_types()
+
+    def credentials_version(self):
+        return self.inner.credentials_version()
+
+
+class FailingDetails(WrappedAcc):
+    def __init__(self, inner, fail_ids):
+        super().__init__(inner)
+        self.fail_ids = set(fail_ids)
+
+    def rfi_detail(self, rfi_id):
+        if rfi_id in self.fail_ids:
+            self.inner.calls.append(("rfi_detail", rfi_id))
+            raise AccError(500, "boom")
+        return self.inner.rfi_detail(rfi_id)
+
+
+class LyingWindowTotals(WrappedAcc):
+    """Inflates totalResults on the first `times` window passes (updatedAt-filtered searches)."""
+
+    def __init__(self, inner, times):
+        super().__init__(inner)
+        self.times = times
+
+    def search_rfis(self, body):
+        page = self.inner.search_rfis(body)
+        if "updatedAt" in body.get("filter", {}) and self.times > 0:
+            if body.get("offset", 0) == 0:
+                self.passes = getattr(self, "passes", 0) + 1
+            if self.passes <= self.times:
+                page = {**page, "pagination": {**page["pagination"],
+                                               "totalResults": page["pagination"]["totalResults"] + 1}}
+        return page
+
+
+# ---------------------------------------------------------------- tests
+
+def test_first_run_full_then_incremental_uses_watermark(clock):
+    rfis = [fx.make_rfi() for _ in range(3)]
+    store, acc = make_env(clock, rfis)
+    t0 = clock()
+
+    first = sync_(acc, store, "incremental", clock)
+    assert first["status"] == "ok"
+    assert first["mode"] == "full"  # no successful full yet -> full instead
+    assert store.all_ids(PID) == {r["id"] for r in rfis}
+    assert not window_searches(acc)
+    assert store.get_sync_state(PID, "full")["watermark"] == t0
+    assert store.get_sync_state(PID, "incremental")["watermark"] == t0
+
+    clock.advance(minutes=10)
+    acc.edit(rfis[0]["id"], title="Edited title")
+    acc.calls.clear()
+    second = sync_(acc, store, "incremental", clock)
+    assert second["status"] == "ok"
+    assert second["mode"] == "incremental"
+    wins = window_searches(acc)
+    assert wins and all(b["filter"]["updatedAt"] ==
+                        "2026-11-25T11:45:00Z..9999-12-31T23:59:59Z" for b in wins)
+    assert store.get_rfi(PID, rfis[0]["id"]).data["title"] == "Edited title"
+    assert store.get_sync_state(PID, "incremental")["watermark"] == t0 + timedelta(minutes=10)
+    assert store.get_sync_state(PID, "full")["watermark"] == t0  # untouched by incremental
+
+
+def test_window_uses_closed_range_and_include_hidden(clock):
+    store, acc = make_env(clock, [fx.make_rfi() for _ in range(2)])
+    sync_(acc, store, "full", clock)
+    full_bodies = searches(acc)
+    assert full_bodies and all(b["filter"]["includeHidden"] is True for b in full_bodies)
+    assert all(b["limit"] == 200 for b in full_bodies)
+    assert all(b["sort"] == [{"field": "createdAt", "order": "ASC"}] for b in full_bodies)
+
+    clock.advance(minutes=5, microseconds=123456)
+    hidden = fx.make_rfi(_hidden=True, updatedAt=fx.iso(clock()))
+    acc.add(hidden)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    assert res["status"] == "ok"
+    bodies = searches(acc)
+    assert bodies and all(b["filter"]["includeHidden"] is True for b in bodies)
+    assert all(b["limit"] == 200 for b in bodies)
+    wins = window_searches(acc)
+    assert wins
+    for b in wins:
+        assert CLOSED_RANGE.match(b["filter"]["updatedAt"]), b["filter"]["updatedAt"]
+        assert b["sort"] == [{"field": "updatedAt", "order": "ASC"}]
+    assert store.get_rfi(PID, hidden["id"]) is not None
+    # the new watermark is run start with sub-second precision; the next window floors it
+    acc.calls.clear()
+    sync_(acc, store, "incremental", clock)
+    assert window_searches(acc)[0]["filter"]["updatedAt"].startswith("2026-11-25T11:50:00Z..")
+
+
+def test_reconcile_removes_candidate_closed_without_window_hit(clock):
+    closed = fx.make_rfi()
+    reassigned = fx.make_rfi()
+    deleted = fx.make_rfi()
+    kept = fx.make_rfi()
+    store, acc = make_env(clock, [closed, reassigned, deleted, kept])
+    sync_(acc, store, "full", clock)
+    assert store.candidate_ids(PID, fx.NYA_USER_ID) == {r["id"] for r in
+                                                       (closed, reassigned, deleted, kept)}
+
+    # changes in ACC that do NOT bump updatedAt (or lag beyond the window overlap)
+    acc.edit(closed["id"], bump=False, status="closed")
+    acc.edit(reassigned["id"], bump=False,
+             assignedTo=[{"id": fx.OTHER_USER_ID, "type": "user"}])
+    acc.delete(deleted["id"])
+    clock.advance(hours=1)
+    acc.calls.clear()
+
+    res = sync_(acc, store, "incremental", clock)
+    assert res["status"] == "ok"
+    assert store.candidate_ids(PID, fx.NYA_USER_ID) == {kept["id"]}
+    assert store.get_rfi(PID, closed["id"]).data["status"] == "closed"
+    assert store.get_rfi(PID, reassigned["id"]).data["assignedTo"][0]["id"] == fx.OTHER_USER_ID
+    assert store.get_rfi(PID, deleted["id"]).deleted_at is not None
+    assert set(detail_ids(acc)) >= {closed["id"], reassigned["id"], deleted["id"]}
+    recon = [b for b in searches(acc) if "assignedTo" in b["filter"]]
+    assert recon and all(b["filter"]["assignedTo"] == [fx.NYA_USER_ID]
+                         and b["filter"]["status"] == ["open", "openRev1", "openRev2"]
+                         and b["filter"]["includeHidden"] is True for b in recon)
+
+
+def test_reconcile_picks_up_assignment_without_updatedAt_change(clock):
+    rfi = other()
+    store, acc = make_env(clock, [rfi])
+    sync_(acc, store, "full", clock)
+    assert store.candidate_ids(PID, fx.NYA_USER_ID) == set()
+
+    acc.edit(rfi["id"], bump=False, assignedTo=[{"id": fx.NYA_USER_ID, "type": "user"}])
+    clock.advance(hours=1)
+    res = sync_(acc, store, "incremental", clock)
+    assert res["status"] == "ok"
+    assert store.candidate_ids(PID, fx.NYA_USER_ID) == {rfi["id"]}
+    assert store.get_rfi(PID, rfi["id"]).became_candidate_at == clock()
+
+
+def test_details_only_for_open_and_retried_from_open_without_detail(clock):
+    open1, open2 = fx.make_rfi(), fx.make_rfi()
+    closed1 = fx.make_rfi(status="closed")
+    store, acc = make_env(clock, [open1, open2, closed1])
+
+    flaky = FailingDetails(acc, {open2["id"]})
+    sync_(flaky, store, "full", clock)
+    assert set(detail_ids(acc)) == {open1["id"], open2["id"]}  # never the closed one
+    assert store.get_rfi(PID, closed1["id"]).has_detail is False
+    assert store.get_rfi(PID, open1["id"]).has_detail is True
+    assert store.open_without_detail(PID) == [open2["id"]]
+
+    clock.advance(minutes=10)
+    acc.edit(open1["id"], title="changed")
+    acc.edit(closed1["id"], title="changed too")
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    assert res["status"] == "ok"
+    # open window row + the open row still missing its detail; not the closed window row
+    assert sorted(detail_ids(acc)) == sorted([open1["id"], open2["id"]])
+    assert store.get_rfi(PID, open2["id"]).has_detail is True
+    assert store.open_without_detail(PID) == []
+
+
+def test_detail_failure_keeps_search_row_and_warns(clock):
+    good, bad = fx.make_rfi(), fx.make_rfi()
+    store, acc = make_env(clock, [good, bad])
+    res = sync_(FailingDetails(acc, {bad["id"]}), store, "full", clock)
+    assert res["status"] == "warning"
+    assert any(bad["id"] in w for w in res["warnings"])
+    row = store.get_rfi(PID, bad["id"])
+    assert row is not None and row.deleted_at is None and row.has_detail is False
+    assert "customAttributes" not in row.data  # search shape only
+    assert store.get_rfi(PID, good["id"]).has_detail is True
+    st = store.get_sync_state(PID, "full")
+    assert st["status"] == "warning" and st["error"] is None
+    assert any(bad["id"] in w for w in st["warnings"])
+
+
+def test_incremental_count_mismatch_retries_then_keeps_watermark(clock):
+    rfis = [fx.make_rfi() for _ in range(3)]
+    store, acc = make_env(clock, rfis)
+    sync_(acc, store, "full", clock)
+    t0 = clock()
+
+    # never verifies -> max_attempts passes, watermark kept, warning
+    clock.advance(minutes=10)
+    acc.edit(rfis[0]["id"], title="x")
+    liar = LyingWindowTotals(acc, times=99)
+    acc.calls.clear()
+    res = sync_(liar, store, "incremental", clock, max_attempts=3)
+    assert res["status"] == "warning"
+    assert liar.passes == 3
+    assert len([b for b in window_searches(acc) if b["offset"] == 0]) == 3
+    assert store.get_sync_state(PID, "incremental")["watermark"] == t0
+    assert store.get_rfi(PID, rfis[0]["id"]).data["title"] == "x"  # rows still stored
+    assert any("count" in w for w in res["warnings"])
+
+    # verifies on the second pass -> watermark advances, no warning
+    clock.advance(minutes=10)
+    liar2 = LyingWindowTotals(acc, times=1)
+    res2 = sync_(liar2, store, "incremental", clock, max_attempts=3)
+    assert res2["status"] == "ok"
+    assert liar2.passes == 2
+    assert store.get_sync_state(PID, "incremental")["watermark"] == clock()
+
+
+def test_shifted_paging_does_not_false_delete(clock):
+    rfis = [fx.make_rfi(status="closed") for _ in range(250)]
+    store, acc = make_env(clock, rfis)
+    assert sync_(acc, store, "full", clock)["status"] == "ok"
+    ordered = sorted(rfis, key=lambda r: (r["createdAt"], r["id"]))
+    skipped = ordered[200]  # moves to offset 199 when the oldest row disappears mid-paging
+
+    clock.advance(hours=1)
+    acc.shift_on_page(1)
+    acc.calls.clear()
+    res = sync_(acc, store, "full", clock)
+    victim, added = acc.shift_events[0]
+    assert res["status"] == "ok"  # totals matched, so the pass looked verified
+    assert store.get_rfi(PID, skipped["id"]).deleted_at is None  # no false deletion
+    assert skipped["id"] in detail_ids(acc)  # confirmed by a detail call
+    assert store.get_rfi(PID, added) is not None  # the row added mid-paging is stored
+    assert store.get_rfi(PID, victim).deleted_at is None  # seen on page 0; next full fixes it
+    assert res["counts"]["deleted"] == 0
+
+    clock.advance(hours=1)
+    res3 = sync_(acc, store, "full", clock)
+    assert res3["status"] == "ok"
+    assert store.get_rfi(PID, victim).deleted_at is not None
+    assert store.get_rfi(PID, skipped["id"]).deleted_at is None
+
+
+def test_mass_missing_quarantined(clock):
+    rfis = [fx.make_rfi(status="closed") for _ in range(40)]
+    store, acc = make_env(clock, rfis)
+    sync_(acc, store, "full", clock)
+
+    # a few real deletions are confirmed and applied
+    for r in rfis[:3]:
+        acc.delete(r["id"])
+    res = sync_(acc, store, "full", clock)
+    assert res["status"] == "ok"
+    assert res["counts"]["deleted"] == 3
+    assert all(store.get_rfi(PID, r["id"]).deleted_at is not None for r in rfis[:3])
+
+    # many missing at once -> quarantine: nothing deleted, no detail storm, warning
+    for r in rfis[3:28]:
+        acc.delete(r["id"])
+    acc.calls.clear()
+    res = sync_(acc, store, "full", clock)
+    assert res["status"] == "warning"
+    assert "reconciliation quarantined: 25 missing" in res["warnings"]
+    assert all(store.get_rfi(PID, r["id"]).deleted_at is None for r in rfis[3:28])
+    assert detail_ids(acc) == []
+
+
+def test_previously_open_now_closed_found_by_full(clock):
+    rfi = other()  # not a candidate, so candidate reconciliation cannot see it
+    store, acc = make_env(clock, [rfi])
+    sync_(acc, store, "full", clock)
+    acc.edit(rfi["id"], bump=False, status="closed")
+    clock.advance(hours=1)
+
+    sync_(acc, store, "incremental", clock)
+    assert store.get_rfi(PID, rfi["id"]).data["status"] == "open"  # incremental cannot see it
+
+    clock.advance(hours=1)
+    res = sync_(acc, store, "full", clock)
+    assert res["status"] == "ok"
+    assert store.get_rfi(PID, rfi["id"]).data["status"] == "closed"
+    assert rfi["id"] not in store.open_without_detail(PID)
+
+
+def test_lock_held_skips(clock):
+    store, acc = make_env(clock, [fx.make_rfi()])
+    with store.try_sync_lock(PID) as held:
+        assert held is not None
+        res = sync_(acc, store, "incremental", clock)
+    assert res["status"] == "skipped"
+    assert acc.calls == []
+    assert store.get_sync_state(PID, "full") is None
+    assert store.get_sync_state(PID, "incremental") is None
+    # released afterwards -> runs
+    assert sync_(acc, store, "full", clock)["status"] == "ok"
+
+
+def test_fenced_on_credential_change(clock):
+    rfis = [fx.make_rfi(status="closed") for _ in range(250)]
+    store, acc = make_env(clock, rfis)
+
+    class Reconnects(WrappedAcc):
+        def search_rfis(self, body):
+            page = self.inner.search_rfis(body)
+            self.inner.cred_version += 1  # admin reconnected after the first page
+            return page
+
+    res = sync_(Reconnects(acc), store, "full", clock)
+    assert res["status"] == "error" and res["error"] == "fenced"
+    st = store.get_sync_state(PID, "full")
+    assert st["status"] == "error" and st["error"] == "fenced" and st["watermark"] is None
+    assert len(store.all_ids(PID)) == 200  # second page never fetched
+    assert store.get_sync_state(PID, "incremental") is None
+
+    # a lost lock connection fences too (lock passed in by the caller)
+    lock = InMemoryLock()
+
+    class LosesLock(WrappedAcc):
+        def search_rfis(self, body):
+            page = self.inner.search_rfis(body)
+            lock.lost = True
+            return page
+
+    res = sync_(LosesLock(acc), store, "full", clock, lock=lock)
+    assert res["status"] == "error" and res["error"] == "fenced"
+
+
+def test_acc_disconnected_recorded(clock):
+    store, acc = make_env(clock, [fx.make_rfi()])
+    sync_(acc, store, "full", clock)
+    wm = store.get_sync_state(PID, "incremental")["watermark"]
+    creds = store.get_credentials()
+
+    clock.advance(minutes=10)
+    acc.fail_with = AccAuthExpired()
+    res = sync_(acc, store, "incremental", clock)
+    assert res["status"] == "error" and res["error"] == "acc_disconnected"
+    st = store.get_sync_state(PID, "incremental")
+    assert st["status"] == "error" and st["error"] == "acc_disconnected"
+    assert st["watermark"] == wm
+    assert store.get_credentials() is creds  # never touched
+    assert store.get_acc_identity()["connected"] is True
+    assert store.sync_health(PID)["lastError"] == "acc_disconnected"
+
+    # mid-run expiry (detail fetch) is also a disconnect, not a per-id warning
+    acc.fail_with = None
+
+    class ExpiresOnDetail(WrappedAcc):
+        def rfi_detail(self, rfi_id):
+            raise AccAuthExpired()
+
+    res = sync_(ExpiresOnDetail(acc), store, "full", clock)
+    assert res["status"] == "error" and res["error"] == "acc_disconnected"
+
+
+def test_other_exception_recorded_truncated(clock):
+    store, acc = make_env(clock, [fx.make_rfi()])
+    acc.fail_with = RuntimeError("x" * 2000)
+    res = sync_(acc, store, "full", clock)
+    assert res["status"] == "error"
+    assert res["error"] == "x" * 500
+    assert store.get_sync_state(PID, "full")["error"] == "x" * 500
+
+
+def test_types_snapshot_saved(clock):
+    store, acc = make_env(clock, [fx.make_rfi()])
+    sync_(acc, store, "full", clock)
+    assert store.get_config(PID, "rfi_types") == fx.RFI_TYPES
+    acc.types["new-type"] = "INC 6 - Structural RFI"
+    clock.advance(minutes=10)
+    sync_(acc, store, "incremental", clock)
+    assert store.get_config(PID, "rfi_types")["new-type"] == "INC 6 - Structural RFI"
+
+
+def test_invalid_mode_rejected(clock):
+    store, acc = make_env(clock)
+    with pytest.raises(ValueError):
+        sync_(acc, store, "weekly", clock)
+
+
+# ---------------------------------------------------------------- CLI
+
+def test_cli_exit_codes_and_every_loop_survives_errors(monkeypatch, capsys):
+    built = []
+    monkeypatch.setattr(sync, "_build", lambda: built.append(1) or ("acc", "store", PID, None))
+
+    results = iter([{"status": "ok"}, {"status": "error", "error": "boom"}])
+    monkeypatch.setattr(sync, "run_sync", lambda *a, **k: next(results))
+    assert sync.main(["--mode", "incremental"]) == 0
+    assert json.loads(capsys.readouterr().out.strip())["status"] == "ok"
+    assert sync.main(["--mode", "full"]) == 1
+
+    # --every: errors (results or exceptions) are logged and the loop keeps going
+    seq = iter([RuntimeError("db down"), {"status": "error", "error": "x"}, {"status": "ok"}])
+
+    def flaky(*a, **k):
+        item = next(seq)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    class Stop(Exception):
+        pass
+
+    sleeps = []
+
+    def fake_sleep(s):
+        sleeps.append(s)
+        if len(sleeps) == 3:
+            raise Stop()
+
+    monkeypatch.setattr(sync, "run_sync", flaky)
+    monkeypatch.setattr(sync.time, "sleep", fake_sleep)
+    capsys.readouterr()
+    with pytest.raises(Stop):
+        sync.main(["--mode", "incremental", "--every", "60"])
+    lines = [json.loads(l) for l in capsys.readouterr().out.strip().splitlines()]
+    assert [l["status"] for l in lines] == ["error", "error", "ok"]
+    assert sleeps == [60, 60, 60]
