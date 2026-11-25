@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Download } from "lucide-react";
 import { buildSheets } from "@/lib/exportSheets";
 import { formatDate, formatFileStamp } from "@/lib/dates";
+import { statusLabel, userName } from "@/lib/labels";
 
 const toTime = (v) => {
   const d = new Date(v);
@@ -20,8 +21,8 @@ function makeFormatter(userMap) {
       const timeRaw = item.updatedAt || item.createdAt;
       const time = timeRaw ? formatDate(timeRaw) : "";
       const createdBy = item.createdBy || "";
-      const name = userMap?.[createdBy] || createdBy;
-      const status = item.status || "";
+      const name = userName(createdBy, userMap);
+      const status = statusLabel(item.status);
       const text = item.text || "";
       return `${time ? `[${time}] ` : ""}${status ? `(${status}) ` : ""}${name ? `${name}: ` : ""}${text}`.trim();
     });
@@ -35,7 +36,7 @@ function makeFormatter(userMap) {
     const t = String(fieldType || "string").toLowerCase();
 
     if (t === "date" || t === "datetime") return formatDate(value);
-    if (t === "userid") return userMap?.[value] || String(value);
+    if (t === "userid") return userName(value, userMap);
     if (t === "boolean") return value ? "Yes" : "No";
     if (t === "number" || t === "int") return String(Number(value));
     if (t === "array[object]") return formatResponsesForExport(value);
@@ -49,7 +50,7 @@ const safeName = (s) => String(s || "view").replace(/[^A-Za-z0-9_-]+/g, "_");
  * Excel export of the current view: "Included", "Needs review" (if any) and "About".
  * data: the view response; meta: {view, q}.
  */
-const ExportButton = ({ data, fields, userMap, meta }) => {
+const ExportButton = ({ data, fields, userMap, meta, onToast }) => {
   const [busy, setBusy] = useState(false);
   const items = data?.items || [];
   const review = data?.review || [];
@@ -62,12 +63,12 @@ const ExportButton = ({ data, fields, userMap, meta }) => {
       // Loaded on demand: keeps ExcelJS out of the initial bundle.
       const { default: ExcelJS } = await import("exceljs");
       const formatCellForExport = makeFormatter(userMap);
-      const exportedAt = new Date().toISOString();
+      const exportedAt = new Date();
       const sheets = buildSheets(data, fields, { ...meta, exportedAt });
 
       const wb = new ExcelJS.Workbook();
       wb.creator = "CA Document Manager";
-      wb.created = new Date();
+      wb.created = exportedAt;
 
       for (const sheet of sheets) {
         const ws = wb.addWorksheet(sheet.name, { views: [{ state: "frozen", ySplit: 1 }] });
@@ -124,13 +125,22 @@ const ExportButton = ({ data, fields, userMap, meta }) => {
       a.click();
       a.remove();
       window.URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error("Excel export failed:", err);
+      onToast?.("Couldn't create the Excel file — please try again.", "error");
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <Button variant="secondary" className="shadow-sm gap-2" onClick={handleExport} disabled={!enabled || busy}>
+    <Button
+      variant="secondary"
+      className="shadow-sm gap-2"
+      onClick={handleExport}
+      disabled={!enabled || busy}
+      title={enabled ? "Download this view as an Excel workbook" : "Nothing to export in this view"}
+    >
       <Download className="h-4 w-4" />
       {busy ? "Exporting…" : "Export Excel"}
     </Button>

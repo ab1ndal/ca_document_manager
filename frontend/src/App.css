@@ -1,6 +1,8 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+/* Tailwind v4 entry. The v3 `@tailwind base/components/utilities` directives load no default
+   theme under v4, so spacing, colour, type-size, shadow and animation utilities were never
+   generated. `@plugin` loads the shadcn animation utilities (Select open/close). */
+@import "tailwindcss";
+@plugin "tailwindcss-animate";
 
 @theme inline {
   --radius-sm: calc(var(--radius) - 4px);

@@ -17,12 +17,12 @@ export default function Toaster({ toasts, onDismiss }) {
       {toasts.map((t) => (
         <div
           key={t.id}
-          role="status"
+          role={t.kind === "error" ? "alert" : "status"}
           className={cn("pointer-events-auto flex items-start gap-3 rounded-xl border px-4 py-3 text-sm shadow-lg", KIND[t.kind] || KIND.info)}
         >
           <p className="flex-1">{t.message}</p>
-          <button type="button" className="text-slate-400 hover:text-slate-600" onClick={() => onDismiss(t.id)} aria-label="Dismiss">
-            <X className="h-4 w-4" />
+          <button type="button" className="rounded-sm text-slate-500 hover:text-slate-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600" onClick={() => onDismiss(t.id)} aria-label="Dismiss message">
+            <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
       ))}

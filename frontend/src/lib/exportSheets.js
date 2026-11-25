@@ -1,4 +1,5 @@
 import { formatDateTime } from "./dates.js";
+import { matchedByLabel, reasonLabel, statusLabel } from "./labels.js";
 
 const EXTRA_COLUMNS = [
   { key: "matchedBy", header: "Matched by", type: "string" },
@@ -18,7 +19,15 @@ export function buildSheets(data, fields, meta = {}) {
 
   const stateCol = { key: "newState", header: "New/Updated", type: "string" };
   const stateLabel = (r) => (r.newState === "new" ? "New" : r.newState === "updated" ? "Updated" : "");
-  const toRow = (r) => ({ ...r, newState: stateLabel(r) });
+  // Raw enums become the same readable labels the table shows.
+  const toRow = (r) => ({
+    ...r,
+    newState: stateLabel(r),
+    status: statusLabel(r.status),
+    previousStatus: statusLabel(r.previousStatus),
+    matchedBy: matchedByLabel(r.matchedBy),
+    reason: reasonLabel(r.reason),
+  });
 
   const included = {
     name: "Included",
@@ -42,7 +51,7 @@ export function buildSheets(data, fields, meta = {}) {
   const about = [
     ["View", meta.view ?? data?.view ?? ""],
     ["Search", meta.q ?? ""],
-    ["Exported at", formatDateTime(meta.exportedAt ?? new Date().toISOString())],
+    ["Exported at", formatDateTime(meta.exportedAt ?? new Date())],
     ["Data generated at", formatDateTime(data?.generatedAt)],
     ["Sync running", sync.running ? "Yes" : "No"],
     ["Last incremental sync", formatDateTime(sync.lastIncrementalSuccessAt)],

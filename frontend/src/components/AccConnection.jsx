@@ -55,8 +55,8 @@ export default function AccConnection({ api, isAdmin, onStatus, onToast, refresh
 
   return (
     <div className="flex items-center gap-2">
-      <div className="flex items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-3 py-1.5 text-sm shadow-inner">
-        <span className={`h-2.5 w-2.5 rounded-full ${status === null ? "bg-slate-300" : connected ? "bg-emerald-500" : "bg-rose-500"}`} />
+      <div className="flex items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-3 py-1.5 text-sm" role="status">
+        <span className={`h-2.5 w-2.5 rounded-full ${status === null ? "bg-slate-300" : connected ? "bg-emerald-500" : "bg-rose-500"}`} aria-hidden="true" />
         <span className="max-w-[220px] truncate font-medium" title={label}>{label}</span>
       </div>
       {isAdmin ? (

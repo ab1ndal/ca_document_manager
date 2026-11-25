@@ -13,28 +13,26 @@ function LoginPage({ onLogin, loading, error }) {
             </div>
           </div>
           <div className="hidden items-center gap-3 text-sm font-medium text-sky-50/80 sm:flex">
-            <span className="h-2 w-2 rounded-full bg-emerald-300 animate-pulse" />
+            <span className="h-2 w-2 rounded-full bg-emerald-300" aria-hidden="true" />
             Secure Microsoft sign-in
           </div>
         </header>
 
-        <div className="grid gap-10 lg:grid-cols-2 lg:items-center">
-
+        <div className="mx-auto w-full max-w-md pt-6 sm:pt-16">
           <Card className="border-white/15 bg-white/10 text-white shadow-xl shadow-slate-900/30 backdrop-blur-lg">
             <CardContent className="space-y-6 p-8">
               <div>
-                <p className="text-sm uppercase tracking-[0.14em] text-sky-100/80">Microsoft Sign-in</p>
-                <h3 className="text-2xl font-semibold">Login to continue</h3>
+                <h2 className="text-2xl font-semibold">Sign in to continue</h2>
               </div>
 
               <div className="space-y-3">
-                <p className="text-xs text-sky-100/70">
+                <p className="text-sm text-sky-100/80">
                   Sign in with your work Microsoft account.
                 </p>
               </div>
 
               {error ? (
-                <div className="rounded-lg border border-rose-200/50 bg-rose-50/10 px-4 py-3 text-sm text-rose-50">
+                <div role="alert" className="rounded-lg border border-rose-200/50 bg-rose-50/10 px-4 py-3 text-sm text-rose-50">
                   {error}
                 </div>
               ) : null}

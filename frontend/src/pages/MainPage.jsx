@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
+import { Card, CardHeader, CardContent } from "@/components/ui/card";
 import { AlertTriangle, ChevronLeft, ChevronRight, CloudOff, Eye, RefreshCw, Settings } from "lucide-react";
 import FiltersPanel from "@/components/filters/FiltersPanel";
 import RFITable from "@/components/RFITable";
@@ -21,6 +21,7 @@ const DEFAULT_INCREMENT = "Custom Search";
 const CONFIG_TIMEOUT_MS = 8000;
 const CONFIG_CACHE_KEY = "cadm:config:increments";
 const TOAST_MS = 6000;
+const ERROR_TOAST_MS = 12000; // errors stay long enough to read and act on
 
 // ACC user ID -> display name (module scope so the reference is stable)
 const USER_MAP = {
@@ -86,8 +87,12 @@ function Banner({ tone = "amber", icon = AlertTriangle, children, action }) {
     rose: "border-rose-200 bg-rose-50 text-rose-900",
   };
   return (
-    <div className={`flex items-center gap-3 rounded-xl border px-4 py-2 text-sm ${tones[tone]}`}>
-      <Icon className="h-4 w-4 shrink-0" />
+    // Errors interrupt screen readers; warnings and status are announced politely.
+    <div
+      role={tone === "rose" ? "alert" : "status"}
+      className={`flex items-center gap-3 rounded-xl border px-4 py-2 text-sm ${tones[tone]}`}
+    >
+      <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
       <div className="flex-1">{children}</div>
       {action}
     </div>
@@ -96,7 +101,7 @@ function Banner({ tone = "amber", icon = AlertTriangle, children, action }) {
 
 function SkeletonTable() {
   return (
-    <div className="flex h-full flex-col gap-3 p-4" aria-busy="true">
+    <div className="flex h-full flex-col gap-3 p-4" aria-busy="true" aria-label="Loading RFIs">
       <div className="h-6 w-1/3 animate-pulse rounded bg-slate-100" />
       {Array.from({ length: 8 }).map((_, i) => (
         <div key={i} className="flex gap-3">
@@ -119,7 +124,7 @@ export default function MainPage({ api, onLogout, initialNotice }) {
     (message, kind = "info") => {
       const id = ++toastIdRef.current;
       setToasts((t) => [...t.filter((x) => x.message !== message), { id, message, kind }].slice(-4));
-      setTimeout(() => dismissToast(id), TOAST_MS);
+      setTimeout(() => dismissToast(id), kind === "error" ? ERROR_TOAST_MS : TOAST_MS);
     },
     [dismissToast]
   );
@@ -249,6 +254,13 @@ export default function MainPage({ api, onLogout, initialNotice }) {
   const offline = v.fromCache && !!v.error;
   const canDecide = isInc && !!data && !v.fromCache;
   const newCount = (counts.new ?? 0) + (counts.updated ?? 0);
+  const itemCount = counts.items ?? (data?.items || []).length;
+  const reviewCount = (data?.review || []).length;
+  const emptyMessage = !isInc
+    ? "No RFIs match this search. Try fewer words, or OR between alternatives."
+    : reviewCount
+      ? "No RFIs included yet. Check Needs review below."
+      : "No RFIs in this increment yet.";
   const errorText = describeLoadError(v.error, v.view || filters.increment);
   const showAccBanner = accConnected === false && !warnings.some((w) => /disconnected/i.test(w));
 
@@ -257,17 +269,15 @@ export default function MainPage({ api, onLogout, initialNotice }) {
       <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
         <div className="flex w-full flex-col gap-4 px-4 py-4 lg:px-6">
           <header className="flex items-center justify-between rounded-2xl border border-slate-200 bg-white/80 px-6 py-4 shadow-sm backdrop-blur">
-            <div className="flex items-center gap-3 leading-tight">
-              <h1 className="text-xl font-semibold tracking-tight">Table Configuration</h1>
-            </div>
-            <Button variant="outline" onClick={() => setShowConfig(false)}>
-              Back to Main
-            </Button>
+            <h1 className="text-xl font-semibold tracking-tight">CA Document Manager</h1>
+            {me?.name ? <span className="text-sm text-slate-500">{me.name}</span> : null}
           </header>
           <div className="h-[calc(100vh-8rem)] relative">
             <ConfigTab
               api={api}
               initialIncrement={filters.increment}
+              initialConfigs={allConfigs}
+              fieldCatalog={fieldCatalog}
               onSave={handleConfigSave}
               onCancel={() => setShowConfig(false)}
             />
@@ -284,9 +294,7 @@ export default function MainPage({ api, onLogout, initialNotice }) {
 
         {/* TOP RIBBON */}
         <header className="flex items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white/80 px-6 py-4 shadow-sm backdrop-blur">
-          <div className="flex items-center gap-3 leading-tight">
-            <h1 className="text-xl font-semibold tracking-tight">CA Document Manager</h1>
-          </div>
+          <h1 className="text-xl font-semibold tracking-tight">CA Document Manager</h1>
 
           <div className="flex flex-wrap items-center justify-end gap-3">
             <AccConnection
@@ -296,12 +304,12 @@ export default function MainPage({ api, onLogout, initialNotice }) {
               onToast={toast}
             />
             <Button variant="outline" onClick={() => setShowConfig(true)}>
-              <Settings className="mr-2 h-4 w-4" />
+              <Settings className="h-4 w-4" aria-hidden="true" />
               Configure Table
             </Button>
             {me?.name ? <span className="hidden text-sm text-slate-500 md:inline">{me.name}</span> : null}
             <Button variant="outline" onClick={onLogout} className="shadow-sm">
-              Logout
+              Sign out
             </Button>
           </div>
         </header>
@@ -319,17 +327,20 @@ export default function MainPage({ api, onLogout, initialNotice }) {
               <Button
                 variant="secondary"
                 size="icon"
-                className="rounded-full shadow-md"
+                className="rounded-full border border-slate-200 shadow-md"
                 onClick={() => setShowSidebar((prev) => !prev)}
+                aria-label={showSidebar ? "Hide filters" : "Show filters"}
+                aria-expanded={showSidebar}
+                title={showSidebar ? "Hide filters" : "Show filters"}
               >
-                {showSidebar ? <ChevronLeft /> : <ChevronRight />}
+                {showSidebar ? <ChevronLeft aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}
               </Button>
             </div>
 
             {showSidebar ? (
               <div className="flex h-full flex-col rounded-2xl border border-slate-200 bg-white shadow-sm">
                 <div className="border-b border-slate-100 px-4 py-3">
-                  <p className="text-sm font-semibold text-slate-700">Filters</p>
+                  <h2 className="text-sm font-semibold text-slate-700">Filters</h2>
                   <p className="text-xs text-slate-500">Refine RFI results</p>
                 </div>
                 <div className="flex-1 overflow-y-auto p-4">
@@ -378,19 +389,21 @@ export default function MainPage({ api, onLogout, initialNotice }) {
 
               <CardHeader className="flex flex-col gap-2 pb-3">
                 <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                  <div>
-                    <p className="text-xs uppercase tracking-[0.08em] text-slate-400">{shownView}</p>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <CardTitle className="text-xl">Included ({counts.items ?? (data?.items || []).length})</CardTitle>
-                      {counts.new ? <Badge className="border-sky-200 bg-sky-50 text-sky-700">{counts.new} new</Badge> : null}
-                      {counts.updated ? <Badge className="border-violet-200 bg-violet-50 text-violet-700">{counts.updated} updated</Badge> : null}
-                      {v.loading && v.slow ? (
-                        <span className="text-xs text-slate-500">Loading {v.view || filters.increment}…</span>
-                      ) : null}
-                      {v.fromCache && v.loading ? (
-                        <span className="text-xs text-slate-400">Saved copy from {formatDateTime(data?.generatedAt)}</span>
-                      ) : null}
-                    </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <h2 className="text-xl font-semibold leading-none tracking-tight">{shownView}</h2>
+                    {data ? (
+                      <span className="text-sm text-slate-600">
+                        {itemCount} {isInc ? "included" : itemCount === 1 ? "result" : "results"}
+                      </span>
+                    ) : null}
+                    {counts.new ? <Badge className="border-sky-200 bg-sky-50 text-sky-700">{counts.new} new</Badge> : null}
+                    {counts.updated ? <Badge className="border-violet-200 bg-violet-50 text-violet-700">{counts.updated} updated</Badge> : null}
+                    {v.loading && v.slow ? (
+                      <span className="text-xs text-slate-500" role="status">Loading {v.view || filters.increment}…</span>
+                    ) : null}
+                    {v.fromCache && v.loading && data?.generatedAt ? (
+                      <span className="text-xs text-slate-500">Saved copy from {formatDateTime(data.generatedAt)}</span>
+                    ) : null}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
@@ -401,16 +414,17 @@ export default function MainPage({ api, onLogout, initialNotice }) {
                       disabled={!newCount || v.fromCache}
                       title="Clear New/Updated flags up to this view's time"
                     >
-                      <Eye className="mr-1 h-4 w-4" /> Mark all seen
+                      <Eye className="h-4 w-4" aria-hidden="true" /> Mark all seen
                     </Button>
-                    <Button variant="outline" onClick={handleSearch} className="shadow-sm">
-                      <RefreshCw className={`mr-1 h-4 w-4 ${v.loading ? "animate-spin" : ""}`} /> Refresh
+                    <Button variant="outline" onClick={handleSearch} className="shadow-sm" title="Reload this view">
+                      <RefreshCw className={`h-4 w-4 ${v.loading ? "animate-spin motion-reduce:animate-none" : ""}`} aria-hidden="true" /> Refresh
                     </Button>
                     <ExportButton
                       data={data}
                       fields={tableFields}
                       userMap={USER_MAP}
                       meta={{ view: shownView, q: filters.searchText }}
+                      onToast={toast}
                     />
                   </div>
                 </div>
@@ -442,13 +456,14 @@ export default function MainPage({ api, onLogout, initialNotice }) {
                     canDecide={canDecide}
                     showDecision={isInc}
                     pending={v.pending}
+                    emptyMessage={emptyMessage}
                   />
                 ) : v.loading ? (
                   <SkeletonTable />
                 ) : (
-                  <div className="m-6 flex h-[calc(100%-3rem)] flex-col items-center justify-center gap-4 rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-6 py-10 text-center text-sm text-slate-500">
+                  <div className="m-6 flex h-[calc(100%-3rem)] flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-6 py-10 text-center">
                     <p className="text-base font-medium text-slate-700">RFIs will appear here</p>
-                    <p className="text-sm text-slate-500">Pick an increment or run a search.</p>
+                    <p className="text-sm text-slate-500">Pick an increment or run a search from Filters.</p>
                   </div>
                 )}
               </CardContent>
