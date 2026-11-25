@@ -2,9 +2,10 @@
 
 `run_sync(acc, store, project_id, mode)` runs one sync under the project's sync lock:
 
-- **incremental**: page the `updatedAt` window (watermark - 15 min) with count verification,
-  reconcile the candidate set (open + assigned to the connected ACC user), detail-fetch
-  candidates that dropped out (404 = deleted), and fetch details for open window rows plus
+- **incremental**: page the `updatedAt` window (watermark - 15 min) with count verification
+  and, concurrently, reconcile the candidate set (open + assigned to the connected ACC user),
+  detail-fetching candidates that dropped out (404 = deleted). Then fetch details for open
+  window rows whose stored detail is missing or older than the search row's `updatedAt`, plus
   open rows still missing a detail. The watermark advances only when the window verified.
 - **full**: page every RFI (`createdAt ASC`) with count verification, confirm missing ids by
   detail call (404 = deleted; quarantined when too many are missing), fetch details for every
@@ -12,6 +13,8 @@
 
 Every batch first heartbeats and checks fencing: the lock connection must be alive and the ACC
 connection generation (`acc.credentials_version()`) unchanged. Credentials are never modified.
+The RFI type map is re-read at most hourly (config `"rfi_types_at"`), always when missing.
+The result's `changed` = rows whose stored data changed (search + detail upserts) + deletions.
 
 CLI: `python -m backend.sync --mode incremental|full [--every SECONDS]`.
 """
@@ -21,12 +24,14 @@ import argparse
 import json
 import logging
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from backend.errors import AccAuthExpired, AccError
+from backend.rfi_columns import parse_ts
 from backend.store import OPEN_STATUSES, SYNC_KINDS, AccLike, Store, SyncLock
 
 logger = logging.getLogger(__name__)
@@ -41,6 +46,8 @@ QUARANTINE_MIN = 20
 QUARANTINE_FRACTION = 0.02
 MAX_ERROR_LEN = 500
 MAX_IDS_IN_WARNING = 50
+TYPES_MAX_AGE = timedelta(hours=1)
+FULL_SYNC_REQUIRED = "full_sync_required"
 
 
 class Fenced(Exception):
@@ -68,16 +75,18 @@ def _ids_text(ids) -> str:
 
 def _result(status: str, mode: str, counts=None, warnings=None, durations=None,
             error: str | None = None) -> dict:
-    return {"status": status, "mode": mode, "counts": dict(counts or {}),
+    counts = dict(counts or {})
+    return {"status": status, "mode": mode, "counts": counts,
             "warnings": list(warnings or []), "durations_ms": dict(durations or {}),
-            "error": error}
+            "error": error, "changed": int(counts.get("changed", 0))}
 
 
 class _Run:
     """State of one locked sync run."""
 
     def __init__(self, acc: AccLike, store: Store, project_id: str, kind: str, lock: SyncLock,
-                 max_attempts: int, executor: ThreadPoolExecutor):
+                 max_attempts: int, executor: ThreadPoolExecutor,
+                 now: Callable[[], datetime] = _utcnow):
         self.acc = acc
         self.store = store
         self.pid = project_id
@@ -85,13 +94,25 @@ class _Run:
         self.lock = lock
         self.max_attempts = max_attempts
         self.executor = executor
+        self.now = now
         self.gen: int | None = None
         self.counts: dict[str, int] = {"searched": 0, "upserted": 0, "details": 0,
-                                       "detail_failed": 0, "deleted": 0}
+                                       "detail_changed": 0, "detail_failed": 0, "deleted": 0}
         self.warnings: list[str] = []
         self.durations: dict[str, int] = {}
+        self._mu = threading.Lock()  # counts / durations / pre are shared by 2 search threads
+        # (has_detail, acc_updated_at) per open RFI as stored BEFORE this run upserted it
+        self.pre: dict[str, tuple[bool, datetime | None]] = {}
 
     # ------------------------------------------------------------ helpers
+
+    def add(self, key: str, n: int) -> None:
+        with self._mu:
+            self.counts[key] = self.counts.get(key, 0) + n
+
+    def changed(self) -> int:
+        return (self.counts.get("upserted", 0) + self.counts.get("detail_changed", 0)
+                + self.counts.get("deleted", 0))
 
     def warn(self, message: str) -> None:
         logger.warning("sync %s %s: %s", self.pid, self.kind, message)
@@ -107,13 +128,41 @@ class _Run:
             raise Fenced("ACC connection changed")
 
     def timed(self, name: str, started: float) -> None:
-        self.durations[name] = self.durations.get(name, 0) + int((time.monotonic() - started) * 1000)
+        ms = int((time.monotonic() - started) * 1000)
+        with self._mu:
+            self.durations[name] = self.durations.get(name, 0) + ms
+
+    def snapshot_pre(self, rows: list[dict]) -> None:
+        """Remember the stored detail state of open rows before this run first upserts them, so
+        the detail step can skip rows whose stored detail is already current. The first record
+        wins; each search thread records a page before upserting it, so a record never reflects
+        this run's own search upsert."""
+        for r in rows:
+            rid = r["id"]
+            if not _is_open(r):
+                continue
+            with self._mu:
+                if rid in self.pre:
+                    continue
+            stored = self.store.get_rfi(self.pid, rid)
+            state = ((stored.has_detail and stored.deleted_at is None, stored.acc_updated_at)
+                     if stored is not None else (False, None))
+            with self._mu:
+                self.pre.setdefault(rid, state)
+
+    def detail_current(self, row: dict) -> bool:
+        """The stored detail exists and has the same `updatedAt` as this search row."""
+        with self._mu:
+            has_detail, updated = self.pre.get(row["id"], (False, None))
+        return bool(has_detail) and updated is not None and updated == parse_ts(row.get("updatedAt"))
 
     # ------------------------------------------------------------ search
 
-    def page_all(self, flt: dict, sort_field: str) -> tuple[dict[str, dict], bool]:
+    def page_all(self, flt: dict, sort_field: str, snapshot: bool = False
+                 ) -> tuple[dict[str, dict], bool]:
         """One paging pass; each page is upserted as it arrives. Returns (rows by id, verified),
-        where verified means every page reported the same total and it equals the unique count."""
+        where verified means every page reported the same total and it equals the unique count.
+        `snapshot` records the pre-upsert detail state of open rows (see `snapshot_pre`)."""
         rows: dict[str, dict] = {}
         totals: set = set()
         offset = 0
@@ -128,9 +177,11 @@ class _Run:
             results = [r for r in (page.get("results") or []) if r.get("id")]
             total = (page.get("pagination") or {}).get("totalResults")
             totals.add(total)
-            self.counts["searched"] += len(results)
+            self.add("searched", len(results))
             if results:
-                self.counts["upserted"] += self.store.upsert_search_rows(self.pid, results)
+                if snapshot:
+                    self.snapshot_pre(results)
+                self.add("upserted", self.store.upsert_search_rows(self.pid, results))
             for r in results:
                 rows[r["id"]] = r
             offset += len(page.get("results") or [])
@@ -140,14 +191,16 @@ class _Run:
                     and len(rows) == int(next(iter(totals))))
         return rows, verified
 
-    def page_verified(self, flt: dict, sort_field: str, label: str) -> tuple[dict[str, dict], bool]:
+    def page_verified(self, flt: dict, sort_field: str, label: str, snapshot: bool = False
+                      ) -> tuple[dict[str, dict], bool]:
         """Page with count verification, retrying up to `max_attempts` passes. Returns the union
         of rows seen in every pass and whether any pass verified."""
         seen: dict[str, dict] = {}
         for attempt in range(1, self.max_attempts + 1):
-            rows, verified = self.page_all(flt, sort_field)
+            rows, verified = self.page_all(flt, sort_field, snapshot)
             seen.update(rows)
-            self.counts[f"{label}_attempts"] = attempt
+            with self._mu:
+                self.counts[f"{label}_attempts"] = attempt
             if verified:
                 return seen, True
             logger.info("sync %s %s: %s pass %d count mismatch", self.pid, self.kind, label,
@@ -186,17 +239,22 @@ class _Run:
                     logger.warning("sync %s: detail %s failed: %s", self.pid, rid, err)
                     failed.append(rid)
             if good:
-                self.store.upsert_detail_rows(self.pid, good)
-                self.counts["details"] += len(good)
+                self.add("detail_changed", self.store.upsert_detail_rows(self.pid, good))
+                self.add("details", len(good))
             if gone:
-                self.counts["deleted"] += self.store.mark_deleted(self.pid, gone)
+                self.add("deleted", self.store.mark_deleted(self.pid, gone))
         if failed:
-            self.counts["detail_failed"] += len(failed)
+            self.add("detail_failed", len(failed))
             self.warn(f"detail fetch failed for {len(failed)} RFI(s): {_ids_text(failed)}")
 
     # ------------------------------------------------------------ steps
 
     def snapshot_types(self) -> None:
+        """Re-read the RFI type map at most once per TYPES_MAX_AGE; always when missing."""
+        taken = parse_ts(self.store.get_config(self.pid, "rfi_types_at"))
+        have = self.store.get_config(self.pid, "rfi_types")
+        if have and taken is not None and self.now() - taken < TYPES_MAX_AGE:
+            return
         self.guard()
         try:
             types = self.acc.rfi_types()
@@ -205,34 +263,56 @@ class _Run:
             return
         if types:
             self.store.set_config(self.pid, "rfi_types", types)
+            self.store.set_config(self.pid, "rfi_types_at", self.now().isoformat())
             self.counts["rfi_types"] = len(types)
 
-    def incremental(self, watermark: datetime) -> bool:
+    def _window(self, watermark: datetime) -> tuple[dict[str, dict], bool]:
         t = time.monotonic()
         window, verified = self.page_verified(
-            {"updatedAt": closed_range(watermark - WINDOW_OVERLAP)}, "updatedAt", "window")
-        self.counts["window"] = len(window)
+            {"updatedAt": closed_range(watermark - WINDOW_OVERLAP)}, "updatedAt", "window",
+            snapshot=True)
+        self.add("window", len(window))
         self.timed("window", t)
+        return window, verified
 
+    def _reconcile(self, user_id: str) -> set[str]:
         t = time.monotonic()
+        current, _ = self.page_all(
+            {"status": list(OPEN_STATUSES), "assignedTo": [user_id]}, "createdAt", snapshot=True)
+        self.add("candidates", len(current))
+        # stored candidates ACC no longer lists: closed, reassigned or deleted without
+        # (or ahead of) an updatedAt the window could see. A detail call decides.
+        reconciled = self.store.candidate_ids(self.pid, user_id) - set(current)
+        self.add("candidates_dropped", len(reconciled))
+        self.fetch_details(reconciled)
+        self.timed("reconcile", t)
+        return reconciled
+
+    def incremental(self, watermark: datetime) -> bool:
         ident = self.store.get_acc_identity() or {}
         user_id = ident.get("user_id")
         reconciled: set[str] = set()
         if user_id:
-            current, _ = self.page_all(
-                {"status": list(OPEN_STATUSES), "assignedTo": [user_id]}, "createdAt")
-            self.counts["candidates"] = len(current)
-            # stored candidates ACC no longer lists: closed, reassigned or deleted without
-            # (or ahead of) an updatedAt the window could see. A detail call decides.
-            reconciled = self.store.candidate_ids(self.pid, user_id) - set(current)
-            self.counts["candidates_dropped"] = len(reconciled)
-            self.fetch_details(reconciled)
+            # Pre-run detail state of the stored candidates in one query; the searches then
+            # look up (one by one) only open rows outside this set.
+            for rfi in self.store.open_candidates(self.pid, user_id):
+                rid = rfi.data.get("id")
+                if rid:
+                    self.pre[rid] = (rfi.has_detail, rfi.acc_updated_at)
+            # the window and the candidate search run concurrently (guard() before every page)
+            with ThreadPoolExecutor(2, thread_name_prefix="acc-search") as pool:
+                win_f = pool.submit(self._window, watermark)
+                rec_f = pool.submit(self._reconcile, user_id)
+                window, verified = win_f.result()
+                reconciled = rec_f.result()
         else:
             self.warn("no ACC identity; candidate reconciliation skipped")
-        self.timed("reconcile", t)
+            window, verified = self._window(watermark)
 
         t = time.monotonic()
-        wanted = {rid for rid, row in window.items() if _is_open(row)}
+        current = {rid for rid, row in window.items() if _is_open(row) and self.detail_current(row)}
+        self.counts["details_current"] = len(current)
+        wanted = {rid for rid, row in window.items() if _is_open(row)} - current
         wanted |= set(self.store.open_without_detail(self.pid))
         self.fetch_details(wanted - reconciled)
         self.timed("details", t)
@@ -258,6 +338,8 @@ class _Run:
             checked = missing
         self.timed("reconcile", t)
 
+        # The full sync is the safety net: it re-fetches the detail of every open row, even
+        # when updatedAt is unchanged (the incremental skips those).
         t = time.monotonic()
         wanted = {rid for rid, row in seen.items() if _is_open(row)}
         wanted |= set(self.store.open_without_detail(self.pid))
@@ -278,13 +360,17 @@ def _effective_kind(store: Store, project_id: str, mode: str) -> tuple[str, date
 
 
 def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: SyncLock,
-                now: Callable[[], datetime], max_attempts: int) -> dict:
+                now: Callable[[], datetime], max_attempts: int,
+                allow_full_fallback: bool = True) -> dict:
     kind, watermark = _effective_kind(store, project_id, mode)
+    if kind != mode and not allow_full_fallback:
+        logger.info("sync %s incremental skipped: no successful full sync yet", project_id)
+        return _result("skipped", mode, error=FULL_SYNC_REQUIRED)
     run_start = now()
     t0 = time.monotonic()
     store.start_sync(project_id, kind)
     executor = ThreadPoolExecutor(DETAIL_WORKERS, thread_name_prefix="acc-detail")
-    run = _Run(acc, store, project_id, kind, lock, max_attempts, executor)
+    run = _Run(acc, store, project_id, kind, lock, max_attempts, executor, now)
     error: str | None = None
     verified = False
     try:
@@ -304,6 +390,7 @@ def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: Sy
     finally:
         executor.shutdown(wait=True, cancel_futures=True)
 
+    run.counts["changed"] = run.changed()
     status = "error" if error else ("warning" if run.warnings else "ok")
     new_watermark = run_start if (verified and not error) else None
     run.durations["total"] = int((time.monotonic() - t0) * 1000)
@@ -317,22 +404,26 @@ def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: Sy
 
 def run_sync(acc: AccLike, store: Store, project_id: str, mode: str, *,
              lock: SyncLock | None = None, now: Callable[[], datetime] | None = None,
-             max_attempts: int = 3) -> dict:
+             max_attempts: int = 3, allow_full_fallback: bool = True) -> dict:
     """Run one sync. Returns `{"status": "ok"|"warning"|"error"|"skipped", "mode", "counts",
-    "warnings", "durations_ms", "error"}`. `mode` "incremental" runs a full sync when no full
-    sync has succeeded yet; the result's `mode` is the kind actually run."""
+    "warnings", "durations_ms", "error", "changed"}`. `mode` "incremental" runs a full sync
+    when no full sync has succeeded yet; the result's `mode` is the kind actually run. With
+    `allow_full_fallback=False` it returns `"skipped"` with error `"full_sync_required"`
+    instead (the on-open refresh never runs a full sync)."""
     if mode not in SYNC_KINDS:
         raise ValueError(f"invalid sync mode {mode!r}")
     if max_attempts < 1:
         raise ValueError("max_attempts must be >= 1")
     clock = now or _utcnow
     if lock is not None:
-        return _run_locked(acc, store, project_id, mode, lock, clock, max_attempts)
+        return _run_locked(acc, store, project_id, mode, lock, clock, max_attempts,
+                           allow_full_fallback)
     with store.try_sync_lock(project_id) as held:
         if held is None:
             logger.info("sync %s %s skipped: another sync holds the lock", project_id, mode)
             return _result("skipped", mode)
-        return _run_locked(acc, store, project_id, mode, held, clock, max_attempts)
+        return _run_locked(acc, store, project_id, mode, held, clock, max_attempts,
+                           allow_full_fallback)
 
 
 # ====================================================================== CLI

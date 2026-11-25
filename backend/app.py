@@ -1,8 +1,14 @@
 """FastAPI (ASGI) application: Entra-authenticated API over the Postgres store.
 
 Views read Postgres only. ACC is touched by: the OAuth connect flow, the zip download, and the
-sync job, which runs (one at a time, under the advisory sync lock) from `POST /api/sync` and
-after an ACC (re)connect to a different account (full sync).
+sync job, which runs (one at a time, under the advisory sync lock) from
+
+- `POST /api/views/refresh` - an incremental delta fired by the UI after showing DB data
+  ("show, then refresh"), capped at 12 s wall time, never raises;
+- the in-process `Scheduler` - an incremental every `SYNC_EVERY_SECONDS` (default 600, 0
+  disables) and a full sync when the last full success is older than `FULL_SYNC_EVERY_SECONDS`
+  (default 86400);
+- `POST /api/sync` and an ACC (re)connect to a different account (full sync).
 
 Routes are plain `def` (run in the threadpool). Request-path DB access fails fast (3 s pool
 checkout, 5 s statement timeout) and maps to 503 `{"error": "db_unavailable"}`.
@@ -18,7 +24,7 @@ import threading
 import time
 import zipfile
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal
 from urllib.parse import urlencode
 
@@ -45,6 +51,7 @@ from backend.errors import (
 from backend.fields import load_field_list
 from backend.pg_store import PostgresStore
 from backend.settings import Settings
+from backend.store import RUNNING_HEARTBEAT_SECONDS, SYNC_KINDS
 from backend.sync import run_sync
 from backend.views import ViewService
 
@@ -61,6 +68,11 @@ MIGRATE_ATTEMPTS = 3
 MIGRATE_DELAYS = (2, 4, 8)  # sleep after failed attempt i (the last one is not slept)
 MIGRATE_RETRY_SECONDS = 30.0  # later background re-attempts while the schema is not ready
 
+REFRESH_MAX_WAIT = 12.0
+REFRESH_DEBOUNCE_SECONDS = 20.0
+REFRESH_POLL_SECONDS = 0.5
+DEFAULT_SYNC_EVERY = 600
+DEFAULT_FULL_SYNC_EVERY = 86400
 RECONNECT_SYNC_ATTEMPTS = 30
 RECONNECT_SYNC_DELAY = 2.0
 
@@ -69,6 +81,21 @@ _DB_ERRORS = (ServiceUnavailable, psycopg.OperationalError, psycopg_pool.PoolTim
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
+
+
+def _iso(dt: datetime | None) -> str | None:
+    return dt.isoformat() if dt is not None else None
+
+
+def _env_seconds(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(0, int(float(raw)))
+    except ValueError:
+        logger.warning("ignoring invalid %s=%r; using %s", name, raw, default)
+        return default
 
 
 # ====================================================================== sync coordination
@@ -84,23 +111,30 @@ class SyncJob:
 
 
 class RefreshCoordinator:
-    """One per process. Runs syncs under the store's sync lock on daemon threads."""
+    """One per process. Runs syncs under the store's sync lock on daemon threads, lets callers
+    join a running one, and serves the near-real-time `/api/views/refresh`."""
 
     def __init__(self, store, client, project_id: str, *,
                  now: Callable[[], datetime] | None = None,
-                 sleep: Callable[[float], None] = time.sleep):
+                 sleep: Callable[[float], None] = time.sleep,
+                 monotonic: Callable[[], float] = time.monotonic,
+                 debounce_seconds: float = REFRESH_DEBOUNCE_SECONDS,
+                 poll_seconds: float = REFRESH_POLL_SECONDS):
         self.store = store
         self.client = client
         self.pid = project_id
         self.now = now or _utcnow
         self.sleep = sleep
+        self.monotonic = monotonic
+        self.debounce = timedelta(seconds=debounce_seconds)
+        self.poll_seconds = poll_seconds
         self._mu = threading.Lock()
         self._job: SyncJob | None = None
         self.last_job: SyncJob | None = None  # most recently launched (diagnostics / tests)
 
     # ------------------------------------------------------------ running syncs
 
-    def _launch(self, mode: str) -> SyncJob | None:
+    def _launch(self, mode: str, allow_full_fallback: bool) -> SyncJob | None:
         """Caller holds `_mu`. Takes the sync lock here and hands it to a daemon thread, which
         releases it in `finally`. None when another process holds the lock."""
         cm = self.store.try_sync_lock(self.pid)
@@ -113,7 +147,7 @@ class RefreshCoordinator:
         def work():
             try:
                 job.result = run_sync(self.client, self.store, self.pid, mode, lock=lock,
-                                      now=self.now)
+                                      now=self.now, allow_full_fallback=allow_full_fallback)
             except BaseException as e:  # noqa: BLE001 - e.g. DB down in start/finish_sync
                 logger.exception("sync %s crashed", mode)
                 job.result = {"status": "error", "mode": mode, "changed": 0,
@@ -133,13 +167,21 @@ class RefreshCoordinator:
         job.thread.start()
         return job
 
-    def start(self, mode: str) -> SyncJob | None:
+    def start(self, mode: str, *, allow_full_fallback: bool = True) -> SyncJob | None:
         """Start a sync in the background. None when one is already running (here or in
         another process)."""
         with self._mu:
             if self._job is not None:
                 return None
-            return self._launch(mode)
+            return self._launch(mode, allow_full_fallback)
+
+    def run(self, mode: str, *, allow_full_fallback: bool = True) -> dict | None:
+        """Start a sync and wait for it. None when skipped because one is already running."""
+        job = self.start(mode, allow_full_fallback=allow_full_fallback)
+        if job is None:
+            return None
+        job.done.wait()
+        return job.result
 
     def start_soon(self, mode: str, *, attempts: int = RECONNECT_SYNC_ATTEMPTS,
                    delay: float = RECONNECT_SYNC_DELAY) -> SyncJob | None:
@@ -162,6 +204,93 @@ class RefreshCoordinator:
         threading.Thread(target=retry, daemon=True, name=f"sync-{mode}-retry").start()
         return None
 
+    # ------------------------------------------------------------ refresh
+
+    def refresh(self, max_wait: float = REFRESH_MAX_WAIT) -> dict:
+        """`{"done": bool, "changed": int, "syncedAt": iso|null[, "error": str]}`. Runs (or
+        joins, or waits for another process's) incremental delta; never a full sync. Returns
+        within `max_wait` seconds of wall time and never raises."""
+        box: dict[str, dict] = {}
+        finished = threading.Event()
+
+        def body():
+            try:
+                box["r"] = self._refresh(max_wait)
+            except Exception as e:  # noqa: BLE001 - never raises to the route
+                logger.warning("refresh failed: %s", e)
+                box["r"] = {"done": True, "changed": 0, "syncedAt": None,
+                            "error": _error_text(e)}
+            finally:
+                finished.set()
+
+        threading.Thread(target=body, daemon=True, name="refresh").start()
+        if not finished.wait(max_wait):
+            return {"done": False, "changed": 0, "syncedAt": None}
+        return box["r"]
+
+    def _refresh(self, max_wait: float) -> dict:
+        deadline = self.monotonic() + max_wait
+        with self._mu:
+            job = self._job
+            if job is None:
+                cached = self._debounced()
+                if cached is not None:
+                    return cached
+                job = self._launch("incremental", allow_full_fallback=False)
+        if job is None:  # another process holds the lock
+            return self._poll(deadline)
+        if not job.done.wait(max(0.0, deadline - self.monotonic())):
+            return {"done": False, "changed": 0, "syncedAt": self._synced_at()}
+        return self._from_result(job.result or {})
+
+    def _debounced(self) -> dict | None:
+        st = self.store.get_sync_state(self.pid, "incremental")
+        if not st or st.get("last_started_at") is None or st.get("status") == "running":
+            return None
+        if self.now() - st["last_started_at"] >= self.debounce:
+            return None
+        return self._from_state(st)
+
+    def _running(self, st: dict | None) -> bool:
+        if not st or st.get("status") != "running":
+            return False
+        beat = st.get("heartbeat_at") or st.get("last_started_at")
+        return beat is not None and self.now() - beat <= timedelta(seconds=RUNNING_HEARTBEAT_SECONDS)
+
+    def _poll(self, deadline: float) -> dict:
+        while True:
+            states = [self.store.get_sync_state(self.pid, k) for k in SYNC_KINDS]
+            if not any(self._running(st) for st in states):
+                done = [st for st in states if st and st.get("last_finished_at")]
+                if not done:
+                    return {"done": True, "changed": 0, "syncedAt": None}
+                return self._from_state(max(done, key=lambda st: st["last_finished_at"]))
+            left = deadline - self.monotonic()
+            if left <= 0:
+                return {"done": False, "changed": 0, "syncedAt": self._synced_at()}
+            self.sleep(min(self.poll_seconds, left))
+
+    def _synced_at(self) -> str | None:
+        try:
+            st = self.store.get_sync_state(self.pid, "incremental") or {}
+        except Exception:  # noqa: BLE001
+            return None
+        return _iso(st.get("last_success_at"))
+
+    def _from_state(self, st: dict) -> dict:
+        out = {"done": True, "changed": int((st.get("counts") or {}).get("changed") or 0),
+               "syncedAt": self._synced_at()}
+        if st.get("status") == "error":
+            out["error"] = st.get("error") or "sync_failed"
+        return out
+
+    def _from_result(self, res: dict) -> dict:
+        out = {"done": True, "changed": int(res.get("changed") or 0),
+               "syncedAt": self._synced_at()}
+        if res.get("status") == "error" or res.get("error"):
+            out["error"] = res.get("error") or "sync_failed"
+        return out
+
 
 def _error_text(e: BaseException) -> str:
     if isinstance(e, _DB_ERRORS):
@@ -169,6 +298,61 @@ def _error_text(e: BaseException) -> str:
     if isinstance(e, AccAuthExpired):
         return "acc_disconnected"
     return (str(e) or type(e).__name__)[:200]
+
+
+class Scheduler:
+    """Fixed-interval sync thread: every `every` seconds run an incremental, or a full sync
+    when the last full success is older than `full_every` (or missing). Skips a tick while a
+    sync is running anywhere (lock). Errors are logged; the loop never exits on its own."""
+
+    def __init__(self, coordinator: RefreshCoordinator, store, project_id: str, *,
+                 every: int, full_every: int, now: Callable[[], datetime] | None = None,
+                 wait: Callable[[float], bool] | None = None,
+                 on_tick: Callable[[], None] | None = None):
+        self.coord = coordinator
+        self.store = store
+        self.pid = project_id
+        self.every = every
+        self.full_every = full_every
+        self.now = now or _utcnow
+        self._stop = threading.Event()
+        self._wait = wait or self._stop.wait
+        self._on_tick = on_tick
+        self.thread: threading.Thread | None = None
+
+    def full_due(self) -> bool:
+        st = self.store.get_sync_state(self.pid, "full") or {}
+        last = st.get("last_success_at")
+        return last is None or self.now() - last >= timedelta(seconds=self.full_every)
+
+    def tick(self) -> dict | None:
+        try:
+            if self._on_tick is not None:
+                self._on_tick()
+            mode = "full" if self.full_due() else "incremental"
+            result = self.coord.run(mode)
+            if result is None:
+                logger.info("scheduled %s sync skipped: a sync is already running", mode)
+            else:
+                logger.info("scheduled %s sync: %s, changed=%s", result.get("mode"),
+                            result.get("status"), result.get("changed"))
+            return result
+        except Exception:  # noqa: BLE001 - never kills the loop
+            logger.exception("scheduled sync tick failed")
+            return None
+
+    def run(self) -> None:
+        while not self._wait(self.every):
+            self.tick()
+
+    def start(self) -> None:
+        self.thread = threading.Thread(target=self.run, daemon=True, name="sync-scheduler")
+        self.thread.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop.set()
+        if self.thread is not None:
+            self.thread.join(timeout)
 
 
 # ====================================================================== database state
@@ -287,15 +471,22 @@ def _wire(app: FastAPI, store, sync_store, client, now) -> None:
 
 
 def create_app(settings: Settings | None = None, store=None, client=None, validator=None, *,
-               sync_store=None,
+               sync_store=None, sync_every: int | None = None,
+               full_sync_every: int | None = None,
                now: Callable[[], datetime] | None = None,
                sleep: Callable[[float], None] = time.sleep,
                migrate_retry_seconds: float = MIGRATE_RETRY_SECONDS) -> FastAPI:
     """Build the app. With `store=None` the lifespan builds the Postgres pool, migrates (3
-    attempts; starts anyway on failure) and closes the pool on shutdown."""
+    attempts; starts anyway on failure) and closes the pool on shutdown. `sync_every` /
+    `full_sync_every` default to env `SYNC_EVERY_SECONDS` (600; 0 disables the scheduler) /
+    `FULL_SYNC_EVERY_SECONDS` (86400)."""
     settings = settings or Settings.from_env()
     if validator is None and settings.auth_mode == "entra":
         validator = TokenValidator(settings.entra_tenant_id, settings.entra_api_audience)
+    every = _env_seconds("SYNC_EVERY_SECONDS", DEFAULT_SYNC_EVERY) if sync_every is None \
+        else max(0, int(sync_every))
+    full_every = (_env_seconds("FULL_SYNC_EVERY_SECONDS", DEFAULT_FULL_SYNC_EVERY)
+                  if full_sync_every is None else max(1, int(full_sync_every)))
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -308,9 +499,18 @@ def create_app(settings: Settings | None = None, store=None, client=None, valida
             request_store = PostgresStore(pool, checkout_timeout=REQUEST_CHECKOUT_TIMEOUT,
                                           statement_timeout_ms=REQUEST_STATEMENT_TIMEOUT_MS)
             _wire(app, request_store, PostgresStore(pool), client, now)
+        scheduler = None
+        if every > 0:
+            scheduler = Scheduler(app.state.sync, app.state.sync_store, settings.project_id,
+                                  every=every, full_every=full_every, now=app.state.sync.now,
+                                  on_tick=app.state.db.ensure)
+            scheduler.start()
+        app.state.scheduler = scheduler
         try:
             yield
         finally:
+            if scheduler is not None:
+                scheduler.stop()
             if pool is not None:
                 pool.close()
 
@@ -318,6 +518,7 @@ def create_app(settings: Settings | None = None, store=None, client=None, valida
     app.state.settings = settings
     app.state.validator = validator
     app.state.store = None
+    app.state.scheduler = None
     app.state.db = DbState(None)
     if store is not None:
         _wire(app, store, sync_store if sync_store is not None else store, client, now)
@@ -427,6 +628,10 @@ def _add_routes(app: FastAPI) -> None:
         return {"connected": False}
 
     # ------------------------------------------------------------ views
+
+    @app.post("/api/views/refresh")
+    def views_refresh(request: Request, user: User = Depends(require_user)):
+        return request.app.state.sync.refresh(REFRESH_MAX_WAIT)
 
     @app.get("/api/views/{view}")
     def get_view(request: Request, view: str, q: str = "", fields: str | None = None,

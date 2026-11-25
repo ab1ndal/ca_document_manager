@@ -1,4 +1,4 @@
-"""Task 8 (FastAPI app).
+"""Task 8 (FastAPI app) and Task 8b (refresh coordinator, scheduler).
 
 FakeAcc-based client + InMemoryStore + TestClient; never live ACC. The Postgres variant of
 `test_view_statement_timeout_returns_503_fast` runs only with PG_TEST_DB.
@@ -10,6 +10,7 @@ import re
 import threading
 import time
 import zipfile
+from datetime import timedelta
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
@@ -19,10 +20,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend import app as app_mod
-from backend.app import create_app
+from backend.app import RefreshCoordinator, Scheduler, create_app
 from backend.auth import User
 from backend.errors import AccAuthExpired, AccError, AuthRequired, ServiceUnavailable
 from backend.settings import Settings
+from backend.sync import run_sync
 from tests import fixtures as fx
 from tests.fakes import FakeAcc, InMemoryStore
 
@@ -84,10 +86,27 @@ def make(clock, *, store=None, rfis=None, connect=True, client_cls=FakeClient, *
     if rfis:
         store.upsert_detail_rows(P, rfis)
     client = client_cls(store, rfis, now=clock)
+    kw.setdefault("sync_every", 0)
     app = create_app(settings=SETTINGS, store=store, client=client, validator=FakeValidator(),
                      now=clock, **kw)
     return SimpleNamespace(app=app, store=store, acc=client, http=TestClient(app),
                            coord=app.state.sync)
+
+
+def full_sync(env, clock):
+    res = run_sync(env.acc, env.store, P, "full", now=clock)
+    assert res["status"] == "ok", res
+    env.acc.calls.clear()
+    return res
+
+
+def window_passes(acc):
+    return [a for n, a in acc.calls if n == "search_rfis"
+            and "updatedAt" in (a.get("filter") or {}) and a.get("offset", 0) == 0]
+
+
+def all_searches(acc):
+    return [a for n, a in acc.calls if n == "search_rfis"]
 
 
 @pytest.fixture
@@ -106,6 +125,7 @@ PROTECTED = [
     ("POST", "/api/views/INC%203/decisions",
      {"rfiId": "x", "decision": "accepted", "expectedVersion": None, "signature": "s"}),
     ("POST", "/api/views/INC%203/seen", {"cutoff": "2026-11-25T12:00:00+00:00"}),
+    ("POST", "/api/views/refresh", None),
     ("POST", "/api/sync", None),
     ("GET", "/api/rfis/attributes", None),
     ("GET", "/api/config/increments", None),
@@ -475,7 +495,8 @@ def test_lifespan_starts_when_migrate_fails(monkeypatch, clock):
     monkeypatch.setattr(app_mod.db, "make_pool", lambda settings, **kw: pool)
     monkeypatch.setattr(app_mod.db, "migrate", migrate)
     monkeypatch.setattr(app_mod, "PostgresStore", make_store)
-    app = create_app(settings=SETTINGS, validator=FakeValidator(), sleep=sleeps.append, migrate_retry_seconds=0)
+    app = create_app(settings=SETTINGS, validator=FakeValidator(), sync_every=0,
+                     sleep=sleeps.append, migrate_retry_seconds=0)
     try:
         with TestClient(app) as c:
             assert pool.opened and len(migrations) == 3 and sleeps == [2, 4]
@@ -548,7 +569,7 @@ def test_view_statement_timeout_returns_503_fast(clock, backend, request):
     store.replace_connection("at", "rt", 3600, fx.NYA_USER_ID, "NYA")
     client = FakeClient(store, now=clock)
     app = create_app(settings=SETTINGS, store=store, client=client, validator=FakeValidator(),
-                     now=clock)
+                     sync_every=0, now=clock)
     http = TestClient(app)
     t0 = time.monotonic()
     r = http.get("/api/views/INC%203", headers=AUTH)  # statement timeout
@@ -564,3 +585,211 @@ def test_view_statement_timeout_returns_503_fast(clock, backend, request):
     finally:
         for conn in held:
             pool.putconn(conn)
+
+
+# ====================================================================== Task 8b: refresh
+
+def test_refresh_debounced(env, clock):
+    full_sync(env, clock)
+    clock.advance(minutes=5)
+    r = env.http.post("/api/views/refresh", headers=AUTH)
+    assert r.status_code == 200
+    first = r.json()
+    assert first["done"] is True and first["changed"] == 0 and first["syncedAt"]
+    assert len(window_passes(env.acc)) == 1
+
+    clock.advance(seconds=5)
+    env.acc.edit(fx.RFI_05887["id"], title="NC3 - ALL - MC13x31.8 edited")
+    calls = len(env.acc.calls)
+    again = env.http.post("/api/views/refresh", headers=ADMIN_AUTH).json()
+    assert again == first  # within 20 s of the last start: no ACC calls
+    assert len(env.acc.calls) == calls
+
+    clock.advance(seconds=20)
+    third = env.http.post("/api/views/refresh", headers=AUTH).json()
+    assert len(window_passes(env.acc)) == 2
+    assert third["done"] is True and third["changed"] >= 1
+    assert env.store.get_rfi(P, fx.RFI_05887["id"]).data["title"].endswith("edited")
+
+
+def test_refresh_joins_running_sync(clock):
+    env = make(clock, client_cls=BlockingClient)
+    env.acc.block = False
+    full_sync(env, clock)
+    env.acc.block = True
+    clock.advance(minutes=5)
+    env.acc.edit(fx.RFI_05891["id"], title="INC 3 - Seq 34 - changed")
+
+    results = [None, None]
+
+    def call(i):
+        results[i] = env.coord.refresh(max_wait=10)
+
+    t1 = threading.Thread(target=call, args=(0,))
+    t1.start()
+    assert env.acc.entered.wait(5)
+    t2 = threading.Thread(target=call, args=(1,))
+    t2.start()
+    time.sleep(0.2)  # t2 is now waiting on the running job
+    env.acc.release.set()
+    t1.join(10)
+    t2.join(10)
+    assert results[0] == results[1]
+    assert results[0]["done"] is True and results[0]["changed"] >= 1
+    assert len(window_passes(env.acc)) == 1  # one sync served both
+
+
+def test_refresh_other_process_polls_state(clock):
+    store = InMemoryStore(now=clock)
+    store.replace_connection("at", "rt", 3600, fx.NYA_USER_ID, "NYA")
+    acc = FakeAcc(types=fx.RFI_TYPES, now=clock)
+    fake_t = [0.0]
+    sleeps: list[float] = []
+
+    def sleep(s):
+        sleeps.append(s)
+        fake_t[0] += s
+        if finish_after is not None and len(sleeps) == finish_after:
+            store.finish_sync(P, "incremental", "ok", {"changed": 4}, [], None, clock())
+
+    coord = RefreshCoordinator(store, acc, P, now=clock, sleep=sleep,
+                               monotonic=lambda: fake_t[0])
+    with store.try_sync_lock(P):  # "another process" holds the lock and is running
+        store.start_sync(P, "incremental")
+        finish_after = 2
+        res = coord.refresh(max_wait=12)
+        assert res["done"] is True and res["changed"] == 4
+        assert res["syncedAt"] == clock().isoformat()
+        assert sleeps == [0.5, 0.5]
+
+        # never finishes -> gives up at max_wait with done=False
+        store.start_sync(P, "incremental")
+        finish_after, sleeps[:] = None, []
+        res = coord.refresh(max_wait=2)
+        assert res["done"] is False and res["changed"] == 0
+        assert sum(sleeps) == pytest.approx(2.0)
+    assert acc.calls == []
+
+
+def test_refresh_never_raises(env, clock):
+    full_sync(env, clock)
+    clock.advance(minutes=5)
+    env.acc.fail_with = AccError(500, "acc down")
+    res = env.http.post("/api/views/refresh", headers=AUTH)
+    assert res.status_code == 200
+    body = res.json()
+    assert body["done"] is True and body["changed"] == 0 and "acc down" in body["error"]
+
+    clock.advance(minutes=1)
+    env.acc.fail_with = AccAuthExpired()
+    body = env.http.post("/api/views/refresh", headers=AUTH).json()
+    assert body["done"] is True and body["error"] == "acc_disconnected"
+
+    clock.advance(minutes=1)
+    broken = FlakyStore(now=clock)
+    coord = RefreshCoordinator(broken, env.acc, P, now=clock)
+    broken.get_sync_state = lambda *a: (_ for _ in ()).throw(psycopg.OperationalError("x"))
+    res = coord.refresh(max_wait=1)
+    assert res["done"] is True and res["changed"] == 0 and res["error"] == "db_unavailable"
+
+
+def test_refresh_capped_wall_time(clock):
+    env = make(clock, client_cls=BlockingClient)
+    env.acc.block = False
+    full_sync(env, clock)
+    env.acc.block = True
+    clock.advance(minutes=5)
+    t0 = time.monotonic()
+    res = env.coord.refresh(max_wait=0.3)
+    assert time.monotonic() - t0 < 2
+    assert res["done"] is False and res["changed"] == 0
+    env.acc.release.set()
+    assert env.coord.last_job.done.wait(5)
+
+
+def test_refresh_never_runs_full(env, clock):
+    # no successful full sync yet: the refresh does not fall back to a full sync
+    res = env.http.post("/api/views/refresh", headers=AUTH).json()
+    assert res["done"] is True and res["changed"] == 0 and res["error"] == "full_sync_required"
+    assert all_searches(env.acc) == []
+    assert env.store.get_sync_state(P, "full") is None
+
+    # last full is old: the refresh still runs only an incremental delta
+    full_sync(env, clock)
+    full_started = env.store.get_sync_state(P, "full")["last_started_at"]
+    clock.advance(hours=30)
+    res = env.http.post("/api/views/refresh", headers=AUTH).json()
+    assert res["done"] is True and "error" not in res
+    assert env.store.get_sync_state(P, "full")["last_started_at"] == full_started
+    assert env.store.get_sync_state(P, "incremental")["last_started_at"] == clock()
+    assert env.coord.last_job.result["mode"] == "incremental"
+
+
+# ====================================================================== Task 8b: scheduler
+
+def test_scheduler_disabled_with_zero(clock, monkeypatch):
+    env = make(clock, sync_every=0)
+    with TestClient(env.app):
+        assert env.app.state.scheduler is None
+    assert env.acc.calls == []
+
+    monkeypatch.setenv("SYNC_EVERY_SECONDS", "0")
+    env = make(clock, sync_every=None)
+    with TestClient(env.app):
+        assert env.app.state.scheduler is None
+
+    monkeypatch.delenv("SYNC_EVERY_SECONDS")
+    monkeypatch.delenv("FULL_SYNC_EVERY_SECONDS", raising=False)
+    env = make(clock, sync_every=None)
+    with TestClient(env.app):
+        sch = env.app.state.scheduler
+        assert sch is not None and sch.every == 600 and sch.full_every == 86400
+        assert sch.thread.is_alive()
+    assert not sch.thread.is_alive()  # stopped on shutdown, without waiting 600 s
+    assert env.acc.calls == []  # first tick only after one interval
+
+
+def test_scheduler_runs_on_interval(env, clock):
+    full_sync(env, clock)
+    waits: list[float] = []
+
+    def wait(timeout):
+        waits.append(timeout)
+        clock.advance(seconds=timeout)
+        return len(waits) > 3  # stop after 3 ticks
+
+    sch = Scheduler(env.coord, env.store, P, every=600, full_every=86400, now=clock, wait=wait)
+    sch.run()
+    assert waits == [600, 600, 600, 600]
+    assert len(window_passes(env.acc)) == 3  # one incremental per tick, no users needed
+    assert env.store.get_sync_state(P, "incremental")["last_started_at"] == clock() - timedelta(
+        seconds=600)
+
+    # a sync already running (lock held elsewhere) -> the tick is skipped
+    env.acc.calls.clear()
+    with env.store.try_sync_lock(P):
+        assert sch.tick() is None
+    assert env.acc.calls == []
+
+    # a failing tick never kills the loop
+    env.acc.fail_with = RuntimeError("boom")
+    waits.clear()
+    sch.run()
+    assert len(waits) == 4
+
+
+def test_scheduler_full_when_older_than_interval(env, clock):
+    sch = Scheduler(env.coord, env.store, P, every=600, full_every=86400, now=clock,
+                    wait=lambda t: True)
+    res = sch.tick()  # never had a full sync -> full
+    assert res["mode"] == "full" and res["status"] == "ok"
+
+    clock.advance(hours=1)
+    assert sch.tick()["mode"] == "incremental"
+
+    clock.advance(hours=24)  # last full success is now 25 h old
+    res = sch.tick()
+    assert res["mode"] == "full"
+    assert env.store.get_sync_state(P, "full")["last_success_at"] == clock()
+    clock.advance(minutes=10)
+    assert sch.tick()["mode"] == "incremental"

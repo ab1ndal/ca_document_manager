@@ -420,7 +420,7 @@ def test_types_snapshot_saved(clock):
     sync_(acc, store, "full", clock)
     assert store.get_config(PID, "rfi_types") == fx.RFI_TYPES
     acc.types["new-type"] = "INC 6 - Structural RFI"
-    clock.advance(minutes=10)
+    clock.advance(minutes=61)  # Task 8b: the types snapshot refreshes at most hourly
     sync_(acc, store, "incremental", clock)
     assert store.get_config(PID, "rfi_types")["new-type"] == "INC 6 - Structural RFI"
 
@@ -470,3 +470,125 @@ def test_cli_exit_codes_and_every_loop_survives_errors(monkeypatch, capsys):
     lines = [json.loads(l) for l in capsys.readouterr().out.strip().splitlines()]
     assert [l["status"] for l in lines] == ["error", "error", "ok"]
     assert sleeps == [60, 60, 60]
+
+
+# ---------------------------------------------------------------- Task 8b: speed + changed
+
+def test_overlap_does_not_refetch_unchanged_detail(clock):
+    # updated inside the 15-min overlap, so every incremental window keeps returning it
+    recent = fx.make_rfi(updatedAt=fx.iso(clock() - timedelta(minutes=1)))
+    store, acc = make_env(clock, [recent])
+    sync_(acc, store, "full", clock)
+    assert store.get_rfi(PID, recent["id"]).has_detail is True
+
+    clock.advance(minutes=5)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    assert res["status"] == "ok"
+    assert recent["id"] in {r["id"] for b in window_searches(acc) for r in
+                            acc.search_rfis(b)["results"]}  # it is in the window...
+    assert detail_ids(acc) == []  # ...but its stored detail is current: no refetch
+
+    # a real change (newer updatedAt) is fetched again
+    clock.advance(minutes=1)
+    acc.edit(recent["id"], title="changed")
+    acc.calls.clear()
+    sync_(acc, store, "incremental", clock)
+    assert detail_ids(acc) == [recent["id"]]
+
+    # a row stored without detail is still fetched even when updatedAt is unchanged
+    nodetail = fx.make_rfi(updatedAt=fx.iso(clock() - timedelta(minutes=1)))
+    acc.add(nodetail)
+    flaky = FailingDetails(acc, {nodetail["id"]})
+    clock.advance(minutes=1)
+    sync_(flaky, store, "incremental", clock)
+    assert store.get_rfi(PID, nodetail["id"]).has_detail is False
+    clock.advance(minutes=1)
+    acc.calls.clear()
+    sync_(acc, store, "incremental", clock)
+    assert detail_ids(acc) == [nodetail["id"]]
+    assert store.get_rfi(PID, nodetail["id"]).has_detail is True
+
+
+def test_types_snapshot_hourly(clock):
+    store, acc = make_env(clock, [fx.make_rfi()])
+    sync_(acc, store, "full", clock)
+    assert store.get_config(PID, "rfi_types") == fx.RFI_TYPES
+    assert store.get_config(PID, "rfi_types_at") is not None
+
+    def type_calls():
+        return [c for c in acc.calls if c[0] == "rfi_types"]
+
+    acc.calls.clear()
+    clock.advance(minutes=10)
+    sync_(acc, store, "incremental", clock)
+    clock.advance(minutes=40)
+    sync_(acc, store, "incremental", clock)
+    assert type_calls() == []  # within the hour: not refreshed
+
+    clock.advance(minutes=11)  # 61 min since the snapshot
+    sync_(acc, store, "incremental", clock)
+    assert len(type_calls()) == 1
+
+    # missing snapshot -> always taken, even within the hour
+    acc.calls.clear()
+    store.set_config(PID, "rfi_types", {})
+    clock.advance(minutes=1)
+    sync_(acc, store, "incremental", clock)
+    assert len(type_calls()) == 1
+    assert store.get_config(PID, "rfi_types") == fx.RFI_TYPES
+
+
+def test_changed_count(clock):
+    rfis = [fx.make_rfi() for _ in range(3)]
+    store, acc = make_env(clock, rfis)
+    first = sync_(acc, store, "full", clock)
+    assert first["changed"] >= 3
+    assert first["counts"]["changed"] == first["changed"]  # persisted with sync_state counts
+    assert store.get_sync_state(PID, "full")["counts"]["changed"] == first["changed"]
+
+    clock.advance(minutes=5)
+    quiet = sync_(acc, store, "incremental", clock)
+    assert quiet["status"] == "ok" and quiet["changed"] == 0
+
+    clock.advance(minutes=5)
+    acc.edit(rfis[0]["id"], title="changed")
+    one = sync_(acc, store, "incremental", clock)
+    assert one["changed"] >= 1
+
+    clock.advance(minutes=5)
+    acc.delete(rfis[1]["id"])  # a candidate disappears: reconciliation detail 404 -> deleted
+    gone = sync_(acc, store, "incremental", clock)
+    assert gone["counts"]["deleted"] == 1
+    assert gone["changed"] >= 1
+
+    clock.advance(minutes=5)
+    assert sync_(acc, store, "incremental", clock)["changed"] == 0
+
+
+def test_window_and_candidate_searches_run_concurrently(clock):
+    import threading
+
+    store, acc = make_env(clock, [fx.make_rfi()])
+    sync_(acc, store, "full", clock)
+    both = threading.Barrier(2, timeout=5)
+
+    class NeedsBoth(WrappedAcc):
+        def search_rfis(self, body):
+            if body.get("offset", 0) == 0 and not getattr(self, "met", False):
+                both.wait()  # deadlocks (BrokenBarrierError) unless both searches overlap
+                self.met = True
+            return self.inner.search_rfis(body)
+
+    clock.advance(minutes=5)
+    res = sync_(NeedsBoth(acc), store, "incremental", clock)
+    assert res["status"] == "ok", res
+
+
+def test_incremental_without_full_fallback_skips(clock):
+    store, acc = make_env(clock, [fx.make_rfi()])
+    res = sync_(acc, store, "incremental", clock, allow_full_fallback=False)
+    assert res["status"] == "skipped" and res["error"] == "full_sync_required"
+    assert res["changed"] == 0
+    assert [c for c in acc.calls if c[0] == "search_rfis"] == []
+    assert store.get_sync_state(PID, "full") is None
