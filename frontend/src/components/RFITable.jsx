@@ -4,7 +4,7 @@ import { AgGridReact } from 'ag-grid-react';
 import { Undo2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge, NewStateBadge } from "@/components/Badges";
-import { formatDate, formatDateTime } from "@/lib/dates";
+import { formatCalendarDate, formatDate, formatDateTime } from "@/lib/dates";
 import { matchedByLabel, statusLabel, userName } from "@/lib/labels";
 import { AccDisconnectedError, TimeoutError } from "@/lib/api";
 
@@ -30,6 +30,7 @@ const isEmpty = (v) => v === undefined || v === null || v === "";
 const formatValue = (value, field, userMap) => {
   if (isEmpty(value)) return '-';
   const t = fieldType(field);
+  if (t === "date") return formatCalendarDate(value);
   if (isDateType(t)) return formatDate(value);
   if (t === 'userid') return userName(value, userMap);
   if (t === 'number' || t === 'int') return String(Number(value));
@@ -246,7 +247,7 @@ function fieldColumn(field, userMap) {
   if (key === "question") return { ...col, flex: 3, minWidth: 380, cellRendererParams: { clamp: 4 } };
   if (isDateType(t)) {
     // Dates show MM/DD/YYYY (PT); hover gives the full PT date-time for timestamps.
-    return { ...col, flex: 0, width: 140, cellRendererParams: { tooltip: (v) => (isEmpty(v) ? "" : formatDateTime(v)) } };
+    return { ...col, flex: 0, width: 140, cellRendererParams: { tooltip: (v) => (isEmpty(v) || t === "date" ? "" : formatDateTime(v)) } };
   }
   if (STATUS_KEYS.has(key)) return { ...col, flex: 0, width: 150 };
   if (t === "number" || t === "int" || t === "boolean") return { ...col, flex: 0, width: 130 };

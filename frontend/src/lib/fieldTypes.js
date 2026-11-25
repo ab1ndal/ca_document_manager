@@ -5,14 +5,17 @@
 const CATALOG_KEY = "cadm:fieldCatalog";
 
 export function inferType(key) {
-  return /[a-z](At|Date)$/.test(String(key || "")) ? "datetime" : "string";
+  const k = String(key || "");
+  if (/[a-z]Date$/.test(k)) return "date"; // dueDate etc.: calendar day
+  if (/[a-z]At$/.test(k)) return "datetime"; // createdAt etc.: a moment, shown in PT
+  return "string";
 }
 
 export function withFieldTypes(fields, catalog) {
   const byKey = new Map((catalog || []).map((f) => [f.key, f.type]));
   return (fields || []).map((f) => ({
     ...f,
-    type: f.type || byKey.get(f.key) || inferType(f.key),
+    type: byKey.get(f.key) || f.type || inferType(f.key),
   }));
 }
 

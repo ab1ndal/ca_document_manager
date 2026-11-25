@@ -16,23 +16,24 @@ describe("withFieldTypes", () => {
     expect(out.map((f) => f.type)).toEqual(["datetime", "array[object]", "userId"]);
   });
 
-  it("keeps an explicit type and does not mutate input", () => {
-    const input = [{ key: "createdAt", type: "string" }];
+  it("catalog type wins over a stale saved type; input not mutated", () => {
+    const input = [{ key: "createdAt", type: "string" }, { key: "custom", type: "int" }];
     const out = withFieldTypes(input, catalog);
-    expect(out[0].type).toBe("string");
+    expect(out[0].type).toBe("datetime");
+    expect(out[1].type).toBe("int");
     expect(out[0]).not.toBe(input[0]);
   });
 
   it("infers dates by key when the catalog is not loaded yet", () => {
     const out = withFieldTypes([{ key: "dueDate" }, { key: "closedAt" }, { key: "title" }], null);
-    expect(out.map((f) => f.type)).toEqual(["datetime", "datetime", "string"]);
+    expect(out.map((f) => f.type)).toEqual(["date", "datetime", "string"]);
   });
 });
 
 describe("inferType", () => {
   it("treats *At and *Date keys as datetime", () => {
     expect(inferType("updatedAt")).toBe("datetime");
-    expect(inferType("startDate")).toBe("datetime");
+    expect(inferType("startDate")).toBe("date");
     expect(inferType("status")).toBe("string");
     expect(inferType("Attachments")).toBe("string");
   });

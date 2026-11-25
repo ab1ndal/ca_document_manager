@@ -3,7 +3,7 @@ import React, { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Download } from "lucide-react";
 import { buildSheets } from "@/lib/exportSheets";
-import { formatDate, formatFileStamp } from "@/lib/dates";
+import { formatCalendarDate, formatDate, formatFileStamp } from "@/lib/dates";
 import { statusLabel, userName } from "@/lib/labels";
 
 const toTime = (v) => {
@@ -35,7 +35,8 @@ function makeFormatter(userMap) {
 
     const t = String(fieldType || "string").toLowerCase();
 
-    if (t === "date" || t === "datetime") return formatDate(value);
+    if (t === "date") return formatCalendarDate(value);
+    if (t === "datetime") return formatDate(value);
     if (t === "userid") return userName(value, userMap);
     if (t === "boolean") return value ? "Yes" : "No";
     if (t === "number" || t === "int") return String(Number(value));

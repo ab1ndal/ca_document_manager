@@ -22,6 +22,19 @@ export function formatDate(value) {
   return d ? dateFmt.format(d) : String(value);
 }
 
+/**
+ * A calendar date with no time of day (e.g. an RFI due date). ACC stores these as midnight UTC
+ * ("2026-12-04T00:00:00.000Z"); converting to PT would show the previous day, so the UTC
+ * calendar day is shown as-is.
+ */
+export function formatCalendarDate(value) {
+  if (value === null || value === undefined || value === "") return "";
+  const m = typeof value === "string" ? /^(\d{4})-(\d{2})-(\d{2})/.exec(value) : null;
+  if (m && valid(value)) return `${m[2]}/${m[3]}/${m[1]}`;
+  if (m && DATE_ONLY.test(value)) return `${m[2]}/${m[3]}/${m[1]}`;
+  return String(value);
+}
+
 export function formatDateTime(value) {
   if (value === null || value === undefined) return "";
   if (typeof value === "string" && DATE_ONLY.test(value)) return formatDate(value);

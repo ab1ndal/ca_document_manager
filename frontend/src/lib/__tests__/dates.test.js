@@ -18,3 +18,14 @@ describe("dates (Pacific Time)", () => {
     expect(formatFileStamp("2026-03-01T20:05:00Z")).toBe("2026-03-01_12-05");
   });
 });
+
+describe("formatCalendarDate (due dates stored as midnight UTC)", () => {
+  it("keeps the calendar day ACC shows, with no PT shift", async () => {
+    const { formatCalendarDate, formatDate } = await import("../dates.js");
+    expect(formatDate("2026-12-04T00:00:00.000Z")).toBe("12/03/2026"); // the bug: PT shift
+    expect(formatCalendarDate("2026-12-04T00:00:00.000Z")).toBe("12/04/2026");
+    expect(formatCalendarDate("2026-12-04")).toBe("12/04/2026");
+    expect(formatCalendarDate(null)).toBe("");
+    expect(formatCalendarDate("not a date")).toBe("not a date");
+  });
+});
