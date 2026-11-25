@@ -90,6 +90,7 @@ SyncHealth = {"running": bool, "lastIncrementalSuccessAt": iso|null, "lastFullSu
 
 **Availability (user rule, 2026-11-25: "The app should never stop functioning")**
 - v1 (`v1-legacy`, deployed from `main`) stays live until v2 passes a side-by-side run. Never merge to `main` before Render/Vercel are pinned to `v1-legacy`.
+- **Deployment targets (user decision 2026-11-25):** Render (API) and Vercel (frontend) stay pinned to `v1-legacy` permanently as the v1 fallback. The new Azure deployment points to v2 only (`feat/v2-sync` until merged, then `main`). Before merging v2 to `main`, confirm in the Render and Vercel dashboards that the pin is in place (auto-deploy from `main` off).
 - Views read Postgres only, so ACC outages, ACC disconnects and stalled syncs degrade to a warning banner, never an error page.
 - Postgres unreachable (`psycopg.OperationalError`, pool timeout) → 503 `{"error":"db_unavailable"}` (`ServiceUnavailable` in `errors.py`); the API process stays up and recovers when the DB returns. The lifespan retries `migrate` (3 attempts, 2/4/8 s) and starts anyway if it still fails, with `/api/health` reporting `{"db": false}`.
 - The frontend keeps the last good response per view (`viewCache.js`, localStorage, try/catch) and shows it with an "Offline — showing data from <generatedAt>" banner on `ApiError(0)`/503.
