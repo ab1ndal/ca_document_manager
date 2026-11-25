@@ -1,0 +1,303 @@
+"""Autodesk ACC HTTP client (v2).
+
+- Every call uses timeouts (10, 60) and retries 429/500/502/503/504 and connection errors /
+  timeouts up to 3 attempts (delay: Retry-After, else 0.5*2**attempt, capped at 8 s).
+- A process-wide BoundedSemaphore(8) is held only around one HTTP send; it is released
+  before backoff sleeps and before the token refresh. The token endpoint and the S3 GET
+  bypass it.
+- A 401 triggers one serialized refresh through `store.refresh_locked`, then one retry.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from typing import Any, Callable
+from urllib.parse import quote, urlencode
+
+import requests
+
+from backend.errors import AccAuthExpired, AccError
+from backend.settings import Settings
+from backend.store import Store
+
+logger = logging.getLogger(__name__)
+
+BASE_URL = "https://developer.api.autodesk.com"
+TOKEN_URL = f"{BASE_URL}/authentication/v2/token"
+AUTHORIZE_URL = f"{BASE_URL}/authentication/v2/authorize"
+SCOPES = "data:read account:read offline_access"
+TIMEOUT = (10, 60)
+RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+MAX_ATTEMPTS = 3
+MAX_DELAY = 8.0
+PAGE_LIMIT = 200
+NO_RESPONSE = 0  # AccError status when ACC never answered (connection error / timeout)
+
+ACC_SEMAPHORE = threading.BoundedSemaphore(8)
+
+_TRANSIENT_EXC = (requests.ConnectionError, requests.Timeout, ConnectionError, TimeoutError)
+
+
+def _q(value: str) -> str:
+    return quote(str(value), safe="")
+
+
+def safe_filename(name: str | None) -> str:
+    if not name:
+        return "download.bin"
+    for c in '<>:"/\\|?*':
+        name = name.replace(c, "_")
+    return name.strip()[:180] or "download.bin"
+
+
+def _retry_after(headers) -> float | None:
+    value = (headers or {}).get("Retry-After")
+    if value is None:
+        return None
+    value = str(value).strip()
+    try:
+        return max(0.0, float(int(value)))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+
+
+def _backoff(attempt: int, headers) -> float:
+    delay = _retry_after(headers)
+    if delay is None:
+        delay = 0.5 * 2 ** attempt
+    return min(delay, MAX_DELAY)
+
+
+def _body(resp) -> dict:
+    if resp.status_code == 204 or not resp.content:
+        return {}
+    data = resp.json()
+    return data if data is not None else {}
+
+
+class AccClient:
+    """Implements `backend.store.AccLike`, plus OAuth connect and file download."""
+
+    def __init__(self, settings: Settings, store: Store, http=None,
+                 sleep: Callable[[float], None] = time.sleep):
+        self.settings = settings
+        self.store = store
+        self.http = http if http is not None else requests.Session()
+        self.sleep = sleep
+        self.project_id = settings.project_id
+
+    # ------------------------------------------------------------ transport
+
+    def _url(self, path: str) -> str:
+        return f"{BASE_URL}/{path.lstrip('/')}"
+
+    def _send(self, method: str, url: str, *, headers: dict | None = None, params=None,
+              json=None, use_semaphore: bool = True):
+        """One HTTP attempt loop with retries. Returns the last response; raises AccError when
+        every attempt failed without a response. The permit covers one send only."""
+        last_exc: Exception | None = None
+        for attempt in range(MAX_ATTEMPTS):
+            resp = None
+            try:
+                if use_semaphore:
+                    with ACC_SEMAPHORE:
+                        resp = self.http.request(method, url, headers=headers, params=params,
+                                                 json=json, timeout=TIMEOUT)
+                else:
+                    resp = self.http.request(method, url, headers=headers, params=params,
+                                             json=json, timeout=TIMEOUT)
+            except _TRANSIENT_EXC as e:
+                last_exc = e
+            if resp is not None and resp.status_code not in RETRY_STATUSES:
+                return resp
+            if attempt == MAX_ATTEMPTS - 1:
+                break
+            delay = _backoff(attempt, resp.headers if resp is not None else None)
+            logger.warning("ACC %s %s: %s; retry in %.1fs", method, url,
+                           resp.status_code if resp is not None else repr(last_exc), delay)
+            self.sleep(delay)
+        if resp is not None:
+            return resp
+        raise AccError(NO_RESPONSE, f"{type(last_exc).__name__}: {last_exc}")
+
+    @staticmethod
+    def _auth_headers(token: str) -> dict:
+        return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+    @staticmethod
+    def _checked(resp) -> dict:
+        if not (200 <= resp.status_code < 300):
+            raise AccError(resp.status_code, resp.text)
+        return _body(resp)
+
+    def request(self, method: str, path: str, *, params=None, json=None) -> dict:
+        creds = self.store.get_credentials()
+        if creds is None:
+            raise AccAuthExpired()
+        url = self._url(path)
+        resp = self._send(method, url, headers=self._auth_headers(creds.access_token),
+                          params=params, json=json)
+        if resp.status_code == 401:
+            # Outside the semaphore: serialized refresh (no-op if someone else already did).
+            creds = self.store.refresh_locked(creds.version, self._refresh)
+            resp = self._send(method, url, headers=self._auth_headers(creds.access_token),
+                              params=params, json=json)
+            if resp.status_code == 401:
+                raise AccAuthExpired()
+        return self._checked(resp)
+
+    # ------------------------------------------------------------ AccLike
+
+    def _rfi_path(self, suffix: str) -> str:
+        return f"construction/rfis/v3/projects/{_q(self.project_id)}/{suffix}"
+
+    def search_rfis(self, body: dict) -> dict:
+        return self.request("POST", self._rfi_path("search:rfis"), json=body)
+
+    def rfi_detail(self, rfi_id: str) -> dict:
+        return self.request("GET", self._rfi_path(f"rfis/{_q(rfi_id)}"))
+
+    def rfi_types(self) -> dict[str, str]:
+        types: dict[str, str] = {}
+        offset = 0
+        while True:
+            page = self.request("GET", self._rfi_path("rfi-types"),
+                                params={"limit": PAGE_LIMIT, "offset": offset})
+            results = page.get("results") or []
+            for item in results:
+                if item.get("id") and item.get("name"):
+                    types[item["id"]] = item["name"]
+            total = (page.get("pagination") or {}).get("totalResults")
+            offset += len(results)
+            if not results or total is None or offset >= int(total):
+                return types
+
+    def credentials_version(self) -> int:
+        """Connection generation (bumped only by replace/clear_connection, not by refresh)."""
+        ident = self.store.get_acc_identity()
+        if ident is None or not ident.get("connected"):
+            raise AccAuthExpired()
+        return int(ident["version"])
+
+    # ------------------------------------------------------------ OAuth
+
+    def _token_post(self, form: dict):
+        """Direct token endpoint POST: form body, no semaphore, no retries."""
+        try:
+            return self.http.request("POST", TOKEN_URL, data=form, timeout=TIMEOUT,
+                                     headers={"Content-Type": "application/x-www-form-urlencoded"})
+        except _TRANSIENT_EXC as e:
+            raise AccError(NO_RESPONSE, f"token endpoint: {type(e).__name__}: {e}") from e
+
+    @staticmethod
+    def _token_body(resp) -> dict:
+        try:
+            tok = resp.json()
+        except ValueError:
+            tok = None
+        if not isinstance(tok, dict) or not tok.get("access_token") or "expires_in" not in tok:
+            raise AccError(502, "token response missing access_token/expires_in")
+        return tok
+
+    def _refresh(self, refresh_token: str) -> dict:
+        resp = self._token_post({
+            "grant_type": "refresh_token",
+            "client_id": self.settings.aps_client_id,
+            "client_secret": self.settings.aps_client_secret,
+            "refresh_token": refresh_token,
+            "scope": SCOPES,
+        })
+        if resp.status_code in (400, 401):
+            try:
+                err = (resp.json() or {}).get("error")
+            except (ValueError, AttributeError):
+                err = None
+            if err == "invalid_grant":
+                raise AccAuthExpired()
+        if not (200 <= resp.status_code < 300):
+            raise AccError(resp.status_code, resp.text)
+        return self._token_body(resp)
+
+    def authorize_url(self, state: str) -> str:
+        return AUTHORIZE_URL + "?" + urlencode({
+            "response_type": "code",
+            "client_id": self.settings.aps_client_id,
+            "redirect_uri": self.settings.aps_redirect_uri,
+            "scope": SCOPES,
+            "state": state,
+        })
+
+    def connect_with_code(self, code: str) -> None:
+        resp = self._token_post({
+            "grant_type": "authorization_code",
+            "client_id": self.settings.aps_client_id,
+            "client_secret": self.settings.aps_client_secret,
+            "code": code,
+            "redirect_uri": self.settings.aps_redirect_uri,
+        })
+        if not (200 <= resp.status_code < 300):
+            raise AccError(resp.status_code, resp.text)
+        tok = self._token_body(resp)
+        headers = self._auth_headers(tok["access_token"])
+
+        me = self._checked(self._send("GET", self._url(self._rfi_path("users/me")),
+                                      headers=headers))
+        user = me.get("user") or {}
+        user_id = user.get("id")
+        if not user_id:
+            raise AccError(502, "users/me returned no user id")
+        name = user.get("name") or user.get("email") or ""
+
+        self._checked(self._send("POST", self._url(self._rfi_path("search:rfis")),
+                                 headers=headers,
+                                 json={"limit": 1, "offset": 0, "filter": {"includeHidden": True}}))
+
+        self.store.replace_connection(tok["access_token"], tok.get("refresh_token") or "",
+                                      int(tok["expires_in"]), user_id, name)
+
+    # ------------------------------------------------------------ download
+
+    def download_first_file(self, folder_urn: str) -> tuple[bytes, str]:
+        pid = _q(self.project_id)
+        contents = self.request("GET", f"data/v1/projects/{pid}/folders/{_q(folder_urn)}/contents")
+        items = contents.get("data") or []
+        if not items:
+            raise AccError(404, "folder has no contents")
+        first = items[0]
+        display_name = (first.get("attributes") or {}).get("displayName") or "download.bin"
+        version_id = (((first.get("relationships") or {}).get("tip") or {}).get("data") or {}).get("id")
+        if not version_id:
+            raise AccError(502, "no version tip found for folder item")
+
+        version = self.request("GET", f"data/v1/projects/{pid}/versions/{_q(version_id)}")
+        storage = (((version.get("data") or {}).get("relationships") or {}).get("storage") or {})
+        storage_urn = (storage.get("data") or {}).get("id")
+        prefix = "urn:adsk.objects:os.object:"
+        if not storage_urn or not storage_urn.startswith(prefix) or "/" not in storage_urn:
+            raise AccError(502, f"invalid storage urn {storage_urn!r}")
+        bucket, object_id = storage_urn[len(prefix):].split("/", 1)
+
+        signed = self.request(
+            "GET", f"oss/v2/buckets/{_q(bucket)}/objects/{_q(object_id)}/signeds3download",
+            params={"minutesExpiration": 5, "public-resource-fallback": "true"})
+        url = signed.get("url")
+        if not url:
+            raise AccError(502, "signed url missing")
+
+        # Pre-signed S3 URL: unauthenticated, outside the ACC semaphore.
+        resp = self._send("GET", url, use_semaphore=False)
+        if not (200 <= resp.status_code < 300):
+            raise AccError(resp.status_code, resp.text)
+        return resp.content, safe_filename(display_name)

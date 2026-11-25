@@ -1,0 +1,398 @@
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+import requests
+
+from backend.acc.client import AccClient
+from backend.errors import AccAuthExpired, AccError
+from backend.settings import Settings
+from tests.fakes import FakeHttp, InMemoryStore
+
+PID = "proj-1"
+
+
+def make_settings() -> Settings:
+    return Settings(
+        app_env="dev", bind_host="127.0.0.1", aps_client_id="cid", aps_client_secret="secret",
+        aps_redirect_uri="http://localhost:8000/callback", project_id=PID,
+        frontend_origins=("http://localhost:5173",), pg_host="h", pg_db="d", pg_user="u",
+        entra_tenant_id=None, entra_api_audience=None, auth_mode="dev",
+    )
+
+
+class Sleeps(list):
+    def __call__(self, s):
+        self.append(s)
+
+
+def connected_store(token="old", refresh="r1") -> InMemoryStore:
+    store = InMemoryStore()
+    store.replace_connection(token, refresh, 3600, "u1", "User One")
+    return store
+
+
+def make_client(http, store=None, sleeps=None):
+    return AccClient(make_settings(), store or connected_store(), http=http,
+                     sleep=sleeps if sleeps is not None else Sleeps())
+
+
+def sequence(*responses):
+    """Handler returning the given results in order (an Exception instance is raised)."""
+    it = iter(responses)
+    lock = threading.Lock()
+
+    def handler(*_):
+        with lock:
+            r = next(it)
+        if isinstance(r, BaseException):
+            raise r
+        return r
+    return handler
+
+
+def token_calls(http):
+    return [c for c in http.calls if "authentication/v2/token" in c["url"]]
+
+
+# ---------------------------------------------------------------- retries
+
+def test_retry_429_retry_after_int_and_date():
+    future = datetime.now(timezone.utc) + timedelta(seconds=4)
+    http = FakeHttp().route("GET", "/rfis/x", sequence(
+        (429, {"e": 1}, {"Retry-After": "3"}),
+        (503, {"e": 2}, {"Retry-After": format_datetime(future, usegmt=True)}),
+        (200, {"id": "x"}),
+    ))
+    sleeps = Sleeps()
+    client = make_client(http, sleeps=sleeps)
+    assert client.rfi_detail("x") == {"id": "x"}
+    assert len(http.calls) == 3
+    assert sleeps[0] == 3
+    assert 2 <= sleeps[1] <= 4
+    assert all(c["timeout"] == (10, 60) for c in http.calls)
+
+
+def test_retry_backoff_without_retry_after_and_cap():
+    http = FakeHttp().route("GET", "/rfis/x", sequence(
+        (500, None), (502, None, {"Retry-After": "120"}), (200, {"id": "x"})))
+    sleeps = Sleeps()
+    make_client(http, sleeps=sleeps).rfi_detail("x")
+    assert sleeps == [0.5, 8]
+
+
+def test_retries_connection_errors():
+    http = FakeHttp().route("GET", "/rfis/x", sequence(
+        requests.ConnectionError("boom"), requests.Timeout("slow"), (200, {"id": "x"})))
+    sleeps = Sleeps()
+    assert make_client(http, sleeps=sleeps).rfi_detail("x") == {"id": "x"}
+    assert sleeps == [0.5, 1.0]
+
+
+def test_gives_up_after_3():
+    http = FakeHttp().route("GET", "/rfis/x", lambda *_: (503, {"e": "down"}))
+    sleeps = Sleeps()
+    with pytest.raises(AccError) as ei:
+        make_client(http, sleeps=sleeps).rfi_detail("x")
+    assert ei.value.status == 503
+    assert len(http.calls) == 3
+    assert len(sleeps) == 2  # no sleep after the last attempt
+
+    http2 = FakeHttp().route("GET", "/rfis/x", sequence(*[requests.ConnectionError("x")] * 3))
+    with pytest.raises(AccError):
+        make_client(http2).rfi_detail("x")
+    assert len(http2.calls) == 3
+
+
+def test_non_retryable_status_raises_immediately_and_404():
+    http = FakeHttp().route("GET", "/rfis/gone", lambda *_: (404, {"msg": "nope"}))
+    with pytest.raises(AccError) as ei:
+        make_client(http).rfi_detail("gone")
+    assert ei.value.status == 404
+    assert len(http.calls) == 1
+
+
+def test_no_credentials_and_empty_body():
+    with pytest.raises(AccAuthExpired):
+        make_client(FakeHttp(), store=InMemoryStore()).rfi_detail("x")
+    http = FakeHttp().route("POST", "search:rfis", lambda *_: (204, None))
+    assert make_client(http).search_rfis({"limit": 1}) == {}
+    call = http.calls[0]
+    assert call["url"].endswith(f"construction/rfis/v3/projects/{PID}/search:rfis")
+    assert call["json"] == {"limit": 1}
+    assert call["headers"]["Authorization"] == "Bearer old"
+
+
+# ---------------------------------------------------------------- 401 / refresh
+
+def test_parallel_401_refreshes_once_no_deadlock():
+    store = connected_store("old", "r1")
+
+    def rfi(method, url, headers, *_):
+        if headers.get("Authorization") == "Bearer new":
+            return 200, {"id": url.rsplit("/", 1)[-1]}
+        return 401, {"error": "expired"}
+
+    def token(method, url, headers, params, json, data):
+        time.sleep(0.05)  # widen the race window
+        assert data["grant_type"] == "refresh_token" and data["refresh_token"] == "r1"
+        return 200, {"access_token": "new", "refresh_token": "r2", "expires_in": 3600}
+
+    http = FakeHttp().route("GET", "/rfis/", rfi).route("POST", "authentication/v2/token", token)
+    client = make_client(http, store=store)
+    barrier = threading.Barrier(8)
+    results, errors = {}, []
+
+    def worker(i):
+        try:
+            barrier.wait(timeout=5)
+            results[i] = client.rfi_detail(f"r{i}")
+        except Exception as e:  # pragma: no cover - reported below
+            errors.append(e)
+
+    t0 = time.monotonic()
+    threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+    assert time.monotonic() - t0 < 5
+    assert not any(t.is_alive() for t in threads)
+    assert errors == []
+    assert results == {i: {"id": f"r{i}"} for i in range(8)}
+    assert len(token_calls(http)) == 1
+    assert store.get_credentials().refresh_token == "r2"
+
+
+def test_refresh_uses_form_body_and_no_semaphore():
+    store = connected_store("old", "r1")
+    http = FakeHttp()
+    http.route("GET", "/rfis/x", lambda m, u, h, *_: (200, {"ok": 1}) if h["Authorization"] == "Bearer new" else (401, None))
+    http.route("POST", "authentication/v2/token",
+               lambda *_: (200, {"access_token": "new", "refresh_token": "r2", "expires_in": 3600}))
+    assert make_client(http, store=store).rfi_detail("x") == {"ok": 1}
+    tc = token_calls(http)[0]
+    assert tc["json"] is None
+    assert tc["data"]["client_id"] == "cid" and tc["data"]["client_secret"] == "secret"
+    assert "Authorization" not in tc["headers"]
+    assert tc["timeout"] == (10, 60)
+
+
+def test_invalid_grant_acc_auth_expired():
+    http = FakeHttp()
+    http.route("GET", "/rfis/x", lambda *_: (401, None))
+    http.route("POST", "authentication/v2/token",
+               lambda *_: (400, {"error": "invalid_grant", "error_description": "expired"}))
+    with pytest.raises(AccAuthExpired):
+        make_client(http).rfi_detail("x")
+    client = make_client(FakeHttp().route("POST", "authentication/v2/token",
+                                          lambda *_: (401, {"error": "invalid_grant"})))
+    with pytest.raises(AccAuthExpired):
+        client._refresh("r1")
+
+
+def test_transient_token_error_is_acc_error():
+    store = connected_store()
+    http = FakeHttp()
+    http.route("GET", "/rfis/x", lambda *_: (401, None))
+    http.route("POST", "authentication/v2/token", lambda *_: (503, {"error": "unavailable"}))
+    with pytest.raises(AccError):
+        make_client(http, store=store).rfi_detail("x")
+    assert store.get_credentials().access_token == "old"  # nothing replaced
+
+    for handler in (lambda *_: (400, {"error": "invalid_client"}),
+                    sequence(requests.ConnectionError("down")),
+                    lambda *_: (200, {"no": "token"})):
+        c = make_client(FakeHttp().route("POST", "authentication/v2/token", handler))
+        with pytest.raises(AccError):
+            c._refresh("r1")
+
+
+def test_second_401_after_refresh_is_auth_expired():
+    http = FakeHttp()
+    http.route("GET", "/rfis/x", lambda *_: (401, None))
+    http.route("POST", "authentication/v2/token",
+               lambda *_: (200, {"access_token": "new", "expires_in": 3600}))
+    with pytest.raises(AccAuthExpired):
+        make_client(http).rfi_detail("x")
+    assert len(token_calls(http)) == 1
+
+
+# ---------------------------------------------------------------- semaphore
+
+def test_semaphore_caps_at_8():
+    state = {"cur": 0, "max": 0}
+    lock = threading.Lock()
+
+    def slow(*_):
+        with lock:
+            state["cur"] += 1
+            state["max"] = max(state["max"], state["cur"])
+        time.sleep(0.05)
+        with lock:
+            state["cur"] -= 1
+        return 200, {"ok": True}
+
+    client = make_client(FakeHttp().route("GET", "/rfis/", slow))
+    threads = [threading.Thread(target=client.rfi_detail, args=(f"r{i}",)) for i in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert state["max"] == 8
+
+
+def test_semaphore_released_during_backoff_sleep():
+    """A thread sleeping in backoff must not hold a permit."""
+    from backend.acc import client as mod
+
+    seen = []
+
+    def sleeper(s):
+        seen.append(mod.ACC_SEMAPHORE._value)
+
+    http = FakeHttp().route("GET", "/rfis/x", sequence((503, None), (200, {"ok": 1})))
+    make_client(http, sleeps=sleeper).rfi_detail("x")
+    assert seen == [8]
+
+
+# ---------------------------------------------------------------- connect
+
+def test_connect_validates_before_publish():
+    def make_http(me_status=200, search_status=200):
+        http = FakeHttp()
+        http.route("POST", "authentication/v2/token",
+                   lambda *_: (200, {"access_token": "fresh", "refresh_token": "rf", "expires_in": 3600}))
+        http.route("GET", "/users/me",
+                   lambda *_: (me_status, {"user": {"id": "acc-u", "name": "Ann"}}))
+        http.route("POST", "search:rfis",
+                   lambda *_: (search_status, {"results": [], "pagination": {"totalResults": 0}}))
+        return http
+
+    # failures at each step store nothing
+    for http in (make_http(me_status=403), make_http(search_status=403)):
+        store = InMemoryStore()
+        with pytest.raises(AccError):
+            make_client(http, store=store).connect_with_code("code")
+        assert store.get_credentials() is None and store.get_acc_identity() is None
+
+    bad_token = FakeHttp().route("POST", "authentication/v2/token",
+                                 lambda *_: (400, {"error": "invalid_grant"}))
+    store = InMemoryStore()
+    with pytest.raises(AccError):
+        make_client(bad_token, store=store).connect_with_code("code")
+    assert store.get_credentials() is None
+
+    # success: new token used for validation, then published
+    store = InMemoryStore()
+    http = make_http()
+    make_client(http, store=store).connect_with_code("code")
+    tok, me, search = http.calls
+    assert tok["data"]["grant_type"] == "authorization_code" and tok["data"]["code"] == "code"
+    assert tok["data"]["redirect_uri"] == "http://localhost:8000/callback"
+    assert me["headers"]["Authorization"] == "Bearer fresh"
+    assert search["headers"]["Authorization"] == "Bearer fresh"
+    assert search["json"]["limit"] == 1 and search["json"]["filter"]["includeHidden"] is True
+    creds = store.get_credentials()
+    assert (creds.access_token, creds.refresh_token) == ("fresh", "rf")
+    ident = store.get_acc_identity()
+    assert ident["user_id"] == "acc-u" and ident["name"] == "Ann"
+
+
+def test_authorize_url():
+    url = make_client(FakeHttp()).authorize_url("st8")
+    p = urlparse(url)
+    q = parse_qs(p.query)
+    assert url.startswith("https://developer.api.autodesk.com/authentication/v2/authorize?")
+    assert q == {"response_type": ["code"], "client_id": ["cid"],
+                 "redirect_uri": ["http://localhost:8000/callback"],
+                 "scope": ["data:read account:read offline_access"], "state": ["st8"]}
+
+
+# ---------------------------------------------------------------- types / version
+
+def test_rfi_types_paginates():
+    pages = {0: [{"id": f"t{i}", "name": f"T{i}"} for i in range(200)],
+             200: [{"id": "t200", "name": "T200"}, {"id": "t201", "name": None}]}
+
+    def handler(method, url, headers, params, *_):
+        off = int(params["offset"])
+        return 200, {"results": pages[off],
+                     "pagination": {"limit": 200, "offset": off, "totalResults": 202}}
+
+    http = FakeHttp().route("GET", "/rfi-types", handler)
+    types = make_client(http).rfi_types()
+    assert len(types) == 201 and types["t200"] == "T200" and "t201" not in types
+    assert [c["params"]["offset"] for c in http.calls] == [0, 200]
+
+
+def test_credentials_version():
+    store = connected_store()
+    client = make_client(FakeHttp(), store=store)
+    assert client.credentials_version() == store.get_acc_identity()["version"]
+    with pytest.raises(AccAuthExpired):
+        make_client(FakeHttp(), store=InMemoryStore()).credentials_version()
+    store.clear_connection()  # identity kept, connected=False
+    with pytest.raises(AccAuthExpired):
+        client.credentials_version()
+
+
+# ---------------------------------------------------------------- download
+
+FOLDER = "urn:adsk.wipprod:fs.folder:co.ABC"
+ITEM = "urn:adsk.wipprod:dm.lineage:XYZ"
+VERSION = "urn:adsk.wipprod:fs.file:vf.XYZ?version=1"
+STORAGE = "urn:adsk.objects:os.object:wip.dm.prod/abc def.pdf"
+
+
+def download_http(signed_body):
+    http = FakeHttp()
+    http.route("GET", "/contents", lambda *_: (200, {"data": [{
+        "id": ITEM, "attributes": {"displayName": 'a/b:c?.pdf'},
+        "relationships": {"tip": {"data": {"id": VERSION}}}}]}))
+    http.route("GET", "/versions/", lambda *_: (200, {"data": {"relationships": {
+        "storage": {"data": {"id": STORAGE}}}}}))
+    http.route("GET", "signeds3download", lambda *_: (200, signed_body))
+    http.route("GET", "s3.example", lambda *_: (200, b"PDFBYTES"))
+    return http
+
+
+def test_download_quotes_and_no_bearer_on_s3():
+    from backend.acc import client as mod
+
+    http = download_http({"url": "https://s3.example/file?sig=1"})
+    seen = []
+    orig = http.request
+
+    def spy(method, url, **kw):
+        if "s3.example" in url:
+            seen.append(mod.ACC_SEMAPHORE._value)
+        return orig(method, url, **kw)
+
+    http.request = spy
+    data, name = make_client(http).download_first_file(FOLDER)
+    assert data == b"PDFBYTES"
+    assert name == "a_b_c_.pdf"
+    contents, version, signed, s3 = http.calls
+    assert contents["url"].endswith(
+        f"data/v1/projects/{PID}/folders/urn%3Aadsk.wipprod%3Afs.folder%3Aco.ABC/contents")
+    assert "/versions/urn%3Aadsk.wipprod%3Afs.file%3Avf.XYZ%3Fversion%3D1" in version["url"]
+    assert signed["url"].endswith(
+        "oss/v2/buckets/wip.dm.prod/objects/abc%20def.pdf/signeds3download")
+    assert signed["params"] == {"minutesExpiration": 5, "public-resource-fallback": "true"}
+    assert signed["headers"]["Authorization"] == "Bearer old"
+    assert s3["url"] == "https://s3.example/file?sig=1"
+    assert "Authorization" not in s3["headers"]
+    assert s3["timeout"] == (10, 60)
+    assert seen == [8]  # S3 GET does not take a permit
+
+
+def test_download_missing_url_502():
+    http = download_http({"nourl": True})
+    with pytest.raises(AccError) as ei:
+        make_client(http).download_first_file(FOLDER)
+    assert ei.value.status == 502
+    assert not any("s3.example" in c["url"] for c in http.calls)
