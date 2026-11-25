@@ -54,13 +54,17 @@ def normalize(text) -> str:
 
 # Not preceded by a word character (letters, digits, '_') nor by '/', '\' or '.' (URLs, filenames).
 _LEFT = r"(?<![\w/\\.])"
-# 'INC' is exact unless written 'Inc.' (company suffix); everything else is a known typo.
-_PREFIX_EXACT = r"(?P<exact>INC)(?!\.)"
-_PREFIX_TYPO = r"(?P<typo>Increment|I NC|[L1|]NC|INK|IMC|ICN|NC)"
+# 'INC' is exact. 'INC.' + whitespace is a company suffix ('Acme Inc. 3-inch') and gives nothing;
+# 'INC.3' and 'INC_3' are accepted as typos (review only). Everything else is a known typo.
+_TYPO_WORDS = r"Increment|INC_|INC(?=\.\d)|I NC|[L1|]NC|INK|IMC|ICN|NC"
+_PREFIX_EXACT = r"(?P<exact>INC)(?![._])"
+_PREFIX_TYPO = rf"(?P<typo>{_TYPO_WORDS})"
 _PREFIX = rf"(?:{_PREFIX_EXACT}|{_PREFIX_TYPO})"
+# Same prefixes, unnamed, for repeats inside a digit list ('INC2/NC3', 'INC2/INC #3').
+_PREFIX_ANY = rf"(?:INC(?![._])|{_TYPO_WORDS})"
 _SEP = r"[\s#:.\-]*"
 _DIGIT = r"[1-6](?!\d)"
-_JOINER = r"\s*(?:/|&|,|\band\b)\s*(?:INC\s?)?"
+_JOINER = rf"\s*(?:/|&|,|\band\b)\s*(?:{_PREFIX_ANY}{_SEP})?"
 # Atomic, so a date/sheet tail cannot be dodged by backtracking to a shorter list.
 _LIST = rf"(?P<list>(?>{_DIGIT}(?:{_JOINER}{_DIGIT}|-{_DIGIT})*))"
 # '3/4/2026' is a date, 'NC3.1' is a sheet number.
@@ -70,13 +74,19 @@ TAG_RE = re.compile(_LEFT + _PREFIX + _SEP + _LIST + _TAIL, re.IGNORECASE)
 TYPE_RE = re.compile(r"(?<![A-Za-z0-9])INC\s*([1-6])(?!\d)", re.IGNORECASE)
 VIEW_RE = re.compile(r"^\s*INC\s*([1-6])\s*$", re.IGNORECASE)
 _LIST_DIGIT = re.compile(r"[1-6]")
+# Prefix tokens repeated inside a matched list; any non-plain 'INC' makes the evidence a typo.
+_LIST_PREFIX = re.compile(r"(?P<p>Increment|INC_|INC|I NC|[L1|]NC|INK|IMC|ICN|NC)(?P<dot>\.)?", re.IGNORECASE)
+
+
+def _list_has_typo(list_text: str) -> bool:
+    return any(m.group("p").upper() != "INC" or m.group("dot") for m in _LIST_PREFIX.finditer(list_text))
 
 
 def text_evidence(text, source: Source) -> list[Evidence]:
     out: list[Evidence] = []
     for m in TAG_RE.finditer(normalize(text)):
         incs = frozenset(int(d) for d in _LIST_DIGIT.findall(m.group("list")))
-        kind = "exact" if m.group("exact") else "typo"
+        kind = "exact" if m.group("exact") and not _list_has_typo(m.group("list")) else "typo"
         out.append(Evidence(source=source, raw=m.group(0), incs=incs, kind=kind))
     return out
 

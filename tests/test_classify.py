@@ -81,6 +81,37 @@ def test_multi_increment_tags(text, expected):
     assert incs(text) == expected
 
 
+@pytest.mark.parametrize("text,expected,kind", [
+    ("INC2/NC3", {2, 3}, "typo"),
+    ("INC2/LNC3", {2, 3}, "typo"),
+    ("INC2/INC-3", {2, 3}, "exact"),
+    ("INC2/INC #3", {2, 3}, "exact"),
+    ("INC2/INC.3", {2, 3}, "typo"),
+    ("INC2/Increment 3", {2, 3}, "typo"),
+])
+def test_joiner_accepts_any_prefix(text, expected, kind):
+    assert incs(text) == expected
+    assert kinds(text) == {kind}
+
+
+@pytest.mark.parametrize("text", ["INC.3", "Inc.3", "INC_3", "inc_3"])
+def test_inc_dot_and_underscore_are_typo(text):
+    assert incs(text) == {3}
+    assert kinds(text) == {"typo"}
+
+
+def test_company_suffix_and_filename_stay_negative():
+    assert C.text_evidence("Acme Inc. 3-inch sleeve", "title") == []
+    assert C.text_evidence("INC. 3", "title") == []
+    assert C.text_evidence("vendor_INC3_revA.pdf", "title") == []
+    assert C.text_evidence("INC.3.1", "title") == []
+
+
+def test_pinned_list_behaviour():
+    assert incs("INC 3, 4th floor") == {3, 4}
+    assert incs("INC2-5") == {2, 5}
+
+
 @pytest.mark.parametrize("text", [
     "Seq 13", "RFI 004", "since 3", "concrete 3", "zinc 3 coats", "INC10", "INC 7",
     "Acme Inc. 3-inch sleeve", "Refer to sheet S-NC3.1", "https://x.com/INC3/a.pdf",
