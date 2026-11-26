@@ -49,4 +49,18 @@ describe("buildSheets", () => {
     expect(review.rows[0].reason).toBe("Increment field: INC 3; Title disagrees");
     expect(d.items[0].status).toBe("openRev1"); // source rows untouched
   });
+
+  it("Flags column (labels) when the view defines flags", () => {
+    const d = {
+      ...base,
+      flagDefs: [{ key: "impacting_field", label: "Impacting work in field", color: "orange", active: true }],
+      items: [{ ...base.items[0], flags: ["impacting_field"] }, { id: "9", flags: [] }],
+      review: [{ id: "2", title: "U", customIdentifier: "R2", reason: "x", flags: ["impacting_field"] }],
+    };
+    const s = buildSheets(d, fields, { view: "INC 3" });
+    expect(s[0].columns.map((c) => c.header)).toEqual(["RFI#", "Title", "Flags", "New/Updated"]);
+    expect(s[0].rows.map((r) => r.__flags)).toEqual(["Impacting work in field", ""]);
+    expect(s[1].columns.map((c) => c.header)).toContain("Flags");
+    expect(s[1].rows[0].__flags).toBe("Impacting work in field");
+  });
 });
