@@ -102,13 +102,17 @@ def location_paths(nodes) -> dict[str, str]:
 
 def build_lookups(store, project_id: str) -> dict:
     """`GET /api/lookups` payload; database and the bundled field list only (never ACC).
-    Stored names win; seed names fill ids not stored yet (before the first sync)."""
+    Stored names win; seed names fill ids not stored yet (before the first sync). Attribute
+    names and option labels learned from an ACC export fill gaps in the field list.
+    `companies` (user id -> company) is kept for later use; the UI does not show it yet."""
     from backend.fields import attribute_labels, option_labels
 
     people = {**SEED_PEOPLE, **store.get_people(project_id)}
+    learned = store.get_attribute_labels(project_id)
     return {
         "people": people,
         "locations": store.get_locations(project_id),
-        "options": option_labels(),
-        "attributes": attribute_labels(),
+        "options": option_labels(learned),
+        "attributes": attribute_labels(learned),
+        "companies": store.get_companies(project_id),
     }

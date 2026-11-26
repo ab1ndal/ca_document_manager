@@ -342,7 +342,7 @@ def test_sync_health_warnings(clock, memory_store):
     store.upsert_detail_rows(P, [store.get_rfi(P, pending).data])
     res = svc.get_view("INC 3", ALICE)
     assert res["sync"]["stale"] is False
-    assert res["warnings"] == []
+    assert res["warnings"] == [FLAG_WARNING]  # only until an ACC export names the options
     assert res["generatedAt"] == clock().isoformat()
     assert isinstance(res["durationMs"], float)
 
@@ -354,7 +354,7 @@ def test_contract_keys_always_present(svc, store):
                          ("Custom Search", []), ("INC 2", None)]:
         res = svc.get_view(view, ALICE, fields=fields)
         assert {"view", "increment", "generatedAt", "items", "review", "rejected",
-                "warnings", "sync", "counts"} <= set(res)
+                "warnings", "sync", "counts", "flagDefs"} <= set(res)
         assert set(res["counts"]) == {"items", "review", "rejected", "new", "updated"}
         assert set(res["sync"]) == {"running", "lastIncrementalSuccessAt", "lastFullSuccessAt",
                                     "lastError", "stale"}
@@ -402,3 +402,94 @@ def test_unknown_view_404(svc):
     with pytest.raises(NotFound):
         svc.mark_seen("Bogus", ALICE, "2026-11-25T12:00:00+00:00")
     assert svc.get_view("inc3", ALICE)["increment"] == 3
+
+
+# ====================================================================== flags / derived fields
+
+IMPACT = "743dfa2d-01d5-405c-ac06-56636ca2ec4f"
+REBAR = "00000000-0000-4000-8000-00000000a001"
+FLAG_WARNING = "Orange flags need option labels — import an ACC RFI export"
+
+
+def impact_rfi(**kw):
+    return fx.make_rfi(title="INC 3 - flagged beam", rfiTypeId=fx.TYPE_INC3,
+                       customAttributes=[fx.increment_attr(3), {"id": IMPACT, "values": [REBAR]}],
+                       **kw)
+
+
+def test_flags_inactive_until_labels_learned(memory_store):
+    r = impact_rfi()
+    store = seed(memory_store, [r])
+    svc = ViewService(store, P)
+    res = svc.get_view("INC 3", ALICE)
+    assert res["warnings"].count(FLAG_WARNING) == 1
+    assert {d["key"]: d["active"] for d in res["flagDefs"]} == {
+        "impacting_field": False, "inc3_field_ccd": False}
+    assert set(res["flagDefs"][0]) == {"key", "label", "color", "active"}
+    assert res["items"][0]["flags"] == []
+
+    store.merge_attribute_labels(P, {IMPACT: "14 - Impact To Ongoing Work"},
+                                 {IMPACT: {REBAR: "Rebar"}})
+    res = svc.get_view("INC 3", ALICE)
+    assert {d["key"]: d["active"] for d in res["flagDefs"]}["impacting_field"] is True
+    (row,) = res["items"]
+    assert row["flags"] == ["impacting_field"]
+    custom = svc.get_view("Custom Search", ALICE, q="flagged")
+    assert custom["items"][0]["flags"] == ["impacting_field"]
+    # learned option labels are used when flattening
+    row = svc.get_view("INC 3", ALICE, fields=[IMPACT])["items"][0]
+    assert row[IMPACT] == "Rebar"
+
+
+def test_flags_on_review_and_rejected_rows(memory_store):
+    r = fx.make_rfi(title="INC 3 - review me", customAttributes=[{"id": IMPACT, "values": [REBAR]}])
+    store = seed(memory_store, [r])
+    store.merge_attribute_labels(P, {IMPACT: "14 - Impact To Ongoing Work"},
+                                 {IMPACT: {REBAR: "Rebar"}})
+    svc = ViewService(store, P)
+    res = svc.get_view("INC 3", ALICE)
+    (row,) = res["review"]
+    assert row["flags"] == ["impacting_field"]
+    out = svc.decide("INC 3", r["id"], "rejected", None, row["signature"], ALICE)
+    assert out["row"]["flags"] == ["impacting_field"]
+    assert svc.get_view("INC 3", ALICE)["rejected"][0]["flags"] == ["impacting_field"]
+
+
+def test_received_by_nya_field(memory_store):
+    a = fx.make_rfi(title="INC 3 - a", rfiTypeId=fx.TYPE_INC3, openedAt="2026-02-01T00:00:00.000Z")
+    b = fx.make_rfi(title="INC 3 - b", rfiTypeId=fx.TYPE_INC3)
+    store = seed(memory_store, [a, b])
+    store.set_activity_results(P, {a["id"]: (a["updatedAt"], fx.BASE_TIME)})
+    svc = ViewService(store, P)
+    rows = {r["id"]: r for r in svc.get_view("INC 3", ALICE, fields=["receivedByNyaAt"])["items"]}
+    assert rows[a["id"]]["receivedByNyaAt"] == fx.BASE_TIME.isoformat()
+    # no activity data yet: openedAt, else createdAt
+    from backend.rfi_columns import parse_ts
+    assert rows[b["id"]]["receivedByNyaAt"] == parse_ts(b["createdAt"]).isoformat()
+    store.set_activity_results(P, {b["id"]: (b["updatedAt"], None)})
+    rows = {r["id"]: r for r in svc.get_view("INC 3", ALICE, fields=["receivedByNyaAt"])["items"]}
+    assert rows[b["id"]]["receivedByNyaAt"] == parse_ts(b["createdAt"]).isoformat()
+    store.upsert_detail_rows(P, [{**a, "openedAt": "2026-02-01T00:00:00.000Z"}])
+    store.set_activity_results(P, {a["id"]: (a["updatedAt"], None)})
+    rows = {r["id"]: r for r in svc.get_view("INC 3", ALICE, fields=["receivedByNyaAt"])["items"]}
+    assert rows[a["id"]]["receivedByNyaAt"] == "2026-02-01T00:00:00+00:00"
+    # not requested: not computed
+    assert "receivedByNyaAt" not in svc.get_view("INC 3", ALICE)["items"][0]
+
+
+def test_inc3_log_field_on_request(memory_store):
+    r = fx.make_rfi(customIdentifier="00316", title="INC 3 - Seq 15 - Beam",
+                    rfiTypeId=fx.TYPE_INC3,
+                    responses=[{"createdBy": fx.NYA_USER_ID, "createdAt": "2026-11-20T18:00:00.000Z",
+                                "text": "[JB w/ DPOR SN] ACD required."}])
+    store = seed(memory_store, [r])
+    store.set_activity_results(P, {r["id"]: (r["updatedAt"], fx.BASE_TIME)})
+    store.set_attachment_names(P, {r["id"]: ["SSK-316-01.pdf"]})
+    svc = ViewService(store, P)
+    (row,) = svc.get_view("INC 3", ALICE, fields=["inc3Log"])["items"]
+    log = row["inc3Log"]
+    assert log["RFI Number"] == "316" and log["SEQ"] == "15" and log["Engr"] == "JB"
+    assert log["RFI Rec'd"] == "2026-11-01" and log["Returned"] == "2026-11-20"
+    assert log["Days Held"] == 19 and log["SSK#"] == "SSK-316-01"
+    assert log["INFO/NMA/ACD/RFI"] == "ACD"
+    assert "inc3Log" not in svc.get_view("INC 3", ALICE, fields="*")["items"][0]
