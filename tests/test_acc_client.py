@@ -378,7 +378,7 @@ def test_download_quotes_and_no_bearer_on_s3():
     assert name == "a_b_c_.pdf"
     contents, version, signed, s3 = http.calls
     assert contents["url"].endswith(
-        f"data/v1/projects/{PID}/folders/urn%3Aadsk.wipprod%3Afs.folder%3Aco.ABC/contents")
+        f"data/v1/projects/b.{PID}/folders/urn%3Aadsk.wipprod%3Afs.folder%3Aco.ABC/contents")  # DM needs b.
     assert "/versions/urn%3Aadsk.wipprod%3Afs.file%3Avf.XYZ%3Fversion%3D1" in version["url"]
     assert signed["url"].endswith(
         "oss/v2/buckets/wip.dm.prod/objects/abc%20def.pdf/signeds3download")

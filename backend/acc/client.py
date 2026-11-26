@@ -203,11 +203,14 @@ class AccClient:
             if not results or total is None or offset >= int(total):
                 return types
 
+    def _dm_project_id(self) -> str:
+        """Data Management endpoints need the "b."-prefixed project id; RFI endpoints do not."""
+        return self.project_id if self.project_id.startswith("b.") else f"b.{self.project_id}"
+
     def folder_contents(self, folder_urn: str) -> list[dict]:
         """Items of an RFI attachment folder (Data Management API; the project id needs the
         "b." prefix there). Follows `links.next` by page number, up to FOLDER_MAX_PAGES."""
-        pid = self.project_id if self.project_id.startswith("b.") else f"b.{self.project_id}"
-        path = f"data/v1/projects/{_q(pid)}/folders/{_q(folder_urn)}/contents"
+        path = f"data/v1/projects/{_q(self._dm_project_id())}/folders/{_q(folder_urn)}/contents"
         items: list[dict] = []
         for page_no in range(FOLDER_MAX_PAGES):
             page = self.request("GET", path, params={"page[number]": page_no} if page_no else None)
@@ -319,7 +322,7 @@ class AccClient:
     # ------------------------------------------------------------ download
 
     def download_first_file(self, folder_urn: str) -> tuple[bytes, str]:
-        pid = _q(self.project_id)
+        pid = _q(self._dm_project_id())  # Data Management needs the "b." prefixed id
         contents = self.request("GET", f"data/v1/projects/{pid}/folders/{_q(folder_urn)}/contents")
         items = contents.get("data") or []
         if not items:
