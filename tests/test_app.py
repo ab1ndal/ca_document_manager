@@ -128,6 +128,7 @@ PROTECTED = [
     ("POST", "/api/views/refresh", None),
     ("POST", "/api/sync", None),
     ("GET", "/api/rfis/attributes", None),
+    ("GET", "/api/lookups", None),
     ("GET", "/api/config/increments", None),
     ("POST", "/api/config/increments", {"configs": {"INC 1": {"searchTerm": "x"}}}),
     ("POST", "/api/acc/download-zip", {"storageUrn": "urn:x", "customIdentifier": "05887"}),
@@ -830,3 +831,37 @@ def test_access_log_redacts_oauth_query_values():
                               ("127.0.0.1:1", "GET", "/api/acc/connect/start?state=S&nonce=N", "1.1", 302), None)
     RedactOAuthQuery().filter(start)
     assert "state=***&nonce=***" in start.getMessage()
+
+
+# ====================================================================== lookups
+
+def test_lookups_db_only(env):
+    env.store.merge_people(P, {"U1": "Ann Lee"}, "attachment")
+    env.store.set_locations(P, {"l1": "Level 1"})
+    r = env.http.get("/api/lookups", headers=AUTH)
+    assert r.status_code == 200
+    body = r.json()
+    assert set(body) == {"people", "locations", "options", "attributes"}
+    assert body["people"]["U1"] == "Ann Lee"
+    assert body["people"]["SZ9TN643R2CC"] == "NYA Team"  # seed fallback before any sync
+    assert body["locations"] == {"l1": "Level 1"}
+    inc = "ba7a05f1-6973-45f6-afbd-62d30cf79979"
+    assert body["options"][inc]["33eff84b-60ec-4e1b-95a2-4082f0e602ad"] == "INC 3"
+    assert body["attributes"][inc] == "Increment"
+    assert body["attributes"]["743dfa2d-01d5-405c-ac06-56636ca2ec4f"] == "Custom field 743dfa2d"
+    assert env.acc.calls == []
+
+
+def test_lookups_stored_name_beats_seed(env):
+    env.store.merge_people(P, {"SZ9TN643R2CC": "NYA Team Export"}, "export")
+    assert env.http.get("/api/lookups", headers=AUTH).json()["people"]["SZ9TN643R2CC"] ==         "NYA Team Export"
+
+
+def test_view_maps_location_ids(clock):
+    rfi = fx.make_rfi(locations=["l1", "unknown-loc"])
+    env = make(clock, rfis=[rfi])
+    env.store.set_locations(P, {"l1": "Level 1 › Area A"})
+    r = env.http.get("/api/views/Custom%20Search?fields=locations", headers=AUTH)
+    assert r.status_code == 200
+    row = next(x for x in r.json()["items"] if x["id"] == rfi["id"])
+    assert row["locations"] == ["Level 1 › Area A", "unknown-loc"]

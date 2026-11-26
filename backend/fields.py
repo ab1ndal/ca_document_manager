@@ -32,17 +32,76 @@ def increment_options() -> dict[str, str]:
     return dict(group.get("options", {}))
 
 
-def flatten_custom_attributes(rfi: dict) -> dict:
-    """Return a new dict with customAttributes flattened to {attr_id: "label, label"}."""
+def attribute_label(attr_id: str) -> str:
+    """Label of a custom attribute; unknown ids read "Custom field <first 8 chars>"."""
+    return attribute_labels().get(attr_id) or f"Custom field {str(attr_id)[:8]}"
+
+
+@lru_cache(maxsize=1)
+def _attribute_labels() -> dict[str, str]:
+    fl = load_field_list()
+    out = {k: v.get("label") for k, v in fl.get("custom_groups", {}).items() if v.get("label")}
+    for g in fl.get("groups", []):
+        if g.get("category") == "customAttributes" and g.get("key") and g.get("label"):
+            out.setdefault(g["key"], g["label"])
+    return out
+
+
+def attribute_labels() -> dict[str, str]:
+    """attr id -> label for every custom attribute the field list knows."""
+    return dict(_attribute_labels())
+
+
+def option_labels() -> dict[str, dict[str, str]]:
+    """attr id -> {option id -> label} (fieldList custom_groups)."""
+    return {k: dict(v.get("options") or {})
+            for k, v in load_field_list().get("custom_groups", {}).items()}
+
+
+def _attr_values(attr: dict) -> list:
+    values = attr.get("values")
+    if values is None and "value" in attr:
+        values = attr.get("value")
+    if values is None:
+        return []
+    if not isinstance(values, list):
+        values = [values]
+    return [v for v in values if v is not None and v != ""]
+
+
+def _location_names(value, locations: dict | None):
+    if not isinstance(value, list):
+        return value
+    out = []
+    for item in value:
+        if isinstance(item, dict):
+            lid = item.get("id")
+            name = item.get("name") or (locations or {}).get(lid) or lid
+        else:
+            name = (locations or {}).get(item) or item
+        if name is not None:
+            out.append(str(name))
+    return out
+
+
+def flatten_custom_attributes(rfi: dict, locations: dict | None = None) -> dict:
+    """Return a new dict with customAttributes flattened to {attr_id: "label, label"}.
+    Unknown attributes and unknown option ids are kept raw (never dropped). A `locations` list
+    (ids or {id, name}) becomes a list of names, using `locations` (id -> path) when known."""
     out = {k: v for k, v in rfi.items() if k != "customAttributes"}
     mapping = load_field_list().get("custom_groups", {})
     for attr in rfi.get("customAttributes") or []:
+        if not isinstance(attr, dict):
+            continue
         attr_id = attr.get("id")
-        values = attr.get("values") or []
+        values = _attr_values(attr)
         if not attr_id or not values:
             continue
         options = mapping.get(attr_id, {}).get("options", {})
-        out[attr_id] = ", ".join(str(options.get(v, v)) for v in values)
+        out[attr_id] = ", ".join(str(options.get(v, v)) if isinstance(v, str) else str(v)
+                                 for v in values)
+    if "locations" in out:
+        out["locations"] = _location_names(out["locations"], locations)
     return out
 
 

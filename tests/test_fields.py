@@ -68,3 +68,75 @@ def test_strip_increment_terms():
     assert strip_increment_terms(["INC3 steel"], 3) == ["INC3 steel"]
     assert strip_increment_terms(["INC2"], 3) == ["INC2"]
     assert strip_increment_terms(["INC3", "door"], 3) == ["door"]
+
+
+# ---------------------------------------------------------------- lookups / new fields
+
+NEW_ATTRS = ["743dfa2d-01d5-405c-ac06-56636ca2ec4f", "ed5f42d0-bb62-48bb-8268-c487201f738e",
+             "7f25c95d-5fa2-42ba-a9c6-a87d4d341438", "b0220a1d-d88a-452c-9356-1120091e6178",
+             "4d53e9fb-529a-4a10-80fe-533a4e8c6360", "ec638945-176f-4c09-b32d-e8f4fcb054ff"]
+KNOWN_TEXT_ATTRS = ["281a18b1-0f0a-441b-b5a8-cdb9059c7639", "eb5a579a-543a-4241-ac84-c12be28a7d67"]
+
+
+def test_attribute_label_known_and_unknown():
+    assert fields.attribute_label(INC) == "Increment"
+    assert fields.attribute_label("281a18b1-0f0a-441b-b5a8-cdb9059c7639") == "Vendor's RFI Number"
+    assert fields.attribute_label("0123456789-abc") == "Custom field 01234567"
+    labels = fields.attribute_labels()
+    assert labels[INC] == "Increment"
+    for a in NEW_ATTRS:
+        assert labels[a] == f"Custom field {a[:8]}"
+
+
+def test_option_labels_from_custom_groups():
+    opts = fields.option_labels()
+    assert opts[INC][INC3] == "INC 3"
+    assert set(opts) >= {INC, "187a59c9-0c02-4722-a779-14e01fce52b0"}
+
+
+def test_flatten_text_and_odd_values_readable():
+    out = flatten_custom_attributes({"customAttributes": [
+        {"id": KNOWN_TEXT_ATTRS[0], "values": ["V-123"]},
+        {"id": "brand-new", "value": "single text"},
+        {"id": "nums", "values": [3, 4.5]},
+        {"id": "nones", "values": [None]},
+    ]})
+    assert out[KNOWN_TEXT_ATTRS[0]] == "V-123"
+    assert out["brand-new"] == "single text"
+    assert out["nums"] == "3, 4.5"
+    assert "nones" not in out
+
+
+def test_flatten_locations_to_names():
+    rfi = {"id": "1", "locations": ["l1", {"id": "l2"}, {"id": "l9", "name": "Named"}, "zz"]}
+    out = flatten_custom_attributes(rfi, locations={"l1": "Level 1", "l2": "Level 1 › Area A"})
+    assert out["locations"] == ["Level 1", "Level 1 › Area A", "Named", "zz"]
+    assert rfi["locations"][1] == {"id": "l2"}  # input untouched
+    assert flatten_custom_attributes(rfi)["locations"] == ["l1", "l2", "Named", "zz"]
+    assert flatten_custom_attributes({"locations": None}, locations={})["locations"] is None
+
+
+EXPECTED_TYPES = {
+    "assignedTo": "userList", "reviewers": "userList", "coReviewers": "userList",
+    "watchers": "userList", "architects": "userList",
+    "managerId": "userId", "constructionManagerId": "userId",
+    "discipline": "list", "category": "list", "locations": "locationList",
+    "locationDescription": "string", "reference": "string", "costImpact": "string",
+    "scheduleImpact": "string", "suggestedAnswer": "string", "officialResponse": "string",
+    "officialResponseStatus": "string", "workflowType": "string",
+    "commentsCount": "int", "openedAt": "datetime",
+}
+
+
+def test_field_list_new_groups():
+    groups = fields.load_field_list()["groups"]
+    by_key = {g["key"]: g for g in groups}
+    assert len(by_key) == len(groups), "duplicate keys"
+    for key, typ in EXPECTED_TYPES.items():
+        assert by_key[key]["type"] == typ, key
+        assert by_key[key]["label"] and by_key[key]["category"]
+    for a in NEW_ATTRS:
+        assert by_key[a]["label"] == f"Custom field {a[:8]}"
+        assert by_key[a]["category"] == "customAttributes"
+    for a in KNOWN_TEXT_ATTRS:
+        assert not by_key[a]["label"].startswith("Custom field")
