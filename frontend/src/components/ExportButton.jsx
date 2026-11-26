@@ -3,47 +3,8 @@ import React, { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Download } from "lucide-react";
 import { buildSheets } from "@/lib/exportSheets";
-import { formatCalendarDate, formatDate, formatFileStamp } from "@/lib/dates";
-import { statusLabel, userName } from "@/lib/labels";
-
-const toTime = (v) => {
-  const d = new Date(v);
-  return Number.isNaN(d.getTime()) ? 0 : d.getTime();
-};
-
-const bestTime = (obj) => Math.max(toTime(obj?.updatedAt), toTime(obj?.createdAt));
-
-function makeFormatter(userMap) {
-  const formatResponsesForExport = (arr) => {
-    if (!Array.isArray(arr) || arr.length === 0) return "-";
-    const sorted = [...arr].sort((a, b) => bestTime(b) - bestTime(a));
-    const lines = sorted.map((item) => {
-      const timeRaw = item.updatedAt || item.createdAt;
-      const time = timeRaw ? formatDate(timeRaw) : "";
-      const createdBy = item.createdBy || "";
-      const name = userName(createdBy, userMap);
-      const status = statusLabel(item.status);
-      const text = item.text || "";
-      return `${time ? `[${time}] ` : ""}${status ? `(${status}) ` : ""}${name ? `${name}: ` : ""}${text}`.trim();
-    });
-    return lines.join("\n\n");
-  };
-
-  // Used for every sheet (Included, Needs review, About), so values look the same everywhere.
-  return function formatCellForExport(value, fieldType) {
-    if (value === undefined || value === null || value === "") return "-";
-
-    const t = String(fieldType || "string").toLowerCase();
-
-    if (t === "date") return formatCalendarDate(value);
-    if (t === "datetime") return formatDate(value);
-    if (t === "userid") return userName(value, userMap);
-    if (t === "boolean") return value ? "Yes" : "No";
-    if (t === "number" || t === "int") return String(Number(value));
-    if (t === "array[object]") return formatResponsesForExport(value);
-    return String(value);
-  };
-}
+import { formatFileStamp } from "@/lib/dates";
+import { makeExportFormatter } from "@/lib/cellFormat";
 
 const safeName = (s) => String(s || "view").replace(/[^A-Za-z0-9_-]+/g, "_");
 
@@ -51,7 +12,7 @@ const safeName = (s) => String(s || "view").replace(/[^A-Za-z0-9_-]+/g, "_");
  * Excel export of the current view: "Included", "Needs review" (if any) and "About".
  * data: the view response; meta: {view, q}.
  */
-const ExportButton = ({ data, fields, userMap, meta, onToast }) => {
+const ExportButton = ({ data, fields, lookups, meta, onToast }) => {
   const [busy, setBusy] = useState(false);
   const items = data?.items || [];
   const review = data?.review || [];
@@ -63,7 +24,7 @@ const ExportButton = ({ data, fields, userMap, meta, onToast }) => {
     try {
       // Loaded on demand: keeps ExcelJS out of the initial bundle.
       const { default: ExcelJS } = await import("exceljs");
-      const formatCellForExport = makeFormatter(userMap);
+      const formatCellForExport = makeExportFormatter(lookups);
       const exportedAt = new Date();
       const sheets = buildSheets(data, fields, { ...meta, exportedAt });
 

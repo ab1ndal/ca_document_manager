@@ -31,6 +31,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from backend.errors import AccAuthExpired, AccError
+from backend.lookups import (SEED_PEOPLE, SEED_VERSION, crawl_signature, location_paths,
+                             people_from_items)
 from backend.rfi_columns import parse_ts
 from backend.store import OPEN_STATUSES, SYNC_KINDS, AccLike, Store, SyncLock
 
@@ -48,6 +50,15 @@ MAX_ERROR_LEN = 500
 MAX_IDS_IN_WARNING = 50
 TYPES_MAX_AGE = timedelta(hours=1)
 FULL_SYNC_REQUIRED = "full_sync_required"
+
+# Attachment-folder crawl (people lookup). Capped per run so a sync never takes much longer;
+# the rest is picked up by the next run (newest RFIs first). The incremental cap is small
+# because the on-open refresh waits for it.
+FULL_CRAWL_MAX_FOLDERS = 600
+FULL_CRAWL_BUDGET_SECONDS = 300.0
+INCREMENTAL_CRAWL_MAX_FOLDERS = 24
+INCREMENTAL_CRAWL_BUDGET_SECONDS = 5.0
+CRAWL_CHUNK = 16  # folders between two fencing checks / budget checks
 
 
 class Fenced(Exception):
@@ -117,6 +128,7 @@ class _Run:
         self._mu = threading.Lock()  # counts / durations / pre are shared by 2 search threads
         # (has_detail, acc_updated_at) per open RFI as stored BEFORE this run upserted it
         self.pre: dict[str, tuple[bool, datetime | None]] = {}
+        self.rows_seen: dict[str, dict] = {}  # search rows of this run (lookups step input)
 
     # ------------------------------------------------------------ helpers
 
@@ -330,6 +342,7 @@ class _Run:
         wanted |= set(self.store.open_without_detail(self.pid))
         self.fetch_details(wanted - reconciled)
         self.timed("details", t)
+        self.rows_seen = window
         return verified
 
     def full(self) -> bool:
@@ -359,7 +372,111 @@ class _Run:
         wanted |= set(self.store.open_without_detail(self.pid))
         self.fetch_details(wanted - checked)
         self.timed("details", t)
+        self.rows_seen = seen
         return verified
+
+    # ------------------------------------------------------------ lookups
+
+    def lookups(self) -> None:
+        """People and locations lookups. Never fails the run: any error is one warning.
+        Fencing (lock lost / connection changed) still aborts."""
+        t = time.monotonic()
+        try:
+            self.seed_people()
+            self.refresh_locations()
+            self.crawl_attachments(list(self.rows_seen.values()))
+        except Fenced:
+            raise
+        except Exception as e:  # noqa: BLE001 - lookups are best-effort
+            logger.exception("sync %s %s: lookups failed", self.pid, self.kind)
+            self.warn(f"lookups not updated: {(str(e) or type(e).__name__)[:200]}")
+        self.timed("lookups", t)
+
+    def seed_people(self) -> None:
+        """Store the v1 hard-coded names once (lowest rank: never overrides a real name)."""
+        if self.store.get_config(self.pid, "people_seed_version") == SEED_VERSION:
+            return
+        self.add("people_changed", self.store.merge_people(self.pid, SEED_PEOPLE, "seed"))
+        self.store.set_config(self.pid, "people_seed_version", SEED_VERSION)
+
+    def refresh_locations(self) -> None:
+        """Full: re-read the locations tree. Incremental: only if it was never read."""
+        if self.kind != "full" and self.store.get_config(self.pid, "locations_at"):
+            return
+        self.guard()
+        try:
+            nodes = self.acc.location_nodes()
+        except Fenced:
+            raise
+        except Exception as e:  # noqa: BLE001 - keep the previous map
+            self.warn(f"locations not refreshed: {(str(e) or type(e).__name__)[:200]}")
+            return
+        paths = location_paths(nodes)
+        self.store.set_locations(self.pid, paths)
+        self.store.set_config(self.pid, "locations_at", self.now().isoformat())
+        self.counts["locations"] = len(paths)
+
+    def _folder(self, job):
+        row, sig = job
+        try:
+            return row["id"], sig, "ok", self.acc.folder_contents(row["virtualFolderUrn"])
+        except AccError as e:
+            if e.status == 404:
+                return row["id"], sig, "gone", None
+            return row["id"], sig, "failed", str(e)
+        except Exception as e:  # noqa: BLE001 - incl. AccAuthExpired: one warning, run goes on
+            return row["id"], sig, "failed", str(e) or type(e).__name__
+
+    def crawl_attachments(self, rows: list[dict]) -> None:
+        """Read the attachment folders of `rows` whose (attachmentsCount, updatedAt) changed
+        since the last successful read, newest first, within the per-run cap and time budget.
+        Each folder's creator/modifier names are merged as source "attachment"."""
+        sigs: dict[str, str] = {}
+        by_id: dict[str, dict] = {}
+        for r in rows:
+            sig = crawl_signature(r) if r.get("id") else None
+            if sig:
+                sigs[r["id"]] = sig
+                by_id[r["id"]] = r
+        if not sigs:
+            return
+        stored = self.store.get_crawl_signatures(self.pid, ids=list(sigs))
+        due = [(by_id[rid], sig) for rid, sig in sigs.items() if stored.get(rid) != sig]
+        if not due:
+            return
+        due.sort(key=lambda j: (str(j[0].get("updatedAt") or ""), j[0]["id"]), reverse=True)
+        full = self.kind == "full"
+        cap = FULL_CRAWL_MAX_FOLDERS if full else INCREMENTAL_CRAWL_MAX_FOLDERS
+        budget = FULL_CRAWL_BUDGET_SECONDS if full else INCREMENTAL_CRAWL_BUDGET_SECONDS
+        deadline = time.monotonic() + budget
+        limit = min(cap, len(due))
+        done = failed = 0
+        i = 0
+        while i < limit and time.monotonic() < deadline:
+            self.guard()
+            chunk = due[i:min(i + CRAWL_CHUNK, limit)]
+            i += len(chunk)
+            people: dict[str, str] = {}
+            crawled: dict[str, str] = {}
+            for rid, sig, kind, data in self.executor.map(self._folder, chunk):
+                if kind == "failed":
+                    logger.warning("sync %s: attachment folder of %s failed: %s", self.pid, rid,
+                                   data)
+                    failed += 1
+                    continue
+                if kind == "ok":
+                    people.update(people_from_items(data))
+                crawled[rid] = sig
+                done += 1
+            if people:
+                self.add("people_changed",
+                         self.store.merge_people(self.pid, people, "attachment"))
+            self.store.set_crawl_signatures(self.pid, crawled)
+        self.add("attachment_folders", done)
+        self.add("attachments_pending", len(due) - done - failed)
+        if failed:
+            self.add("attachment_failed", failed)
+            self.warn(f"attachment folders: {failed} could not be read (retried next run)")
 
 
 def _effective_kind(store: Store, project_id: str, mode: str) -> tuple[str, datetime | None]:
@@ -391,6 +508,7 @@ def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: Sy
         run.gen = acc.credentials_version()
         run.snapshot_types()
         verified = run.full() if kind == "full" else run.incremental(watermark)
+        run.lookups()
         run.guard()  # still the same connection before publishing a watermark
     except Fenced as e:
         logger.error("sync %s %s fenced: %s", project_id, kind, e)

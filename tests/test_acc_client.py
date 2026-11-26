@@ -442,3 +442,63 @@ def test_non_json_2xx_is_acc_error_502():
     with pytest.raises(AccError) as ei:
         make_client(http).rfi_detail("x")
     assert ei.value.status == 502
+
+
+# ---------------------------------------------------------------- lookups (read-only)
+
+def test_folder_contents_b_prefix_quotes_and_pages():
+    pages = {
+        0: {"data": [{"id": "i1"}], "links": {"next": {"href": "https://x/contents?page%5Bnumber%5D=1"}}},
+        1: {"data": [{"id": "i2"}], "links": {}},
+    }
+
+    def handler(method, url, headers, params, json, data):
+        return 200, pages[int((params or {}).get("page[number]", 0))]
+
+    http = FakeHttp().route("GET", "/contents", handler)
+    items = make_client(http).folder_contents(FOLDER)
+    assert [i["id"] for i in items] == ["i1", "i2"]
+    first, second = http.calls
+    assert first["url"].endswith(
+        f"data/v1/projects/b.{PID}/folders/urn%3Aadsk.wipprod%3Afs.folder%3Aco.ABC/contents")
+    assert first["headers"]["Authorization"] == "Bearer old"
+    assert first["timeout"] == (10, 60)
+    assert second["params"]["page[number]"] == 1
+
+
+def test_folder_contents_keeps_existing_b_prefix_and_retries():
+    store = connected_store()
+    settings = make_settings()
+    import dataclasses
+    settings = dataclasses.replace(settings, project_id=f"b.{PID}")
+    http = FakeHttp().route("GET", "/contents", sequence((503, {}), (200, {"data": []})))
+    sleeps = Sleeps()
+    client = AccClient(settings, store, http=http, sleep=sleeps)
+    assert client.folder_contents(FOLDER) == []
+    assert f"/projects/b.{PID}/folders/" in http.calls[-1]["url"]
+    assert "b.b." not in http.calls[-1]["url"]
+    assert len(sleeps) == 1
+
+
+def test_folder_contents_404_raises():
+    http = FakeHttp().route("GET", "/contents", lambda *_: (404, {"errors": []}))
+    with pytest.raises(AccError) as e:
+        make_client(http).folder_contents(FOLDER)
+    assert e.value.status == 404
+
+
+def test_location_nodes_paginates():
+    nodes = [{"id": f"n{i}", "parentId": None, "type": "Root", "name": f"N{i}"} for i in range(203)]
+
+    def handler(method, url, headers, params, json, data):
+        off = int(params["offset"])
+        lim = int(params["limit"])
+        return 200, {"results": nodes[off:off + lim],
+                     "pagination": {"limit": lim, "offset": off, "totalResults": len(nodes)}}
+
+    http = FakeHttp().route("GET", "/trees/default/nodes", handler)
+    got = make_client(http).location_nodes()
+    assert [n["id"] for n in got] == [n["id"] for n in nodes]
+    assert http.calls[0]["url"].endswith(
+        f"construction/locations/v2/projects/{PID}/trees/default/nodes")
+    assert [c["params"]["offset"] for c in http.calls] == [0, 200]

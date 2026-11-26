@@ -533,6 +533,76 @@ def test_sync_lock_basic(store):
         assert lock is not None
 
 
+# ====================================================================== lookups
+
+def test_protocol_methods_implemented(store):
+    from backend.store import Store
+    members = [m for m in dir(Store) if not m.startswith("_")]
+    missing = [m for m in members if not callable(getattr(store, m, None))]
+    assert missing == []
+
+
+def test_merge_people_ranked_sources(store):
+    assert store.get_people(P) == {}
+    assert store.merge_people(P, {"A1": "Ann (seed)", "B1": "Bob"}, "seed") == 2
+    assert store.get_people(P) == {"A1": "Ann (seed)", "B1": "Bob"}
+    # same rank overwrites; unchanged values are not counted
+    assert store.merge_people(P, {"A1": "Ann Seed", "B1": "Bob"}, "seed") == 1
+    # higher rank overwrites
+    assert store.merge_people(P, {"A1": "Ann Attach", "C1": "Cy"}, "attachment") == 2
+    assert store.get_people(P) == {"A1": "Ann Attach", "B1": "Bob", "C1": "Cy"}
+    # lower rank never overwrites a higher one, but fills gaps
+    assert store.merge_people(P, {"A1": "Ann Seed again", "D1": "Di"}, "seed") == 1
+    assert store.get_people(P)["A1"] == "Ann Attach"
+    assert store.merge_people(P, {"A1": "Ann Export"}, "export") == 1
+    assert store.merge_people(P, {"A1": "Ann Attach 2"}, "attachment") == 0
+    assert store.get_people(P)["A1"] == "Ann Export"
+    # equal-rank change counts; re-sending identical values does not
+    assert store.merge_people(P, {"C1": "Cy Two"}, "attachment") == 1
+    assert store.merge_people(P, {"C1": "Cy Two"}, "attachment") == 0
+    # blank ids/names are ignored; names are trimmed
+    assert store.merge_people(P, {"": "x", "E1": "  ", "F1": " Fay "}, "attachment") == 1
+    assert store.get_people(P)["F1"] == "Fay"
+    assert "E1" not in store.get_people(P)
+    # project scoped
+    assert store.get_people("other-project") == {}
+    assert store.merge_people(P, {}, "seed") == 0
+    with pytest.raises(ValueError):
+        store.merge_people(P, {"Z": "z"}, "guess")
+
+
+def test_merge_people_large_batch(store):
+    people = {f"U{i:05d}": f"User {i}" for i in range(1200)}
+    assert store.merge_people(P, people, "attachment") == 1200
+    assert store.get_people(P) == people
+
+
+def test_locations_map(store):
+    assert store.get_locations(P) == {}
+    store.set_locations(P, {"n1": "Level 1", "n2": "Level 1 › Area A"})
+    got = store.get_locations(P)
+    assert got == {"n1": "Level 1", "n2": "Level 1 › Area A"}
+    got["n3"] = "x"  # callers get a copy
+    assert "n3" not in store.get_locations(P)
+    store.set_locations(P, {"n1": "Level 1"})  # replaced, not merged
+    assert store.get_locations(P) == {"n1": "Level 1"}
+    assert store.get_locations("other-project") == {}
+
+
+def test_attachment_crawl_signatures(store):
+    assert store.get_crawl_signatures(P) == {}
+    store.set_crawl_signatures(P, {"r1": "2|t1", "r2": "1|t2"})
+    store.set_crawl_signatures(P, {"r1": "3|t3"})  # merged, newest wins
+    assert store.get_crawl_signatures(P) == {"r1": "3|t3", "r2": "1|t2"}
+    assert store.get_crawl_signatures(P, ids=["r2", "nope"]) == {"r2": "1|t2"}
+    assert store.get_crawl_signatures(P, ids=[]) == {}
+    store.set_crawl_signatures(P, {})
+    assert store.get_crawl_signatures("other-project") == {}
+    many = {f"x{i}": f"{i}|t" for i in range(1100)}
+    store.set_crawl_signatures(P, many)
+    assert len(store.get_crawl_signatures(P)) == 1102
+
+
 # ====================================================================== Postgres only
 
 @pytest.fixture

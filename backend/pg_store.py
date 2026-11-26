@@ -29,6 +29,8 @@ from backend.store import (
     Credentials,
     Decision,
     StoredRfi,
+    clean_people,
+    people_source_rank,
 )
 
 UTC = timezone.utc
@@ -237,6 +239,81 @@ class PostgresStore:
                 " ON CONFLICT (project_id, key) DO UPDATE SET value = excluded.value,"
                 "   row_updated_at = excluded.row_updated_at",
                 (project_id, key, Jsonb(value), self.now()))
+
+    # ------------------------------------------------------------ lookups
+
+    def merge_people(self, project_id, people, source) -> int:
+        rank = people_source_rank(source)
+        people = clean_people(people)
+        if not people:
+            return 0
+        now = self.now()
+        with self._tx() as conn:
+            stored = {r[0]: (r[1], r[2]) for r in conn.execute(
+                "SELECT user_id, name, source_rank FROM people"
+                " WHERE project_id = %s AND user_id = ANY(%s) FOR UPDATE",
+                (project_id, list(people))).fetchall()}
+            writes, changed = [], 0
+            for uid, name in people.items():
+                old = stored.get(uid)
+                if old is not None and (old[1] > rank or old == (name, rank)):
+                    continue
+                if old is None or old[0] != name:
+                    changed += 1
+                writes.append((uid, name))
+            if writes:
+                # the rank guard also covers rows another transaction inserted meanwhile
+                conn.execute(
+                    "INSERT INTO people (project_id, user_id, name, source, source_rank,"
+                    "                    row_updated_at)"
+                    " SELECT %s, u, n, %s, %s, %s FROM unnest(%s::text[], %s::text[]) AS t(u, n)"
+                    " ON CONFLICT (project_id, user_id) DO UPDATE SET name = excluded.name,"
+                    "   source = excluded.source, source_rank = excluded.source_rank,"
+                    "   row_updated_at = excluded.row_updated_at"
+                    " WHERE people.source_rank <= excluded.source_rank",
+                    (project_id, source, rank, now, [w[0] for w in writes],
+                     [w[1] for w in writes]))
+        return changed
+
+    def get_people(self, project_id) -> dict[str, str]:
+        with self._tx() as conn:
+            return {r[0]: r[1] for r in conn.execute(
+                "SELECT user_id, name FROM people WHERE project_id = %s", (project_id,))}
+
+    def set_locations(self, project_id, locations) -> None:
+        self.set_config(project_id, "locations",
+                        {str(k): str(v) for k, v in (locations or {}).items()})
+
+    def get_locations(self, project_id) -> dict[str, str]:
+        value = self.get_config(project_id, "locations")
+        return dict(value) if isinstance(value, dict) else {}
+
+    def get_crawl_signatures(self, project_id, ids=None) -> dict[str, str]:
+        sql = "SELECT rfi_id, signature FROM attachment_crawl WHERE project_id = %s"
+        params: tuple = (project_id,)
+        if ids is not None:
+            ids = list(ids)
+            if not ids:
+                return {}
+            sql += " AND rfi_id = ANY(%s)"
+            params = (project_id, ids)
+        with self._tx() as conn:
+            return {r[0]: r[1] for r in conn.execute(sql, params)}
+
+    def set_crawl_signatures(self, project_id, signatures) -> None:
+        items = [(str(k), str(v)) for k, v in (signatures or {}).items()]
+        if not items:
+            return
+        now = self.now()
+        with self._tx() as conn:
+            for i in range(0, len(items), BATCH_SIZE):
+                batch = items[i:i + BATCH_SIZE]
+                conn.execute(
+                    "INSERT INTO attachment_crawl (project_id, rfi_id, signature, crawled_at)"
+                    " SELECT %s, r, s, %s FROM unnest(%s::text[], %s::text[]) AS t(r, s)"
+                    " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
+                    "   signature = excluded.signature, crawled_at = excluded.crawled_at",
+                    (project_id, now, [b[0] for b in batch], [b[1] for b in batch]))
 
     # ------------------------------------------------------------ decisions
 

@@ -51,6 +51,7 @@ from backend.errors import (
     ServiceUnavailable,
 )
 from backend.fields import load_field_list
+from backend.lookups import build_lookups
 from backend.pg_store import PostgresStore
 from backend.settings import Settings
 from backend.store import RUNNING_HEARTBEAT_SECONDS, SYNC_KINDS
@@ -722,6 +723,11 @@ def _add_routes(app: FastAPI) -> None:
     @app.get("/api/rfis/attributes")
     def rfi_attributes(user: User = Depends(require_user)):
         return {"attributes": load_field_list().get("groups", [])}
+
+    @app.get("/api/lookups")
+    def lookups(request: Request, user: User = Depends(require_user)):
+        """People, locations and custom-attribute labels; database + field list only."""
+        return build_lookups(request.app.state.store, pid(request))
 
     @app.get("/api/config/increments")
     def get_increments(request: Request, user: User = Depends(require_user)):

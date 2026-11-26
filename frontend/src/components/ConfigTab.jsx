@@ -40,6 +40,7 @@ const CATEGORY_LABELS = {
   dates: "Date Fields",
   people: "People Fields",
   workflow: "Workflow Fields",
+  location: "Location Fields",
   attachments: "Attachments",
   responses: "Responses",
   customAttributes: "Custom Attributes",

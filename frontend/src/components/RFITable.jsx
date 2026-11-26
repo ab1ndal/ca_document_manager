@@ -4,8 +4,9 @@ import { AgGridReact } from 'ag-grid-react';
 import { Undo2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge, NewStateBadge } from "@/components/Badges";
-import { formatCalendarDate, formatDate, formatDateTime } from "@/lib/dates";
+import { formatDate, formatDateTime } from "@/lib/dates";
 import { matchedByLabel, statusLabel, userName } from "@/lib/labels";
+import { formatCell } from "@/lib/cellFormat";
 import { AccDisconnectedError, TimeoutError } from "@/lib/api";
 
 ModuleRegistry.registerModules([AllCommunityModule]);
@@ -25,19 +26,6 @@ const ROW_TINT = {
 const fieldType = (field) => String(field?.type || "string").toLowerCase();
 const isDateType = (t) => t === "date" || t === "datetime";
 const isEmpty = (v) => v === undefined || v === null || v === "";
-
-/** Display text for a cell; also used for column filters so they match what is shown. */
-const formatValue = (value, field, userMap) => {
-  if (isEmpty(value)) return '-';
-  const t = fieldType(field);
-  if (t === "date") return formatCalendarDate(value);
-  if (isDateType(t)) return formatDate(value);
-  if (t === 'userid') return userName(value, userMap);
-  if (t === 'number' || t === 'int') return String(Number(value));
-  if (t === 'boolean') return value ? 'Yes' : 'No';
-  if (STATUS_KEYS.has(field?.key)) return statusLabel(value);
-  return String(value);
-};
 
 const CLAMP = { 2: "line-clamp-2", 4: "line-clamp-4" };
 
@@ -154,7 +142,7 @@ const bestTime = (obj) => Math.max(toTime(obj?.updatedAt), toTime(obj?.createdAt
 
 const ResponsesCell = (props) => {
   const { value, context } = props;
-  const userMap = context?.userMap ?? {};
+  const people = context?.lookups?.people;
   const [expanded, setExpanded] = useState(false);
 
   if (!Array.isArray(value) || value.length === 0) return <span>-</span>;
@@ -168,7 +156,7 @@ const ResponsesCell = (props) => {
       {shown.map((item, idx) => {
         const at = item.updatedAt || item.createdAt;
         const status = statusLabel(item.status);
-        const name = userName(item.createdBy, userMap);
+        const name = userName(item.createdBy, people);
         return (
           <div key={item.id ?? idx}>
             <p className="text-xs text-slate-500">
@@ -221,10 +209,10 @@ const DEFAULT_COL_DEF = {
 };
 
 /** Column sizing and rendering by field key/type: narrow fixed columns for short values. */
-function fieldColumn(field, userMap) {
+function fieldColumn(field, lookups) {
   const key = field.key;
   const t = fieldType(field);
-  const display = (v) => formatValue(v, field, userMap);
+  const display = (v) => formatCell(v, field, lookups);
 
   const col = {
     field: key,
@@ -252,6 +240,7 @@ function fieldColumn(field, userMap) {
   if (STATUS_KEYS.has(key)) return { ...col, flex: 0, width: 150 };
   if (t === "number" || t === "int" || t === "boolean") return { ...col, flex: 0, width: 130 };
   if (t === "userid") return { ...col, minWidth: 170 };
+  if (t === "userlist" || t === "locationlist") return { ...col, minWidth: 200 };
   return col;
 }
 
@@ -263,7 +252,7 @@ const LEGEND = [
 const RFITable = ({
   data,
   fields,
-  userMap,
+  lookups,
   onGridReadyApi,
   api,
   onToast,
@@ -302,7 +291,7 @@ const RFITable = ({
       autoHeight: false,
       wrapText: false,
     };
-    const cols = [flagCol, ...enabledFields.map((f) => fieldColumn(f, userMap))];
+    const cols = [flagCol, ...enabledFields.map((f) => fieldColumn(f, lookups))];
     if (showDecision) {
       // "Matched by" only means something in increment views (Custom Search is all "Search text").
       cols.push({
@@ -328,12 +317,17 @@ const RFITable = ({
       });
     }
     return cols;
-  }, [enabledFields, userMap, showDecision]);
+  }, [enabledFields, lookups, showDecision]);
 
   const gridContext = useMemo(
-    () => ({ userMap, api, onToast, onDecide, canDecide, pending }),
-    [userMap, api, onToast, onDecide, canDecide, pending]
+    () => ({ lookups, api, onToast, onDecide, canDecide, pending }),
+    [lookups, api, onToast, onDecide, canDecide, pending]
   );
+
+  // Names arrive in the background: redraw cells (incl. response authors) when they change.
+  useEffect(() => {
+    if (gridApi && !gridApi.isDestroyed()) gridApi.refreshCells({ force: true });
+  }, [gridApi, lookups]);
 
   // Cell renderers read flags from the context; redraw the decision cells when they change.
   useEffect(() => {

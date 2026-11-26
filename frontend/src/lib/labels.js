@@ -1,4 +1,5 @@
-// Human-readable labels for raw API values (ACC status enums, classifier sources, user IDs).
+// Human-readable labels for raw API values (ACC status enums, classifier sources, user IDs,
+// user lists, locations).
 // Shared by the table, the review panel and the Excel export so the same value reads the same
 // everywhere. Unknown values fall back to a readable form instead of disappearing.
 
@@ -75,8 +76,69 @@ export function reasonLabel(value) {
     .join("; ");
 }
 
-/** ACC user ID -> display name; unknown IDs stay recognisable as IDs. */
-export function userName(id, userMap) {
+/** ACC user ID -> display name (lookups from GET /api/lookups); unknown IDs stay visible. */
+export function userName(id, people) {
   if (id === null || id === undefined || id === "") return "";
-  return userMap?.[id] || `ID: ${id}`;
+  return people?.[id] || `Unknown user (${id})`;
+}
+
+const MEMBER_KIND = { role: "Role", company: "Company" };
+
+/** One assignee-like entry ({id, type, name?} or a bare id) -> display text. */
+function memberLabel(entry, people) {
+  if (entry === null || entry === undefined || entry === "") return "";
+  if (typeof entry !== "object") return userName(String(entry), people);
+  const id = entry.id ?? "";
+  const kind = MEMBER_KIND[String(entry.type || "").toLowerCase()];
+  const name = entry.name || (id ? people?.[id] : "");
+  if (name) return String(name);
+  if (kind) return id ? `${kind} (${id})` : kind;
+  return userName(id, people);
+}
+
+const asList = (value) => (Array.isArray(value) ? value : [value]);
+
+/** ACC user lists (assignedTo, reviewers, watchers...): [{id, type}] -> "Ann Lee, Role (R9)". */
+export function userListLabel(value, people) {
+  if (value === null || value === undefined) return "";
+  return asList(value)
+    .map((e) => memberLabel(e, people))
+    .filter(Boolean)
+    .join(", ");
+}
+
+/** Arrays of strings (discipline, category) -> "a, b". */
+export function listLabel(value) {
+  if (value === null || value === undefined) return "";
+  return asList(value)
+    .filter((v) => v !== null && v !== undefined && v !== "")
+    .map(String)
+    .join(", ");
+}
+
+/** Location ids or {id, name} -> path names ("Level 1 › Area A"); unknown ids stay raw. */
+export function locationListLabel(value, locations) {
+  if (value === null || value === undefined) return "";
+  return asList(value)
+    .map((e) => {
+      if (e === null || e === undefined || e === "") return "";
+      if (typeof e === "object") return String(e.name || locations?.[e.id] || e.id || "");
+      return String(locations?.[e] || e);
+    })
+    .filter(Boolean)
+    .join(", ");
+}
+
+/**
+ * Display text for lookup-backed field types (table cells, column filters and the export);
+ * undefined for any other type so callers fall through to their own formatting.
+ * lookups: {people, locations}.
+ */
+export function formatLookupValue(value, type, lookups) {
+  const t = String(type || "").toLowerCase();
+  if (t === "userid") return userName(value, lookups?.people);
+  if (t === "userlist") return userListLabel(value, lookups?.people);
+  if (t === "list") return listLabel(value);
+  if (t === "locationlist") return locationListLabel(value, lookups?.locations);
+  return undefined;
 }

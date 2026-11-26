@@ -60,6 +60,7 @@ class ViewService:
             "user_id": identity.get("user_id") if identity else None,
             "types": types,
             "options": increment_options(),
+            "locations": self.store.get_locations(self.project_id),
         }
 
     @staticmethod
@@ -103,8 +104,9 @@ class ViewService:
         return ("items" if cls.tier == "high" else "review"), meta
 
     @staticmethod
-    def _row(rfi: StoredRfi, meta: dict, new_state: str | None, fields) -> dict:
-        row = flatten_custom_attributes(rfi.data)
+    def _row(rfi: StoredRfi, meta: dict, new_state: str | None, fields,
+             locations: dict | None = None) -> dict:
+        row = flatten_custom_attributes(rfi.data, locations)
         row.update(meta)
         row["newState"] = new_state
         if fields is None:
@@ -157,7 +159,7 @@ class ViewService:
             state = self._new_state(rfi, last)
             new += state == "new"
             updated += state == "updated"
-            out[bucket].append(self._row(rfi, meta, state, fields))
+            out[bucket].append(self._row(rfi, meta, state, fields, ctx["locations"]))
         for rows in out.values():
             rows.sort(key=lambda r: str(r.get("customIdentifier") or ""), reverse=True)
 
@@ -193,7 +195,7 @@ class ViewService:
         if bucket is None:
             return None, None
         last = self.store.get_last_seen(self.project_id, user.oid, name)
-        return self._row(rfi, meta, self._new_state(rfi, last), "*"), bucket
+        return self._row(rfi, meta, self._new_state(rfi, last), "*", ctx["locations"]), bucket
 
     # ------------------------------------------------------------------ mutations
 
