@@ -1,0 +1,263 @@
+"""People / locations lookups: pure helpers and the sync steps that fill them (FakeAcc only)."""
+from __future__ import annotations
+
+import pytest
+
+from backend import lookups, sync
+from backend.errors import AccAuthExpired, AccError
+from backend.lookups import crawl_signature, location_paths, people_from_items
+from backend.sync import run_sync
+from tests import fixtures as fx
+from tests.fakes import FakeAcc, InMemoryStore
+
+PID = fx.PROJECT_ID
+
+
+def make_env(clock, rfis=()):
+    store = InMemoryStore(now=clock)
+    store.replace_connection("access", "refresh", 3600, fx.NYA_USER_ID, "NYA")
+    acc = FakeAcc(rfis, types=fx.RFI_TYPES, now=clock)
+    return store, acc
+
+
+def folder_item(create=("U1", "Ann Lee"), modify=("U2", "Bo Chu")):
+    return {"type": "items", "id": "item", "attributes": {
+        "displayName": "a.pdf",
+        "createUserId": create[0], "createUserName": create[1],
+        "lastModifiedUserId": modify[0], "lastModifiedUserName": modify[1]}}
+
+
+def with_folder(acc, rfi, items, count=1):
+    urn = f"urn:adsk.wipprod:fs.folder:co.{rfi['customIdentifier']}"
+    rfi.update(attachmentsCount=count, virtualFolderUrn=urn)
+    acc.folders[urn] = items
+    return urn
+
+
+def folder_calls(acc):
+    return [arg for name, arg in acc.calls if name == "folder_contents"]
+
+
+# ====================================================================== pure helpers
+
+def test_location_paths_omit_root_and_join():
+    nodes = [
+        {"id": "root", "parentId": None, "type": "Root", "name": "Project"},
+        {"id": "l1", "parentId": "root", "type": "Area", "name": "Level 1"},
+        {"id": "a", "parentId": "l1", "type": "Area", "name": "Area A"},
+        {"id": "b", "parentId": "a", "type": "Area", "name": "Room 101"},
+        {"id": "orphan", "parentId": "missing", "type": "Area", "name": "Loose"},
+        {"id": "c1", "parentId": "c2", "name": "Cyc1"},
+        {"id": "c2", "parentId": "c1", "name": "Cyc2"},
+        {"id": "noname", "parentId": "root", "name": ""},
+    ]
+    paths = location_paths(nodes)
+    assert paths["l1"] == "Level 1"
+    assert paths["a"] == "Level 1 › Area A"
+    assert paths["b"] == "Level 1 › Area A › Room 101"
+    assert paths["orphan"] == "Loose"
+    assert paths["root"] == "Project"
+    assert paths["c1"] and paths["c2"]  # cycles terminate
+    assert "noname" not in paths
+
+
+def test_people_from_items():
+    items = [folder_item(), folder_item(("U3", "Cy Dee"), ("U1", "Ann Lee")),
+             {"attributes": {"createUserId": "U4", "createUserName": ""}},
+             {"attributes": {"createUserId": "U5", "createUserName": "U5"}},
+             {"no": "attributes"}]
+    assert people_from_items(items) == {"U1": "Ann Lee", "U2": "Bo Chu", "U3": "Cy Dee"}
+
+
+def test_crawl_signature():
+    assert crawl_signature({"attachmentsCount": 0, "virtualFolderUrn": "u"}) is None
+    assert crawl_signature({"attachmentsCount": 2}) is None
+    assert crawl_signature({"attachmentsCount": None, "virtualFolderUrn": "u"}) is None
+    a = crawl_signature({"attachmentsCount": 2, "virtualFolderUrn": "u", "updatedAt": "t1"})
+    b = crawl_signature({"attachmentsCount": 3, "virtualFolderUrn": "u", "updatedAt": "t1"})
+    c = crawl_signature({"attachmentsCount": 2, "virtualFolderUrn": "u", "updatedAt": "t2"})
+    assert a and len({a, b, c}) == 3
+
+
+def test_seed_people_from_old_user_map():
+    assert lookups.SEED_PEOPLE["SZ9TN643R2CC"] == "NYA Team"
+    assert len(lookups.SEED_PEOPLE) == 12
+
+
+# ====================================================================== sync
+
+def test_full_sync_crawls_folders_and_merges_people(clock):
+    r1, r2, r3 = fx.make_rfi(), fx.make_rfi(status="closed"), fx.make_rfi()
+    store, acc = make_env(clock)
+    with_folder(acc, r1, [folder_item()])
+    with_folder(acc, r2, [folder_item(("U3", "Cy Dee"), ("U3", "Cy Dee"))])
+    for r in (r1, r2, r3):  # r3 has no attachments
+        acc.add(r)
+    res = run_sync(acc, store, PID, "full", now=clock)
+    assert res["status"] == "ok", res
+    assert sorted(folder_calls(acc)) == sorted([r1["virtualFolderUrn"], r2["virtualFolderUrn"]])
+    people = store.get_people(PID)
+    assert people["U1"] == "Ann Lee" and people["U2"] == "Bo Chu" and people["U3"] == "Cy Dee"
+    assert people["SZ9TN643R2CC"] == "NYA Team"  # seeded
+    assert res["counts"]["attachment_folders"] == 2
+    assert res["counts"]["people_changed"] >= 3
+    # signatures recorded: the next full sync does not re-read unchanged folders
+    acc.calls.clear()
+    assert run_sync(acc, store, PID, "full", now=clock)["status"] == "ok"
+    assert folder_calls(acc) == []
+
+
+def test_changed_attachments_reread(clock):
+    r1 = fx.make_rfi()
+    store, acc = make_env(clock)
+    with_folder(acc, r1, [folder_item()])
+    acc.add(r1)
+    run_sync(acc, store, PID, "full", now=clock)
+    acc.calls.clear()
+    clock.advance(minutes=5)
+    acc.folders[r1["virtualFolderUrn"]] = [folder_item(("U9", "New Person"), ("U9", "New Person"))]
+    acc.edit(r1["id"], attachmentsCount=2)
+    res = run_sync(acc, store, PID, "incremental", now=clock)
+    assert res["status"] == "ok", res
+    assert folder_calls(acc) == [r1["virtualFolderUrn"]]
+    assert store.get_people(PID)["U9"] == "New Person"
+
+
+def test_incremental_crawls_only_window_rows(clock):
+    old, fresh = fx.make_rfi(), fx.make_rfi()
+    store, acc = make_env(clock)
+    acc.add(old)
+    acc.add(fresh)
+    run_sync(acc, store, PID, "full", now=clock)  # no attachments yet
+    clock.advance(hours=2)
+    # `old` gains attachments in ACC without an updatedAt bump: not in the window
+    with_folder(acc, old, [folder_item()])
+    acc.edit(old["id"], bump=False, attachmentsCount=1, virtualFolderUrn=old["virtualFolderUrn"])
+    with_folder(acc, fresh, [folder_item(("U7", "Fresh"), ("U7", "Fresh"))])
+    acc.edit(fresh["id"], attachmentsCount=1, virtualFolderUrn=fresh["virtualFolderUrn"])
+    acc.calls.clear()
+    res = run_sync(acc, store, PID, "incremental", now=clock)
+    assert res["status"] == "ok", res
+    assert folder_calls(acc) == [fresh["virtualFolderUrn"]]
+
+
+def test_crawl_capped_rest_next_run(clock, monkeypatch):
+    monkeypatch.setattr(sync, "FULL_CRAWL_MAX_FOLDERS", 3)
+    store, acc = make_env(clock)
+    rfis = [fx.make_rfi(status="closed") for _ in range(7)]
+    for i, r in enumerate(rfis):
+        with_folder(acc, r, [folder_item((f"PX{i}", f"Person {i}"), (f"PX{i}", f"Person {i}"))])
+        acc.add(r)
+    res = run_sync(acc, store, PID, "full", now=clock)
+    assert res["status"] == "ok", res  # the cap is not a warning
+    assert len(folder_calls(acc)) == 3
+    assert res["counts"]["attachments_pending"] == 4
+    seen = set(folder_calls(acc))
+    acc.calls.clear()
+    run_sync(acc, store, PID, "full", now=clock)
+    assert len(folder_calls(acc)) == 3 and not seen & set(folder_calls(acc))
+    acc.calls.clear()
+    run_sync(acc, store, PID, "full", now=clock)
+    assert len(folder_calls(acc)) == 1
+    assert len([k for k in store.get_people(PID) if k.startswith("PX")]) == 7
+
+
+def test_crawl_newest_first(clock, monkeypatch):
+    monkeypatch.setattr(sync, "FULL_CRAWL_MAX_FOLDERS", 1)
+    store, acc = make_env(clock)
+    a, b = fx.make_rfi(status="closed"), fx.make_rfi(status="closed")
+    b["updatedAt"] = fx.iso(fx.BASE_TIME.replace(year=2026, month=11, day=20))
+    for r in (a, b):
+        with_folder(acc, r, [folder_item()])
+        acc.add(r)
+    run_sync(acc, store, PID, "full", now=clock)
+    assert folder_calls(acc) == [b["virtualFolderUrn"]]
+
+
+def test_crawl_time_budget(clock, monkeypatch):
+    monkeypatch.setattr(sync, "FULL_CRAWL_BUDGET_SECONDS", 0)
+    store, acc = make_env(clock)
+    r = fx.make_rfi(status="closed")
+    with_folder(acc, r, [folder_item()])
+    acc.add(r)
+    res = run_sync(acc, store, PID, "full", now=clock)
+    assert res["status"] == "ok"
+    assert folder_calls(acc) == []
+    assert res["counts"]["attachments_pending"] == 1
+
+
+def test_crawl_failures_one_warning_never_fail_and_retry(clock):
+    store, acc = make_env(clock)
+    bad = [fx.make_rfi(status="closed") for _ in range(3)]
+    gone = fx.make_rfi(status="closed")
+    good = fx.make_rfi(status="closed")
+    for r in bad:
+        with_folder(acc, r, AccError(500, "boom"))
+        acc.add(r)
+    with_folder(acc, gone, AccError(404, "no folder"))
+    acc.add(gone)
+    with_folder(acc, good, [folder_item()])
+    acc.add(good)
+    res = run_sync(acc, store, PID, "full", now=clock)
+    assert res["status"] == "warning" and res["error"] is None
+    crawl_warnings = [w for w in res["warnings"] if "attachment folder" in w]
+    assert len(crawl_warnings) == 1 and "3" in crawl_warnings[0]
+    assert store.get_sync_state(PID, "full")["last_success_at"] is not None
+    assert store.get_people(PID)["U1"] == "Ann Lee"
+    # failed folders are retried next run; the 404 and the good one are not
+    acc.calls.clear()
+    for r in bad:
+        acc.folders[r["virtualFolderUrn"]] = [folder_item(("U8", "Late"), ("U8", "Late"))]
+    res = run_sync(acc, store, PID, "full", now=clock)
+    assert sorted(folder_calls(acc)) == sorted(r["virtualFolderUrn"] for r in bad)
+    assert res["status"] == "ok"
+
+
+def test_crawl_auth_expired_is_warning_not_error(clock):
+    store, acc = make_env(clock)
+    r = fx.make_rfi(status="closed")
+    with_folder(acc, r, AccAuthExpired())
+    acc.add(r)
+    res = run_sync(acc, store, PID, "full", now=clock)
+    assert res["error"] is None and res["status"] == "warning"
+
+
+def test_locations_refreshed_on_full(clock):
+    store, acc = make_env(clock, [fx.make_rfi()])
+    acc.locations = [
+        {"id": "root", "parentId": None, "type": "Root", "name": "Project"},
+        {"id": "l1", "parentId": "root", "type": "Area", "name": "Level 1"},
+        {"id": "a", "parentId": "l1", "type": "Area", "name": "Area A"},
+    ]
+    res = run_sync(acc, store, PID, "full", now=clock)
+    assert res["status"] == "ok"
+    assert store.get_locations(PID)["a"] == "Level 1 › Area A"
+    assert res["counts"]["locations"] == 3
+    # incremental does not re-read a present map
+    acc.calls.clear()
+    clock.advance(minutes=10)
+    run_sync(acc, store, PID, "incremental", now=clock)
+    assert ("location_nodes", None) not in acc.calls
+
+
+def test_locations_failure_warns_and_keeps_old_map(clock):
+    store, acc = make_env(clock, [fx.make_rfi()])
+    store.set_locations(PID, {"x": "Old"})
+    acc.location_error = AccError(403, "forbidden")
+    res = run_sync(acc, store, PID, "full", now=clock)
+    assert res["status"] == "warning" and res["error"] is None
+    assert any("locations" in w for w in res["warnings"])
+    assert store.get_locations(PID) == {"x": "Old"}
+
+
+def test_seed_once_and_never_over_better_names(clock):
+    store, acc = make_env(clock, [fx.make_rfi()])
+    store.merge_people(PID, {"SZ9TN643R2CC": "NYA Team (from export)"}, "export")
+    run_sync(acc, store, PID, "full", now=clock)
+    assert store.get_people(PID)["SZ9TN643R2CC"] == "NYA Team (from export)"
+    assert store.get_people(PID)["P39CRYCKS2TG"] == "Lisa Mosconi (Side Plate)"
+    assert store.get_config(PID, "people_seed_version") == lookups.SEED_VERSION
+    # a later rename of a seeded id by a lower-ranked re-seed never happens: seeding is once
+    store.merge_people(PID, {"P39CRYCKS2TG": "Lisa M"}, "seed")
+    run_sync(acc, store, PID, "full", now=clock)
+    assert store.get_people(PID)["P39CRYCKS2TG"] == "Lisa M"

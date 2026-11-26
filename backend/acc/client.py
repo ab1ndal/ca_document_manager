@@ -34,6 +34,7 @@ RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 MAX_ATTEMPTS = 3
 MAX_DELAY = 8.0
 PAGE_LIMIT = 200
+FOLDER_MAX_PAGES = 10
 NO_RESPONSE = 0  # AccError status when ACC never answered (connection error / timeout)
 
 ACC_SEMAPHORE = threading.BoundedSemaphore(8)
@@ -201,6 +202,34 @@ class AccClient:
             offset += len(results)
             if not results or total is None or offset >= int(total):
                 return types
+
+    def folder_contents(self, folder_urn: str) -> list[dict]:
+        """Items of an RFI attachment folder (Data Management API; the project id needs the
+        "b." prefix there). Follows `links.next` by page number, up to FOLDER_MAX_PAGES."""
+        pid = self.project_id if self.project_id.startswith("b.") else f"b.{self.project_id}"
+        path = f"data/v1/projects/{_q(pid)}/folders/{_q(folder_urn)}/contents"
+        items: list[dict] = []
+        for page_no in range(FOLDER_MAX_PAGES):
+            page = self.request("GET", path, params={"page[number]": page_no} if page_no else None)
+            data = page.get("data") or []
+            items.extend(d for d in data if isinstance(d, dict))
+            if not data or not ((page.get("links") or {}).get("next") or {}).get("href"):
+                break
+        return items
+
+    def location_nodes(self) -> list[dict]:
+        """Every node of the default locations tree (paged by limit/offset)."""
+        path = f"construction/locations/v2/projects/{_q(self.project_id)}/trees/default/nodes"
+        nodes: list[dict] = []
+        offset = 0
+        while True:
+            page = self.request("GET", path, params={"limit": PAGE_LIMIT, "offset": offset})
+            results = page.get("results") or []
+            nodes.extend(r for r in results if isinstance(r, dict))
+            total = (page.get("pagination") or {}).get("totalResults")
+            offset += len(results)
+            if not results or total is None or offset >= int(total):
+                return nodes
 
     def credentials_version(self) -> int:
         """Connection generation (bumped only by replace/clear_connection, not by refresh)."""

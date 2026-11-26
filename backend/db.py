@@ -163,13 +163,38 @@ CREATE TABLE user_visits (
 );
 """
 
+# Lookups. People are per-id rows (a ranked upsert per id; no read-modify-write of one big
+# blob); the attachment-crawl signature is one small row per RFI. The location map is a single
+# replace-only value and lives in app_config (key "locations").
+_MIGRATION_2 = """
+CREATE TABLE people (
+    project_id     text NOT NULL,
+    user_id        text NOT NULL,
+    name           text NOT NULL,
+    source         text NOT NULL,
+    source_rank    int NOT NULL,
+    row_updated_at timestamptz NOT NULL,
+    PRIMARY KEY (project_id, user_id)
+);
+
+CREATE TABLE attachment_crawl (
+    project_id text NOT NULL,
+    rfi_id     text NOT NULL,
+    signature  text NOT NULL,
+    crawled_at timestamptz NOT NULL,
+    PRIMARY KEY (project_id, rfi_id)
+);
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
+    (2, _MIGRATION_2),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
-               "review_decisions", "rfis", "sync_state", "user_visits")
+               "review_decisions", "rfis", "sync_state", "user_visits", "people",
+               "attachment_crawl")
 
 
 def migrate(pool: ConnectionPool) -> list[int]:

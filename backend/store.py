@@ -17,6 +17,28 @@ RUNNING_HEARTBEAT_SECONDS = 120
 STALE_INCREMENTAL_SECONDS = 30 * 60
 STALE_FULL_SECONDS = 36 * 3600
 
+# Where a person's name came from, by trust. A source overwrites names from its own or a
+# lower rank, never from a higher one ("export" = an ACC member export imported by an admin).
+PEOPLE_SOURCES = {"seed": 0, "attachment": 1, "export": 2}
+
+
+def people_source_rank(source: str) -> int:
+    try:
+        return PEOPLE_SOURCES[source]
+    except KeyError:
+        raise ValueError(f"unknown people source {source!r}") from None
+
+
+def clean_people(people: dict) -> dict[str, str]:
+    """Drop blank ids/names; trim names."""
+    out: dict[str, str] = {}
+    for pid_, name in (people or {}).items():
+        pid_ = str(pid_ or "").strip()
+        name = str(name or "").strip()
+        if pid_ and name:
+            out[pid_] = name
+    return out
+
 
 def is_candidate(columns: dict, deleted: bool, user_id: str | None) -> bool:
     """Open, non-deleted, and assigned to the connected ACC identity."""
@@ -73,6 +95,14 @@ class AccLike(Protocol):
     def search_rfis(self, body: dict) -> dict: ...
     def rfi_detail(self, rfi_id: str) -> dict: ...  # AccError(404) when gone
     def rfi_types(self) -> dict[str, str]: ...
+    def folder_contents(self, folder_urn: str) -> list[dict]:
+        """Items of an RFI attachment folder (read-only; AccError(404) when it is gone)."""
+        ...
+
+    def location_nodes(self) -> list[dict]:
+        """Every node of the project's default locations tree (id, parentId, type, name)."""
+        ...
+
     def credentials_version(self) -> int:
         """The connection generation (== `Store.get_acc_identity()["version"]`), NOT
         `Credentials.version`. Unchanged by token refreshes; a change means an admin
@@ -153,6 +183,29 @@ class Store(Protocol):
     def get_last_seen(self, project_id: str, user_oid: str, view: str) -> datetime | None: ...
     def set_last_seen(self, project_id: str, user_oid: str, view: str,
                       cutoff: datetime) -> None: ...
+
+    # lookups (ACC user id -> name, location id -> path, attachment-crawl signatures)
+    def merge_people(self, project_id: str, people: dict[str, str], source: str) -> int:
+        """Upsert names from `source` ("export" > "attachment" > "seed"). A name is written when
+        the stored one comes from the same or a lower rank. Blank ids/names are ignored.
+        Returns how many ids were added or changed. Unknown source -> ValueError."""
+        ...
+
+    def get_people(self, project_id: str) -> dict[str, str]: ...
+    def set_locations(self, project_id: str, locations: dict[str, str]) -> None:
+        """Replace the whole location map."""
+        ...
+
+    def get_locations(self, project_id: str) -> dict[str, str]: ...
+    def get_crawl_signatures(self, project_id: str,
+                             ids: Iterable[str] | None = None) -> dict[str, str]:
+        """rfi_id -> signature of the attachment folder state last crawled successfully
+        (only `ids` when given)."""
+        ...
+
+    def set_crawl_signatures(self, project_id: str, signatures: dict[str, str]) -> None:
+        """Merge (upsert) signatures."""
+        ...
 
     # locks
     def try_sync_lock(self, project_id: str) -> ContextManager[SyncLock | None]: ...

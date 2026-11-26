@@ -29,7 +29,9 @@ from backend.store import (
     Credentials,
     Decision,
     StoredRfi,
+    clean_people,
     is_candidate,
+    people_source_rank,
 )
 
 UTC = timezone.utc
@@ -103,6 +105,9 @@ class InMemoryStore:
         self._sync: dict[tuple[str, str], dict] = {}
         self._visits: dict[tuple[str, str, str], datetime] = {}
         self._sync_locks: dict[str, threading.Lock] = {}
+        self._people: dict[str, dict[str, tuple[str, int]]] = {}  # pid -> id -> (name, rank)
+        self._locations: dict[str, dict[str, str]] = {}
+        self._crawl: dict[str, dict[str, str]] = {}
         self.sync_locks_held: dict[str, InMemoryLock] = {}
 
     # ------------------------------------------------------------ credentials
@@ -378,6 +383,46 @@ class InMemoryStore:
             if cur is None or cutoff > cur:
                 self._visits[key] = cutoff
 
+    # ------------------------------------------------------------ lookups
+
+    def merge_people(self, project_id, people, source) -> int:
+        rank = people_source_rank(source)
+        changed = 0
+        with self._lock:
+            stored = self._people.setdefault(project_id, {})
+            for uid, name in clean_people(people).items():
+                old = stored.get(uid)
+                if old is not None and old[1] > rank:
+                    continue
+                if old is None or old[0] != name:
+                    changed += 1
+                stored[uid] = (name, rank)
+        return changed
+
+    def get_people(self, project_id) -> dict[str, str]:
+        with self._lock:
+            return {k: v[0] for k, v in self._people.get(project_id, {}).items()}
+
+    def set_locations(self, project_id, locations) -> None:
+        with self._lock:
+            self._locations[project_id] = {str(k): str(v) for k, v in (locations or {}).items()}
+
+    def get_locations(self, project_id) -> dict[str, str]:
+        with self._lock:
+            return dict(self._locations.get(project_id, {}))
+
+    def get_crawl_signatures(self, project_id, ids=None) -> dict[str, str]:
+        with self._lock:
+            sigs = self._crawl.get(project_id, {})
+            if ids is None:
+                return dict(sigs)
+            return {i: sigs[i] for i in ids if i in sigs}
+
+    def set_crawl_signatures(self, project_id, signatures) -> None:
+        with self._lock:
+            self._crawl.setdefault(project_id, {}).update(
+                {str(k): str(v) for k, v in (signatures or {}).items()})
+
     # ------------------------------------------------------------ locks
 
     @contextmanager
@@ -493,6 +538,10 @@ class FakeAcc:
         self.calls: list[tuple[str, Any]] = []
         self.shift_events: list[tuple[str, str]] = []  # (deleted_id, added_id)
         self._shift_pages: set[int] = set()
+        # read-only lookup sources: folder urn -> items (or an exception to raise)
+        self.folders: dict[str, Any] = {}
+        self.locations: list[dict] = []
+        self.location_error: Exception | None = None
         self._lock = threading.Lock()
         for r in rfis:
             self.add(r)
@@ -537,6 +586,20 @@ class FakeAcc:
     def rfi_types(self) -> dict[str, str]:
         self._enter("rfi_types")
         return dict(self.types)
+
+    def folder_contents(self, folder_urn: str) -> list[dict]:
+        self._enter("folder_contents", folder_urn)
+        with self._lock:
+            items = self.folders.get(folder_urn, [])
+        if isinstance(items, BaseException):
+            raise items
+        return copy.deepcopy(items)
+
+    def location_nodes(self) -> list[dict]:
+        self._enter("location_nodes")
+        if self.location_error is not None:
+            raise self.location_error
+        return copy.deepcopy(self.locations)
 
     def rfi_detail(self, rfi_id: str) -> dict:
         self._enter("rfi_detail", rfi_id)
