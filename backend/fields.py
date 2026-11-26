@@ -11,7 +11,7 @@ _INCREMENT_ATTR = "ba7a05f1-6973-45f6-afbd-62d30cf79979"
 
 ROW_META = (
     "id", "customIdentifier", "title", "status", "matchedBy", "reason",
-    "signature", "decision", "decisionVersion", "decisionStale", "newState",
+    "signature", "decision", "decisionVersion", "decisionStale", "newState", "flags",
 )
 
 # Mirrors the enabled keys of frontend/src/lib/fieldDefaults.js DEFAULT_FIELDS.
@@ -32,9 +32,24 @@ def increment_options() -> dict[str, str]:
     return dict(group.get("options", {}))
 
 
-def attribute_label(attr_id: str) -> str:
+def attribute_label(attr_id: str, learned: dict | None = None) -> str:
     """Label of a custom attribute; unknown ids read "Custom field" (IDs are never shown)."""
-    return attribute_labels().get(attr_id) or "Custom field"
+    return attribute_labels(learned).get(attr_id) or "Custom field"
+
+
+_ORDER_PREFIX = re.compile(r"^\s*\d+\s*[-–—.:)]\s*")
+
+
+def norm_attr_name(name) -> str:
+    """Attribute name for matching: ACC's "NN - " ordering prefix dropped, case and spacing
+    folded ("14 - Impact To Ongoing Work" == "impact to ongoing work")."""
+    text = _ORDER_PREFIX.sub("", str(name or ""))
+    return " ".join(text.split()).lower()
+
+
+def norm_label(label) -> str:
+    """Option label for matching (case and spacing folded)."""
+    return " ".join(str(label or "").split()).lower()
 
 
 @lru_cache(maxsize=1)
@@ -47,15 +62,48 @@ def _attribute_labels() -> dict[str, str]:
     return out
 
 
-def attribute_labels() -> dict[str, str]:
-    """attr id -> label for every custom attribute the field list knows."""
-    return dict(_attribute_labels())
+def attribute_labels(learned: dict | None = None) -> dict[str, str]:
+    """attr id -> label for every custom attribute the field list knows, plus names learned
+    from an ACC export (`learned` = `Store.get_attribute_labels()`); the field list wins."""
+    out = dict((learned or {}).get("attributes") or {})
+    out.update(_attribute_labels())
+    return out
 
 
-def option_labels() -> dict[str, dict[str, str]]:
-    """attr id -> {option id -> label} (fieldList custom_groups)."""
-    return {k: dict(v.get("options") or {})
-            for k, v in load_field_list().get("custom_groups", {}).items()}
+def option_labels(learned: dict | None = None) -> dict[str, dict[str, str]]:
+    """attr id -> {option id -> label}: fieldList custom_groups, learned labels fill gaps."""
+    out = {k: dict(v) for k, v in ((learned or {}).get("options") or {}).items()
+           if isinstance(v, dict)}
+    for k, v in load_field_list().get("custom_groups", {}).items():
+        out.setdefault(k, {}).update(v.get("options") or {})
+    return out
+
+
+def field_catalog(learned: dict | None = None) -> list[dict]:
+    """The selectable fields (`groups`), plus custom attributes named by an ACC export that the
+    field list does not have (they stay hidden until a name is known)."""
+    groups = load_field_list().get("groups", [])
+    if not learned:
+        return list(groups)
+    known = {g.get("key") for g in groups}
+    names = (learned or {}).get("attributes") or {}
+    opts = (learned or {}).get("options") or {}
+    extra = []
+    for aid, name in sorted(names.items(), key=lambda kv: norm_attr_name(kv[1])):
+        if aid in known or not str(name or "").strip():
+            continue
+        g = {"key": aid, "label": str(name).strip(), "type": "string",
+             "category": "customAttributes"}
+        if opts.get(aid):
+            g["options"] = [{"key": k, "label": v}
+                            for k, v in sorted(opts[aid].items(), key=lambda kv: kv[1])]
+        extra.append(g)
+    return list(groups) + extra
+
+
+def attr_values(attr: dict) -> list:
+    """The non-empty values of one customAttributes entry (`values` list or single `value`)."""
+    return _attr_values(attr)
 
 
 def _attr_values(attr: dict) -> list:
@@ -97,12 +145,15 @@ def _option_text(value, options: dict) -> str:
     return str(value)
 
 
-def flatten_custom_attributes(rfi: dict, locations: dict | None = None) -> dict:
+def flatten_custom_attributes(rfi: dict, locations: dict | None = None,
+                              labels: dict | None = None, options: dict | None = None) -> dict:
     """Return a new dict with customAttributes flattened to {attr_id: "label, label"}.
-    Unknown attributes and unknown option ids are kept raw (never dropped). A `locations` list
-    (ids or {id, name}) becomes a list of names, using `locations` (id -> path) when known."""
+    Option ids use the field list plus learned `labels` (`Store.get_attribute_labels()`), or a
+    precomputed `options` map (`option_labels(labels)`); unknown option ids read
+    "Unlabelled option", free text is kept. A `locations` list (ids or {id, name}) becomes a
+    list of names, using `locations` (id -> path) when known."""
     out = {k: v for k, v in rfi.items() if k != "customAttributes"}
-    mapping = load_field_list().get("custom_groups", {})
+    mapping = options if options is not None else option_labels(labels)
     for attr in rfi.get("customAttributes") or []:
         if not isinstance(attr, dict):
             continue
@@ -110,8 +161,8 @@ def flatten_custom_attributes(rfi: dict, locations: dict | None = None) -> dict:
         values = _attr_values(attr)
         if not attr_id or not values:
             continue
-        options = mapping.get(attr_id, {}).get("options", {})
-        out[attr_id] = ", ".join(_option_text(v, options) for v in values)
+        options_ = mapping.get(attr_id, {})
+        out[attr_id] = ", ".join(_option_text(v, options_) for v in values)
     if "locations" in out:
         out["locations"] = _location_names(out["locations"], locations)
     return out

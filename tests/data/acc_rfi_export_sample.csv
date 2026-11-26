@@ -1,0 +1,12 @@
+RFI Log - Synthetic Project (exported 2026-11-20),,,,,,,,,,,
+,,,,,,,,,,,
+ID,Title,Status,Assigned to,Manager,Created by,02 - CCD Status,04 - Increment,14 - Impact To Ongoing Work,Trade Partner,Weird Column,Vendor Ref
+0310,Beam A,Open,Ann Lee,Bo Chu,Cy Dee,ACD Required,INC 3,Rebar,Schuff,x,V-1
+311,Slab B,Open,Ann Lee,Bo Chu,Cy Dee,NMA Required,INC 3,Stairs,HBW,x,V-2
+312,Deck C,Closed,Di Ng,Bo Chu,Ann Lee,No CCD Required,INC 2,"Rebar, Stairs",Schuff,x,
+313,Misc,Answered,"Ann Lee; Di Ng",Bo Chu,Cy Dee,,INC 3,"Rebar; Metal Deck",,x,V-4
+316.1,Revised,Open,Ann Lee,Bo Chu,Cy Dee,ACD Required,INC 4,Concrete,Schuff,x,V-5
+314,Stairs east,Open,Di Ng,Bo Chu,Cy Dee,CCD Expected,INC 3,Steel Erection,HBW,x,V-6
+9999,Not in ACC,Open,Zed,Zed,Zed,ACD Required,INC 3,Rebar,Schuff,x,V-9
+,,,,,,,,,,,
+RFI #0317,Odd ☃ row,Open,,,,,,Misc Metal,,x,
