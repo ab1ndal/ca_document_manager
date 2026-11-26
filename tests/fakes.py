@@ -108,6 +108,10 @@ class InMemoryStore:
         self._people: dict[str, dict[str, tuple[str, int]]] = {}  # pid -> id -> (name, rank)
         self._locations: dict[str, dict[str, str]] = {}
         self._crawl: dict[str, dict[str, str]] = {}
+        self._companies: dict[str, dict[str, str]] = {}
+        self._derived: dict[str, dict[str, dict]] = {}  # pid -> rfi -> {sig, received, names}
+        self._attr_names: dict[str, dict[str, str]] = {}
+        self._attr_options: dict[str, dict[str, dict[str, str]]] = {}
         self.sync_locks_held: dict[str, InMemoryLock] = {}
 
     # ------------------------------------------------------------ credentials
@@ -385,19 +389,30 @@ class InMemoryStore:
 
     # ------------------------------------------------------------ lookups
 
-    def merge_people(self, project_id, people, source) -> int:
+    def merge_people(self, project_id, people, source, companies=None) -> int:
         rank = people_source_rank(source)
         changed = 0
+        people = clean_people(people)
+        companies = {k: v for k, v in clean_people(companies).items() if k in people}
         with self._lock:
             stored = self._people.setdefault(project_id, {})
-            for uid, name in clean_people(people).items():
+            comp = self._companies.setdefault(project_id, {})
+            for uid, name in people.items():
                 old = stored.get(uid)
                 if old is not None and old[1] > rank:
+                    if uid in companies and uid not in comp:
+                        comp[uid] = companies[uid]
                     continue
                 if old is None or old[0] != name:
                     changed += 1
                 stored[uid] = (name, rank)
+                if uid in companies:
+                    comp[uid] = companies[uid]
         return changed
+
+    def get_companies(self, project_id) -> dict[str, str]:
+        with self._lock:
+            return dict(self._companies.get(project_id, {}))
 
     def get_people(self, project_id) -> dict[str, str]:
         with self._lock:
@@ -422,6 +437,67 @@ class InMemoryStore:
         with self._lock:
             self._crawl.setdefault(project_id, {}).update(
                 {str(k): str(v) for k, v in (signatures or {}).items()})
+
+    # ------------------------------------------------------------ derived
+
+    def get_activity_signatures(self, project_id, ids=None) -> dict[str, str]:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            sigs = {k: v["sig"] for k, v in d.items() if v.get("sig") is not None}
+            if ids is None:
+                return sigs
+            return {i: sigs[i] for i in ids if i in sigs}
+
+    def set_activity_results(self, project_id, results) -> None:
+        with self._lock:
+            d = self._derived.setdefault(project_id, {})
+            for rid, (sig, received) in (results or {}).items():
+                e = d.setdefault(str(rid), {"sig": None, "received": None, "names": None})
+                e["sig"], e["received"] = str(sig), received
+
+    def set_attachment_names(self, project_id, names) -> None:
+        with self._lock:
+            d = self._derived.setdefault(project_id, {})
+            for rid, lst in (names or {}).items():
+                e = d.setdefault(str(rid), {"sig": None, "received": None, "names": None})
+                e["names"] = [str(x) for x in lst or []]
+
+    def get_rfi_derived(self, project_id, ids) -> dict[str, dict]:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            return {i: {"receivedAt": d[i]["received"],
+                        "attachmentNames": list(d[i]["names"] or [])}
+                    for i in ids if i in d}
+
+    def merge_attribute_labels(self, project_id, attributes, options) -> dict[str, int]:
+        n_attr = n_opt = 0
+        with self._lock:
+            names = self._attr_names.setdefault(project_id, {})
+            for aid, name in clean_people(attributes).items():
+                if names.get(aid) != name:
+                    names[aid] = name
+                    n_attr += 1
+            opts = self._attr_options.setdefault(project_id, {})
+            for aid, labels in (options or {}).items():
+                aid = str(aid or "").strip()
+                if not aid:
+                    continue
+                for oid, label in clean_people(labels).items():
+                    cur = opts.setdefault(aid, {})
+                    if cur.get(oid) != label:
+                        cur[oid] = label
+                        n_opt += 1
+        return {"attributes": n_attr, "options": n_opt}
+
+    def get_attribute_labels(self, project_id) -> dict:
+        with self._lock:
+            return {"attributes": dict(self._attr_names.get(project_id, {})),
+                    "options": {k: dict(v) for k, v in
+                                self._attr_options.get(project_id, {}).items() if v}}
+
+    def list_rfis(self, project_id) -> list[dict]:
+        with self._lock:
+            return [copy.deepcopy(r.data) for _, r in self._live(project_id)]
 
     # ------------------------------------------------------------ locks
 

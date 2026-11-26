@@ -18,8 +18,9 @@ STALE_INCREMENTAL_SECONDS = 30 * 60
 STALE_FULL_SECONDS = 36 * 3600
 
 # Where a person's name came from, by trust. A source overwrites names from its own or a
-# lower rank, never from a higher one ("export" = an ACC member export imported by an admin).
-PEOPLE_SOURCES = {"seed": 0, "attachment": 1, "export": 2}
+# lower rank, never from a higher one ("export" = an ACC export imported by an admin;
+# "activity" = RFI activity-log actors and people snapshots).
+PEOPLE_SOURCES = {"seed": 0, "attachment": 1, "activity": 1, "export": 2}
 
 
 def people_source_rank(source: str) -> int:
@@ -95,6 +96,10 @@ class AccLike(Protocol):
     def search_rfis(self, body: dict) -> dict: ...
     def rfi_detail(self, rfi_id: str) -> dict: ...  # AccError(404) when gone
     def rfi_types(self) -> dict[str, str]: ...
+    def rfi_activities(self, rfi_id: str) -> list[dict]:
+        """Every activity-log entry of one RFI (all pages; AccError(404) when it is gone)."""
+        ...
+
     def folder_contents(self, folder_urn: str) -> list[dict]:
         """Items of an RFI attachment folder (read-only; AccError(404) when it is gone)."""
         ...
@@ -185,13 +190,19 @@ class Store(Protocol):
                       cutoff: datetime) -> None: ...
 
     # lookups (ACC user id -> name, location id -> path, attachment-crawl signatures)
-    def merge_people(self, project_id: str, people: dict[str, str], source: str) -> int:
-        """Upsert names from `source` ("export" > "attachment" > "seed"). A name is written when
-        the stored one comes from the same or a lower rank. Blank ids/names are ignored.
-        Returns how many ids were added or changed. Unknown source -> ValueError."""
+    def merge_people(self, project_id: str, people: dict[str, str], source: str,
+                     companies: dict[str, str] | None = None) -> int:
+        """Upsert names from `source` ("export" > "attachment" = "activity" > "seed"). A name is
+        written when the stored one comes from the same or a lower rank. Blank ids/names are
+        ignored. `companies` (id -> company name, ids of `people` only) is stored with the name
+        when the name may be written, and always fills a missing company. Returns how many
+        names were added or changed. Unknown source -> ValueError."""
         ...
 
     def get_people(self, project_id: str) -> dict[str, str]: ...
+    def get_companies(self, project_id: str) -> dict[str, str]:
+        """user id -> company name (only people whose company is known)."""
+        ...
     def set_locations(self, project_id: str, locations: dict[str, str]) -> None:
         """Replace the whole location map."""
         ...
@@ -205,6 +216,41 @@ class Store(Protocol):
 
     def set_crawl_signatures(self, project_id: str, signatures: dict[str, str]) -> None:
         """Merge (upsert) signatures."""
+        ...
+
+    # per-RFI derived data (activity crawl, attachment names)
+    def get_activity_signatures(self, project_id: str,
+                                ids: Iterable[str] | None = None) -> dict[str, str]:
+        """rfi_id -> signature (the RFI `updatedAt`) of the activity log last read."""
+        ...
+
+    def set_activity_results(self, project_id: str,
+                             results: dict[str, tuple[str, datetime | None]]) -> None:
+        """Merge rfi_id -> (signature, received_at) from an activity crawl."""
+        ...
+
+    def set_attachment_names(self, project_id: str, names: dict[str, list[str]]) -> None:
+        """Merge rfi_id -> attachment display names (replaces that RFI's list)."""
+        ...
+
+    def get_rfi_derived(self, project_id: str, ids: Iterable[str]) -> dict[str, dict]:
+        """rfi_id -> {"receivedAt": datetime|None, "attachmentNames": [str]} for `ids` that
+        have derived data."""
+        ...
+
+    # custom attribute labels learned from an ACC RFI export
+    def merge_attribute_labels(self, project_id: str, attributes: dict[str, str],
+                               options: dict[str, dict[str, str]]) -> dict[str, int]:
+        """Upsert attr id -> name and attr id -> {option id -> label} (never deletes).
+        Returns {"attributes": n, "options": n} added or changed."""
+        ...
+
+    def get_attribute_labels(self, project_id: str) -> dict:
+        """{"attributes": {attr id: name}, "options": {attr id: {option id: label}}}."""
+        ...
+
+    def list_rfis(self, project_id: str) -> list[dict]:
+        """Data of every non-deleted RFI (importer joins; not for request paths)."""
         ...
 
     # locks

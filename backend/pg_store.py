@@ -242,11 +242,12 @@ class PostgresStore:
 
     # ------------------------------------------------------------ lookups
 
-    def merge_people(self, project_id, people, source) -> int:
+    def merge_people(self, project_id, people, source, companies=None) -> int:
         rank = people_source_rank(source)
         people = clean_people(people)
         if not people:
             return 0
+        companies = {k: v for k, v in clean_people(companies).items() if k in people}
         now = self.now()
         with self._tx() as conn:
             stored = {r[0]: (r[1], r[2]) for r in conn.execute(
@@ -256,7 +257,8 @@ class PostgresStore:
             writes, changed = [], 0
             for uid, name in people.items():
                 old = stored.get(uid)
-                if old is not None and (old[1] > rank or old == (name, rank)):
+                if old is not None and (old[1] > rank or (old == (name, rank)
+                                                          and uid not in companies)):
                     continue
                 if old is None or old[0] != name:
                     changed += 1
@@ -265,20 +267,36 @@ class PostgresStore:
                 # the rank guard also covers rows another transaction inserted meanwhile
                 conn.execute(
                     "INSERT INTO people (project_id, user_id, name, source, source_rank,"
-                    "                    row_updated_at)"
-                    " SELECT %s, u, n, %s, %s, %s FROM unnest(%s::text[], %s::text[]) AS t(u, n)"
+                    "                    row_updated_at, company)"
+                    " SELECT %s, u, n, %s, %s, %s, c"
+                    " FROM unnest(%s::text[], %s::text[], %s::text[]) AS t(u, n, c)"
                     " ON CONFLICT (project_id, user_id) DO UPDATE SET name = excluded.name,"
                     "   source = excluded.source, source_rank = excluded.source_rank,"
-                    "   row_updated_at = excluded.row_updated_at"
+                    "   row_updated_at = excluded.row_updated_at,"
+                    "   company = COALESCE(excluded.company, people.company)"
                     " WHERE people.source_rank <= excluded.source_rank",
                     (project_id, source, rank, now, [w[0] for w in writes],
-                     [w[1] for w in writes]))
+                     [w[1] for w in writes], [companies.get(w[0]) for w in writes]))
+            if companies:
+                # a missing company is filled whatever the rank of the stored name
+                conn.execute(
+                    "UPDATE people SET company = t.c"
+                    " FROM unnest(%s::text[], %s::text[]) AS t(u, c)"
+                    " WHERE people.project_id = %s AND people.user_id = t.u"
+                    "   AND people.company IS NULL",
+                    (list(companies), list(companies.values()), project_id))
         return changed
 
     def get_people(self, project_id) -> dict[str, str]:
         with self._tx() as conn:
             return {r[0]: r[1] for r in conn.execute(
                 "SELECT user_id, name FROM people WHERE project_id = %s", (project_id,))}
+
+    def get_companies(self, project_id) -> dict[str, str]:
+        with self._tx() as conn:
+            return {r[0]: r[1] for r in conn.execute(
+                "SELECT user_id, company FROM people WHERE project_id = %s"
+                " AND company IS NOT NULL", (project_id,))}
 
     def set_locations(self, project_id, locations) -> None:
         self.set_config(project_id, "locations",
@@ -314,6 +332,117 @@ class PostgresStore:
                     " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
                     "   signature = excluded.signature, crawled_at = excluded.crawled_at",
                     (project_id, now, [b[0] for b in batch], [b[1] for b in batch]))
+
+    # ------------------------------------------------------------ derived
+
+    def get_activity_signatures(self, project_id, ids=None) -> dict[str, str]:
+        sql = ("SELECT rfi_id, activity_signature FROM rfi_derived WHERE project_id = %s"
+               " AND activity_signature IS NOT NULL")
+        params: tuple = (project_id,)
+        if ids is not None:
+            ids = list(ids)
+            if not ids:
+                return {}
+            sql += " AND rfi_id = ANY(%s)"
+            params = (project_id, ids)
+        with self._tx() as conn:
+            return {r[0]: r[1] for r in conn.execute(sql, params)}
+
+    def set_activity_results(self, project_id, results) -> None:
+        items = [(str(k), str(v[0]), v[1]) for k, v in (results or {}).items()]
+        if not items:
+            return
+        now = self.now()
+        with self._tx() as conn:
+            for i in range(0, len(items), BATCH_SIZE):
+                batch = items[i:i + BATCH_SIZE]
+                conn.execute(
+                    "INSERT INTO rfi_derived (project_id, rfi_id, activity_signature,"
+                    "  received_at, activity_crawled_at, row_updated_at)"
+                    " SELECT %s, r, s, t, %s, %s"
+                    " FROM unnest(%s::text[], %s::text[], %s::timestamptz[]) AS x(r, s, t)"
+                    " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
+                    "   activity_signature = excluded.activity_signature,"
+                    "   received_at = excluded.received_at,"
+                    "   activity_crawled_at = excluded.activity_crawled_at,"
+                    "   row_updated_at = excluded.row_updated_at",
+                    (project_id, now, now, [b[0] for b in batch], [b[1] for b in batch],
+                     [b[2] for b in batch]))
+
+    def set_attachment_names(self, project_id, names) -> None:
+        items = [(str(k), Jsonb([str(x) for x in v or []])) for k, v in (names or {}).items()]
+        if not items:
+            return
+        now = self.now()
+        with self._tx() as conn:
+            for i in range(0, len(items), BATCH_SIZE):
+                batch = items[i:i + BATCH_SIZE]
+                conn.execute(
+                    "INSERT INTO rfi_derived (project_id, rfi_id, attachment_names,"
+                    "  row_updated_at)"
+                    " SELECT %s, r, n, %s FROM unnest(%s::text[], %s::jsonb[]) AS x(r, n)"
+                    " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
+                    "   attachment_names = excluded.attachment_names,"
+                    "   row_updated_at = excluded.row_updated_at",
+                    (project_id, now, [b[0] for b in batch], [b[1] for b in batch]))
+
+    def get_rfi_derived(self, project_id, ids) -> dict[str, dict]:
+        ids = list(ids)
+        if not ids:
+            return {}
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT rfi_id, received_at, attachment_names FROM rfi_derived"
+                " WHERE project_id = %s AND rfi_id = ANY(%s)", (project_id, ids)).fetchall()
+        return {r[0]: {"receivedAt": r[1], "attachmentNames": list(r[2] or [])} for r in rows}
+
+    def merge_attribute_labels(self, project_id, attributes, options) -> dict[str, int]:
+        writes: list[tuple[str, str, str]] = [
+            (aid, "", name) for aid, name in clean_people(attributes).items()]
+        for aid, labels in (options or {}).items():
+            aid = str(aid or "").strip()
+            if aid:
+                writes.extend((aid, oid, label) for oid, label in clean_people(labels).items())
+        if not writes:
+            return {"attributes": 0, "options": 0}
+        now = self.now()
+        with self._tx() as conn:
+            stored = {(r[0], r[1]): r[2] for r in conn.execute(
+                "SELECT attr_id, option_id, label FROM attribute_labels"
+                " WHERE project_id = %s FOR UPDATE", (project_id,)).fetchall()}
+            changed = [w for w in writes if stored.get((w[0], w[1])) != w[2]]
+            if changed:
+                conn.execute(
+                    "INSERT INTO attribute_labels (project_id, attr_id, option_id, label,"
+                    "  row_updated_at)"
+                    " SELECT %s, a, o, l, %s FROM unnest(%s::text[], %s::text[], %s::text[])"
+                    "   AS t(a, o, l)"
+                    " ON CONFLICT (project_id, attr_id, option_id) DO UPDATE SET"
+                    "   label = excluded.label, row_updated_at = excluded.row_updated_at",
+                    (project_id, now, [c[0] for c in changed], [c[1] for c in changed],
+                     [c[2] for c in changed]))
+        n_attr = sum(1 for c in changed if c[1] == "")
+        return {"attributes": n_attr, "options": len(changed) - n_attr}
+
+    def get_attribute_labels(self, project_id) -> dict:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT attr_id, option_id, label FROM attribute_labels WHERE project_id = %s",
+                (project_id,)).fetchall()
+        out: dict = {"attributes": {}, "options": {}}
+        for aid, oid, label in rows:
+            if oid == "":
+                out["attributes"][aid] = label
+            else:
+                out["options"].setdefault(aid, {})[oid] = label
+        return out
+
+    def list_rfis(self, project_id) -> list[dict]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT data FROM rfis WHERE project_id = %s AND deleted_at IS NULL"
+                " ORDER BY id COLLATE \"C\"", (project_id,)).fetchall()
+        return [r[0] for r in rows]
 
     # ------------------------------------------------------------ decisions
 

@@ -603,6 +603,78 @@ def test_attachment_crawl_signatures(store):
     assert len(store.get_crawl_signatures(P)) == 1102
 
 
+def test_people_activity_source_and_companies(store):
+    assert store.get_companies(P) == {}
+    assert store.merge_people(P, {"A1": "Ann"}, "activity", companies={"A1": "Acme"}) == 1
+    assert store.get_people(P) == {"A1": "Ann"}
+    assert store.get_companies(P) == {"A1": "Acme"}
+    # activity ranks with attachment: equal rank overwrites
+    assert store.merge_people(P, {"A1": "Ann Lee"}, "attachment") == 1
+    assert store.get_companies(P) == {"A1": "Acme"}  # no company given: kept
+    assert store.merge_people(P, {"A1": "Ann Export"}, "export") == 1
+    # a lower rank never overwrites the name, but fills a missing company
+    assert store.merge_people(P, {"B1": "Bo"}, "export") == 1
+    assert store.merge_people(P, {"A1": "Ann act", "B1": "Bo act"}, "activity",
+                              companies={"A1": "Other Co", "B1": "Bo Co", "Z9": "nobody"}) == 0
+    assert store.get_people(P) == {"A1": "Ann Export", "B1": "Bo"}
+    assert store.get_companies(P) == {"A1": "Acme", "B1": "Bo Co"}
+    # blank companies ignored; project scoped
+    store.merge_people(P, {"C1": "Cy"}, "activity", companies={"C1": "  "})
+    assert "C1" not in store.get_companies(P)
+    assert store.get_companies("other-project") == {}
+
+
+def test_activity_signatures_and_derived(store):
+    t1 = parse_ts("2026-01-02T03:04:05Z")
+    assert store.get_activity_signatures(P) == {}
+    assert store.get_rfi_derived(P, ["r1"]) == {}
+    store.set_activity_results(P, {"r1": ("u1", t1), "r2": ("u2", None)})
+    assert store.get_activity_signatures(P) == {"r1": "u1", "r2": "u2"}
+    assert store.get_activity_signatures(P, ids=["r2", "x"]) == {"r2": "u2"}
+    assert store.get_activity_signatures(P, ids=[]) == {}
+    store.set_attachment_names(P, {"r1": ["SSK-01.pdf", "a.pdf"], "r3": ["b.pdf"]})
+    store.set_activity_results(P, {"r1": ("u1b", t1)})
+    got = store.get_rfi_derived(P, ["r1", "r2", "r3", "nope"])
+    assert got["r1"] == {"receivedAt": t1, "attachmentNames": ["SSK-01.pdf", "a.pdf"]}
+    assert got["r2"] == {"receivedAt": None, "attachmentNames": []}
+    assert got["r3"] == {"receivedAt": None, "attachmentNames": ["b.pdf"]}
+    assert "nope" not in got
+    assert store.get_activity_signatures(P, ids=["r1", "r3"]) == {"r1": "u1b"}
+    store.set_attachment_names(P, {"r1": []})
+    assert store.get_rfi_derived(P, ["r1"])["r1"]["attachmentNames"] == []
+    assert store.get_rfi_derived(P, []) == {}
+    assert store.get_rfi_derived("other-project", ["r1"]) == {}
+    many = {f"x{i}": (f"s{i}", None) for i in range(1100)}
+    store.set_activity_results(P, many)
+    assert len(store.get_activity_signatures(P)) == 1102  # r1, r2 + 1100
+
+
+def test_attribute_labels_merge_never_delete(store):
+    assert store.get_attribute_labels(P) == {"attributes": {}, "options": {}}
+    n = store.merge_attribute_labels(P, {"a1": "14 - Impact"}, {"a1": {"o1": "Rebar", "o2": "Stairs"}})
+    assert n == {"attributes": 1, "options": 2}
+    n = store.merge_attribute_labels(P, {"a2": "Other"}, {"a1": {"o2": "Stairs", "o3": "Misc"}})
+    assert n == {"attributes": 1, "options": 1}
+    n = store.merge_attribute_labels(P, {"a1": "14 - Impact To Ongoing Work"}, {"a1": {"o1": "Rebar!"}})
+    assert n == {"attributes": 1, "options": 1}
+    assert store.get_attribute_labels(P) == {
+        "attributes": {"a1": "14 - Impact To Ongoing Work", "a2": "Other"},
+        "options": {"a1": {"o1": "Rebar!", "o2": "Stairs", "o3": "Misc"}}}
+    assert store.merge_attribute_labels(P, {"": "x", "a3": " "}, {"a1": {"": "y"}}) == {
+        "attributes": 0, "options": 0}
+    assert store.get_attribute_labels("other-project") == {"attributes": {}, "options": {}}
+
+
+def test_list_rfis_live_only(store):
+    r1, r2 = fx.make_rfi(), fx.make_rfi(status="closed")
+    store.upsert_detail_rows(P, [r1, r2])
+    store.mark_deleted(P, {r1["id"]})
+    got = store.list_rfis(P)
+    assert [r["id"] for r in got] == [r2["id"]]
+    assert got[0]["status"] == "closed"
+    assert store.list_rfis("other-project") == []
+
+
 # ====================================================================== Postgres only
 
 @pytest.fixture
