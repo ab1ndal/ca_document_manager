@@ -59,8 +59,8 @@ describe("reasonLabel", () => {
 describe("userName", () => {
   const map = { ABC: "Jane Doe" };
   it("maps known IDs", () => expect(userName("ABC", map)).toBe("Jane Doe"));
-  it("marks unknown IDs", () => expect(userName("XYZ", map)).toBe("Unknown user (XYZ)"));
-  it("works without a map", () => expect(userName("XYZ")).toBe("Unknown user (XYZ)"));
+  it("marks unknown IDs", () => expect(userName("XYZ", map)).toBe("Unknown user"));
+  it("works without a map", () => expect(userName("XYZ")).toBe("Unknown user"));
   it("empty stays empty", () => expect(userName(null, map)).toBe(""));
 });
 
@@ -68,14 +68,14 @@ describe("userListLabel", () => {
   const people = { U1: "Ann Lee", R1: "Structural Engineer", C1: "HBW" };
   it("joins user names", () =>
     expect(userListLabel([{ id: "U1", type: "user" }, { id: "U2", type: "user" }], people)).toBe(
-      "Ann Lee, Unknown user (U2)"
+      "Ann Lee, Unknown user"
     ));
   it("names roles and companies, with the id only when there is no name", () => {
     expect(userListLabel([{ id: "R1", type: "role" }, { id: "C1", type: "company" }], people)).toBe(
       "Structural Engineer, HBW"
     );
     expect(userListLabel([{ id: "R9", type: "role" }, { id: "C9", type: "company" }], people)).toBe(
-      "Role (R9), Company (C9)"
+      "Role, Company"
     );
     expect(userListLabel([{ id: "R8", type: "role", name: "Architect" }], people)).toBe("Architect");
   });
@@ -98,9 +98,9 @@ describe("listLabel", () => {
 
 describe("locationListLabel", () => {
   const locations = { l1: "Level 1 › Area A" };
-  it("maps ids and objects, raw when unknown", () =>
+  it("maps ids and objects; unknown never shows the id", () =>
     expect(locationListLabel(["l1", { id: "l2" }, { id: "l3", name: "Roof" }], locations)).toBe(
-      "Level 1 › Area A, l2, Roof"
+      "Level 1 › Area A, Unknown location, Roof"
     ));
   it("passes names (already resolved by the server) through", () =>
     expect(locationListLabel(["Level 2"], locations)).toBe("Level 2"));
@@ -118,5 +118,5 @@ describe("formatLookupValue", () => {
   it("returns undefined for other types", () =>
     expect(formatLookupValue("x", "string", lookups)).toBeUndefined());
   it("tolerates missing lookups", () =>
-    expect(formatLookupValue("U1", "userid", undefined)).toBe("Unknown user (U1)"));
+    expect(formatLookupValue("U1", "userid", undefined)).toBe("Unknown user"));
 });

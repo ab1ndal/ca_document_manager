@@ -81,11 +81,11 @@ KNOWN_TEXT_ATTRS = ["281a18b1-0f0a-441b-b5a8-cdb9059c7639", "eb5a579a-543a-4241-
 def test_attribute_label_known_and_unknown():
     assert fields.attribute_label(INC) == "Increment"
     assert fields.attribute_label("281a18b1-0f0a-441b-b5a8-cdb9059c7639") == "Vendor's RFI Number"
-    assert fields.attribute_label("0123456789-abc") == "Custom field 01234567"
+    assert fields.attribute_label("0123456789-abc") == "Custom field"  # no IDs in the UI
     labels = fields.attribute_labels()
     assert labels[INC] == "Increment"
     for a in NEW_ATTRS:
-        assert labels[a] == f"Custom field {a[:8]}"
+        assert a not in labels  # nameless fields stay hidden until an ACC export names them
 
 
 def test_option_labels_from_custom_groups():
@@ -110,9 +110,10 @@ def test_flatten_text_and_odd_values_readable():
 def test_flatten_locations_to_names():
     rfi = {"id": "1", "locations": ["l1", {"id": "l2"}, {"id": "l9", "name": "Named"}, "zz"]}
     out = flatten_custom_attributes(rfi, locations={"l1": "Level 1", "l2": "Level 1 › Area A"})
-    assert out["locations"] == ["Level 1", "Level 1 › Area A", "Named", "zz"]
+    assert out["locations"] == ["Level 1", "Level 1 › Area A", "Named", "Unknown location"]
     assert rfi["locations"][1] == {"id": "l2"}  # input untouched
-    assert flatten_custom_attributes(rfi)["locations"] == ["l1", "l2", "Named", "zz"]
+    assert flatten_custom_attributes(rfi)["locations"] == [
+        "Unknown location", "Unknown location", "Named", "Unknown location"]
     assert flatten_custom_attributes({"locations": None}, locations={})["locations"] is None
 
 
@@ -136,7 +137,7 @@ def test_field_list_new_groups():
         assert by_key[key]["type"] == typ, key
         assert by_key[key]["label"] and by_key[key]["category"]
     for a in NEW_ATTRS:
-        assert by_key[a]["label"] == f"Custom field {a[:8]}"
-        assert by_key[a]["category"] == "customAttributes"
+        assert a not in by_key  # no "Custom field <id>" entries offered as columns
+    assert not any(g["label"].startswith("Custom field") for g in groups)
     for a in KNOWN_TEXT_ATTRS:
         assert not by_key[a]["label"].startswith("Custom field")

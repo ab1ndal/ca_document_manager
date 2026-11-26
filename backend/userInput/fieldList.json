@@ -128,12 +128,6 @@
           ]
         },
         { "key": "281a18b1-0f0a-441b-b5a8-cdb9059c7639", "label": "Vendor's RFI Number", "type": "string", "category": "customAttributes" },
-        { "key": "743dfa2d-01d5-405c-ac06-56636ca2ec4f", "label": "Custom field 743dfa2d", "type": "string", "category": "customAttributes" },
-        { "key": "ed5f42d0-bb62-48bb-8268-c487201f738e", "label": "Custom field ed5f42d0", "type": "string", "category": "customAttributes" },
-        { "key": "7f25c95d-5fa2-42ba-a9c6-a87d4d341438", "label": "Custom field 7f25c95d", "type": "string", "category": "customAttributes" },
-        { "key": "b0220a1d-d88a-452c-9356-1120091e6178", "label": "Custom field b0220a1d", "type": "string", "category": "customAttributes" },
-        { "key": "4d53e9fb-529a-4a10-80fe-533a4e8c6360", "label": "Custom field 4d53e9fb", "type": "string", "category": "customAttributes" },
-        { "key": "ec638945-176f-4c09-b32d-e8f4fcb054ff", "label": "Custom field ec638945", "type": "string", "category": "customAttributes" },
         { "key": "20860698-83f4-4cd7-9268-12a26b829820", "label": "Trade Partner", "type": "string", "category": "customAttributes",
           "options": [
             {"key": "7313266b-05f2-4121-90d6-580ce30093c5", "label": "BEI"}, 

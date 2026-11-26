@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from backend.classify import classify, collect_evidence, evidence_signature, parse_view_increment
@@ -32,6 +32,9 @@ BUCKETS = ("items", "review", "rejected")
 WARN_DISCONNECTED = "ACC disconnected — ask an admin"
 WARN_NO_TYPES = "RFI types not synced yet"
 WARN_STALE = "Sync is stale — data may be out of date"
+
+
+NEW_WINDOW = timedelta(hours=24)
 
 
 class ViewService:
@@ -63,14 +66,20 @@ class ViewService:
             "locations": self.store.get_locations(self.project_id),
         }
 
-    @staticmethod
-    def _new_state(rfi: StoredRfi, last: datetime | None) -> str | None:
-        if last is None:
+    def _new_state(self, rfi: StoredRfi, last: datetime | None) -> str | None:
+        """User rule 2026-11-25: flag ACC activity from the last 24 h. "new" = created in ACC, or
+        assigned to NYA after our first import, within the window; "updated" = changed in ACC
+        within the window. The user's "mark all seen" cutoff narrows the window."""
+        cutoff = self.now() - NEW_WINDOW
+        if last is not None and last > cutoff:
+            cutoff = last
+        created = parse_ts(rfi.data.get("createdAt"))
+        if created is not None and created > cutoff:
             return "new"
-        arrived = max(t for t in (rfi.first_seen_at, rfi.became_candidate_at) if t is not None)
-        if arrived > last:
+        joined = rfi.became_candidate_at
+        if joined is not None and joined > cutoff and joined > rfi.first_seen_at:
             return "new"
-        if rfi.acc_updated_at is not None and rfi.acc_updated_at > last:
+        if rfi.acc_updated_at is not None and rfi.acc_updated_at > cutoff:
             return "updated"
         return None
 

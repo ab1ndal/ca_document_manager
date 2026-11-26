@@ -76,10 +76,10 @@ export function reasonLabel(value) {
     .join("; ");
 }
 
-/** ACC user ID -> display name (lookups from GET /api/lookups); unknown IDs stay visible. */
+/** ACC user ID -> display name (lookups from GET /api/lookups). IDs are never shown (user rule). */
 export function userName(id, people) {
   if (id === null || id === undefined || id === "") return "";
-  return people?.[id] || `Unknown user (${id})`;
+  return people?.[id] || "Unknown user";
 }
 
 const MEMBER_KIND = { role: "Role", company: "Company" };
@@ -92,13 +92,13 @@ function memberLabel(entry, people) {
   const kind = MEMBER_KIND[String(entry.type || "").toLowerCase()];
   const name = entry.name || (id ? people?.[id] : "");
   if (name) return String(name);
-  if (kind) return id ? `${kind} (${id})` : kind;
+  if (kind) return kind;
   return userName(id, people);
 }
 
 const asList = (value) => (Array.isArray(value) ? value : [value]);
 
-/** ACC user lists (assignedTo, reviewers, watchers...): [{id, type}] -> "Ann Lee, Role (R9)". */
+/** ACC user lists (assignedTo, reviewers, watchers...): [{id, type}] -> "Ann Lee, Role". */
 export function userListLabel(value, people) {
   if (value === null || value === undefined) return "";
   return asList(value)
@@ -116,14 +116,14 @@ export function listLabel(value) {
     .join(", ");
 }
 
-/** Location ids or {id, name} -> path names ("Level 1 › Area A"); unknown ids stay raw. */
+/** Location ids or {id, name} -> path names ("Level 1 › Area A"); unknown -> "Unknown location". */
 export function locationListLabel(value, locations) {
   if (value === null || value === undefined) return "";
   return asList(value)
     .map((e) => {
       if (e === null || e === undefined || e === "") return "";
-      if (typeof e === "object") return String(e.name || locations?.[e.id] || e.id || "");
-      return String(locations?.[e] || e);
+      if (typeof e === "object") return String(e.name || locations?.[e.id] || "Unknown location");
+      return String(locations?.[e] || e); // the server already resolved ids to names
     })
     .filter(Boolean)
     .join(", ");

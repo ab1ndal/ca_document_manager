@@ -848,7 +848,7 @@ def test_lookups_db_only(env):
     inc = "ba7a05f1-6973-45f6-afbd-62d30cf79979"
     assert body["options"][inc]["33eff84b-60ec-4e1b-95a2-4082f0e602ad"] == "INC 3"
     assert body["attributes"][inc] == "Increment"
-    assert body["attributes"]["743dfa2d-01d5-405c-ac06-56636ca2ec4f"] == "Custom field 743dfa2d"
+    assert "743dfa2d-01d5-405c-ac06-56636ca2ec4f" not in body["attributes"]
     assert env.acc.calls == []
 
 
@@ -864,4 +864,4 @@ def test_view_maps_location_ids(clock):
     r = env.http.get("/api/views/Custom%20Search?fields=locations", headers=AUTH)
     assert r.status_code == 200
     row = next(x for x in r.json()["items"] if x["id"] == rfi["id"])
-    assert row["locations"] == ["Level 1 › Area A", "unknown-loc"]
+    assert row["locations"] == ["Level 1 › Area A", "Unknown location"]

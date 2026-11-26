@@ -33,8 +33,8 @@ def increment_options() -> dict[str, str]:
 
 
 def attribute_label(attr_id: str) -> str:
-    """Label of a custom attribute; unknown ids read "Custom field <first 8 chars>"."""
-    return attribute_labels().get(attr_id) or f"Custom field {str(attr_id)[:8]}"
+    """Label of a custom attribute; unknown ids read "Custom field" (IDs are never shown)."""
+    return attribute_labels().get(attr_id) or "Custom field"
 
 
 @lru_cache(maxsize=1)
@@ -76,12 +76,25 @@ def _location_names(value, locations: dict | None):
     for item in value:
         if isinstance(item, dict):
             lid = item.get("id")
-            name = item.get("name") or (locations or {}).get(lid) or lid
+            name = item.get("name") or (locations or {}).get(lid) or "Unknown location"
         else:
-            name = (locations or {}).get(item) or item
+            name = (locations or {}).get(item) or "Unknown location"
         if name is not None:
             out.append(str(name))
     return out
+
+
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+
+def _option_text(value, options: dict) -> str:
+    """Option id -> label. An unknown option id is never shown raw (user rule: no IDs in the UI);
+    free-text values (text/number attributes) are shown as they are."""
+    if isinstance(value, str):
+        if value in options:
+            return str(options[value])
+        return "Unlabelled option" if _UUID.match(value) else value
+    return str(value)
 
 
 def flatten_custom_attributes(rfi: dict, locations: dict | None = None) -> dict:
@@ -98,8 +111,7 @@ def flatten_custom_attributes(rfi: dict, locations: dict | None = None) -> dict:
         if not attr_id or not values:
             continue
         options = mapping.get(attr_id, {}).get("options", {})
-        out[attr_id] = ", ".join(str(options.get(v, v)) if isinstance(v, str) else str(v)
-                                 for v in values)
+        out[attr_id] = ", ".join(_option_text(v, options) for v in values)
     if "locations" in out:
         out["locations"] = _location_names(out["locations"], locations)
     return out

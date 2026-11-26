@@ -226,36 +226,43 @@ def test_custom_search_or_quotes(svc):
 
 # ====================================================================== newState / visits
 
-def test_new_vs_updated_vs_none(clock, memory_store):
+def test_new_vs_updated_last_24h(clock, memory_store):
+    """User rule 2026-11-25: flag what changed in ACC in the last 24 h (not "everything is new"
+    on a first visit). New = created in ACC or assigned to NYA in the window; Updated = changed
+    in ACC in the window. "Mark all seen" narrows the window further."""
     store = memory_store
     svc = ViewService(store, P)
-    old = fx.make_rfi(title="INC 3 - old untouched", rfiTypeId=fx.TYPE_INC3)
-    upd = fx.make_rfi(title="INC 3 - old then updated", rfiTypeId=fx.TYPE_INC3)
+    now = clock()
+    t = lambda **kw: fx.iso(now - timedelta(**kw))
+    old = fx.make_rfi(title="INC 3 - old untouched", rfiTypeId=fx.TYPE_INC3,
+                      createdAt=t(days=10), updatedAt=t(days=9))
+    upd = fx.make_rfi(title="INC 3 - old then updated", rfiTypeId=fx.TYPE_INC3,
+                      createdAt=t(days=10), updatedAt=t(hours=3))
+    fresh = fx.make_rfi(title="INC 3 - brand new", rfiTypeId=fx.TYPE_INC3,
+                        createdAt=t(hours=2), updatedAt=t(hours=2))
     moved = fx.make_rfi(title="INC 3 - reassigned to NYA later", rfiTypeId=fx.TYPE_INC3,
+                        createdAt=t(days=10), updatedAt=t(days=10),
                         assignedTo=[{"id": fx.OTHER_USER_ID, "type": "user"}])
-    seed(store, [old, upd, moved])
+    seed(store, [old, upd, fresh, moved])
 
-    # never visited → everything new
-    res = svc.get_view("INC 3", ALICE)
-    assert {r["newState"] for r in res["items"]} == {"new"}
-    assert res["counts"]["new"] == 2
+    # first visit, first import: only real ACC activity in the last 24 h is flagged
+    states = {r["id"]: r["newState"] for r in svc.get_view("INC 3", ALICE)["items"]}
+    assert states == {old["id"]: None, upd["id"]: "updated", fresh["id"]: "new"}
 
-    last = clock.advance(hours=1)
-    store.set_last_seen(P, ALICE.oid, "INC 3", last)
     clock.advance(hours=1)
-    fresh = fx.make_rfi(title="INC 3 - brand new", rfiTypeId=fx.TYPE_INC3)
-    store.upsert_detail_rows(P, [
-        fresh,
-        {**upd, "updatedAt": fx.iso(clock()), "question": "edited"},
-        {**moved, "assignedTo": [{"id": fx.NYA_USER_ID, "type": "user"}]},
-    ])
+    store.upsert_detail_rows(P, [{**moved, "assignedTo": [{"id": fx.NYA_USER_ID, "type": "user"}]}])
     res = svc.get_view("INC 3", ALICE)
-    states = {r["id"]: r["newState"] for r in res["items"]}
-    assert states == {old["id"]: None, upd["id"]: "updated",
-                      fresh["id"]: "new", moved["id"]: "new"}
+    assert {r["id"]: r["newState"] for r in res["items"]}[moved["id"]] == "new"
     assert res["counts"]["new"] == 2 and res["counts"]["updated"] == 1
-    # per user: Bob never visited
-    assert {r["newState"] for r in svc.get_view("INC 3", BOB)["items"]} == {"new"}
+
+    # mark seen narrows the window for that user only
+    store.set_last_seen(P, ALICE.oid, "INC 3", clock())
+    assert {r["newState"] for r in svc.get_view("INC 3", ALICE)["items"]} == {None}
+    assert {r["newState"] for r in svc.get_view("INC 3", BOB)["items"]} == {None, "new", "updated"}
+
+    # a day later nothing is flagged any more
+    clock.advance(hours=30)
+    assert {r["newState"] for r in svc.get_view("INC 3", BOB)["items"]} == {None}
 
 
 def test_mark_seen_cutoff_not_click_time(clock, svc, store):

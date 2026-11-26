@@ -168,7 +168,7 @@ export default function MainPage({ api, onLogout, initialNotice }) {
         setLookups(next);
         saveCachedLookups(next);
       })
-      .catch(() => {}); // cached names (or "Unknown user (id)") still show
+      .catch(() => {}); // cached names (or "Unknown user") still show
     return () => {
       cancelled = true;
     };
