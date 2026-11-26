@@ -1,5 +1,14 @@
 import { describe, it, expect } from "vitest";
-import { matchedByLabel, reasonLabel, statusLabel, userName } from "../labels.js";
+import {
+  formatLookupValue,
+  listLabel,
+  locationListLabel,
+  matchedByLabel,
+  reasonLabel,
+  statusLabel,
+  userListLabel,
+  userName,
+} from "../labels.js";
 
 describe("statusLabel", () => {
   it("maps ACC enums", () => {
@@ -50,6 +59,64 @@ describe("reasonLabel", () => {
 describe("userName", () => {
   const map = { ABC: "Jane Doe" };
   it("maps known IDs", () => expect(userName("ABC", map)).toBe("Jane Doe"));
-  it("marks unknown IDs", () => expect(userName("XYZ", map)).toBe("ID: XYZ"));
+  it("marks unknown IDs", () => expect(userName("XYZ", map)).toBe("Unknown user (XYZ)"));
+  it("works without a map", () => expect(userName("XYZ")).toBe("Unknown user (XYZ)"));
   it("empty stays empty", () => expect(userName(null, map)).toBe(""));
+});
+
+describe("userListLabel", () => {
+  const people = { U1: "Ann Lee", R1: "Structural Engineer", C1: "HBW" };
+  it("joins user names", () =>
+    expect(userListLabel([{ id: "U1", type: "user" }, { id: "U2", type: "user" }], people)).toBe(
+      "Ann Lee, Unknown user (U2)"
+    ));
+  it("names roles and companies, with the id only when there is no name", () => {
+    expect(userListLabel([{ id: "R1", type: "role" }, { id: "C1", type: "company" }], people)).toBe(
+      "Structural Engineer, HBW"
+    );
+    expect(userListLabel([{ id: "R9", type: "role" }, { id: "C9", type: "company" }], people)).toBe(
+      "Role (R9), Company (C9)"
+    );
+    expect(userListLabel([{ id: "R8", type: "role", name: "Architect" }], people)).toBe("Architect");
+  });
+  it("accepts plain ids and a single object", () => {
+    expect(userListLabel(["U1"], people)).toBe("Ann Lee");
+    expect(userListLabel({ id: "U1", type: "user" }, people)).toBe("Ann Lee");
+  });
+  it("empty stays empty", () => {
+    expect(userListLabel([], people)).toBe("");
+    expect(userListLabel(null, people)).toBe("");
+  });
+});
+
+describe("listLabel", () => {
+  it("joins", () => expect(listLabel(["Structural", "Civil"])).toBe("Structural, Civil"));
+  it("passes strings through", () => expect(listLabel("Structural")).toBe("Structural"));
+  it("skips blanks", () => expect(listLabel(["A", "", null, "B"])).toBe("A, B"));
+  it("empty stays empty", () => expect(listLabel(null)).toBe(""));
+});
+
+describe("locationListLabel", () => {
+  const locations = { l1: "Level 1 › Area A" };
+  it("maps ids and objects, raw when unknown", () =>
+    expect(locationListLabel(["l1", { id: "l2" }, { id: "l3", name: "Roof" }], locations)).toBe(
+      "Level 1 › Area A, l2, Roof"
+    ));
+  it("passes names (already resolved by the server) through", () =>
+    expect(locationListLabel(["Level 2"], locations)).toBe("Level 2"));
+  it("empty stays empty", () => expect(locationListLabel([], locations)).toBe(""));
+});
+
+describe("formatLookupValue", () => {
+  const lookups = { people: { U1: "Ann Lee" }, locations: { l1: "Level 1" } };
+  it("dispatches by type (case-insensitive)", () => {
+    expect(formatLookupValue("U1", "userId", lookups)).toBe("Ann Lee");
+    expect(formatLookupValue([{ id: "U1", type: "user" }], "userList", lookups)).toBe("Ann Lee");
+    expect(formatLookupValue(["a", "b"], "list", lookups)).toBe("a, b");
+    expect(formatLookupValue(["l1"], "locationList", lookups)).toBe("Level 1");
+  });
+  it("returns undefined for other types", () =>
+    expect(formatLookupValue("x", "string", lookups)).toBeUndefined());
+  it("tolerates missing lookups", () =>
+    expect(formatLookupValue("U1", "userid", undefined)).toBe("Unknown user (U1)"));
 });

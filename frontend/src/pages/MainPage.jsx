@@ -13,6 +13,7 @@ import Toaster from "@/components/Toaster";
 import { Badge } from "@/components/Badges";
 import { getDefaultIncrementConfig } from "@/lib/fieldDefaults";
 import { readCachedCatalog, saveCachedCatalog, withFieldTypes } from "@/lib/fieldTypes";
+import { EMPTY_LOOKUPS, normalizeLookups, readCachedLookups, saveCachedLookups } from "@/lib/lookups";
 import { formatDateTime } from "@/lib/dates";
 import { AuthError, ForbiddenError, NotFoundError, TimeoutError } from "@/lib/api";
 import { useView } from "@/hooks/useView";
@@ -22,22 +23,6 @@ const CONFIG_TIMEOUT_MS = 8000;
 const CONFIG_CACHE_KEY = "cadm:config:increments";
 const TOAST_MS = 6000;
 const ERROR_TOAST_MS = 12000; // errors stay long enough to read and act on
-
-// ACC user ID -> display name (module scope so the reference is stable)
-const USER_MAP = {
-  SZ9TN643R2CC: "NYA Team",
-  P39CRYCKS2TG: "Lisa Mosconi (Side Plate)",
-  PE72SPAEJZXFD3Y4: "Jennifer Hernandez (Graywolf Construction)",
-  AAG2AFWZRCRTKCZB: "Vanessa Duran (HBW)",
-  D8724UHAJKJGEA8F: "Eddie Yu (HBW)",
-  "4KTQNYETFNLU": "Mario Ulloa (Schuff Steel)",
-  "6MM25VMBPCSXXKJF": "Brandon Marble",
-  "FQ7GLS46P9FP": "Daniel Avendano",
-  AXN2J883RVJNJG7Q: "Marvin Garliepp",
-  "9LV9RKMPLA27": "Sarah Wayland (HBW)",
-  "ZEFRLJTNSD4U": "Nahush Montadka",
-  "WSF2QNFAP6BDM75Y":"Tommy Thompson"
-};
 
 const isIncrementView = (name) => /^INC \d+$/.test(name || "");
 
@@ -167,6 +152,23 @@ export default function MainPage({ api, onLogout, initialNotice }) {
         }
       })
       .catch(() => {}); // the key-name guess in withFieldTypes still applies
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+  // People / location names: cached copy at once, fresh copy in the background (never blocks).
+  const [lookups, setLookups] = useState(() => readCachedLookups() || EMPTY_LOOKUPS);
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .get("/api/lookups", { timeoutMs: CONFIG_TIMEOUT_MS })
+      .then((res) => {
+        if (cancelled || !res) return;
+        const next = normalizeLookups(res);
+        setLookups(next);
+        saveCachedLookups(next);
+      })
+      .catch(() => {}); // cached names (or "Unknown user (id)") still show
     return () => {
       cancelled = true;
     };
@@ -422,7 +424,7 @@ export default function MainPage({ api, onLogout, initialNotice }) {
                     <ExportButton
                       data={data}
                       fields={tableFields}
-                      userMap={USER_MAP}
+                      lookups={lookups}
                       meta={{ view: shownView, q: filters.searchText }}
                       onToast={toast}
                     />
@@ -449,7 +451,7 @@ export default function MainPage({ api, onLogout, initialNotice }) {
                   <RFITable
                     data={data.items}
                     fields={tableFields}
-                    userMap={USER_MAP}
+                    lookups={lookups}
                     api={api}
                     onToast={toast}
                     onDecide={v.decide}
