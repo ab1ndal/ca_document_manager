@@ -155,7 +155,8 @@ class RefreshCoordinator:
         def work():
             try:
                 job.result = run_sync(self.client, self.store, self.pid, mode, lock=lock,
-                                      now=self.now, allow_full_fallback=allow_full_fallback)
+                                      now=self.now, allow_full_fallback=allow_full_fallback,
+                                      lookups=allow_full_fallback)
             except BaseException as e:  # noqa: BLE001 - e.g. DB down in start/finish_sync
                 logger.exception("sync %s crashed", mode)
                 job.result = {"status": "error", "mode": mode, "changed": 0,

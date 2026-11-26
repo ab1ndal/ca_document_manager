@@ -632,7 +632,7 @@ def _effective_kind(store: Store, project_id: str, mode: str) -> tuple[str, date
 
 def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: SyncLock,
                 now: Callable[[], datetime], max_attempts: int,
-                allow_full_fallback: bool = True) -> dict:
+                allow_full_fallback: bool = True, lookups: bool = True) -> dict:
     kind, watermark = _effective_kind(store, project_id, mode)
     if kind != mode and not allow_full_fallback:
         logger.info("sync %s incremental skipped: no successful full sync yet", project_id)
@@ -648,7 +648,8 @@ def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: Sy
         run.gen = acc.credentials_version()
         run.snapshot_types()
         verified = run.full() if kind == "full" else run.incremental(watermark)
-        run.lookups()
+        if lookups:  # off for the on-open refresh: names/folders/activities come from background syncs
+            run.lookups()
         run.guard()  # still the same connection before publishing a watermark
     except Fenced as e:
         logger.error("sync %s %s fenced: %s", project_id, kind, e)
@@ -676,12 +677,14 @@ def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: Sy
 
 def run_sync(acc: AccLike, store: Store, project_id: str, mode: str, *,
              lock: SyncLock | None = None, now: Callable[[], datetime] | None = None,
-             max_attempts: int = 3, allow_full_fallback: bool = True) -> dict:
+             max_attempts: int = 3, allow_full_fallback: bool = True,
+             lookups: bool = True) -> dict:
     """Run one sync. Returns `{"status": "ok"|"warning"|"error"|"skipped", "mode", "counts",
     "warnings", "durations_ms", "error", "changed"}`. `mode` "incremental" runs a full sync
     when no full sync has succeeded yet; the result's `mode` is the kind actually run. With
     `allow_full_fallback=False` it returns `"skipped"` with error `"full_sync_required"`
-    instead (the on-open refresh never runs a full sync)."""
+    instead (the on-open refresh never runs a full sync). `lookups=False` skips the people /
+    locations / attachment-folder / activity-log reads so the on-open refresh stays fast."""
     if mode not in SYNC_KINDS:
         raise ValueError(f"invalid sync mode {mode!r}")
     if max_attempts < 1:
@@ -689,13 +692,13 @@ def run_sync(acc: AccLike, store: Store, project_id: str, mode: str, *,
     clock = now or _utcnow
     if lock is not None:
         return _run_locked(acc, store, project_id, mode, lock, clock, max_attempts,
-                           allow_full_fallback)
+                           allow_full_fallback, lookups)
     with store.try_sync_lock(project_id) as held:
         if held is None:
             logger.info("sync %s %s skipped: another sync holds the lock", project_id, mode)
             return _result("skipped", mode)
         return _run_locked(acc, store, project_id, mode, held, clock, max_attempts,
-                           allow_full_fallback)
+                           allow_full_fallback, lookups)
 
 
 # ====================================================================== CLI

@@ -666,3 +666,18 @@ def test_custom_attributes_pass_failure_is_a_warning(clock):
     assert res["status"] == "warning"
     assert any("custom attributes" in w for w in res["warnings"])
     assert store.get_sync_state(PID, "full")["last_success_at"] is not None
+
+
+def test_lookups_off_skips_folder_and_activity_reads(clock):
+    """The on-open refresh must stay fast: it passes lookups=False, so no attachment folders,
+    activity logs or location tree are read (the background syncs do that)."""
+    rfi = fx.make_rfi(attachmentsCount=1, virtualFolderUrn="urn:f1")
+    store, acc = make_env(clock, [rfi])
+    sync_(acc, store, "full", clock)
+    clock.advance(minutes=5)
+    acc.edit(rfi["id"], updatedAt=fx.iso(clock()), attachmentsCount=2)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock, lookups=False)
+    assert res["status"] in ("ok", "warning")
+    names = {c[0] for c in acc.calls}
+    assert not names & {"folder_contents", "rfi_activities", "location_nodes"}, names
