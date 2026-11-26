@@ -618,6 +618,8 @@ class FakeAcc:
         self.folders: dict[str, Any] = {}
         self.locations: list[dict] = []
         self.location_error: Exception | None = None
+        # rfi id -> activity entries (or an exception to raise); missing = no activity
+        self.activities: dict[str, Any] = {}
         self._lock = threading.Lock()
         for r in rfis:
             self.add(r)
@@ -670,6 +672,14 @@ class FakeAcc:
         if isinstance(items, BaseException):
             raise items
         return copy.deepcopy(items)
+
+    def rfi_activities(self, rfi_id: str) -> list[dict]:
+        self._enter("rfi_activities", rfi_id)
+        with self._lock:
+            acts = self.activities.get(rfi_id, [])
+        if isinstance(acts, BaseException):
+            raise acts
+        return copy.deepcopy(acts)
 
     def location_nodes(self) -> list[dict]:
         self._enter("location_nodes")

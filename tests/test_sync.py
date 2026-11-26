@@ -39,7 +39,8 @@ def searches(acc):
 
 
 def window_searches(acc):
-    return [b for b in searches(acc) if "updatedAt" in (b.get("filter") or {})]
+    return [b for b in searches(acc) if "updatedAt" in (b.get("filter") or {})
+            and "fields" not in b]  # the customAttributes pass is not a window pass
 
 
 def detail_ids(acc):
@@ -89,7 +90,7 @@ class LyingWindowTotals(WrappedAcc):
 
     def search_rfis(self, body):
         page = self.inner.search_rfis(body)
-        if "updatedAt" in body.get("filter", {}) and self.times > 0:
+        if "updatedAt" in body.get("filter", {}) and "fields" not in body and self.times > 0:
             if body.get("offset", 0) == 0:
                 self.passes = getattr(self, "passes", 0) + 1
             if self.passes <= self.times:
@@ -233,7 +234,7 @@ def test_detail_failure_keeps_search_row_and_warns(clock):
     assert any(bad["id"] in w for w in res["warnings"])
     row = store.get_rfi(PID, bad["id"])
     assert row is not None and row.deleted_at is None and row.has_detail is False
-    assert "customAttributes" not in row.data  # search shape only
+    assert "draftResponses" not in row.data  # search shape (+ the customAttributes pass) only
     assert store.get_rfi(PID, good["id"]).has_detail is True
     st = store.get_sync_state(PID, "full")
     assert st["status"] == "warning" and st["error"] is None
@@ -601,3 +602,67 @@ def test_strip_per_user_flags_from_detail():
     assert out == {"id": "x", "responses": [{"id": "r1", "text": "t"}],
                    "draftResponses": [{"id": "d"}]}
     assert detail["responses"][0]["isEditable"] is True  # input not mutated
+
+
+# ---------------------------------------------------------------- customAttributes pass
+
+CA = [{"id": "attr-14", "values": ["opt-rebar"]}]
+
+
+def attribute_searches(acc):
+    return [b for b in searches(acc) if "fields" in b]
+
+
+def test_full_sync_fetches_custom_attributes_for_closed_rfis(clock):
+    closed = fx.make_rfi(status="closed", customAttributes=CA, openedAt="2026-01-01T00:00:00.000Z")
+    opened = fx.make_rfi(customAttributes=[fx.increment_attr(3)])
+    store, acc = make_env(clock, [closed, opened])
+    res = sync_(acc, store, "full", clock)
+    assert res["status"] == "ok", res
+    passes = attribute_searches(acc)
+    assert passes and all(b["fields"] == ["id", "customAttributes", "openedAt"] for b in passes)
+    assert all(b["filter"]["includeHidden"] is True for b in passes)
+    row = store.get_rfi(PID, closed["id"])
+    assert row.data["customAttributes"] == CA
+    assert row.data["openedAt"] == "2026-01-01T00:00:00.000Z"
+    assert row.data["title"] == closed["title"]  # merged, not replaced
+    assert store.get_rfi(PID, opened["id"]).data["customAttributes"] == [fx.increment_attr(3)]
+    assert res["counts"]["attribute_rows"] == 2
+    # a later search-only upsert keeps them
+    clock.advance(minutes=5)
+    acc.edit(closed["id"], title="renamed")
+    assert sync_(acc, store, "incremental", clock)["status"] == "ok"
+    row = store.get_rfi(PID, closed["id"])
+    assert row.data["title"] == "renamed" and row.data["customAttributes"] == CA
+
+
+def test_incremental_custom_attributes_window_only(clock):
+    a, b = fx.make_rfi(status="closed"), fx.make_rfi(status="closed")
+    store, acc = make_env(clock, [a, b])
+    sync_(acc, store, "full", clock)
+    clock.advance(hours=1)
+    acc.edit(b["id"], customAttributes=CA)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    assert res["status"] == "ok", res
+    (only,) = attribute_searches(acc)
+    assert "updatedAt" in only["filter"] and only["sort"][0]["field"] == "updatedAt"
+    assert store.get_rfi(PID, b["id"]).data["customAttributes"] == CA
+    assert res["counts"]["attribute_rows"] == 1
+    assert res["changed"] >= 1
+
+
+def test_custom_attributes_pass_failure_is_a_warning(clock):
+    r = fx.make_rfi(status="closed")
+    store, acc = make_env(clock, [r])
+
+    class NoFields(WrappedAcc):
+        def search_rfis(self, body):
+            if "fields" in body:
+                raise AccError(400, "fields rejected")
+            return self.inner.search_rfis(body)
+
+    res = sync_(NoFields(acc), store, "full", clock)
+    assert res["status"] == "warning"
+    assert any("custom attributes" in w for w in res["warnings"])
+    assert store.get_sync_state(PID, "full")["last_success_at"] is not None

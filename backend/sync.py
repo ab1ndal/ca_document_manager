@@ -30,11 +30,12 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
+from backend.activity import activity_signature, harvest_people, received_at
 from backend.errors import AccAuthExpired, AccError
-from backend.lookups import (SEED_PEOPLE, SEED_VERSION, crawl_signature, location_paths,
-                             people_from_items)
-from backend.rfi_columns import parse_ts
-from backend.store import OPEN_STATUSES, SYNC_KINDS, AccLike, Store, SyncLock
+from backend.lookups import (SEED_PEOPLE, SEED_VERSION, crawl_signature, item_names,
+                             location_paths, people_from_items)
+from backend.rfi_columns import extract_columns, parse_ts
+from backend.store import OPEN_STATUSES, SYNC_KINDS, AccLike, Store, SyncLock, is_candidate
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,17 @@ FULL_CRAWL_BUDGET_SECONDS = 300.0
 INCREMENTAL_CRAWL_MAX_FOLDERS = 24
 INCREMENTAL_CRAWL_BUDGET_SECONDS = 5.0
 CRAWL_CHUNK = 16  # folders between two fencing checks / budget checks
+
+# Activity-log crawl (people names + companies, "received by NYA" time): same pattern as the
+# attachment crawl; signature = updatedAt; NYA candidates first, then newest first.
+FULL_ACTIVITY_MAX_RFIS = 600
+FULL_ACTIVITY_BUDGET_SECONDS = 300.0
+INCREMENTAL_ACTIVITY_MAX_RFIS = 24
+INCREMENTAL_ACTIVITY_BUDGET_SECONDS = 4.0
+
+# Search without `fields` omits customAttributes (live-verified); an explicit `fields` list
+# returns them (and openedAt) but rejects responses/virtualFolderUrn/permittedActions.
+ATTRIBUTE_FIELDS = ["id", "customAttributes", "openedAt"]
 
 
 class Fenced(Exception):
@@ -138,7 +150,7 @@ class _Run:
 
     def changed(self) -> int:
         return (self.counts.get("upserted", 0) + self.counts.get("detail_changed", 0)
-                + self.counts.get("deleted", 0))
+                + self.counts.get("deleted", 0) + self.counts.get("attributes_changed", 0))
 
     def warn(self, message: str) -> None:
         logger.warning("sync %s %s: %s", self.pid, self.kind, message)
@@ -273,6 +285,46 @@ class _Run:
             self.add("detail_failed", len(failed))
             self.warn(f"detail fetch failed for {len(failed)} RFI(s): {_ids_text(failed)}")
 
+    # ------------------------------------------------------------ custom attributes
+
+    def custom_attributes(self, flt: dict, sort_field: str, known) -> None:
+        """Second paging pass with explicit `fields` so closed RFIs get customAttributes too.
+        Merged into stored rows (search-upsert semantics: other keys are kept) for ids this run
+        already stored. Never fails the run: one warning instead."""
+        known = set(known)
+        if not known:
+            return
+        t = time.monotonic()
+        offset = seen = 0
+        try:
+            while True:
+                self.guard()
+                page = self.acc.search_rfis({
+                    "limit": PAGE_LIMIT,
+                    "offset": offset,
+                    "sort": [{"field": sort_field, "order": "ASC"}],
+                    "filter": {**flt, "includeHidden": True},
+                    "fields": list(ATTRIBUTE_FIELDS),
+                })
+                raw = page.get("results") or []
+                rows = [{k: r[k] for k in ATTRIBUTE_FIELDS if k in r}
+                        for r in raw if isinstance(r, dict) and r.get("id") in known
+                        and "customAttributes" in r]
+                seen += len(rows)
+                if rows:
+                    self.add("attributes_changed", self.store.upsert_search_rows(self.pid, rows))
+                total = (page.get("pagination") or {}).get("totalResults")
+                offset += len(raw)
+                if not raw or total is None or offset >= int(total):
+                    break
+        except (Fenced, AccAuthExpired):
+            raise
+        except Exception as e:  # noqa: BLE001 - attributes are best-effort
+            logger.warning("sync %s %s: custom attributes pass failed: %s", self.pid, self.kind, e)
+            self.warn(f"custom attributes not refreshed: {(str(e) or type(e).__name__)[:200]}")
+        self.add("attribute_rows", seen)
+        self.timed("attributes", t)
+
     # ------------------------------------------------------------ steps
 
     def snapshot_types(self) -> None:
@@ -335,6 +387,9 @@ class _Run:
             self.warn("no ACC identity; candidate reconciliation skipped")
             window, verified = self._window(watermark)
 
+        self.custom_attributes({"updatedAt": closed_range(watermark - WINDOW_OVERLAP)},
+                               "updatedAt", window)
+
         t = time.monotonic()
         current = {rid for rid, row in window.items() if _is_open(row) and self.detail_current(row)}
         self.counts["details_current"] = len(current)
@@ -351,6 +406,7 @@ class _Run:
         seen, verified = self.page_verified({}, "createdAt", "full")
         self.counts["total"] = len(seen)
         self.timed("paging", t)
+        self.custom_attributes({}, "createdAt", seen)
 
         t = time.monotonic()
         missing = self.store.all_ids(self.pid) - set(seen)
@@ -391,6 +447,15 @@ class _Run:
             logger.exception("sync %s %s: lookups failed", self.pid, self.kind)
             self.warn(f"lookups not updated: {(str(e) or type(e).__name__)[:200]}")
         self.timed("lookups", t)
+        t = time.monotonic()
+        try:
+            self.crawl_activities(list(self.rows_seen.values()))
+        except Fenced:
+            raise
+        except Exception as e:  # noqa: BLE001 - best-effort
+            logger.exception("sync %s %s: activity crawl failed", self.pid, self.kind)
+            self.warn(f"activity log not read: {(str(e) or type(e).__name__)[:200]}")
+        self.timed("activities", t)
 
     def seed_people(self) -> None:
         """Store the v1 hard-coded names once (lowest rank: never overrides a real name)."""
@@ -458,6 +523,7 @@ class _Run:
             i += len(chunk)
             people: dict[str, str] = {}
             crawled: dict[str, str] = {}
+            names: dict[str, list[str]] = {}
             for rid, sig, kind, data in self.executor.map(self._folder, chunk):
                 if kind == "failed":
                     logger.warning("sync %s: attachment folder of %s failed: %s", self.pid, rid,
@@ -466,17 +532,91 @@ class _Run:
                     continue
                 if kind == "ok":
                     people.update(people_from_items(data))
+                names[rid] = item_names(data) if kind == "ok" else []
                 crawled[rid] = sig
                 done += 1
             if people:
                 self.add("people_changed",
                          self.store.merge_people(self.pid, people, "attachment"))
+            self.store.set_attachment_names(self.pid, names)
             self.store.set_crawl_signatures(self.pid, crawled)
         self.add("attachment_folders", done)
         self.add("attachments_pending", len(due) - done - failed)
         if failed:
             self.add("attachment_failed", failed)
             self.warn(f"attachment folders: {failed} could not be read (retried next run)")
+
+
+    # ------------------------------------------------------------ activity log
+
+    def _activities(self, job):
+        row, sig = job
+        try:
+            return row["id"], sig, "ok", self.acc.rfi_activities(row["id"])
+        except AccError as e:
+            if e.status == 404:
+                return row["id"], sig, "gone", None
+            return row["id"], sig, "failed", str(e)
+        except Exception as e:  # noqa: BLE001 - incl. AccAuthExpired: one warning, run goes on
+            return row["id"], sig, "failed", str(e) or type(e).__name__
+
+    def crawl_activities(self, rows: list[dict]) -> None:
+        """Read the activity logs of `rows` whose `updatedAt` changed since the last read: NYA
+        candidates first, then newest first, within the per-run cap and time budget. Names
+        (and companies) are merged as source "activity"; the earliest assignment to the
+        connected ACC user is stored as the RFI's "received by NYA" time."""
+        user_id = (self.store.get_acc_identity() or {}).get("user_id")
+        sigs: dict[str, str] = {}
+        by_id: dict[str, dict] = {}
+        for r in rows:
+            sig = activity_signature(r) if r.get("id") else None
+            if sig:
+                sigs[r["id"]] = sig
+                by_id[r["id"]] = r
+        if not sigs:
+            return
+        stored = self.store.get_activity_signatures(self.pid, ids=list(sigs))
+        due = [(by_id[rid], sig) for rid, sig in sigs.items() if stored.get(rid) != sig]
+        if not due:
+            return
+        due.sort(key=lambda j: (str(j[0].get("updatedAt") or ""), j[0]["id"]), reverse=True)
+        due.sort(key=lambda j: 0 if is_candidate(extract_columns(j[0]), False, user_id) else 1)
+        full = self.kind == "full"
+        cap = FULL_ACTIVITY_MAX_RFIS if full else INCREMENTAL_ACTIVITY_MAX_RFIS
+        budget = FULL_ACTIVITY_BUDGET_SECONDS if full else INCREMENTAL_ACTIVITY_BUDGET_SECONDS
+        deadline = time.monotonic() + budget
+        limit = min(cap, len(due))
+        done = failed = 0
+        i = 0
+        while i < limit and time.monotonic() < deadline:
+            self.guard()
+            chunk = due[i:min(i + CRAWL_CHUNK, limit)]
+            i += len(chunk)
+            people: dict[str, str] = {}
+            companies: dict[str, str] = {}
+            results: dict[str, tuple[str, datetime | None]] = {}
+            for rid, sig, kind, data in self.executor.map(self._activities, chunk):
+                if kind == "failed":
+                    logger.warning("sync %s: activity log of %s failed: %s", self.pid, rid, data)
+                    failed += 1
+                    continue
+                received = None
+                if kind == "ok":
+                    names, comps = harvest_people(data)
+                    people.update(names)
+                    companies.update(comps)
+                    received = received_at(data, user_id)
+                results[rid] = (sig, received)
+                done += 1
+            if people:
+                self.add("people_changed", self.store.merge_people(
+                    self.pid, people, "activity", companies=companies))
+            self.store.set_activity_results(self.pid, results)
+        self.add("activity_rfis", done)
+        self.add("activities_pending", len(due) - done - failed)
+        if failed:
+            self.add("activity_failed", failed)
+            self.warn(f"activity log: {failed} RFI(s) could not be read (retried next run)")
 
 
 def _effective_kind(store: Store, project_id: str, mode: str) -> tuple[str, datetime | None]:

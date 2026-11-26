@@ -102,7 +102,8 @@ def full_sync(env, clock):
 
 def window_passes(acc):
     return [a for n, a in acc.calls if n == "search_rfis"
-            and "updatedAt" in (a.get("filter") or {}) and a.get("offset", 0) == 0]
+            and "updatedAt" in (a.get("filter") or {}) and a.get("offset", 0) == 0
+            and "fields" not in a]  # the customAttributes pass is not a window pass
 
 
 def all_searches(acc):

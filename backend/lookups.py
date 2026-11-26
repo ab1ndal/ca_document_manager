@@ -47,6 +47,19 @@ def people_from_items(items) -> dict[str, str]:
     return out
 
 
+def item_names(items) -> list[str]:
+    """Display names of the files in a Data Management folder listing (sub-folders skipped)."""
+    out: list[str] = []
+    for item in items or []:
+        if not isinstance(item, dict) or str(item.get("type") or "") == "folders":
+            continue
+        attrs = item.get("attributes")
+        name = str(attrs.get("displayName") or "").strip() if isinstance(attrs, dict) else ""
+        if name:
+            out.append(name)
+    return out
+
+
 def crawl_signature(row: dict) -> str | None:
     """Signature of an RFI's attachment state, or None when there is nothing to crawl.
     A folder is re-read only when this changes (attachmentsCount or updatedAt)."""
