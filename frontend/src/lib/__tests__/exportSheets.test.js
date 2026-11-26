@@ -21,7 +21,7 @@ describe("buildSheets", () => {
   it("two sheets when review empty", () => {
     const s = buildSheets(base, fields, { view: "INC 3", q: "x", exportedAt: "2026-03-02T00:00:00Z" });
     expect(s.map((x) => x.name)).toEqual(["Included", "About"]);
-    expect(s[0].columns.map((c) => c.header)).toEqual(["RFI#", "Title", "Matched by", "New/Updated"]);
+    expect(s[0].columns.map((c) => c.header)).toEqual(["RFI#", "Title", "New/Updated"]);
     expect(s[0].columns.every((c) => c.type)).toBe(true);
     expect(s[0].rows[0].newState).toBe("New");
   });
@@ -37,7 +37,7 @@ describe("buildSheets", () => {
     expect(about.find((r) => r.item === "Data generated at").value).toBe("03/01/2026 1:00 AM PT");
   });
 
-  it("rows carry readable status, matched-by and reason labels", () => {
+  it("rows carry readable status and reason labels", () => {
     const d = {
       ...base,
       items: [{ id: "1", status: "openRev1", matchedBy: "type, title~INC3x" }],
@@ -45,7 +45,6 @@ describe("buildSheets", () => {
     };
     const [included, review] = buildSheets(d, fields, { exportedAt: new Date("2026-03-02T00:00:00Z") });
     expect(included.rows[0].status).toBe("Open (Rev. 1)");
-    expect(included.rows[0].matchedBy).toBe("RFI type, Title (near match: INC3x)");
     expect(review.rows[0].status).toBe("Answered");
     expect(review.rows[0].reason).toBe("Increment field: INC 3; Title disagrees");
     expect(d.items[0].status).toBe("openRev1"); // source rows untouched

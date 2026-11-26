@@ -251,6 +251,11 @@ export default function MainPage({ api, onLogout, initialNotice }) {
   const data = v.data;
   const shownView = data?.view || v.view || filters.increment;
   const isInc = isIncrementView(shownView);
+  // Accepted RFIs live in the table; list them in the review panel so a decision can be undone.
+  const acceptedRows = useMemo(
+    () => (isInc ? (data?.items || []).filter((r) => r.decision === "accepted") : []),
+    [isInc, data]
+  );
   const counts = data?.counts || {};
   const warnings = data?.warnings || [];
   const offline = v.fromCache && !!v.error;
@@ -438,6 +443,18 @@ export default function MainPage({ api, onLogout, initialNotice }) {
                 />
               </CardHeader>
 
+              {isInc && data && (data.review?.length || acceptedRows.length || data.rejected?.length) ? (
+                <div className="max-h-[40%] min-h-0 shrink-0 px-4 pb-3">
+                  <ReviewPanel
+                    review={data.review}
+                    accepted={acceptedRows}
+                    rejected={data.rejected}
+                    onDecide={v.decide}
+                    canDecide={canDecide}
+                    pending={v.pending}
+                  />
+                </div>
+              ) : null}
               <CardContent className="relative min-h-0 flex-1 overflow-hidden p-0">
                 {v.error && !offline ? (
                   <div className="mx-4 mb-2">
@@ -456,7 +473,6 @@ export default function MainPage({ api, onLogout, initialNotice }) {
                     onToast={toast}
                     onDecide={v.decide}
                     canDecide={canDecide}
-                    showDecision={isInc}
                     pending={v.pending}
                     emptyMessage={emptyMessage}
                   />
@@ -471,17 +487,6 @@ export default function MainPage({ api, onLogout, initialNotice }) {
               </CardContent>
             </Card>
 
-            {isInc && data ? (
-              <div className="max-h-[35%] min-h-0 shrink-0">
-                <ReviewPanel
-                  review={data.review}
-                  rejected={data.rejected}
-                  onDecide={v.decide}
-                  canDecide={canDecide}
-                  pending={v.pending}
-                />
-              </div>
-            ) : null}
           </main>
         </div>
       </div>

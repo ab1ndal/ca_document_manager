@@ -29,8 +29,38 @@ function RowSummary({ row }) {
  * canDecide=false (cached/offline data) disables the buttons; pending rows are disabled until
  * the server answers (bounded by the decision timeout).
  */
-export default function ReviewPanel({ review = [], rejected = [], onDecide, canDecide = true, pending = {} }) {
-  const [showRejected, setShowRejected] = useState(false);
+/** Collapsed list of decided RFIs with Undo (returns the RFI to its automatic placement). */
+function DecidedList({ title, rows, verb, onDecide, canDecide, pending }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Collapsible open={open} onOpenChange={setOpen} className="border-t border-slate-100">
+      <CollapsibleTrigger asChild>
+        <button type="button" className="flex w-full items-center gap-1.5 px-4 py-2 text-left text-sm font-medium text-slate-600 hover:bg-slate-50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-sky-600">
+          {open ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+          {title} ({rows.length})
+        </button>
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        {rows.length === 0 ? (
+          <p className="px-4 pb-3 text-sm text-slate-500">No {title.toLowerCase()} RFIs.</p>
+        ) : (
+          <ul className="divide-y divide-slate-100">
+            {rows.map((row) => (
+              <li key={row.id} className="flex items-start gap-3 px-4 py-2.5">
+                <RowSummary row={row} />
+                <Button size="sm" variant="outline" disabled={!canDecide || !!pending[row.id]} onClick={() => onDecide(row, null)} aria-label={`Undo ${verb} for RFI ${row.customIdentifier || "this RFI"}`}>
+                  <Undo2 className="h-3.5 w-3.5" /> Undo
+                </Button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+export default function ReviewPanel({ review = [], accepted = [], rejected = [], onDecide, canDecide = true, pending = {} }) {
 
   return (
     <div className="flex max-h-full flex-col rounded-2xl border border-slate-200 bg-white shadow-sm">
@@ -66,30 +96,8 @@ export default function ReviewPanel({ review = [], rejected = [], onDecide, canD
           </ul>
         )}
 
-        <Collapsible open={showRejected} onOpenChange={setShowRejected} className="border-t border-slate-100">
-          <CollapsibleTrigger asChild>
-            <button type="button" className="flex w-full items-center gap-1.5 px-4 py-2 text-left text-sm font-medium text-slate-600 hover:bg-slate-50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-sky-600">
-              {showRejected ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-              Rejected ({rejected.length})
-            </button>
-          </CollapsibleTrigger>
-          <CollapsibleContent>
-            {rejected.length === 0 ? (
-              <p className="px-4 pb-3 text-sm text-slate-500">No rejected RFIs.</p>
-            ) : (
-              <ul className="divide-y divide-slate-100">
-                {rejected.map((row) => (
-                  <li key={row.id} className="flex items-start gap-3 px-4 py-2.5 opacity-80">
-                    <RowSummary row={row} />
-                    <Button size="sm" variant="outline" disabled={!canDecide || !!pending[row.id]} onClick={() => onDecide(row, null)} aria-label={`Undo reject for RFI ${row.customIdentifier || "this RFI"}`}>
-                      <Undo2 className="h-3.5 w-3.5" /> Undo
-                    </Button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </CollapsibleContent>
-        </Collapsible>
+        <DecidedList title="Accepted" rows={accepted} verb="accept" onDecide={onDecide} canDecide={canDecide} pending={pending} />
+        <DecidedList title="Rejected" rows={rejected} verb="reject" onDecide={onDecide} canDecide={canDecide} pending={pending} />
       </div>
     </div>
   );

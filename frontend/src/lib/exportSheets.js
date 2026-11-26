@@ -1,9 +1,5 @@
 import { formatDateTime } from "./dates.js";
-import { matchedByLabel, reasonLabel, statusLabel } from "./labels.js";
-
-const EXTRA_COLUMNS = [
-  { key: "matchedBy", header: "Matched by", type: "string" },
-];
+import { reasonLabel, statusLabel } from "./labels.js";
 
 /**
  * Build worksheet descriptions for the Excel export.
@@ -25,13 +21,12 @@ export function buildSheets(data, fields, meta = {}) {
     newState: stateLabel(r),
     status: statusLabel(r.status),
     previousStatus: statusLabel(r.previousStatus),
-    matchedBy: matchedByLabel(r.matchedBy),
     reason: reasonLabel(r.reason),
   });
 
   const included = {
     name: "Included",
-    columns: [...fieldCols, ...EXTRA_COLUMNS, stateCol],
+    columns: [...fieldCols, stateCol],
     rows: (data?.items || []).map(toRow),
   };
   const sheets = [included];
@@ -40,7 +35,7 @@ export function buildSheets(data, fields, meta = {}) {
   if (review.length > 0) {
     sheets.push({
       name: "Needs review",
-      columns: [...fieldCols, ...EXTRA_COLUMNS, { key: "reason", header: "Reason", type: "string" }, stateCol],
+      columns: [...fieldCols, { key: "reason", header: "Reason", type: "string" }, stateCol],
       rows: review.map(toRow),
     });
   }

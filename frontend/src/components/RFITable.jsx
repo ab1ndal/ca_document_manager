@@ -1,11 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AllCommunityModule, ModuleRegistry, themeQuartz } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
-import { Undo2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge, NewStateBadge } from "@/components/Badges";
 import { formatDate, formatDateTime } from "@/lib/dates";
-import { matchedByLabel, statusLabel, userName } from "@/lib/labels";
+import { statusLabel, userName } from "@/lib/labels";
 import { formatCell } from "@/lib/cellFormat";
 import { AccDisconnectedError, TimeoutError } from "@/lib/api";
 
@@ -13,7 +12,6 @@ ModuleRegistry.registerModules([AllCommunityModule]);
 
 // Zip downloads stream a file from ACC/S3, so they get a longer (but still bounded) timeout.
 const DOWNLOAD_TIMEOUT_MS = 120000;
-const DECISION_COL = "__decision";
 const STATUS_KEYS = new Set(["status", "previousStatus"]);
 
 // Row tints by RFI status; the legend uses the same Tailwind colours (emerald-50 / amber-50).
@@ -93,46 +91,6 @@ const DownloadCell = (props) => {
 
 const NewStateCell = (props) => <NewStateBadge state={props.data?.newState} />;
 
-// Included list: an "Accepted" badge with Undo, or Reject for automatic matches.
-const DecisionCell = (props) => {
-  const row = props.data;
-  const { onDecide, canDecide, pending } = props.context || {};
-  if (!row) return null;
-  const busy = !canDecide || !!pending?.[row.id];
-  const rfi = row.customIdentifier || "this RFI";
-  if (row.decision === "accepted") {
-    return (
-      <div className="flex items-center gap-2">
-        <Badge className="border-emerald-200 bg-emerald-50 text-emerald-700">Accepted</Badge>
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="h-7 px-2"
-          disabled={busy}
-          onClick={() => onDecide?.(row, null)}
-          aria-label={`Undo accept for RFI ${rfi}`}
-        >
-          <Undo2 className="h-3.5 w-3.5" /> Undo
-        </Button>
-      </div>
-    );
-  }
-  return (
-    <Button
-      type="button"
-      variant="ghost"
-      size="sm"
-      className="h-7 px-2 text-rose-700 hover:bg-rose-50 hover:text-rose-800"
-      disabled={busy}
-      onClick={() => onDecide?.(row, "rejected")}
-      title="Not part of this increment"
-      aria-label={`Reject RFI ${rfi} from this increment`}
-    >
-      <X className="h-3.5 w-3.5" /> Reject
-    </Button>
-  );
-};
 
 const toTime = (v) => {
   const d = new Date(v);
@@ -258,7 +216,6 @@ const RFITable = ({
   onToast,
   onDecide,
   canDecide = true,
-  showDecision = false,
   pending,
   emptyMessage = "No RFIs in this list",
 }) => {
@@ -292,32 +249,8 @@ const RFITable = ({
       wrapText: false,
     };
     const cols = [flagCol, ...enabledFields.map((f) => fieldColumn(f, lookups))];
-    if (showDecision) {
-      // "Matched by" only means something in increment views (Custom Search is all "Search text").
-      cols.push({
-        colId: "matchedBy",
-        field: "matchedBy",
-        headerName: "Matched by",
-        minWidth: 150,
-        flex: 1,
-        valueFormatter: (p) => matchedByLabel(p.value) || "-",
-        filterValueGetter: (p) => matchedByLabel(p.data?.matchedBy),
-      });
-      cols.push({
-        colId: DECISION_COL,
-        headerName: "Decision",
-        valueGetter: (p) => p.data?.decision || "",
-        cellRenderer: DecisionCell,
-        width: 170,
-        flex: 0,
-        pinned: "right",
-        filter: false,
-        autoHeight: false,
-        wrapText: false,
-      });
-    }
     return cols;
-  }, [enabledFields, lookups, showDecision]);
+  }, [enabledFields, lookups]);
 
   const gridContext = useMemo(
     () => ({ lookups, api, onToast, onDecide, canDecide, pending }),
@@ -328,13 +261,6 @@ const RFITable = ({
   useEffect(() => {
     if (gridApi && !gridApi.isDestroyed()) gridApi.refreshCells({ force: true });
   }, [gridApi, lookups]);
-
-  // Cell renderers read flags from the context; redraw the decision cells when they change.
-  useEffect(() => {
-    if (gridApi && showDecision && !gridApi.isDestroyed()) {
-      gridApi.refreshCells({ columns: [DECISION_COL], force: true });
-    }
-  }, [gridApi, showDecision, canDecide, pending]);
 
   const overlay = useMemo(
     () => `<span style="color:#64748b;font-size:14px">${escapeHtml(emptyMessage)}</span>`,
