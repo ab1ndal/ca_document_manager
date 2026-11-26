@@ -1,0 +1,22 @@
+[
+  {
+    "key": "impacting_field",
+    "label": "Impacting work in field",
+    "color": "orange",
+    "status": ["open"],
+    "attributes": {
+      "14 - Impact To Ongoing Work": ["Inserts & Sleeves", "Metal Deck", "Misc Metal", "Rebar", "Stairs", "Steel Erection", "Steel Fabrication", "Concrete"]
+    }
+  },
+  {
+    "key": "inc3_field_ccd",
+    "label": "INC 3 field — requires CCD",
+    "color": "orange",
+    "status": ["answered", "closed", "open"],
+    "attributes": {
+      "02 - CCD Status": ["ACD Required", "Actionable - Future CCD Required", "CCD Expected", "Multiple CCDs Required", "NMA Required"],
+      "04 - Increment": ["INC 3"],
+      "14 - Impact To Ongoing Work": ["Inserts & Sleeves", "Metal Deck", "Misc Metal", "Rebar", "Steel Erection", "Steel Fabrication", "Stairs"]
+    }
+  }
+]

@@ -1,4 +1,5 @@
 import { formatDateTime } from "./dates.js";
+import { rowFlagLabels } from "./flags.js";
 import { reasonLabel, statusLabel } from "./labels.js";
 
 /**
@@ -14,6 +15,9 @@ export function buildSheets(data, fields, meta = {}) {
   const fieldCols = enabled.map((f) => ({ key: f.key, header: f.label ?? f.key, type: f.type || "string" }));
 
   const stateCol = { key: "newState", header: "New/Updated", type: "string" };
+  // Flags column whenever the view defines flags (labels, never rule keys).
+  const flagDefs = Array.isArray(data?.flagDefs) ? data.flagDefs : [];
+  const flagCols = flagDefs.length ? [{ key: "__flags", header: "Flags", type: "string" }] : [];
   const stateLabel = (r) => (r.newState === "new" ? "New" : r.newState === "updated" ? "Updated" : "");
   // Raw enums become the same readable labels the table shows.
   const toRow = (r) => ({
@@ -22,11 +26,12 @@ export function buildSheets(data, fields, meta = {}) {
     status: statusLabel(r.status),
     previousStatus: statusLabel(r.previousStatus),
     reason: reasonLabel(r.reason),
+    __flags: rowFlagLabels(r, flagDefs).join(", "),
   });
 
   const included = {
     name: "Included",
-    columns: [...fieldCols, stateCol],
+    columns: [...fieldCols, ...flagCols, stateCol],
     rows: (data?.items || []).map(toRow),
   };
   const sheets = [included];
@@ -35,7 +40,7 @@ export function buildSheets(data, fields, meta = {}) {
   if (review.length > 0) {
     sheets.push({
       name: "Needs review",
-      columns: [...fieldCols, { key: "reason", header: "Reason", type: "string" }, stateCol],
+      columns: [...fieldCols, ...flagCols, { key: "reason", header: "Reason", type: "string" }, stateCol],
       rows: review.map(toRow),
     });
   }

@@ -141,3 +141,51 @@ def test_field_list_new_groups():
     assert not any(g["label"].startswith("Custom field") for g in groups)
     for a in KNOWN_TEXT_ATTRS:
         assert not by_key[a]["label"].startswith("Custom field")
+
+
+# ---------------------------------------------------------------- learned labels (ACC export)
+
+LEARNED = {"attributes": {"743dfa2d-01d5-405c-ac06-56636ca2ec4f": "14 - Impact To Ongoing Work",
+                          INC: "04 - Increment (export name)"},
+           "options": {"743dfa2d-01d5-405c-ac06-56636ca2ec4f": {"o-rebar": "Rebar"},
+                       INC: {INC3: "Other label", "o-new": "INC 7"}}}
+
+
+def test_learned_labels_fill_gaps_field_list_wins():
+    labels = fields.attribute_labels(LEARNED)
+    assert labels["743dfa2d-01d5-405c-ac06-56636ca2ec4f"] == "14 - Impact To Ongoing Work"
+    assert labels[INC] == "Increment"  # curated field list wins
+    opts = fields.option_labels(LEARNED)
+    assert opts["743dfa2d-01d5-405c-ac06-56636ca2ec4f"] == {"o-rebar": "Rebar"}
+    assert opts[INC][INC3] == "INC 3" and opts[INC]["o-new"] == "INC 7"
+    assert fields.attribute_labels() == fields.attribute_labels(None)
+
+
+def test_flatten_uses_learned_option_labels():
+    rfi = {"customAttributes": [
+        {"id": "743dfa2d-01d5-405c-ac06-56636ca2ec4f",
+         "values": ["o-rebar", "0b9d7c1e-1111-4222-8333-944455556666"]}]}
+    out = flatten_custom_attributes(rfi, labels=LEARNED)
+    assert out["743dfa2d-01d5-405c-ac06-56636ca2ec4f"] == "Rebar, Unlabelled option"
+
+
+def test_field_catalog_adds_learned_attributes():
+    cat = fields.field_catalog(LEARNED)
+    by_key = {g["key"]: g for g in cat}
+    g = by_key["743dfa2d-01d5-405c-ac06-56636ca2ec4f"]
+    assert g["label"] == "14 - Impact To Ongoing Work"
+    assert g["category"] == "customAttributes" and g["type"] == "string"
+    assert g["options"] == [{"key": "o-rebar", "label": "Rebar"}]
+    assert by_key[INC]["label"] == "Increment"
+    assert len(by_key) == len(cat)
+    assert fields.field_catalog(None) == fields.load_field_list()["groups"]
+    assert by_key["receivedByNyaAt"] == {"key": "receivedByNyaAt", "label": "Received by NYA",
+                                         "type": "datetime", "category": "dates"}
+
+
+def test_norm_attr_name():
+    n = fields.norm_attr_name
+    assert n("14 - Impact To Ongoing Work") == n("Impact  to ongoing work") == "impact to ongoing work"
+    assert n("02 – CCD Status") == "ccd status"
+    assert n("CCD #, NMA/ACD #") == "ccd #, nma/acd #"
+    assert n(None) == ""

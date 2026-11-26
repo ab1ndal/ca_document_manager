@@ -102,7 +102,8 @@ def full_sync(env, clock):
 
 def window_passes(acc):
     return [a for n, a in acc.calls if n == "search_rfis"
-            and "updatedAt" in (a.get("filter") or {}) and a.get("offset", 0) == 0]
+            and "updatedAt" in (a.get("filter") or {}) and a.get("offset", 0) == 0
+            and "fields" not in a]  # the customAttributes pass is not a window pass
 
 
 def all_searches(acc):
@@ -274,7 +275,7 @@ def test_view_contract_and_url_encoded_name(env):
     assert r.status_code == 200
     body = r.json()
     assert set(body) == {"view", "increment", "generatedAt", "items", "review", "rejected",
-                         "warnings", "sync", "counts"}
+                         "warnings", "sync", "counts", "flagDefs"}
     assert body["view"] == "INC 3" and body["increment"] == 3
     assert set(body["counts"]) == {"items", "review", "rejected", "new", "updated"}
     assert set(body["sync"]) == {"running", "lastIncrementalSuccessAt", "lastFullSuccessAt",
@@ -841,7 +842,7 @@ def test_lookups_db_only(env):
     r = env.http.get("/api/lookups", headers=AUTH)
     assert r.status_code == 200
     body = r.json()
-    assert set(body) == {"people", "locations", "options", "attributes"}
+    assert set(body) == {"people", "locations", "options", "attributes", "companies"}
     assert body["people"]["U1"] == "Ann Lee"
     assert body["people"]["SZ9TN643R2CC"] == "NYA Team"  # seed fallback before any sync
     assert body["locations"] == {"l1": "Level 1"}
@@ -865,3 +866,21 @@ def test_view_maps_location_ids(clock):
     assert r.status_code == 200
     row = next(x for x in r.json()["items"] if x["id"] == rfi["id"])
     assert row["locations"] == ["Level 1 › Area A", "Unknown location"]
+
+
+# ====================================================================== learned labels
+
+def test_learned_labels_in_lookups_and_attribute_catalog(env):
+    impact = "743dfa2d-01d5-405c-ac06-56636ca2ec4f"
+    env.store.merge_attribute_labels(P, {impact: "14 - Impact To Ongoing Work"},
+                                     {impact: {"o1": "Rebar"}})
+    env.store.merge_people(P, {"U1": "Ann Lee"}, "activity", companies={"U1": "HBW"})
+    body = env.http.get("/api/lookups", headers=AUTH).json()
+    assert body["attributes"][impact] == "14 - Impact To Ongoing Work"
+    assert body["options"][impact] == {"o1": "Rebar"}
+    assert body["companies"] == {"U1": "HBW"}
+    attrs = env.http.get("/api/rfis/attributes", headers=AUTH).json()["attributes"]
+    by_key = {a["key"]: a for a in attrs}
+    assert by_key[impact]["label"] == "14 - Impact To Ongoing Work"
+    assert by_key["receivedByNyaAt"]["type"] == "datetime"
+    assert env.acc.calls == []

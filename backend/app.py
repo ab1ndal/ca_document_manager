@@ -50,7 +50,7 @@ from backend.errors import (
     NotFound,
     ServiceUnavailable,
 )
-from backend.fields import load_field_list
+from backend.fields import field_catalog, load_field_list
 from backend.lookups import build_lookups
 from backend.pg_store import PostgresStore
 from backend.settings import Settings
@@ -721,8 +721,15 @@ def _add_routes(app: FastAPI) -> None:
     # ------------------------------------------------------------ config / fields
 
     @app.get("/api/rfis/attributes")
-    def rfi_attributes(user: User = Depends(require_user)):
-        return {"attributes": load_field_list().get("groups", [])}
+    def rfi_attributes(request: Request, user: User = Depends(require_user)):
+        """Selectable fields: the field list plus custom attributes named by an imported ACC
+        export. Falls back to the field list alone when the database is unavailable."""
+        try:
+            learned = request.app.state.store.get_attribute_labels(pid(request))
+        except _DB_ERRORS as e:
+            logger.warning("attributes: learned labels unavailable: %s", e)
+            return {"attributes": load_field_list().get("groups", [])}
+        return {"attributes": field_catalog(learned)}
 
     @app.get("/api/lookups")
     def lookups(request: Request, user: User = Depends(require_user)):

@@ -1,0 +1,96 @@
+// "Export for INC 3 log": rows for the team's master sheet (RFIs tab), in its column order.
+// The server derives each row (`inc3Log` field of GET /api/views/{view}?fields=inc3Log); this
+// module only orders columns and turns "YYYY-MM-DD" dates into real dates for Excel.
+
+export const INC3_LOG_COLUMNS = [
+  "Hot RFIs",
+  "RFI Number",
+  "Description",
+  "Detail Ref",
+  "SEQ",
+  "Trade Partner",
+  "RFI Rec'd",
+  "Due (+7 days)",
+  "Due (ACC)",
+  "Returned",
+  "Days Held",
+  "Critical enough to merit R&R request or Review in Schuff Record shops? (Y/N)",
+  "Response",
+  "Engr",
+  "SSK#",
+  "version",
+  "Addl Notes",
+  "Drawing / Spec Impact",
+  "INFO/NMA/ACD/RFI",
+  "CCD #",
+  "NMA/ACD #",
+];
+
+export const INC3_LOG_DATE_COLUMNS = new Set(["RFI Rec'd", "Due (+7 days)", "Due (ACC)", "Returned"]);
+export const INC3_LOG_DATE_FORMAT = "mm/dd/yyyy";
+export const INC3_LOG_FIELD = "inc3Log";
+
+const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/** "2026-03-02" -> Date at UTC midnight (Excel stores the calendar day); otherwise null. */
+export function toExcelDate(value) {
+  const m = typeof value === "string" ? DATE_ONLY.exec(value) : null;
+  if (!m) return null;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  return Number.isNaN(d.getTime()) || d.getUTCDate() !== Number(m[3]) ? null : d;
+}
+
+const empty = (v) => v === undefined || v === null || v === "";
+
+/**
+ * Sheet rows from view rows: [{values: [...per column], suggested: Set(column)}], sorted by RFI
+ * number (numeric, revisions after their base). Rows without an `inc3Log` are skipped.
+ */
+export function buildInc3LogRows(rows) {
+  const out = [];
+  for (const r of rows || []) {
+    const log = r?.[INC3_LOG_FIELD];
+    if (!log || typeof log !== "object") continue;
+    const values = INC3_LOG_COLUMNS.map((col) => {
+      const v = log[col];
+      if (empty(v)) return null;
+      if (INC3_LOG_DATE_COLUMNS.has(col)) return toExcelDate(v);
+      if (col === "Days Held") return Number.isFinite(Number(v)) ? Number(v) : null;
+      return String(v);
+    });
+    out.push({ values, suggested: new Set(Array.isArray(log._suggested) ? log._suggested : []) });
+  }
+  const num = (row) => {
+    const n = parseFloat(row.values[1] ?? "");
+    return Number.isNaN(n) ? Infinity : n;
+  };
+  return out.sort((a, b) => num(a) - num(b) || String(a.values[1]).localeCompare(String(b.values[1])));
+}
+
+const SUGGESTED_NOTE = "Suggested from the response text — please check.";
+
+/** The team's master-sheet layout: exact headers/order, real dates, suggested cells italic. */
+export function buildInc3LogWorkbook(ExcelJS, rows, exportedAt) {
+  const wb = new ExcelJS.Workbook();
+  wb.creator = "CA Document Manager";
+  wb.created = exportedAt;
+  const ws = wb.addWorksheet("RFIs", { views: [{ state: "frozen", ySplit: 1 }] });
+  ws.columns = INC3_LOG_COLUMNS.map((header) => ({
+    header,
+    key: header,
+    width: header === "Response" || header === "Description" ? 60 : INC3_LOG_DATE_COLUMNS.has(header) ? 13 : 16,
+  }));
+  ws.getRow(1).font = { bold: true };
+  for (const r of rows) {
+    const row = ws.addRow(r.values);
+    INC3_LOG_COLUMNS.forEach((col, i) => {
+      const cell = row.getCell(i + 1);
+      if (INC3_LOG_DATE_COLUMNS.has(col) && r.values[i]) cell.numFmt = INC3_LOG_DATE_FORMAT;
+      if (r.suggested.has(col) && r.values[i]) {
+        cell.font = { italic: true, color: { argb: "FF9A3412" } };
+        cell.note = SUGGESTED_NOTE;
+      }
+    });
+  }
+  return wb;
+}

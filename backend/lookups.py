@@ -47,6 +47,19 @@ def people_from_items(items) -> dict[str, str]:
     return out
 
 
+def item_names(items) -> list[str]:
+    """Display names of the files in a Data Management folder listing (sub-folders skipped)."""
+    out: list[str] = []
+    for item in items or []:
+        if not isinstance(item, dict) or str(item.get("type") or "") == "folders":
+            continue
+        attrs = item.get("attributes")
+        name = str(attrs.get("displayName") or "").strip() if isinstance(attrs, dict) else ""
+        if name:
+            out.append(name)
+    return out
+
+
 def crawl_signature(row: dict) -> str | None:
     """Signature of an RFI's attachment state, or None when there is nothing to crawl.
     A folder is re-read only when this changes (attachmentsCount or updatedAt)."""
@@ -89,13 +102,17 @@ def location_paths(nodes) -> dict[str, str]:
 
 def build_lookups(store, project_id: str) -> dict:
     """`GET /api/lookups` payload; database and the bundled field list only (never ACC).
-    Stored names win; seed names fill ids not stored yet (before the first sync)."""
+    Stored names win; seed names fill ids not stored yet (before the first sync). Attribute
+    names and option labels learned from an ACC export fill gaps in the field list.
+    `companies` (user id -> company) is kept for later use; the UI does not show it yet."""
     from backend.fields import attribute_labels, option_labels
 
     people = {**SEED_PEOPLE, **store.get_people(project_id)}
+    learned = store.get_attribute_labels(project_id)
     return {
         "people": people,
         "locations": store.get_locations(project_id),
-        "options": option_labels(),
-        "attributes": attribute_labels(),
+        "options": option_labels(learned),
+        "attributes": attribute_labels(learned),
+        "companies": store.get_companies(project_id),
     }

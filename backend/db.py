@@ -186,15 +186,43 @@ CREATE TABLE attachment_crawl (
 );
 """
 
+# Activity log, attachment names, people companies, learned custom-attribute labels.
+# rfi_derived: one small row per RFI (activity signature + "received by NYA" time, attachment
+# display names). attribute_labels: option_id '' is the attribute's own name.
+_MIGRATION_3 = """
+ALTER TABLE people ADD COLUMN company text;
+
+CREATE TABLE rfi_derived (
+    project_id          text NOT NULL,
+    rfi_id              text NOT NULL,
+    activity_signature  text,
+    received_at         timestamptz,
+    activity_crawled_at timestamptz,
+    attachment_names    jsonb,
+    row_updated_at      timestamptz NOT NULL,
+    PRIMARY KEY (project_id, rfi_id)
+);
+
+CREATE TABLE attribute_labels (
+    project_id     text NOT NULL,
+    attr_id        text NOT NULL,
+    option_id      text NOT NULL DEFAULT '',
+    label          text NOT NULL,
+    row_updated_at timestamptz NOT NULL,
+    PRIMARY KEY (project_id, attr_id, option_id)
+);
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
     (2, _MIGRATION_2),
+    (3, _MIGRATION_3),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
                "review_decisions", "rfis", "sync_state", "user_visits", "people",
-               "attachment_crawl")
+               "attachment_crawl", "rfi_derived", "attribute_labels")
 
 
 def migrate(pool: ConnectionPool) -> list[int]:

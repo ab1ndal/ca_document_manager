@@ -6,6 +6,7 @@ import { Badge, NewStateBadge } from "@/components/Badges";
 import { formatDate, formatDateTime } from "@/lib/dates";
 import { statusLabel, userName } from "@/lib/labels";
 import { formatCell } from "@/lib/cellFormat";
+import { activeFlagDefs, isFlagged, rowFlagLabels } from "@/lib/flags";
 import { AccDisconnectedError, TimeoutError } from "@/lib/api";
 
 ModuleRegistry.registerModules([AllCommunityModule]);
@@ -20,6 +21,12 @@ const ROW_TINT = {
   openrev1: { background: "#fffbeb" },
   openrev2: { background: "#fffbeb" },
 };
+
+// Flagged rows (orange flags): soft orange tint over the status tint, plus an orange bar on the
+// first (pinned) column. orange-50 background keeps body text at full contrast.
+const FLAG_TINT = { background: "#fff7ed" };
+const FLAG_BAR = { borderLeft: "4px solid #ea580c" };
+const FLAG_CHIP = "border-orange-300 bg-orange-100 text-orange-900";
 
 const fieldType = (field) => String(field?.type || "string").toLowerCase();
 const isDateType = (t) => t === "date" || t === "datetime";
@@ -91,6 +98,20 @@ const DownloadCell = (props) => {
 
 const NewStateCell = (props) => <NewStateBadge state={props.data?.newState} />;
 
+const FlagsCell = (props) => {
+  const labels = rowFlagLabels(props.data, props.context?.flagDefs);
+  if (!labels.length) return null;
+  return (
+    <div className="flex flex-wrap gap-1 py-0.5">
+      {labels.map((label) => (
+        <Badge key={label} className={`${FLAG_CHIP} whitespace-normal text-left`} title={`Flag: ${label}`}>
+          {label}
+        </Badge>
+      ))}
+    </div>
+  );
+};
+
 
 const toTime = (v) => {
   const d = new Date(v);
@@ -148,7 +169,8 @@ const ResponsesCell = (props) => {
 // Stable row identity: background reloads update rows in place (scroll/selection kept).
 const getRowId = (p) => String(p.data.id);
 
-const getRowStyle = (params) => ROW_TINT[String(params.data?.status || "").toLowerCase()];
+const getRowStyle = (params) =>
+  isFlagged(params.data) ? FLAG_TINT : ROW_TINT[String(params.data?.status || "").toLowerCase()];
 
 const escapeHtml = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -206,6 +228,7 @@ const LEGEND = [
   { label: "Open", swatch: "border-emerald-300 bg-emerald-50" },
   { label: "Revision requested (Open Rev. 1/2)", swatch: "border-amber-300 bg-amber-50" },
 ];
+const FLAG_LEGEND = { label: "Flagged (orange bar)", swatch: "border-orange-500 bg-orange-50" };
 
 const RFITable = ({
   data,
@@ -218,6 +241,7 @@ const RFITable = ({
   canDecide = true,
   pending,
   emptyMessage = "No RFIs in this list",
+  flagDefs,
 }) => {
   const [gridApi, setGridApi] = useState(null);
 
@@ -234,6 +258,8 @@ const RFITable = ({
       .sort((a, b) => Number(a?.order ?? 0) - Number(b?.order ?? 0));
   }, [fields]);
 
+  const showFlags = activeFlagDefs(flagDefs).length > 0;
+
   const colDefs = useMemo(() => {
     const flagCol = {
       colId: "__newState",
@@ -247,14 +273,27 @@ const RFITable = ({
       pinned: "left",
       autoHeight: false,
       wrapText: false,
+      cellStyle: (p) => (isFlagged(p.data) ? FLAG_BAR : null),
     };
-    const cols = [flagCol, ...enabledFields.map((f) => fieldColumn(f, lookups))];
+    const cols = [flagCol];
+    if (showFlags) {
+      cols.push({
+        colId: "__flags",
+        headerName: "Flags",
+        valueGetter: (p) => rowFlagLabels(p.data, flagDefs).join(", "),
+        cellRenderer: FlagsCell,
+        width: 190,
+        flex: 0,
+        pinned: "left",
+      });
+    }
+    cols.push(...enabledFields.map((f) => fieldColumn(f, lookups)));
     return cols;
-  }, [enabledFields, lookups]);
+  }, [enabledFields, lookups, showFlags, flagDefs]);
 
   const gridContext = useMemo(
-    () => ({ lookups, api, onToast, onDecide, canDecide, pending }),
-    [lookups, api, onToast, onDecide, canDecide, pending]
+    () => ({ lookups, api, onToast, onDecide, canDecide, pending, flagDefs }),
+    [lookups, api, onToast, onDecide, canDecide, pending, flagDefs]
   );
 
   // Names arrive in the background: redraw cells (incl. response authors) when they change.
@@ -271,7 +310,7 @@ const RFITable = ({
     <div className="flex h-full flex-col">
       <div className="flex shrink-0 flex-wrap items-center gap-x-5 gap-y-1 border-b border-slate-100 px-4 pb-2 text-xs text-slate-600">
         <span className="font-semibold text-slate-700">Row colour</span>
-        {LEGEND.map((l) => (
+        {(showFlags ? [...LEGEND, FLAG_LEGEND] : LEGEND).map((l) => (
           <span key={l.label} className="flex items-center gap-1.5">
             <span className={`h-3 w-3 shrink-0 rounded-full border ${l.swatch}`} aria-hidden="true" />
             {l.label}

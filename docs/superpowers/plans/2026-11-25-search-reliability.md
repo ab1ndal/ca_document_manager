@@ -77,10 +77,12 @@
 **View contract** (`GET /api/views/{view}?q=&fields=a,b`; `view` is URL-encoded, e.g. `INC%203`):
 ```
 {"view": str, "increment": int|null, "generatedAt": iso, "items": [Row], "review": [Row], "rejected": [Row],
- "warnings": [str], "sync": SyncHealth, "counts": {"items","review","rejected","new","updated"}}
+ "warnings": [str], "sync": SyncHealth, "counts": {"items","review","rejected","new","updated"},
+ "flagDefs": [{"key","label","color","active"}]}
 Row = picked fields + always: id, customIdentifier, title, status, matchedBy, reason, signature,
       decision ("accepted"|"rejected"|null), decisionVersion (int|null), decisionStale (bool),
-      newState ("new"|"updated"|null)
+      newState ("new"|"updated"|null), flags ([flag key])
+      (+ on request via `fields`: receivedByNyaAt (iso|null), inc3Log ({master-sheet column: value}))
 SyncHealth = {"running": bool, "lastIncrementalSuccessAt": iso|null, "lastFullSuccessAt": iso|null,
               "lastError": str|null, "stale": bool}
 ```

@@ -10,13 +10,18 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
+from backend import flags as flag_rules
+from backend import inc3_log
+from backend.activity import received_fallback
 from backend.classify import classify, collect_evidence, evidence_signature, parse_view_increment
 from backend.errors import Conflict, NotFound
 from backend.fields import (
     ROW_META,
+    attribute_labels,
     flatten_custom_attributes,
     increment_options,
     matches_query,
+    option_labels,
     parse_query,
     pick_fields,
     strip_increment_terms,
@@ -35,6 +40,10 @@ WARN_STALE = "Sync is stale — data may be out of date"
 
 
 NEW_WINDOW = timedelta(hours=24)
+
+# Derived fields computed only when requested (`fields`); they need per-RFI derived data.
+RECEIVED_FIELD = "receivedByNyaAt"
+INC3_LOG_FIELD = "inc3Log"
 
 
 class ViewService:
@@ -58,13 +67,32 @@ class ViewService:
     def _context(self) -> dict:
         identity = self.store.get_acc_identity()
         types = self.store.get_config(self.project_id, "rfi_types") or {}
+        learned = self.store.get_attribute_labels(self.project_id)
+        option_map = option_labels(learned)
         return {
             "identity": identity,
             "user_id": identity.get("user_id") if identity else None,
             "types": types,
             "options": increment_options(),
             "locations": self.store.get_locations(self.project_id),
+            "option_map": option_map,
+            "flags": flag_rules.resolve(flag_rules.load_rules(), attribute_labels(learned),
+                                        option_map),
         }
+
+    @staticmethod
+    def _wants(fields, key: str, star: bool = True) -> bool:
+        if fields == "*":
+            return star
+        return fields is not None and key in fields
+
+    def _derived(self, rfis: list[StoredRfi], fields) -> dict[str, dict] | None:
+        """Per-RFI derived data (one query), only when a derived field is requested."""
+        if not (self._wants(fields, RECEIVED_FIELD)
+                or self._wants(fields, INC3_LOG_FIELD, star=False)):
+            return None
+        ids = [r.data.get("id") for r in rfis if r.data.get("id")]
+        return self.store.get_rfi_derived(self.project_id, ids) if ids else {}
 
     def _new_state(self, rfi: StoredRfi, last: datetime | None) -> str | None:
         """User rule 2026-11-25: flag ACC activity from the last 24 h. "new" = created in ACC, or
@@ -112,12 +140,21 @@ class ViewService:
             return None, meta
         return ("items" if cls.tier == "high" else "review"), meta
 
-    @staticmethod
-    def _row(rfi: StoredRfi, meta: dict, new_state: str | None, fields,
-             locations: dict | None = None) -> dict:
-        row = flatten_custom_attributes(rfi.data, locations)
+    def _row(self, rfi: StoredRfi, meta: dict, new_state: str | None, fields, ctx: dict,
+             derived: dict[str, dict] | None = None) -> dict:
+        row = flatten_custom_attributes(rfi.data, ctx["locations"], options=ctx["option_map"])
         row.update(meta)
         row["newState"] = new_state
+        row["flags"] = flag_rules.row_flags(rfi.data, ctx["flags"])
+        if derived is not None:
+            extra = derived.get(rfi.data.get("id")) or {}
+            received = received_fallback(rfi.data, extra.get("receivedAt"))
+            if self._wants(fields, RECEIVED_FIELD):
+                row[RECEIVED_FIELD] = received.isoformat() if received else None
+            if self._wants(fields, INC3_LOG_FIELD, star=False):
+                row[INC3_LOG_FIELD] = inc3_log.log_row(
+                    row, user_id=ctx["user_id"], received=received,
+                    attachment_names=extra.get("attachmentNames"))
         if fields is None:
             return pick_fields(row, None)
         if fields == "*":
@@ -159,6 +196,7 @@ class ViewService:
 
         out: dict[str, list[dict]] = {b: [] for b in BUCKETS}
         new = updated = pending = 0
+        shown: list[tuple[StoredRfi, str, dict, str | None]] = []
         for rfi in rfis:
             if not rfi.has_detail:
                 pending += 1
@@ -168,7 +206,10 @@ class ViewService:
             state = self._new_state(rfi, last)
             new += state == "new"
             updated += state == "updated"
-            out[bucket].append(self._row(rfi, meta, state, fields, ctx["locations"]))
+            shown.append((rfi, bucket, meta, state))
+        derived = self._derived([s[0] for s in shown], fields)
+        for rfi, bucket, meta, state in shown:
+            out[bucket].append(self._row(rfi, meta, state, fields, ctx, derived))
         for rows in out.values():
             rows.sort(key=lambda r: str(r.get("customIdentifier") or ""), reverse=True)
 
@@ -177,6 +218,8 @@ class ViewService:
             warnings.append(WARN_STALE)
         if pending:
             warnings.append(f"details pending for {pending} RFIs")
+        if any(not f.active for f in ctx["flags"]):
+            warnings.append(flag_rules.WARN_FLAGS_INACTIVE)
 
         duration_ms = (time.perf_counter() - t0) * 1000.0
         log.info("view %s: %d candidates, %.1f ms", name, len(rfis), duration_ms)
@@ -189,6 +232,7 @@ class ViewService:
             "sync": sync,
             "counts": {"items": len(out["items"]), "review": len(out["review"]),
                        "rejected": len(out["rejected"]), "new": new, "updated": updated},
+            "flagDefs": [f.definition() for f in ctx["flags"]],
             "durationMs": duration_ms,  # for Server-Timing; not part of the view contract
         }
 
@@ -204,7 +248,8 @@ class ViewService:
         if bucket is None:
             return None, None
         last = self.store.get_last_seen(self.project_id, user.oid, name)
-        return self._row(rfi, meta, self._new_state(rfi, last), "*", ctx["locations"]), bucket
+        derived = self._derived([rfi], "*")
+        return self._row(rfi, meta, self._new_state(rfi, last), "*", ctx, derived), bucket
 
     # ------------------------------------------------------------------ mutations
 

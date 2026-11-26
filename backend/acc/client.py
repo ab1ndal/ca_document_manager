@@ -35,6 +35,8 @@ MAX_ATTEMPTS = 3
 MAX_DELAY = 8.0
 PAGE_LIMIT = 200
 FOLDER_MAX_PAGES = 10
+ACTIVITY_PAGE_LIMIT = 50  # conservative: the activities endpoint's max limit is not verified
+ACTIVITY_MAX_PAGES = 20
 NO_RESPONSE = 0  # AccError status when ACC never answered (connection error / timeout)
 
 ACC_SEMAPHORE = threading.BoundedSemaphore(8)
@@ -202,6 +204,33 @@ class AccClient:
             offset += len(results)
             if not results or total is None or offset >= int(total):
                 return types
+
+    def rfi_activities(self, rfi_id: str) -> list[dict]:
+        """Every activity-log entry of one RFI. Follows `pagination.nextToken` (or limit/offset
+        when the response gives `totalResults`), up to ACTIVITY_MAX_PAGES pages."""
+        path = self._rfi_path(f"rfis/{_q(rfi_id)}/activities")
+        out: list[dict] = []
+        params: dict[str, Any] = {"limit": ACTIVITY_PAGE_LIMIT}
+        seen_tokens: set[str] = set()
+        offset = 0
+        for _ in range(ACTIVITY_MAX_PAGES):
+            page = self.request("GET", path, params=dict(params))
+            results = [r for r in (page.get("results") or []) if isinstance(r, dict)]
+            out.extend(results)
+            pagination = page.get("pagination") or {}
+            token = pagination.get("nextToken")
+            if token:
+                if token in seen_tokens or not results:
+                    break
+                seen_tokens.add(token)
+                params = {"limit": ACTIVITY_PAGE_LIMIT, "nextToken": token}
+                continue
+            total = pagination.get("totalResults")
+            offset += len(results)
+            if not results or total is None or offset >= int(total):
+                break
+            params = {"limit": ACTIVITY_PAGE_LIMIT, "offset": offset}
+        return out
 
     def _dm_project_id(self) -> str:
         """Data Management endpoints need the "b."-prefixed project id; RFI endpoints do not."""

@@ -15,6 +15,7 @@ import { getDefaultIncrementConfig } from "@/lib/fieldDefaults";
 import { readCachedCatalog, saveCachedCatalog, withFieldTypes } from "@/lib/fieldTypes";
 import { EMPTY_LOOKUPS, normalizeLookups, readCachedLookups, saveCachedLookups } from "@/lib/lookups";
 import { formatDateTime } from "@/lib/dates";
+import { activeFlagDefs, filterByFlags, flagCounts, toggleFlag } from "@/lib/flags";
 import { AuthError, ForbiddenError, NotFoundError, TimeoutError } from "@/lib/api";
 import { useView } from "@/hooks/useView";
 
@@ -126,6 +127,7 @@ export default function MainPage({ api, onLogout, initialNotice }) {
   const [accConnected, setAccConnected] = useState(null);
   const [showSidebar, setShowSidebar] = useState(true);
   const [showConfig, setShowConfig] = useState(false);
+  const [selectedFlags, setSelectedFlags] = useState([]); // "Flagged only" filter (flag keys)
   const [allConfigs, setAllConfigs] = useState(() => readCachedConfigs() || {});
   const [filters, setFilters] = useState(() => ({
     searchText: configFor(readCachedConfigs(), DEFAULT_INCREMENT).searchTerm || "",
@@ -269,6 +271,15 @@ export default function MainPage({ api, onLogout, initialNotice }) {
       ? "No RFIs included yet. Check Needs review below."
       : "No RFIs in this increment yet.";
   const errorText = describeLoadError(v.error, v.view || filters.increment);
+  // Orange flags: chips per active rule (with counts) filter the table to flagged rows.
+  const flagDefs = useMemo(() => data?.flagDefs || [], [data]);
+  const activeFlags = useMemo(() => activeFlagDefs(flagDefs), [flagDefs]);
+  const flagCountByKey = useMemo(() => flagCounts(data?.items, activeFlags), [data, activeFlags]);
+  const shownFlags = useMemo(
+    () => selectedFlags.filter((k) => activeFlags.some((d) => d.key === k)),
+    [selectedFlags, activeFlags]
+  );
+  const tableRows = useMemo(() => filterByFlags(data?.items || [], shownFlags), [data, shownFlags]);
   const showAccBanner = accConnected === false && !warnings.some((w) => /disconnected/i.test(w));
 
   if (showConfig) {
@@ -431,10 +442,47 @@ export default function MainPage({ api, onLogout, initialNotice }) {
                       fields={tableFields}
                       lookups={lookups}
                       meta={{ view: shownView, q: filters.searchText }}
+                      api={api}
                       onToast={toast}
                     />
                   </div>
                 </div>
+                {activeFlags.length ? (
+                  <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Flagged only">
+                    <span className="text-xs font-semibold text-slate-600">Flagged only:</span>
+                    {activeFlags.map((d) => {
+                      const on = shownFlags.includes(d.key);
+                      return (
+                        <button
+                          key={d.key}
+                          type="button"
+                          aria-pressed={on}
+                          title={on ? `Showing only "${d.label}" rows — click to show all` : `Show only rows flagged "${d.label}"`}
+                          onClick={() => setSelectedFlags((cur) => toggleFlag(cur, d.key))}
+                          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-600 ${
+                            on
+                              ? "border-orange-700 bg-orange-700 text-white"
+                              : "border-orange-300 bg-orange-50 text-orange-900 hover:bg-orange-100"
+                          }`}
+                        >
+                          {d.label}
+                          <span className={`rounded-full px-1.5 ${on ? "bg-white/20" : "bg-orange-100"}`}>
+                            {flagCountByKey[d.key] ?? 0}
+                          </span>
+                        </button>
+                      );
+                    })}
+                    {shownFlags.length ? (
+                      <button
+                        type="button"
+                        className="text-xs font-semibold text-slate-600 underline underline-offset-2 hover:text-slate-900"
+                        onClick={() => setSelectedFlags([])}
+                      >
+                        Show all
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
                 <SyncStatus
                   sync={data?.sync}
                   refreshInfo={v.refreshInfo}
@@ -466,7 +514,8 @@ export default function MainPage({ api, onLogout, initialNotice }) {
                 ) : null}
                 {data ? (
                   <RFITable
-                    data={data.items}
+                    data={tableRows}
+                    flagDefs={flagDefs}
                     fields={tableFields}
                     lookups={lookups}
                     api={api}
@@ -474,7 +523,7 @@ export default function MainPage({ api, onLogout, initialNotice }) {
                     onDecide={v.decide}
                     canDecide={canDecide}
                     pending={v.pending}
-                    emptyMessage={emptyMessage}
+                    emptyMessage={shownFlags.length ? "No flagged RFIs in this view." : emptyMessage}
                   />
                 ) : v.loading ? (
                   <SkeletonTable />
