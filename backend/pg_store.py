@@ -34,6 +34,7 @@ from backend.store import (
     check_role,
     clean_people,
     default_scope,
+    normalize_emails,
     people_source_rank,
 )
 
@@ -80,10 +81,6 @@ def _member_view(row) -> dict:
     return {"email": user_key, "name": name or "", "role": role,
             "status": "Active" if oid else "Invited",
             "addedAt": added_at.isoformat(), "addedBy": added_by}
-
-
-def _keys(emails) -> list[str]:
-    return sorted({e.strip().lower() for e in emails or () if e and e.strip()})
 
 
 class PgSyncLock:
@@ -352,24 +349,25 @@ class PostgresStore:
         return True
 
     def member_role(self, project_id, oid, emails, display_name="") -> str | None:
-        keys = _keys(emails)
+        keys = normalize_emails(emails)
         oid = oid or ""
         with self._tx() as conn:
             row = conn.execute(
                 "SELECT user_key, role, entra_oid, display_name FROM project_members"
-                " WHERE project_id = %s AND ((%s <> '' AND entra_oid = %s) OR user_key = ANY(%s))"
+                " WHERE project_id = %s AND ((%s <> '' AND entra_oid = %s)"
+                "   OR (user_key = ANY(%s) AND (entra_oid IS NULL OR entra_oid = %s)))"
                 " ORDER BY (entra_oid = %s) DESC NULLS LAST, user_key LIMIT 1",
-                (project_id, oid, oid, keys, oid)).fetchone()
+                (project_id, oid, oid, keys, oid, oid)).fetchone()
             if row is None:
                 return None
             user_key, role, member_oid, name = row
+            if oid and member_oid == oid:
+                return role  # matched by account: nothing to fill
             if oid and member_oid is None:
                 conn.execute(
-                    "UPDATE project_members SET entra_oid = %s,"
-                    " display_name = COALESCE(NULLIF(display_name, ''), NULLIF(%s, ''))"
-                    " WHERE project_id = %s AND user_key = %s",
-                    (oid, display_name or "", project_id, user_key))
-            elif display_name and not name:
+                    "UPDATE project_members SET entra_oid = %s WHERE project_id = %s"
+                    " AND user_key = %s", (oid, project_id, user_key))
+            if display_name and not name:
                 conn.execute(
                     "UPDATE project_members SET display_name = %s"
                     " WHERE project_id = %s AND user_key = %s",
@@ -381,8 +379,9 @@ class PostgresStore:
         with self._tx() as conn:
             rows = conn.execute(
                 "SELECT project_id, role FROM project_members"
-                " WHERE (%s <> '' AND entra_oid = %s) OR user_key = ANY(%s)",
-                (oid, oid, _keys(emails))).fetchall()
+                " WHERE (%s <> '' AND entra_oid = %s)"
+                "   OR (user_key = ANY(%s) AND (entra_oid IS NULL OR entra_oid = %s))",
+                (oid, oid, normalize_emails(emails), oid)).fetchall()
         return {pid: role for pid, role in rows}
 
     def add_audit(self, project_id, by, action, detail) -> None:

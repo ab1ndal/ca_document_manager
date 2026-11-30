@@ -45,6 +45,11 @@ def check_project_changes(changes: dict) -> None:
         raise ValueError("project name is required")
 
 
+def normalize_emails(emails) -> list[str]:
+    """Lowercased, trimmed, de-duplicated emails; None/blank entries skipped."""
+    return sorted({e.strip().lower() for e in emails or () if e and e.strip()})
+
+
 def check_role(role: str) -> None:
     if role not in PROJECT_ROLES:
         raise ValueError(f"invalid project role {role!r}")

@@ -832,6 +832,25 @@ def test_member_role_matches_alias_and_links_oid(store):
     assert m["status"] == "Active" and m["name"] == "Ann B"
 
 
+def test_member_email_match_ignored_when_linked_to_other_oid(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "pm", "x@nyase.com")
+    assert store.member_role("ucsf-1", "o1", {"a@nyase.com"}) == "pm"  # links o1
+    assert store.member_role("ucsf-1", "o2", {"a@nyase.com"}) is None
+    assert store.memberships("o2", {"a@nyase.com"}) == {}
+    assert store.memberships("o1", {"a@nyase.com"}) == {"ucsf-1": "pm"}
+    assert store.member_role("ucsf-1", "o1", set()) == "pm"
+
+
+def test_member_lookup_skips_blank_emails(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com")
+    emails = [None, "", "  ", "A@nyase.com"]
+    assert store.member_role("ucsf-1", "o1", emails) == "staff"
+    assert store.memberships("o1", emails) == {"ucsf-1": "staff"}
+    assert store.memberships("o9", [None, ""]) == {}
+
+
 def test_list_members_shape_has_no_ids(store, clock):
     store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
     store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com")

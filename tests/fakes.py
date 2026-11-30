@@ -35,6 +35,7 @@ from backend.store import (
     check_project_changes,
     check_role,
     default_scope,
+    normalize_emails,
     people_source_rank,
 )
 
@@ -287,26 +288,29 @@ class InMemoryStore:
             return True
 
     def member_role(self, project_id, oid, emails, display_name="") -> str | None:
-        keys = {e.strip().lower() for e in emails or ()}
+        keys = set(normalize_emails(emails))
         with self._lock:
             rows = [m for (pid, _), m in self._members.items() if pid == project_id]
             hit = next((m for m in rows if oid and m["entra_oid"] == oid), None)
+            if hit is not None:
+                return hit["role"]
+            # An email only counts while the row is unlinked (or linked to this same oid).
+            hit = next((m for m in sorted(rows, key=lambda m: m["user_key"])
+                        if m["user_key"] in keys and m["entra_oid"] in (None, oid)), None)
             if hit is None:
-                hit = next((m for m in sorted(rows, key=lambda m: m["user_key"])
-                            if m["user_key"] in keys), None)
-                if hit is None:
-                    return None
-                if oid and hit["entra_oid"] is None:
-                    hit["entra_oid"] = oid
-                if display_name and not hit["display_name"]:
-                    hit["display_name"] = display_name
+                return None
+            if oid and hit["entra_oid"] is None:
+                hit["entra_oid"] = oid
+            if display_name and not hit["display_name"]:
+                hit["display_name"] = display_name
             return hit["role"]
 
     def memberships(self, oid, emails) -> dict[str, str]:
-        keys = {e.strip().lower() for e in emails or ()}
+        keys = set(normalize_emails(emails))
         with self._lock:
             return {pid: m["role"] for (pid, _), m in self._members.items()
-                    if (oid and m["entra_oid"] == oid) or m["user_key"] in keys}
+                    if (oid and m["entra_oid"] == oid)
+                    or (m["user_key"] in keys and m["entra_oid"] in (None, oid))}
 
     def add_audit(self, project_id, by, action, detail) -> None:
         with self._lock:
