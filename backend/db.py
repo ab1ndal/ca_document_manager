@@ -213,16 +213,55 @@ CREATE TABLE attribute_labels (
 );
 """
 
+# Projects, members, audit log; the connection tables are ported in place (one row per project;
+# the existing 'global' row is kept as-is until register-existing relabels it).
+_MIGRATION_4 = """
+CREATE TABLE projects (
+    id text PRIMARY KEY CHECK (id ~ '^[a-z0-9][a-z0-9-]{1,39}$'),
+    name text NOT NULL,
+    connector text NOT NULL CHECK (connector IN ('acc')),
+    connector_settings jsonb NOT NULL DEFAULT '{}',
+    item_kinds jsonb NOT NULL DEFAULT '["rfi"]',
+    scope jsonb NOT NULL DEFAULT '{"kind": "assigned_to_connection", "statuses": ["open", "openRev1", "openRev2"]}',
+    status text NOT NULL CHECK (status IN ('setup', 'active', 'archived')),
+    created_at timestamptz NOT NULL, created_by text NOT NULL,
+    updated_at timestamptz NOT NULL, updated_by text NOT NULL
+);
+CREATE TABLE project_members (
+    project_id text NOT NULL REFERENCES projects(id),
+    user_key text NOT NULL, entra_oid text, display_name text,
+    role text NOT NULL CHECK (role IN ('pm', 'staff')),
+    added_at timestamptz NOT NULL, added_by text NOT NULL,
+    PRIMARY KEY (project_id, user_key)
+);
+CREATE INDEX project_members_oid ON project_members (entra_oid);
+CREATE TABLE audit_log (
+    id bigserial PRIMARY KEY, at timestamptz NOT NULL, by_user text NOT NULL,
+    project_id text, action text NOT NULL, detail jsonb NOT NULL DEFAULT '{}'
+);
+CREATE INDEX audit_log_project_at ON audit_log (project_id, at DESC);
+ALTER TABLE acc_credentials DROP CONSTRAINT acc_credentials_id_check;
+ALTER TABLE acc_credentials ALTER COLUMN id DROP DEFAULT;
+ALTER TABLE acc_identity DROP CONSTRAINT acc_identity_id_check;
+ALTER TABLE acc_identity ALTER COLUMN id DROP DEFAULT;
+ALTER TABLE acc_identity ADD COLUMN email text, ADD COLUMN connected_at timestamptz,
+    ADD COLUMN connected_by text, ADD COLUMN last_error text;
+ALTER TABLE oauth_states ADD COLUMN project_id text, ADD COLUMN admin_upn text;
+DELETE FROM oauth_states;
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
     (2, _MIGRATION_2),
     (3, _MIGRATION_3),
+    (4, _MIGRATION_4),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
                "review_decisions", "rfis", "sync_state", "user_visits", "people",
-               "attachment_crawl", "rfi_derived", "attribute_labels")
+               "attachment_crawl", "rfi_derived", "attribute_labels", "projects",
+               "project_members", "audit_log")
 
 
 def migrate(pool: ConnectionPool) -> list[int]:

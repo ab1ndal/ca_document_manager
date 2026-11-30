@@ -5,6 +5,7 @@ Every implementation takes an injectable clock `now: Callable[[], datetime]` in 
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, ContextManager, Iterable, Protocol, runtime_checkable
@@ -16,6 +17,38 @@ OAUTH_STATE_TTL_SECONDS = 600
 RUNNING_HEARTBEAT_SECONDS = 120
 STALE_INCREMENTAL_SECONDS = 30 * 60
 STALE_FULL_SECONDS = 36 * 3600
+
+PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,39}$")
+PROJECT_ROLES = ("pm", "staff")
+PROJECT_STATUSES = ("setup", "active", "archived")
+PROJECT_CONNECTORS = ("acc",)
+PROJECT_UPDATE_KEYS = ("name", "status", "scope")
+
+
+def default_scope() -> dict:
+    return {"kind": "assigned_to_connection", "statuses": list(OPEN_STATUSES)}
+
+
+def check_new_project(project_id: str, connector: str) -> None:
+    if not PROJECT_ID_RE.match(project_id or ""):
+        raise ValueError(f"invalid project id {project_id!r}")
+    if connector not in PROJECT_CONNECTORS:
+        raise ValueError(f"unknown connector {connector!r}")
+
+
+def check_project_changes(changes: dict) -> None:
+    if not changes or set(changes) - set(PROJECT_UPDATE_KEYS):
+        raise ValueError(f"project changes must use only {PROJECT_UPDATE_KEYS}")
+    if "status" in changes and changes["status"] not in PROJECT_STATUSES:
+        raise ValueError(f"invalid project status {changes['status']!r}")
+    if "name" in changes and not str(changes["name"] or "").strip():
+        raise ValueError("project name is required")
+
+
+def check_role(role: str) -> None:
+    if role not in PROJECT_ROLES:
+        raise ValueError(f"invalid project role {role!r}")
+
 
 # Where a person's name came from, by trust. A source overwrites names from its own or a
 # lower rank, never from a higher one ("export" = an ACC export imported by an admin;
@@ -255,3 +288,38 @@ class Store(Protocol):
 
     # locks
     def try_sync_lock(self, project_id: str) -> ContextManager[SyncLock | None]: ...
+
+    # projects, members, audit (`by` = the acting user's upn; unknown project -> KeyError)
+    def create_project(self, project_id: str, name: str, connector: str, by: str) -> dict:
+        """New project in status `setup`. Bad id/connector or duplicate id -> ValueError."""
+        ...
+
+    def get_project(self, project_id: str) -> dict | None: ...
+    def list_projects(self) -> list[dict]:
+        """Every project, by name."""
+        ...
+
+    def update_project(self, project_id: str, changes: dict, by: str) -> dict:
+        """Only `name`, `status`, `scope`; anything else -> ValueError."""
+        ...
+
+    def list_members(self, project_id: str) -> list[dict]:
+        """`{email, name, role, status ("Active"|"Invited"), addedAt, addedBy}` (no ids)."""
+        ...
+
+    def upsert_member(self, project_id: str, email: str, role: str, by: str) -> dict: ...
+    def remove_member(self, project_id: str, email: str, by: str) -> bool: ...
+    def member_role(self, project_id: str, oid: str, emails: Iterable[str],
+                    display_name: str = "") -> str | None:
+        """Role of the member whose `entra_oid == oid`, else whose email is in `emails`
+        (an email match fills `entra_oid`/`display_name`)."""
+        ...
+
+    def memberships(self, oid: str, emails: Iterable[str]) -> dict[str, str]:
+        """project id -> role for every project the user is a member of."""
+        ...
+
+    def add_audit(self, project_id: str | None, by: str, action: str, detail: dict) -> None: ...
+    def list_audit(self, project_id: str, limit: int = 100) -> list[dict]:
+        """`{at, by, action, detail}`, newest first."""
+        ...

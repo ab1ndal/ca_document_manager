@@ -31,6 +31,10 @@ from backend.store import (
     StoredRfi,
     clean_people,
     is_candidate,
+    check_new_project,
+    check_project_changes,
+    check_role,
+    default_scope,
     people_source_rank,
 )
 
@@ -113,6 +117,9 @@ class InMemoryStore:
         self._attr_names: dict[str, dict[str, str]] = {}
         self._attr_options: dict[str, dict[str, dict[str, str]]] = {}
         self.sync_locks_held: dict[str, InMemoryLock] = {}
+        self._projects: dict[str, dict] = {}
+        self._members: dict[tuple[str, str], dict] = {}  # (pid, user_key) -> row
+        self._audit: list[dict] = []
 
     # ------------------------------------------------------------ credentials
 
@@ -195,6 +202,121 @@ class InMemoryStore:
     def set_config(self, project_id, key, value) -> None:
         with self._lock:
             self._config[(project_id, key)] = copy.deepcopy(value)
+
+    # ------------------------------------------------------------ projects, members, audit
+
+    def _need_project(self, project_id):
+        if project_id not in self._projects:
+            raise KeyError(project_id)
+
+    def _audit_add(self, project_id, by, action, detail):
+        self._audit.append({"at": self.now(), "by": by, "project_id": project_id,
+                            "action": action, "detail": copy.deepcopy(detail)})
+
+    def create_project(self, project_id, name, connector, by) -> dict:
+        check_new_project(project_id, connector)
+        with self._lock:
+            if project_id in self._projects:
+                raise ValueError(f"project {project_id!r} already exists")
+            now = self.now()
+            self._projects[project_id] = {
+                "id": project_id, "name": name, "connector": connector,
+                "connector_settings": {}, "item_kinds": ["rfi"], "scope": default_scope(),
+                "status": "setup", "created_at": now, "created_by": by,
+                "updated_at": now, "updated_by": by}
+            self._audit_add(project_id, by, "project_created",
+                            {"name": name, "connector": connector})
+            return copy.deepcopy(self._projects[project_id])
+
+    def get_project(self, project_id) -> dict | None:
+        with self._lock:
+            return copy.deepcopy(self._projects.get(project_id))
+
+    def list_projects(self) -> list[dict]:
+        with self._lock:
+            return sorted((copy.deepcopy(p) for p in self._projects.values()),
+                          key=lambda p: (p["name"], p["id"]))
+
+    def update_project(self, project_id, changes, by) -> dict:
+        check_project_changes(changes)
+        with self._lock:
+            self._need_project(project_id)
+            p = self._projects[project_id]
+            p.update(copy.deepcopy(changes))
+            p["updated_at"], p["updated_by"] = self.now(), by
+            self._audit_add(project_id, by, "project_updated", {"changes": changes})
+            return copy.deepcopy(p)
+
+    @staticmethod
+    def _member_view(m) -> dict:
+        return {"email": m["user_key"], "name": m["display_name"] or "", "role": m["role"],
+                "status": "Active" if m["entra_oid"] else "Invited",
+                "addedAt": m["added_at"].isoformat(), "addedBy": m["added_by"]}
+
+    def list_members(self, project_id) -> list[dict]:
+        with self._lock:
+            rows = [m for (pid, _), m in self._members.items() if pid == project_id]
+            return [self._member_view(m) for m in sorted(rows, key=lambda m: m["user_key"])]
+
+    def upsert_member(self, project_id, email, role, by) -> dict:
+        check_role(role)
+        key = (email or "").strip().lower()
+        if not key:
+            raise ValueError("email is required")
+        with self._lock:
+            self._need_project(project_id)
+            m = self._members.get((project_id, key))
+            if m is None:
+                m = {"user_key": key, "entra_oid": None, "display_name": None, "role": role,
+                     "added_at": self.now(), "added_by": by}
+                self._members[(project_id, key)] = m
+                self._audit_add(project_id, by, "member_added", {"email": key, "role": role})
+            elif m["role"] != role:
+                self._audit_add(project_id, by, "role_changed",
+                                {"email": key, "from": m["role"], "to": role})
+                m["role"] = role
+            return self._member_view(m)
+
+    def remove_member(self, project_id, email, by) -> bool:
+        key = (email or "").strip().lower()
+        with self._lock:
+            m = self._members.pop((project_id, key), None)
+            if m is None:
+                return False
+            self._audit_add(project_id, by, "member_removed", {"email": key, "role": m["role"]})
+            return True
+
+    def member_role(self, project_id, oid, emails, display_name="") -> str | None:
+        keys = {e.strip().lower() for e in emails or ()}
+        with self._lock:
+            rows = [m for (pid, _), m in self._members.items() if pid == project_id]
+            hit = next((m for m in rows if oid and m["entra_oid"] == oid), None)
+            if hit is None:
+                hit = next((m for m in sorted(rows, key=lambda m: m["user_key"])
+                            if m["user_key"] in keys), None)
+                if hit is None:
+                    return None
+                if oid and hit["entra_oid"] is None:
+                    hit["entra_oid"] = oid
+                if display_name and not hit["display_name"]:
+                    hit["display_name"] = display_name
+            return hit["role"]
+
+    def memberships(self, oid, emails) -> dict[str, str]:
+        keys = {e.strip().lower() for e in emails or ()}
+        with self._lock:
+            return {pid: m["role"] for (pid, _), m in self._members.items()
+                    if (oid and m["entra_oid"] == oid) or m["user_key"] in keys}
+
+    def add_audit(self, project_id, by, action, detail) -> None:
+        with self._lock:
+            self._audit_add(project_id, by, action, detail)
+
+    def list_audit(self, project_id, limit=100) -> list[dict]:
+        with self._lock:
+            rows = [a for a in self._audit if a["project_id"] == project_id]
+            return [{"at": a["at"].isoformat(), "by": a["by"], "action": a["action"],
+                     "detail": copy.deepcopy(a["detail"])} for a in reversed(rows)][:limit]
 
     # ------------------------------------------------------------ decisions
 

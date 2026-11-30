@@ -14,7 +14,7 @@ import pytest
 
 from backend.rfi_columns import parse_ts
 from backend.errors import AccAuthExpired, AccError, Conflict
-from backend.store import Decision, StoredRfi
+from backend.store import OPEN_STATUSES, Decision, StoredRfi
 from tests import fixtures as fx
 from tests.fakes import InMemoryStore
 
@@ -754,6 +754,123 @@ def test_sync_lock_dead_connection_not_alive(pg_store):
         assert lock.alive() is False
     with pg_store.try_sync_lock(P) as lock:  # the closed connection was discarded
         assert lock is not None and lock.alive()
+
+
+
+# ====================================================================== projects, members, audit
+
+def test_create_and_get_project(store, clock):
+    p = store.create_project("ucsf-1", "UCSF", "acc", "a@nyase.com")
+    assert p["id"] == "ucsf-1" and p["name"] == "UCSF" and p["connector"] == "acc"
+    assert p["status"] == "setup" and p["connector_settings"] == {}
+    assert p["item_kinds"] == ["rfi"]
+    assert p["scope"] == {"kind": "assigned_to_connection", "statuses": list(OPEN_STATUSES)}
+    assert store.get_project("ucsf-1") == p
+    assert store.get_project("nope-1") is None
+    store.create_project("abc-2", "Alpha", "acc", "a@nyase.com")
+    assert [x["name"] for x in store.list_projects()] == ["Alpha", "UCSF"]
+    assert [a["action"] for a in store.list_audit("ucsf-1")] == ["project_created"]
+
+
+@pytest.mark.parametrize("bad", ["UCSF", "a", "-x"])
+def test_create_project_rejects_bad_id(store, bad):
+    with pytest.raises(ValueError):
+        store.create_project(bad, "X", "acc", "a@nyase.com")
+
+
+def test_create_project_bad_connector_and_duplicate(store):
+    with pytest.raises(ValueError):
+        store.create_project("ucsf-1", "X", "nope", "a@nyase.com")
+    store.create_project("ucsf-1", "X", "acc", "a@nyase.com")
+    with pytest.raises(ValueError):
+        store.create_project("ucsf-1", "Y", "acc", "a@nyase.com")
+
+
+def test_update_project_allowed_keys(store, clock):
+    store.create_project("ucsf-1", "UCSF", "acc", "a@nyase.com")
+    clock.advance(minutes=1)
+    scope = {"kind": "assigned_to_connection", "statuses": ["open"]}
+    p = store.update_project("ucsf-1", {"name": "New", "status": "active", "scope": scope},
+                             "b@nyase.com")
+    assert (p["name"], p["status"], p["scope"]) == ("New", "active", scope)
+    assert store.get_project("ucsf-1") == p
+    for bad in ({"connector": "acc"}, {"connector_settings": {}}, {"status": "weird"}, {}):
+        with pytest.raises(ValueError):
+            store.update_project("ucsf-1", bad, "b@nyase.com")
+    assert store.list_audit("ucsf-1")[0]["action"] == "project_updated"
+
+
+def test_unknown_project_raises_keyerror(store):
+    with pytest.raises(KeyError):
+        store.upsert_member("nope-1", "a@nyase.com", "pm", "x@nyase.com")
+    with pytest.raises(KeyError):
+        store.update_project("nope-1", {"name": "N"}, "x@nyase.com")
+
+
+def test_upsert_member_add_then_role_change_audited(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    m = store.upsert_member("ucsf-1", "A.B@nyase.com", "staff", "x@nyase.com")
+    assert m["email"] == "a.b@nyase.com" and m["role"] == "staff"
+    m = store.upsert_member("ucsf-1", "a.b@nyase.com", "pm", "y@nyase.com")
+    assert m["role"] == "pm"
+    assert len(store.list_members("ucsf-1")) == 1
+    audit = store.list_audit("ucsf-1")
+    assert [a["action"] for a in audit] == ["role_changed", "member_added", "project_created"]
+    with pytest.raises(ValueError):
+        store.upsert_member("ucsf-1", "a@nyase.com", "admin", "x@nyase.com")
+
+
+def test_member_role_matches_alias_and_links_oid(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "A.B@nyase.com", "pm", "x@nyase.com")
+    assert store.member_role("ucsf-1", "oid-1", {"a.b@nyase.com", "ab@nyase.com"},
+                             "Ann B") == "pm"
+    assert store.member_role("ucsf-1", "oid-1", set()) == "pm"
+    assert store.member_role("ucsf-1", "oid-2", {"zz@nyase.com"}) is None
+    assert store.member_role("nope-1", "oid-1", set()) is None
+    (m,) = store.list_members("ucsf-1")
+    assert m["status"] == "Active" and m["name"] == "Ann B"
+
+
+def test_list_members_shape_has_no_ids(store, clock):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com")
+    (m,) = store.list_members("ucsf-1")
+    assert set(m) == {"email", "name", "role", "status", "addedAt", "addedBy"}
+    assert m["status"] == "Invited" and m["addedBy"] == "x@nyase.com"
+    assert store.list_members("nope-1") == []
+
+
+def test_memberships(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.create_project("abc-2", "ABC", "acc", "x@nyase.com")
+    store.create_project("zzz-3", "ZZZ", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "pm", "x@nyase.com")
+    store.upsert_member("abc-2", "a@nyase.com", "staff", "x@nyase.com")
+    store.upsert_member("zzz-3", "other@nyase.com", "pm", "x@nyase.com")
+    assert store.memberships("oid-1", {"a@nyase.com"}) == {"ucsf-1": "pm", "abc-2": "staff"}
+    assert store.memberships("oid-9", {"nobody@nyase.com"}) == {}
+
+
+def test_remove_member(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "pm", "x@nyase.com")
+    assert store.remove_member("ucsf-1", "A@nyase.com", "y@nyase.com") is True
+    assert store.remove_member("ucsf-1", "a@nyase.com", "y@nyase.com") is False
+    assert store.list_members("ucsf-1") == []
+    assert store.list_audit("ucsf-1")[0]["action"] == "member_removed"
+
+
+def test_list_audit_newest_first(store, clock):
+    store.add_audit(None, "x@nyase.com", "global_thing", {"k": 1})
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    for i in range(3):
+        clock.advance(seconds=1)
+        store.add_audit("ucsf-1", "x@nyase.com", f"a{i}", {"i": i})
+    log = store.list_audit("ucsf-1", limit=2)
+    assert [a["action"] for a in log] == ["a2", "a1"]
+    assert log[0]["by"] == "x@nyase.com" and log[0]["detail"] == {"i": 2} and "at" in log[0]
+    assert all(a["action"] != "global_thing" for a in store.list_audit("ucsf-1"))
 
 
 def test_migrate_concurrent_idempotent(pg_store, second_pg_store):

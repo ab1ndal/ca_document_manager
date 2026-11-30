@@ -29,7 +29,11 @@ from backend.store import (
     Credentials,
     Decision,
     StoredRfi,
+    check_new_project,
+    check_project_changes,
+    check_role,
     clean_people,
+    default_scope,
     people_source_rank,
 )
 
@@ -60,6 +64,26 @@ def _creds(row) -> Credentials | None:
         return None
     return Credentials(access_token=row[0], refresh_token=row[1], expires_at=row[2],
                        version=int(row[3]))
+
+
+_PROJECT_KEYS = ("id", "name", "connector", "connector_settings", "item_kinds", "scope",
+                 "status", "created_at", "created_by", "updated_at", "updated_by")
+_PROJECT_COLS = ", ".join(_PROJECT_KEYS)
+
+
+def _project(row) -> dict:
+    return dict(zip(_PROJECT_KEYS, row))
+
+
+def _member_view(row) -> dict:
+    user_key, oid, name, role, added_at, added_by = row
+    return {"email": user_key, "name": name or "", "role": role,
+            "status": "Active" if oid else "Invited",
+            "addedAt": added_at.isoformat(), "addedBy": added_by}
+
+
+def _keys(emails) -> list[str]:
+    return sorted({e.strip().lower() for e in emails or () if e and e.strip()})
 
 
 class PgSyncLock:
@@ -222,6 +246,156 @@ class PostgresStore:
         if self.now() > expires or not hmac.compare_digest(nonce, browser_nonce or ""):
             return None
         return oid
+
+    # ------------------------------------------------------------ projects, members, audit
+
+    def _audit(self, conn, project_id, by, action, detail) -> None:
+        conn.execute(
+            "INSERT INTO audit_log (at, by_user, project_id, action, detail)"
+            " VALUES (%s, %s, %s, %s, %s)",
+            (self.now(), by, project_id, action, Jsonb(detail)))
+
+    @staticmethod
+    def _need_project(conn, project_id) -> None:
+        if conn.execute("SELECT 1 FROM projects WHERE id = %s", (project_id,)).fetchone() is None:
+            raise KeyError(project_id)
+
+    def create_project(self, project_id, name, connector, by) -> dict:
+        check_new_project(project_id, connector)
+        now = self.now()
+        try:
+            with self._tx() as conn:
+                row = conn.execute(
+                    "INSERT INTO projects (id, name, connector, scope, status,"
+                    " created_at, created_by, updated_at, updated_by)"
+                    " VALUES (%s, %s, %s, %s, 'setup', %s, %s, %s, %s)"
+                    f" RETURNING {_PROJECT_COLS}",
+                    (project_id, name, connector, Jsonb(default_scope()), now, by, now, by)
+                ).fetchone()
+                self._audit(conn, project_id, by, "project_created",
+                            {"name": name, "connector": connector})
+        except psycopg.errors.UniqueViolation:
+            raise ValueError(f"project {project_id!r} already exists") from None
+        return _project(row)
+
+    def get_project(self, project_id) -> dict | None:
+        with self._tx() as conn:
+            row = conn.execute(f"SELECT {_PROJECT_COLS} FROM projects WHERE id = %s",
+                               (project_id,)).fetchone()
+        return _project(row) if row else None
+
+    def list_projects(self) -> list[dict]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT {_PROJECT_COLS} FROM projects ORDER BY name, id").fetchall()
+        return [_project(r) for r in rows]
+
+    def update_project(self, project_id, changes, by) -> dict:
+        check_project_changes(changes)
+        sets, params = [], []
+        for key, value in changes.items():
+            sets.append(f"{key} = %s")  # key is one of the whitelisted names
+            params.append(Jsonb(value) if key == "scope" else value)
+        with self._tx() as conn:
+            row = conn.execute(
+                f"UPDATE projects SET {', '.join(sets)}, updated_at = %s, updated_by = %s"
+                f" WHERE id = %s RETURNING {_PROJECT_COLS}",
+                (*params, self.now(), by, project_id)).fetchone()
+            if row is None:
+                raise KeyError(project_id)
+            self._audit(conn, project_id, by, "project_updated", {"changes": changes})
+        return _project(row)
+
+    def list_members(self, project_id) -> list[dict]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT user_key, entra_oid, display_name, role, added_at, added_by"
+                " FROM project_members WHERE project_id = %s ORDER BY user_key",
+                (project_id,)).fetchall()
+        return [_member_view(r) for r in rows]
+
+    def upsert_member(self, project_id, email, role, by) -> dict:
+        check_role(role)
+        key = (email or "").strip().lower()
+        if not key:
+            raise ValueError("email is required")
+        cols = "user_key, entra_oid, display_name, role, added_at, added_by"
+        with self._tx() as conn:
+            self._need_project(conn, project_id)
+            old = conn.execute(
+                "SELECT role FROM project_members WHERE project_id = %s AND user_key = %s"
+                " FOR UPDATE", (project_id, key)).fetchone()
+            if old is None:
+                row = conn.execute(
+                    "INSERT INTO project_members (project_id, user_key, role, added_at, added_by)"
+                    f" VALUES (%s, %s, %s, %s, %s) RETURNING {cols}",
+                    (project_id, key, role, self.now(), by)).fetchone()
+                self._audit(conn, project_id, by, "member_added", {"email": key, "role": role})
+            else:
+                row = conn.execute(
+                    "UPDATE project_members SET role = %s WHERE project_id = %s"
+                    f" AND user_key = %s RETURNING {cols}", (role, project_id, key)).fetchone()
+                if old[0] != role:
+                    self._audit(conn, project_id, by, "role_changed",
+                                {"email": key, "from": old[0], "to": role})
+        return _member_view(row)
+
+    def remove_member(self, project_id, email, by) -> bool:
+        key = (email or "").strip().lower()
+        with self._tx() as conn:
+            row = conn.execute(
+                "DELETE FROM project_members WHERE project_id = %s AND user_key = %s"
+                " RETURNING role", (project_id, key)).fetchone()
+            if row is None:
+                return False
+            self._audit(conn, project_id, by, "member_removed", {"email": key, "role": row[0]})
+        return True
+
+    def member_role(self, project_id, oid, emails, display_name="") -> str | None:
+        keys = _keys(emails)
+        oid = oid or ""
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT user_key, role, entra_oid, display_name FROM project_members"
+                " WHERE project_id = %s AND ((%s <> '' AND entra_oid = %s) OR user_key = ANY(%s))"
+                " ORDER BY (entra_oid = %s) DESC NULLS LAST, user_key LIMIT 1",
+                (project_id, oid, oid, keys, oid)).fetchone()
+            if row is None:
+                return None
+            user_key, role, member_oid, name = row
+            if oid and member_oid is None:
+                conn.execute(
+                    "UPDATE project_members SET entra_oid = %s,"
+                    " display_name = COALESCE(NULLIF(display_name, ''), NULLIF(%s, ''))"
+                    " WHERE project_id = %s AND user_key = %s",
+                    (oid, display_name or "", project_id, user_key))
+            elif display_name and not name:
+                conn.execute(
+                    "UPDATE project_members SET display_name = %s"
+                    " WHERE project_id = %s AND user_key = %s",
+                    (display_name, project_id, user_key))
+        return role
+
+    def memberships(self, oid, emails) -> dict[str, str]:
+        oid = oid or ""
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT project_id, role FROM project_members"
+                " WHERE (%s <> '' AND entra_oid = %s) OR user_key = ANY(%s)",
+                (oid, oid, _keys(emails))).fetchall()
+        return {pid: role for pid, role in rows}
+
+    def add_audit(self, project_id, by, action, detail) -> None:
+        with self._tx() as conn:
+            self._audit(conn, project_id, by, action, detail)
+
+    def list_audit(self, project_id, limit=100) -> list[dict]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT at, by_user, action, detail FROM audit_log WHERE project_id = %s"
+                " ORDER BY at DESC, id DESC LIMIT %s", (project_id, limit)).fetchall()
+        return [{"at": at.isoformat(), "by": by, "action": action, "detail": detail}
+                for at, by, action, detail in rows]
 
     # ------------------------------------------------------------ config
 
