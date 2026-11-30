@@ -27,7 +27,7 @@ from backend.fields import (
     strip_increment_terms,
 )
 from backend.rfi_columns import extract_columns, parse_ts
-from backend.store import Decision, StoredRfi, is_candidate
+from backend.store import STALE_INCREMENTAL_SECONDS, Decision, StoredRfi, is_candidate
 
 log = logging.getLogger(__name__)
 
@@ -214,11 +214,15 @@ class ViewService:
             rows.sort(key=lambda r: str(r.get("customIdentifier") or ""), reverse=True)
 
         sync = self.store.sync_health(self.project_id)
-        if sync.get("stale"):
+        # Users are warned only when the changes-only sync is behind (that is what they see);
+        # an overdue full sync stays visible to monitoring via sync.stale.
+        inc_ok = parse_ts(sync.get("lastIncrementalSuccessAt"))
+        if inc_ok is None or self.now() - inc_ok > timedelta(seconds=STALE_INCREMENTAL_SECONDS):
             warnings.append(WARN_STALE)
         if pending:
             warnings.append(f"details pending for {pending} RFIs")
-        if any(not f.active for f in ctx["flags"]):
+        if getattr(user, "is_admin", False) and any(not f.active for f in ctx["flags"]):
+            # only an admin can fix this (import an ACC export), so only admins see it
             warnings.append(flag_rules.WARN_FLAGS_INACTIVE)
 
         duration_ms = (time.perf_counter() - t0) * 1000.0

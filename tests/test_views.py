@@ -16,6 +16,7 @@ from tests.fakes import InMemoryStore
 P = fx.PROJECT_ID
 ALICE = User(oid="oid-alice", upn="alice@nya.com", name="Alice", is_admin=False)
 BOB = User(oid="oid-bob", upn="bob@nya.com", name="Bob", is_admin=False)
+ADMIN = User(oid="oid-admin", upn="admin@nya.com", name="Admin", is_admin=True)
 
 ID_05887 = fx.RFI_05887["id"]
 ID_05891 = fx.RFI_05891["id"]
@@ -342,9 +343,28 @@ def test_sync_health_warnings(clock, memory_store):
     store.upsert_detail_rows(P, [store.get_rfi(P, pending).data])
     res = svc.get_view("INC 3", ALICE)
     assert res["sync"]["stale"] is False
-    assert res["warnings"] == [FLAG_WARNING]  # only until an ACC export names the options
+    assert res["warnings"] == []  # the flag-label note is for admins only
+    assert svc.get_view("INC 3", ADMIN)["warnings"] == [FLAG_WARNING]
     assert res["generatedAt"] == clock().isoformat()
     assert isinstance(res["durationMs"], float)
+
+
+def test_overdue_full_sync_is_not_a_user_warning(clock, memory_store):
+    """Users see "stale" only when the changes-only sync is behind (what they look at). An overdue
+    full sync stays visible to monitoring via sync.stale, not as a banner."""
+    store = seed(memory_store)
+    for kind in ("incremental", "full"):
+        store.start_sync(P, kind)
+        store.finish_sync(P, kind, "ok", {}, [], None, clock())
+    clock.advance(hours=40)
+    store.start_sync(P, "incremental")
+    store.finish_sync(P, "incremental", "ok", {}, [], None, clock())
+    svc = ViewService(store, P)
+    res = svc.get_view("INC 3", ALICE)
+    assert res["sync"]["stale"] is True  # full sync older than 36 h
+    assert not any("stale" in w.lower() for w in res["warnings"])
+    clock.advance(minutes=45)  # now the incremental is behind too
+    assert any("stale" in w.lower() for w in svc.get_view("INC 3", ALICE)["warnings"])
 
 
 def test_contract_keys_always_present(svc, store):
@@ -421,8 +441,9 @@ def test_flags_inactive_until_labels_learned(memory_store):
     r = impact_rfi()
     store = seed(memory_store, [r])
     svc = ViewService(store, P)
-    res = svc.get_view("INC 3", ALICE)
+    res = svc.get_view("INC 3", ADMIN)
     assert res["warnings"].count(FLAG_WARNING) == 1
+    assert FLAG_WARNING not in svc.get_view("INC 3", ALICE)["warnings"]
     assert {d["key"]: d["active"] for d in res["flagDefs"]} == {
         "impacting_field": False, "inc3_field_ccd": False}
     assert set(res["flagDefs"][0]) == {"key", "label", "color", "active"}
