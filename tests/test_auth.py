@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 from jwt import PyJWKClientError
 
-from backend.auth import TokenValidator, User, admin_user, current_user
+from backend.auth import TokenValidator, User, admin_user, current_user, is_guest, user_emails
 from backend.errors import AuthRequired, Forbidden
 from tests.fakes import TEST_KID, jwks, make_jwt, new_signing_key
 
@@ -31,8 +31,7 @@ def claims(**over):
     now = int(time.time())
     c = {"iss": f"https://login.microsoftonline.com/{TENANT}/v2.0", "aud": GUID,
          "exp": now + 3600, "iat": now, "nbf": now, "tid": TENANT, "oid": "oid-1",
-         "preferred_username": "a@x.com", "name": "Ann", "scp": "access_as_user",
-         "roles": ["User"]}
+         "preferred_username": "a@x.com", "name": "Ann", "scp": "access_as_user"}
     c.update(over)
     return {k: v for k, v in c.items() if v is not None}
 
@@ -42,11 +41,9 @@ def validator():
     return TokenValidator(TENANT, GUID, jwks_client=FakeJwksClient())
 
 
-def test_valid_user_and_admin(validator):
+def test_valid_user(validator):
     u = validator.validate(make_jwt(claims()))
-    assert u == User("oid-1", "a@x.com", "Ann", False)
-    a = validator.validate(make_jwt(claims(roles=["Admin"])))
-    assert a.is_admin is True
+    assert u == User("oid-1", "a@x.com", "Ann", False, frozenset({"a@x.com"}), False)
     assert validator.validate(make_jwt(claims(preferred_username=None, upn="u@x.com"))).upn == "u@x.com"
 
 
@@ -81,10 +78,53 @@ def test_rejects_id_and_app_tokens(validator):
         validator.validate(make_jwt(claims(idtyp="app")))
 
 
-def test_missing_roles_forbidden(validator):
+def test_any_tenant_member_signs_in_without_app_roles(validator):
     for r in (None, [], ["Other"]):
-        with pytest.raises(Forbidden):
-            validator.validate(make_jwt(claims(roles=r)))
+        u = validator.validate(make_jwt(claims(roles=r)))
+        assert u.oid == "oid-1" and not u.is_admin and not u.is_principal
+    # an Entra "Admin" app role no longer grants anything
+    assert validator.validate(make_jwt(claims(roles=["Admin"]))).is_admin is False
+
+
+def _fw(**kw):
+    return TokenValidator(TENANT, GUID, jwks_client=FakeJwksClient(), **kw)
+
+
+def test_firm_admin_matched_by_preferred_username_or_upn():
+    v = _fw(firm_admins=frozenset({"a@x.com", "u@x.com"}))
+    assert v.validate(make_jwt(claims())).is_admin is True
+    t = make_jwt(claims(preferred_username="other@x.com", upn="U@X.com"))
+    assert v.validate(t).is_admin is True
+    assert v.validate(make_jwt(claims(preferred_username="z@x.com"))).is_admin is False
+
+
+def test_email_claim_not_used_for_roles():
+    v = _fw(firm_admins=frozenset({"e@x.com"}), firm_principals=frozenset({"e@x.com"}))
+    u = v.validate(make_jwt(claims(email="e@x.com")))
+    assert not u.is_admin and not u.is_principal
+    assert "e@x.com" not in u.emails
+
+
+def test_firm_principal():
+    v = _fw(firm_principals=frozenset({"a@x.com"}))
+    u = v.validate(make_jwt(claims()))
+    assert u.is_principal is True and u.is_admin is False
+
+
+@pytest.mark.parametrize("over", [
+    {"acct": 1},
+    {"upn": "x_y.com#EXT#@nyase.onmicrosoft.com"},
+    {"preferred_username": "x_y.com#ext#@nyase.onmicrosoft.com"},
+])
+def test_guest_rejected(over):
+    with pytest.raises(Forbidden):
+        _fw(firm_admins=frozenset({"a@x.com"})).validate(make_jwt(claims(**over)))
+
+
+def test_user_emails_lowercases_and_drops_blanks():
+    assert user_emails({"preferred_username": " A@X.com ", "upn": "", "email": "e@x.com"})         == frozenset({"a@x.com"})
+    assert user_emails({}) == frozenset()
+    assert is_guest({"acct": 1}) and not is_guest({"acct": 0, "upn": "a@x.com"})
 
 
 def test_accepts_guid_and_api_uri_audience(validator):
@@ -117,4 +157,5 @@ def test_current_user_bearer(validator):
 
 def test_dev_mode_user():
     s = SimpleNamespace(auth_mode="dev")
-    assert current_user(_req(s, None)) == User("dev", "dev@localhost", "Dev", True)
+    assert current_user(_req(s, None)) == User(
+        "dev", "dev@localhost", "Dev", True, frozenset({"dev@localhost"}), False)

@@ -93,6 +93,21 @@ def test_settings_loads_full_env(env):
         s.app_env = "dev"  # frozen
 
 
+def test_settings_parse_firm_lists(env):
+    env(**{**BASE_ENV, "FIRM_ADMINS": " A@x.com, b@x.com ,", "FIRM_PRINCIPALS": "P@x.com"})
+    s = Settings.from_env()
+    assert s.firm_admins == frozenset({"a@x.com", "b@x.com"})
+    assert s.firm_principals == frozenset({"p@x.com"})
+    env(**{**BASE_ENV, "FIRM_ADMINS": None, "FIRM_PRINCIPALS": None})
+    s = Settings.from_env()
+    assert s.firm_admins == frozenset() and s.firm_principals == frozenset()
+
+
+def test_settings_project_id_optional(env):
+    env(**{**BASE_ENV, "ACC_PROJECT_ID": None})
+    assert Settings.from_env().project_id is None
+
+
 def test_settings_missing_env(env):
     env(**{**BASE_ENV, "APS_CLIENT_SECRET": None, "PG_USER": None, "ENTRA_TENANT_ID": None})
     with pytest.raises(RuntimeError) as e:

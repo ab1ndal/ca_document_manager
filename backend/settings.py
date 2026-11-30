@@ -20,6 +20,10 @@ def _get(name: str) -> str | None:
     return value or None
 
 
+def _email_set(name: str) -> frozenset[str]:
+    return frozenset(e.strip().lower() for e in (_get(name) or "").split(",") if e.strip())
+
+
 def _origin_is_local(origin: str) -> bool:
     try:
         host = urlparse(origin).hostname
@@ -35,7 +39,7 @@ class Settings:
     aps_client_id: str
     aps_client_secret: str
     aps_redirect_uri: str
-    project_id: str
+    project_id: str | None
     frontend_origins: tuple[str, ...]
     pg_host: str
     pg_db: str
@@ -43,6 +47,8 @@ class Settings:
     entra_tenant_id: str | None
     entra_api_audience: str | None
     auth_mode: Literal["entra", "dev"]
+    firm_admins: frozenset[str] = frozenset()
+    firm_principals: frozenset[str] = frozenset()
 
     @property
     def frontend_url(self) -> str:
@@ -62,7 +68,7 @@ class Settings:
         bind_host = _get("BIND_HOST") or ("127.0.0.1" if app_env == "dev" else "0.0.0.0")
 
         required = ["APS_CLIENT_ID", "APS_CLIENT_SECRET", "APS_REDIRECT_URI",
-                    "ACC_PROJECT_ID", "FRONTEND_URL", "PG_USER"]
+                    "FRONTEND_URL", "PG_USER"]
         if require_entra and auth_mode == "entra":
             required += ["ENTRA_TENANT_ID", "ENTRA_API_AUDIENCE"]
         missing = [k for k in required if not _get(k)]
@@ -99,4 +105,6 @@ class Settings:
             entra_tenant_id=_get("ENTRA_TENANT_ID"),
             entra_api_audience=_get("ENTRA_API_AUDIENCE"),
             auth_mode=auth_mode,
+            firm_admins=_email_set("FIRM_ADMINS"),
+            firm_principals=_email_set("FIRM_PRINCIPALS"),
         )

@@ -515,7 +515,9 @@ def create_app(settings: Settings | None = None, store=None, client=None, valida
     `FULL_SYNC_EVERY_SECONDS` (86400)."""
     settings = settings or Settings.from_env()
     if validator is None and settings.auth_mode == "entra":
-        validator = TokenValidator(settings.entra_tenant_id, settings.entra_api_audience)
+        validator = TokenValidator(settings.entra_tenant_id, settings.entra_api_audience,
+                                   firm_admins=settings.firm_admins,
+                                   firm_principals=settings.firm_principals)
     every = _env_seconds("SYNC_EVERY_SECONDS", DEFAULT_SYNC_EVERY) if sync_every is None \
         else max(0, int(sync_every))
     full_every = (_env_seconds("FULL_SYNC_EVERY_SECONDS", DEFAULT_FULL_SYNC_EVERY)
