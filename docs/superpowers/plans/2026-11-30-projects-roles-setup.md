@@ -1,41 +1,48 @@
-# Projects, Roles and Admin Setup Implementation Plan
+# Projects, Roles and Admin Setup Implementation Plan (rev 2 — hardened)
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Turn the single-project app into a multi-project one: projects with per-project ACC connections, per-project PM/Staff roles, firm-wide Admin/Principal from settings, an admin setup page, and UCSF adopted as the first project.
+**Goal:** Turn the single-project app into a multi-project one: projects with per-project ACC connections, per-project PM/Staff roles, firm-wide Admin/Principal from settings, an admin setup page — with UCSF adopted as the first project and provably unchanged.
 
-**Architecture:** New tables (`projects`, `project_connections`, `project_members`, `audit_log`) behind the existing `Store` protocol (Postgres + in-memory fake, one contract suite). Connection/OAuth store methods gain a `project_id`. A `ProjectRegistry` builds the ACC client, `ViewService` and `RefreshCoordinator` per project; one `Scheduler` loops over syncable projects. All data routes move under `/api/projects/{project_id}/…`, guarded by a pure access policy. Frontend gets a project-scoped API wrapper, a header switcher (`?project=` in the URL) and a setup page (`?page=setup`).
+**Architecture:** New tables (`projects`, `project_connections`, `project_members`, `audit_log`) behind the existing `Store` protocol (Postgres + in-memory fake, one contract suite). Connection/OAuth store methods gain a `project_id`. UCSF's existing rows are moved (not copied) into a project early (Task 4), and the app runs single-project against that project until the registry and project-scoped routes replace it (Task 8). A `ProjectRegistry` builds the ACC client, `ViewService` and `RefreshCoordinator` per project; one non-blocking `Scheduler` starts each syncable project's sync. Frontend: project-scoped API wrapper, project-keyed caches, header switcher (`?project=`), setup page (`?page=setup`).
 
 **Tech Stack:** Python 3.11, FastAPI, psycopg 3 / Postgres, pytest; React 19, Vite, Tailwind 4, shadcn/ui, vitest.
 
 **Spec:** `docs/superpowers/specs/2026-11-30-projects-roles-setup-design.md` (parent: `2026-11-30-multi-project-platform-overview.md`)
 
+**Rev 2:** hardened after an independent plan review (8 blockers, 12 major, 12 minor — all addressed below) and the user's requirement "ensure UCSF remains functional".
+
 ## Global Constraints
 
-- No project-specific data in code: no project names, ACC ids, people or emails in source. UCSF is created by a CLI command whose id/name are arguments.
-- Platform usernames/passwords are never stored; only OAuth tokens + the platform account's id/name.
-- Firm-wide roles: settings `FIRM_ADMINS`, `FIRM_PRINCIPALS` — comma-separated emails, matched case-insensitively against the Entra `email`, `preferred_username`, `upn` claims. No UI for them.
-- Entra app roles are no longer required or read; any token from the NYA tenant with scope `access_as_user` signs in.
-- Project roles stored in DB: `pm`, `staff`. Project statuses: `setup`, `active`, `archived`. Connector values: `acc`.
-- Project id format: `^[a-z0-9][a-z0-9-]{1,39}$` (internal, opaque, separate from the ACC project id kept in `connector_settings.project_id`).
-- Access matrix (actions): Admin → all. Principal on own project and PM → `view, export, decide, edit_rules, manage_members, edit_settings`. Principal not assigned → `view, export`. Staff → `view, export, decide, edit_rules`. Nobody else → none. `connect`, `manage_project`, `create_project` → Admin only.
-- Every project-scoped endpoint checks access server-side: unknown project → 404; known but not allowed → 403.
-- A project syncs when status ∈ {setup, active}, `connector_settings.project_id` is set and its connection is `connected`. One project's sync failure never stops another's.
-- Once a project has any stored RFI, its platform project is locked (changing it → 409 `platform_project_locked`).
-- Every member, connection and project change writes an `audit_log` row (`by` = acting user's upn).
-- v2 is not deployed: old `/api/views/…`, `/api/acc/status|connect|disconnect`, `/api/config/…`, `/api/lookups`, `/api/rfis/attributes`, `/api/sync`, `/api/acc/download-zip` routes are **removed**, not aliased. `/api/me`, `/api/health`, `/api/acc/connect/start`, `/callback` stay global.
-- `ACC_PROJECT_ID` is only read by the adopt-legacy CLI; the app starts without it.
-- Copy: no raw ids in UI; empty-project page text exactly: "You're not on any projects yet — ask an Admin or your PM."
-- Token encryption at rest: deferred (builder decision recorded): tokens stay in Postgres, which only accepts Entra-authenticated connections; revisit at Azure deployment.
-- Commit after every task (user asked for frequent commits); conventional-commit subjects.
+- **UCSF stays functional.** v1 (Render/Vercel) is never touched. Local v2 UCSF: a baseline snapshot is taken first (Task 0) and compared — must be identical — after Task 4 (adoption), Task 8 (routes/registry) and Task 12 (final). The full backend + frontend suites pass at every commit. Adoption takes a backup first and has a tested undo.
+- No project-specific data in code: no project names, ACC ids, people or emails in source. UCSF is created by a CLI whose id/name are arguments; `SEED_PEOPLE` moves into UCSF's `people` rows (Task 4).
+- Platform usernames/passwords are never stored; only OAuth tokens + the platform account's id/name/email. ACC OAuth `SCOPES` stay exactly `"data:read account:read offline_access"` (changing them breaks refresh of the adopted token with `invalid_scope`).
+- Firm-wide roles: settings `FIRM_ADMINS`, `FIRM_PRINCIPALS` — comma-separated emails, lower-cased, matched against the Entra **`preferred_username` and `upn`** claims only (the `email` claim is mutable/unverified and is not used for authorization). Guest accounts are rejected (`acct == 1` or `#EXT#` in `upn`/`preferred_username`). No UI for firm roles.
+- Entra app roles are no longer required or read; any member account of the NYA tenant with scope `access_as_user` signs in.
+- Project roles in DB: `pm`, `staff`. Statuses: `setup`, `active`, `archived`. Connector: `acc`.
+- Project id: `^[a-z0-9][a-z0-9-]{1,39}$` (internal, opaque; the ACC id lives in `connector_settings.project_id`).
+- Access matrix: Admin → all actions. Principal-assigned and PM → `view, export, decide, edit_rules, manage_members, edit_settings`. Principal-unassigned → `view, export`. Staff → `view, export, decide, edit_rules`. Others → none. `connect`, `manage_project`, `create_project` → Admin only. **Archived project → only Admin passes; everyone else gets 404.**
+- Every project-scoped endpoint checks access server-side: unknown (or archived for non-admin) → 404; known but not allowed → 403.
+- A project syncs when status ∈ {setup, active}, `connector_settings.project_id` set, connection `connected` and `user_id` set. Syncs run concurrently up to `MAX_CONCURRENT_SYNCS = 2`; one project's failure or slowness never delays another's start; failing projects back off (1, 2, 4 … capped at 8 ticks).
+- Platform project is locked once a project has any `rfis` row or any `sync_state` row (change → 409 `platform_project_locked`); check-and-set is one store call.
+- Every member, connection, project and platform-project change writes `audit_log` (`by` = acting user's upn; callback uses the upn stored with the OAuth state; automatic disconnects use `"system"`).
+- `/api/health` stays unauthenticated and **aggregate-only** (keeps today's top-level keys, computed across projects); per-project detail at Admin-only `GET /api/admin/health`.
+- Download-zip only serves the `virtualFolderUrn` of an RFI stored in the requested project; anything else → 404.
+- Browser caches (views, lookups, attribute catalog, increments) are keyed by project id; all `cadm:` keys are cleared on logout.
+- CORS `allow_methods`: `GET, POST, PUT, PATCH, DELETE, OPTIONS`.
+- v2 is not deployed: old single-project routes are removed in Task 8, not aliased. `/api/me`, `/api/health`, `/api/acc/connect/start`, `/callback` stay global.
+- `ACC_PROJECT_ID` is read only by the adopt-legacy CLI and by the interim single-project wiring (Tasks 4–7); Task 8 removes the interim read.
+- Token encryption at rest: deferred (tokens in Postgres that only accepts Entra-authenticated connections); revisit at Azure deployment.
+- UI copy: no raw ids. Empty state exactly: "You're not on any projects yet — ask an Admin or your PM." Setup-status project: "Setup incomplete — an Admin is still setting up this project."
+- Commit after every task (user asked for frequent commits); conventional-commit subjects; new dataclass/settings fields go **last with defaults** so existing constructors keep working.
 
 ## Review Focus
 
-1. A user whose UPN differs from the email an Admin typed (alias) — still matched via `email`/`preferred_username`/`upn`; pinned in Task 2 and Task 4.
-2. A Staff member calling an admin endpoint directly (e.g. `POST /api/projects/{id}/members`) — 403; pinned in Task 9.
-3. Guessing another project's id — 404 for unknown, 403 for known-but-not-member, never data; pinned in Task 8.
-4. OAuth callback whose state belongs to project A completing while the admin is looking at project B — tokens land on A only; pinned in Task 9.
-5. One project's ACC connection expired during a scheduler tick — other projects still sync, failing one is logged; pinned in Task 7.
+1. Alias UPN vs typed email — matched on `preferred_username`/`upn`; guests rejected. Pinned in Tasks 1 and 3.
+2. Staff calling admin endpoints directly — 403. Pinned in Task 9.
+3. Guessing another project's id; archived projects — 404/403, never data. Pinned in Task 8.
+4. OAuth state for project A completing while B is open — tokens land on A only; B's pending state survives. Pinned in Tasks 4 and 9.
+5. One project's expired connection or long full sync during a scheduler tick — others start on time. Pinned in Task 7.
 
 ---
 
@@ -43,51 +50,55 @@
 
 | File | Responsibility |
 |---|---|
-| `backend/settings.py` (modify) | `firm_admins`, `firm_principals`; `project_id` optional (legacy, CLI only) |
-| `backend/auth.py` (modify) | `User` with `emails`, `is_admin`, `is_principal` from firm lists; no Entra roles |
-| `backend/access.py` (create) | Pure access policy: actions, `Access`, `resolve_access`, `allowed`, `permissions` |
-| `backend/db.py` (modify) | Migration 4 (new tables, `oauth_states.project_id`) |
-| `backend/store.py` (modify) | Protocol: project/member/audit methods; connection methods take `project_id` |
-| `backend/pg_store.py` (modify) | Postgres implementation |
-| `tests/fakes.py` (modify) | In-memory implementation |
+| `backend/snapshot_cli.py` (create) | Baseline/compare snapshot of all views (UCSF safety net) |
+| `backend/settings.py`, `backend/auth.py` (modify) | Firm lists; `User.emails/is_principal`; guest rejection |
+| `backend/access.py` (create) | Pure access policy |
+| `backend/db.py` (modify) | Migrations 4 (new tables) and 5 (drop legacy connection tables) |
+| `backend/store.py`, `backend/pg_store.py`, `tests/fakes.py` (modify) | Projects, members, audit, per-project connections, adopt/undo |
+| `backend/projects_cli.py` (create) | `adopt-legacy`, `undo-adopt` |
+| `backend/acc/client.py` (modify) | Per-project client; connect without project; `identify`, hubs/projects |
+| `backend/sync.py`, `backend/import_acc_export.py`, `backend/lookups.py` (modify) | `--project` for CLIs; no `SEED_PEOPLE` |
 | `backend/projects.py` (create) | `ProjectRuntime`, `ProjectRegistry` |
-| `backend/acc/client.py` (modify) | Per-project client; `list_hubs`, `list_projects` |
-| `backend/app.py` (modify) | Scheduler over registry; project routes; admin routes; callback by state |
-| `backend/projects_cli.py` (create) | `adopt-legacy` command |
-| `frontend/src/lib/api.js` (modify) | `forProject(projectId)` wrapper; `viewPath` without `/api` prefix |
-| `frontend/src/lib/projects.js` (create) | Pure: `pickProjectId`, `can`, URL helpers |
-| `frontend/src/App.jsx` (modify) | Loads `/api/me` + `/api/projects`; chooses page |
-| `frontend/src/components/ProjectSwitcher.jsx` (create) | Header switcher |
-| `frontend/src/pages/NoProjectsPage.jsx` (create) | Empty state |
-| `frontend/src/pages/ProjectSetupPage.jsx` (create) + `frontend/src/components/setup/*.jsx` | Setup page sections |
-| `frontend/src/pages/MainPage.jsx`, `components/*.jsx`, `hooks/useView.js` (modify) | Project-relative API paths |
+| `backend/app.py` (modify) | Scheduler, routes, admin routes, callback, CORS, health |
+| `frontend/src/lib/api.js`, `lib/projects.js`, `lib/setup.js`, caches (`viewCache.js`, `lookups.js`, `fieldTypes.js`) | API wrapper, pure helpers, project-keyed caches |
+| `frontend/src/App.jsx`, `pages/*`, `components/ProjectSwitcher.jsx`, `components/setup/*` | Switcher, empty state, setup page |
 
 ---
+
+### Task 0: Baseline snapshot of UCSF (safety net)
+
+**Files:**
+- Create: `backend/snapshot_cli.py`
+- Test: `tests/test_snapshot_cli.py`
+
+**Interfaces:**
+- Produces: `snapshot(views_service, user) -> dict` — for each view in `("INC 1".."INC 6", "Custom Search")` with the saved increment search terms: `{view: {"items": sorted ids, "review": sorted ids, "rejected": sorted ids, "flags": {id: [keys]}, "counts": {...}}}` (excludes timestamps/durations).
+- CLI: `python -m backend.snapshot_cli take --out backups/snapshot-<label>.json [--project <id>]` and `compare <a.json> <b.json>` (exit 0 identical, 1 with a per-view diff listing ids added/removed).
+- Works against the current single-project app in this task; gains `--project` in Task 4.
+
+- [ ] **Step 1: Write failing tests**: `test_snapshot_excludes_volatile_fields`, `test_compare_identical_exit_0`, `test_compare_reports_added_and_removed_ids` (using `InMemoryStore` + `ViewService`).
+- [ ] **Step 2: Run** `poetry run pytest tests/test_snapshot_cli.py -q` — FAIL.
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** — PASS. Then take the real baseline: `poetry run python -m backend.snapshot_cli take --out backups/snapshot-baseline.json` (backups/ is gitignored) and report the per-view counts to the user.
+- [ ] **Step 5: Commit** `feat: view snapshot CLI (baseline/compare) to prove UCSF unchanged`
 
 ### Task 1: Firm-wide roles in settings and auth
 
 **Files:**
-- Modify: `backend/settings.py`, `backend/auth.py`, `backend/app.py` (validator construction only)
-- Test: `tests/test_auth.py`
+- Modify: `backend/settings.py`, `backend/auth.py`, `backend/app.py` (validator construction)
+- Test: `tests/test_auth.py`, `tests/test_contracts.py` (settings tests live here, lines ~84–113), update constructors in `tests/test_app.py`, `tests/test_views.py`, `tests/test_acc_client.py`, `tests/live/test_live.py`
 
 **Interfaces:**
-- Produces: `Settings.firm_admins: frozenset[str]`, `Settings.firm_principals: frozenset[str]` (lower-cased); `Settings.project_id: str | None`.
-- Produces: `User(oid: str, upn: str, name: str, emails: frozenset[str], is_admin: bool, is_principal: bool)`.
-- Produces: `TokenValidator(tenant_id, audience, jwks_client=None, *, firm_admins=frozenset(), firm_principals=frozenset())`.
-- Produces: `user_emails(claims: dict) -> frozenset[str]` in `auth.py` (lower-cased, stripped values of `email`, `preferred_username`, `upn`; blanks dropped).
+- Produces: `Settings.firm_admins: frozenset[str] = frozenset()`, `Settings.firm_principals: frozenset[str] = frozenset()` (last, defaulted); `Settings.project_id: str | None` (no longer required).
+- Produces: `User(oid, upn, name, is_admin=False, emails: frozenset[str] = frozenset(), is_principal=False)` — field order keeps `is_admin` 4th so existing positional constructions still work.
+- Produces: `user_emails(claims) -> frozenset[str]` (lower-cased, stripped `preferred_username`, `upn`; blanks dropped); `is_guest(claims) -> bool` (`acct == 1` or `#ext#` in either value, case-insensitive).
+- `TokenValidator(tenant_id, audience, jwks_client=None, *, firm_admins=frozenset(), firm_principals=frozenset())`; guests → `Forbidden`.
 
-- [ ] **Step 1: Write failing tests** in `tests/test_auth.py`:
-  - `test_any_tenant_user_signs_in_without_app_roles` — token with no `roles` claim → `User`, not `Forbidden`.
-  - `test_firm_admin_matched_by_any_email_claim` — `FIRM_ADMINS={"a.b@nyase.com"}`, claims `preferred_username="AB@nyase.com"`, `email="A.B@nyase.com"` → `is_admin is True`.
-  - `test_firm_principal` — principal list match → `is_principal is True`, `is_admin is False`.
-  - `test_user_emails_lowercases_and_drops_blanks` — `user_emails({"email": " X@Y.com ", "upn": ""}) == frozenset({"x@y.com"})`.
-  - `test_settings_parse_firm_lists` — env `FIRM_ADMINS=" A@x.com, b@x.com ,"` → `frozenset({"a@x.com","b@x.com"})`; missing → empty.
-  - `test_settings_project_id_optional` — no `ACC_PROJECT_ID` → `Settings.from_env(...)` succeeds, `project_id is None`.
-  - Update existing tests that asserted `Forbidden` for missing roles / read `is_admin` from `roles`.
-- [ ] **Step 2: Run** `poetry run pytest tests/test_auth.py -q` — expect the new tests to FAIL.
-- [ ] **Step 3: Implement.** Remove `USER_ROLES` check; build `User` with `emails=user_emails(claims)`, `is_admin = bool(emails & firm_admins)`, `is_principal = bool(emails & firm_principals)`. Dev-mode user: `User("dev", "dev@localhost", "Dev", frozenset({"dev@localhost"}), True, False)`. Remove `ACC_PROJECT_ID` from the required-env list in `settings.py`. `create_app` passes the firm lists to `TokenValidator`.
-- [ ] **Step 4: Run** `poetry run pytest -q` — all pass.
-- [ ] **Step 5: Commit** `feat(auth): firm-wide Admin/Principal from settings; Entra app roles no longer required`
+- [ ] **Step 1: Write failing tests**: `test_any_tenant_member_signs_in_without_app_roles`, `test_firm_admin_matched_by_preferred_username_or_upn`, `test_email_claim_not_used_for_roles` (only `email` matches → not admin), `test_guest_rejected` (`acct=1`; and `upn="x_y.com#EXT#@nyase.onmicrosoft.com"`), `test_firm_principal`, `test_user_emails_lowercases_and_drops_blanks`; in `test_contracts.py`: `test_settings_parse_firm_lists` (`" A@x.com, b@x.com ,"` → `{"a@x.com","b@x.com"}`), `test_settings_project_id_optional`. Update tests asserting Forbidden-without-roles.
+- [ ] **Step 2: Run** `poetry run pytest tests/test_auth.py tests/test_contracts.py -q` — new tests FAIL.
+- [ ] **Step 3: Implement.** Dev-mode user: `User("dev", "dev@localhost", "Dev", True, frozenset({"dev@localhost"}), False)`.
+- [ ] **Step 4: Run** `poetry run pytest -q` — PASS.
+- [ ] **Step 5: Commit** `feat(auth): firm-wide Admin/Principal from settings; no Entra app roles; reject guests`
 
 ### Task 2: Access policy
 
@@ -96,14 +107,13 @@
 - Test: `tests/test_access.py`
 
 **Interfaces:**
-- Consumes: `User` (Task 1).
-- Produces: `ACTIONS = ("view","export","decide","edit_rules","manage_members","edit_settings","connect","manage_project","create_project")`; `@dataclass(frozen=True) class Access: role: str | None; assigned: bool`; `resolve_access(user: User, member_role: str | None) -> Access` (role ∈ `"admin"|"principal"|"pm"|"staff"|None`; admin wins, then member role pm/staff — a principal who is a member gets `"principal"` with `assigned=True`); `allowed(access: Access, action: str) -> bool` (unknown action → `ValueError`); `permissions(access: Access) -> list[str]` (in `ACTIONS` order).
+- Produces: `ACTIONS = ("view","export","decide","edit_rules","manage_members","edit_settings","connect","manage_project","create_project")`; `@dataclass(frozen=True) class Access: role: str | None; assigned: bool`; `resolve_access(user, member_role: str | None, project_status: str) -> Access | None` (`None` = treat as not found: archived and not admin); `allowed(access, action) -> bool` (unknown action → `ValueError`); `permissions(access) -> list[str]` (ACTIONS order).
 
-- [ ] **Step 1: Write failing tests** — one parametrized `test_matrix` over every (role, assigned, action) from the Global Constraints matrix; `test_unknown_action_raises`; `test_permissions_order`; `test_principal_member_is_assigned`; `test_no_role_no_membership_has_nothing` (`permissions(...) == []`).
-- [ ] **Step 2: Run** `poetry run pytest tests/test_access.py -q` — FAIL (module missing).
-- [ ] **Step 3: Implement** the module (a dict of role/assigned → frozenset of actions).
+- [ ] **Step 1: Write failing tests**: parametrized `test_matrix` over every role/assigned/action from Global Constraints; `test_archived_hidden_from_non_admin` (pm on archived → `None`; admin → full); `test_unknown_action_raises`; `test_principal_member_is_assigned`; `test_no_role_no_membership_has_nothing`.
+- [ ] **Step 2: Run** — FAIL.
+- [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** — PASS.
-- [ ] **Step 5: Commit** `feat(access): project access policy (admin/principal/pm/staff)`
+- [ ] **Step 5: Commit** `feat(access): project access policy (admin/principal/pm/staff, archived)`
 
 ### Task 3: Migration 4 and project/member/audit store methods
 
@@ -111,251 +121,194 @@
 - Modify: `backend/db.py`, `backend/store.py`, `backend/pg_store.py`, `tests/fakes.py`
 - Test: `tests/test_store_contract.py`
 
-**Interfaces:**
-- Produces (Store protocol, both implementations; `by` = acting user's upn; timestamps from the store clock):
-  - `create_project(project_id: str, name: str, connector: str, by: str) -> dict` — status `setup`, `connector_settings={}`, `item_kinds=["rfi"]`, `scope={"kind": "assigned_to_connection"}`; invalid id/connector or existing id → `ValueError`; writes audit `project_created`.
-  - `get_project(project_id: str) -> dict | None`; `list_projects() -> list[dict]` (by name).
-  - `update_project(project_id: str, changes: dict, by: str) -> dict` — allowed keys `name`, `status`, `connector_settings`, `scope`; others → `ValueError`; unknown project → `KeyError`; audit `project_updated` with changed keys.
-  - `list_members(project_id) -> list[dict]` (`user_key, entra_oid, display_name, role, added_at, added_by`).
-  - `upsert_member(project_id, email: str, role: str, by: str) -> dict` — `user_key = email.strip().lower()`; role ∉ {pm, staff} or bad email (no `@`) → `ValueError`; audit `member_added` or `role_changed`.
-  - `remove_member(project_id, email: str, by: str) -> bool`; audit `member_removed` when removed.
-  - `member_role(project_id, oid: str, emails: frozenset[str], display_name: str = "") -> str | None` — match by `entra_oid == oid`, else `user_key ∈ emails`; on an email match fill `entra_oid` and `display_name` if empty.
-  - `memberships(oid: str, emails: frozenset[str]) -> dict[str, str]` — project id → role.
-  - `add_audit(project_id: str | None, by: str, action: str, detail: dict) -> None`; `list_audit(project_id: str, limit: int = 100) -> list[dict]` (newest first).
-  - `has_rfis(project_id: str) -> bool` (any row in `rfis`, deleted or not).
-- Migration 4 SQL (append to `MIGRATIONS`; add new tables to `DATA_TABLES`):
+**Interfaces (Store protocol, both stores; `by` = upn; unknown project → `KeyError` in both stores, never a raw FK error):**
+- `create_project(project_id, name, connector, by) -> dict` — status `setup`, `connector_settings={}`, `item_kinds=["rfi"]`, `scope={"kind": "assigned_to_connection", "statuses": list(OPEN_STATUSES)}`; bad id/connector or duplicate → `ValueError`; audit `project_created`.
+- `get_project(project_id) -> dict | None`; `list_projects() -> list[dict]` (by name).
+- `update_project(project_id, changes: dict, by) -> dict` — keys `name`, `status`, `scope` only (platform project has its own method in Task 9); else `ValueError`; audit `project_updated`.
+- `list_members(project_id) -> list[dict]` (`email, name, role, status ("Active"|"Invited"), addedAt, addedBy`) — camelCase API shape, no oid.
+- `upsert_member(project_id, email, role, by) -> dict`; `remove_member(project_id, email, by) -> bool` — audits `member_added` / `role_changed` / `member_removed`.
+- `member_role(project_id, oid, emails, display_name="") -> str | None` — match `entra_oid == oid`, else `user_key ∈ emails`; on email match fill `entra_oid`/`display_name`.
+- `memberships(oid, emails) -> dict[str, str]`.
+- `add_audit(project_id | None, by, action, detail) -> None`; `list_audit(project_id, limit=100) -> list[dict]` (newest first).
+- Migration 4 SQL — as rev 1 (projects, project_connections, project_members, audit_log + indexes) with these changes: `projects.scope` default `'{"kind": "assigned_to_connection", "statuses": ["open", "openRev1", "openRev2"]}'`; `project_connections` adds `last_error text`; `oauth_states` gets `ADD COLUMN project_id text, ADD COLUMN admin_upn text` and `DELETE FROM oauth_states` (pending legacy states die). New tables added to `DATA_TABLES`.
 
-```sql
-CREATE TABLE projects (
-    id text PRIMARY KEY CHECK (id ~ '^[a-z0-9][a-z0-9-]{1,39}$'),
-    name text NOT NULL,
-    connector text NOT NULL CHECK (connector IN ('acc')),
-    connector_settings jsonb NOT NULL DEFAULT '{}',
-    item_kinds jsonb NOT NULL DEFAULT '["rfi"]',
-    scope jsonb NOT NULL DEFAULT '{"kind": "assigned_to_connection"}',
-    status text NOT NULL CHECK (status IN ('setup', 'active', 'archived')),
-    created_at timestamptz NOT NULL, created_by text NOT NULL,
-    updated_at timestamptz NOT NULL, updated_by text NOT NULL
-);
-CREATE TABLE project_connections (
-    project_id text PRIMARY KEY REFERENCES projects(id),
-    access_token text, refresh_token text, expires_at timestamptz,
-    version bigint NOT NULL DEFAULT 0,
-    credentials_version bigint NOT NULL DEFAULT 0,
-    user_id text, name text, email text,
-    connected boolean NOT NULL DEFAULT false,
-    connected_at timestamptz, connected_by text
-);
-CREATE TABLE project_members (
-    project_id text NOT NULL REFERENCES projects(id),
-    user_key text NOT NULL,
-    entra_oid text, display_name text,
-    role text NOT NULL CHECK (role IN ('pm', 'staff')),
-    added_at timestamptz NOT NULL, added_by text NOT NULL,
-    PRIMARY KEY (project_id, user_key)
-);
-CREATE INDEX project_members_oid ON project_members (entra_oid);
-CREATE TABLE audit_log (
-    id bigserial PRIMARY KEY, at timestamptz NOT NULL, by_user text NOT NULL,
-    project_id text, action text NOT NULL, detail jsonb NOT NULL DEFAULT '{}'
-);
-CREATE INDEX audit_log_project_at ON audit_log (project_id, at DESC);
-ALTER TABLE oauth_states ADD COLUMN project_id text;
-```
-
-- [ ] **Step 1: Write failing contract tests** (run against both stores via the existing fixture): `test_create_and_get_project`, `test_create_project_rejects_bad_id` (`"UCSF"`, `"a"`, `"-x"`), `test_create_project_duplicate`, `test_update_project_allowed_keys`, `test_upsert_member_add_then_role_change_audited`, `test_member_role_matches_alias_email_and_links_oid` (member added as `"A.B@nyase.com"`, lookup with emails `{"a.b@nyase.com","ab@nyase.com"}` → `"pm"`, second lookup by oid only → `"pm"`), `test_memberships`, `test_remove_member`, `test_list_audit_newest_first`, `test_has_rfis`.
+- [ ] **Step 1: Write failing contract tests**: `test_create_and_get_project`, `test_create_project_rejects_bad_id` (`"UCSF"`, `"a"`, `"-x"`), `test_create_project_duplicate`, `test_update_project_allowed_keys`, `test_unknown_project_raises_keyerror` (upsert_member, update_project), `test_upsert_member_add_then_role_change_audited`, `test_member_role_matches_alias_and_links_oid` (added `"A.B@nyase.com"`; lookup emails `{"a.b@nyase.com","ab@nyase.com"}` → `"pm"`; then oid-only → `"pm"`), `test_list_members_shape_has_no_ids`, `test_memberships`, `test_remove_member`, `test_list_audit_newest_first`.
 - [ ] **Step 2: Run** `poetry run pytest tests/test_store_contract.py -q` — FAIL.
-- [ ] **Step 3: Implement** migration + both stores.
-- [ ] **Step 4: Run** `poetry run pytest -q` — PASS (Postgres variants run when the live DB env is set; run once with it set before committing).
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** `poetry run pytest -q` (once with the live Postgres env set) — PASS.
 - [ ] **Step 5: Commit** `feat(store): projects, members and audit log (migration 4)`
 
-### Task 4: Per-project connections and OAuth state
+### Task 4: Per-project connections + adopt UCSF (moved, reversible, proven)
+
+The biggest task; it moves storage to per-project and adopts UCSF in one go so the app never runs against an empty project.
 
 **Files:**
-- Modify: `backend/store.py`, `backend/pg_store.py`, `tests/fakes.py`, `backend/sync.py`, `backend/views.py`
-- Test: `tests/test_store_contract.py`, `tests/test_sync.py`, `tests/test_views.py`
+- Modify: `backend/store.py`, `backend/pg_store.py`, `tests/fakes.py`, `backend/acc/client.py` (store calls only), `backend/app.py` (interim wiring), `backend/sync.py` (incl. `_build`/`main`), `backend/views.py`, `backend/lookups.py`, `backend/import_acc_export.py`, `backend/snapshot_cli.py`
+- Create: `backend/projects_cli.py`
+- Test: `tests/test_store_contract.py`, `tests/test_contracts.py` (~256–316), `tests/test_activity.py`, `tests/test_lookups.py`, `tests/test_acc_client.py`, `tests/test_app.py` (`make()` creates project `P` first), `tests/test_sync.py`, `tests/test_views.py`, `tests/live/test_live.py`, `tests/test_projects_cli.py`
 
 **Interfaces:**
-- Changes (Store protocol) — same semantics as today, now per project and backed by `project_connections`:
-  - `get_credentials(project_id) -> Credentials | None`
-  - `replace_connection(project_id, access_token, refresh_token, expires_in, user_id, name, *, email: str = "", by: str = "") -> int`
-  - `clear_connection(project_id) -> int`
-  - `refresh_locked(project_id, stale_version, do_refresh) -> Credentials`
-  - `get_acc_identity(project_id) -> dict | None` (`{user_id, name, email, connected, version, connected_at, connected_by}`)
-  - `create_oauth_state(project_id: str, admin_oid: str) -> tuple[str, str]`
-  - `consume_oauth_state(state, browser_nonce) -> tuple[str, str] | None` — `(project_id, admin_oid)`.
-- `replace_connection`/`clear_connection` write audit `connected` / `disconnected`.
-- `sync.py` and `views.py` call `get_acc_identity(self.pid)`.
+- Store (per project, backed by `project_connections`):
+  - `get_credentials(project_id)`, `replace_connection(project_id, access_token, refresh_token, expires_in, user_id, name, *, email="", by="system") -> int`, `clear_connection(project_id, *, by="system") -> int`, `refresh_locked(project_id, stale_version, do_refresh)`, `get_acc_identity(project_id) -> dict | None` (`{user_id, name, email, connected, version, connected_at, connected_by}`), `set_connection_user(project_id, user_id, name, email, by) -> int` (bumps generation).
+  - `create_oauth_state(project_id, admin_oid, admin_upn) -> (state, nonce)`; `consume_oauth_state(state, nonce) -> tuple[str, str, str] | None` — `(project_id, admin_oid, admin_upn)`; `None` for null project.
+  - `replace_connection`/`clear_connection` delete oauth states **of that project only**; audit `connected`/`disconnected`.
+  - RFI upserts compute "assigned to the connected user" from `project_connections` of the row's project (Postgres: replace `_IDENTITY_USER` with `(SELECT user_id FROM project_connections WHERE project_id = %(pid)s)`; fake: per-project identity).
+  - `adopt_legacy(project_id, name, legacy_project_id, by) -> dict` — one transaction: refuse if project exists, if any of the 9 data tables already has rows under `project_id`, or if `try_sync_lock(legacy_project_id)`/`try_sync_lock(project_id)` is held; create project (status `active`, `connector_settings={"project_id": legacy_project_id}`); **move** `acc_credentials`/`acc_identity` into `project_connections` then `DELETE FROM acc_credentials` and set `acc_identity.connected=false`; rewrite `project_id` in `app_config, review_decisions, rfis, sync_state, user_visits, people, attachment_crawl, rfi_derived, attribute_labels`; insert the current `SEED_PEOPLE` names as `people` rows (source `seed`) for the project; return `{table: rows}`.
+  - `undo_adopt(project_id, by) -> dict` — exact reverse (rows back to `legacy_project_id`, connection back to the global tables, project and its members/connection removed); refuses if the project has members added after adoption or a second project exists that has data.
+- `lookups.py`: remove `SEED_PEOPLE` constant and its merge; `sync.py`: remove `seed_people`.
+- `AccClient(settings, store, project_id, platform_project_id)` — all store calls pass `project_id`; paths use `platform_project_id`.
+- Interim wiring (until Task 8): `app.py` finds the project whose `connector_settings.project_id == settings.project_id`; if none, the app starts and data routes return 503 `{"error": "project_not_adopted"}`.
+- CLIs: `python -m backend.sync --project <id> --mode …`, `python -m backend.import_acc_export --project <id> <file>`, `python -m backend.snapshot_cli take --project <id> …` (all build the client from the project row); live test reads `LIVE_PROJECT` env.
+- `projects_cli`: `adopt-legacy --id <id> --name "<name>" [--dry-run]` (dry run prints rows per table, changes nothing) and `undo-adopt --id <id>`; both refuse while a sync lock is held and print "Stop the API and any sync CLI first" when it is.
 
-- [ ] **Step 1: Update/add contract tests**: existing credential/identity/oauth tests take a project (create one first); add `test_connections_are_isolated_per_project` (connect A, B stays disconnected, clearing A leaves B), `test_oauth_state_returns_project`.
-- [ ] **Step 2: Run** — FAIL.
-- [ ] **Step 3: Implement** in both stores; update callers in `sync.py`, `views.py`; tests in `test_sync.py`/`test_views.py` set up a project + connection via the new methods.
-- [ ] **Step 4: Run** `poetry run pytest -q` — PASS (app routes may fail until Task 8; mark those tests `xfail(reason="routes move in Task 8")` only if needed and remove the marks in Task 8).
-- [ ] **Step 5: Commit** `feat(store): per-project ACC connections and OAuth state`
+- [ ] **Step 1: Write failing tests**: `test_connections_isolated_per_project`, `test_oauth_state_per_project` (connecting A keeps B's pending state; null-project state → `None`), `test_candidate_stamp_uses_row_project_identity` (two projects, different connected users), `test_adopt_moves_rows_connection_and_seed_people`, `test_adopt_deletes_legacy_credentials`, `test_adopt_refuses_existing_rows_or_held_lock`, `test_undo_adopt_restores_exactly` (data identical to pre-adopt), `test_cli_dry_run_changes_nothing`, `test_interim_app_503_until_adopted`; update existing identity contract assertions for the new keys.
+- [ ] **Step 2: Run** `poetry run pytest -q` — new tests FAIL.
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** `poetry run pytest -q` (and with the live Postgres env) — PASS.
+- [ ] **Step 5: Adopt UCSF locally (needs the user's OK):** ask the user for the project id and name; stop the local API; back up the 9 tables + legacy connection rows to `backups/pre-adopt-<ts>.json` (new CLI flag `--backup`); run `adopt-legacy --dry-run`, show counts; on the user's go run it; start the API; `snapshot_cli take --project <id> --out backups/snapshot-after-adopt.json`; `compare` with the baseline — must exit 0. If not: `undo-adopt`, report, stop.
+- [ ] **Step 6: Commit** `feat: per-project ACC connections; adopt-legacy/undo moves UCSF into a project`
 
-### Task 5: Per-project ACC client + hubs/projects listing
+### Task 5: Connect without a project; identify after picking it
 
 **Files:**
 - Modify: `backend/acc/client.py`
 - Test: `tests/test_acc_client.py`
 
 **Interfaces:**
-- Produces: `AccClient(settings, store, project_id: str, platform_project_id: str | None, http=None, sleep=time.sleep)`; all store calls pass `project_id`; RFI/location/data paths use `platform_project_id` (raise `AccError(status=0)` with message `"platform project not set"` when `None`).
-- Produces: `list_hubs() -> list[dict]` (`[{id, name, region}]` from `GET project/v1/hubs`), `list_projects(hub_id: str) -> list[dict]` (`[{id, name}]` from `GET project/v1/hubs/{hub_id}/projects`, all pages via `links.next`; the `b.` prefix is stripped from `id`).
-- `connect_with_code(code, *, by: str = "")` stores `email` from the Autodesk userinfo response when present.
+- `authorize_url(settings, state) -> str` — module function (no client needed).
+- `connect_with_code(code, *, by)` — exchanges the code, stores tokens via `replace_connection(project_id, …, user_id=None, name="", by=by)`; makes **no** RFI-API calls.
+- `identify() -> dict` — `users/me` + a 1-row `search:rfis` probe against `platform_project_id`; returns `{user_id, name, email}`; ACC 403 → `AccError(403)`.
+- `list_hubs() -> list[dict]` (`[{id, name, region}]`, `GET project/v1/hubs`); `list_projects(hub_id) -> list[dict]` (`[{id, name}]`, all pages via `links.next`, `b.` stripped).
+- RFI/location/data calls with `platform_project_id is None` → `AccError(0, "platform project not set")`.
 
-- [ ] **Step 1: Write failing tests** with the existing fake HTTP: `test_client_uses_platform_project_id_in_paths`, `test_client_without_platform_project_raises`, `test_list_hubs`, `test_list_projects_pages_and_strips_b_prefix`, `test_refresh_uses_project_connection`.
-- [ ] **Step 2: Run** `poetry run pytest tests/test_acc_client.py -q` — FAIL.
-- [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** — PASS.
-- [ ] **Step 5: Commit** `feat(acc): per-project client; list hubs and projects`
+- [ ] **Step 1: Write failing tests**: `test_connect_makes_no_rfi_calls`, `test_identify_returns_user_and_probes`, `test_identify_403_raises`, `test_list_hubs`, `test_list_projects_pages_and_strips_b_prefix`, `test_scopes_unchanged` (`SCOPES == "data:read account:read offline_access"`).
+- [ ] **Step 2: Run** — FAIL.
+- [ ] **Step 3: Implement**; interim callback in `app.py` calls `identify()` right after connect for the adopted project (its platform project is known), so UCSF reconnect keeps working.
+- [ ] **Step 4: Run** `poetry run pytest -q` — PASS.
+- [ ] **Step 5: Commit** `feat(acc): connect without a platform project; identify, list hubs/projects`
 
-### Task 6: Project registry
+### Task 6: Project registry (module only)
 
 **Files:**
 - Create: `backend/projects.py`
-- Modify: `backend/app.py` (`_wire` builds a registry instead of single services)
 - Test: `tests/test_projects_registry.py`
 
 **Interfaces:**
-- Consumes: `AccClient` (Task 5), `ViewService(store, project_id, now)`, `RefreshCoordinator(sync_store, client, project_id, now=…)`.
-- Produces: `@dataclass class ProjectRuntime: project: dict; client; views: ViewService; sync: RefreshCoordinator`.
-- Produces: `ProjectRegistry(settings, store, sync_store, *, now=None, client_factory=None)` with `get(project_id) -> ProjectRuntime` (unknown → `NotFound`; cached; rebuilt when the project's `updated_at` changed), `invalidate(project_id) -> None`, `syncable() -> list[ProjectRuntime]` (status ∈ setup/active, `connector_settings.project_id` set, identity `connected`). `client_factory(settings, store, project_id, platform_project_id)` defaults to `AccClient`.
-- `app.state.registry` replaces `app.state.views`, `app.state.sync`, `app.state.client`.
+- `@dataclass class ProjectRuntime: project: dict; client; views: ViewService; sync: RefreshCoordinator`.
+- `ProjectRegistry(settings, store, sync_store, *, now=None, client_factory=None)`: `get(project_id) -> ProjectRuntime` (unknown → `NotFound`; cached; guarded by a lock; when `updated_at` changed, the new runtime **keeps the old coordinator** if its job is running), `invalidate(project_id)`, `syncable() -> list[ProjectRuntime]` (Global Constraints rule). `client_factory(settings, store, project_id, platform_project_id)` defaults to `AccClient`.
 
-- [ ] **Step 1: Write failing tests**: `test_get_unknown_raises_not_found`, `test_get_caches_runtime`, `test_get_rebuilds_after_update`, `test_syncable_filters_status_platform_and_connection` (four projects: archived; no platform id; disconnected; good → only the good one).
+- [ ] **Step 1: Write failing tests**: `test_get_unknown_raises_not_found`, `test_get_caches_runtime`, `test_get_rebuilds_after_update_keeps_running_coordinator`, `test_syncable_filters` (archived / no platform id / disconnected / no user_id / good → only good), `test_concurrent_get_builds_once` (threads).
 - [ ] **Step 2: Run** — FAIL.
-- [ ] **Step 3: Implement**; update `_wire`.
-- [ ] **Step 4: Run** `poetry run pytest -q` — registry tests PASS.
+- [ ] **Step 3: Implement** (no `app.py` change in this task).
+- [ ] **Step 4: Run** `poetry run pytest -q` — PASS.
 - [ ] **Step 5: Commit** `feat: per-project runtime registry`
 
-### Task 7: Scheduler over all syncable projects
+### Task 7: Non-blocking scheduler over projects; sync pool
 
 **Files:**
-- Modify: `backend/app.py` (`Scheduler`)
-- Test: `tests/test_app.py` (scheduler tests)
+- Modify: `backend/app.py` (`Scheduler`, `create_app` pool setup), `backend/db.py` (pool sizes)
+- Test: `tests/test_app.py` (rewrite existing scheduler tests ~755–820, add new)
 
 **Interfaces:**
-- Changes: `Scheduler(registry: ProjectRegistry, sync_store, *, every, full_every, now=None, full_hours=…, wait=None, on_tick=None)`; `full_due(project_id: str) -> bool`; `tick() -> dict[str, dict | None]` (project id → result) runs each `registry.syncable()` project in turn, catching and logging each project's exception separately.
+- `Scheduler(projects: Callable[[], list[ProjectRuntime]], sync_store, *, every, full_every, now=None, full_hours=…, wait=None, on_tick=None, max_concurrent=2)`; `full_due(project_id) -> bool`; `tick() -> dict[str, str]` — project id → `"started" | "running" | "backoff" | "capped" | "error"`; starts syncs with `runtime.sync.start(mode)` (non-blocking); per-project consecutive-failure count from the last result, back-off 1,2,4…8 ticks.
+- Until Task 8 the interim app passes `lambda: [the adopted runtime]`.
+- Pools: requests keep the existing pool; syncs use a separate `sync` pool `max_size = 2 * max_concurrent + 1`.
 
-- [ ] **Step 1: Write failing tests**: `test_tick_syncs_each_syncable_project`, `test_tick_one_project_failure_does_not_stop_others` (first runtime's `sync.run` raises `AccAuthExpired` → second still runs; result for first is `None`), `test_full_due_is_per_project`.
+- [ ] **Step 1: Write failing tests**: `test_tick_starts_each_syncable_project`, `test_slow_project_does_not_delay_others` (A's job still running → B started same tick), `test_failure_backs_off_per_project`, `test_cap_limits_concurrent_starts`, `test_full_due_is_per_project`.
 - [ ] **Step 2: Run** — FAIL.
-- [ ] **Step 3: Implement**; `create_app` builds the scheduler from the registry.
-- [ ] **Step 4: Run** — PASS.
-- [ ] **Step 5: Commit** `feat(sync): scheduler loops over syncable projects`
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** `poetry run pytest -q` — PASS.
+- [ ] **Step 5: Commit** `feat(sync): non-blocking per-project scheduler with back-off and concurrency cap`
 
-### Task 8: Project-scoped data routes
+### Task 8: Project-scoped routes; registry wiring; old routes removed
 
 **Files:**
-- Modify: `backend/app.py`
+- Modify: `backend/app.py`, `backend/store.py` + stores (`rfi_folder_urns`), `backend/snapshot_cli.py` (uses the registry)
 - Test: `tests/test_app.py`
 
 **Interfaces:**
-- Consumes: registry (Task 6), access (Task 2), `member_role`/`memberships` (Task 3).
-- Produces dependency `project_access(action: str)` → `ProjectCtx(runtime: ProjectRuntime, access: Access, user: User)`; unknown project → 404, not allowed → 403.
-- Routes (each with its action):
-  - `GET /api/projects` (signed in) → `{"projects": [{id, name, status, role, permissions}]}` — Admin/Principal see all, others only memberships; archived hidden unless Admin.
-  - `GET /api/projects/{pid}` (`view`) → project + `role` + `permissions` + `connection` summary (`connected`, `accountName`).
-  - `GET /api/projects/{pid}/views/{view}` (`view`), `POST …/views/refresh` (`view`), `POST …/views/{view}/decisions` (`decide`), `POST …/views/{view}/seen` (`view`), `POST …/sync` (`view`; mode `full` needs `connect`), `GET …/lookups` (`view`), `GET …/rfis/attributes` (`view`), `GET …/config/increments` (`view`), `POST …/config/increments` (`edit_settings`), `POST …/download-zip` (`export`).
-  - `GET /api/me` adds `isPrincipal`.
-  - `GET /api/health` → `{version, db, projects: {pid: sync_health}}` for syncable projects.
-- Remove the old routes listed in Global Constraints.
+- `create_app(settings=None, store=None, client_factory=None, validator=None, *, sync_store=None, …)` — `client=` replaced by `client_factory=`; `app.state.registry`; interim wiring and its `ACC_PROJECT_ID` read removed.
+- Dependency `project_access(action)` → `ProjectCtx(runtime, access, user)`; uses `resolve_access` (archived → 404).
+- Routes (action): `GET /api/projects` (signed in; Admin/Principal all non-archived, Admin also archived; others memberships) → `{projects: [{id, name, status, role, permissions}]}`; `GET /api/projects/{pid}` (`view`) → project + role + permissions + `connection: {connected}` (+ account name/email only with `manage_members`); `GET …/views/{view}`, `POST …/views/refresh`, `POST …/views/{view}/seen` (`view`); `POST …/views/{view}/decisions` (`decide`); `POST …/sync` (`view`; `full` needs `connect`); `GET …/lookups`, `GET …/rfis/attributes`, `GET …/config/increments` (`view`); `POST …/config/increments` (`edit_settings`); `POST …/download-zip` (`export`; urn must be in `store.rfi_folder_urns(pid)` else 404).
+- `GET /api/me` → adds `isPrincipal`. `GET /api/health` aggregate-only (today's keys, worst-of across syncable projects). `GET /api/admin/health` (Admin) → per project.
+- CORS `allow_methods` per Global Constraints.
 
-- [ ] **Step 1: Write failing tests**: `test_projects_list_member_sees_only_own`, `test_projects_list_principal_sees_all_with_view_export_only`, `test_unknown_project_404`, `test_non_member_403`, `test_staff_can_decide`, `test_staff_cannot_save_increments`, `test_pm_can_save_increments`, `test_full_sync_requires_admin`, `test_old_routes_gone` (`GET /api/views/INC%203` → 404); move existing view/decision/lookups/config tests onto the new paths with a seeded project.
-- [ ] **Step 2: Run** `poetry run pytest tests/test_app.py -q` — FAIL.
+- [ ] **Step 1: Write failing tests**: `test_projects_list_member_sees_only_own`, `test_principal_unassigned_view_export_only`, `test_unknown_project_404`, `test_archived_project_404_for_pm_200_for_admin`, `test_non_member_403`, `test_staff_can_decide`, `test_staff_cannot_save_increments`, `test_pm_can_save_increments`, `test_full_sync_requires_admin`, `test_download_zip_rejects_foreign_urn`, `test_health_aggregate_has_no_project_ids`, `test_admin_health_requires_admin`, `test_cors_allows_put_patch_delete`, `test_old_routes_gone`; move existing route tests to project paths.
+- [ ] **Step 2: Run** — FAIL.
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** `poetry run pytest -q` — PASS; remove any Task 4 `xfail` marks.
-- [ ] **Step 5: Commit** `feat(api): project-scoped routes with access checks`
+- [ ] **Step 4: Run** `poetry run pytest -q` — PASS. Then start the API and run `snapshot_cli take --project <ucsf id>`; `compare` with the baseline — must exit 0.
+- [ ] **Step 5: Commit** `feat(api): project-scoped routes with access checks; registry wiring`
 
 ### Task 9: Admin routes — projects, connection, platform project, members, audit
 
 **Files:**
-- Modify: `backend/app.py`
-- Test: `tests/test_app.py`
+- Modify: `backend/app.py`, stores (`set_platform_project`)
+- Test: `tests/test_app.py`, `tests/test_store_contract.py`
 
 **Interfaces:**
-- `POST /api/projects` (`create_project`) body `{id, name}` → project (connector `acc`); bad id → 400 with message.
-- `PATCH /api/projects/{pid}` (`manage_project`) body subset of `{name, status}`.
-- `GET /api/projects/{pid}/connection` (`view`) → `{connected, accountName, accountEmail, connectedAt, connectedBy}`.
-- `POST /api/projects/{pid}/connection/connect` (`connect`) → `{startUrl}`; state carries the project.
-- `POST /api/projects/{pid}/connection/disconnect` (`connect`).
-- `/callback`: project from `consume_oauth_state`; connect via that project's runtime client; on identity change start that project's full sync; redirect to `{FRONTEND_URL}/?project={pid}&page=setup&acc=connected|denied|error`.
-- `GET /api/projects/{pid}/platform/hubs` and `GET …/platform/hubs/{hub_id}/projects` (`connect`) → lists from Task 5; ACC 403 → 409 `{"error": "integration_required"}`.
-- `PUT /api/projects/{pid}/platform-project` (`connect`) body `{hubId, projectId, name}` → saves `connector_settings`; if `has_rfis` and `projectId` differs from stored → 409 `{"error": "platform_project_locked"}`; registry invalidated.
-- `GET/POST /api/projects/{pid}/members` (`view` / `manage_members`), body `{email, role}`; `DELETE /api/projects/{pid}/members/{email}` (`manage_members`).
-- `GET /api/projects/{pid}/audit` (`manage_members`).
+- Store: `set_platform_project(project_id, hub_id, platform_project_id, name, region, by) -> dict` — atomic: if the project has any `rfis` or `sync_state` row and the platform id differs → `ValueError("platform_project_locked")`; else clears the project's `app_config` lookups (`rfi_types*`, `locations*`), `people`, `attachment_crawl`, `rfi_derived`, `attribute_labels` rows and saves `connector_settings={hub_id, project_id, name, region}`; audit `platform_project_set`.
+- `POST /api/projects` (`create_project`) `{id, name}`; bad id → 400 with message. `PATCH /api/projects/{pid}` (`manage_project`) `{name?, status?}`.
+- `GET /api/projects/{pid}/connection` (`manage_members`) → `{connected, accountName, accountEmail, connectedAt, connectedBy, lastSyncAt, lastError}`.
+- `POST …/connection/connect` (`connect`) → `{startUrl}` (state stores project + admin upn); `POST …/connection/disconnect` (`connect`).
+- `/callback`: project + upn from the state; `connect_with_code(code, by=upn)`; if the project has a platform project, `identify()` → `set_connection_user`; identity changed → that project's full sync; redirect `{FRONTEND_URL}/?project={pid}&page=setup&acc=connected|denied|error`. Refresh `invalid_grant` disconnects audit with `by="system"`.
+- `GET …/platform/hubs`, `GET …/platform/hubs/{hub_id}/projects` (`connect`) — ACC 403 **or an empty hub list** → 409 `{"error": "integration_required"}`.
+- `PUT …/platform-project` (`connect`) `{hubId, projectId, name, region}` → `set_platform_project`, then `identify()` (403 → 409 `integration_required`, settings kept), `set_connection_user`, registry invalidate; locked → 409 `platform_project_locked`.
+- `GET/POST …/members` (`view` / `manage_members`) `{email, role}`; `DELETE …/members/{email}` (`manage_members`); `GET …/audit` (`manage_members`).
 
-- [ ] **Step 1: Write failing tests**: `test_admin_creates_project`, `test_non_admin_cannot_create_project`, `test_staff_cannot_add_member` (403), `test_pm_adds_member_and_audit_records_it`, `test_callback_connects_project_from_state` (state created for A while B exists → A connected, B not), `test_platform_project_locked_after_rfis`, `test_platform_hubs_integration_required_on_acc_403`.
+- [ ] **Step 1: Write failing tests**: `test_admin_creates_project`, `test_non_admin_cannot_create_project`, `test_staff_cannot_add_member`, `test_pm_adds_member_audited`, `test_callback_connects_project_from_state_only` (A connected, B untouched, B's pending state still valid), `test_callback_audit_by_is_state_upn`, `test_platform_project_locked_after_rfis_or_sync_state`, `test_platform_project_change_clears_lookups_when_unlocked`, `test_hubs_integration_required_on_403_or_empty`, `test_connection_detail_hidden_from_staff`.
 - [ ] **Step 2: Run** — FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** `poetry run pytest -q` — PASS.
 - [ ] **Step 5: Commit** `feat(api): project setup routes — create, connect, platform project, members, audit`
 
-### Task 10: Adopt-legacy CLI (UCSF becomes a project)
+### Task 10: Frontend — project-scoped API, keyed caches, switcher, gating
 
 **Files:**
-- Create: `backend/projects_cli.py`
-- Modify: `backend/store.py`, `backend/pg_store.py`, `tests/fakes.py`
-- Test: `tests/test_store_contract.py`, `tests/test_projects_cli.py`
+- Modify: `frontend/src/lib/api.js`, `lib/viewCache.js`, `lib/lookups.js`, `lib/fieldTypes.js`, `App.jsx`, `pages/MainPage.jsx`, `hooks/useView.js`, `components/ConfigTab.jsx`, `components/RFITable.jsx`, `components/ExportButton.jsx`, `components/SyncStatus.jsx`, `components/ReviewPanel.jsx`; delete `components/AccConnection.jsx`
+- Create: `lib/projects.js`, `components/ProjectSwitcher.jsx`, `pages/NoProjectsPage.jsx`
+- Test: `lib/__tests__/projects.test.js`, `api.test.js`, `viewCache.test.js`, `lookups.test.js`
 
 **Interfaces:**
-- Store: `adopt_legacy(project_id: str, name: str, legacy_project_id: str, by: str) -> dict` — in one transaction: create the project (status `active`, `connector_settings={"project_id": legacy_project_id}`), copy `acc_credentials`/`acc_identity` (id `global`) into `project_connections`, rewrite `project_id` from `legacy_project_id` to `project_id` in `app_config, review_decisions, rfis, sync_state, user_visits, people, attachment_crawl, rfi_derived, attribute_labels`; returns `{table: rows_changed}`; project already exists → `ValueError`.
-- CLI: `python -m backend.projects_cli adopt-legacy --id <id> --name "<name>" [--dry-run]` — reads `ACC_PROJECT_ID` from env; `--dry-run` prints row counts per table that would move, changes nothing; prints JSON summary.
+- `api.forProject(projectId)` → `{get, post, put, patch, del, blob}` relative to `/api/projects/{encoded id}`; memoized per id (same object for the same id). Base api gains `put`, `patch`, `del`.
+- `viewPath(view)` → `/views/{view}` (project-relative). Caches: `saveView(projectId, view, q, data)` / `readView(projectId, view, q)` key `cadm:{projectId}:view:{view}:{q}`; lookups `cadm:{projectId}:lookups`; field types `cadm:{projectId}:fieldTypes`; increments `cadm:{projectId}:increments`; `clearAllCaches()` removes every `cadm:` key (called on logout).
+- `projects.js`: `pickProjectId(projects, urlId, storedId)`, `can(project, action)`, `readLocation()` / `writeLocation({projectId, page})` (`?project=`, `?page=`; replaceState), localStorage `cadm:lastProject`.
+- App: loads `/api/me` + `/api/projects` once; passes `me` and the selected `project` (with `permissions`) down; `<MainPage key={projectId} api={api.forProject(projectId)} me={me} project={project} …/>`; MainPage no longer calls `/api/me`; ACC banner from `project.connection.connected`; gating: full sync → `can(project,"connect")`, Accept/Reject → `"decide"`, Config save → `"edit_settings"`, export → `"export"`. Status `setup` → "Setup incomplete…" text instead of the table. No projects → `NoProjectsPage`.
 
-- [ ] **Step 1: Write failing tests**: `test_adopt_legacy_moves_rows_and_connection` (seed rows under `"acc-123"`, adopt as `"ucsf-test"` → rows now under `"ucsf-test"`, identity connected on the project), `test_adopt_legacy_twice_raises`, `test_cli_dry_run_changes_nothing`.
+- [ ] **Step 1: Write failing tests**: `pickProjectId` (url visible / url hidden → stored / neither → first / empty → null), `can`, `forProject` prefix+encoding and memoization, `viewCache` isolation (project A entry not readable as B), `clearAllCaches`, lookups cache keyed by project.
+- [ ] **Step 2: Run** `cd frontend && npx vitest run` — FAIL.
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** `npx vitest run && npm run lint && npm run build` — PASS.
+- [ ] **Step 5: Commit** `feat(ui): project switcher, project-scoped API and caches, permission gating`
+
+### Task 11: Frontend — project setup page
+
+**Files:**
+- Create: `pages/ProjectSetupPage.jsx`, `components/setup/ProjectDetails.jsx`, `ConnectionSection.jsx`, `PlatformProjectSection.jsx`, `PeopleSection.jsx`, `NewProjectDialog.jsx`, `lib/setup.js`
+- Modify: `App.jsx`, `components/ProjectSwitcher.jsx` ("Project setup" when `manage_members`; "New project" for Admin)
+- Test: `lib/__tests__/setup.test.js`
+
+**Interfaces:**
+- `setup.js`: `validateProjectId(id) -> string | null`, `validateEmail(email) -> string | null`.
+- Sections and copy (exact):
+  - Details: name and status (Admin edits).
+  - Connection: account name/email, connected by/at, last sync, last error; Connect / Reconnect / Disconnect (Admin). Reminder: "Before connecting, ask the owner's ACC account admin to add our app under Account Admin → Custom Integrations." Reconnect warning: "This project's scope uses the connected account. Signing in as a different account changes which RFIs are included."
+  - Platform project: hub select → project select → Save (Admin). Locked: shows name + "Locked — this project already has synced data." `integration_required`: the Custom Integrations reminder.
+  - People: table (name, email, role, status Active/Invited, added by/when from the API shape), add (email + role), change role, remove with confirm.
+  - Placeholders "Fields", "Scope & base filters", "Highlight rules" — "Not set up yet".
+  - `?acc=connected|denied|error` notice on this page.
+
+- [ ] **Step 1: Write failing tests** for `validateProjectId` (`"ucsf-hdh"` ok; `"UCSF"`, `"a"`, `"-x"` error) and `validateEmail`.
 - [ ] **Step 2: Run** — FAIL.
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** `poetry run pytest -q` — PASS.
-- [ ] **Step 5: Commit** `feat: adopt-legacy CLI moves the single-project data into a project`
-
-### Task 11: Frontend — project-scoped API, switcher, empty state
-
-**Files:**
-- Modify: `frontend/src/lib/api.js`, `frontend/src/App.jsx`, `frontend/src/pages/MainPage.jsx`, `frontend/src/hooks/useView.js`, `frontend/src/components/ConfigTab.jsx`, `frontend/src/components/RFITable.jsx`, `frontend/src/components/AccConnection.jsx` (delete; replaced by setup page)
-- Create: `frontend/src/lib/projects.js`, `frontend/src/components/ProjectSwitcher.jsx`, `frontend/src/pages/NoProjectsPage.jsx`
-- Test: `frontend/src/lib/__tests__/projects.test.js`, `frontend/src/lib/__tests__/api.test.js`
-
-**Interfaces:**
-- `api.forProject(projectId) -> {get, post, put, del, blob}` — same signatures as `api.get/post/blob`, paths relative to `/api/projects/{encodeURIComponent(projectId)}`; base api gains `put` and `del`.
-- `viewPath(view)` → `/views/{view}` (project-relative); `viewUrl` unchanged otherwise.
-- `projects.js`: `pickProjectId(projects, urlId, storedId) -> string | null` (url if visible, else stored if visible, else first, else null); `can(project, action) -> boolean` (from `project.permissions`); `readLocation() -> {projectId, page}` and `writeLocation({projectId, page})` using `?project=` / `?page=` (history.replaceState); localStorage key `ca.lastProject`.
-- App flow: after sign-in load `/api/me` and `/api/projects`; none → `NoProjectsPage`; `page === "setup"` and `can(project,"manage_members") || me.isAdmin` → `ProjectSetupPage` (Task 12; placeholder until then); else `MainPage` with `api={api.forProject(id)}` and the switcher in its header. Switching project resets view state. A project with status `setup` shows, instead of the table: "Setup incomplete — an Admin is still setting up this project." (plus a "Project setup" link when allowed).
-
-- [ ] **Step 1: Write failing tests**: `pickProjectId` cases (url visible, url not visible → stored, neither → first, empty → null); `can`; `forProject` prefixes and encodes (`"a b"` → `/api/projects/a%20b/views/x`).
-- [ ] **Step 2: Run** `cd frontend && npx vitest run src/lib/__tests__` — FAIL.
-- [ ] **Step 3: Implement**; replace `/api/…` literals in components with project-relative paths (`/config/increments`, `/rfis/attributes`, `/lookups`, `/sync`, `/views/refresh`, `/download-zip`); `/api/me` uses the base api.
-- [ ] **Step 4: Run** `npx vitest run && npm run lint && npm run build` — PASS.
-- [ ] **Step 5: Commit** `feat(ui): project switcher and project-scoped API`
-
-### Task 12: Frontend — project setup page
-
-**Files:**
-- Create: `frontend/src/pages/ProjectSetupPage.jsx`, `frontend/src/components/setup/ProjectDetails.jsx`, `ConnectionSection.jsx`, `PlatformProjectSection.jsx`, `PeopleSection.jsx`, `NewProjectDialog.jsx`
-- Modify: `frontend/src/App.jsx`, `frontend/src/components/ProjectSwitcher.jsx` ("Project setup" link when allowed; "New project" for Admin)
-- Test: `frontend/src/lib/__tests__/setup.test.js` (pure helpers only)
-
-**Interfaces:**
-- Consumes the Task 9 routes. Pure helpers in `frontend/src/lib/setup.js`: `validateProjectId(id) -> string | null` (error text or null; same regex as backend), `validateEmail(email) -> string | null`, `memberStatus(member) -> "Active" | "Invited"` (`entra_oid` set → Active).
-- Sections and copy:
-  - Details: name (Admin edits), status select (Admin).
-  - Connection: account name/email, connected by/at, buttons Connect / Reconnect / Disconnect (Admin); reminder text: "Before connecting, ask the owner's ACC account admin to add our app under Account Admin → Custom Integrations." Reconnect with a different account shows: "This project's scope uses the connected account. Signing in as a different account changes which RFIs are included."
-  - Platform project: hub select → project select → Save (Admin); locked state shows the name and "Locked — this project already has synced RFIs."; `integration_required` shows the Custom Integrations text.
-  - People: table (name, email, role, status, added by/when), add form (email + role), change role, remove with confirm (PM/Principal-own/Admin).
-  - Placeholders: "Fields", "Scope & base filters", "Highlight rules" — "Not set up yet".
-- `?acc=connected|denied|error` notice shown on the setup page after the callback.
-
-- [ ] **Step 1: Write failing tests** for `validateProjectId` (`"ucsf-hdh"` ok, `"UCSF"`/`"a"`/`"-x"` error), `validateEmail`, `memberStatus`.
-- [ ] **Step 2: Run** — FAIL.
-- [ ] **Step 3: Implement** helpers and components.
-- [ ] **Step 4: Run** `npx vitest run && npm run lint && npm run build` — PASS. Then run the app (backend `poetry run python -m backend.main` with `AUTH_MODE=dev`, `npm run dev`) and check: create project, open setup, add/remove a member, switch projects.
+- [ ] **Step 4: Run** `npx vitest run && npm run lint && npm run build` — PASS; then run the app (`AUTH_MODE=dev`) and check: create a test project, open setup, add/remove a member, switch between it and UCSF, UCSF INC 3 still loads.
 - [ ] **Step 5: Commit** `feat(ui): project setup page (details, connection, platform project, people)`
 
-### Task 13: Adopt UCSF locally, docs
+### Task 12: Final UCSF proof, legacy cleanup, docs
 
 **Files:**
-- Modify: `CLAUDE.md` (env vars, run commands), `docs/superpowers/plans/remaining-tasks.md`
+- Modify: `backend/db.py` (migration 5: `DROP TABLE acc_credentials, acc_identity`; remove from `DATA_TABLES`; `undo_adopt` removed with it), `CLAUDE.md`, `docs/superpowers/plans/remaining-tasks.md`
 
-- [ ] **Step 1:** Ask the user for the UCSF project id/name to use, then run `poetry run python -m backend.projects_cli adopt-legacy --id <id> --name "<name>" --dry-run`, show the counts, and on the user's go run it for real.
-- [ ] **Step 2:** Start the API and frontend; verify UCSF appears in the switcher, INC 3 loads with the same counts as before adoption, and the setup page shows the connection as connected.
-- [ ] **Step 3:** Update `CLAUDE.md`: `FIRM_ADMINS`, `FIRM_PRINCIPALS`, `ACC_PROJECT_ID` (adopt-legacy only), the CLI command; `remaining-tasks.md`: piece 1 done, pieces 2–4 next.
-- [ ] **Step 4: Commit** `docs: multi-project setup, firm role settings, adopt-legacy`
+- [ ] **Step 1:** `snapshot_cli take --project <ucsf id>` and `compare` with the baseline — exit 0; show the user the per-view counts.
+- [ ] **Step 2:** Ask the user before dropping the legacy tables (it ends `undo-adopt`); on yes, add migration 5 and remove `undo_adopt`; run `poetry run pytest -q` and the frontend suite — PASS.
+- [ ] **Step 3:** Docs: `CLAUDE.md` env vars (`FIRM_ADMINS`, `FIRM_PRINCIPALS`, `ACC_PROJECT_ID` → adopt only), CLIs with `--project`, `projects_cli`, `snapshot_cli`; `remaining-tasks.md`: piece 1 done, pieces 2–4 next, known limits (`ACC_SEMAPHORE` and the token refresh lock are process-wide, shared by all projects).
+- [ ] **Step 4: Commit** `chore: drop legacy single-project connection tables; docs for multi-project`
