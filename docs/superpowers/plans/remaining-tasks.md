@@ -1,0 +1,51 @@
+# CA Document Manager v2 — remaining tasks (as of 2026-11-30)
+
+Branch: `feat/v2-sync`. v1 stays live on Render/Vercel (pinned to `v1-legacy`); v2 goes to Azure.
+
+## Waiting on the user
+1. **ACC RFI export file** (ACC → RFIs → Export → Excel, all columns). Then run
+   `poetry run python -m backend.import_acc_export "<path>" --dry-run`, review, run for real.
+   Unlocks: both orange flags, real names for 6 hidden custom fields, all dropdown labels,
+   remaining people names.
+2. **Security:** remove the plain-text ACC username/password from the master sheet
+   ("INC 3 - RFI & Submittal Log.xlsx" → "Read Me - RFIs" tab) and change the ACC password.
+3. **"Unable to expand panels"** — which panel (Accepted/Rejected lists, Responses cell, Filters
+   sidebar)? Not reproduced yet.
+4. **Browser checklist** (sign-in, INC 3 contents, Accept/Reject/Undo, two-tab conflict, Export
+   Excel + Export for INC 3 log, Mark all seen, non-admin view, offline banner, slow network,
+   zip download).
+5. Decide on remaining UI fixes (below).
+
+## Engineering
+6. **Restart the local API** after the catch-up full sync (started 2026-11-30 10:05 PT) so
+   today's fixes (stale banner, admin-only flag note) are live.
+7. **Activity-log + attachment-folder crawl** completes over the next few full syncs
+   (600 RFIs/run cap); confirm people coverage afterwards.
+8. **Remaining UI fixes from the critique:** one Refresh button with admin actions (Full sync,
+   Reconnect, Disconnect) in a menu; denser rows + click-to-open RFI detail panel (question,
+   responses, people, attachments, comments, activity); drop row tint + legend; saved-search chip
+   instead of raw query text; continuous scroll vs paging.
+9. **Not-yet-shown ACC data:** RFI comments, activity history view, attachment file list,
+   computed days open / overdue / ball-in-court.
+10. **Per-engineer summary** (open/overdue per engineer, like rows 1–2 of the master sheet).
+11. **"Updated since last visit" gap:** optional `acc_data_changed_at` column so a change synced
+    after a user's visit is never missed (smaller now with on-open refresh + 24 h window).
+12. **Task 11 docs:** run commands, env vars (`SYNC_EVERY_SECONDS`, `FULL_SYNC_EVERY_SECONDS`,
+    `PG_*`, `ENTRA_*`, `AUTH_MODE`), import scripts, rollback (v1-legacy, Upstash kept 2 weeks,
+    config backup in `backups/`), desktop exe unsupported (`app_launcher.py` broken on v2).
+13. **Deferred review minors** from the paused session's ledger
+    (`.superpowers/sdd/2026-11-25-search-reliability/progress.md`).
+14. **Code-review pass** over the whole branch before merge.
+
+## Deployment (later, needs user confirmation for each Azure resource)
+15. Azure hosting for API + frontend (same region as `nya-codesearch-cus`), Entra redirect URIs,
+    `cadocmgr` prod DB, `/api/health` alert on `stale=true`, re-measure view latency in-region
+    (laptop: ~0.9 s; expect tens of ms).
+16. Side-by-side run v1 vs v2; confirm Render/Vercel pinned to `v1-legacy` **before** merging
+    to `main`; retire Render/Vercel/Upstash only after users accept v2.
+
+## Housekeeping
+17. Delete leftover folder `../cadm-wt/uiux` (locked file); temp preview files
+    `frontend/preview.html`, `frontend/src/__preview.jsx` (untracked); untracked
+    `backend/test_assignment.py`, `backend/tests_assignment.py`, `frontend/src.zip` (user's —
+    ask before deleting); other session's `../cadm-wt/task4` worktree.
