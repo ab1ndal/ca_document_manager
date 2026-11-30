@@ -3,18 +3,24 @@
 Branch: `feat/v2-sync`. v1 stays live on Render/Vercel (pinned to `v1-legacy`); v2 goes to Azure.
 
 ## Waiting on the user
-1. **ACC RFI export file** (ACC → RFIs → Export → Excel, all columns). Then run
-   `poetry run python -m backend.import_acc_export "<path>" --dry-run`, review, run for real.
-   Unlocks: both orange flags, real names for 6 hidden custom fields, all dropdown labels,
-   remaining people names.
-2. **Security:** remove the plain-text ACC username/password from the master sheet
-   ("INC 3 - RFI & Submittal Log.xlsx" → "Read Me - RFIs" tab) and change the ACC password.
+1. ~~ACC RFI export file~~ — done 2026-11-30: summary report imported (14 attribute names,
+   61 option labels, 14 people). Export is capped at the newest 2,000 RFIs (project has 6,483).
+2. ~~Security: plain-text ACC credentials in master sheet~~ — dropped by the user.
 3. **"Unable to expand panels"** — which panel (Accepted/Rejected lists, Responses cell, Filters
    sidebar)? Not reproduced yet.
 4. **Browser checklist** (sign-in, INC 3 contents, Accept/Reject/Undo, two-tab conflict, Export
    Excel + Export for INC 3 log, Mark all seen, non-admin view, offline banner, slow network,
    zip download).
 5. Decide on remaining UI fixes (below).
+
+## Direction (2026-11-30)
+The app becomes an NYA-internal **multi-project CA log**: per-project setup (name, connector,
+roles, scope, base filters, highlight rules, "Received by NYA" definition, field catalog), nothing
+project-specific in code. Order: projects + roles + setup → field catalog → shared condition
+builder (base filters, scope, received date) → highlight rules → Submittals / other connectors.
+Draft highlight-rules design: `docs/superpowers/specs/2026-11-30-highlight-rules-design.md`
+(to be reworked onto the per-project model). Table scope today = open RFIs assigned to the
+connected account, so "Open (Answered)" flags cannot show until scope becomes configurable.
 
 ## Engineering
 6. **Restart the local API** after the catch-up full sync (started 2026-11-30 10:05 PT) so
