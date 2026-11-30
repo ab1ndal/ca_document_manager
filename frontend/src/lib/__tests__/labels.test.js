@@ -14,6 +14,8 @@ describe("statusLabel", () => {
   it("maps ACC enums", () => {
     expect(statusLabel("openRev1")).toBe("Open (Rev. 1)");
     expect(statusLabel("openRev2")).toBe("Open (Rev. 2)");
+    expect(statusLabel("answeredManager")).toBe("Answered (Manager)");
+    expect(statusLabel("answeredRev1")).toBe("Answered (Rev. 1)");
     expect(statusLabel("open")).toBe("Open");
     expect(statusLabel("answered")).toBe("Answered");
     expect(statusLabel("closed")).toBe("Closed");

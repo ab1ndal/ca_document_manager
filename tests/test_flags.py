@@ -55,15 +55,26 @@ def test_active_after_learning_and_matching():
     assert flags.row_flags(rfi(status="openRev1", **{IMPACT: STAIRS}), fl) == ["impacting_field"]
     assert flags.row_flags(rfi(status="closed", **{IMPACT: STAIRS}), fl) == []
     inc3 = fx.INCREMENT_OPTIONS[3]
-    both = rfi(status="closed", **{IMPACT: STAIRS, CCD: CCD_ACD_REQ, INC: inc3})
+    both = rfi(status="answered", **{IMPACT: STAIRS, CCD: CCD_ACD_REQ, INC: inc3})
     assert flags.row_flags(both, fl) == ["inc3_field_ccd"]
+    closed = rfi(status="closed", **{IMPACT: STAIRS, CCD: CCD_ACD_REQ, INC: inc3})
+    assert flags.row_flags(closed, fl) == []  # only open RFIs are flagged
     assert flags.row_flags(rfi(**{IMPACT: STAIRS, CCD: CCD_ACD_REQ, INC: inc3}), fl) == [
         "impacting_field", "inc3_field_ccd"]
-    assert flags.row_flags(rfi(status="closed", **{IMPACT: STAIRS, CCD: CCD_NONE, INC: inc3}),
+    assert flags.row_flags(rfi(status="answered", **{IMPACT: STAIRS, CCD: CCD_NONE, INC: inc3}),
                            fl) == []
     assert flags.row_flags(rfi(status="answered", **{IMPACT: STAIRS, CCD: CCD_ACD_REQ,
                                                      INC: fx.INCREMENT_OPTIONS[2]}), fl) == []
     assert flags.row_flags({"status": "open"}, fl) == []
+
+
+def test_answered_covers_acc_answered_variants():
+    # ACC's "Open - Answered" is stored as answered, answeredManager, answeredRev1/2 (live data).
+    fl = resolved()
+    inc3 = fx.INCREMENT_OPTIONS[3]
+    for status in ("answered", "answeredManager", "answeredRev1", "answeredRev2"):
+        row = rfi(status=status, **{IMPACT: REBAR, CCD: CCD_ACD_REQ, INC: inc3})
+        assert flags.row_flags(row, fl) == ["inc3_field_ccd"], status
 
 
 def test_free_text_values_match_labels():

@@ -8,7 +8,8 @@ an attribute's labels) cannot be resolved yet is inactive: it flags nothing and 
 carries one warning.
 
 Status "open" also covers "openRev1"/"openRev2" (ACC's revise-and-resubmit states, which the
-app treats as open everywhere else).
+app treats as open everywhere else); "answered" also covers "answeredManager"/"answeredRev1"/
+"answeredRev2" (all shown by ACC as "Open - Answered").
 """
 from __future__ import annotations
 
@@ -24,7 +25,8 @@ logger = logging.getLogger(__name__)
 
 FLAGS_PATH = Path(__file__).parent / "userInput" / "flags.json"
 WARN_FLAGS_INACTIVE = "Orange flags need option labels — import an ACC RFI export"
-_STATUS_ALIASES = {"open": ("open", "openRev1", "openRev2")}
+_STATUS_ALIASES = {"open": ("open", "openRev1", "openRev2"),
+                   "answered": ("answered", "answeredManager", "answeredRev1", "answeredRev2")}
 
 
 @dataclass(frozen=True)

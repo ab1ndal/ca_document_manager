@@ -12,7 +12,7 @@
     "key": "inc3_field_ccd",
     "label": "INC 3 field — requires CCD",
     "color": "orange",
-    "status": ["answered", "closed", "open"],
+    "status": ["open", "answered"],
     "attributes": {
       "02 - CCD Status": ["ACD Required", "Actionable - Future CCD Required", "CCD Expected", "Multiple CCDs Required", "NMA Required"],
       "04 - Increment": ["INC 3"],
