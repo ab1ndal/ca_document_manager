@@ -43,6 +43,18 @@ export function formatDateTime(value) {
   return `${dateFmt.format(d)} ${timeFmt.format(d).replace(/\u202f/g, " ")} PT`;
 }
 
+const shortFmt = new Intl.DateTimeFormat("en-US", {
+  timeZone: TZ, month: "short", day: "numeric", hour: "numeric", minute: "2-digit", hour12: true,
+});
+
+/** A moment in Pacific Time, short: "Nov 30 1:10 PM"; "" when missing or invalid. */
+export function formatShortDateTime(value) {
+  const d = valid(value);
+  if (!d) return "";
+  const p = Object.fromEntries(shortFmt.formatToParts(d).map((x) => [x.type, x.value]));
+  return `${p.month} ${p.day} ${p.hour}:${p.minute} ${p.dayPeriod}`;
+}
+
 const stampFmt = new Intl.DateTimeFormat("en-US", {
   timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit",
   hour: "2-digit", minute: "2-digit", hourCycle: "h23",
