@@ -26,6 +26,8 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
 - Desktop app retired (unused in v1 too): launchers and pywebview/pythonnet/pyinstaller gone.
 
 ## Resume point (end of session 2, 2026-12-01)
+- Rule (user, 2026-12-01): pushes to `v2` ship only complete, switched-on features. Piece 3 stays on
+  `wip/pieces-3-4` until complete and UCSF runs on it. WIP suite 2026-12-01: 1338 passed (Postgres incl.), frontend 336.
 - `v2` = deployed release candidate. Piece 3/4 work parked on `wip/pieces-3-4` (pushed; Piece 3
   Tasks 1–4, 7 (live), 8, 15, 16 and Piece 4 Tasks 3–4; Task 8 still needs a Postgres run).
 - Release waits for `calog.nyase.com` (user decision 2026-12-01). Waiting on IT: CNAME `calog` (request sent 2026-12-01; not in public/GoDaddy/office DNS yet) → then do the 4 app steps in
