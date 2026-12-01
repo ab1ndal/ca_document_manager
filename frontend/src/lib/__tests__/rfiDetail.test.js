@@ -1,0 +1,227 @@
+import { describe, it, expect } from "vitest";
+import {
+  attachmentSummary,
+  commentsNote,
+  daysOpen,
+  detailRows,
+  dueState,
+  findPlacement,
+  historyRows,
+  reviewState,
+  neighbors,
+  peopleRows,
+  rfiDetailPath,
+  sortResponses,
+} from "../rfiDetail.js";
+
+// 2026-12-01 10:00 PT
+const NOW = new Date("2026-12-01T18:00:00Z");
+const PEOPLE = { U1: "Ann Lee", U2: "Bo Chen" };
+
+describe("rfiDetailPath", () => {
+  it("is project-relative and encoded", () => {
+    expect(rfiDetailPath("a/b c")).toBe("/rfis/a%2Fb%20c");
+  });
+});
+
+describe("daysOpen", () => {
+  it("counts whole days from openedAt (else createdAt) to now", () => {
+    expect(daysOpen({ status: "open", createdAt: "2026-11-21T18:00:00Z" }, NOW)).toBe(10);
+    expect(daysOpen({ status: "open", openedAt: "2026-11-28T17:00:00Z", createdAt: "2026-11-01T00:00:00Z" }, NOW)).toBe(3);
+  });
+  it("stops at closedAt for closed / void RFIs", () => {
+    expect(daysOpen({ status: "closed", createdAt: "2026-11-01T18:00:00Z", closedAt: "2026-11-05T18:00:00Z" }, NOW)).toBe(4);
+    expect(daysOpen({ status: "void", createdAt: "2026-11-01T18:00:00Z" }, NOW)).toBeNull();
+  });
+  it("null without a start date, never negative", () => {
+    expect(daysOpen({ status: "open" }, NOW)).toBeNull();
+    expect(daysOpen({ status: "open", createdAt: "2026-12-02T00:00:00Z" }, NOW)).toBe(0);
+  });
+});
+
+describe("dueState", () => {
+  it("overdue only while pending, by PT calendar day", () => {
+    expect(dueState({ status: "open", dueDate: "2026-11-28" }, NOW)).toEqual({ kind: "overdue", days: 3, text: "Overdue by 3 days" });
+    expect(dueState({ status: "openRev1", dueDate: "2026-11-30T00:00:00.000Z" }, NOW)).toEqual({ kind: "overdue", days: 1, text: "Overdue by 1 day" });
+    expect(dueState({ status: "answered", dueDate: "2026-11-28" }, NOW)).toBeNull();
+    expect(dueState({ status: "closed", dueDate: "2026-11-28" }, NOW)).toBeNull();
+  });
+  it("due today / due soon", () => {
+    expect(dueState({ status: "submitted", dueDate: "2026-12-01" }, NOW).text).toBe("Due today");
+    expect(dueState({ status: "open", dueDate: "2026-12-04" }, NOW)).toEqual({ kind: "upcoming", days: 3, text: "Due in 3 days" });
+  });
+  it("uses the PT day, not the UTC day", () => {
+    const lateEvening = new Date("2026-12-02T06:30:00Z"); // 12/01 22:30 PT
+    expect(dueState({ status: "open", dueDate: "2026-12-01" }, lateEvening).text).toBe("Due today");
+  });
+  it("no due date -> null", () => {
+    expect(dueState({ status: "open", dueDate: null }, NOW)).toBeNull();
+    expect(dueState({ status: "open", dueDate: "garbage" }, NOW)).toBeNull();
+  });
+});
+
+describe("peopleRows", () => {
+  it("names only, in a fixed order, empty roles hidden", () => {
+    const rfi = {
+      assignedTo: [{ id: "U1", type: "user" }, { id: "R1", type: "role" }],
+      managerId: "U2",
+      watchers: [],
+      createdBy: "UX",
+      reviewers: null,
+    };
+    expect(peopleRows(rfi, PEOPLE)).toEqual([
+      { label: "Assigned to", value: "Ann Lee, Role" },
+      { label: "Manager", value: "Bo Chen" },
+      { label: "Created by", value: "Unknown user" },
+    ]);
+  });
+  it("never shows an id", () => {
+    const text = JSON.stringify(peopleRows({ answeredBy: "SECRETID123" }, {}));
+    expect(text).not.toContain("SECRETID123");
+  });
+});
+
+describe("detailRows", () => {
+  it("type name, workflow fields and labelled custom fields; empties hidden", () => {
+    const detail = {
+      typeName: "INC 3 - Structural RFI",
+      rfi: {
+        priority: "high",
+        discipline: ["Structural", "Civil"],
+        category: [],
+        costImpact: "",
+        scheduleImpact: "Yes",
+        locations: ["Level 1 › Area A"],
+        rfiTypeId: "should-not-show",
+      },
+      customFields: [{ label: "Increment", value: "INC 3" }],
+    };
+    expect(detailRows(detail)).toEqual([
+      { label: "Type", value: "INC 3 - Structural RFI" },
+      { label: "Priority", value: "High" },
+      { label: "Discipline", value: "Structural, Civil" },
+      { label: "Schedule impact", value: "Yes" },
+      { label: "Locations", value: "Level 1 › Area A" },
+      { label: "Increment", value: "INC 3" },
+    ]);
+  });
+  it("impact and priority enums read as words, never raw codes", () => {
+    const rows = detailRows({
+      rfi: { priority: "veryHigh", costImpact: "tbd", scheduleImpact: "notApplicable", reference: "SK-12" },
+      customFields: [],
+    });
+    expect(rows).toEqual([
+      { label: "Priority", value: "Very high" },
+      { label: "Cost impact", value: "TBD" },
+      { label: "Schedule impact", value: "Not applicable" },
+      { label: "Reference", value: "SK-12" },
+    ]);
+    const words = detailRows({ rfi: { costImpact: "yes", scheduleImpact: "unknown_impact" }, customFields: [] });
+    expect(words.map((r) => r.value)).toEqual(["Yes", "Unknown impact"]);
+  });
+  it("unknown type is neutral text, never the id", () => {
+    expect(detailRows({ typeName: null, rfi: { rfiTypeId: "abc" }, customFields: [] })).toEqual([]);
+  });
+});
+
+describe("historyRows", () => {
+  it("stored dates in time order", () => {
+    const rfi = {
+      createdAt: "2026-11-01T10:00:00Z",
+      answeredAt: "2026-11-05T10:00:00Z",
+      updatedAt: "2026-11-06T10:00:00Z",
+      closedAt: null,
+    };
+    expect(historyRows(rfi, "2026-11-02T10:00:00Z")).toEqual([
+      { label: "Created", at: "2026-11-01T10:00:00Z" },
+      { label: "Received by NYA", at: "2026-11-02T10:00:00Z" },
+      { label: "Answered", at: "2026-11-05T10:00:00Z" },
+      { label: "Last updated", at: "2026-11-06T10:00:00Z" },
+    ]);
+  });
+});
+
+describe("sortResponses", () => {
+  it("newest first (updatedAt, else createdAt), input untouched", () => {
+    const list = [
+      { id: "a", createdAt: "2026-11-01T00:00:00Z" },
+      { id: "b", createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-09T00:00:00Z" },
+      { id: "c", createdAt: "2026-11-05T00:00:00Z" },
+    ];
+    expect(sortResponses(list).map((r) => r.id)).toEqual(["b", "c", "a"]);
+    expect(list[0].id).toBe("a");
+    expect(sortResponses(null)).toEqual([]);
+  });
+});
+
+describe("attachmentSummary", () => {
+  it("names when synced, a note when not yet", () => {
+    expect(attachmentSummary({ attachmentsCount: 2 }, ["a.pdf", "b.pdf"])).toEqual({ count: 2, names: ["a.pdf", "b.pdf"], note: "" });
+    expect(attachmentSummary({ attachmentsCount: 3 }, null)).toEqual({ count: 3, names: [], note: "File names not synced yet." });
+    expect(attachmentSummary({ attachmentsCount: 0 }, null)).toEqual({ count: 0, names: [], note: "" });
+    expect(attachmentSummary({}, ["x.pdf"]).count).toBe(1);
+  });
+});
+
+describe("commentsNote", () => {
+  it("states the gap honestly", () => {
+    expect(commentsNote({ commentsCount: 3 })).toBe("3 comments in ACC — not shown here yet.");
+    expect(commentsNote({ commentsCount: 1 })).toBe("1 comment in ACC — not shown here yet.");
+    expect(commentsNote({ commentsCount: 0 })).toBe("");
+    expect(commentsNote({})).toBe("");
+  });
+});
+
+describe("findPlacement", () => {
+  const data = {
+    items: [{ id: "i1", decision: null }, { id: "i2", decision: "accepted" }],
+    review: [{ id: "r1" }],
+    rejected: [{ id: "x1", decision: "rejected" }],
+  };
+  it("current row and bucket from the loaded view", () => {
+    expect(findPlacement(data, "r1")).toEqual({ bucket: "review", row: data.review[0] });
+    expect(findPlacement(data, "x1").bucket).toBe("rejected");
+    expect(findPlacement(data, "i2").row).toBe(data.items[1]);
+    expect(findPlacement(data, "nope")).toBeNull();
+    expect(findPlacement(null, "r1")).toBeNull();
+  });
+});
+
+describe("reviewState", () => {
+  it("needs review: why in plain words, Accept and Reject", () => {
+    const s = reviewState({ bucket: "review", row: { reason: "dropdown = INC 3; title disagrees", matchedBy: "type, title~INC3x", decisionStale: false } });
+    expect(s).toEqual({
+      placement: "Needs review",
+      reason: "Increment field: INC 3; Title disagrees",
+      matchedBy: "RFI type, Title (near match: INC3x)",
+      stale: false,
+      actions: ["accepted", "rejected"],
+    });
+  });
+  it("a stale decision returns to review with both choices", () => {
+    const s = reviewState({ bucket: "review", row: { decision: "accepted", decisionStale: true, reason: "type = INC 3; signals changed" } });
+    expect(s.stale).toBe(true);
+    expect(s.actions).toEqual(["accepted", "rejected"]);
+  });
+  it("accepted / rejected can be undone; automatic inclusion has no action", () => {
+    expect(reviewState({ bucket: "items", row: { decision: "accepted", reason: "" } })).toMatchObject({ placement: "Accepted into this increment", actions: ["undo"] });
+    expect(reviewState({ bucket: "rejected", row: { decision: "rejected" } })).toMatchObject({ placement: "Rejected from this increment", actions: ["undo"] });
+    expect(reviewState({ bucket: "items", row: { decision: null, matchedBy: "type" } })).toMatchObject({ placement: "Included automatically", matchedBy: "RFI type", actions: [] });
+  });
+  it("no placement -> null", () => {
+    expect(reviewState(null)).toBeNull();
+  });
+});
+
+describe("neighbors", () => {
+  const list = [{ id: "a" }, { id: "b" }, { id: "c" }];
+  it("prev/next within the opened list", () => {
+    expect(neighbors(list, "b")).toEqual({ index: 1, total: 3, prev: list[0], next: list[2] });
+    expect(neighbors(list, "a").prev).toBeNull();
+    expect(neighbors(list, "c").next).toBeNull();
+  });
+  it("not in the list -> no stepping", () => {
+    expect(neighbors(list, "z")).toEqual({ index: -1, total: 3, prev: null, next: null });
+    expect(neighbors(null, "a")).toEqual({ index: -1, total: 0, prev: null, next: null });
+  });
+});

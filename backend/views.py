@@ -12,12 +12,14 @@ from typing import Any, Callable
 
 from backend import flags as flag_rules
 from backend import inc3_log
+from backend.attachments import file_refs
 from backend.activity import received_fallback
 from backend.classify import classify, collect_evidence, evidence_signature, parse_view_increment
 from backend.errors import Conflict, NotFound
 from backend.fields import (
     ROW_META,
     attribute_labels,
+    custom_field_order,
     flatten_custom_attributes,
     increment_options,
     matches_query,
@@ -254,6 +256,47 @@ class ViewService:
         last = self.store.get_last_seen(self.project_id, user.oid, name)
         derived = self._derived([rfi], "*")
         return self._row(rfi, meta, self._new_state(rfi, last), "*", ctx, derived), bucket
+
+    # ------------------------------------------------------------------ one RFI (detail panel)
+
+    def rfi_detail(self, rfi_id: str) -> dict:
+        """One stored RFI of this project for the detail panel; the store only (never ACC).
+        Any non-deleted RFI of the project (the table scope is a filter, not a permission);
+        unknown, other-project or deleted -> NotFound. Custom attributes come back only as
+        labelled `customFields` (unnamed ones hidden, no ids); people stay ACC user ids for the
+        frontend's lookup names, like the table."""
+        rfi = self.store.get_rfi(self.project_id, rfi_id) if rfi_id else None
+        if rfi is None or rfi.deleted_at is not None:
+            raise NotFound()
+        data = rfi.data
+        learned = self.store.get_attribute_labels(self.project_id)
+        flat = flatten_custom_attributes(data, self.store.get_locations(self.project_id),
+                                         options=option_labels(learned))
+        attr_ids = [a.get("id") for a in data.get("customAttributes") or []
+                    if isinstance(a, dict) and a.get("id")]
+        values = {aid: flat.pop(aid) for aid in attr_ids if aid in flat}
+        labels = attribute_labels(learned)
+        rank = {aid: i for i, aid in enumerate(custom_field_order(learned))}
+        shown = sorted((aid for aid in values if labels.get(aid)),
+                       key=lambda aid: rank.get(aid, len(rank)))
+        types = self.store.get_config(self.project_id, "rfi_types") or {}
+        type_name = str(types.get(data.get("rfiTypeId")) or "").strip() or None
+        extra = self.store.get_rfi_derived(self.project_id, [rfi_id]).get(rfi_id) or {}
+        received = received_fallback(data, extra.get("receivedAt"))
+        names = extra.get("attachmentNames")
+        return {
+            "rfi": flat,
+            "typeName": type_name,
+            "customFields": [{"label": labels[aid], "value": values[aid]} for aid in shown],
+            "receivedByNyaAt": received.isoformat() if received else None,
+            # None = no file names stored (folder not read by a sync yet, or no attachments;
+            # the frontend tells them apart with `attachmentsCount`)
+            "attachmentNames": list(names) if names else None,
+            # the same names with the opaque ref the per-file download takes
+            "attachments": ([{"name": n, "ref": r} for n, r in zip(names, file_refs(names))]
+                            if names else None),
+            "hasDetail": rfi.has_detail,
+        }
 
     # ------------------------------------------------------------------ mutations
 

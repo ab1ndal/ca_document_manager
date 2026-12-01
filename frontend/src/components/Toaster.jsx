@@ -9,16 +9,28 @@ const KIND = {
   error: "border-rose-200 bg-rose-50 text-rose-900",
 };
 
-/** Bottom-right stack of short, self-dismissing messages (state lives in MainPage). */
-export default function Toaster({ toasts, onDismiss }) {
-  if (!toasts.length) return null;
+/**
+ * Bottom-right stack of short, self-dismissing messages (state lives in MainPage).
+ * `inline`: rendered in flow inside a modal sheet instead (outside it, a modal hides the
+ * messages from screen readers); the live region stays mounted so new messages are announced.
+ */
+export default function Toaster({ toasts, onDismiss, inline = false }) {
+  if (!toasts.length && !inline) return null;
   return (
-    <div className="pointer-events-none fixed bottom-4 right-4 z-[100] flex w-[360px] max-w-[calc(100vw-2rem)] flex-col gap-2" aria-live="polite">
+    <div
+      className={cn(
+        "flex flex-col gap-2",
+        inline
+          ? "shrink-0 px-6 [&:not(:empty)]:py-2"
+          : "pointer-events-none fixed bottom-4 right-4 z-[100] w-[360px] max-w-[calc(100vw-2rem)]"
+      )}
+      aria-live="polite"
+    >
       {toasts.map((t) => (
         <div
           key={t.id}
           role={t.kind === "error" ? "alert" : "status"}
-          className={cn("pointer-events-auto flex items-start gap-3 rounded-xl border px-4 py-3 text-sm shadow-lg", KIND[t.kind] || KIND.info)}
+          className={cn("pointer-events-auto flex items-start gap-3 rounded-xl border px-4 py-3 text-sm", inline ? "shadow-sm" : "shadow-lg", KIND[t.kind] || KIND.info)}
         >
           <p className="flex-1">{t.message}</p>
           <button type="button" className="rounded-sm text-slate-500 hover:text-slate-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600" onClick={() => onDismiss(t.id)} aria-label="Dismiss message">

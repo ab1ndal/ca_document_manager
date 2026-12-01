@@ -72,7 +72,9 @@ class FakeClient(FakeAcc):
         self.project_id = project_id
         self.connect_codes: list[str] = []
         self.next_user = (fx.NYA_USER_ID, "NYA")
-        self.download = (b"%PDF-1.7 sheet", "Sheet A-101.pdf")
+        # the attachment folder every RFI has here: (name, bytes) in listing order
+        self.files = [("Sheet A-101.pdf", b"%PDF-1.7 sheet")]
+        self.fetched: list[str] = []  # version ids downloaded
         self.download_error: Exception | None = None
         self.download_urns: list[str] = []
         self.hubs = [{"id": "b.hub-1", "name": "NYA Hub", "region": "US"}]
@@ -107,11 +109,16 @@ class FakeClient(FakeAcc):
         uid, name = self.next_user
         return {"user_id": uid, "name": name, "email": ""}
 
-    def download_first_file(self, folder_urn: str):
+    def folder_files(self, folder_urn: str) -> list[dict]:
         self.download_urns.append(folder_urn)
         if self.download_error is not None:
             raise self.download_error
-        return self.download
+        return [{"name": n, "versionId": f"v{i}", "size": len(b), "modifiedAt": None}
+                for i, (n, b) in enumerate(self.files)]
+
+    def iter_version(self, version_id: str):
+        self.fetched.append(version_id)
+        yield self.files[int(version_id[1:])][1]
 
 
 def landing(acc: str, pid: str = P) -> str:
@@ -191,10 +198,13 @@ PROTECTED = [
     ("POST", f"{BASE}/views/refresh", None),
     ("POST", f"{BASE}/sync", None),
     ("GET", f"{BASE}/rfis/attributes", None),
+    ("GET", f"{BASE}/rfis/{fx.RFI_05887['id']}", None),
     ("GET", f"{BASE}/lookups", None),
     ("GET", f"{BASE}/config/increments", None),
     ("POST", f"{BASE}/config/increments", {"configs": {"INC 1": {"searchTerm": "x"}}}),
-    ("POST", f"{BASE}/download-zip", {"storageUrn": "urn:x", "customIdentifier": "05887"}),
+    ("GET", f"{BASE}/rfis/{fx.RFI_05887['id']}/attachments", None),
+    ("POST", f"{BASE}/rfis/{fx.RFI_05887['id']}/attachments/zip", None),
+    ("POST", f"{BASE}/rfis/{fx.RFI_05887['id']}/attachments/file", {"ref": "x"}),
     ("POST", "/api/projects", {"id": "new-1", "name": "New"}),
     ("PATCH", BASE, {"name": "Renamed"}),
     ("GET", f"{BASE}/connection", None),
@@ -213,7 +223,8 @@ PUBLIC = {"/api/acc/connect/start", "/callback", "/api/health"}
 def _template(path: str) -> str:
     return (path.replace(BASE, "/api/projects/{pid}").replace("INC%203", "{view}")
             .replace("hubs/b.hub-1/", "hubs/{hub_id}/")
-            .replace("members/user%40nya.com", "members/{email}"))
+            .replace("members/user%40nya.com", "members/{email}")
+            .replace(f"rfis/{fx.RFI_05887['id']}", "rfis/{rfi_id}"))
 
 
 def test_requires_bearer_except_oauth_routes(env):
@@ -332,7 +343,7 @@ def test_principal_unassigned_view_export_only(env):
     assert detail["role"] == "principal" and detail["permissions"] == ["view", "export"]
     assert detail["connection"] == {"connected": True}
     assert env.http.get(f"{BASE}/views/INC%203", headers=h).status_code == 200
-    r = env.http.post(f"{BASE}/download-zip", headers=h, json={"storageUrn": urn})
+    r = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/zip", headers=h)
     assert r.status_code == 200
     assert env.http.post(f"{BASE}/views/INC%203/decisions", headers=h,
                          json=DECISION).status_code == 403
@@ -350,8 +361,8 @@ def test_unknown_project_404(env):
         for method, path, body in [("GET", "/api/projects/nope-1", None),
                                    ("GET", "/api/projects/nope-1/views/INC%203", None),
                                    ("POST", "/api/projects/nope-1/sync", None),
-                                   ("POST", "/api/projects/nope-1/download-zip",
-                                    {"storageUrn": "urn:x"})]:
+                                   ("POST", "/api/projects/nope-1/rfis/x/attachments/zip",
+                                    None)]:
             r = env.http.request(method, path, json=body, headers=headers)
             assert r.status_code == 404 and r.json() == {"error": "not_found"}, (path, r.text)
 
@@ -412,19 +423,6 @@ def test_full_sync_requires_admin(clock):
     r = env.http.post(f"{BASE}/sync", headers=ADMIN_AUTH, json={"mode": "full"})
     assert r.json() == {"started": True}
     assert env.coord.last_job.done.wait(5) and env.coord.last_job.result["mode"] == "full"
-
-
-def test_download_zip_rejects_foreign_urn(env):
-    mine, theirs = "urn:adsk.wipprod:fs.folder:co.mine", "urn:adsk.wipprod:fs.folder:co.theirs"
-    env.store.upsert_detail_rows(P, [fx.make_rfi(virtualFolderUrn=mine)])
-    other = _second_project(env.store, "other-1", members=[(USER.upn, "staff")])
-    env.store.upsert_detail_rows(other, [fx.make_rfi(virtualFolderUrn=theirs)])
-    for urn in (theirs, "urn:adsk.wipprod:fs.folder:co.random"):
-        r = env.http.post(f"{BASE}/download-zip", headers=AUTH, json={"storageUrn": urn})
-        assert r.status_code == 404 and r.json() == {"error": "not_found"}
-    assert env.acc.download_urns == []
-    r = env.http.post(f"{BASE}/download-zip", headers=AUTH, json={"storageUrn": mine})
-    assert r.status_code == 200 and env.acc.download_urns == [mine]
 
 
 def test_health_aggregate_has_no_project_ids(env, clock):
@@ -1216,36 +1214,127 @@ def test_decision_conflict_409_with_row(env):
 
 
 def test_acc_disconnected_409(env):
-    env.store.upsert_detail_rows(P, [fx.make_rfi(virtualFolderUrn="urn:f")])
+    rfi = fx.make_rfi(virtualFolderUrn="urn:f")
+    env.store.upsert_detail_rows(P, [rfi])
     env.acc.download_error = AccAuthExpired()
-    r = env.http.post(f"{BASE}/download-zip", headers=AUTH,
-                      json={"storageUrn": "urn:f", "customIdentifier": "05887"})
+    r = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/zip", headers=AUTH)
     assert r.status_code == 409 and r.json() == {"error": "acc_disconnected"}
 
 
 def test_acc_error_502(env):
-    env.store.upsert_detail_rows(P, [fx.make_rfi(virtualFolderUrn="urn:f")])
+    rfi = fx.make_rfi(virtualFolderUrn="urn:f")
+    env.store.upsert_detail_rows(P, [rfi])
     env.acc.download_error = AccError(503, "upstream down")
-    r = env.http.post(f"{BASE}/download-zip", headers=AUTH,
-                      json={"storageUrn": "urn:f", "customIdentifier": "05887"})
+    r = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/zip", headers=AUTH)
     assert r.status_code == 502 and r.json() == {"error": "acc_error", "status": 503}
 
 
-def test_download_zip(env):
-    env.store.upsert_detail_rows(
-        P, [fx.make_rfi(virtualFolderUrn="urn:adsk.wipprod:fs.folder:co.abc")])
-    r = env.http.post(f"{BASE}/download-zip", headers=AUTH,
-                      json={"storageUrn": " urn:adsk.wipprod:fs.folder:co.abc ",
-                            "customIdentifier": "05887"})
+def _files_env(env, urn="urn:adsk.wipprod:fs.folder:co.abc", **kw):
+    rfi = fx.make_rfi(virtualFolderUrn=urn, customIdentifier="05887", **kw)
+    env.store.upsert_detail_rows(P, [rfi])
+    env.acc.files = [("Sheet.pdf", b"one"), ("Photo.jpg", b"two"), ("Sheet.pdf", b"three")]
+    return rfi
+
+
+def test_download_zip_has_every_file(env):
+    rfi = _files_env(env)
+    r = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/zip", headers=AUTH)
     assert r.status_code == 200
-    assert r.headers["content-type"] == "application/zip"
-    assert r.headers["content-disposition"] == 'attachment; filename="05887.zip"'
-    assert env.acc.download_urns == ["urn:adsk.wipprod:fs.folder:co.abc"]
+    assert r.headers["content-length"] == str(len(r.content))
     with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
-        assert zf.namelist() == ["05887/Sheet A-101.pdf"]
-        assert zf.read("05887/Sheet A-101.pdf") == b"%PDF-1.7 sheet"
-    assert env.http.post(f"{BASE}/download-zip", headers=AUTH,
-                         json={"storageUrn": "  ", "customIdentifier": "1"}).status_code == 400
+        assert {n: zf.read(n) for n in zf.namelist()} == {
+            "05887/Sheet.pdf": b"one", "05887/Photo.jpg": b"two", "05887/Sheet (2).pdf": b"three"}
+
+
+def test_rfi_attachments_zip_route(env):
+    rfi = _files_env(env)
+    r = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/zip", headers=PRINCIPAL_AUTH)
+    assert r.status_code == 200 and r.headers["content-type"] == "application/zip"
+    assert r.headers["content-disposition"] == (
+        "attachment; filename=\"05887.zip\"; filename*=UTF-8''05887.zip")
+    with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+        assert len(zf.namelist()) == 3
+
+
+def test_rfi_attachments_list_and_file(env):
+    rfi = _files_env(env)
+    r = env.http.get(f"{BASE}/rfis/{rfi['id']}/attachments", headers=AUTH)
+    assert r.status_code == 200
+    files = r.json()["files"]
+    assert [(f["name"], f["size"]) for f in files] == [("Sheet.pdf", 3), ("Photo.jpg", 3),
+                                                       ("Sheet.pdf", 5)]
+    assert "urn:" not in r.text and '"v0"' not in r.text  # no ids
+    # names are written through for the next (DB-only) panel open
+    detail = env.http.get(f"{BASE}/rfis/{rfi['id']}", headers=AUTH).json()
+    assert detail["attachmentNames"] == ["Sheet.pdf", "Photo.jpg", "Sheet.pdf"]
+    assert [a["ref"] for a in detail["attachments"]] == [f["ref"] for f in files]
+
+    got = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/file", headers=AUTH,
+                        json={"ref": files[2]["ref"]})
+    assert got.status_code == 200 and got.content == b"three"
+    assert got.headers["content-disposition"] == (
+        "attachment; filename=\"Sheet.pdf\"; filename*=UTF-8''Sheet.pdf")
+    assert env.acc.fetched == ["v2"]
+
+
+def test_rfi_attachment_file_rejects_unknown_ref_and_foreign_rfi(env):
+    rfi = _files_env(env)
+    url = f"{BASE}/rfis/{rfi['id']}/attachments/file"
+    for ref in ("", "garbage", "WyJPdGhlci5wZGYiLDBd"):  # ["Other.pdf",0]
+        r = env.http.post(url, headers=AUTH, json={"ref": ref})
+        assert r.status_code == 404 and r.json() == {"error": "not_found"}
+    other = _second_project(env.store, "other-1", members=[(USER.upn, "staff")])
+    theirs = fx.make_rfi(virtualFolderUrn="urn:adsk.wipprod:fs.folder:co.theirs")
+    env.store.upsert_detail_rows(other, [theirs])
+    ref = env.http.get(f"{BASE}/rfis/{rfi['id']}/attachments", headers=AUTH).json()["files"][0]["ref"]
+    env.acc.download_urns.clear()
+    for method, path, body in [("GET", f"{BASE}/rfis/{theirs['id']}/attachments", None),
+                               ("POST", f"{BASE}/rfis/{theirs['id']}/attachments/zip", None),
+                               ("POST", f"{BASE}/rfis/{theirs['id']}/attachments/file",
+                                {"ref": ref}),
+                               ("POST", f"{BASE}/rfis/nope/attachments/file", {"ref": ref})]:
+        r = env.http.request(method, path, headers=AUTH, json=body)
+        assert r.status_code == 404 and r.json() == {"error": "not_found"}, path
+    assert env.acc.download_urns == []  # never listed a foreign folder
+
+
+def test_rfi_attachments_deleted_or_folderless_rfi_404(env):
+    rfi = _files_env(env)
+    env.store.mark_deleted(P, {rfi["id"]})
+    assert env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/zip",
+                         headers=AUTH).status_code == 404
+    bare = fx.make_rfi(virtualFolderUrn=None)
+    env.store.upsert_detail_rows(P, [bare])
+    assert env.http.get(f"{BASE}/rfis/{bare['id']}/attachments", headers=AUTH).status_code == 404
+    assert env.acc.download_urns == []
+
+
+def test_rfi_attachments_too_large_413(env, monkeypatch):
+    from backend import attachments as att
+    rfi = _files_env(env)
+    monkeypatch.setattr(att, "MAX_FILES", 2)
+    r = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/zip", headers=AUTH)
+    assert r.status_code == 413 and r.json()["error"] == "too_large"
+    assert env.acc.fetched == []
+
+
+def test_rfi_attachments_empty_listing_is_not_stored(env):
+    rfi = _files_env(env, attachmentsCount=2)
+    env.acc.files = []
+    r = env.http.get(f"{BASE}/rfis/{rfi['id']}/attachments", headers=AUTH)
+    assert r.status_code == 200 and r.json() == {"files": []}
+    assert env.store.get_rfi_derived(P, [rfi["id"]]) == {}  # still "not synced", not "no files"
+
+
+def test_attachment_file_name_header_is_safe(env):
+    rfi = _files_env(env)
+    env.acc.files = [("Plan\r\nX: y é.pdf", b"x")]
+    ref = env.http.get(f"{BASE}/rfis/{rfi['id']}/attachments", headers=AUTH).json()["files"][0]["ref"]
+    r = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/file", headers=AUTH, json={"ref": ref})
+    assert r.status_code == 200 and r.content == b"x"
+    cd = r.headers["content-disposition"]
+    assert "\r" not in cd and "\n" not in cd
+    assert cd == "attachment; filename=\"Plan__X_ y _.pdf\"; filename*=UTF-8''Plan__X_%20y%20%C3%A9.pdf"
 
 
 def test_increments_config_unwraps_configs(env):
@@ -1952,6 +2041,58 @@ def test_access_log_redacts_oauth_query_values():
                               ("127.0.0.1:1", "GET", "/api/acc/connect/start?state=S&nonce=N", "1.1", 302), None)
     RedactOAuthQuery().filter(start)
     assert "state=***&nonce=***" in start.getMessage()
+
+
+# ====================================================================== RFI detail
+
+def test_rfi_detail_route(env):
+    rfi = fx.make_rfi(question="Full question " + "q" * 800, attachmentsCount=1,
+                      virtualFolderUrn="urn:f1",
+                      customAttributes=[fx.increment_attr(3),
+                                        {"id": "11111111-2222-4333-8444-555555555555",
+                                         "values": ["hidden"]}])
+    env.store.upsert_detail_rows(P, [rfi])
+    env.store.set_attachment_names(P, {rfi["id"]: ["A-101.pdf"]})
+    r = env.http.get(f"{BASE}/rfis/{rfi['id']}", headers=AUTH)
+    assert r.status_code == 200
+    body = r.json()
+    assert set(body) == {"rfi", "typeName", "customFields", "receivedByNyaAt",
+                         "attachmentNames", "attachments", "hasDetail"}
+    assert body["rfi"]["question"] == rfi["question"]
+    assert body["customFields"] == [{"label": "Increment", "value": "INC 3"}]
+    assert body["attachmentNames"] == ["A-101.pdf"]
+    assert [a["name"] for a in body["attachments"]] == ["A-101.pdf"]
+    assert "urn:" not in str(body["attachments"])
+    assert "hidden" not in r.text and "11111111-2222" not in r.text
+    assert env.acc.calls == []  # database only, never ACC
+    # the sibling route still resolves to the field catalog
+    assert "attributes" in env.http.get(f"{BASE}/rfis/attributes", headers=AUTH).json()
+
+
+def test_rfi_detail_route_access(env):
+    mine = fx.make_rfi()
+    env.store.upsert_detail_rows(P, [mine])
+    other = _second_project(env.store, "other-1", members=[(OUTSIDER.upn, "staff")])
+    theirs = fx.make_rfi()
+    env.store.upsert_detail_rows(other, [theirs])
+    # every role with "view" reads it
+    for headers in (AUTH, PM_AUTH, PRINCIPAL_AUTH, ADMIN_AUTH):
+        assert env.http.get(f"{BASE}/rfis/{mine['id']}", headers=headers).status_code == 200
+    # not a member of P: no "view" (project_access -> 403, as for every project route)
+    r = env.http.get(f"{BASE}/rfis/{mine['id']}", headers=OUTSIDER_AUTH)
+    assert r.status_code == 403 and r.json() == {"error": "forbidden"}
+    # an RFI of another project is never readable through P, even by an admin
+    for headers in (AUTH, ADMIN_AUTH):
+        r = env.http.get(f"{BASE}/rfis/{theirs['id']}", headers=headers)
+        assert r.status_code == 404 and r.json() == {"error": "not_found"}
+    # unknown id and an RFI deleted in ACC
+    env.store.mark_deleted(P, {mine["id"]})
+    for rid in (mine["id"], "no-such-rfi"):
+        r = env.http.get(f"{BASE}/rfis/{rid}", headers=AUTH)
+        assert r.status_code == 404 and r.json() == {"error": "not_found"}
+    # the outsider reads their own project's RFI there
+    assert env.http.get(f"/api/projects/{other}/rfis/{theirs['id']}",
+                        headers=OUTSIDER_AUTH).status_code == 200
 
 
 # ====================================================================== lookups

@@ -7,12 +7,9 @@ import { formatDate, formatDateTime } from "@/lib/dates";
 import { statusLabel, userName } from "@/lib/labels";
 import { formatCell } from "@/lib/cellFormat";
 import { activeFlagDefs, isFlagged, rowFlagLabels } from "@/lib/flags";
-import { AccDisconnectedError, TimeoutError } from "@/lib/api";
+import { downloadErrorText, fetchRfiZip, saveBlob } from "@/lib/attachments";
 
 ModuleRegistry.registerModules([AllCommunityModule]);
-
-// Zip downloads stream a file from ACC/S3, so they get a longer (but still bounded) timeout.
-const DOWNLOAD_TIMEOUT_MS = 120000;
 const STATUS_KEYS = new Set(["status", "previousStatus"]);
 
 // Row tints by RFI status; the legend uses the same Tailwind colours (emerald-50 / amber-50).
@@ -49,34 +46,22 @@ const TextCell = ({ value, valueFormatted, clamp, tooltip }) => {
   );
 };
 
+// Every file of the RFI as one zip (the server resolves the folder from the RFI id).
 const DownloadCell = (props) => {
-  const storageUrn = props.value; // this is virtualFolderUrn
+  const hasFolder = !!props.value; // virtualFolderUrn: only tells whether there is a folder
+  const rfiId = props.data?.id;
   const customIdentifier = props.data?.customIdentifier || "RFI";
   const { api, onToast, canDownload } = props.context || {};
   const [loading, setLoading] = useState(false);
 
-  if (!storageUrn || !canDownload) return <span>-</span>;
+  if (!hasFolder || !rfiId || !canDownload) return <span>-</span>;
 
   const handleDownload = async () => {
     try {
       setLoading(true);
-      const blob = await api.blob("/download-zip", {
-        body: { storageUrn, customIdentifier },
-        timeoutMs: DOWNLOAD_TIMEOUT_MS,
-      });
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${customIdentifier}.zip`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.URL.revokeObjectURL(url);
+      saveBlob(await fetchRfiZip(api, { rfiId }), `${customIdentifier}.zip`);
     } catch (e) {
-      let msg = `Couldn't download ${customIdentifier}.`;
-      if (e instanceof TimeoutError) msg = `Download of ${customIdentifier} timed out — please try again.`;
-      else if (e instanceof AccDisconnectedError) msg = "ACC is disconnected — downloads need an admin to reconnect.";
-      onToast?.(msg, "error");
+      onToast?.(downloadErrorText(e, customIdentifier), "error");
     } finally {
       setLoading(false);
     }
@@ -89,9 +74,9 @@ const DownloadCell = (props) => {
       size="sm"
       onClick={handleDownload}
       disabled={loading}
-      aria-label={`Download attachments for RFI ${customIdentifier}`}
+      aria-label={`Download all attachments of RFI ${customIdentifier} as a zip`}
     >
-      {loading ? "Preparing…" : "Download"}
+      {loading ? "Preparing…" : "Download all"}
     </Button>
   );
 };
@@ -169,6 +154,18 @@ const ResponsesCell = (props) => {
 // Stable row identity: background reloads update rows in place (scroll/selection kept).
 const getRowId = (p) => String(p.data.id);
 
+// A click opens the detail panel unless it was meant for a control inside the cell (Download,
+// "Show all") or ended a text selection (cells allow copying text).
+const isControlClick = (event) => !!event?.target?.closest?.("button, a, input, select, textarea, [role='button']");
+const isSelectingText = () => !!window.getSelection?.()?.toString();
+
+/** The grid's rows in display order (after its sort and column filters). */
+function displayedRows(gridApi) {
+  const rows = [];
+  gridApi?.forEachNodeAfterFilterAndSort((n) => n.data && rows.push(n.data));
+  return rows;
+}
+
 const getRowStyle = (params) =>
   isFlagged(params.data) ? FLAG_TINT : ROW_TINT[String(params.data?.status || "").toLowerCase()];
 
@@ -240,6 +237,7 @@ const RFITable = ({
   canDownload = true,
   emptyMessage = "No RFIs in this list",
   flagDefs,
+  onOpenRfi,
 }) => {
   const [gridApi, setGridApi] = useState(null);
 
@@ -299,6 +297,19 @@ const RFITable = ({
     if (gridApi && !gridApi.isDestroyed()) gridApi.refreshCells({ force: true });
   }, [gridApi, lookups]);
 
+  // Row click or Enter on a focused cell opens the RFI; Previous / Next follow the shown order.
+  const openRow = (params) => onOpenRfi?.(params.data, displayedRows(params.api));
+  const handleRowClicked = (params) => {
+    if (!params.data || isControlClick(params.event) || isSelectingText()) return;
+    openRow(params);
+  };
+  const handleCellKeyDown = (params) => {
+    const e = params.event;
+    if (!params.data || e?.key !== "Enter" || e.defaultPrevented || isControlClick(e)) return;
+    e.preventDefault();
+    openRow(params);
+  };
+
   const overlay = useMemo(
     () => `<span style="color:#64748b;font-size:14px">${escapeHtml(emptyMessage)}</span>`,
     [emptyMessage]
@@ -307,6 +318,7 @@ const RFITable = ({
   return (
     <div className="flex h-full flex-col">
       <div className="flex shrink-0 flex-wrap items-center gap-x-5 gap-y-1 border-b border-slate-100 px-4 pb-2 text-xs text-slate-600">
+        {onOpenRfi ? <span className="text-slate-500">Click a row (or press Enter) to read the full RFI.</span> : null}
         <span className="font-semibold text-slate-700">Row colour</span>
         {(showFlags ? [...LEGEND, FLAG_LEGEND] : LEGEND).map((l) => (
           <span key={l.label} className="flex items-center gap-1.5">
@@ -330,6 +342,9 @@ const RFITable = ({
           rowSelection={ROW_SELECTION}
           getRowStyle={getRowStyle}
           onGridReady={handleGridReady}
+          onRowClicked={onOpenRfi ? handleRowClicked : undefined}
+          onCellKeyDown={onOpenRfi ? handleCellKeyDown : undefined}
+          rowClass={onOpenRfi ? "cursor-pointer" : undefined}
           context={gridContext}
           overlayNoRowsTemplate={overlay}
         />

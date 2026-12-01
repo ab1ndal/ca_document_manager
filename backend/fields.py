@@ -101,6 +101,19 @@ def field_catalog(learned: dict | None = None) -> list[dict]:
     return list(groups) + extra
 
 
+def custom_field_order(learned: dict | None = None) -> list[str]:
+    """Custom attribute ids in display order: the field list's custom-attribute fields, then its
+    other known ids (`custom_groups`), then names learned from an ACC export (alphabetical, the
+    same order as `field_catalog`)."""
+    fl = load_field_list()
+    order = [g["key"] for g in fl.get("groups", [])
+             if g.get("category") == "customAttributes" and g.get("key")]
+    order += list(fl.get("custom_groups", {}))
+    names = (learned or {}).get("attributes") or {}
+    order += [aid for aid, _ in sorted(names.items(), key=lambda kv: norm_attr_name(kv[1]))]
+    return list(dict.fromkeys(order))
+
+
 def attr_values(attr: dict) -> list:
     """The non-empty values of one customAttributes entry (`values` list or single `value`)."""
     return _attr_values(attr)
