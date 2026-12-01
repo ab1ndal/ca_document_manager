@@ -15,8 +15,9 @@ sync pool) from
 Each project has a runtime (client, views, sync coordinator) in `app.state.registry`. Every
 `/api/projects/{pid}/...` route checks access server-side (`project_access(action)`): unknown
 project, or archived for a non-admin -> 404; known but not allowed -> 403. `/api/me`,
-`/api/health` (unauthenticated, aggregate only), `/api/acc/connect/start` and `/callback` are
-global.
+`POST /api/projects` (admins), `/api/health` (unauthenticated, aggregate only),
+`/api/acc/connect/start` and `/callback` are global. Every member, connection, project and
+platform-project change is audited (`by` = the acting user's upn).
 
 Routes are plain `def` (run in the threadpool). Request-path DB access fails fast (3 s pool
 checkout, 5 s statement timeout) and maps to 503 `{"error": "db_unavailable"}`.
@@ -41,7 +42,7 @@ from zoneinfo import ZoneInfo
 
 import psycopg
 import psycopg_pool
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -64,7 +65,13 @@ from backend.fields import field_catalog, load_field_list
 from backend.lookups import build_lookups
 from backend.pg_store import PostgresStore
 from backend.settings import Settings
-from backend.store import LEGACY_CONNECTION_ID, RUNNING_HEARTBEAT_SECONDS, SYNC_KINDS
+from backend.store import (
+    LEGACY_CONNECTION_ID,
+    PLATFORM_PROJECT_LOCKED,
+    RUNNING_HEARTBEAT_SECONDS,
+    SYNC_KINDS,
+    check_project_name,
+)
 from backend.sync import run_sync
 
 logger = logging.getLogger(__name__)
@@ -576,6 +583,11 @@ class DbState:
         return False
 
 
+class IntegrationRequired(Exception):
+    """409 {"error": "integration_required"}: the ACC account has not added the app's
+    integration (ACC 403, or no hub visible)."""
+
+
 # ====================================================================== request models
 
 class DecisionBody(BaseModel):
@@ -602,6 +614,28 @@ class SyncBody(BaseModel):
     mode: Literal["incremental", "full"] = "incremental"
 
 
+class CreateProjectBody(BaseModel):
+    id: str = ""
+    name: str = ""
+
+
+class PatchProjectBody(BaseModel):
+    name: str | None = None
+    status: str | None = None
+
+
+class PlatformProjectBody(BaseModel):
+    hubId: str = ""
+    projectId: str = ""
+    name: str = ""
+    region: str = ""
+
+
+class MemberBody(BaseModel):
+    email: str = ""
+    role: str = ""
+
+
 # ====================================================================== dependencies
 
 def require_user(request: Request) -> User:
@@ -619,6 +653,10 @@ def require_admin(user: User = Depends(require_user)) -> User:
 
 def _bad_request(message: str) -> JSONResponse:
     return JSONResponse({"error": "bad_request", "detail": message}, status_code=400)
+
+
+def _error(code: str, status: int = 409) -> JSONResponse:
+    return JSONResponse({"error": code}, status_code=status)
 
 
 def _html_error(message: str, status: int = 400) -> HTMLResponse:
@@ -755,6 +793,8 @@ def _add_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(AccAuthExpired, handler(409, lambda e: {"error": "acc_disconnected"}))
     app.add_exception_handler(AccError, handler(502, lambda e: {"error": "acc_error",
                                                                 "status": e.status}))
+    app.add_exception_handler(IntegrationRequired,
+                              handler(409, lambda e: {"error": "integration_required"}))
     app.add_exception_handler(Conflict, handler(409, lambda e: {"error": "conflict",
                                                                 "row": e.row,
                                                                 "bucket": e.bucket}))
@@ -839,6 +879,41 @@ def aggregate_health(healths: list[dict]) -> dict:
     }
 
 
+def _sees_errors(access: Access) -> bool:
+    """Raw sync error text (may hold ACC URLs or ids) only for project managers and admins."""
+    return allowed(access, "manage_members") or allowed(access, "connect")
+
+
+def _still_admin(settings: Settings, upn: str | None) -> bool:
+    """Whether the admin who started an OAuth connect is still a firm admin."""
+    if settings.auth_mode == "dev":
+        return True  # the dev-mode user is always an admin
+    return bool(upn) and upn.strip().lower() in settings.firm_admins
+
+
+def _connection_json(store, pid: str, *, details: bool) -> dict:
+    """The project's ACC connection; account details only when `details`."""
+    ident = store.get_acc_identity(pid)
+    connected = (bool(ident.get("connected")) if ident
+                 else store.get_credentials(pid) is not None)
+    out: dict[str, Any] = {"connected": connected}
+    if details:
+        out["accountName"] = (ident or {}).get("name")
+        out["accountEmail"] = (ident or {}).get("email") or None
+    return out
+
+
+def _latest(*values: str | None) -> str | None:
+    present = [v for v in values if v]
+    return max(present, key=datetime.fromisoformat) if present else None
+
+
+def _landing(settings: Settings, pid: str, acc: str) -> str:
+    """Where the OAuth callback sends the browser: the project's setup page."""
+    return f"{settings.frontend_url}/?" + urlencode({"project": pid, "page": "setup",
+                                                     "acc": acc})
+
+
 # ====================================================================== routes
 
 def _add_routes(app: FastAPI) -> None:
@@ -867,18 +942,58 @@ def _add_routes(app: FastAPI) -> None:
     @app.get("/api/projects/{pid}")
     def project_detail(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
         store = request.app.state.store
-        ident = store.get_acc_identity(ctx.pid)
-        connected = (bool(ident.get("connected")) if ident
-                     else store.get_credentials(ctx.pid) is not None)
-        connection: dict[str, Any] = {"connected": connected}
-        if allowed(ctx.access, "manage_members"):
-            connection["accountName"] = (ident or {}).get("name")
-            connection["accountEmail"] = (ident or {}).get("email") or None
+        connection = _connection_json(store, ctx.pid,
+                                      details=allowed(ctx.access, "manage_members"))
+        sync = store.sync_health(ctx.pid)
+        if sync.get("lastError") and not _sees_errors(ctx.access):
+            sync["lastError"] = "sync_failed"
         return {**_project_json(ctx.runtime.project), "role": ctx.access.role,
                 "permissions": permissions(ctx.access), "connection": connection,
-                "sync": store.sync_health(ctx.pid)}
+                "sync": sync}
+
+    @app.post("/api/projects", status_code=201)
+    def create_project(request: Request, body: CreateProjectBody,
+                       user: User = Depends(require_admin)):  # create_project: Admin only
+        store = request.app.state.store
+        pid = body.id.strip()
+        try:
+            name = check_project_name(body.name)
+            if store.get_project(pid) is not None:
+                return _error("project_exists")
+            project = store.create_project(pid, name, "acc", user.upn)
+        except ValueError as e:
+            if "already exists" in str(e):
+                return _error("project_exists")
+            return _bad_request(str(e))
+        return _project_json(project)
+
+    @app.patch("/api/projects/{pid}")
+    def patch_project(request: Request, body: PatchProjectBody,
+                      ctx: ProjectCtx = Depends(project_access("manage_project"))):
+        changes = {k: v for k, v in (("name", body.name), ("status", body.status))
+                   if v is not None}
+        try:
+            if "name" in changes:
+                changes["name"] = check_project_name(changes["name"])
+            project = request.app.state.store.update_project(ctx.pid, changes, ctx.user.upn)
+        except ValueError as e:
+            return _bad_request(str(e))
+        return _project_json(project)
 
     # ------------------------------------------------------------ ACC connection
+
+    @app.get("/api/projects/{pid}/connection")
+    def connection_detail(request: Request,
+                          ctx: ProjectCtx = Depends(project_access("manage_members"))):
+        store = request.app.state.store
+        ident = store.get_acc_identity(ctx.pid) or {}
+        health = store.sync_health(ctx.pid)
+        return {**_connection_json(store, ctx.pid, details=True),
+                "connectedAt": ident.get("connected_at"),
+                "connectedBy": ident.get("connected_by"),
+                "lastSyncAt": _latest(health.get("lastIncrementalSuccessAt"),
+                                      health.get("lastFullSuccessAt")),
+                "lastError": health.get("lastError")}
 
     @app.post("/api/projects/{pid}/connection/connect")
     def connect(request: Request, ctx: ProjectCtx = Depends(project_access("connect"))):
@@ -915,13 +1030,18 @@ def _add_routes(app: FastAPI) -> None:
         # one made for the legacy 'global' connection) is invalid
         project = (st.store.get_project(project_id)
                    if project_id and project_id != LEGACY_CONNECTION_ID else None)
-        if project is None:
+        # re-checked now: the initiating admin must still be an admin, the project not archived
+        if (project is None or project["status"] == "archived"
+                or not _still_admin(st.settings, admin_upn)):
             return _html_error("This ACC sign-in link is invalid or has expired. "
                                "Start again from the app.")
-        front = st.settings.frontend_url
+
+        def land(acc: str) -> RedirectResponse:
+            return RedirectResponse(_landing(st.settings, project_id, acc), status_code=302)
+
         if error or not code:
             logger.info("ACC connect not completed: %s", error or "no code")
-            resp = RedirectResponse(f"{front}/?acc=denied", status_code=302)
+            resp = land("denied")
         else:
             rt = st.registry.get(project_id)
             has_platform = bool((project.get("connector_settings") or {}).get("project_id"))
@@ -933,15 +1053,87 @@ def _add_routes(app: FastAPI) -> None:
                     rt.client.connect_with_code(code, by=admin_upn)
             except (AccError, AccAuthExpired) as e:
                 logger.error("ACC connect failed: %s", e)
-                resp = RedirectResponse(f"{front}/?acc=error", status_code=302)
+                resp = land("error")
             else:
                 after = (st.store.get_acc_identity(project_id) or {}).get("user_id")
                 if has_platform and after and after != before:
                     logger.info("ACC identity changed; starting a full sync")
                     rt.sync.start_soon("full")
-                resp = RedirectResponse(f"{front}/?acc=connected", status_code=302)
+                resp = land("connected")
         resp.delete_cookie(NONCE_COOKIE, path="/callback")
         return resp
+
+    # ------------------------------------------------------------ platform project
+
+    def _platform_call(fn: Callable[[], Any]) -> Any:
+        """ACC 403 on hubs/projects/identify means the firm's ACC account has not added the
+        app's integration -> IntegrationRequired (409 `integration_required`)."""
+        try:
+            return fn()
+        except AccError as e:
+            if e.status == 403:
+                raise IntegrationRequired() from None
+            raise
+
+    @app.get("/api/projects/{pid}/platform/hubs")
+    def platform_hubs(ctx: ProjectCtx = Depends(project_access("connect"))):
+        hubs = _platform_call(ctx.runtime.client.list_hubs)
+        if not hubs:  # ACC answers an empty list when no hub has provisioned the app
+            raise IntegrationRequired()
+        return {"hubs": hubs}
+
+    @app.get("/api/projects/{pid}/platform/hubs/{hub_id}/projects")
+    def platform_projects(hub_id: str, ctx: ProjectCtx = Depends(project_access("connect"))):
+        return {"projects": _platform_call(lambda: ctx.runtime.client.list_projects(hub_id))}
+
+    @app.put("/api/projects/{pid}/platform-project")
+    def set_platform_project(request: Request, body: PlatformProjectBody,
+                             ctx: ProjectCtx = Depends(project_access("connect"))):
+        st = request.app.state
+        try:
+            st.store.set_platform_project(ctx.pid, body.hubId, body.projectId, body.name,
+                                          body.region, ctx.user.upn)
+        except ValueError as e:
+            if str(e) == PLATFORM_PROJECT_LOCKED:
+                return _error(PLATFORM_PROJECT_LOCKED)
+            return _bad_request(str(e))
+        st.registry.invalidate(ctx.pid)  # a client for the new platform project
+        rt = st.registry.get(ctx.pid)
+        if st.store.get_credentials(ctx.pid) is not None:
+            # prove the account against the chosen project (not connected: the callback does)
+            # IntegrationRequired keeps the settings; the account stays unidentified until it works
+            who = _platform_call(rt.client.identify)
+            st.store.set_connection_user(ctx.pid, who["user_id"], who["name"],
+                                         who.get("email") or "", ctx.user.upn)
+        return {**_project_json(rt.project),
+                "connection": _connection_json(st.store, ctx.pid, details=True)}
+
+    # ------------------------------------------------------------ members / audit
+
+    @app.get("/api/projects/{pid}/members")
+    def list_members(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
+        return {"members": request.app.state.store.list_members(ctx.pid)}
+
+    @app.post("/api/projects/{pid}/members")
+    def add_member(request: Request, body: MemberBody,
+                   ctx: ProjectCtx = Depends(project_access("manage_members"))):
+        try:
+            return request.app.state.store.upsert_member(ctx.pid, body.email, body.role,
+                                                         ctx.user.upn)
+        except ValueError as e:
+            return _bad_request(str(e))
+
+    @app.delete("/api/projects/{pid}/members/{email}")
+    def remove_member(request: Request, email: str,
+                      ctx: ProjectCtx = Depends(project_access("manage_members"))):
+        if not request.app.state.store.remove_member(ctx.pid, email, ctx.user.upn):
+            raise NotFound()
+        return {"removed": True}
+
+    @app.get("/api/projects/{pid}/audit")
+    def audit(request: Request, limit: int = Query(100, ge=1, le=500),
+              ctx: ProjectCtx = Depends(project_access("manage_members"))):
+        return {"entries": request.app.state.store.list_audit(ctx.pid, limit)}
 
     # ------------------------------------------------------------ views
 

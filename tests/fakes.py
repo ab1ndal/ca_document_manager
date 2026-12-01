@@ -35,6 +35,7 @@ from backend.store import (
     clean_people,
     is_candidate,
     is_platform_config_key,
+    check_email,
     check_new_project,
     check_platform_project,
     check_project_changes,
@@ -400,9 +401,7 @@ class InMemoryStore:
 
     def upsert_member(self, project_id, email, role, by) -> dict:
         check_role(role)
-        key = (email or "").strip().lower()
-        if not key:
-            raise ValueError("email is required")
+        key = check_email(email)
         with self._lock:
             self._need_project(project_id)
             m = self._members.get((project_id, key))

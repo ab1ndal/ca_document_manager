@@ -972,6 +972,16 @@ def test_upsert_member_add_then_role_change_audited(store):
         store.upsert_member("ucsf-1", "a@nyase.com", "admin", "x@nyase.com")
 
 
+@pytest.mark.parametrize("bad", ["", "  ", "no-at-sign", "a@b", "a b@nyase.com", "@nyase.com",
+                                 "a@@nyase.com", "x" * 250 + "@nyase.com"])
+def test_upsert_member_rejects_bad_email(store, bad):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    with pytest.raises(ValueError) as e:
+        store.upsert_member("ucsf-1", bad, "staff", "x@nyase.com")
+    assert "email" in str(e.value)
+    assert store.list_members("ucsf-1") == []
+
+
 def test_member_role_matches_alias_and_links_oid(store):
     store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
     store.upsert_member("ucsf-1", "A.B@nyase.com", "pm", "x@nyase.com")

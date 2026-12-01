@@ -50,7 +50,11 @@ def test_get_caches_runtime():
     assert calls[0][2:] == ("p1", "acc-1")
     assert a.project["id"] == "p1" and a.views.project_id == "p1"
     reg.invalidate("p1")
-    assert reg.get("p1") is not a
+    b = reg.get("p1")
+    assert b is not a and len(calls) == 2  # rebuilt with a new client
+    assert b.sync is a.sync  # still one coordinator per project
+    assert reg.get("p1") is b
+    reg.invalidate("nope")  # unknown: no-op
 
 
 @pytest.fixture

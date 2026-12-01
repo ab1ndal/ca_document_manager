@@ -33,6 +33,7 @@ from backend.store import (
     Credentials,
     Decision,
     StoredRfi,
+    check_email,
     check_new_project,
     check_platform_project,
     check_project_changes,
@@ -467,9 +468,7 @@ class PostgresStore:
 
     def upsert_member(self, project_id, email, role, by) -> dict:
         check_role(role)
-        key = (email or "").strip().lower()
-        if not key:
-            raise ValueError("email is required")
+        key = check_email(email)
         cols = "user_key, entra_oid, display_name, role, added_at, added_by"
         with self._tx() as conn:
             self._need_project(conn, project_id)

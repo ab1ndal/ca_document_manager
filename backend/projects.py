@@ -44,6 +44,7 @@ class ProjectRegistry:
         self.client_factory = client_factory or AccClient
         self._lock = threading.Lock()
         self._runtimes: dict[str, ProjectRuntime] = {}
+        self._stale: set[str] = set()  # invalidated: rebuild on the next get()
 
     def get(self, project_id: str) -> ProjectRuntime:
         project = self.store.get_project(project_id)
@@ -53,13 +54,15 @@ class ProjectRegistry:
             raise NotFound(f"project {project_id!r} not found")
         with self._lock:
             cur = self._runtimes.get(project_id)
-            if cur is not None and cur.project.get("updated_at") == project.get("updated_at"):
+            if (cur is not None and project_id not in self._stale
+                    and cur.project.get("updated_at") == project.get("updated_at")):
                 # retry a swap deferred because a job was running
                 if cur.sync.client is not cur.client:
                     cur.sync.replace_client_if_idle(cur.client)
                 return cur
             rt = self._build(project, cur)
             self._runtimes[project_id] = rt
+            self._stale.discard(project_id)
             return rt
 
     def _build(self, project: dict, old: ProjectRuntime | None) -> ProjectRuntime:
@@ -79,8 +82,11 @@ class ProjectRegistry:
         return ProjectRuntime(project, client, views, sync)
 
     def invalidate(self, project_id: str) -> None:
+        """Rebuild the project's runtime (new client from the stored row) on the next `get`,
+        keeping its one sync coordinator."""
         with self._lock:
-            self._runtimes.pop(project_id, None)
+            if project_id in self._runtimes:
+                self._stale.add(project_id)
 
     def syncable(self) -> list[ProjectRuntime]:
         out = []

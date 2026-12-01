@@ -38,7 +38,8 @@ SETTINGS = Settings(
     app_env="dev", bind_host="127.0.0.1", aps_client_id="cid", aps_client_secret="secret",
     aps_redirect_uri="http://localhost:8000/callback",
     frontend_origins=(FRONT,), pg_host="pg.invalid", pg_db="cadocmgr_none", pg_user="nobody",
-    entra_tenant_id="tenant", entra_api_audience="aud-guid", auth_mode="entra")
+    entra_tenant_id="tenant", entra_api_audience="aud-guid", auth_mode="entra",
+    firm_admins=frozenset({"admin@nya.com", "boss@nya.com"}))
 
 USER = User("oid-user", "user@nya.com", "Ursula", False, frozenset({"user@nya.com"}))  # staff
 PM = User("oid-pm", "pm@nya.com", "Pam", False, frozenset({"pm@nya.com"}))
@@ -74,6 +75,20 @@ class FakeClient(FakeAcc):
         self.download = (b"%PDF-1.7 sheet", "Sheet A-101.pdf")
         self.download_error: Exception | None = None
         self.download_urns: list[str] = []
+        self.hubs = [{"id": "b.hub-1", "name": "NYA Hub", "region": "US"}]
+        self.hub_projects = {"b.hub-1": [{"id": "plat-b", "name": "Project B"},
+                                         {"id": "plat-c", "name": "Project C"}]}
+        self.platform_error: Exception | None = None
+
+    def list_hubs(self) -> list[dict]:
+        if self.platform_error is not None:
+            raise self.platform_error
+        return [dict(h) for h in self.hubs]
+
+    def list_projects(self, hub_id: str) -> list[dict]:
+        if self.platform_error is not None:
+            raise self.platform_error
+        return [dict(p) for p in self.hub_projects.get(hub_id, [])]
 
     def authorize_url(self, state: str) -> str:
         return f"https://developer.api.autodesk.com/authentication/v2/authorize?state={state}"
@@ -91,6 +106,11 @@ class FakeClient(FakeAcc):
         if self.download_error is not None:
             raise self.download_error
         return self.download
+
+
+def landing(acc: str, pid: str = P) -> str:
+    """Where the OAuth callback sends the browser: the project's setup page."""
+    return f"{FRONT}/?project={pid}&page=setup&acc={acc}"
 
 
 def setup_project(store, *, connect=True):
@@ -169,12 +189,25 @@ PROTECTED = [
     ("GET", f"{BASE}/config/increments", None),
     ("POST", f"{BASE}/config/increments", {"configs": {"INC 1": {"searchTerm": "x"}}}),
     ("POST", f"{BASE}/download-zip", {"storageUrn": "urn:x", "customIdentifier": "05887"}),
+    ("POST", "/api/projects", {"id": "new-1", "name": "New"}),
+    ("PATCH", BASE, {"name": "Renamed"}),
+    ("GET", f"{BASE}/connection", None),
+    ("GET", f"{BASE}/platform/hubs", None),
+    ("GET", f"{BASE}/platform/hubs/b.hub-1/projects", None),
+    ("PUT", f"{BASE}/platform-project",
+     {"hubId": "b.hub-1", "projectId": "plat-b", "name": "Project B", "region": "US"}),
+    ("GET", f"{BASE}/members", None),
+    ("POST", f"{BASE}/members", {"email": "new@nya.com", "role": "staff"}),
+    ("DELETE", f"{BASE}/members/user%40nya.com", None),
+    ("GET", f"{BASE}/audit", None),
 ]
 PUBLIC = {"/api/acc/connect/start", "/callback", "/api/health"}
 
 
 def _template(path: str) -> str:
-    return path.replace(BASE, "/api/projects/{pid}").replace("INC%203", "{view}")
+    return (path.replace(BASE, "/api/projects/{pid}").replace("INC%203", "{view}")
+            .replace("hubs/b.hub-1/", "hubs/{hub_id}/")
+            .replace("members/user%40nya.com", "members/{email}"))
 
 
 def test_requires_bearer_except_oauth_routes(env):
@@ -194,6 +227,8 @@ def test_requires_bearer_except_oauth_routes(env):
     assert env.acc.calls == [] and env.acc.download_urns == []
     assert env.store.get_config(P, "increments") is None
     assert env.store.get_acc_identity(P)["connected"] is True
+    assert env.store.get_project("new-1") is None
+    assert len(env.store.list_members(P)) == 2
 
     # the bearer-less routes are guarded by state/nonce/cookie instead, never 401
     assert env.http.get("/api/acc/connect/start", follow_redirects=False).status_code == 400
@@ -332,6 +367,8 @@ def test_non_member_403(env):
         r = env.http.request(method, path, json=body, headers=OUTSIDER_AUTH)
         assert r.status_code == 403 and r.json() == {"error": "forbidden"}, (method, path)
     assert env.acc.calls == [] and env.acc.download_urns == []
+    assert env.store.get_project(P)["name"] == "Test project"
+    assert len(env.store.list_members(P)) == 2
 
 
 def test_staff_can_decide(env):
@@ -482,7 +519,7 @@ def test_callback_requires_state_and_matching_cookie_no_side_effects(env):
 
     state, nonce = env.store.create_oauth_state(P, "oid-admin", "admin@nya.com")
     r = cb(f"code=good&state={state}", nonce)
-    assert r.status_code == 302 and r.headers["location"] == f"{FRONT}/?acc=connected"
+    assert r.status_code == 302 and r.headers["location"] == landing("connected")
     assert env.acc.connect_codes == ["good"]
     assert env.store.get_acc_identity(P)["connected_by"] == "admin@nya.com"  # from the state
     assert "acc_oauth_nonce=" in r.headers.get("set-cookie", "")  # cookie cleared
@@ -503,26 +540,55 @@ def test_callback_rejects_state_without_a_project(env):
     assert env.store.get_acc_identity(P) == ident0
 
 
-def test_callback_connects_the_state_project_only(env):
+def _callback_for(env, pid, upn="admin@nya.com", code="c"):
+    state, nonce = env.store.create_oauth_state(pid, "oid-admin", upn)
+    return env.http.get(f"/callback?code={code}&state={state}",
+                        headers={"Cookie": f"acc_oauth_nonce={nonce}"}, follow_redirects=False)
+
+
+def test_callback_connects_project_from_state_only(env):
     other = _second_project(env.store, "other-1")
     state, nonce = env.store.create_oauth_state(other, "oid-admin", "admin@nya.com")
     pending = env.store.create_oauth_state(P, "oid-admin", "admin@nya.com")
+    ident_p, creds_p = env.store.get_acc_identity(P), env.store.get_credentials(P)
     r = env.http.get(f"/callback?code=c2&state={state}",
                      headers={"Cookie": f"acc_oauth_nonce={nonce}"}, follow_redirects=False)
-    assert r.status_code == 302 and r.headers["location"].endswith("acc=connected")
+    assert r.status_code == 302 and r.headers["location"] == landing("connected", other)
     assert env.clients[other].connect_codes == ["c2"] and env.acc.connect_codes == []
     # no platform project yet: tokens stored, nobody identified, no sync
     assert env.store.get_credentials(other) is not None
     assert env.store.get_acc_identity(other) is None
-    assert env.store.get_acc_identity(P)["user_id"] == fx.NYA_USER_ID
-    assert env.store.consume_oauth_state(*pending) is not None  # P's pending state survives
+    # B (P) untouched, and its pending state is still valid
+    assert env.store.get_acc_identity(P) == ident_p
+    assert env.store.get_credentials(P) == creds_p
+    assert env.store.consume_oauth_state(*pending) is not None
+
+
+def test_callback_audit_by_is_state_upn(env):
+    """`by` is the upn stored with the state (the browser's callback carries no bearer)."""
+    r = _callback_for(env, P, upn="boss@nya.com")
+    assert r.status_code == 302 and r.headers["location"] == landing("connected")
+    log = [(a["action"], a["by"]) for a in env.store.list_audit(P)[:2]]
+    assert log == [("connection_user_set", "boss@nya.com"), ("connected", "boss@nya.com")]
+    assert env.store.get_acc_identity(P)["connected_by"] == "boss@nya.com"
+
+
+def test_callback_rejects_former_admin_or_archived_project(env):
+    ident0, creds0 = env.store.get_acc_identity(P), env.store.get_credentials(P)
+    r = _callback_for(env, P, upn="former@nya.com")  # no longer a firm admin
+    assert r.status_code == 400 and "text/html" in r.headers["content-type"]
+    env.store.update_project(P, {"status": "archived"}, "admin@nya.com")
+    r = _callback_for(env, P)
+    assert r.status_code == 400 and "text/html" in r.headers["content-type"]
+    assert env.acc.connect_codes == []
+    assert env.store.get_acc_identity(P) == ident0 and env.store.get_credentials(P) == creds0
 
 
 def test_callback_error_param_redirects(env):
     state, nonce = env.store.create_oauth_state(P, "oid-admin", "admin@nya.com")
     r = env.http.get(f"/callback?error=access_denied&state={state}",
                      headers={"Cookie": f"acc_oauth_nonce={nonce}"}, follow_redirects=False)
-    assert r.status_code == 302 and r.headers["location"] == f"{FRONT}/?acc=denied"
+    assert r.status_code == 302 and r.headers["location"] == landing("denied")
     assert env.acc.connect_codes == []
 
     # a connect failure is a redirect too (the browser is mid-navigation), nothing stored
@@ -530,7 +596,7 @@ def test_callback_error_param_redirects(env):
     env.acc.connect_with_code = lambda code, **kw: (_ for _ in ()).throw(AccError(400, "bad"))
     r = env.http.get(f"/callback?code=x&state={state}",
                      headers={"Cookie": f"acc_oauth_nonce={nonce}"}, follow_redirects=False)
-    assert r.status_code == 302 and r.headers["location"] == f"{FRONT}/?acc=error"
+    assert r.status_code == 302 and r.headers["location"] == landing("error")
 
 
 def test_callback_identity_change_triggers_full_sync(env, clock):
@@ -569,7 +635,7 @@ def test_callback_identify_failure_keeps_prior_identity(env):
     assert before["user_id"] == fx.NYA_USER_ID
     _failing_identify(env)
     r = _callback(env)
-    assert r.status_code == 302 and r.headers["location"] == f"{FRONT}/?acc=error"
+    assert r.status_code == 302 and r.headers["location"] == landing("error")
     after = env.store.get_acc_identity(P)
     assert (after["user_id"], after["name"]) == (before["user_id"], before["name"])
     assert env.coord.last_job is None  # no full sync
@@ -580,9 +646,242 @@ def test_callback_identify_failure_without_prior_identity(clock):
     assert env.store.get_acc_identity(P) is None
     _failing_identify(env)
     r = _callback(env)
-    assert r.status_code == 302 and r.headers["location"] == f"{FRONT}/?acc=error"
+    assert r.status_code == 302 and r.headers["location"] == landing("error")
     assert env.store.get_acc_identity(P) is None
     assert env.coord.last_job is None
+
+
+# ====================================================================== project setup
+
+PLATFORM = {"hubId": "b.hub-1", "projectId": "b.plat-b", "name": "Project B", "region": "US"}
+
+
+def _fresh(env, pid="new-1", *, connect=True):
+    """A new project in setup: connected (tokens, nobody identified yet), no platform project."""
+    env.store.create_project(pid, "New", "acc", "admin@nya.com")
+    if connect:
+        env.store.replace_connection(pid, "at", "rt", 3600, None, "", by="admin@nya.com")
+    return pid
+
+
+def test_admin_creates_project(env):
+    r = env.http.post("/api/projects", headers=ADMIN_AUTH, json={"id": "new-1", "name": " New "})
+    assert r.status_code == 201
+    body = r.json()
+    assert (body["id"], body["name"], body["status"]) == ("new-1", "New", "setup")
+    assert body["connector"] == "acc" and body["platformProject"] is None
+    entry = env.store.list_audit("new-1")[0]
+    assert (entry["action"], entry["by"]) == ("project_created", "admin@nya.com")
+    for bad in ({"id": "Bad Id", "name": "X"}, {"id": "a", "name": "X"},
+                {"id": "ok-2", "name": "  "}):
+        r = env.http.post("/api/projects", headers=ADMIN_AUTH, json=bad)
+        assert r.status_code == 400 and r.json()["error"] == "bad_request", bad
+        assert r.json()["detail"]
+    assert env.store.get_project("ok-2") is None
+    r = env.http.post("/api/projects", headers=ADMIN_AUTH, json={"id": "new-1", "name": "Y"})
+    assert r.status_code == 409 and r.json() == {"error": "project_exists"}
+
+    r = env.http.patch("/api/projects/new-1", headers=ADMIN_AUTH,
+                       json={"name": "Renamed", "status": "active"})
+    assert r.status_code == 200
+    assert (r.json()["name"], r.json()["status"]) == ("Renamed", "active")
+    entry = env.store.list_audit("new-1")[0]
+    assert (entry["action"], entry["by"]) == ("project_updated", "admin@nya.com")
+    for bad in ({"status": "weird"}, {}, {"name": " "}):
+        r = env.http.patch("/api/projects/new-1", headers=ADMIN_AUTH, json=bad)
+        assert r.status_code == 400 and r.json()["detail"], bad
+    assert env.store.get_project("new-1")["name"] == "Renamed"
+
+
+def test_non_admin_cannot_create_project(env):
+    for headers in (AUTH, PM_AUTH, PRINCIPAL_AUTH, OUTSIDER_AUTH):
+        r = env.http.post("/api/projects", headers=headers, json={"id": "new-1", "name": "N"})
+        assert r.status_code == 403 and r.json() == {"error": "forbidden"}
+        r = env.http.patch(BASE, headers=headers, json={"name": "X", "status": "archived"})
+        assert r.status_code == 403
+    assert env.store.get_project("new-1") is None
+    assert env.store.get_project(P)["name"] == "Test project"
+    assert env.store.get_project(P)["status"] == "active"
+
+
+def test_connection_detail_hidden_from_staff(env, clock):
+    for headers in (AUTH, PRINCIPAL_AUTH, OUTSIDER_AUTH):
+        assert env.http.get(f"{BASE}/connection", headers=headers).status_code == 403
+    for headers in (PM_AUTH, ADMIN_AUTH):
+        r = env.http.get(f"{BASE}/connection", headers=headers)
+        assert r.status_code == 200
+        assert r.json() == {"connected": True, "accountName": "NYA", "accountEmail": None,
+                            "connectedAt": clock().isoformat(), "connectedBy": "system",
+                            "lastSyncAt": None, "lastError": None}
+    env.store.start_sync(P, "incremental")
+    env.store.finish_sync(P, "incremental", "ok", {}, [], None, None)
+    clock.advance(minutes=1)
+    raw = "ACC error 500: https://developer.api.autodesk.com/x"
+    env.store.start_sync(P, "full")
+    env.store.finish_sync(P, "full", "error", {}, [], raw, None)
+    conn = env.http.get(f"{BASE}/connection", headers=PM_AUTH).json()
+    assert conn["lastError"] == raw
+    assert conn["lastSyncAt"] == (clock() - timedelta(minutes=1)).isoformat()
+    # project detail: raw sync error text only for manage_members / connect
+    assert env.http.get(BASE, headers=AUTH).json()["sync"]["lastError"] == "sync_failed"
+    assert env.http.get(BASE, headers=PRINCIPAL_AUTH).json()["sync"]["lastError"] == "sync_failed"
+    assert env.http.get(BASE, headers=PM_AUTH).json()["sync"]["lastError"] == raw
+    assert env.http.get(BASE, headers=ADMIN_AUTH).json()["sync"]["lastError"] == raw
+
+
+def test_hubs_integration_required_on_403_or_empty(env):
+    pid = _fresh(env)
+    base = f"/api/projects/{pid}"
+    client = env.app.state.registry.get(pid).client
+    r = env.http.get(f"{base}/platform/hubs", headers=ADMIN_AUTH)
+    assert r.status_code == 200
+    assert r.json() == {"hubs": [{"id": "b.hub-1", "name": "NYA Hub", "region": "US"}]}
+    r = env.http.get(f"{base}/platform/hubs/b.hub-1/projects", headers=ADMIN_AUTH)
+    assert r.status_code == 200
+    assert [p["name"] for p in r.json()["projects"]] == ["Project B", "Project C"]
+
+    client.hubs = []
+    r = env.http.get(f"{base}/platform/hubs", headers=ADMIN_AUTH)
+    assert r.status_code == 409 and r.json() == {"error": "integration_required"}
+    client.hubs = [{"id": "b.hub-1", "name": "NYA Hub", "region": "US"}]
+    client.platform_error = AccError(403, "not provisioned")
+    for path in ("platform/hubs", "platform/hubs/b.hub-1/projects"):
+        r = env.http.get(f"{base}/{path}", headers=ADMIN_AUTH)
+        assert r.status_code == 409 and r.json() == {"error": "integration_required"}, path
+    client.platform_error = AccError(500, "boom")
+    assert env.http.get(f"{base}/platform/hubs", headers=ADMIN_AUTH).status_code == 502
+    # admin only (connect)
+    for headers in (AUTH, PM_AUTH, PRINCIPAL_AUTH):
+        assert env.http.get(f"{BASE}/platform/hubs", headers=headers).status_code == 403
+        assert env.http.put(f"{BASE}/platform-project", headers=headers,
+                            json=PLATFORM).status_code == 403
+
+
+def test_platform_project_set_identifies_connection(env):
+    pid = _fresh(env)
+    r = env.http.put(f"/api/projects/{pid}/platform-project", headers=ADMIN_AUTH, json=PLATFORM)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["platformProject"] == {"name": "Project B"}
+    assert body["connection"]["connected"] is True
+    assert body["connection"]["accountName"] == "NYA"
+    assert "plat-b" not in r.text and "hub-1" not in r.text  # no raw ids
+    assert env.store.get_project(pid)["connector_settings"] == {
+        "hub_id": "b.hub-1", "project_id": "plat-b", "name": "Project B", "region": "US"}
+    assert env.store.get_acc_identity(pid)["user_id"] == fx.NYA_USER_ID
+    rt = env.app.state.registry.get(pid)
+    assert rt.project["connector_settings"]["project_id"] == "plat-b"  # runtime rebuilt
+    assert [x.project["id"] for x in env.app.state.registry.syncable()].count(pid) == 1
+    log = [(a["action"], a["by"]) for a in env.store.list_audit(pid)[:2]]
+    assert log == [("connection_user_set", "admin@nya.com"),
+                   ("platform_project_set", "admin@nya.com")]
+    for bad in ({**PLATFORM, "name": ""}, {**PLATFORM, "region": " "},
+                {**PLATFORM, "projectId": "b."}, {**PLATFORM, "hubId": ""}):
+        r = env.http.put(f"/api/projects/{pid}/platform-project", headers=ADMIN_AUTH, json=bad)
+        assert r.status_code == 400 and r.json()["detail"], bad
+
+
+def test_platform_project_identify_403_keeps_settings(env):
+    pid = _fresh(env)
+    client = env.app.state.registry.get(pid).client
+
+    def forbidden():
+        raise AccError(403, "not provisioned")
+    client.identify = forbidden
+    r = env.http.put(f"/api/projects/{pid}/platform-project", headers=ADMIN_AUTH, json=PLATFORM)
+    assert r.status_code == 409 and r.json() == {"error": "integration_required"}
+    assert env.store.get_project(pid)["connector_settings"]["project_id"] == "plat-b"
+    assert env.store.get_acc_identity(pid) is None  # not identified, not syncable
+    # not connected yet: saved, identified later by the callback
+    other = _fresh(env, "new-2", connect=False)
+    r = env.http.put(f"/api/projects/{other}/platform-project", headers=ADMIN_AUTH,
+                     json=PLATFORM)
+    assert r.status_code == 200 and r.json()["connection"]["connected"] is False
+
+
+def test_platform_project_locked_after_rfis_or_sync_state(env):
+    # P has stored RFIs: a different platform project is refused, the same one is renamed
+    r = env.http.put(f"{BASE}/platform-project", headers=ADMIN_AUTH, json=PLATFORM)
+    assert r.status_code == 409 and r.json() == {"error": "platform_project_locked"}
+    assert env.store.get_project(P)["connector_settings"] == {"project_id": P}
+    r = env.http.put(f"{BASE}/platform-project", headers=ADMIN_AUTH,
+                     json={**PLATFORM, "projectId": f"b.{P}", "name": "Same project"})
+    assert r.status_code == 200 and r.json()["platformProject"] == {"name": "Same project"}
+    # a new project: free until its first sync_state row
+    pid = _fresh(env)
+    url = f"/api/projects/{pid}/platform-project"
+    assert env.http.put(url, headers=ADMIN_AUTH, json=PLATFORM).status_code == 200
+    env.store.start_sync(pid, "incremental")
+    r = env.http.put(url, headers=ADMIN_AUTH, json={**PLATFORM, "projectId": "plat-c"})
+    assert r.status_code == 409 and r.json() == {"error": "platform_project_locked"}
+    assert env.store.get_project(pid)["connector_settings"]["project_id"] == "plat-b"
+
+
+def test_platform_project_change_clears_lookups_when_unlocked(env):
+    pid = _fresh(env)
+    url = f"/api/projects/{pid}/platform-project"
+    assert env.http.put(url, headers=ADMIN_AUTH, json=PLATFORM).status_code == 200
+    env.store.set_config(pid, "rfi_types", fx.RFI_TYPES)
+    env.store.set_locations(pid, {"loc-1": "Level 1"})
+    env.store.merge_people(pid, {fx.OTHER_USER_ID: "Other"}, "export")
+    env.store.set_config(pid, "increments", {"INC 1": {"searchTerm": "x"}})
+    r = env.http.put(url, headers=ADMIN_AUTH,
+                     json={**PLATFORM, "projectId": "plat-c", "name": "Project C"})
+    assert r.status_code == 200 and r.json()["platformProject"] == {"name": "Project C"}
+    assert env.store.get_config(pid, "rfi_types") is None
+    assert env.store.get_locations(pid) == {} and env.store.get_people(pid) == {}
+    assert env.store.get_config(pid, "increments") == {"INC 1": {"searchTerm": "x"}}
+    assert env.store.get_config(P, "rfi_types") == fx.RFI_TYPES  # other project untouched
+    audit = env.http.get(f"/api/projects/{pid}/audit", headers=ADMIN_AUTH)
+    assert audit.status_code == 200 and "plat-c" not in audit.text
+
+
+def test_staff_cannot_add_member(env):
+    for headers in (AUTH, PRINCIPAL_AUTH):
+        r = env.http.post(f"{BASE}/members", headers=headers,
+                          json={"email": "new@nya.com", "role": "staff"})
+        assert r.status_code == 403
+        assert env.http.delete(f"{BASE}/members/pm%40nya.com", headers=headers).status_code == 403
+        assert env.http.get(f"{BASE}/audit", headers=headers).status_code == 403
+    assert {m["email"] for m in env.store.list_members(P)} == {USER.upn, PM.upn}
+    r = env.http.get(f"{BASE}/members", headers=AUTH)  # who is on the project: view
+    assert r.status_code == 200
+    assert {m["email"]: m["role"] for m in r.json()["members"]} == {USER.upn: "staff",
+                                                                    PM.upn: "pm"}
+    assert all(set(m) == {"email", "name", "role", "status", "addedAt", "addedBy"}
+               for m in r.json()["members"])
+
+
+def test_pm_adds_member_audited(env):
+    r = env.http.post(f"{BASE}/members", headers=PM_AUTH,
+                      json={"email": " New.Person@NYA.com ", "role": "staff"})
+    assert r.status_code == 200
+    m = r.json()
+    assert set(m) == {"email", "name", "role", "status", "addedAt", "addedBy"}
+    assert (m["email"], m["role"], m["status"], m["addedBy"]) == (
+        "new.person@nya.com", "staff", "Invited", "pm@nya.com")
+    r = env.http.post(f"{BASE}/members", headers=PM_AUTH,
+                      json={"email": "new.person@nya.com", "role": "pm"})
+    assert r.status_code == 200 and r.json()["role"] == "pm"
+    for bad in ({"email": "not-an-email", "role": "staff"}, {"email": "", "role": "staff"},
+                {"email": "a@nya.com", "role": "admin"}, {"email": "a b@nya.com", "role": "pm"}):
+        r = env.http.post(f"{BASE}/members", headers=PM_AUTH, json=bad)
+        assert r.status_code == 400 and r.json()["error"] == "bad_request", bad
+        assert r.json()["detail"]
+    r = env.http.delete(f"{BASE}/members/new.person%40nya.com", headers=PM_AUTH)
+    assert r.status_code == 200 and r.json() == {"removed": True}
+    r = env.http.delete(f"{BASE}/members/new.person%40nya.com", headers=PM_AUTH)
+    assert r.status_code == 404
+    r = env.http.get(f"{BASE}/audit", headers=PM_AUTH)
+    assert r.status_code == 200
+    entries = r.json()["entries"]
+    assert [(e["action"], e["by"]) for e in entries[:3]] == [
+        ("member_removed", "pm@nya.com"), ("role_changed", "pm@nya.com"),
+        ("member_added", "pm@nya.com")]
+    assert entries[2]["detail"] == {"email": "new.person@nya.com", "role": "staff"}
+    assert all(set(e) == {"at", "by", "action", "detail"} for e in entries)
+    assert len(env.http.get(f"{BASE}/audit?limit=1", headers=PM_AUTH).json()["entries"]) == 1
+    assert env.http.get(f"{BASE}/audit?limit=0", headers=PM_AUTH).status_code == 422
 
 
 # ====================================================================== views

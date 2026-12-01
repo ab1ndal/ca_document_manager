@@ -92,6 +92,20 @@ def normalize_emails(emails) -> list[str]:
     return sorted({e.strip().lower() for e in emails or () if e and e.strip()})
 
 
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s.]+$")
+MAX_EMAIL_LENGTH = 254
+
+
+def check_email(email) -> str:
+    """The member key: a trimmed, lowercased email address; anything else -> ValueError."""
+    key = str(email or "").strip().lower()
+    if not key:
+        raise ValueError("email is required")
+    if len(key) > MAX_EMAIL_LENGTH or not _EMAIL_RE.match(key):
+        raise ValueError(f"invalid email address {key[:80]!r}")
+    return key
+
+
 def check_role(role: str) -> None:
     if role not in PROJECT_ROLES:
         raise ValueError(f"invalid project role {role!r}")
