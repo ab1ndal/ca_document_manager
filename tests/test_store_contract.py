@@ -951,6 +951,30 @@ def test_clear_connection_user(store, clock):
     assert store.get_acc_identity("ucsf-1")["user_id"] == OTHER
 
 
+def test_changed_platform_pick_clears_identity_atomically(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.replace_connection("ucsf-1", "at", "rt", 3600, ME, "NYA", email="n@acc.com",
+                             by="x@nyase.com")
+    store.set_platform_project("ucsf-1", HUB, PLAT_A, "Project A", "US", "y@nyase.com")
+    assert store.get_acc_identity("ucsf-1") is None  # cleared by the pick, before any identify
+    store.set_connection_user("ucsf-1", ME, "NYA", "n@acc.com", "y@nyase.com")
+    gen = store.get_acc_identity("ucsf-1")
+    # the same pick (also with "b.") keeps the identity and audits no clear
+    store.set_platform_project("ucsf-1", HUB, f"b.{PLAT_A}", "Project A2", "US",
+                               "y@nyase.com")
+    assert store.get_acc_identity("ucsf-1") == gen
+    assert store.list_audit("ucsf-1")[0]["action"] == "platform_project_set"
+    assert store.get_credentials("ucsf-1").access_token == "at"  # tokens kept throughout
+    # a changed pick: clear audited right after platform_project_set
+    store.set_platform_project("ucsf-1", HUB, PLAT_B, "Project B", "US", "y@nyase.com")
+    assert store.get_acc_identity("ucsf-1") is None
+    log = [(a["action"], a["by"]) for a in store.list_audit("ucsf-1")[:2]]
+    assert log == [("connection_user_cleared", "y@nyase.com"),
+                   ("platform_project_set", "y@nyase.com")]
+    # nobody identified: a changed pick audits no clear
+    store.set_platform_project("ucsf-1", HUB, PLAT_A, "Project A", "US", "y@nyase.com")
+    assert store.list_audit("ucsf-1")[0]["action"] == "platform_project_set"
+
 def _set_raw_settings(store, pid, settings):
     if hasattr(store, "_pool"):
         from psycopg.types.json import Jsonb

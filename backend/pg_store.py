@@ -257,13 +257,16 @@ class PostgresStore:
 
     def clear_connection_user(self, project_id, by) -> bool:
         with self._tx() as conn:
-            row = conn.execute(
-                "UPDATE acc_identity SET user_id = NULL, name = NULL, email = '',"
-                "  version = version + 1 WHERE id = %s AND user_id IS NOT NULL"
-                " RETURNING version", (project_id,)).fetchone()
-            if row is None:
-                return False
-            self._audit(conn, project_id, by, "connection_user_cleared", {})
+            return self._clear_connection_user(conn, project_id, by)
+
+    def _clear_connection_user(self, conn, project_id, by) -> bool:
+        row = conn.execute(
+            "UPDATE acc_identity SET user_id = NULL, name = NULL, email = '',"
+            "  version = version + 1 WHERE id = %s AND user_id IS NOT NULL"
+            " RETURNING version", (project_id,)).fetchone()
+        if row is None:
+            return False
+        self._audit(conn, project_id, by, "connection_user_cleared", {})
         return True
 
     # ------------------------------------------------------------ oauth state
@@ -469,6 +472,10 @@ class PostgresStore:
             self._audit(conn, project_id, by, "platform_project_set",
                         {"name": settings["name"], "region": settings["region"],
                          "changed": changed})
+            if changed:
+                # the identity was proven against the previous pick: not syncable until
+                # identified against this one (same tx, so no sync sees the stale identity)
+                self._clear_connection_user(conn, project_id, by)
         return _project(out)
 
     def list_members(self, project_id) -> list[dict]:

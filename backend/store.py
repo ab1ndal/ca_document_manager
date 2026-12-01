@@ -407,7 +407,11 @@ class Store(Protocol):
         sync lock is held) -> ValueError("platform_project_locked"), nothing changed; else the
         project's platform lookups are cleared (`app_config` keys `rfi_types*`/`locations*`,
         `people`, `attachment_crawl`, `rfi_derived`, `attribute_labels`). The same id only
-        updates the hub/name/region. Audit `platform_project_set` (no raw ids). Returns the
+        updates the hub/name/region. Audit `platform_project_set` (no raw ids). A changed id
+        also clears the identified platform user in the same transaction (as
+        `clear_connection_user`; its `connection_user_cleared` audit follows
+        `platform_project_set`, only when someone was identified), so a pick is never syncable
+        until identified against it; the same id leaves the identity untouched. Returns the
         project; unknown project -> KeyError."""
         ...
 

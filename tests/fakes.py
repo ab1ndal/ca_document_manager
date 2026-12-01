@@ -218,14 +218,17 @@ class InMemoryStore:
 
     def clear_connection_user(self, project_id, by) -> bool:
         with self._lock:
-            c = self._conns.get(project_id)
-            ident = c["identity"] if c else None
-            if ident is None or ident["user_id"] is None:
-                return False
-            ident.update(user_id=None, name="", email="")
-            c["generation"] += 1
-            self._audit_add(project_id, by, "connection_user_cleared", {})
-            return True
+            return self._clear_connection_user(project_id, by)
+
+    def _clear_connection_user(self, project_id, by) -> bool:  # caller holds _lock
+        c = self._conns.get(project_id)
+        ident = c["identity"] if c else None
+        if ident is None or ident["user_id"] is None:
+            return False
+        ident.update(user_id=None, name="", email="")
+        c["generation"] += 1
+        self._audit_add(project_id, by, "connection_user_cleared", {})
+        return True
 
     def _identity_user(self, connection_id) -> str | None:
         c = self._conns.get(connection_id)
@@ -399,6 +402,8 @@ class InMemoryStore:
             self._audit_add(project_id, by, "platform_project_set",
                             {"name": settings["name"], "region": settings["region"],
                              "changed": changed})
+            if changed:
+                self._clear_connection_user(project_id, by)
             return copy.deepcopy(p)
 
     @staticmethod
