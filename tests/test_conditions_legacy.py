@@ -13,6 +13,7 @@ from backend import classify
 from backend import conditions_legacy as L
 from backend.catalog import build_catalog
 from backend.conditions import ConditionContext
+from backend.conditions import history
 from backend.conditions.engine import CompiledBase, compile_base
 from backend.conditions.model import MAX_DEPTH, _depth, leaves, parse, validate
 from backend.conditions.tags import TagSet
@@ -70,22 +71,40 @@ def rfi(type_id=None, dropdown=None, title="Boundary Vertical Bars", question=No
     return data
 
 
+GRID_TYPES = [None, fx.TYPE_DEFAULT, TYPE_PLAIN, TYPE_MISSPELLED, *TYPE_BY_INC.values()]
+GRID_DROPDOWNS = [None, *INCS]
+GRID_TITLES = ["Boundary Vertical Bars",
+               *(f"INC {m} - Seq 34 - North Penthouse" for m in INCS),
+               *(f"NC{m} - ALL - MC13x31.8 Increase" for m in INCS),
+               *(f"INC {a}/{b} - Shared Embed Plates" for a, b in itertools.combinations(INCS, 2))]
+GRID_QUESTIONS = [None, *(f"Coordinate with INC{m} slab edge." for m in INCS)]
+# A clean and a misspelled tag in one title: in one list ("INC 3 / NC4": one misspelled
+# finding {3, 4}) and as two tags ("INC 3 - NC4": clean {3} and misspelled {4}).
+MIXED_TITLES = [*(f"INC {a} / NC{b} - Mixed Tags" for a, b in itertools.permutations(INCS, 2)),
+                *(f"INC {a} - NC{b} - Mixed Tags" for a, b in itertools.permutations(INCS, 2))]
+# Each increment in two pairs (neighbours, and 1 with 6).
+MULTI_QUESTIONS = [f"Affects INC {a} and INC {b}." for a, b in itertools.combinations(INCS, 2)
+                   if b - a in (1, 5)]
+
+
 def _grid() -> list[dict]:
-    types = [None, fx.TYPE_DEFAULT, TYPE_PLAIN, TYPE_MISSPELLED, *TYPE_BY_INC.values()]
-    dropdowns = [None, *INCS]
-    titles = ["Boundary Vertical Bars",
-              *(f"INC {m} - Seq 34 - North Penthouse" for m in INCS),
-              *(f"NC{m} - ALL - MC13x31.8 Increase" for m in INCS),
-              *(f"INC {a}/{b} - Shared Embed Plates" for a, b in itertools.combinations(INCS, 2))]
-    questions = [None, *(f"Coordinate with INC{m} slab edge." for m in INCS)]
-    return [rfi(t, d, ti, q) for t, d, ti, q in itertools.product(types, dropdowns, titles,
-                                                                  questions)]
+    return [rfi(t, d, ti, q) for t, d, ti, q in itertools.product(
+        GRID_TYPES, GRID_DROPDOWNS, GRID_TITLES, GRID_QUESTIONS)]
+
+
+def _hard_grid() -> list[dict]:
+    """Mixed clean/misspelled titles, and questions naming several increments (types with no
+    tag already covered by `_grid` are left out to keep the run short)."""
+    types = [None, *TYPE_BY_INC.values()]
+    return [rfi(t, d, ti, q) for t, d, ti, q in itertools.chain(
+        itertools.product(types, GRID_DROPDOWNS, MIXED_TITLES, [None, *GRID_QUESTIONS[1::2]]),
+        itertools.product(types, GRID_DROPDOWNS, GRID_TITLES, MULTI_QUESTIONS))]
 
 
 # --------------------------------------------------------------------------- equivalence
 
 def test_equivalence_legacy_classify_vs_engine():
-    rows = fx.real_rfis() + _grid()
+    rows = fx.real_rfis() + _grid() + _hard_grid()
     mismatches = []
     for data in rows:
         for n in INCS:
@@ -225,7 +244,7 @@ def test_legacy_tag_set_scope_and_received():
         {"field": "assignedTo", "op": "in", "values": [{"ref": "connection"}]}]}}
     assert validate(scope, CTX, require_leaf=True) == []
     received = L.legacy_received()
-    assert received == {
+    assert received == history.DEFAULT_RECEIVED == {
         "v": 1, "kind": "rfi", "when": "first_true_in_history",
         "condition": {"all": [{"field": "assignedTo", "op": "in",
                                "values": [{"ref": "connection"}]}]},
@@ -245,6 +264,13 @@ def test_legacy_tag_set_scope_and_received():
 ])
 def test_view_query_roundtrip(term, n, want):
     assert L.legacy_view_query(term, n) == want
+
+
+def test_view_query_refuses_a_term_it_cannot_write(monkeypatch):
+    # The saved search parses to one term; neither "door" nor '"door"' reads back as it.
+    monkeypatch.setattr(L, "parse_query", lambda q: ["door"] if q == "saved" else [])
+    with pytest.raises(ValueError, match="door"):
+        L.legacy_view_query("saved", 3)
 
 
 @pytest.mark.parametrize("term", [

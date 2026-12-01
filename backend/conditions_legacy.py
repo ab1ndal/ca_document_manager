@@ -8,9 +8,11 @@ config mirror written for rollback.
 """
 from __future__ import annotations
 
+import copy
 import re
 
 from backend import classify
+from backend.conditions import history
 from backend.fields import increment_options, parse_query, strip_increment_terms
 from backend.store import OPEN_STATUSES
 
@@ -44,11 +46,7 @@ def legacy_scope() -> dict:
 
 def legacy_received() -> dict:
     """Spec §3: first time the RFI was assigned to the connected account."""
-    # TODO(wave D merge): return copy.deepcopy(history.DEFAULT_RECEIVED)
-    return {"v": 1, "kind": "rfi", "when": "first_true_in_history",
-            "condition": {"all": [{"field": "assignedTo", "op": "in",
-                                   "values": [{"ref": "connection"}]}]},
-            "fallback": ["openedAt", "createdAt"]}
+    return copy.deepcopy(history.DEFAULT_RECEIVED)
 
 
 # ---------------------------------------------------------------- base filters
@@ -87,10 +85,11 @@ def legacy_base_filter(n: int) -> dict:
 def _encode_term(term: str) -> str:
     """A term written so `parse_query` reads it back as itself: quoted when it holds a
     standalone OR or would lose surrounding quotes, as-is when quoting would break it
-    (inner quoted phrases, an unterminated quote)."""
-    if parse_query(term) == [term]:
-        return term
-    return f'"{term}"'
+    (inner quoted phrases, an unterminated quote). A term neither form keeps is refused."""
+    for written in (term, f'"{term}"'):
+        if parse_query(written) == [term]:
+            return written
+    raise ValueError(f"search term {term!r} can't be written back as one term")
 
 
 def legacy_view_query(search_term: str | None, n: int) -> str:
