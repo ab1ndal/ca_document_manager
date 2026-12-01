@@ -50,6 +50,10 @@
     in Task 3 (accessors) + the schema (Task 13); catalog currently marks them `complex`.
 11. Only UCSF exists today; a second project is coming soon (Task 22: new projects start in
     conditions mode — keep it on the critical path).
+12. **Risk is low (user, 2026-12-01):** v2 is not yet the team's main log, so NO shadow wait:
+    switch UCSF as soon as `prove --axis conditions` is identical on scope + buckets (Task 23
+    shrinks to a single prove; Task 24 follows directly). Keep: prove, Postgres suite, backups,
+    deploy-hold on frontend auto-switch.
 Defaults taken (not asked): Q6 `received-check` runs DB-only and `--live`; Q9 `/config/increments`
 returns 410 in conditions mode and INC-view edits are written back for rollback (as planned).
 

@@ -100,8 +100,8 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
       Decided: separate `view_decisions` table now, ported into `review_decisions` at cleanup;
       Increment moves block the switch (fix data first); search box narrows the saved search;
       personal + shared views. Task 0 baseline taken (`backups/snapshot-conditions-baseline.json`); wave A: Tasks 1 (model), 2 (tag parser), 15 (frontend libs) merged; 7 (migration 9) merged and rehearsed on a restored copy of production (applied in 4s; UCSF in_scope 66 = today's rule 66, 0 differences; backup `backups/cadocmgr-pre-migration9-20261201.dump`); suite 1241 passed; pushed (95c72da), deploying. Wave B building: 3 (field accessors incl. Discipline/Category filters), 8 (views + view decisions store), 16 (condition editor + Try-it components, not mounted yet). Hold points: UCSF seed only
-      after waves A–F deployed; switch only after prove identical + 3 days shadow, 0 mismatches.
-      Decided too: gate = buckets identical + 1 day shadow; mode switch CLI-only; cleanup after
+      after waves A–F deployed; switch once prove is identical.
+      Decided too: gate = buckets identical (no shadow wait: v2 not the main log yet); mode switch CLI-only; cleanup after
       v1 retirement; keep tag-parser fix; Discipline/Category filterable now.
 - [~] Piece 4 — highlight rules (replaces flags.json): plan
       `docs/superpowers/plans/2026-12-01-highlight-rules.md` (12 tasks; wave A = Tasks 1–4 can
@@ -109,8 +109,8 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
       (table/export look) needs your OK; Task 10 editor merges only after UCSF switches to rules.
       Tasks 3 (flags.json converter; refuses + lists unmatched labels) and 4 (editor view-model)
       merged. Next for Piece 4: Task 1 (migration 10 + store) after Piece 3 wave B.
-      Decided: unmatched labels shown to you to decide; new look ships with the editor; 1 day
-      shadow; new projects start on rules; migration 10; Piece 3 builds the Try-it hook.
+      Decided: unmatched labels shown to you to decide; new look ships with the editor; no
+      shadow wait; new projects start on rules; migration 10; Piece 3 builds the Try-it hook.
 
 ## Goal 3 — Submittals (after goals 1 and 2)
 - [ ] Not started

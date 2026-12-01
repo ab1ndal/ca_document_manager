@@ -43,7 +43,7 @@
   drop the label). Never drop silently.
 - New highlight look (table marker + chips, export column) ships TOGETHER with the editor, not
   early: Tasks 2/5 display changes stay unmerged/hidden until Task 10.
-- Shadow: 1 day with 0 mismatches is enough (same reasoning as Piece 3).
+- Shadow: none needed - v2 is not the main log yet; switch once `prove --axis highlights` is identical.
 - Only UCSF exists; new projects start on `rules`. Cleanup (Task 12) after v1 retirement.
 
 ## Prerequisite: piece 3 interfaces this plan assumes (reconcile before Wave B)
