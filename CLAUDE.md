@@ -47,6 +47,7 @@ Run from the repo root (all take the project id; `--project` is required unless 
 - `python -m backend.sync --project <id> --mode incremental|full [--every SECONDS]` — manual sync. Like the server it takes the project's sync lock and re-checks under it that the project is still syncable and its platform project is the one the client was built for (otherwise `skipped`, nothing written; `--every` then rebuilds the client).
 - `python -m backend.snapshot_cli take --project <id> --out backups/<file>.json` / `compare <a> <b>` (exit 1 if different) — per-view snapshot for before/after proofs; reads the DB only.
 - `python -m backend.tokens_cli genkey` / `reseal [--dry-run]` — new `TOKEN_ENC_KEYS` key; re-encrypt every stored ACC token pair that is plaintext or under an older key with the current key (idempotent, row-locked, safe while the server runs; exit 1 if a row opens with none of the keys, 2 if no key is set).
+- `python -m backend.catalog_cli seed-legacy --project <id> [--dry-run] [--out <file>]` / `discover --project <id>` — field catalog: `seed-legacy` writes `fieldList.json` names as manual names and learned export labels as import names, then rescans stored RFIs (idempotent; writes the catalog JSON to `--out`, default `backups/catalog-seed-<id>.json`; `--dry-run` writes nothing); `discover` only rescans. DB only; unknown project exit 2.
 - `python -m backend.projects_cli register-existing --name "<name>" [--seed-people <file>] [--by <upn>] [--dry-run]` / `unregister-existing` — registers the pre-projects project in place using `ACC_PROJECT_ID` (no data rewritten; exit 2 if refused).
 
 ## Architecture
@@ -63,7 +64,7 @@ Run from the repo root (all take the project id; `--project` is required unless 
 - **`acc/client.py`** — `AccClient` for one project: OAuth code exchange, `identify()` (the account proven against the platform project), RFI search/detail/types/activities, locations, folders, hubs/projects, zip download; retries, a shared concurrency cap, one serialized token refresh per 401.
 - **`sync.py`** — `run_sync`: incremental (updatedAt window + candidate reconcile) or full sync into Postgres, fenced by the sync lock and the connection generation; plus people/location/attachment/activity lookups. Also the sync CLI.
 - **`views.py`** — `ViewService`: increment views (INC 1-6) built from the store only, with the shared Accept/Reject decisions; **`classify.py`** (increment classifier), **`flags.py`** (row flags from `userInput/flags.json`), **`fields.py`** (field list, custom-attribute flattening), **`lookups.py`** / **`activity.py`** (people and location names), **`rfi_columns.py`** (indexed columns of a stored RFI).
-- **`import_acc_export.py`** (learn custom-attribute labels from an ACC RFI export), **`inc3_log.py`** (INC 3 log export rows), **`projects_cli.py`**, **`snapshot_cli.py`** — see the CLIs above.
+- **`import_acc_export.py`** (learn custom-attribute labels from an ACC RFI export), **`inc3_log.py`** (INC 3 log export rows), **`projects_cli.py`**, **`snapshot_cli.py`**, **`catalog_cli.py`** — see the CLIs above.
 - **`userInput/fieldList.json`** — `groups`: the selectable RFI fields (key, label, type, category); `custom_groups`: known custom-attribute ids -> labels. **`userInput/flags.json`** — row flag rules.
 
 ### Frontend (`frontend/src/`)
