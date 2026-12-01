@@ -1084,6 +1084,34 @@ def test_list_rfis_live_only(store):
     assert store.list_rfis("other-project") == []
 
 
+def test_rfi_data_version_moves_only_on_row_writes(store, clock):
+    v0 = store.get_rfi_data_version(P)
+    r1, r2 = fx.make_rfi(), fx.make_rfi()
+    clock.advance(seconds=1)
+    store.upsert_detail_rows(P, [r1, r2])
+    v1 = store.get_rfi_data_version(P)
+    assert v1 != v0
+    clock.advance(seconds=1)
+    assert store.upsert_detail_rows(P, [r1, r2]) == 0  # unchanged data: nothing written
+    assert store.upsert_search_rows(P, [{"id": r1["id"], "title": r1["title"]}]) == 0
+    assert store.get_rfi_data_version(P) == v1
+    clock.advance(seconds=1)
+    store.upsert_detail_rows(P, [{**r1, "title": "changed"}])
+    v2 = store.get_rfi_data_version(P)
+    assert v2 != v1
+    clock.advance(seconds=1)
+    store.mark_deleted(P, {r2["id"]})
+    v3 = store.get_rfi_data_version(P)
+    assert v3 != v2
+    clock.advance(seconds=1)
+    store.mark_deleted(P, {r2["id"]})  # already deleted: no write
+    assert store.get_rfi_data_version(P) == v3
+    clock.advance(seconds=1)
+    store.upsert_detail_rows(P, [r2])  # comes back
+    assert store.get_rfi_data_version(P) != v3
+    assert store.get_rfi_data_version("other-project") == store.get_rfi_data_version("none")
+
+
 def test_rfi_folder_urns_per_project_live_only(store):
     a = fx.make_rfi(virtualFolderUrn="urn:folder:a")
     gone = fx.make_rfi(virtualFolderUrn="urn:folder:gone")

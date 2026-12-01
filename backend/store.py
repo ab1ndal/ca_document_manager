@@ -1131,6 +1131,12 @@ class Store(Protocol):
         """Data of every non-deleted RFI (importer joins; not for request paths)."""
         ...
 
+    def get_rfi_data_version(self, project_id: str) -> str:
+        """An opaque version of the project's RFI rows (one cheap aggregate read): it changes
+        when a row is inserted, its data changes, it is deleted or comes back (each such write
+        stamps `row_updated_at`), and stays the same when a sync wrote nothing."""
+        ...
+
     def rfi_folder_urns(self, project_id: str) -> set[str]:
         """`virtualFolderUrn` of every non-deleted RFI of the project (download allow-list)."""
         ...

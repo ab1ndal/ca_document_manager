@@ -45,7 +45,7 @@ from backend.fields import (
     strip_increment_terms,
 )
 from backend.rfi_columns import extract_columns, parse_ts
-from backend.store import (STALE_INCREMENTAL_SECONDS, SYNC_KINDS, Decision, StoredRfi,
+from backend.store import (STALE_INCREMENTAL_SECONDS, Decision, StoredRfi,
                            ViewDecision, fold_name, is_candidate)
 
 log = logging.getLogger(__name__)
@@ -298,7 +298,7 @@ class ViewService:
         ctx = self._context()
         warnings = self._base_warnings(ctx)
 
-        rfis =(self.store.open_candidates(self.project_id, ctx["user_id"])
+        rfis = (self.store.open_candidates(self.project_id, ctx["user_id"])
                 if ctx["user_id"] else [])
         decisions = self.store.get_decisions(self.project_id, n)
         terms = strip_increment_terms(parse_query(q), n)
@@ -369,12 +369,10 @@ class ViewService:
     def _conditions_context(self, catalog: Catalog | None = None) -> ConditionContext:
         """The project's condition context. Its catalog (Discipline / Category as lists of the
         stored values) reads every stored RFI, so it is cached per data version: rebuilt only
-        when a sync started or finished since (the sync state times, as the refresh
-        coordinator reads them) or the project catalog changed."""
+        when RFI rows were actually written (`get_rfi_data_version`; a refresh sync that changed
+        nothing keeps it warm) or the project catalog changed."""
         catalog = catalog if catalog is not None else self._catalog()
-        version = tuple((st.get("last_started_at"), st.get("last_finished_at"))
-                        for st in (self.store.get_sync_state(self.project_id, k) or {}
-                                   for k in SYNC_KINDS))
+        version = self.store.get_rfi_data_version(self.project_id)
         hit = self._conditions_catalog
         if hit is not None and hit[0] == version and hit[1] == catalog:
             lists = hit[2]

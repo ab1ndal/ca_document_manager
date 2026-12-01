@@ -492,7 +492,7 @@ def test_effective_mode_override_else_project_column(store):
         svc(store, "bogus").effective_mode()
 
 
-def test_conditions_context_cached_per_data_version(store, monkeypatch):
+def test_conditions_context_cached_per_data_version(store, monkeypatch, clock):
     migrate(store)
     calls = []
     real = store.list_rfis
@@ -501,7 +501,23 @@ def test_conditions_context_cached_per_data_version(store, monkeypatch):
     s.get_view_rows("inc-3", ALICE)
     s.get_view_rows("inc-4", ALICE)
     assert len(calls) == 1
+    # a refresh sync that wrote nothing (same rows re-upserted) keeps the cache warm
+    clock.advance(minutes=1)
     store.start_sync(P, "incremental")
+    assert store.upsert_detail_rows(P, [fx.RFI_05891]) == 0
     store.finish_sync(P, "incremental", "ok", {}, [], None, None)
+    s.get_view_rows("inc-3", ALICE)
+    s.conditions_mode = "legacy"  # the same (per-project) service: its mirror reads it too
+    s.decide("INC 3", ID_05891, "accepted", None, legacy_sig(fx.RFI_05891), ALICE)
+    assert store.get_view_decisions(P, "inc-3")[ID_05891].decision == "accepted"
+    s.conditions_mode = "conditions"
+    assert len(calls) == 1
+    # a sync that writes a row invalidates it
+    clock.advance(minutes=1)
+    store.start_sync(P, "incremental")
+    store.upsert_detail_rows(P, [{**fx.RFI_05891, "title": fx.RFI_05891["title"] + " (rev)"}])
+    store.finish_sync(P, "incremental", "ok", {}, [], None, None)
+    s.get_view_rows("inc-3", ALICE)
+    assert len(calls) == 2
     s.get_view_rows("inc-3", ALICE)
     assert len(calls) == 2
