@@ -70,5 +70,4 @@ Known limits of piece 1:
     `frontend/preview.html`, `frontend/src/__preview.jsx` (untracked; the latter stale since Task 10); untracked
     `backend/test_assignment.py`, `backend/tests_assignment.py`, `frontend/src.zip` (user's —
     ask before deleting); other session's `../cadm-wt/task4` worktree.
-18. Archived test project `zz-setup-test` (created during Task 11's manual check) lives in cadocmgr;
-    there is no delete API, so remove it by hand in the DB at cutover.
+18. ~~Archived test project `zz-setup-test`~~ — deleted from cadocmgr 2026-12-01 (project, member, audit rows).
