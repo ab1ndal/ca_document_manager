@@ -53,7 +53,7 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
         `nya-cadocmgr-web` (proud-sea-07346c510.6.azurestaticapps.net)
   - [x] Postgres: MI role `nya-cadocmgr-api`; tables owned by NOLOGIN `cadocmgr_owner` (you + MI
         members, per-DB default role) so migrations from either side work
-  - [~] Postgres firewall rules `cadoc-out-*` for the web app's outbound IPs (running)
+  - [x] Postgres firewall rules `cadoc-out-1..21` for the web app's outbound IPs
   - [x] GitHub OIDC app `cadocmgr-github-deploy` (federated: environment `production`, which is
         limited to branch `v2`); repo variables set; Entra SPA redirect for the SWA added
   - [ ] First deploy (push `v2`) → health check → `reseal` → health alert
