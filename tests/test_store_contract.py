@@ -995,9 +995,10 @@ def test_activity_signatures_and_derived(store):
     store.set_attachment_names(P, {"r1": ["SSK-01.pdf", "a.pdf"], "r3": ["b.pdf"]})
     store.set_activity_results(P, {"r1": ("u1b", t1)})
     got = store.get_rfi_derived(P, ["r1", "r2", "r3", "nope"])
-    assert got["r1"] == {"receivedAt": t1, "attachmentNames": ["SSK-01.pdf", "a.pdf"]}
-    assert got["r2"] == {"receivedAt": None, "attachmentNames": []}
-    assert got["r3"] == {"receivedAt": None, "attachmentNames": ["b.pdf"]}
+    v2 = {"receivedAtV2": None, "receivedDefHash": None}
+    assert got["r1"] == {"receivedAt": t1, "attachmentNames": ["SSK-01.pdf", "a.pdf"], **v2}
+    assert got["r2"] == {"receivedAt": None, "attachmentNames": [], **v2}
+    assert got["r3"] == {"receivedAt": None, "attachmentNames": ["b.pdf"], **v2}
     assert "nope" not in got
     assert store.get_activity_signatures(P, ids=["r1", "r3"]) == {"r1": "u1b"}
     store.set_attachment_names(P, {"r1": []})
@@ -1526,7 +1527,8 @@ def test_set_platform_project_change_clears_lookups_when_unlocked(store, clock):
     assert store.project_row_counts("ucsf-1") == {
         "app_config": 1, "review_decisions": 0, "rfis": 0, "sync_state": 0, "user_visits": 0,
         "people": 0, "attachment_crawl": 0, "rfi_derived": 0, "attribute_labels": 0,
-        "catalog_fields": 0, "catalog_options": 0, "catalog_versions": 0}
+        "catalog_fields": 0, "catalog_options": 0, "catalog_versions": 0, "views": 0,
+        "view_decisions": 0}
 
 
 def test_set_platform_project_locked_while_sync_lock_held(store):
@@ -1639,7 +1641,7 @@ def test_register_existing_changes_no_data_rows(store, clock, rfi_factory):
     assert set(counts) == {"app_config", "review_decisions", "rfis", "sync_state",
                            "user_visits", "people", "attachment_crawl", "rfi_derived",
                            "attribute_labels", "catalog_fields", "catalog_options",
-                           "catalog_versions"}
+                           "catalog_versions", "views", "view_decisions"}
     assert counts["rfis"] == 2 and counts["review_decisions"] == 1
     assert counts["people"] == 3 and counts["sync_state"] == 1
     # candidates are still stamped with the (relabeled) connected user
@@ -2354,3 +2356,310 @@ def test_catalog_concurrent_updates_one_wins(store, clock):
         t.join()
     assert sorted(type(r).__name__ for r in results) == ["StaleCatalog", "int"]
     assert _version(store) == 2
+
+
+# ====================================================================== conditions (migration 9)
+
+CND = "cond-1"
+
+
+def test_migration_9_is_additive_and_backfills_in_scope():
+    """Migration 9 is appended after 8, only adds (the old container keeps running during the
+    deploy swap) and fills `rfis.in_scope` with today's rule in the migration itself."""
+    import re
+
+    from backend import db
+    from backend.store import PROJECT_DATA_TABLES
+
+    assert db.MIGRATIONS[-1] == (9, db._MIGRATION_CONDITIONS)
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 10))
+    sql = db._MIGRATION_CONDITIONS
+    assert db._BACKFILL_IN_SCOPE in sql
+    assert sql.index("ADD COLUMN in_scope") < sql.index(db._BACKFILL_IN_SCOPE)
+    for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER COLUMN", "ALTER TYPE"):
+        assert re.search(rf"\b{word}\b", sql, re.I) is None, word
+    assert "'open','openRev1','openRev2'" in db._BACKFILL_IN_SCOPE.replace(" ", "")
+    for table in ("views", "view_decisions"):
+        assert table in db.DATA_TABLES and table in PROJECT_DATA_TABLES
+
+
+def test_legacy_in_scope_is_todays_rule(rfi_factory):
+    from backend.store import legacy_in_scope
+
+    assert legacy_in_scope(rfi_factory(status="openRev2"), ME) is True
+    assert legacy_in_scope(rfi_factory(status="closed"), ME) is False
+    assert legacy_in_scope(rfi_factory(assignedTo=[{"id": OTHER}]), ME) is False
+    assert legacy_in_scope(rfi_factory(), None) is False
+
+
+def _set_in_scope_false(store, pid):
+    """Simulate migration 9's new column before its backfill: every row out of scope."""
+    if hasattr(store, "_pool"):
+        with store._pool.connection() as conn:
+            conn.execute("UPDATE rfis SET in_scope = false WHERE project_id = %s", (pid,))
+    else:
+        for (p, _), row in store._rfis.items():
+            if p == pid:
+                row.in_scope = False
+
+
+def _backfill_in_scope(store):
+    """Run migration 9's backfill (Postgres: the exact migration statement)."""
+    if hasattr(store, "_pool"):
+        from backend import db
+
+        with store._pool.connection() as conn:
+            conn.execute(db._BACKFILL_IN_SCOPE)
+    else:
+        store._backfill_in_scope()
+
+
+def test_upsert_in_scope_legacy_rule_default(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    mine = rfi_factory(status="openRev1")
+    closed = rfi_factory(status="closed")
+    theirs = rfi_factory(assignedTo=[{"id": OTHER}])
+    store.upsert_search_rows(P, [mine, closed])
+    store.upsert_detail_rows(P, [theirs])
+    assert store.scope_ids(P) == {mine["id"]}
+    store.upsert_search_rows(P, [{**mine, "status": "closed"}])
+    store.upsert_detail_rows(P, [{**theirs, "assignedTo": [{"id": ME}]}])
+    assert store.scope_ids(P) == {theirs["id"]}
+    store.upsert_search_rows("no-identity", [mine])  # no connected identity: nothing in scope
+    assert store.scope_ids("no-identity") == set()
+
+
+def test_upsert_in_scope_custom_predicate(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    x = rfi_factory(status="closed", title="X marks")
+    y = rfi_factory(status="open", title="Y")
+    scope = lambda data: data["title"].startswith("X")  # noqa: E731
+    store.upsert_search_rows(P, [x, y], scope=scope)
+    assert store.scope_ids(P) == {x["id"]}
+    assert store.get_rfi(P, x["id"]).became_candidate_at == t0
+    assert store.get_rfi(P, y["id"]).became_candidate_at is None
+    t1 = clock.advance(minutes=1)
+    store.upsert_detail_rows(P, [{**y, "title": "X now"}], scope=scope)
+    assert store.scope_ids(P) == {x["id"], y["id"]}
+    assert store.get_rfi(P, y["id"]).became_candidate_at == t1
+    # the predicate sees the merged row (search rows keep the stored fields)
+    store.upsert_search_rows(P, [{"id": y["id"], "status": "closed"}],
+                             scope=lambda d: d["title"] == "X now" and d["status"] == "closed")
+    assert y["id"] in store.scope_ids(P)
+
+
+def test_became_candidate_matches_legacy_rule(store, clock, rfi_factory):
+    """Same timestamps as the old SQL (status/assignee of the stored row)."""
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    new_in = rfi_factory(status="open")
+    out_in = rfi_factory(status="closed")
+    in_in = rfi_factory(status="open")
+    in_out_in = rfi_factory(status="open")
+    revived = rfi_factory(status="open")
+    store.upsert_search_rows(P, [new_in, out_in, in_in, in_out_in, revived])
+    assert store.get_rfi(P, new_in["id"]).became_candidate_at == t0
+    assert store.get_rfi(P, out_in["id"]).became_candidate_at is None
+    t1 = clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**out_in, "status": "openRev1"},
+                                 {**in_in, "title": "edited"},
+                                 {**in_out_in, "assignedTo": [{"id": OTHER}]}])
+    store.mark_deleted(P, {revived["id"]})
+    assert store.get_rfi(P, out_in["id"]).became_candidate_at == t1
+    assert store.get_rfi(P, in_in["id"]).became_candidate_at == t0
+    assert store.get_rfi(P, in_out_in["id"]).became_candidate_at == t0  # not cleared
+    t2 = clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**in_out_in, "assignedTo": [{"id": ME}]}, revived])
+    assert store.get_rfi(P, in_out_in["id"]).became_candidate_at == t2
+    assert store.get_rfi(P, revived["id"]).became_candidate_at == t2
+    assert store.scope_ids(P) == {new_in["id"], out_in["id"], in_in["id"], in_out_in["id"],
+                                  revived["id"]}
+
+
+def test_upsert_after_migration_keeps_became_candidate_at(store, clock, rfi_factory):
+    """Review Focus 1: the first sync after migration 9 must not mark every in-scope RFI new."""
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    a, b, out = rfi_factory(), rfi_factory(), rfi_factory(status="closed")
+    store.upsert_search_rows(P, [a, b, out])
+    # without the backfill, an edit of a row stored out of scope would stamp it "new"
+    _set_in_scope_false(store, P)
+    t1 = clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**a, "title": "edited"}])
+    assert store.get_rfi(P, a["id"]).became_candidate_at == t1
+    # the migration's backfill restores today's rule, so nothing joins on its next upsert
+    _set_in_scope_false(store, P)
+    _backfill_in_scope(store)
+    assert store.scope_ids(P) == {a["id"], b["id"]}
+    clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**a, "title": "edited"}, b])  # unchanged rows
+    store.upsert_search_rows(P, [{**b, "title": "edited too"}])  # changed, still in scope
+    store.upsert_detail_rows(P, [{**a, "title": "edited", "question": "q"}])
+    assert store.get_rfi(P, a["id"]).became_candidate_at == t1
+    assert store.get_rfi(P, b["id"]).became_candidate_at == t0
+    assert store.get_rfi(P, out["id"]).became_candidate_at is None
+
+
+def test_scope_rows_ids_without_detail(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    rows = [rfi_factory(id=i) for i in ("b", "a", "C", "d")]
+    store.upsert_search_rows(P, rows[:3] + [rfi_factory(id="x", status="closed")])
+    store.upsert_detail_rows(P, [rows[3]])
+    store.mark_deleted(P, {"b"})
+    assert store.scope_ids(P) == {"a", "C", "d"}
+    assert [r.data["id"] for r in store.scope_rows(P)] == ["C", "a", "d"]
+    assert store.scope_without_detail(P) == ["C", "a"]
+    assert store.scope_ids("other-project") == set()
+    assert store.scope_rows("other-project") == []
+
+
+def test_rescope_newly_in_gets_first_seen_and_sets_hash(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    a, b = rfi_factory(status="open"), rfi_factory(status="closed", title="X b")
+    gone = rfi_factory(status="closed", title="X gone")
+    store.upsert_search_rows(P, [a, b, gone])
+    store.mark_deleted(P, {gone["id"]})
+    assert store.get_project(P)["scope_hash"] is None
+    clock.advance(minutes=5)
+    changed = store.rescope(P, lambda d: d["title"].startswith("X"), "hash-1")
+    assert changed == 3  # a out, b in, gone in
+    assert store.scope_ids(P) == {b["id"]}
+    assert store.get_rfi(P, b["id"]).became_candidate_at == t0  # first_seen_at, not "new"
+    assert store.get_rfi(P, a["id"]).became_candidate_at == t0  # left scope: kept
+    assert store.get_project(P)["scope_hash"] == "hash-1"
+    assert store.get_project(P)["updated_at"] == t0  # not a project edit
+    assert store.rescope(P, lambda d: d["title"].startswith("X"), "hash-1") == 0
+    with pytest.raises(KeyError):
+        store.rescope("nope-1", lambda d: True, "h")
+
+
+def test_settings_doc_versioning_and_409(store):
+    from backend.errors import StaleSettings
+
+    store.create_project(CND, "Cond", "acc", "a@nyase.com")
+    assert store.get_settings_doc(CND, "received:rfi") == {"version": 0, "value": None}
+    assert store.put_settings_doc(CND, "received:rfi", {"v": 1}, 0, "a@nyase.com") == 1
+    assert store.get_settings_doc(CND, "received:rfi") == {"version": 1, "value": {"v": 1}}
+    with pytest.raises(StaleSettings) as e:
+        store.put_settings_doc(CND, "received:rfi", {"v": 2}, 0, "b@nyase.com")
+    assert (e.value.version, e.value.value) == (1, {"v": 1})
+    assert store.get_settings_doc(CND, "received:rfi") == {"version": 1, "value": {"v": 1}}
+    assert store.put_settings_doc(CND, "received:rfi", {"v": 2}, 1, "b@nyase.com") == 2
+    assert store.get_settings_doc(CND, "tag_sets:rfi") == {"version": 0, "value": None}
+    assert store.put_settings_doc(CND, "tag_sets:rfi", [{"id": "inc"}], 0, "a@nyase.com") == 1
+    assert store.get_settings_doc(CND, "received:rfi")["version"] == 2
+    with pytest.raises(StaleSettings) as e:
+        store.put_settings_doc(CND, "scope", {"v": 1}, 3, "a@nyase.com")
+    assert e.value.version == 0
+    with pytest.raises(ValueError):
+        store.get_settings_doc(CND, "increments")
+    with pytest.raises(ValueError):
+        store.put_settings_doc(CND, "increments", {}, 0, "a@nyase.com")
+    with pytest.raises(ValueError):
+        store.put_settings_doc(CND, "scope", None, 0, "a@nyase.com")
+    with pytest.raises(KeyError):
+        store.put_settings_doc("nope-1", "received:rfi", {}, 0, "a@nyase.com")
+    with pytest.raises(KeyError):
+        store.get_settings_doc("nope-1", "scope")
+    assert store.get_settings_doc("nope-1", "received:rfi") == {"version": 0, "value": None}
+
+
+def test_settings_doc_audit_rows(store):
+    from backend.errors import StaleSettings
+
+    store.create_project(CND, "Cond", "acc", "a@nyase.com")
+    legacy = store.get_project(CND)["scope"]
+    store.put_settings_doc(CND, "scope", {"v": 1, "kind": "rfi"}, 0, "a@nyase.com")
+    store.put_settings_doc(CND, "received:rfi", {"v": 1}, 0, "b@nyase.com")
+    store.put_settings_doc(CND, "tag_sets:rfi", [], 0, "c@nyase.com")
+    store.put_settings_doc(CND, "tag_sets:rfi", [{"id": "inc"}], 1, "c@nyase.com")
+    with pytest.raises(StaleSettings):
+        store.put_settings_doc(CND, "tag_sets:rfi", [], 1, "c@nyase.com")
+    got = [(a["action"], a["by"], a["detail"]) for a in store.list_audit(CND)][:4]
+    assert got == [
+        ("tag_sets_updated", "c@nyase.com", {"before": [], "after": [{"id": "inc"}]}),
+        ("tag_sets_updated", "c@nyase.com", {"before": None, "after": []}),
+        ("received_updated", "b@nyase.com", {"before": None, "after": {"v": 1}}),
+        ("scope_updated", "a@nyase.com", {"before": legacy, "after": {"v": 1, "kind": "rfi"}}),
+    ]
+
+
+def test_scope_doc_reads_legacy_projects_scope(store):
+    from backend.store import default_scope
+
+    store.create_project(CND, "Cond", "acc", "a@nyase.com")
+    assert store.get_settings_doc(CND, "scope") == {"version": 0, "value": default_scope()}
+    new = {"v": 1, "kind": "rfi", "root": {"all": []}}
+    assert store.put_settings_doc(CND, "scope", new, 0, "a@nyase.com") == 1
+    assert store.get_settings_doc(CND, "scope") == {"version": 1, "value": new}
+    p = store.get_project(CND)
+    assert (p["scope"], p["scope_version"]) == (new, 1)
+    assert store.get_config(CND, "scope") is None  # the project row, not app_config
+
+
+def test_conditions_mode_default_legacy_set_and_audit(store, clock, rfi_factory):
+    from backend.store import CONDITIONS_MODES
+
+    assert CONDITIONS_MODES == ("legacy", "shadow", "conditions")
+    p = store.create_project(CND, "Cond", "acc", "a@nyase.com")
+    assert (p["conditions_mode"], p["scope_version"], p["scope_hash"]) == ("legacy", 0, None)
+    assert store.list_projects()[0]["conditions_mode"] == "legacy"
+    got = store.set_conditions_mode(CND, "shadow", "admin@nyase.com")
+    assert got["conditions_mode"] == "shadow" == store.get_project(CND)["conditions_mode"]
+    (audit, *_) = store.list_audit(CND)
+    assert (audit["action"], audit["by"], audit["detail"]) == (
+        "conditions_mode_set", "admin@nyase.com", {"before": "legacy", "after": "shadow"})
+    n = len(store.list_audit(CND))
+    with pytest.raises(ValueError):
+        store.set_conditions_mode(CND, "auto", "admin@nyase.com")
+    assert store.get_project(CND)["conditions_mode"] == "shadow"
+    assert len(store.list_audit(CND)) == n
+    with pytest.raises(KeyError):
+        store.set_conditions_mode("nope-1", "legacy", "admin@nyase.com")
+    _legacy(store, clock, rfi_factory)  # a registered existing project starts legacy too
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    assert store.get_project(LEGACY)["conditions_mode"] == "legacy"
+
+
+def test_received_v2_and_backlog_order(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t1 = parse_ts("2026-01-02T03:04:05Z")
+
+    def rfi(i, updated, **kw):
+        return rfi_factory(id=i, updatedAt=f"2026-02-0{updated}T00:00:00Z", **kw)
+
+    store.upsert_search_rows(P, [rfi("a", 1), rfi("b", 3, status="closed"), rfi("c", 2),
+                                 rfi("d", 4), rfi("e", 5)])
+    entries = {i: [{"id": f"{i}-1"}] for i in "abce"}
+    store.set_activity_log(P, {i: ("sig", None, e) for i, e in entries.items()})
+    store.set_activity_results(P, {"d": ("sig", None)})  # no stored entries: not in the backlog
+    store.set_received_v2(P, {"e": (t1, "H")})
+    got = store.received_backlog(P, "H", 10)
+    assert list(got) == ["c", "a", "b"]  # in scope first, then newest ACC update
+    assert got["c"] == entries["c"]
+    assert list(store.received_backlog(P, "H", 2)) == ["c", "a"]
+    assert list(store.received_backlog(P, "H2", 10)) == ["e", "c", "a", "b"]
+    store.set_received_v2(P, {"a": (None, "H"), "c": (t1, "H")})
+    assert list(store.received_backlog(P, "H", 10)) == ["b"]
+    assert store.received_backlog("other-project", "H", 10) == {}
+    store.set_received_v2(P, {})
+
+
+def test_rfi_derived_new_keys(store):
+    t1 = parse_ts("2026-01-02T03:04:05Z")
+    t2 = parse_ts("2026-01-03T03:04:05Z")
+    store.set_activity_results(P, {"r1": ("u1", t1)})
+    assert store.get_rfi_derived(P, ["r1"])["r1"] == {
+        "receivedAt": t1, "attachmentNames": [], "receivedAtV2": None,
+        "receivedDefHash": None}
+    store.set_received_v2(P, {"r1": (t2, "H"), "r2": (None, "H")})
+    got = store.get_rfi_derived(P, ["r1", "r2"])
+    assert got["r1"] == {"receivedAt": t1, "attachmentNames": [], "receivedAtV2": t2,
+                         "receivedDefHash": "H"}
+    assert got["r2"] == {"receivedAt": None, "attachmentNames": [], "receivedAtV2": None,
+                         "receivedDefHash": "H"}
+    store.set_activity_results(P, {"r1": ("u1b", None)})  # legacy writes keep v2
+    assert store.get_rfi_derived(P, ["r1"])["r1"]["receivedAtV2"] == t2

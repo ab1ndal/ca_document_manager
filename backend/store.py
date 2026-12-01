@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, ContextManager, Iterable, Protocol, runtime_checkable
 
+from backend.rfi_columns import extract_columns
+
 OPEN_STATUSES = ("open", "openRev1", "openRev2")
 SYNC_KINDS = ("incremental", "full")
 DECISIONS = ("accepted", "rejected", None)
@@ -29,7 +31,8 @@ PROJECT_UPDATE_KEYS = ("name", "status", "scope")
 # them: registering an existing project never rewrites one of these rows.
 PROJECT_DATA_TABLES = ("app_config", "review_decisions", "rfis", "sync_state", "user_visits",
                        "people", "attachment_crawl", "rfi_derived", "attribute_labels",
-                       "catalog_fields", "catalog_options", "catalog_versions")
+                       "catalog_fields", "catalog_options", "catalog_versions", "views",
+                       "view_decisions")
 # The connection row (`acc_credentials`/`acc_identity`) of the single pre-projects install,
 # until `register_existing` relabels it to the project's id.
 LEGACY_CONNECTION_ID = "global"
@@ -37,6 +40,26 @@ LEGACY_CONNECTION_ID = "global"
 
 def default_scope() -> dict:
     return {"kind": "assigned_to_connection", "statuses": list(OPEN_STATUSES)}
+
+
+# Condition builder: which path serves a project's views (`projects.conditions_mode`), and
+# the versioned settings documents (`scope` lives on the project row, the others in
+# app_config as {"version", "value"}) with the audit action of each.
+CONDITIONS_MODES = ("legacy", "shadow", "conditions")
+SETTINGS_KEYS = ("scope", "received:rfi", "tag_sets:rfi")
+SETTINGS_AUDIT_ACTIONS = {"scope": "scope_updated", "received:rfi": "received_updated",
+                          "tag_sets:rfi": "tag_sets_updated"}
+ScopeFn = Callable[[dict], bool]
+
+
+def check_conditions_mode(mode) -> None:
+    if mode not in CONDITIONS_MODES:
+        raise ValueError(f"invalid conditions mode {mode!r}")
+
+
+def check_settings_key(key) -> None:
+    if key not in SETTINGS_KEYS:
+        raise ValueError(f"invalid settings key {key!r}")
 
 
 def check_new_project(project_id: str, connector: str) -> None:
@@ -172,6 +195,11 @@ def is_candidate(columns: dict, deleted: bool, user_id: str | None) -> bool:
         and columns.get("status") in OPEN_STATUSES
         and user_id in (columns.get("assigned_ids") or [])
     )
+
+
+def legacy_in_scope(data: dict, user_id: str | None) -> bool:
+    """Today's scope rule on a (merged) RFI: open and assigned to the connected ACC user."""
+    return is_candidate(extract_columns(data), False, user_id)
 
 
 @dataclass(frozen=True)
@@ -637,8 +665,66 @@ class Store(Protocol):
                       decided_by: str) -> Decision: ...
 
     # rfis
-    def upsert_search_rows(self, project_id: str, rows: Iterable[dict]) -> int: ...
-    def upsert_detail_rows(self, project_id: str, rows: Iterable[dict]) -> int: ...
+    # Upserts set `in_scope = scope(merged data)` (None: `legacy_in_scope` with the project's
+    # identity user, today's rule). `became_candidate_at`: an insert -> now when in scope; an
+    # update -> now only when newly in scope (the stored row was deleted or out of scope),
+    # else unchanged. Rows whose data did not change are not written.
+    def upsert_search_rows(self, project_id: str, rows: Iterable[dict], *,
+                           scope: ScopeFn | None = None) -> int: ...
+    def upsert_detail_rows(self, project_id: str, rows: Iterable[dict], *,
+                           scope: ScopeFn | None = None) -> int: ...
+    def scope_ids(self, project_id: str) -> set[str]:
+        """Ids of the live in-scope rows."""
+        ...
+
+    def scope_rows(self, project_id: str) -> list[StoredRfi]:
+        """Live in-scope rows, ordered by id (byte order)."""
+        ...
+
+    def scope_without_detail(self, project_id: str) -> list[str]:
+        """Ids of live in-scope rows never read in detail, ordered by id (byte order)."""
+        ...
+
+    def rescope(self, project_id: str, scope: ScopeFn, scope_hash: str) -> int:
+        """One transaction with the project row locked: recompute `in_scope` of every row
+        (deleted ones too); rows newly in scope get `became_candidate_at = first_seen_at` (a
+        scope edit never makes rows "new"); set `projects.scope_hash`. Returns the rows whose
+        `in_scope` changed. Unknown project -> KeyError."""
+        ...
+
+    # condition-builder project settings
+    def set_conditions_mode(self, project_id: str, mode: str, by: str) -> dict:
+        """Set `conditions_mode` (one of CONDITIONS_MODES, else ValueError, nothing written);
+        audit `conditions_mode_set {before, after}`. Returns the project; unknown -> KeyError."""
+        ...
+
+    def get_settings_doc(self, project_id: str, key: str) -> dict:
+        """`{"version": int, "value": Any | None}` of a SETTINGS_KEYS document (else
+        ValueError). `scope` is the project row's `scope`/`scope_version` (unknown project ->
+        KeyError); the others an app_config row (absent -> version 0, value None)."""
+        ...
+
+    def put_settings_doc(self, project_id: str, key: str, value: Any, expected_version: int,
+                         by: str) -> int:
+        """One transaction with the document's row locked: version != `expected_version` ->
+        StaleSettings(current version, current value), nothing written; else write `value`
+        with version + 1 and audit SETTINGS_AUDIT_ACTIONS[key] `{before, after}`. A `scope`
+        of None -> ValueError. Unknown project -> KeyError. Returns the new version."""
+        ...
+
+    # received-by v2 (beside the legacy `receivedAt`, which it never touches)
+    def set_received_v2(self, project_id: str,
+                        values: dict[str, tuple[datetime | None, str]]) -> None:
+        """Upsert rfi_id -> (received_at_v2, definition hash)."""
+        ...
+
+    def received_backlog(self, project_id: str, def_hash: str, limit: int
+                         ) -> dict[str, list[dict]]:
+        """rfi_id -> stored activity entries for at most `limit` RFIs with stored entries
+        whose definition hash is not `def_hash`: live in-scope first, then newest ACC
+        update, then id (byte order)."""
+        ...
+
     def open_without_detail(self, project_id: str) -> list[str]: ...
     def candidate_ids(self, project_id: str, user_id: str) -> set[str]: ...
     def open_candidates(self, project_id: str, user_id: str) -> list[StoredRfi]: ...
@@ -727,8 +813,9 @@ class Store(Protocol):
         ...
 
     def get_rfi_derived(self, project_id: str, ids: Iterable[str]) -> dict[str, dict]:
-        """rfi_id -> {"receivedAt": datetime|None, "attachmentNames": [str]} for `ids` that
-        have derived data."""
+        """rfi_id -> {"receivedAt": datetime|None, "attachmentNames": [str],
+        "receivedAtV2": datetime|None, "receivedDefHash": str|None} for `ids` that have
+        derived data."""
         ...
 
     # custom attribute labels learned from an ACC RFI export
@@ -804,7 +891,10 @@ class Store(Protocol):
         """New project in status `setup`. Bad id/connector or duplicate id -> ValueError."""
         ...
 
-    def get_project(self, project_id: str) -> dict | None: ...
+    def get_project(self, project_id: str) -> dict | None:
+        """The project row, incl. `scope_version`, `scope_hash` and `conditions_mode`."""
+        ...
+
     def list_projects(self) -> list[dict]:
         """Every project, by name."""
         ...

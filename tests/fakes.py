@@ -17,7 +17,7 @@ from typing import Any, Callable, Iterable
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from backend.errors import AccAuthExpired, AccError, Conflict, StaleCatalog
+from backend.errors import AccAuthExpired, AccError, Conflict, StaleCatalog, StaleSettings
 from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.rfi_columns import extract_columns, parse_ts
 from backend.secrets_box import SecretBox, TokenCryptoError, generate_key
@@ -33,12 +33,16 @@ from backend.store import (
     LEGACY_CONNECTION_ID,
     PLATFORM_PROJECT_LOCKED,
     PROJECT_DATA_TABLES,
+    SETTINGS_AUDIT_ACTIONS,
     UNSET,
     Credentials,
     Decision,
     StoredRfi,
+    check_conditions_mode,
+    check_settings_key,
     clean_people,
     is_candidate,
+    legacy_in_scope,
     is_platform_config_key,
     catalog_audit_detail,
     check_email,
@@ -93,6 +97,7 @@ class _Row:
     became_candidate_at: datetime | None
     has_detail: bool
     deleted_at: datetime | None
+    in_scope: bool = False
 
     def frozen(self) -> StoredRfi:
         return StoredRfi(
@@ -375,6 +380,8 @@ class InMemoryStore:
                 "catalog_fields": len(cat["fields"]) if cat else 0,
                 "catalog_options": len(cat["options"]) if cat else 0,
                 "catalog_versions": 1 if cat else 0,
+                "views": 0,  # no view rows are written yet
+                "view_decisions": 0,
             }
             assert tuple(counts) == PROJECT_DATA_TABLES
             return counts
@@ -452,7 +459,8 @@ class InMemoryStore:
                 "id": project_id, "name": name, "connector": connector,
                 "connector_settings": {}, "item_kinds": ["rfi"], "scope": default_scope(),
                 "status": "setup", "created_at": now, "created_by": by,
-                "updated_at": now, "updated_by": by}
+                "updated_at": now, "updated_by": by,
+                "scope_version": 0, "scope_hash": None, "conditions_mode": "legacy"}
             self._audit_add(project_id, by, "project_created",
                             {"name": name, "connector": connector})
             return copy.deepcopy(self._projects[project_id])
@@ -668,7 +676,7 @@ class InMemoryStore:
 
     # ------------------------------------------------------------ rfis
 
-    def _upsert(self, project_id, rows: Iterable[dict], detail: bool) -> int:
+    def _upsert(self, project_id, rows: Iterable[dict], detail: bool, scope) -> int:
         user = self._candidate_user(project_id)
         now = self.now()
         written = 0
@@ -680,34 +688,115 @@ class InMemoryStore:
             else:
                 data = {**(copy.deepcopy(old.data) if old else {}), **copy.deepcopy(rfi)}
             cols = extract_columns(data)
-            cand = is_candidate(cols, False, user)
+            sc = bool(scope(data)) if scope is not None else legacy_in_scope(data, user)
             if old is None:
-                self._rfis[key] = _Row(data, cols, now, now if cand else None, detail, None)
+                self._rfis[key] = _Row(data, cols, now, now if sc else None, detail, None, sc)
                 written += 1
                 continue
-            was = is_candidate(old.columns, old.deleted_at is not None, user)
+            was = old.deleted_at is None and old.in_scope
             changed = (old.data != data or old.deleted_at is not None
                        or (detail and not old.has_detail))
             if not changed:
                 continue
-            old.data, old.columns, old.deleted_at = data, cols, None
+            old.data, old.columns, old.deleted_at, old.in_scope = data, cols, None, sc
             old.has_detail = True if detail else old.has_detail
-            if cand and not was:
+            if sc and not was:
                 old.became_candidate_at = now
             written += 1
         return written
 
-    def upsert_search_rows(self, project_id, rows) -> int:
+    def upsert_search_rows(self, project_id, rows, *, scope=None) -> int:
         with self._lock:
-            return self._upsert(project_id, rows, detail=False)
+            return self._upsert(project_id, rows, detail=False, scope=scope)
 
-    def upsert_detail_rows(self, project_id, rows) -> int:
+    def upsert_detail_rows(self, project_id, rows, *, scope=None) -> int:
         with self._lock:
-            return self._upsert(project_id, rows, detail=True)
+            return self._upsert(project_id, rows, detail=True, scope=scope)
+
+    def _backfill_in_scope(self) -> None:
+        """Migration 9's backfill `UPDATE` (db._BACKFILL_IN_SCOPE): rows open and assigned to
+        their project's identity user become in scope (nothing is set out of scope)."""
+        with self._lock:
+            for (pid, _), r in self._rfis.items():
+                if legacy_in_scope(r.data, self._identity_user(pid)):
+                    r.in_scope = True
 
     def _live(self, project_id):
         return [(rid, r) for (p, rid), r in sorted(self._rfis.items())
                 if p == project_id and r.deleted_at is None]
+
+    def scope_ids(self, project_id) -> set[str]:
+        with self._lock:
+            return {rid for rid, r in self._live(project_id) if r.in_scope}
+
+    def scope_rows(self, project_id) -> list[StoredRfi]:
+        with self._lock:
+            return [r.frozen() for _, r in self._live(project_id) if r.in_scope]
+
+    def scope_without_detail(self, project_id) -> list[str]:
+        with self._lock:
+            return [rid for rid, r in self._live(project_id) if r.in_scope and not r.has_detail]
+
+    def rescope(self, project_id, scope, scope_hash) -> int:
+        with self._lock:
+            self._need_project(project_id)
+            changed = 0
+            for (p, _), r in self._rfis.items():
+                if p != project_id:
+                    continue
+                sc = bool(scope(copy.deepcopy(r.data)))
+                if sc != r.in_scope:
+                    if sc:
+                        r.became_candidate_at = r.first_seen_at
+                    r.in_scope = sc
+                    changed += 1
+            self._projects[project_id]["scope_hash"] = scope_hash
+            return changed
+
+    # ------------------------------------------------------------ condition-builder settings
+
+    def set_conditions_mode(self, project_id, mode, by) -> dict:
+        check_conditions_mode(mode)
+        with self._lock:
+            self._need_project(project_id)
+            p = self._projects[project_id]
+            before, p["conditions_mode"] = p["conditions_mode"], mode
+            self._audit_add(project_id, by, "conditions_mode_set",
+                            {"before": before, "after": mode})
+            return copy.deepcopy(p)
+
+    def _settings_doc(self, project_id, key) -> dict:
+        if key == "scope":
+            self._need_project(project_id)
+            p = self._projects[project_id]
+            return {"version": p["scope_version"], "value": copy.deepcopy(p["scope"])}
+        stored = self._config.get((project_id, key))
+        return copy.deepcopy(stored) if stored else {"version": 0, "value": None}
+
+    def get_settings_doc(self, project_id, key) -> dict:
+        check_settings_key(key)
+        with self._lock:
+            return self._settings_doc(project_id, key)
+
+    def put_settings_doc(self, project_id, key, value, expected_version, by) -> int:
+        check_settings_key(key)
+        if key == "scope" and value is None:
+            raise ValueError("scope cannot be empty")
+        with self._lock:
+            self._need_project(project_id)
+            cur = self._settings_doc(project_id, key)
+            if cur["version"] != expected_version:
+                raise StaleSettings(cur["version"], cur["value"])
+            version = cur["version"] + 1
+            if key == "scope":
+                p = self._projects[project_id]
+                p["scope"], p["scope_version"] = copy.deepcopy(value), version
+            else:
+                self._config[(project_id, key)] = {"version": version,
+                                                   "value": copy.deepcopy(value)}
+            self._audit_add(project_id, by, SETTINGS_AUDIT_ACTIONS[key],
+                            {"before": cur["value"], "after": value})
+            return version
 
     def open_without_detail(self, project_id) -> list[str]:
         with self._lock:
@@ -948,8 +1037,32 @@ class InMemoryStore:
         with self._lock:
             d = self._derived.get(project_id, {})
             return {i: {"receivedAt": d[i]["received"],
-                        "attachmentNames": list(d[i]["names"] or [])}
+                        "attachmentNames": list(d[i]["names"] or []),
+                        "receivedAtV2": d[i].get("received_v2"),
+                        "receivedDefHash": d[i].get("received_def_hash")}
                     for i in ids if i in d}
+
+    def set_received_v2(self, project_id, values) -> None:
+        with self._lock:
+            d = self._derived.setdefault(project_id, {})
+            for rid, (received, def_hash) in (values or {}).items():
+                e = self._derived_row(d, rid)
+                e["received_v2"], e["received_def_hash"] = received, str(def_hash)
+
+    def received_backlog(self, project_id, def_hash, limit) -> dict[str, list[dict]]:
+        with self._lock:
+            def order(rid):
+                r = self._rfis.get((project_id, rid))
+                live_in = bool(r and r.deleted_at is None and r.in_scope)
+                updated = r.columns["acc_updated_at"] if r else None
+                # in scope first, newest update first (missing last), then id
+                return (not live_in, updated is None,
+                        -(updated.timestamp()) if updated else 0, rid)
+
+            due = [rid for rid, e in self._derived.get(project_id, {}).items()
+                   if e.get("acts") is not None and e.get("received_def_hash") != def_hash]
+            return {rid: copy.deepcopy(self._derived[project_id][rid]["acts"])
+                    for rid in sorted(due, key=order)[:limit]}
 
     def merge_attribute_labels(self, project_id, attributes, options) -> dict[str, int]:
         n_attr = n_opt = 0
