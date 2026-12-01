@@ -99,7 +99,7 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
       `docs/superpowers/plans/2026-12-01-condition-builder.md` (26 tasks, waves A–I; migration 9).
       Decided: separate `view_decisions` table now, ported into `review_decisions` at cleanup;
       Increment moves block the switch (fix data first); search box narrows the saved search;
-      personal + shared views. Build: wave A (Tasks 1, 2, 7, 15) next. Hold points: UCSF seed only
+      personal + shared views. Task 0 baseline taken (`backups/snapshot-conditions-baseline.json`); wave A building (Tasks 1 model, 2 tag parser, 7 migration 9, 15 frontend libs). Hold points: UCSF seed only
       after waves A–F deployed; switch only after prove identical + 3 days shadow, 0 mismatches.
       **(you)** Still open: plan questions 5–11 (shadow sampling, received-check modes, rollback of
       "Mark all seen", mode switch CLI-only, `/config/increments` 410, discipline/category filters,
