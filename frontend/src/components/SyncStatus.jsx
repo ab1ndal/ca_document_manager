@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { describeSyncError } from "@/lib/setup";
 import { describeRefresh, describeSynced } from "@/lib/syncStatus";
 
 /**
@@ -35,9 +36,7 @@ export default function SyncStatus({ sync, refreshInfo, onSyncNow, canFullSync =
       ) : null}
       {!refreshInfo?.checking && sync?.running ? <span className="text-sky-700">Sync running…</span> : null}
       {problem ? <span className="text-amber-700">{problem}</span> : null}
-      {!problem && sync?.lastError ? (
-        <span className="text-amber-700" title={sync.lastError}>Last sync error: {String(sync.lastError).slice(0, 80)}</span>
-      ) : null}
+      {!problem && sync?.lastError ? <span className="text-amber-700">{describeSyncError(sync.lastError)}</span> : null}
       <Button variant="link" size="sm" className="text-xs text-sky-700" onClick={() => run("incremental")} disabled={starting} title="Check ACC for changes now">
         {starting ? "Starting…" : "Sync now"}
       </Button>

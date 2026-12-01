@@ -1,6 +1,7 @@
 import { formatDateTime } from "./dates.js";
 import { rowFlagLabels } from "./flags.js";
 import { reasonLabel, statusLabel } from "./labels.js";
+import { describeSyncError } from "./setup.js";
 
 /**
  * Build worksheet descriptions for the Excel export.
@@ -57,7 +58,7 @@ export function buildSheets(data, fields, meta = {}) {
     ["Last incremental sync", formatDateTime(sync.lastIncrementalSuccessAt)],
     ["Last full sync", formatDateTime(sync.lastFullSuccessAt)],
     ["Sync stale", sync.stale ? "Yes" : "No"],
-    ["Sync last error", sync.lastError ?? ""],
+    ["Sync last error", describeSyncError(sync.lastError) ?? ""],
     ["Included", String(counts.items ?? (data?.items || []).length)],
     ["Needs review", String(counts.review ?? review.length)],
     ["New", String(counts.new ?? 0)],

@@ -749,13 +749,42 @@ def test_connection_detail_hidden_from_staff(env, clock):
     env.store.start_sync(P, "full")
     env.store.finish_sync(P, "full", "error", {}, [], raw, None)
     conn = env.http.get(f"{BASE}/connection", headers=PM_AUTH).json()
-    assert conn["lastError"] == raw
+    assert conn["lastError"] == "sync_failed"  # raw ACC text: Admins only
     assert conn["lastSyncAt"] == (clock() - timedelta(minutes=1)).isoformat()
-    # project detail: raw sync error text only for manage_members / connect
-    assert env.http.get(BASE, headers=AUTH).json()["sync"]["lastError"] == "sync_failed"
-    assert env.http.get(BASE, headers=PRINCIPAL_AUTH).json()["sync"]["lastError"] == "sync_failed"
-    assert env.http.get(BASE, headers=PM_AUTH).json()["sync"]["lastError"] == raw
-    assert env.http.get(BASE, headers=ADMIN_AUTH).json()["sync"]["lastError"] == raw
+    assert env.http.get(f"{BASE}/connection", headers=ADMIN_AUTH).json()["lastError"] == raw
+
+
+RAW_ACC_ERROR = "ACC error 500: https://developer.api.autodesk.com/construction/rfis/v3/b.123"
+
+
+@pytest.mark.parametrize("who, headers, raw", [
+    ("staff", AUTH, False), ("unassigned principal", PRINCIPAL_AUTH, False),
+    ("assigned principal", PRINCIPAL_AUTH, False), ("pm", PM_AUTH, False),
+    ("admin", ADMIN_AUTH, True)])
+def test_raw_acc_errors_admin_only(env, clock, who, headers, raw):
+    """F4: raw stored ACC error text reaches Admins only (`connect`); every other role gets
+    a stable code on project detail, connection detail, views and refresh."""
+    if who == "assigned principal":
+        env.store.upsert_member(P, PRINCIPAL.upn, "staff", "admin@nya.com")
+    env.store.start_sync(P, "incremental")
+    env.store.finish_sync(P, "incremental", "error", {}, [], RAW_ACC_ERROR, None)
+    expected = RAW_ACC_ERROR if raw else "sync_failed"
+    responses = {
+        "detail": env.http.get(BASE, headers=headers).json()["sync"]["lastError"],
+        "view": env.http.get(f"{BASE}/views/INC%203", headers=headers).json()["sync"]["lastError"],
+        "refresh": env.http.post(f"{BASE}/views/refresh", headers=headers).json()["error"],
+    }
+    conn = env.http.get(f"{BASE}/connection", headers=headers)
+    if conn.status_code == 200:  # manage_members only
+        responses["connection"] = conn.json()["lastError"]
+    else:
+        assert who in ("staff", "unassigned principal") and conn.status_code == 403
+    assert responses == {k: expected for k in responses}, who
+    # stable codes pass through unchanged for everyone
+    clock.advance(minutes=1)
+    env.store.start_sync(P, "full")
+    env.store.finish_sync(P, "full", "error", {}, [], "acc_disconnected", None)
+    assert env.http.get(BASE, headers=headers).json()["sync"]["lastError"] == "acc_disconnected"
 
 
 def test_hubs_integration_required_on_403_or_empty(env):
@@ -1540,7 +1569,10 @@ def test_refresh_never_raises(env, clock):
     res = env.http.post(f"{BASE}/views/refresh", headers=AUTH)
     assert res.status_code == 200
     body = res.json()
-    assert body["done"] is True and body["changed"] == 0 and "acc down" in body["error"]
+    # raw ACC text is Admin-only: staff get the stable code
+    assert body["done"] is True and body["changed"] == 0 and body["error"] == "sync_failed"
+    body = env.http.post(f"{BASE}/views/refresh", headers=ADMIN_AUTH).json()  # debounced
+    assert "acc down" in body["error"]
 
     clock.advance(minutes=1)
     env.acc.fail_with = AccAuthExpired()

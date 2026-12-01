@@ -6,6 +6,7 @@ const REFRESH_ERRORS = {
   db_unavailable: "Database unavailable",
   fenced: "Sync was superseded by a newer connection",
   platform_project_changed: "ACC project changed — refresh again shortly",
+  sync_failed: "ACC check didn't finish — it will try again",
   timeout: "ACC check timed out",
   offline: "Can't reach the server",
   unavailable: "ACC check unavailable",

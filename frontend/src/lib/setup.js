@@ -97,6 +97,7 @@ const SYNC_ERRORS = {
   platform_project_changed: "The ACC project changed during a sync. The next sync uses the new one.",
   fenced: "A newer connection replaced the one this sync was using.",
   db_unavailable: "The database was unavailable during the last sync.",
+  sync_failed: "The last sync didn't finish. It will try again.",
 };
 
 /** Words for the connection's last sync error; null when there is none. */

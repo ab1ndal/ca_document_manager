@@ -37,6 +37,16 @@ describe("buildSheets", () => {
     expect(about.find((r) => r.item === "Data generated at").value).toBe("03/01/2026 1:00 AM PT");
   });
 
+  it("words the sync error code instead of exporting it", () => {
+    const d = { ...base, sync: { ...base.sync, lastError: "sync_failed" } };
+    const about = buildSheets(d, fields, {}).at(-1).rows;
+    const value = about.find((r) => r.item === "Sync last error").value;
+    expect(value).toMatch(/didn't finish/);
+    expect(value).not.toMatch(/sync_failed/);
+    const none = buildSheets({ ...base, sync: { ...base.sync, lastError: null } }, fields, {}).at(-1).rows;
+    expect(none.find((r) => r.item === "Sync last error").value).toBe("");
+  });
+
   it("rows carry readable status and reason labels", () => {
     const d = {
       ...base,

@@ -11,6 +11,9 @@ describe("syncStatus", () => {
       "ACC project changed \u2014 refresh again shortly" // escaped: catches a mis-encoded dash
     );
     expect(describeRefresh({ done: true, changed: 0, error: "429 Too Many" })).toBe("ACC check failed: 429 Too Many");
+    const failed = describeRefresh({ done: true, changed: 0, error: "sync_failed" });
+    expect(failed).toMatch(/didn't finish/);
+    expect(failed).not.toMatch(/sync_failed/);
   });
 
   it("cap hit is reported, success is silent", () => {

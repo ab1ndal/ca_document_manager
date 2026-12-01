@@ -893,9 +893,17 @@ def aggregate_health(healths: list[dict]) -> dict:
     }
 
 
-def _sees_errors(access: Access) -> bool:
-    """Raw sync error text (may hold ACC URLs or ids) only for project managers and admins."""
-    return allowed(access, "manage_members") or allowed(access, "connect")
+# Sync/refresh error values that are stable codes (the frontend words them): safe for anyone.
+PUBLIC_ERROR_CODES = frozenset({"acc_disconnected", "fenced", "full_sync_required",
+                                "platform_project_changed", "db_unavailable", "sync_failed"})
+
+
+def public_error(access: Access, error: str | None) -> str | None:
+    """The one place sync/ACC error text is released: raw text (may hold ACC URLs or ids) only
+    for Admins (`connect`); everyone else gets a stable code (`sync_failed` for raw text)."""
+    if not error or allowed(access, "connect"):
+        return error
+    return error if error in PUBLIC_ERROR_CODES else "sync_failed"
 
 
 def _still_admin(settings: Settings, upn: str | None) -> bool:
@@ -975,8 +983,7 @@ def _add_routes(app: FastAPI) -> None:
         connection = _connection_json(store, ctx.pid,
                                       details=allowed(ctx.access, "manage_members"))
         sync = store.sync_health(ctx.pid)
-        if sync.get("lastError") and not _sees_errors(ctx.access):
-            sync["lastError"] = "sync_failed"
+        sync["lastError"] = public_error(ctx.access, sync.get("lastError"))
         out = {**_project_json(ctx.runtime.project), "role": ctx.access.role,
                "permissions": permissions(ctx.access), "connection": connection,
                "sync": sync}
@@ -1026,7 +1033,7 @@ def _add_routes(app: FastAPI) -> None:
                 "connectedBy": ident.get("connected_by"),
                 "lastSyncAt": _latest(health.get("lastIncrementalSuccessAt"),
                                       health.get("lastFullSuccessAt")),
-                "lastError": health.get("lastError")}
+                "lastError": public_error(ctx.access, health.get("lastError"))}
 
     @app.post("/api/projects/{pid}/connection/connect")
     def connect(request: Request, ctx: ProjectCtx = Depends(project_access("connect"))):
@@ -1190,12 +1197,18 @@ def _add_routes(app: FastAPI) -> None:
 
     @app.post("/api/projects/{pid}/views/refresh")
     def views_refresh(ctx: ProjectCtx = Depends(project_access("view"))):
-        return ctx.runtime.sync.refresh(REFRESH_MAX_WAIT)
+        out = ctx.runtime.sync.refresh(REFRESH_MAX_WAIT)
+        if out.get("error"):
+            out = {**out, "error": public_error(ctx.access, out["error"])}
+        return out
 
     @app.get("/api/projects/{pid}/views/{view}")
     def get_view(view: str, q: str = "", fields: str | None = None,
                  ctx: ProjectCtx = Depends(project_access("view"))):
         data = ctx.runtime.views.get_view(view, ctx.user, q=q, fields=fields)
+        if isinstance(data.get("sync"), dict):
+            data["sync"] = {**data["sync"],
+                            "lastError": public_error(ctx.access, data["sync"].get("lastError"))}
         dur = float(data.pop("durationMs", 0.0) or 0.0)
         return JSONResponse(jsonable_encoder(data), headers={"Server-Timing": f"view;dur={dur:.1f}"})
 
