@@ -5,7 +5,9 @@ Every implementation takes an injectable clock `now: Callable[[], datetime]` in 
 """
 from __future__ import annotations
 
+import logging
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, ContextManager, Iterable, Protocol, runtime_checkable
@@ -26,7 +28,8 @@ PROJECT_UPDATE_KEYS = ("name", "status", "scope")
 # Tables holding a project's data rows (column `project_id`). `register_existing` only counts
 # them: registering an existing project never rewrites one of these rows.
 PROJECT_DATA_TABLES = ("app_config", "review_decisions", "rfis", "sync_state", "user_visits",
-                       "people", "attachment_crawl", "rfi_derived", "attribute_labels")
+                       "people", "attachment_crawl", "rfi_derived", "attribute_labels",
+                       "catalog_fields", "catalog_options", "catalog_versions")
 # The connection row (`acc_credentials`/`acc_identity`) of the single pre-projects install,
 # until `register_existing` relabels it to the project's id.
 LEGACY_CONNECTION_ID = "global"
@@ -222,6 +225,281 @@ class DiscoveredField:
         self.options |= other.options
         if self.name is None:
             self.name = other.name
+
+
+# ---------------------------------------------------------------- field catalog rules
+# Shared by every Store implementation: each one locks the project's catalog (the
+# `catalog_versions` row), reads the rows, plans with the pure functions below, then writes
+# the planned rows and bumps the version, all in one transaction.
+
+logger = logging.getLogger(__name__)
+
+
+class _Unset:
+    def __repr__(self) -> str:
+        return "UNSET"
+
+
+UNSET: Any = _Unset()  # "leave unchanged" for update_catalog_field / update_catalog_option
+CATALOG_ITEM_KINDS = ("rfi",)
+MAX_CATALOG_NAME_LENGTH = 120
+# set_catalog_names source -> the column it writes ("seed" = the legacy seed, a manual name)
+CATALOG_NAME_COLUMNS = {"import": "name_import", "sync": "name_sync", "seed": "name_manual"}
+CATALOG_FIELD_COLS = ("field_key", "origin", "name_sync", "name_import", "name_manual",
+                      "value_kind", "hidden", "first_seen_at", "last_seen_at", "updated_at",
+                      "updated_by")
+CATALOG_OPTION_COLS = ("field_key", "option_id", "name_sync", "name_import", "name_manual",
+                       "hidden", "first_seen_at", "last_seen_at", "updated_at", "updated_by")
+
+
+def check_item_kind(kind) -> None:
+    if kind not in CATALOG_ITEM_KINDS:
+        raise ValueError(f"unknown item kind {kind!r}")
+
+
+def check_catalog_name(name) -> str:
+    """Trimmed; 1-120 characters; no control (or other `C*` category) characters."""
+    if not isinstance(name, str):
+        raise ValueError("invalid_name")
+    name = name.strip()
+    if not 1 <= len(name) <= MAX_CATALOG_NAME_LENGTH or any(
+            unicodedata.category(c)[0] == "C" for c in name):
+        raise ValueError("invalid_name")
+    return name
+
+
+def fold_name(s) -> str:
+    """Folding for duplicate names and option-text matching (case and spacing only)."""
+    return " ".join(str(s or "").split()).lower()
+
+
+def widen_kind(stored: str, seen: Iterable[str]) -> str:
+    """The value kind after seeing `seen`: unchanged when nothing was seen or everything seen
+    equals it, the seen kind when only `unknown` was stored and one kind was seen, else
+    `text` (the kind every value can be shown as)."""
+    seen = set(seen)
+    if not seen or seen == {stored}:
+        return stored
+    if stored == "unknown" and len(seen) == 1:
+        return next(iter(seen))
+    return "text"
+
+
+def catalog_display_name(row: dict | None) -> str | None:
+    """First non-empty of `name_manual` > `name_import` > `name_sync`, else None."""
+    if not row:
+        return None
+    for col in ("name_manual", "name_import", "name_sync"):
+        if row.get(col):
+            return row[col]
+    return None
+
+
+def _valid_name(name) -> str | None:
+    try:
+        return check_catalog_name(name)
+    except ValueError:
+        return None
+
+
+def _new_field(key: str, now: datetime, by: str, origin: str = "custom",
+               value_kind: str = "unknown") -> dict:
+    return {"field_key": key, "origin": origin, "name_sync": None, "name_import": None,
+            "name_manual": None, "value_kind": value_kind, "hidden": False,
+            "first_seen_at": None, "last_seen_at": None, "updated_at": now, "updated_by": by}
+
+
+def _new_option(key: str, option_id: str, now: datetime, by: str) -> dict:
+    return {"field_key": key, "option_id": option_id, "name_sync": None, "name_import": None,
+            "name_manual": None, "hidden": False, "first_seen_at": None, "last_seen_at": None,
+            "updated_at": now, "updated_by": by}
+
+
+def _seen(row: dict, seen_at: datetime) -> tuple[dict, bool]:
+    """`row` with its seen times moved to `seen_at`; True when that filled a never-seen row
+    (counts as a change; a later `last_seen_at` alone does not)."""
+    new = dict(row)
+    filled = new["first_seen_at"] is None
+    if filled:
+        new["first_seen_at"] = seen_at
+    if new["last_seen_at"] is None or seen_at > new["last_seen_at"]:
+        new["last_seen_at"] = seen_at
+    return new, filled
+
+
+def plan_discovered(fields: dict[str, dict], options: dict[tuple[str, str], dict],
+                    discovered: dict[str, "DiscoveredField"], seen_at: datetime,
+                    now: datetime) -> tuple[list[dict], list[dict], int]:
+    """Rows to upsert for `record_discovered` and how many were inserted or changed."""
+    from backend.acc.fields import custom_key_allowed  # acc.fields imports this module
+
+    out_fields: list[dict] = []
+    out_options: list[dict] = []
+    changed = 0
+    for key, found in discovered.items():
+        if not isinstance(key, str) or not custom_key_allowed(key):
+            logger.info("catalog: skipped discovered field key %r (built-in or reserved)", key)
+            continue
+        row = fields.get(key)
+        if row is not None and row["origin"] != "custom":
+            continue
+        base = row or _new_field(key, now, "sync")
+        new = dict(base)
+        new["value_kind"] = widen_kind(base["value_kind"], found.kinds)
+        name = _valid_name(found.name)
+        if name is not None:
+            new["name_sync"] = name
+        new, filled = _seen(new, seen_at)
+        if row is None or filled or any(new[c] != row[c] for c in ("value_kind", "name_sync")):
+            changed += 1
+            new["updated_at"], new["updated_by"] = now, "sync"
+        if new != row:
+            out_fields.append(new)
+        for oid in sorted(o for o in found.options if isinstance(o, str) and o.strip()):
+            orow = options.get((key, oid))
+            onew, filled = _seen(orow or _new_option(key, oid, now, "sync"), seen_at)
+            if orow is None or filled:
+                changed += 1
+                onew["updated_at"], onew["updated_by"] = now, "sync"
+            if onew != orow:
+                out_options.append(onew)
+    return out_fields, out_options, changed
+
+
+def plan_names(fields: dict[str, dict], options: dict[tuple[str, str], dict], source: str,
+               field_names: dict, option_names: dict, by: str, now: datetime
+               ) -> tuple[list[dict], list[dict], dict[str, int]]:
+    """Rows to upsert for `set_catalog_names` and the changed counts. Unknown source ->
+    ValueError; built-in/reserved keys, blank ids and invalid names are skipped."""
+    from backend.acc.fields import custom_key_allowed
+
+    if source not in CATALOG_NAME_COLUMNS:
+        raise ValueError(f"unknown name source {source!r}")
+    col = CATALOG_NAME_COLUMNS[source]
+    new_fields: dict[str, dict] = {}
+    new_options: dict[tuple[str, str], dict] = {}
+    counts = {"fields": 0, "options": 0}
+    for key, name in (field_names or {}).items():
+        key, name = str(key or "").strip(), _valid_name(name)
+        if name is None or not custom_key_allowed(key):
+            continue
+        row = fields.get(key)
+        if row is not None and row["origin"] != "custom":
+            continue
+        if row is None or row[col] != name:
+            new = dict(row or _new_field(key, now, by))
+            new[col], new["updated_at"], new["updated_by"] = name, now, by
+            new_fields[key] = new
+            counts["fields"] += 1
+    for key, labels in (option_names or {}).items():
+        key = str(key or "").strip()
+        if (not custom_key_allowed(key) or not isinstance(labels, dict)
+                or fields.get(key, {}).get("origin", "custom") != "custom"):
+            continue
+        for oid, name in labels.items():
+            oid, name = str(oid or "").strip(), _valid_name(name)
+            if not oid or name is None:
+                continue
+            if key not in fields and key not in new_fields:  # an option names it first
+                new_fields[key] = _new_field(key, now, by)
+            orow = options.get((key, oid))
+            if orow is None or orow[col] != name:
+                new = dict(orow or _new_option(key, oid, now, by))
+                new[col], new["updated_at"], new["updated_by"] = name, now, by
+                new_options[(key, oid)] = new
+                counts["options"] += 1
+    return list(new_fields.values()), list(new_options.values()), counts
+
+
+def _visible_name(name: str | None, hidden: bool) -> str | None:
+    return fold_name(name) if name and not hidden else None
+
+
+def plan_field_update(fields: dict[str, dict], key: str, name, hidden, by: str,
+                      now: datetime) -> tuple[dict | None, dict, dict]:
+    """(row to upsert or None when nothing changes, before, after) for
+    `update_catalog_field`; before/after are `{name, hidden}`. Unknown custom key ->
+    KeyError; a name for a built-in or an invalid name -> ValueError; a duplicate visible
+    name (folded; built-ins included) -> DuplicateName."""
+    from backend.acc.fields import BUILTIN_KEYS, BUILTIN_RFI_FIELDS, builtin_value_kind
+    from backend.errors import DuplicateName
+
+    builtin_names = {f["key"]: f["name"] for f in BUILTIN_RFI_FIELDS}
+    row = fields.get(key)
+    if key in BUILTIN_KEYS:
+        if name is not UNSET:
+            raise ValueError("builtin_name")
+        spec = next(f for f in BUILTIN_RFI_FIELDS if f["key"] == key)
+        base = row or _new_field(key, now, by, "builtin",
+                                 builtin_value_kind(key, spec["type"]))
+        shown = lambda r: builtin_names[key]  # noqa: E731
+    else:
+        if row is None or row["origin"] != "custom":
+            raise KeyError(key)
+        base = row
+        shown = catalog_display_name
+    new = dict(base)
+    if name is not UNSET:
+        new["name_manual"] = None if name is None else check_catalog_name(name)
+    if hidden is not UNSET:
+        if not isinstance(hidden, bool):
+            raise ValueError("hidden must be a boolean")
+        new["hidden"] = hidden
+    before = {"name": shown(base), "hidden": bool(base["hidden"])}
+    after = {"name": shown(new), "hidden": bool(new["hidden"])}
+    if all(new[c] == base[c] for c in ("name_manual", "hidden")):
+        return None, before, after
+    folded = _visible_name(after["name"], after["hidden"])
+    if folded is not None and folded != _visible_name(before["name"], before["hidden"]):
+        others = {k: _visible_name(n, bool((fields.get(k) or {}).get("hidden")))
+                  for k, n in builtin_names.items()}
+        others.update({k: _visible_name(catalog_display_name(r), bool(r["hidden"]))
+                       for k, r in fields.items() if r["origin"] == "custom"})
+        others.pop(key, None)
+        if folded in others.values():
+            raise DuplicateName(after["name"], "field")
+    new["updated_at"], new["updated_by"] = now, by
+    return new, before, after
+
+
+def plan_option_update(fields: dict[str, dict], options: dict[tuple[str, str], dict],
+                       key: str, option_id: str, name, hidden, by: str, now: datetime
+                       ) -> tuple[dict | None, dict, dict]:
+    """As `plan_field_update` for one option of a custom field. Built-in field, unknown
+    field or option -> KeyError; a duplicate visible name among the field's other options ->
+    DuplicateName."""
+    from backend.errors import DuplicateName
+
+    field = fields.get(key)
+    row = options.get((key, option_id))
+    if field is None or field["origin"] != "custom" or row is None:
+        raise KeyError(option_id if field is not None else key)
+    new = dict(row)
+    if name is not UNSET:
+        new["name_manual"] = None if name is None else check_catalog_name(name)
+    if hidden is not UNSET:
+        if not isinstance(hidden, bool):
+            raise ValueError("hidden must be a boolean")
+        new["hidden"] = hidden
+    before = {"name": catalog_display_name(row), "hidden": bool(row["hidden"])}
+    after = {"name": catalog_display_name(new), "hidden": bool(new["hidden"])}
+    if all(new[c] == row[c] for c in ("name_manual", "hidden")):
+        return None, before, after
+    folded = _visible_name(after["name"], after["hidden"])
+    if folded is not None and folded != _visible_name(before["name"], before["hidden"]):
+        if any(_visible_name(catalog_display_name(o), bool(o["hidden"])) == folded
+               for (k, oid), o in options.items() if k == key and oid != option_id):
+            raise DuplicateName(after["name"], "option")
+    new["updated_at"], new["updated_by"] = now, by
+    return new, before, after
+
+
+def catalog_audit_detail(key: str, option_id: str | None, before: dict, after: dict) -> dict:
+    detail: dict = {"key": key}
+    if option_id is not None:
+        detail["option"] = option_id
+    detail.update({"before": before, "after": after})
+    return detail
 
 
 class SyncLock(Protocol):
@@ -455,6 +733,48 @@ class Store(Protocol):
         """{"attributes": {attr id: name}, "options": {attr id: {option id: label}}}."""
         ...
 
+    # field catalog (per project and item kind; `kind` other than "rfi" -> ValueError).
+    # Rows are never deleted (only a platform-project change clears a project's catalog).
+    # Every write takes the project's catalog lock (its `catalog_versions` row, created at 0)
+    # and bumps the version once, in the same transaction, when anything changed. Writes to an
+    # unknown project -> KeyError.
+    def get_catalog(self, project_id: str, kind: str) -> dict:
+        """`{"version": int (0 when none), "fields": [row], "options": [row]}`; field rows have
+        CATALOG_FIELD_COLS, option rows CATALOG_OPTION_COLS (ordered by key, option id)."""
+        ...
+
+    def record_discovered(self, project_id: str, kind: str,
+                          discovered: dict[str, DiscoveredField], seen_at: datetime) -> int:
+        """What a sync saw (see `plan_discovered`): inserts unseen custom fields/options
+        (seen times = `seen_at`, `updated_by` "sync"), refreshes `last_seen_at`, widens
+        `value_kind`, sets `name_sync` when given and valid. Returns the rows inserted or
+        changed (a seen-time refresh alone does not count)."""
+        ...
+
+    def set_catalog_names(self, project_id: str, kind: str, source: str,
+                          fields: dict[str, str], options: dict[str, dict[str, str]],
+                          by: str) -> dict[str, int]:
+        """Write only `name_<source>` (`"seed"` writes `name_manual`), creating missing custom
+        field/option rows (unseen, `value_kind` unknown); see `plan_names`. Returns
+        `{"fields": n, "options": n}` changed."""
+        ...
+
+    def update_catalog_field(self, project_id: str, kind: str, key: str, *, name=UNSET,
+                             hidden=UNSET, expected_version: int, by: str) -> int:
+        """An editor's change (see `plan_field_update`): version != `expected_version` ->
+        StaleCatalog, nothing written. `name=None` clears `name_manual`. A built-in accepts
+        only `hidden` (its row is created on first hide). Audit `field_updated`
+        `{key, before, after}` in the same transaction. Returns the (new) version; an update
+        that changes nothing writes nothing and returns the current version."""
+        ...
+
+    def update_catalog_option(self, project_id: str, kind: str, key: str, option_id: str, *,
+                              name=UNSET, hidden=UNSET, expected_version: int,
+                              by: str) -> int:
+        """As `update_catalog_field` for one option of a custom field (see
+        `plan_option_update`); audit `option_updated` `{key, option, before, after}`."""
+        ...
+
     def list_rfis(self, project_id: str) -> list[dict]:
         """Data of every non-deleted RFI (importer joins; not for request paths)."""
         ...
@@ -491,7 +811,8 @@ class Store(Protocol):
         platform project id changes: if the project has any `rfis` or `sync_state` row (or its
         sync lock is held) -> ValueError("platform_project_locked"), nothing changed; else the
         project's platform lookups are cleared (`app_config` keys `rfi_types*`/`locations*`,
-        `people`, `attachment_crawl`, `rfi_derived`, `attribute_labels`). The same id only
+        `people`, `attachment_crawl`, `rfi_derived`, `attribute_labels`, and the field catalog
+        `catalog_options`, `catalog_fields`, `catalog_versions`). The same id only
         updates the hub/name/region. Audit `platform_project_set` (no raw ids). A changed id
         also clears the identified platform user in the same transaction (as
         `clear_connection_user`; its `connection_user_cleared` audit follows
@@ -568,5 +889,7 @@ class Store(Protocol):
 
     def unregister_existing(self, project_id: str, by: str) -> None:
         """Reverse `register_existing`: relabel the connection back to 'global' and delete the
-        project row. Unknown project -> KeyError; members or another project -> ValueError."""
+        project row with its field catalog rows (they reference the project and are rebuilt
+        by the next sync). Unknown project -> KeyError; members or another project ->
+        ValueError."""
         ...

@@ -16,7 +16,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
-from backend.errors import AccAuthExpired, Conflict
+from backend.errors import AccAuthExpired, Conflict, StaleCatalog
 from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.rfi_columns import extract_columns
 from backend.store import (
@@ -32,10 +32,15 @@ from backend.store import (
     PLATFORM_CONFIG_PREFIXES,
     PLATFORM_PROJECT_LOCKED,
     PROJECT_DATA_TABLES,
+    CATALOG_FIELD_COLS,
+    CATALOG_OPTION_COLS,
+    UNSET,
     Credentials,
     Decision,
     StoredRfi,
+    catalog_audit_detail,
     check_email,
+    check_item_kind,
     check_new_project,
     check_platform_project,
     normalize_platform_project_id,
@@ -47,6 +52,10 @@ from backend.store import (
     default_scope,
     normalize_emails,
     people_source_rank,
+    plan_discovered,
+    plan_field_update,
+    plan_names,
+    plan_option_update,
 )
 
 UTC = timezone.utc
@@ -56,6 +65,20 @@ INITIALS_LOCK_CLASS = 3  # per-project xact lock serialising member initials cha
 _OPEN = list(OPEN_STATUSES)
 _IDENTITY_USER = "(SELECT user_id FROM acc_identity WHERE id = %(pid)s)"
 _RFI_COLS = "data, first_seen_at, became_candidate_at, acc_updated_at, has_detail, deleted_at"
+_CAT_TABLES = ("catalog_options", "catalog_fields", "catalog_versions")  # delete order (FK)
+
+
+def _catalog_upsert(table: str, cols: tuple[str, ...], key: tuple[str, ...]) -> str:
+    """Full-row upsert of a planned catalog row (columns are constants, never input)."""
+    return (f"INSERT INTO {table} (project_id, item_kind, {', '.join(cols)})"
+            f" VALUES (%(pid)s, %(kind)s, {', '.join(f'%({c})s' for c in cols)})"
+            f" ON CONFLICT (project_id, item_kind, {', '.join(key)}) DO UPDATE SET "
+            + ", ".join(f"{c} = excluded.{c}" for c in cols if c not in key))
+
+
+_UPSERT_CATALOG_FIELD = _catalog_upsert("catalog_fields", CATALOG_FIELD_COLS, ("field_key",))
+_UPSERT_CATALOG_OPTION = _catalog_upsert("catalog_options", CATALOG_OPTION_COLS,
+                                         ("field_key", "option_id"))
 _SYNC_COLS = ("last_started_at", "last_finished_at", "last_success_at", "heartbeat_at",
               "watermark", "status", "counts", "warnings", "error")
 
@@ -424,6 +447,8 @@ class PostgresStore:
             conn.execute("UPDATE acc_credentials SET id = %s WHERE id = %s", (legacy, project_id))
             conn.execute("UPDATE acc_identity SET id = %s WHERE id = %s", (legacy, project_id))
             conn.execute("DELETE FROM oauth_states WHERE project_id = %s", (project_id,))
+            for table in _CAT_TABLES:  # they reference the project row (constants, not input)
+                conn.execute(f"DELETE FROM {table} WHERE project_id = %s", (project_id,))
             conn.execute("DELETE FROM projects WHERE id = %s", (project_id,))
             self._audit(conn, project_id, by, "project_unregistered", {})
 
@@ -511,7 +536,8 @@ class PostgresStore:
                                            for _ in PLATFORM_CONFIG_PREFIXES)
                              + ")", (project_id, *PLATFORM_CONFIG_PREFIXES))
                 # table names are constants, never input
-                for table in ("people", "attachment_crawl", "rfi_derived", "attribute_labels"):
+                for table in ("people", "attachment_crawl", "rfi_derived", "attribute_labels",
+                              *_CAT_TABLES):
                     conn.execute(f"DELETE FROM {table} WHERE project_id = %s", (project_id,))
             out = conn.execute(
                 "UPDATE projects SET connector_settings = %s, updated_at = %s, updated_by = %s"
@@ -1000,6 +1026,122 @@ class PostgresStore:
             else:
                 out["options"].setdefault(aid, {})[oid] = label
         return out
+
+    # ------------------------------------------------------------ field catalog
+
+    @staticmethod
+    def _catalog_rows(conn, project_id, kind) -> tuple[dict[str, dict], dict[tuple, dict]]:
+        fields = {r[0]: dict(zip(CATALOG_FIELD_COLS, r)) for r in conn.execute(
+            f"SELECT {', '.join(CATALOG_FIELD_COLS)} FROM catalog_fields"
+            " WHERE project_id = %s AND item_kind = %s ORDER BY field_key COLLATE \"C\"",
+            (project_id, kind)).fetchall()}
+        options = {(r[0], r[1]): dict(zip(CATALOG_OPTION_COLS, r)) for r in conn.execute(
+            f"SELECT {', '.join(CATALOG_OPTION_COLS)} FROM catalog_options"
+            " WHERE project_id = %s AND item_kind = %s"
+            " ORDER BY field_key COLLATE \"C\", option_id COLLATE \"C\"",
+            (project_id, kind)).fetchall()}
+        return fields, options
+
+    def get_catalog(self, project_id, kind) -> dict:
+        check_item_kind(kind)
+        with self._tx() as conn:
+            row = conn.execute("SELECT version FROM catalog_versions"
+                               " WHERE project_id = %s AND item_kind = %s",
+                               (project_id, kind)).fetchone()
+            fields, options = self._catalog_rows(conn, project_id, kind)
+        return {"version": int(row[0]) if row else 0, "fields": list(fields.values()),
+                "options": list(options.values())}
+
+    def _lock_catalog(self, conn, project_id, kind) -> int:
+        """The project's catalog lock: its `catalog_versions` row (created at 0), held FOR
+        UPDATE until the transaction ends. Returns the current version. Lock order as
+        `set_platform_project` (which clears the catalog): the project row first (KEY SHARE,
+        so a concurrent platform change finishes first), then the version row."""
+        if conn.execute("SELECT 1 FROM projects WHERE id = %s FOR KEY SHARE",
+                        (project_id,)).fetchone() is None:
+            raise KeyError(project_id)
+        conn.execute("INSERT INTO catalog_versions (project_id, item_kind, version)"
+                     " VALUES (%s, %s, 0) ON CONFLICT (project_id, item_kind) DO NOTHING",
+                     (project_id, kind))
+        (version,) = conn.execute(
+            "SELECT version FROM catalog_versions WHERE project_id = %s AND item_kind = %s"
+            " FOR UPDATE", (project_id, kind)).fetchone()
+        return int(version)
+
+    @staticmethod
+    def _write_catalog(conn, project_id, kind, fields, options, bump: bool) -> int | None:
+        """Upsert planned rows (fields first: options reference them); bump the version once
+        when `bump`. Returns the new version (None when not bumped)."""
+        ids = {"pid": project_id, "kind": kind}
+        with conn.cursor() as cur:
+            if fields:
+                cur.executemany(_UPSERT_CATALOG_FIELD, [{**r, **ids} for r in fields])
+            if options:
+                cur.executemany(_UPSERT_CATALOG_OPTION, [{**r, **ids} for r in options])
+        if not bump:
+            return None
+        (version,) = conn.execute(
+            "INSERT INTO catalog_versions (project_id, item_kind, version) VALUES (%s, %s, 1)"
+            " ON CONFLICT (project_id, item_kind)"
+            " DO UPDATE SET version = catalog_versions.version + 1 RETURNING version",
+            (project_id, kind)).fetchone()
+        return int(version)
+
+    def record_discovered(self, project_id, kind, discovered, seen_at) -> int:
+        check_item_kind(kind)
+        if not discovered:
+            return 0
+        with self._tx() as conn:
+            self._lock_catalog(conn, project_id, kind)
+            fields, options = self._catalog_rows(conn, project_id, kind)
+            new_fields, new_options, n = plan_discovered(fields, options, discovered, seen_at,
+                                                         self.now())
+            self._write_catalog(conn, project_id, kind, new_fields, new_options, n > 0)
+        return n
+
+    def set_catalog_names(self, project_id, kind, source, fields, options, by) -> dict:
+        check_item_kind(kind)
+        with self._tx() as conn:
+            self._lock_catalog(conn, project_id, kind)
+            cur_fields, cur_options = self._catalog_rows(conn, project_id, kind)
+            new_fields, new_options, counts = plan_names(cur_fields, cur_options, source,
+                                                         fields, options, by, self.now())
+            self._write_catalog(conn, project_id, kind, new_fields, new_options,
+                                any(counts.values()))
+        return counts
+
+    def update_catalog_field(self, project_id, kind, key, *, name=UNSET, hidden=UNSET,
+                             expected_version, by) -> int:
+        check_item_kind(kind)
+        with self._tx() as conn:
+            version = self._lock_catalog(conn, project_id, kind)
+            if version != expected_version:
+                raise StaleCatalog(version)
+            fields, _ = self._catalog_rows(conn, project_id, kind)
+            row, before, after = plan_field_update(fields, key, name, hidden, by, self.now())
+            if row is None:
+                return version
+            version = self._write_catalog(conn, project_id, kind, [row], [], True)
+            self._audit(conn, project_id, by, "field_updated",
+                        catalog_audit_detail(key, None, before, after))
+        return version
+
+    def update_catalog_option(self, project_id, kind, key, option_id, *, name=UNSET,
+                              hidden=UNSET, expected_version, by) -> int:
+        check_item_kind(kind)
+        with self._tx() as conn:
+            version = self._lock_catalog(conn, project_id, kind)
+            if version != expected_version:
+                raise StaleCatalog(version)
+            fields, options = self._catalog_rows(conn, project_id, kind)
+            row, before, after = plan_option_update(fields, options, key, option_id, name,
+                                                    hidden, by, self.now())
+            if row is None:
+                return version
+            version = self._write_catalog(conn, project_id, kind, [], [row], True)
+            self._audit(conn, project_id, by, "option_updated",
+                        catalog_audit_detail(key, option_id, before, after))
+        return version
 
     def list_rfis(self, project_id) -> list[dict]:
         with self._tx() as conn:

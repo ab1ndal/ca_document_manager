@@ -1395,7 +1395,8 @@ def test_set_platform_project_change_clears_lookups_when_unlocked(store, clock):
     assert all(_has_lookups(store, "abc-2").values())  # other projects untouched
     assert store.project_row_counts("ucsf-1") == {
         "app_config": 1, "review_decisions": 0, "rfis": 0, "sync_state": 0, "user_visits": 0,
-        "people": 0, "attachment_crawl": 0, "rfi_derived": 0, "attribute_labels": 0}
+        "people": 0, "attachment_crawl": 0, "rfi_derived": 0, "attribute_labels": 0,
+        "catalog_fields": 0, "catalog_options": 0, "catalog_versions": 0}
 
 
 def test_set_platform_project_locked_while_sync_lock_held(store):
@@ -1507,7 +1508,8 @@ def test_register_existing_changes_no_data_rows(store, clock, rfi_factory):
     counts = res["rowsUnderProject"]
     assert set(counts) == {"app_config", "review_decisions", "rfis", "sync_state",
                            "user_visits", "people", "attachment_crawl", "rfi_derived",
-                           "attribute_labels"}
+                           "attribute_labels", "catalog_fields", "catalog_options",
+                           "catalog_versions"}
     assert counts["rfis"] == 2 and counts["review_decisions"] == 1
     assert counts["people"] == 3 and counts["sync_state"] == 1
     # candidates are still stamped with the (relabeled) connected user
@@ -1582,6 +1584,22 @@ def test_unregister_restores_global_row(store, clock, rfi_factory):
     # and it can be registered again
     store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
     assert store.get_credentials(LEGACY) == creds
+
+
+def test_unregister_drops_the_field_catalog(store, clock, rfi_factory):
+    """Catalog rows reference the project row: unregistering removes them with it."""
+    from backend.store import DiscoveredField
+    _legacy(store, clock, rfi_factory)
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    store.record_discovered(LEGACY, "rfi", {"attr-1": DiscoveredField({"options"}, {"o1"})},
+                            clock())
+    store.update_catalog_field(LEGACY, "rfi", "title", hidden=True, expected_version=1,
+                               by="admin@nya.com")
+    store.unregister_existing(LEGACY, "admin@nya.com")
+    assert store.get_project(LEGACY) is None
+    assert store.get_catalog(LEGACY, "rfi") == {"version": 0, "fields": [], "options": []}
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    assert store.get_catalog(LEGACY, "rfi")["version"] == 0
 
 
 def test_migrate_concurrent_idempotent(pg_store, second_pg_store):
@@ -1744,3 +1762,465 @@ def _set_member_raw(store, pid, email, name):
     with store._tx() as conn:
         conn.execute("UPDATE project_members SET display_name = %s"
                      " WHERE project_id = %s AND user_key = %s", (name, pid, email))
+
+
+# ====================================================================== field catalog
+
+CP = "cat-1"  # catalog tables reference projects(id): the project must exist
+ATTR, ATTR2 = "a0000000-0000-0000-0000-000000000001", "a0000000-0000-0000-0000-000000000002"
+OPT1, OPT2 = "b0000000-0000-0000-0000-000000000001", "b0000000-0000-0000-0000-000000000002"
+
+
+def _cat_project(store, pid=CP):
+    store.create_project(pid, "Catalog", "acc", "x@nyase.com")
+    return pid
+
+
+def _df(kinds=(), options=(), name=None):
+    from backend.store import DiscoveredField
+    return DiscoveredField(kinds=set(kinds), options=set(options), name=name)
+
+
+def _fields(store, pid=CP):
+    return {f["field_key"]: f for f in store.get_catalog(pid, "rfi")["fields"]}
+
+
+def _options(store, pid=CP):
+    return {(o["field_key"], o["option_id"]): o for o in store.get_catalog(pid, "rfi")["options"]}
+
+
+def _version(store, pid=CP):
+    return store.get_catalog(pid, "rfi")["version"]
+
+
+def test_catalog_empty_version_0(store):
+    _cat_project(store)
+    assert store.get_catalog(CP, "rfi") == {"version": 0, "fields": [], "options": []}
+    assert store.get_catalog("nope-1", "rfi") == {"version": 0, "fields": [], "options": []}
+
+
+def test_record_discovered_inserts_and_refreshes(store, clock):
+    _cat_project(store)
+    t0 = clock()
+    n = store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1, OPT2})}, t0)
+    assert n == 3  # one field, two options
+    assert _version(store) == 1
+    f = _fields(store)[ATTR]
+    assert f == {"field_key": ATTR, "origin": "custom", "name_sync": None, "name_import": None,
+                 "name_manual": None, "value_kind": "options", "hidden": False,
+                 "first_seen_at": t0, "last_seen_at": t0, "updated_at": t0, "updated_by": "sync"}
+    o = _options(store)[(ATTR, OPT1)]
+    assert o == {"field_key": ATTR, "option_id": OPT1, "name_sync": None, "name_import": None,
+                 "name_manual": None, "hidden": False, "first_seen_at": t0, "last_seen_at": t0,
+                 "updated_at": t0, "updated_by": "sync"}
+
+    t1 = clock.advance(minutes=10)
+    assert store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, t1) == 0
+    assert _version(store) == 1
+    assert _fields(store)[ATTR]["last_seen_at"] == t1
+    assert _fields(store)[ATTR]["first_seen_at"] == t0
+    assert _fields(store)[ATTR]["updated_at"] == t0  # a seen-time refresh is not a change
+    assert _options(store)[(ATTR, OPT1)]["last_seen_at"] == t1
+    assert _options(store)[(ATTR, OPT2)]["last_seen_at"] == t0
+    # an earlier seen_at never moves last_seen_at back
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"})}, t0)
+    assert _fields(store)[ATTR]["last_seen_at"] == t1
+    # a sync name is a change; built-in / reserved keys are never stored
+    assert store.record_discovered(CP, "rfi", {ATTR: _df(name=" Increment "),
+                                               "status": _df({"text"}),
+                                               "daysOpen": _df({"number"})}, t1) == 1
+    assert _fields(store)[ATTR]["name_sync"] == "Increment"
+    assert set(_fields(store)) == {ATTR}
+    assert _version(store) == 2
+    assert store.record_discovered(CP, "rfi", {}, t1) == 0
+
+
+def test_record_discovered_widens_kind(store, clock):
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, clock())
+    assert store.record_discovered(CP, "rfi", {ATTR: _df({"text"})}, clock()) == 1
+    assert _fields(store)[ATTR]["value_kind"] == "text"
+    store.record_discovered(CP, "rfi", {ATTR2: _df()}, clock())
+    assert _fields(store)[ATTR2]["value_kind"] == "unknown"
+    assert store.record_discovered(CP, "rfi", {ATTR2: _df({"date"})}, clock()) == 1
+    assert _fields(store)[ATTR2]["value_kind"] == "date"
+    assert store.record_discovered(CP, "rfi", {ATTR2: _df({"date"})}, clock()) == 0
+
+
+def test_widen_kind_rules():
+    from backend.store import widen_kind
+    assert widen_kind("date", []) == "date"
+    assert widen_kind("unknown", ["date"]) == "date"
+    assert widen_kind("unknown", ["date", "text"]) == "text"
+    assert widen_kind("options", ["options", "options"]) == "options"
+    assert widen_kind("options", ["text"]) == "text"
+    assert widen_kind("number", ["date"]) == "text"
+
+
+def test_check_catalog_name_and_fold():
+    from backend.store import check_catalog_name, fold_name
+    assert check_catalog_name("  Increment ") == "Increment"
+    assert check_catalog_name("x" * 120) == "x" * 120
+    for bad in ("", "   ", "x" * 121, "a\x07b", "a\nb", None, 3):
+        with pytest.raises(ValueError):
+            check_catalog_name(bad)
+    assert fold_name("  INC   3 ") == "inc 3"
+
+
+def test_set_catalog_names_import_never_touches_manual(store, clock):
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, clock())
+    store.update_catalog_field(CP, "rfi", ATTR, name="My Name", expected_version=1,
+                               by="pm@nyase.com")
+    v = _version(store)
+    clock.advance(minutes=1)
+    n = store.set_catalog_names(CP, "rfi", "import", {ATTR: "Increment"},
+                                {ATTR: {OPT1: "INC 3"}}, "import")
+    assert n == {"fields": 1, "options": 1}
+    f = _fields(store)[ATTR]
+    assert (f["name_import"], f["name_manual"], f["name_sync"]) == ("Increment", "My Name", None)
+    assert (f["updated_at"], f["updated_by"]) == (clock(), "import")
+    assert _options(store)[(ATTR, OPT1)]["name_import"] == "INC 3"
+    assert _version(store) == v + 1  # one bump for the whole call
+    # same names again: nothing changed, no bump
+    assert store.set_catalog_names(CP, "rfi", "import", {ATTR: "Increment"},
+                                   {ATTR: {OPT1: "INC 3"}}, "import") == {"fields": 0,
+                                                                          "options": 0}
+    assert _version(store) == v + 1
+    store.set_catalog_names(CP, "rfi", "sync", {ATTR: "From ACC"}, {}, "sync")
+    assert _fields(store)[ATTR]["name_sync"] == "From ACC"
+    with pytest.raises(ValueError):
+        store.set_catalog_names(CP, "rfi", "manual", {ATTR: "x"}, {}, "x")
+
+
+def test_set_catalog_names_seed_writes_manual(store):
+    _cat_project(store)
+    n = store.set_catalog_names(CP, "rfi", "seed", {ATTR: "Increment"}, {ATTR: {OPT1: "INC 1"}},
+                                "seed@nyase.com")
+    assert n == {"fields": 1, "options": 1}
+    assert _fields(store)[ATTR]["name_manual"] == "Increment"
+    assert _fields(store)[ATTR]["name_import"] is None
+    assert _options(store)[(ATTR, OPT1)]["name_manual"] == "INC 1"
+
+
+def test_set_catalog_names_creates_unseen_rows(store, clock):
+    _cat_project(store)
+    n = store.set_catalog_names(CP, "rfi", "import", {}, {ATTR: {OPT1: "INC 1"}}, "import")
+    assert n == {"fields": 0, "options": 1}
+    f = _fields(store)[ATTR]  # the field row is created unnamed for its option
+    assert (f["origin"], f["value_kind"], f["first_seen_at"], f["last_seen_at"],
+            f["name_import"]) == ("custom", "unknown", None, None, None)
+    o = _options(store)[(ATTR, OPT1)]
+    assert (o["first_seen_at"], o["last_seen_at"], o["name_import"]) == (None, None, "INC 1")
+    assert _version(store) == 1
+    # built-in and reserved keys are never stored
+    assert store.set_catalog_names(CP, "rfi", "import", {"title": "T", "anyText": "A"},
+                                   {"status": {"open": "Open"}}, "import") == {"fields": 0,
+                                                                               "options": 0}
+    assert set(_fields(store)) == {ATTR}
+    # discovery later fills the seen times
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, clock())
+    assert _fields(store)[ATTR]["first_seen_at"] == clock()
+    assert _fields(store)[ATTR]["value_kind"] == "options"
+    assert _options(store)[(ATTR, OPT1)]["first_seen_at"] == clock()
+
+
+def test_set_catalog_names_skips_invalid_names(store):
+    _cat_project(store)
+    n = store.set_catalog_names(CP, "rfi", "import",
+                                {ATTR: "", ATTR2: "x" * 121, "a3": "a\x07b"},
+                                {ATTR: {OPT1: "   "}}, "import")
+    assert n == {"fields": 0, "options": 0}
+    assert store.get_catalog(CP, "rfi") == {"version": 0, "fields": [], "options": []}
+
+
+def test_update_field_name_clear_and_hide_bump_version(store, clock):
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"text"})}, clock())
+    store.set_catalog_names(CP, "rfi", "import", {ATTR: "Imported"}, {}, "import")
+    assert _version(store) == 2
+    clock.advance(minutes=1)
+    v = store.update_catalog_field(CP, "rfi", ATTR, name="  Manual  ", expected_version=2,
+                                   by="pm@nyase.com")
+    assert v == 3 == _version(store)
+    f = _fields(store)[ATTR]
+    assert (f["name_manual"], f["name_import"]) == ("Manual", "Imported")
+    assert (f["updated_at"], f["updated_by"]) == (clock(), "pm@nyase.com")
+    v = store.update_catalog_field(CP, "rfi", ATTR, name=None, expected_version=3,
+                                   by="pm@nyase.com")
+    assert v == 4 and _fields(store)[ATTR]["name_manual"] is None
+    v = store.update_catalog_field(CP, "rfi", ATTR, hidden=True, expected_version=4,
+                                   by="pm@nyase.com")
+    assert v == 5 and _fields(store)[ATTR]["hidden"] is True
+    # no change: version kept, nothing audited
+    n_audit = len(store.list_audit(CP))
+    assert store.update_catalog_field(CP, "rfi", ATTR, hidden=True, expected_version=5,
+                                      by="pm@nyase.com") == 5
+    assert len(store.list_audit(CP)) == n_audit
+    with pytest.raises(ValueError):
+        store.update_catalog_field(CP, "rfi", ATTR, name="a\x07b", expected_version=5,
+                                   by="pm@nyase.com")
+    assert _version(store) == 5
+
+
+def test_update_stale_version_raises_and_writes_nothing(store, clock):
+    from backend.errors import StaleCatalog
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, clock())
+    before = store.get_catalog(CP, "rfi")
+    n_audit = len(store.list_audit(CP))
+    with pytest.raises(StaleCatalog) as e:
+        store.update_catalog_field(CP, "rfi", ATTR, name="X", expected_version=0, by="pm")
+    assert e.value.version == 1
+    with pytest.raises(StaleCatalog):
+        store.update_catalog_option(CP, "rfi", ATTR, OPT1, name="X", expected_version=7,
+                                    by="pm")
+    with pytest.raises(StaleCatalog):  # stale wins over a built-in hide too
+        store.update_catalog_field(CP, "rfi", "title", hidden=True, expected_version=0,
+                                   by="pm")
+    assert store.get_catalog(CP, "rfi") == before
+    assert len(store.list_audit(CP)) == n_audit
+
+
+def test_update_duplicate_name_folded(store, clock):
+    from backend.errors import DuplicateName
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"text"}), ATTR2: _df({"text"}),
+                                        "a3": _df({"text"})}, clock())
+    store.set_catalog_names(CP, "rfi", "import", {ATTR: "Increment", "a3": "Hidden One"}, {},
+                            "import")
+    v = store.update_catalog_field(CP, "rfi", "a3", hidden=True, expected_version=2, by="pm")
+    with pytest.raises(DuplicateName) as e:
+        store.update_catalog_field(CP, "rfi", ATTR2, name="  increment ", expected_version=v,
+                                   by="pm")
+    assert (e.value.name, e.value.what) == ("increment", "field")
+    assert _fields(store)[ATTR2]["name_manual"] is None and _version(store) == v
+    # a hidden field's name may be reused
+    v = store.update_catalog_field(CP, "rfi", ATTR2, name="hidden  ONE", expected_version=v,
+                                   by="pm")
+    assert _fields(store)[ATTR2]["name_manual"] == "hidden  ONE"
+    # un-hiding the other one now clashes
+    with pytest.raises(DuplicateName):
+        store.update_catalog_field(CP, "rfi", "a3", hidden=False, expected_version=v, by="pm")
+    # renaming a field to its own name (other case) is fine
+    v = store.update_catalog_field(CP, "rfi", ATTR, name="INCREMENT", expected_version=v,
+                                   by="pm")
+    assert _fields(store)[ATTR]["name_manual"] == "INCREMENT"
+
+
+def test_update_duplicate_builtin_name(store, clock):
+    from backend.errors import DuplicateName
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"text"})}, clock())
+    with pytest.raises(DuplicateName) as e:
+        store.update_catalog_field(CP, "rfi", ATTR, name="status", expected_version=1, by="pm")
+    assert e.value.what == "field"
+    # a hidden built-in's name is free
+    v = store.update_catalog_field(CP, "rfi", "status", hidden=True, expected_version=1,
+                                   by="pm")
+    v = store.update_catalog_field(CP, "rfi", ATTR, name="Status", expected_version=v, by="pm")
+    with pytest.raises(DuplicateName):  # and showing the built-in again clashes
+        store.update_catalog_field(CP, "rfi", "status", hidden=False, expected_version=v,
+                                   by="pm")
+
+
+def test_update_option_duplicate_within_field_only(store, clock):
+    from backend.errors import DuplicateName
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1, OPT2}),
+                                        ATTR2: _df({"options"}, {OPT1})}, clock())
+    store.set_catalog_names(CP, "rfi", "import", {}, {ATTR: {OPT1: "INC 3"}}, "import")
+    v = _version(store)
+    with pytest.raises(DuplicateName) as e:
+        store.update_catalog_option(CP, "rfi", ATTR, OPT2, name=" inc  3", expected_version=v,
+                                    by="pm")
+    assert (e.value.name, e.value.what) == ("inc  3", "option")
+    # the same name on another field's option is fine
+    v = store.update_catalog_option(CP, "rfi", ATTR2, OPT1, name="INC 3", expected_version=v,
+                                    by="pm")
+    assert _options(store)[(ATTR2, OPT1)]["name_manual"] == "INC 3"
+    # once the clashing option is hidden its name is free
+    v = store.update_catalog_option(CP, "rfi", ATTR, OPT1, hidden=True, expected_version=v,
+                                    by="pm")
+    v = store.update_catalog_option(CP, "rfi", ATTR, OPT2, name="INC 3", expected_version=v,
+                                    by="pm")
+    assert _options(store)[(ATTR, OPT2)]["name_manual"] == "INC 3"
+    assert _options(store)[(ATTR, OPT1)]["hidden"] is True
+    assert v == _version(store)
+
+
+def test_builtin_hide_only(store, clock):
+    _cat_project(store)
+    v = store.update_catalog_field(CP, "rfi", "title", hidden=True, expected_version=0,
+                                   by="pm")
+    assert v == 1
+    f = _fields(store)["title"]
+    assert (f["origin"], f["hidden"], f["name_manual"], f["updated_by"]) == (
+        "builtin", True, None, "pm")
+    v = store.update_catalog_field(CP, "rfi", "title", hidden=False, expected_version=v,
+                                   by="pm")
+    assert _fields(store)["title"]["hidden"] is False
+    with pytest.raises(ValueError):
+        store.update_catalog_field(CP, "rfi", "title", name="Subject", expected_version=v,
+                                   by="pm")
+    with pytest.raises(KeyError):
+        store.update_catalog_option(CP, "rfi", "status", "open", hidden=True,
+                                    expected_version=v, by="pm")
+    # showing a built-in that was never hidden: nothing to do
+    assert store.update_catalog_field(CP, "rfi", "question", hidden=False, expected_version=v,
+                                      by="pm") == v
+    assert "question" not in _fields(store)
+
+
+def test_update_unknown_key_keyerror(store, clock):
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, clock())
+    with pytest.raises(KeyError):
+        store.update_catalog_field(CP, "rfi", ATTR2, name="X", expected_version=1, by="pm")
+    with pytest.raises(KeyError):
+        store.update_catalog_option(CP, "rfi", ATTR, OPT2, name="X", expected_version=1,
+                                    by="pm")
+    with pytest.raises(KeyError):
+        store.update_catalog_option(CP, "rfi", ATTR2, OPT1, name="X", expected_version=1,
+                                    by="pm")
+    with pytest.raises(KeyError):
+        store.update_catalog_field("nope-1", "rfi", ATTR, name="X", expected_version=0,
+                                   by="pm")
+    assert _version(store) == 1
+
+
+def test_catalog_audit_rows(store, clock):
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, clock())
+    store.set_catalog_names(CP, "rfi", "import", {ATTR: "Increment"}, {ATTR: {OPT1: "INC 3"}},
+                            "import")
+    clock.advance(seconds=1)
+    v = store.update_catalog_field(CP, "rfi", ATTR, name="Phase", expected_version=2,
+                                   by="pm@nyase.com")
+    clock.advance(seconds=1)
+    v = store.update_catalog_option(CP, "rfi", ATTR, OPT1, hidden=True, expected_version=v,
+                                    by="pm@nyase.com")
+    clock.advance(seconds=1)
+    store.update_catalog_field(CP, "rfi", "title", hidden=True, expected_version=v,
+                               by="pm@nyase.com")
+    audit = store.list_audit(CP)[:3]
+    assert [(a["action"], a["by"]) for a in audit] == [
+        ("field_updated", "pm@nyase.com"), ("option_updated", "pm@nyase.com"),
+        ("field_updated", "pm@nyase.com")]
+    assert audit[2]["detail"] == {"key": ATTR, "before": {"name": "Increment", "hidden": False},
+                                  "after": {"name": "Phase", "hidden": False}}
+    assert audit[1]["detail"] == {"key": ATTR, "option": OPT1,
+                                  "before": {"name": "INC 3", "hidden": False},
+                                  "after": {"name": "INC 3", "hidden": True}}
+    assert audit[0]["detail"] == {"key": "title", "before": {"name": "Title", "hidden": False},
+                                  "after": {"name": "Title", "hidden": True}}
+
+
+def test_catalog_never_deletes(store, clock):
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1, OPT2})}, clock())
+    clock.advance(days=30)
+    store.record_discovered(CP, "rfi", {ATTR2: _df({"text"})}, clock())
+    v = _version(store)
+    store.update_catalog_field(CP, "rfi", ATTR, hidden=True, expected_version=v, by="pm")
+    store.set_catalog_names(CP, "rfi", "import", {ATTR2: "Other"}, {}, "import")
+    assert set(_fields(store)) == {ATTR, ATTR2}
+    assert set(_options(store)) == {(ATTR, OPT1), (ATTR, OPT2)}
+
+
+def test_catalog_project_isolation(store, clock):
+    _cat_project(store)
+    _cat_project(store, "cat-2")
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, clock())
+    store.set_catalog_names(CP, "rfi", "import", {ATTR: "Increment"}, {}, "import")
+    assert store.get_catalog("cat-2", "rfi") == {"version": 0, "fields": [], "options": []}
+    store.record_discovered("cat-2", "rfi", {ATTR: _df({"text"})}, clock())
+    # the same name in another project is no duplicate
+    store.update_catalog_field("cat-2", "rfi", ATTR, name="Increment", expected_version=1,
+                               by="pm")
+    assert _fields(store, CP)[ATTR]["value_kind"] == "options"
+    assert _fields(store, "cat-2")[ATTR]["name_manual"] == "Increment"
+    assert _fields(store, CP)[ATTR]["name_manual"] is None
+    assert (_version(store, CP), _version(store, "cat-2")) == (2, 2)
+
+
+def test_catalog_bad_item_kind_valueerror(store, clock):
+    _cat_project(store)
+    calls = [
+        lambda: store.get_catalog(CP, "issue"),
+        lambda: store.record_discovered(CP, "issue", {ATTR: _df({"text"})}, clock()),
+        lambda: store.set_catalog_names(CP, "issue", "import", {ATTR: "X"}, {}, "import"),
+        lambda: store.update_catalog_field(CP, "issue", ATTR, hidden=True,
+                                           expected_version=0, by="pm"),
+        lambda: store.update_catalog_option(CP, "issue", ATTR, OPT1, hidden=True,
+                                            expected_version=0, by="pm"),
+    ]
+    for call in calls:
+        with pytest.raises(ValueError):
+            call()
+    assert store.get_catalog(CP, "rfi") == {"version": 0, "fields": [], "options": []}
+
+
+def test_catalog_writes_need_a_project(store, clock):
+    with pytest.raises(KeyError):
+        store.record_discovered("nope-1", "rfi", {ATTR: _df({"text"})}, clock())
+    with pytest.raises(KeyError):
+        store.set_catalog_names("nope-1", "rfi", "import", {ATTR: "X"}, {}, "import")
+
+
+def test_platform_change_clears_catalog(store, clock):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.create_project("abc-2", "ABC", "acc", "x@nyase.com")
+    store.set_platform_project("ucsf-1", HUB, PLAT_A, "Project A", "US", "y@nyase.com")
+    for pid in ("ucsf-1", "abc-2"):
+        store.record_discovered(pid, "rfi", {ATTR: _df({"options"}, {OPT1})}, clock())
+        store.update_catalog_field(pid, "rfi", "title", hidden=True, expected_version=1,
+                                   by="pm")
+    # the same platform project keeps the catalog
+    store.set_platform_project("ucsf-1", HUB, f"b.{PLAT_A}", "Project A2", "US", "y@nyase.com")
+    assert _version(store, "ucsf-1") == 2
+    store.set_platform_project("ucsf-1", HUB, PLAT_B, "Project B", "US", "y@nyase.com")
+    assert store.get_catalog("ucsf-1", "rfi") == {"version": 0, "fields": [], "options": []}
+    counts = store.project_row_counts("ucsf-1")
+    assert (counts["catalog_fields"], counts["catalog_options"],
+            counts["catalog_versions"]) == (0, 0, 0)
+    assert _version(store, "abc-2") == 2 and set(_fields(store, "abc-2")) == {ATTR, "title"}
+    # a locked platform project (data exists) keeps its catalog too
+    store.start_sync("abc-2", "incremental")
+    with pytest.raises(ValueError, match="^platform_project_locked$"):
+        store.set_platform_project("abc-2", HUB, PLAT_B, "Project B", "US", "y@nyase.com")
+    assert _version(store, "abc-2") == 2
+
+
+def test_catalog_row_counts(store, clock):
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1, OPT2})}, clock())
+    counts = store.project_row_counts(CP)
+    assert (counts["catalog_fields"], counts["catalog_options"],
+            counts["catalog_versions"]) == (1, 2, 1)
+
+
+def test_catalog_concurrent_updates_one_wins(store, clock):
+    """Two editors holding the same version: exactly one update lands."""
+    from backend.errors import StaleCatalog
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"text"}), ATTR2: _df({"text"})}, clock())
+    results: list = []
+    start = threading.Barrier(2)
+
+    def edit(key, name):
+        start.wait()
+        try:
+            results.append(store.update_catalog_field(CP, "rfi", key, name=name,
+                                                      expected_version=1, by="pm"))
+        except StaleCatalog as e:
+            results.append(e)
+
+    threads = [threading.Thread(target=edit, args=(k, n))
+               for k, n in ((ATTR, "One"), (ATTR2, "Two"))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(type(r).__name__ for r in results) == ["StaleCatalog", "int"]
+    assert _version(store) == 2
