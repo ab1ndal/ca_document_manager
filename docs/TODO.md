@@ -21,6 +21,8 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
   Vault) and `SYNC_EVERY_SECONDS=0`; backup `backups/.env.bak-20261201` (git-ignored).
 - `main` locked on GitHub (read-only, admins included), tag `v1-final` protected: Render/Vercel
   production stays on `v1-final` (`230b586`). `v2` pushes only make Vercel *Preview* builds.
+- Refactor (2026-12-01): one store opener for all CLIs (was 6 copies), one UUID pattern (was 5),
+  one "Unlabelled option" text (was 3); net −31 lines, behaviour unchanged.
 - Desktop app retired (unused in v1 too): launchers and pywebview/pythonnet/pyinstaller gone.
 
 ## Your next steps (in order)
@@ -93,9 +95,17 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
       choice). Rollback: app setting `FIELD_CATALOG_SOURCE=legacy`.
   - [ ] Task 17 (after one release + **(you)** OK): delete `fieldList.json` + legacy path
   - [ ] **(you)** Try the setup page "Fields" section on Azure (rename/hide/import preview)
-- [ ] Piece 3 — condition builder (next on the critical path): editable scope, base filters, saved views; UCSF proven
+- [~] Piece 3 — condition builder (next on the critical path; plan being written →
+      `docs/superpowers/plans/2026-12-01-condition-builder.md`): editable scope, base filters, saved views; UCSF proven
       identical (1 clean snapshot + 3 days side by side)  ← critical path for a 2nd project
-- [ ] Piece 4 — highlight rules (replaces flags.json)
+- [~] Piece 4 — highlight rules (replaces flags.json): plan
+      `docs/superpowers/plans/2026-12-01-highlight-rules.md` (12 tasks; wave A = Tasks 1–4 can
+      start before Piece 3; 6–10 need Piece 3's condition engine/editor). Hold points: Task 5
+      (table/export look) needs your OK; Task 10 editor merges only after UCSF switches to rules.
+      **(you)** Open questions: (1) a `flags.json` label with no catalog option → import an ACC
+      export or drop it? (2) ship the new highlight look early or with the editor? (3) one day of
+      shadow checks enough (Piece 3 uses 3)? (4) switch other projects to rules? (5) Piece 3 or 4
+      adds the `highlight` target to `/conditions/try`?
 
 ## Goal 3 — Submittals (after goals 1 and 2)
 - [ ] Not started
