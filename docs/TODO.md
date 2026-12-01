@@ -25,14 +25,18 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
 1. **(you)** Browser check on Azure: sign in at https://proud-sea-07346c510.6.azurestaticapps.net
    and walk INC 1–6, Accept/Reject/Undo, detail panel, attachments (zip + per file), export,
    setup page, People (initials).
-2. **(you)** Autodesk APS app (aps.autodesk.com → your app → callback URLs): add
-   `https://nya-cadocmgr-api.azurewebsites.net/callback` (needed only to Connect/reconnect ACC
-   from Azure; syncing already works).
+2. **(you)** Autodesk APS app (https://aps.autodesk.com/myapps → app with Client ID `uj5cjm…` →
+   Callback URL): add `https://nya-cadocmgr-api.azurewebsites.net/callback` as a third entry.
+   Keep `http://localhost:8000/callback` (local dev) and
+   `https://ca-document-manager.onrender.com/callback` (v1, live). Needed only to
+   Connect/reconnect ACC from Azure; syncing already works. v1 and v2 share the APS app but have
+   separate token chains.
 3. **(you)** Render dashboard: confirm the v1 service deploys from `main` (locked), or turn
    Auto-Deploy off.
 4. **(you)** Watch tonight's full sync (01:00–05:00 PT) on Azure: `/api/health`
    `lastFullSuccessAt` should move past 2026-11-30.
-5. Then side-by-side v1 vs v2 → **(you)** accept → retire Render/Vercel/Upstash.
+5. Then side-by-side v1 vs v2 → **(you)** accept → retire Render/Vercel/Upstash, and remove the
+   Render callback URL from the APS app.
 
 ## Goal 1 — UCSF moves from v1 to v2
 
