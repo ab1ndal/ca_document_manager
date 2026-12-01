@@ -6,11 +6,16 @@ import './index.css'
 import App from './App.jsx'
 import './App.css'
 import { msalConfig } from './lib/authConfig'
+import { markFreshSignIn } from './lib/projectPicker'
 
 // One MSAL instance for the app's lifetime (module scope).
 const pca = new PublicClientApplication(msalConfig);
 
 pca.addEventCallback((event) => {
+  // MSAL raises LOGIN_SUCCESS only when an interactive sign-in added an account to this tab's
+  // (sessionStorage) cache - not when an existing session reopens or a token is refreshed.
+  // The workspace then opens "Choose a project" (see lib/projectPicker.js).
+  if (event.eventType === EventType.LOGIN_SUCCESS) markFreshSignIn();
   const account = event.payload?.account;
   if (
     account &&

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
+import { AppTitle } from "@/components/BrandMark";
 import Toaster from "@/components/Toaster";
 import ProjectDetails from "@/components/setup/ProjectDetails";
 import ConnectionSection from "@/components/setup/ConnectionSection";
@@ -67,6 +68,7 @@ export default function ProjectSetupPage({
   project,
   projects,
   onSelectProject,
+  onShowProjects,
   onBack,
   onNewProject,
   onProjectChanged,
@@ -135,12 +137,13 @@ export default function ProjectSetupPage({
       <div className="flex w-full flex-col gap-4 px-4 py-4 lg:px-6">
         <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 rounded-2xl border border-slate-200 bg-white/80 px-6 py-4 shadow-sm backdrop-blur">
           <div className="flex min-w-0 items-center gap-3">
-            <h1 className="shrink-0 text-xl font-semibold tracking-tight">CA Document Manager</h1>
+            <AppTitle />
             <span className="h-6 w-px shrink-0 bg-slate-200" aria-hidden="true" />
             <ProjectSwitcher
               projects={projects}
               projectId={project.id}
               onChange={onSelectProject}
+              onShowAll={onShowProjects}
               onNewProject={onNewProject}
               isAdmin={!!me?.isAdmin}
             />
