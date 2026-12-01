@@ -26,7 +26,7 @@ ID_00928 = fx.RFI_00928["id"]
 
 def seed(store, rfis=None, *, types=True, connect=True):
     if connect:
-        store.replace_connection("at", "rt", 3600, fx.NYA_USER_ID, "NYA")
+        store.replace_connection(P, "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
     if types:
         store.set_config(P, "rfi_types", fx.RFI_TYPES)
     store.upsert_detail_rows(P, fx.real_rfis() if rfis is None else rfis)
@@ -311,7 +311,7 @@ def test_no_acc_calls(clock, monkeypatch):
     svc.get_view("Custom Search", ALICE, q="Penthouse")
 
     # disconnected ACC and no type snapshot degrade to warnings, rows still served
-    store.clear_connection()
+    store.clear_connection(P)
     store.set_config(P, "rfi_types", {})
     res = svc.get_view("INC 3", ALICE)
     assert "ACC disconnected — ask an admin" in res["warnings"]

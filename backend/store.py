@@ -23,6 +23,13 @@ PROJECT_ROLES = ("pm", "staff")
 PROJECT_STATUSES = ("setup", "active", "archived")
 PROJECT_CONNECTORS = ("acc",)
 PROJECT_UPDATE_KEYS = ("name", "status", "scope")
+# Tables holding a project's data rows (column `project_id`). `register_existing` only counts
+# them: registering an existing project never rewrites one of these rows.
+PROJECT_DATA_TABLES = ("app_config", "review_decisions", "rfis", "sync_state", "user_visits",
+                       "people", "attachment_crawl", "rfi_derived", "attribute_labels")
+# The connection row (`acc_credentials`/`acc_identity`) of the single pre-projects install,
+# until `register_existing` relabels it to the project's id.
+LEGACY_CONNECTION_ID = "global"
 
 
 def default_scope() -> dict:
@@ -34,6 +41,13 @@ def check_new_project(project_id: str, connector: str) -> None:
         raise ValueError(f"invalid project id {project_id!r}")
     if connector not in PROJECT_CONNECTORS:
         raise ValueError(f"unknown connector {connector!r}")
+
+
+def check_project_name(name) -> str:
+    name = str(name or "").strip()
+    if not name:
+        raise ValueError("project name is required")
+    return name
 
 
 def check_project_changes(changes: dict) -> None:
@@ -95,7 +109,8 @@ class Credentials:
 
     `version` is the credential version: it increases on every credential write
     (`replace_connection` and each successful refresh in `refresh_locked`) and is used only
-    for refresh staleness. It is NOT the connection generation (`get_acc_identity()["version"]`).
+    for refresh staleness. It is NOT the connection generation
+    (`get_acc_identity(project_id)["version"]`).
     """
 
     access_token: str
@@ -147,7 +162,7 @@ class AccLike(Protocol):
         ...
 
     def credentials_version(self) -> int:
-        """The connection generation (== `Store.get_acc_identity()["version"]`), NOT
+        """The connection generation (== `Store.get_acc_identity(project_id)["version"]`), NOT
         `Credentials.version`. Unchanged by token refreshes; a change means an admin
         reconnected or disconnected ACC, which fences a running sync."""
         ...
@@ -155,41 +170,59 @@ class AccLike(Protocol):
 
 @runtime_checkable
 class Store(Protocol):
-    # credentials and identity
+    # credentials and identity: one connection per project (rows keyed by the project id)
     #
-    # Two independent counters:
+    # Two independent counters per project:
     # - credential version (`Credentials.version`): bumps on every credential write, i.e.
     #   replace_connection and each successful refresh. Used only for refresh staleness.
-    # - connection generation (`get_acc_identity()["version"]`): bumps ONLY in
-    #   replace_connection and clear_connection, never on refresh. Fences running syncs.
-    def get_credentials(self) -> Credentials | None: ...
+    # - connection generation (`get_acc_identity(project_id)["version"]`): bumps ONLY in
+    #   replace_connection, clear_connection and set_connection_user, never on refresh.
+    #   Fences running syncs.
+    # Every connection change writes `audit_log` (`by`; automatic disconnects use "system").
+    def get_credentials(self, project_id: str) -> Credentials | None: ...
 
-    def replace_connection(self, access_token: str, refresh_token: str, expires_in: int,
-                           user_id: str, name: str) -> int:
-        """Atomically save credentials, set acc_identity, delete pending oauth states and bump
-        both counters. Returns the new connection generation."""
+    def replace_connection(self, project_id: str, access_token: str, refresh_token: str,
+                           expires_in: int, user_id: str, name: str, *, email: str = "",
+                           by: str = "system") -> int:
+        """Atomically save the project's credentials, set its identity (connected_at = now,
+        connected_by = `by`), delete that project's pending oauth states, bump both counters
+        and audit `connected`. Returns the new connection generation."""
         ...
 
-    def clear_connection(self) -> int:
-        """Delete credentials and pending oauth states, keep the identity (connected=false),
-        bump the generation. Returns the new connection generation."""
+    def clear_connection(self, project_id: str, *, by: str = "system") -> int:
+        """Delete the project's credentials and pending oauth states, keep its identity
+        (connected=false), bump the generation, audit `disconnected`. Returns the new
+        connection generation."""
         ...
 
-    def refresh_locked(self, stale_version: int,
+    def refresh_locked(self, project_id: str, stale_version: int,
                        do_refresh: Callable[[str], dict]) -> Credentials:
         """Serialized refresh. If `Credentials.version != stale_version`, return the current
         credentials untouched; otherwise call `do_refresh(refresh_token)` and save the result
-        with a bumped credential version. Never changes the connection generation."""
+        with a bumped credential version. Never changes the connection generation. A dead
+        refresh token (AccAuthExpired) disconnects the project (audited, by "system")."""
         ...
 
-    def get_acc_identity(self) -> dict | None:
-        """`{user_id, name, connected, version}`; `version` is the connection generation."""
+    def get_acc_identity(self, project_id: str) -> dict | None:
+        """`{user_id, name, email, connected, version, connected_at, connected_by}` (`version` =
+        connection generation; `connected_at` ISO or None); None without a connected user."""
         ...
 
+    def set_connection_user(self, project_id: str, user_id: str, name: str, email: str,
+                            by: str) -> int:
+        """Set the connected platform account of an existing connection (tokens untouched);
+        bumps the generation, audits `connection_user_set`. No identity row -> KeyError."""
+        ...
 
     # oauth state
-    def create_oauth_state(self, admin_oid: str) -> tuple[str, str]: ...
-    def consume_oauth_state(self, state: str, browser_nonce: str) -> str | None: ...
+    def create_oauth_state(self, project_id: str | None, admin_oid: str,
+                           admin_upn: str) -> tuple[str, str]: ...
+
+    def consume_oauth_state(self, state: str,
+                            browser_nonce: str) -> tuple[str, str, str] | None:
+        """Single use. `(project_id, admin_oid, admin_upn)`; None when unknown, expired, the
+        nonce differs or the state has no project."""
+        ...
 
     # config
     def get_config(self, project_id: str, key: str) -> Any | None: ...
@@ -328,3 +361,57 @@ class Store(Protocol):
     def list_audit(self, project_id: str, limit: int = 100) -> list[dict]:
         """`{at, by, action, detail}`, newest first."""
         ...
+
+    # registering the existing (pre-projects) project in place
+    def project_row_counts(self, project_id: str) -> dict[str, int]:
+        """Rows under `project_id` in each of PROJECT_DATA_TABLES (read only)."""
+        ...
+
+    def register_existing(self, project_id: str, name: str, by: str,
+                          seed_people: dict[str, str]) -> dict:
+        """One transaction: create the project (status `active`, `connector_settings =
+        {"project_id": project_id}`), relabel the 'global' connection rows to `project_id`
+        (tokens and counters untouched), `merge_people(project_id, seed_people, "seed")`, audit
+        `project_registered`. Already registered, a bad id/name, or nothing to register (no
+        'global' connection and no data rows under the id) -> ValueError. Returns
+        `{"connectionRelabeled": bool, "seedPeople": n, "rowsUnderProject": {table: count}}`
+        (counts taken before seeding); no data row is rewritten."""
+        ...
+
+    def unregister_existing(self, project_id: str, by: str) -> None:
+        """Reverse `register_existing`: relabel the connection back to 'global' and delete the
+        project row. Unknown project -> KeyError; members or another project -> ValueError."""
+        ...
+
+
+# ---------------------------------------------------------------------- interim until Task 8
+
+class InterimConnectionStore:
+    """Single-project wiring until Task 8 (`ACC_PROJECT_ID`): before `register-existing` the
+    configured project's connection is still the legacy 'global' row. Connection calls for that
+    project use it until the project is registered; everything else passes through."""
+
+    _CONNECTION_CALLS = frozenset({"get_credentials", "replace_connection", "clear_connection",
+                                   "refresh_locked", "get_acc_identity", "set_connection_user",
+                                   "create_oauth_state"})
+
+    def __init__(self, store, project_id: str):
+        self._store = store
+        self._pid = project_id
+        self._registered = False
+
+    def connection_id(self, project_id):
+        if project_id != self._pid or self._registered:
+            return project_id
+        if self._store.get_project(project_id) is not None:
+            self._registered = True  # registration is one-way while the process runs
+            return project_id
+        return LEGACY_CONNECTION_ID
+
+    def __getattr__(self, name):
+        attr = getattr(self._store, name)
+        if name in self._CONNECTION_CALLS:
+            def call(project_id, *args, **kwargs):
+                return attr(self.connection_id(project_id), *args, **kwargs)
+            return call
+        return attr

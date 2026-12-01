@@ -35,36 +35,46 @@ def ok(sig="sig"):
 # ====================================================================== credentials
 
 def test_replace_connection_atomic_and_clears_states(store, clock):
-    assert store.get_credentials() is None
-    assert store.get_acc_identity() is None
-    state, nonce = store.create_oauth_state("admin-oid")
+    assert store.get_credentials(P) is None
+    assert store.get_acc_identity(P) is None
+    state, nonce = store.create_oauth_state(P, "admin-oid", "admin@nya.com")
+    t0 = clock()
 
-    v1 = store.replace_connection("at", "rt", 3600, ME, "NYA")
-    creds = store.get_credentials()
+    v1 = store.replace_connection(P, "at", "rt", 3600, ME, "NYA", email="nya@acc.com",
+                                  by="admin@nya.com")
+    creds = store.get_credentials(P)
     assert (creds.access_token, creds.refresh_token, creds.expires_at) == (
         "at", "rt", clock() + timedelta(seconds=3600))
     assert isinstance(creds.version, int)
-    assert store.get_acc_identity() == {"user_id": ME, "name": "NYA", "connected": True,
-                                        "version": v1}
+    assert store.get_acc_identity(P) == {
+        "user_id": ME, "name": "NYA", "email": "nya@acc.com", "connected": True,
+        "version": v1, "connected_at": t0.isoformat(), "connected_by": "admin@nya.com"}
     assert store.consume_oauth_state(state, nonce) is None  # pending states were deleted
 
-    v2 = store.replace_connection("at2", "rt2", 60, OTHER, "Other")
+    clock.advance(minutes=1)
+    v2 = store.replace_connection(P, "at2", "rt2", 60, OTHER, "Other")
     assert v2 > v1
-    assert store.get_credentials().version > creds.version
-    assert store.get_acc_identity()["user_id"] == OTHER
+    assert store.get_credentials(P).version > creds.version
+    ident = store.get_acc_identity(P)
+    assert (ident["user_id"], ident["email"], ident["connected_by"]) == (OTHER, "", "system")
+    assert ident["connected_at"] == clock().isoformat()
 
-    state, nonce = store.create_oauth_state("admin-oid")
-    v3 = store.clear_connection()
+    state, nonce = store.create_oauth_state(P, "admin-oid", "admin@nya.com")
+    v3 = store.clear_connection(P, by="admin@nya.com")
     assert v3 > v2
-    assert store.get_credentials() is None
-    assert store.get_acc_identity() == {"user_id": OTHER, "name": "Other", "connected": False,
-                                        "version": v3}
+    assert store.get_credentials(P) is None
+    assert store.get_acc_identity(P) == {
+        "user_id": OTHER, "name": "Other", "email": "", "connected": False, "version": v3,
+        "connected_at": clock().isoformat(), "connected_by": "system"}
     assert store.consume_oauth_state(state, nonce) is None
+    actions = [(a["action"], a["by"]) for a in store.list_audit(P)]
+    assert actions == [("disconnected", "admin@nya.com"), ("connected", "system"),
+                       ("connected", "admin@nya.com")]
 
 
 def test_refresh_locked_newer_version_no_call(store, clock):
-    store.replace_connection("at", "rt", 3600, ME, "NYA")
-    v = store.get_credentials().version
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    v = store.get_credentials(P).version
     calls = []
 
     def do_refresh(rt):
@@ -72,105 +82,197 @@ def test_refresh_locked_newer_version_no_call(store, clock):
         return {"access_token": "at2", "expires_in": 60}
 
     # caller holds an older version: someone already refreshed, no call
-    assert store.refresh_locked(v - 1, do_refresh) == store.get_credentials()
+    assert store.refresh_locked(P, v - 1, do_refresh) == store.get_credentials(P)
     assert calls == []
 
     clock.advance(seconds=10)
-    new = store.refresh_locked(v, do_refresh)
+    new = store.refresh_locked(P, v, do_refresh)
     assert calls == ["rt"]
     assert new.version > v
     assert (new.access_token, new.refresh_token) == ("at2", "rt")  # refresh token kept
     assert new.expires_at == clock() + timedelta(seconds=60)
-    assert store.get_credentials() == new
+    assert store.get_credentials(P) == new
 
     # a second caller with the same stale version gets the refreshed credentials
-    assert store.refresh_locked(v, do_refresh) == new
+    assert store.refresh_locked(P, v, do_refresh) == new
     assert calls == ["rt"]
 
-    rotated = store.refresh_locked(new.version, lambda rt: {
+    rotated = store.refresh_locked(P, new.version, lambda rt: {
         "access_token": "at3", "refresh_token": "rt3", "expires_in": 60})
     assert (rotated.access_token, rotated.refresh_token) == ("at3", "rt3")
 
-    store.clear_connection()
+    store.clear_connection(P)
     with pytest.raises(AccAuthExpired):
-        store.refresh_locked(rotated.version, do_refresh)
+        store.refresh_locked(P, rotated.version, do_refresh)
 
 
 def test_refresh_invalid_grant_clears_committed(store, request):
-    store.replace_connection("at", "rt", 3600, ME, "NYA")
-    v = store.get_credentials().version
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    v = store.get_credentials(P).version
 
     def do_refresh(rt):
         raise AccAuthExpired()
 
     with pytest.raises(AccAuthExpired):
-        store.refresh_locked(v, do_refresh)
-    assert store.get_credentials() is None  # read on a fresh connection: committed
-    ident = store.get_acc_identity()
+        store.refresh_locked(P, v, do_refresh)
+    assert store.get_credentials(P) is None  # read on a fresh connection: committed
+    ident = store.get_acc_identity(P)
     assert ident["connected"] is False and ident["user_id"] == ME
 
 
 def test_transient_refresh_error_keeps_credentials(store):
-    store.replace_connection("at", "rt", 3600, ME, "NYA")
-    before = store.get_credentials()
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    before = store.get_credentials(P)
     v = before.version
 
     def do_refresh(rt):
         raise AccError(503, "unavailable")
 
     with pytest.raises(AccError):
-        store.refresh_locked(v, do_refresh)
-    assert store.get_credentials() == before
-    assert store.get_acc_identity()["connected"] is True
+        store.refresh_locked(P, v, do_refresh)
+    assert store.get_credentials(P) == before
+    assert store.get_acc_identity(P)["connected"] is True
 
 
 def test_refresh_does_not_bump_generation(store, request):
     """Credentials.version bumps on every credential write; the connection generation
     (identity version) only on replace_connection / clear_connection."""
-    gen1 = store.replace_connection("at", "rt", 3600, ME, "NYA")
-    assert store.get_acc_identity()["version"] == gen1
-    c1 = store.get_credentials()
+    gen1 = store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    assert store.get_acc_identity(P)["version"] == gen1
+    c1 = store.get_credentials(P)
 
-    c2 = store.refresh_locked(c1.version, lambda rt: {"access_token": "a2", "expires_in": 60})
-    c3 = store.refresh_locked(c2.version, lambda rt: {"access_token": "a3", "expires_in": 60})
+    c2 = store.refresh_locked(P, c1.version, lambda rt: {"access_token": "a2", "expires_in": 60})
+    c3 = store.refresh_locked(P, c2.version, lambda rt: {"access_token": "a3", "expires_in": 60})
     assert c1.version < c2.version < c3.version
-    assert store.get_acc_identity()["version"] == gen1  # refresh never fences a sync
+    assert store.get_acc_identity(P)["version"] == gen1  # refresh never fences a sync
 
-    gen2 = store.replace_connection("b", "rb", 3600, ME, "NYA")
+    gen2 = store.replace_connection(P, "b", "rb", 3600, ME, "NYA")
     assert gen2 > gen1
-    c4 = store.get_credentials()
+    c4 = store.get_credentials(P)
     assert c4.version > c3.version  # a reconnect never reuses a credentials version
-    assert store.refresh_locked(c3.version, lambda rt: pytest.fail("stale")) == c4
+    assert store.refresh_locked(P, c3.version, lambda rt: pytest.fail("stale")) == c4
 
-    gen3 = store.clear_connection()
-    assert gen3 > gen2 and store.get_acc_identity()["version"] == gen3
-    store.replace_connection("c", "rc", 3600, ME, "NYA")
-    assert store.get_credentials().version > c4.version
+    gen3 = store.clear_connection(P)
+    assert gen3 > gen2 and store.get_acc_identity(P)["version"] == gen3
+    store.replace_connection(P, "c", "rc", 3600, ME, "NYA")
+    assert store.get_credentials(P).version > c4.version
 
 
 # ====================================================================== oauth state
 
 def test_oauth_state_single_use_expiry_and_nonce(store, clock):
-    s, n = store.create_oauth_state("oid-1")
+    s, n = store.create_oauth_state(P, "oid-1", "one@nya.com")
     assert isinstance(s, str) and isinstance(n, str) and s != n
     assert store.consume_oauth_state(s, "wrong") is None
     assert store.consume_oauth_state(s, n) is None  # consumed by the mismatching attempt
 
-    s, n = store.create_oauth_state("oid-1")
-    assert store.consume_oauth_state(s, n) == "oid-1"
+    s, n = store.create_oauth_state(P, "oid-1", "one@nya.com")
+    assert store.consume_oauth_state(s, n) == (P, "oid-1", "one@nya.com")
     assert store.consume_oauth_state(s, n) is None
 
-    s, n = store.create_oauth_state("oid-2")
+    s, n = store.create_oauth_state(P, "oid-2", "two@nya.com")
     clock.advance(seconds=600)
-    assert store.consume_oauth_state(s, n) == "oid-2"  # exactly at expiry is still valid
+    assert store.consume_oauth_state(s, n) == (P, "oid-2", "two@nya.com")  # at expiry: valid
 
-    s, n = store.create_oauth_state("oid-3")
+    s, n = store.create_oauth_state(P, "oid-3", "three@nya.com")
     clock.advance(seconds=601)
     assert store.consume_oauth_state(s, n) is None
 
-    s, n = store.create_oauth_state("oid-4")
+    s, n = store.create_oauth_state(P, "oid-4", "four@nya.com")
     assert store.consume_oauth_state(s, "") is None
     assert store.consume_oauth_state("unknown", "x") is None
+
+
+def test_oauth_state_per_project(store):
+    """Connecting (or disconnecting) project A keeps B's pending state; a state without a
+    project is never valid."""
+    a, b = "proj-a", "proj-b"
+    sa, na = store.create_oauth_state(a, "oid-a", "a@nya.com")
+    sb, nb = store.create_oauth_state(b, "oid-b", "b@nya.com")
+    store.replace_connection(a, "at", "rt", 3600, ME, "NYA")
+    assert store.consume_oauth_state(sa, na) is None  # A's pending states were deleted
+    sa, na = store.create_oauth_state(a, "oid-a", "a@nya.com")
+    store.clear_connection(a)
+    assert store.consume_oauth_state(sa, na) is None
+    assert store.consume_oauth_state(sb, nb) == (b, "oid-b", "b@nya.com")
+
+    s, n = store.create_oauth_state(None, "oid-x", "x@nya.com")
+    assert store.consume_oauth_state(s, n) is None
+
+
+def test_connections_isolated_per_project(store, clock):
+    a, b = "proj-a", "proj-b"
+    ga = store.replace_connection(a, "at-a", "rt-a", 3600, ME, "NYA", email="nya@acc.com")
+    assert store.get_credentials(b) is None and store.get_acc_identity(b) is None
+    gb = store.replace_connection(b, "at-b", "rt-b", 3600, OTHER, "Other")
+    assert store.get_credentials(a).access_token == "at-a"
+    assert store.get_credentials(b).access_token == "at-b"
+    assert store.get_acc_identity(a)["user_id"] == ME
+    assert store.get_acc_identity(b)["user_id"] == OTHER
+
+    # refreshing A leaves B's credentials and both generations alone
+    cb = store.get_credentials(b)
+    ca = store.refresh_locked(a, store.get_credentials(a).version,
+                              lambda rt: {"access_token": "at-a2", "expires_in": 60})
+    assert ca.access_token == "at-a2" and store.get_credentials(b) == cb
+    assert store.get_acc_identity(a)["version"] == ga
+    assert store.get_acc_identity(b)["version"] == gb
+
+    # disconnecting A keeps B connected
+    store.clear_connection(a)
+    assert store.get_credentials(a) is None and store.get_credentials(b) == cb
+    assert store.get_acc_identity(a)["connected"] is False
+    assert store.get_acc_identity(b)["connected"] is True
+    with pytest.raises(AccAuthExpired):
+        store.refresh_locked(a, ca.version, lambda rt: pytest.fail("no credentials"))
+
+    # an expired refresh token on B disconnects only B (audited as the system)
+    def dead(rt):
+        raise AccAuthExpired()
+
+    with pytest.raises(AccAuthExpired):
+        store.refresh_locked(b, cb.version, dead)
+    assert store.get_credentials(b) is None
+    assert store.get_acc_identity(b)["connected"] is False
+    assert store.list_audit(b)[0]["action"] == "disconnected"
+    assert store.list_audit(b)[0]["by"] == "system"
+
+
+def test_set_connection_user_bumps_generation(store, clock):
+    g1 = store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    creds = store.get_credentials(P)
+    g2 = store.set_connection_user(P, OTHER, "Other", "other@acc.com", "admin@nya.com")
+    assert g2 > g1
+    ident = store.get_acc_identity(P)
+    assert (ident["user_id"], ident["name"], ident["email"], ident["version"]) == (
+        OTHER, "Other", "other@acc.com", g2)
+    assert ident["connected"] is True
+    assert store.get_credentials(P) == creds  # tokens untouched
+    assert store.list_audit(P)[0]["action"] == "connection_user_set"
+    with pytest.raises(KeyError):
+        store.set_connection_user("nobody", OTHER, "Other", "", "admin@nya.com")
+
+
+def test_candidate_stamp_uses_row_project_identity(store, clock, rfi_factory):
+    a, b = "proj-a", "proj-b"
+    store.replace_connection(a, "at", "rt", 3600, ME, "NYA")
+    store.replace_connection(b, "at", "rt", 3600, OTHER, "Other")
+    mine = rfi_factory(status="open", assignedTo=[{"id": ME}])
+    theirs = rfi_factory(status="open", assignedTo=[{"id": OTHER}])
+    t0 = clock()
+    for pid in (a, b):
+        store.upsert_search_rows(pid, [mine])
+        store.upsert_detail_rows(pid, [theirs])
+    assert store.get_rfi(a, mine["id"]).became_candidate_at == t0
+    assert store.get_rfi(a, theirs["id"]).became_candidate_at is None
+    assert store.get_rfi(b, mine["id"]).became_candidate_at is None
+    assert store.get_rfi(b, theirs["id"]).became_candidate_at == t0
+
+    t1 = clock.advance(minutes=1)  # reassigned to B's user: a transition in B only
+    store.upsert_search_rows(b, [{**mine, "assignedTo": [{"id": OTHER}]}])
+    store.upsert_search_rows(a, [{**mine, "assignedTo": [{"id": OTHER}]}])
+    assert store.get_rfi(b, mine["id"]).became_candidate_at == t1
+    assert store.get_rfi(a, mine["id"]).became_candidate_at == t0
 
 
 # ====================================================================== config
@@ -320,7 +422,7 @@ def test_became_candidate_at_on_transition_only(store, clock, rfi_factory):
     store.upsert_search_rows("early", [early])  # no connected identity yet: not a candidate
     assert store.get_rfi("early", early["id"]).became_candidate_at is None
 
-    store.replace_connection("at", "rt", 3600, ME, "NYA")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
     r = rfi_factory(status="closed")
     store.upsert_search_rows(P, [r])
     stored = store.get_rfi(P, r["id"])
@@ -373,7 +475,7 @@ def test_open_without_detail(store, rfi_factory):
 
 
 def test_mark_deleted_and_undelete(store, clock, rfi_factory):
-    store.replace_connection("at", "rt", 3600, ME, "NYA")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
     t0 = clock()
     r1, r2 = rfi_factory(status="open"), rfi_factory(status="open")
     store.upsert_search_rows(P, [r1, r2])
@@ -695,7 +797,7 @@ def second_pg_store(pg_store, clock):
 
 
 def test_refresh_serialised_across_two_store_instances(pg_store, second_pg_store):
-    v = pg_store.replace_connection("at", "rt", 3600, ME, "NYA")
+    v = pg_store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
     calls = []
     calls_lock = threading.Lock()
     barrier = threading.Barrier(8)
@@ -711,7 +813,7 @@ def test_refresh_serialised_across_two_store_instances(pg_store, second_pg_store
         s = pg_store if i % 2 == 0 else second_pg_store
         try:
             barrier.wait()
-            results.append(s.refresh_locked(v, do_refresh))
+            results.append(s.refresh_locked(P, v, do_refresh))
         except Exception as e:  # pragma: no cover - reported below
             errors.append(e)
 
@@ -725,7 +827,7 @@ def test_refresh_serialised_across_two_store_instances(pg_store, second_pg_store
     assert len(results) == 8
     assert len({r.version for r in results}) == 1
     assert results[0].version > v and results[0].access_token == "fresh"
-    assert second_pg_store.get_credentials() == results[0]
+    assert second_pg_store.get_credentials(P) == results[0]
 
 
 def test_sync_lock_exclusive_released_on_exception_and_reusable(pg_store, second_pg_store):
@@ -890,6 +992,178 @@ def test_list_audit_newest_first(store, clock):
     assert [a["action"] for a in log] == ["a2", "a1"]
     assert log[0]["by"] == "x@nyase.com" and log[0]["detail"] == {"i": 2} and "at" in log[0]
     assert all(a["action"] != "global_thing" for a in store.list_audit("ucsf-1"))
+
+
+# ====================================================================== register existing
+
+LEGACY = "0e3f6c8a-1b2d-4c5e-9f70-1a2b3c4d5e6f"  # shaped like an ACC project id
+SEED = {"SEEDUSER0001": "Seed One", "SEEDUSER0002": "Seed Two", OTHER: "Seed Other"}
+
+
+def _legacy(store, clock, rfi_factory):
+    """Today's single-project state: the 'global' connection and data rows under LEGACY."""
+    store.replace_connection("global", "at-g", "rt-g", 3600, ME, "NYA")
+    cv = store.get_credentials("global").version
+    store.refresh_locked("global", cv, lambda rt: {"access_token": "at-g2", "expires_in": 600})
+    store.set_config(LEGACY, "increments", {"INC 3": {"searchTerm": "INC3"}})
+    store.set_config(LEGACY, "rfi_types", fx.RFI_TYPES)
+    a, b = rfi_factory(status="open"), rfi_factory(status="closed")
+    store.upsert_detail_rows(LEGACY, [a, b])
+    store.decide_atomic(LEGACY, 3, a["id"], "accepted", None, "sig", ok(), "oid|u@nya.com")
+    store.start_sync(LEGACY, "full")
+    store.finish_sync(LEGACY, "full", "ok", {"changed": 2}, [], None, clock())
+    store.set_last_seen(LEGACY, "oid-u", "INC 3", clock())
+    store.merge_people(LEGACY, SEED, "seed")
+    store.merge_people(LEGACY, {OTHER: "Real Other"}, "export", {OTHER: "Other Co"})
+    store.set_crawl_signatures(LEGACY, {a["id"]: "crawl-sig"})
+    store.set_activity_results(LEGACY, {a["id"]: ("act-sig", clock())})
+    store.set_attachment_names(LEGACY, {a["id"]: ["Sheet A-101.pdf"]})
+    store.merge_attribute_labels(LEGACY, {"attr-1": "Increment"}, {"attr-1": {"o1": "INC 3"}})
+    store.set_locations(LEGACY, {"loc-1": "Level 1"})
+    clock.advance(minutes=5)
+    return a, b
+
+
+def _dump(store, pid):
+    ids = sorted(store.all_ids(pid))
+    return {
+        "config": {k: store.get_config(pid, k) for k in ("increments", "rfi_types")},
+        "rfis": {i: store.get_rfi(pid, i) for i in ids},
+        "decisions": {n: store.get_decisions(pid, n) for n in range(1, 7)},
+        "sync": {k: store.get_sync_state(pid, k) for k in ("incremental", "full")},
+        "visit": store.get_last_seen(pid, "oid-u", "INC 3"),
+        "people": store.get_people(pid),
+        "companies": store.get_companies(pid),
+        "locations": store.get_locations(pid),
+        "crawl": store.get_crawl_signatures(pid),
+        "activity": store.get_activity_signatures(pid),
+        "derived": store.get_rfi_derived(pid, ids),
+        "labels": store.get_attribute_labels(pid),
+    }
+
+
+def _raw(store, pid):
+    """Postgres only: every column of every row under `pid` in the 9 data tables."""
+    from backend.store import PROJECT_DATA_TABLES
+
+    if not hasattr(store, "_pool"):
+        return None
+    out = {}
+    with store._pool.connection() as conn:
+        for table in PROJECT_DATA_TABLES:
+            rows = conn.execute(f"SELECT * FROM {table} WHERE project_id = %s", (pid,)).fetchall()
+            out[table] = sorted(repr(r) for r in rows)
+    return out
+
+
+def test_register_existing_relabels_connection_keeps_tokens(store, clock, rfi_factory):
+    _legacy(store, clock, rfi_factory)
+    creds, ident = store.get_credentials("global"), store.get_acc_identity("global")
+    res = store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    assert res["connectionRelabeled"] is True
+    assert store.get_credentials(LEGACY) == creds  # same tokens, expiry and version
+    assert store.get_acc_identity(LEGACY) == ident  # same user and generation
+    assert store.get_credentials("global") is None
+    assert store.get_acc_identity("global") is None
+
+    p = store.get_project(LEGACY)
+    assert (p["name"], p["status"], p["connector"]) == ("Hospital", "active", "acc")
+    assert p["connector_settings"] == {"project_id": LEGACY}
+    (audit,) = store.list_audit(LEGACY)
+    assert (audit["action"], audit["by"]) == ("project_registered", "admin@nya.com")
+
+    # the relabeled connection keeps refreshing and fencing as before
+    new = store.refresh_locked(LEGACY, creds.version,
+                               lambda rt: {"access_token": "at-3", "expires_in": 60})
+    assert new.version > creds.version and new.refresh_token == "rt-g"
+    assert store.get_acc_identity(LEGACY)["version"] == ident["version"]
+
+
+def test_register_existing_changes_no_data_rows(store, clock, rfi_factory):
+    a, _ = _legacy(store, clock, rfi_factory)
+    before, raw_before = _dump(store, LEGACY), _raw(store, LEGACY)
+    res = store.register_existing(LEGACY, "Hospital", "admin@nya.com", SEED)
+    assert _dump(store, LEGACY) == before
+    assert _raw(store, LEGACY) == raw_before
+    assert res["seedPeople"] == 0  # already stored (or overridden by a better source)
+    counts = res["rowsUnderProject"]
+    assert set(counts) == {"app_config", "review_decisions", "rfis", "sync_state",
+                           "user_visits", "people", "attachment_crawl", "rfi_derived",
+                           "attribute_labels"}
+    assert counts["rfis"] == 2 and counts["review_decisions"] == 1
+    assert counts["people"] == 3 and counts["sync_state"] == 1
+    # candidates are still stamped with the (relabeled) connected user
+    clock.advance(minutes=1)
+    fresh = rfi_factory(status="open")
+    store.upsert_search_rows(LEGACY, [fresh])
+    assert store.get_rfi(LEGACY, fresh["id"]).became_candidate_at == clock()
+
+
+def test_register_existing_seeds_people(store, clock, rfi_factory):
+    store.replace_connection("global", "at", "rt", 3600, ME, "NYA")
+    store.merge_people(LEGACY, {OTHER: "Exported Name"}, "export")
+    res = store.register_existing(LEGACY, "Hospital", "admin@nya.com", SEED)
+    assert res["seedPeople"] == 2
+    assert store.get_people(LEGACY) == {"SEEDUSER0001": "Seed One", "SEEDUSER0002": "Seed Two",
+                                        OTHER: "Exported Name"}  # a seed never overrides
+    assert res["rowsUnderProject"]["people"] == 1  # counted before seeding
+
+
+def test_register_existing_twice_raises(store, clock, rfi_factory):
+    with pytest.raises(ValueError):  # nothing to register: no connection, no data
+        store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    assert store.get_project(LEGACY) is None
+    _legacy(store, clock, rfi_factory)
+    with pytest.raises(ValueError):
+        store.register_existing("Not An Id", "Hospital", "admin@nya.com", {})
+    with pytest.raises(ValueError):
+        store.register_existing(LEGACY, "  ", "admin@nya.com", {})
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    creds = store.get_credentials(LEGACY)
+    with pytest.raises(ValueError):
+        store.register_existing(LEGACY, "Again", "admin@nya.com", {})
+    assert store.get_project(LEGACY)["name"] == "Hospital"
+    assert store.get_credentials(LEGACY) == creds
+
+
+def test_register_existing_data_only(store, clock, rfi_factory):
+    store.upsert_detail_rows(LEGACY, [rfi_factory()])
+    res = store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    assert res["connectionRelabeled"] is False and res["rowsUnderProject"]["rfis"] == 1
+    assert store.get_acc_identity(LEGACY) is None
+
+
+def test_unregister_refuses_with_second_project(store, clock, rfi_factory):
+    _legacy(store, clock, rfi_factory)
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    store.create_project("other-1", "Other", "acc", "admin@nya.com")
+    with pytest.raises(ValueError):
+        store.unregister_existing(LEGACY, "admin@nya.com")
+    assert store.get_project(LEGACY) is not None and store.get_credentials(LEGACY) is not None
+
+
+def test_unregister_restores_global_row(store, clock, rfi_factory):
+    _legacy(store, clock, rfi_factory)
+    creds, ident = store.get_credentials("global"), store.get_acc_identity("global")
+    before = _dump(store, LEGACY)
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+
+    store.upsert_member(LEGACY, "pm@nya.com", "pm", "admin@nya.com")
+    with pytest.raises(ValueError):  # the project has members
+        store.unregister_existing(LEGACY, "admin@nya.com")
+    store.remove_member(LEGACY, "pm@nya.com", "admin@nya.com")
+
+    store.unregister_existing(LEGACY, "admin@nya.com")
+    assert store.get_project(LEGACY) is None
+    assert store.get_credentials("global") == creds
+    assert store.get_acc_identity("global") == ident
+    assert store.get_credentials(LEGACY) is None and store.get_acc_identity(LEGACY) is None
+    assert _dump(store, LEGACY) == before
+    with pytest.raises(KeyError):
+        store.unregister_existing(LEGACY, "admin@nya.com")
+    # and it can be registered again
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    assert store.get_credentials(LEGACY) == creds
 
 
 def test_migrate_concurrent_idempotent(pg_store, second_pg_store):

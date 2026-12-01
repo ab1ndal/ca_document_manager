@@ -1,7 +1,7 @@
 """Snapshot what every view returns, so a later change can prove a project is unchanged.
 
 CLI:
-  python -m backend.snapshot_cli take --out backups/snapshot-<label>.json
+  python -m backend.snapshot_cli take --project <id> --out backups/snapshot-<label>.json
   python -m backend.snapshot_cli compare <a.json> <b.json>   (exit 0 identical, 1 different)
 
 A snapshot holds, per view, the sorted RFI ids in each bucket, each row's flag keys and the
@@ -79,15 +79,18 @@ def _store_from_env():
     pool = db.make_pool(settings, max_size=2)
     pool.open()
     db.migrate(pool)
-    return PostgresStore(pool), settings.project_id, pool
+    return PostgresStore(pool), pool
 
 
-def _take(out_path: str) -> int:
+def _take(out_path: str, project_id: str) -> int:
+    from backend.store import InterimConnectionStore
     from backend.views import ViewService
 
     pool = None
     try:
-        store, project_id, pool = _store_from_env()
+        store, pool = _store_from_env()
+        # interim until Task 8: before `register-existing` the connection is the 'global' row
+        store = InterimConnectionStore(store, project_id)
         snap = snapshot(ViewService(store, project_id), SNAPSHOT_USER)
     finally:
         if pool is not None:
@@ -118,13 +121,14 @@ def main(argv: list[str] | None = None) -> int:
         description="Snapshot every view of the project and compare snapshots.")
     sub = parser.add_subparsers(dest="cmd", required=True)
     take = sub.add_parser("take", help="write a snapshot of every view")
+    take.add_argument("--project", required=True, help="the project id")
     take.add_argument("--out", required=True, help="output JSON, e.g. backups/snapshot-x.json")
     cmp_ = sub.add_parser("compare", help="diff two snapshots (exit 1 if different)")
     cmp_.add_argument("a")
     cmp_.add_argument("b")
     args = parser.parse_args(argv)
     if args.cmd == "take":
-        return _take(args.out)
+        return _take(args.out, args.project)
     return _compare(args.a, args.b)
 
 

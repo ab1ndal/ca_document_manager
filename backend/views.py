@@ -65,7 +65,7 @@ class ViewService:
         raise NotFound()
 
     def _context(self) -> dict:
-        identity = self.store.get_acc_identity()
+        identity = self.store.get_acc_identity(self.project_id)
         types = self.store.get_config(self.project_id, "rfi_types") or {}
         learned = self.store.get_attribute_labels(self.project_id)
         option_map = option_labels(learned)

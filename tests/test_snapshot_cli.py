@@ -14,7 +14,7 @@ USER = User("snapshot", "snapshot@localhost", "Snapshot", True)
 
 
 def make_service(memory_store, rfis=None):
-    memory_store.replace_connection("at", "rt", 3600, fx.NYA_USER_ID, "NYA")
+    memory_store.replace_connection(P, "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
     memory_store.set_config(P, "rfi_types", fx.RFI_TYPES)
     memory_store.upsert_detail_rows(P, fx.real_rfis() if rfis is None else rfis)
     return ViewService(memory_store, P)
@@ -78,3 +78,15 @@ def test_compare_reports_flag_differences(memory_store, tmp_path, capsys):
     a, b = write(tmp_path, "a.json", snap), write(tmp_path, "b.json", other)
     assert snapshot_cli.main(["compare", a, b]) == 1
     assert f"flags {rid}" in capsys.readouterr().out
+
+
+def test_take_reads_the_given_project(memory_store, tmp_path, monkeypatch, capsys):
+    make_service(memory_store)
+    memory_store.create_project(P, "Test project", "acc", "admin@nya.com")
+    monkeypatch.setattr(snapshot_cli, "_store_from_env", lambda: (memory_store, None))
+    out = tmp_path / "snap.json"
+    assert snapshot_cli.main(["take", "--project", P, "--out", str(out)]) == 0
+    snap = json.loads(out.read_text(encoding="utf-8"))
+    assert snap["INC 3"]["counts"] == {"items": 2, "review": 2, "rejected": 0}
+    assert snapshot_cli.main(["take", "--project", "other-1", "--out", str(out)]) == 0
+    assert json.loads(out.read_text(encoding="utf-8"))["INC 3"]["counts"]["items"] == 0

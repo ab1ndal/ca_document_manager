@@ -15,7 +15,7 @@ PID = fx.PROJECT_ID
 
 def make_env(clock, rfis=()):
     store = InMemoryStore(now=clock)
-    store.replace_connection("access", "refresh", 3600, fx.NYA_USER_ID, "NYA")
+    store.replace_connection(PID, "access", "refresh", 3600, fx.NYA_USER_ID, "NYA")
     acc = FakeAcc(rfis, types=fx.RFI_TYPES, now=clock)
     return store, acc
 
@@ -79,9 +79,13 @@ def test_crawl_signature():
     assert a and len({a, b, c}) == 3
 
 
-def test_seed_people_from_old_user_map():
-    assert lookups.SEED_PEOPLE["SZ9TN643R2CC"] == "NYA Team"
-    assert len(lookups.SEED_PEOPLE) == 12
+def test_no_people_in_code():
+    """Seed names are project data: stored as `people` rows at registration, never in code."""
+    assert not hasattr(lookups, "SEED_PEOPLE") and not hasattr(lookups, "SEED_VERSION")
+    store = InMemoryStore()
+    assert lookups.build_lookups(store, PID)["people"] == {}
+    store.merge_people(PID, {"SEEDUSER0001": "Seed One"}, "seed")
+    assert lookups.build_lookups(store, PID)["people"] == {"SEEDUSER0001": "Seed One"}
 
 
 # ====================================================================== sync
@@ -98,7 +102,7 @@ def test_full_sync_crawls_folders_and_merges_people(clock):
     assert sorted(folder_calls(acc)) == sorted([r1["virtualFolderUrn"], r2["virtualFolderUrn"]])
     people = store.get_people(PID)
     assert people["U1"] == "Ann Lee" and people["U2"] == "Bo Chu" and people["U3"] == "Cy Dee"
-    assert people["SZ9TN643R2CC"] == "NYA Team"  # seeded
+    assert store.get_config(PID, "people_seed_version") is None  # a sync never seeds
     assert res["counts"]["attachment_folders"] == 2
     assert res["counts"]["people_changed"] >= 3
     # signatures recorded: the next full sync does not re-read unchanged folders
@@ -248,16 +252,3 @@ def test_locations_failure_warns_and_keeps_old_map(clock):
     assert res["status"] == "warning" and res["error"] is None
     assert any("locations" in w for w in res["warnings"])
     assert store.get_locations(PID) == {"x": "Old"}
-
-
-def test_seed_once_and_never_over_better_names(clock):
-    store, acc = make_env(clock, [fx.make_rfi()])
-    store.merge_people(PID, {"SZ9TN643R2CC": "NYA Team (from export)"}, "export")
-    run_sync(acc, store, PID, "full", now=clock)
-    assert store.get_people(PID)["SZ9TN643R2CC"] == "NYA Team (from export)"
-    assert store.get_people(PID)["P39CRYCKS2TG"] == "Lisa Mosconi (Side Plate)"
-    assert store.get_config(PID, "people_seed_version") == lookups.SEED_VERSION
-    # a later rename of a seeded id by a lower-ranked re-seed never happens: seeding is once
-    store.merge_people(PID, {"P39CRYCKS2TG": "Lisa M"}, "seed")
-    run_sync(acc, store, PID, "full", now=clock)
-    assert store.get_people(PID)["P39CRYCKS2TG"] == "Lisa M"

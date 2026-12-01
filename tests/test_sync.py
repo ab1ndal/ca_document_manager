@@ -21,7 +21,7 @@ CLOSED_RANGE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\.\.9999-12-31T
 
 def make_env(clock, rfis=()):
     store = InMemoryStore(now=clock)
-    store.replace_connection("access", "refresh", 3600, fx.NYA_USER_ID, "NYA")
+    store.replace_connection(PID, "access", "refresh", 3600, fx.NYA_USER_ID, "NYA")
     acc = FakeAcc(rfis, types=fx.RFI_TYPES, now=clock)
     return store, acc
 
@@ -383,7 +383,7 @@ def test_acc_disconnected_recorded(clock):
     store, acc = make_env(clock, [fx.make_rfi()])
     sync_(acc, store, "full", clock)
     wm = store.get_sync_state(PID, "incremental")["watermark"]
-    creds = store.get_credentials()
+    creds = store.get_credentials(PID)
 
     clock.advance(minutes=10)
     acc.fail_with = AccAuthExpired()
@@ -392,8 +392,8 @@ def test_acc_disconnected_recorded(clock):
     st = store.get_sync_state(PID, "incremental")
     assert st["status"] == "error" and st["error"] == "acc_disconnected"
     assert st["watermark"] == wm
-    assert store.get_credentials() is creds  # never touched
-    assert store.get_acc_identity()["connected"] is True
+    assert store.get_credentials(PID) is creds  # never touched
+    assert store.get_acc_identity(PID)["connected"] is True
     assert store.sync_health(PID)["lastError"] == "acc_disconnected"
 
     # mid-run expiry (detail fetch) is also a disconnect, not a per-id warning
@@ -436,13 +436,17 @@ def test_invalid_mode_rejected(clock):
 
 def test_cli_exit_codes_and_every_loop_survives_errors(monkeypatch, capsys):
     built = []
-    monkeypatch.setattr(sync, "_build", lambda: built.append(1) or ("acc", "store", PID, None))
+    monkeypatch.setattr(sync, "_build",
+                        lambda project_id: built.append(project_id) or ("acc", "store", None))
 
     results = iter([{"status": "ok"}, {"status": "error", "error": "boom"}])
     monkeypatch.setattr(sync, "run_sync", lambda *a, **k: next(results))
-    assert sync.main(["--mode", "incremental"]) == 0
+    assert sync.main(["--project", PID, "--mode", "incremental"]) == 0
     assert json.loads(capsys.readouterr().out.strip())["status"] == "ok"
-    assert sync.main(["--mode", "full"]) == 1
+    assert sync.main(["--project", PID, "--mode", "full"]) == 1
+    assert built == [PID, PID]
+    with pytest.raises(SystemExit):  # the project is required
+        sync.main(["--mode", "full"])
 
     # --every: errors (results or exceptions) are logged and the loop keeps going
     seq = iter([RuntimeError("db down"), {"status": "error", "error": "x"}, {"status": "ok"}])
@@ -467,7 +471,7 @@ def test_cli_exit_codes_and_every_loop_survives_errors(monkeypatch, capsys):
     monkeypatch.setattr(sync.time, "sleep", fake_sleep)
     capsys.readouterr()
     with pytest.raises(Stop):
-        sync.main(["--mode", "incremental", "--every", "60"])
+        sync.main(["--project", PID, "--mode", "incremental", "--every", "60"])
     lines = [json.loads(l) for l in capsys.readouterr().out.strip().splitlines()]
     assert [l["status"] for l in lines] == ["error", "error", "ok"]
     assert sleeps == [60, 60, 60]

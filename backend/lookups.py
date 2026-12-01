@@ -3,30 +3,14 @@
 Sources (read-only for a plain project member; the ACC admin users API and RFI `attributes`
 return 403 and are never called):
 - people: RFI attachment folders (`createUserId/Name`, `lastModifiedUserId/Name`) give exact
-  id -> name pairs; the v1 hard-coded map seeds the ones known before (lowest rank).
+  id -> name pairs; names known before (v1) are stored per project as "seed" rows (lowest rank)
+  when an existing project is registered. No names live in code.
 - locations: the project's default locations tree, flattened to "Level 1 › Area A" paths.
 Response-text "Name (Company):" prefixes are unreliable and deliberately not used.
 """
 from __future__ import annotations
 
 PATH_SEPARATOR = " › "
-
-# The v1 hard-coded USER_MAP (frontend MainPage.jsx), stored once with source "seed".
-SEED_VERSION = 1
-SEED_PEOPLE: dict[str, str] = {
-    "SZ9TN643R2CC": "NYA Team",
-    "P39CRYCKS2TG": "Lisa Mosconi (Side Plate)",
-    "PE72SPAEJZXFD3Y4": "Jennifer Hernandez (Graywolf Construction)",
-    "AAG2AFWZRCRTKCZB": "Vanessa Duran (HBW)",
-    "D8724UHAJKJGEA8F": "Eddie Yu (HBW)",
-    "4KTQNYETFNLU": "Mario Ulloa (Schuff Steel)",
-    "6MM25VMBPCSXXKJF": "Brandon Marble",
-    "FQ7GLS46P9FP": "Daniel Avendano",
-    "AXN2J883RVJNJG7Q": "Marvin Garliepp",
-    "9LV9RKMPLA27": "Sarah Wayland (HBW)",
-    "ZEFRLJTNSD4U": "Nahush Montadka",
-    "WSF2QNFAP6BDM75Y": "Tommy Thompson",
-}
 
 _USER_PAIRS = (("createUserId", "createUserName"), ("lastModifiedUserId", "lastModifiedUserName"))
 
@@ -102,12 +86,12 @@ def location_paths(nodes) -> dict[str, str]:
 
 def build_lookups(store, project_id: str) -> dict:
     """`GET /api/lookups` payload; database and the bundled field list only (never ACC).
-    Stored names win; seed names fill ids not stored yet (before the first sync). Attribute
-    names and option labels learned from an ACC export fill gaps in the field list.
+    People are the stored names only. Attribute names and option labels learned from an ACC
+    export fill gaps in the field list.
     `companies` (user id -> company) is kept for later use; the UI does not show it yet."""
     from backend.fields import attribute_labels, option_labels
 
-    people = {**SEED_PEOPLE, **store.get_people(project_id)}
+    people = store.get_people(project_id)
     learned = store.get_attribute_labels(project_id)
     return {
         "people": people,

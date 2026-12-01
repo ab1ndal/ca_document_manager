@@ -16,7 +16,7 @@ connection generation (`acc.credentials_version()`) unchanged. Credentials are n
 The RFI type map is re-read at most hourly (config `"rfi_types_at"`), always when missing.
 The result's `changed` = rows whose stored data changed (search + detail upserts) + deletions.
 
-CLI: `python -m backend.sync --mode incremental|full [--every SECONDS]`.
+CLI: `python -m backend.sync --project <id> --mode incremental|full [--every SECONDS]`.
 """
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ from typing import Callable
 
 from backend.activity import activity_signature, harvest_people, received_at
 from backend.errors import AccAuthExpired, AccError
-from backend.lookups import (SEED_PEOPLE, SEED_VERSION, crawl_signature, item_names,
+from backend.lookups import (crawl_signature, item_names,
                              location_paths, people_from_items)
 from backend.rfi_columns import extract_columns, parse_ts
 from backend.store import OPEN_STATUSES, SYNC_KINDS, AccLike, Store, SyncLock, is_candidate
@@ -367,7 +367,7 @@ class _Run:
         return reconciled
 
     def incremental(self, watermark: datetime) -> bool:
-        ident = self.store.get_acc_identity() or {}
+        ident = self.store.get_acc_identity(self.pid) or {}
         user_id = ident.get("user_id")
         reconciled: set[str] = set()
         if user_id:
@@ -438,7 +438,6 @@ class _Run:
         Fencing (lock lost / connection changed) still aborts."""
         t = time.monotonic()
         try:
-            self.seed_people()
             self.refresh_locations()
             self.crawl_attachments(list(self.rows_seen.values()))
         except Fenced:
@@ -456,13 +455,6 @@ class _Run:
             logger.exception("sync %s %s: activity crawl failed", self.pid, self.kind)
             self.warn(f"activity log not read: {(str(e) or type(e).__name__)[:200]}")
         self.timed("activities", t)
-
-    def seed_people(self) -> None:
-        """Store the v1 hard-coded names once (lowest rank: never overrides a real name)."""
-        if self.store.get_config(self.pid, "people_seed_version") == SEED_VERSION:
-            return
-        self.add("people_changed", self.store.merge_people(self.pid, SEED_PEOPLE, "seed"))
-        self.store.set_config(self.pid, "people_seed_version", SEED_VERSION)
 
     def refresh_locations(self) -> None:
         """Full: re-read the locations tree. Incremental: only if it was never read."""
@@ -565,7 +557,7 @@ class _Run:
         candidates first, then newest first, within the per-run cap and time budget. Names
         (and companies) are merged as source "activity"; the earliest assignment to the
         connected ACC user is stored as the RFI's "received by NYA" time."""
-        user_id = (self.store.get_acc_identity() or {}).get("user_id")
+        user_id = (self.store.get_acc_identity(self.pid) or {}).get("user_id")
         sigs: dict[str, str] = {}
         by_id: dict[str, dict] = {}
         for r in rows:
@@ -703,21 +695,26 @@ def run_sync(acc: AccLike, store: Store, project_id: str, mode: str, *,
 
 # ====================================================================== CLI
 
-def _build():
-    """Settings, migrated pool (max_size=2), Postgres store and ACC client.
-    Returns (acc, store, project_id, pool)."""
+def _build(project_id: str):
+    """Settings, migrated pool (max_size=2), Postgres store and the project's ACC client.
+    Returns (acc, store, pool)."""
     from backend import db
     from backend.acc.client import AccClient
     from backend.pg_store import PostgresStore
     from backend.settings import Settings
+    from backend.store import InterimConnectionStore
 
     settings = Settings.from_env(require_entra=False)
     pool = db.make_pool(settings, max_size=2)
     pool.open()
     try:
         db.migrate(pool)
-        store = PostgresStore(pool)
-        return AccClient(settings, store), store, settings.project_id, pool
+        # interim until Task 8: before `register-existing` the project id is the ACC project id
+        # and its connection is the legacy 'global' row
+        store = InterimConnectionStore(PostgresStore(pool), project_id)
+        project = store.get_project(project_id) or {}
+        platform = (project.get("connector_settings") or {}).get("project_id") or project_id
+        return AccClient(settings, store, project_id, platform), store, pool
     except BaseException:
         pool.close()
         raise
@@ -726,6 +723,7 @@ def _build():
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m backend.sync",
                                      description="Sync ACC RFIs into Postgres.")
+    parser.add_argument("--project", required=True, help="the project id")
     parser.add_argument("--mode", choices=SYNC_KINDS, required=True)
     parser.add_argument("--every", type=float, default=None, metavar="SECONDS",
                         help="repeat forever with this pause; errors are logged, never fatal")
@@ -738,9 +736,9 @@ def main(argv: list[str] | None = None) -> int:
         while True:
             try:
                 if deps is None:
-                    deps = _build()
-                acc, store, project_id, _pool = deps
-                result = run_sync(acc, store, project_id, args.mode)
+                    deps = _build(args.project)
+                acc, store, _pool = deps
+                result = run_sync(acc, store, args.project, args.mode)
             except Exception as e:  # noqa: BLE001 - e.g. DB unreachable; the loop survives
                 logger.exception("sync %s failed", args.mode)
                 result = _result("error", args.mode, error=(str(e) or type(e).__name__)[:MAX_ERROR_LEN])
@@ -749,8 +747,8 @@ def main(argv: list[str] | None = None) -> int:
                 return 1 if result.get("status") == "error" else 0
             time.sleep(args.every)
     finally:
-        if deps is not None and deps[3] is not None:
-            deps[3].close()
+        if deps is not None and deps[2] is not None:
+            deps[2].close()
 
 
 if __name__ == "__main__":

@@ -31,12 +31,12 @@ class Sleeps(list):
 
 def connected_store(token="old", refresh="r1") -> InMemoryStore:
     store = InMemoryStore()
-    store.replace_connection(token, refresh, 3600, "u1", "User One")
+    store.replace_connection(PID, token, refresh, 3600, "u1", "User One")
     return store
 
 
 def make_client(http, store=None, sleeps=None):
-    return AccClient(make_settings(), store or connected_store(), http=http,
+    return AccClient(make_settings(), store or connected_store(), PID, PID, http=http,
                      sleep=sleeps if sleeps is not None else Sleeps())
 
 
@@ -164,7 +164,7 @@ def test_parallel_401_refreshes_once_no_deadlock():
     assert errors == []
     assert results == {i: {"id": f"r{i}"} for i in range(8)}
     assert len(token_calls(http)) == 1
-    assert store.get_credentials().refresh_token == "r2"
+    assert store.get_credentials(PID).refresh_token == "r2"
 
 
 def test_refresh_uses_form_body_and_no_semaphore():
@@ -201,7 +201,7 @@ def test_transient_token_error_is_acc_error():
     http.route("POST", "authentication/v2/token", lambda *_: (503, {"error": "unavailable"}))
     with pytest.raises(AccError):
         make_client(http, store=store).rfi_detail("x")
-    assert store.get_credentials().access_token == "old"  # nothing replaced
+    assert store.get_credentials(PID).access_token == "old"  # nothing replaced
 
     for handler in (lambda *_: (400, {"error": "invalid_client"}),
                     sequence(requests.ConnectionError("down")),
@@ -267,7 +267,8 @@ def test_connect_validates_before_publish():
         http.route("POST", "authentication/v2/token",
                    lambda *_: (200, {"access_token": "fresh", "refresh_token": "rf", "expires_in": 3600}))
         http.route("GET", "/users/me",
-                   lambda *_: (me_status, {"user": {"id": "acc-u", "name": "Ann"}}))
+                   lambda *_: (me_status, {"user": {"id": "acc-u", "name": "Ann",
+                                                     "email": "ann@acc.com"}}))
         http.route("POST", "search:rfis",
                    lambda *_: (search_status, {"results": [], "pagination": {"totalResults": 0}}))
         return http
@@ -277,29 +278,31 @@ def test_connect_validates_before_publish():
         store = InMemoryStore()
         with pytest.raises(AccError):
             make_client(http, store=store).connect_with_code("code")
-        assert store.get_credentials() is None and store.get_acc_identity() is None
+        assert store.get_credentials(PID) is None and store.get_acc_identity(PID) is None
 
     bad_token = FakeHttp().route("POST", "authentication/v2/token",
                                  lambda *_: (400, {"error": "invalid_grant"}))
     store = InMemoryStore()
     with pytest.raises(AccError):
         make_client(bad_token, store=store).connect_with_code("code")
-    assert store.get_credentials() is None
+    assert store.get_credentials(PID) is None
 
     # success: new token used for validation, then published
     store = InMemoryStore()
     http = make_http()
-    make_client(http, store=store).connect_with_code("code")
+    make_client(http, store=store).connect_with_code("code", by="admin@nya.com")
     tok, me, search = http.calls
     assert tok["data"]["grant_type"] == "authorization_code" and tok["data"]["code"] == "code"
     assert tok["data"]["redirect_uri"] == "http://localhost:8000/callback"
     assert me["headers"]["Authorization"] == "Bearer fresh"
     assert search["headers"]["Authorization"] == "Bearer fresh"
     assert search["json"]["limit"] == 1 and search["json"]["filter"]["includeHidden"] is True
-    creds = store.get_credentials()
+    creds = store.get_credentials(PID)
     assert (creds.access_token, creds.refresh_token) == ("fresh", "rf")
-    ident = store.get_acc_identity()
+    ident = store.get_acc_identity(PID)
     assert ident["user_id"] == "acc-u" and ident["name"] == "Ann"
+    assert ident["email"] == "ann@acc.com" and ident["connected_by"] == "admin@nya.com"
+    assert store.list_audit(PID)[0]["action"] == "connected"
 
 
 def test_authorize_url():
@@ -332,10 +335,10 @@ def test_rfi_types_paginates():
 def test_credentials_version():
     store = connected_store()
     client = make_client(FakeHttp(), store=store)
-    assert client.credentials_version() == store.get_acc_identity()["version"]
+    assert client.credentials_version() == store.get_acc_identity(PID)["version"]
     with pytest.raises(AccAuthExpired):
         make_client(FakeHttp(), store=InMemoryStore()).credentials_version()
-    store.clear_connection()  # identity kept, connected=False
+    store.clear_connection(PID)  # identity kept, connected=False
     with pytest.raises(AccAuthExpired):
         client.credentials_version()
 
@@ -434,7 +437,7 @@ def test_connect_requires_refresh_token():
     with pytest.raises(AccError) as ei:
         make_client(http, store=store).connect_with_code("code")
     assert ei.value.status == 502
-    assert store.get_credentials() is None and store.get_acc_identity() is None
+    assert store.get_credentials(PID) is None and store.get_acc_identity(PID) is None
 
 
 def test_non_json_2xx_is_acc_error_502():
@@ -468,12 +471,9 @@ def test_folder_contents_b_prefix_quotes_and_pages():
 
 def test_folder_contents_keeps_existing_b_prefix_and_retries():
     store = connected_store()
-    settings = make_settings()
-    import dataclasses
-    settings = dataclasses.replace(settings, project_id=f"b.{PID}")
     http = FakeHttp().route("GET", "/contents", sequence((503, {}), (200, {"data": []})))
     sleeps = Sleeps()
-    client = AccClient(settings, store, http=http, sleep=sleeps)
+    client = AccClient(make_settings(), store, PID, f"b.{PID}", http=http, sleep=sleeps)
     assert client.folder_contents(FOLDER) == []
     assert f"/projects/b.{PID}/folders/" in http.calls[-1]["url"]
     assert "b.b." not in http.calls[-1]["url"]
@@ -502,3 +502,17 @@ def test_location_nodes_paginates():
     assert http.calls[0]["url"].endswith(
         f"construction/locations/v2/projects/{PID}/trees/default/nodes")
     assert [c["params"]["offset"] for c in http.calls] == [0, 200]
+
+
+def test_store_calls_use_project_and_paths_use_platform_project():
+    """The connection row is the project's own; ACC paths use the platform project id."""
+    store = InMemoryStore()
+    store.replace_connection("proj-x", "tok-x", "r-x", 3600, "u1", "User One")
+    store.replace_connection("proj-y", "tok-y", "r-y", 3600, "u2", "User Two")
+    http = FakeHttp().route("GET", "/rfis/r1", lambda *_: (200, {"id": "r1"}))
+    client = AccClient(make_settings(), store, "proj-x", "plat-1", http=http, sleep=Sleeps())
+    assert client.rfi_detail("r1") == {"id": "r1"}
+    call = http.calls[-1]
+    assert call["url"].endswith("construction/rfis/v3/projects/plat-1/rfis/r1")
+    assert call["headers"]["Authorization"] == "Bearer tok-x"
+    assert client.credentials_version() == store.get_acc_identity("proj-x")["version"]

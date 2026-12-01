@@ -195,11 +195,12 @@ def test_xlsx_picks_sheet_with_header(store, tmp_path):
 
 
 def test_cli(store, monkeypatch, capsys, tmp_path):
-    monkeypatch.setattr(imp, "_store_from_env", lambda: (store, P, None))
-    assert imp.main([str(SAMPLE)]) == 0
+    monkeypatch.setattr(imp, "_store_from_env", lambda: (store, None))
+    assert imp.main(["--project", P, str(SAMPLE)]) == 0
+    assert store.get_attribute_labels(P)["attributes"]
     out = json.loads(capsys.readouterr().out)
     assert out["joined"] == 7
-    assert imp.main([str(tmp_path / "missing.xlsx")]) == 2
+    assert imp.main(["--project", P, str(tmp_path / "missing.xlsx")]) == 2
     bad = tmp_path / "bad.csv"
     bad.write_text("a,b,c\n1,2,3\n", encoding="utf-8")
-    assert imp.main([str(bad)]) == 2
+    assert imp.main(["--project", P, str(bad)]) == 2

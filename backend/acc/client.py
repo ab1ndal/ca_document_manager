@@ -107,15 +107,20 @@ def _body(resp) -> dict:
 
 
 class AccClient:
-    """Implements `backend.store.AccLike`, plus OAuth connect and file download."""
+    """Implements `backend.store.AccLike`, plus OAuth connect and file download.
 
-    def __init__(self, settings: Settings, store: Store, http=None,
+    `project_id` is our project (its connection row in the store); `platform_project_id` is the
+    ACC project the RFI, location and data paths address."""
+
+    def __init__(self, settings: Settings, store: Store, project_id: str,
+                 platform_project_id: str | None, http=None,
                  sleep: Callable[[float], None] = time.sleep):
         self.settings = settings
         self.store = store
+        self.project_id = project_id
+        self.platform_project_id = platform_project_id
         self.http = http if http is not None else requests.Session()
         self.sleep = sleep
-        self.project_id = settings.project_id
 
     # ------------------------------------------------------------ transport
 
@@ -164,7 +169,7 @@ class AccClient:
         return _body(resp)
 
     def request(self, method: str, path: str, *, params=None, json=None) -> dict:
-        creds = self.store.get_credentials()
+        creds = self.store.get_credentials(self.project_id)
         if creds is None:
             raise AccAuthExpired()
         url = self._url(path)
@@ -172,7 +177,7 @@ class AccClient:
                           params=params, json=json)
         if resp.status_code == 401:
             # Outside the semaphore: serialized refresh (no-op if someone else already did).
-            creds = self.store.refresh_locked(creds.version, self._refresh)
+            creds = self.store.refresh_locked(self.project_id, creds.version, self._refresh)
             resp = self._send(method, url, headers=self._auth_headers(creds.access_token),
                               params=params, json=json)
             if resp.status_code == 401:
@@ -182,7 +187,7 @@ class AccClient:
     # ------------------------------------------------------------ AccLike
 
     def _rfi_path(self, suffix: str) -> str:
-        return f"construction/rfis/v3/projects/{_q(self.project_id)}/{suffix}"
+        return f"construction/rfis/v3/projects/{_q(self.platform_project_id)}/{suffix}"
 
     def search_rfis(self, body: dict) -> dict:
         return self.request("POST", self._rfi_path("search:rfis"), json=body)
@@ -234,7 +239,8 @@ class AccClient:
 
     def _dm_project_id(self) -> str:
         """Data Management endpoints need the "b."-prefixed project id; RFI endpoints do not."""
-        return self.project_id if self.project_id.startswith("b.") else f"b.{self.project_id}"
+        pid = self.platform_project_id
+        return pid if pid.startswith("b.") else f"b.{pid}"
 
     def folder_contents(self, folder_urn: str) -> list[dict]:
         """Items of an RFI attachment folder (Data Management API; the project id needs the
@@ -251,7 +257,8 @@ class AccClient:
 
     def location_nodes(self) -> list[dict]:
         """Every node of the default locations tree (paged by limit/offset)."""
-        path = f"construction/locations/v2/projects/{_q(self.project_id)}/trees/default/nodes"
+        path = (f"construction/locations/v2/projects/{_q(self.platform_project_id)}"
+                "/trees/default/nodes")
         nodes: list[dict] = []
         offset = 0
         while True:
@@ -265,7 +272,7 @@ class AccClient:
 
     def credentials_version(self) -> int:
         """Connection generation (bumped only by replace/clear_connection, not by refresh)."""
-        ident = self.store.get_acc_identity()
+        ident = self.store.get_acc_identity(self.project_id)
         if ident is None or not ident.get("connected"):
             raise AccAuthExpired()
         return int(ident["version"])
@@ -318,7 +325,7 @@ class AccClient:
             "state": state,
         })
 
-    def connect_with_code(self, code: str) -> None:
+    def connect_with_code(self, code: str, *, by: str = "system") -> None:
         resp = self._token_post({
             "grant_type": "authorization_code",
             "client_id": self.settings.aps_client_id,
@@ -339,14 +346,16 @@ class AccClient:
         user_id = user.get("id")
         if not user_id:
             raise AccError(502, "users/me returned no user id")
-        name = user.get("name") or user.get("email") or ""
+        email = user.get("email") or ""
+        name = user.get("name") or email
 
         self._checked(self._send("POST", self._url(self._rfi_path("search:rfis")),
                                  headers=headers,
                                  json={"limit": 1, "offset": 0, "filter": {"includeHidden": True}}))
 
-        self.store.replace_connection(tok["access_token"], tok["refresh_token"],
-                                      int(tok["expires_in"]), user_id, name)
+        self.store.replace_connection(self.project_id, tok["access_token"],
+                                      tok["refresh_token"], int(tok["expires_in"]), user_id,
+                                      name, email=email, by=by)
 
     # ------------------------------------------------------------ download
 

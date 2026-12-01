@@ -54,7 +54,7 @@ from backend.fields import field_catalog, load_field_list
 from backend.lookups import build_lookups
 from backend.pg_store import PostgresStore
 from backend.settings import Settings
-from backend.store import RUNNING_HEARTBEAT_SECONDS, SYNC_KINDS
+from backend.store import RUNNING_HEARTBEAT_SECONDS, SYNC_KINDS, InterimConnectionStore
 from backend.sync import run_sync
 from backend.views import ViewService
 
@@ -85,6 +85,11 @@ RECONNECT_SYNC_ATTEMPTS = 30
 RECONNECT_SYNC_DELAY = 2.0
 
 _DB_ERRORS = (ServiceUnavailable, psycopg.OperationalError, psycopg_pool.PoolTimeout)
+
+
+class ProjectNotRegistered(Exception):
+    """503 {"error": "project_not_registered"}: no project configured (interim until Task 8:
+    `ACC_PROJECT_ID` unset). The app still starts; the data routes answer this."""
 
 
 def _utcnow() -> datetime:
@@ -495,11 +500,19 @@ def _html_error(message: str, status: int = 400) -> HTMLResponse:
 
 def _wire(app: FastAPI, store, sync_store, client, now) -> None:
     settings: Settings = app.state.settings
+    pid = settings.project_id
+    # interim until Task 8: one project, `ACC_PROJECT_ID` (== its ACC project id). Before
+    # `register-existing` its connection is still the legacy 'global' row; the wrapper switches
+    # to the project's own row once the project is registered (same tokens).
+    if pid is not None:
+        store = InterimConnectionStore(store, pid)
+        sync_store = InterimConnectionStore(sync_store, pid)
     app.state.store = store
     app.state.sync_store = sync_store
-    app.state.client = client if client is not None else AccClient(settings, sync_store)
-    app.state.views = ViewService(store, settings.project_id, now=now)
-    app.state.sync = RefreshCoordinator(sync_store, app.state.client, settings.project_id,
+    app.state.client = (client if client is not None
+                        else AccClient(settings, sync_store, pid, pid))
+    app.state.views = ViewService(store, pid, now=now)
+    app.state.sync = RefreshCoordinator(sync_store, app.state.client, pid,
                                         now=now or getattr(sync_store, "now", None))
 
 
@@ -540,7 +553,7 @@ def create_app(settings: Settings | None = None, store=None, client=None, valida
                                           statement_timeout_ms=REQUEST_STATEMENT_TIMEOUT_MS)
             _wire(app, request_store, PostgresStore(pool), client, now)
         scheduler = None
-        if every > 0:
+        if every > 0 and settings.project_id is not None:  # interim until Task 8
             scheduler = Scheduler(app.state.sync, app.state.sync_store, settings.project_id,
                                   every=every, full_every=full_every, now=app.state.sync.now,
                                   on_tick=app.state.db.ensure)
@@ -584,6 +597,8 @@ def _add_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(AuthRequired, handler(401, lambda e: {"error": "unauthenticated"},
                                                     {"WWW-Authenticate": "Bearer"}))
     app.add_exception_handler(Forbidden, handler(403, lambda e: {"error": "forbidden"}))
+    app.add_exception_handler(ProjectNotRegistered,
+                              handler(503, lambda e: {"error": "project_not_registered"}))
     app.add_exception_handler(NotFound, handler(404, lambda e: {"error": "not_found"}))
     app.add_exception_handler(AccAuthExpired, handler(409, lambda e: {"error": "acc_disconnected"}))
     app.add_exception_handler(AccError, handler(502, lambda e: {"error": "acc_error",
@@ -602,7 +617,11 @@ def _add_exception_handlers(app: FastAPI) -> None:
 
 def _add_routes(app: FastAPI) -> None:
     def pid(request: Request) -> str:
-        return request.app.state.settings.project_id
+        """The single configured project (interim until Task 8)."""
+        project_id = request.app.state.settings.project_id
+        if project_id is None:
+            raise ProjectNotRegistered()
+        return project_id
 
     # ------------------------------------------------------------ identity / ACC connection
 
@@ -612,14 +631,16 @@ def _add_routes(app: FastAPI) -> None:
 
     @app.get("/api/acc/status")
     def acc_status(request: Request, user: User = Depends(require_user)):
+        project_id = pid(request)
         store = request.app.state.store
-        ident = store.get_acc_identity() or {}
+        ident = store.get_acc_identity(project_id) or {}
         return {"connected": bool(ident.get("connected")), "accountName": ident.get("name"),
-                "sync": store.sync_health(pid(request))}
+                "sync": store.sync_health(project_id)}
 
     @app.post("/api/acc/connect")
     def acc_connect(request: Request, user: User = Depends(require_admin)):
-        state, nonce = request.app.state.store.create_oauth_state(user.oid)
+        state, nonce = request.app.state.store.create_oauth_state(pid(request), user.oid,
+                                                                  user.upn)
         return {"startUrl": "/api/acc/connect/start?" + urlencode({"state": state,
                                                                    "nonce": nonce})}
 
@@ -639,23 +660,30 @@ def _add_routes(app: FastAPI) -> None:
     def callback(request: Request, code: str | None = None, state: str | None = None,
                  error: str | None = None):
         st = request.app.state
+        project_id = st.settings.project_id
+        if project_id is None:  # interim until Task 8
+            return _html_error("No project is set up yet.", 503)
         nonce = request.cookies.get(NONCE_COOKIE) or ""
-        if not state or not nonce or st.store.consume_oauth_state(state, nonce) is None:
+        consumed = st.store.consume_oauth_state(state, nonce) if state and nonce else None
+        if consumed is None:
             return _html_error("This ACC sign-in link is invalid or has expired. "
                                "Start again from the app.")
+        # interim until Task 8: the state's project is the configured one (or, before
+        # register-existing, the legacy 'global' row standing in for it)
+        _state_project, _admin_oid, admin_upn = consumed
         front = st.settings.frontend_url
         if error or not code:
             logger.info("ACC connect not completed: %s", error or "no code")
             resp = RedirectResponse(f"{front}/?acc=denied", status_code=302)
         else:
-            before = (st.store.get_acc_identity() or {}).get("user_id")
+            before = (st.store.get_acc_identity(project_id) or {}).get("user_id")
             try:
-                st.client.connect_with_code(code)
+                st.client.connect_with_code(code, by=admin_upn)
             except (AccError, AccAuthExpired) as e:
                 logger.error("ACC connect failed: %s", e)
                 resp = RedirectResponse(f"{front}/?acc=error", status_code=302)
             else:
-                after = (st.store.get_acc_identity() or {}).get("user_id")
+                after = (st.store.get_acc_identity(project_id) or {}).get("user_id")
                 if after and after != before:
                     logger.info("ACC identity changed; starting a full sync")
                     st.sync.start_soon("full")
@@ -665,18 +693,20 @@ def _add_routes(app: FastAPI) -> None:
 
     @app.post("/api/acc/disconnect")
     def acc_disconnect(request: Request, user: User = Depends(require_admin)):
-        request.app.state.store.clear_connection()
+        request.app.state.store.clear_connection(pid(request), by=user.upn)
         return {"connected": False}
 
     # ------------------------------------------------------------ views
 
     @app.post("/api/views/refresh")
     def views_refresh(request: Request, user: User = Depends(require_user)):
+        pid(request)
         return request.app.state.sync.refresh(REFRESH_MAX_WAIT)
 
     @app.get("/api/views/{view}")
     def get_view(request: Request, view: str, q: str = "", fields: str | None = None,
                  user: User = Depends(require_user)):
+        pid(request)
         data = request.app.state.views.get_view(view, user, q=q, fields=fields)
         dur = float(data.pop("durationMs", 0.0) or 0.0)
         return JSONResponse(jsonable_encoder(data), headers={"Server-Timing": f"view;dur={dur:.1f}"})
@@ -684,6 +714,7 @@ def _add_routes(app: FastAPI) -> None:
     @app.post("/api/views/{view}/decisions")
     def decide(request: Request, view: str, body: DecisionBody,
                user: User = Depends(require_user)):
+        pid(request)
         try:
             return jsonable_encoder(request.app.state.views.decide(
                 view, body.rfiId, body.decision, body.expectedVersion, body.signature, user))
@@ -692,6 +723,7 @@ def _add_routes(app: FastAPI) -> None:
 
     @app.post("/api/views/{view}/seen")
     def seen(request: Request, view: str, body: SeenBody, user: User = Depends(require_user)):
+        pid(request)
         try:
             request.app.state.views.mark_seen(view, user, body.cutoff)
         except ValueError as e:
@@ -703,6 +735,7 @@ def _add_routes(app: FastAPI) -> None:
     @app.post("/api/sync")
     def sync_now(request: Request, body: SyncBody | None = None,
                  user: User = Depends(require_user)):
+        pid(request)
         mode = body.mode if body is not None else "incremental"
         if mode == "full" and not user.is_admin:
             raise Forbidden()
@@ -713,7 +746,7 @@ def _add_routes(app: FastAPI) -> None:
         st = request.app.state
         ok = st.db.ensure()
         out: dict[str, Any] = {}
-        if ok:
+        if ok and st.settings.project_id is not None:  # interim until Task 8
             try:
                 out = dict(st.store.sync_health(pid(request)))
             except Exception as e:  # noqa: BLE001 - health never errors
@@ -727,8 +760,9 @@ def _add_routes(app: FastAPI) -> None:
     def rfi_attributes(request: Request, user: User = Depends(require_user)):
         """Selectable fields: the field list plus custom attributes named by an imported ACC
         export. Falls back to the field list alone when the database is unavailable."""
+        project_id = pid(request)
         try:
-            learned = request.app.state.store.get_attribute_labels(pid(request))
+            learned = request.app.state.store.get_attribute_labels(project_id)
         except _DB_ERRORS as e:
             logger.warning("attributes: learned labels unavailable: %s", e)
             return {"attributes": load_field_list().get("groups", [])}
@@ -753,6 +787,7 @@ def _add_routes(app: FastAPI) -> None:
 
     @app.post("/api/acc/download-zip")
     def download_zip(request: Request, body: ZipBody, user: User = Depends(require_user)):
+        pid(request)
         urn = body.storageUrn.strip()
         if not urn:
             return _bad_request("storageUrn required")

@@ -12,7 +12,7 @@ RFIs by RFI number lets us pair:
 Learned labels are merged into Postgres (never deleted). Unknown headers and odd cells are
 skipped, never fatal.
 
-CLI: `python -m backend.import_acc_export <export.xlsx|csv> [--dry-run]`
+CLI: `python -m backend.import_acc_export --project <id> <export.xlsx|csv> [--dry-run]`
 """
 from __future__ import annotations
 
@@ -461,7 +461,7 @@ def _store_from_env():
     pool = db.make_pool(settings, max_size=2)
     pool.open()
     db.migrate(pool)
-    return PostgresStore(pool), settings.project_id, pool
+    return PostgresStore(pool), pool
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -469,6 +469,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="python -m backend.import_acc_export",
         description="Learn custom-attribute names, option labels and people names from an "
                     "ACC RFI log export (.xlsx or .csv).")
+    parser.add_argument("--project", required=True, help="the project id")
     parser.add_argument("file", help="the exported RFI log (.xlsx, .xlsm or .csv)")
     parser.add_argument("--dry-run", action="store_true", help="report only; store nothing")
     args = parser.parse_args(argv)
@@ -477,8 +478,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     pool = None
     try:
-        store, project_id, pool = _store_from_env()
-        summary = import_export(args.file, store, project_id, dry_run=args.dry_run)
+        store, pool = _store_from_env()
+        summary = import_export(args.file, store, args.project, dry_run=args.dry_run)
     except ValueError as e:
         print(f"cannot import {args.file}: {e}", file=sys.stderr)
         return 2

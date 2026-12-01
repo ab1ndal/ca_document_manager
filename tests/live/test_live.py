@@ -1,5 +1,6 @@
 """Live checks against real ACC (read-only) and the dev database (`PG_DB`, normally
-cadocmgr_dev) after a full sync. Run: `RUN_LIVE=1 poetry run pytest -m live -v`.
+cadocmgr_dev) after a full sync. Run:
+`RUN_LIVE=1 LIVE_PROJECT=<project id> poetry run pytest -m live -v`.
 
 ACC is only searched/read; nothing is written to ACC. The latency bound is location-dependent
 (each DB round trip from a laptop to Azure is ~45 ms vs ~1 ms in-region): override with
@@ -29,14 +30,21 @@ def env():
     pool = db.make_pool(settings, max_size=3)
     pool.open()
     store = PostgresStore(pool)
-    acc = AccClient(settings, store)
-    ident = store.get_acc_identity()
-    if not ident or not ident.get("connected"):
-        pytest.skip("ACC not connected in this database")
-    if not (store.get_sync_state(settings.project_id, "full") or {}).get("last_success_at"):
+    pid = os.environ.get("LIVE_PROJECT")
+    if not pid:
+        pool.close()
+        pytest.skip("LIVE_PROJECT (a registered project id) not set")
+    platform = ((store.get_project(pid) or {}).get("connector_settings") or {}).get("project_id")
+    ident = store.get_acc_identity(pid)
+    if not platform or not ident or not ident.get("connected"):
+        pool.close()
+        pytest.skip("project not registered or ACC not connected in this database")
+    if not (store.get_sync_state(pid, "full") or {}).get("last_success_at"):
+        pool.close()
         pytest.skip("no successful full sync yet")
-    yield {"settings": settings, "store": store, "acc": acc, "pid": settings.project_id,
-           "user_id": ident["user_id"], "views": ViewService(store, settings.project_id)}
+    acc = AccClient(settings, store, pid, platform)
+    yield {"settings": settings, "store": store, "acc": acc, "pid": pid,
+           "user_id": ident["user_id"], "views": ViewService(store, pid)}
     pool.close()
 
 

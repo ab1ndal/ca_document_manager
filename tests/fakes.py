@@ -26,6 +26,8 @@ from backend.store import (
     STALE_FULL_SECONDS,
     STALE_INCREMENTAL_SECONDS,
     SYNC_KINDS,
+    LEGACY_CONNECTION_ID,
+    PROJECT_DATA_TABLES,
     Credentials,
     Decision,
     StoredRfi,
@@ -33,6 +35,7 @@ from backend.store import (
     is_candidate,
     check_new_project,
     check_project_changes,
+    check_project_name,
     check_role,
     default_scope,
     normalize_emails,
@@ -99,11 +102,11 @@ class InMemoryStore:
     def __init__(self, now: Callable[[], datetime] | None = None):
         self.now = now or (lambda: datetime.now(UTC))
         self._lock = threading.RLock()
-        self._creds: Credentials | None = None
-        self._identity: dict | None = None
-        self._cred_version = 0  # Credentials.version: bumps on every credential write
-        self._generation = 0  # connection generation: bumps on replace/clear only
-        self._oauth: dict[str, tuple[str, str, datetime]] = {}  # state -> (nonce, oid, expires)
+        # connection id (project id; 'global' before registration) -> {"creds", "identity",
+        # "cred_version" (bumps on every credential write), "generation" (replace/clear/user)}
+        self._conns: dict[str, dict] = {}
+        # state -> (nonce, project_id, oid, upn, expires)
+        self._oauth: dict[str, tuple[str, str | None, str, str, datetime]] = {}
         self._config: dict[tuple[str, str], Any] = {}
         self._decisions: dict[tuple[str, int, str], Decision] = {}
         self._rfis: dict[tuple[str, str], _Row] = {}
@@ -124,31 +127,48 @@ class InMemoryStore:
 
     # ------------------------------------------------------------ credentials
 
-    def get_credentials(self) -> Credentials | None:
-        with self._lock:
-            return self._creds
+    def _conn(self, project_id) -> dict:
+        return self._conns.setdefault(project_id, {"creds": None, "identity": None,
+                                                   "cred_version": 0, "generation": 0})
 
-    def replace_connection(self, access_token, refresh_token, expires_in, user_id, name) -> int:
-        with self._lock:
-            self._generation += 1
-            self._cred_version += 1
-            self._creds = Credentials(access_token, refresh_token,
-                                      self.now() + timedelta(seconds=int(expires_in)),
-                                      self._cred_version)
-            self._identity = {"user_id": user_id, "name": name}
-            self._oauth.clear()
-            return self._generation
+    def _drop_states(self, project_id) -> None:
+        for state in [k for k, v in self._oauth.items() if v[1] == project_id]:
+            del self._oauth[state]
 
-    def clear_connection(self) -> int:
+    def get_credentials(self, project_id) -> Credentials | None:
         with self._lock:
-            self._generation += 1
-            self._creds = None
-            self._oauth.clear()
-            return self._generation
+            c = self._conns.get(project_id)
+            return c["creds"] if c else None
 
-    def refresh_locked(self, stale_version: int, do_refresh: Callable[[str], dict]) -> Credentials:
+    def replace_connection(self, project_id, access_token, refresh_token, expires_in, user_id,
+                           name, *, email="", by="system") -> int:
         with self._lock:
-            creds = self._creds
+            c = self._conn(project_id)
+            c["generation"] += 1
+            c["cred_version"] += 1
+            c["creds"] = Credentials(access_token, refresh_token,
+                                     self.now() + timedelta(seconds=int(expires_in)),
+                                     c["cred_version"])
+            c["identity"] = {"user_id": user_id, "name": name, "email": email or "",
+                             "connected_at": self.now(), "connected_by": by}
+            self._drop_states(project_id)
+            self._audit_add(project_id, by, "connected", {"name": name, "email": email or ""})
+            return c["generation"]
+
+    def clear_connection(self, project_id, *, by="system") -> int:
+        with self._lock:
+            c = self._conn(project_id)
+            c["generation"] += 1
+            c["creds"] = None
+            self._drop_states(project_id)
+            self._audit_add(project_id, by, "disconnected", {})
+            return c["generation"]
+
+    def refresh_locked(self, project_id, stale_version: int,
+                       do_refresh: Callable[[str], dict]) -> Credentials:
+        with self._lock:
+            c = self._conns.get(project_id)
+            creds = c["creds"] if c else None
             if creds is None:
                 raise AccAuthExpired()
             if creds.version != stale_version:
@@ -156,43 +176,136 @@ class InMemoryStore:
             try:
                 tok = do_refresh(creds.refresh_token)
             except AccAuthExpired:
-                self._creds = None  # refresh token is dead: disconnect, keep identity
+                c["creds"] = None  # refresh token is dead: disconnect, keep identity
+                self._audit_add(project_id, "system", "disconnected",
+                                {"reason": "refresh_failed"})
                 raise
-            self._cred_version += 1  # credential version only; the generation is unchanged
-            self._creds = Credentials(tok["access_token"],
-                                      tok.get("refresh_token") or creds.refresh_token,
-                                      self.now() + timedelta(seconds=int(tok["expires_in"])),
-                                      self._cred_version)
-            return self._creds
+            c["cred_version"] += 1  # credential version only; the generation is unchanged
+            c["creds"] = Credentials(tok["access_token"],
+                                     tok.get("refresh_token") or creds.refresh_token,
+                                     self.now() + timedelta(seconds=int(tok["expires_in"])),
+                                     c["cred_version"])
+            return c["creds"]
 
-    def get_acc_identity(self) -> dict | None:
+    def get_acc_identity(self, project_id) -> dict | None:
         with self._lock:
-            if self._identity is None:
+            c = self._conns.get(project_id)
+            ident = c["identity"] if c else None
+            if ident is None or ident["user_id"] is None:
                 return None
-            return {**self._identity, "connected": self._creds is not None,
-                    "version": self._generation}
+            at = ident["connected_at"]
+            return {"user_id": ident["user_id"], "name": ident["name"],
+                    "email": ident["email"], "connected": c["creds"] is not None,
+                    "version": c["generation"],
+                    "connected_at": at.isoformat() if at else None,
+                    "connected_by": ident["connected_by"]}
 
-    def _candidate_user(self) -> str | None:
-        return self._identity["user_id"] if self._identity else None
+    def set_connection_user(self, project_id, user_id, name, email, by) -> int:
+        with self._lock:
+            c = self._conns.get(project_id)
+            if c is None or c["identity"] is None:
+                raise KeyError(project_id)
+            c["identity"].update(user_id=user_id, name=name, email=email or "")
+            c["generation"] += 1
+            self._audit_add(project_id, by, "connection_user_set",
+                            {"name": name, "email": email or ""})
+            return c["generation"]
+
+    def _identity_user(self, connection_id) -> str | None:
+        c = self._conns.get(connection_id)
+        ident = c["identity"] if c else None
+        return ident["user_id"] if ident else None
+
+    def _candidate_user(self, project_id) -> str | None:
+        """The connected user of the row's own project."""
+        user = self._identity_user(project_id)
+        if user is None and project_id not in self._projects:
+            # interim until Task 8: an unregistered project still uses the legacy connection
+            user = self._identity_user(LEGACY_CONNECTION_ID)
+        return user
 
     # ------------------------------------------------------------ oauth state
 
-    def create_oauth_state(self, admin_oid: str) -> tuple[str, str]:
+    def create_oauth_state(self, project_id, admin_oid, admin_upn) -> tuple[str, str]:
         with self._lock:
             state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-            self._oauth[state] = (nonce, admin_oid,
+            self._oauth[state] = (nonce, project_id, admin_oid, admin_upn,
                                   self.now() + timedelta(seconds=OAUTH_STATE_TTL_SECONDS))
             return state, nonce
 
-    def consume_oauth_state(self, state: str, browser_nonce: str) -> str | None:
+    def consume_oauth_state(self, state, browser_nonce):
         with self._lock:
             entry = self._oauth.pop(state, None)  # single use, even on mismatch
             if entry is None:
                 return None
-            nonce, oid, expires = entry
-            if self.now() > expires or not hmac.compare_digest(nonce, browser_nonce or ""):
+            nonce, project_id, oid, upn, expires = entry
+            if (project_id is None or self.now() > expires
+                    or not hmac.compare_digest(nonce, browser_nonce or "")):
                 return None
-            return oid
+            return project_id, oid, upn
+
+    # ------------------------------------------------------------ register existing
+
+    def project_row_counts(self, project_id) -> dict[str, int]:
+        with self._lock:
+            config = sum(1 for (p, _) in self._config if p == project_id)
+            config += 1 if project_id in self._locations else 0  # pg keeps it in app_config
+            derived = self._derived.get(project_id, {})
+            labels = sum(len(v) for v in self._attr_options.get(project_id, {}).values())
+            counts = {
+                "app_config": config,
+                "review_decisions": sum(1 for k in self._decisions if k[0] == project_id),
+                "rfis": sum(1 for k in self._rfis if k[0] == project_id),
+                "sync_state": sum(1 for k in self._sync if k[0] == project_id),
+                "user_visits": sum(1 for k in self._visits if k[0] == project_id),
+                "people": len(self._people.get(project_id, {})),
+                "attachment_crawl": len(self._crawl.get(project_id, {})),
+                "rfi_derived": len(derived),
+                "attribute_labels": len(self._attr_names.get(project_id, {})) + labels,
+            }
+            assert tuple(counts) == PROJECT_DATA_TABLES
+            return counts
+
+    def register_existing(self, project_id, name, by, seed_people) -> dict:
+        check_new_project(project_id, "acc")
+        name = check_project_name(name)
+        with self._lock:
+            if project_id in self._projects:
+                raise ValueError(f"project {project_id!r} already exists")
+            legacy = self._conns.get(LEGACY_CONNECTION_ID)
+            counts = self.project_row_counts(project_id)
+            if legacy is None and not any(counts.values()):
+                raise ValueError(f"nothing to register under {project_id!r}")
+            if legacy is not None and project_id in self._conns:
+                raise ValueError(f"project {project_id!r} already has a connection")
+            self.create_project(project_id, name, "acc", by)
+            p = self._projects[project_id]
+            p["status"], p["connector_settings"] = "active", {"project_id": project_id}
+            self._audit.pop()  # registered, not created: one audit entry
+            if legacy is not None:
+                self._conns[project_id] = self._conns.pop(LEGACY_CONNECTION_ID)
+            seeded = self.merge_people(project_id, seed_people or {}, "seed")
+            result = {"connectionRelabeled": legacy is not None, "seedPeople": seeded,
+                      "rowsUnderProject": counts}
+            self._audit_add(project_id, by, "project_registered",
+                            {"name": name, "connectionRelabeled": legacy is not None,
+                             "seedPeople": seeded})
+            return result
+
+    def unregister_existing(self, project_id, by) -> None:
+        with self._lock:
+            self._need_project(project_id)
+            if any(pid == project_id for (pid, _) in self._members):
+                raise ValueError(f"project {project_id!r} has members")
+            if set(self._projects) != {project_id}:
+                raise ValueError("another project exists")
+            if project_id in self._conns:
+                if LEGACY_CONNECTION_ID in self._conns:
+                    raise ValueError("a legacy connection already exists")
+                self._conns[LEGACY_CONNECTION_ID] = self._conns.pop(project_id)
+            self._drop_states(project_id)
+            del self._projects[project_id]
+            self._audit_add(project_id, by, "project_unregistered", {})
 
     # ------------------------------------------------------------ config
 
@@ -353,7 +466,7 @@ class InMemoryStore:
     # ------------------------------------------------------------ rfis
 
     def _upsert(self, project_id, rows: Iterable[dict], detail: bool) -> int:
-        user = self._candidate_user()
+        user = self._candidate_user(project_id)
         now = self.now()
         written = 0
         for rfi in rows:

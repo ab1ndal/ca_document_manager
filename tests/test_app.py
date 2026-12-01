@@ -65,10 +65,10 @@ class FakeClient(FakeAcc):
     def authorize_url(self, state: str) -> str:
         return f"https://developer.api.autodesk.com/authentication/v2/authorize?state={state}"
 
-    def connect_with_code(self, code: str) -> None:
+    def connect_with_code(self, code: str, *, by: str = "system") -> None:
         self.connect_codes.append(code)
         uid, name = self.next_user
-        self.store.replace_connection("at-new", "rt-new", 3600, uid, name)
+        self.store.replace_connection(P, "at-new", "rt-new", 3600, uid, name, by=by)
 
     def download_first_file(self, folder_urn: str):
         self.download_urns.append(folder_urn)
@@ -80,8 +80,10 @@ class FakeClient(FakeAcc):
 def make(clock, *, store=None, rfis=None, connect=True, client_cls=FakeClient, **kw):
     store = store if store is not None else InMemoryStore(now=clock)
     rfis = fx.real_rfis() if rfis is None else rfis
+    if store.get_project(P) is None:
+        store.create_project(P, "Test project", "acc", "admin@nya.com")
     if connect:
-        store.replace_connection("at", "rt", 3600, fx.NYA_USER_ID, "NYA")
+        store.replace_connection(P, "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
     store.set_config(P, "rfi_types", fx.RFI_TYPES)
     if rfis:
         store.upsert_detail_rows(P, rfis)
@@ -153,7 +155,7 @@ def test_requires_bearer_except_oauth_routes(env):
     # no side effects
     assert env.acc.calls == [] and env.acc.download_urns == []
     assert env.store.get_config(P, "increments") is None
-    assert env.store.get_acc_identity()["connected"] is True
+    assert env.store.get_acc_identity(P)["connected"] is True
 
     # the bearer-less routes are guarded by state/nonce/cookie instead, never 401
     assert env.http.get("/api/acc/connect/start", follow_redirects=False).status_code == 400
@@ -168,7 +170,7 @@ def test_requires_bearer_except_oauth_routes(env):
 def test_admin_only_connect_disconnect(env):
     assert env.http.post("/api/acc/connect", headers=AUTH).status_code == 403
     assert env.http.post("/api/acc/disconnect", headers=AUTH).status_code == 403
-    assert env.store.get_acc_identity()["connected"] is True
+    assert env.store.get_acc_identity(P)["connected"] is True
 
     r = env.http.post("/api/acc/connect", headers=ADMIN_AUTH)
     assert r.status_code == 200
@@ -176,11 +178,11 @@ def test_admin_only_connect_disconnect(env):
     assert start.path == "/api/acc/connect/start"
     qs = parse_qs(start.query)
     state, nonce = qs["state"][0], qs["nonce"][0]
-    assert env.store.consume_oauth_state(state, nonce) == "oid-admin"
+    assert env.store.consume_oauth_state(state, nonce) == (P, "oid-admin", "admin@nya.com")
 
     r = env.http.post("/api/acc/disconnect", headers=ADMIN_AUTH)
     assert r.status_code == 200
-    ident = env.store.get_acc_identity()
+    ident = env.store.get_acc_identity(P)
     assert ident["connected"] is False and ident["user_id"] == fx.NYA_USER_ID
     status = env.http.get("/api/acc/status", headers=AUTH).json()
     assert status["connected"] is False and status["accountName"] == "NYA"
@@ -208,42 +210,43 @@ def test_connect_start_sets_cookie_and_redirects(env):
 
 
 def test_callback_requires_state_and_matching_cookie_no_side_effects(env):
-    ident0 = env.store.get_acc_identity()
+    ident0 = env.store.get_acc_identity(P)
 
     def cb(query, nonce=None):
         headers = {"Cookie": f"acc_oauth_nonce={nonce}"} if nonce is not None else {}
         return env.http.get(f"/callback?{query}", headers=headers, follow_redirects=False)
 
-    state, nonce = env.store.create_oauth_state("oid-admin")
+    state, nonce = env.store.create_oauth_state(P, "oid-admin", "admin@nya.com")
     assert cb(f"code=c&state={state}").status_code == 400  # no cookie
-    state, nonce = env.store.create_oauth_state("oid-admin")
+    state, nonce = env.store.create_oauth_state(P, "oid-admin", "admin@nya.com")
     assert cb(f"code=c&state={state}", "wrong").status_code == 400  # cookie mismatch
     assert cb("code=c", nonce).status_code == 400  # no state
     assert cb("code=c&state=unknown", nonce).status_code == 400  # unknown state
     r = cb(f"code=c&state={state}", nonce)  # state consumed by the mismatch above
     assert r.status_code == 400 and "text/html" in r.headers["content-type"]
     assert env.acc.connect_codes == []
-    assert env.store.get_acc_identity() == ident0
+    assert env.store.get_acc_identity(P) == ident0
 
-    state, nonce = env.store.create_oauth_state("oid-admin")
+    state, nonce = env.store.create_oauth_state(P, "oid-admin", "admin@nya.com")
     r = cb(f"code=good&state={state}", nonce)
     assert r.status_code == 302 and r.headers["location"] == f"{FRONT}/?acc=connected"
     assert env.acc.connect_codes == ["good"]
+    assert env.store.get_acc_identity(P)["connected_by"] == "admin@nya.com"  # from the state
     assert "acc_oauth_nonce=" in r.headers.get("set-cookie", "")  # cookie cleared
     assert cb(f"code=again&state={state}", nonce).status_code == 400  # single use
     assert env.acc.connect_codes == ["good"]
 
 
 def test_callback_error_param_redirects(env):
-    state, nonce = env.store.create_oauth_state("oid-admin")
+    state, nonce = env.store.create_oauth_state(P, "oid-admin", "admin@nya.com")
     r = env.http.get(f"/callback?error=access_denied&state={state}",
                      headers={"Cookie": f"acc_oauth_nonce={nonce}"}, follow_redirects=False)
     assert r.status_code == 302 and r.headers["location"] == f"{FRONT}/?acc=denied"
     assert env.acc.connect_codes == []
 
     # a connect failure is a redirect too (the browser is mid-navigation), nothing stored
-    state, nonce = env.store.create_oauth_state("oid-admin")
-    env.acc.connect_with_code = lambda code: (_ for _ in ()).throw(AccError(400, "bad code"))
+    state, nonce = env.store.create_oauth_state(P, "oid-admin", "admin@nya.com")
+    env.acc.connect_with_code = lambda code, **kw: (_ for _ in ()).throw(AccError(400, "bad"))
     r = env.http.get(f"/callback?code=x&state={state}",
                      headers={"Cookie": f"acc_oauth_nonce={nonce}"}, follow_redirects=False)
     assert r.status_code == 302 and r.headers["location"] == f"{FRONT}/?acc=error"
@@ -251,7 +254,7 @@ def test_callback_error_param_redirects(env):
 
 def test_callback_identity_change_triggers_full_sync(env, clock):
     def connect():
-        state, nonce = env.store.create_oauth_state("oid-admin")
+        state, nonce = env.store.create_oauth_state(P, "oid-admin", "admin@nya.com")
         r = env.http.get(f"/callback?code=c&state={state}",
                          headers={"Cookie": f"acc_oauth_nonce={nonce}"}, follow_redirects=False)
         assert r.status_code == 302 and r.headers["location"].endswith("acc=connected")
@@ -527,10 +530,10 @@ class FlakyStore(InMemoryStore):
         super().__init__(*a, **kw)
         self.fail_next: list[Exception] = []
 
-    def get_acc_identity(self):
+    def get_acc_identity(self, project_id):
         if self.fail_next:
             raise self.fail_next.pop(0)
-        return super().get_acc_identity()
+        return super().get_acc_identity(project_id)
 
 
 @pytest.mark.parametrize("exc", [psycopg.OperationalError("down"),
@@ -569,7 +572,8 @@ def test_view_statement_timeout_returns_503_fast(clock, backend, request):
 
     pool = pg._pool
     store = SlowPg(pool, now=clock, checkout_timeout=0.5, statement_timeout_ms=300)
-    store.replace_connection("at", "rt", 3600, fx.NYA_USER_ID, "NYA")
+    store.create_project(P, "Test project", "acc", "admin@nya.com")
+    store.replace_connection(P, "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
     client = FakeClient(store, now=clock)
     app = create_app(settings=SETTINGS, store=store, client=client, validator=FakeValidator(),
                      sync_every=0, now=clock)
@@ -644,7 +648,7 @@ def test_refresh_joins_running_sync(clock):
 
 def test_refresh_other_process_polls_state(clock):
     store = InMemoryStore(now=clock)
-    store.replace_connection("at", "rt", 3600, fx.NYA_USER_ID, "NYA")
+    store.replace_connection(P, "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
     acc = FakeAcc(types=fx.RFI_TYPES, now=clock)
     fake_t = [0.0]
     sleeps: list[float] = []
@@ -843,8 +847,7 @@ def test_lookups_db_only(env):
     assert r.status_code == 200
     body = r.json()
     assert set(body) == {"people", "locations", "options", "attributes", "companies"}
-    assert body["people"]["U1"] == "Ann Lee"
-    assert body["people"]["SZ9TN643R2CC"] == "NYA Team"  # seed fallback before any sync
+    assert body["people"] == {"U1": "Ann Lee"}  # stored names only (no names in code)
     assert body["locations"] == {"l1": "Level 1"}
     inc = "ba7a05f1-6973-45f6-afbd-62d30cf79979"
     assert body["options"][inc]["33eff84b-60ec-4e1b-95a2-4082f0e602ad"] == "INC 3"
@@ -854,8 +857,9 @@ def test_lookups_db_only(env):
 
 
 def test_lookups_stored_name_beats_seed(env):
-    env.store.merge_people(P, {"SZ9TN643R2CC": "NYA Team Export"}, "export")
-    assert env.http.get("/api/lookups", headers=AUTH).json()["people"]["SZ9TN643R2CC"] ==         "NYA Team Export"
+    env.store.merge_people(P, {"SEEDUSER0001": "Seed One"}, "seed")
+    env.store.merge_people(P, {"SEEDUSER0001": "Seed One (export)"}, "export")
+    assert env.http.get("/api/lookups", headers=AUTH).json()["people"]["SEEDUSER0001"] ==         "Seed One (export)"
 
 
 def test_view_maps_location_ids(clock):
@@ -884,3 +888,69 @@ def test_learned_labels_in_lookups_and_attribute_catalog(env):
     assert by_key[impact]["label"] == "14 - Impact To Ongoing Work"
     assert by_key["receivedByNyaAt"]["type"] == "datetime"
     assert env.acc.calls == []
+
+
+# ====================================================================== interim single project
+
+def test_interim_app_works_before_and_after_registration(clock):
+    """Until Task 8 the app serves `settings.project_id`; before `register-existing` its
+    connection is still the legacy 'global' row, after it the project's own (same tokens)."""
+    import dataclasses
+
+    from backend.snapshot_cli import snapshot
+    from tests.fakes import FakeHttp
+
+    store = InMemoryStore(now=clock)
+    gen = store.replace_connection("global", "at-g", "rt-g", 3600, fx.NYA_USER_ID, "NYA")
+    store.set_config(P, "rfi_types", fx.RFI_TYPES)
+    store.upsert_detail_rows(P, fx.real_rfis())
+    app = create_app(settings=SETTINGS, store=store, validator=FakeValidator(), sync_every=0,
+                     now=clock)  # the real AccClient, on a fake transport
+    app.state.client.http = FakeHttp().route(
+        "GET", "/rfis/", lambda m, url, headers, *a: (200, {"auth": headers["Authorization"],
+                                                            "url": url}))
+    http = TestClient(app)
+
+    def check():
+        st = http.get("/api/acc/status", headers=AUTH).json()
+        assert st["connected"] is True and st["accountName"] == "NYA"
+        got = app.state.client.rfi_detail("r1")
+        assert got["auth"] == "Bearer at-g" and f"/projects/{P}/rfis/r1" in got["url"]
+        assert app.state.client.credentials_version() == gen
+        assert http.get("/api/views/INC%203", headers=AUTH).status_code == 200
+        return snapshot(app.state.views, USER)
+
+    fresh = fx.make_rfi(status="open")
+    store.upsert_search_rows(P, [fresh])  # stamped with the legacy connection's user
+    assert store.get_rfi(P, fresh["id"]).became_candidate_at == clock()
+    before = check()
+    assert any(v["items"] or v["review"] for v in before.values())  # candidates resolved
+
+    store.register_existing(P, "Test project", "admin@nya.com", {})
+    assert store.get_credentials("global") is None
+    assert check() == before
+
+    r = http.post("/api/acc/disconnect", headers=ADMIN_AUTH)
+    assert r.status_code == 200
+    assert store.get_acc_identity(P)["connected"] is False
+    assert store.list_audit(P)[0]["action"] == "disconnected"
+    assert store.list_audit(P)[0]["by"] == "admin@nya.com"
+
+
+def test_no_project_configured_starts_without_scheduler(clock):
+    import dataclasses
+
+    settings = dataclasses.replace(SETTINGS, project_id=None)
+    app = create_app(settings=settings, store=InMemoryStore(now=clock),
+                     validator=FakeValidator(), sync_every=60, now=clock)
+    with TestClient(app) as http:  # runs the lifespan
+        assert app.state.scheduler is None
+        assert http.get("/api/me", headers=AUTH).status_code == 200
+        health = http.get("/api/health")
+        assert health.status_code == 200 and health.json()["db"] is True
+        for method, path, body in PROTECTED:
+            if path == "/api/me":
+                continue
+            r = http.request(method, path, json=body, headers=ADMIN_AUTH)
+            assert r.status_code == 503, (method, path, r.text)
+            assert r.json() == {"error": "project_not_registered"}

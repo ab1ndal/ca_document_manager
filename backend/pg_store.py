@@ -26,11 +26,14 @@ from backend.store import (
     STALE_FULL_SECONDS,
     STALE_INCREMENTAL_SECONDS,
     SYNC_KINDS,
+    LEGACY_CONNECTION_ID,
+    PROJECT_DATA_TABLES,
     Credentials,
     Decision,
     StoredRfi,
     check_new_project,
     check_project_changes,
+    check_project_name,
     check_role,
     clean_people,
     default_scope,
@@ -42,7 +45,11 @@ UTC = timezone.utc
 BATCH_SIZE = 500
 SYNC_LOCK_CLASS = 1
 _OPEN = list(OPEN_STATUSES)
-_IDENTITY_USER = "(SELECT user_id FROM acc_identity WHERE id = 'global')"
+_IDENTITY_USER = "(SELECT user_id FROM acc_identity WHERE id = %(pid)s)"
+# interim until Task 8: an unregistered project still uses the legacy 'global' connection
+_CANDIDATE_USER = (f"COALESCE({_IDENTITY_USER}, (SELECT user_id FROM acc_identity"
+                   f" WHERE id = '{LEGACY_CONNECTION_ID}'"
+                   "   AND NOT EXISTS (SELECT 1 FROM projects WHERE id = %(pid)s)))")
 _RFI_COLS = "data, first_seen_at, became_candidate_at, acc_updated_at, has_detail, deleted_at"
 _SYNC_COLS = ("last_started_at", "last_finished_at", "last_success_at", "heartbeat_at",
               "watermark", "status", "counts", "warnings", "error")
@@ -124,51 +131,58 @@ class PostgresStore:
 
     # ------------------------------------------------------------ credentials
 
-    def get_credentials(self) -> Credentials | None:
+    def get_credentials(self, project_id) -> Credentials | None:
         with self._tx() as conn:
             return _creds(conn.execute(
                 "SELECT access_token, refresh_token, expires_at, version"
-                " FROM acc_credentials WHERE id = 'global'").fetchone())
+                " FROM acc_credentials WHERE id = %s", (project_id,)).fetchone())
 
-    def replace_connection(self, access_token, refresh_token, expires_in, user_id, name) -> int:
+    def replace_connection(self, project_id, access_token, refresh_token, expires_in, user_id,
+                           name, *, email="", by="system") -> int:
         now = self.now()
         with self._tx() as conn:
             # lock order everywhere: acc_credentials, then acc_identity
-            conn.execute("SELECT 1 FROM acc_credentials WHERE id = 'global' FOR UPDATE")
+            conn.execute("SELECT 1 FROM acc_credentials WHERE id = %s FOR UPDATE", (project_id,))
             generation, cred_version = conn.execute(
-                "INSERT INTO acc_identity (id, user_id, name, connected, version,"
-                "                          credentials_version)"
-                " VALUES ('global', %s, %s, true, 1, 1)"
+                "INSERT INTO acc_identity (id, user_id, name, email, connected, version,"
+                "                          credentials_version, connected_at, connected_by)"
+                " VALUES (%s, %s, %s, %s, true, 1, 1, %s, %s)"
                 " ON CONFLICT (id) DO UPDATE SET user_id = excluded.user_id,"
-                "   name = excluded.name, connected = true,"
+                "   name = excluded.name, email = excluded.email, connected = true,"
                 "   version = acc_identity.version + 1,"
-                "   credentials_version = acc_identity.credentials_version + 1"
-                " RETURNING version, credentials_version", (user_id, name)).fetchone()
+                "   credentials_version = acc_identity.credentials_version + 1,"
+                "   connected_at = excluded.connected_at, connected_by = excluded.connected_by,"
+                "   last_error = NULL"
+                " RETURNING version, credentials_version",
+                (project_id, user_id, name, email or "", now, by)).fetchone()
             conn.execute(
                 "INSERT INTO acc_credentials (id, access_token, refresh_token, expires_at, version)"
-                " VALUES ('global', %s, %s, %s, %s)"
+                " VALUES (%s, %s, %s, %s, %s)"
                 " ON CONFLICT (id) DO UPDATE SET access_token = excluded.access_token,"
                 "   refresh_token = excluded.refresh_token, expires_at = excluded.expires_at,"
                 "   version = excluded.version",
-                (access_token, refresh_token, now + timedelta(seconds=int(expires_in)),
-                 cred_version))
-            conn.execute("DELETE FROM oauth_states")
+                (project_id, access_token, refresh_token,
+                 now + timedelta(seconds=int(expires_in)), cred_version))
+            conn.execute("DELETE FROM oauth_states WHERE project_id = %s", (project_id,))
+            self._audit(conn, project_id, by, "connected", {"name": name, "email": email or ""})
             return int(generation)
 
-    def clear_connection(self) -> int:
+    def clear_connection(self, project_id, *, by="system") -> int:
         with self._tx() as conn:
-            conn.execute("SELECT 1 FROM acc_credentials WHERE id = 'global' FOR UPDATE")
-            conn.execute("DELETE FROM acc_credentials")
-            conn.execute("DELETE FROM oauth_states")
+            conn.execute("SELECT 1 FROM acc_credentials WHERE id = %s FOR UPDATE", (project_id,))
+            conn.execute("DELETE FROM acc_credentials WHERE id = %s", (project_id,))
+            conn.execute("DELETE FROM oauth_states WHERE project_id = %s", (project_id,))
             (generation,) = conn.execute(
                 "INSERT INTO acc_identity (id, user_id, name, connected, version)"
-                " VALUES ('global', NULL, NULL, false, 1)"
+                " VALUES (%s, NULL, NULL, false, 1)"
                 " ON CONFLICT (id) DO UPDATE SET connected = false,"
                 "   version = acc_identity.version + 1"
-                " RETURNING version").fetchone()
+                " RETURNING version", (project_id,)).fetchone()
+            self._audit(conn, project_id, by, "disconnected", {})
             return int(generation)
 
-    def refresh_locked(self, stale_version: int, do_refresh: Callable[[str], dict]) -> Credentials:
+    def refresh_locked(self, project_id, stale_version: int,
+                       do_refresh: Callable[[str], dict]) -> Credentials:
         with self._refresh_lock:  # one in-process refresher; the row lock covers other processes
             expired: AccAuthExpired | None = None
             with self._pool.connection() as conn:
@@ -177,7 +191,8 @@ class PostgresStore:
                     conn.execute("SET LOCAL lock_timeout = '15s'")
                     creds = _creds(conn.execute(
                         "SELECT access_token, refresh_token, expires_at, version"
-                        " FROM acc_credentials WHERE id = 'global' FOR UPDATE").fetchone())
+                        " FROM acc_credentials WHERE id = %s FOR UPDATE",
+                        (project_id,)).fetchone())
                     if creds is None:
                         raise AccAuthExpired()
                     if creds.version != stale_version:
@@ -186,15 +201,18 @@ class PostgresStore:
                         tok = do_refresh(creds.refresh_token)
                     except AccAuthExpired as e:
                         # the refresh token is dead: drop the credentials and COMMIT that
-                        conn.execute("DELETE FROM acc_credentials WHERE id = 'global'")
+                        conn.execute("DELETE FROM acc_credentials WHERE id = %s", (project_id,))
                         conn.execute("UPDATE acc_identity SET connected = false"
-                                     " WHERE id = 'global'")
+                                     " WHERE id = %s", (project_id,))
+                        self._audit(conn, project_id, "system", "disconnected",
+                                    {"reason": "refresh_failed"})
                         expired = e
                     else:
                         # any other exception propagates and rolls the transaction back
                         (cred_version,) = conn.execute(
                             "UPDATE acc_identity SET credentials_version = credentials_version + 1"
-                            " WHERE id = 'global' RETURNING credentials_version").fetchone()
+                            " WHERE id = %s RETURNING credentials_version",
+                            (project_id,)).fetchone()
                         new = Credentials(
                             access_token=tok["access_token"],
                             refresh_token=tok.get("refresh_token") or creds.refresh_token,
@@ -202,47 +220,149 @@ class PostgresStore:
                             version=int(cred_version))
                         conn.execute(
                             "UPDATE acc_credentials SET access_token = %s, refresh_token = %s,"
-                            " expires_at = %s, version = %s WHERE id = 'global'",
-                            (new.access_token, new.refresh_token, new.expires_at, new.version))
+                            " expires_at = %s, version = %s WHERE id = %s",
+                            (new.access_token, new.refresh_token, new.expires_at, new.version,
+                             project_id))
             if expired is not None:
                 raise expired
             return new
 
-    def get_acc_identity(self) -> dict | None:
+    def get_acc_identity(self, project_id) -> dict | None:
         with self._tx() as conn:
             row = conn.execute(
-                "SELECT user_id, name, version,"
-                "  EXISTS (SELECT 1 FROM acc_credentials WHERE id = 'global')"
-                " FROM acc_identity WHERE id = 'global' AND user_id IS NOT NULL").fetchone()
+                "SELECT user_id, name, email, version, connected_at, connected_by,"
+                "  EXISTS (SELECT 1 FROM acc_credentials WHERE id = %s)"
+                " FROM acc_identity WHERE id = %s AND user_id IS NOT NULL",
+                (project_id, project_id)).fetchone()
         if row is None:
             return None
-        return {"user_id": row[0], "name": row[1], "connected": bool(row[3]),
-                "version": int(row[2])}
+        user_id, name, email, version, at, by, connected = row
+        return {"user_id": user_id, "name": name, "email": email or "",
+                "connected": bool(connected), "version": int(version),
+                "connected_at": at.astimezone(UTC).isoformat() if at else None,
+                "connected_by": by}
+
+    def set_connection_user(self, project_id, user_id, name, email, by) -> int:
+        with self._tx() as conn:
+            row = conn.execute(
+                "UPDATE acc_identity SET user_id = %s, name = %s, email = %s,"
+                "  version = version + 1 WHERE id = %s RETURNING version",
+                (user_id, name, email or "", project_id)).fetchone()
+            if row is None:
+                raise KeyError(project_id)
+            self._audit(conn, project_id, by, "connection_user_set",
+                        {"name": name, "email": email or ""})
+            return int(row[0])
 
     # ------------------------------------------------------------ oauth state
 
-    def create_oauth_state(self, admin_oid: str) -> tuple[str, str]:
+    def create_oauth_state(self, project_id, admin_oid, admin_upn) -> tuple[str, str]:
         state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         now = self.now()
         with self._tx() as conn:
             conn.execute("DELETE FROM oauth_states WHERE expires_at < %s", (now,))
             conn.execute(
-                "INSERT INTO oauth_states (state, browser_nonce, admin_oid, expires_at)"
-                " VALUES (%s, %s, %s, %s)",
-                (state, nonce, admin_oid, now + timedelta(seconds=OAUTH_STATE_TTL_SECONDS)))
+                "INSERT INTO oauth_states (state, browser_nonce, admin_oid, expires_at,"
+                "  project_id, admin_upn) VALUES (%s, %s, %s, %s, %s, %s)",
+                (state, nonce, admin_oid, now + timedelta(seconds=OAUTH_STATE_TTL_SECONDS),
+                 project_id, admin_upn))
         return state, nonce
 
-    def consume_oauth_state(self, state: str, browser_nonce: str) -> str | None:
+    def consume_oauth_state(self, state, browser_nonce):
         with self._tx() as conn:  # single use, even on mismatch
             row = conn.execute(
                 "DELETE FROM oauth_states WHERE state = %s"
-                " RETURNING browser_nonce, admin_oid, expires_at", (state,)).fetchone()
+                " RETURNING browser_nonce, admin_oid, expires_at, project_id, admin_upn",
+                (state,)).fetchone()
         if row is None:
             return None
-        nonce, oid, expires = row
-        if self.now() > expires or not hmac.compare_digest(nonce, browser_nonce or ""):
+        nonce, oid, expires, project_id, upn = row
+        if (project_id is None or self.now() > expires
+                or not hmac.compare_digest(nonce, browser_nonce or "")):
             return None
-        return oid
+        return project_id, oid, upn or ""
+
+    # ------------------------------------------------------------ register existing
+
+    @staticmethod
+    def _row_counts(conn, project_id) -> dict[str, int]:
+        # table names come from the PROJECT_DATA_TABLES constant, never from input
+        sql = " UNION ALL ".join(
+            f"SELECT '{t}', count(*) FROM {t} WHERE project_id = %(pid)s"
+            for t in PROJECT_DATA_TABLES)
+        rows = dict(conn.execute(sql, {"pid": project_id}).fetchall())
+        return {t: int(rows.get(t, 0)) for t in PROJECT_DATA_TABLES}
+
+    def project_row_counts(self, project_id) -> dict[str, int]:
+        with self._tx() as conn:
+            return self._row_counts(conn, project_id)
+
+    def register_existing(self, project_id, name, by, seed_people) -> dict:
+        check_new_project(project_id, "acc")
+        name = check_project_name(name)
+        legacy = LEGACY_CONNECTION_ID
+        now = self.now()
+        with self._tx() as conn:
+            # lock order everywhere: acc_credentials, then acc_identity
+            conn.execute("SELECT 1 FROM acc_credentials WHERE id IN (%s, %s) FOR UPDATE",
+                         (legacy, project_id))
+            if conn.execute("SELECT 1 FROM projects WHERE id = %s",
+                            (project_id,)).fetchone() is not None:
+                raise ValueError(f"project {project_id!r} already exists")
+            has_legacy = conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM acc_credentials WHERE id = %(g)s)"
+                "    OR EXISTS (SELECT 1 FROM acc_identity WHERE id = %(g)s)",
+                {"g": legacy}).fetchone()[0]
+            counts = self._row_counts(conn, project_id)
+            if not has_legacy and not any(counts.values()):
+                raise ValueError(f"nothing to register under {project_id!r}")
+            if has_legacy and conn.execute(
+                    "SELECT EXISTS (SELECT 1 FROM acc_credentials WHERE id = %(p)s)"
+                    "    OR EXISTS (SELECT 1 FROM acc_identity WHERE id = %(p)s)",
+                    {"p": project_id}).fetchone()[0]:
+                raise ValueError(f"project {project_id!r} already has a connection")
+            conn.execute(
+                "INSERT INTO projects (id, name, connector, connector_settings, scope, status,"
+                " created_at, created_by, updated_at, updated_by)"
+                " VALUES (%s, %s, 'acc', %s, %s, 'active', %s, %s, %s, %s)",
+                (project_id, name, Jsonb({"project_id": project_id}), Jsonb(default_scope()),
+                 now, by, now, by))
+            if has_legacy:
+                conn.execute("UPDATE acc_credentials SET id = %s WHERE id = %s",
+                             (project_id, legacy))
+                conn.execute("UPDATE acc_identity SET id = %s WHERE id = %s",
+                             (project_id, legacy))
+            seeded = self._merge_people(conn, project_id, seed_people or {}, "seed", None)
+            self._audit(conn, project_id, by, "project_registered",
+                        {"name": name, "connectionRelabeled": bool(has_legacy),
+                         "seedPeople": seeded})
+        return {"connectionRelabeled": bool(has_legacy), "seedPeople": seeded,
+                "rowsUnderProject": counts}
+
+    def unregister_existing(self, project_id, by) -> None:
+        legacy = LEGACY_CONNECTION_ID
+        with self._tx() as conn:
+            conn.execute("SELECT 1 FROM acc_credentials WHERE id IN (%s, %s) FOR UPDATE",
+                         (legacy, project_id))
+            if conn.execute("SELECT 1 FROM projects WHERE id = %s FOR UPDATE",
+                            (project_id,)).fetchone() is None:
+                raise KeyError(project_id)
+            if conn.execute("SELECT 1 FROM project_members WHERE project_id = %s LIMIT 1",
+                            (project_id,)).fetchone() is not None:
+                raise ValueError(f"project {project_id!r} has members")
+            if conn.execute("SELECT 1 FROM projects WHERE id <> %s LIMIT 1",
+                            (project_id,)).fetchone() is not None:
+                raise ValueError("another project exists")
+            if conn.execute(
+                    "SELECT EXISTS (SELECT 1 FROM acc_credentials WHERE id = %(g)s)"
+                    "    OR EXISTS (SELECT 1 FROM acc_identity WHERE id = %(g)s)",
+                    {"g": legacy}).fetchone()[0]:
+                raise ValueError("a legacy connection already exists")
+            conn.execute("UPDATE acc_credentials SET id = %s WHERE id = %s", (legacy, project_id))
+            conn.execute("UPDATE acc_identity SET id = %s WHERE id = %s", (legacy, project_id))
+            conn.execute("DELETE FROM oauth_states WHERE project_id = %s", (project_id,))
+            conn.execute("DELETE FROM projects WHERE id = %s", (project_id,))
+            self._audit(conn, project_id, by, "project_unregistered", {})
 
     # ------------------------------------------------------------ projects, members, audit
 
@@ -416,48 +536,54 @@ class PostgresStore:
     # ------------------------------------------------------------ lookups
 
     def merge_people(self, project_id, people, source, companies=None) -> int:
+        people_source_rank(source)
+        if not clean_people(people):
+            return 0
+        with self._tx() as conn:
+            return self._merge_people(conn, project_id, people, source, companies)
+
+    def _merge_people(self, conn, project_id, people, source, companies) -> int:
         rank = people_source_rank(source)
         people = clean_people(people)
         if not people:
             return 0
         companies = {k: v for k, v in clean_people(companies).items() if k in people}
         now = self.now()
-        with self._tx() as conn:
-            stored = {r[0]: (r[1], r[2]) for r in conn.execute(
-                "SELECT user_id, name, source_rank FROM people"
-                " WHERE project_id = %s AND user_id = ANY(%s) FOR UPDATE",
-                (project_id, list(people))).fetchall()}
-            writes, changed = [], 0
-            for uid, name in people.items():
-                old = stored.get(uid)
-                if old is not None and (old[1] > rank or (old == (name, rank)
-                                                          and uid not in companies)):
-                    continue
-                if old is None or old[0] != name:
-                    changed += 1
-                writes.append((uid, name))
-            if writes:
-                # the rank guard also covers rows another transaction inserted meanwhile
-                conn.execute(
-                    "INSERT INTO people (project_id, user_id, name, source, source_rank,"
-                    "                    row_updated_at, company)"
-                    " SELECT %s, u, n, %s, %s, %s, c"
-                    " FROM unnest(%s::text[], %s::text[], %s::text[]) AS t(u, n, c)"
-                    " ON CONFLICT (project_id, user_id) DO UPDATE SET name = excluded.name,"
-                    "   source = excluded.source, source_rank = excluded.source_rank,"
-                    "   row_updated_at = excluded.row_updated_at,"
-                    "   company = COALESCE(excluded.company, people.company)"
-                    " WHERE people.source_rank <= excluded.source_rank",
-                    (project_id, source, rank, now, [w[0] for w in writes],
-                     [w[1] for w in writes], [companies.get(w[0]) for w in writes]))
-            if companies:
-                # a missing company is filled whatever the rank of the stored name
-                conn.execute(
-                    "UPDATE people SET company = t.c"
-                    " FROM unnest(%s::text[], %s::text[]) AS t(u, c)"
-                    " WHERE people.project_id = %s AND people.user_id = t.u"
-                    "   AND people.company IS NULL",
-                    (list(companies), list(companies.values()), project_id))
+        stored = {r[0]: (r[1], r[2]) for r in conn.execute(
+            "SELECT user_id, name, source_rank FROM people"
+            " WHERE project_id = %s AND user_id = ANY(%s) FOR UPDATE",
+            (project_id, list(people))).fetchall()}
+        writes, changed = [], 0
+        for uid, name in people.items():
+            old = stored.get(uid)
+            if old is not None and (old[1] > rank or (old == (name, rank)
+                                                      and uid not in companies)):
+                continue
+            if old is None or old[0] != name:
+                changed += 1
+            writes.append((uid, name))
+        if writes:
+            # the rank guard also covers rows another transaction inserted meanwhile
+            conn.execute(
+                "INSERT INTO people (project_id, user_id, name, source, source_rank,"
+                "                    row_updated_at, company)"
+                " SELECT %s, u, n, %s, %s, %s, c"
+                " FROM unnest(%s::text[], %s::text[], %s::text[]) AS t(u, n, c)"
+                " ON CONFLICT (project_id, user_id) DO UPDATE SET name = excluded.name,"
+                "   source = excluded.source, source_rank = excluded.source_rank,"
+                "   row_updated_at = excluded.row_updated_at,"
+                "   company = COALESCE(excluded.company, people.company)"
+                " WHERE people.source_rank <= excluded.source_rank",
+                (project_id, source, rank, now, [w[0] for w in writes],
+                 [w[1] for w in writes], [companies.get(w[0]) for w in writes]))
+        if companies:
+            # a missing company is filled whatever the rank of the stored name
+            conn.execute(
+                "UPDATE people SET company = t.c"
+                " FROM unnest(%s::text[], %s::text[]) AS t(u, c)"
+                " WHERE people.project_id = %s AND people.user_id = t.u"
+                "   AND people.company IS NULL",
+                (list(companies), list(companies.values()), project_id))
         return changed
 
     def get_people(self, project_id) -> dict[str, str]:
@@ -689,7 +815,7 @@ class PostgresStore:
                               became_candidate_at, last_synced_at, row_updated_at, deleted_at,
                               has_detail, data)
             SELECT %(pid)s, u.id, u.ci, u.st, u.ai, u.rt, u.ca, u.ua, %(now)s,
-                   CASE WHEN u.st = ANY(%(open)s) AND {_IDENTITY_USER} = ANY(u.ai)
+                   CASE WHEN u.st = ANY(%(open)s) AND {_CANDIDATE_USER} = ANY(u.ai)
                         THEN %(now)s::timestamptz END,
                    %(now)s, %(now)s, NULL, %(detail)s, u.data
             FROM (
@@ -712,7 +838,7 @@ class PostgresStore:
                 became_candidate_at = CASE
                     WHEN excluded.became_candidate_at IS NOT NULL AND NOT COALESCE(
                         rfis.deleted_at IS NULL AND rfis.status = ANY(%(open)s)
-                        AND {_IDENTITY_USER} = ANY(rfis.assigned_ids), false)
+                        AND {_CANDIDATE_USER} = ANY(rfis.assigned_ids), false)
                     THEN excluded.became_candidate_at
                     ELSE rfis.became_candidate_at END,
                 last_synced_at = excluded.last_synced_at,
