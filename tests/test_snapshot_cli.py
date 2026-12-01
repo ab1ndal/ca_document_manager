@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 
-from backend import snapshot_cli
+import pytest
+
+from backend import catalog_cli, snapshot_cli
 from backend.auth import User
 from backend.views import ViewService
 from tests import fixtures as fx
@@ -160,11 +164,13 @@ def test_compare_reports_values_change(memory_store, tmp_path, capsys):
 def test_compare_section_only_in_one_file(memory_store, tmp_path, capsys):
     snap = snapshot_cli.snapshot(make_service(memory_store), USER)
     a = write(tmp_path, "a.json", snap)
-    b = write(tmp_path, "b.json", as_format1(snap))  # format 1 has no values section
+    b = write(tmp_path, "b.json", as_format1(snap))  # format 1: no values / fields sections
     assert snapshot_cli.main(["compare", a, b]) == 1
-    assert capsys.readouterr().out.strip() == "values: only in first snapshot"
+    assert capsys.readouterr().out.splitlines() == ["values: only in first snapshot",
+                                                    "fields: only in first snapshot"]
     assert snapshot_cli.main(["compare", b, a]) == 1
-    assert capsys.readouterr().out.strip() == "values: only in second snapshot"
+    assert capsys.readouterr().out.splitlines() == ["values: only in second snapshot",
+                                                    "fields: only in second snapshot"]
 
 
 def test_sections_registry():
@@ -226,3 +232,176 @@ def test_snapshot_through_memo_store_matches_direct(memory_store):
     # the fake's clock is not a store method, so it is passed explicitly (Postgres has none)
     memo = ViewService(snapshot_cli.MemoStore(memory_store), P, now=memory_store.now)
     assert snapshot_cli.snapshot(memo, USER) == direct
+
+
+# ---------------------------------------------------------------- fields, source override, prove
+
+UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                     r"[0-9a-fA-F]{12}")
+TRADE = "20860698-83f4-4cd7-9268-12a26b829820"
+LEARNED_ATTR = "c0000000-0000-0000-0000-000000000001"
+LEARNED_OPT = "d0000000-0000-0000-0000-000000000001"
+UNNAMED_ATTR = "e0000000-0000-0000-0000-000000000001"
+INC3_OPTION = fx.INCREMENT_OPTIONS[3]
+
+
+def ucsf_store(memory_store, *, seed=True):
+    """The UCSF fixture: real RFIs (one also carrying a learned and an unnamed attribute),
+    learned labels, then `seed_legacy` (when `seed`)."""
+    memory_store.create_project(P, "UCSF", "acc", "admin@nya.com")
+    rfis = fx.real_rfis()
+    rfis[0]["customAttributes"] = [fx.increment_attr(3),
+                                   {"id": LEARNED_ATTR, "values": [LEARNED_OPT]},
+                                   {"id": UNNAMED_ATTR, "values": ["free text"]}]
+    make_service(memory_store, rfis)
+    memory_store.merge_attribute_labels(P, {LEARNED_ATTR: "Impact To Ongoing Work"},
+                                        {LEARNED_ATTR: {LEARNED_OPT: "Yes"}})
+    if seed:
+        catalog_cli.seed_legacy(memory_store, P)
+    return memory_store
+
+
+def test_fields_section_visible_only(memory_store):
+    store = ucsf_store(memory_store)
+    v = store.get_catalog(P, "rfi")["version"]
+    store.update_catalog_field(P, "rfi", TRADE, hidden=True, expected_version=v, by="t")
+    snap = snapshot_cli.snapshot(ViewService(store, P, catalog_source="catalog"), USER)
+    fields = snap["fields"]
+    custom = {e[0]: e for e in fields["customAttributes"]}
+    assert TRADE not in custom  # hidden
+    assert UNNAMED_ATTR not in custom  # unnamed
+    assert custom[LEARNED_ATTR] == [LEARNED_ATTR, "Impact To Ongoing Work", "string",
+                                    [[LEARNED_OPT, "Yes"]]]
+    assert custom[fx.INCREMENT_ATTR][1] == "Increment"
+    assert [INC3_OPTION, "INC 3"] in custom[fx.INCREMENT_ATTR][3]
+    for entries in fields.values():  # order compared as a set per category: sorted by key
+        assert [e[0] for e in entries] == sorted(e[0] for e in entries)
+    assert len(fields) > 1  # built-in categories too
+    assert json.loads(json.dumps(snap)) == snap  # plain JSON (lists, no tuples)
+
+
+def test_compare_reports_fields_change(memory_store, tmp_path, capsys):
+    store = ucsf_store(memory_store)
+    snap = snapshot_cli.snapshot(ViewService(store, P), USER)
+    other = json.loads(json.dumps(snap))
+    entry = next(e for e in other["fields"]["customAttributes"] if e[0] == TRADE)
+    entry[1] = "Trade"
+    a, b = write(tmp_path, "a.json", snap), write(tmp_path, "b.json", other)
+    assert snapshot_cli.main(["compare", a, b]) == 1
+    out = capsys.readouterr().out
+    assert "fields" in out and "'Trade Partner' -> 'Trade'" in out
+    assert "values" not in out and "items:" not in out
+
+
+def test_take_catalog_source_override_not_persisted(memory_store, tmp_path, monkeypatch):
+    monkeypatch.delenv("FIELD_CATALOG_SOURCE", raising=False)
+    store = ucsf_store(memory_store)
+    v = store.get_catalog(P, "rfi")["version"]
+    store.update_catalog_field(P, "rfi", TRADE, name="Trade (catalog)", expected_version=v,
+                               by="t")
+    catalog_before = store.get_catalog(P, "rfi")
+    config_before = {k: store.get_config(P, k) for k in ("increments", "rfi_types")}
+    monkeypatch.setattr(snapshot_cli, "_store_from_env", lambda: (store, None))
+
+    def take(*extra):
+        out = tmp_path / f"snap{len(extra)}.json"
+        assert snapshot_cli.main(["take", "--project", P, "--out", str(out), *extra]) == 0
+        snap = json.loads(out.read_text(encoding="utf-8"))
+        return {e[0]: e[1] for e in snap["fields"]["customAttributes"]}
+
+    assert take("--catalog-source", "catalog")[TRADE] == "Trade (catalog)"
+    assert take()[TRADE] == "Trade Partner"  # default legacy: the override did not stick
+    assert "FIELD_CATALOG_SOURCE" not in os.environ
+    assert store.get_catalog(P, "rfi") == catalog_before
+    assert {k: store.get_config(P, k) for k in config_before} == config_before
+    with pytest.raises(SystemExit):
+        snapshot_cli.main(["take", "--project", P, "--out", str(tmp_path / "x.json"),
+                           "--catalog-source", "bogus"])
+
+
+def prove_cli(store, monkeypatch, capsys, axis="catalog", project=P):
+    monkeypatch.setattr(snapshot_cli, "_store_from_env", lambda: (store, None))
+    code = snapshot_cli.main(["prove", "--project", project, "--axis", axis])
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def test_prove_identical_after_seed_legacy(memory_store, monkeypatch, capsys):
+    store = ucsf_store(memory_store)
+    code, out, _ = prove_cli(store, monkeypatch, capsys)
+    assert code == 0
+    lines = out.splitlines()
+    assert lines[0] == "identical"
+    # Task 8: under the catalog the detail panel orders custom fields by name, legacy by the
+    # field list; reported as a note, never a failure
+    assert lines[1].startswith("note: detail panel custom-field order differs")
+    legacy, catalog = (line.split(":", 1)[1].strip().split(" | ") for line in lines[2:4])
+    assert lines[2].startswith("  legacy:") and lines[3].startswith("  catalog:")
+    assert sorted(legacy) == sorted(catalog) and legacy != catalog
+    assert catalog == sorted(catalog, key=str.lower)
+    assert not UUID_RE.search(out)
+
+
+def test_prove_no_note_when_detail_order_agrees(memory_store, monkeypatch, capsys):
+    store = ucsf_store(memory_store)
+    monkeypatch.setattr(ViewService, "_detail_order", staticmethod(
+        lambda catalog: sorted(catalog.attribute_names())))
+    code, out, _ = prove_cli(store, monkeypatch, capsys)
+    assert (code, out) == (0, "identical\n")
+
+
+def test_prove_detects_name_difference(memory_store, monkeypatch, capsys):
+    store = ucsf_store(memory_store)
+    v = store.get_catalog(P, "rfi")["version"]
+    store.update_catalog_option(P, "rfi", fx.INCREMENT_ATTR, INC3_OPTION, name="Increment 3",
+                                expected_version=v, by="t")
+    code, out, _ = prove_cli(store, monkeypatch, capsys)
+    assert code == 1
+    lines = out.splitlines()
+    assert "values" in lines and "fields" in lines and "identical" not in lines
+    assert "  INC 3 | RFI 05887 | Increment: 'INC 3' -> 'Increment 3'" in lines
+    tail = lines[lines.index("fields"):]
+    assert any("Increment" in line and "'INC 3' -> 'Increment 3'" in line for line in tail)
+    assert "views" not in lines  # classification unchanged (Increment options: field list)
+    assert not UUID_RE.search(out)
+
+
+def test_prove_unseeded_catalog_differs_without_ids(memory_store, monkeypatch, capsys):
+    store = ucsf_store(memory_store, seed=False)
+    code, out, _ = prove_cli(store, monkeypatch, capsys)
+    assert code == 1
+    assert "field 'Trade Partner' only in legacy" in out
+    assert not UUID_RE.search(out)
+
+
+def test_prove_reads_the_store_once(memory_store, monkeypatch, capsys):
+    store = ucsf_store(memory_store)
+    before = store.get_catalog(P, "rfi")
+    calls = []
+    real = store.get_catalog
+
+    def counting(*a, **kw):
+        calls.append(a)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(store, "get_catalog", counting)
+    assert prove_cli(store, monkeypatch, capsys)[0] == 0
+    assert len(calls) == 1  # one store read, shared by both builds
+    assert store.get_catalog(P, "rfi") == before
+
+
+def test_prove_unknown_axis_or_project_exit_2(memory_store, monkeypatch, capsys):
+    store = ucsf_store(memory_store)
+    code, _, err = prove_cli(store, monkeypatch, capsys, axis="bogus")
+    assert code == 2 and "unknown axis" in err
+    code, _, err = prove_cli(store, monkeypatch, capsys, project="nope")
+    assert code == 2 and "not found" in err
+
+
+def test_axes_registry(memory_store):
+    assert snapshot_cli.AXES["catalog"] == ("legacy", "catalog")
+    svc = ViewService(memory_store, P)
+    built = snapshot_cli.build_for_axis(svc, "catalog", "catalog")
+    assert built.catalog_source == "catalog" and built.store is svc.store
+    with pytest.raises(KeyError):
+        snapshot_cli.build_for_axis(svc, "bogus", "x")
