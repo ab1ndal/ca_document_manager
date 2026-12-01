@@ -235,7 +235,7 @@ def diff(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
     return lines
 
 
-READ_PREFIXES = ("get_", "list_", "open_", "sync_", "all_", "candidate_")
+READ_PREFIXES = ("get_", "list_", "open_", "sync_", "all_", "candidate_", "scope_")
 
 
 def _freeze(value: Any) -> Any:
