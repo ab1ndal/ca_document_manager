@@ -826,3 +826,25 @@ def test_legacy_views_list_without_views_reads_no_rfis(env, monkeypatch):
     conditions(env, "legacy")  # views exist: their summaries need the context
     assert listed(env)["views"] and calls
 
+
+def test_saves_during_a_running_sync_share_one_retry(cenv):
+    """Each scope / tags save while a sync holds the lock reuses the waiting follow-up."""
+    release, started = threading.Event(), []
+    cenv.coord.start = lambda mode, **kw: started.append(mode) or None  # always busy
+    cenv.coord.sleep = lambda seconds: release.wait(5)
+
+    def retries():
+        return [t for t in threading.enumerate() if t.name == "sync-incremental-retry"]
+
+    try:
+        for name in ("scope", "tags", "scope"):
+            cur = cenv.http.get(f"{BASE}/settings/{name}", headers=PM_AUTH).json()
+            r = cenv.http.put(f"{BASE}/settings/{name}", headers=PM_AUTH, json=cur)
+            assert r.status_code == 200, r.text
+        assert len(retries()) == 1
+    finally:
+        cenv.coord.start = lambda mode, **kw: object()  # the retry now starts and exits
+        release.set()
+    for t in retries():
+        t.join(5)
+    assert retries() == [] and cenv.coord._retrying == set()

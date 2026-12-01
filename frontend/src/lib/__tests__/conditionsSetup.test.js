@@ -142,6 +142,14 @@ describe("tag sets", () => {
     const out = assignTagSetIds([GOOD, blank("Increment"), blank("Increment"), blank("!!")]);
     expect(out.map((s) => s.id)).toEqual(["inc", "increment", "increment-2", "tags"]);
   });
+  it("never reuses the id of a saved set removed in this draft", () => {
+    const blank = (name) => ({ ...newTagSet(), name });
+    const saved = [GOOD, { ...GOOD, id: "phase", name: "Phase" }];
+    // "Phase" was removed in the draft and a new set takes its name
+    const out = assignTagSetIds([GOOD, blank("Phase")], saved);
+    expect(out.map((s) => s.id)).toEqual(["inc", "phase-2"]);
+    expect(assignTagSetIds([blank("Phase")], null).map((s) => s.id)).toEqual(["phase"]);
+  });
   it("catches duplicate names and per-set problems", () => {
     expect(duplicateNameError([GOOD, { ...GOOD, id: "x", name: " increment " }])).toBe("Two tag sets are called “increment”.");
     expect(tagSetsProblem([GOOD])).toBeNull();

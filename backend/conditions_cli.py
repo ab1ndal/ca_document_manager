@@ -9,7 +9,10 @@ CLI (run from the repo root):
 `migrate-legacy` writes the `inc` tag set, the scope, the received definition, the views
 `inc-1`..`inc-6` (from the saved INC configs), their decisions (tombstones too; a decision keeps
 a new signature only while its legacy one is still fresh) and copies the visits `INC n` ->
-`inc-n`. It refuses when any view exists unless `--replace`, and it NEVER changes the mode.
+`inc-n`. It refuses when any view exists unless `--replace` (only while the project is in legacy
+mode), and it NEVER changes the mode. Run it while no one is deciding: a decision made between
+reading the plan and writing it is not copied (`snapshot_cli prove --axis conditions` shows it;
+rerunning with `--replace`, still in legacy mode, recovers that and a partly written run).
 `--dry-run` writes nothing and prints the plan. `received-check` compares the stored "received by"
 date with the condition engine's (DB only; `--live` also reads activity logs from ACC, read-only);
 exit 0 = no differences, 1 otherwise. `mode` prints the shadow counters first and changes the mode
@@ -103,12 +106,20 @@ def _put(store, pid: str, key: str, value, by: str) -> None:
 def migrate_legacy(store, pid: str, *, dry_run: bool = False, replace: bool = False,
                    by: str = BY) -> dict:
     """Write UCSF's legacy rules as condition data (never the mode). Unknown project ->
-    KeyError; any view present and not `replace` -> ValueError("views_exist")."""
+    KeyError; any view present and not `replace` -> ValueError("views_exist"); `replace`
+    outside legacy mode -> ValueError("mode_not_legacy").
+
+    Run it while no one is deciding: the decisions are read into the plan first and written
+    after, so a decision made in between is not copied (prove reports it). A run that stopped
+    part way (or missed a decision) is recovered by running again with `replace` while the
+    project is still in legacy mode; legacy decisions and visits are only read, never
+    changed."""
     _need_project(store, pid)
     existing = store.list_views(pid, KIND, None)
     if existing and not replace:
         raise ValueError("views_exist")
-    if replace and existing and (store.get_project(pid).get("conditions_mode") or "legacy")             != "legacy":
+    mode = store.get_project(pid).get("conditions_mode") or "legacy"
+    if replace and existing and mode != "legacy":
         raise ValueError("mode_not_legacy")
     plan = _plan(store, pid)
     counts = {"tagSets": len(plan["tagSets"]), "views": len(plan["views"]),
@@ -197,11 +208,17 @@ def main(argv: list[str] | None = None) -> int:
         prog="python -m backend.conditions_cli",
         description="UCSF condition-builder migration: rules as data, received check, mode.")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    mig = sub.add_parser("migrate-legacy", help="write today's rules as tag set/scope/views")
+    mig = sub.add_parser(
+        "migrate-legacy", help="write today's rules as tag set/scope/views (never the mode)",
+        description="Write today's rules as tag set, scope, received definition and views "
+                    "inc-1..inc-6 with their decisions; never changes the mode. Run while no "
+                    "one is deciding: a decision made during the run is not copied (rerun with "
+                    "--replace in legacy mode to recover). Exit 2: unknown project or refused.")
     mig.add_argument("--project", required=True, help="the project id")
     mig.add_argument("--dry-run", action="store_true", help="print the plan; write nothing")
     mig.add_argument("--replace", action="store_true",
-                     help="delete views inc-1..inc-6 and their decisions first")
+                     help="delete views inc-1..inc-6 and their decisions first "
+                          "(legacy mode only)")
     mig.add_argument("--out", help="summary JSON file (default backups/conditions-<id>.json)")
     chk = sub.add_parser("received-check", help="compare stored received dates with the rule")
     chk.add_argument("--project", required=True, help="the project id")
@@ -217,7 +234,9 @@ def main(argv: list[str] | None = None) -> int:
     code = 0
     try:
         store, pool = _store_from_env()
-        _need_project(store, args.project)
+        if store.get_project(args.project) is None:
+            print(f"unknown project: {args.project!r}", file=sys.stderr)
+            return 2
         if args.cmd == "migrate-legacy":
             out = {"projectId": args.project,
                    **migrate_legacy(store, args.project, dry_run=args.dry_run,
@@ -244,9 +263,6 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 out["changed"] = False
                 out["note"] = f"not changed; add --confirm to set {args.mode}"
-    except KeyError as e:
-        print(f"unknown project: {e}", file=sys.stderr)
-        return 2
     except ValueError as e:
         msg = {"mode_not_legacy": "--replace only works while the project is in legacy mode "
                                   "(switch it back with the mode command first)",

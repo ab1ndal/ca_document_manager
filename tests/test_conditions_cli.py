@@ -207,3 +207,55 @@ def test_live_check_reports_unreadable_rfi_and_skips_deleted(store):
     lines = conditions_cli.received_check(store, PID, live_client=acc, sample=10)
     assert lines == ["RFI 05887: could not read activity history"]
     assert ids["00928"] not in {c[1] for c in acc.calls if c[0] == "rfi_activities"}
+
+
+# ---------------------------------------------------------------- final review hardening
+
+def test_partly_written_migration_recovers_with_replace(store, monkeypatch):
+    rid = rfi_id("05887")
+    put_decision(store, rid, 3, "accepted", legacy_sig(store, rid))
+    real, made = store.create_view, []
+
+    def create_then_fail(*a, **kw):
+        if len(made) == 3:
+            raise RuntimeError("connection lost")
+        made.append(1)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(store, "create_view", create_then_fail)
+    with pytest.raises(RuntimeError):
+        conditions_cli.migrate_legacy(store, PID)
+    assert len(store.list_views(PID, "rfi", None)) == 3  # views were written, then it stopped
+    monkeypatch.setattr(store, "create_view", real)
+    with pytest.raises(ValueError, match="views_exist"):
+        conditions_cli.migrate_legacy(store, PID)
+    out = conditions_cli.migrate_legacy(store, PID, replace=True)  # still legacy mode
+    assert out["views"] == 6 and out["dryRun"] is False
+    assert sorted(v["id"] for v in store.list_views(PID, "rfi", None)) == [
+        f"inc-{n}" for n in range(1, 7)]
+    assert store.get_view_decisions(PID, "inc-3")[rid].decision == "accepted"
+    assert store.get_project(PID)["conditions_mode"] == "legacy"
+
+
+def test_migrate_leaves_legacy_decisions_and_visits_unchanged(store):
+    fresh, stale = rfi_id("05887"), rfi_id("05891")
+    put_decision(store, fresh, 3, "accepted", legacy_sig(store, fresh), version=4)
+    put_decision(store, stale, 2, "rejected", "an-old-signature")
+    store.set_last_seen(PID, "oid-1", "INC 3", T0)
+    store.set_last_seen(PID, "oid-2", "INC 5", T0)
+    decisions = {n: store.get_decisions(PID, n) for n in range(1, 7)}
+    visits = {k: v for k, v in store._visits.items() if not k[2].startswith("inc-")}
+    conditions_cli.migrate_legacy(store, PID)
+    conditions_cli.migrate_legacy(store, PID, replace=True)
+    assert {n: store.get_decisions(PID, n) for n in range(1, 7)} == decisions
+    assert {k: v for k, v in store._visits.items() if not k[2].startswith("inc-")} == visits
+
+
+def test_cli_other_key_errors_are_not_unknown_project(cli, monkeypatch, capsys):
+    def boom(*a, **kw):
+        raise KeyError("some_internal_key")
+
+    monkeypatch.setattr(conditions_cli, "migrate_legacy", boom)
+    with pytest.raises(KeyError):
+        conditions_cli.main(["migrate-legacy", "--project", PID])
+    assert "unknown project" not in capsys.readouterr().err

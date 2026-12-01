@@ -158,7 +158,7 @@ export default function TagsSection({ api, canEdit, context, onToast }) {
       dirty={dirty}
       problem={problem}
       onSave={async () => {
-        const next = assignTagSetIds(sets);
+        const next = assignTagSetIds(sets, savedSets);
         const failure = await settings.save(withTagSets(settings.doc?.value, next));
         if (!failure) setDraft(null);
         return failure;

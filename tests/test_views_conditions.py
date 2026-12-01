@@ -574,3 +574,45 @@ def test_live_rows_cache_concurrent_misses_load_once():
     for t in threads:
         t.join()
     assert s.calls == 1 and len(out) == 8 and all(o is out[0] for o in out)
+
+
+def test_live_rows_cache_eviction_keeps_a_load_in_progress():
+    """Evicting a project whose next load is running must not let a second load start."""
+    import threading
+    import time
+
+    cache = views_mod.LiveRowsCache(max_projects=2)
+    started, go, loads = threading.Event(), threading.Event(), []
+
+    def slow_load():
+        loads.append("p0")
+        started.set()
+        go.wait(5)
+        return [{"id": "new"}]
+
+    cache.get("s", "p0", "v1", lambda: [{"id": "old"}])
+    out = {}
+    a = threading.Thread(target=lambda: out.setdefault("a", cache.get("s", "p0", "v2", slow_load)))
+    a.start()
+    assert started.wait(5)
+    cache.get("s", "p1", "v1", lambda: [])
+    cache.get("s", "p2", "v1", lambda: [])  # evicts p0 while its v2 load runs
+    b = threading.Thread(target=lambda: out.setdefault("b", cache.get("s", "p0", "v2", slow_load)))
+    b.start()
+    time.sleep(0.1)  # b is waiting for a's load
+    go.set()
+    a.join(5)
+    b.join(5)
+    assert loads == ["p0"] and out["a"] is out["b"]
+
+
+def test_live_rows_cache_failed_load_leaves_no_loading_entry():
+    cache = views_mod.LiveRowsCache(max_projects=2)
+
+    def boom():
+        raise RuntimeError("db down")
+
+    with pytest.raises(RuntimeError):
+        cache.get("s", "p", "v1", boom)
+    assert cache._loading == {}
+    assert cache.get("s", "p", "v1", lambda: [{"id": "a"}]) == [{"id": "a"}]

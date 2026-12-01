@@ -146,3 +146,21 @@ def test_assignee_diff_variants_and_repeats_match_legacy():
     repeated = [entry("2026-06-02T00:00:00Z", diffs=[assign("OTHER"), assign(NYA)])]
     for entries, at in ((variant, "2026-06-01T00:00:00Z"), (repeated, "2026-06-02T00:00:00Z")):
         assert received_at(entries, c) == activity.received_at(entries, NYA) == parse_ts(at)
+
+
+def test_definition_rejects_rules_that_match_absent_values():
+    """An entry's changed values miss most fields, which count as empty: "is empty" and
+    "None of" would match nearly every entry."""
+    empty = {"field": ATTR, "op": "is_empty"}
+    none_group = {"none": [{"field": "status", "op": "in", "values": ["closed"]}]}
+    for defn in (definition(empty), definition(CONNECTION_LEAF, empty),
+                 definition(CONNECTION_LEAF, none_group),
+                 definition({"any": [CONNECTION_LEAF, {"all": [none_group]}]})):
+        messages = check_received_definition(defn, CTX)
+        assert messages and "is empty" in messages[0] and "None of" in messages[0]
+        assert isinstance(compile_received(defn, CTX), CompileError)
+    assert check_received_definition(definition(CONNECTION_LEAF, {"any": [
+        {"field": "status", "op": "in", "values": ["open"]}]}), CTX) == []
+    # the default definition and every option / people rule stay usable
+    assert check_received_definition(DEFAULT, CTX) == []
+    assert check_received_definition(definition({"field": ATTR, "op": "has_value"}), CTX) == []
