@@ -498,6 +498,25 @@ def _html_error(message: str, status: int = 400) -> HTMLResponse:
 
 # ====================================================================== app factory
 
+def connect_and_identify(store, client, project_id: str, code: str, by: str) -> None:
+    """Exchange the code, then identify the platform account. `connect_with_code` blanks the
+    connection's user, so if identifying fails the prior identity (if any) is restored and the
+    error re-raised: a failed reconnect never leaves the project unidentified."""
+    prior = store.get_acc_identity(project_id)
+    client.connect_with_code(code, by=by)
+    try:
+        who = client.identify()
+        store.set_connection_user(project_id, who["user_id"], who["name"], who["email"], by)
+    except Exception:
+        if prior is not None:
+            try:
+                store.set_connection_user(project_id, prior["user_id"], prior["name"],
+                                          prior.get("email") or "", by)
+            except Exception:
+                logger.exception("could not restore the prior ACC identity")
+        raise
+
+
 def _wire(app: FastAPI, store, sync_store, client, now) -> None:
     settings: Settings = app.state.settings
     pid = settings.project_id
@@ -678,12 +697,9 @@ def _add_routes(app: FastAPI) -> None:
         else:
             before = (st.store.get_acc_identity(project_id) or {}).get("user_id")
             try:
-                st.client.connect_with_code(code, by=admin_upn)
                 # interim until Task 8: the configured project's platform project is known, so
                 # finish identifying now (UCSF reconnect keeps working)
-                who = st.client.identify()
-                st.store.set_connection_user(project_id, who["user_id"], who["name"],
-                                             who["email"], admin_upn)
+                connect_and_identify(st.store, st.client, project_id, code, admin_upn)
             except (AccError, AccAuthExpired) as e:
                 logger.error("ACC connect failed: %s", e)
                 resp = RedirectResponse(f"{front}/?acc=error", status_code=302)

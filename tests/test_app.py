@@ -274,6 +274,39 @@ def test_callback_identity_change_triggers_full_sync(env, clock):
     assert env.store.get_sync_state(P, "full")["status"] in ("ok", "warning")
 
 
+def _failing_identify(env):
+    def boom():
+        raise AccError(403, "forbidden")
+    env.acc.identify = boom
+
+
+def _callback(env):
+    state, nonce = env.store.create_oauth_state(P, "oid-admin", "admin@nya.com")
+    return env.http.get(f"/callback?code=c&state={state}",
+                        headers={"Cookie": f"acc_oauth_nonce={nonce}"}, follow_redirects=False)
+
+
+def test_callback_identify_failure_keeps_prior_identity(env):
+    before = env.store.get_acc_identity(P)
+    assert before["user_id"] == fx.NYA_USER_ID
+    _failing_identify(env)
+    r = _callback(env)
+    assert r.status_code == 302 and r.headers["location"] == f"{FRONT}/?acc=error"
+    after = env.store.get_acc_identity(P)
+    assert (after["user_id"], after["name"]) == (before["user_id"], before["name"])
+    assert env.coord.last_job is None  # no full sync
+
+
+def test_callback_identify_failure_without_prior_identity(clock):
+    env = make(clock, connect=False)
+    assert env.store.get_acc_identity(P) is None
+    _failing_identify(env)
+    r = _callback(env)
+    assert r.status_code == 302 and r.headers["location"] == f"{FRONT}/?acc=error"
+    assert env.store.get_acc_identity(P) is None
+    assert env.coord.last_job is None
+
+
 # ====================================================================== views
 
 def test_view_contract_and_url_encoded_name(env):
