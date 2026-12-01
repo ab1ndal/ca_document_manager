@@ -84,9 +84,10 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
 - [x] Create project, connect ACC, pick ACC project, add people
 - [x] Designs written: field catalog, condition builder (filters), highlight rules
 - [~] Piece 2 — field catalog per project: plan `docs/superpowers/plans/2026-12-01-field-catalog.md`;
-      Task 0 baseline `backups/snapshot-field-catalog-baseline.json`; Tasks 1–5 and 7 merged;
-      building now in parallel: 6 (legacy source), 9 (import → catalog), 13 (table/config/export
-      read the catalog), 14 (setup "Fields" section); then 8, 11, 10, 12; 15–17 live with you. Decided: Increment options stay field-list-only until Piece 3;
+      Task 0 baseline `backups/snapshot-field-catalog-baseline.json`; Tasks 1–7 merged (local);
+      building now in parallel: 8 (views read the catalog; live snapshot gate after), 9 (import →
+      catalog), 11 (catalog CLI), 13 (table/config/export read the catalog), 14 (setup "Fields"
+      section); then 10, 12; 15–17 live with you. Decided: Increment options stay field-list-only until Piece 3;
       `python-multipart` OK
 - [ ] Piece 3 — condition builder: editable scope, base filters, saved views; UCSF proven
       identical (1 clean snapshot + 3 days side by side)  ← critical path for a 2nd project
