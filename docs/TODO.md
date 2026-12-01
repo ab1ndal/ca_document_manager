@@ -37,7 +37,8 @@ to the Entra group `CADocManager-Users` (48 people) — all 11 UCSF members are 
    INC 1–6, Accept/Reject/Undo, RFI detail panel, attachments (zip + one file), Excel export
    (incl. INC 3 log), setup page (People, Fields).
 2. [x] APS callback for Azure added + verified.
-3. **(you)** Render dashboard: confirm v1 deploys from `main` (locked) or turn Auto-Deploy off.
+3. [x] Render verified 2026-12-01: live deploy is `230b586` ("Updated api") = `v1-final`; `main` is
+   locked, so nothing new can reach it.
 4. **(you)** Tonight's full sync (01:00–05:00 PT): `lastFullSuccessAt` should move past 2026-11-30.
 5. Me, if you want it before release: health alert (email when `/api/health` fails or is stale).
 6. **(you)** Tell users the new address; v1 stays up as fallback. → accept → I tag `v2.0.0`.
