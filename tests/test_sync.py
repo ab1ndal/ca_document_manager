@@ -349,6 +349,35 @@ def test_lock_held_skips(clock):
     assert sync_(acc, store, "full", clock)["status"] == "ok"
 
 
+def test_expect_platform_rechecked_under_lock(clock):
+    """A sync whose client was built for another platform project, or whose project stopped
+    being syncable after the gate, writes nothing once it holds the lock."""
+    pid = "pick-1"
+    store = InMemoryStore(now=clock)
+    store.create_project(pid, "Pick", "acc", "a@nya.com")
+    store.replace_connection(pid, "at", "rt", 3600, fx.NYA_USER_ID, "NYA", by="a@nya.com")
+    store.set_platform_project(pid, "b.hub", "plat-b", "B", "US", "a@nya.com")
+    store.set_connection_user(pid, fx.NYA_USER_ID, "NYA", "", "a@nya.com")  # verified on B
+    acc = FakeAcc([fx.make_rfi()], types=fx.RFI_TYPES, now=clock)
+
+    def run(expect):
+        return run_sync(acc, store, pid, "full", now=clock, expect_platform=expect)
+
+    for expect in ("plat-a", None):  # client built for another pick / for no pick
+        res = run(expect)
+        assert (res["status"], res["error"]) == ("skipped", sync.PLATFORM_PICK_CHANGED)
+    store.clear_connection_user(pid, "a@nya.com")  # identity gone after the gate
+    res = run("plat-b")
+    assert (res["status"], res["error"]) == ("skipped", sync.PLATFORM_PICK_CHANGED)
+    assert acc.calls == [] and store.list_rfis(pid) == []
+    assert store.get_sync_state(pid, "full") is None
+    assert store.get_sync_state(pid, "incremental") is None
+    with store.try_sync_lock(pid) as held:  # lock released after a skip
+        assert held is not None
+    store.set_connection_user(pid, fx.NYA_USER_ID, "NYA", "", "a@nya.com")
+    assert run("b.plat-b")["status"] == "ok"  # same pick ("b." normalized) runs
+
+
 def test_fenced_on_credential_change(clock):
     rfis = [fx.make_rfi(status="closed") for _ in range(250)]
     store, acc = make_env(clock, rfis)

@@ -72,7 +72,7 @@ from backend.store import (
     SYNC_KINDS,
     check_project_name,
 )
-from backend.sync import run_sync
+from backend.sync import NO_PICK_CHECK, run_sync
 
 logger = logging.getLogger(__name__)
 
@@ -148,12 +148,16 @@ class RefreshCoordinator:
                  monotonic: Callable[[], float] = time.monotonic,
                  debounce_seconds: float = REFRESH_DEBOUNCE_SECONDS,
                  poll_seconds: float = REFRESH_POLL_SECONDS,
-                 slots: threading.Semaphore | None = None):
+                 slots: threading.Semaphore | None = None,
+                 platform_id: Any = NO_PICK_CHECK):
         self.store = store
         # Process-wide sync slots shared by every project's coordinator (None: unbounded). A
         # start - scheduled or user-triggered - that finds no free slot is skipped.
         self.slots = slots
         self.client = client
+        # the platform project `client` was built for: every sync re-checks it (and that the
+        # project is still syncable) under the sync lock. NO_PICK_CHECK: no check (tests/CLI)
+        self.platform_id = platform_id
         self.pid = project_id
         self.now = now or _utcnow
         self.sleep = sleep
@@ -168,12 +172,13 @@ class RefreshCoordinator:
         with self._mu:
             return self._job is not None
 
-    def replace_client_if_idle(self, client) -> bool:
-        """Swap the client only when no job is running; True if swapped."""
+    def replace_client_if_idle(self, client, platform_id: Any = NO_PICK_CHECK) -> bool:
+        """Swap the client (and the platform project it was built for) only when no job is
+        running; True if swapped."""
         with self._mu:
             if self._job is not None:
                 return False
-            self.client = client
+            self.client, self.platform_id = client, platform_id
             return True
 
     # ------------------------------------------------------------ running syncs
@@ -197,12 +202,14 @@ class RefreshCoordinator:
             self._release_slot()
             return None
         job = SyncJob(mode)
+        client, platform_id = self.client, self.platform_id  # one pair for the whole run
 
         def work():
             try:
-                job.result = run_sync(self.client, self.store, self.pid, mode, lock=lock,
+                job.result = run_sync(client, self.store, self.pid, mode, lock=lock,
                                       now=self.now, allow_full_fallback=allow_full_fallback,
-                                      lookups=allow_full_fallback)
+                                      lookups=allow_full_fallback,
+                                      expect_platform=platform_id)
             except BaseException as e:  # noqa: BLE001 - e.g. DB down in start/finish_sync
                 logger.exception("sync %s crashed", mode)
                 job.result = {"status": "error", "mode": mode, "changed": 0,

@@ -10,19 +10,14 @@ from typing import Any, Callable
 from backend.acc.client import AccClient
 from backend.app import RefreshCoordinator
 from backend.errors import NotFound
+from backend.store import SYNCABLE_STATUSES, is_syncable  # noqa: F401 - re-exported
 from backend.views import ViewService
 
 logger = logging.getLogger(__name__)
 
-SYNCABLE_STATUSES = ("setup", "active")
 
-
-def is_syncable(project: dict, identity: dict | None) -> bool:
-    """Status setup/active, a platform project set, and a connected, identified account."""
-    return (project.get("status") in SYNCABLE_STATUSES
-            and bool((project.get("connector_settings") or {}).get("project_id"))
-            and bool(identity) and bool(identity.get("connected"))
-            and bool(identity.get("user_id")))
+def _platform_id(project: dict) -> str | None:
+    return (project.get("connector_settings") or {}).get("project_id")
 
 
 @dataclass
@@ -58,7 +53,7 @@ class ProjectRegistry:
                     and cur.project.get("updated_at") == project.get("updated_at")):
                 # retry a swap deferred because a job was running
                 if cur.sync.client is not cur.client:
-                    cur.sync.replace_client_if_idle(cur.client)
+                    cur.sync.replace_client_if_idle(cur.client, _platform_id(cur.project))
                 return cur
             rt = self._build(project, cur)
             self._runtimes[project_id] = rt
@@ -67,18 +62,18 @@ class ProjectRegistry:
 
     def _build(self, project: dict, old: ProjectRuntime | None) -> ProjectRuntime:
         pid = project["id"]
-        platform_id = (project.get("connector_settings") or {}).get("project_id")
+        platform_id = _platform_id(project)
         client = self.client_factory(self.settings, self.sync_store, pid, platform_id)
         views = ViewService(self.store, pid, now=self.now)
         sync = old.sync if old is not None else None
         if sync is None:
             sync = RefreshCoordinator(self.sync_store, client, pid,
                                       now=self.now or getattr(self.sync_store, "now", None),
-                                      slots=self.sync_slots)
+                                      slots=self.sync_slots, platform_id=platform_id)
         else:
             # Never two coordinators for one project. An idle one is repointed at the new
             # client; a running one keeps its old client; get() retries the swap later.
-            sync.replace_client_if_idle(client)
+            sync.replace_client_if_idle(client, platform_id)
         return ProjectRuntime(project, client, views, sync)
 
     def invalidate(self, project_id: str) -> None:

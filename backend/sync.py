@@ -35,7 +35,8 @@ from backend.errors import AccAuthExpired, AccError
 from backend.lookups import (crawl_signature, item_names,
                              location_paths, people_from_items)
 from backend.rfi_columns import extract_columns, parse_ts
-from backend.store import OPEN_STATUSES, SYNC_KINDS, AccLike, Store, SyncLock, is_candidate
+from backend.store import (OPEN_STATUSES, SYNC_KINDS, AccLike, Store, SyncLock, is_candidate,
+                           is_syncable, normalize_platform_project_id)
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,8 @@ MAX_ERROR_LEN = 500
 MAX_IDS_IN_WARNING = 50
 TYPES_MAX_AGE = timedelta(hours=1)
 FULL_SYNC_REQUIRED = "full_sync_required"
+PLATFORM_PICK_CHANGED = "platform_project_changed"
+NO_PICK_CHECK = object()  # run_sync(expect_platform=...) default: no re-check
 
 # Attachment-folder crawl (people lookup). Capped per run so a sync never takes much longer;
 # the rest is picked up by the next run (newest RFIs first). The incremental cap is small
@@ -622,9 +625,28 @@ def _effective_kind(store: Store, project_id: str, mode: str) -> tuple[str, date
     return "incremental", watermark
 
 
+def _pick_still_valid(store: Store, project_id: str, expect_platform) -> bool:
+    """Under the sync lock (a changed pick is refused while it is held): the project is still
+    syncable and its stored platform project is the one the client was built for."""
+    project = store.get_project(project_id)
+    if not is_syncable(project, store.get_acc_identity(project_id)):
+        return False
+    stored = (project.get("connector_settings") or {}).get("project_id")
+    return normalize_platform_project_id(stored) == normalize_platform_project_id(
+        expect_platform)
+
+
 def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: SyncLock,
                 now: Callable[[], datetime], max_attempts: int,
-                allow_full_fallback: bool = True, lookups: bool = True) -> dict:
+                allow_full_fallback: bool = True, lookups: bool = True,
+                expect_platform=NO_PICK_CHECK) -> dict:
+    if expect_platform is not NO_PICK_CHECK and not _pick_still_valid(
+            store, project_id, expect_platform):
+        # the pick or identity changed after the gate passed: write nothing (no sync_state,
+        # which would lock an unverified pick); "skipped" leaves the back-off unchanged
+        logger.info("sync %s %s skipped: platform project or account changed", project_id,
+                    mode)
+        return _result("skipped", mode, error=PLATFORM_PICK_CHANGED)
     kind, watermark = _effective_kind(store, project_id, mode)
     if kind != mode and not allow_full_fallback:
         logger.info("sync %s incremental skipped: no successful full sync yet", project_id)
@@ -670,13 +692,16 @@ def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: Sy
 def run_sync(acc: AccLike, store: Store, project_id: str, mode: str, *,
              lock: SyncLock | None = None, now: Callable[[], datetime] | None = None,
              max_attempts: int = 3, allow_full_fallback: bool = True,
-             lookups: bool = True) -> dict:
+             lookups: bool = True, expect_platform=NO_PICK_CHECK) -> dict:
     """Run one sync. Returns `{"status": "ok"|"warning"|"error"|"skipped", "mode", "counts",
     "warnings", "durations_ms", "error", "changed"}`. `mode` "incremental" runs a full sync
     when no full sync has succeeded yet; the result's `mode` is the kind actually run. With
     `allow_full_fallback=False` it returns `"skipped"` with error `"full_sync_required"`
     instead (the on-open refresh never runs a full sync). `lookups=False` skips the people /
-    locations / attachment-folder / activity-log reads so the on-open refresh stays fast."""
+    locations / attachment-folder / activity-log reads so the on-open refresh stays fast.
+    `expect_platform` (the platform project id `acc` was built for): once the lock is held,
+    a project no longer syncable or whose stored platform project differs returns `"skipped"`
+    with error `"platform_project_changed"` and writes nothing."""
     if mode not in SYNC_KINDS:
         raise ValueError(f"invalid sync mode {mode!r}")
     if max_attempts < 1:
@@ -684,13 +709,13 @@ def run_sync(acc: AccLike, store: Store, project_id: str, mode: str, *,
     clock = now or _utcnow
     if lock is not None:
         return _run_locked(acc, store, project_id, mode, lock, clock, max_attempts,
-                           allow_full_fallback, lookups)
+                           allow_full_fallback, lookups, expect_platform)
     with store.try_sync_lock(project_id) as held:
         if held is None:
             logger.info("sync %s %s skipped: another sync holds the lock", project_id, mode)
             return _result("skipped", mode)
         return _run_locked(acc, store, project_id, mode, held, clock, max_attempts,
-                           allow_full_fallback, lookups)
+                           allow_full_fallback, lookups, expect_platform)
 
 
 # ====================================================================== CLI

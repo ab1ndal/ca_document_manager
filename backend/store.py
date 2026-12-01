@@ -70,6 +70,17 @@ def is_platform_config_key(key: str) -> bool:
     return any(key.startswith(p) for p in PLATFORM_CONFIG_PREFIXES)
 
 
+SYNCABLE_STATUSES = ("setup", "active")
+
+
+def is_syncable(project: dict | None, identity: dict | None) -> bool:
+    """Status setup/active, a platform project set, and a connected, identified account."""
+    return (bool(project) and project.get("status") in SYNCABLE_STATUSES
+            and bool((project.get("connector_settings") or {}).get("project_id"))
+            and bool(identity) and bool(identity.get("connected"))
+            and bool(identity.get("user_id")))
+
+
 def normalize_platform_project_id(value) -> str:
     """The ACC project id without the Data Management "b." prefix."""
     pid = str(value or "").strip()

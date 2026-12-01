@@ -845,6 +845,55 @@ def test_platform_repick_while_disconnected_clears_identity(env):
     assert env.store.list_audit(pid)[0]["action"] == "connection_user_cleared"
 
 
+def test_sync_gate_passed_then_pick_changes_writes_nothing(env):
+    """Gate passed on the old pick, the pick changes (unverified), then the sync takes the
+    lock: it re-checks under the lock, writes no rfis or sync_state, and is skipped."""
+    pid = _fresh(env)
+    url = f"/api/projects/{pid}/platform-project"
+    assert env.http.put(url, headers=ADMIN_AUTH, json=PLATFORM).status_code == 200
+    gated = [rt for rt in env.app.state.registry.syncable() if rt.project["id"] == pid]
+    assert len(gated) == 1  # the scheduler's gate passed on plat-b
+    client = gated[0].client
+
+    def fail():
+        raise AccError(403, "not provisioned")
+    client.identify = fail
+    r = env.http.put(url, headers=ADMIN_AUTH, json={**PLATFORM, "projectId": "plat-c"})
+    assert r.status_code == 409
+    calls = len(client.calls)
+    res = gated[0].sync.run("full")
+    assert (res["status"], res["error"]) == ("skipped", "platform_project_changed")
+    assert len(client.calls) == calls  # no ACC read
+    assert env.store.list_rfis(pid) == []
+    assert env.store.get_sync_state(pid, "full") is None
+    assert env.store.get_sync_state(pid, "incremental") is None
+    # the pick is still correctable
+    del client.identify
+    r = env.http.put(url, headers=ADMIN_AUTH, json={**PLATFORM, "projectId": "plat-d"})
+    assert r.status_code == 200
+
+
+def test_sync_with_client_for_previous_pick_writes_nothing(env):
+    """A coordinator still holding the client built for the previous pick (deferred swap)
+    never syncs the new, re-identified pick with it."""
+    pid = _fresh(env)
+    url = f"/api/projects/{pid}/platform-project"
+    assert env.http.put(url, headers=ADMIN_AUTH, json=PLATFORM).status_code == 200
+    co = env.app.state.registry.get(pid).sync
+    stale = co.client
+    assert env.http.put(url, headers=ADMIN_AUTH,
+                        json={**PLATFORM, "projectId": "plat-c"}).status_code == 200
+    assert env.store.get_acc_identity(pid)["user_id"] == fx.NYA_USER_ID  # verified on plat-c
+    assert co.replace_client_if_idle(stale, "plat-b")  # the previous pair
+    res = co.run("full")
+    assert (res["status"], res["error"]) == ("skipped", "platform_project_changed")
+    assert env.store.get_sync_state(pid, "full") is None
+    env.app.state.registry.invalidate(pid)
+    rt = env.app.state.registry.get(pid)  # rebuilt for plat-c: syncs
+    assert rt.sync is co and co.platform_id == "plat-c"
+    assert co.run("full")["status"] in ("ok", "warning")
+
+
 def test_platform_same_pick_identify_failure_keeps_identity(env):
     """Re-PUT of the same (locked) platform project: allowed; a failed identify changes
     nothing about the proven identity."""
