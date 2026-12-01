@@ -13,7 +13,9 @@ not a reliable source for the full RFI either.
    `project_access("view")`. It reads the stored RFI (`Store.get_rfi`) and its derived data
    (`Store.get_rfi_derived`); it never calls ACC (sync-only-when-active rule: no new request-path
    ACC calls, no new polling). Unknown id, an RFI of another project, or an RFI deleted in ACC ->
-   404 `{"error": "not_found"}` via the existing `NotFound` handler. No store/SQL changes.
+   404 `{"error": "not_found"}` via the existing `NotFound` handler. Access follows
+   `project_access`: a non-member of an active project gets 403 `forbidden`, an archived project
+   is 404 for non-admins. No store/SQL changes.
 2. **Access boundary = the project**, not the table scope: any stored, non-deleted RFI of the
    project is readable by anyone with `view` on it. The table scope (open RFIs assigned to the
    connected account) is a filter that will become configurable; a panel left open on an RFI that
@@ -30,8 +32,9 @@ not a reliable source for the full RFI either.
    - `receivedByNyaAt`: same rule as the view column (activity time, else openedAt/createdAt).
    - `attachmentNames`: stored file names, or `null` when the folder has not been read yet.
 4. **Panel UI**: a right-side sheet (Radix Dialog, modal) opened by clicking a table row or
-   pressing Enter on a focused cell (AG Grid `onCellKeyDown`), and from the Needs review list
-   ("Details" button per row, so Accept/Reject stay untouched). Modal because the brief asks for a
+   pressing Enter on a focused cell (AG Grid `onCellKeyDown`), and from the Needs review /
+   Accepted / Rejected lists, where each row's title is a link-style button (the list's
+   Accept/Reject/Undo buttons are unchanged). Modal because the brief asks for a
    focus trap + Esc; to keep review flow fast, Previous / Next buttons (plain buttons, no hidden
    shortcuts) step through the list the RFI was opened from. Focus returns
    to the element that opened it (`useReturnFocus`).
@@ -57,8 +60,17 @@ not a reliable source for the full RFI either.
    decision the bar updates in place (the RFI stays open; Previous/Next moves on).
 5. **Computed values** (frontend, pure `lib/rfiDetail.js`): days open = whole days from
    `openedAt || createdAt` to `closedAt` (closed/void) or now; due state from the calendar due date
-   vs today in PT: `overdue N days` only while the RFI is pending (status open*/submitted/draft),
-   otherwise `due today` / `due in N days` / none.
+   vs today in PT: `overdue N days` only while the RFI is pending (status open*/submitted; a
+   draft has no real due date yet, so it is never overdue), otherwise `due today` /
+   `due in N days` / none.
+   Priority and cost/schedule impact enums are worded (`TBD`, `N/A`, else humanized, e.g.
+   `notApplicable` -> "Not applicable"); raw codes are never shown.
+5a. **Messages and focus while the sheet is open**: the modal hides everything outside it from
+   screen readers and closes on outside clicks, so the page's toasts (decision and download
+   errors included) render inside the sheet while it is open (live region) and the page copy is
+   hidden. Each open/step fetches fresh detail (no earlier result or error is reused). On close
+   focus returns to the opener, or, when it is gone (review row moved after a decision, grid
+   cell re-rendered), to the grid's focused cell, the Needs review heading or the results heading.
 6. **Deep link**: not in this cut (optional in the brief). The panel is keyed by RFI id, so a
    `?rfi=` param can be added later without API change.
 

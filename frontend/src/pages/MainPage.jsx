@@ -22,6 +22,7 @@ import { projectKey } from "@/lib/viewCache";
 import { can, isProjectGoneError } from "@/lib/projects";
 import { useView } from "@/hooks/useView";
 import { findPlacement } from "@/lib/rfiDetail";
+import { REVIEW_HEADING_ID } from "@/lib/focus";
 
 const DEFAULT_INCREMENT = "Custom Search";
 const CONFIG_TIMEOUT_MS = 8000;
@@ -160,11 +161,26 @@ export default function MainPage({
   const [showConfig, setShowConfig] = useState(false);
   const [selectedFlags, setSelectedFlags] = useState([]); // "Flagged only" filter (flag keys)
   // RFI detail panel: the open RFI and the list it was opened from (Previous / Next order).
+  // `seq` changes per open/step so the panel always fetches fresh detail.
   const [openRfi, setOpenRfi] = useState(null);
+  const openSeqRef = useRef(0);
   const openDetail = useCallback((row, list) => {
-    if (row?.id) setOpenRfi({ id: row.id, row, list: Array.isArray(list) ? list : [row] });
+    if (!row?.id) return;
+    openSeqRef.current += 1;
+    setOpenRfi({ id: row.id, row, list: Array.isArray(list) ? list : [row], seq: openSeqRef.current });
   }, []);
   const closeDetail = useCallback(() => setOpenRfi(null), []);
+  const resultsHeadingRef = useRef(null);
+  // On close, when the opener is gone (its review row moved after a decision, or the grid
+  // re-rendered the cell): the grid's focused cell, else the review list, else the results.
+  const detailFocusFallbacks = useCallback(
+    () => [
+      document.querySelector(".ag-cell-focus"),
+      document.getElementById(REVIEW_HEADING_ID),
+      resultsHeadingRef.current,
+    ],
+    []
+  );
   const [allConfigs, setAllConfigs] = useState(() => readCachedConfigs(projectId) || {});
   const [filters, setFilters] = useState(() => ({
     searchText: configFor(readCachedConfigs(projectId), DEFAULT_INCREMENT).searchTerm || "",
@@ -485,7 +501,7 @@ export default function MainPage({
               <CardHeader className="flex flex-col gap-2 pb-3">
                 <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                    <h2 className="text-xl font-semibold leading-none tracking-tight">{shownView}</h2>
+                    <h2 ref={resultsHeadingRef} tabIndex={-1} className="text-xl font-semibold leading-none tracking-tight rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600">{shownView}</h2>
                     {data ? (
                       <span className="text-sm text-slate-600">
                         {itemCount} {isInc ? "included" : itemCount === 1 ? "result" : "results"}
@@ -622,6 +638,7 @@ export default function MainPage({
       <RFIDetailPanel
         open={!!openRfi}
         rfiId={openRfi?.id}
+        openSeq={openRfi?.seq ?? 0}
         row={openPlacement?.row ?? openRfi?.row}
         list={openRfi?.list}
         placement={openPlacement}
@@ -635,8 +652,12 @@ export default function MainPage({
         lookups={lookups}
         canDownload={allowExport}
         onToast={toast}
+        toasts={openRfi ? toasts : []}
+        onDismissToast={dismissToast}
+        focusFallbacks={detailFocusFallbacks}
       />
-      <Toaster toasts={toasts} onDismiss={dismissToast} />
+      {/* While the sheet is open its own copy shows the messages (the modal hides this one). */}
+      {openRfi ? null : <Toaster toasts={toasts} onDismiss={dismissToast} />}
     </div>
   );
 }
