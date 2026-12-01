@@ -6,8 +6,8 @@ Branch: `feat/v2-sync`. v1 stays live on Render/Vercel (pinned to `v1-legacy`); 
 1. ~~ACC RFI export file~~ — done 2026-11-30: summary report imported (14 attribute names,
    61 option labels, 14 people). Export is capped at the newest 2,000 RFIs (project has 6,483).
 2. ~~Security: plain-text ACC credentials in master sheet~~ — dropped by the user.
-3. **"Unable to expand panels"** — which panel (Accepted/Rejected lists, Responses cell, Filters
-   sidebar)? Not reproduced yet.
+3. **"Unable to expand panels"** — clarified 2026-12-01: clicking an RFI cell does not show the full
+   question text (truncated cell). Fix = click-to-open RFI detail panel (item 8).
 4. **Browser checklist** (sign-in, INC 3 contents, Accept/Reject/Undo, two-tab conflict, Export
    Excel + Export for INC 3 log, Mark all seen, non-admin view, offline banner, slow network,
    zip download).
