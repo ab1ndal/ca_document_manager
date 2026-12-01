@@ -107,7 +107,8 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
       `docs/superpowers/plans/2026-12-01-highlight-rules.md` (12 tasks; wave A = Tasks 1–4 can
       start before Piece 3; 6–10 need Piece 3's condition engine/editor). Hold points: Task 5
       (table/export look) needs your OK; Task 10 editor merges only after UCSF switches to rules.
-      Building now: Tasks 3 (flags.json converter) and 4 (editor view-model), both pure.
+      Tasks 3 (flags.json converter; refuses + lists unmatched labels) and 4 (editor view-model)
+      merged. Next for Piece 4: Task 1 (migration 10 + store) after Piece 3 wave B.
       Decided: unmatched labels shown to you to decide; new look ships with the editor; 1 day
       shadow; new projects start on rules; migration 10; Piece 3 builds the Try-it hook.
 
