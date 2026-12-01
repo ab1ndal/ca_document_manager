@@ -127,6 +127,7 @@ def test_client_rfi_activities_offset_paging_and_page_cap():
 
 def make_env(clock, rfis=()):
     store = InMemoryStore(now=clock)
+    store.create_project(PID, "Project", "acc", "a@nya.com")  # a synced project has a row
     store.replace_connection(PID, "access", "refresh", 3600, NYA, "NYA")
     acc = FakeAcc(rfis, types=fx.RFI_TYPES, now=clock)
     return store, acc

@@ -18,6 +18,13 @@ The result's `changed` = rows whose stored data changed (search + detail upserts
 Custom fields/options seen (`backend.discovery`) are recorded once at the end of a run (a full
 sync rescans every stored RFI); a failure there is one warning `field list not updated`.
 
+Project scope (`backend.conditions.project`): every upsert materialises `in_scope` with the
+compiled scope (all modes; an unusable scope -> the legacy rule + warning). Only a non-legacy
+`conditions_mode` changes the searches: reconcile uses the scope's `search_hint` against the
+stored in-scope ids, and in-scope rows lead the activity crawl. The crawl stores "received by
+NYA" v2 beside the legacy time; at the end the project is re-scoped when its scope hash changed
+and v2 dates are re-derived (each failure one warning).
+
 CLI: `python -m backend.sync --project <id> --mode incremental|full [--every SECONDS]`.
 """
 from __future__ import annotations
@@ -33,6 +40,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from backend.activity import activity_signature, harvest_people, received_at
+from backend.conditions import history as chistory
+from backend.conditions import project as cproject
+from backend.conditions.engine import search_hint
+from backend.conditions.model import CompileError
 from backend.discovery import ITEM_KIND, Discovery, rescan
 from backend.history import comments_signature, has_no_comments, json_safe, trim_activity
 from backend.errors import AccAuthExpired, AccError
@@ -155,6 +166,77 @@ class _Run:
         self.discovery = Discovery()  # custom fields/options seen by this run (recorded once)
         self._comments_strikes = 0  # consecutive refused comment reads (breaker)
         self._comments_off = False
+        # project scope (condition builder), set by load_scope at run start. scope_fn None =
+        # the stores' legacy rule. Only `scoped` runs change searches / candidate sets / order.
+        self.scope_fn = None
+        self.scope_mode = "legacy"
+        self.scope_hint: dict = {}
+        self.received = None  # (compiled received definition, its hash) or None
+
+    @property
+    def scoped(self) -> bool:
+        """Non-legacy mode with a usable scope: reconcile / details / crawl order use it."""
+        return self.scope_mode != "legacy" and self.scope_fn is not None
+
+    def load_scope(self) -> None:
+        """Compile the project scope (materialised on every upsert, every mode), the reconcile
+        search hint and the received-by definition, from one condition context. A scope that
+        can't be used -> legacy rule + warning; a received definition that can't be used ->
+        no v2 dates from the crawl (the sync-end re-derivation logs it)."""
+        try:
+            ctx = cproject.context(self.store, self.pid)
+            project = self.store.get_project(self.pid)
+            self.scope_mode = cproject.effective_mode(project)
+            got = cproject.scope_predicate(self.store, self.pid, ctx)
+            if isinstance(got, CompileError):
+                raise ValueError("; ".join(got.messages))
+            self.scope_fn = got[0]
+            if self.scope_mode != "legacy":
+                self.scope_hint = search_hint(cproject.scope_condition(project), ctx)
+        except Exception as e:  # noqa: BLE001 - never fails the run
+            logger.warning("sync %s %s: scope not evaluated: %s", self.pid, self.kind,
+                           (str(e) or type(e).__name__)[:200])
+            self.scope_fn = None
+            self.warn("scope could not be evaluated")
+            return
+        try:
+            defn = cproject.received_definition(self.store, self.pid)
+            compiled = chistory.compile_received(defn, ctx)
+            if not isinstance(compiled, CompileError):
+                self.received = (compiled, cproject.received_hash(
+                    defn, ctx.tag_sets, ctx.catalog.version, ctx.connection_user_id))
+        except Exception:  # noqa: BLE001 - the sync-end re-derivation retries
+            logger.exception("sync %s %s: received definition not loaded", self.pid, self.kind)
+
+    def refresh_scope(self) -> None:
+        """Sync end (lock held): re-scope when the scope hash changed, then re-derive received
+        dates from stored history; one context for both. Fenced first; any other failure is a
+        warning and the run goes on."""
+        self.guard()
+        t = time.monotonic()
+        try:
+            ctx = cproject.context(self.store, self.pid)
+        except Exception:  # noqa: BLE001 - each step below builds its own and warns
+            logger.exception("sync %s %s: condition context not built", self.pid, self.kind)
+            ctx = None
+        try:
+            self.counts["rescoped"] = int(cproject.ensure_scope(self.store, self.pid, ctx) or 0)
+        except Fenced:
+            raise
+        except Exception as e:  # noqa: BLE001 - next sync retries
+            logger.warning("sync %s %s: re-scope failed: %s", self.pid, self.kind,
+                           (str(e) or type(e).__name__)[:200])
+            self.warn("scope not refreshed")
+        try:
+            self.counts["received_rederived"] = int(
+                cproject.rederive_received(self.store, self.pid, ctx=ctx) or 0)
+        except Fenced:
+            raise
+        except Exception as e:  # noqa: BLE001 - next sync retries
+            logger.warning("sync %s %s: received re-derivation failed: %s", self.pid, self.kind,
+                           (str(e) or type(e).__name__)[:200])
+            self.warn("received dates not refreshed")
+        self.timed("scope", t)
 
     # ------------------------------------------------------------ helpers
 
@@ -233,7 +315,8 @@ class _Run:
             if results:
                 if snapshot:
                     self.snapshot_pre(results)
-                self.add("upserted", self.store.upsert_search_rows(self.pid, [strip_per_user(r) for r in results]))
+                self.add("upserted", self.store.upsert_search_rows(
+                    self.pid, [strip_per_user(r) for r in results], scope=self.scope_fn))
             self.discovery.add_all(results)
             for r in results:
                 rows[r["id"]] = r
@@ -293,7 +376,8 @@ class _Run:
                     failed.append(rid)
             if good:
                 self.discovery.add_all(good)
-                self.add("detail_changed", self.store.upsert_detail_rows(self.pid, [strip_per_user(d) for d in good]))
+                self.add("detail_changed", self.store.upsert_detail_rows(
+                    self.pid, [strip_per_user(d) for d in good], scope=self.scope_fn))
                 self.add("details", len(good))
             if gone:
                 self.add("deleted", self.store.mark_deleted(self.pid, gone))
@@ -329,7 +413,8 @@ class _Run:
                 seen += len(rows)
                 if rows:
                     self.discovery.add_all(rows)
-                    self.add("attributes_changed", self.store.upsert_search_rows(self.pid, rows))
+                    self.add("attributes_changed", self.store.upsert_search_rows(
+                        self.pid, rows, scope=self.scope_fn))
                 total = (page.get("pagination") or {}).get("totalResults")
                 offset += len(raw)
                 if not raw or total is None or offset >= int(total):
@@ -370,14 +455,21 @@ class _Run:
         self.timed("window", t)
         return window, verified
 
-    def _reconcile(self, user_id: str) -> set[str]:
+    def _reconcile(self, user_id: str | None) -> set[str]:
         t = time.monotonic()
-        current, _ = self.page_all(
-            {"status": list(OPEN_STATUSES), "assignedTo": [user_id]}, "createdAt", snapshot=True)
+        if self.scoped:
+            # the scope's search hint: a superset of the scope (`{}` = every RFI); the rows
+            # are upserted with the scope, so `in_scope` decides
+            flt = {k: list(v) for k, v in self.scope_hint.items()}
+        else:
+            flt = {"status": list(OPEN_STATUSES), "assignedTo": [user_id]}
+        current, _ = self.page_all(flt, "createdAt", snapshot=True)
         self.add("candidates", len(current))
         # stored candidates ACC no longer lists: closed, reassigned or deleted without
         # (or ahead of) an updatedAt the window could see. A detail call decides.
-        reconciled = self.store.candidate_ids(self.pid, user_id) - set(current)
+        stored = (self.store.scope_ids(self.pid) if self.scoped
+                  else self.store.candidate_ids(self.pid, user_id))
+        reconciled = stored - set(current)
         self.add("candidates_dropped", len(reconciled))
         self.fetch_details(reconciled)
         self.timed("reconcile", t)
@@ -387,10 +479,12 @@ class _Run:
         ident = self.store.get_acc_identity(self.pid) or {}
         user_id = ident.get("user_id")
         reconciled: set[str] = set()
-        if user_id:
+        if user_id or self.scoped:  # a usable scope reconciles without the identity too
             # Pre-run detail state of the stored candidates in one query; the searches then
             # look up (one by one) only open rows outside this set.
-            for rfi in self.store.open_candidates(self.pid, user_id):
+            pre_rows = (self.store.scope_rows(self.pid) if self.scoped
+                        else self.store.open_candidates(self.pid, user_id))
+            for rfi in pre_rows:
                 rid = rfi.data.get("id")
                 if rid:
                     self.pre[rid] = (rfi.has_detail, rfi.acc_updated_at)
@@ -412,6 +506,8 @@ class _Run:
         self.counts["details_current"] = len(current)
         wanted = {rid for rid, row in window.items() if _is_open(row)} - current
         wanted |= set(self.store.open_without_detail(self.pid))
+        if self.scoped:
+            wanted |= set(self.store.scope_without_detail(self.pid))
         self.fetch_details(wanted - reconciled)
         self.timed("details", t)
         self.rows_seen = window
@@ -443,6 +539,8 @@ class _Run:
         t = time.monotonic()
         wanted = {rid for rid, row in seen.items() if _is_open(row)}
         wanted |= set(self.store.open_without_detail(self.pid))
+        if self.scoped:
+            wanted |= set(self.store.scope_without_detail(self.pid))
         self.fetch_details(wanted - checked)
         self.timed("details", t)
         self.rows_seen = seen
@@ -673,7 +771,11 @@ class _Run:
         if not due:
             return
         due.sort(key=lambda j: (str(j[0].get("updatedAt") or ""), j[0]["id"]), reverse=True)
-        due.sort(key=lambda j: 0 if is_candidate(extract_columns(j[0]), False, user_id) else 1)
+        if self.scoped:
+            due.sort(key=lambda j: 0 if self.scope_fn(j[0]) else 1)  # in scope first
+        else:
+            due.sort(key=lambda j: 0 if is_candidate(extract_columns(j[0]), False, user_id)
+                     else 1)
         full = self.kind == "full"
         cap = FULL_ACTIVITY_MAX_RFIS if full else INCREMENTAL_ACTIVITY_MAX_RFIS
         budget = FULL_ACTIVITY_BUDGET_SECONDS if full else INCREMENTAL_ACTIVITY_BUDGET_SECONDS
@@ -689,6 +791,7 @@ class _Run:
             companies: dict[str, str] = {}
             results: dict[str, tuple[str, datetime | None, list[dict]]] = {}
             comments: dict[str, tuple[str, list[dict]]] = {}
+            received_v2: dict[str, tuple[datetime | None, str]] = {}
             for rid, act_sig, act, com_sig, com in self.executor.map(self._history, chunk):
                 if act is not None:
                     kind, data = act
@@ -701,8 +804,11 @@ class _Run:
                         names, comps = harvest_people(entries)  # full snapshots: more names
                         people.update(names)
                         companies.update(comps)
-                        results[rid] = (act_sig, received_at(entries, user_id),
-                                        json_safe(trim_activity(entries)))
+                        kept = json_safe(trim_activity(entries))
+                        results[rid] = (act_sig, received_at(entries, user_id), kept)
+                        if self.received is not None:  # v2 from what is stored, as re-derived
+                            compiled, def_hash = self.received
+                            received_v2[rid] = (chistory.received_at(kept, compiled), def_hash)
                 if com is not None:
                     kind, data = com
                     if kind == "failed":
@@ -713,6 +819,12 @@ class _Run:
             if self._save_history(people, companies, results, comments):
                 done += len(results)
                 com_done += len(comments)
+                if received_v2:
+                    try:
+                        self.store.set_received_v2(self.pid, received_v2)
+                    except Exception:  # noqa: BLE001 - the sync-end re-derivation retries
+                        logger.exception("sync %s %s: received v2 not saved", self.pid,
+                                         self.kind)
             else:
                 unsaved += len(set(results) | set(comments))
         self.add("activity_rfis", done)
@@ -779,11 +891,13 @@ def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: Sy
     verified = False
     try:
         run.gen = acc.credentials_version()
+        run.load_scope()  # DB only: the scope every upsert materialises (all modes)
         run.snapshot_types()
         verified = run.full() if kind == "full" else run.incremental(watermark)
         if lookups:  # off for the on-open refresh: names/folders/activities come from background syncs
             run.lookups()
         run.record_fields(run_start)  # DB only and cheap: also on the on-open refresh
+        run.refresh_scope()  # re-scope on a changed scope hash, then received v2 re-derivation
         run.guard()  # still the same connection before publishing a watermark
     except Fenced as e:
         logger.error("sync %s %s fenced: %s", project_id, kind, e)

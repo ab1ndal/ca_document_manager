@@ -15,6 +15,7 @@ PID = fx.PROJECT_ID
 
 def make_env(clock, rfis=()):
     store = InMemoryStore(now=clock)
+    store.create_project(PID, "Project", "acc", "a@nya.com")  # a synced project has a row
     store.replace_connection(PID, "access", "refresh", 3600, fx.NYA_USER_ID, "NYA")
     acc = FakeAcc(rfis, types=fx.RFI_TYPES, now=clock)
     return store, acc
