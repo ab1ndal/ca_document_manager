@@ -17,12 +17,22 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
   on Azure: deploy #3 (API 1m55s) → incremental sync 60s after start, ok in 4s.
 - Local API stopped; Azure is the only syncer. Local `.env` has `TOKEN_ENC_KEYS` (same as Key
   Vault) and `SYNC_EVERY_SECONDS=0`; backup `backups/.env.bak-20261201` (git-ignored).
-- **(you)** Autodesk APS app: add callback `https://nya-cadocmgr-api.azurewebsites.net/callback`
-  (only needed to Connect/reconnect ACC from Azure; syncing works without it).
-- **(you)** Render dashboard: confirm the service deploys from `main` (or turn Auto-Deploy off).
 - `main` locked on GitHub (read-only, admins included), tag `v1-final` protected: Render/Vercel
   production stays on `v1-final` (`230b586`). `v2` pushes only make Vercel *Preview* builds.
 - Desktop app retired (unused in v1 too): launchers and pywebview/pythonnet/pyinstaller gone.
+
+## Your next steps (in order)
+1. **(you)** Browser check on Azure: sign in at https://proud-sea-07346c510.6.azurestaticapps.net
+   and walk INC 1–6, Accept/Reject/Undo, detail panel, attachments (zip + per file), export,
+   setup page, People (initials).
+2. **(you)** Autodesk APS app (aps.autodesk.com → your app → callback URLs): add
+   `https://nya-cadocmgr-api.azurewebsites.net/callback` (needed only to Connect/reconnect ACC
+   from Azure; syncing already works).
+3. **(you)** Render dashboard: confirm the v1 service deploys from `main` (locked), or turn
+   Auto-Deploy off.
+4. **(you)** Watch tonight's full sync (01:00–05:00 PT) on Azure: `/api/health`
+   `lastFullSuccessAt` should move past 2026-11-30.
+5. Then side-by-side v1 vs v2 → **(you)** accept → retire Render/Vercel/Upstash.
 
 ## Goal 1 — UCSF moves from v1 to v2
 
@@ -62,7 +72,7 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
   - [x] First deploy (push `v2`) → health check → `reseal`
   - [x] Faster deploys: pruned deps + prebuilt packages (no Oryx): API 6m06s → 2m03s
   - [ ] Health alert on `/api/health` (`stale=true` / not 200)
-  - [ ] **(you)** APS callback URL (see status above)
+  - [ ] **(you)** APS callback URL (see "Your next steps")
 - [x] Token encryption at rest (`TOKEN_ENC_KEYS`, Fernet, legacy plaintext still reads;
       `python -m backend.tokens_cli reseal` after first deploy)
 - [x] v1 and v2 use separate ACC token chains (v2 connected fresh in its setup page)
