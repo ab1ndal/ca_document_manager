@@ -5,6 +5,18 @@ Detail and history: `docs/superpowers/plans/remaining-tasks.md`. Branch: `v2` (v
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
+## Resume point (end of session 2026-12-01)
+- Local `v2` is at the merge of activity/comments (6) + initials (7); NOT pushed yet — `origin/v2`
+  is behind. First: run the full suite incl. Postgres
+  (`set -a; source .env; set +a; poetry run python -m pytest -q`), on success `git push`.
+- Then apply migrations 6–7 to `cadocmgr` (they run on API start / `db.migrate`), and backfill
+  initials: `python -m backend.projects_cli backfill-member-names --project <UCSF id> --file
+  backups/ucsf-member-names.json --by <your upn> --dry-run`, then without `--dry-run`.
+- Restart the local API (`poetry run python -m backend.main`, port 8000); Vite runs on 5173.
+- One-time live read-only check of the ACC comments call on one UCSF RFI.
+- Clean up merged worktrees under `.claude/worktrees/` (agent-acb857…, af82ed…, a8018d…, a3b51f…).
+- Parked minor: initials field latches transient errors too (retry needs a text change).
+
 ## Goal 1 — UCSF moves from v1 to v2
 
 ### Built
