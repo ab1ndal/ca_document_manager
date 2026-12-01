@@ -48,3 +48,22 @@ class DownloadTooLarge(Exception):
         super().__init__("download too large")
         self.max_files = max_files
         self.max_bytes = max_bytes
+
+
+class StaleCatalog(Exception):
+    """409 {"error": "stale_catalog", "catalog": ...}: the field catalog changed since the
+    editor read it (`version` is the current one); nothing was written."""
+
+    def __init__(self, version: int):
+        super().__init__(f"stale catalog (current version {version})")
+        self.version = version
+
+
+class DuplicateName(Exception):
+    """409 {"error": "duplicate_name", "what", "name"}: another visible field (or another
+    option of the same field) is already called this, case and spacing folded."""
+
+    def __init__(self, name: str, what: str):
+        super().__init__(f"duplicate {what} name {name!r}")
+        self.name = name
+        self.what = what

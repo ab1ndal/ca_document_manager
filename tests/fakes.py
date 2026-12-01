@@ -17,7 +17,7 @@ from typing import Any, Callable, Iterable
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from backend.errors import AccAuthExpired, AccError, Conflict
+from backend.errors import AccAuthExpired, AccError, Conflict, StaleCatalog
 from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.rfi_columns import extract_columns, parse_ts
 from backend.secrets_box import SecretBox, TokenCryptoError, generate_key
@@ -33,13 +33,16 @@ from backend.store import (
     LEGACY_CONNECTION_ID,
     PLATFORM_PROJECT_LOCKED,
     PROJECT_DATA_TABLES,
+    UNSET,
     Credentials,
     Decision,
     StoredRfi,
     clean_people,
     is_candidate,
     is_platform_config_key,
+    catalog_audit_detail,
     check_email,
+    check_item_kind,
     check_new_project,
     check_platform_project,
     normalize_platform_project_id,
@@ -50,6 +53,10 @@ from backend.store import (
     default_scope,
     normalize_emails,
     people_source_rank,
+    plan_discovered,
+    plan_field_update,
+    plan_names,
+    plan_option_update,
 )
 
 UTC = timezone.utc
@@ -136,6 +143,9 @@ class InMemoryStore:
         self._projects: dict[str, dict] = {}
         self._members: dict[tuple[str, str], dict] = {}  # (pid, user_key) -> row
         self._audit: list[dict] = []
+        # (pid, kind) -> {"version": int, "fields": {key: row},
+        #                 "options": {(key, option id): row}}
+        self._catalogs: dict[tuple[str, str], dict] = {}
 
     # ------------------------------------------------------------ credentials
 
@@ -351,6 +361,7 @@ class InMemoryStore:
             config += 1 if project_id in self._locations else 0  # pg keeps it in app_config
             derived = self._derived.get(project_id, {})
             labels = sum(len(v) for v in self._attr_options.get(project_id, {}).values())
+            cat = self._catalogs.get((project_id, "rfi"))
             counts = {
                 "app_config": config,
                 "review_decisions": sum(1 for k in self._decisions if k[0] == project_id),
@@ -361,6 +372,9 @@ class InMemoryStore:
                 "attachment_crawl": len(self._crawl.get(project_id, {})),
                 "rfi_derived": len(derived),
                 "attribute_labels": len(self._attr_names.get(project_id, {})) + labels,
+                "catalog_fields": len(cat["fields"]) if cat else 0,
+                "catalog_options": len(cat["options"]) if cat else 0,
+                "catalog_versions": 1 if cat else 0,
             }
             assert tuple(counts) == PROJECT_DATA_TABLES
             return counts
@@ -403,6 +417,8 @@ class InMemoryStore:
                     raise ValueError("a legacy connection already exists")
                 self._conns[LEGACY_CONNECTION_ID] = self._conns.pop(project_id)
             self._drop_states(project_id)
+            for k in [k for k in self._catalogs if k[0] == project_id]:
+                del self._catalogs[k]
             del self._projects[project_id]
             self._audit_add(project_id, by, "project_unregistered", {})
 
@@ -481,6 +497,8 @@ class InMemoryStore:
                 for table in (self._locations, self._people, self._companies, self._crawl,
                               self._derived, self._attr_names, self._attr_options):
                     table.pop(project_id, None)
+                for k in [k for k in self._catalogs if k[0] == project_id]:
+                    del self._catalogs[k]
             p["connector_settings"] = settings
             p["updated_at"], p["updated_by"] = self.now(), by
             self._audit_add(project_id, by, "platform_project_set",
@@ -958,6 +976,90 @@ class InMemoryStore:
             return {"attributes": dict(self._attr_names.get(project_id, {})),
                     "options": {k: dict(v) for k, v in
                                 self._attr_options.get(project_id, {}).items() if v}}
+
+    # ------------------------------------------------------------ field catalog
+
+    def get_catalog(self, project_id, kind) -> dict:
+        check_item_kind(kind)
+        with self._lock:
+            cat = self._catalogs.get((project_id, kind))
+            if cat is None:
+                return {"version": 0, "fields": [], "options": []}
+            return {"version": cat["version"],
+                    "fields": [dict(cat["fields"][k]) for k in sorted(cat["fields"])],
+                    "options": [dict(cat["options"][k]) for k in sorted(cat["options"])]}
+
+    def _catalog(self, project_id, kind) -> dict:
+        """The project's catalog for a write (caller holds _lock); a new one (version 0) is
+        kept only once a write succeeds (`_catalog_write`), as the Postgres lock row is."""
+        check_item_kind(kind)
+        self._need_project(project_id)
+        return self._catalogs.get((project_id, kind)) or {
+            "project_id": project_id, "kind": kind, "version": 0, "fields": {},
+            "options": {}}
+
+    def _catalog_write(self, cat, fields=(), options=(), changed=False) -> None:
+        self._catalogs[(cat["project_id"], cat["kind"])] = cat
+        for row in fields:
+            cat["fields"][row["field_key"]] = dict(row)
+        for row in options:
+            cat["options"][(row["field_key"], row["option_id"])] = dict(row)
+        if changed:
+            cat["version"] += 1
+
+    def record_discovered(self, project_id, kind, discovered, seen_at) -> int:
+        check_item_kind(kind)
+        if not discovered:
+            return 0
+        with self._lock:
+            cat = self._catalog(project_id, kind)
+            fields, options, n = plan_discovered(cat["fields"], cat["options"], discovered,
+                                                 seen_at, self.now())
+            self._catalog_write(cat, fields, options, n > 0)
+            return n
+
+    def set_catalog_names(self, project_id, kind, source, fields, options, by) -> dict:
+        check_item_kind(kind)
+        with self._lock:
+            cat = self._catalog(project_id, kind)
+            new_fields, new_options, counts = plan_names(
+                cat["fields"], cat["options"], source, fields, options, by, self.now())
+            self._catalog_write(cat, new_fields, new_options, any(counts.values()))
+            return counts
+
+    def update_catalog_field(self, project_id, kind, key, *, name=UNSET, hidden=UNSET,
+                             expected_version, by) -> int:
+        check_item_kind(kind)
+        with self._lock:
+            cat = self._catalog(project_id, kind)
+            if cat["version"] != expected_version:
+                raise StaleCatalog(cat["version"])
+            row, before, after = plan_field_update(cat["fields"], key, name, hidden, by,
+                                                   self.now())
+            if row is None:
+                self._catalog_write(cat)
+                return cat["version"]
+            self._catalog_write(cat, [row], [], True)
+            self._audit_add(project_id, by, "field_updated",
+                            catalog_audit_detail(key, None, before, after))
+            return cat["version"]
+
+    def update_catalog_option(self, project_id, kind, key, option_id, *, name=UNSET,
+                              hidden=UNSET, expected_version, by) -> int:
+        check_item_kind(kind)
+        with self._lock:
+            cat = self._catalog(project_id, kind)
+            if cat["version"] != expected_version:
+                raise StaleCatalog(cat["version"])
+            row, before, after = plan_option_update(cat["fields"], cat["options"], key,
+                                                    option_id, name, hidden, by, self.now())
+            if row is None:
+                self._catalog_write(cat)
+                return cat["version"]
+            self._catalog_write(cat, [], [row], True)
+            self._audit_add(project_id, by, "option_updated",
+                            catalog_audit_detail(key, option_id, before, after))
+            return cat["version"]
 
     def rfi_folder_urns(self, project_id) -> set[str]:
         with self._lock:

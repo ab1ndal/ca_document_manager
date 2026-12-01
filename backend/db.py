@@ -283,6 +283,41 @@ CREATE UNIQUE INDEX project_members_initials ON project_members (project_id, upp
     WHERE initials IS NOT NULL;
 """
 
+# Per-project field catalog (backend/catalog.py): fields and dropdown options discovered by
+# sync, named by an ACC export import (name_import), by sync (name_sync) or by hand
+# (name_manual), hideable; never deleted. Built-in field rows exist only once hidden. One
+# version per project and item kind, bumped with every change (cache key, edit conflicts).
+# Additive and self-contained (depends only on `projects` from migration 4), so its number
+# can move at merge time.
+_MIGRATION_FIELD_CATALOG = """
+CREATE TABLE catalog_fields (
+    project_id  text NOT NULL REFERENCES projects(id),
+    item_kind   text NOT NULL DEFAULT 'rfi' CHECK (item_kind IN ('rfi')),
+    field_key   text NOT NULL,
+    origin      text NOT NULL CHECK (origin IN ('builtin', 'custom')),
+    name_sync text, name_import text, name_manual text,
+    value_kind  text NOT NULL DEFAULT 'unknown',
+    hidden      boolean NOT NULL DEFAULT false,
+    first_seen_at timestamptz, last_seen_at timestamptz,
+    updated_at  timestamptz NOT NULL, updated_by text NOT NULL,
+    PRIMARY KEY (project_id, item_kind, field_key)
+);
+CREATE TABLE catalog_options (
+    project_id text NOT NULL, item_kind text NOT NULL, field_key text NOT NULL,
+    option_id  text NOT NULL,
+    name_sync text, name_import text, name_manual text,
+    hidden     boolean NOT NULL DEFAULT false,
+    first_seen_at timestamptz, last_seen_at timestamptz,
+    updated_at timestamptz NOT NULL, updated_by text NOT NULL,
+    PRIMARY KEY (project_id, item_kind, field_key, option_id),
+    FOREIGN KEY (project_id, item_kind, field_key) REFERENCES catalog_fields
+);
+CREATE TABLE catalog_versions (
+    project_id text NOT NULL REFERENCES projects(id), item_kind text NOT NULL,
+    version bigint NOT NULL, PRIMARY KEY (project_id, item_kind)
+);
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -292,12 +327,14 @@ MIGRATIONS: list[tuple[int, str]] = [
     (5, _MIGRATION_5),
     (6, _MIGRATION_6),
     (7, _MIGRATION_MEMBER_INITIALS),
+    (8, _MIGRATION_FIELD_CATALOG),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
                "review_decisions", "rfis", "sync_state", "user_visits", "people",
                "attachment_crawl", "rfi_derived", "attribute_labels", "projects",
-               "project_members", "audit_log")
+               "project_members", "audit_log", "catalog_options", "catalog_fields",
+               "catalog_versions")
 
 
 def migrate(pool: ConnectionPool) -> list[int]:
