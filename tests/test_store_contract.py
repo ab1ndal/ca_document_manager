@@ -72,6 +72,18 @@ def test_replace_connection_atomic_and_clears_states(store, clock):
                        ("connected", "admin@nya.com")]
 
 
+def test_replace_connection_without_user_then_identified(store, clock):
+    """Connect-before-identify: tokens stored with no platform user; never a candidate user."""
+    v1 = store.replace_connection(P, "at", "rt", 3600, None, "", by="admin@nya.com")
+    assert store.get_credentials(P).access_token == "at"
+    assert store.get_acc_identity(P) is None  # no connected user yet
+    assert store.list_audit(P)[0]["action"] == "connected"
+    v2 = store.set_connection_user(P, ME, "NYA", "nya@acc.com", "admin@nya.com")
+    assert v2 > v1
+    ident = store.get_acc_identity(P)
+    assert (ident["user_id"], ident["name"], ident["connected"]) == (ME, "NYA", True)
+
+
 def test_refresh_locked_newer_version_no_call(store, clock):
     store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
     v = store.get_credentials(P).version

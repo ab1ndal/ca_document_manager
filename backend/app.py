@@ -679,6 +679,11 @@ def _add_routes(app: FastAPI) -> None:
             before = (st.store.get_acc_identity(project_id) or {}).get("user_id")
             try:
                 st.client.connect_with_code(code, by=admin_upn)
+                # interim until Task 8: the configured project's platform project is known, so
+                # finish identifying now (UCSF reconnect keeps working)
+                who = st.client.identify()
+                st.store.set_connection_user(project_id, who["user_id"], who["name"],
+                                             who["email"], admin_upn)
             except (AccError, AccAuthExpired) as e:
                 logger.error("ACC connect failed: %s", e)
                 resp = RedirectResponse(f"{front}/?acc=error", status_code=302)

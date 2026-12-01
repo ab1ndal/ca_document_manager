@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 import requests
 
-from backend.acc.client import AccClient
+from backend.acc.client import SCOPES, AccClient, authorize_url
 from backend.errors import AccAuthExpired, AccError
 from backend.settings import Settings
 from tests.fakes import FakeHttp, InMemoryStore
@@ -261,24 +261,26 @@ def test_semaphore_released_during_backoff_sleep():
 
 # ---------------------------------------------------------------- connect
 
-def test_connect_validates_before_publish():
-    def make_http(me_status=200, search_status=200):
-        http = FakeHttp()
-        http.route("POST", "authentication/v2/token",
-                   lambda *_: (200, {"access_token": "fresh", "refresh_token": "rf", "expires_in": 3600}))
-        http.route("GET", "/users/me",
-                   lambda *_: (me_status, {"user": {"id": "acc-u", "name": "Ann",
-                                                     "email": "ann@acc.com"}}))
-        http.route("POST", "search:rfis",
-                   lambda *_: (search_status, {"results": [], "pagination": {"totalResults": 0}}))
-        return http
+def token_http():
+    return FakeHttp().route(
+        "POST", "authentication/v2/token",
+        lambda *_: (200, {"access_token": "fresh", "refresh_token": "rf", "expires_in": 3600}))
 
-    # failures at each step store nothing
-    for http in (make_http(me_status=403), make_http(search_status=403)):
-        store = InMemoryStore()
-        with pytest.raises(AccError):
-            make_client(http, store=store).connect_with_code("code")
-        assert store.get_credentials(PID) is None and store.get_acc_identity(PID) is None
+
+def test_connect_makes_no_rfi_calls():
+    store = InMemoryStore()
+    http = token_http()
+    client = AccClient(make_settings(), store, PID, None, http=http, sleep=Sleeps())
+    client.connect_with_code("code", by="admin@nya.com")
+    assert len(http.calls) == 1  # only the token exchange
+    tok = http.calls[0]
+    assert tok["data"]["grant_type"] == "authorization_code" and tok["data"]["code"] == "code"
+    assert tok["data"]["redirect_uri"] == "http://localhost:8000/callback"
+    creds = store.get_credentials(PID)
+    assert (creds.access_token, creds.refresh_token) == ("fresh", "rf")
+    assert store.get_acc_identity(PID) is None  # connected, but no platform user yet
+    assert store.list_audit(PID)[0]["action"] == "connected"
+    assert store.list_audit(PID)[0]["by"] == "admin@nya.com"
 
     bad_token = FakeHttp().route("POST", "authentication/v2/token",
                                  lambda *_: (400, {"error": "invalid_grant"}))
@@ -287,26 +289,74 @@ def test_connect_validates_before_publish():
         make_client(bad_token, store=store).connect_with_code("code")
     assert store.get_credentials(PID) is None
 
-    # success: new token used for validation, then published
-    store = InMemoryStore()
-    http = make_http()
-    make_client(http, store=store).connect_with_code("code", by="admin@nya.com")
-    tok, me, search = http.calls
-    assert tok["data"]["grant_type"] == "authorization_code" and tok["data"]["code"] == "code"
-    assert tok["data"]["redirect_uri"] == "http://localhost:8000/callback"
-    assert me["headers"]["Authorization"] == "Bearer fresh"
-    assert search["headers"]["Authorization"] == "Bearer fresh"
+
+def identify_http(me_status=200, search_status=200):
+    http = FakeHttp()
+    http.route("GET", "/users/me",
+               lambda *_: (me_status, {"user": {"id": "acc-u", "name": "Ann",
+                                                 "email": "ann@acc.com"}}))
+    http.route("POST", "search:rfis",
+               lambda *_: (search_status, {"results": [], "pagination": {"totalResults": 0}}))
+    return http
+
+
+def test_identify_returns_user_and_probes():
+    http = identify_http()
+    assert make_client(http).identify() == {"user_id": "acc-u", "name": "Ann",
+                                            "email": "ann@acc.com"}
+    me, search = http.calls
+    assert me["url"].endswith(f"construction/rfis/v3/projects/{PID}/users/me")
     assert search["json"]["limit"] == 1 and search["json"]["filter"]["includeHidden"] is True
-    creds = store.get_credentials(PID)
-    assert (creds.access_token, creds.refresh_token) == ("fresh", "rf")
-    ident = store.get_acc_identity(PID)
-    assert ident["user_id"] == "acc-u" and ident["name"] == "Ann"
-    assert ident["email"] == "ann@acc.com" and ident["connected_by"] == "admin@nya.com"
-    assert store.list_audit(PID)[0]["action"] == "connected"
+
+
+def test_identify_403_raises():
+    for http in (identify_http(me_status=403), identify_http(search_status=403)):
+        with pytest.raises(AccError) as ei:
+            make_client(http).identify()
+        assert ei.value.status == 403
+
+
+def test_platform_project_not_set():
+    client = AccClient(make_settings(), connected_store(), PID, None, http=FakeHttp(),
+                       sleep=Sleeps())
+    for call in (client.identify, client.rfi_types, client.location_nodes,
+                 lambda: client.search_rfis({}), lambda: client.rfi_detail("r1"),
+                 lambda: client.folder_contents("urn:x"),
+                 lambda: client.download_first_file("urn:x"),
+                 lambda: client.rfi_activities("r1")):
+        with pytest.raises(AccError) as ei:
+            call()
+        assert ei.value.status == 0 and "platform project not set" in str(ei.value)
+
+
+def test_list_hubs():
+    http = FakeHttp().route("GET", "project/v1/hubs", lambda *_: (200, {"data": [
+        {"id": "b.h1", "attributes": {"name": "Hub One", "region": "US"}},
+        {"id": "b.h2", "attributes": {"name": "Hub Two"}}]}))
+    assert make_client(http).list_hubs() == [
+        {"id": "b.h1", "name": "Hub One", "region": "US"},
+        {"id": "b.h2", "name": "Hub Two", "region": ""}]
+    assert http.calls[0]["url"].endswith("project/v1/hubs")
+
+
+def test_list_projects_pages_and_strips_b_prefix():
+    def handler(method, url, headers, params, json, data):
+        if not params or not params.get("page[number]"):
+            return 200, {"data": [{"id": "b.p1", "attributes": {"name": "P1"}}],
+                         "links": {"next": {"href": "https://x/next"}}}
+        return 200, {"data": [{"id": "p2", "attributes": {"name": "P2"}}]}
+    http = FakeHttp().route("GET", "project/v1/hubs/b.h1/projects", handler)
+    assert make_client(http).list_projects("b.h1") == [{"id": "p1", "name": "P1"},
+                                                       {"id": "p2", "name": "P2"}]
+    assert len(http.calls) == 2
+
+
+def test_scopes_unchanged():
+    assert SCOPES == "data:read account:read offline_access"
 
 
 def test_authorize_url():
-    url = make_client(FakeHttp()).authorize_url("st8")
+    url = authorize_url(make_settings(), "st8")
     p = urlparse(url)
     q = parse_qs(p.query)
     assert url.startswith("https://developer.api.autodesk.com/authentication/v2/authorize?")

@@ -67,8 +67,11 @@ class FakeClient(FakeAcc):
 
     def connect_with_code(self, code: str, *, by: str = "system") -> None:
         self.connect_codes.append(code)
+        self.store.replace_connection(P, "at-new", "rt-new", 3600, None, "", by=by)
+
+    def identify(self) -> dict:
         uid, name = self.next_user
-        self.store.replace_connection(P, "at-new", "rt-new", 3600, uid, name, by=by)
+        return {"user_id": uid, "name": name, "email": ""}
 
     def download_first_file(self, folder_urn: str):
         self.download_urns.append(folder_urn)

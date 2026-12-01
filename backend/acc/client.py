@@ -35,6 +35,7 @@ MAX_ATTEMPTS = 3
 MAX_DELAY = 8.0
 PAGE_LIMIT = 200
 FOLDER_MAX_PAGES = 10
+PROJECT_MAX_PAGES = 50
 ACTIVITY_PAGE_LIMIT = 50  # conservative: the activities endpoint's max limit is not verified
 ACTIVITY_MAX_PAGES = 20
 NO_RESPONSE = 0  # AccError status when ACC never answered (connection error / timeout)
@@ -104,6 +105,16 @@ def _body(resp) -> dict:
     if not isinstance(data, dict):
         raise AccError(502, f"unexpected JSON body type {type(data).__name__}")
     return data
+
+
+def authorize_url(settings: Settings, state: str) -> str:
+    return AUTHORIZE_URL + "?" + urlencode({
+        "response_type": "code",
+        "client_id": settings.aps_client_id,
+        "redirect_uri": settings.aps_redirect_uri,
+        "scope": SCOPES,
+        "state": state,
+    })
 
 
 class AccClient:
@@ -186,8 +197,13 @@ class AccClient:
 
     # ------------------------------------------------------------ AccLike
 
+    def _platform_id(self) -> str:
+        if not self.platform_project_id:
+            raise AccError(0, "platform project not set")
+        return self.platform_project_id
+
     def _rfi_path(self, suffix: str) -> str:
-        return f"construction/rfis/v3/projects/{_q(self.platform_project_id)}/{suffix}"
+        return f"construction/rfis/v3/projects/{_q(self._platform_id())}/{suffix}"
 
     def search_rfis(self, body: dict) -> dict:
         return self.request("POST", self._rfi_path("search:rfis"), json=body)
@@ -239,7 +255,7 @@ class AccClient:
 
     def _dm_project_id(self) -> str:
         """Data Management endpoints need the "b."-prefixed project id; RFI endpoints do not."""
-        pid = self.platform_project_id
+        pid = self._platform_id()
         return pid if pid.startswith("b.") else f"b.{pid}"
 
     def folder_contents(self, folder_urn: str) -> list[dict]:
@@ -257,7 +273,7 @@ class AccClient:
 
     def location_nodes(self) -> list[dict]:
         """Every node of the default locations tree (paged by limit/offset)."""
-        path = (f"construction/locations/v2/projects/{_q(self.platform_project_id)}"
+        path = (f"construction/locations/v2/projects/{_q(self._platform_id())}"
                 "/trees/default/nodes")
         nodes: list[dict] = []
         offset = 0
@@ -317,13 +333,7 @@ class AccClient:
         return self._token_body(resp)
 
     def authorize_url(self, state: str) -> str:
-        return AUTHORIZE_URL + "?" + urlencode({
-            "response_type": "code",
-            "client_id": self.settings.aps_client_id,
-            "redirect_uri": self.settings.aps_redirect_uri,
-            "scope": SCOPES,
-            "state": state,
-        })
+        return authorize_url(self.settings, state)
 
     def connect_with_code(self, code: str, *, by: str = "system") -> None:
         resp = self._token_post({
@@ -338,24 +348,47 @@ class AccClient:
         tok = self._token_body(resp)
         if not tok.get("refresh_token"):
             raise AccError(502, "token response missing refresh_token")
-        headers = self._auth_headers(tok["access_token"])
+        self.store.replace_connection(self.project_id, tok["access_token"],
+                                      tok["refresh_token"], int(tok["expires_in"]), None,
+                                      "", by=by)
 
-        me = self._checked(self._send("GET", self._url(self._rfi_path("users/me")),
-                                      headers=headers))
+    def identify(self) -> dict:
+        """The platform account behind the connection, proven against `platform_project_id`
+        (`users/me` plus a 1-row RFI search). ACC 403 -> AccError(403)."""
+        me = self.request("GET", self._rfi_path("users/me"))
         user = me.get("user") or {}
         user_id = user.get("id")
         if not user_id:
             raise AccError(502, "users/me returned no user id")
         email = user.get("email") or ""
-        name = user.get("name") or email
+        self.request("POST", self._rfi_path("search:rfis"),
+                     json={"limit": 1, "offset": 0, "filter": {"includeHidden": True}})
+        return {"user_id": user_id, "name": user.get("name") or email, "email": email}
 
-        self._checked(self._send("POST", self._url(self._rfi_path("search:rfis")),
-                                 headers=headers,
-                                 json={"limit": 1, "offset": 0, "filter": {"includeHidden": True}}))
+    # ------------------------------------------------------------ hubs / projects
 
-        self.store.replace_connection(self.project_id, tok["access_token"],
-                                      tok["refresh_token"], int(tok["expires_in"]), user_id,
-                                      name, email=email, by=by)
+    def list_hubs(self) -> list[dict]:
+        page = self.request("GET", "project/v1/hubs")
+        return [{"id": h["id"], "name": (h.get("attributes") or {}).get("name") or "",
+                 "region": (h.get("attributes") or {}).get("region") or ""}
+                for h in (page.get("data") or []) if isinstance(h, dict) and h.get("id")]
+
+    def list_projects(self, hub_id: str) -> list[dict]:
+        """Every project of a hub (Data Management, paged by `links.next`); ids come back
+        without the "b." prefix."""
+        path = f"project/v1/hubs/{_q(hub_id)}/projects"
+        out: list[dict] = []
+        for page_no in range(PROJECT_MAX_PAGES):
+            page = self.request("GET", path, params={"page[number]": page_no} if page_no else None)
+            data = page.get("data") or []
+            for p in data:
+                if isinstance(p, dict) and p.get("id"):
+                    pid = p["id"]
+                    out.append({"id": pid[2:] if pid.startswith("b.") else pid,
+                                "name": (p.get("attributes") or {}).get("name") or ""})
+            if not data or not ((page.get("links") or {}).get("next") or {}).get("href"):
+                break
+        return out
 
     # ------------------------------------------------------------ download
 
