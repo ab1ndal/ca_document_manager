@@ -9,7 +9,8 @@ import { AccDisconnectedError, NotFoundError, TimeoutError, isAbortError } from 
 import {
   attachmentList,
   downloadErrorText,
-  fetchRfiFile,
+  REFRESHED_TEXT,
+  downloadFileOrRefresh,
   fetchRfiZip,
   fileErrorText,
   fileMeta,
@@ -164,7 +165,7 @@ function Attachments({ rfi, detail, canDownload, api }) {
   const [listError, setListError] = useState(null);
   const [listTry, setListTry] = useState(0);
   const [busy, setBusy] = useState(null); // "zip" or a file ref
-  const [error, setError] = useState("");
+  const [message, setMessage] = useState(null); // {text, tone: "error" | "info"}
 
   useEffect(() => {
     if (!needList || live) return undefined;
@@ -179,27 +180,35 @@ function Attachments({ rfi, detail, canDownload, api }) {
   const listing = needList && !live && !listError;
   const total = Math.max(count, files.length);
 
+  // `work` may resolve to a note for the user (e.g. the list was refreshed).
   const run = async (key, work, failText) => {
     setBusy(key);
-    setError("");
+    setMessage(null);
     try {
-      await work();
+      const note = await work();
+      if (note) setMessage({ text: note, tone: "info" });
     } catch (e) {
-      setError(failText(e));
+      setMessage({ text: failText(e), tone: "error" });
     } finally {
       setBusy(null);
     }
   };
   const downloadAll = () => run("zip",
-    async () => saveBlob(await fetchRfiZip(api, { rfiId }), `${ident || "rfi"}.zip`),
+    async () => { saveBlob(await fetchRfiZip(api, { rfiId }), `${ident || "rfi"}.zip`); },
     (e) => downloadErrorText(e, ident));
   const downloadFile = (f) => run(f.ref,
-    async () => saveBlob(await fetchRfiFile(api, { rfiId, ref: f.ref }), f.name),
+    async () => {
+      const res = await downloadFileOrRefresh(api, { rfiId, ref: f.ref });
+      if (res.blob) return void saveBlob(res.blob, f.name);
+      setLive(res.refreshed);
+      return REFRESHED_TEXT;
+    },
     (e) => fileErrorText(e, f.name));
 
   if (!total) return <Muted>No attachments.</Muted>;
   const perFile = canDownload && files.some((f) => f.ref);
   const showZip = canDownload && rfi?.virtualFolderUrn && (total > 1 || !perFile);
+  const zipCount = files.length || total; // the list the user sees, when there is one
 
   return (
     <div className="space-y-3">
@@ -251,10 +260,11 @@ function Attachments({ rfi, detail, canDownload, api }) {
       {showZip ? (
         <Button type="button" variant="outline" size="sm" onClick={downloadAll} disabled={!!busy}>
           <Download aria-hidden="true" />
-          {busy === "zip" ? "Preparing zip…" : total > 1 ? `Download all ${total} (.zip)` : "Download (.zip)"}
+          {busy === "zip" ? "Preparing zip…" : zipCount > 1 ? `Download all ${zipCount} (.zip)` : "Download (.zip)"}
         </Button>
       ) : null}
-      {error ? <p role="alert" className="text-sm text-rose-700">{error}</p> : null}
+      {message?.tone === "error" ? <p role="alert" className="text-sm text-rose-700">{message.text}</p> : null}
+      {message?.tone === "info" ? <p role="status" className="text-sm text-slate-600">{message.text}</p> : null}
     </div>
   );
 }

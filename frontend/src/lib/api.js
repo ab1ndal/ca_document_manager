@@ -128,7 +128,7 @@ export function createApi(getToken) {
     put: (path, body, opts) => send(path, jsonInit(body, "PUT"), opts, (res) => res.json()),
     patch: (path, body, opts) => send(path, jsonInit(body, "PATCH"), opts, (res) => res.json()),
     del: (path, opts) => send(path, { method: "DELETE" }, opts, (res) => res.json()),
-    /** GET a blob, or POST `opts.body` as JSON when given (e.g. /download-zip). */
+    /** GET a blob, or POST `opts.body` as JSON when given (e.g. an attachments zip). */
     blob: (path, opts = {}) => {
       const { body, ...rest } = opts;
       return send(path, body === undefined ? {} : jsonInit(body), rest, (res) => res.blob());

@@ -4,8 +4,9 @@
 import { AccDisconnectedError, ApiError, NotFoundError, TimeoutError } from "./api.js";
 import { formatDate } from "./dates.js";
 
-// A zip of every file streams up to 500 MB from ACC/S3: a long but bounded wait.
-export const ZIP_TIMEOUT_MS = 300000;
+// A zip of every file (up to 500 MB) is cut off by the server at ~200 s (Azure ends requests
+// at ~230 s), so wait a little longer than that and no more.
+export const ZIP_TIMEOUT_MS = 220000;
 export const FILE_TIMEOUT_MS = 120000;
 export const LIST_TIMEOUT_MS = 15000;
 
@@ -19,6 +20,26 @@ export function fetchRfiZip(api, { rfiId }) {
 /** One file by the opaque `ref` the server gave (detail payload or live listing). */
 export function fetchRfiFile(api, { rfiId, ref }) {
   return api.blob(`${rfiPath(rfiId)}/file`, { body: { ref }, timeoutMs: FILE_TIMEOUT_MS });
+}
+
+export const REFRESHED_TEXT = "The file list was refreshed — try again.";
+
+/**
+ * Download one file; when the server no longer finds it (synced names are stale), read the
+ * folder again instead (user-triggered). Resolves to {blob} or {refreshed: files}; other errors,
+ * or a failed re-read, reject with the original error.
+ */
+export async function downloadFileOrRefresh(api, { rfiId, ref }) {
+  try {
+    return { blob: await fetchRfiFile(api, { rfiId, ref }) };
+  } catch (e) {
+    if (!(e instanceof NotFoundError)) throw e;
+    try {
+      return { refreshed: await listRfiFiles(api, rfiId) };
+    } catch {
+      throw e;
+    }
+  }
 }
 
 /** The RFI's files read from ACC now: [{name, ref, size, modifiedAt}]. */

@@ -1,8 +1,10 @@
 import { describe, it, expect } from "vitest";
 import { AccDisconnectedError, ApiError, NotFoundError, TimeoutError } from "../api.js";
 import {
+  REFRESHED_TEXT,
   attachmentList,
   downloadErrorText,
+  downloadFileOrRefresh,
   fetchRfiFile,
   fetchRfiZip,
   fileErrorText,
@@ -50,7 +52,7 @@ describe("routes", () => {
   it("zips every file of the RFI by id (no folder ids from the client)", async () => {
     const api = recorder();
     expect(await fetchRfiZip(api, { rfiId: "r/1" })).toBe("BLOB");
-    expect(api.calls).toEqual([["blob", "/rfis/r%2F1/attachments/zip", { body: {}, timeoutMs: 300000 }]]);
+    expect(api.calls).toEqual([["blob", "/rfis/r%2F1/attachments/zip", { body: {}, timeoutMs: 220000 }]]);
   });
 
   it("downloads one file by its opaque ref", async () => {
@@ -92,5 +94,37 @@ describe("formatBytes / fileMeta", () => {
     expect(fileMeta({ size: 2048, modifiedAt: null })).toBe("2 KB");
     expect(fileMeta({})).toBe("");
     expect(fileMeta({ size: 2048, modifiedAt: "2026-11-30T18:00:00Z" })).toMatch(/^2 KB · .+/);
+  });
+});
+
+describe("downloadFileOrRefresh", () => {
+  const api = (fileResult, listResult) => {
+    const calls = [];
+    return {
+      calls,
+      blob: async (path) => { calls.push(path); if (fileResult instanceof Error) throw fileResult; return fileResult; },
+      get: async (path) => { calls.push(path); if (listResult instanceof Error) throw listResult; return listResult; },
+    };
+  };
+
+  it("returns the blob when the file is there", async () => {
+    const a = api("BLOB", { files: [] });
+    expect(await downloadFileOrRefresh(a, { rfiId: "r1", ref: "x" })).toEqual({ blob: "BLOB" });
+    expect(a.calls).toEqual(["/rfis/r1/attachments/file"]);
+  });
+
+  it("re-reads the folder when the synced name is stale", async () => {
+    const files = [{ name: "New.pdf", ref: "n" }];
+    const a = api(new NotFoundError({}), { files });
+    expect(await downloadFileOrRefresh(a, { rfiId: "r1", ref: "x" })).toEqual({ refreshed: files });
+    expect(a.calls).toEqual(["/rfis/r1/attachments/file", "/rfis/r1/attachments"]);
+    expect(REFRESHED_TEXT).toBe("The file list was refreshed — try again.");
+  });
+
+  it("keeps other errors, and the original error when the re-read fails", async () => {
+    const timeout = new TimeoutError(1);
+    await expect(downloadFileOrRefresh(api(timeout, { files: [] }), { rfiId: "r1", ref: "x" })).rejects.toBe(timeout);
+    const gone = new NotFoundError({});
+    await expect(downloadFileOrRefresh(api(gone, new ApiError(502, {})), { rfiId: "r1", ref: "x" })).rejects.toBe(gone);
   });
 });
