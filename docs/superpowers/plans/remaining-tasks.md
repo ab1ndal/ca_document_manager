@@ -48,9 +48,15 @@ Known limits of piece 1:
    instead of raw query text; continuous scroll vs paging. (Click-to-open RFI detail panel: done
    2026-12-01 — question, responses, people, details, attachments, stored-date history.)
 9. **Not-yet-shown ACC data:** attachment file list and computed days open / overdue are in the
-   detail panel (2026-12-01). Still missing: **RFI comments** (only `commentsCount` is synced; needs a
-   sync-time crawl), **activity history** (the activity crawl keeps only its signature + received
-   time; persisting entries needs a store/PG change), **ball-in-court** (no stored field). Also:
+   detail panel (2026-12-01). ~~RFI comments + activity history~~ — done 2026-12-01: the activity
+   crawl now keeps the full entries per RFI and reads `GET rfis/{id}/comments` in the same capped
+   per-RFI crawl (re-read when `updatedAt` / `commentsCount` change; `commentsCount` 0 = no call;
+   existing RFIs back-fill under the 600/24 per-run cap; failures = sync warning only; migration 6
+   adds `rfi_derived` columns). The panel shows "Comments" and "History" (who, what, when in PT,
+   names resolved server-side, collapsible). Needs a **live check** after the next full sync: the
+   comments path/paging come from the APS docs, and the activity `verb` / `propertyName` values are
+   not live-verified (unknown properties are hidden, unknown verbs read "Updated").
+   Still missing: **ball-in-court** (no stored field). Also:
    `download-zip` zips only the first file of an RFI folder (the panel says so); the table shows
    the raw RFI type id if the "RFI Type" column is enabled (the panel shows the type name).
 10. **Per-engineer summary** (open/overdue per engineer, like rows 1–2 of the master sheet).
