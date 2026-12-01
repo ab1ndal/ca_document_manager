@@ -21,12 +21,14 @@ and masks it.
    `poetry run pytest -q`. In-memory fakes only: `PG_TEST_DB` and `RUN_LIVE` are never set, so
    the Postgres contract and live ACC tests are skipped. It then exports `requirements.txt`
    (`poetry export --only main`, with hashes) and zips `backend/` (including
-   `backend/userInput/`) + `requirements.txt`, so the package deployed is the one that was
-   tested.
+   `backend/userInput/`) + `requirements.txt` + the runtime dependencies, installed in CI
+   (`pip install --only-binary=:all: --target .python_packages/lib/site-packages`, ubuntu +
+   Python 3.12 = the App Service image), so the package deployed is the one that was tested.
 2. `deploy` (environment `production`): OIDC login, `azure/webapps-deploy@v3` with the zip.
-   App Service's build (Oryx) creates the virtualenv and runs `pip install -r requirements.txt`
-   because the app setting `SCM_DO_BUILD_DURING_DEPLOYMENT=true`. The job then waits for
-   `/api/health` to return 200.
+   App Service does no build (`SCM_DO_BUILD_DURING_DEPLOYMENT=false`, `ENABLE_ORYX_BUILD=false`);
+   `PYTHONPATH` points at the shipped `.python_packages`. The job then waits for `/api/health`
+   to return 200. First deploy with a server-side Oryx build of 88 packages took 6m06s
+   (build 3m44s); the slimmed, prebuilt package skips that build.
 3. Only one API deploy runs at a time (`concurrency: v2-api-deploy`, queued, never cancelled
    mid-deploy).
 
@@ -98,7 +100,9 @@ set`). Values in angle brackets are yours to fill in.
 | `FIRM_PRINCIPALS` | `c@firm.com` | |
 | `SYNC_EVERY_SECONDS` | `600` | interval incremental sync; Azure is the one syncing process |
 | `FULL_SYNC_EVERY_SECONDS` | `86400` | full sync, only 01-05 Pacific |
-| `SCM_DO_BUILD_DURING_DEPLOYMENT` | `true` | Oryx builds the venv from `requirements.txt` at deploy |
+| `SCM_DO_BUILD_DURING_DEPLOYMENT` | `false` | No server build: dependencies ship in the zip |
+| `ENABLE_ORYX_BUILD` | `false` | Same |
+| `PYTHONPATH` | `/home/site/wwwroot/.python_packages/lib/site-packages` | Where the shipped dependencies live |
 | `FORWARDED_ALLOW_IPS` | `*` | uvicorn then trusts App Service's `X-Forwarded-Proto`/`-For`, so `request.url` is `https` behind the TLS front end. Safe here: the container is reachable only through the App Service front end |
 | `APP_VERSION` | optional, e.g. the deployed commit | shown by `/api/health` (default `2.0.0-dev`) |
 
@@ -107,8 +111,8 @@ Do **not** set: `BIND_HOST` (prod default `0.0.0.0` is right), `PG_TEST_DB`, `RU
 worker, one instance), `ACC_PROJECT_ID` (only for the one-off `projects_cli`). `PORT` is set by
 App Service (8000) and read by `backend/main.py`.
 
-Startup command: `python -m backend.main` (General settings > Startup Command). Oryx's start
-script activates the built virtualenv and runs it from the app root. `main.py` validates
+Startup command: `python -m backend.main` (General settings > Startup Command). It runs from the
+app root with the shipped dependencies on `PYTHONPATH`. `main.py` validates
 settings first (fails fast on a missing setting; see Log stream), then runs uvicorn on
 `0.0.0.0:$PORT`.
 
@@ -190,7 +194,8 @@ az account set --subscription "$SUB"
     PG_HOST=nya-codesearch-cus.postgres.database.azure.com PG_DB=cadocmgr PG_USER="$APP" \
     FIRM_ADMINS="<emails>" FIRM_PRINCIPALS="<emails>" \
     SYNC_EVERY_SECONDS=600 FULL_SYNC_EVERY_SECONDS=86400 \
-    SCM_DO_BUILD_DURING_DEPLOYMENT=true FORWARDED_ALLOW_IPS="*"
+    SCM_DO_BUILD_DURING_DEPLOYMENT=false ENABLE_ORYX_BUILD=false FORWARDED_ALLOW_IPS="*" \
+    PYTHONPATH=/home/site/wwwroot/.python_packages/lib/site-packages
   ```
   Check the Key Vault references show "Resolved" (Environment variables blade).
 - [ ] **Postgres: let the managed identity in** (as the server's Entra admin)
@@ -247,10 +252,9 @@ az account set --subscription "$SUB"
 
 ## Notes and follow-ups
 
-- The exported `requirements.txt` still carries v1/desktop-era packages from `pyproject.toml`
-  (`pywebview`, `pythonnet`, `pyinstaller`, `fastembed`/`onnxruntime`, `pandas`, `waitress`).
-  The v2 backend does not import them; they make the Oryx build slower and the app larger. Moving
-  them to an optional Poetry group (and `--only main` stays as is) would trim the deploy.
+- Runtime dependencies are only what the backend imports (33 packages incl. transitive, was
+  88). The local prototype's `pandas`/`numpy`/`fastembed` sit in the optional Poetry group
+  `prototype` (`poetry install --with prototype`); desktop-era packages are gone.
 - Action versions are pinned to major tags (`@v4`, `@v2`, ...). Pin to commit SHAs if the repo
   adopts that policy.
 - Scale: one B1 instance. Do not scale out or add workers without revisiting the in-process
