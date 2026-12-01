@@ -1,5 +1,5 @@
 import { formatDateTime } from "./dates.js";
-import { rowFlagDefs, topFlagDef } from "./flags.js";
+import { flagName, rowFlagDefs, topFlagDef } from "./flags.js";
 import { paletteEntry } from "./highlightPalette.js";
 import { reasonLabel, statusLabel } from "./labels.js";
 import { describeSyncError } from "./setup.js";
@@ -34,7 +34,7 @@ export function buildSheets(data, fields, meta = {}) {
     status: statusLabel(r.status),
     previousStatus: statusLabel(r.previousStatus),
     reason: reasonLabel(r.reason),
-    __flags: rowFlagDefs(r, flagDefs).map((d) => d.label || "Highlight").join(", "),
+    __flags: rowFlagDefs(r, flagDefs).map((d) => flagName(d)).join(", "),
     __flagFill: highlightFill(r, flagDefs),
   });
 

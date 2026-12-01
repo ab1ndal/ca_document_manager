@@ -2,11 +2,12 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { AllCommunityModule, ModuleRegistry, themeQuartz } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
 import { Button } from "@/components/ui/button";
-import { Badge, NewStateBadge } from "@/components/Badges";
+import { NewStateBadge } from "@/components/Badges";
 import { formatDate, formatDateTime } from "@/lib/dates";
 import { statusLabel, userName } from "@/lib/labels";
 import { formatCell } from "@/lib/cellFormat";
-import { activeFlagDefs, isFlagged, rowFlagLabels } from "@/lib/flags";
+import { activeFlagDefs, flagChip, rowFlagDefs, topFlagDef } from "@/lib/flags";
+import { paletteEntry } from "@/lib/highlightPalette";
 import { downloadErrorText, fetchRfiZip, saveBlob } from "@/lib/attachments";
 
 ModuleRegistry.registerModules([AllCommunityModule]);
@@ -18,12 +19,6 @@ const ROW_TINT = {
   openrev1: { background: "#fffbeb" },
   openrev2: { background: "#fffbeb" },
 };
-
-// Flagged rows (orange flags): soft orange tint over the status tint, plus an orange bar on the
-// first (pinned) column. orange-50 background keeps body text at full contrast.
-const FLAG_TINT = { background: "#fff7ed" };
-const FLAG_BAR = { borderLeft: "4px solid #ea580c" };
-const FLAG_CHIP = "border-orange-300 bg-orange-100 text-orange-900";
 
 const fieldType = (field) => String(field?.type || "string").toLowerCase();
 const isDateType = (t) => t === "date" || t === "datetime";
@@ -84,14 +79,21 @@ const DownloadCell = (props) => {
 const NewStateCell = (props) => <NewStateBadge state={props.data?.newState} />;
 
 const FlagsCell = (props) => {
-  const labels = rowFlagLabels(props.data, props.context?.flagDefs);
-  if (!labels.length) return null;
+  const chips = rowFlagDefs(props.data, props.context?.flagDefs).map(flagChip);
+  if (!chips.length) return null;
   return (
     <div className="flex flex-wrap gap-1 py-0.5">
-      {labels.map((label) => (
-        <Badge key={label} className={`${FLAG_CHIP} whitespace-normal text-left`} title={`Flag: ${label}`}>
-          {label}
-        </Badge>
+      {chips.map(({ key, name, color }) => (
+        <span
+          key={key}
+          title={`Highlight: ${name}`}
+          aria-label={`Highlight: ${name}`}
+          style={{ background: color.chip.bg, color: color.chip.text, borderColor: color.chip.border }}
+          className="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-left text-xs font-semibold leading-tight"
+        >
+          <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full" style={{ background: color.marker }} />
+          {name}
+        </span>
       ))}
     </div>
   );
@@ -166,8 +168,7 @@ function displayedRows(gridApi) {
   return rows;
 }
 
-const getRowStyle = (params) =>
-  isFlagged(params.data) ? FLAG_TINT : ROW_TINT[String(params.data?.status || "").toLowerCase()];
+const getRowStyle = (params) => ROW_TINT[String(params.data?.status || "").toLowerCase()];
 
 const escapeHtml = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -225,7 +226,6 @@ const LEGEND = [
   { label: "Open", swatch: "border-emerald-300 bg-emerald-50" },
   { label: "Revision requested (Open Rev. 1/2)", swatch: "border-amber-300 bg-amber-50" },
 ];
-const FLAG_LEGEND = { label: "Flagged (orange bar)", swatch: "border-orange-500 bg-orange-50" };
 
 const RFITable = ({
   data,
@@ -269,14 +269,17 @@ const RFITable = ({
       pinned: "left",
       autoHeight: false,
       wrapText: false,
-      cellStyle: (p) => (isFlagged(p.data) ? FLAG_BAR : null),
+      cellStyle: (p) => {
+        const top = topFlagDef(p.data, flagDefs);
+        return top ? { borderLeft: "4px solid " + paletteEntry(top.color).marker } : null;
+      },
     };
     const cols = [flagCol];
     if (showFlags) {
       cols.push({
         colId: "__flags",
-        headerName: "Flags",
-        valueGetter: (p) => rowFlagLabels(p.data, flagDefs).join(", "),
+        headerName: "Highlights",
+        valueGetter: (p) => rowFlagDefs(p.data, flagDefs).map((d) => flagChip(d).name).join(", "),
         cellRenderer: FlagsCell,
         width: 190,
         flex: 0,
@@ -320,7 +323,7 @@ const RFITable = ({
       <div className="flex shrink-0 flex-wrap items-center gap-x-5 gap-y-1 border-b border-slate-100 px-4 pb-2 text-xs text-slate-600">
         {onOpenRfi ? <span className="text-slate-500">Click a row (or press Enter) to read the full RFI.</span> : null}
         <span className="font-semibold text-slate-700">Row colour</span>
-        {(showFlags ? [...LEGEND, FLAG_LEGEND] : LEGEND).map((l) => (
+        {LEGEND.map((l) => (
           <span key={l.label} className="flex items-center gap-1.5">
             <span className={`h-3 w-3 shrink-0 rounded-full border ${l.swatch}`} aria-hidden="true" />
             {l.label}

@@ -16,7 +16,7 @@ import { getDefaultIncrementConfig } from "@/lib/fieldDefaults";
 import { loadFieldSource, readCachedFieldSource, sourceColumns } from "@/lib/fieldCatalog";
 import { EMPTY_LOOKUPS, normalizeLookups, readCachedLookups, saveCachedLookups } from "@/lib/lookups";
 import { formatDateTime } from "@/lib/dates";
-import { activeFlagDefs, filterByFlags, flagCounts, toggleFlag } from "@/lib/flags";
+import { activeFlagDefs, filterByFlags, flagChip, flagCounts, toggleFlag } from "@/lib/flags";
 import { AuthError, ForbiddenError, NotFoundError, TimeoutError, viewPath } from "@/lib/api";
 import { projectKey } from "@/lib/viewCache";
 import { can, isProjectGoneError } from "@/lib/projects";
@@ -825,26 +825,27 @@ export default function MainPage({
                   </div>
                 </div>
                 {activeFlags.length ? (
-                  <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Flagged only">
-                    <span className="text-xs font-semibold text-slate-600">Flagged only:</span>
-                    {activeFlags.map((d) => {
-                      const on = shownFlags.includes(d.key);
+                  <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Highlighted:">
+                    <span className="text-xs font-semibold text-slate-600">Highlighted:</span>
+                    {activeFlags.map(flagChip).map(({ key, name, color }) => {
+                      const on = shownFlags.includes(key);
                       return (
                         <button
-                          key={d.key}
+                          key={key}
                           type="button"
                           aria-pressed={on}
-                          title={on ? `Showing only "${d.label}" rows — click to show all` : `Show only rows flagged "${d.label}"`}
-                          onClick={() => setSelectedFlags((cur) => toggleFlag(cur, d.key))}
-                          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-600 ${
+                          title={on ? `Showing only "${name}" rows — click to show all` : `Show only rows highlighted "${name}"`}
+                          onClick={() => setSelectedFlags((cur) => toggleFlag(cur, key))}
+                          style={
                             on
-                              ? "border-orange-700 bg-orange-700 text-white"
-                              : "border-orange-300 bg-orange-50 text-orange-900 hover:bg-orange-100"
-                          }`}
+                              ? { background: color.marker, borderColor: color.marker, color: "#fff" }
+                              : { background: color.chip.bg, borderColor: color.chip.border, color: color.chip.text }
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold hover:brightness-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-700"
                         >
-                          {d.label}
-                          <span className={`rounded-full px-1.5 ${on ? "bg-white/20" : "bg-orange-100"}`}>
-                            {flagCountByKey[d.key] ?? 0}
+                          {name}
+                          <span className="rounded-full bg-white/60 px-1.5 text-slate-900">
+                            {flagCountByKey[key] ?? 0}
                           </span>
                         </button>
                       );
@@ -900,7 +901,7 @@ export default function MainPage({
                     api={api}
                     onToast={toast}
                     canDownload={allowExport}
-                    emptyMessage={shownFlags.length ? "No flagged RFIs in this view." : emptyMessage}
+                    emptyMessage={shownFlags.length ? "No highlighted RFIs in this view." : emptyMessage}
                     onOpenRfi={openDetail}
                   />
                 ) : v.loading ? (

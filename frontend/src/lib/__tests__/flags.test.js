@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { activeFlagDefs, filterByFlags, flagCounts, isFlagged, rowFlagDefs, rowFlagLabels, toggleFlag, topFlagDef } from "../flags.js";
+import { activeFlagDefs, filterByFlags, flagChip, flagCounts, flagName, isFlagged, rowFlagDefs, toggleFlag, topFlagDef } from "../flags.js";
 
 const defs = [
   { key: "impacting_field", label: "Impacting work in field", color: "orange", active: true },
@@ -19,11 +19,18 @@ describe("flags", () => {
     expect(activeFlagDefs(null)).toEqual([]);
   });
 
-  it("row labels in definition order, unknown keys never shown raw", () => {
-    expect(rowFlagLabels(rows[1], defs)).toEqual(["Impacting work in field", "INC 3 field — requires CCD"]);
-    expect(rowFlagLabels(rows[4], defs)).toEqual([]);
-    expect(rowFlagLabels(rows[3], defs)).toEqual([]);
-    expect(rowFlagLabels({ flags: ["x"] }, [{ key: "x" }])).toEqual(["Flagged"]);
+  it("row defs: active only, definition order, unknown keys skipped", () => {
+    expect(rowFlagDefs(rows[1], defs).map((d) => d.key)).toEqual(["impacting_field"]);
+    expect(rowFlagDefs(rows[4], defs)).toEqual([]);
+    expect(rowFlagDefs(rows[3], defs)).toEqual([]);
+  });
+
+  it("chip model gives every chip a name and a colour name; unlabeled reads Highlight", () => {
+    const chips = rowFlagDefs(rows[0], defs).map(flagChip);
+    expect(chips.map((c) => [c.name, c.color.name])).toEqual([["Impacting work in field", "Orange"]]);
+    expect(chips[0].color.marker).toBe("#f54900");
+    expect(flagName({ key: "x" })).toBe("Highlight");
+    expect(flagChip({ key: "x", color: "nope" })).toMatchObject({ name: "Highlight", color: { id: "gray" } });
   });
 
   it("isFlagged", () => {
