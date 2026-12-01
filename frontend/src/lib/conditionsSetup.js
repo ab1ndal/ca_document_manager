@@ -90,23 +90,46 @@ export function settingsReadOnlyNote(canEditSettings, mode) {
 
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const isCondition = (v) => isObj(v) && isObj(v.root);
+const GROUP_KEYS = ["all", "any", "none"];
+const isBareRoot = (v) => isObj(v) && !("root" in v) && GROUP_KEYS.some((k) => Array.isArray(v[k]));
 
-/** The scope document is the condition, or `{rfi: condition}`; anything else reads as none. */
-export function scopeCondition(value) {
-  if (isCondition(value)) return value;
-  if (isCondition(value?.rfi)) return value.rfi;
-  return null;
+/** A stored condition: either `{v, kind, root}` or a bare root group (`{all: [...]}`); null otherwise. */
+function toCondition(v) {
+  if (isCondition(v)) return v;
+  return isBareRoot(v) ? { v: 1, kind: "rfi", root: v } : null;
 }
 
-/** The scope document to save: keeps the stored wrapper when there was one. */
-export const withScopeCondition = (value, cond) =>
-  isCondition(value) ? cond : { ...(isObj(value) ? value : {}), rfi: cond };
+/** Writes `cond` back in the form `stored` had (a bare root stays bare). */
+const likeStored = (stored, cond) => (isBareRoot(stored) ? cond.root : cond);
 
-/** The received document's condition, or null. */
-export const receivedCondition = (value) => (isCondition(value?.condition) ? value.condition : null);
+/** The scope document is the condition, or `{rfi: condition}` (either form); anything else reads as none. */
+export function scopeCondition(value) {
+  return toCondition(value?.rfi) ?? toCondition(value);
+}
 
-/** The received document to save: only the condition changes. */
-export const withReceivedCondition = (value, cond) => ({ ...(isObj(value) ? value : {}), condition: cond });
+/** The scope document to save: keeps the stored wrapper and form; null starts from `{rfi: cond}`. */
+export function withScopeCondition(value, cond) {
+  if (toCondition(value) && !isObj(value?.rfi)) return likeStored(value, cond);
+  return { ...(isObj(value) ? value : {}), rfi: likeStored(value?.rfi, cond) };
+}
+
+/** The effective received definition when none is stored (backend history.DEFAULT_RECEIVED). */
+export const DEFAULT_RECEIVED = {
+  v: 1,
+  kind: "rfi",
+  when: "first_true_in_history",
+  condition: { all: [{ field: "assignedTo", op: "in", values: [{ ref: "connection" }] }] },
+  fallback: ["openedAt", "createdAt"],
+};
+
+/** The received definition's condition (stored as a bare root), or null. */
+export const receivedCondition = (value) => toCondition(value?.condition);
+
+/** The received definition to save: only the condition changes; a missing document starts from the default. */
+export function withReceivedCondition(value, cond) {
+  const base = isObj(value) && value.when ? value : DEFAULT_RECEIVED;
+  return { ...base, condition: likeStored(base.condition, cond) };
+}
 
 /** "Opened date, then Created date" for the fallback field keys, by name (unknown keys are skipped). */
 export function fallbackText(fallback, schema) {
@@ -116,9 +139,28 @@ export function fallbackText(fallback, schema) {
   return names.length ? names.join(", then ") : null;
 }
 
-/** Request body for POST /conditions/try for a scope or received draft; null while it has checks to pass. */
-export function setupTryBody(target, cond, hasErrors) {
-  return hasErrors || !isCondition(cond) ? null : { kind: "rfi", target, condition: cond };
+/**
+ * Request body for POST /conditions/try for a scope or received draft; null while it has checks
+ * to pass. Received sends the whole definition (`doc` = the stored one), scope the condition.
+ */
+export function setupTryBody(target, cond, hasErrors, doc) {
+  if (hasErrors || !isCondition(cond)) return null;
+  if (target === "received") return { kind: "rfi", target, definition: withReceivedCondition(doc, cond) };
+  return { kind: "rfi", target, condition: cond };
+}
+
+/**
+ * A 409 stale_settings answer as what to do: adopt the server's {version, value} and drop the
+ * draft (a draft is never saved over someone else's change). null for any other error.
+ */
+export function staleOutcome(err) {
+  const body = err?.body ?? err;
+  if (body?.error !== "stale_settings") return null;
+  return {
+    version: body.version,
+    value: body.value ?? null,
+    message: "Someone else changed this. Their version is shown now and your edits were not saved.",
+  };
 }
 
 /** The tag sets of a tags document (a list, or `{tagSets: [...]}`). */

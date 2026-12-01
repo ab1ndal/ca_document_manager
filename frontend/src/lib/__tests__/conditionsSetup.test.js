@@ -81,7 +81,7 @@ describe("settingsErrorText", () => {
 import {
   settingsEditable, settingsReadOnlyNote, scopeCondition, withScopeCondition, receivedCondition,
   withReceivedCondition, fallbackText, setupTryBody, tagSetsOf, withTagSets, newTagSet,
-  assignTagSetIds, duplicateNameError, misspellingsFromText, misspellingsToText, tagSetsProblem, parseBoxText,
+  assignTagSetIds, duplicateNameError, DEFAULT_RECEIVED, staleOutcome, misspellingsFromText, misspellingsToText, tagSetsProblem, parseBoxText,
 } from "../conditionsSetup.js";
 
 const COND = { v: 1, kind: "rfi", root: { all: [] } };
@@ -157,5 +157,53 @@ describe("tag sets", () => {
     expect(parseBoxText("  ", true, null)[0]).toMatch(/Type some text/);
     expect(parseBoxText("INC 3", true, null)).toEqual([]);
     expect(parseBoxText("INC 3", true, [{ raw: "INC 3", values: [3], kind: "clean" }])).toEqual(["“INC 3” → 3"]);
+  });
+});
+
+describe("stored received and scope as the backend writes them", () => {
+  const STORED = JSON.parse(
+    '{"v":1,"kind":"rfi","when":"first_true_in_history","condition":{"all":[{"field":"assignedTo","op":"in","values":[{"ref":"connection"}]}]},"fallback":["openedAt","createdAt"]}'
+  );
+  const EDITED = { v: 1, kind: "rfi", root: { all: [] } };
+
+  it("reads a bare root condition", () => {
+    expect(receivedCondition(STORED)).toEqual({ v: 1, kind: "rfi", root: STORED.condition });
+    expect(receivedCondition({ ...STORED, condition: undefined })).toBeNull();
+  });
+  it("writes the condition back as a bare root and keeps the rest", () => {
+    const out = withReceivedCondition(STORED, EDITED);
+    expect(out).toEqual({ ...STORED, condition: { all: [] } });
+  });
+  it("starts from the default definition when nothing is stored", () => {
+    expect(withReceivedCondition(null, EDITED)).toEqual({ ...DEFAULT_RECEIVED, condition: { all: [] } });
+    expect(withReceivedCondition({}, EDITED).when).toBe("first_true_in_history");
+  });
+  it("sends the whole definition to try-it for received", () => {
+    expect(setupTryBody("received", EDITED, false, STORED)).toEqual({
+      kind: "rfi",
+      target: "received",
+      definition: { ...STORED, condition: { all: [] } },
+    });
+    expect(setupTryBody("received", EDITED, false, null).definition.fallback).toEqual(["openedAt", "createdAt"]);
+  });
+  it("reads a scope with a bare or full condition and starts from {rfi} when empty", () => {
+    const bare = { all: [{ field: "status", op: "in", values: ["open"] }] };
+    expect(scopeCondition({ rfi: bare })).toEqual({ v: 1, kind: "rfi", root: bare });
+    expect(withScopeCondition({ rfi: bare }, EDITED)).toEqual({ rfi: { all: [] } });
+    expect(withScopeCondition(null, EDITED)).toEqual({ rfi: EDITED });
+    expect(scopeCondition(null)).toBeNull();
+  });
+});
+
+describe("stale settings", () => {
+  it("adopts the server's version and drops the draft", () => {
+    const out = staleOutcome(new ApiError(409, { error: "stale_settings", version: 7, value: { x: 1 } }));
+    expect(out.version).toBe(7);
+    expect(out.value).toEqual({ x: 1 });
+    expect(out.message).toMatch(/your edits were not saved/);
+  });
+  it("is null for other errors", () => {
+    expect(staleOutcome(new ApiError(409, { error: "tag_set_in_use", name: "x" }))).toBeNull();
+    expect(staleOutcome(null)).toBeNull();
   });
 });

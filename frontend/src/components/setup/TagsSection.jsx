@@ -137,7 +137,7 @@ function TagSetCard({ api, set, saved, editable, onChange, onRemove }) {
 }
 
 /** Setup → Tags: the word, value range and misspellings behind "has tag" filters. */
-export default function TagsSection({ api, canEdit, onToast }) {
+export default function TagsSection({ api, canEdit, context, onToast }) {
   const settings = useSettingsDoc(api, "tags");
   const [draft, setDraft] = useState(null); // null = untouched
   const savedSets = useMemo(() => tagSetsOf(settings.doc?.value), [settings.doc]);
@@ -152,15 +152,16 @@ export default function TagsSection({ api, canEdit, onToast }) {
     <SettingsFrame
       title="Tags"
       description="How tags such as “INC 3” are found in titles and fields. Filters that look for a tag use these sets."
+      context={context}
       settings={settings}
       canEdit={canEdit}
       dirty={dirty}
       problem={problem}
       onSave={async () => {
         const next = assignTagSetIds(sets);
-        const message = await settings.save(withTagSets(settings.doc?.value, next));
-        if (!message) setDraft(null);
-        return message;
+        const failure = await settings.save(withTagSets(settings.doc?.value, next));
+        if (!failure) setDraft(null);
+        return failure;
       }}
       onDiscard={() => setDraft(null)}
       onToast={onToast}

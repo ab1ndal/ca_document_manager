@@ -7,14 +7,17 @@ import { settingsReadOnlyNote } from "@/lib/conditionsSetup";
 /**
  * Shared shell of the three condition-setting sections: heading, load states, the read-only
  * note, and the Save / Discard bar. `children(editable)` renders once the document has loaded.
+ *   context   the useConditionContext result (mode, schema)
  *   settings  the useSettingsDoc result      canEdit  can(project, "edit_settings")
- *   dirty / problem  from the section; `onSave()` resolves to null or a message
+ *   dirty / problem  from the section; `onSave()` resolves to null or {message, stale}; a stale save drops the draft (`onDiscard`)
  */
-export default function SettingsFrame({ title, description, settings, canEdit, dirty, problem, onSave, onDiscard, onToast, children }) {
+export default function SettingsFrame({ title, description, context, settings, canEdit, dirty, problem, onSave, onDiscard, onToast, children }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  if (settings.state === "loading") {
+  const failed = [settings, context].find((x) => x.state === "error");
+  const loading = !failed && (settings.state === "loading" || context.state === "loading");
+  if (loading) {
     return (
       <Section title={title} description={description}>
         <div className="flex flex-col gap-2.5" aria-busy="true" aria-label={`Loading ${title}`}>
@@ -25,12 +28,12 @@ export default function SettingsFrame({ title, description, settings, canEdit, d
       </Section>
     );
   }
-  if (settings.state === "error") {
+  if (failed) {
     return (
       <Section title={title} description={description}>
         <Note tone="error">
-          {settings.error}{" "}
-          <button type="button" className="font-medium underline underline-offset-2" onClick={settings.reload}>
+          {failed.error}{" "}
+          <button type="button" className="font-medium underline underline-offset-2" onClick={failed.reload}>
             Try again
           </button>
         </Note>
@@ -38,16 +41,20 @@ export default function SettingsFrame({ title, description, settings, canEdit, d
     );
   }
 
-  const note = settingsReadOnlyNote(canEdit, settings.mode);
+  const note = settingsReadOnlyNote(canEdit, context.mode);
   const editable = note === null;
 
   const save = async () => {
     setBusy(true);
     setError("");
-    const message = await onSave();
+    const failure = await onSave();
     setBusy(false);
-    if (message) setError(message);
-    else onToast?.("Saved", "success");
+    if (!failure) {
+      onToast?.("Saved", "success");
+      return;
+    }
+    if (failure.stale) onDiscard();
+    setError(failure.message);
   };
 
   return (
@@ -57,10 +64,7 @@ export default function SettingsFrame({ title, description, settings, canEdit, d
         {children(editable)}
         {error ? (
           <Note tone="error">
-            {error}{" "}
-            <button type="button" className="font-medium underline underline-offset-2" onClick={settings.reload}>
-              Reload
-            </button>
+            {error}
           </Note>
         ) : null}
         {editable ? (

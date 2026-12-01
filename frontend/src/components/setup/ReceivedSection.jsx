@@ -12,7 +12,7 @@ const extra = (schema, value) => {
 };
 
 /** Setup → Received by NYA: when an RFI counts as received by us. */
-export default function ReceivedSection({ api, canEdit, onToast }) {
+export default function ReceivedSection({ api, canEdit, context, onToast }) {
   return (
     <ConditionSetting
       api={api}
@@ -24,6 +24,7 @@ export default function ReceivedSection({ api, canEdit, onToast }) {
       emptyText="Add at least one condition to say when an RFI is received."
       idleText="Add a condition to see how many received dates would change."
       canEdit={canEdit}
+      context={context}
       onToast={onToast}
       read={receivedCondition}
       write={withReceivedCondition}

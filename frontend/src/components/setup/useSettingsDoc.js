@@ -1,18 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { settingsErrorText } from "@/lib/conditionsSetup";
+import { settingsErrorText, staleOutcome } from "@/lib/conditionsSetup";
 
 const TIMEOUT_MS = 8000;
 
 /**
- * Loads one project settings document (GET /settings/<kind>) with the project's mode
- * (GET /views) and the condition schema, and saves it (PUT with the version it was read at).
- * state: loading | ready | error. save(value) resolves to null when saved, else the message.
+ * Loads one project settings document (GET /settings/<kind>) and saves it (PUT with the version
+ * it was read at). state: loading | ready | error. save(value) resolves to null when saved, else
+ * {message, stale}; on a stale answer the server's version and value are adopted (the caller
+ * drops its draft), so a later save can never silently replace someone else's change.
  */
 export default function useSettingsDoc(api, kind) {
   const [state, setState] = useState("loading");
   const [error, setError] = useState("");
-  const [mode, setMode] = useState(null);
-  const [schema, setSchema] = useState(null);
   const [doc, setDoc] = useState(null);
   const alive = useRef(true);
 
@@ -21,15 +20,9 @@ export default function useSettingsDoc(api, kind) {
   useEffect(() => {
     alive.current = true;
     const opts = { timeoutMs: TIMEOUT_MS };
-    Promise.all([
-      api.get("/views", opts),
-      api.get("/conditions/schema?kind=rfi", opts),
-      api.get(`/settings/${kind}`, opts),
-    ]).then(
-      ([views, sch, settings]) => {
+    api.get(`/settings/${kind}`, opts).then(
+      (settings) => {
         if (!alive.current) return;
-        setMode(typeof views?.mode === "string" ? views.mode : null);
-        setSchema(sch);
         setDoc({ version: settings?.version, value: settings?.value ?? null });
         setState("ready");
       },
@@ -56,11 +49,16 @@ export default function useSettingsDoc(api, kind) {
         if (alive.current) setDoc({ version: next?.version ?? doc?.version, value: next?.value ?? value });
         return null;
       } catch (err) {
-        return settingsErrorText(err);
+        const stale = staleOutcome(err);
+        if (stale) {
+          if (alive.current && stale.version !== undefined) setDoc({ version: stale.version, value: stale.value });
+          return { message: stale.message, stale: true };
+        }
+        return { message: settingsErrorText(err), stale: false };
       }
     },
     [api, kind, doc]
   );
 
-  return { state, error, mode, schema, doc, save, reload };
+  return { state, error, doc, save, reload };
 }
