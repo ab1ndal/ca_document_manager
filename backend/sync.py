@@ -53,7 +53,9 @@ MAX_IDS_IN_WARNING = 50
 TYPES_MAX_AGE = timedelta(hours=1)
 FULL_SYNC_REQUIRED = "full_sync_required"
 PLATFORM_PICK_CHANGED = "platform_project_changed"
-NO_PICK_CHECK = object()  # run_sync(expect_platform=...) default: no re-check
+# run_sync(expect_platform=NO_PICK_CHECK): no under-lock re-check. Tests only - every
+# production caller passes the platform project its client was built for (no default).
+NO_PICK_CHECK = object()
 
 # Attachment-folder crawl (people lookup). Capped per run so a sync never takes much longer;
 # the rest is picked up by the next run (newest RFIs first). The incremental cap is small
@@ -638,8 +640,8 @@ def _pick_still_valid(store: Store, project_id: str, expect_platform) -> bool:
 
 def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: SyncLock,
                 now: Callable[[], datetime], max_attempts: int,
-                allow_full_fallback: bool = True, lookups: bool = True,
-                expect_platform=NO_PICK_CHECK) -> dict:
+                allow_full_fallback: bool = True, lookups: bool = True, *,
+                expect_platform) -> dict:
     if expect_platform is not NO_PICK_CHECK and not _pick_still_valid(
             store, project_id, expect_platform):
         # the pick or identity changed after the gate passed: write nothing (no sync_state,
@@ -692,7 +694,7 @@ def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: Sy
 def run_sync(acc: AccLike, store: Store, project_id: str, mode: str, *,
              lock: SyncLock | None = None, now: Callable[[], datetime] | None = None,
              max_attempts: int = 3, allow_full_fallback: bool = True,
-             lookups: bool = True, expect_platform=NO_PICK_CHECK) -> dict:
+             lookups: bool = True, expect_platform) -> dict:
     """Run one sync. Returns `{"status": "ok"|"warning"|"error"|"skipped", "mode", "counts",
     "warnings", "durations_ms", "error", "changed"}`. `mode` "incremental" runs a full sync
     when no full sync has succeeded yet; the result's `mode` is the kind actually run. With
@@ -701,7 +703,8 @@ def run_sync(acc: AccLike, store: Store, project_id: str, mode: str, *,
     locations / attachment-folder / activity-log reads so the on-open refresh stays fast.
     `expect_platform` (the platform project id `acc` was built for): once the lock is held,
     a project no longer syncable or whose stored platform project differs returns `"skipped"`
-    with error `"platform_project_changed"` and writes nothing."""
+    with error `"platform_project_changed"` and writes nothing. Required: `NO_PICK_CHECK`
+    skips the re-check (tests only)."""
     if mode not in SYNC_KINDS:
         raise ValueError(f"invalid sync mode {mode!r}")
     if max_attempts < 1:
@@ -709,20 +712,21 @@ def run_sync(acc: AccLike, store: Store, project_id: str, mode: str, *,
     clock = now or _utcnow
     if lock is not None:
         return _run_locked(acc, store, project_id, mode, lock, clock, max_attempts,
-                           allow_full_fallback, lookups, expect_platform)
+                           allow_full_fallback, lookups, expect_platform=expect_platform)
     with store.try_sync_lock(project_id) as held:
         if held is None:
             logger.info("sync %s %s skipped: another sync holds the lock", project_id, mode)
             return _result("skipped", mode)
         return _run_locked(acc, store, project_id, mode, held, clock, max_attempts,
-                           allow_full_fallback, lookups, expect_platform)
+                           allow_full_fallback, lookups, expect_platform=expect_platform)
 
 
 # ====================================================================== CLI
 
 def _build(project_id: str):
     """Settings, migrated pool (max_size=2), Postgres store and the project's ACC client.
-    Returns (acc, store, pool)."""
+    Returns (acc, store, pool, platform_id) - the platform project the client was built
+    for, re-checked by every sync under the lock."""
     from backend import db
     from backend.acc.client import AccClient
     from backend.pg_store import PostgresStore
@@ -738,7 +742,7 @@ def _build(project_id: str):
         if project is None:
             raise ValueError(f"project {project_id!r} not found")
         platform = (project.get("connector_settings") or {}).get("project_id")
-        return AccClient(settings, store, project_id, platform), store, pool
+        return AccClient(settings, store, project_id, platform), store, pool, platform
     except BaseException:
         pool.close()
         raise
@@ -761,12 +765,18 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 if deps is None:
                     deps = _build(args.project)
-                acc, store, _pool = deps
-                result = run_sync(acc, store, args.project, args.mode)
+                acc, store, _pool, platform = deps
+                result = run_sync(acc, store, args.project, args.mode,
+                                  expect_platform=platform)
             except Exception as e:  # noqa: BLE001 - e.g. DB unreachable; the loop survives
                 logger.exception("sync %s failed", args.mode)
                 result = _result("error", args.mode, error=(str(e) or type(e).__name__)[:MAX_ERROR_LEN])
             print(json.dumps(result, default=str), flush=True)
+            if result.get("error") == PLATFORM_PICK_CHANGED and deps is not None:
+                # the pick changed (or is not verified yet): rebuild the client next time
+                if deps[2] is not None:
+                    deps[2].close()
+                deps = None
             if args.every is None:
                 return 1 if result.get("status") == "error" else 0
             time.sleep(args.every)

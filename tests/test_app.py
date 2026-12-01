@@ -27,7 +27,7 @@ from backend.auth import User
 from backend.errors import AccAuthExpired, AccError, AuthRequired, ServiceUnavailable
 from backend.projects import ProjectRuntime
 from backend.settings import Settings
-from backend.sync import run_sync
+from backend.sync import NO_PICK_CHECK, run_sync
 from tests import fixtures as fx
 from tests.fakes import FakeAcc, InMemoryStore
 
@@ -154,7 +154,7 @@ def make(clock, *, store=None, rfis=None, connect=True, client_cls=FakeClient, *
 
 
 def full_sync(env, clock):
-    res = run_sync(env.acc, env.store, P, "full", now=clock)
+    res = run_sync(env.acc, env.store, P, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert res["status"] == "ok", res
     env.acc.calls.clear()
     return res
@@ -1515,7 +1515,7 @@ def test_refresh_other_process_polls_state(clock):
             store.finish_sync(P, "incremental", "ok", {"changed": 4}, [], None, clock())
 
     coord = RefreshCoordinator(store, acc, P, now=clock, sleep=sleep,
-                               monotonic=lambda: fake_t[0])
+                               monotonic=lambda: fake_t[0], platform_id=NO_PICK_CHECK)
     with store.try_sync_lock(P):  # "another process" holds the lock and is running
         store.start_sync(P, "incremental")
         finish_after = 2
@@ -1549,7 +1549,7 @@ def test_refresh_never_raises(env, clock):
 
     clock.advance(minutes=1)
     broken = FlakyStore(now=clock)
-    coord = RefreshCoordinator(broken, env.acc, P, now=clock)
+    coord = RefreshCoordinator(broken, env.acc, P, now=clock, platform_id=NO_PICK_CHECK)
     broken.get_sync_state = lambda *a: (_ for _ in ()).throw(psycopg.OperationalError("x"))
     res = coord.refresh(max_wait=1)
     assert res["done"] is True and res["changed"] == 0 and res["error"] == "db_unavailable"
@@ -1824,7 +1824,8 @@ class SlowLockStore(InMemoryStore):
 def test_lock_checkout_timeout_does_not_delay_other_projects(clock, monkeypatch):
     monkeypatch.setattr(app_mod, "SYNC_LOCK_CHECKOUT_TIMEOUT", 0.3)
     store = SlowLockStore(now=clock)
-    coord_a = RefreshCoordinator(store, FakeAcc(types=fx.RFI_TYPES, now=clock), "A", now=clock)
+    coord_a = RefreshCoordinator(store, FakeAcc(types=fx.RFI_TYPES, now=clock), "A", now=clock,
+                                 platform_id=NO_PICK_CHECK)
     rts = {"A": ProjectRuntime({"id": "A"}, None, None, coord_a),
            "B": ProjectRuntime({"id": "B"}, None, None, FakeSync())}
     sch = Scheduler(lambda: list(rts.values()), store, every=600, full_every=86400, now=clock)

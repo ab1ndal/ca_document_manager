@@ -9,7 +9,7 @@ import pytest
 
 from backend import sync
 from backend.errors import AccAuthExpired, AccError
-from backend.sync import run_sync
+from backend.sync import NO_PICK_CHECK, run_sync
 from tests import fixtures as fx
 from tests.fakes import FakeAcc, InMemoryLock, InMemoryStore
 
@@ -31,6 +31,7 @@ def other(**kw):
 
 
 def sync_(acc, store, mode, clock, **kw):
+    kw.setdefault("expect_platform", NO_PICK_CHECK)
     return run_sync(acc, store, PID, mode, now=clock, **kw)
 
 
@@ -466,7 +467,7 @@ def test_invalid_mode_rejected(clock):
 def test_cli_exit_codes_and_every_loop_survives_errors(monkeypatch, capsys):
     built = []
     monkeypatch.setattr(sync, "_build",
-                        lambda project_id: built.append(project_id) or ("acc", "store", None))
+                        lambda project_id: built.append(project_id) or ("acc", "store", None, "plat"))
 
     results = iter([{"status": "ok"}, {"status": "error", "error": "boom"}])
     monkeypatch.setattr(sync, "run_sync", lambda *a, **k: next(results))
@@ -504,6 +505,70 @@ def test_cli_exit_codes_and_every_loop_survives_errors(monkeypatch, capsys):
     lines = [json.loads(l) for l in capsys.readouterr().out.strip().splitlines()]
     assert [l["status"] for l in lines] == ["error", "error", "ok"]
     assert sleeps == [60, 60, 60]
+
+
+def _cli_project(clock, platform="plat-b", identified=True):
+    pid = "cli-1"
+    store = InMemoryStore(now=clock)
+    store.create_project(pid, "Cli", "acc", "a@nya.com")
+    store.replace_connection(pid, "at", "rt", 3600, None, "", by="a@nya.com")
+    store.set_platform_project(pid, "b.hub", platform, "B", "US", "a@nya.com")
+    if identified:
+        store.set_connection_user(pid, fx.NYA_USER_ID, "NYA", "", "a@nya.com")
+    return pid, store, FakeAcc([fx.make_rfi()], types=fx.RFI_TYPES, now=clock)
+
+
+def test_cli_rechecks_platform_under_lock(monkeypatch, capsys, clock):
+    """F3: the CLI client was built for plat-a, the stored pick is now plat-b: skipped,
+    nothing written; the next --every pass rebuilds its client for the new pick."""
+    pid, store, acc = _cli_project(clock)
+    builds = []
+
+    def build(project_id):
+        builds.append(project_id)
+        platform = "plat-a" if len(builds) == 1 else "plat-b"
+        return acc, store, None, platform
+    monkeypatch.setattr(sync, "_build", build)
+
+    class Stop(Exception):
+        pass
+
+    sleeps = []
+
+    def fake_sleep(s):
+        sleeps.append(s)
+        if len(sleeps) == 2:
+            raise Stop()
+    monkeypatch.setattr(sync.time, "sleep", fake_sleep)
+    with pytest.raises(Stop):
+        sync.main(["--project", pid, "--mode", "full", "--every", "5"])
+    lines = [json.loads(l) for l in capsys.readouterr().out.strip().splitlines()]
+    assert (lines[0]["status"], lines[0]["error"]) == ("skipped", sync.PLATFORM_PICK_CHANGED)
+    assert lines[1]["status"] == "ok"  # rebuilt for plat-b
+    assert builds == [pid, pid]
+
+
+def test_cli_does_not_sync_unverified_setup_project(monkeypatch, capsys, clock):
+    """F3: an unverified pick (nobody identified) is never synced by the CLI either, so no
+    sync_state row can lock it in."""
+    pid, store, acc = _cli_project(clock, identified=False)
+    monkeypatch.setattr(sync, "_build", lambda project_id: (acc, store, None, "plat-b"))
+    assert sync.main(["--project", pid, "--mode", "full"]) == 0
+    res = json.loads(capsys.readouterr().out.strip())
+    assert (res["status"], res["error"]) == ("skipped", sync.PLATFORM_PICK_CHANGED)
+    assert acc.calls == [] and store.list_rfis(pid) == []
+    assert store.get_sync_state(pid, "full") is None
+
+
+def test_production_callers_always_pass_expect_platform():
+    """F3: no default that silently skips the under-lock re-check."""
+    import inspect
+    from backend.app import RefreshCoordinator
+    for fn, name in ((run_sync, "expect_platform"),
+                     (RefreshCoordinator.__init__, "platform_id"),
+                     (RefreshCoordinator.replace_client_if_idle, "platform_id")):
+        param = inspect.signature(fn).parameters[name]
+        assert param.default is inspect.Parameter.empty, (fn, name)
 
 
 # ---------------------------------------------------------------- Task 8b: speed + changed

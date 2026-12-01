@@ -7,7 +7,7 @@ from backend.activity import (activity_signature, harvest_people, received_at,
                               received_fallback)
 from backend.errors import AccError
 from backend.rfi_columns import parse_ts
-from backend.sync import run_sync
+from backend.sync import NO_PICK_CHECK, run_sync
 from tests import fixtures as fx
 from tests.fakes import FakeAcc, FakeHttp, InMemoryStore
 from tests.test_acc_client import make_client
@@ -145,7 +145,7 @@ def test_full_sync_reads_activities_people_and_received(clock):
               snapshot={"answeredBy": {"id": "P2", "name": "Bea Two", "companyName": "HBW",
                                        "type": "user"}})]
     acc.activities[r2["id"]] = [entry("2026-02-02T08:00:00Z", actor=("P3", "Cy Three"))]
-    res = run_sync(acc, store, PID, "full", now=clock)
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert res["status"] == "ok", res
     assert sorted(activity_calls(acc)) == sorted([r1["id"], r2["id"]])
     assert res["counts"]["activity_rfis"] == 2
@@ -157,7 +157,7 @@ def test_full_sync_reads_activities_people_and_received(clock):
     assert derived[r2["id"]]["receivedAt"] is None
     # unchanged updatedAt: not re-read
     acc.calls.clear()
-    assert run_sync(acc, store, PID, "full", now=clock)["status"] == "ok"
+    assert run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)["status"] == "ok"
     assert activity_calls(acc) == []
 
 
@@ -166,7 +166,7 @@ def test_activity_names_never_override_export(clock):
     store, acc = make_env(clock, [r1])
     store.merge_people(PID, {"P1": "Exported Name"}, "export")
     acc.activities[r1["id"]] = [entry("2026-02-01T08:00:00Z", actor=("P1", "Activity Name"))]
-    run_sync(acc, store, PID, "full", now=clock)
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert store.get_people(PID)["P1"] == "Exported Name"
 
 
@@ -177,25 +177,25 @@ def test_activity_crawl_capped_nya_first_then_newest(clock, monkeypatch):
     mine = fx.make_rfi()  # oldest createdAt/updatedAt of the lot? make it older explicitly
     mine["updatedAt"] = "2026-01-01T00:00:00.000Z"
     store, acc = make_env(clock, others + [mine])
-    res = run_sync(acc, store, PID, "full", now=clock)
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     calls = activity_calls(acc)
     assert len(calls) == 2
     assert calls[0] == mine["id"]  # NYA candidate first despite being oldest
     assert calls[1] == max(others, key=lambda r: r["updatedAt"])["id"]
     assert res["counts"]["activities_pending"] == 2
     acc.calls.clear()
-    run_sync(acc, store, PID, "full", now=clock)
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert len(activity_calls(acc)) == 2
 
 
 def test_incremental_reads_only_changed_window_rows(clock):
     a, b = fx.make_rfi(), fx.make_rfi()
     store, acc = make_env(clock, [a, b])
-    run_sync(acc, store, PID, "full", now=clock)
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     clock.advance(hours=1)
     acc.edit(b["id"], title="changed")
     acc.calls.clear()
-    res = run_sync(acc, store, PID, "incremental", now=clock)
+    res = run_sync(acc, store, PID, "incremental", now=clock, expect_platform=NO_PICK_CHECK)
     assert res["status"] == "ok", res
     assert activity_calls(acc) == [b["id"]]
 
@@ -204,13 +204,13 @@ def test_activity_failures_warn_never_fail_and_retry(clock):
     r1, r2 = fx.make_rfi(), fx.make_rfi()
     store, acc = make_env(clock, [r1, r2])
     acc.activities[r1["id"]] = AccError(500, "boom")
-    res = run_sync(acc, store, PID, "full", now=clock)
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert res["status"] == "warning"
     assert any("activity" in w for w in res["warnings"])
     assert store.get_activity_signatures(PID) == {r2["id"]: r2["updatedAt"]}
     acc.activities[r1["id"]] = []
     acc.calls.clear()
-    assert run_sync(acc, store, PID, "full", now=clock)["status"] == "ok"
+    assert run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)["status"] == "ok"
     assert activity_calls(acc) == [r1["id"]]
 
 
@@ -218,7 +218,7 @@ def test_activity_404_recorded_as_read(clock):
     r1 = fx.make_rfi()
     store, acc = make_env(clock, [r1])
     acc.activities[r1["id"]] = AccError(404, "gone")
-    res = run_sync(acc, store, PID, "full", now=clock)
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert res["status"] == "ok", res
     assert store.get_activity_signatures(PID) == {r1["id"]: r1["updatedAt"]}
 
@@ -232,7 +232,7 @@ def test_attachment_names_persisted(clock):
                         {"type": "items", "attributes": {"displayName": "photo.jpg"}},
                         {"type": "folders", "attributes": {}}]
     acc.add(r1)
-    run_sync(acc, store, PID, "full", now=clock)
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert store.get_rfi_derived(PID, [r1["id"]])[r1["id"]]["attachmentNames"] == [
         "SSK-310-01.pdf", "photo.jpg"]
 
@@ -241,7 +241,7 @@ def test_activity_time_budget(clock, monkeypatch):
     rfis = [fx.make_rfi() for _ in range(40)]
     store, acc = make_env(clock, rfis)
     monkeypatch.setattr(sync, "FULL_ACTIVITY_BUDGET_SECONDS", 0.0)
-    res = run_sync(acc, store, PID, "full", now=clock)
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert res["status"] == "ok"
     assert activity_calls(acc) == []
     assert res["counts"]["activities_pending"] == 40

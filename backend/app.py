@@ -73,7 +73,7 @@ from backend.store import (
     SYNC_KINDS,
     check_project_name,
 )
-from backend.sync import NO_PICK_CHECK, run_sync
+from backend.sync import run_sync
 
 logger = logging.getLogger(__name__)
 
@@ -150,14 +150,14 @@ class RefreshCoordinator:
                  debounce_seconds: float = REFRESH_DEBOUNCE_SECONDS,
                  poll_seconds: float = REFRESH_POLL_SECONDS,
                  slots: threading.Semaphore | None = None,
-                 platform_id: Any = NO_PICK_CHECK):
+                 platform_id: Any):
         self.store = store
         # Process-wide sync slots shared by every project's coordinator (None: unbounded). A
         # start - scheduled or user-triggered - that finds no free slot is skipped.
         self.slots = slots
         self.client = client
         # the platform project `client` was built for: every sync re-checks it (and that the
-        # project is still syncable) under the sync lock. NO_PICK_CHECK: no check (tests/CLI)
+        # project is still syncable) under the sync lock. NO_PICK_CHECK: no check (tests only)
         self.platform_id = platform_id
         self.pid = project_id
         self.now = now or _utcnow
@@ -173,7 +173,7 @@ class RefreshCoordinator:
         with self._mu:
             return self._job is not None
 
-    def replace_client_if_idle(self, client, platform_id: Any = NO_PICK_CHECK) -> bool:
+    def replace_client_if_idle(self, client, platform_id: Any) -> bool:
         """Swap the client (and the platform project it was built for) only when no job is
         running; True if swapped."""
         with self._mu:

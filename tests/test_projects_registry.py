@@ -100,9 +100,9 @@ def test_replace_client_if_idle(blocked_sync):
     add(store, "p1")
     co = reg.get("p1").sync
     first = co.client
-    assert co.replace_client_if_idle("c2") is True and co.client == "c2"
+    assert co.replace_client_if_idle("c2", "p1") is True and co.client == "c2"
     job = co.start("incremental")
-    assert co.replace_client_if_idle("c3") is False and co.client == "c2"
+    assert co.replace_client_if_idle("c3", "p1") is False and co.client == "c2"
     blocked_sync.set()
     job.done.wait(5)
     assert first is not co.client

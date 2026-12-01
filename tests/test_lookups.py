@@ -6,7 +6,7 @@ import pytest
 from backend import lookups, sync
 from backend.errors import AccAuthExpired, AccError
 from backend.lookups import crawl_signature, location_paths, people_from_items
-from backend.sync import run_sync
+from backend.sync import NO_PICK_CHECK, run_sync
 from tests import fixtures as fx
 from tests.fakes import FakeAcc, InMemoryStore
 
@@ -97,7 +97,7 @@ def test_full_sync_crawls_folders_and_merges_people(clock):
     with_folder(acc, r2, [folder_item(("U3", "Cy Dee"), ("U3", "Cy Dee"))])
     for r in (r1, r2, r3):  # r3 has no attachments
         acc.add(r)
-    res = run_sync(acc, store, PID, "full", now=clock)
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert res["status"] == "ok", res
     assert sorted(folder_calls(acc)) == sorted([r1["virtualFolderUrn"], r2["virtualFolderUrn"]])
     people = store.get_people(PID)
@@ -107,7 +107,7 @@ def test_full_sync_crawls_folders_and_merges_people(clock):
     assert res["counts"]["people_changed"] >= 3
     # signatures recorded: the next full sync does not re-read unchanged folders
     acc.calls.clear()
-    assert run_sync(acc, store, PID, "full", now=clock)["status"] == "ok"
+    assert run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)["status"] == "ok"
     assert folder_calls(acc) == []
 
 
@@ -116,12 +116,12 @@ def test_changed_attachments_reread(clock):
     store, acc = make_env(clock)
     with_folder(acc, r1, [folder_item()])
     acc.add(r1)
-    run_sync(acc, store, PID, "full", now=clock)
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     acc.calls.clear()
     clock.advance(minutes=5)
     acc.folders[r1["virtualFolderUrn"]] = [folder_item(("U9", "New Person"), ("U9", "New Person"))]
     acc.edit(r1["id"], attachmentsCount=2)
-    res = run_sync(acc, store, PID, "incremental", now=clock)
+    res = run_sync(acc, store, PID, "incremental", now=clock, expect_platform=NO_PICK_CHECK)
     assert res["status"] == "ok", res
     assert folder_calls(acc) == [r1["virtualFolderUrn"]]
     assert store.get_people(PID)["U9"] == "New Person"
@@ -132,7 +132,7 @@ def test_incremental_crawls_only_window_rows(clock):
     store, acc = make_env(clock)
     acc.add(old)
     acc.add(fresh)
-    run_sync(acc, store, PID, "full", now=clock)  # no attachments yet
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)  # no attachments yet
     clock.advance(hours=2)
     # `old` gains attachments in ACC without an updatedAt bump: not in the window
     with_folder(acc, old, [folder_item()])
@@ -140,7 +140,7 @@ def test_incremental_crawls_only_window_rows(clock):
     with_folder(acc, fresh, [folder_item(("U7", "Fresh"), ("U7", "Fresh"))])
     acc.edit(fresh["id"], attachmentsCount=1, virtualFolderUrn=fresh["virtualFolderUrn"])
     acc.calls.clear()
-    res = run_sync(acc, store, PID, "incremental", now=clock)
+    res = run_sync(acc, store, PID, "incremental", now=clock, expect_platform=NO_PICK_CHECK)
     assert res["status"] == "ok", res
     assert folder_calls(acc) == [fresh["virtualFolderUrn"]]
 
@@ -152,16 +152,16 @@ def test_crawl_capped_rest_next_run(clock, monkeypatch):
     for i, r in enumerate(rfis):
         with_folder(acc, r, [folder_item((f"PX{i}", f"Person {i}"), (f"PX{i}", f"Person {i}"))])
         acc.add(r)
-    res = run_sync(acc, store, PID, "full", now=clock)
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert res["status"] == "ok", res  # the cap is not a warning
     assert len(folder_calls(acc)) == 3
     assert res["counts"]["attachments_pending"] == 4
     seen = set(folder_calls(acc))
     acc.calls.clear()
-    run_sync(acc, store, PID, "full", now=clock)
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert len(folder_calls(acc)) == 3 and not seen & set(folder_calls(acc))
     acc.calls.clear()
-    run_sync(acc, store, PID, "full", now=clock)
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert len(folder_calls(acc)) == 1
     assert len([k for k in store.get_people(PID) if k.startswith("PX")]) == 7
 
@@ -174,7 +174,7 @@ def test_crawl_newest_first(clock, monkeypatch):
     for r in (a, b):
         with_folder(acc, r, [folder_item()])
         acc.add(r)
-    run_sync(acc, store, PID, "full", now=clock)
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert folder_calls(acc) == [b["virtualFolderUrn"]]
 
 
@@ -184,7 +184,7 @@ def test_crawl_time_budget(clock, monkeypatch):
     r = fx.make_rfi(status="closed")
     with_folder(acc, r, [folder_item()])
     acc.add(r)
-    res = run_sync(acc, store, PID, "full", now=clock)
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert res["status"] == "ok"
     assert folder_calls(acc) == []
     assert res["counts"]["attachments_pending"] == 1
@@ -202,7 +202,7 @@ def test_crawl_failures_one_warning_never_fail_and_retry(clock):
     acc.add(gone)
     with_folder(acc, good, [folder_item()])
     acc.add(good)
-    res = run_sync(acc, store, PID, "full", now=clock)
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert res["status"] == "warning" and res["error"] is None
     crawl_warnings = [w for w in res["warnings"] if "attachment folder" in w]
     assert len(crawl_warnings) == 1 and "3" in crawl_warnings[0]
@@ -212,7 +212,7 @@ def test_crawl_failures_one_warning_never_fail_and_retry(clock):
     acc.calls.clear()
     for r in bad:
         acc.folders[r["virtualFolderUrn"]] = [folder_item(("U8", "Late"), ("U8", "Late"))]
-    res = run_sync(acc, store, PID, "full", now=clock)
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert sorted(folder_calls(acc)) == sorted(r["virtualFolderUrn"] for r in bad)
     assert res["status"] == "ok"
 
@@ -222,7 +222,7 @@ def test_crawl_auth_expired_is_warning_not_error(clock):
     r = fx.make_rfi(status="closed")
     with_folder(acc, r, AccAuthExpired())
     acc.add(r)
-    res = run_sync(acc, store, PID, "full", now=clock)
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert res["error"] is None and res["status"] == "warning"
 
 
@@ -233,14 +233,14 @@ def test_locations_refreshed_on_full(clock):
         {"id": "l1", "parentId": "root", "type": "Area", "name": "Level 1"},
         {"id": "a", "parentId": "l1", "type": "Area", "name": "Area A"},
     ]
-    res = run_sync(acc, store, PID, "full", now=clock)
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert res["status"] == "ok"
     assert store.get_locations(PID)["a"] == "Level 1 › Area A"
     assert res["counts"]["locations"] == 3
     # incremental does not re-read a present map
     acc.calls.clear()
     clock.advance(minutes=10)
-    run_sync(acc, store, PID, "incremental", now=clock)
+    run_sync(acc, store, PID, "incremental", now=clock, expect_platform=NO_PICK_CHECK)
     assert ("location_nodes", None) not in acc.calls
 
 
@@ -248,7 +248,7 @@ def test_locations_failure_warns_and_keeps_old_map(clock):
     store, acc = make_env(clock, [fx.make_rfi()])
     store.set_locations(PID, {"x": "Old"})
     acc.location_error = AccError(403, "forbidden")
-    res = run_sync(acc, store, PID, "full", now=clock)
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert res["status"] == "warning" and res["error"] is None
     assert any("locations" in w for w in res["warnings"])
     assert store.get_locations(PID) == {"x": "Old"}
