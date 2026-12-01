@@ -39,7 +39,8 @@ SETTINGS = Settings(
     aps_redirect_uri="http://localhost:8000/callback",
     frontend_origins=(FRONT,), pg_host="pg.invalid", pg_db="cadocmgr_none", pg_user="nobody",
     entra_tenant_id="tenant", entra_api_audience="aud-guid", auth_mode="entra",
-    firm_admins=frozenset({"admin@nya.com", "boss@nya.com"}))
+    firm_admins=frozenset({"admin@nya.com", "boss@nya.com"}),
+    token_enc_keys=(fx.TEST_TOKEN_KEY,))
 
 USER = User("oid-user", "user@nya.com", "Ursula", False, frozenset({"user@nya.com"}))  # staff
 PM = User("oid-pm", "pm@nya.com", "Pam", False, frozenset({"pm@nya.com"}))
@@ -1521,7 +1522,8 @@ def test_lifespan_starts_when_migrate_fails(monkeypatch, clock):
         if DownStore.down:
             raise psycopg.OperationalError("db unreachable")
 
-    def make_store(p, now=None, **kw):
+    def make_store(p, now=None, box=None, **kw):
+        assert box is not None and box.encrypting  # both stores seal ACC tokens
         s = DownStore(now=clock)
         stores.append((s, kw))
         return s
@@ -1559,13 +1561,15 @@ def test_lifespan_starts_when_migrate_fails(monkeypatch, clock):
 def test_lifespan_uses_separate_sync_pool(monkeypatch, clock):
     pools: list[tuple[FakePool, dict]] = []
     stores: list = []
+    boxes: list = []
 
     def make_pool(settings, **kw):
         p = FakePool()
         pools.append((p, kw))
         return p
 
-    def make_store(p, now=None, **kw):
+    def make_store(p, now=None, box=None, **kw):
+        boxes.append(box)
         stores.append((p, kw))
         return InMemoryStore(now=clock)
 
@@ -1581,7 +1585,18 @@ def test_lifespan_uses_separate_sync_pool(monkeypatch, clock):
         by_pool = {id(p): kw for p, kw in stores}
         assert by_pool[id(req_pool)] == {"checkout_timeout": 3.0, "statement_timeout_ms": 5000}
         assert by_pool[id(sync_pool)] == {}  # the sync store is on the sync pool
+        assert len(boxes) == 2 and boxes[0] is boxes[1] and boxes[0].encrypting
     assert req_pool.closed and sync_pool.closed
+
+
+def test_create_app_refuses_prod_without_token_keys():
+    """No key, prod: the app is never built (so never binds), whatever the escape hatch."""
+    import dataclasses
+    from backend.secrets_box import TokenCryptoError
+    bad = dataclasses.replace(SETTINGS, app_env="prod", token_enc_keys=(),
+                              token_plaintext_allowed=True)
+    with pytest.raises(TokenCryptoError, match="TOKEN_ENC_KEYS"):
+        create_app(settings=bad, validator=FakeValidator(), sync_every=0)
 
 
 class FlakyStore(InMemoryStore):

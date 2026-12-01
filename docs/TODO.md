@@ -49,6 +49,9 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
         `frontend/public/staticwebapp.config.json`, runbook `docs/deploy/azure.md`
   - [ ] **(you)** Provision per `docs/deploy/azure.md` checklist (resources, MI in Postgres,
         Key Vault, OIDC app, repo variables, `production` environment), then first deploy
+- [~] Token encryption at rest: code on `feat/token-encryption` (`TOKEN_ENC_KEYS`, Fernet,
+      legacy plaintext still reads; `python -m backend.tokens_cli reseal`). **(you)** generate
+      the key, put it in `.env` + Key Vault, deploy, run `reseal`; Postgres contract run pending
 - [x] v1 and v2 use separate ACC token chains (v2 connected fresh in its setup page)
 - [ ] Side-by-side run v1 vs v2 → **(you)** accept → retire Render/Vercel/Upstash
 - [ ] Tag release `v2.0.0`

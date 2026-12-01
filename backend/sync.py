@@ -816,6 +816,7 @@ def _build(project_id: str):
     from backend import db
     from backend.acc.client import AccClient
     from backend.pg_store import PostgresStore
+    from backend.secrets_box import SecretBox
     from backend.settings import Settings
 
     settings = Settings.from_env(require_entra=False)
@@ -823,7 +824,7 @@ def _build(project_id: str):
     pool.open()
     try:
         db.migrate(pool)
-        store = PostgresStore(pool)
+        store = PostgresStore(pool, box=SecretBox.from_settings(settings))
         project = store.get_project(project_id)
         if project is None:
             raise ValueError(f"project {project_id!r} not found")

@@ -19,6 +19,7 @@ from psycopg_pool import ConnectionPool, PoolTimeout
 from backend.errors import AccAuthExpired, Conflict
 from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.rfi_columns import extract_columns
+from backend.secrets_box import SecretBox, TokenCryptoError
 from backend.store import (
     DECISIONS,
     OAUTH_STATE_TTL_SECONDS,
@@ -72,11 +73,11 @@ def _rfi(row) -> StoredRfi:
                      acc_updated_at=updated, has_detail=has_detail, deleted_at=deleted)
 
 
-def _creds(row) -> Credentials | None:
+def _creds(row, box: SecretBox) -> Credentials | None:
     if row is None:
         return None
-    return Credentials(access_token=row[0], refresh_token=row[1], expires_at=row[2],
-                       version=int(row[3]))
+    return Credentials(access_token=box.open(row[0]), refresh_token=box.open(row[1]),
+                       expires_at=row[2], version=int(row[3]))
 
 
 _PROJECT_KEYS = ("id", "name", "connector", "connector_settings", "item_kinds", "scope",
@@ -117,12 +118,15 @@ class PgSyncLock:
 class PostgresStore:
     def __init__(self, pool: ConnectionPool, now: Callable[[], datetime] | None = None, *,
                  checkout_timeout: float | None = None,
-                 statement_timeout_ms: int | None = None):
-        """`checkout_timeout` (seconds; None = the pool's timeout) and `statement_timeout_ms`
+                 statement_timeout_ms: int | None = None, box: SecretBox | None = None):
+        """`box` seals the ACC tokens at rest (`SecretBox.from_settings(settings)`); without
+        one the store still reads legacy plaintext tokens but refuses to write any.
+        `checkout_timeout` (seconds; None = the pool's timeout) and `statement_timeout_ms`
         (`SET LOCAL statement_timeout` in every transaction; None = none) make a store for
         user-facing request paths fail fast (PoolTimeout / QueryCanceled, both
         `psycopg.OperationalError` -> 503). Sync paths use a store without them."""
         self._pool = pool
+        self._box = box if box is not None else SecretBox()
         self.now = now or (lambda: datetime.now(UTC))
         # one in-process refresher per project (held across the token HTTP call, so per
         # project: a hung refresh never stalls the others); the row lock covers other processes
@@ -146,7 +150,7 @@ class PostgresStore:
         with self._tx() as conn:
             return _creds(conn.execute(
                 "SELECT access_token, refresh_token, expires_at, version"
-                " FROM acc_credentials WHERE id = %s", (project_id,)).fetchone())
+                " FROM acc_credentials WHERE id = %s", (project_id,)).fetchone(), self._box)
 
     @staticmethod
     def _check_platform(conn, project_id, expect_platform) -> None:
@@ -168,6 +172,7 @@ class PostgresStore:
                            name, *, email="", by="system", expect_platform=None,
                            expect_generation=None) -> int:
         now = self.now()
+        sealed_access, sealed_refresh = self._box.seal(access_token), self._box.seal(refresh_token)
         with self._tx() as conn:
             # lock order everywhere: acc_credentials, then projects, then acc_identity
             conn.execute("SELECT 1 FROM acc_credentials WHERE id = %s FOR UPDATE", (project_id,))
@@ -195,7 +200,7 @@ class PostgresStore:
                 " ON CONFLICT (id) DO UPDATE SET access_token = excluded.access_token,"
                 "   refresh_token = excluded.refresh_token, expires_at = excluded.expires_at,"
                 "   version = excluded.version",
-                (project_id, access_token, refresh_token,
+                (project_id, sealed_access, sealed_refresh,
                  now + timedelta(seconds=int(expires_in)), cred_version))
             conn.execute("DELETE FROM oauth_states WHERE project_id = %s", (project_id,))
             self._audit(conn, project_id, by, "connected", {"name": name, "email": email or ""})
@@ -233,11 +238,13 @@ class PostgresStore:
                     creds = _creds(conn.execute(
                         "SELECT access_token, refresh_token, expires_at, version"
                         " FROM acc_credentials WHERE id = %s FOR UPDATE",
-                        (project_id,)).fetchone())
+                        (project_id,)).fetchone(), self._box)
                     if creds is None:
                         raise AccAuthExpired()
                     if creds.version != stale_version:
                         return creds  # someone else refreshed (or reconnected) already
+                    # ACC rotates the refresh token: never refresh what we could not store
+                    self._box.require_sealable()
                     try:
                         tok = do_refresh(creds.refresh_token)
                     except AccAuthExpired as e:
@@ -250,23 +257,55 @@ class PostgresStore:
                         expired = e
                     else:
                         # any other exception propagates and rolls the transaction back
+                        refresh_token = tok.get("refresh_token") or creds.refresh_token
+                        sealed = (self._box.seal(tok["access_token"]),
+                                  self._box.seal(refresh_token))
                         (cred_version,) = conn.execute(
                             "UPDATE acc_identity SET credentials_version = credentials_version + 1"
                             " WHERE id = %s RETURNING credentials_version",
                             (project_id,)).fetchone()
                         new = Credentials(
                             access_token=tok["access_token"],
-                            refresh_token=tok.get("refresh_token") or creds.refresh_token,
+                            refresh_token=refresh_token,
                             expires_at=self.now() + timedelta(seconds=int(tok["expires_in"])),
                             version=int(cred_version))
                         conn.execute(
                             "UPDATE acc_credentials SET access_token = %s, refresh_token = %s,"
                             " expires_at = %s, version = %s WHERE id = %s",
-                            (new.access_token, new.refresh_token, new.expires_at, new.version,
-                             project_id))
+                            (*sealed, new.expires_at, new.version, project_id))
             if expired is not None:
                 raise expired
             return new
+
+    def reseal_tokens(self, *, dry_run: bool = False) -> dict:
+        box = self._box
+        if not dry_run:
+            box.require_sealable()
+        counts = {"rows": 0, "resealed": 0, "unreadable": 0}
+        with self._tx() as conn:
+            ids = [r[0] for r in conn.execute("SELECT id FROM acc_credentials ORDER BY id")]
+        for cid in ids:
+            # one short transaction per row; the row lock serialises with refresh/replace
+            with self._tx() as conn:
+                row = conn.execute("SELECT access_token, refresh_token FROM acc_credentials"
+                                   " WHERE id = %s FOR UPDATE", (cid,)).fetchone()
+                if row is None:
+                    continue  # disconnected meanwhile
+                counts["rows"] += 1
+                try:
+                    stale = [box.needs_reseal(v) for v in row]
+                except TokenCryptoError:
+                    counts["unreadable"] += 1
+                    continue
+                if not any(stale):
+                    continue
+                counts["resealed"] += 1
+                if not dry_run:
+                    # same tokens, so the credential version is unchanged
+                    conn.execute("UPDATE acc_credentials SET access_token = %s,"
+                                 " refresh_token = %s WHERE id = %s",
+                                 (box.reseal(row[0]), box.reseal(row[1]), cid))
+        return counts
 
     def get_acc_identity(self, project_id) -> dict | None:
         with self._tx() as conn:

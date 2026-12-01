@@ -38,6 +38,7 @@ def _store_from_env():
     """(store, project id from ACC_PROJECT_ID, pool)."""
     from backend import db
     from backend.pg_store import PostgresStore
+    from backend.secrets_box import SecretBox
     from backend.settings import Settings
 
     settings = Settings.from_env(require_entra=False)  # also loads .env
@@ -49,7 +50,7 @@ def _store_from_env():
     except BaseException:
         pool.close()
         raise
-    return PostgresStore(pool), project_id, pool
+    return PostgresStore(pool, box=SecretBox.from_settings(settings)), project_id, pool
 
 
 def _read_seed(path: str | None) -> dict[str, str]:

@@ -14,6 +14,7 @@ import pytest
 
 from backend.rfi_columns import parse_ts
 from backend.errors import AccAuthExpired, AccError, Conflict
+from backend.secrets_box import PREFIX, SecretBox, TokenCryptoError, generate_key
 from backend.store import OPEN_STATUSES, Decision, StoredRfi
 from tests import fixtures as fx
 from tests.fakes import InMemoryStore
@@ -274,6 +275,134 @@ def test_refresh_does_not_bump_generation(store, request):
     assert gen3 > gen2 and store.get_acc_identity(P)["version"] == gen3
     store.replace_connection(P, "c", "rc", 3600, ME, "NYA")
     assert store.get_credentials(P).version > c4.version
+
+
+# ====================================================================== tokens at rest
+
+def _raw_tokens(store, pid):
+    """The stored (access, refresh) values exactly as kept at rest."""
+    if isinstance(store, InMemoryStore):
+        return store.raw_tokens(pid)
+    with store._pool.connection() as conn:
+        row = conn.execute("SELECT access_token, refresh_token FROM acc_credentials"
+                           " WHERE id = %s", (pid,)).fetchone()
+    return tuple(row) if row else None
+
+
+def _set_raw_tokens(store, pid, access, refresh):
+    """Overwrite the stored values as-is (e.g. a legacy plaintext row)."""
+    if isinstance(store, InMemoryStore):
+        return store.set_raw_tokens(pid, access, refresh)
+    with store._pool.connection() as conn:
+        conn.execute("UPDATE acc_credentials SET access_token = %s, refresh_token = %s"
+                     " WHERE id = %s", (access, refresh, pid))
+
+
+def _use_box(store, box):
+    """Point the store at other keys (as a restart with a changed TOKEN_ENC_KEYS would)."""
+    store._box = box
+
+
+def _connection_snapshot(store, pid):
+    return (store.get_credentials(pid), store.connection_generation(pid),
+            [a["action"] for a in store.list_audit(pid)])
+
+
+def test_tokens_are_encrypted_at_rest(store):
+    store.replace_connection(P, "at-secret", "rt-secret", 3600, ME, "NYA")
+    raw = _raw_tokens(store, P)
+    assert all(v.startswith(PREFIX) for v in raw)
+    assert not any("secret" in v for v in raw)
+    assert raw[0] != raw[1]
+    creds = store.get_credentials(P)
+    assert (creds.access_token, creds.refresh_token) == ("at-secret", "rt-secret")
+
+    new = store.refresh_locked(P, creds.version, lambda rt: {
+        "access_token": "at-2", "refresh_token": "rt-2", "expires_in": 3600})
+    assert (new.access_token, new.refresh_token) == ("at-2", "rt-2")
+    raw2 = _raw_tokens(store, P)
+    assert all(v.startswith(PREFIX) for v in raw2) and raw2 != raw
+    assert store.get_credentials(P) == new
+
+
+def test_legacy_plaintext_tokens_read_and_are_sealed_on_next_write(store):
+    store.replace_connection(P, "x", "y", 3600, ME, "NYA")
+    _set_raw_tokens(store, P, "at-plain", "rt-plain")  # a row written before encryption
+    creds = store.get_credentials(P)
+    assert (creds.access_token, creds.refresh_token) == ("at-plain", "rt-plain")
+    calls = []
+
+    def do_refresh(rt):
+        calls.append(rt)
+        return {"access_token": "at-new", "expires_in": 3600}  # refresh token kept
+
+    new = store.refresh_locked(P, creds.version, do_refresh)
+    assert calls == ["rt-plain"]
+    assert (new.access_token, new.refresh_token) == ("at-new", "rt-plain")
+    assert all(v.startswith(PREFIX) for v in _raw_tokens(store, P))
+    assert store.get_credentials(P) == new
+
+
+def test_reseal_tokens_seals_legacy_rows_idempotently(store):
+    store.replace_connection(P, "x", "y", 3600, ME, "NYA")
+    store.replace_connection("proj-2", "at2", "rt2", 3600, ME, "NYA")
+    _set_raw_tokens(store, P, "at-plain", "rt-plain")
+    before = _connection_snapshot(store, P)
+    other_raw = _raw_tokens(store, "proj-2")
+
+    assert store.reseal_tokens(dry_run=True) == {"rows": 2, "resealed": 1, "unreadable": 0}
+    assert _raw_tokens(store, P) == ("at-plain", "rt-plain")  # dry run writes nothing
+
+    assert store.reseal_tokens() == {"rows": 2, "resealed": 1, "unreadable": 0}
+    assert all(v.startswith(PREFIX) for v in _raw_tokens(store, P))
+    assert _raw_tokens(store, "proj-2") == other_raw  # already current: untouched
+    # same tokens, same credential version and generation, nothing audited
+    assert _connection_snapshot(store, P) == before
+    assert store.reseal_tokens() == {"rows": 2, "resealed": 0, "unreadable": 0}
+
+
+def test_key_rotation_and_unknown_key(store):
+    old, new, stranger = generate_key(), generate_key(), generate_key()
+    _use_box(store, SecretBox([old]))
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    before = _connection_snapshot(store, P)
+
+    _use_box(store, SecretBox([new, old]))  # new key first, old still decrypts
+    assert _connection_snapshot(store, P) == before
+    assert store.reseal_tokens(dry_run=True)["resealed"] == 1
+    assert store.reseal_tokens()["resealed"] == 1
+    assert store.reseal_tokens()["resealed"] == 0
+
+    _use_box(store, SecretBox([new]))  # the old key can now be dropped
+    assert _connection_snapshot(store, P) == before
+
+    _use_box(store, SecretBox([stranger]))
+    with pytest.raises(TokenCryptoError) as e:
+        store.get_credentials(P)
+    sealed = _raw_tokens(store, P)[0]
+    assert sealed[len(PREFIX):] not in str(e.value) and new not in str(e.value)
+    assert store.reseal_tokens() == {"rows": 1, "resealed": 0, "unreadable": 1}
+    with pytest.raises(TokenCryptoError):
+        store.refresh_locked(P, before[0].version, lambda rt: pytest.fail("refreshed"))
+    _use_box(store, SecretBox([new]))
+    assert _connection_snapshot(store, P) == before  # nothing was changed meanwhile
+
+
+def test_store_without_key_reads_plaintext_but_never_writes(store):
+    store.replace_connection(P, "x", "y", 3600, ME, "NYA")
+    _set_raw_tokens(store, P, "at-plain", "rt-plain")
+    before = _connection_snapshot(store, P)
+    _use_box(store, SecretBox())
+    assert store.get_credentials(P).access_token == "at-plain"
+    with pytest.raises(TokenCryptoError):
+        store.replace_connection(P, "at2", "rt2", 3600, ME, "NYA")
+    with pytest.raises(TokenCryptoError):  # before calling ACC: its new token would be lost
+        store.refresh_locked(P, before[0].version, lambda rt: pytest.fail("refreshed"))
+    with pytest.raises(TokenCryptoError):
+        store.reseal_tokens()
+    assert store.reseal_tokens(dry_run=True)["resealed"] == 0
+    assert _connection_snapshot(store, P) == before
+    assert _raw_tokens(store, P) == ("at-plain", "rt-plain")
 
 
 # ====================================================================== oauth state
@@ -981,6 +1110,7 @@ def second_pg_store(pg_store, clock):
     """Another PostgresStore on its own pool (max 2 connections) against PG_TEST_DB."""
     from backend import db
     from backend.pg_store import PostgresStore
+    from backend.secrets_box import SecretBox
     from backend.settings import Settings
 
     settings = dataclasses.replace(Settings.from_env(require_entra=False),
@@ -988,7 +1118,7 @@ def second_pg_store(pg_store, clock):
     pool = db.make_pool(settings, max_size=2)
     pool.open()
     try:
-        yield PostgresStore(pool, now=clock)
+        yield PostgresStore(pool, now=clock, box=SecretBox.from_settings(settings))
     finally:
         pool.close()
 

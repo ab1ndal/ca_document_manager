@@ -422,7 +422,7 @@ def test_acc_disconnected_recorded(clock):
     st = store.get_sync_state(PID, "incremental")
     assert st["status"] == "error" and st["error"] == "acc_disconnected"
     assert st["watermark"] == wm
-    assert store.get_credentials(PID) is creds  # never touched
+    assert store.get_credentials(PID) == creds  # never touched
     assert store.get_acc_identity(PID)["connected"] is True
     assert store.sync_health(PID)["lastError"] == "acc_disconnected"
 

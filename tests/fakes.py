@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hmac
 import json as jsonlib
 import re
@@ -19,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from backend.errors import AccAuthExpired, AccError, Conflict
 from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.rfi_columns import extract_columns, parse_ts
+from backend.secrets_box import SecretBox, TokenCryptoError, generate_key
 from backend.store import (
     DECISIONS,
     OAUTH_STATE_TTL_SECONDS,
@@ -107,8 +109,10 @@ class InMemoryLock:
 class InMemoryStore:
     """Full Store protocol in memory. One `threading.Lock` stands in for DB transactions."""
 
-    def __init__(self, now: Callable[[], datetime] | None = None):
+    def __init__(self, now: Callable[[], datetime] | None = None, box: SecretBox | None = None):
         self.now = now or (lambda: datetime.now(UTC))
+        # tokens are kept sealed, as PostgresStore keeps them (default: a fresh random key)
+        self._box = box if box is not None else SecretBox([generate_key()])
         self._lock = threading.RLock()
         # connection id (project id; 'global' before registration) -> {"creds", "identity",
         # "cred_version" (bumps on every credential write), "generation" (replace/clear/user)}
@@ -146,7 +150,58 @@ class InMemoryStore:
     def get_credentials(self, project_id) -> Credentials | None:
         with self._lock:
             c = self._conns.get(project_id)
-            return c["creds"] if c else None
+            return self._open(c["creds"]) if c else None
+
+    def _open(self, sealed: Credentials | None) -> Credentials | None:
+        if sealed is None:
+            return None
+        return Credentials(self._box.open(sealed.access_token),
+                           self._box.open(sealed.refresh_token), sealed.expires_at,
+                           sealed.version)
+
+    def _sealed(self, access_token, refresh_token, expires_at, version) -> Credentials:
+        return Credentials(self._box.seal(access_token), self._box.seal(refresh_token),
+                           expires_at, version)
+
+    def raw_tokens(self, project_id) -> tuple[str, str] | None:
+        """Test helper: the stored (access, refresh) values as kept at rest."""
+        with self._lock:
+            c = self._conns.get(project_id)
+            creds = c["creds"] if c else None
+            return (creds.access_token, creds.refresh_token) if creds else None
+
+    def set_raw_tokens(self, project_id, access: str, refresh: str) -> None:
+        """Test helper: overwrite the stored values as-is (e.g. a legacy plaintext row)."""
+        with self._lock:
+            c = self._conns[project_id]
+            c["creds"] = dataclasses.replace(c["creds"], access_token=access,
+                                             refresh_token=refresh)
+
+    def reseal_tokens(self, *, dry_run: bool = False) -> dict:
+        box = self._box
+        if not dry_run:
+            box.require_sealable()
+        counts = {"rows": 0, "resealed": 0, "unreadable": 0}
+        with self._lock:
+            for c in self._conns.values():
+                creds = c["creds"]
+                if creds is None:
+                    continue
+                counts["rows"] += 1
+                try:
+                    stale = [box.needs_reseal(v)
+                             for v in (creds.access_token, creds.refresh_token)]
+                except TokenCryptoError:
+                    counts["unreadable"] += 1
+                    continue
+                if not any(stale):
+                    continue
+                counts["resealed"] += 1
+                if not dry_run:
+                    c["creds"] = dataclasses.replace(
+                        creds, access_token=box.reseal(creds.access_token),
+                        refresh_token=box.reseal(creds.refresh_token))
+        return counts
 
     def _check_expected(self, project_id, expect_platform, expect_generation):
         """Caller holds _lock. The compare-and-set of replace_connection/set_connection_user."""
@@ -169,12 +224,13 @@ class InMemoryStore:
     def replace_connection(self, project_id, access_token, refresh_token, expires_in, user_id,
                            name, *, email="", by="system", expect_platform=None,
                            expect_generation=None) -> int:
+        sealed = (self._box.seal(access_token), self._box.seal(refresh_token))
         with self._lock:
             self._check_expected(project_id, expect_platform, expect_generation)
             c = self._conn(project_id)
             c["generation"] += 1
             c["cred_version"] += 1
-            c["creds"] = Credentials(access_token, refresh_token,
+            c["creds"] = Credentials(*sealed,
                                      self.now() + timedelta(seconds=int(expires_in)),
                                      c["cred_version"])
             c["identity"] = {"user_id": user_id, "name": name, "email": email or "",
@@ -196,11 +252,12 @@ class InMemoryStore:
                        do_refresh: Callable[[str], dict]) -> Credentials:
         with self._lock:
             c = self._conns.get(project_id)
-            creds = c["creds"] if c else None
+            creds = self._open(c["creds"] if c else None)
             if creds is None:
                 raise AccAuthExpired()
             if creds.version != stale_version:
                 return creds  # someone else refreshed (or reconnected) already
+            self._box.require_sealable()  # never refresh what could not be stored
             try:
                 tok = do_refresh(creds.refresh_token)
             except AccAuthExpired:
@@ -209,11 +266,11 @@ class InMemoryStore:
                                 {"reason": "refresh_failed"})
                 raise
             c["cred_version"] += 1  # credential version only; the generation is unchanged
-            c["creds"] = Credentials(tok["access_token"],
-                                     tok.get("refresh_token") or creds.refresh_token,
-                                     self.now() + timedelta(seconds=int(tok["expires_in"])),
-                                     c["cred_version"])
-            return c["creds"]
+            c["creds"] = self._sealed(tok["access_token"],
+                                      tok.get("refresh_token") or creds.refresh_token,
+                                      self.now() + timedelta(seconds=int(tok["expires_in"])),
+                                      c["cred_version"])
+            return self._open(c["creds"])
 
     def get_acc_identity(self, project_id) -> dict | None:
         with self._lock:
