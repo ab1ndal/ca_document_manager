@@ -645,6 +645,8 @@ def test_sync_lock_basic(store):
             assert again is None
     with store.try_sync_lock(P) as lock:
         assert lock is not None
+    with store.try_sync_lock(P, timeout=0.5) as lock:  # an explicit checkout timeout is accepted
+        assert lock is not None
 
 
 # ====================================================================== lookups
@@ -858,6 +860,22 @@ def test_sync_lock_exclusive_released_on_exception_and_reusable(pg_store, second
     with second_pg_store.try_sync_lock(P) as lock:  # released despite the exception
         assert lock is not None and lock.alive()
     with pg_store.try_sync_lock(P) as lock:
+        assert lock is not None
+
+
+def test_sync_lock_checkout_timeout_yields_none(second_pg_store):
+    """An exhausted pool makes a lock attempt with `timeout` give up quickly (None), not raise."""
+    pool = second_pg_store._pool
+    held = [pool.getconn() for _ in range(pool.max_size)]
+    try:
+        t0 = time.monotonic()
+        with second_pg_store.try_sync_lock(P, timeout=0.2) as lock:
+            assert lock is None
+        assert time.monotonic() - t0 < 2.0
+    finally:
+        for c in held:
+            pool.putconn(c)
+    with second_pg_store.try_sync_lock(P, timeout=0.2) as lock:
         assert lock is not None
 
 

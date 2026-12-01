@@ -5,6 +5,7 @@ FakeAcc-based client + InMemoryStore + TestClient; never live ACC. The Postgres 
 """
 from __future__ import annotations
 
+import contextlib
 import io
 import re
 import threading
@@ -1012,6 +1013,76 @@ def test_full_due_is_per_project(clock):
     assert sch.full_due("A") is False and sch.full_due("B") is True
     sch.tick()
     assert rts["A"].sync.started == ["incremental"] and rts["B"].sync.started == ["full"]
+
+
+class SlowLockStore(InMemoryStore):
+    """Project A's sync-lock checkout blocks until its timeout (exhausted pool), then gives up."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.lock_timeouts: list = []
+
+    def try_sync_lock(self, project_id, *, timeout=None):
+        if project_id == "A":
+            self.lock_timeouts.append(timeout)
+            time.sleep(timeout if timeout is not None else 10)
+            return contextlib.nullcontext(None)
+        return super().try_sync_lock(project_id, timeout=timeout)
+
+
+def test_lock_checkout_timeout_does_not_delay_other_projects(clock, monkeypatch):
+    monkeypatch.setattr(app_mod, "SYNC_LOCK_CHECKOUT_TIMEOUT", 0.3)
+    store = SlowLockStore(now=clock)
+    coord_a = RefreshCoordinator(store, FakeAcc(types=fx.RFI_TYPES, now=clock), "A", now=clock)
+    rts = {"A": ProjectRuntime({"id": "A"}, None, None, coord_a),
+           "B": ProjectRuntime({"id": "B"}, None, None, FakeSync())}
+    sch = Scheduler(lambda: list(rts.values()), store, every=600, full_every=86400, now=clock)
+    t0 = time.monotonic()
+    out = sch.tick()
+    assert time.monotonic() - t0 < 2.0  # gave up on A after the short checkout timeout
+    assert out["A"] != "started" and out["B"] == "started"
+    assert store.lock_timeouts == [0.3]
+    assert coord_a.is_running() is False
+
+
+def test_scheduler_loop_survives_unexpected_tick_errors(clock):
+    broken = SimpleNamespace(project={}, sync=FakeSync())  # no "id": tick itself blows up
+    waits: list[float] = []
+
+    def wait(timeout):
+        waits.append(timeout)
+        return len(waits) > 3
+
+    sch = Scheduler(lambda: [broken], InMemoryStore(now=clock), every=600, full_every=86400,
+                    now=clock, wait=wait)
+    sch.run()  # must not raise
+    assert len(waits) == 4  # kept ticking
+
+
+def test_sync_slots_bound_user_refreshes(clock):
+    """With every sync slot taken, an on-open refresh starts nothing and answers from the
+    stored state (done, cached view); once a slot frees it syncs again."""
+    env = make(clock)
+    full_sync(env, clock)
+    slots = env.app.state.sync_slots
+    for _ in range(app_mod.MAX_CONCURRENT_SYNCS):
+        assert slots.acquire(blocking=False)
+    try:
+        t0 = time.monotonic()
+        r = env.http.post("/api/views/refresh", headers=AUTH)
+        assert time.monotonic() - t0 < 5.0
+        assert r.status_code == 200 and r.json()["done"] is True
+        assert env.coord.last_job is None and all_searches(env.acc) == []
+        assert env.http.post("/api/sync", headers=AUTH).json() == {"started": False}
+    finally:
+        for _ in range(app_mod.MAX_CONCURRENT_SYNCS):
+            slots.release()
+    r = env.http.post("/api/views/refresh", headers=AUTH)
+    assert r.status_code == 200 and env.coord.last_job is not None
+    env.coord.last_job.done.wait(5)
+    assert len(window_passes(env.acc)) == 1
+    assert slots.acquire(blocking=False)  # the finished job gave its slot back
+    slots.release()
 
 
 def test_access_log_redacts_oauth_query_values():

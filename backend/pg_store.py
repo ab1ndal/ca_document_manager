@@ -14,7 +14,7 @@ from typing import Any, Callable, Iterable
 
 import psycopg
 from psycopg.types.json import Jsonb
-from psycopg_pool import ConnectionPool
+from psycopg_pool import ConnectionPool, PoolTimeout
 
 from backend.errors import AccAuthExpired, Conflict
 from backend.rfi_columns import extract_columns
@@ -1039,9 +1039,16 @@ class PostgresStore:
     # ------------------------------------------------------------ locks
 
     @contextmanager
-    def try_sync_lock(self, project_id):
+    def try_sync_lock(self, project_id, *, timeout: float | None = None):
         key = _lock_key(project_id)
-        conn = self._pool.getconn()  # dedicated to this lock until released
+        if timeout is None:
+            conn = self._pool.getconn()  # dedicated to this lock until released
+        else:
+            try:
+                conn = self._pool.getconn(timeout=timeout)
+            except PoolTimeout:  # pool exhausted: "cannot start now", never a long stall
+                yield None
+                return
         try:
             conn.autocommit = True  # session lock, no idle-in-transaction while held
             (got,) = conn.execute("SELECT pg_try_advisory_lock(%s, %s)",

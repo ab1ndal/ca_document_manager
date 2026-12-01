@@ -84,6 +84,10 @@ DEFAULT_FULL_SYNC_EVERY = 86400
 FULL_SYNC_TZ = ZoneInfo("America/Los_Angeles")
 DEFAULT_FULL_SYNC_HOURS = (1, 5)  # [start, end) local hour
 RECONNECT_SYNC_ATTEMPTS = 30
+# Wait at most this long for the sync lock's own pooled connection: a full sync pool means
+# "cannot start now" (skip), never a long stall of the scheduler tick or a refresh.
+SYNC_LOCK_CHECKOUT_TIMEOUT = 1.0
+MAX_CONCURRENT_SYNCS = 2
 RECONNECT_SYNC_DELAY = 2.0
 
 _DB_ERRORS = (ServiceUnavailable, psycopg.OperationalError, psycopg_pool.PoolTimeout)
@@ -134,8 +138,12 @@ class RefreshCoordinator:
                  sleep: Callable[[float], None] = time.sleep,
                  monotonic: Callable[[], float] = time.monotonic,
                  debounce_seconds: float = REFRESH_DEBOUNCE_SECONDS,
-                 poll_seconds: float = REFRESH_POLL_SECONDS):
+                 poll_seconds: float = REFRESH_POLL_SECONDS,
+                 slots: threading.Semaphore | None = None):
         self.store = store
+        # Process-wide sync slots shared by every project's coordinator (None: unbounded). A
+        # start - scheduled or user-triggered - that finds no free slot is skipped.
+        self.slots = slots
         self.client = client
         self.pid = project_id
         self.now = now or _utcnow
@@ -162,12 +170,22 @@ class RefreshCoordinator:
     # ------------------------------------------------------------ running syncs
 
     def _launch(self, mode: str, allow_full_fallback: bool) -> SyncJob | None:
-        """Caller holds `_mu`. Takes the sync lock here and hands it to a daemon thread, which
-        releases it in `finally`. None when another process holds the lock."""
-        cm = self.store.try_sync_lock(self.pid)
-        lock = cm.__enter__()
+        """Caller holds `_mu`. Takes a sync slot and the sync lock here and hands them to a
+        daemon thread, which releases them in `finally`. None when no slot is free, another
+        process holds the lock, or the lock's connection is not available within
+        `SYNC_LOCK_CHECKOUT_TIMEOUT`."""
+        if self.slots is not None and not self.slots.acquire(blocking=False):
+            logger.info("sync %s %s not started: all sync slots busy", self.pid, mode)
+            return None
+        try:
+            cm = self.store.try_sync_lock(self.pid, timeout=SYNC_LOCK_CHECKOUT_TIMEOUT)
+            lock = cm.__enter__()
+        except BaseException:
+            self._release_slot()
+            raise
         if lock is None:
             cm.__exit__(None, None, None)
+            self._release_slot()
             return None
         job = SyncJob(mode)
 
@@ -185,6 +203,7 @@ class RefreshCoordinator:
                     cm.__exit__(None, None, None)
                 except Exception:  # noqa: BLE001
                     logger.exception("sync lock release failed")
+                self._release_slot()
                 with self._mu:
                     if self._job is job:
                         self._job = None
@@ -194,6 +213,10 @@ class RefreshCoordinator:
         self._job = self.last_job = job
         job.thread.start()
         return job
+
+    def _release_slot(self) -> None:
+        if self.slots is not None:
+            self.slots.release()
 
     def start(self, mode: str, *, allow_full_fallback: bool = True) -> SyncJob | None:
         """Start a sync in the background. None when one is already running (here or in
@@ -342,7 +365,6 @@ class RedactOAuthQuery(logging.Filter):
         return True
 
 
-MAX_CONCURRENT_SYNCS = 2
 BACKOFF_MAX_TICKS = 8
 
 
@@ -364,8 +386,11 @@ class Scheduler:
     waited for, so one slow or failing project never delays another's start.
 
     Per tick and project: `"running"` (its coordinator already has a job - scheduled or a user
-    refresh - or another process holds its sync lock), `"backoff"`, `"capped"` (already
-    `max_concurrent` projects running), `"started"`, or `"error"` (could not start).
+    refresh) or it could not start now (`start` returned None: another process holds its sync
+    lock, no free sync slot, or the lock's connection was not free within
+    `SYNC_LOCK_CHECKOUT_TIMEOUT` - so a tick never waits long on one project), `"backoff"`,
+    `"capped"` (already `max_concurrent` projects running), `"started"`, or `"error"` (could
+    not start). `run()` survives any exception from a tick.
 
     Back-off: the consecutive-failure count comes from the result of the last job this
     scheduler started for the project (status `"error"`, or a start that raised, is a
@@ -466,8 +491,8 @@ class Scheduler:
                     continue
                 mode = "full" if self.full_due(pid) else "incremental"
                 job = rt.sync.start(mode)
-                if job is None:  # another process holds the project's sync lock
-                    logger.info("scheduled %s sync for %s skipped: already running", mode, pid)
+                if job is None:  # lock held elsewhere / no free slot / lock checkout timed out
+                    logger.info("scheduled %s sync for %s not started now", mode, pid)
                     out[pid] = "running"
                     continue
                 ps.job, ps.last_start = job, self._ticks
@@ -482,7 +507,10 @@ class Scheduler:
 
     def run(self) -> None:
         while not self._wait(self.every):
-            self.tick()
+            try:
+                self.tick()
+            except Exception:  # noqa: BLE001 - the loop never exits on its own
+                logger.exception("scheduled sync tick crashed")
 
     def start(self) -> None:
         self.thread = threading.Thread(target=self.run, daemon=True, name="sync-scheduler")
@@ -632,8 +660,12 @@ def _wire(app: FastAPI, store, sync_store, client, now) -> None:
     app.state.client = (client if client is not None
                         else AccClient(settings, sync_store, pid, pid))
     app.state.views = ViewService(store, pid, now=now)
+    # one set of sync slots per app: scheduled and user-triggered syncs together never exceed
+    # MAX_CONCURRENT_SYNCS, which is what the sync pool is sized for
+    app.state.sync_slots = threading.BoundedSemaphore(MAX_CONCURRENT_SYNCS)
     app.state.sync = RefreshCoordinator(sync_store, app.state.client, pid,
-                                        now=now or getattr(sync_store, "now", None))
+                                        now=now or getattr(sync_store, "now", None),
+                                        slots=app.state.sync_slots)
 
 
 def create_app(settings: Settings | None = None, store=None, client=None, validator=None, *,

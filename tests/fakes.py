@@ -741,7 +741,7 @@ class InMemoryStore:
     # ------------------------------------------------------------ locks
 
     @contextmanager
-    def try_sync_lock(self, project_id):
+    def try_sync_lock(self, project_id, *, timeout=None):
         with self._lock:
             mutex = self._sync_locks.setdefault(project_id, threading.Lock())
         if not mutex.acquire(blocking=False):

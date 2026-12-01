@@ -325,7 +325,11 @@ class Store(Protocol):
         ...
 
     # locks
-    def try_sync_lock(self, project_id: str) -> ContextManager[SyncLock | None]: ...
+    def try_sync_lock(self, project_id: str, *, timeout: float | None = None
+                      ) -> ContextManager[SyncLock | None]:
+        """The project's sync lock, or None when another session holds it. `timeout` bounds
+        the wait for the lock's own connection (None: the pool default); giving up -> None."""
+        ...
 
     # projects, members, audit (`by` = the acting user's upn; unknown project -> KeyError)
     def create_project(self, project_id: str, name: str, connector: str, by: str) -> dict:

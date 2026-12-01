@@ -27,8 +27,9 @@ class ProjectRuntime:
 
 class ProjectRegistry:
     def __init__(self, settings, store, sync_store, *, now: Callable | None = None,
-                 client_factory: Callable | None = None):
+                 client_factory: Callable | None = None, sync_slots=None):
         self.settings = settings
+        self.sync_slots = sync_slots  # shared by every coordinator (cap on concurrent syncs)
         self.store = store
         self.sync_store = sync_store
         self.now = now
@@ -61,7 +62,8 @@ class ProjectRegistry:
         sync = old.sync if old is not None else None
         if sync is None:
             sync = RefreshCoordinator(self.sync_store, client, pid,
-                                      now=self.now or getattr(self.sync_store, "now", None))
+                                      now=self.now or getattr(self.sync_store, "now", None),
+                                      slots=self.sync_slots)
         else:
             # Never two coordinators for one project. An idle one is repointed at the new
             # client; a running one keeps its old client; get() retries the swap later.
