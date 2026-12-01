@@ -46,18 +46,20 @@ const TextCell = ({ value, valueFormatted, clamp, tooltip }) => {
   );
 };
 
+// Every file of the RFI as one zip (the server resolves the folder from the RFI id).
 const DownloadCell = (props) => {
-  const storageUrn = props.value; // this is virtualFolderUrn
+  const hasFolder = !!props.value; // virtualFolderUrn: only tells whether there is a folder
+  const rfiId = props.data?.id;
   const customIdentifier = props.data?.customIdentifier || "RFI";
   const { api, onToast, canDownload } = props.context || {};
   const [loading, setLoading] = useState(false);
 
-  if (!storageUrn || !canDownload) return <span>-</span>;
+  if (!hasFolder || !rfiId || !canDownload) return <span>-</span>;
 
   const handleDownload = async () => {
     try {
       setLoading(true);
-      saveBlob(await fetchRfiZip(api, { storageUrn, customIdentifier }), `${customIdentifier}.zip`);
+      saveBlob(await fetchRfiZip(api, { rfiId }), `${customIdentifier}.zip`);
     } catch (e) {
       onToast?.(downloadErrorText(e, customIdentifier), "error");
     } finally {
@@ -72,9 +74,9 @@ const DownloadCell = (props) => {
       size="sm"
       onClick={handleDownload}
       disabled={loading}
-      aria-label={`Download attachments for RFI ${customIdentifier}`}
+      aria-label={`Download all attachments of RFI ${customIdentifier} as a zip`}
     >
-      {loading ? "Preparing…" : "Download"}
+      {loading ? "Preparing…" : "Download all"}
     </Button>
   );
 };

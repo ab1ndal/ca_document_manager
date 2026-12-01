@@ -43,7 +43,7 @@ not a reliable source for the full RFI either.
    text, newest first, author name, date, status), official response / suggested answer when
    present, people, details (type, priority, discipline, category, impacts, reference, locations,
    custom fields), attachments (names + Download, `export` permission, via the existing
-   project-scoped `download-zip` allow-list), history (dates we store: created, received by NYA,
+   project-scoped `/rfis/{id}/attachments/*` routes), history (dates we store: created, received by NYA,
    answered, closed, last updated).
    The panel shows the row it was opened from at once and replaces it with the fetched detail
    (show, then refresh); fetch errors show inline with Retry and keep the row data visible.
@@ -82,6 +82,6 @@ not a reliable source for the full RFI either.
   persist entries (store + PG SQL change).
 - **Ball-in-court**: not computed; ACC exposes no ball-in-court field in what we store. "Assigned
   to" is shown under People.
-- **Download**: `download-zip` zips only the first file of the folder (existing behaviour); with
-  more than one attachment the panel says so next to the button.
+- **Download** (resolved 2026-12-01): every file as one zip plus a per-file download; see
+  `backend/attachments.py` and remaining-tasks item 9.
 - Draft responses are stored but not shown (they are unpublished text).

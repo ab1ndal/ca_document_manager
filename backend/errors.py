@@ -38,3 +38,13 @@ class Conflict(Exception):
 
 class ServiceUnavailable(Exception):
     """503 {"error": "db_unavailable"}."""
+
+
+class DownloadTooLarge(Exception):
+    """413 {"error": "too_large", "maxFiles": n, "maxMb": n}: an attachment download over the
+    file-count or byte limit."""
+
+    def __init__(self, max_files: int, max_bytes: int):
+        super().__init__("download too large")
+        self.max_files = max_files
+        self.max_bytes = max_bytes

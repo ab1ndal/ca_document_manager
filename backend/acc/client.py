@@ -14,7 +14,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from urllib.parse import quote, urlencode, urlsplit
 
 import requests
@@ -56,6 +56,7 @@ def safe_filename(name: str | None) -> str:
         return "download.bin"
     for c in '<>:"/\\|?*':
         name = name.replace(c, "_")
+    name = "".join("_" if ord(c) < 0x20 or c == "\x7f" else c for c in name)  # no control chars
     return name.strip()[:180] or "download.bin"
 
 
@@ -141,7 +142,7 @@ class AccClient:
         return f"{BASE_URL}/{path.lstrip('/')}"
 
     def _send(self, method: str, url: str, *, headers: dict | None = None, params=None,
-              json=None, use_semaphore: bool = True):
+              json=None, use_semaphore: bool = True, stream: bool = False):
         """One HTTP attempt loop with retries. Returns the last response; raises AccError when
         every attempt failed without a response. The permit covers one send only."""
         last_exc: Exception | None = None
@@ -151,16 +152,18 @@ class AccClient:
                 if use_semaphore:
                     with ACC_SEMAPHORE:
                         resp = self.http.request(method, url, headers=headers, params=params,
-                                                 json=json, timeout=TIMEOUT)
+                                                 json=json, timeout=TIMEOUT, stream=stream)
                 else:
                     resp = self.http.request(method, url, headers=headers, params=params,
-                                             json=json, timeout=TIMEOUT)
+                                             json=json, timeout=TIMEOUT, stream=stream)
             except _TRANSIENT_EXC as e:
                 last_exc = e
             if resp is not None and resp.status_code not in RETRY_STATUSES:
                 return resp
             if attempt == MAX_ATTEMPTS - 1:
                 break
+            if stream and resp is not None:
+                resp.close()  # a streamed body is not read; free its connection before retrying
             delay = _backoff(attempt, resp.headers if resp is not None else None)
             # Never log the raw URL or exception text: a pre-signed URL is a credential.
             logger.warning("ACC %s %s: %s; retry in %.1fs", method, redact_url(url),
@@ -280,18 +283,49 @@ class AccClient:
         pid = self._platform_id()
         return pid if pid.startswith("b.") else f"b.{pid}"
 
-    def folder_contents(self, folder_urn: str) -> list[dict]:
-        """Items of an RFI attachment folder (Data Management API; the project id needs the
-        "b." prefix there). Follows `links.next` by page number, up to FOLDER_MAX_PAGES."""
+    def _folder_pages(self, folder_urn: str):
+        """Pages of a Data Management folder listing (the project id needs the "b." prefix
+        there). Follows `links.next` by page number, up to FOLDER_MAX_PAGES."""
         path = f"data/v1/projects/{_q(self._dm_project_id())}/folders/{_q(folder_urn)}/contents"
-        items: list[dict] = []
         for page_no in range(FOLDER_MAX_PAGES):
             page = self.request("GET", path, params={"page[number]": page_no} if page_no else None)
-            data = page.get("data") or []
-            items.extend(d for d in data if isinstance(d, dict))
-            if not data or not ((page.get("links") or {}).get("next") or {}).get("href"):
-                break
+            yield page
+            if not page.get("data") or not ((page.get("links") or {}).get("next") or {}).get("href"):
+                return
+
+    def folder_contents(self, folder_urn: str) -> list[dict]:
+        """Items of an RFI attachment folder, every page (see `_folder_pages`)."""
+        items: list[dict] = []
+        for page in self._folder_pages(folder_urn):
+            items.extend(d for d in page.get("data") or [] if isinstance(d, dict))
         return items
+
+    def folder_files(self, folder_urn: str) -> list[dict]:
+        """The files of an RFI attachment folder, every page, in listing order:
+        `{"name", "versionId", "size": int|None, "modifiedAt": str|None}`. Sub-folders (and
+        items without a tip version) are skipped: an RFI folder holds files only. Size comes
+        from the tip version in the page's `included` list when ACC sends it."""
+        files: list[dict] = []
+        for page in self._folder_pages(folder_urn):
+            versions = {v.get("id"): v for v in page.get("included") or []
+                        if isinstance(v, dict) and v.get("id")}
+            for item in page.get("data") or []:
+                if not isinstance(item, dict) or str(item.get("type") or "") == "folders":
+                    continue
+                version_id = (((item.get("relationships") or {}).get("tip") or {})
+                              .get("data") or {}).get("id")
+                if not version_id:
+                    continue
+                attrs = item.get("attributes") or {}
+                v_attrs = (versions.get(version_id) or {}).get("attributes") or {}
+                size = v_attrs.get("storageSize")
+                files.append({
+                    "name": str(attrs.get("displayName") or v_attrs.get("name") or "").strip(),
+                    "versionId": version_id,
+                    "size": int(size) if isinstance(size, (int, float)) and size >= 0 else None,
+                    "modifiedAt": attrs.get("lastModifiedTime") or v_attrs.get("lastModifiedTime"),
+                })
+        return files
 
     def location_nodes(self) -> list[dict]:
         """Every node of the default locations tree (paged by limit/offset)."""
@@ -435,18 +469,11 @@ class AccClient:
 
     # ------------------------------------------------------------ download
 
-    def download_first_file(self, folder_urn: str) -> tuple[bytes, str]:
+    def iter_version(self, version_id: str, chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
+        """The bytes of one file version, streamed in chunks (never the whole file in memory):
+        version -> storage urn -> signed S3 URL (ACC calls, semaphore) -> S3 GET (pre-signed,
+        unauthenticated, outside the semaphore). Closing the generator closes the response."""
         pid = _q(self._dm_project_id())  # Data Management needs the "b." prefixed id
-        contents = self.request("GET", f"data/v1/projects/{pid}/folders/{_q(folder_urn)}/contents")
-        items = contents.get("data") or []
-        if not items:
-            raise AccError(404, "folder has no contents")
-        first = items[0]
-        display_name = (first.get("attributes") or {}).get("displayName") or "download.bin"
-        version_id = (((first.get("relationships") or {}).get("tip") or {}).get("data") or {}).get("id")
-        if not version_id:
-            raise AccError(502, "no version tip found for folder item")
-
         version = self.request("GET", f"data/v1/projects/{pid}/versions/{_q(version_id)}")
         storage = (((version.get("data") or {}).get("relationships") or {}).get("storage") or {})
         storage_urn = (storage.get("data") or {}).get("id")
@@ -462,9 +489,21 @@ class AccClient:
         if not url:
             raise AccError(502, "signed url missing")
 
-        # Pre-signed S3 URL: unauthenticated, outside the ACC semaphore.
-        resp = self._send("GET", url, use_semaphore=False)
-        if not (200 <= resp.status_code < 300):
-            # S3 error bodies can echo the signature; keep them out of the exception.
-            raise AccError(resp.status_code, f"S3 download failed: GET {redact_url(url)}")
-        return resp.content, safe_filename(display_name)
+        # Never put the raw URL or exception text in errors: a pre-signed URL is a credential.
+        failed = f"S3 download failed: GET {redact_url(url)}"
+        try:
+            resp = self._send("GET", url, use_semaphore=False, stream=True)
+        except requests.RequestException as e:
+            raise AccError(NO_RESPONSE, f"{failed}: {type(e).__name__}") from None
+        try:
+            if not (200 <= resp.status_code < 300):
+                # S3 error bodies can echo the signature; keep them out of the exception.
+                raise AccError(resp.status_code, failed)
+            try:
+                for block in resp.iter_content(chunk_size):
+                    if block:
+                        yield block
+            except requests.RequestException as e:
+                raise AccError(NO_RESPONSE, f"{failed}: {type(e).__name__}") from None
+        finally:
+            resp.close()
