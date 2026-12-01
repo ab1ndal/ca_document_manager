@@ -25,15 +25,38 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
   one "Unlabelled option" text (was 3); net −31 lines, behaviour unchanged.
 - Desktop app retired (unused in v1 too): launchers and pywebview/pythonnet/pyinstaller gone.
 
-## Resume point (end of session 2, 2026-12-01)
-- Rule (user, 2026-12-01): pushes to `v2` ship only complete, switched-on features. Piece 3 stays on
-  `wip/pieces-3-4` until complete and UCSF runs on it. WIP suite 2026-12-01: 1338 passed (Postgres incl.), frontend 336.
-- `v2` = deployed release candidate. Piece 3/4 work parked on `wip/pieces-3-4` (pushed; Piece 3
-  Tasks 1–4, 7 (live), 8, 15, 16 and Piece 4 Tasks 3–4; Task 8 still needs a Postgres run).
-- Release waits for `calog.nyase.com` (user decision 2026-12-01). Waiting on IT: CNAME `calog` (request sent 2026-12-01; not in public/GoDaddy/office DNS yet) → then do the 4 app steps in
-  `docs/deploy/dns-request-calog.md`.
-- Check tonight's full sync (`/api/health` `lastFullSuccessAt`).
-- Then: user visual check → release → resume Pieces 3/4 → internal custom fields.
+## Resume point (end of session 2, 2026-12-01) — start here
+**State**
+- `v2` (`8387def`+) = deployed release candidate, live on Azure, healthy, syncing every 10 min.
+  API https://nya-cadocmgr-api.azurewebsites.net · app https://proud-sea-07346c510.6.azurestaticapps.net
+  (user signed in OK). UCSF is the only project, `conditions_mode = legacy`.
+- v1 (Render/Vercel) pinned on `v1-final` (`230b586`); `main` locked; tag protected.
+- `wip/pieces-3-4` (pushed, NOT deployed): Piece 3 Tasks 3, 4, 8, 16 on top of v2; full suite
+  green (1338 Postgres-incl., frontend 336). Rule: merge to `v2` only as a complete, switched-on
+  feature (no dormant pushes).
+- Release is waiting on IT for `calog.nyase.com` (CNAME request sent; not in DNS yet) and the
+  user's visual check.
+
+**Next session, in order**
+1. `nslookup calog.nyase.com 8.8.8.8` — if it resolves, do the 4 steps in
+   `docs/deploy/dns-request-calog.md` (attach to SWA, Entra redirect, FRONTEND_URL, check).
+2. Check `/api/health` `lastFullSuccessAt` moved past 2026-11-30 (nightly full sync 01–05 PT).
+3. Build the rest of Piece 3 on `wip/pieces-3-4` in parallel waves (plan
+   `docs/superpowers/plans/2026-12-01-condition-builder.md`): wave D (5, 6, 9), E (10, 11, 14),
+   F (12, 13, 17, 18, 19), then 20 live check, 21 seed + prove (buckets identical; backup first),
+   22 new projects start in conditions mode, 24 switch UCSF (no shadow wait). Then merge to `v2`
+   as one switched-on feature.
+4. Piece 4 (highlight rules) the same way; then internal custom fields (design talk first).
+5. User visual check → release → tag `v2.0.0` → retire Render/Vercel/Upstash + Render APS callback.
+
+**Housekeeping**
+- ~40 merged local branches (`cb/*`, `fc/*`, `hl/*`, `worktree-agent-*`, `plan/*`, `azure/*`,
+  `feat/*`) can be deleted. `cadm-wt/task4` worktree (`wt/task4`) is another session's — leave.
+- A leftover empty `.claude/worktrees/agent-a580…/frontend/.vite` folder is held open by a stray
+  `npx vite --port` process (PID 45840); git-ignored, harmless.
+- User's untracked prototype `backend/test_assignment.py` / `tests_assignment.py`: ask whether to
+  commit, ignore or leave.
+- Optional before release: health alert (email when `/api/health` fails or is stale).
 
 ## RELEASE v2 TO USERS — current focus (features after release)
 Release candidate = what is deployed now (`v2` = `d4d4f06`, health `+95c72da7ad3f` build). Piece 3/4
