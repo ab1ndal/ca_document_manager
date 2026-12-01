@@ -20,7 +20,7 @@ from datetime import datetime
 from typing import Literal
 
 from backend.acc.fields import BUILTIN_RFI_FIELDS, STATUS_OPTIONS, custom_key_allowed
-from backend.fields import _UUID, attr_values
+from backend.fields import _UUID, UNLABELLED_OPTION, attr_values
 from backend.store import fold_name
 
 ItemKind = Literal["rfi"]
@@ -28,7 +28,6 @@ NameSource = Literal["manual", "import", "sync", "builtin"]
 ValueKind = Literal["options", "text", "number", "date", "people", "location", "complex",
                     "unknown"]
 
-UNLABELLED_OPTION = "Unlabelled option"
 CATALOG_SOURCES = ("legacy", "catalog")
 _SOURCE_ENV = "FIELD_CATALOG_SOURCE"
 _CUSTOM_TYPE = "string"
