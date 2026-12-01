@@ -1,6 +1,9 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
 import {
   FILTER_THRESHOLD,
+  LINK_UNAVAILABLE_NOTICE,
+  afterRecheck,
+  startNotice,
   describeProject,
   filterEntries,
   markFreshSignIn,
@@ -37,6 +40,37 @@ describe("startProjectId", () => {
   it("is null (the picker's empty state) without projects", () => {
     expect(startProjectId([], { storedId: "a" })).toBeNull();
     expect(startProjectId(null)).toBeNull();
+  });
+});
+
+describe("startNotice", () => {
+  const projects = [P("a"), P("b")];
+
+  it("says a linked project is unavailable when the picker opens instead", () => {
+    expect(startNotice(projects, { urlId: "hidden", freshSignIn: true })).toBe(LINK_UNAVAILABLE_NOTICE);
+    expect(startNotice([], { urlId: "hidden" })).toBe(LINK_UNAVAILABLE_NOTICE);
+  });
+  it("never names the project", () => {
+    expect(LINK_UNAVAILABLE_NOTICE.message).toBe("That project isn't available to your account.");
+    expect(startNotice(projects, { urlId: "secret-id", freshSignIn: true }).message).not.toContain("secret-id");
+  });
+  it("is silent when the link opens, when there was no link, or when another project opens", () => {
+    expect(startNotice(projects, { urlId: "a", freshSignIn: true })).toBeNull();
+    expect(startNotice(projects, { freshSignIn: true })).toBeNull();
+    expect(startNotice(projects, { urlId: "hidden", storedId: "b" })).toBeNull();
+  });
+});
+
+describe("afterRecheck", () => {
+  const list = [P("a"), P("b")];
+
+  it("keeps the picker in place when no project is selected", () => {
+    expect(afterRecheck(list, null)).toEqual({ projectId: null, gone: false });
+    expect(afterRecheck([], null)).toEqual({ projectId: null, gone: false });
+  });
+  it("keeps a still-visible project and moves off a gone one", () => {
+    expect(afterRecheck(list, "b")).toEqual({ projectId: "b", gone: false });
+    expect(afterRecheck(list, "x")).toEqual({ projectId: "a", gone: true });
   });
 });
 

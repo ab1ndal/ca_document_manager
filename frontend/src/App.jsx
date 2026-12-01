@@ -10,7 +10,7 @@ import { Button } from "./components/ui/button";
 import { apiScopes } from "./lib/authConfig";
 import { AuthError, TimeoutError, createApi } from "./lib/api";
 import { clearAllCaches } from "./lib/viewCache";
-import { startProjectId, takeFreshSignIn } from "./lib/projectPicker";
+import { afterRecheck, startNotice, startProjectId, takeFreshSignIn } from "./lib/projectPicker";
 import {
   can,
   isProjectGoneError,
@@ -110,10 +110,10 @@ function Workspace({ api, onLogout }) {
         setMe(who);
         setProjects(list);
         // taken here, after the cancel check: StrictMode's first (cancelled) run must not eat it
-        const freshSignIn = takeFreshSignIn();
-        setProjectId(
-          startProjectId(list, { urlId: readLocation().projectId, storedId: readLastProject(), freshSignIn })
-        );
+        const start = { urlId: readLocation().projectId, storedId: readLastProject(), freshSignIn: takeFreshSignIn() };
+        setProjectId(startProjectId(list, start));
+        const linkNotice = startNotice(list, start);
+        if (linkNotice) setNotice(linkNotice);
       })
       .catch((err) => {
         if (!cancelled) setLoadError(err);
@@ -135,7 +135,8 @@ function Workspace({ api, onLogout }) {
         .then((res) => {
           const list = Array.isArray(res?.projects) ? res.projects : [];
           const current = projectIdRef.current;
-          const next = reconcileProject(list, current);
+          // on the picker (no project selected) the list refreshes but nothing moves
+          const next = afterRecheck(list, current);
           setProjects(list);
           if (next.gone) {
             setNotice(current === goneId ? PROJECT_GONE_NOTICE : null);

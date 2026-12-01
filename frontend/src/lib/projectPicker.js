@@ -5,7 +5,7 @@
 // flag in sessionStorage. The workspace takes it once the project list has loaded: the picker
 // opens instead of the last project, unless the URL names a project the user can see.
 
-import { pickProjectId } from "./projects.js";
+import { pickProjectId, reconcileProject } from "./projects.js";
 
 const FRESH_SIGN_IN_KEY = "cadm:freshSignIn";
 
@@ -39,6 +39,32 @@ export function startProjectId(projects, { urlId = null, storedId = null, freshS
   if (urlId && projects.some((p) => p.id === urlId)) return urlId;
   if (freshSignIn) return null;
   return pickProjectId(projects, null, storedId);
+}
+
+export const LINK_UNAVAILABLE_NOTICE = {
+  message: "That project isn't available to your account.",
+  kind: "warning",
+};
+
+/**
+ * The notice for the first screen: when the URL named a project the user can't see and the
+ * picker opens instead, say so (never naming the project or its id). Otherwise null.
+ */
+export function startNotice(projects, opts = {}) {
+  const { urlId = null } = opts;
+  if (!urlId) return null;
+  if (Array.isArray(projects) && projects.some((p) => p.id === urlId)) return null;
+  return startProjectId(projects, opts) === null ? LINK_UNAVAILABLE_NOTICE : null;
+}
+
+/**
+ * After a background re-read of the project list (a project route answered 404/403): keep
+ * `currentId` if still visible, else move to another project - but on the picker (no project
+ * selected) nothing moves; the user is choosing.
+ */
+export function afterRecheck(projects, currentId) {
+  if (!currentId) return { projectId: null, gone: false };
+  return reconcileProject(projects, currentId);
 }
 
 const ROLE_LABELS = { admin: "Admin", principal: "Principal", pm: "PM", staff: "Staff" };
