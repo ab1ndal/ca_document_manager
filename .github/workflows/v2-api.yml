@@ -66,6 +66,7 @@ jobs:
       - name: Package
         run: |
           mkdir -p dist
+          echo "$GITHUB_SHA" > backend/BUILD  # /api/health reports it as version "+<sha12>"
           zip -r -q dist/api.zip backend requirements.txt .python_packages \
             -x "*/__pycache__/*" "*.pyc" "*.pyo"
           unzip -l dist/api.zip | tail -n 1
@@ -107,18 +108,21 @@ jobs:
           type: zip
           clean: true  # wwwroot = exactly this package (no stale modules or old build output)
 
-      - name: Wait for /api/health
+      # Wait for the NEW build: the old container keeps answering /api/health while the new
+      # one starts, so a bare 200 is not enough - the version must carry this commit.
+      - name: Wait for /api/health on this build
         env:
           HEALTH_URL: https://${{ vars.AZURE_WEBAPP_NAME }}.azurewebsites.net/api/health
         run: |
-          for i in $(seq 1 30); do
+          want="+${GITHUB_SHA:0:12}"
+          for i in $(seq 1 45); do
             code=$(curl -s -o /tmp/health.json -w '%{http_code}' --max-time 20 "$HEALTH_URL" || true)
-            if [ "$code" = "200" ]; then
-              echo "healthy:"; cat /tmp/health.json; echo
+            if [ "$code" = "200" ] && grep -q -- "$want\"" /tmp/health.json; then
+              echo "healthy on this build:"; cat /tmp/health.json; echo
               exit 0
             fi
-            echo "attempt $i: HTTP $code; retrying in 20s"
-            sleep 20
+            echo "attempt $i: HTTP $code $(grep -o '"version":"[^"]*"' /tmp/health.json 2>/dev/null); retrying in 10s"
+            sleep 10
           done
-          echo "::error::API did not report healthy at $HEALTH_URL"
+          echo "::error::API did not report healthy on build $want at $HEALTH_URL"
           exit 1

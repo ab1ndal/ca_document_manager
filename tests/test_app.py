@@ -2525,3 +2525,19 @@ def test_rfi_attributes_db_down_builtins_only(env, monkeypatch):
     assert r.status_code == 200
     keys = [a["key"] for a in r.json()["attributes"]]
     assert "status" in keys and not any(UUID_RE.fullmatch(k) for k in keys)
+
+
+def test_app_version_carries_build_commit(tmp_path, monkeypatch):
+    """The deploy package stamps backend/BUILD with the commit; /api/health's `version` shows it
+    so the deploy workflow can wait for the NEW container, not the old one still serving."""
+    from backend.app import _app_version
+    monkeypatch.delenv("APP_VERSION", raising=False)
+    build = tmp_path / "BUILD"
+    assert _app_version(build) == "2.0.0-dev"  # no stamp (local runs)
+    build.write_text("019e028abcdef0123456789abcdef0123456789a\n")
+    assert _app_version(build) == "2.0.0-dev+019e028abcde"
+    build.write_text("not a sha <script>")
+    assert _app_version(build) == "2.0.0-dev"  # junk is ignored, never echoed
+    monkeypatch.setenv("APP_VERSION", "2.1.0")
+    build.write_text("019e028abcdef")
+    assert _app_version(build) == "2.1.0+019e028abcde"

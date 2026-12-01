@@ -213,3 +213,6 @@ __marimo__/
 
 # v2 config backups
 backups/
+
+# CI build stamp (deploy package only)
+backend/BUILD
