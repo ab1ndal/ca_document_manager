@@ -1109,8 +1109,10 @@ def test_staff_cannot_add_member(env):
         assert r.status_code == 403
         assert env.http.delete(f"{BASE}/members/pm%40nya.com", headers=headers).status_code == 403
         assert env.http.get(f"{BASE}/audit", headers=headers).status_code == 403
+        # the member list is for setup only (least privilege): manage_members
+        assert env.http.get(f"{BASE}/members", headers=headers).status_code == 403
     assert {m["email"] for m in env.store.list_members(P)} == {USER.upn, PM.upn}
-    r = env.http.get(f"{BASE}/members", headers=AUTH)  # who is on the project: view
+    r = env.http.get(f"{BASE}/members", headers=PM_AUTH)
     assert r.status_code == 200
     assert {m["email"]: m["role"] for m in r.json()["members"]} == {USER.upn: "staff",
                                                                     PM.upn: "pm"}

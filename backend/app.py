@@ -1172,7 +1172,8 @@ def _add_routes(app: FastAPI) -> None:
     # ------------------------------------------------------------ members / audit
 
     @app.get("/api/projects/{pid}/members")
-    def list_members(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
+    def list_members(request: Request,
+                     ctx: ProjectCtx = Depends(project_access("manage_members"))):
         return {"members": request.app.state.store.list_members(ctx.pid)}
 
     @app.post("/api/projects/{pid}/members")

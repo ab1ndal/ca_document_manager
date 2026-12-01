@@ -294,7 +294,7 @@ Reuses today's connection rows and data as they are: no row of RFI/decision/conf
 - `/callback`: project + upn from the state; `connect_with_code(code, by=upn)`; if the project has a platform project, `identify()` → `set_connection_user`; identity changed → that project's full sync; redirect `{FRONTEND_URL}/?project={pid}&page=setup&acc=connected|denied|error`. Refresh `invalid_grant` disconnects audit with `by="system"`.
 - `GET …/platform/hubs`, `GET …/platform/hubs/{hub_id}/projects` (`connect`) — ACC 403 **or an empty hub list** → 409 `{"error": "integration_required"}`.
 - `PUT …/platform-project` (`connect`) `{hubId, projectId, name, region}` → `set_platform_project`, then `identify()` (403 → 409 `integration_required`, settings kept), `set_connection_user`, registry invalidate; locked → 409 `platform_project_locked`.
-- `GET/POST …/members` (`view` / `manage_members`) `{email, role}`; `DELETE …/members/{email}` (`manage_members`); `GET …/audit` (`manage_members`).
+- `GET/POST …/members` (`manage_members`; GET was `view` until the final review - least privilege, only setup lists members) `{email, role}`; `DELETE …/members/{email}` (`manage_members`); `GET …/audit` (`manage_members`).
 
 - [ ] **Step 1: Write failing tests**: `test_admin_creates_project`, `test_non_admin_cannot_create_project`, `test_staff_cannot_add_member`, `test_pm_adds_member_audited`, `test_callback_connects_project_from_state_only` (A connected, B untouched, B's pending state still valid), `test_callback_audit_by_is_state_upn`, `test_platform_project_locked_after_rfis_or_sync_state`, `test_platform_project_change_clears_lookups_when_unlocked`, `test_hubs_integration_required_on_403_or_empty`, `test_connection_detail_hidden_from_staff`.
 - [ ] **Step 2: Run** — FAIL.
