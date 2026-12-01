@@ -11,7 +11,7 @@ answers change later work, not what's already committed.
    Original note: **Register UCSF on the real database** as project "19361 - UCSF HDH" (id = its existing ACC
    project id). Reversible (`unregister-existing`), changes no data rows, reuses the current ACC
    connection. Dry run first:
-   `poetry run python -m backend.projects_cli register-existing --name "19361 - UCSF HDH" --seed-people backups/seed-people.json --by abindal@nyase.com --dry-run`
+   `poetry run python -m backend.projects_cli register-existing --name "19361 - UCSF HDH" --seed-people backups/seed-people.json --by admin@example.com --dry-run`
    Until you say go, the app keeps running UCSF through the old single-connection fallback, and the
    "UCSF unchanged" snapshot comparisons wait.
 

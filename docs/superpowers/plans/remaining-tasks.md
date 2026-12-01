@@ -30,10 +30,11 @@ Next, per "Direction": piece 2 field catalog, piece 3 shared condition builder (
 date), piece 4 highlight rules, then Submittals / other connectors.
 
 Known limits of piece 1:
-- `ACC_SEMAPHORE` and the token refresh lock are process-wide, shared by all projects.
+- `ACC_SEMAPHORE` is process-wide, shared by all projects (the token refresh lock is per project).
 - `unregister-existing` stays available until another project has data.
 - UCSF's ACC project shows "Chosen (name not recorded)" until an Admin re-saves the same pick on the setup page (a same-pick save is allowed while locked).
-- The `sync.py` CLI runs without the platform-pick re-check; do not run it alongside the server.
+- ACC region is saved with the platform project but unused: the client always calls the US base URL
+  (`developer.api.autodesk.com`), so a non-US (e.g. EMEA) hub would not work yet.
 - A new project needs the owner's ACC admin to add our APS client id under Custom Integrations.
 
 ## Engineering
@@ -70,4 +71,4 @@ Known limits of piece 1:
     `backend/test_assignment.py`, `backend/tests_assignment.py`, `frontend/src.zip` (user's —
     ask before deleting); other session's `../cadm-wt/task4` worktree.
 18. Archived test project `zz-setup-test` (created during Task 11's manual check) lives in cadocmgr_dev;
-    there is no delete API, so remove it by hand in the DB if wanted.
+    there is no delete API, so remove it by hand in the DB at cutover.

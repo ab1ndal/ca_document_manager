@@ -4,16 +4,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-CA Document Manager is a web app for searching and exporting RFIs (Requests for Information) from Autodesk Construction Cloud (ACC). It uses the Autodesk Platform Services (APS) API with OAuth 2.0.
+CA Document Manager is a web app for reviewing and exporting RFIs (Requests for Information) from Autodesk Construction Cloud (ACC), for many projects. Users sign in with Microsoft Entra; each project's ACC connection uses Autodesk Platform Services (APS) OAuth 2.0. A background sync copies RFIs into Postgres and every view reads Postgres only.
 
 ## Development Commands
 
-### Backend (Python/Bottle)
+### Backend (Python/FastAPI)
 Run from the **repo root** (not the `backend/` folder):
 ```bash
-python -m backend.main
+poetry run python -m backend.main
 ```
-The server runs on port 8000 by default (configurable via `PORT` env var).
+The server (uvicorn) runs on port 8000 by default (configurable via `PORT` env var).
+
+Tests: `poetry run pytest` (in-memory fakes; the Postgres contract variants run only when `PG_TEST_DB` names a test database - never the dev/prod one).
 
 ### Frontend (React/Vite)
 ```bash
@@ -41,7 +43,7 @@ The frontend uses `VITE_API_BASE_URL` (defaults to `http://localhost:8000` if un
 Everything is per project (`/api/projects/<id>/...`); roles are per project plus the firm-level settings above. Admins create a project, connect ACC, pick the platform project and manage people on the setup page. A new project's ACC connection only works after the owner's ACC account admin adds our APS client id under Custom Integrations.
 
 Run from the repo root (all take the project id; `--project` is required unless noted):
-- `python -m backend.sync --project <id> --mode incremental|full [--every SECONDS]` — manual sync. It skips the server's platform-pick re-check; do not run it alongside the server.
+- `python -m backend.sync --project <id> --mode incremental|full [--every SECONDS]` — manual sync. Like the server it takes the project's sync lock and re-checks under it that the project is still syncable and its platform project is the one the client was built for (otherwise `skipped`, nothing written; `--every` then rebuilds the client).
 - `python -m backend.snapshot_cli take --project <id> --out backups/<file>.json` / `compare <a> <b>` (exit 1 if different) — per-view snapshot for before/after proofs; reads the DB only.
 - `python -m backend.projects_cli register-existing --name "<name>" [--seed-people <file>] [--by <upn>] [--dry-run]` / `unregister-existing` — registers the pre-projects project in place using `ACC_PROJECT_ID` (no data rewritten; exit 2 if refused).
 
@@ -49,42 +51,36 @@ Run from the repo root (all take the project id; `--project` is required unless 
 
 ### Backend (`backend/`)
 
-- **`main.py`** — Bottle HTTP server. Defines all API routes (`/api/login`, `/callback`, `/api/rfis`, `/api/config/*`, `/api/acc/*`). Handles CORS manually via an `after_request` hook. Calls `API` class methods and flattens ACC custom attributes using `fieldList.json` mappings before returning data.
-
-- **`api.py`** — `API` class orchestrates business logic. Delegates HTTP calls to `Client`, search logic to `search_rfis()`, and config persistence to `token_store`. When a date filter is provided, it runs two separate searches (by `createdAt` and `updatedAt`) and merges the results.
-
-- **`platforms/acc/client.py`** — `Client` dataclass wraps all Autodesk API calls. Handles OAuth 2.0 (authorize → callback → token exchange → refresh). All requests go through `_request_with_auto_refresh()` which retries once on 401 with a refreshed token. Tokens and session state are persisted in Redis via `token_store`.
-
-- **`platforms/acc/rfis.py`** — `search_rfis()` builds the ACC RFI search body, converts date filters from PT to UTC, and returns a list of RFI IDs. The main route then fetches full RFI detail for each ID individually.
-
-- **`token_store.py`** — Redis-backed store for OAuth tokens (`session:{id}` keys) and arbitrary config (`config:{key}` keys). Increment configs are stored under the key `config:increments`.
-
-- **`redis_client.py`** — Creates the shared `redis_client` singleton from `REDIS_URL`.
-
-- **`userInput/fieldList.json`** — Defines two things: (1) `groups` — the complete list of available RFI fields with metadata (key, label, type, category) used by the ConfigTab; (2) `custom_groups` — UUID-keyed custom ACC attributes with their option value mappings, used to flatten custom attributes into human-readable strings.
+- **`main.py`** — starts uvicorn with the `app.create_app` factory.
+- **`app.py`** — FastAPI app. Entra bearer auth on every `/api` route except `/api/health` and the OAuth `/api/acc/connect/start` + `/callback`. Per-project routes `/api/projects/{pid}/...` check access server-side via `project_access(action)` (unknown or archived-for-non-admin -> 404, not allowed -> 403). Also holds `RefreshCoordinator` (one per project: runs syncs under the project's sync lock on daemon threads, serves the on-open `views/refresh`) and `Scheduler` (interval incremental + off-hours full sync for every syncable project, capped concurrency, per-project back-off). Raw ACC/sync error text goes to Admins only (`public_error`). Every member, connection, project and platform-project change is audited.
+- **`projects.py`** — `ProjectRegistry`: lazily builds each project's runtime (ACC client for its platform project, `ViewService`, the one `RefreshCoordinator`) and rebuilds it when the project row changes.
+- **`access.py`** — pure role policy: Admin (firm, `FIRM_ADMINS`), Principal (firm, `FIRM_PRINCIPALS`; assigned or not), project PM / Staff -> allowed actions (`view`, `export`, `decide`, `edit_rules`, `manage_members`, `edit_settings`, `connect`, `manage_project`, `create_project`).
+- **`auth.py`** — Entra v2 access-token validation -> `User` (admin/principal by `preferred_username` or `upn`).
+- **`store.py`** — the `Store` protocol plus shared rules and validators; **`pg_store.py`** — its Postgres implementation (tests use `tests/fakes.py:InMemoryStore`, both checked by `tests/test_store_contract.py`). **`db.py`** — Entra-token connection pool and append-only versioned migrations (run at startup).
+- **`acc/client.py`** — `AccClient` for one project: OAuth code exchange, `identify()` (the account proven against the platform project), RFI search/detail/types/activities, locations, folders, hubs/projects, zip download; retries, a shared concurrency cap, one serialized token refresh per 401.
+- **`sync.py`** — `run_sync`: incremental (updatedAt window + candidate reconcile) or full sync into Postgres, fenced by the sync lock and the connection generation; plus people/location/attachment/activity lookups. Also the sync CLI.
+- **`views.py`** — `ViewService`: increment views (INC 1-6) built from the store only, with the shared Accept/Reject decisions; **`classify.py`** (increment classifier), **`flags.py`** (row flags from `userInput/flags.json`), **`fields.py`** (field list, custom-attribute flattening), **`lookups.py`** / **`activity.py`** (people and location names), **`rfi_columns.py`** (indexed columns of a stored RFI).
+- **`import_acc_export.py`** (learn custom-attribute labels from an ACC RFI export), **`inc3_log.py`** (INC 3 log export rows), **`projects_cli.py`**, **`snapshot_cli.py`** — see the CLIs above.
+- **`userInput/fieldList.json`** — `groups`: the selectable RFI fields (key, label, type, category); `custom_groups`: known custom-attribute ids -> labels. **`userInput/flags.json`** — row flag rules.
 
 ### Frontend (`frontend/src/`)
 
-- **`App.jsx`** — Top-level auth gate. Reads `session_id` from URL params (set after OAuth callback) into `localStorage`, then polls `/api/auth/status`. Shows `LoginPage` or `MainPage`.
-
-- **`pages/MainPage.jsx`** — Main layout. Manages search state, calls `POST /api/rfis` with active filters + enabled field keys, and passes results to `RFITable`. Loads increment configs on mount and switches active config when the increment filter changes. The `userMap` (ACC user ID → name) is hardcoded here.
-
-- **`components/RFITable.jsx`** — AG Grid table. Builds column definitions dynamically from the `fields` prop. Has special cell renderers: `DownloadCell` (for `virtualFolderUrn` fields — downloads a zip via `/api/acc/download-zip`) and `ResponsesCell` (for `array[object]` typed fields with expand/collapse).
-
-- **`components/ExportButton.jsx`** — Client-side Excel export using ExcelJS. Formats cells by field type (date, userId, boolean, array[object]) using the same `userMap`.
-
-- **`components/ConfigTab.jsx`** — Configuration UI for "Increments" (INC 1–6 + Custom Search). Each increment stores a `searchTerm` (boolean search query string) and an ordered list of fields. Saves to `/api/config/increments`. Fields can be reordered by drag-and-drop; `customIdentifier`, `title`, `question`, `createdAt`, `dueDate` are required and cannot be removed.
-
-- **`components/filters/FiltersPanel.jsx`** — Sidebar filters: increment selector (which drives config loading), free-text search, "Updated After" datetime (interpreted as PT), and assignee.
-
-- **`components/ui/`** — shadcn/ui component library (Button, Card, Input, Select, Checkbox, etc.).
+- **`App.jsx`** — MSAL (Entra) sign-in gate, then the workspace: loads `/api/me` and the visible projects, keeps the selected project in the URL (`?project=`) and localStorage, shows the OAuth result notice (`?acc=`), and renders `MainPage` or `ProjectSetupPage` (`?page=setup`, for `manage_members`).
+- **`lib/api.js`** — fetch wrapper (bearer token, timeouts, typed errors) with project-scoped paths; `VITE_API_BASE_URL`.
+- **`pages/MainPage.jsx`** — the project's increment views: shows cached/DB data first, then fires `views/refresh` ("show, then refresh"); `components/RFITable.jsx` (AG Grid; attachment zip download), `ReviewPanel.jsx` (shared Accept/Reject), `SyncStatus.jsx`, `ExportButton.jsx` (ExcelJS, incl. the INC 3 log export), `ConfigTab.jsx` (per-increment search term + fields), `filters/FiltersPanel.jsx`.
+- **`components/ProjectSwitcher.jsx`** — header project picker, "Project setup" and "New project" (Admins).
+- **`pages/ProjectSetupPage.jsx`** + **`components/setup/`** — project details, ACC connection (connect/disconnect), platform project pick, people (members and roles).
+- **`lib/setup.js`**, **`lib/syncStatus.js`** — words for server error codes; raw ids, codes and ACC text are never shown.
+- **`components/ui/`** — shadcn/ui components.
 
 ### Key Concepts
 
-**Increments**: Project phases (INC 1–6 + "Custom Search"), each with its own saved configuration (search term + visible/ordered fields). Switching increments in `FiltersPanel` auto-populates the search text and table columns.
+**Projects and roles**: everything is per project; project roles (PM, Staff) are stored per project, firm roles (Admin, Principal) come from settings. Only Admins create projects, connect ACC and pick the platform project.
 
-**Session flow**: Backend uses `X-Session-Id` header (value `"global"` by default). Frontend stores session ID in `localStorage` after the OAuth redirect and sends it with every API request.
+**Connection and syncability**: a project's ACC connection is its tokens plus the identified ACC account (proven against the chosen platform project). A project is syncable only when it is setup/active, has a platform project, and a connected, identified account. Identities are published with a compare-and-set (pick and connection generation unchanged while verifying); a reconnect is verified with the new token before anything is stored. The platform project is locked once synced data exists.
 
-**Custom attributes**: ACC stores custom RFI fields with UUID keys. `fieldList.json:custom_groups` maps these UUIDs to human-readable option labels. `flatten_custom_attributes()` in `main.py` applies this mapping before returning RFI data.
+**Increments**: project phases (INC 1-6); each view classifies the project's RFIs into included / needs review / rejected, with shared Accept/Reject decisions applied first.
 
-**Field types**: Fields have a `type` property (`string`, `datetime`, `date`, `userId`, `int`, `boolean`, `array[object]`) used by both `RFITable` and `ExportButton` to format values consistently.
+**Custom attributes**: ACC stores custom RFI fields with UUID keys; labels come from `fieldList.json:custom_groups` and from imported ACC exports (learned per project).
+
+**Field types**: fields have a `type` (`string`, `datetime`, `date`, `userId`, `int`, `boolean`, `array[object]`) used by the table and the export to format values consistently.

@@ -140,8 +140,9 @@ class SyncJob:
 
 
 class RefreshCoordinator:
-    """One per process. Runs syncs under the store's sync lock on daemon threads, lets callers
-    join a running one, and serves the near-real-time `/api/views/refresh`."""
+    """One per project (kept by the registry across client rebuilds). Runs that project's syncs
+    under its sync lock on daemon threads, lets callers join a running one, and serves the
+    near-real-time `POST /api/projects/{pid}/views/refresh`."""
 
     def __init__(self, store, client, project_id: str, *,
                  now: Callable[[], datetime] | None = None,
