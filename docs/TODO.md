@@ -5,7 +5,10 @@ Detail and history: `docs/superpowers/plans/remaining-tasks.md`. Branch: `v2` (v
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
-## Current status (2026-12-01, session 2)
+## Current status (2026-12-01, session 3)
+- Piece 3 merged to `v2` (dark for legacy projects); see resume point.
+
+## Status (2026-12-01, session 2)
 - **v2 is live on Azure**: API https://nya-cadocmgr-api.azurewebsites.net (health OK, DB OK),
   frontend https://proud-sea-07346c510.6.azurestaticapps.net. Every push to `v2` deploys.
 - UCSF ACC token encrypted at rest (`tokens_cli reseal`: 1 resealed, 0 unreadable).
@@ -25,29 +28,37 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
   one "Unlabelled option" text (was 3); net −31 lines, behaviour unchanged.
 - Desktop app retired (unused in v1 too): launchers and pywebview/pythonnet/pyinstaller gone.
 
-## Resume point (end of session 2, 2026-12-01) — start here
+## Resume point (end of session 3, 2026-12-01) — start here
 **State**
-- `v2` (`8387def`+) = deployed release candidate, live on Azure, healthy, syncing every 10 min.
-  API https://nya-cadocmgr-api.azurewebsites.net · app https://proud-sea-07346c510.6.azurestaticapps.net
-  (user signed in OK). UCSF is the only project, `conditions_mode = legacy`.
-- v1 (Render/Vercel) pinned on `v1-final` (`230b586`); `main` locked; tag protected.
-- `wip/pieces-3-4` (pushed, NOT deployed): Piece 3 Tasks 3, 4, 8, 16 on top of v2; full suite
-  green (1338 Postgres-incl., frontend 336). Rule: merge to `v2` only as a complete, switched-on
-  feature (no dormant pushes).
-- Release is waiting on IT for `calog.nyase.com` (CNAME request sent; not in DNS yet) and the
-  user's visual check.
+- Users still only use `v1-final` (v1 just pulled ACC RFIs; staff re-keyed them into the CA log
+  spreadsheet). v2 is new work: no check-ins needed between waves.
+- **Piece 3 (condition builder) code-complete and merged to `v2`** (user OK: "merge if ready").
+  Tasks 1–19 built + per-task reviewed + whole-branch review + one fix wave. Gates: Postgres-incl.
+  1516 passed, vitest 404, lint, build. **Dark for UCSF**: `conditions_mode = legacy`, new UI only
+  when `GET /views` says `conditions`; legacy page-open/sync do no extra full RFI reads.
+- `feat/login-picker` (in progress): NYA sign-in redesign + "Choose a project" after every
+  sign-in (deep links `?project=` still go direct; user chose "every sign-in").
+- DNS: office DNS has `calog` → SWA; **public GoDaddy does not** (`nslookup calog.nyase.com
+  ns27.domaincontrol.com` = NXDOMAIN; zone serial 2026110900). IT added it in a cPanel zone,
+  which is not authoritative — must be added + saved in GoDaddy DNS.
+- Full sync not re-run since 2026-11-30 18:10 UTC (24 h elapsed after the 01–05 PT window);
+  next one 2026-12-02 ~09:00 UTC.
+- SDD ledger with every ruling: `../cadm-wt/wip/.superpowers/sdd/2026-12-01-condition-builder/progress.md`.
 
-**Next session, in order**
-1. `nslookup calog.nyase.com 8.8.8.8` — if it resolves, do the 4 steps in
-   `docs/deploy/dns-request-calog.md` (attach to SWA, Entra redirect, FRONTEND_URL, check).
-2. Check `/api/health` `lastFullSuccessAt` moved past 2026-11-30 (nightly full sync 01–05 PT).
-3. Build the rest of Piece 3 on `wip/pieces-3-4` in parallel waves (plan
-   `docs/superpowers/plans/2026-12-01-condition-builder.md`): wave D (5, 6, 9), E (10, 11, 14),
-   F (12, 13, 17, 18, 19), then 20 live check, 21 seed + prove (buckets identical; backup first),
-   22 new projects start in conditions mode, 24 switch UCSF (no shadow wait). Then merge to `v2`
-   as one switched-on feature.
-4. Piece 4 (highlight rules) the same way; then internal custom fields (design talk first).
-5. User visual check → release → tag `v2.0.0` → retire Render/Vercel/Upstash + Render APS callback.
+**Next, in order**
+1. GoDaddy record live → 4 steps in `docs/deploy/dns-request-calog.md`.
+2. Ship `feat/login-picker` after review + user look.
+3. **(you)** Task 20: browser check of the new UI (needs a project in `conditions` mode — use a
+   test project, or do it right after step 4).
+4. Task 21 (user present): DB backup → `conditions_cli migrate-legacy --project <ucsf>` (while
+   no one is deciding) → wait for a sync → `snapshot_cli prove --axis conditions` must exit 0
+   (read every `note:` line) → `conditions_cli received-check` DB **and** `--live` = 0.
+   Then Task 22 (new projects start in conditions mode) and Task 24 `conditions_cli mode
+   --project <ucsf> conditions --confirm`.
+5. "Always syncing" report: server shows ~1.3 s incrementals every 10 min, never stuck; ask user
+   which status text they see (Checking ACC… / still running / Sync running…).
+6. Piece 4 (highlight rules); then internal custom fields (design talk first).
+7. User visual check → release → tag `v2.0.0` → retire Render/Vercel/Upstash + Render APS callback.
 
 **Housekeeping**
 - ~40 merged local branches (`cb/*`, `fc/*`, `hl/*`, `worktree-agent-*`, `plan/*`, `azure/*`,
