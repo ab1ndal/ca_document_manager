@@ -1,6 +1,8 @@
 # CA Document Manager v2 — remaining tasks (as of 2026-11-30)
 
-Branch: `feat/v2-sync`. v1 stays live on Render/Vercel (pinned to `v1-legacy`); v2 goes to Azure.
+Branch: `v2` (created 2026-12-01 from `feat/v2-sync`). v1 is frozen on `main` (tag `v1-final` = 230b586) and
+stays live on Render/Vercel; no further v1 work and no merges into `main`. Azure deploys from `v2`;
+releases are tagged `v2.x.y`.
 
 ## Waiting on the user
 1. ~~ACC RFI export file~~ — done 2026-11-30: summary report imported (14 attribute names,
@@ -84,8 +86,9 @@ Known limits of piece 1:
 15. Azure hosting for API + frontend (same region as `nya-codesearch-cus`), Entra redirect URIs,
     single DB `cadocmgr` (renamed from `cadocmgr_dev` on 2026-12-01; no separate dev DB), `/api/health` alert on `stale=true`, re-measure view latency in-region
     (laptop: ~0.9 s; expect tens of ms).
-16. Side-by-side run v1 vs v2; confirm Render/Vercel pinned to `v1-legacy` **before** merging
-    to `main`; retire Render/Vercel/Upstash only after users accept v2.
+16. Side-by-side run v1 vs v2 (v1 on `main`, v2 on Azure from `v2`); check whether v1 and v2 share
+    UCSF's ACC token chain (refresh tokens rotate — only one app may refresh it; stop v1's ACC
+    sync at cutover if shared); retire Render/Vercel/Upstash only after users accept v2.
 
 ## Housekeeping
 17. Delete leftover folder `../cadm-wt/uiux` (locked file); temp preview files
