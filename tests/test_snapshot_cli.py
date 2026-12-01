@@ -88,5 +88,6 @@ def test_take_reads_the_given_project(memory_store, tmp_path, monkeypatch, capsy
     assert snapshot_cli.main(["take", "--project", P, "--out", str(out)]) == 0
     snap = json.loads(out.read_text(encoding="utf-8"))
     assert snap["INC 3"]["counts"] == {"items": 2, "review": 2, "rejected": 0}
-    assert snapshot_cli.main(["take", "--project", "other-1", "--out", str(out)]) == 0
-    assert json.loads(out.read_text(encoding="utf-8"))["INC 3"]["counts"]["items"] == 0
+    out.unlink()
+    assert snapshot_cli.main(["take", "--project", "other-1", "--out", str(out)]) == 2
+    assert "not found" in capsys.readouterr().err and not out.exists()  # unknown project

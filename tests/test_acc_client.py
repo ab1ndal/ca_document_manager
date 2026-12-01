@@ -18,7 +18,7 @@ PID = "proj-1"
 def make_settings() -> Settings:
     return Settings(
         app_env="dev", bind_host="127.0.0.1", aps_client_id="cid", aps_client_secret="secret",
-        aps_redirect_uri="http://localhost:8000/callback", project_id=PID,
+        aps_redirect_uri="http://localhost:8000/callback",
         frontend_origins=("http://localhost:5173",), pg_host="h", pg_db="d", pg_user="u",
         entra_tenant_id=None, entra_api_audience=None, auth_mode="dev",
     )

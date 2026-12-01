@@ -88,7 +88,7 @@ def test_settings_loads_full_env(env):
     assert s.bind_host == "0.0.0.0"
     assert s.auth_mode == "entra"
     assert s.frontend_origins == ("https://app.example.com", "https://alt.example.com")
-    assert s.project_id == "proj-1"
+    assert not hasattr(s, "project_id")  # ACC_PROJECT_ID: only the register-existing CLI
     with pytest.raises(Exception):
         s.app_env = "dev"  # frozen
 
@@ -103,9 +103,9 @@ def test_settings_parse_firm_lists(env):
     assert s.firm_admins == frozenset() and s.firm_principals == frozenset()
 
 
-def test_settings_project_id_optional(env):
+def test_settings_do_not_need_acc_project_id(env):
     env(**{**BASE_ENV, "ACC_PROJECT_ID": None})
-    assert Settings.from_env().project_id is None
+    assert not hasattr(Settings.from_env(), "project_id")
 
 
 def test_settings_missing_env(env):
@@ -122,7 +122,6 @@ def test_settings_sync_cli_without_entra(env):
         Settings.from_env()
     s = Settings.from_env(require_entra=False)
     assert s.entra_tenant_id is None and s.entra_api_audience is None
-    assert s.project_id == "proj-1"
 
 
 def test_dev_auth_refused_outside_loopback_dev(env):

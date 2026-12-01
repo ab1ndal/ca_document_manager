@@ -39,7 +39,6 @@ class Settings:
     aps_client_id: str
     aps_client_secret: str
     aps_redirect_uri: str
-    project_id: str | None
     frontend_origins: tuple[str, ...]
     pg_host: str
     pg_db: str
@@ -97,7 +96,6 @@ class Settings:
             aps_client_id=_get("APS_CLIENT_ID"),
             aps_client_secret=_get("APS_CLIENT_SECRET"),
             aps_redirect_uri=_get("APS_REDIRECT_URI"),
-            project_id=_get("ACC_PROJECT_ID"),
             frontend_origins=origins,
             pg_host=_get("PG_HOST") or DEFAULT_PG_HOST,
             pg_db=_get("PG_DB") or ("cadocmgr_dev" if app_env == "dev" else "cadocmgr"),

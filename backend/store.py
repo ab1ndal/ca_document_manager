@@ -390,36 +390,3 @@ class Store(Protocol):
         """Reverse `register_existing`: relabel the connection back to 'global' and delete the
         project row. Unknown project -> KeyError; members or another project -> ValueError."""
         ...
-
-
-# ---------------------------------------------------------------------- interim until Task 8
-
-class InterimConnectionStore:
-    """Single-project wiring until Task 8 (`ACC_PROJECT_ID`): before `register-existing` the
-    configured project's connection is still the legacy 'global' row. Connection calls for that
-    project use it until the project is registered; everything else passes through."""
-
-    _CONNECTION_CALLS = frozenset({"get_credentials", "replace_connection", "clear_connection",
-                                   "refresh_locked", "get_acc_identity", "set_connection_user",
-                                   "create_oauth_state"})
-
-    def __init__(self, store, project_id: str):
-        self._store = store
-        self._pid = project_id
-        self._registered = False
-
-    def connection_id(self, project_id):
-        if project_id != self._pid or self._registered:
-            return project_id
-        if self._store.get_project(project_id) is not None:
-            self._registered = True  # registration is one-way while the process runs
-            return project_id
-        return LEGACY_CONNECTION_ID
-
-    def __getattr__(self, name):
-        attr = getattr(self._store, name)
-        if name in self._CONNECTION_CALLS:
-            def call(project_id, *args, **kwargs):
-                return attr(self.connection_id(project_id), *args, **kwargs)
-            return call
-        return attr

@@ -17,6 +17,14 @@ logger = logging.getLogger(__name__)
 SYNCABLE_STATUSES = ("setup", "active")
 
 
+def is_syncable(project: dict, identity: dict | None) -> bool:
+    """Status setup/active, a platform project set, and a connected, identified account."""
+    return (project.get("status") in SYNCABLE_STATUSES
+            and bool((project.get("connector_settings") or {}).get("project_id"))
+            and bool(identity) and bool(identity.get("connected"))
+            and bool(identity.get("user_id")))
+
+
 @dataclass
 class ProjectRuntime:
     project: dict
@@ -79,11 +87,8 @@ class ProjectRegistry:
         for p in self.store.list_projects():
             try:
                 if p.get("status") not in SYNCABLE_STATUSES:
-                    continue
-                if not (p.get("connector_settings") or {}).get("project_id"):
-                    continue
-                ident = self.store.get_acc_identity(p["id"])
-                if not ident or not ident.get("connected") or not ident.get("user_id"):
+                    continue  # skip the identity read for archived projects
+                if not is_syncable(p, self.store.get_acc_identity(p["id"])):
                     continue
                 out.append(self.get(p["id"]))
             except NotFound:

@@ -702,18 +702,17 @@ def _build(project_id: str):
     from backend.acc.client import AccClient
     from backend.pg_store import PostgresStore
     from backend.settings import Settings
-    from backend.store import InterimConnectionStore
 
     settings = Settings.from_env(require_entra=False)
     pool = db.make_pool(settings, max_size=2)
     pool.open()
     try:
         db.migrate(pool)
-        # interim until Task 8: before `register-existing` the project id is the ACC project id
-        # and its connection is the legacy 'global' row
-        store = InterimConnectionStore(PostgresStore(pool), project_id)
-        project = store.get_project(project_id) or {}
-        platform = (project.get("connector_settings") or {}).get("project_id") or project_id
+        store = PostgresStore(pool)
+        project = store.get_project(project_id)
+        if project is None:
+            raise ValueError(f"project {project_id!r} not found")
+        platform = (project.get("connector_settings") or {}).get("project_id")
         return AccClient(settings, store, project_id, platform), store, pool
     except BaseException:
         pool.close()

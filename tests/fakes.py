@@ -218,11 +218,7 @@ class InMemoryStore:
 
     def _candidate_user(self, project_id) -> str | None:
         """The connected user of the row's own project."""
-        user = self._identity_user(project_id)
-        if user is None and project_id not in self._projects:
-            # interim until Task 8: an unregistered project still uses the legacy connection
-            user = self._identity_user(LEGACY_CONNECTION_ID)
-        return user
+        return self._identity_user(project_id)
 
     # ------------------------------------------------------------ oauth state
 

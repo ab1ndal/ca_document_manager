@@ -83,15 +83,20 @@ def _store_from_env():
 
 
 def _take(out_path: str, project_id: str) -> int:
-    from backend.store import InterimConnectionStore
-    from backend.views import ViewService
+    from backend.errors import NotFound
+    from backend.projects import ProjectRegistry
 
     pool = None
     try:
         store, pool = _store_from_env()
-        # interim until Task 8: before `register-existing` the connection is the 'global' row
-        store = InterimConnectionStore(store, project_id)
-        snap = snapshot(ViewService(store, project_id), SNAPSHOT_USER)
+        # the project's views exactly as the API builds them; a snapshot never calls ACC
+        registry = ProjectRegistry(None, store, store, client_factory=lambda *a: None)
+        try:
+            views = registry.get(project_id).views
+        except NotFound:
+            print(f"project {project_id!r} not found", file=sys.stderr)
+            return 2
+        snap = snapshot(views, SNAPSHOT_USER)
     finally:
         if pool is not None:
             pool.close()

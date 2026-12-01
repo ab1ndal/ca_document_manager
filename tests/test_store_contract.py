@@ -803,6 +803,14 @@ def test_rfi_folder_urns_per_project_live_only(store):
     assert store.rfi_folder_urns("nobody") == set()
 
 
+def test_candidate_stamp_uses_only_the_projects_own_connection(store, clock):
+    """No legacy fallback: a 'global' connection never stamps another project's candidates."""
+    store.replace_connection("global", "at", "rt", 3600, ME, "NYA")
+    r = fx.make_rfi(status="open")
+    store.upsert_search_rows(P, [r])
+    assert store.get_rfi(P, r["id"]).became_candidate_at is None
+
+
 # ====================================================================== Postgres only
 
 @pytest.fixture

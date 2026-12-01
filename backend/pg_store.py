@@ -46,10 +46,6 @@ BATCH_SIZE = 500
 SYNC_LOCK_CLASS = 1
 _OPEN = list(OPEN_STATUSES)
 _IDENTITY_USER = "(SELECT user_id FROM acc_identity WHERE id = %(pid)s)"
-# interim until Task 8: an unregistered project still uses the legacy 'global' connection
-_CANDIDATE_USER = (f"COALESCE({_IDENTITY_USER}, (SELECT user_id FROM acc_identity"
-                   f" WHERE id = '{LEGACY_CONNECTION_ID}'"
-                   "   AND NOT EXISTS (SELECT 1 FROM projects WHERE id = %(pid)s)))")
 _RFI_COLS = "data, first_seen_at, became_candidate_at, acc_updated_at, has_detail, deleted_at"
 _SYNC_COLS = ("last_started_at", "last_finished_at", "last_success_at", "heartbeat_at",
               "watermark", "status", "counts", "warnings", "error")
@@ -823,7 +819,7 @@ class PostgresStore:
                               became_candidate_at, last_synced_at, row_updated_at, deleted_at,
                               has_detail, data)
             SELECT %(pid)s, u.id, u.ci, u.st, u.ai, u.rt, u.ca, u.ua, %(now)s,
-                   CASE WHEN u.st = ANY(%(open)s) AND {_CANDIDATE_USER} = ANY(u.ai)
+                   CASE WHEN u.st = ANY(%(open)s) AND {_IDENTITY_USER} = ANY(u.ai)
                         THEN %(now)s::timestamptz END,
                    %(now)s, %(now)s, NULL, %(detail)s, u.data
             FROM (
@@ -846,7 +842,7 @@ class PostgresStore:
                 became_candidate_at = CASE
                     WHEN excluded.became_candidate_at IS NOT NULL AND NOT COALESCE(
                         rfis.deleted_at IS NULL AND rfis.status = ANY(%(open)s)
-                        AND {_CANDIDATE_USER} = ANY(rfis.assigned_ids), false)
+                        AND {_IDENTITY_USER} = ANY(rfis.assigned_ids), false)
                     THEN excluded.became_candidate_at
                     ELSE rfis.became_candidate_at END,
                 last_synced_at = excluded.last_synced_at,

@@ -21,6 +21,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend import app as app_mod
+from backend.acc.client import authorize_url
 from backend.app import RefreshCoordinator, Scheduler, create_app
 from backend.auth import User
 from backend.errors import AccAuthExpired, AccError, AuthRequired, ServiceUnavailable
@@ -31,22 +32,31 @@ from tests import fixtures as fx
 from tests.fakes import FakeAcc, InMemoryStore
 
 P = fx.PROJECT_ID
+BASE = f"/api/projects/{P}"
 FRONT = "http://localhost:5173"
 SETTINGS = Settings(
     app_env="dev", bind_host="127.0.0.1", aps_client_id="cid", aps_client_secret="secret",
-    aps_redirect_uri="http://localhost:8000/callback", project_id=P,
+    aps_redirect_uri="http://localhost:8000/callback",
     frontend_origins=(FRONT,), pg_host="pg.invalid", pg_db="cadocmgr_none", pg_user="nobody",
     entra_tenant_id="tenant", entra_api_audience="aud-guid", auth_mode="entra")
 
-USER = User("oid-user", "user@nya.com", "Ursula", False)
-ADMIN = User("oid-admin", "admin@nya.com", "Ada", True)
+USER = User("oid-user", "user@nya.com", "Ursula", False, frozenset({"user@nya.com"}))  # staff
+PM = User("oid-pm", "pm@nya.com", "Pam", False, frozenset({"pm@nya.com"}))
+PRINCIPAL = User("oid-pr", "pr@nya.com", "Pria", False, frozenset({"pr@nya.com"}), True)
+OUTSIDER = User("oid-out", "out@nya.com", "Otto", False, frozenset({"out@nya.com"}))
+ADMIN = User("oid-admin", "admin@nya.com", "Ada", True, frozenset({"admin@nya.com"}))
 AUTH = {"Authorization": "Bearer user-token"}
+PM_AUTH = {"Authorization": "Bearer pm-token"}
+PRINCIPAL_AUTH = {"Authorization": "Bearer principal-token"}
+OUTSIDER_AUTH = {"Authorization": "Bearer outsider-token"}
 ADMIN_AUTH = {"Authorization": "Bearer admin-token"}
+TOKENS = {"user-token": USER, "pm-token": PM, "principal-token": PRINCIPAL,
+          "outsider-token": OUTSIDER, "admin-token": ADMIN}
 
 
 class FakeValidator:
     def validate(self, raw: str) -> User:
-        user = {"user-token": USER, "admin-token": ADMIN}.get(raw)
+        user = TOKENS.get(raw)
         if user is None:
             raise AuthRequired()
         return user
@@ -55,9 +65,10 @@ class FakeValidator:
 class FakeClient(FakeAcc):
     """FakeAcc (AccLike) plus the OAuth / download surface of AccClient."""
 
-    def __init__(self, store, rfis=(), **kw):
+    def __init__(self, store, rfis=(), *, project_id=P, **kw):
         super().__init__(rfis, types=fx.RFI_TYPES, **kw)
         self.store = store
+        self.project_id = project_id
         self.connect_codes: list[str] = []
         self.next_user = (fx.NYA_USER_ID, "NYA")
         self.download = (b"%PDF-1.7 sheet", "Sheet A-101.pdf")
@@ -69,7 +80,7 @@ class FakeClient(FakeAcc):
 
     def connect_with_code(self, code: str, *, by: str = "system") -> None:
         self.connect_codes.append(code)
-        self.store.replace_connection(P, "at-new", "rt-new", 3600, None, "", by=by)
+        self.store.replace_connection(self.project_id, "at-new", "rt-new", 3600, None, "", by=by)
 
     def identify(self) -> dict:
         uid, name = self.next_user
@@ -82,22 +93,38 @@ class FakeClient(FakeAcc):
         return self.download
 
 
+def setup_project(store, *, connect=True):
+    """P as an existing project registered in place (status active, platform project = P,
+    the connection relabeled to it): the shape UCSF has. Members: USER staff, PM pm."""
+    store.set_config(P, "rfi_types", fx.RFI_TYPES)
+    if connect:
+        store.replace_connection("global", "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
+    store.register_existing(P, "Test project", "admin@nya.com", {})
+    store.upsert_member(P, USER.upn, "staff", "admin@nya.com")
+    store.upsert_member(P, PM.upn, "pm", "admin@nya.com")
+
+
 def make(clock, *, store=None, rfis=None, connect=True, client_cls=FakeClient, **kw):
     store = store if store is not None else InMemoryStore(now=clock)
     rfis = fx.real_rfis() if rfis is None else rfis
     if store.get_project(P) is None:
-        store.create_project(P, "Test project", "acc", "admin@nya.com")
-    if connect:
-        store.replace_connection(P, "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
-    store.set_config(P, "rfi_types", fx.RFI_TYPES)
+        setup_project(store, connect=connect)
     if rfis:
         store.upsert_detail_rows(P, rfis)
-    client = client_cls(store, rfis, now=clock)
+    clients: dict[str, FakeClient] = {}
+
+    def client_factory(settings, sync_store, project_id, platform_id):
+        if project_id not in clients:
+            clients[project_id] = client_cls(store, rfis if project_id == P else (),
+                                             project_id=project_id, now=clock)
+        return clients[project_id]
+
+    client_factory(SETTINGS, store, P, P)
     kw.setdefault("sync_every", 0)
-    app = create_app(settings=SETTINGS, store=store, client=client, validator=FakeValidator(),
-                     now=clock, **kw)
-    return SimpleNamespace(app=app, store=store, acc=client, http=TestClient(app),
-                           coord=app.state.sync)
+    app = create_app(settings=SETTINGS, store=store, client_factory=client_factory,
+                     validator=FakeValidator(), now=clock, **kw)
+    return SimpleNamespace(app=app, store=store, acc=clients[P], clients=clients,
+                           http=TestClient(app), coord=app.state.registry.get(P).sync)
 
 
 def full_sync(env, clock):
@@ -124,24 +151,30 @@ def env(clock):
 
 # ====================================================================== auth gate
 
+DECISION = {"rfiId": "x", "decision": "accepted", "expectedVersion": None, "signature": "s"}
 PROTECTED = [
     ("GET", "/api/me", None),
-    ("GET", "/api/acc/status", None),
-    ("POST", "/api/acc/connect", None),
-    ("POST", "/api/acc/disconnect", None),
-    ("GET", "/api/views/INC%203", None),
-    ("POST", "/api/views/INC%203/decisions",
-     {"rfiId": "x", "decision": "accepted", "expectedVersion": None, "signature": "s"}),
-    ("POST", "/api/views/INC%203/seen", {"cutoff": "2026-11-25T12:00:00+00:00"}),
-    ("POST", "/api/views/refresh", None),
-    ("POST", "/api/sync", None),
-    ("GET", "/api/rfis/attributes", None),
-    ("GET", "/api/lookups", None),
-    ("GET", "/api/config/increments", None),
-    ("POST", "/api/config/increments", {"configs": {"INC 1": {"searchTerm": "x"}}}),
-    ("POST", "/api/acc/download-zip", {"storageUrn": "urn:x", "customIdentifier": "05887"}),
+    ("GET", "/api/projects", None),
+    ("GET", "/api/admin/health", None),
+    ("GET", BASE, None),
+    ("POST", f"{BASE}/connection/connect", None),
+    ("POST", f"{BASE}/connection/disconnect", None),
+    ("GET", f"{BASE}/views/INC%203", None),
+    ("POST", f"{BASE}/views/INC%203/decisions", DECISION),
+    ("POST", f"{BASE}/views/INC%203/seen", {"cutoff": "2026-11-25T12:00:00+00:00"}),
+    ("POST", f"{BASE}/views/refresh", None),
+    ("POST", f"{BASE}/sync", None),
+    ("GET", f"{BASE}/rfis/attributes", None),
+    ("GET", f"{BASE}/lookups", None),
+    ("GET", f"{BASE}/config/increments", None),
+    ("POST", f"{BASE}/config/increments", {"configs": {"INC 1": {"searchTerm": "x"}}}),
+    ("POST", f"{BASE}/download-zip", {"storageUrn": "urn:x", "customIdentifier": "05887"}),
 ]
 PUBLIC = {"/api/acc/connect/start", "/callback", "/api/health"}
+
+
+def _template(path: str) -> str:
+    return path.replace(BASE, "/api/projects/{pid}").replace("INC%203", "{view}")
 
 
 def test_requires_bearer_except_oauth_routes(env):
@@ -149,7 +182,7 @@ def test_requires_bearer_except_oauth_routes(env):
     declared = {(m, r.path) for r in env.app.routes if hasattr(r, "methods")
                 for m in r.methods if m != "HEAD"
                 if r.path.startswith("/api") or r.path == "/callback"}
-    covered = {(m, re.sub(r"INC%203", "{view}", p)) for m, p, _ in PROTECTED}
+    covered = {(m, _template(p)) for m, p, _ in PROTECTED}
     assert {(m, p) for m, p in declared if p not in PUBLIC} == covered
 
     for method, path, body in PROTECTED:
@@ -169,15 +202,17 @@ def test_requires_bearer_except_oauth_routes(env):
 
     me = env.http.get("/api/me", headers=AUTH)
     assert me.json() == {"oid": "oid-user", "upn": "user@nya.com", "name": "Ursula",
-                         "isAdmin": False}
+                         "isAdmin": False, "isPrincipal": False}
+    assert env.http.get("/api/me", headers=PRINCIPAL_AUTH).json()["isPrincipal"] is True
 
 
 def test_admin_only_connect_disconnect(env):
-    assert env.http.post("/api/acc/connect", headers=AUTH).status_code == 403
-    assert env.http.post("/api/acc/disconnect", headers=AUTH).status_code == 403
+    for headers in (AUTH, PM_AUTH, PRINCIPAL_AUTH):
+        assert env.http.post(f"{BASE}/connection/connect", headers=headers).status_code == 403
+        assert env.http.post(f"{BASE}/connection/disconnect", headers=headers).status_code == 403
     assert env.store.get_acc_identity(P)["connected"] is True
 
-    r = env.http.post("/api/acc/connect", headers=ADMIN_AUTH)
+    r = env.http.post(f"{BASE}/connection/connect", headers=ADMIN_AUTH)
     assert r.status_code == 200
     start = urlparse(r.json()["startUrl"])
     assert start.path == "/api/acc/connect/start"
@@ -185,13 +220,226 @@ def test_admin_only_connect_disconnect(env):
     state, nonce = qs["state"][0], qs["nonce"][0]
     assert env.store.consume_oauth_state(state, nonce) == (P, "oid-admin", "admin@nya.com")
 
-    r = env.http.post("/api/acc/disconnect", headers=ADMIN_AUTH)
+    r = env.http.post(f"{BASE}/connection/disconnect", headers=ADMIN_AUTH)
     assert r.status_code == 200
     ident = env.store.get_acc_identity(P)
     assert ident["connected"] is False and ident["user_id"] == fx.NYA_USER_ID
-    status = env.http.get("/api/acc/status", headers=AUTH).json()
-    assert status["connected"] is False and status["accountName"] == "NYA"
-    assert set(status["sync"]) >= {"running", "lastIncrementalSuccessAt", "stale"}
+    assert env.store.list_audit(P)[0]["action"] == "disconnected"
+    assert env.store.list_audit(P)[0]["by"] == "admin@nya.com"
+    detail = env.http.get(BASE, headers=PM_AUTH).json()
+    assert detail["connection"]["connected"] is False
+    assert detail["connection"]["accountName"] == "NYA"
+    assert set(detail["sync"]) >= {"running", "lastIncrementalSuccessAt", "stale"}
+
+
+# ====================================================================== project access
+
+def _second_project(store, pid="other-1", *, status=None, members=()):
+    store.create_project(pid, f"Project {pid}", "acc", "admin@nya.com")
+    if status is not None:
+        store.update_project(pid, {"status": status}, "admin@nya.com")
+    for email, role in members:
+        store.upsert_member(pid, email, role, "admin@nya.com")
+    return pid
+
+
+def _ids(resp):
+    return [p["id"] for p in resp.json()["projects"]]
+
+
+def test_projects_list_member_sees_only_own(env):
+    _second_project(env.store, "other-1")
+    _second_project(env.store, "gone-1", status="archived", members=[(USER.upn, "pm")])
+    r = env.http.get("/api/projects", headers=AUTH)
+    assert r.status_code == 200
+    assert r.json() == {"projects": [{"id": P, "name": "Test project", "status": "active",
+                                      "role": "staff",
+                                      "permissions": ["view", "export", "decide",
+                                                      "edit_rules"]}]}
+    assert env.http.get("/api/projects", headers=OUTSIDER_AUTH).json() == {"projects": []}
+    principal = env.http.get("/api/projects", headers=PRINCIPAL_AUTH).json()["projects"]
+    assert sorted(p["id"] for p in principal) == sorted([P, "other-1"])
+    assert all(p["role"] == "principal" and p["permissions"] == ["view", "export"]
+               for p in principal)
+    admin = env.http.get("/api/projects", headers=ADMIN_AUTH).json()["projects"]
+    assert sorted(p["id"] for p in admin) == sorted([P, "other-1", "gone-1"])
+    assert all(p["role"] == "admin" for p in admin)
+
+
+def test_project_detail_shape_and_connection_fields(env):
+    staff = env.http.get(BASE, headers=AUTH)
+    assert staff.status_code == 200
+    body = staff.json()
+    assert body["id"] == P and body["name"] == "Test project" and body["status"] == "active"
+    assert body["role"] == "staff"
+    assert body["permissions"] == ["view", "export", "decide", "edit_rules"]
+    assert body["connection"] == {"connected": True}  # no account details without manage_members
+    for key in body:
+        assert "_" not in key  # camelCase JSON
+    pm = env.http.get(BASE, headers=PM_AUTH).json()
+    assert pm["role"] == "pm" and "manage_members" in pm["permissions"]
+    assert pm["connection"]["connected"] is True and pm["connection"]["accountName"] == "NYA"
+    assert "accountEmail" in pm["connection"]
+
+
+def test_principal_unassigned_view_export_only(env):
+    urn = "urn:adsk.wipprod:fs.folder:co.p1"
+    rfi = fx.make_rfi(virtualFolderUrn=urn)
+    env.store.upsert_detail_rows(P, [rfi])
+    h = PRINCIPAL_AUTH
+    detail = env.http.get(BASE, headers=h).json()
+    assert detail["role"] == "principal" and detail["permissions"] == ["view", "export"]
+    assert detail["connection"] == {"connected": True}
+    assert env.http.get(f"{BASE}/views/INC%203", headers=h).status_code == 200
+    r = env.http.post(f"{BASE}/download-zip", headers=h, json={"storageUrn": urn})
+    assert r.status_code == 200
+    assert env.http.post(f"{BASE}/views/INC%203/decisions", headers=h,
+                         json=DECISION).status_code == 403
+    assert env.http.post(f"{BASE}/config/increments", headers=h,
+                         json={"configs": {}}).status_code == 403
+    # assigned (a member) -> the PM set
+    env.store.upsert_member(P, PRINCIPAL.upn, "staff", "admin@nya.com")
+    assigned = env.http.get(BASE, headers=h).json()
+    assert assigned["permissions"] == ["view", "export", "decide", "edit_rules",
+                                       "manage_members", "edit_settings"]
+
+
+def test_unknown_project_404(env):
+    for headers in (AUTH, ADMIN_AUTH, OUTSIDER_AUTH):
+        for method, path, body in [("GET", "/api/projects/nope-1", None),
+                                   ("GET", "/api/projects/nope-1/views/INC%203", None),
+                                   ("POST", "/api/projects/nope-1/sync", None),
+                                   ("POST", "/api/projects/nope-1/download-zip",
+                                    {"storageUrn": "urn:x"})]:
+            r = env.http.request(method, path, json=body, headers=headers)
+            assert r.status_code == 404 and r.json() == {"error": "not_found"}, (path, r.text)
+
+
+def test_archived_project_404_for_pm_200_for_admin(env):
+    env.store.update_project(P, {"status": "archived"}, "admin@nya.com")
+    for headers in (PM_AUTH, AUTH, PRINCIPAL_AUTH):
+        assert env.http.get(BASE, headers=headers).status_code == 404
+        assert env.http.get(f"{BASE}/views/INC%203", headers=headers).status_code == 404
+    assert env.http.get(BASE, headers=ADMIN_AUTH).status_code == 200
+    assert env.http.get(f"{BASE}/views/INC%203", headers=ADMIN_AUTH).status_code == 200
+    assert _ids(env.http.get("/api/projects", headers=PM_AUTH)) == []
+
+
+def test_non_member_403(env):
+    for method, path, body in PROTECTED:
+        if not path.startswith(BASE):
+            continue
+        r = env.http.request(method, path, json=body, headers=OUTSIDER_AUTH)
+        assert r.status_code == 403 and r.json() == {"error": "forbidden"}, (method, path)
+    assert env.acc.calls == [] and env.acc.download_urns == []
+
+
+def test_staff_can_decide(env):
+    view = env.http.get(f"{BASE}/views/INC%203", headers=AUTH).json()
+    row = next(r for r in view["items"] if r["id"] == fx.RFI_05887["id"])
+    r = env.http.post(f"{BASE}/views/INC%203/decisions", headers=AUTH,
+                      json={"rfiId": row["id"], "decision": "accepted",
+                            "expectedVersion": row["decisionVersion"],
+                            "signature": row["signature"]})
+    assert r.status_code == 200 and r.json()["row"]["decision"] == "accepted"
+
+
+def test_staff_cannot_save_increments(env):
+    r = env.http.post(f"{BASE}/config/increments", headers=AUTH,
+                      json={"configs": {"INC 1": {"searchTerm": "x"}}})
+    assert r.status_code == 403
+    assert env.store.get_config(P, "increments") is None
+    assert env.http.get(f"{BASE}/config/increments", headers=AUTH).status_code == 200
+
+
+def test_pm_can_save_increments(env):
+    configs = {"INC 1": {"searchTerm": "x", "fields": ["title"]}}
+    r = env.http.post(f"{BASE}/config/increments", headers=PM_AUTH, json={"configs": configs})
+    assert r.status_code == 200
+    assert env.store.get_config(P, "increments") == configs
+
+
+def test_full_sync_requires_admin(clock):
+    env = make(clock, client_cls=BlockingClient)
+    env.acc.block = False
+    for headers in (AUTH, PM_AUTH):
+        r = env.http.post(f"{BASE}/sync", headers=headers, json={"mode": "full"})
+        assert r.status_code == 403
+    assert env.coord.last_job is None
+    r = env.http.post(f"{BASE}/sync", headers=ADMIN_AUTH, json={"mode": "full"})
+    assert r.json() == {"started": True}
+    assert env.coord.last_job.done.wait(5) and env.coord.last_job.result["mode"] == "full"
+
+
+def test_download_zip_rejects_foreign_urn(env):
+    mine, theirs = "urn:adsk.wipprod:fs.folder:co.mine", "urn:adsk.wipprod:fs.folder:co.theirs"
+    env.store.upsert_detail_rows(P, [fx.make_rfi(virtualFolderUrn=mine)])
+    other = _second_project(env.store, "other-1", members=[(USER.upn, "staff")])
+    env.store.upsert_detail_rows(other, [fx.make_rfi(virtualFolderUrn=theirs)])
+    for urn in (theirs, "urn:adsk.wipprod:fs.folder:co.random"):
+        r = env.http.post(f"{BASE}/download-zip", headers=AUTH, json={"storageUrn": urn})
+        assert r.status_code == 404 and r.json() == {"error": "not_found"}
+    assert env.acc.download_urns == []
+    r = env.http.post(f"{BASE}/download-zip", headers=AUTH, json={"storageUrn": mine})
+    assert r.status_code == 200 and env.acc.download_urns == [mine]
+
+
+def test_health_aggregate_has_no_project_ids(env, clock):
+    other = _second_project(env.store, "other-1")
+    full_sync(env, clock)
+    r = env.http.get("/api/health")
+    assert r.status_code == 200
+    body = r.json()
+    assert set(body) == {"running", "lastIncrementalSuccessAt", "lastFullSuccessAt",
+                         "lastError", "stale", "version", "db"}
+    assert body["db"] is True and body["lastFullSuccessAt"] == clock().isoformat()
+    text = r.text
+    for secret in (P, other, "Test project", "Project other-1", "NYA"):
+        assert secret not in text
+
+
+def test_admin_health_requires_admin(env, clock):
+    full_sync(env, clock)
+    assert env.http.get("/api/admin/health").status_code == 401
+    for headers in (AUTH, PM_AUTH, PRINCIPAL_AUTH):
+        assert env.http.get("/api/admin/health", headers=headers).status_code == 403
+    r = env.http.get("/api/admin/health", headers=ADMIN_AUTH)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["db"] is True and "version" in body
+    proj = {p["id"]: p for p in body["projects"]}
+    assert proj[P]["syncable"] is True and proj[P]["connected"] is True
+    assert proj[P]["sync"]["lastFullSuccessAt"] == clock().isoformat()
+
+
+def test_cors_allows_put_patch_delete(env):
+    for method in ("PUT", "PATCH", "DELETE", "GET", "POST"):
+        r = env.http.options(BASE, headers={"Origin": FRONT,
+                                            "Access-Control-Request-Method": method,
+                                            "Access-Control-Request-Headers": "authorization"})
+        assert r.status_code == 200, method
+        assert method in r.headers["access-control-allow-methods"]
+
+
+def test_old_routes_gone(env):
+    old = [("GET", "/api/acc/status"), ("POST", "/api/acc/connect"),
+           ("POST", "/api/acc/disconnect"), ("GET", "/api/views/INC%203"),
+           ("POST", "/api/views/INC%203/decisions"), ("POST", "/api/views/INC%203/seen"),
+           ("POST", "/api/views/refresh"), ("POST", "/api/sync"),
+           ("GET", "/api/rfis/attributes"), ("GET", "/api/lookups"),
+           ("GET", "/api/config/increments"), ("POST", "/api/config/increments"),
+           ("POST", "/api/acc/download-zip")]
+    for method, path in old:
+        r = env.http.request(method, path, headers=ADMIN_AUTH, json={})
+        assert r.status_code == 404, (method, path, r.status_code)
+    assert env.acc.calls == [] and env.acc.download_urns == []
+
+
+def test_registry_wired_with_shared_sync_slots(env):
+    st = env.app.state
+    assert st.registry.sync_slots is st.sync_slots
+    assert env.coord.slots is st.sync_slots
+    assert not hasattr(st, "client") and not hasattr(st, "sync")
 
 
 # ====================================================================== OAuth
@@ -199,7 +447,7 @@ def test_admin_only_connect_disconnect(env):
 def test_connect_start_sets_cookie_and_redirects(env):
     r = env.http.get("/api/acc/connect/start?state=st-1&nonce=nonce-1", follow_redirects=False)
     assert r.status_code == 302
-    assert r.headers["location"] == env.acc.authorize_url("st-1")
+    assert r.headers["location"] == authorize_url(SETTINGS, "st-1")  # no project client needed
     cookie = r.headers["set-cookie"]
     assert cookie.startswith("acc_oauth_nonce=nonce-1;")
     low = cookie.lower()
@@ -240,6 +488,34 @@ def test_callback_requires_state_and_matching_cookie_no_side_effects(env):
     assert "acc_oauth_nonce=" in r.headers.get("set-cookie", "")  # cookie cleared
     assert cb(f"code=again&state={state}", nonce).status_code == 400  # single use
     assert env.acc.connect_codes == ["good"]
+
+
+def test_callback_rejects_state_without_a_project(env):
+    """A state must name a registered project: none, the legacy 'global' connection or an
+    unknown id is invalid and nothing is exchanged or stored."""
+    ident0 = env.store.get_acc_identity(P)
+    for project in (None, "global", "nope-1"):
+        state, nonce = env.store.create_oauth_state(project, "oid-admin", "admin@nya.com")
+        r = env.http.get(f"/callback?code=c&state={state}",
+                         headers={"Cookie": f"acc_oauth_nonce={nonce}"}, follow_redirects=False)
+        assert r.status_code == 400 and "text/html" in r.headers["content-type"], project
+    assert all(c.connect_codes == [] for c in env.clients.values())
+    assert env.store.get_acc_identity(P) == ident0
+
+
+def test_callback_connects_the_state_project_only(env):
+    other = _second_project(env.store, "other-1")
+    state, nonce = env.store.create_oauth_state(other, "oid-admin", "admin@nya.com")
+    pending = env.store.create_oauth_state(P, "oid-admin", "admin@nya.com")
+    r = env.http.get(f"/callback?code=c2&state={state}",
+                     headers={"Cookie": f"acc_oauth_nonce={nonce}"}, follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"].endswith("acc=connected")
+    assert env.clients[other].connect_codes == ["c2"] and env.acc.connect_codes == []
+    # no platform project yet: tokens stored, nobody identified, no sync
+    assert env.store.get_credentials(other) is not None
+    assert env.store.get_acc_identity(other) is None
+    assert env.store.get_acc_identity(P)["user_id"] == fx.NYA_USER_ID
+    assert env.store.consume_oauth_state(*pending) is not None  # P's pending state survives
 
 
 def test_callback_error_param_redirects(env):
@@ -312,7 +588,7 @@ def test_callback_identify_failure_without_prior_identity(clock):
 # ====================================================================== views
 
 def test_view_contract_and_url_encoded_name(env):
-    r = env.http.get("/api/views/INC%203", headers=AUTH)
+    r = env.http.get(f"{BASE}/views/INC%203", headers=AUTH)
     assert r.status_code == 200
     body = r.json()
     assert set(body) == {"view", "increment", "generatedAt", "items", "review", "rejected",
@@ -328,32 +604,32 @@ def test_view_contract_and_url_encoded_name(env):
               "decision", "decisionVersion", "decisionStale", "newState"):
         assert k in row
 
-    picked = env.http.get("/api/views/INC%203?fields=question,dueDate", headers=AUTH).json()
+    picked = env.http.get(f"{BASE}/views/INC%203?fields=question,dueDate", headers=AUTH).json()
     assert "question" in picked["items"][0] and "createdAt" not in picked["items"][0]
-    assert env.http.get("/api/views/Custom%20Search?q=Seq", headers=AUTH).status_code == 200
-    r = env.http.get("/api/views/INC%209", headers=AUTH)
+    assert env.http.get(f"{BASE}/views/Custom%20Search?q=Seq", headers=AUTH).status_code == 200
+    r = env.http.get(f"{BASE}/views/INC%209", headers=AUTH)
     assert r.status_code == 404 and r.json() == {"error": "not_found"}
     assert env.acc.calls == []  # views never call ACC
 
 
 def test_server_timing_header(env):
-    r = env.http.get("/api/views/INC%203", headers=AUTH)
+    r = env.http.get(f"{BASE}/views/INC%203", headers=AUTH)
     assert re.fullmatch(r"view;dur=\d+(\.\d+)?", r.headers["server-timing"])
     assert "durationMs" not in r.json()
 
 
 def test_decision_conflict_409_with_row(env):
-    view = env.http.get("/api/views/INC%203", headers=AUTH).json()
+    view = env.http.get(f"{BASE}/views/INC%203", headers=AUTH).json()
     row = next(r for r in view["items"] if r["id"] == fx.RFI_05887["id"])
     body = {"rfiId": row["id"], "decision": "accepted", "expectedVersion": 7,
             "signature": row["signature"]}
-    r = env.http.post("/api/views/INC%203/decisions", json=body, headers=AUTH)
+    r = env.http.post(f"{BASE}/views/INC%203/decisions", json=body, headers=AUTH)
     assert r.status_code == 409
     assert r.json()["error"] == "conflict" and r.json()["row"]["id"] == row["id"]
     assert r.json()["bucket"] == "items"  # UI can place the row without a reload
 
     body["expectedVersion"] = row["decisionVersion"]
-    r = env.http.post("/api/views/INC%203/decisions", json=body, headers=AUTH)
+    r = env.http.post(f"{BASE}/views/INC%203/decisions", json=body, headers=AUTH)
     assert r.status_code == 200
     out = r.json()
     assert out["bucket"] == "items" and out["row"]["decision"] == "accepted"
@@ -361,33 +637,37 @@ def test_decision_conflict_409_with_row(env):
     d = env.store.get_decisions(P, 3)[row["id"]]
     assert d.decided_by == "oid-user|user@nya.com"
 
-    bad = env.http.post("/api/views/INC%203/decisions", headers=AUTH,
+    bad = env.http.post(f"{BASE}/views/INC%203/decisions", headers=AUTH,
                         json={**body, "decision": "maybe"})
     assert bad.status_code == 422
-    seen = env.http.post("/api/views/INC%203/seen", headers=AUTH,
+    seen = env.http.post(f"{BASE}/views/INC%203/seen", headers=AUTH,
                          json={"cutoff": view["generatedAt"]})
     assert seen.status_code == 200
     assert env.store.get_last_seen(P, "oid-user", "INC 3") is not None
-    assert env.http.post("/api/views/INC%203/seen", headers=AUTH,
+    assert env.http.post(f"{BASE}/views/INC%203/seen", headers=AUTH,
                          json={"cutoff": "not a date"}).status_code == 400
 
 
 def test_acc_disconnected_409(env):
+    env.store.upsert_detail_rows(P, [fx.make_rfi(virtualFolderUrn="urn:f")])
     env.acc.download_error = AccAuthExpired()
-    r = env.http.post("/api/acc/download-zip", headers=AUTH,
+    r = env.http.post(f"{BASE}/download-zip", headers=AUTH,
                       json={"storageUrn": "urn:f", "customIdentifier": "05887"})
     assert r.status_code == 409 and r.json() == {"error": "acc_disconnected"}
 
 
 def test_acc_error_502(env):
+    env.store.upsert_detail_rows(P, [fx.make_rfi(virtualFolderUrn="urn:f")])
     env.acc.download_error = AccError(503, "upstream down")
-    r = env.http.post("/api/acc/download-zip", headers=AUTH,
+    r = env.http.post(f"{BASE}/download-zip", headers=AUTH,
                       json={"storageUrn": "urn:f", "customIdentifier": "05887"})
     assert r.status_code == 502 and r.json() == {"error": "acc_error", "status": 503}
 
 
 def test_download_zip(env):
-    r = env.http.post("/api/acc/download-zip", headers=AUTH,
+    env.store.upsert_detail_rows(
+        P, [fx.make_rfi(virtualFolderUrn="urn:adsk.wipprod:fs.folder:co.abc")])
+    r = env.http.post(f"{BASE}/download-zip", headers=AUTH,
                       json={"storageUrn": " urn:adsk.wipprod:fs.folder:co.abc ",
                             "customIdentifier": "05887"})
     assert r.status_code == 200
@@ -397,35 +677,35 @@ def test_download_zip(env):
     with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
         assert zf.namelist() == ["05887/Sheet A-101.pdf"]
         assert zf.read("05887/Sheet A-101.pdf") == b"%PDF-1.7 sheet"
-    assert env.http.post("/api/acc/download-zip", headers=AUTH,
+    assert env.http.post(f"{BASE}/download-zip", headers=AUTH,
                          json={"storageUrn": "  ", "customIdentifier": "1"}).status_code == 400
 
 
 def test_increments_config_unwraps_configs(env):
-    assert env.http.get("/api/config/increments", headers=AUTH).json() == {}
+    assert env.http.get(f"{BASE}/config/increments", headers=AUTH).json() == {}
     configs = {"INC 3": {"searchTerm": "INC 3 OR INC3", "fields": ["title", "question"]},
                "Custom Search": {"searchTerm": "", "fields": []}}
-    r = env.http.post("/api/config/increments", headers=AUTH, json={"configs": configs})
+    r = env.http.post(f"{BASE}/config/increments", headers=PM_AUTH, json={"configs": configs})
     assert r.status_code == 200
     assert env.store.get_config(P, "increments") == configs  # inner map stored
-    assert env.http.get("/api/config/increments", headers=AUTH).json() == configs
-    assert env.http.post("/api/config/increments", headers=AUTH,
+    assert env.http.get(f"{BASE}/config/increments", headers=AUTH).json() == configs
+    assert env.http.post(f"{BASE}/config/increments", headers=PM_AUTH,
                          json={"configs": ["no"]}).status_code == 422
-    attrs = env.http.get("/api/rfis/attributes", headers=AUTH).json()
+    attrs = env.http.get(f"{BASE}/rfis/attributes", headers=AUTH).json()
     assert isinstance(attrs["attributes"], list) and attrs["attributes"]
 
 
 def test_cors_preflight_post_allowed_and_foreign_origin_blocked(env):
     pre = {"Access-Control-Request-Method": "POST",
            "Access-Control-Request-Headers": "authorization,content-type"}
-    r = env.http.options("/api/views/INC%203/decisions", headers={"Origin": FRONT, **pre})
+    r = env.http.options(f"{BASE}/views/INC%203/decisions", headers={"Origin": FRONT, **pre})
     assert r.status_code == 200
     assert r.headers["access-control-allow-origin"] == FRONT
     assert "POST" in r.headers["access-control-allow-methods"]
     assert "authorization" in r.headers["access-control-allow-headers"].lower()
     assert "access-control-allow-credentials" not in r.headers
 
-    r = env.http.options("/api/views/INC%203/decisions",
+    r = env.http.options(f"{BASE}/views/INC%203/decisions",
                          headers={"Origin": "https://evil.example", **pre})
     assert r.status_code == 400
     assert "access-control-allow-origin" not in r.headers
@@ -456,11 +736,11 @@ class BlockingClient(FakeClient):
 
 def test_sync_endpoint_lock_handoff(clock):
     env = make(clock, client_cls=BlockingClient)
-    r = env.http.post("/api/sync", headers=AUTH)
+    r = env.http.post(f"{BASE}/sync", headers=AUTH)
     assert r.status_code == 200 and r.json() == {"started": True}
     assert env.acc.entered.wait(5)
     assert P in env.store.sync_locks_held  # the route's lock is held by the worker thread
-    assert env.http.post("/api/sync", headers=AUTH).json() == {"started": False}
+    assert env.http.post(f"{BASE}/sync", headers=AUTH).json() == {"started": False}
     env.acc.release.set()
     job = env.coord.last_job
     assert job.done.wait(5) and job.result["status"] in ("ok", "warning")
@@ -471,10 +751,10 @@ def test_sync_endpoint_lock_handoff(clock):
     # another process holds the lock -> not started
     env.acc.block = False
     with env.store.try_sync_lock(P):
-        assert env.http.post("/api/sync", headers=AUTH).json() == {"started": False}
+        assert env.http.post(f"{BASE}/sync", headers=AUTH).json() == {"started": False}
     # full mode is admin-only
-    assert env.http.post("/api/sync", headers=AUTH, json={"mode": "full"}).status_code == 403
-    r = env.http.post("/api/sync", headers=ADMIN_AUTH, json={"mode": "full"})
+    assert env.http.post(f"{BASE}/sync", headers=AUTH, json={"mode": "full"}).status_code == 403
+    r = env.http.post(f"{BASE}/sync", headers=ADMIN_AUTH, json={"mode": "full"})
     assert r.json() == {"started": True}
     assert env.coord.last_job.done.wait(5) and env.coord.last_job.result["mode"] == "full"
 
@@ -501,7 +781,7 @@ def test_lifespan_skips_migrate_with_injected_store(env, monkeypatch):
     with TestClient(env.app) as c:
         h = c.get("/api/health").json()
         assert h["db"] is True and "version" in h
-        assert c.get("/api/views/INC%203", headers=AUTH).status_code == 200
+        assert c.get(f"{BASE}/views/INC%203", headers=AUTH).status_code == 200
 
 
 class DownStore(InMemoryStore):
@@ -546,7 +826,7 @@ def test_lifespan_starts_when_migrate_fails(monkeypatch, clock):
             assert pool.opened and len(migrations) == 3 and sleeps == [2, 4]
             h = c.get("/api/health")
             assert h.status_code == 200 and h.json()["db"] is False
-            r = c.get("/api/views/INC%203", headers=AUTH)
+            r = c.get(f"{BASE}/views/INC%203", headers=AUTH)
             assert r.status_code == 503 and r.json() == {"error": "db_unavailable"}
             # request store fails fast, the sync store keeps the pool defaults
             kws = [kw for _, kw in stores]
@@ -557,7 +837,9 @@ def test_lifespan_starts_when_migrate_fails(monkeypatch, clock):
             while c.get("/api/health").json()["db"] is not True:
                 assert time.monotonic() < deadline, "never recovered"
                 time.sleep(0.02)
-            assert c.get("/api/views/INC%203", headers=AUTH).status_code == 200
+            request_store = next(st for st, kw in stores if kw)
+            setup_project(request_store)
+            assert c.get(f"{BASE}/views/INC%203", headers=AUTH).status_code == 200
         assert pool.closed
     finally:
         DownStore.down = True
@@ -608,9 +890,9 @@ class FlakyStore(InMemoryStore):
 def test_db_down_returns_503_and_recovers(clock, exc):
     env = make(clock, store=FlakyStore(now=clock))
     env.store.fail_next.append(exc)
-    r = env.http.get("/api/views/INC%203", headers=AUTH)
+    r = env.http.get(f"{BASE}/views/INC%203", headers=AUTH)
     assert r.status_code == 503 and r.json() == {"error": "db_unavailable"}
-    assert env.http.get("/api/views/INC%203", headers=AUTH).status_code == 200
+    assert env.http.get(f"{BASE}/views/INC%203", headers=AUTH).status_code == 200
 
 
 @pytest.mark.parametrize("backend", ["memory", "pg"])
@@ -622,7 +904,7 @@ def test_view_statement_timeout_returns_503_fast(clock, backend, request):
 
         env = make(clock, store=SlowStore(now=clock))
         t0 = time.monotonic()
-        r = env.http.get("/api/views/INC%203", headers=AUTH)
+        r = env.http.get(f"{BASE}/views/INC%203", headers=AUTH)
         assert r.status_code == 503 and r.json() == {"error": "db_unavailable"}
         assert time.monotonic() - t0 < 1
         return
@@ -638,21 +920,20 @@ def test_view_statement_timeout_returns_503_fast(clock, backend, request):
 
     pool = pg._pool
     store = SlowPg(pool, now=clock, checkout_timeout=0.5, statement_timeout_ms=300)
-    store.create_project(P, "Test project", "acc", "admin@nya.com")
-    store.replace_connection(P, "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
+    setup_project(store)
     client = FakeClient(store, now=clock)
-    app = create_app(settings=SETTINGS, store=store, client=client, validator=FakeValidator(),
-                     sync_every=0, now=clock)
+    app = create_app(settings=SETTINGS, store=store, client_factory=lambda *a: client,
+                     validator=FakeValidator(), sync_every=0, now=clock)
     http = TestClient(app)
     t0 = time.monotonic()
-    r = http.get("/api/views/INC%203", headers=AUTH)  # statement timeout
+    r = http.get(f"{BASE}/views/INC%203", headers=AUTH)  # statement timeout
     assert r.status_code == 503 and r.json() == {"error": "db_unavailable"}
     assert time.monotonic() - t0 < 3
 
     held = [pool.getconn() for _ in range(pool.max_size)]  # exhaust the pool
     try:
         t0 = time.monotonic()
-        r = http.get("/api/views/INC%203", headers=AUTH)  # checkout timeout
+        r = http.get(f"{BASE}/views/INC%203", headers=AUTH)  # checkout timeout
         assert r.status_code == 503 and r.json() == {"error": "db_unavailable"}
         assert time.monotonic() - t0 < 3
     finally:
@@ -665,7 +946,7 @@ def test_view_statement_timeout_returns_503_fast(clock, backend, request):
 def test_refresh_debounced(env, clock):
     full_sync(env, clock)
     clock.advance(minutes=5)
-    r = env.http.post("/api/views/refresh", headers=AUTH)
+    r = env.http.post(f"{BASE}/views/refresh", headers=AUTH)
     assert r.status_code == 200
     first = r.json()
     assert first["done"] is True and first["changed"] == 0 and first["syncedAt"]
@@ -674,12 +955,12 @@ def test_refresh_debounced(env, clock):
     clock.advance(seconds=5)
     env.acc.edit(fx.RFI_05887["id"], title="NC3 - ALL - MC13x31.8 edited")
     calls = len(env.acc.calls)
-    again = env.http.post("/api/views/refresh", headers=ADMIN_AUTH).json()
+    again = env.http.post(f"{BASE}/views/refresh", headers=ADMIN_AUTH).json()
     assert again == first  # within 20 s of the last start: no ACC calls
     assert len(env.acc.calls) == calls
 
     clock.advance(seconds=20)
-    third = env.http.post("/api/views/refresh", headers=AUTH).json()
+    third = env.http.post(f"{BASE}/views/refresh", headers=AUTH).json()
     assert len(window_passes(env.acc)) == 2
     assert third["done"] is True and third["changed"] >= 1
     assert env.store.get_rfi(P, fx.RFI_05887["id"]).data["title"].endswith("edited")
@@ -748,14 +1029,14 @@ def test_refresh_never_raises(env, clock):
     full_sync(env, clock)
     clock.advance(minutes=5)
     env.acc.fail_with = AccError(500, "acc down")
-    res = env.http.post("/api/views/refresh", headers=AUTH)
+    res = env.http.post(f"{BASE}/views/refresh", headers=AUTH)
     assert res.status_code == 200
     body = res.json()
     assert body["done"] is True and body["changed"] == 0 and "acc down" in body["error"]
 
     clock.advance(minutes=1)
     env.acc.fail_with = AccAuthExpired()
-    body = env.http.post("/api/views/refresh", headers=AUTH).json()
+    body = env.http.post(f"{BASE}/views/refresh", headers=AUTH).json()
     assert body["done"] is True and body["error"] == "acc_disconnected"
 
     clock.advance(minutes=1)
@@ -782,7 +1063,7 @@ def test_refresh_capped_wall_time(clock):
 
 def test_refresh_never_runs_full(env, clock):
     # no successful full sync yet: the refresh does not fall back to a full sync
-    res = env.http.post("/api/views/refresh", headers=AUTH).json()
+    res = env.http.post(f"{BASE}/views/refresh", headers=AUTH).json()
     assert res["done"] is True and res["changed"] == 0 and res["error"] == "full_sync_required"
     assert all_searches(env.acc) == []
     assert env.store.get_sync_state(P, "full") is None
@@ -791,7 +1072,7 @@ def test_refresh_never_runs_full(env, clock):
     full_sync(env, clock)
     full_started = env.store.get_sync_state(P, "full")["last_started_at"]
     clock.advance(hours=30)
-    res = env.http.post("/api/views/refresh", headers=AUTH).json()
+    res = env.http.post(f"{BASE}/views/refresh", headers=AUTH).json()
     assert res["done"] is True and "error" not in res
     assert env.store.get_sync_state(P, "full")["last_started_at"] == full_started
     assert env.store.get_sync_state(P, "incremental")["last_started_at"] == clock()
@@ -818,13 +1099,15 @@ def test_scheduler_disabled_with_zero(clock, monkeypatch):
         sch = env.app.state.scheduler
         assert sch is not None and sch.every == 600 and sch.full_every == 86400
         assert sch.thread.is_alive()
+        assert sch.projects == env.app.state.registry.syncable  # every syncable project
     assert not sch.thread.is_alive()  # stopped on shutdown, without waiting 600 s
     assert env.acc.calls == []  # first tick only after one interval
 
 
-def _interim_scheduler(env, clock, **kw):
-    rt = ProjectRuntime({"id": P}, env.acc, env.app.state.views, env.coord)
-    return Scheduler(lambda: [rt], env.store, every=600, full_every=86400, now=clock, **kw)
+def _app_scheduler(env, clock, **kw):
+    """A scheduler over the app's registry, like the lifespan's (projects = syncable)."""
+    return Scheduler(env.app.state.registry.syncable, env.store, every=600, full_every=86400,
+                     now=clock, **kw)
 
 
 def _tick_and_join(sch, coord) -> dict | None:
@@ -848,7 +1131,7 @@ def test_scheduler_runs_on_interval(env, clock):
         clock.advance(seconds=timeout)
         return len(waits) > 3  # stop after 3 ticks
 
-    sch = _interim_scheduler(env, clock, wait=wait)
+    sch = _app_scheduler(env, clock, wait=wait)
     sch.run()
     env.coord.last_job.done.wait(5)
     assert waits == [600, 600, 600, 600]
@@ -872,21 +1155,21 @@ def test_scheduler_runs_on_interval(env, clock):
 def test_scheduler_full_only_in_offhours_window(env, clock):
     """Daily full sync waits for 01:00-05:00 PT so on-open refreshes are not blocked during
     the working day (user goal: speed + latest data when viewed)."""
-    sch = _interim_scheduler(env, clock, wait=lambda t: True)
+    sch = _app_scheduler(env, clock, wait=lambda t: True)
     assert _tick_and_join(sch, env.coord)["mode"] == "full"  # first ever: immediately (04:00 PT)
     clock.advance(hours=30)  # 10:00 PT next day, 30 h old
     assert _tick_and_join(sch, env.coord)["mode"] == "incremental"
 
 
 def test_scheduler_full_overdue_runs_outside_window(env, clock):
-    sch = _interim_scheduler(env, clock, wait=lambda t: True)
+    sch = _app_scheduler(env, clock, wait=lambda t: True)
     _tick_and_join(sch, env.coord)  # first full at 04:00 PT
     clock.advance(hours=49)  # 05:00 PT, > 2x interval overdue (window missed, e.g. host asleep)
     assert _tick_and_join(sch, env.coord)["mode"] == "full"
 
 
 def test_scheduler_full_when_older_than_interval(env, clock):
-    sch = _interim_scheduler(env, clock, wait=lambda t: True)
+    sch = _app_scheduler(env, clock, wait=lambda t: True)
     res = _tick_and_join(sch, env.coord)  # never had a full sync -> full
     assert res["mode"] == "full" and res["status"] == "ok"
 
@@ -1069,15 +1352,15 @@ def test_sync_slots_bound_user_refreshes(clock):
         assert slots.acquire(blocking=False)
     try:
         t0 = time.monotonic()
-        r = env.http.post("/api/views/refresh", headers=AUTH)
+        r = env.http.post(f"{BASE}/views/refresh", headers=AUTH)
         assert time.monotonic() - t0 < 5.0
         assert r.status_code == 200 and r.json()["done"] is True
         assert env.coord.last_job is None and all_searches(env.acc) == []
-        assert env.http.post("/api/sync", headers=AUTH).json() == {"started": False}
+        assert env.http.post(f"{BASE}/sync", headers=AUTH).json() == {"started": False}
     finally:
         for _ in range(app_mod.MAX_CONCURRENT_SYNCS):
             slots.release()
-    r = env.http.post("/api/views/refresh", headers=AUTH)
+    r = env.http.post(f"{BASE}/views/refresh", headers=AUTH)
     assert r.status_code == 200 and env.coord.last_job is not None
     env.coord.last_job.done.wait(5)
     assert len(window_passes(env.acc)) == 1
@@ -1105,7 +1388,7 @@ def test_access_log_redacts_oauth_query_values():
 def test_lookups_db_only(env):
     env.store.merge_people(P, {"U1": "Ann Lee"}, "attachment")
     env.store.set_locations(P, {"l1": "Level 1"})
-    r = env.http.get("/api/lookups", headers=AUTH)
+    r = env.http.get(f"{BASE}/lookups", headers=AUTH)
     assert r.status_code == 200
     body = r.json()
     assert set(body) == {"people", "locations", "options", "attributes", "companies"}
@@ -1121,14 +1404,14 @@ def test_lookups_db_only(env):
 def test_lookups_stored_name_beats_seed(env):
     env.store.merge_people(P, {"SEEDUSER0001": "Seed One"}, "seed")
     env.store.merge_people(P, {"SEEDUSER0001": "Seed One (export)"}, "export")
-    assert env.http.get("/api/lookups", headers=AUTH).json()["people"]["SEEDUSER0001"] ==         "Seed One (export)"
+    assert env.http.get(f"{BASE}/lookups", headers=AUTH).json()["people"]["SEEDUSER0001"] ==         "Seed One (export)"
 
 
 def test_view_maps_location_ids(clock):
     rfi = fx.make_rfi(locations=["l1", "unknown-loc"])
     env = make(clock, rfis=[rfi])
     env.store.set_locations(P, {"l1": "Level 1 › Area A"})
-    r = env.http.get("/api/views/Custom%20Search?fields=locations", headers=AUTH)
+    r = env.http.get(f"{BASE}/views/Custom%20Search?fields=locations", headers=AUTH)
     assert r.status_code == 200
     row = next(x for x in r.json()["items"] if x["id"] == rfi["id"])
     assert row["locations"] == ["Level 1 › Area A", "Unknown location"]
@@ -1141,78 +1424,53 @@ def test_learned_labels_in_lookups_and_attribute_catalog(env):
     env.store.merge_attribute_labels(P, {impact: "14 - Impact To Ongoing Work"},
                                      {impact: {"o1": "Rebar"}})
     env.store.merge_people(P, {"U1": "Ann Lee"}, "activity", companies={"U1": "HBW"})
-    body = env.http.get("/api/lookups", headers=AUTH).json()
+    body = env.http.get(f"{BASE}/lookups", headers=AUTH).json()
     assert body["attributes"][impact] == "14 - Impact To Ongoing Work"
     assert body["options"][impact] == {"o1": "Rebar"}
     assert body["companies"] == {"U1": "HBW"}
-    attrs = env.http.get("/api/rfis/attributes", headers=AUTH).json()["attributes"]
+    attrs = env.http.get(f"{BASE}/rfis/attributes", headers=AUTH).json()["attributes"]
     by_key = {a["key"]: a for a in attrs}
     assert by_key[impact]["label"] == "14 - Impact To Ongoing Work"
     assert by_key["receivedByNyaAt"]["type"] == "datetime"
     assert env.acc.calls == []
 
 
-# ====================================================================== interim single project
+# ====================================================================== registry wiring
 
-def test_interim_app_works_before_and_after_registration(clock):
-    """Until Task 8 the app serves `settings.project_id`; before `register-existing` its
-    connection is still the legacy 'global' row, after it the project's own (same tokens)."""
-    import dataclasses
-
-    from backend.snapshot_cli import snapshot
+def test_default_client_factory_uses_project_connection(clock):
+    """Without `client_factory` each project gets the real AccClient on its own connection and
+    platform project (here on a fake transport)."""
     from tests.fakes import FakeHttp
 
     store = InMemoryStore(now=clock)
-    gen = store.replace_connection("global", "at-g", "rt-g", 3600, fx.NYA_USER_ID, "NYA")
-    store.set_config(P, "rfi_types", fx.RFI_TYPES)
+    setup_project(store)
     store.upsert_detail_rows(P, fx.real_rfis())
     app = create_app(settings=SETTINGS, store=store, validator=FakeValidator(), sync_every=0,
-                     now=clock)  # the real AccClient, on a fake transport
-    app.state.client.http = FakeHttp().route(
+                     now=clock)
+    client = app.state.registry.get(P).client
+    client.http = FakeHttp().route(
         "GET", "/rfis/", lambda m, url, headers, *a: (200, {"auth": headers["Authorization"],
                                                             "url": url}))
+    got = client.rfi_detail("r1")
+    assert got["auth"] == "Bearer at" and f"/projects/{P}/rfis/r1" in got["url"]
     http = TestClient(app)
-
-    def check():
-        st = http.get("/api/acc/status", headers=AUTH).json()
-        assert st["connected"] is True and st["accountName"] == "NYA"
-        got = app.state.client.rfi_detail("r1")
-        assert got["auth"] == "Bearer at-g" and f"/projects/{P}/rfis/r1" in got["url"]
-        assert app.state.client.credentials_version() == gen
-        assert http.get("/api/views/INC%203", headers=AUTH).status_code == 200
-        return snapshot(app.state.views, USER)
-
-    fresh = fx.make_rfi(status="open")
-    store.upsert_search_rows(P, [fresh])  # stamped with the legacy connection's user
-    assert store.get_rfi(P, fresh["id"]).became_candidate_at == clock()
-    before = check()
-    assert any(v["items"] or v["review"] for v in before.values())  # candidates resolved
-
-    store.register_existing(P, "Test project", "admin@nya.com", {})
-    assert store.get_credentials("global") is None
-    assert check() == before
-
-    r = http.post("/api/acc/disconnect", headers=ADMIN_AUTH)
-    assert r.status_code == 200
-    assert store.get_acc_identity(P)["connected"] is False
-    assert store.list_audit(P)[0]["action"] == "disconnected"
-    assert store.list_audit(P)[0]["by"] == "admin@nya.com"
+    assert http.get(f"{BASE}/views/INC%203", headers=AUTH).status_code == 200
 
 
-def test_no_project_configured_starts_without_scheduler(clock):
-    import dataclasses
-
-    settings = dataclasses.replace(SETTINGS, project_id=None)
-    app = create_app(settings=settings, store=InMemoryStore(now=clock),
+def test_no_projects_starts_with_idle_scheduler(clock):
+    app = create_app(settings=SETTINGS, store=InMemoryStore(now=clock),
                      validator=FakeValidator(), sync_every=60, now=clock)
     with TestClient(app) as http:  # runs the lifespan
-        assert app.state.scheduler is None
+        assert app.state.scheduler is not None and app.state.scheduler.tick() == {}
         assert http.get("/api/me", headers=AUTH).status_code == 200
+        assert http.get("/api/projects", headers=ADMIN_AUTH).json() == {"projects": []}
         health = http.get("/api/health")
         assert health.status_code == 200 and health.json()["db"] is True
-        for method, path, body in PROTECTED:
-            if path == "/api/me":
-                continue
-            r = http.request(method, path, json=body, headers=ADMIN_AUTH)
-            assert r.status_code == 503, (method, path, r.text)
-            assert r.json() == {"error": "project_not_registered"}
+        assert health.json()["running"] is False
+        assert http.get(BASE, headers=ADMIN_AUTH).status_code == 404
+
+
+def test_syncable_needs_platform_project_and_connection(env):
+    other = _second_project(env.store, "other-1")
+    env.store.replace_connection(other, "at", "rt", 3600, "U9", "Someone")
+    assert [rt.project["id"] for rt in env.app.state.registry.syncable()] == [P]

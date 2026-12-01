@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -29,7 +30,8 @@ def _store_from_env():
     from backend.pg_store import PostgresStore
     from backend.settings import Settings
 
-    settings = Settings.from_env(require_entra=False)
+    settings = Settings.from_env(require_entra=False)  # also loads .env
+    project_id = (os.environ.get("ACC_PROJECT_ID") or "").strip() or None
     pool = db.make_pool(settings, max_size=2)
     pool.open()
     try:
@@ -37,7 +39,7 @@ def _store_from_env():
     except BaseException:
         pool.close()
         raise
-    return PostgresStore(pool), settings.project_id, pool
+    return PostgresStore(pool), project_id, pool
 
 
 def _read_seed(path: str | None) -> dict[str, str]:
