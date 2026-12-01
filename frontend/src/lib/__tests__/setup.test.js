@@ -1,10 +1,11 @@
 import { describe, it, expect } from "vitest";
-import { ApiError, ConflictError, ForbiddenError, TimeoutError } from "../api.js";
+import { ApiError, ConflictError, ForbiddenError, NotFoundError, TimeoutError } from "../api.js";
 import {
   addMemberIntent,
   describeSetupError,
   describeSyncError,
   isLastPm,
+  isTransientError,
   isPlatformLocked,
   normalizeInitials,
   roleChangeWarnings,
@@ -208,5 +209,24 @@ describe("addMemberIntent", () => {
     expect(addMemberIntent(named, "staff", "Other")).toBe("duplicate");
     expect(addMemberIntent(named, "pm", "Other")).toBe("role");
     expect(addMemberIntent(unnamed, "staff", "  ")).toBe("duplicate");
+  });
+});
+
+describe("isTransientError", () => {
+  it("retries offline, timeouts, rate limits and server errors", () => {
+    expect(isTransientError(new ApiError(0, null))).toBe(true);
+    expect(isTransientError(new TimeoutError(8000))).toBe(true);
+    expect(isTransientError(new ApiError(429, null))).toBe(true);
+    expect(isTransientError(new ApiError(500, null))).toBe(true);
+    expect(isTransientError(new ApiError(503, { error: "db_unavailable" }))).toBe(true);
+    expect(isTransientError(new Error("token"))).toBe(true);
+  });
+
+  it("keeps validation, conflict and permission answers until the input changes", () => {
+    expect(isTransientError(new ApiError(400, { error: "invalid_initials" }))).toBe(false);
+    expect(isTransientError(new ApiError(422, null))).toBe(false);
+    expect(isTransientError(new ConflictError(null, { error: "initials_taken" }))).toBe(false);
+    expect(isTransientError(new ForbiddenError(null))).toBe(false);
+    expect(isTransientError(new NotFoundError(null))).toBe(false);
   });
 });

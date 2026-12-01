@@ -2,7 +2,7 @@
 // still checks everything) and copy for the setup API's error codes. No raw ids or codes reach
 // the UI.
 
-import { AccDisconnectedError, ForbiddenError, NotFoundError, TimeoutError } from "./api.js";
+import { AccDisconnectedError, ApiError, ForbiddenError, NotFoundError, TimeoutError } from "./api.js";
 
 const PROJECT_ID_RE = /^[a-z0-9][a-z0-9-]{1,39}$/;
 const RESERVED_IDS = new Set(["global"]); // the pre-projects connection row
@@ -156,4 +156,15 @@ export function describeSetupError(err, fallback = "Something went wrong — ple
   if (err?.status === 503) return CODE_MESSAGES.db_unavailable;
   if (code === "acc_error") return "ACC didn't answer as expected — please try again.";
   return fallback;
+}
+
+/**
+ * A failure worth retrying with the same input: offline, timed out, rate-limited, a server
+ * error, or no HTTP answer at all (e.g. sign-in token trouble). Other 4xx answers (bad value,
+ * conflict, no permission, gone) stand until the input changes.
+ */
+export function isTransientError(err) {
+  if (err instanceof TimeoutError) return true;
+  if (!(err instanceof ApiError)) return true;
+  return err.status === 0 || err.status === 429 || err.status >= 500;
 }
