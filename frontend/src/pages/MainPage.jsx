@@ -7,6 +7,7 @@ import RFITable from "@/components/RFITable";
 import ExportButton from "@/components/ExportButton";
 import ConfigTab from "@/components/ConfigTab";
 import ReviewPanel from "@/components/ReviewPanel";
+import RFIDetailPanel from "@/components/RFIDetailPanel";
 import SyncStatus from "@/components/SyncStatus";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
 import Toaster from "@/components/Toaster";
@@ -20,6 +21,7 @@ import { AuthError, ForbiddenError, NotFoundError, TimeoutError } from "@/lib/ap
 import { projectKey } from "@/lib/viewCache";
 import { can, isProjectGoneError } from "@/lib/projects";
 import { useView } from "@/hooks/useView";
+import { findPlacement } from "@/lib/rfiDetail";
 
 const DEFAULT_INCREMENT = "Custom Search";
 const CONFIG_TIMEOUT_MS = 8000;
@@ -157,6 +159,12 @@ export default function MainPage({
   const [showSidebar, setShowSidebar] = useState(true);
   const [showConfig, setShowConfig] = useState(false);
   const [selectedFlags, setSelectedFlags] = useState([]); // "Flagged only" filter (flag keys)
+  // RFI detail panel: the open RFI and the list it was opened from (Previous / Next order).
+  const [openRfi, setOpenRfi] = useState(null);
+  const openDetail = useCallback((row, list) => {
+    if (row?.id) setOpenRfi({ id: row.id, row, list: Array.isArray(list) ? list : [row] });
+  }, []);
+  const closeDetail = useCallback(() => setOpenRfi(null), []);
   const [allConfigs, setAllConfigs] = useState(() => readCachedConfigs(projectId) || {});
   const [filters, setFilters] = useState(() => ({
     searchText: configFor(readCachedConfigs(projectId), DEFAULT_INCREMENT).searchTerm || "",
@@ -286,6 +294,11 @@ export default function MainPage({
   const acceptedRows = useMemo(
     () => (isInc ? (data?.items || []).filter((r) => r.decision === "accepted") : []),
     [isInc, data]
+  );
+  // The open RFI's current row and bucket (it moves after Accept/Reject/Undo), increments only.
+  const openPlacement = useMemo(
+    () => (isInc && openRfi ? findPlacement(data, openRfi.id) : null),
+    [isInc, data, openRfi]
   );
   const counts = data?.counts || {};
   const warnings = data?.warnings || [];
@@ -567,6 +580,7 @@ export default function MainPage({
                     canDecide={canDecide}
                     allowDecide={allowDecide}
                     pending={v.pending}
+                    onOpen={openDetail}
                   />
                 </div>
               ) : null}
@@ -589,6 +603,7 @@ export default function MainPage({
                     onToast={toast}
                     canDownload={allowExport}
                     emptyMessage={shownFlags.length ? "No flagged RFIs in this view." : emptyMessage}
+                    onOpenRfi={openDetail}
                   />
                 ) : v.loading ? (
                   <SkeletonTable />
@@ -604,6 +619,23 @@ export default function MainPage({
           </main>
         </div>
       </div>
+      <RFIDetailPanel
+        open={!!openRfi}
+        rfiId={openRfi?.id}
+        row={openPlacement?.row ?? openRfi?.row}
+        list={openRfi?.list}
+        placement={openPlacement}
+        onDecide={v.decide}
+        canDecide={canDecide}
+        allowDecide={allowDecide}
+        pending={v.pending}
+        onNavigate={(row) => openDetail(row, openRfi?.list)}
+        onClose={closeDetail}
+        api={api}
+        lookups={lookups}
+        canDownload={allowExport}
+        onToast={toast}
+      />
       <Toaster toasts={toasts} onDismiss={dismissToast} />
     </div>
   );

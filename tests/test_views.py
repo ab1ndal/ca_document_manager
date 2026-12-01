@@ -514,3 +514,90 @@ def test_inc3_log_field_on_request(memory_store):
     assert log["Days Held"] == 19 and log["SSK#"] == "SSK-316-01"
     assert log["INFO/NMA/ACD/RFI"] == "ACD"
     assert "inc3Log" not in svc.get_view("INC 3", ALICE, fields="*")["items"][0]
+
+
+# ====================================================================== RFI detail (panel)
+
+VENDOR_ATTR = "281a18b1-0f0a-441b-b5a8-cdb9059c7639"  # "Vendor's RFI Number" (free text)
+UNNAMED_ATTR = "11111111-2222-4333-8444-555555555555"
+LEARNED_ATTR = "743dfa2d-01d5-405c-ac06-56636ca2ec4f"
+
+
+def test_rfi_detail_full_record(memory_store):
+    rfi = fx.make_rfi(
+        question="Line one\nLine two " + "x" * 600, rfiTypeId=fx.TYPE_INC3,
+        locations=["l1"], attachmentsCount=2, virtualFolderUrn="urn:f1",
+        customAttributes=[fx.increment_attr(3),
+                          {"id": VENDOR_ATTR, "values": ["V-12"]},
+                          {"id": UNNAMED_ATTR, "values": ["secret"]},
+                          {"id": LEARNED_ATTR,
+                           "values": ["opt-yes", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"]},
+                          {"id": "187a59c9-0c02-4722-a779-14e01fce52b0", "values": []}],
+        responses=[{"id": "r1", "text": "Answer " + "y" * 900, "createdBy": "U1",
+                    "status": "answered", "createdAt": "2026-11-02T00:00:00.000Z"}])
+    store = seed(memory_store, [rfi])
+    store.set_locations(P, {"l1": "Level 1 › Area A"})
+    store.merge_attribute_labels(P, {LEARNED_ATTR: "14 - Impact To Ongoing Work"},
+                                 {LEARNED_ATTR: {"opt-yes": "Yes"}})
+    store.set_attachment_names(P, {rfi["id"]: ["A-101.pdf", "S-201.pdf"]})
+    store.set_activity_results(P, {rfi["id"]: (rfi["updatedAt"], fx.BASE_TIME)})
+
+    d = ViewService(store, P).rfi_detail(rfi["id"])
+
+    assert d["rfi"]["id"] == rfi["id"]
+    assert d["rfi"]["question"] == rfi["question"]  # full text, never clipped
+    assert d["rfi"]["responses"][0]["text"] == rfi["responses"][0]["text"]
+    assert d["rfi"]["locations"] == ["Level 1 › Area A"]
+    assert "customAttributes" not in d["rfi"]
+    # custom attributes only as labelled fields (no attribute ids as keys either)
+    assert not any(k in d["rfi"] for k in (fx.INCREMENT_ATTR, VENDOR_ATTR, UNNAMED_ATTR))
+    assert d["typeName"] == "INC 3 - Structural RFI"
+    labels = [f["label"] for f in d["customFields"]]
+    assert {"label": "Vendor's RFI Number", "value": "V-12"} in d["customFields"]
+    assert {"label": "Increment", "value": "INC 3"} in d["customFields"]
+    # learned names (not in the field list) come after the field-list ones
+    assert d["customFields"][-1] == {"label": "14 - Impact To Ongoing Work",
+                                     "value": "Yes, Unlabelled option"}
+    assert len(labels) == 3  # unnamed and empty attributes are hidden
+    assert d["receivedByNyaAt"] == fx.BASE_TIME.isoformat()
+    assert d["attachmentNames"] == ["A-101.pdf", "S-201.pdf"]
+    assert d["hasDetail"] is True
+    assert "secret" not in str(d) and UNNAMED_ATTR not in str(d)
+
+
+def test_rfi_detail_custom_fields_follow_field_list_order(memory_store):
+    rfi = fx.make_rfi(customAttributes=[{"id": VENDOR_ATTR, "values": ["V-1"]},
+                                        fx.increment_attr(3)])
+    store = seed(memory_store, [rfi])
+    d = ViewService(store, P).rfi_detail(rfi["id"])
+    # fieldList.json lists Increment before Vendor's RFI Number
+    assert [f["label"] for f in d["customFields"]] == ["Increment", "Vendor's RFI Number"]
+
+
+def test_rfi_detail_unknown_type_and_no_derived(memory_store):
+    rfi = fx.make_rfi(rfiTypeId="99999999-0000-4000-8000-000000000000")
+    store = seed(memory_store, [rfi])
+    d = ViewService(store, P).rfi_detail(rfi["id"])
+    assert d["typeName"] is None  # never the id
+    assert d["attachmentNames"] is None  # folder not read yet
+    from backend.rfi_columns import parse_ts
+    assert d["receivedByNyaAt"] == parse_ts(rfi["createdAt"]).isoformat()  # same fallback as views
+
+
+def test_rfi_detail_not_found(memory_store):
+    mine, theirs, gone = fx.make_rfi(), fx.make_rfi(), fx.make_rfi()
+    store = seed(memory_store, [mine, gone])
+    store.upsert_detail_rows("other-1", [theirs])
+    store.mark_deleted(P, {gone["id"]})
+    svc = ViewService(store, P)
+    for rid in (theirs["id"], gone["id"], "no-such-id", ""):
+        with pytest.raises(NotFound):
+            svc.rfi_detail(rid)
+    assert svc.rfi_detail(mine["id"])["rfi"]["id"] == mine["id"]
+
+
+def test_rfi_detail_any_project_rfi_not_only_table_scope(memory_store):
+    """The project is the access boundary; the table scope (open, assigned to NYA) is a filter."""
+    closed = fx.make_rfi(status="closed", assignedTo=[{"id": fx.OTHER_USER_ID, "type": "user"}])
+    store = seed(memory_store, [closed])
+    assert ViewService(store, P).rfi_detail(closed["id"])["rfi"]["status"] == "closed"

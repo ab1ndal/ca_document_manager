@@ -1289,6 +1289,13 @@ def _add_routes(app: FastAPI) -> None:
             return {"attributes": load_field_list().get("groups", [])}
         return {"attributes": field_catalog(learned)}
 
+    # declared after /rfis/attributes so that path keeps matching the field catalog
+    @app.get("/api/projects/{pid}/rfis/{rfi_id}")
+    def rfi_detail(rfi_id: str, ctx: ProjectCtx = Depends(project_access("view"))):
+        """One stored RFI of this project for the detail panel (database only, never ACC);
+        unknown, other-project or deleted RFIs -> 404."""
+        return jsonable_encoder(ctx.runtime.views.rfi_detail(rfi_id))
+
     @app.get("/api/projects/{pid}/lookups")
     def lookups(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
         """People, locations and custom-attribute labels; database + field list only."""

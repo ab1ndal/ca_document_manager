@@ -191,6 +191,7 @@ PROTECTED = [
     ("POST", f"{BASE}/views/refresh", None),
     ("POST", f"{BASE}/sync", None),
     ("GET", f"{BASE}/rfis/attributes", None),
+    ("GET", f"{BASE}/rfis/{fx.RFI_05887['id']}", None),
     ("GET", f"{BASE}/lookups", None),
     ("GET", f"{BASE}/config/increments", None),
     ("POST", f"{BASE}/config/increments", {"configs": {"INC 1": {"searchTerm": "x"}}}),
@@ -213,7 +214,8 @@ PUBLIC = {"/api/acc/connect/start", "/callback", "/api/health"}
 def _template(path: str) -> str:
     return (path.replace(BASE, "/api/projects/{pid}").replace("INC%203", "{view}")
             .replace("hubs/b.hub-1/", "hubs/{hub_id}/")
-            .replace("members/user%40nya.com", "members/{email}"))
+            .replace("members/user%40nya.com", "members/{email}")
+            .replace(f"rfis/{fx.RFI_05887['id']}", "rfis/{rfi_id}"))
 
 
 def test_requires_bearer_except_oauth_routes(env):
@@ -1952,6 +1954,56 @@ def test_access_log_redacts_oauth_query_values():
                               ("127.0.0.1:1", "GET", "/api/acc/connect/start?state=S&nonce=N", "1.1", 302), None)
     RedactOAuthQuery().filter(start)
     assert "state=***&nonce=***" in start.getMessage()
+
+
+# ====================================================================== RFI detail
+
+def test_rfi_detail_route(env):
+    rfi = fx.make_rfi(question="Full question " + "q" * 800, attachmentsCount=1,
+                      virtualFolderUrn="urn:f1",
+                      customAttributes=[fx.increment_attr(3),
+                                        {"id": "11111111-2222-4333-8444-555555555555",
+                                         "values": ["hidden"]}])
+    env.store.upsert_detail_rows(P, [rfi])
+    env.store.set_attachment_names(P, {rfi["id"]: ["A-101.pdf"]})
+    r = env.http.get(f"{BASE}/rfis/{rfi['id']}", headers=AUTH)
+    assert r.status_code == 200
+    body = r.json()
+    assert set(body) == {"rfi", "typeName", "customFields", "receivedByNyaAt",
+                         "attachmentNames", "hasDetail"}
+    assert body["rfi"]["question"] == rfi["question"]
+    assert body["customFields"] == [{"label": "Increment", "value": "INC 3"}]
+    assert body["attachmentNames"] == ["A-101.pdf"]
+    assert "hidden" not in r.text and "11111111-2222" not in r.text
+    assert env.acc.calls == []  # database only, never ACC
+    # the sibling route still resolves to the field catalog
+    assert "attributes" in env.http.get(f"{BASE}/rfis/attributes", headers=AUTH).json()
+
+
+def test_rfi_detail_route_access(env):
+    mine = fx.make_rfi()
+    env.store.upsert_detail_rows(P, [mine])
+    other = _second_project(env.store, "other-1", members=[(OUTSIDER.upn, "staff")])
+    theirs = fx.make_rfi()
+    env.store.upsert_detail_rows(other, [theirs])
+    # every role with "view" reads it
+    for headers in (AUTH, PM_AUTH, PRINCIPAL_AUTH, ADMIN_AUTH):
+        assert env.http.get(f"{BASE}/rfis/{mine['id']}", headers=headers).status_code == 200
+    # not a member of P: no "view" (project_access -> 403, as for every project route)
+    r = env.http.get(f"{BASE}/rfis/{mine['id']}", headers=OUTSIDER_AUTH)
+    assert r.status_code == 403 and r.json() == {"error": "forbidden"}
+    # an RFI of another project is never readable through P, even by an admin
+    for headers in (AUTH, ADMIN_AUTH):
+        r = env.http.get(f"{BASE}/rfis/{theirs['id']}", headers=headers)
+        assert r.status_code == 404 and r.json() == {"error": "not_found"}
+    # unknown id and an RFI deleted in ACC
+    env.store.mark_deleted(P, {mine["id"]})
+    for rid in (mine["id"], "no-such-rfi"):
+        r = env.http.get(f"{BASE}/rfis/{rid}", headers=AUTH)
+        assert r.status_code == 404 and r.json() == {"error": "not_found"}
+    # the outsider reads their own project's RFI there
+    assert env.http.get(f"/api/projects/{other}/rfis/{theirs['id']}",
+                        headers=OUTSIDER_AUTH).status_code == 200
 
 
 # ====================================================================== lookups
