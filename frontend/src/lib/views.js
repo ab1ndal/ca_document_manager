@@ -3,7 +3,9 @@
 // replaces the Increment select only when the project's mode is "conditions".
 
 import { isAbortError, viewPath } from "./api.js";
+import { isOpaqueId } from "./fieldCatalog.js";
 import { can } from "./projects.js";
+import { describeSetupError } from "./setup.js";
 import { projectKey } from "./viewCache.js";
 
 const CACHE_KIND = "views";
@@ -134,4 +136,18 @@ export function tryItText(result, target) {
   }));
   out.errors = Array.isArray(result?.errors) ? result.errors : [];
   return out;
+}
+
+export const TRY_IT_FAILED = "Try it didn't work this time — keep editing or try again.";
+
+/**
+ * A failed Try-it request in words, as lines: the server's plain-language checks (`errors` /
+ * `messages` in the reply body) when it sent them, else the setup wording. Never an id or a
+ * code.
+ */
+export function tryItErrorText(err) {
+  const body = err?.body;
+  const list = [body?.errors, body?.messages].find((x) => Array.isArray(x) && x.length) ?? [];
+  const lines = list.filter((m) => typeof m === "string" && m.trim() && !isOpaqueId(m.trim()));
+  return lines.length ? lines : [describeSetupError(err, TRY_IT_FAILED)];
 }
