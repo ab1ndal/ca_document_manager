@@ -55,10 +55,27 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
    (read every `note:` line) → `conditions_cli received-check` DB **and** `--live` = 0.
    Then Task 22 (new projects start in conditions mode) and Task 24 `conditions_cli mode
    --project <ucsf> conditions --confirm`.
-5. "Always syncing" report: server shows ~1.3 s incrementals every 10 min, never stuck; ask user
-   which status text they see (Checking ACC… / still running / Sync running…).
-6. Piece 4 (highlight rules); then internal custom fields (design talk first).
-7. User visual check → release → tag `v2.0.0` → retire Render/Vercel/Upstash + Render APS callback.
+5. Piece 4 (highlight rules) — in progress: Tasks 1–2 building (session 3); merge to `v2` only
+   switched on (export header "Flags" → "Highlights" waits with it).
+6. User visual check → release → tag `v2.0.0` → retire Render/Vercel/Upstash + Render APS callback.
+
+**Later features (user, 2026-12-01) — design talk first for each**
+- **Save RFIs to NYA's Azure storage.** Export/download RFIs (data + attachments) straight into
+  NYA's Azure file storage; user will provide SAS keys. Keep SAS keys in Key Vault
+  (`nya-cadocmgr-kv`) as app settings, never in the repo or the browser; server-side upload;
+  decide container/folder layout per project + increment, file naming, overwrite rules, SAS expiry
+  handling, and who may trigger it (role/action).
+- **Editable custom fields per view (INC 1–4…).** NYA's own columns on a view (e.g. notes,
+  internal status) that users edit in the table; = the queued "internal custom fields" item.
+  Needs: field definitions per view (type, options), values stored per RFI per view (or per
+  project), edit permission, audit, export columns, and how they survive RFI re-sync.
+- **All RFIs ever assigned to NYA (incl. answered/closed).** A view whose list is "assigned to NYA
+  at any time", not just open + currently assigned. Builds on Piece 3: received-by-NYA date from
+  activity history (`receivedAtV2`) = "was assigned to NYA at some point". Notes: scope today is
+  materialised and may not use `receivedByNyaAt`, so either widen scope (all statuses) and use a
+  view filter "Received by NYA is set", or add a history-based scope leaf; the activity crawl must
+  have read every RFI's history (backlog `activities_pending` was 5867 on 2026-11-30); full sync
+  already lists all ~6.5k RFIs.
 
 **Housekeeping**
 - ~40 merged local branches (`cb/*`, `fc/*`, `hl/*`, `worktree-agent-*`, `plan/*`, `azure/*`,
