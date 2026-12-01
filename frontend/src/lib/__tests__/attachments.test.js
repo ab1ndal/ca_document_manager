@@ -1,6 +1,17 @@
 import { describe, it, expect } from "vitest";
 import { AccDisconnectedError, ApiError, NotFoundError, TimeoutError } from "../api.js";
-import { downloadErrorText, fetchRfiZip } from "../attachments.js";
+import {
+  attachmentList,
+  downloadErrorText,
+  fetchRfiFile,
+  fetchRfiZip,
+  fileErrorText,
+  fileMeta,
+  formatBytes,
+  listRfiFiles,
+} from "../attachments.js";
+
+const tooLarge = new ApiError(413, { error: "too_large", maxFiles: 50, maxMb: 500 });
 
 describe("downloadErrorText", () => {
   it("names the problem and the recovery", () => {
@@ -9,13 +20,77 @@ describe("downloadErrorText", () => {
     expect(downloadErrorText(new NotFoundError({}), "05887")).toBe("Couldn't download 05887.");
     expect(downloadErrorText(new ApiError(502, {}), "")).toBe("Couldn't download this RFI's attachments.");
   });
+
+  it("states the zip limits from the server", () => {
+    expect(downloadErrorText(tooLarge, "05887")).toBe(
+      "05887 has too many or too large files for one zip (limit 50 files, 500 MB). Download the files one at a time from the RFI's details.");
+  });
 });
 
-describe("fetchRfiZip", () => {
-  it("posts the folder to the project-scoped download-zip route with a long timeout", async () => {
+describe("fileErrorText", () => {
+  it("is neutral and names the file", () => {
+    expect(fileErrorText(new NotFoundError({}), "A.pdf")).toBe("A.pdf is no longer in ACC. Reopen the RFI to see its current files.");
+    expect(fileErrorText(new TimeoutError(1), "A.pdf")).toBe("Download of A.pdf timed out — please try again.");
+    expect(fileErrorText(new AccDisconnectedError({}), "A.pdf")).toBe("ACC is disconnected — downloads need an admin to reconnect.");
+    expect(fileErrorText(tooLarge, "A.pdf")).toBe("A.pdf is larger than 500 MB and can't be downloaded here. Open it in ACC.");
+    expect(fileErrorText(new ApiError(502, { error: "acc_error", status: 500 }), "A.pdf")).toBe("Couldn't download A.pdf. Please try again.");
+  });
+});
+
+describe("routes", () => {
+  const recorder = () => {
     const calls = [];
-    const api = { blob: async (path, opts) => { calls.push([path, opts]); return "BLOB"; } };
-    expect(await fetchRfiZip(api, { storageUrn: "urn:f", customIdentifier: "05887" })).toBe("BLOB");
-    expect(calls).toEqual([["/download-zip", { body: { storageUrn: "urn:f", customIdentifier: "05887" }, timeoutMs: 120000 }]]);
+    return {
+      calls,
+      blob: async (path, opts) => { calls.push(["blob", path, opts]); return "BLOB"; },
+      get: async (path, opts) => { calls.push(["get", path, opts]); return { files: [] }; },
+    };
+  };
+
+  it("zips every file of the RFI by id (no folder ids from the client)", async () => {
+    const api = recorder();
+    expect(await fetchRfiZip(api, { rfiId: "r/1" })).toBe("BLOB");
+    expect(api.calls).toEqual([["blob", "/rfis/r%2F1/attachments/zip", { body: {}, timeoutMs: 300000 }]]);
+  });
+
+  it("downloads one file by its opaque ref", async () => {
+    const api = recorder();
+    await fetchRfiFile(api, { rfiId: "r1", ref: "abc" });
+    expect(api.calls).toEqual([["blob", "/rfis/r1/attachments/file", { body: { ref: "abc" }, timeoutMs: 120000 }]]);
+  });
+
+  it("lists files with a short timeout and the caller's signal", async () => {
+    const api = recorder();
+    const signal = new AbortController().signal;
+    expect(await listRfiFiles(api, "r1", { signal })).toEqual([]);
+    expect(api.calls).toEqual([["get", "/rfis/r1/attachments", { timeoutMs: 15000, signal }]]);
+  });
+});
+
+describe("attachmentList", () => {
+  it("prefers live files, then stored names with refs", () => {
+    const live = [{ name: "A.pdf", ref: "1", size: 10 }];
+    expect(attachmentList({ attachments: [{ name: "B.pdf", ref: "2" }] }, live)).toBe(live);
+    expect(attachmentList({ attachments: [{ name: "B.pdf", ref: "2" }] }, null)).toEqual([{ name: "B.pdf", ref: "2" }]);
+    expect(attachmentList({ attachmentNames: ["C.pdf"] }, null)).toEqual([{ name: "C.pdf", ref: null }]);
+    expect(attachmentList({}, null)).toEqual([]);
+    expect(attachmentList(null, null)).toEqual([]);
+  });
+});
+
+describe("formatBytes / fileMeta", () => {
+  it("formats sizes readably", () => {
+    expect(formatBytes(0)).toBe("0 B");
+    expect(formatBytes(999)).toBe("999 B");
+    expect(formatBytes(1536)).toBe("1.5 KB");
+    expect(formatBytes(12 * 1024 * 1024)).toBe("12 MB");
+    expect(formatBytes(null)).toBe("");
+    expect(formatBytes(-1)).toBe("");
+  });
+
+  it("joins what is known", () => {
+    expect(fileMeta({ size: 2048, modifiedAt: null })).toBe("2 KB");
+    expect(fileMeta({})).toBe("");
+    expect(fileMeta({ size: 2048, modifiedAt: "2026-11-30T18:00:00Z" })).toMatch(/^2 KB · .+/);
   });
 });

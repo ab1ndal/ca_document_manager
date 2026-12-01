@@ -1,16 +1,38 @@
-// RFI attachment zip download (project-scoped /download-zip; the server only serves folders of
-// RFIs stored in the project). Shared by the table's Download cell and the detail panel.
-import { AccDisconnectedError, TimeoutError } from "./api.js";
+// RFI attachment downloads (project-scoped, by RFI id: the server resolves the RFI's own folder,
+// so no folder or file ids travel from the browser). Shared by the table's Download cell and the
+// detail panel.
+import { AccDisconnectedError, ApiError, NotFoundError, TimeoutError } from "./api.js";
+import { formatDate } from "./dates.js";
 
-// Zip downloads stream a file from ACC/S3, so they get a longer (but still bounded) timeout.
-export const DOWNLOAD_TIMEOUT_MS = 120000;
+// A zip of every file streams up to 500 MB from ACC/S3: a long but bounded wait.
+export const ZIP_TIMEOUT_MS = 300000;
+export const FILE_TIMEOUT_MS = 120000;
+export const LIST_TIMEOUT_MS = 15000;
+
+const rfiPath = (rfiId) => `/rfis/${encodeURIComponent(rfiId)}/attachments`;
 
 /** `api` is the project-scoped api (`api.forProject(id)`). Resolves to the zip Blob. */
-export function fetchRfiZip(api, { storageUrn, customIdentifier }) {
-  return api.blob("/download-zip", {
-    body: { storageUrn, customIdentifier },
-    timeoutMs: DOWNLOAD_TIMEOUT_MS,
-  });
+export function fetchRfiZip(api, { rfiId }) {
+  return api.blob(`${rfiPath(rfiId)}/zip`, { body: {}, timeoutMs: ZIP_TIMEOUT_MS });
+}
+
+/** One file by the opaque `ref` the server gave (detail payload or live listing). */
+export function fetchRfiFile(api, { rfiId, ref }) {
+  return api.blob(`${rfiPath(rfiId)}/file`, { body: { ref }, timeoutMs: FILE_TIMEOUT_MS });
+}
+
+/** The RFI's files read from ACC now: [{name, ref, size, modifiedAt}]. */
+export async function listRfiFiles(api, rfiId, { signal } = {}) {
+  const res = await api.get(rfiPath(rfiId), { timeoutMs: LIST_TIMEOUT_MS, signal });
+  return Array.isArray(res?.files) ? res.files : [];
+}
+
+/** Files to show: a live listing when there is one, else the synced names (with refs). */
+export function attachmentList(detail, live) {
+  if (Array.isArray(live)) return live;
+  if (Array.isArray(detail?.attachments)) return detail.attachments;
+  if (Array.isArray(detail?.attachmentNames)) return detail.attachmentNames.map((name) => ({ name, ref: null }));
+  return [];
 }
 
 /** Save a Blob as `filename` through a temporary link. */
@@ -25,8 +47,42 @@ export function saveBlob(blob, filename) {
   window.URL.revokeObjectURL(url);
 }
 
+const UNITS = ["B", "KB", "MB", "GB"];
+
+export function formatBytes(n) {
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 0) return "";
+  let value = n;
+  let unit = 0;
+  while (value >= 1024 && unit < UNITS.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  const shown = unit === 0 || value >= 10 ? Math.round(value) : Math.round(value * 10) / 10;
+  return `${shown} ${UNITS[unit]}`;
+}
+
+/** "1.5 MB · Nov 30, 2026" with whatever is known. */
+export function fileMeta(file) {
+  return [formatBytes(file?.size), file?.modifiedAt ? formatDate(file.modifiedAt) : ""].filter(Boolean).join(" · ");
+}
+
+const tooLarge = (e) => e instanceof ApiError && e.status === 413 && e.body?.error === "too_large";
+const DISCONNECTED = "ACC is disconnected — downloads need an admin to reconnect.";
+
 export function downloadErrorText(e, customIdentifier) {
   if (e instanceof TimeoutError) return `Download of ${customIdentifier || "the attachments"} timed out — please try again.`;
-  if (e instanceof AccDisconnectedError) return "ACC is disconnected — downloads need an admin to reconnect.";
+  if (e instanceof AccDisconnectedError) return DISCONNECTED;
+  if (tooLarge(e)) {
+    const who = customIdentifier || "This RFI";
+    return `${who} has too many or too large files for one zip (limit ${e.body.maxFiles} files, ${e.body.maxMb} MB). Download the files one at a time from the RFI's details.`;
+  }
   return customIdentifier ? `Couldn't download ${customIdentifier}.` : "Couldn't download this RFI's attachments.";
+}
+
+export function fileErrorText(e, name) {
+  if (e instanceof TimeoutError) return `Download of ${name} timed out — please try again.`;
+  if (e instanceof AccDisconnectedError) return DISCONNECTED;
+  if (e instanceof NotFoundError) return `${name} is no longer in ACC. Reopen the RFI to see its current files.`;
+  if (tooLarge(e)) return `${name} is larger than ${e.body.maxMb} MB and can't be downloaded here. Open it in ACC.`;
+  return `Couldn't download ${name}. Please try again.`;
 }

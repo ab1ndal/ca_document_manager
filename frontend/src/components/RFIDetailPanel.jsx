@@ -5,8 +5,17 @@ import { Button } from "@/components/ui/button";
 import { Badge, NewStateBadge } from "@/components/Badges";
 import Toaster from "@/components/Toaster";
 import { useReturnFocus } from "@/hooks/useReturnFocus";
-import { NotFoundError, TimeoutError, isAbortError } from "@/lib/api";
-import { downloadErrorText, fetchRfiZip, saveBlob } from "@/lib/attachments";
+import { AccDisconnectedError, NotFoundError, TimeoutError, isAbortError } from "@/lib/api";
+import {
+  attachmentList,
+  downloadErrorText,
+  fetchRfiFile,
+  fetchRfiZip,
+  fileErrorText,
+  fileMeta,
+  listRfiFiles,
+  saveBlob,
+} from "@/lib/attachments";
 import { formatCalendarDate, formatDate, formatDateTime } from "@/lib/dates";
 import { statusLabel, userName } from "@/lib/labels";
 import {
@@ -144,46 +153,108 @@ function Responses({ responses, people }) {
   );
 }
 
-function Attachments({ rfi, names, canDownload, api, onToast }) {
-  const [busy, setBusy] = useState(false);
-  const { count, names: files, note } = attachmentSummary(rfi, names);
-  const urn = rfi?.virtualFolderUrn;
+function Attachments({ rfi, detail, canDownload, api }) {
+  const rfiId = rfi?.id;
   const ident = rfi?.customIdentifier || "";
+  const stored = attachmentList(detail, null);
+  const { count, note } = attachmentSummary(rfi, stored.map((f) => f.name));
+  // Names not synced yet: read the folder once, now that someone opened the RFI.
+  const needList = !!(canDownload && rfiId && count > 0 && stored.length === 0);
+  const [live, setLive] = useState(null);
+  const [listError, setListError] = useState(null);
+  const [listTry, setListTry] = useState(0);
+  const [busy, setBusy] = useState(null); // "zip" or a file ref
+  const [error, setError] = useState("");
 
-  const download = async () => {
-    setBusy(true);
+  useEffect(() => {
+    if (!needList || live) return undefined;
+    const ctrl = new AbortController();
+    listRfiFiles(api, rfiId, { signal: ctrl.signal })
+      .then((files) => { setLive(files); setListError(null); })
+      .catch((e) => { if (!isAbortError(e)) setListError(e); });
+    return () => ctrl.abort();
+  }, [needList, live, api, rfiId, listTry]);
+
+  const files = attachmentList(detail, live);
+  const listing = needList && !live && !listError;
+  const total = Math.max(count, files.length);
+
+  const run = async (key, work, failText) => {
+    setBusy(key);
+    setError("");
     try {
-      saveBlob(await fetchRfiZip(api, { storageUrn: urn, customIdentifier: ident }), `${ident || "rfi"}.zip`);
+      await work();
     } catch (e) {
-      onToast?.(downloadErrorText(e, ident), "error");
+      setError(failText(e));
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   };
+  const downloadAll = () => run("zip",
+    async () => saveBlob(await fetchRfiZip(api, { rfiId }), `${ident || "rfi"}.zip`),
+    (e) => downloadErrorText(e, ident));
+  const downloadFile = (f) => run(f.ref,
+    async () => saveBlob(await fetchRfiFile(api, { rfiId, ref: f.ref }), f.name),
+    (e) => fileErrorText(e, f.name));
 
-  if (!count) return <Muted>No attachments.</Muted>;
+  if (!total) return <Muted>No attachments.</Muted>;
+  const perFile = canDownload && files.some((f) => f.ref);
+  const showZip = canDownload && rfi?.virtualFolderUrn && (total > 1 || !perFile);
+
   return (
-    <div className="space-y-2.5">
+    <div className="space-y-3">
       {files.length ? (
         <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200">
-          {files.map((name, i) => (
-            <li key={`${name}-${i}`} className="flex items-center gap-2.5 px-3 py-2 text-sm text-slate-800">
-              <FileText className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
-              <span className="min-w-0 break-words">{name}</span>
-            </li>
-          ))}
+          {files.map((f, i) => {
+            const meta = fileMeta(f);
+            const mine = busy === f.ref;
+            return (
+              <li key={f.ref || `${f.name}-${i}`} className="flex items-center gap-3 py-2 pl-3 pr-2">
+                <FileText className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
+                <div className="min-w-0 flex-1">
+                  <p className="break-words text-sm text-slate-800">{f.name}</p>
+                  {meta ? <p className="text-xs text-slate-500 tabular-nums">{meta}</p> : null}
+                </div>
+                {canDownload && f.ref ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="shrink-0 text-slate-700"
+                    onClick={() => downloadFile(f)}
+                    disabled={!!busy}
+                    aria-label={`Download ${f.name}`}
+                  >
+                    <Download aria-hidden="true" />
+                    {mine ? "Downloading…" : "Download"}
+                  </Button>
+                ) : null}
+              </li>
+            );
+          })}
         </ul>
       ) : null}
-      {note ? <Muted>{note}</Muted> : null}
-      {canDownload && urn ? (
-        <div className="flex flex-wrap items-center gap-3">
-          <Button type="button" variant="outline" size="sm" onClick={download} disabled={busy}>
-            <Download className="h-4 w-4" aria-hidden="true" />
-            {busy ? "Preparing…" : "Download (.zip)"}
+      {listing ? <Muted>Reading the file list from ACC…</Muted> : null}
+      {listError ? (
+        <div className="flex flex-wrap items-center gap-3 text-sm text-slate-600">
+          <p>{listError instanceof AccDisconnectedError
+            ? "ACC is disconnected, so the file list can't be read now."
+            : "Couldn't read the file list from ACC."}</p>
+          <Button type="button" size="sm" variant="outline" onClick={() => { setListError(null); setListTry((n) => n + 1); }}>
+            Retry
           </Button>
-          {count > 1 ? <span className="text-xs text-slate-500">The download has the first file only.</span> : null}
         </div>
       ) : null}
+      {!files.length && !listing && !listError && (live || note) ? (
+        <Muted>{live ? "The RFI's attachment folder in ACC has no files." : note}</Muted>
+      ) : null}
+      {showZip ? (
+        <Button type="button" variant="outline" size="sm" onClick={downloadAll} disabled={!!busy}>
+          <Download aria-hidden="true" />
+          {busy === "zip" ? "Preparing zip…" : total > 1 ? `Download all ${total} (.zip)` : "Download (.zip)"}
+        </Button>
+      ) : null}
+      {error ? <p role="alert" className="text-sm text-rose-700">{error}</p> : null}
     </div>
   );
 }
@@ -256,7 +327,7 @@ function ReviewBar({ placement, onDecide, canDecide, allowDecide, pending }) {
  * when the opener is gone.
  */
 export default function RFIDetailPanel({
-  open, rfiId, openSeq = 0, row, list, onNavigate, onClose, api, lookups, canDownload, onToast,
+  open, rfiId, openSeq = 0, row, list, onNavigate, onClose, api, lookups, canDownload,
   placement, onDecide, canDecide = false, allowDecide = false, pending = {},
   toasts = [], onDismissToast, focusFallbacks,
 }) {
@@ -393,7 +464,7 @@ export default function RFIDetailPanel({
 
             <Section title="Attachments">
               {detail ? (
-                <Attachments rfi={rfi} names={detail.attachmentNames} canDownload={canDownload} api={api} onToast={onToast} />
+                <Attachments key={rfi.id} rfi={rfi} detail={detail} canDownload={canDownload} api={api} />
               ) : (
                 <Muted>{gap}</Muted>
               )}
