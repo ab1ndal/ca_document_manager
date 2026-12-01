@@ -1,5 +1,34 @@
 import { describe, it, expect } from "vitest";
 import { buildSheets } from "../exportSheets.js";
+import { normalizeCatalog, resolveColumns } from "../fieldCatalog.js";
+
+describe("buildSheets with catalog-resolved columns", () => {
+  const INC = "ba7a05f1-1111-4222-8333-944455556666";
+  const ZONE = "c0ffee00-aaaa-4bbb-8ccc-dddddddddddd";
+  const catalog = normalizeCatalog({
+    projectId: "p1",
+    itemKind: "rfi",
+    version: 3,
+    fields: [
+      { key: "customIdentifier", origin: "builtin", name: "RFI #", type: "string", category: "core", hidden: false },
+      { key: INC, origin: "custom", name: "Increment (renamed)", type: "string", category: "customAttributes", hidden: false },
+      { key: ZONE, origin: "custom", name: "Zone", type: "string", category: "customAttributes", hidden: true },
+    ],
+  });
+  const saved = [
+    { key: "customIdentifier", label: "RFI#", enabled: true, order: 1 },
+    { key: INC, label: "Increment", enabled: true, order: 2 },
+    { key: ZONE, label: "Zone", enabled: true, order: 3 },
+  ];
+
+  it("carries the catalog name of a renamed custom field and skips a hidden one", () => {
+    const [included] = buildSheets({ items: [] }, resolveColumns(saved, catalog), { view: "INC 3" });
+    const headers = included.columns.map((c) => c.header);
+    expect(headers.slice(0, 2)).toEqual(["RFI#", "Increment (renamed)"]);
+    expect(included.columns.map((c) => c.key)).not.toContain(ZONE);
+    for (const h of headers) expect(h).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-/i);
+  });
+});
 
 const fields = [
   { key: "title", label: "Title", type: "string", enabled: true, order: 2 },

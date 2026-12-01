@@ -13,7 +13,7 @@ import ProjectSwitcher from "@/components/ProjectSwitcher";
 import Toaster from "@/components/Toaster";
 import { Badge } from "@/components/Badges";
 import { getDefaultIncrementConfig } from "@/lib/fieldDefaults";
-import { readCachedCatalog, saveCachedCatalog, withFieldTypes } from "@/lib/fieldTypes";
+import { loadFieldSource, readCachedFieldSource, sourceColumns } from "@/lib/fieldCatalog";
 import { EMPTY_LOOKUPS, normalizeLookups, readCachedLookups, saveCachedLookups } from "@/lib/lookups";
 import { formatDateTime } from "@/lib/dates";
 import { activeFlagDefs, filterByFlags, flagCounts, toggleFlag } from "@/lib/flags";
@@ -193,24 +193,30 @@ export default function MainPage({
   }, [filters]);
 
   const activeConfig = useMemo(() => configFor(allConfigs, filters.increment), [allConfigs, filters.increment]);
-  // v1-imported configs carry no `type`; fill it from the field catalog so dates format in PT.
-  const [fieldCatalog, setFieldCatalog] = useState(() => readCachedCatalog(projectId));
-  useEffect(() => {
-    let cancelled = false;
-    api
-      .get("/rfis/attributes", { timeoutMs: CONFIG_TIMEOUT_MS })
-      .then((res) => {
-        const list = Array.isArray(res) ? res : res?.attributes;
-        if (!cancelled && Array.isArray(list)) {
-          setFieldCatalog(list);
-          saveCachedCatalog(projectId, list);
-        }
+  // The project's field catalog: column names, formatting types (v1-imported configs carry no
+  // `type`) and the ConfigTab picker. Cached copy at once, fresh copy in the background.
+  const [fieldSource, setFieldSource] = useState(() => readCachedFieldSource(projectId));
+  const [fieldsFailed, setFieldsFailed] = useState(false);
+  const fieldsReqRef = useRef(0);
+  const reloadFields = useCallback(() => {
+    const req = ++fieldsReqRef.current;
+    loadFieldSource(api, projectId, { timeoutMs: CONFIG_TIMEOUT_MS })
+      .then((source) => {
+        if (req !== fieldsReqRef.current) return;
+        setFieldSource(source);
+        setFieldsFailed(false);
       })
-      .catch(() => {}); // the key-name guess in withFieldTypes still applies
-    return () => {
-      cancelled = true;
-    };
+      .catch(() => {
+        // the cached source (or built-ins only) still applies
+        if (req === fieldsReqRef.current) setFieldsFailed(true);
+      });
   }, [api, projectId]);
+  useEffect(() => {
+    reloadFields();
+    return () => {
+      fieldsReqRef.current += 1; // drop a reply that lands after unmount
+    };
+  }, [reloadFields]);
   // People / location names: cached copy at once, fresh copy in the background (never blocks).
   const [lookups, setLookups] = useState(() => readCachedLookups(projectId) || EMPTY_LOOKUPS);
   useEffect(() => {
@@ -229,8 +235,8 @@ export default function MainPage({
     };
   }, [api, projectId]);
   const tableFields = useMemo(
-    () => withFieldTypes(activeConfig.fields || [], fieldCatalog),
-    [activeConfig.fields, fieldCatalog]
+    () => sourceColumns(activeConfig.fields || [], fieldSource),
+    [activeConfig.fields, fieldSource]
   );
 
   // Load `inc` with its saved search term and columns.
@@ -408,7 +414,9 @@ export default function MainPage({
               api={api}
               initialIncrement={filters.increment}
               initialConfigs={allConfigs}
-              fieldCatalog={fieldCatalog}
+              fieldSource={fieldSource}
+              fieldsFailed={fieldsFailed}
+              onReloadFields={reloadFields}
               onSave={handleConfigSave}
               onCancel={() => setShowConfig(false)}
             />
