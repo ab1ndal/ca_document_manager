@@ -318,6 +318,71 @@ CREATE TABLE catalog_versions (
 );
 """
 
+# Today's scope rule ("open and assigned to the project's connected ACC user", the old upsert
+# SQL), so `rfis.in_scope` starts out as the legacy candidate set and the first upsert after
+# the migration does not stamp every in-scope row as newly joined.
+_BACKFILL_IN_SCOPE = """
+UPDATE rfis r SET in_scope = true
+WHERE r.status = ANY(ARRAY['open', 'openRev1', 'openRev2'])
+  AND EXISTS (SELECT 1 FROM acc_identity i
+              WHERE i.id = r.project_id AND i.user_id = ANY(r.assigned_ids));
+"""
+
+# Condition builder (docs/superpowers/plans/2026-12-01-condition-builder.md): materialised
+# scope, settings document versions, the per-project mode switch, received-by v2, views and
+# their decisions (a separate table, so `review_decisions` keeps its key while the old
+# container still writes it). Additive only: every new column has a default or is nullable.
+# Self-contained (depends only on tables of migrations 1-4), so its number can move at merge.
+_MIGRATION_CONDITIONS = """
+ALTER TABLE rfis ADD COLUMN in_scope boolean NOT NULL DEFAULT false;
+""" + _BACKFILL_IN_SCOPE + """
+CREATE INDEX rfis_in_scope ON rfis (project_id) WHERE in_scope AND deleted_at IS NULL;
+
+ALTER TABLE projects ADD COLUMN scope_version int NOT NULL DEFAULT 0,
+    ADD COLUMN scope_hash text,
+    ADD COLUMN conditions_mode text NOT NULL DEFAULT 'legacy'
+        CHECK (conditions_mode IN ('legacy', 'shadow', 'conditions'));
+
+ALTER TABLE rfi_derived ADD COLUMN received_at_v2 timestamptz,
+    ADD COLUMN received_def_hash text;
+
+CREATE TABLE views (
+    project_id  text NOT NULL REFERENCES projects(id),
+    id          text NOT NULL CHECK (id ~ '^[a-z0-9][a-z0-9-]{0,62}$'),
+    item_kind   text NOT NULL DEFAULT 'rfi' CHECK (item_kind IN ('rfi')),
+    name        text NOT NULL,
+    visibility  text NOT NULL CHECK (visibility IN ('private', 'shared')),
+    owner_key   text,
+    filter      jsonb NOT NULL,
+    base_filter jsonb,
+    query       text NOT NULL DEFAULT '',
+    columns     jsonb NOT NULL DEFAULT '[]',
+    position    int NOT NULL DEFAULT 0,
+    version     int NOT NULL DEFAULT 1,
+    created_at  timestamptz NOT NULL, created_by text NOT NULL,
+    updated_at  timestamptz NOT NULL, updated_by text NOT NULL,
+    PRIMARY KEY (project_id, id),
+    CHECK (visibility = 'shared' OR (owner_key IS NOT NULL AND base_filter IS NULL))
+);
+CREATE UNIQUE INDEX views_shared_name ON views (project_id, item_kind, lower(name))
+    WHERE visibility = 'shared';
+CREATE UNIQUE INDEX views_private_name ON views (project_id, item_kind, owner_key, lower(name))
+    WHERE visibility = 'private';
+
+-- No foreign key to views: decisions outlive a deleted view.
+CREATE TABLE view_decisions (
+    project_id text NOT NULL,
+    view_id    text NOT NULL,
+    rfi_id     text NOT NULL,
+    decision   text NULL CHECK (decision IN ('accepted', 'rejected')),
+    signature  text,
+    version    int NOT NULL,
+    decided_at timestamptz NOT NULL,
+    decided_by text NOT NULL,
+    PRIMARY KEY (project_id, view_id, rfi_id)
+);
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -328,13 +393,14 @@ MIGRATIONS: list[tuple[int, str]] = [
     (6, _MIGRATION_6),
     (7, _MIGRATION_MEMBER_INITIALS),
     (8, _MIGRATION_FIELD_CATALOG),
+    (9, _MIGRATION_CONDITIONS),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
                "review_decisions", "rfis", "sync_state", "user_visits", "people",
                "attachment_crawl", "rfi_derived", "attribute_labels", "projects",
                "project_members", "audit_log", "catalog_options", "catalog_fields",
-               "catalog_versions")
+               "catalog_versions", "views", "view_decisions")
 
 
 def migrate(pool: ConnectionPool) -> list[int]:

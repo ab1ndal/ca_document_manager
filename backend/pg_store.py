@@ -16,7 +16,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
-from backend.errors import AccAuthExpired, Conflict, StaleCatalog
+from backend.errors import AccAuthExpired, Conflict, StaleCatalog, StaleSettings
 from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.rfi_columns import extract_columns
 from backend.secrets_box import SecretBox, TokenCryptoError
@@ -35,11 +35,13 @@ from backend.store import (
     PROJECT_DATA_TABLES,
     CATALOG_FIELD_COLS,
     CATALOG_OPTION_COLS,
+    SETTINGS_AUDIT_ACTIONS,
     UNSET,
     Credentials,
     Decision,
     StoredRfi,
     catalog_audit_detail,
+    check_conditions_mode,
     check_email,
     check_item_kind,
     check_new_project,
@@ -49,8 +51,10 @@ from backend.store import (
     check_project_name,
     check_member_name,
     check_role,
+    check_settings_key,
     clean_people,
     default_scope,
+    legacy_in_scope,
     normalize_emails,
     people_source_rank,
     plan_discovered,
@@ -64,7 +68,6 @@ BATCH_SIZE = 500
 SYNC_LOCK_CLASS = 1
 INITIALS_LOCK_CLASS = 3  # per-project xact lock serialising member initials changes
 _OPEN = list(OPEN_STATUSES)
-_IDENTITY_USER = "(SELECT user_id FROM acc_identity WHERE id = %(pid)s)"
 _RFI_COLS = "data, first_seen_at, became_candidate_at, acc_updated_at, has_detail, deleted_at"
 _CAT_TABLES = ("catalog_options", "catalog_fields", "catalog_versions")  # delete order (FK)
 
@@ -104,7 +107,8 @@ def _creds(row, box: SecretBox) -> Credentials | None:
 
 
 _PROJECT_KEYS = ("id", "name", "connector", "connector_settings", "item_kinds", "scope",
-                 "status", "created_at", "created_by", "updated_at", "updated_by")
+                 "status", "created_at", "created_by", "updated_at", "updated_by",
+                 "scope_version", "scope_hash", "conditions_mode")
 _PROJECT_COLS = ", ".join(_PROJECT_KEYS)
 
 
@@ -793,6 +797,68 @@ class PostgresStore:
                 "   row_updated_at = excluded.row_updated_at",
                 (project_id, key, Jsonb(value), self.now()))
 
+    # ------------------------------------------------------------ condition-builder settings
+
+    def set_conditions_mode(self, project_id, mode, by) -> dict:
+        check_conditions_mode(mode)
+        with self._tx() as conn:
+            cur = conn.execute("SELECT conditions_mode FROM projects WHERE id = %s FOR UPDATE",
+                               (project_id,)).fetchone()
+            if cur is None:
+                raise KeyError(project_id)
+            row = conn.execute(
+                f"UPDATE projects SET conditions_mode = %s WHERE id = %s"
+                f" RETURNING {_PROJECT_COLS}", (mode, project_id)).fetchone()
+            self._audit(conn, project_id, by, "conditions_mode_set",
+                        {"before": cur[0], "after": mode})
+        return _project(row)
+
+    @staticmethod
+    def _settings_doc(conn, project_id, key, lock: bool) -> dict:
+        if key == "scope":
+            row = conn.execute(
+                "SELECT scope_version, scope FROM projects WHERE id = %s"
+                + (" FOR UPDATE" if lock else ""), (project_id,)).fetchone()
+            if row is None:
+                raise KeyError(project_id)
+            return {"version": row[0], "value": row[1]}
+        row = conn.execute("SELECT value FROM app_config WHERE project_id = %s AND key = %s",
+                           (project_id, key)).fetchone()
+        return row[0] if row else {"version": 0, "value": None}
+
+    def get_settings_doc(self, project_id, key) -> dict:
+        check_settings_key(key)
+        with self._tx() as conn:
+            return self._settings_doc(conn, project_id, key, lock=False)
+
+    def put_settings_doc(self, project_id, key, value, expected_version, by) -> int:
+        check_settings_key(key)
+        if key == "scope" and value is None:
+            raise ValueError("scope cannot be empty")
+        with self._tx() as conn:
+            # the project row serialises every settings write of the project (also the first
+            # write of an app_config document, which has no row to lock yet)
+            if conn.execute("SELECT 1 FROM projects WHERE id = %s FOR UPDATE",
+                            (project_id,)).fetchone() is None:
+                raise KeyError(project_id)
+            cur = self._settings_doc(conn, project_id, key, lock=True)
+            if cur["version"] != expected_version:
+                raise StaleSettings(cur["version"], cur["value"])
+            version = cur["version"] + 1
+            if key == "scope":
+                conn.execute("UPDATE projects SET scope = %s, scope_version = %s WHERE id = %s",
+                             (Jsonb(value), version, project_id))
+            else:
+                conn.execute(
+                    "INSERT INTO app_config (project_id, key, value, row_updated_at)"
+                    " VALUES (%s, %s, %s, %s)"
+                    " ON CONFLICT (project_id, key) DO UPDATE SET value = excluded.value,"
+                    "   row_updated_at = excluded.row_updated_at",
+                    (project_id, key, Jsonb({"version": version, "value": value}), self.now()))
+            self._audit(conn, project_id, by, SETTINGS_AUDIT_ACTIONS[key],
+                        {"before": cur["value"], "after": value})
+        return version
+
     # ------------------------------------------------------------ lookups
 
     def merge_people(self, project_id, people, source, companies=None) -> int:
@@ -1021,9 +1087,43 @@ class PostgresStore:
             return {}
         with self._tx() as conn:
             rows = conn.execute(
-                "SELECT rfi_id, received_at, attachment_names FROM rfi_derived"
+                "SELECT rfi_id, received_at, attachment_names, received_at_v2,"
+                "  received_def_hash FROM rfi_derived"
                 " WHERE project_id = %s AND rfi_id = ANY(%s)", (project_id, ids)).fetchall()
-        return {r[0]: {"receivedAt": r[1], "attachmentNames": list(r[2] or [])} for r in rows}
+        return {r[0]: {"receivedAt": r[1], "attachmentNames": list(r[2] or []),
+                       "receivedAtV2": r[3], "receivedDefHash": r[4]} for r in rows}
+
+    def set_received_v2(self, project_id, values) -> None:
+        items = [(str(k), v[0], str(v[1])) for k, v in (values or {}).items()]
+        if not items:
+            return
+        now = self.now()
+        with self._tx() as conn:
+            for i in range(0, len(items), BATCH_SIZE):
+                batch = items[i:i + BATCH_SIZE]
+                conn.execute(
+                    "INSERT INTO rfi_derived (project_id, rfi_id, received_at_v2,"
+                    "  received_def_hash, row_updated_at)"
+                    " SELECT %s, r, t, h, %s"
+                    " FROM unnest(%s::text[], %s::timestamptz[], %s::text[]) AS x(r, t, h)"
+                    " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
+                    "   received_at_v2 = excluded.received_at_v2,"
+                    "   received_def_hash = excluded.received_def_hash,"
+                    "   row_updated_at = excluded.row_updated_at",
+                    (project_id, now, [b[0] for b in batch], [b[1] for b in batch],
+                     [b[2] for b in batch]))
+
+    def received_backlog(self, project_id, def_hash, limit) -> dict[str, list[dict]]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT d.rfi_id, d.activity_entries FROM rfi_derived d"
+                " LEFT JOIN rfis r ON r.project_id = d.project_id AND r.id = d.rfi_id"
+                " WHERE d.project_id = %s AND d.activity_entries IS NOT NULL"
+                "   AND d.received_def_hash IS DISTINCT FROM %s"
+                " ORDER BY COALESCE(r.in_scope AND r.deleted_at IS NULL, false) DESC,"
+                "   r.acc_updated_at DESC NULLS LAST, d.rfi_id COLLATE \"C\""
+                " LIMIT %s", (project_id, def_hash, int(limit))).fetchall()
+        return {r[0]: r[1] for r in rows}
 
     def merge_attribute_labels(self, project_id, attributes, options) -> dict[str, int]:
         writes: list[tuple[str, str, str]] = [
@@ -1250,7 +1350,7 @@ class PostgresStore:
 
     # ------------------------------------------------------------ rfis
 
-    def _upsert(self, project_id, rows: Iterable[dict], detail: bool) -> int:
+    def _upsert(self, project_id, rows: Iterable[dict], detail: bool, scope) -> int:
         # Fold duplicate ids (one statement cannot touch a row twice), keeping input semantics.
         folded: dict[str, dict] = {}
         for rfi in rows:
@@ -1267,19 +1367,18 @@ class PostgresStore:
             INSERT INTO rfis (project_id, id, custom_identifier, status, assigned_ids,
                               rfi_type_id, created_at, acc_updated_at, first_seen_at,
                               became_candidate_at, last_synced_at, row_updated_at, deleted_at,
-                              has_detail, data)
+                              has_detail, data, in_scope)
             SELECT %(pid)s, u.id, u.ci, u.st, u.ai, u.rt, u.ca, u.ua, %(now)s,
-                   CASE WHEN u.st = ANY(%(open)s) AND {_IDENTITY_USER} = ANY(u.ai)
-                        THEN %(now)s::timestamptz END,
-                   %(now)s, %(now)s, NULL, %(detail)s, u.data
+                   CASE WHEN u.sc THEN %(now)s::timestamptz END,
+                   %(now)s, %(now)s, NULL, %(detail)s, u.data, u.sc
             FROM (
                 SELECT x.id, x.ci, x.st,
                        ARRAY(SELECT jsonb_array_elements_text(x.ai))::text[] AS ai,
-                       x.rt, x.ca, x.ua, x.data
+                       x.rt, x.ca, x.ua, x.data, x.sc
                 FROM unnest(%(ids)s::text[], %(ci)s::text[], %(st)s::text[], %(ai)s::jsonb[],
                             %(rt)s::text[], %(ca)s::timestamptz[], %(ua)s::timestamptz[],
-                            %(data)s::jsonb[])
-                     AS x(id, ci, st, ai, rt, ca, ua, data)
+                            %(data)s::jsonb[], %(sc)s::boolean[])
+                     AS x(id, ci, st, ai, rt, ca, ua, data, sc)
             ) u
             ON CONFLICT (project_id, id) DO UPDATE SET
                 data = {new_data},
@@ -1290,11 +1389,10 @@ class PostgresStore:
                 created_at = excluded.created_at,
                 acc_updated_at = excluded.acc_updated_at,
                 became_candidate_at = CASE
-                    WHEN excluded.became_candidate_at IS NOT NULL AND NOT COALESCE(
-                        rfis.deleted_at IS NULL AND rfis.status = ANY(%(open)s)
-                        AND {_IDENTITY_USER} = ANY(rfis.assigned_ids), false)
+                    WHEN excluded.in_scope AND NOT (rfis.deleted_at IS NULL AND rfis.in_scope)
                     THEN excluded.became_candidate_at
                     ELSE rfis.became_candidate_at END,
+                in_scope = excluded.in_scope,
                 last_synced_at = excluded.last_synced_at,
                 row_updated_at = excluded.row_updated_at,
                 deleted_at = NULL,
@@ -1312,9 +1410,16 @@ class PostgresStore:
                         "SELECT id, data FROM rfis WHERE project_id = %s AND id = ANY(%s)"
                         " ORDER BY id FOR UPDATE", (project_id, batch)).fetchall())
                     merged = {rid: {**old.get(rid, {}), **folded[rid]} for rid in batch}
+                if scope is None:  # today's rule with the project's identity user
+                    ident = conn.execute("SELECT user_id FROM acc_identity WHERE id = %s",
+                                         (project_id,)).fetchone()
+                    user_id = ident[0] if ident else None
+                    sc = [legacy_in_scope(merged[rid], user_id) for rid in batch]
+                else:
+                    sc = [bool(scope(merged[rid])) for rid in batch]
                 cols = [extract_columns(merged[rid]) for rid in batch]
                 params = {
-                    "pid": project_id, "now": now, "open": _OPEN, "detail": detail,
+                    "pid": project_id, "now": now, "detail": detail, "sc": sc,
                     "ids": batch,
                     "ci": [c["custom_identifier"] for c in cols],
                     "st": [c["status"] for c in cols],
@@ -1327,11 +1432,55 @@ class PostgresStore:
                 written += conn.execute(sql, params).rowcount
         return written
 
-    def upsert_search_rows(self, project_id, rows) -> int:
-        return self._upsert(project_id, rows, detail=False)
+    def upsert_search_rows(self, project_id, rows, *, scope=None) -> int:
+        return self._upsert(project_id, rows, detail=False, scope=scope)
 
-    def upsert_detail_rows(self, project_id, rows) -> int:
-        return self._upsert(project_id, rows, detail=True)
+    def upsert_detail_rows(self, project_id, rows, *, scope=None) -> int:
+        return self._upsert(project_id, rows, detail=True, scope=scope)
+
+    def scope_ids(self, project_id) -> set[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id FROM rfis WHERE project_id = %s AND deleted_at IS NULL AND in_scope",
+                (project_id,)).fetchall()
+        return {r[0] for r in rows}
+
+    def scope_rows(self, project_id) -> list[StoredRfi]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT {_RFI_COLS} FROM rfis WHERE project_id = %s AND deleted_at IS NULL"
+                " AND in_scope ORDER BY id COLLATE \"C\"", (project_id,)).fetchall()
+        return [_rfi(r) for r in rows]
+
+    def scope_without_detail(self, project_id) -> list[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id FROM rfis WHERE project_id = %s AND deleted_at IS NULL"
+                " AND in_scope AND NOT has_detail ORDER BY id COLLATE \"C\"",
+                (project_id,)).fetchall()
+        return [r[0] for r in rows]
+
+    def rescope(self, project_id, scope, scope_hash) -> int:
+        with self._tx() as conn:
+            if conn.execute("SELECT 1 FROM projects WHERE id = %s FOR UPDATE",
+                            (project_id,)).fetchone() is None:
+                raise KeyError(project_id)
+            rows = conn.execute(
+                "SELECT id, data, in_scope FROM rfis WHERE project_id = %s"
+                " ORDER BY id FOR UPDATE", (project_id,)).fetchall()
+            flips = [(rid, not was) for rid, data, was in rows if bool(scope(data)) != was]
+            for i in range(0, len(flips), BATCH_SIZE):
+                batch = flips[i:i + BATCH_SIZE]
+                conn.execute(
+                    "UPDATE rfis SET in_scope = x.sc,"
+                    "  became_candidate_at = CASE WHEN x.sc THEN rfis.first_seen_at"
+                    "    ELSE rfis.became_candidate_at END"
+                    " FROM unnest(%s::text[], %s::boolean[]) AS x(id, sc)"
+                    " WHERE rfis.project_id = %s AND rfis.id = x.id",
+                    ([b[0] for b in batch], [b[1] for b in batch], project_id))
+            conn.execute("UPDATE projects SET scope_hash = %s WHERE id = %s",
+                         (scope_hash, project_id))
+        return len(flips)
 
     def open_without_detail(self, project_id) -> list[str]:
         with self._tx() as conn:

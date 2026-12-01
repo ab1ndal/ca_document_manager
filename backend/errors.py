@@ -59,6 +59,16 @@ class StaleCatalog(Exception):
         self.version = version
 
 
+class StaleSettings(Exception):
+    """409: a settings document (scope, received definition, tag sets) changed since the
+    editor read it; `version`/`value` are the current ones. Nothing was written."""
+
+    def __init__(self, version: int, value=None):
+        super().__init__(f"stale settings (current version {version})")
+        self.version = version
+        self.value = value
+
+
 class DuplicateName(Exception):
     """409 {"error": "duplicate_name", "what", "name"}: another visible field (or another
     option of the same field) is already called this, case and spacing folded."""
