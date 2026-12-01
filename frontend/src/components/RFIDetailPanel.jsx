@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
-import { ChevronLeft, ChevronRight, Download, FileText, X } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Download, FileText, Undo2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge, NewStateBadge } from "@/components/Badges";
 import { useReturnFocus } from "@/hooks/useReturnFocus";
@@ -17,6 +17,7 @@ import {
   historyRows,
   neighbors,
   peopleRows,
+  reviewState,
   rfiDetailPath,
   sortResponses,
 } from "@/lib/rfiDetail";
@@ -181,12 +182,73 @@ function Attachments({ rfi, names, canDownload, api, onToast }) {
   );
 }
 
+/** Bottom bar for increment views: where the RFI is placed and why, and the decision on offer. */
+function ReviewBar({ placement, onDecide, canDecide, allowDecide, pending }) {
+  const state = reviewState(placement);
+  if (!state) return null;
+  const row = placement.row;
+  const busy = !!pending?.[row.id];
+  const ident = row.customIdentifier || "this RFI";
+  const off = !canDecide || busy;
+  const showButtons = allowDecide && state.actions.length > 0;
+
+  return (
+    <footer className="shrink-0 border-t border-slate-200 bg-slate-50 px-6 py-3">
+      <div className="flex flex-wrap items-start gap-x-4 gap-y-2">
+        <div className="min-w-0 flex-1 space-y-0.5" aria-live="polite">
+          <p className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-900">
+            {state.placement}
+            {state.stale ? (
+              <Badge className="border-amber-200 bg-amber-50 text-amber-800" title="The evidence changed since this RFI was decided">
+                Signals changed
+              </Badge>
+            ) : null}
+          </p>
+          {state.reason ? <p className="text-xs text-slate-600"><span className="text-slate-500">Why: </span>{state.reason}</p> : null}
+          {state.matchedBy ? <p className="text-xs text-slate-600"><span className="text-slate-500">Matched by: </span>{state.matchedBy}</p> : null}
+        </div>
+        {showButtons ? (
+          <div className="flex shrink-0 gap-2">
+            {state.actions.includes("accepted") ? (
+              <Button type="button" size="sm" variant="outline" className="border-emerald-200 text-emerald-700 hover:bg-emerald-50 hover:text-emerald-800" disabled={off} onClick={() => onDecide(row, "accepted")} aria-label={`Accept RFI ${ident} into this increment`}>
+                <Check className="h-3.5 w-3.5" aria-hidden="true" /> Accept
+              </Button>
+            ) : null}
+            {state.actions.includes("rejected") ? (
+              <Button type="button" size="sm" variant="outline" className="border-rose-200 text-rose-700 hover:bg-rose-50 hover:text-rose-800" disabled={off} onClick={() => onDecide(row, "rejected")} aria-label={`Reject RFI ${ident} from this increment`}>
+                <X className="h-3.5 w-3.5" aria-hidden="true" /> Reject
+              </Button>
+            ) : null}
+            {state.actions.includes("undo") ? (
+              <Button type="button" size="sm" variant="outline" disabled={off} onClick={() => onDecide(row, null)} aria-label={`Undo the decision for RFI ${ident}`}>
+                <Undo2 className="h-3.5 w-3.5" aria-hidden="true" /> Undo
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+      {showButtons && !canDecide ? (
+        <p className="mt-1.5 text-xs text-slate-500">Accept/Reject are paused while showing saved data.</p>
+      ) : null}
+      {!allowDecide && state.actions.length ? (
+        <p className="mt-1.5 text-xs text-slate-500">View only — your PM or team decides which RFIs belong here.</p>
+      ) : null}
+    </footer>
+  );
+}
+
 /**
  * Right-side sheet with one whole RFI. Shows the row it was opened from at once, then the
  * stored detail (GET /rfis/{id}, database only). `list` = the rows it was opened from, in
  * display order, for Previous / Next. Esc / Close return focus to what opened it.
+ * `placement` ({bucket, row} in the loaded increment view, or null) adds the review bar: why
+ * the RFI is placed there, and Accept / Reject / Undo through the same `onDecide` as the
+ * Needs review list (`allowDecide` = permission, `canDecide` = live data, `pending` = in flight).
  */
-export default function RFIDetailPanel({ open, rfiId, row, list, onNavigate, onClose, api, lookups, canDownload, onToast }) {
+export default function RFIDetailPanel({
+  open, rfiId, row, list, onNavigate, onClose, api, lookups, canDownload, onToast,
+  placement, onDecide, canDecide = false, allowDecide = false, pending = {},
+}) {
   const { detail, error, loading, retry } = useRfiDetail(api, open ? rfiId : null);
   const returnFocus = useReturnFocus();
   const contentRef = useRef(null);
@@ -342,6 +404,8 @@ export default function RFIDetailPanel({ open, rfiId, row, list, onNavigate, onC
               </Muted>
             </Section>
           </div>
+
+          <ReviewBar placement={placement} onDecide={onDecide} canDecide={canDecide} allowDecide={allowDecide} pending={pending} />
         </DialogPrimitive.Content>
       </DialogPrimitive.Portal>
     </DialogPrimitive.Root>

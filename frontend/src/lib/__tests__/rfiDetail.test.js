@@ -5,7 +5,9 @@ import {
   daysOpen,
   detailRows,
   dueState,
+  findPlacement,
   historyRows,
+  reviewState,
   neighbors,
   peopleRows,
   rfiDetailPath,
@@ -153,6 +155,47 @@ describe("commentsNote", () => {
     expect(commentsNote({ commentsCount: 1 })).toBe("1 comment in ACC — not shown here yet.");
     expect(commentsNote({ commentsCount: 0 })).toBe("");
     expect(commentsNote({})).toBe("");
+  });
+});
+
+describe("findPlacement", () => {
+  const data = {
+    items: [{ id: "i1", decision: null }, { id: "i2", decision: "accepted" }],
+    review: [{ id: "r1" }],
+    rejected: [{ id: "x1", decision: "rejected" }],
+  };
+  it("current row and bucket from the loaded view", () => {
+    expect(findPlacement(data, "r1")).toEqual({ bucket: "review", row: data.review[0] });
+    expect(findPlacement(data, "x1").bucket).toBe("rejected");
+    expect(findPlacement(data, "i2").row).toBe(data.items[1]);
+    expect(findPlacement(data, "nope")).toBeNull();
+    expect(findPlacement(null, "r1")).toBeNull();
+  });
+});
+
+describe("reviewState", () => {
+  it("needs review: why in plain words, Accept and Reject", () => {
+    const s = reviewState({ bucket: "review", row: { reason: "dropdown = INC 3; title disagrees", matchedBy: "type, title~INC3x", decisionStale: false } });
+    expect(s).toEqual({
+      placement: "Needs review",
+      reason: "Increment field: INC 3; Title disagrees",
+      matchedBy: "RFI type, Title (near match: INC3x)",
+      stale: false,
+      actions: ["accepted", "rejected"],
+    });
+  });
+  it("a stale decision returns to review with both choices", () => {
+    const s = reviewState({ bucket: "review", row: { decision: "accepted", decisionStale: true, reason: "type = INC 3; signals changed" } });
+    expect(s.stale).toBe(true);
+    expect(s.actions).toEqual(["accepted", "rejected"]);
+  });
+  it("accepted / rejected can be undone; automatic inclusion has no action", () => {
+    expect(reviewState({ bucket: "items", row: { decision: "accepted", reason: "" } })).toMatchObject({ placement: "Accepted into this increment", actions: ["undo"] });
+    expect(reviewState({ bucket: "rejected", row: { decision: "rejected" } })).toMatchObject({ placement: "Rejected from this increment", actions: ["undo"] });
+    expect(reviewState({ bucket: "items", row: { decision: null, matchedBy: "type" } })).toMatchObject({ placement: "Included automatically", matchedBy: "RFI type", actions: [] });
+  });
+  it("no placement -> null", () => {
+    expect(reviewState(null)).toBeNull();
   });
 });
 

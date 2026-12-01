@@ -1,6 +1,6 @@
 // Pure helpers for the RFI detail panel (GET /api/projects/{id}/rfis/{rfiId}).
 // Names come from the same lookups as the table; ids are never returned for display.
-import { formatLookupValue, listLabel } from "./labels.js";
+import { formatLookupValue, listLabel, matchedByLabel, reasonLabel } from "./labels.js";
 
 const DAY_MS = 86400000;
 const TZ = "America/Los_Angeles";
@@ -146,6 +146,47 @@ export function attachmentSummary(rfi, names) {
 export function commentsNote(rfi) {
   const n = Number(rfi?.commentsCount) || 0;
   return n > 0 ? `${plural(n, "comment")} in ACC — not shown here yet.` : "";
+}
+
+const BUCKETS = ["review", "items", "rejected"];
+
+/** The RFI's current row and bucket in a loaded increment view (rows move after a decision). */
+export function findPlacement(data, id) {
+  if (!data || !id) return null;
+  for (const bucket of BUCKETS) {
+    const row = (data[bucket] || []).find((r) => r?.id === id);
+    if (row) return { bucket, row };
+  }
+  return null;
+}
+
+/**
+ * Where the RFI sits in the increment and why, in plain words, plus the decisions on offer:
+ * review -> Accept / Reject; accepted or rejected -> Undo; included automatically -> none
+ * (the same choices as the Needs review list).
+ */
+export function reviewState(placement) {
+  if (!placement?.row) return null;
+  const { bucket, row } = placement;
+  let place = "Included automatically";
+  let actions = [];
+  if (bucket === "review") {
+    place = "Needs review";
+    actions = ["accepted", "rejected"];
+  } else if (bucket === "rejected") {
+    place = "Rejected from this increment";
+    actions = ["undo"];
+  } else if (row.decision === "accepted") {
+    place = "Accepted into this increment";
+    actions = ["undo"];
+  }
+  return {
+    placement: place,
+    reason: reasonLabel(row.reason),
+    matchedBy: matchedByLabel(row.matchedBy),
+    stale: !!row.decisionStale,
+    actions,
+  };
 }
 
 /** Position of `id` in the list the panel was opened from, for Previous / Next. */

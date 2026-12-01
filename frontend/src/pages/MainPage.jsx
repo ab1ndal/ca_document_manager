@@ -21,6 +21,7 @@ import { AuthError, ForbiddenError, NotFoundError, TimeoutError } from "@/lib/ap
 import { projectKey } from "@/lib/viewCache";
 import { can, isProjectGoneError } from "@/lib/projects";
 import { useView } from "@/hooks/useView";
+import { findPlacement } from "@/lib/rfiDetail";
 
 const DEFAULT_INCREMENT = "Custom Search";
 const CONFIG_TIMEOUT_MS = 8000;
@@ -293,6 +294,11 @@ export default function MainPage({
   const acceptedRows = useMemo(
     () => (isInc ? (data?.items || []).filter((r) => r.decision === "accepted") : []),
     [isInc, data]
+  );
+  // The open RFI's current row and bucket (it moves after Accept/Reject/Undo), increments only.
+  const openPlacement = useMemo(
+    () => (isInc && openRfi ? findPlacement(data, openRfi.id) : null),
+    [isInc, data, openRfi]
   );
   const counts = data?.counts || {};
   const warnings = data?.warnings || [];
@@ -616,8 +622,13 @@ export default function MainPage({
       <RFIDetailPanel
         open={!!openRfi}
         rfiId={openRfi?.id}
-        row={openRfi?.row}
+        row={openPlacement?.row ?? openRfi?.row}
         list={openRfi?.list}
+        placement={openPlacement}
+        onDecide={v.decide}
+        canDecide={canDecide}
+        allowDecide={allowDecide}
+        pending={v.pending}
         onNavigate={(row) => openDetail(row, openRfi?.list)}
         onClose={closeDetail}
         api={api}

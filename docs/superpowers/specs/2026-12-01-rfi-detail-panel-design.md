@@ -44,6 +44,17 @@ not a reliable source for the full RFI either.
    answered, closed, last updated).
    The panel shows the row it was opened from at once and replaces it with the fetched detail
    (show, then refresh); fetch errors show inline with Retry and keep the row data visible.
+4a. **Decide from the panel** (user requirement 2026-12-01: "For any review RFI, we should be able
+   to click and open detailed view of RFI so that we can make a better decision"). Every RFI in
+   the review pile (Needs review, Accepted, Rejected lists) opens the panel. In an increment view
+   a bottom bar shows where the RFI sits (Needs review / Accepted into / Rejected from this
+   increment / Included automatically), why (classifier reason and matched-by, worded by
+   `reasonLabel` / `matchedByLabel`, no raw codes), "Signals changed" for stale decisions, and the
+   same choices as the list: Accept + Reject for review, Undo for accepted/rejected, none for
+   automatic inclusion. It calls the same `useView.decide` (optimistic, conflict handling,
+   per-row pending). Buttons need `decide`; cached/offline data pauses them with a note;
+   without `decide` the bar is view-only. The panel follows the RFI's live row, so after a
+   decision the bar updates in place (the RFI stays open; Previous/Next moves on).
 5. **Computed values** (frontend, pure `lib/rfiDetail.js`): days open = whole days from
    `openedAt || createdAt` to `closedAt` (closed/void) or now; due state from the calendar due date
    vs today in PT: `overdue N days` only while the RFI is pending (status open*/submitted/draft),
