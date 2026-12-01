@@ -260,12 +260,12 @@ def test_oauth_state_single_use_expiry_and_nonce(store, clock):
     assert store.consume_oauth_state(s, n) is None  # consumed by the mismatching attempt
 
     s, n = store.create_oauth_state(P, "oid-1", "one@nya.com")
-    assert store.consume_oauth_state(s, n) == (P, "oid-1", "one@nya.com")
+    assert store.consume_oauth_state(s, n) == (P, "oid-1", "one@nya.com", ())
     assert store.consume_oauth_state(s, n) is None
 
     s, n = store.create_oauth_state(P, "oid-2", "two@nya.com")
     clock.advance(seconds=600)
-    assert store.consume_oauth_state(s, n) == (P, "oid-2", "two@nya.com")  # at expiry: valid
+    assert store.consume_oauth_state(s, n) == (P, "oid-2", "two@nya.com", ())  # at expiry: valid
 
     s, n = store.create_oauth_state(P, "oid-3", "three@nya.com")
     clock.advance(seconds=601)
@@ -274,6 +274,15 @@ def test_oauth_state_single_use_expiry_and_nonce(store, clock):
     s, n = store.create_oauth_state(P, "oid-4", "four@nya.com")
     assert store.consume_oauth_state(s, "") is None
     assert store.consume_oauth_state("unknown", "x") is None
+
+
+def test_oauth_state_keeps_both_verified_claims(store):
+    """F5: the initiating admin's verified claims (preferred_username and upn) are kept with
+    the state, lower-cased and de-duplicated, for the callback's admin re-check."""
+    s, n = store.create_oauth_state(P, "oid-1", "Alias@nya.com",
+                                    ["Alias@nya.com", " Admin@NYA.com ", "alias@nya.com"])
+    assert store.consume_oauth_state(s, n) == (P, "oid-1", "Alias@nya.com",
+                                               ("admin@nya.com", "alias@nya.com"))
 
 
 def test_oauth_state_per_project(store):
@@ -287,7 +296,7 @@ def test_oauth_state_per_project(store):
     sa, na = store.create_oauth_state(a, "oid-a", "a@nya.com")
     store.clear_connection(a)
     assert store.consume_oauth_state(sa, na) is None
-    assert store.consume_oauth_state(sb, nb) == (b, "oid-b", "b@nya.com")
+    assert store.consume_oauth_state(sb, nb) == (b, "oid-b", "b@nya.com", ())
 
     s, n = store.create_oauth_state(None, "oid-x", "x@nya.com")
     assert store.consume_oauth_state(s, n) is None

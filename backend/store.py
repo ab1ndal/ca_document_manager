@@ -293,13 +293,17 @@ class Store(Protocol):
         False (no audit) when nobody was identified."""
         ...
 
-    def create_oauth_state(self, project_id: str | None, admin_oid: str,
-                           admin_upn: str) -> tuple[str, str]: ...
+    def create_oauth_state(self, project_id: str | None, admin_oid: str, admin_upn: str,
+                           admin_emails: Iterable[str] = ()) -> tuple[str, str]:
+        """`admin_emails`: the initiating admin's verified claims (preferred_username, upn),
+        kept normalized (`normalize_emails`) for the callback's admin re-check."""
+        ...
 
-    def consume_oauth_state(self, state: str,
-                            browser_nonce: str) -> tuple[str, str, str] | None:
-        """Single use. `(project_id, admin_oid, admin_upn)`; None when unknown, expired, the
-        nonce differs or the state has no project."""
+    def consume_oauth_state(self, state: str, browser_nonce: str
+                            ) -> tuple[str, str, str, tuple[str, ...]] | None:
+        """Single use. `(project_id, admin_oid, admin_upn, admin_emails)` (`admin_emails` a
+        sorted tuple, () when none were stored); None when unknown, expired, the nonce differs
+        or the state has no project."""
         ...
 
     # config

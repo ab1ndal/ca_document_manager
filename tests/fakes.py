@@ -111,8 +111,8 @@ class InMemoryStore:
         # connection id (project id; 'global' before registration) -> {"creds", "identity",
         # "cred_version" (bumps on every credential write), "generation" (replace/clear/user)}
         self._conns: dict[str, dict] = {}
-        # state -> (nonce, project_id, oid, upn, expires)
-        self._oauth: dict[str, tuple[str, str | None, str, str, datetime]] = {}
+        # state -> (nonce, project_id, oid, upn, expires, emails)
+        self._oauth: dict[str, tuple] = {}
         self._config: dict[tuple[str, str], Any] = {}
         self._decisions: dict[tuple[str, int, str], Decision] = {}
         self._rfis: dict[tuple[str, str], _Row] = {}
@@ -264,11 +264,13 @@ class InMemoryStore:
 
     # ------------------------------------------------------------ oauth state
 
-    def create_oauth_state(self, project_id, admin_oid, admin_upn) -> tuple[str, str]:
+    def create_oauth_state(self, project_id, admin_oid, admin_upn,
+                           admin_emails=()) -> tuple[str, str]:
         with self._lock:
             state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
             self._oauth[state] = (nonce, project_id, admin_oid, admin_upn,
-                                  self.now() + timedelta(seconds=OAUTH_STATE_TTL_SECONDS))
+                                  self.now() + timedelta(seconds=OAUTH_STATE_TTL_SECONDS),
+                                  tuple(normalize_emails(admin_emails)))
             return state, nonce
 
     def consume_oauth_state(self, state, browser_nonce):
@@ -276,11 +278,11 @@ class InMemoryStore:
             entry = self._oauth.pop(state, None)  # single use, even on mismatch
             if entry is None:
                 return None
-            nonce, project_id, oid, upn, expires = entry
+            nonce, project_id, oid, upn, expires, emails = entry
             if (project_id is None or self.now() > expires
                     or not hmac.compare_digest(nonce, browser_nonce or "")):
                 return None
-            return project_id, oid, upn
+            return project_id, oid, upn, emails
 
     # ------------------------------------------------------------ register existing
 

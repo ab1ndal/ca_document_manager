@@ -259,7 +259,7 @@ def test_admin_only_connect_disconnect(env):
     assert start.path == "/api/acc/connect/start"
     qs = parse_qs(start.query)
     state, nonce = qs["state"][0], qs["nonce"][0]
-    assert env.store.consume_oauth_state(state, nonce) == (P, "oid-admin", "admin@nya.com")
+    assert env.store.consume_oauth_state(state, nonce)[:3] == (P, "oid-admin", "admin@nya.com")
 
     r = env.http.post(f"{BASE}/connection/disconnect", headers=ADMIN_AUTH)
     assert r.status_code == 200
@@ -589,6 +589,34 @@ def test_callback_rejects_former_admin_or_archived_project(env):
     assert r.status_code == 400 and "text/html" in r.headers["content-type"]
     assert env.acc.connect_codes == []
     assert env.store.get_acc_identity(P) == ident0 and env.store.get_credentials(P) == creds0
+
+
+def test_callback_admin_matched_by_upn_with_other_preferred_username(env):
+    """F5: an admin listed by `upn` whose `preferred_username` is an unlisted alias (User.upn
+    = the alias) can complete the connect; audit `by` stays the user's upn as today."""
+    alias = User("oid-alias", "alias@nya.com", "Al", True,
+                 frozenset({"alias@nya.com", "admin@nya.com"}))
+    TOKENS["alias-token"] = alias
+    try:
+        r = env.http.post(f"{BASE}/connection/connect",
+                          headers={"Authorization": "Bearer alias-token"})
+        assert r.status_code == 200
+        qs = parse_qs(urlparse(r.json()["startUrl"]).query)
+        cb = env.http.get(f"/callback?code=c&state={qs['state'][0]}",
+                          headers={"Cookie": f"acc_oauth_nonce={qs['nonce'][0]}"},
+                          follow_redirects=False)
+        assert cb.status_code == 302 and cb.headers["location"] == landing("connected")
+        entry = env.store.list_audit(P)[0]
+        assert (entry["action"], entry["by"]) == ("connected", "alias@nya.com")
+        # neither claim listed any more -> rejected
+        state, nonce = env.store.create_oauth_state(P, "oid-alias", "alias@nya.com",
+                                                    ["alias@nya.com", "former@nya.com"])
+        cb = env.http.get(f"/callback?code=c&state={state}",
+                          headers={"Cookie": f"acc_oauth_nonce={nonce}"},
+                          follow_redirects=False)
+        assert cb.status_code == 400
+    finally:
+        del TOKENS["alias-token"]
 
 
 def test_callback_error_param_redirects(env):

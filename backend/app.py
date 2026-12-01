@@ -906,11 +906,14 @@ def public_error(access: Access, error: str | None) -> str | None:
     return error if error in PUBLIC_ERROR_CODES else "sync_failed"
 
 
-def _still_admin(settings: Settings, upn: str | None) -> bool:
-    """Whether the admin who started an OAuth connect is still a firm admin."""
+def _still_admin(settings: Settings, upn: str | None, emails=()) -> bool:
+    """Whether the admin who started an OAuth connect is still a firm admin, by either
+    verified claim kept with the state (preferred_username or upn, as the token validator
+    matches) or the audit upn (states stored without the claims)."""
     if settings.auth_mode == "dev":
         return True  # the dev-mode user is always an admin
-    return bool(upn) and upn.strip().lower() in settings.firm_admins
+    claims = {e.strip().lower() for e in (upn, *emails) if e and e.strip()}
+    return bool(claims & settings.firm_admins)
 
 
 # Rows that pin the platform project: the store refuses a different pick once any exist (a held
@@ -1037,8 +1040,8 @@ def _add_routes(app: FastAPI) -> None:
 
     @app.post("/api/projects/{pid}/connection/connect")
     def connect(request: Request, ctx: ProjectCtx = Depends(project_access("connect"))):
-        state, nonce = request.app.state.store.create_oauth_state(ctx.pid, ctx.user.oid,
-                                                                  ctx.user.upn)
+        state, nonce = request.app.state.store.create_oauth_state(
+            ctx.pid, ctx.user.oid, ctx.user.upn, sorted(ctx.user.emails))
         return {"startUrl": "/api/acc/connect/start?" + urlencode({"state": state,
                                                                    "nonce": nonce})}
 
@@ -1065,14 +1068,14 @@ def _add_routes(app: FastAPI) -> None:
         st = request.app.state
         nonce = request.cookies.get(NONCE_COOKIE) or ""
         consumed = st.store.consume_oauth_state(state, nonce) if state and nonce else None
-        project_id, _admin_oid, admin_upn = consumed or (None, None, None)
+        project_id, _admin_oid, admin_upn, admin_emails = consumed or (None, None, None, ())
         # the state's project is the only target; a state without a registered project (e.g.
         # one made for the legacy 'global' connection) is invalid
         project = (st.store.get_project(project_id)
                    if project_id and project_id != LEGACY_CONNECTION_ID else None)
         # re-checked now: the initiating admin must still be an admin, the project not archived
         if (project is None or project["status"] == "archived"
-                or not _still_admin(st.settings, admin_upn)):
+                or not _still_admin(st.settings, admin_upn, admin_emails)):
             return _html_error("This ACC sign-in link is invalid or has expired. "
                                "Start again from the app.")
 

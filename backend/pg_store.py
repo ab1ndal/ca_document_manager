@@ -301,31 +301,33 @@ class PostgresStore:
 
     # ------------------------------------------------------------ oauth state
 
-    def create_oauth_state(self, project_id, admin_oid, admin_upn) -> tuple[str, str]:
+    def create_oauth_state(self, project_id, admin_oid, admin_upn,
+                           admin_emails=()) -> tuple[str, str]:
         state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         now = self.now()
         with self._tx() as conn:
             conn.execute("DELETE FROM oauth_states WHERE expires_at < %s", (now,))
             conn.execute(
                 "INSERT INTO oauth_states (state, browser_nonce, admin_oid, expires_at,"
-                "  project_id, admin_upn) VALUES (%s, %s, %s, %s, %s, %s)",
+                "  project_id, admin_upn, admin_emails) VALUES (%s, %s, %s, %s, %s, %s, %s)",
                 (state, nonce, admin_oid, now + timedelta(seconds=OAUTH_STATE_TTL_SECONDS),
-                 project_id, admin_upn))
+                 project_id, admin_upn, normalize_emails(admin_emails)))
         return state, nonce
 
     def consume_oauth_state(self, state, browser_nonce):
         with self._tx() as conn:  # single use, even on mismatch
             row = conn.execute(
                 "DELETE FROM oauth_states WHERE state = %s"
-                " RETURNING browser_nonce, admin_oid, expires_at, project_id, admin_upn",
+                " RETURNING browser_nonce, admin_oid, expires_at, project_id, admin_upn,"
+                "   admin_emails",
                 (state,)).fetchone()
         if row is None:
             return None
-        nonce, oid, expires, project_id, upn = row
+        nonce, oid, expires, project_id, upn, emails = row
         if (project_id is None or self.now() > expires
                 or not hmac.compare_digest(nonce, browser_nonce or "")):
             return None
-        return project_id, oid, upn or ""
+        return project_id, oid, upn or "", tuple(normalize_emails(emails or ()))
 
     # ------------------------------------------------------------ register existing
 

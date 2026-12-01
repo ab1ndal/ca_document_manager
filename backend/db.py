@@ -256,12 +256,20 @@ ALTER TABLE oauth_states ADD COLUMN project_id text, ADD COLUMN admin_upn text;
 DELETE FROM oauth_states;
 """
 
+# The initiating admin's verified identity claims (preferred_username and upn) kept with an
+# OAuth state, so the callback re-checks admin by either. Additive: existing (short-lived) rows
+# keep NULL and are re-checked by admin_upn alone.
+_MIGRATION_5 = """
+ALTER TABLE oauth_states ADD COLUMN admin_emails text[];
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
     (2, _MIGRATION_2),
     (3, _MIGRATION_3),
     (4, _MIGRATION_4),
+    (5, _MIGRATION_5),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",

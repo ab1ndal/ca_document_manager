@@ -271,7 +271,7 @@ def test_oauth_state_single_use(memory_store, clock):
     state, nonce = memory_store.create_oauth_state(P, "admin-oid", "admin@nya.com")
     assert memory_store.consume_oauth_state(state, "wrong") is None
     state, nonce = memory_store.create_oauth_state(P, "admin-oid", "admin@nya.com")
-    assert memory_store.consume_oauth_state(state, nonce) == (P, "admin-oid", "admin@nya.com")
+    assert memory_store.consume_oauth_state(state, nonce) == (P, "admin-oid", "admin@nya.com", ())
     assert memory_store.consume_oauth_state(state, nonce) is None
     state, nonce = memory_store.create_oauth_state(P, "admin-oid", "admin@nya.com")
     clock.advance(minutes=11)
