@@ -25,12 +25,9 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
 1. **(you)** Browser check on Azure: sign in at https://proud-sea-07346c510.6.azurestaticapps.net
    and walk INC 1–6, Accept/Reject/Undo, detail panel, attachments (zip + per file), export,
    setup page, People (initials).
-2. **(you)** Autodesk APS app (https://aps.autodesk.com/myapps → app with Client ID `uj5cjm…` →
-   Callback URL): add `https://nya-cadocmgr-api.azurewebsites.net/callback` as a third entry.
-   Keep `http://localhost:8000/callback` (local dev) and
-   `https://ca-document-manager.onrender.com/callback` (v1, live). Needed only to
-   Connect/reconnect ACC from Azure; syncing already works. v1 and v2 share the APS app but have
-   separate token chains.
+2. [x] Autodesk APS app: Azure callback `https://nya-cadocmgr-api.azurewebsites.net/callback`
+   added and verified 2026-12-01 (Autodesk accepts it; localhost + Render v1 callbacks kept).
+   v1 and v2 share the APS app but have separate token chains.
 3. **(you)** Render dashboard: confirm the v1 service deploys from `main` (locked), or turn
    Auto-Deploy off.
 4. **(you)** Watch tonight's full sync (01:00–05:00 PT) on Azure: `/api/health`
@@ -76,7 +73,7 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
   - [x] First deploy (push `v2`) → health check → `reseal`
   - [x] Faster deploys: pruned deps + prebuilt packages (no Oryx): API 6m06s → 2m03s
   - [ ] Health alert on `/api/health` (`stale=true` / not 200)
-  - [ ] **(you)** APS callback URL (see "Your next steps")
+  - [x] APS callback URL added + verified
 - [x] Token encryption at rest (`TOKEN_ENC_KEYS`, Fernet, legacy plaintext still reads;
       `python -m backend.tokens_cli reseal` after first deploy)
 - [x] v1 and v2 use separate ACC token chains (v2 connected fresh in its setup page)
