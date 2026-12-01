@@ -763,6 +763,76 @@ class PostgresStore:
                     (project_id, now, now, [b[0] for b in batch], [b[1] for b in batch],
                      [b[2] for b in batch]))
 
+    def set_activity_log(self, project_id, results) -> None:
+        items = [(str(k), str(v[0]), v[1], Jsonb(list(v[2] or [])))
+                 for k, v in (results or {}).items()]
+        if not items:
+            return
+        now = self.now()
+        with self._tx() as conn:
+            for i in range(0, len(items), BATCH_SIZE):
+                batch = items[i:i + BATCH_SIZE]
+                conn.execute(
+                    "INSERT INTO rfi_derived (project_id, rfi_id, activity_signature,"
+                    "  received_at, activity_entries, activity_crawled_at, row_updated_at)"
+                    " SELECT %s, r, s, t, e, %s, %s"
+                    " FROM unnest(%s::text[], %s::text[], %s::timestamptz[], %s::jsonb[])"
+                    "   AS x(r, s, t, e)"
+                    " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
+                    "   activity_signature = excluded.activity_signature,"
+                    "   received_at = excluded.received_at,"
+                    "   activity_entries = excluded.activity_entries,"
+                    "   activity_crawled_at = excluded.activity_crawled_at,"
+                    "   row_updated_at = excluded.row_updated_at",
+                    (project_id, now, now, [b[0] for b in batch], [b[1] for b in batch],
+                     [b[2] for b in batch], [b[3] for b in batch]))
+
+    def set_rfi_comments(self, project_id, results) -> None:
+        items = [(str(k), str(v[0]), Jsonb(list(v[1] or [])))
+                 for k, v in (results or {}).items()]
+        if not items:
+            return
+        now = self.now()
+        with self._tx() as conn:
+            for i in range(0, len(items), BATCH_SIZE):
+                batch = items[i:i + BATCH_SIZE]
+                conn.execute(
+                    "INSERT INTO rfi_derived (project_id, rfi_id, comments_signature,"
+                    "  comments, comments_crawled_at, row_updated_at)"
+                    " SELECT %s, r, s, c, %s, %s"
+                    " FROM unnest(%s::text[], %s::text[], %s::jsonb[]) AS x(r, s, c)"
+                    " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
+                    "   comments_signature = excluded.comments_signature,"
+                    "   comments = excluded.comments,"
+                    "   comments_crawled_at = excluded.comments_crawled_at,"
+                    "   row_updated_at = excluded.row_updated_at",
+                    (project_id, now, now, [b[0] for b in batch], [b[1] for b in batch],
+                     [b[2] for b in batch]))
+
+    def get_history_signatures(self, project_id, ids) -> dict[str, tuple[str | None, str | None]]:
+        ids = list(ids)
+        if not ids:
+            return {}
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT rfi_id,"
+                "  CASE WHEN activity_entries IS NOT NULL THEN activity_signature END,"
+                "  CASE WHEN comments IS NOT NULL THEN comments_signature END"
+                " FROM rfi_derived WHERE project_id = %s AND rfi_id = ANY(%s)"
+                "  AND ((activity_entries IS NOT NULL AND activity_signature IS NOT NULL)"
+                "    OR (comments IS NOT NULL AND comments_signature IS NOT NULL))",
+                (project_id, ids)).fetchall()
+        return {r[0]: (r[1], r[2]) for r in rows}
+
+    def get_rfi_history(self, project_id, rfi_id) -> dict:
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT activity_entries, comments FROM rfi_derived"
+                " WHERE project_id = %s AND rfi_id = %s", (project_id, rfi_id)).fetchone()
+        if row is None:
+            return {"activity": None, "comments": None}
+        return {"activity": row[0], "comments": row[1]}
+
     def set_attachment_names(self, project_id, names) -> None:
         items = [(str(k), Jsonb([str(x) for x in v or []])) for k, v in (names or {}).items()]
         if not items:

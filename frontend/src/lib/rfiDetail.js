@@ -1,6 +1,7 @@
 // Pure helpers for the RFI detail panel (GET /api/projects/{id}/rfis/{rfiId}).
 // Names come from the same lookups as the table; ids are never returned for display.
-import { formatLookupValue, humanize, listLabel, matchedByLabel, reasonLabel } from "./labels.js";
+import { formatCalendarDate, formatDateTime } from "./dates.js";
+import { formatLookupValue, humanize, listLabel, matchedByLabel, reasonLabel, statusLabel } from "./labels.js";
 
 const DAY_MS = 86400000;
 const TZ = "America/Los_Angeles";
@@ -115,7 +116,7 @@ export function detailRows(detail) {
   return rows;
 }
 
-/** The dates we store, as a short history (time order). The full ACC activity log is not synced. */
+/** The dates we store, as a short history (time order); shown until a sync has read the ACC activity log. */
 export function historyRows(rfi, receivedByNyaAt) {
   const rows = [
     { label: "Created", at: rfi?.createdAt },
@@ -141,10 +142,43 @@ export function attachmentSummary(rfi, names) {
   return { count, names: list, note: count > 0 && list.length === 0 ? "File names not synced yet." : "" };
 }
 
-/** Comments are not synced yet: say how many ACC has instead of hiding them. */
-export function commentsNote(rfi) {
-  const n = Number(rfi?.commentsCount) || 0;
-  return n > 0 ? `${plural(n, "comment")} in ACC — not shown here yet.` : "";
+/**
+ * The note shown in place of the comment list. `comments` is the synced list, or null when a
+ * sync has not read this RFI's comments yet (then say how many ACC has instead of hiding them).
+ */
+export function commentsNote(rfi, comments) {
+  if (Array.isArray(comments)) return comments.length ? "" : "No comments.";
+  if (rfi?.commentsCount === undefined || rfi?.commentsCount === null) return "No comments synced yet.";
+  const n = Number(rfi.commentsCount) || 0;
+  if (n === 0) return "No comments.";
+  return `${plural(n, "comment")} in ACC — ${n === 1 ? "it appears" : "they appear"} here after the next sync.`;
+}
+
+function changeValue(value, kind) {
+  if (value === null || value === undefined || value === "") return "";
+  if (kind === "status") return statusLabel(value);
+  if (kind === "enum") return enumText(value); // same words as the Details section
+  if (kind === "date") return formatCalendarDate(value);
+  if (kind === "datetime") return formatDateTime(value);
+  return String(value);
+}
+
+/** One activity change ({field, kind, from, to}; the server already resolved ids) as a short sentence. */
+export function changeText(change) {
+  if (!change?.field) return "";
+  const from = changeValue(change.from, change.kind);
+  const to = changeValue(change.to, change.kind);
+  if (!from && to) return `${change.field} set to ${to}`;
+  if (from && !to) return `${change.field} cleared (was ${from})`;
+  if (!from && !to) return String(change.field);
+  return `${change.field}: ${from} → ${to}`;
+}
+
+/** The first `limit` items unless expanded; a single extra item is shown rather than hidden. */
+export function collapse(list, expanded, limit) {
+  const items = Array.isArray(list) ? list : [];
+  if (expanded || items.length <= limit + 1) return { shown: items, hidden: 0 };
+  return { shown: items.slice(0, limit), hidden: items.length - limit };
 }
 
 const BUCKETS = ["review", "items", "rejected"];

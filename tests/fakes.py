@@ -769,6 +769,46 @@ class InMemoryStore:
                 e = d.setdefault(str(rid), {"sig": None, "received": None, "names": None})
                 e["names"] = [str(x) for x in lst or []]
 
+    @staticmethod
+    def _derived_row(d: dict, rid: str) -> dict:
+        return d.setdefault(str(rid), {"sig": None, "received": None, "names": None})
+
+    def set_activity_log(self, project_id, results) -> None:
+        with self._lock:
+            d = self._derived.setdefault(project_id, {})
+            for rid, (sig, received, entries) in (results or {}).items():
+                e = self._derived_row(d, rid)
+                e["sig"], e["received"] = str(sig), received
+                e["acts"] = jsonlib.loads(jsonlib.dumps(list(entries or [])))  # JSONB round trip
+
+    def set_rfi_comments(self, project_id, results) -> None:
+        with self._lock:
+            d = self._derived.setdefault(project_id, {})
+            for rid, (sig, comments) in (results or {}).items():
+                e = self._derived_row(d, rid)
+                e["csig"] = str(sig)
+                e["comments"] = jsonlib.loads(jsonlib.dumps(list(comments or [])))
+
+    def get_history_signatures(self, project_id, ids) -> dict[str, tuple[str | None, str | None]]:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            out = {}
+            for i in ids:
+                e = d.get(i)
+                if e is None:
+                    continue
+                act = e["sig"] if e.get("acts") is not None else None
+                com = e.get("csig") if e.get("comments") is not None else None
+                if act is not None or com is not None:
+                    out[i] = (act, com)
+            return out
+
+    def get_rfi_history(self, project_id, rfi_id) -> dict:
+        with self._lock:
+            e = self._derived.get(project_id, {}).get(rfi_id) or {}
+            return {"activity": copy.deepcopy(e.get("acts")),
+                    "comments": copy.deepcopy(e.get("comments"))}
+
     def get_rfi_derived(self, project_id, ids) -> dict[str, dict]:
         with self._lock:
             d = self._derived.get(project_id, {})
@@ -932,6 +972,8 @@ class FakeAcc:
         self.location_error: Exception | None = None
         # rfi id -> activity entries (or an exception to raise); missing = no activity
         self.activities: dict[str, Any] = {}
+        # rfi id -> comments (or an exception to raise); missing = no comments
+        self.comments: dict[str, Any] = {}
         self._lock = threading.Lock()
         for r in rfis:
             self.add(r)
@@ -992,6 +1034,14 @@ class FakeAcc:
         if isinstance(acts, BaseException):
             raise acts
         return copy.deepcopy(acts)
+
+    def rfi_comments(self, rfi_id: str) -> list[dict]:
+        self._enter("rfi_comments", rfi_id)
+        with self._lock:
+            items = self.comments.get(rfi_id, [])
+        if isinstance(items, BaseException):
+            raise items
+        return copy.deepcopy(items)
 
     def location_nodes(self) -> list[dict]:
         self._enter("location_nodes")

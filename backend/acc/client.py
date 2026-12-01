@@ -38,6 +38,8 @@ FOLDER_MAX_PAGES = 10
 PROJECT_MAX_PAGES = 50
 ACTIVITY_PAGE_LIMIT = 50  # conservative: the activities endpoint's max limit is not verified
 ACTIVITY_MAX_PAGES = 20
+COMMENTS_PAGE_LIMIT = 200  # APS docs: limit 1-200 (default 10)
+COMMENTS_MAX_PAGES = 10
 NO_RESPONSE = 0  # AccError status when ACC never answered (connection error / timeout)
 
 ACC_SEMAPHORE = threading.BoundedSemaphore(8)
@@ -254,6 +256,26 @@ class AccClient:
             if not results or total is None or offset >= int(total):
                 break
             params = {"limit": ACTIVITY_PAGE_LIMIT, "offset": offset}
+        return out
+
+    def rfi_comments(self, rfi_id: str) -> list[dict]:
+        """Every comment of one RFI (`GET rfis/{id}/comments`, APS RFIs v3: limit/offset paging
+        with `pagination.totalResults`), up to COMMENTS_MAX_PAGES pages. AccError(404) when
+        the RFI is gone."""
+        path = self._rfi_path(f"rfis/{_q(rfi_id)}/comments")
+        out: list[dict] = []
+        offset = 0
+        for _ in range(COMMENTS_MAX_PAGES):
+            params: dict[str, Any] = {"limit": COMMENTS_PAGE_LIMIT}
+            if offset:
+                params["offset"] = offset
+            page = self.request("GET", path, params=params)
+            raw = page.get("results") or []
+            out.extend(r for r in raw if isinstance(r, dict))
+            total = (page.get("pagination") or {}).get("totalResults")
+            offset += len(raw)
+            if not raw or total is None or offset >= int(total):
+                break
         return out
 
     def _dm_project_id(self) -> str:

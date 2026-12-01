@@ -1,6 +1,8 @@
 import { describe, it, expect } from "vitest";
 import {
   attachmentSummary,
+  changeText,
+  collapse,
   commentsNote,
   daysOpen,
   detailRows,
@@ -164,11 +166,37 @@ describe("attachmentSummary", () => {
 });
 
 describe("commentsNote", () => {
-  it("states the gap honestly", () => {
-    expect(commentsNote({ commentsCount: 3 })).toBe("3 comments in ACC — not shown here yet.");
-    expect(commentsNote({ commentsCount: 1 })).toBe("1 comment in ACC — not shown here yet.");
-    expect(commentsNote({ commentsCount: 0 })).toBe("");
-    expect(commentsNote({})).toBe("");
+  it("says comments wait for a sync, or that there are none", () => {
+    expect(commentsNote({ commentsCount: 3 }, null)).toBe("3 comments in ACC — they appear here after the next sync.");
+    expect(commentsNote({ commentsCount: 1 }, null)).toBe("1 comment in ACC — it appears here after the next sync.");
+    expect(commentsNote({ commentsCount: 0 }, null)).toBe("No comments.");
+    expect(commentsNote({}, null)).toBe("No comments synced yet.");
+    expect(commentsNote({ commentsCount: 2 }, [])).toBe("No comments.");
+    expect(commentsNote({}, [{ text: "x" }])).toBe("");
+  });
+});
+
+describe("changeText", () => {
+  it("words a change by kind, never showing raw codes", () => {
+    expect(changeText({ field: "Status", kind: "status", from: "open", to: "answeredRev1" })).toBe("Status: Open → Answered (Rev. 1)");
+    expect(changeText({ field: "Due date", kind: "date", from: null, to: "2026-02-01T00:00:00.000Z" })).toBe("Due date set to 02/01/2026");
+    expect(changeText({ field: "Assigned to", kind: "text", from: "Ann", to: null })).toBe("Assigned to cleared (was Ann)");
+    expect(changeText({ field: "Closed", kind: "datetime", from: null, to: "2026-02-01T20:30:00Z" })).toBe("Closed set to 02/01/2026 12:30 PM PT");
+    expect(changeText({ field: "Title", kind: "text", from: "A", to: "B" })).toBe("Title: A → B");
+    expect(changeText({ field: "Cost impact", kind: "enum", from: "tbd", to: "yes" })).toBe("Cost impact: TBD → Yes");
+    expect(changeText({ field: "Priority", kind: "enum", from: null, to: "veryHigh" })).toBe("Priority set to Very high");
+    expect(changeText(null)).toBe("");
+  });
+});
+
+describe("collapse", () => {
+  it("shows the newest few until expanded", () => {
+    const list = [1, 2, 3, 4, 5, 6, 7];
+    expect(collapse(list, false, 5)).toEqual({ shown: [1, 2, 3, 4, 5], hidden: 2 });
+    expect(collapse(list, true, 5)).toEqual({ shown: list, hidden: 0 });
+    // one extra item is shown rather than hidden behind a button
+    expect(collapse([1, 2, 3, 4, 5, 6], false, 5)).toEqual({ shown: [1, 2, 3, 4, 5, 6], hidden: 0 });
+    expect(collapse(null, false, 5)).toEqual({ shown: [], hidden: 0 });
   });
 });
 

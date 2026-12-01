@@ -880,6 +880,54 @@ def test_activity_signatures_and_derived(store):
     assert len(store.get_activity_signatures(P)) == 1102  # r1, r2 + 1100
 
 
+def test_activity_log_and_comments_history(store):
+    t1 = parse_ts("2026-01-02T03:04:05Z")
+    assert store.get_history_signatures(P, ["r1"]) == {}
+    assert store.get_rfi_history(P, "r1") == {"activity": None, "comments": None}
+    acts = [{"id": "a1", "published": "2026-01-01T00:00:00Z", "verb": "create",
+             "actor": {"id": "U1", "displayName": "Ann"}, "differences": [],
+             "rfi": {"title": "T é"}}]
+    store.set_activity_log(P, {"r1": ("u1", t1, acts), "r2": ("u2", None, [])})
+    assert store.get_activity_signatures(P, ids=["r1", "r2"]) == {"r1": "u1", "r2": "u2"}
+    assert store.get_rfi_derived(P, ["r1"])["r1"]["receivedAt"] == t1
+    assert store.get_rfi_history(P, "r1") == {"activity": acts, "comments": None}
+    assert store.get_rfi_history(P, "r2") == {"activity": [], "comments": None}
+    assert store.get_history_signatures(P, ["r1", "r2", "x"]) == {
+        "r1": ("u1", None), "r2": ("u2", None)}
+    # a signature written without entries (legacy path) is not a stored log
+    store.set_activity_results(P, {"r3": ("u3", None)})
+    assert store.get_history_signatures(P, ["r3"]) == {}
+    # set_activity_results keeps stored entries
+    store.set_activity_results(P, {"r1": ("u1", t1)})
+    assert store.get_rfi_history(P, "r1")["activity"] == acts
+    comments = [{"id": "c1", "body": "Looks fine", "createdBy": "U2",
+                 "createdAt": "2026-01-03T00:00:00Z", "source": "web"}]
+    store.set_rfi_comments(P, {"r1": ("u1|1", comments), "r4": ("u4|0", [])})
+    assert store.get_history_signatures(P, ["r1", "r4"]) == {
+        "r1": ("u1", "u1|1"), "r4": (None, "u4|0")}
+    assert store.get_rfi_history(P, "r1") == {"activity": acts, "comments": comments}
+    assert store.get_rfi_history(P, "r4") == {"activity": None, "comments": []}
+    # replaced when re-read
+    acts2 = acts + [{"id": "a2", "published": "2026-01-05T00:00:00Z", "verb": "update"}]
+    store.set_activity_log(P, {"r1": ("u1b", None, acts2)})
+    store.set_rfi_comments(P, {"r1": ("u1b|0", [])})
+    assert store.get_rfi_history(P, "r1") == {"activity": acts2, "comments": []}
+    assert store.get_rfi_derived(P, ["r1"])["r1"]["receivedAt"] is None
+    # attachment names and other projects untouched
+    store.set_attachment_names(P, {"r1": ["a.pdf"]})
+    assert store.get_rfi_history(P, "r1")["activity"] == acts2
+    assert store.get_rfi_history("other-project", "r1") == {"activity": None, "comments": None}
+    assert store.get_history_signatures("other-project", ["r1"]) == {}
+    assert store.get_history_signatures(P, []) == {}
+    store.set_activity_log(P, {})
+    store.set_rfi_comments(P, {})
+    many = {f"x{i}": (f"s{i}", None, [{"id": i}]) for i in range(1100)}
+    store.set_activity_log(P, many)
+    store.set_rfi_comments(P, {k: (v[0], []) for k, v in many.items()})
+    sigs = store.get_history_signatures(P, list(many))
+    assert len(sigs) == 1100 and sigs["x7"] == ("s7", "s7")
+
+
 def test_attribute_labels_merge_never_delete(store):
     assert store.get_attribute_labels(P) == {"attributes": {}, "options": {}}
     n = store.merge_attribute_labels(P, {"a1": "14 - Impact"}, {"a1": {"o1": "Rebar", "o2": "Stairs"}})
@@ -1264,6 +1312,8 @@ def _lookups(store, pid, clock, rfi_id="rfi-1"):
     store.merge_people(pid, {OTHER: "Other Person"}, "export", {OTHER: "Other Co"})
     store.set_crawl_signatures(pid, {rfi_id: "crawl-sig"})
     store.set_activity_results(pid, {rfi_id: ("act-sig", clock())})
+    store.set_activity_log(pid, {rfi_id: ("act-sig", clock(), [{"id": "a1"}])})
+    store.set_rfi_comments(pid, {rfi_id: ("com-sig", [{"id": "c1"}])})
     store.set_attachment_names(pid, {rfi_id: ["Sheet.pdf"]})
     store.merge_attribute_labels(pid, {"attr-1": "Increment"}, {"attr-1": {"o1": "INC 3"}})
 
@@ -1277,6 +1327,7 @@ def _has_lookups(store, pid) -> dict:
         "people": bool(store.get_people(pid)),
         "crawl": bool(store.get_crawl_signatures(pid)),
         "derived": bool(store.get_rfi_derived(pid, ["rfi-1"])),
+        "history": bool(store.get_history_signatures(pid, ["rfi-1"])),
         "labels": bool(store.get_attribute_labels(pid)["attributes"]),
     }
 
@@ -1381,6 +1432,8 @@ def _legacy(store, clock, rfi_factory):
     store.merge_people(LEGACY, {OTHER: "Real Other"}, "export", {OTHER: "Other Co"})
     store.set_crawl_signatures(LEGACY, {a["id"]: "crawl-sig"})
     store.set_activity_results(LEGACY, {a["id"]: ("act-sig", clock())})
+    store.set_activity_log(LEGACY, {a["id"]: ("act-sig", clock(), [{"id": "a1"}])})
+    store.set_rfi_comments(LEGACY, {a["id"]: ("com-sig", [{"id": "c1", "body": "x"}])})
     store.set_attachment_names(LEGACY, {a["id"]: ["Sheet A-101.pdf"]})
     store.merge_attribute_labels(LEGACY, {"attr-1": "Increment"}, {"attr-1": {"o1": "INC 3"}})
     store.set_locations(LEGACY, {"loc-1": "Level 1"})
@@ -1402,6 +1455,7 @@ def _dump(store, pid):
         "crawl": store.get_crawl_signatures(pid),
         "activity": store.get_activity_signatures(pid),
         "derived": store.get_rfi_derived(pid, ids),
+        "history": {i: store.get_rfi_history(pid, i) for i in ids},
         "labels": store.get_attribute_labels(pid),
     }
 

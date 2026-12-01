@@ -50,9 +50,22 @@ Known limits of piece 1:
    instead of raw query text; continuous scroll vs paging. (Click-to-open RFI detail panel: done
    2026-12-01 — question, responses, people, details, attachments, stored-date history.)
 9. **Not-yet-shown ACC data:** attachment file list and computed days open / overdue are in the
-   detail panel (2026-12-01). Still missing: **RFI comments** (only `commentsCount` is synced; needs a
-   sync-time crawl), **activity history** (the activity crawl keeps only its signature + received
-   time; persisting entries needs a store/PG change), **ball-in-court** (no stored field). Also:
+   detail panel (2026-12-01). ~~RFI comments + activity history~~ — done 2026-12-01: the activity
+   crawl now keeps the full entries per RFI and reads `GET rfis/{id}/comments` in the same capped
+   per-RFI crawl (re-read when `updatedAt` / `commentsCount` change; `commentsCount` 0 = no call;
+   existing RFIs back-fill under the 600/24 per-run cap; failures = sync warning only; migration 6
+   adds `rfi_derived` columns). The panel shows "Comments" and "History" (who, what, when in PT,
+   names resolved server-side, collapsible). Needs a **live check** after the next full sync: the
+   comments path/paging come from the APS docs, and the activity `verb` / `propertyName` values are
+   not live-verified (unknown properties are hidden, unknown verbs read "Updated").
+   Decision (review 2026-12-01): activity entries are stored **trimmed** — `{id, published, actor,
+   verb, differences}` plus an `rfi` snapshot cut to the condition-builder leaves (status, people
+   and role fields, type, custom attributes, locations, due date, priority, impacts,
+   discipline/category); long text (question, responses, official response, description...) is
+   dropped. The keep-list is `backend/history.py:ACTIVITY_SNAPSHOT_KEYS`. People names are harvested
+   from the full entries before trimming. A comments breaker stops the comments part of a run
+   after 5 refusals in a row (non-404 4xx / auth expired); a batch the DB refuses skips itself.
+   Still missing: **ball-in-court** (no stored field). Also:
    attachments — done 2026-12-01: "Download all" (table + panel) zips every file of the RFI folder
    (`<RFI #>/<name>`, duplicates "name (2).ext", sub-folders skipped, 50 files / 500 MB -> 413
    `too_large`, 3 parallel fetches streamed to temp files, 200 s server deadline; failed or

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { Check, ChevronLeft, ChevronRight, Download, FileText, Undo2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -21,6 +21,8 @@ import { formatCalendarDate, formatDate, formatDateTime } from "@/lib/dates";
 import { statusLabel, userName } from "@/lib/labels";
 import {
   attachmentSummary,
+  changeText,
+  collapse,
   commentsNote,
   daysOpen,
   detailRows,
@@ -151,6 +153,96 @@ function Responses({ responses, people }) {
         );
       })}
     </ol>
+  );
+}
+
+const COMMENTS_SHOWN = 4;
+const ACTIVITY_SHOWN = 6;
+
+/** "Show all N" / "Show fewer" under a collapsed list. */
+function ShowMore({ hidden, expanded, onToggle, controls, noun }) {
+  if (!hidden && !expanded) return null;
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-expanded={expanded}
+      aria-controls={controls}
+      className="rounded-md text-sm font-medium text-sky-700 underline-offset-4 hover:text-sky-900 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 focus-visible:ring-offset-2"
+    >
+      {expanded ? "Show fewer" : `Show ${hidden} older ${noun}`}
+    </button>
+  );
+}
+
+function When({ at }) {
+  return (
+    <time dateTime={at} title={formatDateTime(at)} className="tabular-nums">
+      {formatDateTime(at)}
+    </time>
+  );
+}
+
+/** Synced ACC comments, newest first ({at, who, text, edited, viaEmail}; names already resolved). */
+function Comments({ comments }) {
+  const [expanded, setExpanded] = useState(false);
+  const { shown, hidden } = collapse(comments, expanded, COMMENTS_SHOWN);
+  const id = useId();
+  return (
+    <div className="space-y-2.5">
+      <ol id={id} className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+        {shown.map((c, i) => (
+          <li key={`${c.at}-${i}`} className="px-4 py-2.5">
+            <p className="flex flex-wrap items-baseline gap-x-2 text-xs text-slate-500">
+              <span className="text-sm font-semibold text-slate-800">{c.who || "Unknown user"}</span>
+              <When at={c.at} />
+              {c.edited ? <span>edited</span> : null}
+              {c.viaEmail ? <span>by email</span> : null}
+            </p>
+            <p className="mt-1 max-w-[72ch] whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-800">{c.text}</p>
+          </li>
+        ))}
+      </ol>
+      <ShowMore hidden={hidden} expanded={expanded} onToggle={() => setExpanded((v) => !v)} controls={id} noun={hidden === 1 ? "comment" : "comments"} />
+    </div>
+  );
+}
+
+/** The ACC activity log, newest first: when (PT), who, what, and the fields that changed. */
+function ActivityTimeline({ entries }) {
+  const [expanded, setExpanded] = useState(false);
+  const { shown, hidden } = collapse(entries, expanded, ACTIVITY_SHOWN);
+  const id = useId();
+  return (
+    <div className="space-y-2.5">
+      <ol id={id} className="space-y-3">
+        {shown.map((e, i) => {
+          const lines = (e.changes || []).map(changeText).filter(Boolean);
+          return (
+            <li key={`${e.at}-${i}`} className="grid gap-x-4 gap-y-0.5 text-sm sm:grid-cols-[minmax(9.5rem,11rem)_1fr]">
+              <span className="text-xs leading-5 text-slate-500 sm:text-sm sm:leading-5">
+                <When at={e.at} />
+              </span>
+              <div className="min-w-0">
+                <p className="leading-5 text-slate-800">
+                  <span className="font-semibold">{e.who || "Unknown user"}</span>
+                  <span className="text-slate-500"> · </span>
+                  {e.action}
+                </p>
+                {lines.length ? (
+                  <ul className="mt-0.5 space-y-0.5 text-[13px] leading-5 text-slate-600">
+                    {lines.map((t, j) => (
+                      <li key={j} className="break-words">{t}</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+      <ShowMore hidden={hidden} expanded={expanded} onToggle={() => setExpanded((v) => !v)} controls={id} noun={hidden === 1 ? "entry" : "entries"} />
+    </div>
   );
 }
 
@@ -362,8 +454,10 @@ export default function RFIDetailPanel({
   const received = detail?.receivedByNyaAt ?? row?.receivedByNyaAt ?? null;
   const peopleList = peopleRows(rfi, people);
   const details = detail ? detailRows(detail) : [];
-  const history = historyRows(rfi, received);
-  const comments = commentsNote(rfi);
+  const keyDates = historyRows(rfi, received);
+  // null = a sync has not read them yet; names are resolved by the server (no ids)
+  const activity = detail?.activity ?? null;
+  const comments = detail?.comments ?? null;
   const ident = rfi.customIdentifier || "";
 
   return (
@@ -462,6 +556,16 @@ export default function RFIDetailPanel({
               </Section>
             ) : null}
 
+            <Section title="Comments" count={Array.isArray(comments) && comments.length ? comments.length : undefined}>
+              {!detail ? (
+                <Muted>{gap}</Muted>
+              ) : Array.isArray(comments) && comments.length ? (
+                <Comments key={rfiId} comments={comments} />
+              ) : (
+                <Muted>{commentsNote(rfi, comments)}</Muted>
+              )}
+            </Section>
+
             <Section title="People">
               {peopleList.length ? <FieldList rows={peopleList} /> : <Muted>{detail ? "No people recorded." : gap}</Muted>}
             </Section>
@@ -480,20 +584,30 @@ export default function RFIDetailPanel({
               )}
             </Section>
 
-            <Section title="History">
-              {history.length ? (
-                <ol className="space-y-1.5 text-sm">
-                  {history.map((h) => (
-                    <li key={h.label} className="grid grid-cols-[minmax(7rem,10rem)_1fr] gap-x-4">
-                      <span className="text-slate-500">{h.label}</span>
-                      <time dateTime={h.at} className="text-slate-800 tabular-nums">{formatDateTime(h.at)}</time>
-                    </li>
-                  ))}
-                </ol>
-              ) : null}
-              <Muted>
-                {comments ? `${comments} ` : ""}The full ACC activity log is not synced yet.
-              </Muted>
+            <Section title="History" count={Array.isArray(activity) && activity.length ? activity.length : undefined}>
+              {!detail ? (
+                <Muted>{gap}</Muted>
+              ) : Array.isArray(activity) && activity.length ? (
+                <ActivityTimeline key={rfiId} entries={activity} />
+              ) : (
+                <>
+                  {keyDates.length ? (
+                    <ol className="space-y-1.5 text-sm">
+                      {keyDates.map((h) => (
+                        <li key={h.label} className="grid grid-cols-[minmax(7rem,10rem)_1fr] gap-x-4">
+                          <span className="text-slate-500">{h.label}</span>
+                          <time dateTime={h.at} className="text-slate-800 tabular-nums">{formatDateTime(h.at)}</time>
+                        </li>
+                      ))}
+                    </ol>
+                  ) : null}
+                  <Muted>
+                    {Array.isArray(activity)
+                      ? "ACC has no activity recorded for this RFI."
+                      : "The full ACC activity log appears here after the next sync."}
+                  </Muted>
+                </>
+              )}
             </Section>
           </div>
 
