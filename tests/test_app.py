@@ -1645,7 +1645,8 @@ def test_view_statement_timeout_returns_503_fast(clock, backend, request):
             return []
 
     pool = pg._pool
-    store = SlowPg(pool, now=clock, checkout_timeout=0.5, statement_timeout_ms=300)
+    store = SlowPg(pool, now=clock, checkout_timeout=0.5, statement_timeout_ms=300,
+                   box=pg._box)
     setup_project(store)
     client = FakeClient(store, now=clock)
     app = create_app(settings=SETTINGS, store=store, client_factory=lambda *a: client,
