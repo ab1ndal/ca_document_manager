@@ -36,6 +36,16 @@
 - **Snapshot gets a `highlights` section** (per view: `flagDefs` in order + per-row flag order) because the existing `views.flags` sorts keys and so cannot see the spec's "no reordered matches" anti-goal.
 - **No React render-test infrastructure** (vitest, no jsdom): UI tests are on pure view-models (`lib/highlightPalette.js`, `lib/flags.js`, `lib/highlightRules.js`, `lib/exportSheets.js`), as in piece 2.
 
+
+## User decisions (2026-12-01)
+- Migration number is 10 (Piece 3 takes 9). Piece 3 builds the `highlight` Try-it target.
+- Unmatched `flags.json` labels: list them for the user, who decides (import an ACC export or
+  drop the label). Never drop silently.
+- New highlight look (table marker + chips, export column) ships TOGETHER with the editor, not
+  early: Tasks 2/5 display changes stay unmerged/hidden until Task 10.
+- Shadow: 1 day with 0 mismatches is enough (same reasoning as Piece 3).
+- Only UCSF exists; new projects start on `rules`. Cleanup (Task 12) after v1 retirement.
+
 ## Prerequisite: piece 3 interfaces this plan assumes (reconcile before Wave B)
 
 Piece 4 owns no condition semantics. Tasks marked **[P3-A]** need piece 3 phase A (engine) merged; **[P3-D]** need piece 3 phase D (editor UI). The names below are what this plan codes against; if piece 3's plan names them differently, update the Interfaces blocks of Tasks 6–10 only (nothing in Wave A uses them).

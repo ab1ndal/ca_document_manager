@@ -37,7 +37,21 @@
 3. **Search box:** starts empty and narrows the view's saved search (as planned).
 4. **Saved views:** build personal (private) views too, not only shared ones (as planned:
    `visibility='private'`, `owner_key`).
-Still open: questions 5-11 below.
+5. **Shadow gate (Q5):** the app's job is pulling RFIs and sorting them into buckets, so the gate
+   is bucket equality: `prove --axis conditions` identical on scope + INC buckets, then **1 day**
+   of shadow with 0 bucket mismatches (not 3). Sampling 1-in-5 is fine.
+6. **Mode switch (Q8):** CLI only (`conditions_cli mode`), audited. No UI.
+7. **Cleanup (Q11):** after v1 retirement (user accepts v2, Render/Vercel retired), not one
+   release after the switch. Includes porting `view_decisions` into `review_decisions`.
+8. **Tag parser quirk:** keep the fix ("INC2/1NC3" -> INC 2, 3); show any affected UCSF RFIs to
+   the user before the switch.
+9. **Rollback of "Mark all seen" (Q7):** acceptable to lose post-switch seen marks on rollback.
+10. **Discipline / Category (Q10):** make them filterable NOW (as option lists of their values),
+    in Task 3 (accessors) + the schema (Task 13); catalog currently marks them `complex`.
+11. Only UCSF exists today; a second project is coming soon (Task 22: new projects start in
+    conditions mode — keep it on the critical path).
+Defaults taken (not asked): Q6 `received-check` runs DB-only and `--live`; Q9 `/config/increments`
+returns 410 in conditions mode and INC-view edits are written back for rollback (as planned).
 
 ## Integration notes from wave A (2026-12-01)
 - Task 3 imports `PSEUDO_FIELDS` (Days open / Any text) from `backend/conditions/model.py`; don't redefine.

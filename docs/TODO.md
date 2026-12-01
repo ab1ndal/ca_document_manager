@@ -84,7 +84,7 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
 - [ ] Side-by-side run v1 vs v2 → **(you)** accept → retire Render/Vercel/Upstash
 - [ ] Tag release `v2.0.0`
 
-## Goal 2 — Admins set up new projects (next project due a few weeks after 2026-11-30)
+## Goal 2 — Admins set up new projects (only UCSF today; 2nd project coming soon)
 - [x] Create project, connect ACC, pick ACC project, add people
 - [x] Designs written: field catalog, condition builder (filters), highlight rules
 - [x] Piece 2 — field catalog per project (plan `docs/superpowers/plans/2026-12-01-field-catalog.md`)
@@ -101,17 +101,14 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
       Increment moves block the switch (fix data first); search box narrows the saved search;
       personal + shared views. Task 0 baseline taken (`backups/snapshot-conditions-baseline.json`); wave A: Tasks 1 (model), 2 (tag parser), 15 (frontend libs) merged; 7 (migration 9) building; then wave B (3, 8, 16). Hold points: UCSF seed only
       after waves A–F deployed; switch only after prove identical + 3 days shadow, 0 mismatches.
-      **(you)** Still open: plan questions 5–11 (shadow sampling, received-check modes, rollback of
-      "Mark all seen", mode switch CLI-only, `/config/increments` 410, discipline/category filters,
-      cleanup timing).
+      Decided too: gate = buckets identical + 1 day shadow; mode switch CLI-only; cleanup after
+      v1 retirement; keep tag-parser fix; Discipline/Category filterable now.
 - [~] Piece 4 — highlight rules (replaces flags.json): plan
       `docs/superpowers/plans/2026-12-01-highlight-rules.md` (12 tasks; wave A = Tasks 1–4 can
       start before Piece 3; 6–10 need Piece 3's condition engine/editor). Hold points: Task 5
       (table/export look) needs your OK; Task 10 editor merges only after UCSF switches to rules.
-      **(you)** Open questions: (1) a `flags.json` label with no catalog option → import an ACC
-      export or drop it? (2) ship the new highlight look early or with the editor? (3) one day of
-      shadow checks enough (Piece 3 uses 3)? (4) switch other projects to rules? (5) answered by Piece 3's
-      plan: Piece 3 builds the `highlight` Try-it hook. Piece 4 takes migration 10.
+      Decided: unmatched labels shown to you to decide; new look ships with the editor; 1 day
+      shadow; new projects start on rules; migration 10; Piece 3 builds the Try-it hook.
 
 ## Goal 3 — Submittals (after goals 1 and 2)
 - [ ] Not started
