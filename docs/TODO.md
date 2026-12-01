@@ -11,7 +11,9 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
 - UCSF ACC token encrypted at rest (`tokens_cli reseal`: 1 resealed, 0 unreadable).
 - First deploy: API 6m06s (Oryx server build 3m44s, cold start 1m20s, tests 43s); frontend
   1m40s. Sped up: deps pruned (API 88 → 33 packages; frontend −271 node packages) and deps now
-  prebuilt in CI (no server build). Second deploy timing: pending.
+  prebuilt in CI (no server build). Second deploy: API 2m03s (server step 3m44s → 1m05s,
+  health 1m20s → 1s), frontend 1m32s. Stale Oryx output removed; deploys now clean wwwroot.
+- Scheduler fixed: first sync tick 60s after start (restarts postponed sync by 10 min).
 - Local API stopped; Azure is the only syncer. Local `.env` has `TOKEN_ENC_KEYS` (same as Key
   Vault) and `SYNC_EVERY_SECONDS=0`; backup `backups/.env.bak-20261201` (git-ignored).
 - **(you)** Autodesk APS app: add callback `https://nya-cadocmgr-api.azurewebsites.net/callback`
@@ -57,7 +59,7 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
   - [x] GitHub OIDC app `cadocmgr-github-deploy` (federated: environment `production`, which is
         limited to branch `v2`); repo variables set; Entra SPA redirect for the SWA added
   - [x] First deploy (push `v2`) → health check → `reseal`
-  - [~] Faster deploys: pruned deps + prebuilt packages (no Oryx); measure second deploy
+  - [x] Faster deploys: pruned deps + prebuilt packages (no Oryx): API 6m06s → 2m03s
   - [ ] Health alert on `/api/health` (`stale=true` / not 200)
   - [ ] **(you)** APS callback URL (see status above)
 - [x] Token encryption at rest (`TOKEN_ENC_KEYS`, Fernet, legacy plaintext still reads;
