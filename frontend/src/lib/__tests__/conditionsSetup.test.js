@@ -77,3 +77,85 @@ describe("settingsErrorText", () => {
     expect(settingsErrorText(new ApiError(500, { error: "boom" }))).toBe("Something went wrong — please try again.");
   });
 });
+
+import {
+  settingsEditable, settingsReadOnlyNote, scopeCondition, withScopeCondition, receivedCondition,
+  withReceivedCondition, fallbackText, setupTryBody, tagSetsOf, withTagSets, newTagSet,
+  assignTagSetIds, duplicateNameError, misspellingsFromText, misspellingsToText, tagSetsProblem, parseBoxText,
+} from "../conditionsSetup.js";
+
+const COND = { v: 1, kind: "rfi", root: { all: [] } };
+
+describe("hard gate", () => {
+  it("is editable only with edit_settings and conditions mode", () => {
+    expect(settingsEditable(true, "conditions")).toBe(true);
+    expect(settingsEditable(true, "legacy")).toBe(false);
+    expect(settingsEditable(false, "conditions")).toBe(false);
+    expect(settingsEditable(true, undefined)).toBe(false);
+  });
+  it("words why it is read-only", () => {
+    const off = settingsErrorText({ error: "conditions_not_enabled" });
+    expect(settingsReadOnlyNote(true, "conditions")).toBeNull();
+    expect(settingsReadOnlyNote(true, "legacy")).toBe(off);
+    expect(settingsReadOnlyNote(false, "legacy")).toBe(off);
+    expect(settingsReadOnlyNote(false, "conditions")).toMatch(/only a project manager/);
+  });
+});
+
+describe("stored shapes", () => {
+  it("reads and writes scope in either shape", () => {
+    expect(scopeCondition(COND)).toBe(COND);
+    expect(scopeCondition({ rfi: COND })).toBe(COND);
+    expect(scopeCondition(null)).toBeNull();
+    expect(withScopeCondition({ rfi: COND }, { ...COND, v: 2 })).toEqual({ rfi: { ...COND, v: 2 } });
+    expect(withScopeCondition(COND, { ...COND, v: 2 }).v).toBe(2);
+  });
+  it("replaces only the received condition", () => {
+    const doc = { v: 1, when: "first_true_in_history", condition: COND, fallback: ["openedAt"] };
+    expect(receivedCondition(doc)).toBe(COND);
+    expect(withReceivedCondition(doc, COND).fallback).toEqual(["openedAt"]);
+    expect(withReceivedCondition(doc, { ...COND, v: 2 }).condition.v).toBe(2);
+  });
+  it("names fallback fields, never keys", () => {
+    const schema = { fields: [{ key: "openedAt", name: "Opened date" }, { key: "createdAt", name: "Created date" }] };
+    expect(fallbackText(["openedAt", "createdAt", "zzz"], schema)).toBe("Opened date, then Created date");
+    expect(fallbackText(["zzz"], schema)).toBeNull();
+  });
+  it("builds the try body only when the editor is clean", () => {
+    expect(setupTryBody("scope", COND, false)).toEqual({ kind: "rfi", target: "scope", condition: COND });
+    expect(setupTryBody("scope", COND, true)).toBeNull();
+    expect(setupTryBody("received", null, false)).toBeNull();
+  });
+});
+
+describe("tag sets", () => {
+  it("reads a list or a wrapper and writes it back the same way", () => {
+    const sets = [{ id: "inc", name: "Increment", word: "INC", values: { from: 1, to: 6 }, misspellings: ["NC"] }];
+    expect(tagSetsOf(sets)).toEqual(sets);
+    expect(tagSetsOf({ tagSets: sets })).toEqual(sets);
+    expect(tagSetsOf(null)).toEqual([]);
+    expect(withTagSets(sets, [])).toEqual([]);
+    expect(withTagSets({ tagSets: sets }, [])).toEqual({ tagSets: [] });
+  });
+  it("makes unique ids from names for new sets", () => {
+    const blank = (name) => ({ ...newTagSet(), name });
+    const out = assignTagSetIds([GOOD, blank("Increment"), blank("Increment"), blank("!!")]);
+    expect(out.map((s) => s.id)).toEqual(["inc", "increment", "increment-2", "tags"]);
+  });
+  it("catches duplicate names and per-set problems", () => {
+    expect(duplicateNameError([GOOD, { ...GOOD, id: "x", name: " increment " }])).toBe("Two tag sets are called “increment”.");
+    expect(tagSetsProblem([GOOD])).toBeNull();
+    expect(tagSetsProblem([{ ...GOOD, word: "" }])).toBe("Increment: Enter the tag word, e.g. INC.");
+    expect(tagSetsProblem(Array.from({ length: 21 }, (_, i) => ({ ...GOOD, name: `n${i}` })))).toBe("Use at most 20 tag sets.");
+  });
+  it("round-trips the misspellings box", () => {
+    expect(misspellingsFromText("NC\n I NC ,, LNC\n")).toEqual(["NC", "I NC", "LNC"]);
+    expect(misspellingsToText(["NC", "LNC"])).toBe("NC\nLNC");
+  });
+  it("words the parse box", () => {
+    expect(parseBoxText("INC 3", false, null)).toEqual(["Save this tag set to try it on text."]);
+    expect(parseBoxText("  ", true, null)[0]).toMatch(/Type some text/);
+    expect(parseBoxText("INC 3", true, null)).toEqual([]);
+    expect(parseBoxText("INC 3", true, [{ raw: "INC 3", values: [3], kind: "clean" }])).toEqual(["“INC 3” → 3"]);
+  });
+});
