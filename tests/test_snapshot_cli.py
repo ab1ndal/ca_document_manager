@@ -4,11 +4,15 @@ from __future__ import annotations
 import json
 import os
 import re
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from backend import catalog_cli, snapshot_cli
+from backend import catalog_cli, conditions_cli, snapshot_cli
 from backend.auth import User
+from backend.conditions import project as cproject
+from backend.conditions_legacy import legacy_scope
+from backend.store import ViewDecision
 from backend.views import ViewService
 from tests import fixtures as fx
 from tests.fakes import InMemoryStore
@@ -167,10 +171,16 @@ def test_compare_section_only_in_one_file(memory_store, tmp_path, capsys):
     b = write(tmp_path, "b.json", as_format1(snap))  # format 1: no values / fields sections
     assert snapshot_cli.main(["compare", a, b]) == 1
     assert capsys.readouterr().out.splitlines() == ["values: only in first snapshot",
-                                                    "fields: only in first snapshot"]
+                                                    "fields: only in first snapshot",
+                                                    "scope: only in first snapshot",
+                                                    "received: only in first snapshot",
+                                                    "receivedPending: only in first snapshot"]
     assert snapshot_cli.main(["compare", b, a]) == 1
     assert capsys.readouterr().out.splitlines() == ["values: only in second snapshot",
-                                                    "fields: only in second snapshot"]
+                                                    "fields: only in second snapshot",
+                                                    "scope: only in second snapshot",
+                                                    "received: only in second snapshot",
+                                                    "receivedPending: only in second snapshot"]
 
 
 def test_sections_registry():
@@ -405,3 +415,276 @@ def test_axes_registry(memory_store):
     assert built.catalog_source == "catalog" and built.store is svc.store
     with pytest.raises(KeyError):
         snapshot_cli.build_for_axis(svc, "bogus", "x")
+
+
+# ---------------------------------------------------------------- axis conditions (piece 3)
+
+BY = "oid-1|pm@nyase.com"
+SAVED = {"INC 3": {"searchTerm": "slab OR INC 3", "fields": ["title", "status"]},
+         "INC 1": {"searchTerm": "", "fields": ["title"]}}
+ID_05887, ID_05819, ID_00928 = (fx.RFI_05887["id"], fx.RFI_05819["id"], fx.RFI_00928["id"])
+
+
+def legacy_decide(store, n, rid, decision):
+    old = ViewService(store, P, conditions_mode="legacy")
+    res = old.get_view(f"INC {n}", USER)
+    row = next(r for b in ("items", "review", "rejected") for r in res[b] if r["id"] == rid)
+    old.decide(f"INC {n}", rid, decision, None, row["signature"], USER)
+
+
+def conditions_store(memory_store, *, extra_rfis=(), saved=SAVED):
+    """A legacy project with saved search terms and decisions (not yet migrated)."""
+    s = memory_store
+    s.create_project(P, "UCSF", "acc", "admin@nya.com")
+    s.replace_connection(P, "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
+    s.set_config(P, "rfi_types", fx.RFI_TYPES)
+    s.set_config(P, "increments", saved)
+    s.upsert_detail_rows(P, fx.real_rfis() + list(extra_rfis))
+    for n, rid, decision in ((3, ID_00928, "accepted"), (3, ID_05887, "rejected"),
+                             (2, ID_00928, "rejected")):
+        legacy_decide(s, n, rid, decision)
+    return s
+
+
+def migrate(store, *, unread=()):
+    """`conditions_cli.migrate_legacy` (Task 14), then what a sync runs: the re-scope, the
+    activity crawl of the in-scope RFIs (all but `unread`; no entries) and the re-derive."""
+    conditions_cli.migrate_legacy(store, P)
+    cproject.ensure_scope(store, P)
+    store.set_activity_log(P, {rid: ("s", None, []) for rid in store.scope_ids(P)
+                               if rid not in unread})
+    cproject.rederive_received(store, P)
+    return store
+
+
+def test_prove_conditions_identical_after_migrate_legacy(memory_store, monkeypatch, capsys):
+    store = conditions_store(memory_store)
+    # a decision already stale at migration stays stale on both sides
+    legacy_decide(store, 3, ID_05819, "accepted")
+    store.upsert_detail_rows(P, [{**fx.RFI_05819, "question": "Coordinate with INC3/4 edge."}])
+    migrate(store)
+    assert store.get_view_decisions(P, "inc-3")[ID_05819].signature is None
+    store.set_conditions_mode(P, "shadow", BY)  # a shadow project: prove never samples
+    before = (store.get_project(P), store.list_views(P, "rfi", None), store.get_shadow(P))
+    assert snapshot_cli.prove(store, P, "conditions") == ([], [])
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert (code, out) == (0, "identical\n")
+    assert (store.get_project(P), store.list_views(P, "rfi", None),
+            store.get_shadow(P)) == before
+    # the conditions side really ran its own path: views by name, scope from `in_scope`
+    svc = snapshot_cli.build_for_axis(
+        ViewService(snapshot_cli.MemoStore(store), P, now=store.now), "conditions",
+        "conditions")
+    snap = snapshot_cli.snapshot(svc, USER)
+    assert snap["scope"] == {"ids": sorted(store.scope_ids(P))} and snap["scope"]["ids"]
+    assert set(snap["received"]) == store.scope_ids(P)
+    assert snap["views"]["INC 2"]["items"] and snap["views"]["INC 2"]["rejected"]
+
+
+def test_prove_stale_stays_stale_is_not_a_difference(memory_store, monkeypatch, capsys):
+    """Spec: a decision already stale at migration (v2 signature None) whose RFI is edited back
+    is fresh in legacy, stale (review) with conditions -- intended, never a difference. Any
+    other freshness difference still is."""
+    store = conditions_store(memory_store, saved={})  # no saved search: INC 3 lists 00928
+    original = store.get_rfi(P, ID_00928).data
+    later = memory_store.now() + timedelta(hours=1)  # ACC stamps every edit after the decision
+    store.upsert_detail_rows(P, [{**original, "updatedAt": fx.iso(later),
+                                  "title": "INC2/3 - ALL - Box Column Corner Welds"}])
+    migrate(store)
+    assert store.get_view_decisions(P, "inc-3")[ID_00928].signature is None
+    store.upsert_detail_rows(P, [{**original, "updatedAt": fx.iso(later + timedelta(hours=1))}])
+    legacy = snapshot_cli.snapshot(ViewService(store, P, conditions_mode="legacy"), USER)
+    cond = snapshot_cli.snapshot(ViewService(store, P, conditions_mode="conditions"), USER)
+    assert ID_00928 in legacy["views"]["INC 3"]["items"]
+    assert ID_00928 in cond["views"]["INC 3"]["review"]
+    lines, notes = snapshot_cli.prove(store, P, "conditions")
+    assert lines == []
+    # never silent: every exempt row is a note (INC 2's rejection is stale at migration too)
+    assert notes == [
+        "note: INC 2 RFI 00928 decision stale at migration and the RFI changed since: current"
+        " in legacy, stale in conditions (intended, not a failure)",
+        "note: INC 3 RFI 00928 decision stale at migration and the RFI changed since: current"
+        " in legacy, stale in conditions (intended, not a failure)"]
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert code == 0 and out.splitlines() == ["identical", *notes]
+    # the same bucket move with a (wrong) v2 signature is a real difference
+    d = store.get_view_decisions(P, "inc-3")[ID_00928]
+    others = [v for k, v in store.get_view_decisions(P, "inc-3").items() if k != ID_00928]
+    store.replace_view_decisions(P, "inc-3", [*others, ViewDecision(
+        ID_00928, "inc-3", d.decision, "not-the-signature", d.version, d.decided_at,
+        d.decided_by)])
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert code == 1
+    lines = out.splitlines()
+    assert "INC 3" in lines
+    assert "  items: -RFI 00928" in lines and "  review: +RFI 00928" in lines
+    assert any(line.startswith("  counts:") for line in lines)
+    assert not UUID_RE.search(out)
+
+
+def test_prove_reports_unsigned_decision_on_untouched_rfi(memory_store, monkeypatch, capsys):
+    """A decision fresh in legacy whose v2 signature is None (a migration or mirror fault) on
+    an RFI not changed since the decision is a difference, never exempt."""
+    store = migrate(conditions_store(memory_store, saved={}))
+    d = store.get_view_decisions(P, "inc-3")[ID_05887]
+    assert d.signature is not None and d.decision == "rejected"
+    others = [v for k, v in store.get_view_decisions(P, "inc-3").items() if k != ID_05887]
+    store.replace_view_decisions(P, "inc-3", [*others, ViewDecision(
+        ID_05887, "inc-3", d.decision, None, d.version, d.decided_at, d.decided_by)])
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert code == 1
+    lines = out.splitlines()
+    assert "  rejected: -RFI 05887" in lines and "  review: +RFI 05887" in lines
+    assert not any(line.startswith("note:") for line in lines)
+    assert not UUID_RE.search(out)
+
+
+def test_prove_reports_degraded_view(memory_store, monkeypatch, capsys):
+    """A conditions view whose review rules could not be applied may match legacy by chance;
+    it is always a difference."""
+    store = migrate(conditions_store(memory_store))
+    v = store.get_settings_doc(P, "tag_sets:rfi")["version"]
+    store.put_settings_doc(P, "tag_sets:rfi", [], v, BY)  # the INC base filters' tag set
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert code == 1
+    lines = out.splitlines()
+    for n in range(1, 7):
+        at = lines.index(f"INC {n}")
+        assert lines[at + 1] == ("  conditions: review rules could not be applied "
+                                 "(not comparable)")
+    assert not UUID_RE.search(out)
+    # a degraded view is a difference even when both files are degraded alike
+    cond = snapshot_cli.snapshot(ViewService(store, P, conditions_mode="conditions"), USER)
+    assert cond["views"]["INC 1"]["degraded"] == ["review rules"]
+    assert "INC 1" in snapshot_cli.diff(cond, cond)
+
+
+def test_prove_reports_received_not_yet_derived(memory_store, monkeypatch, capsys):
+    store = migrate(conditions_store(memory_store), unread={ID_05887})
+    # in scope, no activity history stored (rows from before activity entries were kept)
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert code == 1
+    assert out.splitlines()[1:] == [
+        "received: 1 RFIs whose activity history has not been read yet (wait for the activity"
+        " crawl): RFI 05887"]
+    entry = {"published": "2026-11-03T10:00:00.000Z",
+             "rfi": {"status": "open", "assignedTo": [{"id": fx.NYA_USER_ID}]}}
+    store.set_activity_log(P, {ID_05887: ("s", None, [entry])})  # the crawl read it
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert code == 1
+    assert out.splitlines()[1:] == [
+        "received: 1 RFIs not yet derived with the current definition (run a sync): RFI 05887"]
+    assert not UUID_RE.search(out)
+    assert cproject.rederive_received(store, P) == 1  # what the next sync does
+    _code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert "not yet derived" not in out and "not been read" not in out
+
+
+def test_prove_detects_wrong_saved_query(memory_store, monkeypatch, capsys):
+    store = migrate(conditions_store(memory_store))
+    view = next(v for v in store.list_views(P, "rfi", None) if v["id"] == "inc-3")
+    assert view["query"] == "slab"
+    store.update_view(P, "inc-3", {"query": ""}, view["version"], BY)
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert code == 1
+    lines = out.splitlines()
+    assert lines[0] == "different (legacy -> conditions):"
+    assert "INC 3" in lines and "INC 1" not in lines
+    assert any(line.startswith(("  items: +RFI ", "  review: +RFI ", "  rejected: +RFI "))
+               for line in lines)
+    assert not UUID_RE.search(out)
+
+
+def test_prove_detects_scope_difference_and_stale_hash(memory_store, monkeypatch, capsys):
+    closed = fx.make_rfi(status="closed")
+    store = migrate(conditions_store(memory_store, extra_rfis=[closed]))
+    assert snapshot_cli.prove(store, P, "conditions") == ([], [])
+    v = store.get_settings_doc(P, "scope")["version"]
+    narrow = legacy_scope()
+    narrow["root"]["all"][0]["values"] = ["closed"]
+    store.put_settings_doc(P, "scope", {"rfi": narrow}, v, BY)
+    # not re-scoped yet: the stored in_scope list is out of date -> a difference
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert code == 1
+    assert "scope: stored scope is out of date (run a sync)" in out.splitlines()
+    assert not UUID_RE.search(out)
+    cproject.ensure_scope(store, P)
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert code == 1
+    lines = out.splitlines()
+    assert lines[lines.index("scope") + 1] == (
+        "  -RFI 05891, -RFI 05887, -RFI 05819, -RFI 00928, "
+        f"+RFI {closed['customIdentifier']}")
+    assert "stored scope is out of date" not in out
+    assert not UUID_RE.search(out)
+
+
+def test_prove_received_section(memory_store, monkeypatch, capsys):
+    store = migrate(conditions_store(memory_store))
+    svc = ViewService(store, P, conditions_mode="conditions")
+    _defn, current = svc._received_spec(svc._conditions_context())
+    legacy = snapshot_cli.snapshot(ViewService(store, P, conditions_mode="legacy"),
+                                   USER)["received"]
+    assert set(legacy) == store.scope_ids(P)
+    at = datetime(2026, 2, 3, 4, 5, tzinfo=timezone.utc)
+    # a v2 value derived with an older definition is not used (no date line), but the RFI is
+    # reported as not yet derived: its date would come from the legacy fallback
+    store.set_received_v2(P, {ID_05887: (at, "an-old-definition")})
+    assert snapshot_cli.prove(store, P, "conditions") == ([
+        "received: 1 RFIs not yet derived with the current definition (run a sync): "
+        "RFI 05887"], [])
+    store.set_received_v2(P, {ID_05887: (at, current)})
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert code == 1
+    assert out.splitlines()[1:] == [
+        "received", f"  RFI 05887: {legacy[ID_05887]} -> {at.isoformat()}"]
+    assert not UUID_RE.search(out)
+
+
+def test_take_conditions_mode_override_not_persisted(memory_store, tmp_path, monkeypatch):
+    store = migrate(conditions_store(memory_store))
+    store.set_conditions_mode(P, "shadow", BY)
+    before = (store.get_project(P), store.get_shadow(P))
+    monkeypatch.setattr(snapshot_cli, "_store_from_env", lambda: (store, None))
+    # a shadow project's views would sample the comparison and record it; take never writes
+    monkeypatch.setattr("backend.views._default_sample", lambda: True)
+
+    def take(*extra):
+        out = tmp_path / f"snap{len(extra)}.json"
+        assert snapshot_cli.main(["take", "--project", P, "--out", str(out), *extra]) == 0
+        return json.loads(out.read_text(encoding="utf-8"))
+
+    cond = take("--conditions-mode", "conditions")
+    legacy = take()  # the project column (shadow) serves legacy
+    assert cond["scope"] == {"ids": sorted(store.scope_ids(P))}
+    assert snapshot_cli.diff(legacy, cond) == []
+    assert (store.get_project(P), store.get_shadow(P)) == before
+    assert store.get_project(P)["conditions_mode"] == "shadow"
+    both = take("--conditions-mode", "legacy", "--catalog-source", "legacy")
+    assert snapshot_cli.diff(legacy, both) == []
+    with pytest.raises(SystemExit):
+        snapshot_cli.main(["take", "--project", P, "--out", str(tmp_path / "x.json"),
+                           "--conditions-mode", "bogus"])
+
+
+def test_format1_and_catalog_axis_still_work(memory_store, tmp_path, monkeypatch, capsys):
+    store = ucsf_store(memory_store)
+    code, out, _ = prove_cli(store, monkeypatch, capsys)
+    assert code == 0 and out.splitlines()[0] == "identical"
+    snap = snapshot_cli.snapshot(ViewService(store, P), USER)
+    assert set(snap) == {"format", "views", "values", "fields", "scope", "received",
+                         "receivedPending"}
+    assert snapshot_cli.diff(as_format1(snap), {"format": 2, "views": snap["views"]}) == []
+    a, b = write(tmp_path, "a.json", as_format1(snap)), write(tmp_path, "b.json", snap)
+    assert snapshot_cli.main(["compare", a, b]) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        "values: only in second snapshot", "fields: only in second snapshot",
+        "scope: only in second snapshot", "received: only in second snapshot",
+        "receivedPending: only in second snapshot"]
+    assert snapshot_cli.AXES["conditions"] == ("legacy", "conditions")
+    built = snapshot_cli.build_for_axis(ViewService(store, P, catalog_source="catalog"),
+                                        "conditions", "conditions")
+    assert (built.conditions_mode, built.catalog_source) == ("conditions", "catalog")
+    assert built.shadow_sample() is False
+    with pytest.raises(ValueError):
+        snapshot_cli.build_for_axis(built, "conditions", "shadow")
