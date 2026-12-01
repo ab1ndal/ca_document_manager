@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import re
+import secrets
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -530,6 +531,188 @@ def catalog_audit_detail(key: str, option_id: str | None, before: dict, after: d
     return detail
 
 
+# ---------------------------------------------------------------- saved views
+# Shared by every Store implementation: each one locks the project row, reads the project's
+# views, plans with the pure functions below and writes the planned row(s), all in one
+# transaction. Names are unique (`fold_name`) among a kind's shared views and among one
+# owner's private views of that kind.
+
+VIEW_VISIBILITIES = ("private", "shared")
+VIEW_UPDATE_KEYS = ("name", "visibility", "filter", "base_filter", "query", "columns")
+VIEW_COLS = ("id", "item_kind", "name", "visibility", "owner_key", "filter", "base_filter",
+             "query", "columns", "position", "version", "created_at", "created_by",
+             "updated_at", "updated_by")
+VIEW_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+MAX_PRIVATE_VIEWS = 50
+TOO_MANY_PRIVATE_VIEWS = "too_many_private_views"
+
+
+@dataclass(frozen=True)
+class ViewDecision:
+    rfi_id: str
+    view_id: str
+    decision: str | None  # None = cleared (tombstone)
+    signature: str | None
+    version: int
+    decided_at: datetime
+    decided_by: str  # "<oid>|<upn>"
+
+
+def new_view_id(name) -> str:
+    """Slug of `name` (`[a-z0-9-]`, at most 40 characters; "view" when nothing is left) plus
+    6 random hex digits, so a generated id is never reused."""
+    ascii_name = unicodedata.normalize("NFKD", str(name or "")).encode("ascii", "ignore")
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_name.decode().lower()).strip("-")
+    return f"{slug[:40].strip('-') or 'view'}-{secrets.token_hex(3)}"
+
+
+def _check_view(row: dict) -> dict:
+    """`row` with its name trimmed; any invalid part -> ValueError."""
+    row = dict(row, name=check_catalog_name(row.get("name")))
+    if row.get("visibility") not in VIEW_VISIBILITIES:
+        raise ValueError(f"invalid view visibility {row.get('visibility')!r}")
+    if row["visibility"] == "private" and (not row.get("owner_key")
+                                           or row.get("base_filter") is not None):
+        raise ValueError("a private view needs an owner and has no base filter")
+    if not isinstance(row.get("filter"), dict) or not (
+            row.get("base_filter") is None or isinstance(row["base_filter"], dict)):
+        raise ValueError("view filters must be objects")
+    if not isinstance(row.get("query"), str):
+        raise ValueError("view query must be text")
+    if not isinstance(row.get("columns"), list) or not all(
+            isinstance(c, str) for c in row["columns"]):
+        raise ValueError("view columns must be a list of field keys")
+    if row.get("owner_key") is not None and not isinstance(row["owner_key"], str):
+        raise ValueError("view owner must be text")
+    return row
+
+
+def _check_view_place(views: list[dict], row: dict) -> None:
+    """DuplicateName within `row`'s group (same kind; shared, or the owner's private views);
+    a private view beyond MAX_PRIVATE_VIEWS -> ValueError(TOO_MANY_PRIVATE_VIEWS)."""
+    from backend.errors import DuplicateName
+
+    group = [v for v in views
+             if v["id"] != row["id"] and v["item_kind"] == row["item_kind"]
+             and v["visibility"] == row["visibility"]
+             and (row["visibility"] == "shared" or v["owner_key"] == row["owner_key"])]
+    if any(fold_name(v["name"]) == fold_name(row["name"]) for v in group):
+        raise DuplicateName(row["name"], "view")
+    if row["visibility"] == "private" and len(group) >= MAX_PRIVATE_VIEWS:
+        raise ValueError(TOO_MANY_PRIVATE_VIEWS)
+
+
+def _next_shared_position(views: list[dict], kind: str) -> int:
+    return max((v["position"] for v in views
+                if v["item_kind"] == kind and v["visibility"] == "shared"), default=-1) + 1
+
+
+def plan_new_view(views: list[dict], kind: str, view: dict, by: str, now: datetime) -> dict:
+    """The full row for `create_view`, given the project's views (all kinds). A given `id` is
+    used verbatim (an existing or malformed one -> ValueError), else `new_view_id`. Missing
+    `query`/`columns`/`base_filter` default to ""/[]/None; `position` to after the last
+    shared view (0 for a private one)."""
+    check_item_kind(kind)
+    view_id = view.get("id") or new_view_id(view.get("name"))
+    if not isinstance(view_id, str) or not VIEW_ID_RE.match(view_id):
+        raise ValueError(f"invalid view id {view_id!r}")
+    if any(v["id"] == view_id for v in views):
+        raise ValueError(f"view {view_id!r} already exists")
+    position = view.get("position")
+    if position is None:
+        position = (_next_shared_position(views, kind)
+                    if view.get("visibility") == "shared" else 0)
+    if not isinstance(position, int) or isinstance(position, bool):
+        raise ValueError("view position must be a number")
+    row = _check_view({
+        "id": view_id, "item_kind": kind, "name": view.get("name"),
+        "visibility": view.get("visibility"), "owner_key": view.get("owner_key"),
+        "filter": view.get("filter"), "base_filter": view.get("base_filter"),
+        "query": view.get("query", ""), "columns": view.get("columns", []),
+        "position": position, "version": 1, "created_at": now, "created_by": by,
+        "updated_at": now, "updated_by": by})
+    _check_view_place(views, row)
+    return row
+
+
+def plan_view_update(views: list[dict], current: dict, changes: dict, by: str,
+                     now: datetime) -> dict:
+    """The new row for `update_view` (version + 1). Keys outside VIEW_UPDATE_KEYS (or none)
+    -> ValueError. A view becoming shared moves after the last shared view."""
+    if not changes or set(changes) - set(VIEW_UPDATE_KEYS):
+        raise ValueError(f"view changes must use only {VIEW_UPDATE_KEYS}")
+    row = {**current, **changes, "version": current["version"] + 1, "updated_at": now,
+           "updated_by": by}
+    if row["visibility"] == "shared" and current["visibility"] != "shared":
+        row["position"] = _next_shared_position(views, current["item_kind"])
+    row = _check_view(row)
+    _check_view_place(views, row)
+    return row
+
+
+def sort_views(views: list[dict], kind: str, owner_key: str | None) -> list[dict]:
+    """`kind`'s shared views by (position, name), then `owner_key`'s private views by name."""
+    shared = sorted((v for v in views if v["item_kind"] == kind and v["visibility"] == "shared"),
+                    key=lambda v: (v["position"], fold_name(v["name"]), v["id"]))
+    own = sorted((v for v in views if v["item_kind"] == kind and v["visibility"] == "private"
+                  and owner_key is not None and v["owner_key"] == owner_key),
+                 key=lambda v: (fold_name(v["name"]), v["id"]))
+    return shared + own
+
+
+def plan_reorder(views: list[dict], kind: str, ids) -> list[str]:
+    """The shared ids of `kind` in their current order; ValueError unless `ids` lists exactly
+    those ids, each once."""
+    check_item_kind(kind)
+    before = [v["id"] for v in sort_views(views, kind, None)]
+    if (not isinstance(ids, list) or len(set(ids)) != len(ids)
+            or set(ids) != set(before)):
+        raise ValueError("the new order must list every shared view exactly once")
+    return before
+
+
+def view_audited(before: dict | None, after: dict | None) -> bool:
+    """Only changes that involve a shared view are audited."""
+    return any(v is not None and v["visibility"] == "shared" for v in (before, after))
+
+
+def view_audit_detail(view_id: str, before: dict | None, after: dict | None) -> dict:
+    def part(v):
+        return None if v is None else {k: v[k] for k in VIEW_UPDATE_KEYS}
+    return {"id": view_id, "before": part(before), "after": part(after)}
+
+
+def check_view_decisions(view_id: str, rows: list["ViewDecision"]) -> None:
+    """Rows for `replace_view_decisions`: all of `view_id`, valid decisions, one per RFI."""
+    if any(r.view_id != view_id or r.decision not in DECISIONS for r in rows):
+        raise ValueError("view decisions must belong to the view and be valid")
+    if len({r.rfi_id for r in rows}) != len(rows):
+        raise ValueError("one view decision per RFI")
+
+
+# Shadow-mode counters (app_config key; each record is one atomic read-add-write).
+SHADOW_KEY = "shadow:conditions"
+
+
+def empty_shadow() -> dict:
+    return {"checks": 0, "mismatches": 0, "since": None, "last": None}
+
+
+def plan_shadow(current: dict | None, checks, mismatches, last, now: datetime) -> dict:
+    """Counters after one shadow comparison batch: added up; `since` = the first record;
+    `last` replaced only when given. Negative or non-integer counts -> ValueError."""
+    for n in (checks, mismatches):
+        if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+            raise ValueError("shadow counts must be non-negative integers")
+    out = dict(current or empty_shadow())
+    out["checks"] += checks
+    out["mismatches"] += mismatches
+    out["since"] = out["since"] or now.isoformat()
+    if last is not None:
+        out["last"] = last
+    return out
+
+
 class SyncLock(Protocol):
     def alive(self) -> bool: ...
 
@@ -662,7 +845,75 @@ class Store(Protocol):
                       decision: str | None, expected_version: int | None,
                       expected_signature: str,
                       evaluate: Callable[[StoredRfi | None], tuple[str | None, bool]],
-                      decided_by: str) -> Decision: ...
+                      decided_by: str, *,
+                      mirror: Callable[[StoredRfi | None], tuple[str, str] | None] | None = None
+                      ) -> Decision:
+        """One transaction with the RFI row locked: `evaluate(row)` must return
+        (`expected_signature`, True) and the stored version must equal `expected_version`
+        (None = no row ever), else Conflict and nothing is written. `mirror(row)` (called
+        only then) -> `(view_id, signature)`: the same decision is also upserted into
+        `view_decisions` (its own version + 1); None -> nothing mirrored."""
+        ...
+
+    # view decisions (`view_decisions`; no foreign key to `views`: a deleted view keeps them)
+    def get_view_decisions(self, project_id: str, view_id: str) -> dict[str, ViewDecision]: ...
+    def decide_view_atomic(self, project_id: str, view_id: str, rfi_id: str,
+                           decision: str | None, expected_version: int | None,
+                           expected_signature: str,
+                           evaluate: Callable[[StoredRfi | None], tuple[str | None, bool]],
+                           decided_by: str, *,
+                           mirror: Callable[[StoredRfi | None], tuple[int, str] | None]
+                           | None = None) -> ViewDecision:
+        """As `decide_atomic` on `view_decisions`; `mirror(row)` -> `(increment, legacy
+        signature)` also upserts `review_decisions` (its own version + 1), same transaction."""
+        ...
+
+    def replace_view_decisions(self, project_id: str, view_id: str,
+                               rows: list[ViewDecision]) -> int:
+        """One transaction: the view's decisions become exactly `rows` (see
+        `check_view_decisions`, else ValueError and nothing written). Returns len(rows)."""
+        ...
+
+    # saved views (store shape: VIEW_COLS; `kind` other than "rfi" -> ValueError; writes lock
+    # the project row; unknown project -> KeyError; others' private views are the API's
+    # concern: `get_view_def` returns any view)
+    def list_views(self, project_id: str, kind: str, owner_key: str | None) -> list[dict]:
+        """See `sort_views`: shared views, then `owner_key`'s private views."""
+        ...
+
+    def get_view_def(self, project_id: str, view_id: str) -> dict | None: ...
+    def create_view(self, project_id: str, kind: str, view: dict, by: str) -> dict:
+        """See `plan_new_view` (ValueError, DuplicateName, TOO_MANY_PRIVATE_VIEWS). Audit
+        `view_created` `{id, before: None, after}` when shared."""
+        ...
+
+    def update_view(self, project_id: str, view_id: str, changes: dict,
+                    expected_version: int, by: str) -> dict:
+        """See `plan_view_update`. Unknown view -> KeyError; version != `expected_version` ->
+        StaleView(current), nothing written. Audit `view_updated` `{id, before, after}` when
+        shared before or after."""
+        ...
+
+    def delete_view(self, project_id: str, view_id: str, expected_version: int,
+                    by: str) -> None:
+        """Unknown view -> KeyError; stale -> StaleView. Its decisions are kept. Audit
+        `view_deleted` `{id, before, after: None}` when shared."""
+        ...
+
+    def reorder_views(self, project_id: str, kind: str, ids: list[str], by: str) -> None:
+        """Positions of the shared views = their index in `ids` (exactly the shared ids, else
+        ValueError); versions unchanged. Audit `views_reordered` `{before, after}` (ids)."""
+        ...
+
+    # condition-builder shadow mode (app_config SHADOW_KEY)
+    def record_shadow(self, project_id: str, checks: int, mismatches: int,
+                      last: dict | None) -> None:
+        """Atomically add a comparison batch (see `plan_shadow`). Unknown project -> KeyError."""
+        ...
+
+    def get_shadow(self, project_id: str) -> dict:
+        """`{"checks", "mismatches", "since" (ISO or None), "last"}` (zeros when none)."""
+        ...
 
     # rfis
     # Upserts set `in_scope = scope(merged data)` (None: `legacy_in_scope` with the project's
@@ -745,6 +996,11 @@ class Store(Protocol):
     def get_last_seen(self, project_id: str, user_oid: str, view: str) -> datetime | None: ...
     def set_last_seen(self, project_id: str, user_oid: str, view: str,
                       cutoff: datetime) -> None: ...
+    def copy_visits(self, project_id: str, mapping: dict[str, str]) -> int:
+        """Copy every user's visit of view key `old` to `new` for each `old -> new` (the old
+        rows stay); an existing `new` row keeps the later time. Returns the rows inserted or
+        advanced."""
+        ...
 
     # lookups (ACC user id -> name, location id -> path, attachment-crawl signatures)
     def merge_people(self, project_id: str, people: dict[str, str], source: str,
@@ -911,8 +1167,9 @@ class Store(Protocol):
         sync lock is held) -> ValueError("platform_project_locked"), nothing changed; else the
         project's platform lookups are cleared (`app_config` keys `rfi_types*`/`locations*`,
         `people`, `attachment_crawl`, `rfi_derived`, `attribute_labels`, and the field catalog
-        `catalog_options`, `catalog_fields`, `catalog_versions`). The same id only
-        updates the hub/name/region. Audit `platform_project_set` (no raw ids). A changed id
+        `catalog_options`, `catalog_fields`, `catalog_versions`); the project's own settings
+        (`increments`, views, decisions) are kept. The same id only updates the
+        hub/name/region. Audit `platform_project_set` (no raw ids). A changed id
         also clears the identified platform user in the same transaction (as
         `clear_connection_user`; its `connection_user_cleared` audit follows
         `platform_project_set`, only when someone was identified), so a pick is never syncable
@@ -988,7 +1245,7 @@ class Store(Protocol):
 
     def unregister_existing(self, project_id: str, by: str) -> None:
         """Reverse `register_existing`: relabel the connection back to 'global' and delete the
-        project row with its field catalog rows (they reference the project and are rebuilt
-        by the next sync). Unknown project -> KeyError; members or another project ->
-        ValueError."""
+        project row with the rows that reference it: its field catalog (rebuilt by the next
+        sync) and its saved views (decisions, like `review_decisions`, stay under the id).
+        Unknown project -> KeyError; members or another project -> ValueError."""
         ...

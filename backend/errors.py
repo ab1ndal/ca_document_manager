@@ -69,9 +69,19 @@ class StaleSettings(Exception):
         self.value = value
 
 
+class StaleView(Exception):
+    """409: a saved view changed (or was edited by someone else) since the editor read it;
+    `view` is the current copy. Nothing was written."""
+
+    def __init__(self, view: dict):
+        super().__init__(f"stale view (current version {view.get('version')})")
+        self.view = view
+
+
 class DuplicateName(Exception):
     """409 {"error": "duplicate_name", "what", "name"}: another visible field (or another
-    option of the same field) is already called this, case and spacing folded."""
+    option of the same field, or another view of the same group: shared views, or one
+    owner's private views) is already called this, case and spacing folded."""
 
     def __init__(self, name: str, what: str):
         super().__init__(f"duplicate {what} name {name!r}")
