@@ -36,7 +36,7 @@ _VERBS = {
     "deleted": "Deleted the RFI",
 }
 
-# propertyName -> (label, kind). kind: text | list | status | date | datetime | people |
+# propertyName -> (label, kind). kind: text | list | enum | status | date | datetime | people |
 # location | type. Properties not listed here (sync versions, permissions, ...) are hidden.
 _PROPERTIES = {
     "title": ("Title", "text"),
@@ -58,11 +58,11 @@ _PROPERTIES = {
     "answeredAt": ("Answered", "datetime"),
     "closedAt": ("Closed", "datetime"),
     "respondedAt": ("Responded", "datetime"),
-    "priority": ("Priority", "text"),
+    "priority": ("Priority", "enum"),
     "discipline": ("Discipline", "list"),
     "category": ("Category", "list"),
-    "costImpact": ("Cost impact", "text"),
-    "scheduleImpact": ("Schedule impact", "text"),
+    "costImpact": ("Cost impact", "enum"),
+    "scheduleImpact": ("Schedule impact", "enum"),
     "reference": ("Reference", "text"),
     "locations": ("Locations", "location"),
     "location": ("Locations", "location"),
@@ -89,21 +89,55 @@ def has_no_comments(row: dict) -> bool:
         return False
 
 
+# What we keep of an activity entry, and of the RFI snapshot inside it: the entry itself plus
+# the condition-builder leaves (status, people/roles, type, custom attributes, locations, due
+# date, priority, impacts, discipline/category). Long text (question, responses, official
+# response, description, suggested answer...) is dropped: the stored RFI has the current text.
+ACTIVITY_ENTRY_KEYS = ("id", "published", "actor", "verb", "differences")
+ACTIVITY_SNAPSHOT_KEYS = (
+    "id", "status", "previousStatus", "assignedTo", "managerId", "constructionManagerId",
+    "reviewers", "coReviewers", "architects", "watchers", "distributionList", "createdBy",
+    "answeredBy", "closedBy", "respondedBy", "rfiTypeId", "customAttributes", "locations",
+    "dueDate", "priority", "costImpact", "scheduleImpact", "discipline", "category",
+)
+
+
+def trim_activity(entries) -> list[dict]:
+    """Activity entries as stored: ACTIVITY_ENTRY_KEYS plus a snapshot (`rfi`) cut down to
+    ACTIVITY_SNAPSHOT_KEYS. Non-dict entries are dropped."""
+    out = []
+    for e in entries or []:
+        if not isinstance(e, dict):
+            continue
+        kept = {k: e[k] for k in ACTIVITY_ENTRY_KEYS if k in e}
+        snap = e.get("rfi")
+        if isinstance(snap, dict):
+            kept["rfi"] = {k: snap[k] for k in ACTIVITY_SNAPSHOT_KEYS if k in snap}
+        out.append(kept)
+    return out
+
+
+def _clean_text(text: str) -> str:
+    # NUL and lone UTF-16 surrogates are rejected by jsonb: one bad value must not block a crawl
+    return text.replace("\x00", "").encode("utf-8", "replace").decode("utf-8")
+
+
 def json_safe(value, depth: int = 0):
-    """A JSON value Postgres jsonb accepts: NUL characters removed, NaN/inf -> None."""
+    """A JSON value Postgres jsonb accepts: NUL characters removed, lone surrogates -> "?",
+    NaN/inf -> None."""
     if depth > _MAX_DEPTH:
         return None
     if isinstance(value, str):
-        return value.replace("\x00", "")
+        return _clean_text(value)
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, dict):
-        return {str(k).replace("\x00", ""): json_safe(v, depth + 1) for k, v in value.items()}
+        return {_clean_text(str(k)): json_safe(v, depth + 1) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [json_safe(v, depth + 1) for v in value]
     if value is None or isinstance(value, (bool, int)):
         return value
-    return str(value).replace("\x00", "")
+    return _clean_text(str(value))
 
 
 def _text(value) -> str:
@@ -236,7 +270,8 @@ def _actor(entry: dict, people: dict) -> str | None:
 def activity_timeline(entries, ctx: dict) -> list[dict] | None:
     """Stored activity entries -> `[{at, who, action, changes: [{field, kind, from, to}]}]`,
     newest first. `who` None = unknown person. `kind` tells the UI how to show a value:
-    "status" (an ACC status, worded by the UI), "date" (a calendar day), "datetime", "text".
+    "status" (an ACC status) or "enum" (priority / impact), both worded by the UI; "date"
+    (a calendar day), "datetime", "text".
     None when the log was never read."""
     if entries is None:
         return None

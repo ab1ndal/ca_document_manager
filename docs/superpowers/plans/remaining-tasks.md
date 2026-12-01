@@ -56,6 +56,13 @@ Known limits of piece 1:
    names resolved server-side, collapsible). Needs a **live check** after the next full sync: the
    comments path/paging come from the APS docs, and the activity `verb` / `propertyName` values are
    not live-verified (unknown properties are hidden, unknown verbs read "Updated").
+   Decision (review 2026-12-01): activity entries are stored **trimmed** — `{id, published, actor,
+   verb, differences}` plus an `rfi` snapshot cut to the condition-builder leaves (status, people
+   and role fields, type, custom attributes, locations, due date, priority, impacts,
+   discipline/category); long text (question, responses, official response, description...) is
+   dropped. The keep-list is `backend/history.py:ACTIVITY_SNAPSHOT_KEYS`. People names are harvested
+   from the full entries before trimming. A comments breaker stops the comments part of a run
+   after 5 refusals in a row (non-404 4xx / auth expired); a batch the DB refuses skips itself.
    Still missing: **ball-in-court** (no stored field). Also:
    `download-zip` zips only the first file of an RFI folder (the panel says so); the table shows
    the raw RFI type id if the "RFI Type" column is enabled (the panel shows the type name).

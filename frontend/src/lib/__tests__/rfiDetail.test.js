@@ -183,6 +183,8 @@ describe("changeText", () => {
     expect(changeText({ field: "Assigned to", kind: "text", from: "Ann", to: null })).toBe("Assigned to cleared (was Ann)");
     expect(changeText({ field: "Closed", kind: "datetime", from: null, to: "2026-02-01T20:30:00Z" })).toBe("Closed set to 02/01/2026 12:30 PM PT");
     expect(changeText({ field: "Title", kind: "text", from: "A", to: "B" })).toBe("Title: A → B");
+    expect(changeText({ field: "Cost impact", kind: "enum", from: "tbd", to: "yes" })).toBe("Cost impact: TBD → Yes");
+    expect(changeText({ field: "Priority", kind: "enum", from: null, to: "veryHigh" })).toBe("Priority set to Very high");
     expect(changeText(null)).toBe("");
   });
 });

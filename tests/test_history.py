@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from backend import sync
 from backend.errors import AccAuthExpired, AccError
-from backend.history import (activity_timeline, comment_list, comments_signature,
-                             json_safe)
+from backend.history import (ACTIVITY_ENTRY_KEYS, ACTIVITY_SNAPSHOT_KEYS, activity_timeline,
+                             comment_list, comments_signature, json_safe, trim_activity)
 from backend.sync import NO_PICK_CHECK, run_sync
 from tests import fixtures as fx
 from tests.fakes import FakeHttp, InMemoryStore
@@ -74,6 +74,35 @@ def test_comments_signature():
 def test_json_safe_strips_nul_and_non_json():
     assert json_safe({"a": "x\x00y", "b": [1, None, {"c": "\x00"}], "d": float("nan")}) == {
         "a": "xy", "b": [1, None, {"c": ""}], "d": None}
+
+
+def test_json_safe_replaces_lone_surrogates():
+    got = json_safe({"k\ud800": ["a\udc00b", "ok é \U0001F600"]})
+    assert got == {"k?": ["a?b", "ok é \U0001F600"]}
+    import json
+    json.dumps(got).encode("utf-8")  # encodable now
+
+
+def test_trim_activity_keeps_entry_and_condition_leaves_only():
+    assert ACTIVITY_ENTRY_KEYS == ("id", "published", "actor", "verb", "differences")
+    for leaf in ("status", "assignedTo", "rfiTypeId", "customAttributes", "locations", "dueDate",
+                 "priority", "costImpact", "scheduleImpact", "discipline", "category",
+                 "managerId", "reviewers"):
+        assert leaf in ACTIVITY_SNAPSHOT_KEYS, leaf
+    for long_text in ("question", "officialResponse", "responses", "description",
+                      "suggestedAnswer", "draftResponses", "title"):
+        assert long_text not in ACTIVITY_SNAPSHOT_KEYS, long_text
+    e = entry("2026-01-01T00:00:00Z", diffs=[{"propertyName": "status", "newValue": "open"}],
+              snapshot={"status": "open", "question": "Q" * 5000, "responses": [{"text": "x"}],
+                        "assignedTo": [{"id": "U1"}], "officialResponse": "long",
+                        "customAttributes": [{"id": "a", "values": ["o"]}]},
+              extra="dropped")
+    (got,) = trim_activity([e, "junk"])
+    assert set(got) == {"id", "published", "actor", "verb", "differences", "rfi"}
+    assert got["rfi"] == {"status": "open", "assignedTo": [{"id": "U1"}],
+                          "customAttributes": [{"id": "a", "values": ["o"]}]}
+    assert got["differences"] == e["differences"]
+    assert trim_activity(None) == []
 
 
 def test_comment_list_names_newest_first_no_ids():
@@ -151,7 +180,7 @@ def test_activity_timeline_readable_and_id_free():
     assert set(changes) == {"Status", "Assigned to", "Due date", "Locations", "Type",
                             "Increment", "Title"}  # unnamed attribute + noise hidden
     assert first == {"at": "2026-01-03T08:00:00Z", "who": None, "action": "Updated",
-                     "changes": [{"field": "Priority", "kind": "text", "from": None,
+                     "changes": [{"field": "Priority", "kind": "enum", "from": None,
                                   "to": "High"}]}
     text = str(got)
     for raw in ("ZZZ999", "U2", "R9", "NOPE", "L-unknown", "T3", "A1", "o3", "secret",
@@ -268,3 +297,73 @@ def test_on_open_refresh_never_reads_comments(clock):
 def test_store_without_history_is_empty():
     store = InMemoryStore()
     assert store.get_rfi_history(PID, "x") == {"activity": None, "comments": None}
+
+
+def test_comments_breaker_stops_after_consecutive_refusals(clock, monkeypatch):
+    monkeypatch.setattr(sync, "CRAWL_CHUNK", 1)  # one RFI at a time: deterministic order
+    rfis = [fx.make_rfi(commentsCount=1) for _ in range(12)]
+    store, acc = make_env(clock, rfis)
+    for i, r in enumerate(rfis):
+        acc.comments[r["id"]] = AccAuthExpired() if i % 2 else AccError(403, "forbidden")
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert res["status"] == "warning"
+    assert len(calls(acc, "rfi_comments")) == sync.COMMENTS_BREAKER_STRIKES
+    assert len(calls(acc, "rfi_activities")) == 12  # the activity crawl goes on
+    assert res["counts"]["activity_rfis"] == 12 and res["counts"]["comment_failed"] == 5
+    assert sum("refused" in w for w in res["warnings"]) == 1
+    # the next run starts afresh and retries
+    for r in rfis:
+        acc.comments[r["id"]] = []
+    acc.calls.clear()
+    assert run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)["status"] == "ok"
+    assert len(calls(acc, "rfi_comments")) == 12
+
+
+def test_comments_breaker_resets_on_success_and_ignores_404_and_5xx(clock, monkeypatch):
+    monkeypatch.setattr(sync, "CRAWL_CHUNK", 1)
+    rfis = [fx.make_rfi(commentsCount=1) for _ in range(10)]
+    store, acc = make_env(clock, rfis)
+    order = sorted(rfis, key=lambda r: (r["updatedAt"], r["id"]), reverse=True)  # crawl order
+    outcomes = ([AccError(403, "x")] * 4 + [[]] + [AccError(403, "x")] * 2
+                + [AccError(404, "g"), AccError(500, "s"), []])
+    for r, outcome in zip(order, outcomes):
+        acc.comments[r["id"]] = outcome
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert len(calls(acc, "rfi_comments")) == 10
+    assert not any("refused" in w for w in res["warnings"])
+
+
+def test_unsaveable_batch_skips_only_itself(clock, monkeypatch):
+    monkeypatch.setattr(sync, "CRAWL_CHUNK", 1)
+    a, b = fx.make_rfi(commentsCount=1), fx.make_rfi(commentsCount=1)
+    store, acc = make_env(clock, [a, b])
+    real = store.set_rfi_comments
+
+    def picky(pid, results):
+        if a["id"] in results:
+            raise ValueError("jsonb refused")
+        return real(pid, results)
+
+    monkeypatch.setattr(store, "set_rfi_comments", picky)
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert res["status"] == "warning"
+    assert "activity/comments: 1 RFI(s) could not be saved (retried next run)" in res["warnings"]
+    assert store.get_rfi_history(PID, b["id"])["comments"] == []
+    assert store.get_rfi_history(PID, a["id"])["comments"] is None
+    assert res["counts"]["history_unsaved"] == 1
+
+
+def test_lone_surrogate_comment_is_stored_cleaned(clock):
+    r = fx.make_rfi(commentsCount=1)
+    store, acc = make_env(clock, [r])
+    acc.comments[r["id"]] = [{"id": "c1", "body": "bad \ud83d text"}]
+    assert run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)["status"] == "ok"
+    assert store.get_rfi_history(PID, r["id"])["comments"][0]["body"] == "bad ? text"
+
+
+def test_timeline_enum_kind_for_priority_and_impacts():
+    got = activity_timeline([entry("2026-01-01T00:00:00Z", diffs=[
+        {"propertyName": "costImpact", "oldValue": "tbd", "newValue": "yes"},
+        {"propertyName": "priority", "oldValue": None, "newValue": "high"}])], CTX)
+    assert {c["field"]: c["kind"] for c in got[0]["changes"]} == {"Cost impact": "enum",
+                                                                  "Priority": "enum"}

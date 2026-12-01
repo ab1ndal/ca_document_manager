@@ -157,6 +157,7 @@ export function commentsNote(rfi, comments) {
 function changeValue(value, kind) {
   if (value === null || value === undefined || value === "") return "";
   if (kind === "status") return statusLabel(value);
+  if (kind === "enum") return enumText(value); // same words as the Details section
   if (kind === "date") return formatCalendarDate(value);
   if (kind === "datetime") return formatDateTime(value);
   return String(value);

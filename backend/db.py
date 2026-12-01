@@ -193,8 +193,9 @@ CREATE TABLE attachment_crawl (
 """
 
 # Activity log, attachment names, people companies, learned custom-attribute labels.
-# rfi_derived: one small row per RFI (activity signature + "received by NYA" time, attachment
-# display names). attribute_labels: option_id '' is the attribute's own name.
+# rfi_derived: one row per RFI (activity signature + "received by NYA" time, attachment display
+# names; since migration 6 also the trimmed activity entries and the comments, so not small).
+# attribute_labels: option_id '' is the attribute's own name.
 _MIGRATION_3 = """
 ALTER TABLE people ADD COLUMN company text;
 
@@ -263,7 +264,8 @@ _MIGRATION_5 = """
 ALTER TABLE oauth_states ADD COLUMN admin_emails text[];
 """
 
-# Full RFI activity log entries and RFI comments, kept with the activity signature. Additive:
+# RFI activity log entries (trimmed: entry + condition-builder leaves of the snapshot, see
+# backend.history.trim_activity) and RFI comments, kept with their signatures. Additive:
 # existing rows keep NULL (= not read yet) and are back-filled by the capped sync crawl.
 _MIGRATION_6 = """
 ALTER TABLE rfi_derived ADD COLUMN activity_entries jsonb,

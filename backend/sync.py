@@ -31,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from backend.activity import activity_signature, harvest_people, received_at
-from backend.history import comments_signature, has_no_comments, json_safe
+from backend.history import comments_signature, has_no_comments, json_safe, trim_activity
 from backend.errors import AccAuthExpired, AccError
 from backend.lookups import (crawl_signature, item_names,
                              location_paths, people_from_items)
@@ -73,6 +73,8 @@ FULL_ACTIVITY_MAX_RFIS = 600
 FULL_ACTIVITY_BUDGET_SECONDS = 300.0
 INCREMENTAL_ACTIVITY_MAX_RFIS = 24
 INCREMENTAL_ACTIVITY_BUDGET_SECONDS = 4.0
+# Comments: stop asking for the rest of a run after this many refusals in a row.
+COMMENTS_BREAKER_STRIKES = 5
 
 # Search without `fields` omits customAttributes (live-verified); an explicit `fields` list
 # returns them (and openedAt) but rejects responses/virtualFolderUrn/permittedActions.
@@ -147,6 +149,8 @@ class _Run:
         # (has_detail, acc_updated_at) per open RFI as stored BEFORE this run upserted it
         self.pre: dict[str, tuple[bool, datetime | None]] = {}
         self.rows_seen: dict[str, dict] = {}  # search rows of this run (lookups step input)
+        self._comments_strikes = 0  # consecutive refused comment reads (breaker)
+        self._comments_off = False
 
     # ------------------------------------------------------------ helpers
 
@@ -558,6 +562,31 @@ class _Run:
         except Exception as e:  # noqa: BLE001 - incl. AccAuthExpired: one warning, run goes on
             return "failed", str(e) or type(e).__name__
 
+    def _comments(self, rid: str):
+        """`_fetch` of one RFI's comments behind a per-run breaker: after
+        COMMENTS_BREAKER_STRIKES consecutive refusals (a non-404 4xx, or auth expired) the
+        comments part is skipped ("skipped") for the rest of the run, so a wrong path or a
+        missing permission costs a few calls, not one per RFI."""
+        with self._mu:
+            if self._comments_off:
+                return "skipped", None
+        try:
+            result, refused = ("ok", self.acc.rfi_comments(rid)), False
+        except AccError as e:
+            if e.status == 404:
+                result, refused = ("gone", None), False
+            else:
+                result, refused = ("failed", str(e)), 400 <= e.status < 500
+        except AccAuthExpired as e:
+            result, refused = ("failed", str(e) or type(e).__name__), True
+        except Exception as e:  # noqa: BLE001 - one warning, run goes on
+            result, refused = ("failed", str(e) or type(e).__name__), False
+        with self._mu:
+            self._comments_strikes = self._comments_strikes + 1 if refused else 0
+            if self._comments_strikes >= COMMENTS_BREAKER_STRIKES:
+                self._comments_off = True
+        return result
+
     def _history(self, job):
         """One RFI's activity log and/or comments (only the parts that are due)."""
         row, act_sig, com_sig = job
@@ -568,8 +597,23 @@ class _Run:
         elif has_no_comments(row):
             com = ("ok", [])  # ACC says there are none: no call
         else:
-            com = self._fetch(self.acc.rfi_comments, rid)
+            com = self._comments(rid)
         return rid, act_sig, act, com_sig, com
+
+    def _save_history(self, people, companies, results, comments) -> bool:
+        """One chunk's writes. A batch the database refuses skips only itself (warning)."""
+        try:
+            if people:
+                self.add("people_changed", self.store.merge_people(
+                    self.pid, people, "activity", companies=companies))
+            self.store.set_activity_log(self.pid, results)
+            self.store.set_rfi_comments(self.pid, comments)
+            return True
+        except Fenced:
+            raise
+        except Exception:  # noqa: BLE001 - retried next run
+            logger.exception("sync %s %s: saving activity/comments failed", self.pid, self.kind)
+            return False
 
     def crawl_activities(self, rows: list[dict]) -> None:
         """Read the activity logs and comments of `rows` whose `updatedAt` (comments: also
@@ -604,7 +648,7 @@ class _Run:
         budget = FULL_ACTIVITY_BUDGET_SECONDS if full else INCREMENTAL_ACTIVITY_BUDGET_SECONDS
         deadline = time.monotonic() + budget
         limit = min(cap, len(due))
-        done = failed = com_done = com_failed = 0
+        done = failed = com_done = com_failed = unsaved = 0
         i = 0
         while i < limit and time.monotonic() < deadline:
             self.guard()
@@ -622,25 +666,24 @@ class _Run:
                                        data)
                         failed += 1
                     else:
-                        entries = json_safe(data) if kind == "ok" else []
-                        names, comps = harvest_people(entries)
+                        entries = data if kind == "ok" else []
+                        names, comps = harvest_people(entries)  # full snapshots: more names
                         people.update(names)
                         companies.update(comps)
-                        results[rid] = (act_sig, received_at(entries, user_id), entries)
-                        done += 1
+                        results[rid] = (act_sig, received_at(entries, user_id),
+                                        json_safe(trim_activity(entries)))
                 if com is not None:
                     kind, data = com
                     if kind == "failed":
                         logger.warning("sync %s: comments of %s failed: %s", self.pid, rid, data)
                         com_failed += 1
-                    else:
+                    elif kind != "skipped":
                         comments[rid] = (com_sig, json_safe(data) if kind == "ok" else [])
-                        com_done += 1
-            if people:
-                self.add("people_changed", self.store.merge_people(
-                    self.pid, people, "activity", companies=companies))
-            self.store.set_activity_log(self.pid, results)
-            self.store.set_rfi_comments(self.pid, comments)
+            if self._save_history(people, companies, results, comments):
+                done += len(results)
+                com_done += len(comments)
+            else:
+                unsaved += len(set(results) | set(comments))
         self.add("activity_rfis", done)
         self.add("comment_rfis", com_done)
         self.add("activities_pending", len(due) - i)
@@ -650,6 +693,13 @@ class _Run:
         if com_failed:
             self.add("comment_failed", com_failed)
             self.warn(f"comments: {com_failed} RFI(s) could not be read (retried next run)")
+        if self._comments_off:
+            self.warn(f"comments: ACC refused {COMMENTS_BREAKER_STRIKES} requests in a row;"
+                      " not read for the rest of this run")
+        if unsaved:
+            self.add("history_unsaved", unsaved)
+            self.warn(f"activity/comments: {unsaved} RFI(s) could not be saved"
+                      " (retried next run)")
 
 
 def _effective_kind(store: Store, project_id: str, mode: str) -> tuple[str, datetime | None]:
