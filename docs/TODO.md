@@ -45,6 +45,10 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
       `nya-codesearch-cus`. Plan next; **(you)** OK each resource: App Service (API), Static Web
       App, Entra redirect URIs, APS callback URL, Key Vault secrets, token encryption at rest,
       health alert
+  - [x] Deployment as code: `.github/workflows/v2-api.yml`, `v2-frontend.yml`,
+        `frontend/public/staticwebapp.config.json`, runbook `docs/deploy/azure.md`
+  - [ ] **(you)** Provision per `docs/deploy/azure.md` checklist (resources, MI in Postgres,
+        Key Vault, OIDC app, repo variables, `production` environment), then first deploy
 - [x] v1 and v2 use separate ACC token chains (v2 connected fresh in its setup page)
 - [ ] Side-by-side run v1 vs v2 → **(you)** accept → retire Render/Vercel/Upstash
 - [ ] Tag release `v2.0.0`
