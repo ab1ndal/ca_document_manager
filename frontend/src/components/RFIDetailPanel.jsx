@@ -1,0 +1,349 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import * as DialogPrimitive from "@radix-ui/react-dialog";
+import { ChevronLeft, ChevronRight, Download, FileText, X } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Badge, NewStateBadge } from "@/components/Badges";
+import { useReturnFocus } from "@/hooks/useReturnFocus";
+import { NotFoundError, TimeoutError, isAbortError } from "@/lib/api";
+import { downloadErrorText, fetchRfiZip, saveBlob } from "@/lib/attachments";
+import { formatCalendarDate, formatDate, formatDateTime } from "@/lib/dates";
+import { statusLabel, userName } from "@/lib/labels";
+import {
+  attachmentSummary,
+  commentsNote,
+  daysOpen,
+  detailRows,
+  dueState,
+  historyRows,
+  neighbors,
+  peopleRows,
+  rfiDetailPath,
+  sortResponses,
+} from "@/lib/rfiDetail";
+
+const DETAIL_TIMEOUT_MS = 8000;
+
+const DUE_TONE = {
+  overdue: "border-rose-200 bg-rose-50 text-rose-800",
+  today: "border-amber-200 bg-amber-50 text-amber-900",
+  upcoming: "border-slate-200 bg-slate-50 text-slate-700",
+};
+
+function loadErrorText(e) {
+  if (e instanceof NotFoundError) return "This RFI is no longer in this project — it may have been deleted in ACC.";
+  if (e instanceof TimeoutError) return "The full RFI is taking too long to load.";
+  if (e?.status === 0) return "Can't reach the server.";
+  if (e?.status === 503) return "The database is unavailable right now.";
+  return "Couldn't load the full RFI.";
+}
+
+/** The stored RFI for `rfiId` (database only); `error` keeps the last good data visible. */
+function useRfiDetail(api, rfiId) {
+  const [attempt, setAttempt] = useState(0);
+  // `key` = the request a result belongs to; loading is "no result for the current request yet".
+  const [res, setRes] = useState({ key: null, id: null, detail: null, error: null });
+  const key = rfiId ? `${rfiId}#${attempt}` : null;
+
+  useEffect(() => {
+    if (!rfiId) return undefined;
+    const ctrl = new AbortController();
+    const reqKey = `${rfiId}#${attempt}`;
+    api
+      .get(rfiDetailPath(rfiId), { timeoutMs: DETAIL_TIMEOUT_MS, signal: ctrl.signal })
+      .then((detail) => setRes({ key: reqKey, id: rfiId, detail, error: null }))
+      .catch((error) => {
+        if (isAbortError(error)) return;
+        // a failed retry keeps the RFI already shown
+        setRes((s) => ({ key: reqKey, id: rfiId, detail: s.id === rfiId ? s.detail : null, error }));
+      });
+    return () => ctrl.abort();
+  }, [api, rfiId, attempt]);
+
+  const retry = useCallback(() => setAttempt((n) => n + 1), []);
+  return {
+    detail: res.id === rfiId ? res.detail : null,
+    error: res.key === key ? res.error : null,
+    loading: !!key && res.key !== key,
+    retry,
+  };
+}
+
+function Section({ title, count, children }) {
+  return (
+    <section className="space-y-2.5">
+      <h3 className="text-sm font-semibold text-slate-900">
+        {title}
+        {count !== undefined ? <span className="ml-1.5 font-medium text-slate-500 tabular-nums">{count}</span> : null}
+      </h3>
+      {children}
+    </section>
+  );
+}
+
+function FieldList({ rows }) {
+  return (
+    <dl className="grid grid-cols-[minmax(7rem,10rem)_1fr] gap-x-4 gap-y-1.5 text-sm">
+      {rows.map((r) => (
+        <React.Fragment key={r.label}>
+          <dt className="text-slate-500">{r.label}</dt>
+          <dd className="min-w-0 break-words text-slate-800">{r.value}</dd>
+        </React.Fragment>
+      ))}
+    </dl>
+  );
+}
+
+function Fact({ label, children }) {
+  return (
+    <div className="min-w-0">
+      <dt className="text-xs text-slate-500">{label}</dt>
+      <dd className="mt-0.5 text-sm font-semibold text-slate-900 tabular-nums">{children}</dd>
+    </div>
+  );
+}
+
+function Muted({ children }) {
+  return <p className="text-sm text-slate-500">{children}</p>;
+}
+
+function LongText({ children }) {
+  return (
+    <p className="max-w-[72ch] whitespace-pre-wrap break-words text-[15px] leading-[1.65] text-slate-800">{children}</p>
+  );
+}
+
+function Responses({ responses, people }) {
+  const list = sortResponses(responses);
+  if (!list.length) return <Muted>No responses yet.</Muted>;
+  return (
+    <ol className="space-y-4">
+      {list.map((r, i) => {
+        const at = r.updatedAt || r.createdAt;
+        const status = statusLabel(r.status);
+        return (
+          <li key={r.id ?? i} className="rounded-xl border border-slate-200 bg-slate-50/60 px-4 py-3">
+            <p className="flex flex-wrap items-baseline gap-x-2 text-xs text-slate-500">
+              <span className="text-sm font-semibold text-slate-800">{userName(r.createdBy, people) || "Unknown user"}</span>
+              {status ? <span>{status}</span> : null}
+              {at ? <time dateTime={at} title={formatDateTime(at)} className="tabular-nums">{formatDate(at)}</time> : null}
+            </p>
+            <div className="mt-1.5">
+              <LongText>{r.text || "No text."}</LongText>
+            </div>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+function Attachments({ rfi, names, canDownload, api, onToast }) {
+  const [busy, setBusy] = useState(false);
+  const { count, names: files, note } = attachmentSummary(rfi, names);
+  const urn = rfi?.virtualFolderUrn;
+  const ident = rfi?.customIdentifier || "";
+
+  const download = async () => {
+    setBusy(true);
+    try {
+      saveBlob(await fetchRfiZip(api, { storageUrn: urn, customIdentifier: ident }), `${ident || "rfi"}.zip`);
+    } catch (e) {
+      onToast?.(downloadErrorText(e, ident), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!count) return <Muted>No attachments.</Muted>;
+  return (
+    <div className="space-y-2.5">
+      {files.length ? (
+        <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+          {files.map((name, i) => (
+            <li key={`${name}-${i}`} className="flex items-center gap-2.5 px-3 py-2 text-sm text-slate-800">
+              <FileText className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
+              <span className="min-w-0 break-words">{name}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {note ? <Muted>{note}</Muted> : null}
+      {canDownload && urn ? (
+        <div className="flex flex-wrap items-center gap-3">
+          <Button type="button" variant="outline" size="sm" onClick={download} disabled={busy}>
+            <Download className="h-4 w-4" aria-hidden="true" />
+            {busy ? "Preparing…" : "Download (.zip)"}
+          </Button>
+          {count > 1 ? <span className="text-xs text-slate-500">The download has the first file only.</span> : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Right-side sheet with one whole RFI. Shows the row it was opened from at once, then the
+ * stored detail (GET /rfis/{id}, database only). `list` = the rows it was opened from, in
+ * display order, for Previous / Next. Esc / Close return focus to what opened it.
+ */
+export default function RFIDetailPanel({ open, rfiId, row, list, onNavigate, onClose, api, lookups, canDownload, onToast }) {
+  const { detail, error, loading, retry } = useRfiDetail(api, open ? rfiId : null);
+  const returnFocus = useReturnFocus();
+  const contentRef = useRef(null);
+  const bodyRef = useRef(null);
+
+  useEffect(() => {
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
+  }, [rfiId]);
+
+  const rfi = detail?.rfi ?? row ?? {};
+  const people = lookups?.people;
+  const nav = neighbors(list, rfiId);
+  const due = dueState(rfi);
+  const openDays = daysOpen(rfi);
+  // Until the stored RFI arrives, the table row only has the configured columns: a field it
+  // lacks is "loading" (or "unavailable" after an error), never "none".
+  const missing = (key) => !detail && !(row && key in row);
+  const gap = error ? "Not available right now." : "Loading…";
+  const received = detail?.receivedByNyaAt ?? row?.receivedByNyaAt ?? null;
+  const peopleList = peopleRows(rfi, people);
+  const details = detail ? detailRows(detail) : [];
+  const history = historyRows(rfi, received);
+  const comments = commentsNote(rfi);
+  const ident = rfi.customIdentifier || "";
+
+  return (
+    <DialogPrimitive.Root open={open} onOpenChange={(next) => (next ? null : onClose())}>
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-slate-900/30 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 motion-reduce:animate-none" />
+        <DialogPrimitive.Content
+          ref={contentRef}
+          tabIndex={-1}
+          aria-describedby={undefined}
+          onOpenAutoFocus={(e) => {
+            returnFocus.onOpenAutoFocus();
+            // focus the sheet itself: Esc works at once, Tab reaches the controls in order
+            e.preventDefault();
+            contentRef.current?.focus();
+          }}
+          onCloseAutoFocus={returnFocus.onCloseAutoFocus}
+          className="fixed inset-y-0 right-0 z-50 flex w-full flex-col border-l border-slate-200 bg-white shadow-[-8px_0_32px_-12px_rgba(15,23,42,0.25)] duration-200 ease-out focus:outline-none data-[state=open]:animate-in data-[state=open]:slide-in-from-right data-[state=closed]:animate-out data-[state=closed]:slide-out-to-right motion-reduce:animate-none sm:w-[min(46rem,92vw)]"
+        >
+          <header className="shrink-0 border-b border-slate-200 px-6 pb-4 pt-4">
+            <div className="flex items-center gap-2">
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                <span className="text-sm font-semibold text-slate-600 tabular-nums">RFI {ident || "—"}</span>
+                {rfi.status ? <Badge className="border-slate-200 bg-slate-50 text-slate-700">{statusLabel(rfi.status)}</Badge> : null}
+                <NewStateBadge state={row?.newState} />
+              </div>
+              {nav.total > 1 && nav.index >= 0 ? (
+                <div className="flex items-center gap-1">
+                  <Button type="button" variant="ghost" size="icon" disabled={!nav.prev} onClick={() => onNavigate(nav.prev)} aria-label="Previous RFI" title="Previous RFI">
+                    <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+                  </Button>
+                  <span className="min-w-[4.5rem] text-center text-xs text-slate-500 tabular-nums" aria-live="polite">
+                    {nav.index + 1} of {nav.total}
+                  </span>
+                  <Button type="button" variant="ghost" size="icon" disabled={!nav.next} onClick={() => onNavigate(nav.next)} aria-label="Next RFI" title="Next RFI">
+                    <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                  </Button>
+                </div>
+              ) : null}
+              <DialogPrimitive.Close asChild>
+                <Button type="button" variant="ghost" size="icon" aria-label="Close RFI details" title="Close (Esc)">
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </Button>
+              </DialogPrimitive.Close>
+            </div>
+            <DialogPrimitive.Title className="mt-2 text-lg font-semibold leading-snug tracking-tight text-balance text-slate-900">
+              {rfi.title || "Untitled RFI"}
+            </DialogPrimitive.Title>
+          </header>
+
+          {loading && !detail ? (
+            <div className="h-0.5 shrink-0 animate-pulse bg-sky-500 motion-reduce:animate-none" role="progressbar" aria-label="Loading the full RFI" />
+          ) : null}
+
+          <div ref={bodyRef} className="min-h-0 flex-1 space-y-7 overflow-y-auto px-6 py-5">
+            {error ? (
+              <div role="alert" className="flex items-center gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-900">
+                <p className="flex-1">
+                  {loadErrorText(error)}
+                  {!detail && row && !(error instanceof NotFoundError) ? " Showing the table's copy." : ""}
+                </p>
+                {error instanceof NotFoundError ? null : (
+                  <Button type="button" size="sm" variant="outline" onClick={retry}>Retry</Button>
+                )}
+              </div>
+            ) : null}
+
+            <dl className="grid grid-cols-2 gap-x-6 gap-y-4 rounded-xl border border-slate-200 bg-slate-50/60 px-4 py-3 sm:grid-cols-4">
+              <Fact label="Due (per ACC)">
+                {rfi.dueDate ? formatCalendarDate(rfi.dueDate) : "None"}
+                {due ? (
+                  <span className={`mt-1 flex w-fit rounded-full border px-2 py-0.5 text-[11px] font-semibold ${DUE_TONE[due.kind]}`}>{due.text}</span>
+                ) : null}
+              </Fact>
+              <Fact label="Days open">{openDays === null ? "—" : openDays}</Fact>
+              <Fact label="Created">{rfi.createdAt ? formatDate(rfi.createdAt) : "—"}</Fact>
+              <Fact label="Received by NYA">{received ? formatDate(received) : "—"}</Fact>
+            </dl>
+
+            <Section title="Question">
+              {missing("question") ? <Muted>{gap}</Muted> : rfi.question ? <LongText>{rfi.question}</LongText> : <Muted>No question text.</Muted>}
+            </Section>
+
+            <Section title="Responses" count={Array.isArray(rfi.responses) ? rfi.responses.length : undefined}>
+              {missing("responses") ? <Muted>{gap}</Muted> : <Responses responses={rfi.responses} people={people} />}
+            </Section>
+
+            {rfi.officialResponse ? (
+              <Section title="Official response">
+                <LongText>{rfi.officialResponse}</LongText>
+              </Section>
+            ) : null}
+            {rfi.suggestedAnswer ? (
+              <Section title="Suggested answer">
+                <LongText>{rfi.suggestedAnswer}</LongText>
+              </Section>
+            ) : null}
+
+            <Section title="People">
+              {peopleList.length ? <FieldList rows={peopleList} /> : <Muted>{detail ? "No people recorded." : gap}</Muted>}
+            </Section>
+
+            {detail ? (
+              <Section title="Details">
+                {details.length ? <FieldList rows={details} /> : <Muted>No other details recorded.</Muted>}
+              </Section>
+            ) : null}
+
+            <Section title="Attachments">
+              {detail ? (
+                <Attachments rfi={rfi} names={detail.attachmentNames} canDownload={canDownload} api={api} onToast={onToast} />
+              ) : (
+                <Muted>{gap}</Muted>
+              )}
+            </Section>
+
+            <Section title="History">
+              {history.length ? (
+                <ol className="space-y-1.5 text-sm">
+                  {history.map((h) => (
+                    <li key={h.label} className="grid grid-cols-[minmax(7rem,10rem)_1fr] gap-x-4">
+                      <span className="text-slate-500">{h.label}</span>
+                      <time dateTime={h.at} className="text-slate-800 tabular-nums">{formatDateTime(h.at)}</time>
+                    </li>
+                  ))}
+                </ol>
+              ) : null}
+              <Muted>
+                {comments ? `${comments} ` : ""}The full ACC activity log is not synced yet.
+              </Muted>
+            </Section>
+          </div>
+        </DialogPrimitive.Content>
+      </DialogPrimitive.Portal>
+    </DialogPrimitive.Root>
+  );
+}
