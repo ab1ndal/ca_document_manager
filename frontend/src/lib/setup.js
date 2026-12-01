@@ -50,6 +50,20 @@ export function validateEmail(email) {
   return null;
 }
 
+const INITIALS_RE = /^[A-Z]{1,4}$/;
+export const MAX_MEMBER_NAME_LENGTH = 200;
+
+/** Initials as stored: trimmed and uppercased. */
+export const normalizeInitials = (value) => String(value ?? "").trim().toUpperCase();
+
+/** null when `value` is 1–4 letters A–Z (any case, trimmed), else what to fix. */
+export function validateInitials(value) {
+  const v = normalizeInitials(value);
+  if (!v) return "Enter initials.";
+  if (!INITIALS_RE.test(v)) return "Use 1 to 4 letters, A to Z.";
+  return null;
+}
+
 /** A project id derived from a name ("Main Hospital — Phase 2" -> "main-hospital-phase-2"). */
 export function suggestProjectId(name) {
   return String(name ?? "")
@@ -108,6 +122,7 @@ export function describeSyncError(code) {
 
 const CODE_MESSAGES = {
   project_exists: "A project with that ID already exists — choose another.",
+  initials_taken: "Someone on this project already uses those initials — try another set.",
   platform_project_locked: LOCKED_NOTE,
   integration_required: INTEGRATION_REMINDER,
   acc_disconnected: "The ACC connection has expired — reconnect, then try again.",

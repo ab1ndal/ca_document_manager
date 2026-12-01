@@ -5,9 +5,11 @@ import {
   describeSyncError,
   isLastPm,
   isPlatformLocked,
+  normalizeInitials,
   roleChangeWarnings,
   suggestProjectId,
   validateEmail,
+  validateInitials,
   validateProjectId,
 } from "../setup.js";
 
@@ -158,6 +160,9 @@ describe("describeSetupError", () => {
     const changed = describeSetupError(new ConflictError(null, { error: "connection_changed" }));
     expect(changed).toMatch(/changed while/i);
     expect(changed).not.toMatch(/connection_changed/);
+    const taken = describeSetupError(new ConflictError(null, { error: "initials_taken" }));
+    expect(taken).toMatch(/already uses those initials/);
+    expect(taken).not.toMatch(/initials_taken/);
   });
 
   it("covers access, network, timeout and unknown errors with neutral text", () => {
@@ -168,5 +173,19 @@ describe("describeSetupError", () => {
     expect(unknown).toMatch(/ACC|Couldn't save/);
     expect(unknown).not.toMatch(/acc_error/);
     expect(describeSetupError(new ApiError(500, null), "Couldn't save.")).toBe("Couldn't save.");
+  });
+});
+
+describe("validateInitials", () => {
+  it("accepts 1 to 4 letters in any case, trimmed", () => {
+    for (const ok of ["a", "es", " Esi ", "ABCD"]) expect(validateInitials(ok)).toBeNull();
+    expect(normalizeInitials(" esi ")).toBe("ESI");
+  });
+
+  it("rejects blanks, digits, punctuation, accents and more than 4 letters", () => {
+    expect(validateInitials("  ")).toMatch(/Enter initials/);
+    for (const bad of ["ABCDE", "E2", "E.S", "É", "E S"]) {
+      expect(validateInitials(bad)).toMatch(/1 to 4 letters/);
+    }
   });
 });
