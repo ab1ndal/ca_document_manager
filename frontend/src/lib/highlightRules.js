@@ -3,7 +3,7 @@
 // changed the rule; draft checks mirror the server's rule model (the server still checks
 // everything). A rule id is only a list key, never shown; swatch colors are the component's job.
 
-import { formatShortDateTime } from "./dates.js";
+import { formatDateTime } from "./dates.js";
 import { isOpaqueId } from "./fieldCatalog.js";
 import { describeSetupError } from "./setup.js";
 
@@ -28,7 +28,7 @@ function colorOf(id, palette) {
 
 function changedText(rule) {
   const by = shownText(rule.updatedBy);
-  const at = formatShortDateTime(rule.updatedAt);
+  const at = formatDateTime(rule.updatedAt);
   if (by === MIGRATED_BY) return at ? `${by}, ${at}` : by;
   if (by) return at ? `Last changed by ${by}, ${at}` : `Last changed by ${by}`;
   return at ? `Last changed ${at}` : "";

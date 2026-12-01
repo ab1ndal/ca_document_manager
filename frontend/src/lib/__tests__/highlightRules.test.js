@@ -57,7 +57,7 @@ describe("ruleRows", () => {
         colorName: "Orange",
         enabled: true,
         summary: "All of: Status is any of Open; Impact To Ongoing Work is any of Metal Deck",
-        changedText: "Last changed by Jane Doe, Nov 30 1:10 PM",
+        changedText: "Last changed by Jane Doe, 11/30/2026 1:10 PM PT",
         warnings: [],
         canEdit: true,
       },
@@ -78,15 +78,15 @@ describe("ruleRows", () => {
   it("shows the migration author without 'Last changed by'", () => {
     const [row] = ruleRows(payload([rule({ updatedBy: MIGRATED_BY })]));
     expect(MIGRATED_BY).toBe("Set up from the previous highlight settings");
-    expect(row.changedText).toBe("Set up from the previous highlight settings, Nov 30 1:10 PM");
+    expect(row.changedText).toBe("Set up from the previous highlight settings, 11/30/2026 1:10 PM PT");
   });
 
   it("leaves out what the payload lacks", () => {
     const [noDate, noAuthor, neither] = ruleRows(
-      payload([rule({ updatedAt: null }), rule({ updatedBy: "" }), rule({ updatedBy: null, updatedAt: "x" })])
+      payload([rule({ updatedAt: null }), rule({ updatedBy: "" }), rule({ updatedBy: null, updatedAt: null })])
     );
     expect(noDate.changedText).toBe("Last changed by Jane Doe");
-    expect(noAuthor.changedText).toBe("Last changed Nov 30 1:10 PM");
+    expect(noAuthor.changedText).toBe("Last changed 11/30/2026 1:10 PM PT");
     expect(neither.changedText).toBe("");
   });
 
@@ -248,6 +248,6 @@ describe("no ids in any view-model string", () => {
     const [row] = ruleRows(payload([rule({ name: ATTR, updatedBy: ATTR })]));
     for (const s of strings(row)) expect(s).not.toMatch(ID_RE);
     expect(row.name).toBe("Unnamed rule");
-    expect(row.changedText).toBe("Last changed Nov 30 1:10 PM");
+    expect(row.changedText).toBe("Last changed 11/30/2026 1:10 PM PT");
   });
 });
