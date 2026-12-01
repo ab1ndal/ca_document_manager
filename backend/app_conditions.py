@@ -533,7 +533,7 @@ def _check_settings(name: str, value, t_store, pid: str, cctx: ConditionContext
         messages = check_received_definition(value, cctx)
         if messages:
             return None, _invalid(messages)
-        return value, None
+        return {**value, "condition": _full(value["condition"])}, None  # stored normalized
     if not isinstance(value, list):
         return None, _err("invalid_tag_set", 422, messages=["Tag sets must be a list"])
     if len(value) > MAX_TAG_SETS:
@@ -826,9 +826,10 @@ def _add_settings_routes(app: FastAPI, name: str) -> None:
         except KeyError:
             raise NotFound() from None
         if name in ("scope", "tags"):
-            # re-materialise `in_scope` under the sync lock (a tag set can change the scope)
+            # re-materialise `in_scope` under the sync lock (a tag set can change the scope);
+            # when a sync is already running, a follow-up is queued (`start_soon` retries)
             try:
-                ctx.runtime.sync.start("incremental")
+                ctx.runtime.sync.start_soon("incremental")
             except Exception:  # noqa: BLE001 - the save stands; the next sync re-scopes
                 logger.warning("project %s: sync after %s save not started", ctx.pid, name,
                                exc_info=True)

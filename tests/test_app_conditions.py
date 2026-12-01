@@ -3,11 +3,13 @@ the project's condition settings (InMemoryStore + FakeAcc-based client; never li
 from __future__ import annotations
 
 import re
+import threading
 
 import pytest
 
 from backend import conditions_legacy as L
 from backend.app_conditions import TRY_TARGETS
+from backend.conditions import project as cp
 from backend.store import MAX_PRIVATE_VIEWS
 from tests import fixtures as fx
 from tests.fakes import InMemoryStore
@@ -629,7 +631,7 @@ def test_settings_put_requires_conditions_mode_and_versions(env):
     env.store.set_conditions_mode(P, "conditions", BY)
 
     started = []
-    env.coord.start = lambda mode, **kw: started.append(mode)
+    env.coord.start_soon = lambda mode, **kw: started.append(mode)
     narrower = {"rfi": cond({"all": [{"field": "status", "op": "in", "values": ["open"]},
                                      {"field": "assignedTo", "op": "in",
                                       "values": [CONNECTION]}]})}
@@ -710,7 +712,7 @@ def test_tag_set_in_use_409(cenv):
     tags = cenv.http.get(f"{BASE}/settings/tags", headers=PM_AUTH).json()
     phase = {"id": "phase", "name": "Phase", "word": "PH", "values": {"from": 1, "to": 3},
              "misspellings": []}
-    cenv.coord.start = lambda mode, **kw: None
+    cenv.coord.start_soon = lambda mode, **kw: None
     r = cenv.http.put(f"{BASE}/settings/tags", headers=PM_AUTH,
                       json={"version": tags["version"], "value": []})
     assert r.status_code == 409 and r.json() == {"error": "tag_set_in_use", "name": "Increment"}
@@ -760,3 +762,51 @@ def test_admin_health_shadow(env):
     assert p["conditionsMode"] == "shadow"
     assert (p["conditionsShadow"]["checks"], p["conditionsShadow"]["mismatches"]) == (5, 1)
     assert env.http.get("/api/admin/health", headers=PM_AUTH).status_code == 403
+
+
+def test_scope_save_during_a_running_sync_queues_a_follow_up(cenv):
+    """A scope saved while a sync holds the lock is re-materialised by a follow-up run."""
+    calls, done = [], threading.Event()
+    outcomes = iter([None, None, object()])  # busy, busy, then started
+
+    def start(mode, **kw):
+        calls.append(mode)
+        got = next(outcomes)
+        if got is not None:
+            done.set()
+        return got
+
+    cenv.coord.start = start
+    cenv.coord.sleep = lambda seconds: None
+    cur = cenv.http.get(f"{BASE}/settings/scope", headers=PM_AUTH).json()
+    r = cenv.http.put(f"{BASE}/settings/scope", headers=PM_AUTH, json=cur)
+    assert r.status_code == 200, r.text
+    assert done.wait(5) and calls == ["incremental"] * 3
+
+
+def test_received_stored_normalized_and_unchanged_save_keeps_hash(cenv):
+    cenv.coord.start_soon = lambda mode, **kw: None
+    ctx = cp.context(cenv.store, P)
+
+    def current_hash():
+        return cp.received_hash(cp.received_definition(cenv.store, P), ctx.tag_sets,
+                                ctx.catalog.version, ctx.connection_user_id)
+
+    # the stored document holds the bare root (as migrated / the default)
+    assert "root" not in cenv.store.get_settings_doc(P, "received:rfi")["value"]["condition"]
+    before = current_hash()
+    got = cenv.http.get(f"{BASE}/settings/received", headers=PM_AUTH).json()
+    r = cenv.http.put(f"{BASE}/settings/received", headers=PM_AUTH, json=got)
+    assert r.status_code == 200, r.text
+    stored = cenv.store.get_settings_doc(P, "received:rfi")["value"]
+    assert stored["condition"] == cond(L.legacy_received()["condition"])
+    assert current_hash() == before
+    # a bare root sent by a client is stored in full too
+    bare = {**got["value"], "condition": L.legacy_received()["condition"]}
+    r = cenv.http.put(f"{BASE}/settings/received", headers=PM_AUTH,
+                      json={"version": r.json()["version"], "value": bare})
+    assert r.status_code == 200
+    assert cenv.store.get_settings_doc(P, "received:rfi")["value"] == stored
+    assert current_hash() == before
+    # scope is stored in full form as well (pinned in the settings test)
+    assert "root" in cenv.store.get_project(P)["scope"]["rfi"]

@@ -14,7 +14,9 @@ from __future__ import annotations
 import logging
 import random
 import re
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
@@ -74,6 +76,63 @@ RECEIVED_FIELD = "receivedByNyaAt"
 INC3_LOG_FIELD = "inc3Log"
 
 
+class LiveRowsCache:
+    """Every live RFI's data per (store, project) at one data version, for the most recently
+    used `max_projects` projects process-wide (LRU; the full list of a big project is large,
+    so only a couple are kept). A miss loads once per project: concurrent misses wait for the
+    one load (per-project lock). Callers never mutate the rows."""
+
+    def __init__(self, max_projects: int = 2):
+        self.max_projects = max_projects
+        self._mu = threading.Lock()
+        self._items: OrderedDict[tuple, tuple[str, list[dict]]] = OrderedDict()
+        self._loading: dict[tuple, threading.Lock] = {}
+        # keyed by the store's id: the store is kept alive while its rows are cached, so the
+        # id is never reused by another store meanwhile
+        self._stores: dict[tuple, Any] = {}
+
+    def _hit(self, key: tuple, version: str) -> list[dict] | None:
+        got = self._items.get(key)
+        if got is None or got[0] != version:
+            return None
+        self._items.move_to_end(key)
+        return got[1]
+
+    def get(self, store, project_id: str, version: str,
+            load: Callable[[], list[dict]]) -> list[dict]:
+        key = (id(store), project_id)
+        with self._mu:
+            rows = self._hit(key, version)
+            if rows is not None:
+                return rows
+            lock = self._loading.setdefault(key, threading.Lock())
+        with lock:
+            with self._mu:
+                rows = self._hit(key, version)
+                if rows is not None:
+                    return rows
+            rows = load()
+            with self._mu:
+                self._items[key] = (version, rows)
+                self._stores[key] = store
+                self._items.move_to_end(key)
+                while len(self._items) > self.max_projects:
+                    old, _ = self._items.popitem(last=False)
+                    self._stores.pop(old, None)
+                    self._loading.pop(old, None)
+            return rows
+
+    def clear(self) -> None:
+        with self._mu:
+            self._items.clear()
+            self._stores.clear()
+            self._loading.clear()
+
+
+LIVE_ROWS_MAX_PROJECTS = 2
+LIVE_ROWS = LiveRowsCache(LIVE_ROWS_MAX_PROJECTS)  # process-wide, shared by every ViewService
+
+
 @dataclass
 class _ViewPlan:
     """One saved view compiled for a request. A part that can't be used is None (skipped with
@@ -107,9 +166,6 @@ class ViewService:
         # (data version, project catalog, catalog with value lists): the conditions catalog
         # needs every stored RFI, so it is rebuilt only when a sync ran or the catalog changed
         self._conditions_catalog: tuple | None = None
-        # (data version, every live RFI's data): read once per data version (the catalog's
-        # value lists and Try it on a scope); callers never mutate the rows
-        self._live_rows: tuple[str, list[dict]] | None = None
 
     def effective_mode(self) -> str:
         """`legacy` | `shadow` | `conditions`: the override, else the project's column."""
@@ -388,11 +444,8 @@ class ViewService:
                                 now=self.now().astimezone(PT))
 
     def _live_at(self, version: str) -> list[dict]:
-        hit = self._live_rows
-        if hit is None or hit[0] != version:
-            hit = (version, self.store.list_rfis(self.project_id))
-            self._live_rows = hit
-        return hit[1]
+        return LIVE_ROWS.get(self.store, self.project_id, version,
+                             lambda: self.store.list_rfis(self.project_id))
 
     # ------------------------------------------------------------------ Try it (read-only)
 
