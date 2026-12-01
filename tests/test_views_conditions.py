@@ -521,3 +521,56 @@ def test_conditions_context_cached_per_data_version(store, monkeypatch, clock):
     assert len(calls) == 2
     s.get_view_rows("inc-3", ALICE)
     assert len(calls) == 2
+
+
+# ====================================================================== live-row cache
+
+class _CountingStore:
+    def __init__(self, rows, delay=0.0):
+        self.rows, self.delay, self.calls = rows, delay, 0
+        self._mu = __import__("threading").Lock()
+
+    def list_rfis(self, pid):
+        with self._mu:
+            self.calls += 1
+        __import__("time").sleep(self.delay)
+        return list(self.rows)
+
+
+def test_live_rows_cache_lru_bound_across_projects():
+    cache = views_mod.LiveRowsCache(max_projects=2)
+    stores = [_CountingStore([{"id": str(i)}]) for i in range(3)]
+
+    def get(i, version="v1"):
+        s = stores[i]
+        return cache.get(s, f"p{i}", version, lambda: s.list_rfis(f"p{i}"))
+
+    assert get(0) == [{"id": "0"}] and get(1) and get(0)  # 0 is now most recent
+    assert [s.calls for s in stores] == [1, 1, 0]
+    get(2)  # evicts 1, the least recently used
+    get(0)
+    assert [s.calls for s in stores] == [1, 1, 1]
+    get(1)  # reloaded after eviction
+    assert stores[1].calls == 2
+    get(1, "v2")  # a new data version reloads
+    assert stores[1].calls == 3
+    assert views_mod.LIVE_ROWS.max_projects == views_mod.LIVE_ROWS_MAX_PROJECTS == 2
+
+
+def test_live_rows_cache_concurrent_misses_load_once():
+    import threading
+
+    cache = views_mod.LiveRowsCache(max_projects=2)
+    s = _CountingStore([{"id": "a"}], delay=0.2)
+    out, start = [], threading.Barrier(8)
+
+    def worker():
+        start.wait()
+        out.append(cache.get(s, "p", "v1", lambda: s.list_rfis("p")))
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert s.calls == 1 and len(out) == 8 and all(o is out[0] for o in out)

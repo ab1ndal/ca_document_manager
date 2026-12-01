@@ -2837,6 +2837,18 @@ def test_private_views_listed_only_for_owner(store):
         store.list_views(VP, "issue", None)
 
 
+def test_list_all_views_any_owner(store):
+    _vproject(store)
+    store.create_view(VP, "rfi", _shared("Shared", id="s-1"), "pm")
+    store.create_view(VP, "rfi", _private("Mine", "a@nyase.com", id="p-a"), "a")
+    store.create_view(VP, "rfi", _private("Theirs", "b@nyase.com", id="b-t"), "b")
+    assert [v["id"] for v in store.list_all_views(VP, "rfi")] == ["b-t", "p-a", "s-1"]
+    assert store.list_all_views(VP, "rfi")[1] == store.get_view_def(VP, "p-a")
+    assert store.list_all_views("other-1", "rfi") == []
+    with pytest.raises(ValueError):
+        store.list_all_views(VP, "issue")
+
+
 def test_private_view_limit(store):
     from backend.store import MAX_PRIVATE_VIEWS
 

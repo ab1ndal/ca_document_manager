@@ -254,6 +254,10 @@ def test_tag_sets_in_use(memory_store):
         "name": "Plain", "visibility": "shared", "filter": cond({"all": []}),
         "base_filter": {"include": cond(tag_leaf("i2")), "review": None}}, "pm@nyase.com")
     assert cp.tag_sets_in_use(store, P) == {"s", "r", "f", "i", "v", "i2"}
+    store.create_view(P, "rfi", {  # someone's private view counts too
+        "name": "Mine", "visibility": "private", "owner_key": "a@x.com",
+        "filter": cond(tag_leaf("p"))}, "a@x.com")
+    assert cp.tag_sets_in_use(store, P) == {"s", "r", "f", "i", "v", "i2", "p"}
 
 
 # ---------------------------------------------------------------- received re-derivation

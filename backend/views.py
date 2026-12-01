@@ -14,7 +14,9 @@ from __future__ import annotations
 import logging
 import random
 import re
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
@@ -72,6 +74,63 @@ NEW_WINDOW = timedelta(hours=24)
 # Derived fields computed only when requested (`fields`); they need per-RFI derived data.
 RECEIVED_FIELD = "receivedByNyaAt"
 INC3_LOG_FIELD = "inc3Log"
+
+
+class LiveRowsCache:
+    """Every live RFI's data per (store, project) at one data version, for the most recently
+    used `max_projects` projects process-wide (LRU; the full list of a big project is large,
+    so only a couple are kept). A miss loads once per project: concurrent misses wait for the
+    one load (per-project lock). Callers never mutate the rows."""
+
+    def __init__(self, max_projects: int = 2):
+        self.max_projects = max_projects
+        self._mu = threading.Lock()
+        self._items: OrderedDict[tuple, tuple[str, list[dict]]] = OrderedDict()
+        self._loading: dict[tuple, threading.Lock] = {}
+        # keyed by the store's id: the store is kept alive while its rows are cached, so the
+        # id is never reused by another store meanwhile
+        self._stores: dict[tuple, Any] = {}
+
+    def _hit(self, key: tuple, version: str) -> list[dict] | None:
+        got = self._items.get(key)
+        if got is None or got[0] != version:
+            return None
+        self._items.move_to_end(key)
+        return got[1]
+
+    def get(self, store, project_id: str, version: str,
+            load: Callable[[], list[dict]]) -> list[dict]:
+        key = (id(store), project_id)
+        with self._mu:
+            rows = self._hit(key, version)
+            if rows is not None:
+                return rows
+            lock = self._loading.setdefault(key, threading.Lock())
+        with lock:
+            with self._mu:
+                rows = self._hit(key, version)
+                if rows is not None:
+                    return rows
+            rows = load()
+            with self._mu:
+                self._items[key] = (version, rows)
+                self._stores[key] = store
+                self._items.move_to_end(key)
+                while len(self._items) > self.max_projects:
+                    old, _ = self._items.popitem(last=False)
+                    self._stores.pop(old, None)
+                    self._loading.pop(old, None)
+            return rows
+
+    def clear(self) -> None:
+        with self._mu:
+            self._items.clear()
+            self._stores.clear()
+            self._loading.clear()
+
+
+LIVE_ROWS_MAX_PROJECTS = 2
+LIVE_ROWS = LiveRowsCache(LIVE_ROWS_MAX_PROJECTS)  # process-wide, shared by every ViewService
 
 
 @dataclass
@@ -263,6 +322,8 @@ class ViewService:
                 return got
         return received_fallback(data, extra.get("receivedAt"))
 
+    shown_received = _received  # public: the "Received by NYA" a view shows (Try it)
+
     @staticmethod
     def _parse_fields(fields):
         if fields is None or fields == "*":
@@ -377,10 +438,52 @@ class ViewService:
         if hit is not None and hit[0] == version and hit[1] == catalog:
             lists = hit[2]
         else:
-            lists = with_value_lists(catalog, self.store.list_rfis(self.project_id))
+            lists = with_value_lists(catalog, self._live_at(version))
             self._conditions_catalog = (version, catalog, lists)
         return cproject.context(self.store, self.project_id, catalog=lists,
                                 now=self.now().astimezone(PT))
+
+    def _live_at(self, version: str) -> list[dict]:
+        return LIVE_ROWS.get(self.store, self.project_id, version,
+                             lambda: self.store.list_rfis(self.project_id))
+
+    # ------------------------------------------------------------------ Try it (read-only)
+
+    def condition_context(self) -> ConditionContext:
+        """The project's condition context for an editor request (cached catalog)."""
+        return self._conditions_context()
+
+    def live_rfis(self) -> list[dict]:
+        """Data of every live RFI, read once per data version (never mutate the rows)."""
+        return self._live_at(self.store.get_rfi_data_version(self.project_id))
+
+    def try_scope(self, cctx: ConditionContext, user) -> tuple[list[StoredRfi], bool]:
+        """The rows in scope as a view request sees them, and whether that list is not the
+        stored one (being updated for a new scope, or the scope can't be applied)."""
+        rows, warnings = self._scope(cctx, user)
+        return rows, bool(warnings) or isinstance(
+            cproject.scope_predicate(self.store, self.project_id, cctx), CompileError)
+
+    def try_view_rows(self, view: dict, user, cctx: ConditionContext
+                      ) -> tuple[list[dict], Compiled | None]:
+        """The rows a draft filter or rule of `view` is tried on: the scope rows its base
+        filter places in items or review (decision-first; rejected ones are left out; every
+        scope row when it has no usable base filter), BEFORE its own saved filter and saved
+        query (the draft replaces them). Also its compiled saved filter (None when it can't be
+        used), for the delta. Never writes."""
+        plan = self._plan(view, cctx, [])
+        rows, _ = self._scope(cctx, user)
+        decisions = (self.store.get_view_decisions(self.project_id, view["id"])
+                     if plan.base is not None else {})
+        out = []
+        for rfi in rows:
+            bucket, _ = self._place(rfi, plan, decisions)
+            if bucket in ("items", "review"):
+                out.append(rfi.data)
+        return out, plan.filter
+
+    def received_spec(self, cctx: ConditionContext) -> tuple[dict, str]:
+        return self._received_spec(cctx)
 
     def _received_spec(self, cctx: ConditionContext) -> tuple[dict, str]:
         """The received-by definition and its current hash (`rfi_derived.received_def_hash`)."""

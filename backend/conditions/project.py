@@ -124,9 +124,14 @@ def scope_hash(cond: dict, tag_sets, catalog_version, user_id) -> str:
 
 
 def received_hash(defn: dict, tag_sets, catalog_version, user_id) -> str:
-    """As `scope_hash`, for a "Received by NYA" definition (`rfi_derived.received_def_hash`)."""
-    return _hash("received", defn, _received_condition(defn), tag_sets, catalog_version,
-                 user_id)
+    """As `scope_hash`, for a "Received by NYA" definition (`rfi_derived.received_def_hash`).
+    The condition is hashed in its full `{v, kind, root}` form, so a bare root and the same
+    condition written in full give one hash (saving an unchanged definition re-derives
+    nothing)."""
+    cond = _received_condition(defn)
+    if isinstance(defn, dict) and cond is not None:
+        defn = {**defn, "condition": cond}
+    return _hash("received", defn, cond, tag_sets, catalog_version, user_id)
 
 
 # ---------------------------------------------------------------- scope
@@ -245,11 +250,11 @@ def effective_mode(project: dict, override: str | None = None) -> str:
 
 
 def tag_sets_in_use(store, project_id: str) -> set[str]:
-    """Tag set ids referenced by the scope, the received definition and every shared view's
-    filter and base filter (include / review)."""
+    """Tag set ids referenced by the scope, the received definition and every view's (shared
+    and private, any owner) filter and base filter (include / review)."""
     conds = [scope_condition(_project(store, project_id)),
              _received_condition(received_definition(store, project_id))]
-    for view in store.list_views(project_id, KIND, None):
+    for view in store.list_all_views(project_id, KIND):
         conds.append(view.get("filter"))
         base = view.get("base_filter")
         if isinstance(base, dict):
