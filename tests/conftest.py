@@ -7,6 +7,14 @@ from tests import fixtures as fx
 from tests.fakes import FakeAcc, FakeClock, InMemoryStore
 
 
+@pytest.fixture(autouse=True)
+def _legacy_field_source(monkeypatch):
+    """The app defaults to the project catalog (`FIELD_CATALOG_SOURCE=catalog`), but most test
+    stores are never seeded, so tests read the legacy source unless they set or delete the
+    variable themselves (tests of the default `delenv` it)."""
+    monkeypatch.setenv("FIELD_CATALOG_SOURCE", "legacy")
+
+
 def pytest_collection_modifyitems(config, items):
     run_live = os.environ.get("RUN_LIVE") == "1"
     skip_live = pytest.mark.skip(reason="live ACC test; set RUN_LIVE=1")

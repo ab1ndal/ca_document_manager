@@ -309,8 +309,8 @@ def test_take_catalog_source_override_not_persisted(memory_store, tmp_path, monk
         snap = json.loads(out.read_text(encoding="utf-8"))
         return {e[0]: e[1] for e in snap["fields"]["customAttributes"]}
 
-    assert take("--catalog-source", "catalog")[TRADE] == "Trade (catalog)"
-    assert take()[TRADE] == "Trade Partner"  # default legacy: the override did not stick
+    assert take("--catalog-source", "legacy")[TRADE] == "Trade Partner"
+    assert take()[TRADE] == "Trade (catalog)"  # default catalog: the override did not stick
     assert "FIELD_CATALOG_SOURCE" not in os.environ
     assert store.get_catalog(P, "rfi") == catalog_before
     assert {k: store.get_config(P, k) for k in config_before} == config_before

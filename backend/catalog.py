@@ -244,8 +244,9 @@ def build_catalog(project_id: str, item_kind: ItemKind, rows: dict,
 # ---------------------------------------------------------------- loading
 
 def default_source() -> Literal["legacy", "catalog"]:
-    """Where views read field names from: `FIELD_CATALOG_SOURCE` (`legacy` by default)."""
-    return _check_source(os.environ.get(_SOURCE_ENV, "legacy"))
+    """Where views read field names from: `FIELD_CATALOG_SOURCE` (`catalog` by default;
+    `legacy` = fieldList.json + learned labels, the rollback until Task 17 removes it)."""
+    return _check_source(os.environ.get(_SOURCE_ENV, "catalog"))
 
 
 def _check_source(source: str):

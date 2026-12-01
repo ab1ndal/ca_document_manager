@@ -298,7 +298,7 @@ def test_catalog_usage_counts_examples_samples(memory_store):
 
 def test_default_source_env(monkeypatch):
     monkeypatch.delenv("FIELD_CATALOG_SOURCE", raising=False)
-    assert default_source() == "legacy"
+    assert default_source() == "catalog"
     monkeypatch.setenv("FIELD_CATALOG_SOURCE", "catalog")
     assert default_source() == "catalog"
     monkeypatch.setenv("FIELD_CATALOG_SOURCE", "bogus")
@@ -333,7 +333,7 @@ def test_load_catalog_legacy_source_delegates(memory_store, monkeypatch):
 
     import sys
     monkeypatch.setitem(sys.modules, "backend.catalog_legacy", FakeLegacy)
-    monkeypatch.delenv("FIELD_CATALOG_SOURCE", raising=False)
+    monkeypatch.setenv("FIELD_CATALOG_SOURCE", "legacy")
     assert load_catalog(memory_store, PID) is sentinel
     assert calls == [(memory_store, PID)]
 
