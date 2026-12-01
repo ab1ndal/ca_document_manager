@@ -1,7 +1,13 @@
 import { formatDateTime } from "./dates.js";
-import { rowFlagLabels } from "./flags.js";
+import { rowFlagDefs, topFlagDef } from "./flags.js";
+import { paletteEntry } from "./highlightPalette.js";
 import { reasonLabel, statusLabel } from "./labels.js";
 import { describeSyncError } from "./setup.js";
+
+const highlightFill = (row, defs) => {
+  const top = topFlagDef(row, defs);
+  return top ? paletteEntry(top.color).excel : null;
+};
 
 /**
  * Build worksheet descriptions for the Excel export.
@@ -16,9 +22,10 @@ export function buildSheets(data, fields, meta = {}) {
   const fieldCols = enabled.map((f) => ({ key: f.key, header: f.label ?? f.key, type: f.type || "string" }));
 
   const stateCol = { key: "newState", header: "New/Updated", type: "string" };
-  // Flags column whenever the view defines flags (labels, never rule keys).
+  // Highlights column whenever the view defines rules (names, never rule keys); its cell is
+  // filled with the top-priority rule's colour.
   const flagDefs = Array.isArray(data?.flagDefs) ? data.flagDefs : [];
-  const flagCols = flagDefs.length ? [{ key: "__flags", header: "Flags", type: "string" }] : [];
+  const flagCols = flagDefs.length ? [{ key: "__flags", header: "Highlights", type: "string", fillKey: "__flagFill" }] : [];
   const stateLabel = (r) => (r.newState === "new" ? "New" : r.newState === "updated" ? "Updated" : "");
   // Raw enums become the same readable labels the table shows.
   const toRow = (r) => ({
@@ -27,7 +34,8 @@ export function buildSheets(data, fields, meta = {}) {
     status: statusLabel(r.status),
     previousStatus: statusLabel(r.previousStatus),
     reason: reasonLabel(r.reason),
-    __flags: rowFlagLabels(r, flagDefs).join(", "),
+    __flags: rowFlagDefs(r, flagDefs).map((d) => d.label || "Highlight").join(", "),
+    __flagFill: highlightFill(r, flagDefs),
   });
 
   const included = {

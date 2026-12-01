@@ -58,7 +58,17 @@ function viewWorkbook(ExcelJS, data, fields, lookups, meta, exportedAt) {
     headerRow.alignment = { vertical: "middle" };
     headerRow.height = 20;
 
-    for (const values of cells) ws.addRow(values);
+    // A column with `fillKey` colours its own cell only, from the row's fill (ARGB) when set.
+    const fillCols = sheet.columns.filter((c) => c.fillKey);
+    cells.forEach((values, i) => {
+      const added = ws.addRow(values);
+      for (const c of fillCols) {
+        const argb = sheet.rows[i]?.[c.fillKey];
+        if (argb && values[c.key]) {
+          added.getCell(c.key).fill = { type: "pattern", pattern: "solid", fgColor: { argb } };
+        }
+      }
+    });
 
     ws.eachRow((row, rowNumber) => {
       row.eachCell((cell) => {

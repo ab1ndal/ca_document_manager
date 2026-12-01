@@ -89,17 +89,29 @@ describe("buildSheets", () => {
     expect(d.items[0].status).toBe("openRev1"); // source rows untouched
   });
 
-  it("Flags column (labels) when the view defines flags", () => {
+  it("Highlights column: names in def order, top rule fill, no rule keys", () => {
     const d = {
       ...base,
-      flagDefs: [{ key: "impacting_field", label: "Impacting work in field", color: "orange", active: true }],
-      items: [{ ...base.items[0], flags: ["impacting_field"] }, { id: "9", flags: [] }],
+      flagDefs: [
+        { key: "hr_aaaaaa", label: "A", color: "red", active: true },
+        { key: "impacting_field", label: "B", color: "blue", active: true },
+        { key: "hr_off000", label: "Off", color: "green", active: false },
+      ],
+      items: [
+        { ...base.items[0], flags: ["impacting_field", "hr_aaaaaa", "hr_off000"] },
+        { id: "9", flags: [] },
+      ],
       review: [{ id: "2", title: "U", customIdentifier: "R2", reason: "x", flags: ["impacting_field"] }],
     };
     const s = buildSheets(d, fields, { view: "INC 3" });
-    expect(s[0].columns.map((c) => c.header)).toEqual(["RFI#", "Title", "Flags", "New/Updated"]);
-    expect(s[0].rows.map((r) => r.__flags)).toEqual(["Impacting work in field", ""]);
-    expect(s[1].columns.map((c) => c.header)).toContain("Flags");
-    expect(s[1].rows[0].__flags).toBe("Impacting work in field");
+    expect(s[0].columns.map((c) => c.header)).toEqual(["RFI#", "Title", "Highlights", "New/Updated"]);
+    expect(s[0].columns[2].fillKey).toBe("__flagFill");
+    expect(s[0].rows.map((r) => r.__flags)).toEqual(["A, B", ""]);
+    expect(s[0].rows.map((r) => r.__flagFill)).toEqual(["FFFFE2E2", null]);
+    expect(s[1].columns.map((c) => c.header)).toContain("Highlights");
+    expect(s[1].rows[0].__flags).toBe("B");
+    expect(s[1].rows[0].__flagFill).toBe("FFDBEAFE");
+    const text = JSON.stringify(s.flatMap((sh) => sh.rows.map((r) => r.__flags)));
+    expect(text).not.toMatch(/hr_|impacting_field/);
   });
 });
