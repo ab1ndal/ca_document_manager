@@ -6,20 +6,20 @@ Detail and history: `docs/superpowers/plans/remaining-tasks.md`. Branch: `v2` (v
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
 ## Current status (2026-12-01, session 2)
-- Local `v2` (not pushed yet — pushing deploys to Azure): merged initials retry, Custom Search
-  removal, field catalog plan + Tasks 1–4, CI/CD workflows, token encryption. Full suite incl.
-  Postgres: 891 passed; frontend 215 passed, lint + build clean.
-- **Deploy order (blocking):** (1) **(you)** stop the old local API on port 8000 — old code would
-  misread encrypted tokens once Azure writes them; (2) push `v2` → GitHub Actions deploys API +
-  frontend; (3) check `/api/health` on Azure; (4) `python -m backend.tokens_cli reseal`;
-  (5) restart local API on new code (`.env` now has `TOKEN_ENC_KEYS`, `SYNC_EVERY_SECONDS=0`).
+- **v2 is live on Azure**: API https://nya-cadocmgr-api.azurewebsites.net (health OK, DB OK),
+  frontend https://proud-sea-07346c510.6.azurestaticapps.net. Every push to `v2` deploys.
+- UCSF ACC token encrypted at rest (`tokens_cli reseal`: 1 resealed, 0 unreadable).
+- First deploy: API 6m06s (Oryx server build 3m44s, cold start 1m20s, tests 43s); frontend
+  1m40s. Sped up: deps pruned (API 88 → 33 packages; frontend −271 node packages) and deps now
+  prebuilt in CI (no server build). Second deploy timing: pending.
+- Local API stopped; Azure is the only syncer. Local `.env` has `TOKEN_ENC_KEYS` (same as Key
+  Vault) and `SYNC_EVERY_SECONDS=0`; backup `backups/.env.bak-20261201` (git-ignored).
 - **(you)** Autodesk APS app: add callback `https://nya-cadocmgr-api.azurewebsites.net/callback`
   (only needed to Connect/reconnect ACC from Azure; syncing works without it).
 - **(you)** Render dashboard: confirm the service deploys from `main` (or turn Auto-Deploy off).
 - `main` locked on GitHub (read-only, admins included), tag `v1-final` protected: Render/Vercel
   production stays on `v1-final` (`230b586`). `v2` pushes only make Vercel *Preview* builds.
-- Local `main` has one unpushed commit `1826cd1` ("pre-v2 snapshot") — the lock blocks pushing it.
-- `.env` backup before edits: `backups/.env.bak-20261201` (git-ignored).
+- Desktop app retired (unused in v1 too): launchers and pywebview/pythonnet/pyinstaller gone.
 
 ## Goal 1 — UCSF moves from v1 to v2
 
@@ -56,7 +56,9 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
   - [x] Postgres firewall rules `cadoc-out-1..21` for the web app's outbound IPs
   - [x] GitHub OIDC app `cadocmgr-github-deploy` (federated: environment `production`, which is
         limited to branch `v2`); repo variables set; Entra SPA redirect for the SWA added
-  - [ ] First deploy (push `v2`) → health check → `reseal` → health alert
+  - [x] First deploy (push `v2`) → health check → `reseal`
+  - [~] Faster deploys: pruned deps + prebuilt packages (no Oryx); measure second deploy
+  - [ ] Health alert on `/api/health` (`stale=true` / not 200)
   - [ ] **(you)** APS callback URL (see status above)
 - [x] Token encryption at rest (`TOKEN_ENC_KEYS`, Fernet, legacy plaintext still reads;
       `python -m backend.tokens_cli reseal` after first deploy)
@@ -68,8 +70,8 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
 - [x] Create project, connect ACC, pick ACC project, add people
 - [x] Designs written: field catalog, condition builder (filters), highlight rules
 - [~] Piece 2 — field catalog per project: plan `docs/superpowers/plans/2026-12-01-field-catalog.md`;
-      Task 0 baseline `backups/snapshot-field-catalog-baseline.json`; Tasks 1–4 merged; next
-      wave B (5, 7). Decided: Increment options stay field-list-only until Piece 3;
+      Task 0 baseline `backups/snapshot-field-catalog-baseline.json`; Tasks 1–5 and 7 merged;
+      next Task 6 (legacy source), then wave D (8, 9, 11, 13, 14). Decided: Increment options stay field-list-only until Piece 3;
       `python-multipart` OK
 - [ ] Piece 3 — condition builder: editable scope, base filters, saved views; UCSF proven
       identical (1 clean snapshot + 3 days side by side)  ← critical path for a 2nd project
