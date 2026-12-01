@@ -70,7 +70,7 @@ RFI_05887 = _real("05887", "NC3 - ALL - MC13x31.8 Increase Due To Lack Of Availa
 RFI_05891 = _real("05891", "INC 3 - Seq 34 - North Penthouse EOS dimensions",
                   TYPE_INC3, None, None, 2)
 RFI_05819 = _real("05819",
-                  "INC2 - WP 17-20 - Boundary Vertical Bars and #7 TOW Dowels Clarification",
+                  "WP 17-20 - Boundary Vertical Bars and #7 TOW Dowels Clarification",
                   TYPE_INC2, None, "Coordinate with INC3 slab edge.", 3)
 RFI_00928 = _real("00928", "INC2 - ALL - Box Column Corner Welds and Inspection Requirements",
                   TYPE_INC3, False, None, 4)

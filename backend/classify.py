@@ -144,6 +144,10 @@ def classify(evidence: Iterable[Evidence], n: int) -> Classification | None:
     Tt, Te, Q = _incs(ev, "title"), _incs(ev, "title", exact_only=True), _incs(ev, "question")
     if n not in T | D | Tt | Q:
         return None
+    # A clean title tag that agrees with the Increment field (or the type) governs placement:
+    # an increment named only in the question is then not placed at all.
+    if n not in T | D | Tt and any(k in Te and (k in D or k in T) for k in range(1, 7)):
+        return None
 
     def disagree(s: set[int]) -> bool:
         return bool(s) and n not in s

@@ -79,7 +79,7 @@ Run from the repo root (all take the project id; `--project` is required unless 
 
 **Connection and syncability**: a project's ACC connection is its tokens plus the identified ACC account (proven against the chosen platform project). A project is syncable only when it is setup/active, has a platform project, and a connected, identified account. Identities are published with a compare-and-set (pick and connection generation unchanged while verifying); a reconnect is verified with the new token before anything is stored. The platform project is locked once synced data exists.
 
-**Increments**: project phases (INC 1-6); each view classifies the project's RFIs into included / needs review / rejected, with shared Accept/Reject decisions applied first.
+**Increments**: project phases (INC 1-6); each view classifies the project's RFIs into included / needs review / rejected, with shared Accept/Reject decisions applied first. When a clean title INC tag agrees with the Increment field (or type), increments named only in the question are not placed at all.
 
 **Custom attributes**: ACC stores custom RFI fields with UUID keys; labels come from `fieldList.json:custom_groups` and from imported ACC exports (learned per project).
 

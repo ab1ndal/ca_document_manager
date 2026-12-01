@@ -232,6 +232,41 @@ def test_question_cannot_promote():
     assert _cls(typed, 4).tier == "review"
 
 
+def test_title_and_dropdown_agree_beats_question_only_increment():
+    rfi = fx.make_rfi(title="INC 3 - Slab", question="Also affects INC 5 work.",
+                      customAttributes=[fx.increment_attr(3)])
+    assert _cls(rfi, 5) is None
+    assert _cls(rfi, 3).tier == "high"
+
+
+def test_type_and_clean_title_agree_beats_question_only_increment():
+    rfi = fx.make_rfi(rfiTypeId=fx.TYPE_INC3, title="INC 3 - Slab", question="Coordinate with INC 5.")
+    assert _cls(rfi, 5) is None
+    assert _cls(rfi, 3).tier == "high"
+
+
+def test_title_dropdown_disagree_question_unchanged():
+    rfi = fx.make_rfi(title="INC 3 - Slab", question="See INC 5.", customAttributes=[fx.increment_attr(4)])
+    assert _cls(rfi, 5).tier == "review"
+    assert _cls(rfi, 3).tier == "review"
+    assert _cls(rfi, 4).tier == "review"
+
+
+def test_typo_title_agreement_does_not_suppress_question():
+    # the rule needs a CLEAN title tag; a typo-only title + dropdown does not govern
+    rfi = fx.make_rfi(title="NC3 - Slab", question="See INC 5.", customAttributes=[fx.increment_attr(3)])
+    c = _cls(rfi, 5)
+    assert c is not None and c.tier == "review"
+
+
+def test_multi_increment_title_agreement_still_lists_each():
+    rfi = fx.make_rfi(title="INC 2/3 - Shared", question="See INC 5.", customAttributes=[fx.increment_attr(2)])
+    assert _cls(rfi, 5) is None
+    assert _cls(rfi, 2).tier == "high"
+    c3 = _cls(rfi, 3)
+    assert c3 is not None and c3.tier == "review"
+
+
 def test_typo_only_title_review():
     rfi = fx.make_rfi(title="NC3 - Embed plate")
     c = _cls(rfi, 3)
@@ -250,7 +285,7 @@ def test_not_shown():
 def test_reason_is_semicolon_joined():
     c = _cls(fx.RFI_05819, 3)
     assert "; " in c.reason
-    assert "INC2" in c.reason and "INC3" in c.reason
+    assert "INC 2" in c.reason and "INC3" in c.reason
 
 
 # --------------------------------------------------------------------------- signature
