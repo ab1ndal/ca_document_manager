@@ -43,7 +43,7 @@ not a reliable source for the full RFI either.
    text, newest first, author name, date, status), official response / suggested answer when
    present, people, details (type, priority, discipline, category, impacts, reference, locations,
    custom fields), attachments (names + Download, `export` permission, via the existing
-   project-scoped `download-zip` allow-list), history (dates we store: created, received by NYA,
+   project-scoped `/rfis/{id}/attachments/*` routes), history (dates we store: created, received by NYA,
    answered, closed, last updated).
    The panel shows the row it was opened from at once and replaces it with the fetched detail
    (show, then refresh); fetch errors show inline with Retry and keep the row data visible.

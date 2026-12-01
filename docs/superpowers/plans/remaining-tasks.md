@@ -55,10 +55,12 @@ Known limits of piece 1:
    time; persisting entries needs a store/PG change), **ball-in-court** (no stored field). Also:
    attachments — done 2026-12-01: "Download all" (table + panel) zips every file of the RFI folder
    (`<RFI #>/<name>`, duplicates "name (2).ext", sub-folders skipped, 50 files / 500 MB -> 413
-   `too_large`, 3 parallel fetches, failed files listed in "missing files.txt"); the panel lists each
-   file with its own download (opaque ref resolved against the RFI's own folder, `export`), and reads
-   the folder on open only when a sync has not stored the names yet. Sizes/dates show only after such
-   a live read (sync stores names only). Browser-check both. The table shows
+   `too_large`, 3 parallel fetches streamed to temp files, 200 s server deadline; failed or
+   not-in-time files listed in "missing files.txt"; route `POST /rfis/{id}/attachments/zip`, the old
+   `/download-zip` is gone); the panel lists each file with its own download (opaque ref resolved
+   against the RFI's own folder, `export`; a stale name re-reads the folder), and reads the folder on
+   open only when a sync has not stored the names yet. Sizes/dates show only after such a live read
+   (sync stores names only). Browser-check both. The table shows
    the raw RFI type id if the "RFI Type" column is enabled (the panel shows the type name).
 10. **Per-engineer summary** (open/overdue per engineer, like rows 1–2 of the master sheet).
 11. **"Updated since last visit" gap:** optional `acc_data_changed_at` column so a change synced
