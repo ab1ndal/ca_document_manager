@@ -25,12 +25,12 @@ answers change later work, not what's already committed.
 
 ## Questions
 
-5. `scripts/import_upstash_config.py` (the one-off v1 → v2 config import) still reads
+5. **Answered:** retire it (configs verified ported: UCSF has INC 2, INC 3, Custom Search in v2). Queued as a chore after Task 5. Original: `scripts/import_upstash_config.py` (the one-off v1 → v2 config import) still reads
    `ACC_PROJECT_ID`. Is it still needed, or can it be retired now that v2 config is imported?
-6. `npm run lint` fails on a pre-existing error in `frontend/tailwind.config.js` (`require` not
+6. **Answered:** fix the existing lint errors — queued as a chore after Task 5. Original: `npm run lint` fails on a pre-existing error in `frontend/tailwind.config.js` (`require` not
    defined). OK to fix it as a small separate commit?
 
-7. **Saved views from Custom Search (piece 3).** You said users can extend "Custom Search" into
+7. **Answered:** both private and shared saved views; anyone can create either; increments are effectively shared views. Original: **Saved views from Custom Search (piece 3).** You said users can extend "Custom Search" into
    new saved views. Planned: "Save as view" turns the current search/conditions into a named view
    next to the project's base filters. Who should see a saved view — only the person who made it,
    everyone on the project, or the creator chooses (private / shared)? And may Staff create shared
