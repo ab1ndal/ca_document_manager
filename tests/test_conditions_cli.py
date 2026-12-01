@@ -178,3 +178,32 @@ def test_cli_migrate_writes_out_file(cli, tmp_path):
     out = tmp_path / "c.json"
     assert conditions_cli.main(["migrate-legacy", "--project", PID, "--out", str(out)]) == 0
     assert json.loads(out.read_text())["views"] == 6
+
+
+def test_replace_refused_outside_legacy_mode(cli):
+    conditions_cli.migrate_legacy(cli, PID)
+    cli.set_conditions_mode(PID, "conditions", "x")
+    with pytest.raises(ValueError, match="mode_not_legacy"):
+        conditions_cli.migrate_legacy(cli, PID, replace=True)
+    assert len(cli.list_views(PID, "rfi", None)) == 6
+    assert conditions_cli.main(["migrate-legacy", "--project", PID, "--replace"]) == 2
+
+
+def test_received_check_never_names_an_id(store):
+    rid = rfi_id("05887")
+    entries = [entry("2026-03-05T10:00:00Z", diffs=[assign(ME)])]
+    seed_history(store, rid, entries, datetime(2026, 1, 1, tzinfo=UTC))
+    data = {k: v for k, v in store.get_rfi(PID, rid).data.items() if k != "customIdentifier"}
+    store.upsert_detail_rows(PID, [data])
+    lines = conditions_cli.received_check(store, PID)
+    assert lines and "no number" in lines[0] and rid not in lines[0]
+
+
+def test_live_check_reports_unreadable_rfi_and_skips_deleted(store):
+    ids = {r["customIdentifier"]: r["id"] for r in fx.real_rfis()}
+    acc = FakeAcc()
+    acc.activities[ids["05887"]] = RuntimeError("403")
+    store.mark_deleted(PID, {ids["00928"]})
+    lines = conditions_cli.received_check(store, PID, live_client=acc, sample=10)
+    assert lines == ["RFI 05887: could not read activity history"]
+    assert ids["00928"] not in {c[1] for c in acc.calls if c[0] == "rfi_activities"}

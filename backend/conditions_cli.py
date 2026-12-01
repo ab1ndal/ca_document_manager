@@ -108,6 +108,8 @@ def migrate_legacy(store, pid: str, *, dry_run: bool = False, replace: bool = Fa
     existing = store.list_views(pid, KIND, None)
     if existing and not replace:
         raise ValueError("views_exist")
+    if replace and existing and (store.get_project(pid).get("conditions_mode") or "legacy")             != "legacy":
+        raise ValueError("mode_not_legacy")
     plan = _plan(store, pid)
     counts = {"tagSets": len(plan["tagSets"]), "views": len(plan["views"]),
               "decisions": sum(len(r) for r in plan["decisions"].values()),
@@ -137,7 +139,13 @@ def migrate_legacy(store, pid: str, *, dry_run: bool = False, replace: bool = Fa
 
 def _number(store, pid: str, rid: str) -> str:
     row = store.get_rfi(pid, rid)
-    return str((row.data.get("customIdentifier") if row else None) or rid)
+    return str((row.data.get("customIdentifier") if row else None) or "").strip()
+
+
+def _name(store, pid: str, rid: str) -> str:
+    """"RFI <number>", or neutral text when the RFI has no number (never its id)."""
+    number = _number(store, pid, rid)
+    return f"RFI {number}" if number else "RFI (no number)"
 
 
 def received_check(store, pid: str, *, live_client=None, sample: int = 300,
@@ -154,6 +162,7 @@ def received_check(store, pid: str, *, live_client=None, sample: int = 300,
         return [f"received definition does not compile: {'; '.join(compiled.messages)}"]
     user = ctx.connection_user_id
     lines: list[str] = []
+    failed: set[str] = set()
     if live_client is None:
         entries = store.received_backlog(pid, "", 2 ** 31 - 1)  # "" matches no stored hash
         stored = store.get_rfi_derived(pid, list(entries))
@@ -166,11 +175,18 @@ def received_check(store, pid: str, *, live_client=None, sample: int = 300,
         picked = random.Random(seed).sample(others, min(max(sample, 0), len(others)))
         pairs = {}
         for rid in sorted(scope) + picked:
-            full = live_client.rfi_activities(rid)
+            try:
+                full = live_client.rfi_activities(rid)
+            except Exception:  # noqa: BLE001 - one unreadable RFI is a difference, not a crash
+                failed.add(rid)
+                continue
             pairs[rid] = (activity.received_at(full, user), history.received_at(full, compiled))
-    for rid, (old, new) in sorted(pairs.items(), key=lambda kv: _number(store, pid, kv[0])):
-        if old != new:
-            lines.append(f"RFI {_number(store, pid, rid)}: legacy {old} but conditions {new}")
+    found = {rid: f"{_name(store, pid, rid)}: legacy {old} but conditions {new}"
+             for rid, (old, new) in pairs.items() if old != new}
+    found.update({rid: f"{_name(store, pid, rid)}: could not read activity history"
+                  for rid in failed})
+    for rid in sorted(found, key=lambda r: (_number(store, pid, r), r)):
+        lines.append(found[rid])
     return lines
 
 
@@ -232,7 +248,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"unknown project: {e}", file=sys.stderr)
         return 2
     except ValueError as e:
-        print(f"refused: {e}", file=sys.stderr)
+        msg = {"mode_not_legacy": "--replace only works while the project is in legacy mode "
+                                  "(switch it back with the mode command first)",
+               "views_exist": "views already exist; use --replace to rebuild them"
+               }.get(str(e), str(e))
+        print(f"refused: {msg}", file=sys.stderr)
         return 2
     finally:
         if pool is not None:
