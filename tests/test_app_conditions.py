@@ -11,6 +11,7 @@ from backend import conditions_legacy as L
 from backend.app_conditions import TRY_TARGETS
 from backend.conditions import project as cp
 from backend.store import MAX_PRIVATE_VIEWS
+from backend.views import LIVE_ROWS
 from tests import fixtures as fx
 from tests.fakes import InMemoryStore
 from tests.test_app import (ADMIN_AUTH, AUTH, BASE, OUTSIDER_AUTH, PM_AUTH, PRINCIPAL_AUTH, P,
@@ -810,3 +811,18 @@ def test_received_stored_normalized_and_unchanged_save_keeps_hash(cenv):
     assert current_hash() == before
     # scope is stored in full form as well (pinned in the settings test)
     assert "root" in cenv.store.get_project(P)["scope"]["rfi"]
+
+
+# ====================================================================== final review fixes
+
+def test_legacy_views_list_without_views_reads_no_rfis(env, monkeypatch):
+    calls = []
+    real = env.store.list_rfis
+    monkeypatch.setattr(env.store, "list_rfis", lambda *a, **kw: calls.append(a) or real(*a, **kw))
+    LIVE_ROWS.clear()  # a cold cache: a context would read every stored RFI
+    out = listed(env)
+    assert (out["mode"], out["views"]) == ("legacy", [])
+    assert calls == []
+    conditions(env, "legacy")  # views exist: their summaries need the context
+    assert listed(env)["views"] and calls
+

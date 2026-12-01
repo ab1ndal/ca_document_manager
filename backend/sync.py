@@ -69,6 +69,9 @@ MAX_IDS_IN_WARNING = 50
 TYPES_MAX_AGE = timedelta(hours=1)
 FULL_SYNC_REQUIRED = "full_sync_required"
 PLATFORM_PICK_CHANGED = "platform_project_changed"
+# received-by (v2) re-derivations per sync end: background syncs / the on-open refresh
+REDERIVE_LIMIT = 2000
+ON_OPEN_REDERIVE_LIMIT = 200
 # run_sync(expect_platform=NO_PICK_CHECK): no under-lock re-check. Tests only - every
 # production caller passes the platform project its client was built for (no default).
 NO_PICK_CHECK = object()
@@ -146,7 +149,7 @@ class _Run:
 
     def __init__(self, acc: AccLike, store: Store, project_id: str, kind: str, lock: SyncLock,
                  max_attempts: int, executor: ThreadPoolExecutor,
-                 now: Callable[[], datetime] = _utcnow):
+                 now: Callable[[], datetime] = _utcnow, rederive_limit: int = REDERIVE_LIMIT):
         self.acc = acc
         self.store = store
         self.pid = project_id
@@ -175,6 +178,8 @@ class _Run:
         self.scope_hint: dict = {}
         self.received = None  # (compiled received definition, its hash) or None
         self.ctx = None  # the run-start condition context (its catalog is reused at the end)
+        self.ctx_value_lists = False  # its catalog has the Discipline/Category value lists
+        self.rederive_limit = rederive_limit
 
     @property
     def scoped(self) -> bool:
@@ -185,11 +190,15 @@ class _Run:
         """Compile the project scope (materialised on every upsert, every mode), the reconcile
         search hint and the received-by definition, from one condition context. A scope that
         can't be used -> legacy rule + warning; a received definition that can't be used ->
-        no v2 dates from the crawl (the sync-end re-derivation logs it)."""
+        no v2 dates from the crawl (the sync-end re-derivation logs it). The value lists
+        (a read of every stored RFI) are built only when the scope or the definition uses
+        Discipline / Category."""
         try:
-            ctx = cproject.context(self.store, self.pid)
-            self.ctx = ctx
             project = self.store.get_project(self.pid)
+            conds = self._conditions(project)
+            self.ctx_value_lists = cproject.needs_value_lists(conds)
+            ctx = cproject.context(self.store, self.pid, only_for=conds)
+            self.ctx = ctx
             self.scope_mode = cproject.effective_mode(project)
             got = cproject.scope_predicate(self.store, self.pid, ctx)
             if isinstance(got, CompileError):
@@ -212,14 +221,23 @@ class _Run:
         except Exception:  # noqa: BLE001 - the sync-end re-derivation retries
             logger.exception("sync %s %s: received definition not loaded", self.pid, self.kind)
 
+    def _conditions(self, project) -> list:
+        """The scope and the received-by condition (what the sync compiles)."""
+        defn = cproject.received_definition(self.store, self.pid)
+        return [cproject.scope_condition(project),
+                defn.get("condition") if isinstance(defn, dict) else None]
+
     def end_context(self):
         """The sync-end context: tag sets, identity and people re-read; the run-start catalog
         (whose value lists cost a read of every stored RFI) kept when the catalog version did
-        not change during the run, else rebuilt."""
+        not change during the run and it has the value lists if they are needed now, else
+        rebuilt (value lists only when needed)."""
         start = self.ctx
-        if start is not None and load_catalog(self.store, self.pid).version ==                 start.catalog.version:
+        conds = self._conditions(self.store.get_project(self.pid))
+        if start is not None and load_catalog(self.store, self.pid).version ==                 start.catalog.version and (self.ctx_value_lists
+                                           or not cproject.needs_value_lists(conds)):
             return cproject.context(self.store, self.pid, catalog=start.catalog)
-        return cproject.context(self.store, self.pid)
+        return cproject.context(self.store, self.pid, only_for=conds)
 
     def refresh_scope(self) -> None:
         """Sync end (lock held): re-scope when the scope hash changed, then re-derive received
@@ -242,7 +260,8 @@ class _Run:
             self.warn("scope not refreshed")
         try:
             self.counts["received_rederived"] = int(
-                cproject.rederive_received(self.store, self.pid, ctx=ctx) or 0)
+                cproject.rederive_received(self.store, self.pid, self.rederive_limit,
+                                           ctx=ctx) or 0)
         except Fenced:
             raise
         except Exception as e:  # noqa: BLE001 - next sync retries
@@ -907,7 +926,9 @@ def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: Sy
     t0 = time.monotonic()
     store.start_sync(project_id, kind)
     executor = ThreadPoolExecutor(DETAIL_WORKERS, thread_name_prefix="acc-detail")
-    run = _Run(acc, store, project_id, kind, lock, max_attempts, executor, now)
+    # the on-open refresh (no lookups) re-derives fewer received dates: it is awaited by a page
+    run = _Run(acc, store, project_id, kind, lock, max_attempts, executor, now,
+               REDERIVE_LIMIT if lookups else ON_OPEN_REDERIVE_LIMIT)
     error: str | None = None
     verified = False
     try:
@@ -953,7 +974,8 @@ def run_sync(acc: AccLike, store: Store, project_id: str, mode: str, *,
     when no full sync has succeeded yet; the result's `mode` is the kind actually run. With
     `allow_full_fallback=False` it returns `"skipped"` with error `"full_sync_required"`
     instead (the on-open refresh never runs a full sync). `lookups=False` skips the people /
-    locations / attachment-folder / activity-log reads so the on-open refresh stays fast.
+    locations / attachment-folder / activity-log reads so the on-open refresh stays fast, and
+    re-derives at most `ON_OPEN_REDERIVE_LIMIT` received dates (else `REDERIVE_LIMIT`).
     `expect_platform` (the platform project id `acc` was built for): once the lock is held,
     a project no longer syncable or whose stored platform project differs returns `"skipped"`
     with error `"platform_project_changed"` and writes nothing. Required: `NO_PICK_CHECK`

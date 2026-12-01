@@ -14,16 +14,17 @@ import json
 import logging
 from datetime import datetime
 
+from backend.acc.fields import VALUE_LIST_KEYS
 from backend.catalog import load_catalog
 from backend.conditions.engine import compile
 from backend.conditions.fields import PT, RECEIVED_KEY, with_value_lists
 from backend.conditions.history import DEFAULT_RECEIVED, compile_received, received_at
 from backend.conditions.model import (CONDITION_VERSION, CompileError, ConditionContext,
-                                      referenced_tag_sets)
+                                      referenced_fields, referenced_tag_sets)
 from backend.conditions.tags import TagSet
 from backend.store import OPEN_STATUSES, ScopeFn, StoredRfi, check_conditions_mode
 
-__all__ = ["context", "effective_mode", "ensure_scope", "live_scope_rows", "load_tag_sets",
+__all__ = ["context", "effective_mode", "needs_value_lists", "ensure_scope", "live_scope_rows", "load_tag_sets",
            "received_definition", "received_hash", "rederive_received", "scope_condition", "scope_hash",
            "scope_predicate", "tag_sets_in_use"]
 
@@ -91,12 +92,27 @@ def _received_condition(defn) -> dict | None:
     return {"v": CONDITION_VERSION, "kind": KIND, "root": cond}
 
 
-def context(store, project_id: str, *, catalog=None, now: datetime | None = None
-            ) -> ConditionContext:
+def needs_value_lists(conds) -> bool:
+    """True when any of `conds` (conditions, full or bare root; others ignored) has a rule on
+    a value-list field (Discipline / Category), whose options are the stored values."""
+    for cond in conds:
+        if isinstance(cond, dict) and "root" not in cond:
+            cond = {"v": CONDITION_VERSION, "kind": KIND, "root": cond}
+        if isinstance(cond, dict) and referenced_fields(cond) & set(VALUE_LIST_KEYS):
+            return True
+    return False
+
+
+def context(store, project_id: str, *, catalog=None, now: datetime | None = None,
+            only_for=None) -> ConditionContext:
     """The project's condition context; one store read for each part. `catalog` defaults to the
-    project catalog with Discipline/Category as option lists of the stored values."""
+    project catalog with Discipline/Category as option lists of the stored values (a read of
+    every stored RFI). `only_for`: the conditions the context will compile; when none of them
+    uses a value-list field the bare catalog is used (same `version`, so hashes are equal)."""
     if catalog is None:
-        catalog = with_value_lists(load_catalog(store, project_id), store.list_rfis(project_id))
+        catalog = load_catalog(store, project_id)
+        if only_for is None or needs_value_lists(only_for):
+            catalog = with_value_lists(catalog, store.list_rfis(project_id))
     identity = store.get_acc_identity(project_id)
     return ConditionContext(
         catalog=catalog,
