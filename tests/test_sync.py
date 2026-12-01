@@ -21,6 +21,7 @@ CLOSED_RANGE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\.\.9999-12-31T
 
 def make_env(clock, rfis=()):
     store = InMemoryStore(now=clock)
+    store.create_project(PID, "Project", "acc", "a@nya.com")  # catalog rows need the project
     store.replace_connection(PID, "access", "refresh", 3600, fx.NYA_USER_ID, "NYA")
     acc = FakeAcc(rfis, types=fx.RFI_TYPES, now=clock)
     return store, acc
@@ -779,3 +780,122 @@ def test_lookups_off_skips_folder_and_activity_reads(clock):
     assert res["status"] in ("ok", "warning")
     names = {c[0] for c in acc.calls}
     assert not names & {"folder_contents", "rfi_activities", "location_nodes"}, names
+
+
+# ---------------------------------------------------------------- field discovery (Task 7)
+
+NEW_ATTR = "7c1d2e3f-0000-4a5e-9a59-6a0f3e1c0abc"
+NEW_OPT = "7c1d2e3f-1111-4a5e-9a59-6a0f3e1c0abc"
+
+
+def catalog_keys(store):
+    return {f["field_key"]: f for f in store.get_catalog(PID, "rfi")["fields"]}
+
+
+def test_sync_records_new_custom_field(clock):
+    rfi = fx.make_rfi()
+    store, acc = make_env(clock, [rfi])
+    first = sync_(acc, store, "full", clock)
+    assert first["status"] == "ok"
+
+    clock.advance(minutes=10)
+    acc.edit(rfi["id"], customAttributes=[
+        fx.increment_attr(2), {"id": NEW_ATTR, "name": "Area", "values": [NEW_OPT]}])
+    res = sync_(acc, store, "incremental", clock)
+    assert res["status"] == "ok" and res["mode"] == "incremental"
+    fields = catalog_keys(store)
+    assert fields[NEW_ATTR]["name_sync"] == "Area"
+    assert fields[NEW_ATTR]["value_kind"] == "options"
+    assert fields[NEW_ATTR]["first_seen_at"] == clock()  # recorded at the run's start
+    opts = {(o["field_key"], o["option_id"]) for o in store.get_catalog(PID, "rfi")["options"]}
+    assert (NEW_ATTR, NEW_OPT) in opts
+    assert res["counts"]["fields_changed"] >= 2
+
+
+def test_sync_discovery_failure_is_warning(clock, monkeypatch):
+    rfis = [fx.make_rfi(customAttributes=[fx.increment_attr(1)]) for _ in range(2)]
+    store, acc = make_env(clock, rfis)
+
+    def boom(*a, **kw):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(store, "record_discovered", boom)
+    t0 = clock()
+    res = sync_(acc, store, "full", clock)
+    assert res["status"] == "warning" and res["error"] is None
+    assert "field list not updated" in res["warnings"]
+    assert store.all_ids(PID) == {r["id"] for r in rfis}
+    assert store.get_sync_state(PID, "full")["watermark"] == t0
+    assert store.get_sync_state(PID, "incremental")["watermark"] == t0
+
+    clock.advance(minutes=10)
+    acc.edit(rfis[0]["id"], title="x")
+    res = sync_(acc, store, "incremental", clock)
+    assert res["status"] == "warning" and "field list not updated" in res["warnings"]
+    assert store.get_sync_state(PID, "incremental")["watermark"] == clock()
+
+
+def test_fenced_run_records_nothing(clock):
+    rfis = [fx.make_rfi(status="closed", customAttributes=[fx.increment_attr(1)])
+            for _ in range(250)]
+    store, acc = make_env(clock, rfis)
+    lock = InMemoryLock()
+
+    class LosesLock(WrappedAcc):
+        def search_rfis(self, body):
+            page = self.inner.search_rfis(body)
+            lock.lost = True
+            return page
+
+    res = sync_(LosesLock(acc), store, "full", clock, lock=lock)
+    assert res["status"] == "error" and res["error"] == "fenced"
+    assert store.get_catalog(PID, "rfi") == {"version": 0, "fields": [], "options": []}
+
+
+def test_fenced_after_lookups_records_nothing(clock, monkeypatch):
+    """The lock is lost after every batch passed: discovery is still not recorded."""
+    store, acc = make_env(clock, [fx.make_rfi(customAttributes=[fx.increment_attr(1)])])
+    lock = InMemoryLock()
+    real = sync._Run.lookups
+
+    def lookups_then_lose(self):
+        real(self)
+        lock.lost = True
+
+    monkeypatch.setattr(sync._Run, "lookups", lookups_then_lose)
+    res = sync_(acc, store, "full", clock, lock=lock)
+    assert res["status"] == "error" and res["error"] == "fenced"
+    assert store.get_catalog(PID, "rfi")["version"] == 0
+
+
+def test_full_sync_rescans_stored_rfis(clock):
+    """A closed RFI whose customAttributes this run does not return (the attributes pass
+    fails; closed rows get no detail) still refreshes its fields from the stored data."""
+    closed = fx.make_rfi(status="closed",
+                         customAttributes=[{"id": NEW_ATTR, "values": ["text value"]}])
+    store, acc = make_env(clock, [closed])
+    sync_(acc, store, "full", clock)
+    first_seen = catalog_keys(store)[NEW_ATTR]["last_seen_at"]
+
+    class NoAttributes(WrappedAcc):
+        def search_rfis(self, body):
+            if body.get("fields"):
+                raise AccError(500, "attributes unavailable")
+            return self.inner.search_rfis(body)
+
+    clock.advance(hours=1)
+    res = sync_(NoAttributes(acc), store, "full", clock)
+    assert res["status"] == "warning"
+    assert not any("field list" in w for w in res["warnings"])
+    assert catalog_keys(store)[NEW_ATTR]["last_seen_at"] == clock() > first_seen
+
+
+def test_on_open_refresh_records_discovery(clock):
+    rfi = fx.make_rfi()
+    store, acc = make_env(clock, [rfi])
+    sync_(acc, store, "full", clock)
+    clock.advance(minutes=10)
+    acc.edit(rfi["id"], customAttributes=[{"id": NEW_ATTR, "values": ["2026-01-02"]}])
+    res = sync_(acc, store, "incremental", clock, lookups=False, allow_full_fallback=False)
+    assert res["mode"] == "incremental"
+    assert catalog_keys(store)[NEW_ATTR]["value_kind"] == "date"

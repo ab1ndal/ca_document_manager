@@ -15,6 +15,8 @@ Every batch first heartbeats and checks fencing: the lock connection must be ali
 connection generation (`acc.credentials_version()`) unchanged. Credentials are never modified.
 The RFI type map is re-read at most hourly (config `"rfi_types_at"`), always when missing.
 The result's `changed` = rows whose stored data changed (search + detail upserts) + deletions.
+Custom fields/options seen (`backend.discovery`) are recorded once at the end of a run (a full
+sync rescans every stored RFI); a failure there is one warning `field list not updated`.
 
 CLI: `python -m backend.sync --project <id> --mode incremental|full [--every SECONDS]`.
 """
@@ -31,6 +33,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from backend.activity import activity_signature, harvest_people, received_at
+from backend.discovery import ITEM_KIND, Discovery, rescan
 from backend.history import comments_signature, has_no_comments, json_safe, trim_activity
 from backend.errors import AccAuthExpired, AccError
 from backend.lookups import (crawl_signature, item_names,
@@ -149,6 +152,7 @@ class _Run:
         # (has_detail, acc_updated_at) per open RFI as stored BEFORE this run upserted it
         self.pre: dict[str, tuple[bool, datetime | None]] = {}
         self.rows_seen: dict[str, dict] = {}  # search rows of this run (lookups step input)
+        self.discovery = Discovery()  # custom fields/options seen by this run (recorded once)
         self._comments_strikes = 0  # consecutive refused comment reads (breaker)
         self._comments_off = False
 
@@ -230,6 +234,7 @@ class _Run:
                 if snapshot:
                     self.snapshot_pre(results)
                 self.add("upserted", self.store.upsert_search_rows(self.pid, [strip_per_user(r) for r in results]))
+            self.discovery.add_all(results)
             for r in results:
                 rows[r["id"]] = r
             offset += len(page.get("results") or [])
@@ -287,6 +292,7 @@ class _Run:
                     logger.warning("sync %s: detail %s failed: %s", self.pid, rid, err)
                     failed.append(rid)
             if good:
+                self.discovery.add_all(good)
                 self.add("detail_changed", self.store.upsert_detail_rows(self.pid, [strip_per_user(d) for d in good]))
                 self.add("details", len(good))
             if gone:
@@ -322,6 +328,7 @@ class _Run:
                         and "customAttributes" in r]
                 seen += len(rows)
                 if rows:
+                    self.discovery.add_all(rows)
                     self.add("attributes_changed", self.store.upsert_search_rows(self.pid, rows))
                 total = (page.get("pagination") or {}).get("totalResults")
                 offset += len(raw)
@@ -440,6 +447,30 @@ class _Run:
         self.timed("details", t)
         self.rows_seen = seen
         return verified
+
+    # ------------------------------------------------------------ field discovery
+
+    def record_fields(self, seen_at: datetime) -> None:
+        """Record the custom fields/options this run saw, once, as seen at `seen_at` (the run's
+        start). A full sync rescans every stored RFI instead (its search rows carry no
+        customAttributes; stored details and the attributes pass do). Fenced first, so a fenced
+        run records nothing. Never fails the run: any error is one warning."""
+        t = time.monotonic()
+        self.guard()
+        try:
+            if self.kind == "full":
+                n = rescan(self.store, self.pid, seen_at)
+            else:
+                n = self.store.record_discovered(self.pid, ITEM_KIND, self.discovery.result(),
+                                                 seen_at)
+            self.counts["fields_changed"] = int(n or 0)
+        except Fenced:
+            raise
+        except Exception as e:  # noqa: BLE001 - the field list is best-effort
+            logger.warning("sync %s %s: field discovery not recorded: %s", self.pid, self.kind,
+                           (str(e) or type(e).__name__)[:200])
+            self.warn("field list not updated")
+        self.timed("fields", t)
 
     # ------------------------------------------------------------ lookups
 
@@ -752,6 +783,7 @@ def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: Sy
         verified = run.full() if kind == "full" else run.incremental(watermark)
         if lookups:  # off for the on-open refresh: names/folders/activities come from background syncs
             run.lookups()
+        run.record_fields(run_start)  # DB only and cheap: also on the on-open refresh
         run.guard()  # still the same connection before publishing a watermark
     except Fenced as e:
         logger.error("sync %s %s fenced: %s", project_id, kind, e)
