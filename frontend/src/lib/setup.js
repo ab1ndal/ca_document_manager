@@ -168,3 +168,21 @@ export function isTransientError(err) {
   if (!(err instanceof ApiError)) return true;
   return err.status === 0 || err.status === 429 || err.status >= 500;
 }
+
+/** "Coming later" placeholders on the setup page; the scope one until conditions mode has it. */
+const LATER_SCOPE = { title: "Scope & base filters", text: "Which RFIs belong to the project's log." };
+const LATER_HIGHLIGHT = { title: "Highlight rules", text: "Which RFIs get flagged for attention." };
+
+/**
+ * The setup page's condition settings (Scope / Received by NYA / Tags) are shown only for a
+ * project in conditions mode (`listing` = GET /views; not loaded, failed or any other mode ->
+ * hidden, so a legacy project's setup page is unchanged), to people who manage members.
+ */
+export function showConditionSettings(listing, canManageMembers) {
+  return !!canManageMembers && listing?.mode === "conditions";
+}
+
+/** The "Coming later" items: the scope placeholder stays until the scope section is shown. */
+export function setupLaterItems(conditionSettingsShown) {
+  return conditionSettingsShown ? [LATER_HIGHLIGHT] : [LATER_SCOPE, LATER_HIGHLIGHT];
+}

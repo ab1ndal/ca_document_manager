@@ -2,8 +2,11 @@
 // cached listing for first paint, the rows URL and the debounced Try-it runner. The view picker
 // replaces the Increment select only when the project's mode is "conditions".
 
-import { isAbortError, viewPath } from "./api.js";
+import { AuthError, ForbiddenError, NotFoundError, TimeoutError, isAbortError, viewPath, viewUrl } from "./api.js";
+import { conditionLines, emptyCondition, nodeGroup } from "./conditions.js";
+import { isOpaqueId } from "./fieldCatalog.js";
 import { can } from "./projects.js";
+import { describeSetupError } from "./setup.js";
 import { projectKey } from "./viewCache.js";
 
 const CACHE_KIND = "views";
@@ -67,6 +70,16 @@ export function viewRowsUrl(id, q, fields) {
   const qs = params.toString();
   return `${viewPath(id)}/rows${qs ? `?${qs}` : ""}`;
 }
+
+/**
+ * The rows URL of a load's args {view, q, fieldKeys, byId}: a saved view's rows by id, else
+ * today's increment by name. The mode travels with the args, never from the caller's state.
+ */
+export const rowsRequestUrl = ({ view, q, fieldKeys, byId }) =>
+  byId ? viewRowsUrl(view, q, fieldKeys) : viewUrl(view, q, fieldKeys);
+
+/** Whether two loads' args ask in the same mode (both by id, or both by name). */
+export const sameRequestMode = (a, b) => !!a && !!b && !!a.byId === !!b.byId;
 
 /**
  * Try it: `run(body, onResult)` posts `body` to /conditions/try `delayMs` after the last call,
@@ -134,4 +147,209 @@ export function tryItText(result, target) {
   }));
   out.errors = Array.isArray(result?.errors) ? result.errors : [];
   return out;
+}
+
+export const TRY_IT_FAILED = "Try it didn't work this time — keep editing or try again.";
+
+/**
+ * A failed Try-it request in words, as lines: the server's plain-language checks (`errors` /
+ * `messages` in the reply body) when it sent them, else the setup wording. Never an id or a
+ * code.
+ */
+export function tryItErrorText(err) {
+  const body = err?.body;
+  const list = [body?.errors, body?.messages].find((x) => Array.isArray(x) && x.length) ?? [];
+  const lines = list.filter((m) => typeof m === "string" && m.trim() && !isOpaqueId(m.trim()));
+  return lines.length ? lines : [describeSetupError(err, TRY_IT_FAILED)];
+}
+
+// ---------------------------------------------------------------------------------------------
+// Main page (conditions mode): which view is open, the Filters summary, Save and Save as.
+
+const SELECTED_KIND = "selectedView";
+const URL_PARAM = "view";
+const MAX_NAME = 120; // same rule as the server's check_catalog_name
+export const EMPTY_FILTER_TEXT = "All RFIs in scope";
+
+/**
+ * The view to open: the URL's `?view=` when the listing has it, else the one remembered for the
+ * project, else the first shared view, else the first of mine; null when there are none.
+ */
+export function selectedViewFromUrl(listing, search, remembered) {
+  const views = Array.isArray(listing?.views) ? listing.views : [];
+  const has = (id) => !!id && views.some((v) => v.id === id);
+  const fromUrl = new URLSearchParams(search || "").get(URL_PARAM);
+  if (has(fromUrl)) return fromUrl;
+  if (has(remembered)) return remembered;
+  const { shared, mine } = groupViews(views);
+  return shared[0]?.id ?? mine[0]?.id ?? null;
+}
+
+/** `search` with `?view=` set to `id` (removed for null), other parameters kept. */
+export function searchWithView(search, id) {
+  const params = new URLSearchParams(search || "");
+  if (id) params.set(URL_PARAM, id);
+  else params.delete(URL_PARAM);
+  const qs = params.toString();
+  return qs ? `?${qs}` : "";
+}
+
+export function readRememberedView(projectId) {
+  try {
+    return localStorage.getItem(projectKey(projectId, SELECTED_KIND)) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function rememberView(projectId, id) {
+  try {
+    localStorage.setItem(projectKey(projectId, SELECTED_KIND), id);
+  } catch {
+    /* storage blocked: the URL still carries the view */
+  }
+}
+
+/**
+ * The field keys a view's rows are asked with: its enabled columns in `order`. Columns are the
+ * increment tab's {key, label, enabled, order, type} shape (the Views tab writes the same).
+ */
+export function columnKeys(columns) {
+  return (Array.isArray(columns) ? columns : [])
+    .filter((c) => c && typeof c.key === "string" && c.enabled)
+    .slice()
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+    .map((c) => c.key);
+}
+
+/** The View picker's groups, non-empty only: [{label: "Shared" | "My views", views}]. */
+export function pickerGroups(listing) {
+  const { shared, mine } = groupViews(listing?.views);
+  return [
+    { label: "Shared", views: shared },
+    { label: "My views", views: mine },
+  ].filter((g) => g.views.length);
+}
+
+const sameFilter = (a, b) => JSON.stringify(a ?? emptyCondition()) === JSON.stringify(b ?? emptyCondition());
+
+/** Whether an edited filter differs from the view's saved one (no edit = not dirty). */
+export const isDraftDirty = (view, draft) => !!draft && !sameFilter(view?.filter, draft);
+
+/**
+ * The Filters summary: {lines: [{depth, text, group?}], search, dirty}. Saved filters read the
+ * server's `filterSummary`; an edited filter reads by name through the schema (a root "All of"
+ * is implied, so its rules read at the top level). `search` is the saved search in words.
+ */
+export function viewSummary(view, { draft = null, schema = null } = {}) {
+  const dirty = isDraftDirty(view, draft);
+  let lines;
+  if (dirty) {
+    lines = conditionLines(draft, schema, EMPTY_FILTER_TEXT);
+    if (lines[0]?.group && nodeGroup(draft?.root)?.op === "all" && !draft.root.label) {
+      lines = lines.slice(1).map((l) => ({ ...l, depth: l.depth - 1 }));
+    }
+  } else {
+    const saved = typeof view?.filterSummary === "string" ? view.filterSummary.trim() : "";
+    lines = [{ depth: 0, text: saved || EMPTY_FILTER_TEXT }];
+  }
+  const query = typeof view?.query === "string" ? view.query.trim() : "";
+  return { lines, search: query ? `Saved search: ${query}` : null, dirty };
+}
+
+const foldName = (s) => String(s ?? "").split(/\s+/).filter(Boolean).join(" ").toLowerCase();
+
+/** Names a new view must not repeat: shared views, or my own private ones. */
+const namesIn = (views, visibility) =>
+  new Set(
+    (Array.isArray(views) ? views : [])
+      .filter((v) => (visibility === "shared" ? v.visibility === "shared" : v.visibility === "private" && v.mine))
+      .map((v) => foldName(v.name))
+  );
+
+/** Save as's suggested name: "{name} copy" (then "copy 2", …), free among every listed view. */
+export function defaultSaveAsName(view, views) {
+  const base = typeof view?.name === "string" ? view.name.trim() : "";
+  if (!base) return "New view";
+  const taken = new Set((Array.isArray(views) ? views : []).map((v) => foldName(v.name)));
+  for (let n = 1; ; n += 1) {
+    const suffix = n === 1 ? " copy" : ` copy ${n}`;
+    const name = `${base.slice(0, MAX_NAME - suffix.length).trim()}${suffix}`;
+    if (!taken.has(foldName(name))) return name;
+  }
+}
+
+/** What is wrong with a Save as name (null = nothing): length, then the duplicate rule. */
+export function saveAsNameError(name, visibility, views) {
+  const trimmed = String(name ?? "").trim();
+  if (!trimmed) return "Give the view a name.";
+  if (trimmed.length > MAX_NAME) return `Keep the name to ${MAX_NAME} characters or fewer.`;
+  if (namesIn(views, visibility).has(foldName(trimmed))) {
+    return visibility === "shared" ? "A shared view already has this name." : "You already have a view with this name.";
+  }
+  return null;
+}
+
+/** PUT /views/{id} body for Save: the edited filter at the version it was edited from. */
+export const saveViewBody = (view, draft) => ({ version: view.version, filter: draft });
+
+/** POST /views body for Save as: the filter (or its edit), saved search and columns of `view`. */
+export function saveAsBody(view, draft, { name, visibility }) {
+  const body = {
+    name: String(name ?? "").trim(),
+    visibility,
+    filter: draft ?? view?.filter ?? emptyCondition(),
+    query: typeof view?.query === "string" ? view.query : "",
+    columns: Array.isArray(view?.columns) ? view.columns : [],
+  };
+  if (view?.id) body.fromViewId = view.id;
+  return body;
+}
+
+/** The listing with `view` replacing the one with its id, or added at the end. */
+export function withView(listing, view) {
+  if (!listing || !isView(view)) return listing ?? null;
+  const i = listing.views.findIndex((v) => v.id === view.id);
+  const views = i === -1 ? [...listing.views, view] : listing.views.map((v, j) => (j === i ? view : v));
+  return { ...listing, views };
+}
+
+export const STALE_VIEW_TEXT =
+  "Someone else changed this view since you opened it. Your edits are kept — check them and save again.";
+export const SAVE_VIEW_FAILED = "Couldn't save the view — please try again.";
+const SAVE_CODES = {
+  duplicate_name: "A view with this name already exists — pick another name.",
+  too_many_private_views: "You already have 50 views of your own — delete one to save another.",
+  stale_view: STALE_VIEW_TEXT,
+};
+
+/** A failed Save / Save as in words, as lines; the server's checks when it sent them. */
+export function saveViewErrorText(err) {
+  const code = err?.body?.error;
+  if (code && SAVE_CODES[code]) return [SAVE_CODES[code]];
+  if (code === "invalid_condition") {
+    const msgs = Array.isArray(err.body.messages) ? err.body.messages : [];
+    const lines = msgs.filter((m) => typeof m === "string" && m.trim() && !isOpaqueId(m.trim()));
+    return lines.length ? lines : ["These filters can't be saved — check them and try again."];
+  }
+  if (err?.status === 404) return ["This view is no longer available."];
+  return [describeSetupError(err, SAVE_VIEW_FAILED)];
+}
+
+/** The table's empty text for a view. */
+export function viewEmptyMessage({ hasReview, reviewCount = 0, q = "" }) {
+  if (hasReview) return reviewCount ? "No RFIs included yet. Check Needs review below." : "No RFIs in this view yet.";
+  return q ? "No RFIs match this search. Try fewer words, or OR between alternatives." : "No RFIs match this view's filters.";
+}
+
+/** A failed rows load in words, by the view's name (never its id). */
+export function viewLoadError(err, name) {
+  if (!err) return "";
+  if (err instanceof TimeoutError) return `${name || "This view"} is taking too long to load.`;
+  if (err instanceof AuthError) return "Your sign-in has expired — please sign in again.";
+  if (err instanceof ForbiddenError) return "You don't have access to this project — ask an Admin or your PM.";
+  if (err instanceof NotFoundError) return "This view is no longer available.";
+  if (err.status === 0) return "Can't reach the server.";
+  if (err.status === 503) return "The database is unavailable right now.";
+  return name ? `Couldn't load ${name}.` : "Couldn't load this view.";
 }

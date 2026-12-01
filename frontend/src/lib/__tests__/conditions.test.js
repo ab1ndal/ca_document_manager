@@ -13,6 +13,30 @@ import {
   operatorsFor,
   clientErrors,
   leafText,
+  opInput,
+  canAddGroup,
+  pathKey,
+  errorsByPath,
+  GROUP_CHOICES,
+  opChoices,
+  daysSuffix,
+  TAG_MATCH_CHOICES,
+  tagSetChoices,
+  fieldChoices,
+  changeField,
+  changeOp,
+  changeTagSet,
+  changeMatch,
+  valueKey,
+  valueChoices,
+  chosenValues,
+  toggleValue,
+  dropUnknownValues,
+  addPhrase,
+  daysPatch,
+  datePatch,
+  filterChoices,
+  conditionLines,
 } from "../conditions.js";
 
 const UUID_RE = new RegExp(UUID_SOURCE, "i");
@@ -257,5 +281,151 @@ describe("leafText", () => {
       "Status is any of 1 value is no longer known",
     ]);
     texts.forEach((t) => expect(t).not.toMatch(UUID_RE));
+  });
+});
+
+describe("editor helpers", () => {
+  const noIds = (x) => expect(JSON.stringify(x.map((c) => c.name ?? c.label))).not.toMatch(UUID_RE);
+
+  it("maps operators to the value control they need", () => {
+    expect(["in", "contains", "within_last_days", "more_than", "after", "has_tag", "is_empty", "overdue", null].map(opInput)).toEqual([
+      "list", "phrases", "days", "days", "date", "tag", "none", "none", "none",
+    ]);
+  });
+
+  it("allows groups down to depth 4 only", () => {
+    expect(canAddGroup([])).toBe(true);
+    expect(canAddGroup([0, 1])).toBe(true);
+    expect(canAddGroup([0, 1, 2])).toBe(false);
+  });
+
+  it("groups client errors by path", () => {
+    const by = errorsByPath([{ path: [], message: "a" }, { path: [0, 1], message: "b" }, { path: [0, 1], message: "c" }]);
+    expect(by).toEqual({ "": ["a"], "0.1": ["b", "c"] });
+    expect(pathKey([2, 0])).toBe("2.0");
+  });
+
+  it("words group, operator and tag-match choices", () => {
+    expect(GROUP_CHOICES.map((c) => c.label)).toEqual(["All of", "Any of", "None of"]);
+    expect(opChoices(INC_FIELD, SCHEMA)).toEqual([
+      { op: "in", label: "is any of" },
+      { op: "has_value", label: "has any value" },
+      { op: "is_empty", label: "is empty" },
+      { op: "has_tag", label: "has a tag" },
+    ]);
+    expect(opChoices("dueDate", SCHEMA).map((c) => c.label).slice(0, 4)).toEqual([
+      "is overdue", "is within the next", "was within the last", "is more than",
+    ]);
+    expect(["within_next_days", "more_than_days_ago", "at_most", "in"].map(daysSuffix)).toEqual(["days", "days ago", "days", ""]);
+    expect(TAG_MATCH_CHOICES.map((c) => c.match)).toEqual(["clean", "any", "other", "none"]);
+    expect(tagSetChoices({ tagSets: [{ id: "inc", name: "INC" }, { id: "x", name: OPT3 }] })).toEqual([
+      { id: "inc", name: "INC" },
+      { id: "x", name: "Unnamed tag set" },
+    ]);
+  });
+
+  it("offers named, visible fields with operators; keeps an unavailable current field by name", () => {
+    const schema = {
+      ...SCHEMA,
+      fields: [...SCHEMA.fields, { key: "secret", name: "Secret", hidden: true, operators: ["in"] }, { key: "blob", name: "Blob", operators: [] }],
+    };
+    const keys = fieldChoices(schema).map((f) => f.key);
+    expect(keys).toEqual(["status", INC_FIELD, "assignedTo", "dueDate", "daysOpen", "title"]);
+    const withCurrent = fieldChoices(schema, HIDDEN_FIELD);
+    expect(withCurrent[0]).toEqual({ key: HIDDEN_FIELD, name: "Unnamed field", unavailable: true });
+    noIds(withCurrent);
+  });
+
+  it("resets the rule when the field changes and picks its first operator", () => {
+    const l = leaf("status", "in", { values: ["open"], label: "x" });
+    expect(changeField(l, "status", SCHEMA)).toEqual({});
+    const patch = changeField(l, "dueDate", SCHEMA);
+    expect(patch).toMatchObject({ field: "dueDate", op: "overdue" });
+    expect(patch.values).toBeUndefined();
+    expect(patch.label).toBeUndefined();
+    expect(changeField(l, "title", SCHEMA)).toMatchObject({ field: "title", op: "contains", values: [] });
+  });
+
+  it("keeps values while the value kind stays, fills tag defaults", () => {
+    const l = leaf("dueDate", "within_next_days", { value: 7 });
+    expect(changeOp(l, "within_last_days", SCHEMA)).toEqual({ op: "within_last_days", label: undefined });
+    expect(changeOp(l, "before", SCHEMA)).toMatchObject({ op: "before", value: undefined });
+    expect(changeOp(leaf("title", "contains", { values: ["a"] }), "has_tag", SCHEMA)).toMatchObject({
+      op: "has_tag", values: [], tag: "inc", match: "clean",
+    });
+    expect(changeTagSet({ tag: "inc", values: [3] }, "other")).toEqual({ tag: "other", values: [], label: undefined });
+    expect(changeMatch({ values: [3] }, "none")).toEqual({ match: "none", values: [], label: undefined });
+    expect(changeMatch({ values: [3] }, "any")).toEqual({ match: "any", label: undefined });
+  });
+
+  it("offers values by name: statuses by group, connection first, named options, tag values", () => {
+    const status = valueChoices(leaf("status", "in"), SCHEMA);
+    expect(status.map((c) => [c.name, c.group])).toEqual([["Open", "Open"], ["Open (Rev. 1)", "Open"], ["Closed", "Closed"]]);
+    const people = valueChoices(leaf("assignedTo", "in"), SCHEMA);
+    expect(people.map((c) => c.name)).toEqual(["The connected ACC account", "Pat Lee"]);
+    expect(people[0].value).toEqual({ ref: "connection" });
+    const options = valueChoices(leaf(INC_FIELD, "in"), {
+      ...SCHEMA,
+      fields: SCHEMA.fields.map((f) => (f.key === INC_FIELD ? { ...f, options: [...f.options, { id: "h", name: "Hidden one", hidden: true }] } : f)),
+    });
+    expect(options.map((c) => c.name)).toEqual(["INC 3"]);
+    expect(valueChoices(leaf("title", "has_tag", { tag: "inc" }), SCHEMA).map((c) => c.name)).toEqual([
+      "INC 1", "INC 2", "INC 3", "INC 4", "INC 5", "INC 6",
+    ]);
+    expect(valueChoices(leaf(HIDDEN_FIELD, "in"), SCHEMA)).toEqual([]);
+    [status, people, options].forEach(noIds);
+  });
+
+  it("shows chosen values by name and counts unknown ones", () => {
+    const out = chosenValues(leaf(INC_FIELD, "in", { values: [OPT3, OPT_UNNAMED, OPT_GONE] }), SCHEMA);
+    expect(out.chips.map((c) => c.name)).toEqual(["INC 3", "Unnamed option"]);
+    expect(out.unknown).toEqual({ count: 1, text: "1 value is no longer known" });
+    noIds(out.chips);
+    expect(chosenValues(leaf("title", "contains", { values: ["roof"] }), SCHEMA).chips[0].name).toBe("“roof”");
+    expect(chosenValues(leaf("title", "has_tag", { tag: "inc", values: [3] }), SCHEMA).chips[0].name).toBe("INC 3");
+    expect(chosenValues(leaf("assignedTo", "in", { values: [{ person: "gone" }, { person: "zz" }] }), SCHEMA).unknown.text).toBe(
+      "2 values are no longer known"
+    );
+  });
+
+  it("toggles values by key and drops unknown ones", () => {
+    const l = leaf("assignedTo", "in", { values: [{ person: PERSON }] });
+    expect(toggleValue(l, { person: PERSON }).values).toEqual([]);
+    expect(toggleValue(l, { ref: "connection" }).values).toEqual([{ person: PERSON }, { ref: "connection" }]);
+    expect(valueKey(3)).not.toBe(valueKey("3"));
+    expect(dropUnknownValues(leaf(INC_FIELD, "in", { values: [OPT3, OPT_GONE] }), SCHEMA).values).toEqual([OPT3]);
+  });
+
+  it("adds phrases, parses days and dates", () => {
+    const l = leaf("title", "contains", { values: ["Roof"] });
+    expect(addPhrase(l, "  slab   edge ")).toEqual({ values: ["Roof", "slab edge"], label: undefined });
+    expect(addPhrase(l, "roof")).toBeNull();
+    expect(addPhrase(l, "   ")).toBeNull();
+    expect(daysPatch("14")).toEqual({ value: 14, label: undefined });
+    expect(daysPatch("")).toEqual({ value: undefined, label: undefined });
+    expect(daysPatch("1.5").value).toBe("1.5");
+    expect(clientErrors(cond({ all: [leaf("dueDate", "within_next_days", daysPatch("1.5"))] }), SCHEMA)[0].message).toBe(
+      "Due date: 'within next days' needs a number of days"
+    );
+    expect(datePatch("2026-12-01")).toEqual({ value: "2026-12-01", label: undefined });
+    expect(datePatch("")).toEqual({ value: undefined, label: undefined });
+  });
+
+  it("searches choices by every typed word, incl. the group", () => {
+    const status = valueChoices(leaf("status", "in"), SCHEMA);
+    expect(filterChoices(status, "rev").map((c) => c.name)).toEqual(["Open (Rev. 1)"]);
+    expect(filterChoices(status, "closed").map((c) => c.name)).toEqual(["Closed"]);
+    expect(filterChoices(status, "  ")).toBe(status);
+  });
+
+  it("reads a condition as nested lines", () => {
+    expect(conditionLines(emptyCondition(), SCHEMA)).toEqual([{ depth: 0, text: "All RFIs in scope" }]);
+    const c = cond({ all: [leaf("status", "in", { values: ["open"] }), { any: [leaf("dueDate", "overdue")], label: "Late" }] });
+    expect(conditionLines(c, SCHEMA)).toEqual([
+      { depth: 0, text: "All of", group: true },
+      { depth: 1, text: "Status is any of Open" },
+      { depth: 1, text: "Any of (Late)", group: true },
+      { depth: 2, text: "Due date is overdue" },
+    ]);
   });
 });

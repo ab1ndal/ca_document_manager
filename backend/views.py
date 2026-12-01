@@ -2,11 +2,22 @@
 
 Rows are classified at read time; shared Accept/Reject decisions are applied first
 ("decision-first bucketing"), then the query filter, newState, field picking and sorting.
+
+`legacy` mode (the project's `conditions_mode`, read per request) is today's INC 1-6 code,
+unchanged. `conditions` mode serves saved views: scope rows -> base filter (decision-first on
+the view's decisions) -> view filter -> saved query -> `q`; the old by-name routes alias to the
+shared view of that id or name. `shadow` serves legacy and, sampled, compares it with the
+same-named view's conditions result (counted per project, never raising).
 """
 from __future__ import annotations
 
 import logging
+import random
+import re
+import threading
 import time
+from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
@@ -16,6 +27,12 @@ from backend.attachments import file_refs
 from backend.activity import received_fallback
 from backend.catalog import Catalog, load_catalog
 from backend.catalog_legacy import LEGACY_VERSION
+from backend.conditions import project as cproject
+from backend.conditions.engine import Compiled, CompiledBase, compile_base
+from backend.conditions.engine import compile as compile_condition
+from backend.conditions.fields import PT, with_value_lists
+from backend.conditions.history import received_value
+from backend.conditions.model import CompileError, ConditionContext
 from backend.classify import classify, collect_evidence, evidence_signature, parse_view_increment
 from backend.errors import Conflict, NotFound
 from backend.history import activity_timeline, comment_list
@@ -30,7 +47,8 @@ from backend.fields import (
     strip_increment_terms,
 )
 from backend.rfi_columns import extract_columns, parse_ts
-from backend.store import STALE_INCREMENTAL_SECONDS, Decision, StoredRfi, is_candidate
+from backend.store import (STALE_INCREMENTAL_SECONDS, Decision, StoredRfi,
+                           ViewDecision, fold_name, is_candidate)
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +57,16 @@ BUCKETS = ("items", "review", "rejected")
 WARN_DISCONNECTED = "ACC disconnected — ask an admin"
 WARN_NO_TYPES = "RFI types not synced yet"
 WARN_STALE = "Sync is stale — data may be out of date"
+WARN_FILTER_SKIPPED = "This view's filter could not be applied — showing all RFIs in scope"
+WARN_BASE_SKIPPED = "This view's review rules could not be applied — showing all RFIs in scope"
+WARN_SCOPE_UPDATING = "RFI list is being updated for a new scope"
+WARN_SCOPE_BROKEN = "The project scope could not be applied — showing the last saved list"
+
+SHADOW_RATE = 0.2       # share of legacy view requests compared in `shadow` mode
+SHADOW_MAX_LINES = 20   # differences kept in the shadow record's `last.lines`
+_BUCKET_WORDS = {"items": "included", "review": "to review", "rejected": "rejected",
+                 None: "not listed"}
+_INC_VIEW_ID = re.compile(r"^inc-([1-6])$")
 
 
 NEW_WINDOW = timedelta(hours=24)
@@ -48,14 +76,111 @@ RECEIVED_FIELD = "receivedByNyaAt"
 INC3_LOG_FIELD = "inc3Log"
 
 
+class LiveRowsCache:
+    """Every live RFI's data per (store, project) at one data version, for the most recently
+    used `max_projects` projects process-wide (LRU; the full list of a big project is large,
+    so only a couple are kept). A miss loads once per project: concurrent misses wait for the
+    one load (per-project lock). Callers never mutate the rows."""
+
+    def __init__(self, max_projects: int = 2):
+        self.max_projects = max_projects
+        self._mu = threading.Lock()
+        self._items: OrderedDict[tuple, tuple[str, list[dict]]] = OrderedDict()
+        self._loading: dict[tuple, threading.Lock] = {}
+        # keyed by the store's id: the store is kept alive while its rows are cached, so the
+        # id is never reused by another store meanwhile
+        self._stores: dict[tuple, Any] = {}
+
+    def _hit(self, key: tuple, version: str) -> list[dict] | None:
+        got = self._items.get(key)
+        if got is None or got[0] != version:
+            return None
+        self._items.move_to_end(key)
+        return got[1]
+
+    def get(self, store, project_id: str, version: str,
+            load: Callable[[], list[dict]]) -> list[dict]:
+        key = (id(store), project_id)
+        with self._mu:
+            rows = self._hit(key, version)
+            if rows is not None:
+                return rows
+            lock = self._loading.setdefault(key, threading.Lock())
+        with lock:
+            with self._mu:
+                rows = self._hit(key, version)
+                if rows is not None:
+                    return rows
+            try:
+                rows = load()
+            except BaseException:
+                with self._mu:  # no rows: the next request loads again
+                    if self._loading.get(key) is lock:
+                        del self._loading[key]
+                raise
+            with self._mu:
+                self._items[key] = (version, rows)
+                self._stores[key] = store
+                self._items.move_to_end(key)
+                while len(self._items) > self.max_projects:
+                    old, _ = self._items.popitem(last=False)
+                    self._stores.pop(old, None)
+                    held = self._loading.get(old)
+                    if held is not None and not held.locked():
+                        # a lock still held is a load in progress: kept, so a request for
+                        # that project waits for it instead of starting a second load
+                        del self._loading[old]
+            return rows
+
+    def clear(self) -> None:
+        with self._mu:
+            self._items.clear()
+            self._stores.clear()
+            self._loading.clear()
+
+
+LIVE_ROWS_MAX_PROJECTS = 2
+LIVE_ROWS = LiveRowsCache(LIVE_ROWS_MAX_PROJECTS)  # process-wide, shared by every ViewService
+
+
+@dataclass
+class _ViewPlan:
+    """One saved view compiled for a request. A part that can't be used is None (skipped with
+    a warning, never a 500 or a blank view)."""
+    view: dict
+    base: CompiledBase | None
+    filter: Compiled | None
+
+
+def _default_sample() -> bool:
+    return random.random() < SHADOW_RATE
+
+
+def _owner_key(user) -> str:
+    """A private view's owner: the lower-cased email (`views.owner_key`)."""
+    return str(getattr(user, "upn", "") or "").strip().lower()
+
+
 class ViewService:
     def __init__(self, store, project_id: str, now: Callable[[], datetime] | None = None, *,
-                 catalog_source: str | None = None):
+                 catalog_source: str | None = None, conditions_mode: str | None = None,
+                 shadow_sample: Callable[[], bool] | None = None):
         self.store = store
         self.project_id = project_id
         self.now = now or getattr(store, "now", None) or (lambda: datetime.now(timezone.utc))
         # None = `FIELD_CATALOG_SOURCE`, read per request (switching needs no rebuild)
         self.catalog_source = catalog_source
+        # None = the project's `conditions_mode`, read per request; else an in-process override
+        self.conditions_mode = conditions_mode
+        self.shadow_sample = shadow_sample or _default_sample
+        # (data version, project catalog, catalog with value lists): the conditions catalog
+        # needs every stored RFI, so it is rebuilt only when a sync ran or the catalog changed
+        self._conditions_catalog: tuple | None = None
+
+    def effective_mode(self) -> str:
+        """`legacy` | `shadow` | `conditions`: the override, else the project's column."""
+        return cproject.effective_mode(self.store.get_project(self.project_id) or {},
+                                       self.conditions_mode)
 
     # ------------------------------------------------------------------ helpers
 
@@ -147,19 +272,30 @@ class ViewService:
         meta["matchedBy"] = cls.matched_by if cls else ""
         meta["reason"] = cls.reason if cls else ""
         d = decisions.get(data.get("id"))
-        if d is not None:
-            meta["decisionVersion"] = d.version  # tombstones too: the next expectedVersion
-        if d is not None and d.decision is not None:
-            meta["decision"] = d.decision
-            if d.signature == sig and cls is not None:
-                return ("items" if d.decision == "accepted" else "rejected"), meta
-            meta["decisionStale"] = True
-            suffix = "signals removed" if cls is None else "signals changed"
-            meta["reason"] = f"{meta['reason']}; {suffix}" if meta["reason"] else suffix
-            return "review", meta
+        decided = self._decision_first(meta, d, d is not None and d.signature == sig,
+                                       cls is not None)
+        if decided is not None:
+            return decided, meta
         if cls is None:
             return None, meta
         return ("items" if cls.tier == "high" else "review"), meta
+
+    @staticmethod
+    def _decision_first(meta: dict, d: Decision | ViewDecision | None, fresh: bool,
+                        matched: bool) -> str | None:
+        """Apply a stored decision to `meta`: the bucket it decides (a fresh decision on a
+        matching RFI -> items / rejected; else stale -> review), None when there is none."""
+        if d is not None:
+            meta["decisionVersion"] = d.version  # tombstones too: the next expectedVersion
+        if d is None or d.decision is None:
+            return None
+        meta["decision"] = d.decision
+        if fresh and matched:
+            return "items" if d.decision == "accepted" else "rejected"
+        meta["decisionStale"] = True
+        suffix = "signals removed" if not matched else "signals changed"
+        meta["reason"] = f"{meta['reason']}; {suffix}" if meta["reason"] else suffix
+        return "review"
 
     def _row(self, rfi: StoredRfi, meta: dict, new_state: str | None, fields, ctx: dict,
              derived: dict[str, dict] | None = None) -> dict:
@@ -169,7 +305,7 @@ class ViewService:
         row["flags"] = flag_rules.row_flags(rfi.data, ctx["flags"])
         if derived is not None:
             extra = derived.get(rfi.data.get("id")) or {}
-            received = received_fallback(rfi.data, extra.get("receivedAt"))
+            received = self._received(rfi.data, extra, ctx.get("received"))
             if self._wants(fields, RECEIVED_FIELD):
                 row[RECEIVED_FIELD] = received.isoformat() if received else None
             if self._wants(fields, INC3_LOG_FIELD, star=False):
@@ -186,6 +322,19 @@ class ViewService:
         return pick_fields(row, fields)
 
     @staticmethod
+    def _received(data: dict, extra: dict, spec: tuple[dict, str] | None) -> datetime | None:
+        """"Received by NYA": with `spec` (conditions mode: the definition and its hash) the v2
+        value when it was derived with the current definition, else (or when that gives
+        nothing) the legacy value -- the old value shows until re-derived, never a blank."""
+        if spec is not None and extra.get("receivedDefHash") == spec[1]:
+            got = received_value(data, extra.get("receivedAtV2"), spec[0])
+            if got is not None:
+                return got
+        return received_fallback(data, extra.get("receivedAt"))
+
+    shown_received = _received  # public: the "Received by NYA" a view shows (Try it)
+
+    @staticmethod
     def _parse_fields(fields):
         if fields is None or fields == "*":
             return fields
@@ -196,16 +345,29 @@ class ViewService:
     # ------------------------------------------------------------------ views
 
     def get_view(self, view, user, q: str = "", fields=None) -> dict:
+        """The by-name view route. `conditions` mode: the shared view whose id or name is
+        `view` (an INC-named view drops `q`'s terms for its own increment, as today);
+        otherwise today's INC 1-6 view, compared (sampled) with the conditions result in
+        `shadow` mode."""
         t0 = time.perf_counter()
+        mode = self.effective_mode()
+        if mode == "conditions":
+            saved = self._alias(view)
+            terms = parse_query(q)
+            n = parse_view_increment(saved["name"])
+            if n is not None:
+                terms = strip_increment_terms(terms, n)
+            return self._view_rows(saved, user, terms, fields, t0=t0)
         name, n = self._resolve(view)
+        result = self._legacy_view(name, n, user, q, fields, t0)
+        if mode == "shadow" and self._sampled():
+            self._shadow(name, n, result, user, q)
+        return result
+
+    def _legacy_view(self, name: str, n: int, user, q: str, fields, t0: float) -> dict:
         fields = self._parse_fields(fields)
         ctx = self._context()
-        warnings: list[str] = []
-        identity = ctx["identity"]
-        if not identity or not identity.get("connected"):
-            warnings.append(WARN_DISCONNECTED)
-        if not ctx["types"]:
-            warnings.append(WARN_NO_TYPES)
+        warnings = self._base_warnings(ctx)
 
         rfis = (self.store.open_candidates(self.project_id, ctx["user_id"])
                 if ctx["user_id"] else [])
@@ -232,18 +394,7 @@ class ViewService:
         for rows in out.values():
             rows.sort(key=lambda r: str(r.get("customIdentifier") or ""), reverse=True)
 
-        sync = self.store.sync_health(self.project_id)
-        # Users are warned only when the changes-only sync is behind (that is what they see);
-        # an overdue full sync stays visible to monitoring via sync.stale.
-        inc_ok = parse_ts(sync.get("lastIncrementalSuccessAt"))
-        if inc_ok is None or self.now() - inc_ok > timedelta(seconds=STALE_INCREMENTAL_SECONDS):
-            warnings.append(WARN_STALE)
-        if pending:
-            warnings.append(f"details pending for {pending} RFIs")
-        if getattr(user, "is_admin", False) and any(not f.active for f in ctx["flags"]):
-            # only an admin can fix this (import an ACC export), so only admins see it
-            warnings.append(flag_rules.WARN_FLAGS_INACTIVE)
-
+        sync = self._sync_warnings(warnings, user, ctx, pending)
         duration_ms = (time.perf_counter() - t0) * 1000.0
         log.info("view %s: %d candidates, %.1f ms", name, len(rfis), duration_ms)
         return {
@@ -258,6 +409,334 @@ class ViewService:
             "flagDefs": [f.definition() for f in ctx["flags"]],
             "durationMs": duration_ms,  # for Server-Timing; not part of the view contract
         }
+
+    @staticmethod
+    def _base_warnings(ctx: dict) -> list[str]:
+        warnings: list[str] = []
+        identity = ctx["identity"]
+        if not identity or not identity.get("connected"):
+            warnings.append(WARN_DISCONNECTED)
+        if not ctx["types"]:
+            warnings.append(WARN_NO_TYPES)
+        return warnings
+
+    def _sync_warnings(self, warnings: list[str], user, ctx: dict, pending: int) -> dict:
+        """Append the sync / pending / flag warnings; returns `sync_health`."""
+        sync = self.store.sync_health(self.project_id)
+        # Users are warned only when the changes-only sync is behind (that is what they see);
+        # an overdue full sync stays visible to monitoring via sync.stale.
+        inc_ok = parse_ts(sync.get("lastIncrementalSuccessAt"))
+        if inc_ok is None or self.now() - inc_ok > timedelta(seconds=STALE_INCREMENTAL_SECONDS):
+            warnings.append(WARN_STALE)
+        if pending:
+            warnings.append(f"details pending for {pending} RFIs")
+        if getattr(user, "is_admin", False) and any(not f.active for f in ctx["flags"]):
+            # only an admin can fix this (import an ACC export), so only admins see it
+            warnings.append(flag_rules.WARN_FLAGS_INACTIVE)
+        return sync
+
+    # ------------------------------------------------------------------ saved views
+
+    def _conditions_context(self, catalog: Catalog | None = None) -> ConditionContext:
+        """The project's condition context. Its catalog (Discipline / Category as lists of the
+        stored values) reads every stored RFI, so it is cached per data version: rebuilt only
+        when RFI rows were actually written (`get_rfi_data_version`; a refresh sync that changed
+        nothing keeps it warm) or the project catalog changed."""
+        catalog = catalog if catalog is not None else self._catalog()
+        version = self.store.get_rfi_data_version(self.project_id)
+        hit = self._conditions_catalog
+        if hit is not None and hit[0] == version and hit[1] == catalog:
+            lists = hit[2]
+        else:
+            lists = with_value_lists(catalog, self._live_at(version))
+            self._conditions_catalog = (version, catalog, lists)
+        return cproject.context(self.store, self.project_id, catalog=lists,
+                                now=self.now().astimezone(PT))
+
+    def _live_at(self, version: str) -> list[dict]:
+        return LIVE_ROWS.get(self.store, self.project_id, version,
+                             lambda: self.store.list_rfis(self.project_id))
+
+    # ------------------------------------------------------------------ Try it (read-only)
+
+    def condition_context(self) -> ConditionContext:
+        """The project's condition context for an editor request (cached catalog)."""
+        return self._conditions_context()
+
+    def live_rfis(self) -> list[dict]:
+        """Data of every live RFI, read once per data version (never mutate the rows)."""
+        return self._live_at(self.store.get_rfi_data_version(self.project_id))
+
+    def try_scope(self, cctx: ConditionContext, user) -> tuple[list[StoredRfi], bool]:
+        """The rows in scope as a view request sees them, and whether that list is not the
+        stored one (being updated for a new scope, or the scope can't be applied)."""
+        rows, warnings = self._scope(cctx, user)
+        return rows, bool(warnings) or isinstance(
+            cproject.scope_predicate(self.store, self.project_id, cctx), CompileError)
+
+    def try_view_rows(self, view: dict, user, cctx: ConditionContext
+                      ) -> tuple[list[dict], Compiled | None]:
+        """The rows a draft filter or rule of `view` is tried on: the scope rows its base
+        filter places in items or review (decision-first; rejected ones are left out; every
+        scope row when it has no usable base filter), BEFORE its own saved filter and saved
+        query (the draft replaces them). Also its compiled saved filter (None when it can't be
+        used), for the delta. Never writes."""
+        plan = self._plan(view, cctx, [])
+        rows, _ = self._scope(cctx, user)
+        decisions = (self.store.get_view_decisions(self.project_id, view["id"])
+                     if plan.base is not None else {})
+        out = []
+        for rfi in rows:
+            bucket, _ = self._place(rfi, plan, decisions)
+            if bucket in ("items", "review"):
+                out.append(rfi.data)
+        return out, plan.filter
+
+    def received_spec(self, cctx: ConditionContext) -> tuple[dict, str]:
+        return self._received_spec(cctx)
+
+    def _received_spec(self, cctx: ConditionContext) -> tuple[dict, str]:
+        """The received-by definition and its current hash (`rfi_derived.received_def_hash`)."""
+        defn = cproject.received_definition(self.store, self.project_id)
+        return defn, cproject.received_hash(defn, cctx.tag_sets, cctx.catalog.version,
+                                            cctx.connection_user_id)
+
+    def _conditions_ctx(self) -> tuple[dict, ConditionContext]:
+        """The request context (as `_context`, with the v2 received definition) and the
+        condition context, sharing one catalog read."""
+        ctx = self._context()
+        cctx = self._conditions_context(ctx["catalog"])
+        ctx["received"] = self._received_spec(cctx)
+        return ctx, cctx
+
+    def _own_view(self, view_id, user) -> dict:
+        """A saved RFI view the user may see (shared, or their own private one); NotFound
+        otherwise (others' private views are indistinguishable from unknown ones)."""
+        view = (self.store.get_view_def(self.project_id, view_id)
+                if isinstance(view_id, str) and view_id else None)
+        if view is None or view.get("item_kind", "rfi") != "rfi":
+            raise NotFound()
+        if view.get("visibility") != "shared" and view.get("owner_key") != _owner_key(user):
+            raise NotFound()
+        return view
+
+    def _alias(self, view) -> dict:
+        """The old by-name routes: the shared view whose id is `view`, else whose name folds to
+        it, else (for "INC3" spellings) the shared view named INC n; NotFound otherwise."""
+        if not isinstance(view, str) or not view.strip():
+            raise NotFound()
+        shared = self.store.list_views(self.project_id, "rfi", None)
+        for v in shared:
+            if v["id"] == view:
+                return v
+        key = fold_name(view)
+        for v in shared:
+            if fold_name(v["name"]) == key:
+                return v
+        n = parse_view_increment(view)
+        for v in shared if n is not None else ():
+            if parse_view_increment(v["name"]) == n:
+                return v
+        raise NotFound()
+
+    def _plan(self, view: dict, cctx: ConditionContext, warnings: list[str]) -> _ViewPlan:
+        """Compile the view's base filter and filter once; a stored one that can't be used is
+        skipped with a warning (the RFIs in scope still show)."""
+        base = None
+        if view.get("base_filter") is not None:
+            got = compile_base(view["base_filter"], cctx)
+            if isinstance(got, CompileError):
+                log.warning("view %s: review rules not applied: %s", view.get("id"),
+                            "; ".join(got.messages))
+                warnings.append(WARN_BASE_SKIPPED)
+            else:
+                base = got
+        flt = compile_condition(view.get("filter"), cctx)
+        if isinstance(flt, CompileError):
+            log.warning("view %s: filter not applied: %s", view.get("id"),
+                        "; ".join(flt.messages))
+            warnings.append(WARN_FILTER_SKIPPED)
+            flt = None
+        return _ViewPlan(view, base, flt)
+
+    def _scope(self, cctx: ConditionContext, user) -> tuple[list[StoredRfi], list[str]]:
+        """The rows in scope for a request and the warning to show: the stored rows, or the
+        in-process scope while the stored list is being updated; the last stored list when the
+        scope can't be applied (only admins, who can fix it, are told)."""
+        got = cproject.scope_predicate(self.store, self.project_id, cctx)
+        if isinstance(got, CompileError):
+            log.warning("project %s: scope not applied: %s", self.project_id,
+                        "; ".join(got.messages))
+            broken = [WARN_SCOPE_BROKEN] if getattr(user, "is_admin", False) else []
+            return self.store.scope_rows(self.project_id), broken
+        rows, stale = cproject.live_scope_rows(self.store, self.project_id, cctx)
+        return rows, [WARN_SCOPE_UPDATING] if stale else []
+
+    def _scope_test(self, cctx: ConditionContext) -> Callable[[dict], bool]:
+        """`data -> in scope` as `_scope` decides it (the stored list when the scope is broken)."""
+        got = cproject.scope_predicate(self.store, self.project_id, cctx)
+        if isinstance(got, CompileError):
+            ids = self.store.scope_ids(self.project_id)
+            return lambda data: data.get("id") in ids
+        return got[0]
+
+    def _place(self, rfi: StoredRfi, plan: _ViewPlan,
+               decisions: dict[str, ViewDecision]) -> tuple[str | None, dict]:
+        """Base-filter bucketing, decision-first (a view without a usable base filter lists every
+        RFI under `items`). Returns (bucket or None = not shown, meta)."""
+        data = rfi.data
+        meta = {"signature": None, "decision": None, "decisionVersion": None,
+                "decisionStale": False, "matchedBy": "", "reason": ""}
+        base = plan.base
+        if base is None:
+            if plan.filter is not None:
+                meta.update(plan.filter.explain(data))
+            return "items", meta
+        sig = base.signature(data)
+        meta["signature"] = sig
+        where = base.bucket(data)
+        if where is not None:
+            meta.update((base.include if where == "include" else base.review).explain(data))
+        d = decisions.get(data.get("id"))
+        fresh = d is not None and d.signature is not None and d.signature == sig
+        decided = self._decision_first(meta, d, fresh, where is not None)
+        if decided is not None:
+            return decided, meta
+        if where is None:
+            return None, meta
+        return ("items" if where == "include" else "review"), meta
+
+    def get_view_rows(self, view_id, user, q: str = "", fields=None) -> dict:
+        """A saved view's rows (any mode): today's view payload plus `viewId`, `hasReview` and
+        `increment` (N for a view named "INC N", else None). `q` is applied as typed. Others'
+        private views and unknown ids -> NotFound."""
+        t0 = time.perf_counter()
+        return self._view_rows(self._own_view(view_id, user), user, parse_query(q), fields,
+                               t0=t0)
+
+    def _view_rows(self, view: dict, user, terms: list[str], fields, *,
+                   saved_query: bool = True, t0: float | None = None) -> dict:
+        t0 = time.perf_counter() if t0 is None else t0
+        fields = self._parse_fields(fields)
+        ctx, cctx = self._conditions_ctx()
+        warnings = self._base_warnings(ctx)
+        plan = self._plan(view, cctx, warnings)
+        rfis, scope_warnings = self._scope(cctx, user)
+        warnings += scope_warnings
+        decisions = (self.store.get_view_decisions(self.project_id, view["id"])
+                     if plan.base is not None else {})
+        saved = parse_query(view.get("query")) if saved_query else []
+        last = self.store.get_last_seen(self.project_id, user.oid, view["id"])
+
+        out: dict[str, list[dict]] = {b: [] for b in BUCKETS}
+        new = updated = pending = 0
+        shown: list[tuple[StoredRfi, str, dict, str | None]] = []
+        for rfi in rfis:
+            if not rfi.has_detail:
+                pending += 1
+            if plan.filter is not None and not plan.filter.matches(rfi.data):
+                continue
+            bucket, meta = self._place(rfi, plan, decisions)
+            if (bucket is None or not matches_query(rfi.data, saved)
+                    or not matches_query(rfi.data, terms)):
+                continue
+            state = self._new_state(rfi, last)
+            new += state == "new"
+            updated += state == "updated"
+            shown.append((rfi, bucket, meta, state))
+        derived = self._derived([s[0] for s in shown], fields)
+        for rfi, bucket, meta, state in shown:
+            out[bucket].append(self._row(rfi, meta, state, fields, ctx, derived))
+        for rows in out.values():
+            rows.sort(key=lambda r: str(r.get("customIdentifier") or ""), reverse=True)
+
+        sync = self._sync_warnings(warnings, user, ctx, pending)
+        base = view.get("base_filter")
+        duration_ms = (time.perf_counter() - t0) * 1000.0
+        log.info("view %s: %d in scope, %.1f ms", view["id"], len(rfis), duration_ms)
+        return {
+            "view": view["name"],
+            "viewId": view["id"],
+            "increment": parse_view_increment(view["name"]),
+            "hasReview": isinstance(base, dict) and base.get("review") is not None,
+            "generatedAt": self.now().isoformat(),
+            **out,
+            "warnings": warnings,
+            "sync": sync,
+            "counts": {"items": len(out["items"]), "review": len(out["review"]),
+                       "rejected": len(out["rejected"]), "new": new, "updated": updated},
+            "flagDefs": [f.definition() for f in ctx["flags"]],
+            "durationMs": duration_ms,  # for Server-Timing; not part of the view contract
+        }
+
+    # ------------------------------------------------------------------ shadow comparison
+
+    def _sampled(self) -> bool:
+        try:
+            return bool(self.shadow_sample())
+        except Exception:  # noqa: BLE001 - the shadow never affects the legacy answer
+            log.warning("conditions shadow: sampling failed", exc_info=True)
+            return False
+
+    def _shadow(self, name: str, n: int, result: dict, user, q: str) -> None:
+        """Compare the legacy `result` with the same-named shared view's conditions result
+        (bucket membership and per-row decision freshness, same `q` terms; the saved query is
+        not applied because the legacy result has none) and count it; never raises. No
+        same-named view (not migrated) -> nothing recorded."""
+        try:
+            view = next((v for v in self.store.list_views(self.project_id, "rfi", None)
+                         if fold_name(v["name"]) == fold_name(name)), None)
+            if view is None:
+                return
+            other = self._view_rows(view, user, strip_increment_terms(parse_query(q), n), None,
+                                    saved_query=False)
+            lines = self._differences(result, other, view["id"])
+            last = None
+            if lines:
+                last = {"view": name, "at": self.now().isoformat(),
+                        "lines": lines[:SHADOW_MAX_LINES]}
+                log.warning("conditions shadow: %s differs in %d RFIs: %s", name, len(lines),
+                            "; ".join(lines[:5]))
+            self.store.record_shadow(self.project_id, 1, 1 if lines else 0, last)
+        except Exception:  # noqa: BLE001 - the shadow never affects the legacy answer
+            log.warning("conditions shadow comparison for %s failed", name, exc_info=True)
+
+    def _differences(self, legacy: dict, cond: dict, view_id: str) -> list[str]:
+        """One line per RFI (named by number, never by id) whose bucket or decision freshness
+        differs. "Stale stays stale" is intended, not a difference: a decision already stale
+        at migration (v2 signature None) that the RFI was later edited back to is fresh in
+        legacy but stays stale (to review) in the view."""
+        def index(res):
+            return {r["id"]: (b, r) for b in BUCKETS for r in res[b]}
+
+        a, b = index(legacy), index(cond)
+        decisions: dict[str, ViewDecision] | None = None
+        lines: list[tuple[str, str]] = []
+        for rid in set(a) | set(b):
+            bucket_a, row_a = a.get(rid, (None, None))
+            bucket_b, row_b = b.get(rid, (None, None))
+            stale_a = bool(row_a and row_a.get("decisionStale"))
+            stale_b = bool(row_b and row_b.get("decisionStale"))
+            if bucket_a == bucket_b and stale_a == stale_b:
+                continue
+            if (row_a and row_b and bucket_a in ("items", "rejected") and bucket_b == "review"
+                    and not stale_a and stale_b and row_a.get("decision") == row_b.get("decision")):
+                if decisions is None:
+                    decisions = self.store.get_view_decisions(self.project_id, view_id)
+                d = decisions.get(rid)
+                if d is not None and d.signature is None:
+                    continue
+            number = str((row_a or row_b).get("customIdentifier") or "").strip()
+            label = f"RFI {number}" if number else "An RFI without a number"
+            if bucket_a != bucket_b:
+                text = (f"{label}: {_BUCKET_WORDS[bucket_a]} in legacy, "
+                        f"{_BUCKET_WORDS[bucket_b]} with conditions")
+            else:
+                text = (f"{label}: decision {'stale' if stale_a else 'current'} in legacy, "
+                        f"{'stale' if stale_b else 'current'} with conditions")
+            lines.append((number, text))
+        lines.sort(key=lambda t: t[0], reverse=True)
+        return [text for _, text in lines]
 
     def _current(self, name: str, n: int, rfi_id: str, user, ctx: dict
                  ) -> tuple[dict | None, str | None]:
@@ -300,7 +779,9 @@ class ViewService:
         types = self.store.get_config(self.project_id, "rfi_types") or {}
         type_name = str(types.get(data.get("rfiTypeId")) or "").strip() or None
         extra = self.store.get_rfi_derived(self.project_id, [rfi_id]).get(rfi_id) or {}
-        received = received_fallback(data, extra.get("receivedAt"))
+        spec = (self._received_spec(self._conditions_context(catalog))
+                if self.effective_mode() == "conditions" else None)
+        received = self._received(data, extra, spec)
         names = extra.get("attachmentNames")
         history = self.store.get_rfi_history(self.project_id, rfi_id)
         people = self.store.get_people(self.project_id)
@@ -327,6 +808,12 @@ class ViewService:
 
     def decide(self, view, rfi_id: str, decision: str | None, expected_version: int | None,
                signature: str, user) -> dict:
+        """The by-name decision route. `conditions` mode aliases to the view (`decide_view`);
+        otherwise today's decision, mirrored into the `inc-N` view's decisions (with its v2
+        signature) when the project has that view with a base filter."""
+        if self.effective_mode() == "conditions":
+            return self._decide_view(self._alias(view), rfi_id, decision, expected_version,
+                                     signature, user)
         name, n = self._resolve(view)
         ctx = self._context()
 
@@ -339,18 +826,118 @@ class ViewService:
             eligible = (candidate and classify(ev, n) is not None) or decision is None
             return evidence_signature(ev), eligible
 
+        mirror = self._legacy_mirror(n, ctx)
+        extra = {"mirror": mirror} if mirror is not None else {}
         try:
             self.store.decide_atomic(self.project_id, n, rfi_id, decision, expected_version,
-                                     signature, evaluate, f"{user.oid}|{user.upn}")
+                                     signature, evaluate, f"{user.oid}|{user.upn}", **extra)
         except Conflict:
             row, bucket = self._current(name, n, rfi_id, user, ctx)
             raise Conflict(row, bucket) from None
         row, bucket = self._current(name, n, rfi_id, user, ctx)
         return {"row": row, "bucket": bucket}
 
+    def _legacy_mirror(self, n: int, ctx: dict
+                       ) -> Callable[[StoredRfi | None], tuple[str, str] | None] | None:
+        """`row -> ("inc-N", v2 signature)` when the project has view `inc-N` with a usable base
+        filter, else None (nothing mirrored; a legacy decision never fails because of it)."""
+        view_id = f"inc-{n}"
+        try:
+            view = self.store.get_view_def(self.project_id, view_id)
+            if not view or not isinstance(view.get("base_filter"), dict):
+                return None
+            base = compile_base(view["base_filter"], self._conditions_context(ctx["catalog"]))
+        except Exception:  # noqa: BLE001 - the legacy decision stands on its own
+            log.warning("view %s: decision not mirrored", view_id, exc_info=True)
+            return None
+        if isinstance(base, CompileError):
+            log.warning("view %s: decision not mirrored: %s", view_id, "; ".join(base.messages))
+            return None
+        return lambda rfi: None if rfi is None else (view_id, base.signature(rfi.data))
+
+    def decide_view(self, view_id, rfi_id: str, decision: str | None,
+                    expected_version: int | None, signature: str, user) -> dict:
+        """Accept / Reject (None = clear) on a saved view with a review pile, `conditions` mode
+        only (else ValueError("conditions_not_enabled")); `inc-N` views also write the legacy
+        decision (both signatures until phase F). Conflict(current row, bucket) as `decide`."""
+        if self.effective_mode() != "conditions":
+            raise ValueError("conditions_not_enabled")
+        return self._decide_view(self._own_view(view_id, user), rfi_id, decision,
+                                 expected_version, signature, user)
+
+    def _decide_view(self, view: dict, rfi_id: str, decision: str | None,
+                     expected_version: int | None, signature: str, user) -> dict:
+        base_def = view.get("base_filter")
+        if not isinstance(base_def, dict) or base_def.get("review") is None:
+            raise ValueError("no_review_pile")
+        ctx, cctx = self._conditions_ctx()
+        plan = self._plan(view, cctx, [])
+        if plan.base is None:
+            raise ValueError("review_rules_unusable")
+        base = plan.base
+        in_scope = self._scope_test(cctx)
+
+        def evaluate(rfi: StoredRfi | None) -> tuple[str | None, bool]:
+            if rfi is None:
+                return None, decision is None
+            data = rfi.data
+            listed = (rfi.deleted_at is None and in_scope(data)
+                      and (plan.filter is None or plan.filter.matches(data))
+                      and base.bucket(data) is not None)
+            return base.signature(data), listed or decision is None
+
+        m = _INC_VIEW_ID.match(view["id"])
+        mirror = None
+        if m is not None:
+            n = int(m.group(1))
+
+            def mirror(rfi: StoredRfi | None) -> tuple[int, str] | None:
+                if rfi is None:
+                    return None
+                ev = collect_evidence(rfi.data, ctx["types"], ctx["options"])
+                return n, evidence_signature(ev)
+
+        try:
+            self.store.decide_view_atomic(self.project_id, view["id"], rfi_id, decision,
+                                          expected_version, signature, evaluate,
+                                          f"{user.oid}|{user.upn}", mirror=mirror)
+        except Conflict:
+            row, bucket = self._current_view(plan, rfi_id, user, ctx, in_scope)
+            raise Conflict(row, bucket) from None
+        row, bucket = self._current_view(plan, rfi_id, user, ctx, in_scope)
+        return {"row": row, "bucket": bucket}
+
+    def _current_view(self, plan: _ViewPlan, rfi_id: str, user, ctx: dict,
+                      in_scope: Callable[[dict], bool]) -> tuple[dict | None, str | None]:
+        """The current full row and bucket of one RFI in a saved view, or (None, None)."""
+        rfi = self.store.get_rfi(self.project_id, rfi_id)
+        if rfi is None or rfi.deleted_at is not None or not in_scope(rfi.data):
+            return None, None
+        if plan.filter is not None and not plan.filter.matches(rfi.data):
+            return None, None
+        view_id = plan.view["id"]
+        decisions = self.store.get_view_decisions(self.project_id, view_id)
+        bucket, meta = self._place(rfi, plan, decisions)
+        if bucket is None:
+            return None, None
+        last = self.store.get_last_seen(self.project_id, user.oid, view_id)
+        derived = self._derived([rfi], "*")
+        return self._row(rfi, meta, self._new_state(rfi, last), "*", ctx, derived), bucket
+
     def mark_seen(self, view, user, cutoff: Any) -> None:
+        """By name; in `conditions` mode visits are keyed by the aliased view's id."""
+        if self.effective_mode() == "conditions":
+            self._set_seen(self._alias(view)["id"], user, cutoff)
+            return
         name, _ = self._resolve(view)
+        self._set_seen(name, user, cutoff)
+
+    def mark_seen_view(self, view_id, user, cutoff: Any) -> None:
+        """A saved view's "mark all seen", keyed by its id (others' private views NotFound)."""
+        self._set_seen(self._own_view(view_id, user)["id"], user, cutoff)
+
+    def _set_seen(self, key: str, user, cutoff: Any) -> None:
         cutoff = parse_ts(cutoff)
         if cutoff is None:
             raise ValueError("cutoff required")
-        self.store.set_last_seen(self.project_id, user.oid, name, min(cutoff, self.now()))
+        self.store.set_last_seen(self.project_id, user.oid, key, min(cutoff, self.now()))

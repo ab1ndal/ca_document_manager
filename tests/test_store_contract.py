@@ -730,6 +730,19 @@ def test_open_without_detail(store, rfi_factory):
     assert store.open_without_detail("other-project") == []
 
 
+def test_detail_states(store, rfi_factory):
+    searched, closed = rfi_factory(status="open"), rfi_factory(status="closed")
+    detailed, gone = rfi_factory(status="open"), rfi_factory(status="open")
+    store.upsert_search_rows(P, [searched, closed, gone])
+    store.upsert_detail_rows(P, [detailed])
+    store.mark_deleted(P, {gone["id"]})
+    states = store.detail_states(P)
+    assert states == {r["id"]: (r is detailed, store.get_rfi(P, r["id"]).acc_updated_at)
+                      for r in (searched, closed, detailed)}
+    assert states[detailed["id"]][1] is not None
+    assert store.detail_states("other-project") == {}
+
+
 def test_mark_deleted_and_undelete(store, clock, rfi_factory):
     store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
     t0 = clock()
@@ -1082,6 +1095,34 @@ def test_list_rfis_live_only(store):
     assert [r["id"] for r in got] == [r2["id"]]
     assert got[0]["status"] == "closed"
     assert store.list_rfis("other-project") == []
+
+
+def test_rfi_data_version_moves_only_on_row_writes(store, clock):
+    v0 = store.get_rfi_data_version(P)
+    r1, r2 = fx.make_rfi(), fx.make_rfi()
+    clock.advance(seconds=1)
+    store.upsert_detail_rows(P, [r1, r2])
+    v1 = store.get_rfi_data_version(P)
+    assert v1 != v0
+    clock.advance(seconds=1)
+    assert store.upsert_detail_rows(P, [r1, r2]) == 0  # unchanged data: nothing written
+    assert store.upsert_search_rows(P, [{"id": r1["id"], "title": r1["title"]}]) == 0
+    assert store.get_rfi_data_version(P) == v1
+    clock.advance(seconds=1)
+    store.upsert_detail_rows(P, [{**r1, "title": "changed"}])
+    v2 = store.get_rfi_data_version(P)
+    assert v2 != v1
+    clock.advance(seconds=1)
+    store.mark_deleted(P, {r2["id"]})
+    v3 = store.get_rfi_data_version(P)
+    assert v3 != v2
+    clock.advance(seconds=1)
+    store.mark_deleted(P, {r2["id"]})  # already deleted: no write
+    assert store.get_rfi_data_version(P) == v3
+    clock.advance(seconds=1)
+    store.upsert_detail_rows(P, [r2])  # comes back
+    assert store.get_rfi_data_version(P) != v3
+    assert store.get_rfi_data_version("other-project") == store.get_rfi_data_version("none")
 
 
 def test_rfi_folder_urns_per_project_live_only(store):
@@ -2663,3 +2704,428 @@ def test_rfi_derived_new_keys(store):
                          "receivedDefHash": "H"}
     store.set_activity_results(P, {"r1": ("u1b", None)})  # legacy writes keep v2
     assert store.get_rfi_derived(P, ["r1"])["r1"]["receivedAtV2"] == t2
+
+
+# ====================================================================== views, view decisions
+
+VP = "views-1"  # views reference projects(id): the project must exist
+FLT = {"v": 1, "kind": "rfi", "root": {"all": []}}
+BASE = {"include": {"v": 1, "kind": "rfi", "root": {"all": []}}, "review": None}
+
+
+def _vproject(store, pid=VP):
+    store.create_project(pid, "Views", "acc", "admin@nyase.com")
+    return pid
+
+
+def _shared(name, **kw):
+    return {"name": name, "visibility": "shared", "owner_key": None, "filter": FLT, **kw}
+
+
+def _private(name, owner, **kw):
+    return {"name": name, "visibility": "private", "owner_key": owner, "filter": FLT, **kw}
+
+
+def test_new_view_id_slug():
+    from backend.store import VIEW_ID_RE, new_view_id
+
+    a = new_view_id("INC 3 — Mechanical / Plumbing!")
+    assert a.startswith("inc-3-mechanical-plumbing-") and VIEW_ID_RE.match(a)
+    assert new_view_id("INC 3")[:-7] == "inc-3" and new_view_id("INC 3") != new_view_id("INC 3")
+    assert new_view_id("   ").startswith("view-") and VIEW_ID_RE.match(new_view_id("é"))
+    assert len(new_view_id("x" * 200)) == 40 + 7
+
+
+def test_views_crud_versions_and_409(store, clock):
+    from backend.errors import StaleView
+
+    _vproject(store)
+    t0 = clock()
+    v = store.create_view(VP, "rfi", _shared("  INC 3 ", id="inc-3", base_filter=BASE,
+                                             query="fire", columns=["title"], position=3),
+                          "pm@nyase.com")
+    assert v == {"id": "inc-3", "item_kind": "rfi", "name": "INC 3", "visibility": "shared",
+                 "owner_key": None, "filter": FLT, "base_filter": BASE, "query": "fire",
+                 "columns": ["title"], "position": 3, "version": 1, "created_at": t0,
+                 "created_by": "pm@nyase.com", "updated_at": t0, "updated_by": "pm@nyase.com"}
+    assert store.get_view_def(VP, "inc-3") == v
+    assert store.get_view_def(VP, "nope") is None
+    assert store.get_view_def("other-1", "inc-3") is None
+    auto = store.create_view(VP, "rfi", _shared("All RFIs"), "pm@nyase.com")
+    assert auto["id"].startswith("all-rfis-") and auto["position"] == 4  # after the last shared
+    assert (auto["query"], auto["columns"], auto["base_filter"]) == ("", [], None)
+    with pytest.raises(ValueError):  # an existing id
+        store.create_view(VP, "rfi", _shared("Other", id="inc-3"), "pm@nyase.com")
+    for bad in (_shared(""), _shared("x" * 121), _shared("a\x00b"), _shared("Id", id="Bad Id"),
+                {**_shared("Vis"), "visibility": "public"}, _private("NoOwner", None),
+                _private("Base", "me@nyase.com", base_filter=BASE), _shared("F", filter=None),
+                _shared("Cols", columns="title"), _shared("Q", query=None)):
+        with pytest.raises(ValueError):
+            store.create_view(VP, "rfi", bad, "pm@nyase.com")
+    with pytest.raises(ValueError):
+        store.create_view(VP, "issue", _shared("Kind"), "pm@nyase.com")
+    with pytest.raises(KeyError):
+        store.create_view("nope-1", "rfi", _shared("X"), "pm@nyase.com")
+
+    clock.advance(minutes=1)
+    v2 = store.update_view(VP, "inc-3", {"name": "INC 3 open", "query": ""}, 1, "b@nyase.com")
+    assert (v2["name"], v2["query"], v2["version"], v2["updated_at"], v2["updated_by"],
+            v2["created_at"], v2["position"]) == ("INC 3 open", "", 2, clock(), "b@nyase.com",
+                                                  t0, 3)
+    with pytest.raises(StaleView) as e:  # a second editor still holding version 1
+        store.update_view(VP, "inc-3", {"name": "Lost"}, 1, "c@nyase.com")
+    assert e.value.view == v2
+    assert store.get_view_def(VP, "inc-3") == v2
+    for bad in ({}, {"position": 1}, {"owner_key": "x"}, {"name": " "}):
+        with pytest.raises(ValueError):
+            store.update_view(VP, "inc-3", bad, 2, "b@nyase.com")
+    assert store.get_view_def(VP, "inc-3") == v2
+    with pytest.raises(KeyError):
+        store.update_view(VP, "nope", {"name": "X"}, 1, "b@nyase.com")
+
+    with pytest.raises(StaleView):
+        store.delete_view(VP, "inc-3", 1, "b@nyase.com")
+    store.delete_view(VP, "inc-3", 2, "b@nyase.com")
+    assert store.get_view_def(VP, "inc-3") is None
+    with pytest.raises(KeyError):
+        store.delete_view(VP, "inc-3", 2, "b@nyase.com")
+    assert store.project_row_counts(VP)["views"] == 1
+
+
+def test_view_names_unique_folded_shared_and_per_owner(store):
+    from backend.errors import DuplicateName
+
+    _vproject(store)
+    store.create_view(VP, "rfi", _shared("INC 1", id="inc-1"), "pm")
+    with pytest.raises(DuplicateName) as e:
+        store.create_view(VP, "rfi", _shared(" inc  1"), "pm")
+    assert (e.value.what, e.value.name) == ("view", "inc  1")
+    # private names are per owner; a private name may equal a shared one
+    a = store.create_view(VP, "rfi", _private("Mine", "a@nyase.com"), "a@nyase.com")
+    store.create_view(VP, "rfi", _private("mine", "b@nyase.com"), "b@nyase.com")
+    store.create_view(VP, "rfi", _private("INC 1", "a@nyase.com"), "a@nyase.com")
+    with pytest.raises(DuplicateName):
+        store.create_view(VP, "rfi", _private(" MINE ", "a@nyase.com"), "a@nyase.com")
+    # renames and visibility changes are checked against the target group
+    with pytest.raises(DuplicateName):
+        store.update_view(VP, a["id"], {"visibility": "shared", "name": "INC  1"}, 1,
+                          "a@nyase.com")
+    assert store.update_view(VP, a["id"], {"name": "MINE"}, 1, "a@nyase.com")["version"] == 2
+    shared = store.update_view(VP, a["id"], {"visibility": "shared"}, 2, "a@nyase.com")
+    assert shared["owner_key"] == "a@nyase.com"  # the creator stays recorded
+    with pytest.raises(DuplicateName):
+        store.create_view(VP, "rfi", _shared("mine"), "pm")
+
+
+def test_private_views_listed_only_for_owner(store):
+    _vproject(store)
+    store.create_view(VP, "rfi", _shared("B shared", id="b-shared", position=2), "pm")
+    store.create_view(VP, "rfi", _shared("A shared", id="a-shared", position=2), "pm")
+    store.create_view(VP, "rfi", _shared("Z first", id="z-first", position=0), "pm")
+    store.create_view(VP, "rfi", _private("b mine", "a@nyase.com", id="a-b"), "a")
+    store.create_view(VP, "rfi", _private("A mine", "a@nyase.com", id="a-a"), "a")
+    store.create_view(VP, "rfi", _private("Theirs", "b@nyase.com", id="b-t"), "b")
+
+    def ids(owner):
+        return [v["id"] for v in store.list_views(VP, "rfi", owner)]
+
+    assert ids("a@nyase.com") == ["z-first", "a-shared", "b-shared", "a-a", "a-b"]
+    assert ids("b@nyase.com") == ["z-first", "a-shared", "b-shared", "b-t"]
+    assert ids(None) == ids("nobody@nyase.com") == ["z-first", "a-shared", "b-shared"]
+    assert store.list_views("other-1", "rfi", "a@nyase.com") == []
+    with pytest.raises(ValueError):
+        store.list_views(VP, "issue", None)
+
+
+def test_list_all_views_any_owner(store):
+    _vproject(store)
+    store.create_view(VP, "rfi", _shared("Shared", id="s-1"), "pm")
+    store.create_view(VP, "rfi", _private("Mine", "a@nyase.com", id="p-a"), "a")
+    store.create_view(VP, "rfi", _private("Theirs", "b@nyase.com", id="b-t"), "b")
+    assert [v["id"] for v in store.list_all_views(VP, "rfi")] == ["b-t", "p-a", "s-1"]
+    assert store.list_all_views(VP, "rfi")[1] == store.get_view_def(VP, "p-a")
+    assert store.list_all_views("other-1", "rfi") == []
+    with pytest.raises(ValueError):
+        store.list_all_views(VP, "issue")
+
+
+def test_private_view_limit(store):
+    from backend.store import MAX_PRIVATE_VIEWS
+
+    assert MAX_PRIVATE_VIEWS == 50
+    _vproject(store)
+    for i in range(MAX_PRIVATE_VIEWS):
+        store.create_view(VP, "rfi", _private(f"V{i}", "a@nyase.com", id=f"v{i}"), "a")
+    with pytest.raises(ValueError, match="^too_many_private_views$"):
+        store.create_view(VP, "rfi", _private("One more", "a@nyase.com"), "a")
+    store.create_view(VP, "rfi", _private("Other owner", "b@nyase.com"), "b")
+    shared = store.create_view(VP, "rfi", _shared("Shared", owner_key="a@nyase.com"), "a")
+    with pytest.raises(ValueError, match="^too_many_private_views$"):
+        store.update_view(VP, shared["id"], {"visibility": "private"}, 1, "a")
+    assert store.update_view(VP, "v0", {"name": "Renamed"}, 1, "a")["name"] == "Renamed"
+    store.delete_view(VP, "v1", 1, "a")
+    store.update_view(VP, shared["id"], {"visibility": "private"}, 1, "a")
+    assert len(store.list_views(VP, "rfi", "a@nyase.com")) == MAX_PRIVATE_VIEWS
+
+
+def test_reorder_requires_exact_shared_set(store):
+    _vproject(store)
+    for i in (1, 2, 3):
+        store.create_view(VP, "rfi", _shared(f"INC {i}", id=f"inc-{i}"), "pm")
+    store.create_view(VP, "rfi", _private("Mine", "a@nyase.com", id="mine"), "a")
+    before = store.get_view_def(VP, "inc-1")
+    for bad in (["inc-3", "inc-1"], ["inc-3", "inc-1", "inc-2", "mine"],
+                ["inc-3", "inc-1", "inc-1"], ["inc-3", "inc-1", "inc-2", "nope"], "inc-1"):
+        with pytest.raises(ValueError):
+            store.reorder_views(VP, "rfi", bad, "admin")
+    store.reorder_views(VP, "rfi", ["inc-3", "inc-1", "inc-2"], "admin")
+    assert [v["id"] for v in store.list_views(VP, "rfi", "a@nyase.com")] == [
+        "inc-3", "inc-1", "inc-2", "mine"]
+    assert store.get_view_def(VP, "inc-1")["version"] == before["version"]  # never stale
+    assert store.list_audit(VP)[0]["detail"] == {"before": ["inc-1", "inc-2", "inc-3"],
+                                                 "after": ["inc-3", "inc-1", "inc-2"]}
+    with pytest.raises(KeyError):
+        store.reorder_views("nope-1", "rfi", [], "admin")
+
+
+def test_view_audit_shared_only(store):
+    _vproject(store)
+    n0 = len(store.list_audit(VP))
+    p = store.create_view(VP, "rfi", _private("Mine", "a@nyase.com"), "a@nyase.com")
+    p = store.update_view(VP, p["id"], {"query": "fire"}, 1, "a@nyase.com")
+    assert len(store.list_audit(VP)) == n0  # private-only edits are not audited
+    p = store.update_view(VP, p["id"], {"visibility": "shared"}, 2, "a@nyase.com")
+    p = store.update_view(VP, p["id"], {"name": "Ours"}, 3, "pm@nyase.com")
+    p = store.update_view(VP, p["id"], {"visibility": "private"}, 4, "a@nyase.com")
+    p = store.update_view(VP, p["id"], {"name": "Mine again"}, 5, "a@nyase.com")
+    store.create_view(VP, "rfi", _shared("Team", id="team"), "pm@nyase.com")
+    store.reorder_views(VP, "rfi", ["team"], "admin@nyase.com")
+    store.delete_view(VP, "team", 1, "admin@nyase.com")
+    store.delete_view(VP, p["id"], 6, "a@nyase.com")
+    audit = store.list_audit(VP)[:len(store.list_audit(VP)) - n0]
+    assert [(a["action"], a["by"]) for a in audit] == [
+        ("view_deleted", "admin@nyase.com"), ("views_reordered", "admin@nyase.com"),
+        ("view_created", "pm@nyase.com"), ("view_updated", "a@nyase.com"),
+        ("view_updated", "pm@nyase.com"), ("view_updated", "a@nyase.com")]
+    keys = {"name", "visibility", "filter", "base_filter", "query", "columns"}
+    assert audit[0]["detail"]["id"] == "team" and audit[0]["detail"]["after"] is None
+    assert set(audit[0]["detail"]["before"]) == keys
+    assert audit[2]["detail"]["before"] is None and audit[2]["detail"]["after"]["name"] == "Team"
+    assert (audit[4]["detail"]["before"]["name"], audit[4]["detail"]["after"]["name"]) == (
+        "Mine", "Ours")
+    assert (audit[5]["detail"]["before"]["visibility"],
+            audit[5]["detail"]["after"]["visibility"]) == ("private", "shared")
+
+
+def test_view_decision_cas_and_conflict(store, clock):
+    from backend.store import ViewDecision
+
+    d1 = store.decide_view_atomic(P, "inc-3", "r1", "accepted", None, "s2", ok("s2"), "o|u")
+    assert d1 == ViewDecision("r1", "inc-3", "accepted", "s2", 1, clock(), "o|u")
+    with pytest.raises(Conflict):
+        store.decide_view_atomic(P, "inc-3", "r1", "rejected", None, "s2", ok("s2"), "o|u")
+    with pytest.raises(Conflict):  # signature moved
+        store.decide_view_atomic(P, "inc-3", "r1", "rejected", 1, "s2", ok("s3"), "o|u")
+    with pytest.raises(Conflict):  # not eligible
+        store.decide_view_atomic(P, "inc-3", "r1", "rejected", 1, "s2",
+                                 lambda row: ("s2", False), "o|u")
+    clock.advance(minutes=1)
+    d2 = store.decide_view_atomic(P, "inc-3", "r1", None, 1, "s2", ok("s2"), "o2|u2")
+    assert (d2.decision, d2.version, d2.decided_at, d2.decided_by) == (None, 2, clock(), "o2|u2")
+    assert store.get_view_decisions(P, "inc-3") == {"r1": d2}  # tombstone kept
+    assert store.get_view_decisions(P, "inc-4") == {}
+    assert store.get_view_decisions("other-project", "inc-3") == {}
+    with pytest.raises(ValueError):
+        store.decide_view_atomic(P, "inc-3", "r1", "maybe", 2, "s2", ok("s2"), "o|u")
+    assert store.get_decisions(P, 3) == {}  # no mirror given: the legacy table is untouched
+
+
+def test_decide_mirrors_both_ways_same_tx(store, clock, rfi_factory):
+    from backend.store import ViewDecision
+
+    r = rfi_factory(status="open")
+    store.upsert_detail_rows(P, [r])
+    rid = r["id"]
+    seen = []
+
+    def to_legacy(row):
+        seen.append(row)
+        return (3, "legacy-sig")
+
+    # view decision -> legacy row (its own version + 1)
+    vd = store.decide_view_atomic(P, "inc-3", rid, "accepted", None, "v2", ok("v2"), "o|u",
+                                  mirror=to_legacy)
+    assert isinstance(seen[-1], StoredRfi) and seen[-1].data["id"] == rid
+    assert store.get_decisions(P, 3)[rid] == Decision(rid, 3, "accepted", "legacy-sig", 1,
+                                                      clock(), "o|u")
+    # legacy decision -> view row
+    clock.advance(minutes=1)
+    d = store.decide_atomic(P, 3, rid, "rejected", 1, "legacy-sig", ok("legacy-sig"), "o2|u2",
+                            mirror=lambda row: ("inc-3", "v2b"))
+    assert d.version == 2
+    assert store.get_view_decisions(P, "inc-3")[rid] == ViewDecision(
+        rid, "inc-3", "rejected", "v2b", vd.version + 1, clock(), "o2|u2")
+    # a mirror returning None writes only the primary table
+    store.decide_view_atomic(P, "inc-3", rid, None, 2, "v2b", ok("v2b"), "o|u",
+                             mirror=lambda row: None)
+    assert store.get_decisions(P, 3)[rid].decision == "rejected"
+    assert store.get_view_decisions(P, "inc-3")[rid].decision is None
+    # a refused evaluate (or a stale version) writes neither table, and never calls the mirror
+    before = (store.get_decisions(P, 3), store.get_view_decisions(P, "inc-3"))
+    n = len(seen)
+    with pytest.raises(Conflict):
+        store.decide_view_atomic(P, "inc-3", rid, "accepted", 3, "v2b", ok("other"), "o|u",
+                                 mirror=to_legacy)
+    with pytest.raises(Conflict):
+        store.decide_view_atomic(P, "inc-3", rid, "accepted", 1, "v2b", ok("v2b"), "o|u",
+                                 mirror=to_legacy)
+    with pytest.raises(Conflict):
+        store.decide_atomic(P, 3, rid, "accepted", 2, "legacy-sig", lambda row: ("x", False),
+                            "o|u", mirror=lambda row: ("inc-3", "v2c"))
+    assert len(seen) == n
+    assert (store.get_decisions(P, 3), store.get_view_decisions(P, "inc-3")) == before
+
+    # a failing mirror rolls the primary write back (one transaction)
+    def boom(row):
+        raise RuntimeError("mirror failed")
+
+    with pytest.raises(RuntimeError):
+        store.decide_view_atomic(P, "inc-3", rid, "accepted", 3, "v2b", ok("v2b"), "o|u",
+                                 mirror=boom)
+    with pytest.raises(RuntimeError):
+        store.decide_atomic(P, 3, rid, "accepted", 2, "legacy-sig", ok("legacy-sig"), "o|u",
+                            mirror=boom)
+    assert (store.get_decisions(P, 3), store.get_view_decisions(P, "inc-3")) == before
+
+
+def test_deleted_view_keeps_decisions(store):
+    _vproject(store)
+    v = store.create_view(VP, "rfi", _shared("INC 3", id="inc-3"), "pm")
+    d = store.decide_view_atomic(VP, "inc-3", "r1", "accepted", None, "s", ok("s"), "o|u")
+    store.delete_view(VP, "inc-3", v["version"], "pm")
+    assert store.get_view_decisions(VP, "inc-3") == {"r1": d}
+    assert store.project_row_counts(VP)["view_decisions"] == 1
+
+
+def test_replace_view_decisions_idempotent(store, clock):
+    from backend.store import ViewDecision
+
+    store.decide_view_atomic(P, "inc-3", "old", "accepted", None, "s", ok("s"), "o|u")
+    store.decide_view_atomic(P, "inc-4", "keep", "accepted", None, "s", ok("s"), "o|u")
+    t = clock() - timedelta(days=3)
+    rows = [ViewDecision("r1", "inc-3", "accepted", "a", 2, t, "x|y"),
+            ViewDecision("r2", "inc-3", None, None, 5, t, "x|y")]
+    assert store.replace_view_decisions(P, "inc-3", rows) == 2
+    assert store.get_view_decisions(P, "inc-3") == {"r1": rows[0], "r2": rows[1]}
+    assert store.replace_view_decisions(P, "inc-3", rows) == 2
+    assert store.get_view_decisions(P, "inc-3") == {"r1": rows[0], "r2": rows[1]}
+    assert list(store.get_view_decisions(P, "inc-4")) == ["keep"]
+    for bad in ([ViewDecision("r1", "inc-4", "accepted", "a", 1, t, "x")],
+                [ViewDecision("r1", "inc-3", "maybe", "a", 1, t, "x")],
+                rows + [rows[0]]):
+        with pytest.raises(ValueError):
+            store.replace_view_decisions(P, "inc-3", bad)
+    assert store.get_view_decisions(P, "inc-3") == {"r1": rows[0], "r2": rows[1]}
+    assert store.replace_view_decisions(P, "inc-3", []) == 0
+    assert store.get_view_decisions(P, "inc-3") == {}
+
+
+def test_copy_visits_keeps_later(store, clock):
+    t0 = clock()
+    store.set_last_seen(P, "u1", "INC 3", t0)
+    store.set_last_seen(P, "u2", "INC 3", t0)
+    store.set_last_seen(P, "u2", "inc-3", t0 + timedelta(hours=1))  # already later: kept
+    store.set_last_seen(P, "u3", "inc-3", t0 - timedelta(hours=1))  # earlier: advanced
+    store.set_last_seen(P, "u3", "INC 3", t0)
+    store.set_last_seen(P, "u1", "INC 4", t0)
+    store.set_last_seen("other-project", "u1", "INC 3", t0)
+    assert store.copy_visits(P, {"INC 3": "inc-3"}) == 2  # u1 inserted, u3 advanced
+    assert store.get_last_seen(P, "u1", "inc-3") == t0
+    assert store.get_last_seen(P, "u2", "inc-3") == t0 + timedelta(hours=1)
+    assert store.get_last_seen(P, "u3", "inc-3") == t0
+    assert store.get_last_seen(P, "u1", "INC 3") == t0  # copied, not moved
+    assert store.get_last_seen(P, "u1", "inc-4") is None
+    assert store.get_last_seen("other-project", "u1", "inc-3") is None
+    assert store.copy_visits(P, {"INC 3": "inc-3"}) == 0  # idempotent
+    assert store.copy_visits(P, {}) == 0
+
+
+def test_shadow_counters_accumulate(store, clock):
+    _vproject(store)
+    assert store.get_shadow(VP) == {"checks": 0, "mismatches": 0, "since": None, "last": None}
+    t0 = clock()
+    store.record_shadow(VP, 5, 0, None)
+    clock.advance(hours=1)
+    store.record_shadow(VP, 5, 1, {"view": "inc-3", "rfis": ["101"]})
+    clock.advance(hours=1)
+    store.record_shadow(VP, 5, 0, None)  # no new mismatch: the last one stays
+    assert store.get_shadow(VP) == {"checks": 15, "mismatches": 1, "since": t0.isoformat(),
+                                    "last": {"view": "inc-3", "rfis": ["101"]}}
+    for bad in ((-1, 0), (1, -1), (1.5, 0), (True, 0)):
+        with pytest.raises(ValueError):
+            store.record_shadow(VP, *bad, None)
+    assert store.get_shadow(VP)["checks"] == 15
+    with pytest.raises(KeyError):
+        store.record_shadow("nope-1", 1, 0, None)
+    assert store.get_shadow("nope-1")["checks"] == 0
+
+
+def test_shadow_concurrent_records_all_counted(store):
+    _vproject(store)
+    errors = []
+
+    def run():
+        try:
+            for _ in range(5):
+                store.record_shadow(VP, 1, 1, None)
+        except Exception as e:  # pragma: no cover - reported below
+            errors.append(e)
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    got = store.get_shadow(VP)
+    assert (got["checks"], got["mismatches"]) == (10, 10)
+
+
+def test_view_row_counts(store):
+    _vproject(store)
+    store.create_view(VP, "rfi", _shared("A"), "pm")
+    store.create_view(VP, "rfi", _private("B", "a@nyase.com"), "a")
+    store.decide_view_atomic(VP, "x", "r1", "accepted", None, "s", ok("s"), "o|u")
+    counts = store.project_row_counts(VP)
+    assert (counts["views"], counts["view_decisions"]) == (2, 1)
+
+
+def test_unregister_drops_views_keeps_view_decisions(store, clock, rfi_factory):
+    """Views reference the project row (as the catalog does): unregistering deletes them;
+    view decisions (no foreign key, like review_decisions) stay under the project id."""
+    _legacy(store, clock, rfi_factory)
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    store.create_view(LEGACY, "rfi", _shared("INC 3", id="inc-3"), "admin@nya.com")
+    store.create_view(LEGACY, "rfi", _private("Mine", "a@nya.com"), "a@nya.com")
+    d = store.decide_view_atomic(LEGACY, "inc-3", "r1", "accepted", None, "s", ok("s"), "o|u")
+    store.unregister_existing(LEGACY, "admin@nya.com")
+    assert store.get_project(LEGACY) is None
+    assert store.get_view_def(LEGACY, "inc-3") is None
+    assert store.list_views(LEGACY, "rfi", "a@nya.com") == []
+    assert store.get_view_decisions(LEGACY, "inc-3") == {"r1": d}
+    counts = store.project_row_counts(LEGACY)
+    assert (counts["views"], counts["view_decisions"]) == (0, 1)
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    store.create_view(LEGACY, "rfi", _shared("INC 3", id="inc-3"), "admin@nya.com")
+
+
+def test_platform_change_keeps_views_and_view_decisions(store):
+    """Views and their decisions are the project's own settings (like `increments`), not
+    platform lookups: a platform-project change keeps them."""
+    _vproject(store)
+    store.set_platform_project(VP, HUB, PLAT_A, "Project A", "US", "admin@nyase.com")
+    v = store.create_view(VP, "rfi", _shared("INC 3", id="inc-3"), "pm")
+    d = store.decide_view_atomic(VP, "inc-3", "r1", "accepted", None, "s", ok("s"), "o|u")
+    store.set_platform_project(VP, HUB, PLAT_B, "Project B", "US", "admin@nyase.com")
+    assert store.get_view_def(VP, "inc-3") == v
+    assert store.get_view_decisions(VP, "inc-3") == {"r1": d}

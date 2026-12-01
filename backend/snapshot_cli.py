@@ -3,8 +3,9 @@
 CLI:
   python -m backend.snapshot_cli take --project <id> --out backups/snapshot-<label>.json
                                       [--catalog-source legacy|catalog]
+                                      [--conditions-mode legacy|conditions]
   python -m backend.snapshot_cli compare <a.json> <b.json>   (exit 0 identical, 1 different)
-  python -m backend.snapshot_cli prove --project <id> --axis catalog
+  python -m backend.snapshot_cli prove --project <id> --axis catalog|conditions
                                       (exit 0 identical, 1 different, 2 unknown axis/project)
 
 Format 2 (`{"format": 2, <section>: ...}`) holds one entry per section:
@@ -16,17 +17,43 @@ Format 2 (`{"format": 2, <section>: ...}`) holds one entry per section:
 - `fields`: the catalog's visible fields per category, `[key, name, type, [[option id, name],
   ...]]` (named, non-hidden options), sorted by key: field *order* is compared as a set per
   category (spec decision 13).
+- `scope`: `{"ids": sorted RFI ids}` the views draw from -- legacy: the open candidates
+  assigned to the connection (`candidate_ids`); conditions: the stored `in_scope` rows
+  (`scope_ids`), or `{"stale": true}` when the stored scope hash is not current (re-scoped at
+  the next sync) / `{"broken": true}` when the scope can't be applied.
+- `received`: `{rfi id: iso | None}` "Received by NYA" over the section's scope ids, by the
+  mode's rule (conditions: the v2 value when derived with the current definition, else legacy).
 A file without `"format"` is format 1 (just the `views` mapping); `compare` reads either.
 A later piece adds a section by adding its differ to `SECTIONS`.
 
-`take --catalog-source` builds the views from that catalog source for this run only (never
-written to the DB or the environment). `prove --axis catalog` reads the store once (through
-`MemoStore`: memoized, read-only), builds the snapshot for each value of the axis (`AXES`) side
+`take --catalog-source` / `--conditions-mode` build the views from that catalog source /
+conditions mode for this run only (never written to the DB or the environment).
+`prove --axis catalog|conditions` reads the store once (through `MemoStore`: memoized,
+read-only), builds the snapshot for each value of the axis (`AXES`) side
 by side at one fixed time and diffs every section; its output names RFIs by number and fields
 and options by name, never by id. A deliberate difference that is not compared (the detail
 panel's custom-field order, which follows the catalog's name order under `catalog`, Task 8) is
-printed as `note:` lines and never fails the proof. Pieces 3/4 add axes to `AXES` (and notes to
+printed as `note:` lines and never fails the proof. Piece 4 adds axes to `AXES` (and notes to
 `NOTES`).
+
+Axis `conditions` (piece 3; the gate before a project is switched to conditions mode): views by
+name; the legacy side uses each view's saved search term as `q`, the conditions side `q=""` (the
+migrated view's own `query` applies, so a wrong migrated query shows). One difference is
+intended and never counted (spec "stale stays stale"): a decision already stale at migration
+(its view decision has no v2 signature) whose RFI was edited back is fresh in legacy (items /
+rejected) but stays stale (review) with conditions. The snapshot records per view the decided
+rows (`decisions`: {id: [decision, stale]}) and, with conditions, the stale rows whose view
+decision has no v2 signature (`staleAtMigration`: {id: [decided at, RFI updated in ACC]}), only
+when non-empty. Decisions are compared per RFI (value and staleness, so a decision lost or
+changed while the row stays in one bucket is a difference), after the exemption; the
+`staleAtMigration` marks are not compared themselves. A row is exempt only when the RFI was changed in
+ACC after the decision (an untouched RFI with no v2 signature is a migration fault and is
+reported), and every exempt row is printed as a `note:` line. With conditions a view whose
+review rules or filter could not be applied records `degraded` (always a difference), and
+`receivedPending` lists every in-scope RFI whose "Received by NYA" is not derived with the
+current definition (`underived`: history stored, a sync derives it; `unread`: no activity
+history stored yet) -- they fall back to the legacy value; always a difference. A snapshot
+never writes: the views are built with the shadow comparison switched off.
 """
 from __future__ import annotations
 
@@ -39,7 +66,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from backend.auth import User
-from backend.views import ViewService
+from backend.conditions import project as cproject
+from backend.conditions.model import CompileError
+from backend.errors import NotFound
+from backend.views import WARN_BASE_SKIPPED, WARN_FILTER_SKIPPED, ViewService
 
 FORMAT = 2
 VIEWS = tuple(f"INC {n}" for n in range(1, 7))
@@ -67,10 +97,73 @@ def fields_section(catalog) -> dict:
     return {cat: sorted(entries, key=lambda e: e[0]) for cat, entries in out.items()}
 
 
+def _never() -> bool:
+    return False
+
+
+def _scope_section(views_service, mode: str
+                   ) -> tuple[dict, set[str], tuple[dict, str] | None]:
+    """(scope section, the ids `received` covers, the received spec of the mode)."""
+    store, pid = views_service.store, views_service.project_id
+    if mode != "conditions":
+        identity = store.get_acc_identity(pid)
+        user_id = identity.get("user_id") if identity else None
+        ids = set(store.candidate_ids(pid, user_id)) if user_id else set()
+        return {"ids": sorted(ids)}, ids, None
+    cctx = views_service._conditions_context()
+    spec = views_service._received_spec(cctx)
+    if isinstance(cproject.scope_predicate(store, pid, cctx), CompileError):
+        return {"broken": True}, set(store.scope_ids(pid)), spec
+    rows, stale = cproject.live_scope_rows(store, pid, cctx)
+    ids = {r.data["id"] for r in rows}
+    # stale: the views use the in-process scope; `received` covers it too
+    return ({"stale": True} if stale else {"ids": sorted(ids)}), ids, spec
+
+
+# a backlog read of every RFI not derived with the current definition (no paging)
+_ALL = 10_000_000
+
+
+def _received_pending(views_service, ids: set[str], spec) -> dict:
+    """Conditions only: EVERY in-scope RFI whose "Received by NYA" was not derived with the
+    current definition (it shows the legacy value, so `received` would match by construction):
+    `underived` = its activity history is stored (the next sync derives it); `unread` = no
+    activity history stored yet (the activity crawl reads it first)."""
+    out: dict[str, list[str]] = {"underived": [], "unread": []}
+    if spec is None or not ids:
+        return out
+    store, pid = views_service.store, views_service.project_id
+    current = spec[1]
+    derived = store.get_rfi_derived(pid, sorted(ids))
+    with_history = set(store.received_backlog(pid, current, _ALL))
+    for rid in sorted(ids):
+        if (derived.get(rid) or {}).get("receivedDefHash") == current:
+            continue
+        out["underived" if rid in with_history else "unread"].append(rid)
+    return out
+
+
+def _received_section(views_service, ids: set[str], spec) -> dict:
+    store, pid = views_service.store, views_service.project_id
+    ordered = sorted(ids)
+    derived = store.get_rfi_derived(pid, ordered) if ordered else {}
+    out: dict[str, str | None] = {}
+    for rid in ordered:
+        stored = store.get_rfi(pid, rid)
+        if stored is None:
+            continue
+        got = ViewService._received(stored.data, derived.get(rid) or {}, spec)
+        out[rid] = got.isoformat() if got else None
+    return out
+
+
 def snapshot(views_service, user, project_id: str | None = None) -> dict:
-    """Format-2 snapshot of every view, using each view's saved increment search term."""
+    """Format-2 snapshot of every view. Legacy: each view's saved increment search term as
+    `q`; conditions mode: `q=""` (the view's own saved `query` applies). A view the mode does
+    not have (not migrated) is left out, so a diff reports it."""
     store = views_service.store
     project_id = project_id or views_service.project_id
+    mode = views_service.effective_mode()
     saved = store.get_config(project_id, "increments") or {}
     raw_attrs: dict[str, list[str]] = {}  # rfi id -> custom attribute ids of the stored RFI
 
@@ -85,22 +178,55 @@ def snapshot(views_service, user, project_id: str | None = None) -> dict:
     for view in VIEWS:
         cfg = saved.get(view) if isinstance(saved, dict) else None
         q = (cfg.get("searchTerm") or "") if isinstance(cfg, dict) else ""
-        res = views_service.get_view(view, user, q=q, fields="*")
+        if mode == "conditions":
+            q = ""
+        try:
+            res = views_service.get_view(view, user, q=q, fields="*")
+        except NotFound:
+            continue
         flags: dict[str, list] = {}
         cells: dict[str, dict] = {}
+        decided: dict[str, list] = {}
         for bucket in BUCKETS:
             for row in res[bucket]:
                 flags[row["id"]] = sorted(row.get("flags") or [])
                 # an empty attribute has no cell (flatten skips it), so it is left out here too
                 cells[row["id"]] = {a: row[a] for a in attr_ids(row["id"]) if a in row}
-        views[view] = {
+                if row.get("decision") is not None:
+                    decided[row["id"]] = [row["decision"], bool(row.get("decisionStale"))]
+        entry = {
             **{b: sorted(r["id"] for r in res[b]) for b in BUCKETS},
             "flags": flags,
             "counts": {k: v for k, v in res["counts"].items() if k in STABLE_COUNTS},
         }
+        if decided:
+            entry["decisions"] = decided
+        if mode == "conditions" and res.get("viewId"):
+            stale = [r["id"] for r in res["review"] if r.get("decisionStale")]
+            vd = store.get_view_decisions(project_id, res["viewId"]) if stale else {}
+            migrated: dict[str, list] = {}
+            for rid in sorted(stale):
+                d = vd.get(rid)
+                if d is None or d.signature is not None:
+                    continue
+                stored = store.get_rfi(project_id, rid)
+                updated = stored.acc_updated_at if stored is not None else None
+                migrated[rid] = [d.decided_at.isoformat() if d.decided_at else None,
+                                 updated.isoformat() if updated else None]
+            if migrated:
+                entry["staleAtMigration"] = migrated
+            degraded = [word for warn, word in ((WARN_BASE_SKIPPED, "review rules"),
+                                                (WARN_FILTER_SKIPPED, "filter"))
+                        if warn in (res.get("warnings") or [])]
+            if degraded:
+                entry["degraded"] = degraded
+        views[view] = entry
         values[view] = cells
+    scope, scope_ids, spec = _scope_section(views_service, mode)
     return {"format": FORMAT, "views": views, "values": values,
-            "fields": fields_section(views_service._catalog())}
+            "fields": fields_section(views_service._catalog()),
+            "scope": scope, "received": _received_section(views_service, scope_ids, spec),
+            "receivedPending": _received_pending(views_service, scope_ids, spec)}
 
 
 def normalize(snap: dict) -> dict:
@@ -130,29 +256,131 @@ class Labels:
 ID_LABELS = Labels()
 
 
+# per-view keys compared by `_decision_lines` (decisions, after the exemption) or only
+# supporting the "stale stays stale" exemption (staleAtMigration); not compared as raw values
+_DECISION_KEYS = ("decisions", "staleAtMigration")
+
+
+def _bucket_of(v: dict, rid: str) -> str | None:
+    return next((b for b in BUCKETS if rid in v.get(b, [])), None)
+
+
+def _changed_after(entry) -> bool:
+    """`[decided at, RFI updated in ACC]`: the RFI was changed in ACC after the decision."""
+    try:
+        decided, updated = (datetime.fromisoformat(t) for t in entry)
+    except (TypeError, ValueError):
+        return False
+    return updated > decided
+
+
+def _stale_at_migration(fresh: dict, stale: dict) -> set[str]:
+    """Rows `fresh` shows decided and current (items / rejected) that `stale` shows with the
+    same decision, stale (review), because that decision was already stale at migration (no
+    v2 signature) and the RFI changed in ACC after it: intended (spec "stale stays stale"),
+    not a difference. A row with no v2 signature on an RFI untouched since the decision is not
+    exempt (the migration or a mirror failed to sign a fresh decision)."""
+    out: set[str] = set()
+    marked = stale.get("staleAtMigration") or {}
+    if not isinstance(marked, dict):  # an older file: no timestamps, nothing exempt
+        return out
+    for rid, when in marked.items():
+        if not _changed_after(when):
+            continue
+        da = (fresh.get("decisions") or {}).get(rid)
+        db = (stale.get("decisions") or {}).get(rid)
+        if (da is None or db is None or da[0] != db[0] or da[1] or not db[1]
+                or _bucket_of(stale, rid) != "review"):
+            continue
+        if _bucket_of(fresh, rid) == ("items" if da[0] == "accepted" else "rejected"):
+            out.add(rid)
+    return out
+
+
+def _excused(v: dict, rids: set[str]) -> dict:
+    """`v` with the exempt rows moved to review, their decisions marked stale (and its counts
+    to match)."""
+    if not rids:
+        return v
+    decisions = dict(v.get("decisions") or {})
+    for rid in rids:
+        if rid in decisions:
+            decisions[rid] = [decisions[rid][0], True]
+    out = {b: [i for i in v.get(b, []) if i not in rids] for b in BUCKETS}
+    out["decisions"] = decisions
+    out["review"] = sorted(out["review"] + sorted(rids))
+    counts = dict(v.get("counts") or {})
+    for rid in rids:
+        bucket = _bucket_of(v, rid)
+        if bucket in counts and "review" in counts:
+            counts[bucket] -= 1
+            counts["review"] += 1
+    return {**v, **out, "counts": counts}
+
+
+DEGRADED = "  {side}: {what} could not be applied (not comparable)"
+
+
+def _decision_text(d) -> str:
+    if not d:
+        return "no decision"
+    return f"{d[0]} (stale)" if len(d) > 1 and d[1] else str(d[0])
+
+
+def _decision_lines(va: dict, vb: dict, labels: Labels) -> list[str]:
+    """Decision value / staleness differences per RFI (a decision lost, changed or freshened
+    in one side shows even when the row's bucket is the same)."""
+    da, db = va.get("decisions") or {}, vb.get("decisions") or {}
+    lines = []
+    for rid in sorted(set(da) | set(db), key=lambda r: (labels.rfi(r), r)):
+        a, b = da.get(rid), db.get(rid)
+        if (list(a) if a else None) != (list(b) if b else None):
+            lines.append(f"  decision {labels.rfi(rid)}: {_decision_text(a)} -> "
+                         f"{_decision_text(b)}")
+    return lines
+
+
 def diff_views(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
-    """Bucket, flag and count differences per view."""
+    """Bucket, flag and count differences per view (the stale-at-migration rows exempt); a
+    degraded view (review rules / filter skipped) is always a difference."""
     lines: list[str] = []
     for view in sorted(set(a) | set(b)):
         va, vb = a.get(view), b.get(view)
+        degraded = [DEGRADED.format(side=labels.side(first), what=what)
+                    for first, v in ((True, va), (False, vb))
+                    for what in ((v or {}).get("degraded") or [])]
+        if degraded:
+            lines += [view, *degraded]
+            if va is not None and vb is not None:
+                continue
         if va == vb:
             continue
-        lines.append(view)
         if va is None or vb is None:
+            if not degraded:
+                lines.append(view)
             lines.append(f"  view only in {labels.side(vb is None)}")
             continue
+        # either side may hold the stale-at-migration rows (`compare` takes files either way)
+        exempt_a, exempt_b = _stale_at_migration(va, vb), _stale_at_migration(vb, va)
+        va, vb = _excused(va, exempt_a), _excused(vb, exempt_b)
+        own: list[str] = []
         for bucket in BUCKETS:
             sa, sb = set(va.get(bucket, [])), set(vb.get(bucket, []))
             for sign, ids in (("-", sa - sb), ("+", sb - sa)):
                 if ids:
                     named = sorted(labels.rfi(i) for i in ids)
-                    lines.append(f"  {bucket}: " + ", ".join(f"{sign}{n}" for n in named))
+                    own.append(f"  {bucket}: " + ", ".join(f"{sign}{n}" for n in named))
         fa, fb = va.get("flags", {}), vb.get("flags", {})
         for rid in sorted(set(fa) | set(fb), key=lambda r: (labels.rfi(r), r)):
             if rid in fa and rid in fb and fa[rid] != fb[rid]:
-                lines.append(f"  flags {labels.rfi(rid)}: {fa[rid]} -> {fb[rid]}")
+                own.append(f"  flags {labels.rfi(rid)}: {fa[rid]} -> {fb[rid]}")
         if va.get("counts") != vb.get("counts"):
-            lines.append(f"  counts: {va.get('counts')} -> {vb.get('counts')}")
+            own.append(f"  counts: {va.get('counts')} -> {vb.get('counts')}")
+        own += _decision_lines(va, vb, labels)
+        compared_a = {k: v for k, v in va.items() if k not in _DECISION_KEYS}
+        compared_b = {k: v for k, v in vb.items() if k not in _DECISION_KEYS}
+        if own or compared_a != compared_b:
+            lines += [view, *own]
     return lines
 
 
@@ -213,11 +441,86 @@ def diff_fields(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
     return ["fields", *lines] if lines else []
 
 
+SCOPE_STALE = "scope: stored scope is out of date (run a sync)"
+SCOPE_BROKEN = "scope: the scope can't be applied (fix it in project setup)"
+
+
+def diff_scope(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
+    """The RFIs in scope: `-` only in the first, `+` only in the second (each newest number
+    first); a side whose stored scope is out of date or can't be applied is a difference."""
+    lines: list[str] = []
+    if a.get("stale") or b.get("stale"):
+        lines.append(SCOPE_STALE)
+    if a.get("broken") or b.get("broken"):
+        lines.append(SCOPE_BROKEN)
+    if lines:
+        return lines
+    sa, sb = set(a.get("ids") or []), set(b.get("ids") or [])
+    out = []
+    for sign, ids in (("-", sa - sb), ("+", sb - sa)):
+        out += [f"{sign}{n}" for n in sorted((labels.rfi(i) for i in ids), reverse=True)]
+    return ["scope", "  " + ", ".join(out)] if out else []
+
+
+def diff_received(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
+    """"Received by NYA" per RFI both sides cover (an RFI in one scope only is the `scope`
+    section's difference)."""
+    lines = [f"  {labels.rfi(rid)}: {a[rid]} -> {b[rid]}"
+             for rid in sorted(set(a) & set(b), key=lambda r: (labels.rfi(r), r))
+             if a[rid] != b[rid]]
+    return ["received", *lines] if lines else []
+
+
+PENDING_WORDS = {
+    "underived": "not yet derived with the current definition (run a sync)",
+    "unread": "whose activity history has not been read yet (wait for the activity crawl)",
+}
+
+
+def diff_received_pending(a, b, labels: Labels = ID_LABELS) -> list[str]:
+    """In-scope RFIs whose "Received by NYA" is not derived with the current definition: they
+    fall back to the legacy value, so `received` could match by construction; always a
+    difference, each kind on its own line."""
+    def kinds(side) -> dict:
+        return {"underived": side} if isinstance(side, list) else (side or {})
+
+    ka, kb = kinds(a), kinds(b)
+    lines: list[str] = []
+    for kind, words in PENDING_WORDS.items():
+        ids = set(ka.get(kind) or []) | set(kb.get(kind) or [])
+        if ids:
+            named = ", ".join(sorted((labels.rfi(i) for i in ids), reverse=True))
+            lines.append(f"received: {len(ids)} RFIs {words}: {named}")
+    return lines
+
+
+def stale_at_migration_notes(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
+    """One `note:` line per exempt stale-at-migration row (never silent, never a failure)."""
+    a, b = normalize(a), normalize(b)
+    notes: list[str] = []
+    views_a, views_b = a.get("views") or {}, b.get("views") or {}
+    for view in sorted(set(views_a) & set(views_b)):
+        va, vb = views_a[view], views_b[view]
+        if va.get("degraded") or vb.get("degraded"):
+            continue
+        for fresh, stale, fresh_side, stale_side in ((va, vb, True, False),
+                                                     (vb, va, False, True)):
+            for rid in sorted(_stale_at_migration(fresh, stale),
+                              key=lambda r: (labels.rfi(r), r)):
+                notes.append(f"note: {view} {labels.rfi(rid)} decision stale at migration and "
+                             f"the RFI changed since: current in {labels.side(fresh_side)}, "
+                             f"stale in {labels.side(stale_side)} (intended, not a failure)")
+    return notes
+
+
 # section name -> differ of that section's content (called when both files have the section)
 SECTIONS: dict[str, Callable[..., list[str]]] = {
     "views": diff_views,
     "values": diff_values,
     "fields": diff_fields,
+    "scope": diff_scope,
+    "received": diff_received,
+    "receivedPending": diff_received_pending,
 }
 
 
@@ -235,7 +538,8 @@ def diff(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
     return lines
 
 
-READ_PREFIXES = ("get_", "list_", "open_", "sync_", "all_", "candidate_")
+READ_PREFIXES = ("get_", "list_", "open_", "sync_", "all_", "candidate_", "scope_",
+                 "received_backlog")
 
 
 def _freeze(value: Any) -> Any:
@@ -282,17 +586,28 @@ class MemoStore:
 # ---------------------------------------------------------------- axes and prove
 
 # axis -> the two values `prove` builds side by side (first, second); pieces 3/4 add entries
-AXES: dict[str, tuple[str, str]] = {"catalog": ("legacy", "catalog")}
+AXES: dict[str, tuple[str, str]] = {"catalog": ("legacy", "catalog"),
+                                    "conditions": ("legacy", "conditions")}
+
+
+def _rebuild(views_service, **changes) -> ViewService:
+    """The same project's views with `catalog_source` / `conditions_mode` replaced; the shadow
+    comparison is always off (it would write, and a snapshot never writes)."""
+    kw = {"catalog_source": views_service.catalog_source,
+          "conditions_mode": views_service.conditions_mode, **changes}
+    return ViewService(views_service.store, views_service.project_id, now=views_service.now,
+                       shadow_sample=_never, **kw)
 
 
 def build_for_axis(views_service, axis: str, value: str) -> ViewService:
-    """The same project's views with one axis set to `value` (in-process only, never stored).
-    Unknown axis -> KeyError; a value the axis does not have -> ValueError."""
+    """The same project's views with one axis set to `value` (in-process only, never stored);
+    the other axes as `views_service` has them. Unknown axis -> KeyError; a value the axis does
+    not have -> ValueError."""
     if value not in AXES[axis]:
         raise ValueError(f"axis {axis!r} has no value {value!r}")
-    # axis "catalog": the field catalog source
-    return ViewService(views_service.store, views_service.project_id, now=views_service.now,
-                       catalog_source=value)
+    if axis == "conditions":
+        return _rebuild(views_service, conditions_mode=value)
+    return _rebuild(views_service, catalog_source=value)  # axis "catalog": the catalog source
 
 
 def _detail_order_notes(first: ViewService, second: ViewService, labels: Labels) -> list[str]:
@@ -367,11 +682,13 @@ def prove(store, project_id: str, axis: str) -> tuple[list[str], list[str]]:
     first, second = AXES[axis]
     memo = MemoStore(store)
     at = _now(store)
-    base = ViewService(memo, project_id, now=lambda: at)
+    base = ViewService(memo, project_id, now=lambda: at, shadow_sample=_never)
     a, b = build_for_axis(base, axis, first), build_for_axis(base, axis, second)
     labels = prove_labels(memo, project_id, [a, b], first, second)
-    lines = diff(snapshot(a, SNAPSHOT_USER), snapshot(b, SNAPSHOT_USER), labels)
+    snap_a, snap_b = snapshot(a, SNAPSHOT_USER), snapshot(b, SNAPSHOT_USER)
+    lines = diff(snap_a, snap_b, labels)
     notes = NOTES[axis](a, b, labels) if axis in NOTES else []
+    notes += stale_at_migration_notes(snap_a, snap_b, labels)
     return lines, notes
 
 
@@ -383,8 +700,8 @@ def _store_from_env():
     return open_from_env()
 
 
-def _take(out_path: str, project_id: str, catalog_source: str | None = None) -> int:
-    from backend.errors import NotFound
+def _take(out_path: str, project_id: str, catalog_source: str | None = None,
+          conditions_mode: str | None = None) -> int:
     from backend.projects import ProjectRegistry
 
     pool = None
@@ -397,9 +714,10 @@ def _take(out_path: str, project_id: str, catalog_source: str | None = None) -> 
         except NotFound:
             print(f"project {project_id!r} not found", file=sys.stderr)
             return 2
-        if catalog_source is not None:  # this run only: nothing is written
-            views = build_for_axis(views, "catalog", catalog_source)
-        snap = snapshot(views, SNAPSHOT_USER)
+        # this run only: nothing is written (and the shadow comparison is off)
+        changes = {k: v for k, v in (("catalog_source", catalog_source),
+                                     ("conditions_mode", conditions_mode)) if v is not None}
+        snap = snapshot(_rebuild(views, **changes), SNAPSHOT_USER)
     finally:
         if pool is not None:
             pool.close()
@@ -416,11 +734,11 @@ def _compare(a_path: str, b_path: str) -> int:
     a = json.loads(Path(a_path).read_text(encoding="utf-8"))
     b = json.loads(Path(b_path).read_text(encoding="utf-8"))
     lines = diff(a, b)
-    if not lines:
-        print("identical")
-        return 0
-    print("\n".join(lines))
-    return 1
+    notes = stale_at_migration_notes(a, b)
+    print("\n".join(lines) if lines else "identical")
+    if notes:
+        print("\n".join(notes))
+    return 1 if lines else 0
 
 
 def _prove(project_id: str, axis: str) -> int:
@@ -458,6 +776,8 @@ def main(argv: list[str] | None = None) -> int:
     take.add_argument("--out", required=True, help="output JSON, e.g. backups/snapshot-x.json")
     take.add_argument("--catalog-source", choices=AXES["catalog"],
                       help="build the views from this field catalog source (this run only)")
+    take.add_argument("--conditions-mode", choices=AXES["conditions"],
+                      help="build the views in this conditions mode (this run only)")
     cmp_ = sub.add_parser("compare", help="diff two snapshots, format 1 or 2 (exit 1 if different)")
     cmp_.add_argument("a")
     cmp_.add_argument("b")
@@ -467,7 +787,7 @@ def main(argv: list[str] | None = None) -> int:
     prove_.add_argument("--axis", required=True, help=f"one of: {', '.join(sorted(AXES))}")
     args = parser.parse_args(argv)
     if args.cmd == "take":
-        return _take(args.out, args.project, args.catalog_source)
+        return _take(args.out, args.project, args.catalog_source, args.conditions_mode)
     if args.cmd == "prove":
         return _prove(args.project, args.axis)
     return _compare(args.a, args.b)

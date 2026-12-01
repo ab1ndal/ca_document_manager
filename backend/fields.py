@@ -221,11 +221,17 @@ def parse_query(q) -> list[str]:
     return terms
 
 
+def search_text(row: dict) -> str:
+    """The text the search box (and the "Any text" condition field) looks in: title, question
+    and RFI number, as stored."""
+    return " \n".join(str(row.get(k) or "") for k in _SEARCH_KEYS)
+
+
 def matches_query(row: dict, terms: list[str]) -> bool:
     """OR semantics, case-insensitive substring over title, question, customIdentifier."""
     if not terms:
         return True
-    hay = " \n".join(str(row.get(k) or "") for k in _SEARCH_KEYS).lower()
+    hay = search_text(row).lower()
     return any(t.lower() in hay for t in terms)
 
 
