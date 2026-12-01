@@ -7,7 +7,8 @@ Branch: `feat/v2-sync`. v1 stays live on Render/Vercel (pinned to `v1-legacy`); 
    61 option labels, 14 people). Export is capped at the newest 2,000 RFIs (project has 6,483).
 2. ~~Security: plain-text ACC credentials in master sheet~~ — dropped by the user.
 3. **"Unable to expand panels"** — clarified 2026-12-01: clicking an RFI cell does not show the full
-   question text (truncated cell). Fix = click-to-open RFI detail panel (item 8).
+   question text (truncated cell). Fix = click-to-open RFI detail panel (item 8) — built 2026-12-01
+   (spec `docs/superpowers/specs/2026-12-01-rfi-detail-panel-design.md`); user to confirm in the browser.
 4. **Browser checklist** (sign-in, INC 3 contents, Accept/Reject/Undo, two-tab conflict, Export
    Excel + Export for INC 3 log, Mark all seen, non-admin view, offline banner, slow network,
    zip download).
@@ -43,11 +44,15 @@ Known limits of piece 1:
 7. **Activity-log + attachment-folder crawl** completes over the next few full syncs
    (600 RFIs/run cap); confirm people coverage afterwards.
 8. **Remaining UI fixes from the critique:** one Refresh button with admin actions (Full sync,
-   Reconnect, Disconnect) in a menu; denser rows + click-to-open RFI detail panel (question,
-   responses, people, attachments, comments, activity); drop row tint + legend; saved-search chip
-   instead of raw query text; continuous scroll vs paging.
-9. **Not-yet-shown ACC data:** RFI comments, activity history view, attachment file list,
-   computed days open / overdue / ball-in-court.
+   Reconnect, Disconnect) in a menu; denser rows; drop row tint + legend; saved-search chip
+   instead of raw query text; continuous scroll vs paging. (Click-to-open RFI detail panel: done
+   2026-12-01 — question, responses, people, details, attachments, stored-date history.)
+9. **Not-yet-shown ACC data:** attachment file list and computed days open / overdue are in the
+   detail panel (2026-12-01). Still missing: **RFI comments** (only `commentsCount` is synced; needs a
+   sync-time crawl), **activity history** (the activity crawl keeps only its signature + received
+   time; persisting entries needs a store/PG change), **ball-in-court** (no stored field). Also:
+   `download-zip` zips only the first file of an RFI folder (the panel says so); the table shows
+   the raw RFI type id if the "RFI Type" column is enabled (the panel shows the type name).
 10. **Per-engineer summary** (open/overdue per engineer, like rows 1–2 of the master sheet).
 11. **"Updated since last visit" gap:** optional `acc_data_changed_at` column so a change synced
     after a user's visit is never missed (smaller now with on-open refresh + 24 h window).

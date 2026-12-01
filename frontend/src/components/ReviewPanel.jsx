@@ -5,7 +5,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Badge, NewStateBadge } from "@/components/Badges";
 import { reasonLabel, statusLabel } from "@/lib/labels";
 
-function RowSummary({ row }) {
+function RowSummary({ row, onOpen }) {
   return (
     <div className="min-w-0 flex-1">
       <div className="flex flex-wrap items-center gap-2">
@@ -18,14 +18,25 @@ function RowSummary({ row }) {
         ) : null}
         {row.status ? <span className="text-xs text-slate-500">{statusLabel(row.status)}</span> : null}
       </div>
-      <p className="truncate text-sm text-slate-700" title={row.title || undefined}>{row.title || "-"}</p>
+      {onOpen ? (
+        <button
+          type="button"
+          onClick={() => onOpen(row)}
+          title={row.title ? `${row.title} — open the full RFI` : "Open the full RFI"}
+          className="block max-w-full truncate rounded-sm text-left text-sm text-slate-700 underline decoration-slate-300 underline-offset-2 hover:text-slate-950 hover:decoration-slate-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600"
+        >
+          {row.title || "Untitled RFI"}
+        </button>
+      ) : (
+        <p className="truncate text-sm text-slate-700" title={row.title || undefined}>{row.title || "-"}</p>
+      )}
       {row.reason ? <p className="text-xs text-slate-500">{reasonLabel(row.reason)}</p> : null}
     </div>
   );
 }
 
 /** Collapsed list of decided RFIs with Undo (returns the RFI to its automatic placement). */
-function DecidedList({ title, rows, verb, onDecide, canDecide, allowDecide, pending }) {
+function DecidedList({ title, rows, verb, onDecide, canDecide, allowDecide, pending, onOpen }) {
   const [open, setOpen] = useState(false);
   return (
     <Collapsible open={open} onOpenChange={setOpen} className="border-t border-slate-100">
@@ -42,7 +53,7 @@ function DecidedList({ title, rows, verb, onDecide, canDecide, allowDecide, pend
           <ul className="divide-y divide-slate-100">
             {rows.map((row) => (
               <li key={row.id} className="flex items-start gap-3 px-4 py-2.5">
-                <RowSummary row={row} />
+                <RowSummary row={row} onOpen={onOpen && ((r) => onOpen(r, rows))} />
                 {allowDecide ? (
                   <Button size="sm" variant="outline" disabled={!canDecide || !!pending[row.id]} onClick={() => onDecide(row, null)} aria-label={`Undo ${verb} for RFI ${row.customIdentifier || "this RFI"}`}>
                     <Undo2 className="h-3.5 w-3.5" /> Undo
@@ -63,7 +74,7 @@ function DecidedList({ title, rows, verb, onDecide, canDecide, allowDecide, pend
  * (cached/offline data) disables them; pending rows are disabled until the server answers
  * (bounded by the decision timeout).
  */
-export default function ReviewPanel({ review = [], accepted = [], rejected = [], onDecide, canDecide = true, allowDecide = true, pending = {} }) {
+export default function ReviewPanel({ review = [], accepted = [], rejected = [], onDecide, canDecide = true, allowDecide = true, pending = {}, onOpen }) {
 
   return (
     <div className="flex max-h-full flex-col rounded-2xl border border-slate-200 bg-white shadow-sm">
@@ -88,7 +99,7 @@ export default function ReviewPanel({ review = [], accepted = [], rejected = [],
               const rfi = row.customIdentifier || "this RFI";
               return (
                 <li key={row.id} className="flex items-start gap-3 px-4 py-2.5">
-                  <RowSummary row={row} />
+                  <RowSummary row={row} onOpen={onOpen && ((r) => onOpen(r, review))} />
                   {allowDecide ? (
                     <div className="flex shrink-0 gap-2">
                       <Button size="sm" variant="outline" className="border-emerald-200 text-emerald-700 hover:bg-emerald-50 hover:text-emerald-800" disabled={!canDecide || busy} onClick={() => onDecide(row, "accepted")} aria-label={`Accept RFI ${rfi} into this increment`}>
@@ -105,8 +116,8 @@ export default function ReviewPanel({ review = [], accepted = [], rejected = [],
           </ul>
         )}
 
-        <DecidedList title="Accepted" rows={accepted} verb="accept" onDecide={onDecide} canDecide={canDecide} allowDecide={allowDecide} pending={pending} />
-        <DecidedList title="Rejected" rows={rejected} verb="reject" onDecide={onDecide} canDecide={canDecide} allowDecide={allowDecide} pending={pending} />
+        <DecidedList title="Accepted" rows={accepted} verb="accept" onDecide={onDecide} canDecide={canDecide} allowDecide={allowDecide} pending={pending} onOpen={onOpen} />
+        <DecidedList title="Rejected" rows={rejected} verb="reject" onDecide={onDecide} canDecide={canDecide} allowDecide={allowDecide} pending={pending} onOpen={onOpen} />
       </div>
     </div>
   );
