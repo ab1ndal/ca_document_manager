@@ -13,6 +13,8 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
   1m40s. Sped up: deps pruned (API 88 → 33 packages; frontend −271 node packages) and deps now
   prebuilt in CI (no server build). Second deploy: API 2m03s (server step 3m44s → 1m05s,
   health 1m20s → 1s), frontend 1m32s. Stale Oryx output removed; deploys now clean wwwroot.
+- Deploy check now waits for the NEW build (`/api/health` version `+<sha12>`); the old
+  container used to pass it while the new one was still starting.
 - Scheduler fixed: first sync tick 60s after start (restarts postponed sync by 10 min). Verified
   on Azure: deploy #3 (API 1m55s) → incremental sync 60s after start, ok in 4s.
 - Local API stopped; Azure is the only syncer. Local `.env` has `TOKEN_ENC_KEYS` (same as Key
@@ -83,16 +85,15 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
 ## Goal 2 — Admins set up new projects (next project due a few weeks after 2026-11-30)
 - [x] Create project, connect ACC, pick ACC project, add people
 - [x] Designs written: field catalog, condition builder (filters), highlight rules
-- [~] Piece 2 — field catalog per project: plan `docs/superpowers/plans/2026-12-01-field-catalog.md`.
-      Tasks 1–14 built and merged; 1–9, 11, 13, 14 deployed. Task 15 done on live UCSF
-      (2026-12-01): DB backup `backups/cadocmgr-pre-catalog-seed-20261201.dump`; seed named 20
-      fields + 90 options (export `backups/catalog-seed-<ucsf>.json`); `prove --axis catalog`
-      = identical (views, values, fields). Only difference: detail-panel custom-field order
-      (legacy = field-list order, catalog = by name). Task 10 (fields API) merged, suite
-      running, then push. Next: **(you)** decide detail-panel order, then Task 16 (switch default
-      `FIELD_CATALOG_SOURCE` → catalog), Task 17 later (delete fieldList.json + legacy path).
-      Decided: Increment options stay field-list-only until Piece 3; `python-multipart` added.
-- [ ] Piece 3 — condition builder: editable scope, base filters, saved views; UCSF proven
+- [x] Piece 2 — field catalog per project (plan `docs/superpowers/plans/2026-12-01-field-catalog.md`)
+      Tasks 1–16 done 2026-12-01. UCSF seeded (20 fields, 90 options; backup
+      `backups/cadocmgr-pre-catalog-seed-20261201.dump`), `prove --axis catalog` identical;
+      fields API + setup "Fields" section live; default source switched to `catalog` (live
+      snapshot legacy vs catalog identical). Detail panel lists custom fields by name (user
+      choice). Rollback: app setting `FIELD_CATALOG_SOURCE=legacy`.
+  - [ ] Task 17 (after one release + **(you)** OK): delete `fieldList.json` + legacy path
+  - [ ] **(you)** Try the setup page "Fields" section on Azure (rename/hide/import preview)
+- [ ] Piece 3 — condition builder (next on the critical path): editable scope, base filters, saved views; UCSF proven
       identical (1 clean snapshot + 3 days side by side)  ← critical path for a 2nd project
 - [ ] Piece 4 — highlight rules (replaces flags.json)
 
