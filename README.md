@@ -16,13 +16,21 @@ Create `.env` in the repo root with:
 ```
 APS_CLIENT_ID=your_client_id
 APS_CLIENT_SECRET=your_client_secret
-ACC_PROJECT_ID=your_project_id
-# optional
-APS_TOKEN_FILE=aps_token.json
-APS_SERVER=localhost
+APS_REDIRECT_URI=http://localhost:8000/callback
+FRONTEND_URL=http://localhost:5173
+PG_USER=your_pg_user
+# dev only
+APP_ENV=dev
+AUTH_MODE=dev
+# optional: comma-separated emails
+FIRM_ADMINS=
+FIRM_PRINCIPALS=
+# only to register the existing (pre-projects) project with backend.projects_cli
+ACC_PROJECT_ID=
 ```
 
-Tokens are stored locally in `aps_token.json`.
+New projects are created in the app (setup page), not through `.env`. See `CLAUDE.md` for the
+full variable list, the CLIs and the note on Custom Integrations. Tokens and data live in Postgres.
 
 ## Install
 

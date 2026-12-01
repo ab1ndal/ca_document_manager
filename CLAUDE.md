@@ -26,14 +26,24 @@ npm run preview   # preview production build
 
 ## Environment Variables
 
-The backend requires a `.env` file in the repo root with:
-- `APS_CLIENT_ID` / `APS_CLIENT_SECRET` — Autodesk OAuth app credentials
-- `APS_REDIRECT_URI` — OAuth callback URL (e.g., `http://localhost:8000/callback`)
-- `ACC_PROJECT_ID` — The target ACC project UUID
-- `REDIS_URL` — Redis connection string (used for token and config storage)
-- `FRONTEND_URL` — Frontend URL for post-login redirect (e.g., `http://localhost:5173/`)
+The backend reads `.env` in the repo root (see `backend/settings.py`):
+- `APS_CLIENT_ID` / `APS_CLIENT_SECRET` / `APS_REDIRECT_URI` — Autodesk OAuth app (callback e.g. `http://localhost:8000/callback`)
+- `FRONTEND_URL` — frontend origin(s), comma-separated; the first is the post-login redirect
+- `APP_ENV` (`dev`|`prod`, default `prod`), `BIND_HOST`, `AUTH_MODE` (`entra`|`dev`; `dev` only with `APP_ENV=dev`, loopback bind and local origins), `ENTRA_TENANT_ID` / `ENTRA_API_AUDIENCE` (required for `entra`)
+- `PG_HOST`, `PG_DB` (default `cadocmgr_dev` in dev, `cadocmgr` in prod), `PG_USER` — Postgres; `SYNC_EVERY_SECONDS` (default 600, 0 disables) / `FULL_SYNC_EVERY_SECONDS` (default 86400) — sync scheduler
+- `FIRM_ADMINS` / `FIRM_PRINCIPALS` — comma-separated emails; firm admins can create projects and manage any project, principals can see all projects
+- `ACC_PROJECT_ID` — only for the existing (pre-projects) project: used by `projects_cli register-existing`/`unregister-existing`. New projects are created in the app (setup page) and do not use it.
 
 The frontend uses `VITE_API_BASE_URL` (defaults to `http://localhost:8000` if unset).
+
+## Projects, setup and CLIs
+
+Everything is per project (`/api/projects/<id>/...`); roles are per project plus the firm-level settings above. Admins create a project, connect ACC, pick the platform project and manage people on the setup page. A new project's ACC connection only works after the owner's ACC account admin adds our APS client id under Custom Integrations.
+
+Run from the repo root (all take the project id; `--project` is required unless noted):
+- `python -m backend.sync --project <id> --mode incremental|full [--every SECONDS]` — manual sync. It skips the server's platform-pick re-check; do not run it alongside the server.
+- `python -m backend.snapshot_cli take --project <id> --out backups/<file>.json` / `compare <a> <b>` (exit 1 if different) — per-view snapshot for before/after proofs; reads the DB only.
+- `python -m backend.projects_cli register-existing --name "<name>" [--seed-people <file>] [--by <upn>] [--dry-run]` / `unregister-existing` — registers the pre-projects project in place using `ACC_PROJECT_ID` (no data rewritten; exit 2 if refused).
 
 ## Architecture
 

@@ -22,12 +22,19 @@ Draft highlight-rules design: `docs/superpowers/specs/2026-11-30-highlight-rules
 (to be reworked onto the per-project model). Table scope today = open RFIs assigned to the
 connected account, so "Open (Answered)" flags cannot show until scope becomes configurable.
 
-## Multi-project build status (2026-11-30, end of session)
-Plan `docs/superpowers/plans/2026-11-30-projects-roles-setup.md` (subagent-driven; ledger in
-`.superpowers/sdd/2026-11-30-projects-roles-setup/progress.md` — read its RESUME POINT first).
-Done + reviewed: Tasks 0–8 (+ cleanup). UCSF registered as "19361 - UCSF HDH" in cadocmgr_dev;
-snapshot identical after Task 8. Task 9 (setup API) built; fix round 1 in flight. Remaining:
-Task 9 re-review, load UCSF members, Tasks 10–12, final review. Branch not pushed yet.
+## Multi-project build status (2026-11-30)
+Piece 1 (projects + roles + setup) is **done**: plan `docs/superpowers/plans/2026-11-30-projects-roles-setup.md`,
+ledger `.superpowers/sdd/2026-11-30-projects-roles-setup/progress.md`. UCSF is registered in cadocmgr_dev and
+its view snapshot is identical to the pre-build baseline. Branch not pushed yet; final whole-branch review pending.
+Next, per "Direction": piece 2 field catalog, piece 3 shared condition builder (base filters, scope, received
+date), piece 4 highlight rules, then Submittals / other connectors.
+
+Known limits of piece 1:
+- `ACC_SEMAPHORE` and the token refresh lock are process-wide, shared by all projects.
+- `unregister-existing` stays available until another project has data.
+- UCSF's ACC project shows "Chosen (name not recorded)" until an Admin re-saves the same pick on the setup page (a same-pick save is allowed while locked).
+- The `sync.py` CLI runs without the platform-pick re-check; do not run it alongside the server.
+- A new project needs the owner's ACC admin to add our APS client id under Custom Integrations.
 
 ## Engineering
 6. **Restart the local API** after the catch-up full sync (started 2026-11-30 10:05 PT) so
@@ -59,6 +66,8 @@ Task 9 re-review, load UCSF members, Tasks 10–12, final review. Branch not pus
 
 ## Housekeeping
 17. Delete leftover folder `../cadm-wt/uiux` (locked file); temp preview files
-    `frontend/preview.html`, `frontend/src/__preview.jsx` (untracked); untracked
+    `frontend/preview.html`, `frontend/src/__preview.jsx` (untracked; the latter stale since Task 10); untracked
     `backend/test_assignment.py`, `backend/tests_assignment.py`, `frontend/src.zip` (user's —
     ask before deleting); other session's `../cadm-wt/task4` worktree.
+18. Archived test project `zz-setup-test` (created during Task 11's manual check) lives in cadocmgr_dev;
+    there is no delete API, so remove it by hand in the DB if wanted.
