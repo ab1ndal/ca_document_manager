@@ -925,6 +925,13 @@ class PostgresStore:
         with self._tx() as conn:
             return sort_views(self._views(conn, project_id), kind, owner_key)
 
+    def list_all_views(self, project_id, kind) -> list[dict]:
+        check_item_kind(kind)
+        with self._tx() as conn:
+            views = self._views(conn, project_id)
+        return sorted((v for v in views if v["item_kind"] == kind),
+                      key=lambda v: v["id"].encode("utf-8"))
+
     def get_view_def(self, project_id, view_id) -> dict | None:
         with self._tx() as conn:
             row = conn.execute(f"SELECT {_VIEW_SQL_COLS} FROM views"

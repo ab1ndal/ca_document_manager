@@ -881,6 +881,11 @@ class Store(Protocol):
         """See `sort_views`: shared views, then `owner_key`'s private views."""
         ...
 
+    def list_all_views(self, project_id: str, kind: str) -> list[dict]:
+        """Every view of `kind`, any owner (private ones included), ordered by id: for checks
+        that must see all of them (a tag set in use). Never for listing to a user."""
+        ...
+
     def get_view_def(self, project_id: str, view_id: str) -> dict | None: ...
     def create_view(self, project_id: str, kind: str, view: dict, by: str) -> dict:
         """See `plan_new_view` (ValueError, DuplicateName, TOO_MANY_PRIVATE_VIEWS). Audit

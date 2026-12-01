@@ -742,6 +742,13 @@ class InMemoryStore:
         with self._lock:
             return copy.deepcopy(sort_views(self._project_views(project_id), kind, owner_key))
 
+    def list_all_views(self, project_id, kind) -> list[dict]:
+        check_item_kind(kind)
+        with self._lock:
+            return copy.deepcopy(sorted(
+                (v for v in self._project_views(project_id) if v["item_kind"] == kind),
+                key=lambda v: v["id"].encode("utf-8")))
+
     def get_view_def(self, project_id, view_id) -> dict | None:
         with self._lock:
             return copy.deepcopy(self._views.get(project_id, {}).get(view_id))

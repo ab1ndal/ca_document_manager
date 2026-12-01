@@ -245,11 +245,11 @@ def effective_mode(project: dict, override: str | None = None) -> str:
 
 
 def tag_sets_in_use(store, project_id: str) -> set[str]:
-    """Tag set ids referenced by the scope, the received definition and every shared view's
-    filter and base filter (include / review)."""
+    """Tag set ids referenced by the scope, the received definition and every view's (shared
+    and private, any owner) filter and base filter (include / review)."""
     conds = [scope_condition(_project(store, project_id)),
              _received_condition(received_definition(store, project_id))]
-    for view in store.list_views(project_id, KIND, None):
+    for view in store.list_all_views(project_id, KIND):
         conds.append(view.get("filter"))
         base = view.get("base_filter")
         if isinstance(base, dict):

@@ -224,11 +224,27 @@ PROTECTED = [
     ("PATCH", f"{BASE}/fields/status", {"hidden": True, "version": 0}),
     ("PATCH", f"{BASE}/fields/status/options/open", {"hidden": True, "version": 0}),
     ("POST", f"{BASE}/fields/import", None),
+    ("GET", f"{BASE}/views", None),
+    ("POST", f"{BASE}/views", {"name": "Mine", "visibility": "private"}),
+    ("PUT", f"{BASE}/views/order", {"ids": []}),
+    ("PUT", f"{BASE}/views/INC%203", {"version": 1, "name": "X"}),
+    ("DELETE", f"{BASE}/views/INC%203?version=1", None),
+    ("GET", f"{BASE}/views/INC%203/rows", None),
+    ("POST", f"{BASE}/conditions/try", {"kind": "rfi", "target": "filter"}),
+    ("GET", f"{BASE}/conditions/schema", None),
+    ("POST", f"{BASE}/conditions/tags/parse", {"tagSet": "inc", "text": "INC 3"}),
+    ("GET", f"{BASE}/settings/scope", None),
+    ("PUT", f"{BASE}/settings/scope", {"version": 0, "value": None}),
+    ("GET", f"{BASE}/settings/received", None),
+    ("PUT", f"{BASE}/settings/received", {"version": 0, "value": None}),
+    ("GET", f"{BASE}/settings/tags", None),
+    ("PUT", f"{BASE}/settings/tags", {"version": 0, "value": []}),
 ]
 PUBLIC = {"/api/acc/connect/start", "/callback", "/api/health"}
 
 
 def _template(path: str) -> str:
+    path = path.split("?")[0]
     return (path.replace(BASE, "/api/projects/{pid}").replace("INC%203", "{view}")
             .replace("hubs/b.hub-1/", "hubs/{hub_id}/")
             .replace("members/user%40nya.com", "members/{email}")

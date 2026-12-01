@@ -19,6 +19,9 @@ project, or archived for a non-admin -> 404; known but not allowed -> 403. `/api
 `/api/acc/connect/start` and `/callback` are global. Every member, connection, project and
 platform-project change is audited (`by` = the acting user's upn).
 
+The condition-builder routes (saved views, Try it, the editor schema, scope / received /
+tag-set settings) live in `backend.app_conditions` and are added by `_add_routes`.
+
 Routes are plain `def` (run in the threadpool). Request-path DB access fails fast (3 s pool
 checkout, 5 s statement timeout) and maps to 503 `{"error": "db_unavailable"}`.
 """
@@ -1256,8 +1259,42 @@ def _add_field_routes(app: FastAPI) -> None:
 
 # ====================================================================== routes
 
+def _mirror_into_views(store, pid: str, configs: dict, by: str) -> None:
+    """`config:increments` -> the `inc-N` views' query / columns (only what changed; on a
+    concurrent edit re-read and retry once). Best effort: the legacy write stands."""
+    from backend.classify import parse_view_increment
+    from backend.conditions_legacy import legacy_view_query
+    from backend.errors import StaleView
+
+    for name, cfg in configs.items():
+        n = parse_view_increment(name)
+        if n is None or not isinstance(cfg, dict):
+            continue
+        try:
+            want = {"query": legacy_view_query(cfg.get("searchTerm") or "", n),
+                    "columns": [str(c) for c in (cfg.get("fields") or [])]}
+            for attempt in range(2):
+                view = store.get_view_def(pid, f"inc-{n}")
+                if view is None:
+                    break
+                changes = {k: v for k, v in want.items() if view.get(k) != v}
+                if not changes:
+                    break
+                try:
+                    store.update_view(pid, view["id"], changes, view["version"], by)
+                    break
+                except StaleView:
+                    if attempt:
+                        raise
+        except Exception:  # noqa: BLE001 - the config write stands; logged for follow-up
+            logger.warning("project %s: INC %s config not mirrored into its view", pid, n,
+                           exc_info=True)
+
+
 def _add_routes(app: FastAPI) -> None:
     from backend.projects import is_syncable  # backend.projects imports this module
+    from backend.app_conditions import (  # imports this module
+        VIEW_DECISION_ERRORS, add_condition_routes, stored_view)
 
     # ------------------------------------------------------------ identity / projects
 
@@ -1531,20 +1568,36 @@ def _add_routes(app: FastAPI) -> None:
         return JSONResponse(jsonable_encoder(data), headers={"Server-Timing": f"view;dur={dur:.1f}"})
 
     @app.post("/api/projects/{pid}/views/{view}/decisions")
-    def decide(view: str, body: DecisionBody, ctx: ProjectCtx = Depends(project_access("decide"))):
+    def decide(request: Request, view: str, body: DecisionBody,
+               ctx: ProjectCtx = Depends(project_access("decide"))):
+        """A saved view's id first (`conditions` mode only, else 409 conditions_not_enabled);
+        anything else is today's by-name route (which aliases in `conditions` mode)."""
+        views = ctx.runtime.views
+        args = (body.rfiId, body.decision, body.expectedVersion, body.signature, ctx.user)
         try:
-            return jsonable_encoder(ctx.runtime.views.decide(
-                view, body.rfiId, body.decision, body.expectedVersion, body.signature, ctx.user))
+            if stored_view(request.app.state.store, ctx.pid, view, ctx.user) is not None:
+                return jsonable_encoder(views.decide_view(view, *args))
+            return jsonable_encoder(views.decide(view, *args))
         except ValueError as e:
+            if str(e) in VIEW_DECISION_ERRORS:
+                return _error(str(e), 409)
             return _bad_request(str(e))
 
     @app.post("/api/projects/{pid}/views/{view}/seen")
-    def seen(view: str, body: SeenBody, ctx: ProjectCtx = Depends(project_access("view"))):
+    def seen(request: Request, view: str, body: SeenBody,
+             ctx: ProjectCtx = Depends(project_access("view"))):
+        """A saved view's id first (any mode, keyed by the id); else by name as today."""
+        views = ctx.runtime.views
         try:
-            ctx.runtime.views.mark_seen(view, ctx.user, body.cutoff)
+            if stored_view(request.app.state.store, ctx.pid, view, ctx.user) is not None:
+                views.mark_seen_view(view, ctx.user, body.cutoff)
+            else:
+                views.mark_seen(view, ctx.user, body.cutoff)
         except ValueError as e:
             return _bad_request(str(e))
         return {"ok": True}
+
+    add_condition_routes(app)  # saved views, Try it, schema, settings (/views/order first)
 
     # ------------------------------------------------------------ sync / health
 
@@ -1585,7 +1638,9 @@ def _add_routes(app: FastAPI) -> None:
         store = request.app.state.store
         projects = [{"id": p["id"], "name": p["name"], "status": p["status"],
                      "syncable": syncable, "connected": bool((ident or {}).get("connected")),
-                     "sync": store.sync_health(p["id"])}
+                     "sync": store.sync_health(p["id"]),
+                     "conditionsMode": p.get("conditions_mode") or "legacy",
+                     "conditionsShadow": store.get_shadow(p["id"])}
                     for p, ident, syncable in _syncable_health(store)]
         return {"version": APP_VERSION, "db": True, "projects": projects}
 
@@ -1612,7 +1667,14 @@ def _add_routes(app: FastAPI) -> None:
     @app.post("/api/projects/{pid}/config/increments")
     def save_increments(request: Request, body: IncrementsBody,
                         ctx: ProjectCtx = Depends(project_access("edit_settings"))):
-        request.app.state.store.set_config(ctx.pid, "increments", body.configs)
+        """Today's INC config write; in `conditions` mode the views own it (410). Otherwise the
+        same search and columns also go into the `inc-N` views that exist (so a later switch
+        to `conditions` shows what was saved last)."""
+        store = request.app.state.store
+        if (store.get_project(ctx.pid) or {}).get("conditions_mode") == "conditions":
+            return _error("moved_to_views", 410)
+        store.set_config(ctx.pid, "increments", body.configs)
+        _mirror_into_views(store, ctx.pid, body.configs, ctx.user.upn)
         return {"status": "success"}
 
     # ------------------------------------------------------------ files

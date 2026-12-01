@@ -107,6 +107,9 @@ class ViewService:
         # (data version, project catalog, catalog with value lists): the conditions catalog
         # needs every stored RFI, so it is rebuilt only when a sync ran or the catalog changed
         self._conditions_catalog: tuple | None = None
+        # (data version, every live RFI's data): read once per data version (the catalog's
+        # value lists and Try it on a scope); callers never mutate the rows
+        self._live_rows: tuple[str, list[dict]] | None = None
 
     def effective_mode(self) -> str:
         """`legacy` | `shadow` | `conditions`: the override, else the project's column."""
@@ -263,6 +266,8 @@ class ViewService:
                 return got
         return received_fallback(data, extra.get("receivedAt"))
 
+    shown_received = _received  # public: the "Received by NYA" a view shows (Try it)
+
     @staticmethod
     def _parse_fields(fields):
         if fields is None or fields == "*":
@@ -377,10 +382,55 @@ class ViewService:
         if hit is not None and hit[0] == version and hit[1] == catalog:
             lists = hit[2]
         else:
-            lists = with_value_lists(catalog, self.store.list_rfis(self.project_id))
+            lists = with_value_lists(catalog, self._live_at(version))
             self._conditions_catalog = (version, catalog, lists)
         return cproject.context(self.store, self.project_id, catalog=lists,
                                 now=self.now().astimezone(PT))
+
+    def _live_at(self, version: str) -> list[dict]:
+        hit = self._live_rows
+        if hit is None or hit[0] != version:
+            hit = (version, self.store.list_rfis(self.project_id))
+            self._live_rows = hit
+        return hit[1]
+
+    # ------------------------------------------------------------------ Try it (read-only)
+
+    def condition_context(self) -> ConditionContext:
+        """The project's condition context for an editor request (cached catalog)."""
+        return self._conditions_context()
+
+    def live_rfis(self) -> list[dict]:
+        """Data of every live RFI, read once per data version (never mutate the rows)."""
+        return self._live_at(self.store.get_rfi_data_version(self.project_id))
+
+    def try_scope(self, cctx: ConditionContext, user) -> tuple[list[StoredRfi], bool]:
+        """The rows in scope as a view request sees them, and whether that list is not the
+        stored one (being updated for a new scope, or the scope can't be applied)."""
+        rows, warnings = self._scope(cctx, user)
+        return rows, bool(warnings) or isinstance(
+            cproject.scope_predicate(self.store, self.project_id, cctx), CompileError)
+
+    def try_view_rows(self, view: dict, user, cctx: ConditionContext
+                      ) -> tuple[list[dict], Compiled | None]:
+        """The rows a draft filter or rule of `view` is tried on: the scope rows its base
+        filter places in items or review (decision-first; rejected ones are left out; every
+        scope row when it has no usable base filter), BEFORE its own saved filter and saved
+        query (the draft replaces them). Also its compiled saved filter (None when it can't be
+        used), for the delta. Never writes."""
+        plan = self._plan(view, cctx, [])
+        rows, _ = self._scope(cctx, user)
+        decisions = (self.store.get_view_decisions(self.project_id, view["id"])
+                     if plan.base is not None else {})
+        out = []
+        for rfi in rows:
+            bucket, _ = self._place(rfi, plan, decisions)
+            if bucket in ("items", "review"):
+                out.append(rfi.data)
+        return out, plan.filter
+
+    def received_spec(self, cctx: ConditionContext) -> tuple[dict, str]:
+        return self._received_spec(cctx)
 
     def _received_spec(self, cctx: ConditionContext) -> tuple[dict, str]:
         """The received-by definition and its current hash (`rfi_derived.received_def_hash`)."""
