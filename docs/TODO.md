@@ -15,7 +15,8 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
 - Restart the local API (`poetry run python -m backend.main`, port 8000); Vite runs on 5173.
 - One-time live read-only check of the ACC comments call on one UCSF RFI.
 - Clean up merged worktrees under `.claude/worktrees/` (agent-acb857…, af82ed…, a8018d…, a3b51f…).
-- Parked minor: initials field latches transient errors too (retry needs a text change).
+- Fixed: initials field no longer latches transient errors (offline/timeout/5xx retry on Enter
+  or blur; refused values like taken initials still wait for a text change).
 
 ## Goal 1 — UCSF moves from v1 to v2
 

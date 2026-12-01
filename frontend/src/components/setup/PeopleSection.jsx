@@ -14,6 +14,7 @@ import {
   addMemberIntent,
   describeSetupError,
   isLastPm,
+  isTransientError,
   normalizeInitials,
   roleChangeWarnings,
   roleLabel,
@@ -49,7 +50,9 @@ function RoleSelect({ value, onChange, disabled, label, id }) {
 
 /**
  * A member's initials, edited in place: saved on Enter or when focus leaves, Escape restores
- * the saved value. `onSave(member, initials)` resolves to an error message, or null when saved.
+ * the saved value. `onSave(member, initials)` resolves to null when saved, or `{message, retry}`:
+ * a refused value (retry false, e.g. taken) isn't resent until the text changes; a transient
+ * failure (retry true: offline, timeout, server error) is resent on the next Enter or blur.
  */
 function InitialsInput({ member, who, disabled, onSave }) {
   const saved = member.initials || "";
@@ -86,9 +89,9 @@ function InitialsInput({ member, who, disabled, onSave }) {
     saving.current = true;
     setDraft(next);
     try {
-      const problem = await onSave(member, next);
-      rejected.current = problem ? { value: next, message: problem } : null;
-      setError(problem || "");
+      const failure = await onSave(member, next);
+      rejected.current = failure && !failure.retry ? { value: next, message: failure.message } : null;
+      setError(!failure ? "" : failure.retry ? `${failure.message} Press Enter to try again.` : failure.message);
     } finally {
       saving.current = false;
     }
@@ -267,7 +270,7 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
     }
   };
 
-  /** Save typed initials; the error text to show, or null once saved. */
+  /** Save typed initials: null once saved, else `{message, retry}` (retry: worth resending as is). */
   const saveInitials = async (member, initials) => {
     setPending(member.email);
     try {
@@ -282,9 +285,12 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
     } catch (err) {
       if (err instanceof NotFoundError) {
         load();
-        return "They're no longer on this project.";
+        return { message: "They're no longer on this project.", retry: false };
       }
-      return describeSetupError(err, "Couldn't save those initials — please try again.");
+      return {
+        message: describeSetupError(err, "Couldn't save those initials."),
+        retry: isTransientError(err),
+      };
     } finally {
       setPending(null);
     }
