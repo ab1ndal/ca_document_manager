@@ -208,6 +208,22 @@ class StoredRfi:
     deleted_at: datetime | None
 
 
+@dataclass
+class DiscoveredField:
+    """What sync saw of one custom field: inferred value kinds, option ids, the platform's name."""
+
+    kinds: set[str]
+    options: set[str]
+    name: str | None = None
+
+    def merge(self, other: "DiscoveredField") -> None:
+        """Union kinds and options; the first non-None name is kept."""
+        self.kinds |= other.kinds
+        self.options |= other.options
+        if self.name is None:
+            self.name = other.name
+
+
 class SyncLock(Protocol):
     def alive(self) -> bool: ...
 
