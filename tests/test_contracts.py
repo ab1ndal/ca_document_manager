@@ -16,6 +16,7 @@ ENV_KEYS = [
     "APP_ENV", "BIND_HOST", "APS_CLIENT_ID", "APS_CLIENT_SECRET", "APS_REDIRECT_URI",
     "ACC_PROJECT_ID", "FRONTEND_URL", "PG_HOST", "PG_DB", "PG_USER",
     "ENTRA_TENANT_ID", "ENTRA_API_AUDIENCE", "AUTH_MODE",
+    "TOKEN_ENC_KEYS", "TOKEN_ENC_ALLOW_PLAINTEXT",
 ]
 
 BASE_ENV = {
@@ -30,6 +31,7 @@ BASE_ENV = {
     "PG_USER": "someone@example.com",
     "ENTRA_TENANT_ID": "tenant",
     "ENTRA_API_AUDIENCE": "11111111-2222-3333-4444-555555555555",
+    "TOKEN_ENC_KEYS": fixtures.TEST_TOKEN_KEY,
 }
 
 
@@ -91,6 +93,67 @@ def test_settings_loads_full_env(env):
     assert not hasattr(s, "project_id")  # ACC_PROJECT_ID: only the register-existing CLI
     with pytest.raises(Exception):
         s.app_env = "dev"  # frozen
+
+
+def test_settings_token_keys(env):
+    from backend.secrets_box import SecretBox, generate_key
+    k2 = generate_key()
+    env(**{**BASE_ENV, "TOKEN_ENC_KEYS": f" {k2} , {fixtures.TEST_TOKEN_KEY} ,"})
+    s = Settings.from_env()
+    assert s.token_enc_keys == (k2, fixtures.TEST_TOKEN_KEY)  # current first
+    assert not s.token_plaintext_allowed
+    assert k2 not in repr(s)  # keys never end up in a repr / log line
+    assert SecretBox.from_settings(s).encrypting
+
+
+def test_settings_prod_refuses_missing_token_keys(env):
+    # prod: no keys -> refused, even with the plaintext escape hatch
+    for allow in (None, "1"):
+        env(**{**BASE_ENV, "TOKEN_ENC_KEYS": None, "TOKEN_ENC_ALLOW_PLAINTEXT": allow})
+        with pytest.raises(RuntimeError, match="TOKEN_ENC_KEYS"):
+            Settings.from_env()
+        with pytest.raises(RuntimeError, match="TOKEN_ENC_KEYS"):
+            Settings.from_env(require_entra=False)  # the CLIs too
+
+
+def test_settings_dev_plaintext_only_when_allowed(env):
+    from backend.secrets_box import SecretBox
+    env(**{**BASE_ENV, "APP_ENV": "dev", "TOKEN_ENC_KEYS": None})
+    with pytest.raises(RuntimeError, match="TOKEN_ENC_ALLOW_PLAINTEXT"):
+        Settings.from_env()
+    env(TOKEN_ENC_ALLOW_PLAINTEXT="1")
+    s = Settings.from_env()
+    assert s.token_enc_keys == () and s.token_plaintext_allowed
+    box = SecretBox.from_settings(s)
+    assert not box.encrypting and box.seal("t") == "t"
+    # a key wins over the escape hatch
+    env(TOKEN_ENC_KEYS=fixtures.TEST_TOKEN_KEY)
+    s = Settings.from_env()
+    assert not s.token_plaintext_allowed and SecretBox.from_settings(s).encrypting
+
+
+def test_settings_malformed_token_key(env):
+    env(**{**BASE_ENV, "TOKEN_ENC_KEYS": f"{fixtures.TEST_TOKEN_KEY},not-a-key-SECRETISH"})
+    with pytest.raises(RuntimeError) as e:
+        Settings.from_env()
+    assert "#2" in str(e.value) and "SECRETISH" not in str(e.value)
+
+
+def test_secret_box_from_directly_built_prod_settings_refuses():
+    """Settings built in code (not from_env) are re-checked where the store is built."""
+    import dataclasses as dc
+    from backend.secrets_box import SecretBox, TokenCryptoError
+    s = dc.replace(_settings_stub(), app_env="prod", token_plaintext_allowed=True)
+    with pytest.raises(TokenCryptoError):
+        SecretBox.from_settings(s)
+
+
+def _settings_stub() -> Settings:
+    return Settings(app_env="dev", bind_host="127.0.0.1", aps_client_id="c",
+                    aps_client_secret="s", aps_redirect_uri="http://localhost/cb",
+                    frontend_origins=("http://localhost:5173",), pg_host="h", pg_db="d",
+                    pg_user="u", entra_tenant_id=None, entra_api_audience=None,
+                    auth_mode="dev")
 
 
 def test_settings_parse_firm_lists(env):

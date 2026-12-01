@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
+
+from backend.secrets_box import ENV_ALLOW_PLAINTEXT, ENV_KEYS, parse_keys
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_PG_HOST = "nya-codesearch-cus.postgres.database.azure.com"
@@ -48,6 +50,10 @@ class Settings:
     auth_mode: Literal["entra", "dev"]
     firm_admins: frozenset[str] = frozenset()
     firm_principals: frozenset[str] = frozenset()
+    # Fernet keys for stored ACC tokens (backend/secrets_box.py), current first. Empty only
+    # with APP_ENV=dev and TOKEN_ENC_ALLOW_PLAINTEXT=1 (then tokens are stored as plaintext).
+    token_enc_keys: tuple[str, ...] = field(default=(), repr=False)
+    token_plaintext_allowed: bool = False
 
     @property
     def frontend_url(self) -> str:
@@ -90,6 +96,20 @@ class Settings:
             if problems:
                 raise RuntimeError("AUTH_MODE=dev refused: " + "; ".join(problems))
 
+        token_keys = parse_keys(_get(ENV_KEYS))  # malformed key -> error naming its position
+        allow_plaintext = (_get(ENV_ALLOW_PLAINTEXT) or "").lower() in ("1", "true", "yes")
+        if not token_keys:
+            if app_env != "dev":
+                raise RuntimeError(
+                    f"Missing required environment variables: {ENV_KEYS} (APP_ENV=prod never"
+                    " stores ACC tokens unencrypted; generate one with"
+                    " `python -m backend.tokens_cli genkey`)")
+            if not allow_plaintext:
+                raise RuntimeError(
+                    f"{ENV_KEYS} is not set. Use the same keys as production (the database is"
+                    f" shared), or set {ENV_ALLOW_PLAINTEXT}=1 to store tokens as plaintext"
+                    " (APP_ENV=dev with a private database only)")
+
         return cls(
             app_env=app_env,
             bind_host=bind_host,
@@ -105,4 +125,6 @@ class Settings:
             auth_mode=auth_mode,
             firm_admins=_email_set("FIRM_ADMINS"),
             firm_principals=_email_set("FIRM_PRINCIPALS"),
+            token_enc_keys=token_keys,
+            token_plaintext_allowed=allow_plaintext and not token_keys,
         )

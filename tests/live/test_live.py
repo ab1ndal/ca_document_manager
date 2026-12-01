@@ -23,13 +23,14 @@ def env():
     from backend import db
     from backend.acc.client import AccClient
     from backend.pg_store import PostgresStore
+    from backend.secrets_box import SecretBox
     from backend.settings import Settings
     from backend.views import ViewService
 
     settings = Settings.from_env(require_entra=False)
     pool = db.make_pool(settings, max_size=3)
     pool.open()
-    store = PostgresStore(pool)
+    store = PostgresStore(pool, box=SecretBox.from_settings(settings))
     pid = os.environ.get("LIVE_PROJECT")
     if not pid:
         pool.close()

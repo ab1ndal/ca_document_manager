@@ -6,7 +6,7 @@ Every implementation takes an injectable clock `now: Callable[[], datetime]` in 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, ContextManager, Iterable, Protocol, runtime_checkable
 
@@ -181,8 +181,8 @@ class Credentials:
     (`get_acc_identity(project_id)["version"]`).
     """
 
-    access_token: str
-    refresh_token: str
+    access_token: str = field(repr=False)  # never in a repr, log line or traceback
+    refresh_token: str = field(repr=False)
     expires_at: datetime
     version: int
 
@@ -280,6 +280,15 @@ class Store(Protocol):
         credentials untouched; otherwise call `do_refresh(refresh_token)` and save the result
         with a bumped credential version. Never changes the connection generation. A dead
         refresh token (AccAuthExpired) disconnects the project (audited, by "system")."""
+        ...
+
+    def reseal_tokens(self, *, dry_run: bool = False) -> dict:
+        """Re-encrypt every stored token pair that is legacy plaintext or sealed under an older
+        key with the current key (`backend/secrets_box.py`), each row under its row lock;
+        tokens, expiry, both counters and the audit log are untouched. Idempotent. Returns
+        `{rows, resealed, unreadable}` (`resealed` = would be, with `dry_run`; `unreadable` =
+        sealed under none of the keys, left as is). Without a key to seal with (and not
+        `dry_run`) raises TokenCryptoError before writing anything."""
         ...
 
     def get_acc_identity(self, project_id: str) -> dict | None:

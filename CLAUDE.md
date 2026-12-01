@@ -34,6 +34,7 @@ The backend reads `.env` in the repo root (see `backend/settings.py`):
 - `APP_ENV` (`dev`|`prod`, default `prod`), `BIND_HOST`, `AUTH_MODE` (`entra`|`dev`; `dev` only with `APP_ENV=dev`, loopback bind and local origins), `ENTRA_TENANT_ID` / `ENTRA_API_AUDIENCE` (required for `entra`)
 - `PG_HOST`, `PG_DB` (default `cadocmgr`, the single v2 database; tests use `PG_TEST_DB=cadocmgr_test`, which they wipe — never point it at `cadocmgr`), `PG_USER` — Postgres; `SYNC_EVERY_SECONDS` (default 600, 0 disables) / `FULL_SYNC_EVERY_SECONDS` (default 86400) — sync scheduler
 - `FIRM_ADMINS` / `FIRM_PRINCIPALS` — comma-separated emails; firm admins can create projects and manage any project, principals can see all projects
+- `TOKEN_ENC_KEYS` — comma-separated Fernet keys sealing the stored ACC tokens (`backend/secrets_box.py`); the first encrypts, any decrypts. Required (startup fails without it) unless `APP_ENV=dev` and `TOKEN_ENC_ALLOW_PLAINTEXT=1` (plaintext tokens; only for a private local database). Local dev and Azure share the `cadocmgr` database, so they must use the same keys (keep them in Key Vault). Generate: `python -m backend.tokens_cli genkey`. Rotate: prepend a new key, run `reseal`, then drop the old key. Rows written before encryption still read (no `enc:v1:` prefix) and are sealed on their next write or by `reseal`.
 - `ACC_PROJECT_ID` — only for the existing (pre-projects) project: used by `projects_cli register-existing`/`unregister-existing`. New projects are created in the app (setup page) and do not use it.
 
 The frontend uses `VITE_API_BASE_URL` (defaults to `http://localhost:8000` if unset).
@@ -45,6 +46,7 @@ Everything is per project (`/api/projects/<id>/...`); roles are per project plus
 Run from the repo root (all take the project id; `--project` is required unless noted):
 - `python -m backend.sync --project <id> --mode incremental|full [--every SECONDS]` — manual sync. Like the server it takes the project's sync lock and re-checks under it that the project is still syncable and its platform project is the one the client was built for (otherwise `skipped`, nothing written; `--every` then rebuilds the client).
 - `python -m backend.snapshot_cli take --project <id> --out backups/<file>.json` / `compare <a> <b>` (exit 1 if different) — per-view snapshot for before/after proofs; reads the DB only.
+- `python -m backend.tokens_cli genkey` / `reseal [--dry-run]` — new `TOKEN_ENC_KEYS` key; re-encrypt every stored ACC token pair that is plaintext or under an older key with the current key (idempotent, row-locked, safe while the server runs; exit 1 if a row opens with none of the keys, 2 if no key is set).
 - `python -m backend.projects_cli register-existing --name "<name>" [--seed-people <file>] [--by <upn>] [--dry-run]` / `unregister-existing` — registers the pre-projects project in place using `ACC_PROJECT_ID` (no data rewritten; exit 2 if refused).
 
 ## Architecture
@@ -53,6 +55,7 @@ Run from the repo root (all take the project id; `--project` is required unless 
 
 - **`main.py`** — starts uvicorn with the `app.create_app` factory.
 - **`app.py`** — FastAPI app. Entra bearer auth on every `/api` route except `/api/health` and the OAuth `/api/acc/connect/start` + `/callback`. Per-project routes `/api/projects/{pid}/...` check access server-side via `project_access(action)` (unknown or archived-for-non-admin -> 404, not allowed -> 403). Also holds `RefreshCoordinator` (one per project: runs syncs under the project's sync lock on daemon threads, serves the on-open `views/refresh`) and `Scheduler` (interval incremental + off-hours full sync for every syncable project, capped concurrency, per-project back-off). Raw ACC/sync error text goes to Admins only (`public_error`). Every member, connection, project and platform-project change is audited.
+- **`secrets_box.py`** — `SecretBox`: Fernet/MultiFernet sealing (`enc:v1:` prefix) of the stored ACC tokens, used by the stores; **`tokens_cli.py`** — its key/re-encrypt CLI.
 - **`projects.py`** — `ProjectRegistry`: lazily builds each project's runtime (ACC client for its platform project, `ViewService`, the one `RefreshCoordinator`) and rebuilds it when the project row changes.
 - **`access.py`** — pure role policy: Admin (firm, `FIRM_ADMINS`), Principal (firm, `FIRM_PRINCIPALS`; assigned or not), project PM / Staff -> allowed actions (`view`, `export`, `decide`, `edit_rules`, `manage_members`, `edit_settings`, `connect`, `manage_project`, `create_project`).
 - **`auth.py`** — Entra v2 access-token validation -> `User` (admin/principal by `preferred_username` or `upn`).

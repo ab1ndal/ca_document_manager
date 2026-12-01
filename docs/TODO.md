@@ -45,6 +45,9 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
       `nya-codesearch-cus`. Plan next; **(you)** OK each resource: App Service (API), Static Web
       App, Entra redirect URIs, APS callback URL, Key Vault secrets, token encryption at rest,
       health alert
+- [~] Token encryption at rest: code on `feat/token-encryption` (`TOKEN_ENC_KEYS`, Fernet,
+      legacy plaintext still reads; `python -m backend.tokens_cli reseal`). **(you)** generate
+      the key, put it in `.env` + Key Vault, deploy, run `reseal`; Postgres contract run pending
 - [x] v1 and v2 use separate ACC token chains (v2 connected fresh in its setup page)
 - [ ] Side-by-side run v1 vs v2 → **(you)** accept → retire Render/Vercel/Upstash
 - [ ] Tag release `v2.0.0`

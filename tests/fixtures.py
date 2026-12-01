@@ -10,6 +10,8 @@ UTC = timezone.utc
 
 PROJECT_ID = "proj-1"
 NYA_USER_ID = "NYAUSER00001"  # synthetic stand-in for the connected NYA ACC user
+# Fernet key for the Postgres test stores' token encryption (test-only; never a real key)
+TEST_TOKEN_KEY = "F1_SH_HEL4TL01ZWsQ-elrwjvkElZn4NDhjrpxKHDo0="
 OTHER_USER_ID = "OTHERUSER0001"
 
 INCREMENT_ATTR = "ba7a05f1-6973-45f6-afbd-62d30cf79979"

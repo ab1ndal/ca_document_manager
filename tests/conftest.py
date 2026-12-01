@@ -38,7 +38,7 @@ def rfi_factory():
 
 
 @pytest.fixture
-def pg_store(clock):
+def pg_store(clock, monkeypatch):
     """Real Postgres store on the PG_TEST_DB database (Entra-token auth via Settings).
     Skipped when PG_TEST_DB is unset or the Task 3 modules do not exist yet."""
     test_db = os.environ.get("PG_TEST_DB")
@@ -49,14 +49,16 @@ def pg_store(clock):
         from backend import pg_store as pg_store_mod
     except ImportError as e:  # Task 3 not implemented yet
         pytest.skip(f"Postgres store unavailable: {e}")
+    from backend.secrets_box import SecretBox
     from backend.settings import Settings
 
+    monkeypatch.setenv("TOKEN_ENC_KEYS", fx.TEST_TOKEN_KEY)  # a test-only key, not .env's
     settings = dataclasses.replace(Settings.from_env(require_entra=False), pg_db=test_db)
     pool = db.make_pool(settings, max_size=2)
     pool.open()
     try:
         db.migrate(pool)
         db.truncate_all(pool)
-        yield pg_store_mod.PostgresStore(pool, now=clock)
+        yield pg_store_mod.PostgresStore(pool, now=clock, box=SecretBox.from_settings(settings))
     finally:
         pool.close()

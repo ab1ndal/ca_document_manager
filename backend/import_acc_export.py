@@ -455,13 +455,14 @@ def import_export(path: str | Path, store, project_id: str, dry_run: bool = Fals
 def _store_from_env():
     from backend import db
     from backend.pg_store import PostgresStore
+    from backend.secrets_box import SecretBox
     from backend.settings import Settings
 
     settings = Settings.from_env(require_entra=False)
     pool = db.make_pool(settings, max_size=2)
     pool.open()
     db.migrate(pool)
-    return PostgresStore(pool), pool
+    return PostgresStore(pool, box=SecretBox.from_settings(settings)), pool
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -70,6 +70,7 @@ from backend.fields import field_catalog, load_field_list
 from backend.initials import INITIALS_TAKEN
 from backend.lookups import build_lookups
 from backend.pg_store import PostgresStore
+from backend.secrets_box import SecretBox
 from backend.settings import Settings
 from backend.store import (
     CONNECTION_CHANGED,
@@ -736,6 +737,9 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
     (default `AccClient`). `sync_every` / `full_sync_every` default to env `SYNC_EVERY_SECONDS`
     (600; 0 disables the scheduler) / `FULL_SYNC_EVERY_SECONDS` (86400)."""
     settings = settings or Settings.from_env()
+    # ACC tokens are sealed at rest; built up front so a missing key fails startup, not a
+    # later connect or refresh (only needed when the lifespan builds the Postgres stores)
+    box = SecretBox.from_settings(settings) if store is None else None
     if validator is None and settings.auth_mode == "entra":
         validator = TokenValidator(settings.entra_tenant_id, settings.entra_api_audience,
                                    firm_admins=settings.firm_admins,
@@ -764,8 +768,9 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
             app.state.db = DbState(pool, sleep=sleep, retry_seconds=migrate_retry_seconds)
             app.state.db.migrate_at_startup()
             request_store = PostgresStore(pool, checkout_timeout=REQUEST_CHECKOUT_TIMEOUT,
-                                          statement_timeout_ms=REQUEST_STATEMENT_TIMEOUT_MS)
-            _wire(app, request_store, PostgresStore(sync_pool), client_factory, now)
+                                          statement_timeout_ms=REQUEST_STATEMENT_TIMEOUT_MS,
+                                          box=box)
+            _wire(app, request_store, PostgresStore(sync_pool, box=box), client_factory, now)
         scheduler = None
         if every > 0:
             scheduler = Scheduler(app.state.registry.syncable, app.state.sync_store,
