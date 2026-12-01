@@ -25,19 +25,37 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
   one "Unlabelled option" text (was 3); net −31 lines, behaviour unchanged.
 - Desktop app retired (unused in v1 too): launchers and pywebview/pythonnet/pyinstaller gone.
 
-## Your next steps (in order)
-1. **(you)** Browser check on Azure: sign in at https://proud-sea-07346c510.6.azurestaticapps.net
-   and walk INC 1–6, Accept/Reject/Undo, detail panel, attachments (zip + per file), export,
-   setup page, People (initials).
-2. [x] Autodesk APS app: Azure callback `https://nya-cadocmgr-api.azurewebsites.net/callback`
-   added and verified 2026-12-01 (Autodesk accepts it; localhost + Render v1 callbacks kept).
-   v1 and v2 share the APS app but have separate token chains.
-3. **(you)** Render dashboard: confirm the v1 service deploys from `main` (locked), or turn
-   Auto-Deploy off.
-4. **(you)** Watch tonight's full sync (01:00–05:00 PT) on Azure: `/api/health`
-   `lastFullSuccessAt` should move past 2026-11-30.
-5. Then side-by-side v1 vs v2 → **(you)** accept → retire Render/Vercel/Upstash, and remove the
-   Render callback URL from the APS app.
+## Resume point (end of session 2, 2026-12-01)
+- `v2` = deployed release candidate. Piece 3/4 work parked on `wip/pieces-3-4` (pushed; Piece 3
+  Tasks 1–4, 7 (live), 8, 15, 16 and Piece 4 Tasks 3–4; Task 8 still needs a Postgres run).
+- Waiting on IT: CNAME `calog` (request sent 2026-12-01) → then do the 4 app steps in
+  `docs/deploy/dns-request-calog.md`.
+- Check tonight's full sync (`/api/health` `lastFullSuccessAt`).
+- Then: user visual check → release → resume Pieces 3/4 → internal custom fields.
+
+## RELEASE v2 TO USERS — current focus (features after release)
+Release candidate = what is deployed now (`v2` = `d4d4f06`, health `+95c72da7ad3f` build). Piece 3/4
+work is parked on branch `wip/pieces-3-4` (9 commits, not deployed) until after release.
+
+Pre-checks done 2026-12-01: frontend loads (incl. deep links, sign-in redirect page); CSP allows
+the API; CORS from the frontend origin OK; API health ok + syncing every 10 min; sign-in limited
+to the Entra group `CADocManager-Users` (48 people) — all 11 UCSF members are in it.
+
+1. **(you)** Quick visual check at https://proud-sea-07346c510.6.azurestaticapps.net — sign-in works
+   (confirmed 2026-12-01);
+   INC 1–6, Accept/Reject/Undo, RFI detail panel, attachments (zip + one file), Excel export
+   (incl. INC 3 log), setup page (People, Fields).
+2. [x] APS callback for Azure added + verified.
+3. [x] Render verified 2026-12-01: live deploy is `230b586` ("Updated api") = `v1-final`; `main` is
+   locked, so nothing new can reach it.
+3a. [~] Friendly address `calog.nyase.com`: **(IT)** add the CNAME in GoDaddy + the internal
+   nyase.com DNS (request sent 2026-12-01; `docs/deploy/dns-request-calog.md`); then I attach it to the Static
+   Web App (free cert), add the Entra redirect and API origin. Old address keeps working.
+4. **(you)** Tonight's full sync (01:00–05:00 PT): `lastFullSuccessAt` should move past 2026-11-30.
+5. Me, if you want it before release: health alert (email when `/api/health` fails or is stale).
+6. **(you)** Tell users the new address; v1 stays up as fallback. → accept → I tag `v2.0.0`.
+7. After acceptance: retire Render/Vercel/Upstash, remove the Render callback from the APS app.
+8. Then features: resume Pieces 3/4 from `wip/pieces-3-4`, then internal custom fields.
 
 ## Goal 1 — UCSF moves from v1 to v2
 
