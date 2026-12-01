@@ -104,6 +104,8 @@ jobs:
         with:
           app-name: ${{ vars.AZURE_WEBAPP_NAME }}
           package: api.zip
+          type: zip
+          clean: true  # wwwroot = exactly this package (no stale modules or old build output)
 
       - name: Wait for /api/health
         env:
