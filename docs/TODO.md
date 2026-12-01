@@ -28,7 +28,7 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
 ## Resume point (end of session 2, 2026-12-01)
 - `v2` = deployed release candidate. Piece 3/4 work parked on `wip/pieces-3-4` (pushed; Piece 3
   Tasks 1–4, 7 (live), 8, 15, 16 and Piece 4 Tasks 3–4; Task 8 still needs a Postgres run).
-- Waiting on IT: CNAME `calog` (request sent 2026-12-01) → then do the 4 app steps in
+- Release waits for `calog.nyase.com` (user decision 2026-12-01). Waiting on IT: CNAME `calog` (request sent 2026-12-01; not in public/GoDaddy/office DNS yet) → then do the 4 app steps in
   `docs/deploy/dns-request-calog.md`.
 - Check tonight's full sync (`/api/health` `lastFullSuccessAt`).
 - Then: user visual check → release → resume Pieces 3/4 → internal custom fields.
