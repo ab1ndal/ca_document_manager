@@ -40,6 +40,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from backend.activity import activity_signature, harvest_people, received_at
+from backend.catalog import load_catalog
 from backend.conditions import history as chistory
 from backend.conditions import project as cproject
 from backend.conditions.engine import search_hint
@@ -162,6 +163,7 @@ class _Run:
         self._mu = threading.Lock()  # counts / durations / pre are shared by 2 search threads
         # (has_detail, acc_updated_at) per open RFI as stored BEFORE this run upserted it
         self.pre: dict[str, tuple[bool, datetime | None]] = {}
+        self.pre_complete = False  # pre holds every live row (no per-row lookups)
         self.rows_seen: dict[str, dict] = {}  # search rows of this run (lookups step input)
         self.discovery = Discovery()  # custom fields/options seen by this run (recorded once)
         self._comments_strikes = 0  # consecutive refused comment reads (breaker)
@@ -172,6 +174,7 @@ class _Run:
         self.scope_mode = "legacy"
         self.scope_hint: dict = {}
         self.received = None  # (compiled received definition, its hash) or None
+        self.ctx = None  # the run-start condition context (its catalog is reused at the end)
 
     @property
     def scoped(self) -> bool:
@@ -185,6 +188,7 @@ class _Run:
         no v2 dates from the crawl (the sync-end re-derivation logs it)."""
         try:
             ctx = cproject.context(self.store, self.pid)
+            self.ctx = ctx
             project = self.store.get_project(self.pid)
             self.scope_mode = cproject.effective_mode(project)
             got = cproject.scope_predicate(self.store, self.pid, ctx)
@@ -208,6 +212,15 @@ class _Run:
         except Exception:  # noqa: BLE001 - the sync-end re-derivation retries
             logger.exception("sync %s %s: received definition not loaded", self.pid, self.kind)
 
+    def end_context(self):
+        """The sync-end context: tag sets, identity and people re-read; the run-start catalog
+        (whose value lists cost a read of every stored RFI) kept when the catalog version did
+        not change during the run, else rebuilt."""
+        start = self.ctx
+        if start is not None and load_catalog(self.store, self.pid).version ==                 start.catalog.version:
+            return cproject.context(self.store, self.pid, catalog=start.catalog)
+        return cproject.context(self.store, self.pid)
+
     def refresh_scope(self) -> None:
         """Sync end (lock held): re-scope when the scope hash changed, then re-derive received
         dates from stored history; one context for both. Fenced first; any other failure is a
@@ -215,7 +228,7 @@ class _Run:
         self.guard()
         t = time.monotonic()
         try:
-            ctx = cproject.context(self.store, self.pid)
+            ctx = self.end_context()
         except Exception:  # noqa: BLE001 - each step below builds its own and warns
             logger.exception("sync %s %s: condition context not built", self.pid, self.kind)
             ctx = None
@@ -277,6 +290,9 @@ class _Run:
                 continue
             with self._mu:
                 if rid in self.pre:
+                    continue
+                if self.pre_complete:  # not live before this run: nothing stored to keep
+                    self.pre[rid] = (False, None)
                     continue
             stored = self.store.get_rfi(self.pid, rid)
             state = ((stored.has_detail and stored.deleted_at is None, stored.acc_updated_at)
@@ -459,8 +475,9 @@ class _Run:
         t = time.monotonic()
         if self.scoped:
             # the scope's search hint: a superset of the scope (`{}` = every RFI); the rows
-            # are upserted with the scope, so `in_scope` decides
-            flt = {k: list(v) for k, v in self.scope_hint.items()}
+            # are upserted with the scope, so `in_scope` decides. An empty value list (leaves
+            # that contradict) is no filter for that key: ACC could list nothing for it.
+            flt = {k: list(v) for k, v in self.scope_hint.items() if v}
         else:
             flt = {"status": list(OPEN_STATUSES), "assignedTo": [user_id]}
         current, _ = self.page_all(flt, "createdAt", snapshot=True)
@@ -482,12 +499,16 @@ class _Run:
         if user_id or self.scoped:  # a usable scope reconciles without the identity too
             # Pre-run detail state of the stored candidates in one query; the searches then
             # look up (one by one) only open rows outside this set.
-            pre_rows = (self.store.scope_rows(self.pid) if self.scoped
-                        else self.store.open_candidates(self.pid, user_id))
-            for rfi in pre_rows:
-                rid = rfi.data.get("id")
-                if rid:
-                    self.pre[rid] = (rfi.has_detail, rfi.acc_updated_at)
+            if self.scoped:
+                # the hint may list far more than the scope (`{}` = every RFI): the stored
+                # state of every live row in one read, so the searches never look one up
+                self.pre.update(self.store.detail_states(self.pid))
+                self.pre_complete = True
+            else:
+                for rfi in self.store.open_candidates(self.pid, user_id):
+                    rid = rfi.data.get("id")
+                    if rid:
+                        self.pre[rid] = (rfi.has_detail, rfi.acc_updated_at)
             # the window and the candidate search run concurrently (guard() before every page)
             with ThreadPoolExecutor(2, thread_name_prefix="acc-search") as pool:
                 win_f = pool.submit(self._window, watermark)

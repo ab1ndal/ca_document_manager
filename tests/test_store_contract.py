@@ -730,6 +730,19 @@ def test_open_without_detail(store, rfi_factory):
     assert store.open_without_detail("other-project") == []
 
 
+def test_detail_states(store, rfi_factory):
+    searched, closed = rfi_factory(status="open"), rfi_factory(status="closed")
+    detailed, gone = rfi_factory(status="open"), rfi_factory(status="open")
+    store.upsert_search_rows(P, [searched, closed, gone])
+    store.upsert_detail_rows(P, [detailed])
+    store.mark_deleted(P, {gone["id"]})
+    states = store.detail_states(P)
+    assert states == {r["id"]: (r is detailed, store.get_rfi(P, r["id"]).acc_updated_at)
+                      for r in (searched, closed, detailed)}
+    assert states[detailed["id"]][1] is not None
+    assert store.detail_states("other-project") == {}
+
+
 def test_mark_deleted_and_undelete(store, clock, rfi_factory):
     store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
     t0 = clock()

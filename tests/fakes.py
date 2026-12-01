@@ -928,6 +928,11 @@ class InMemoryStore:
                             {"before": cur["value"], "after": value})
             return version
 
+    def detail_states(self, project_id) -> dict:
+        with self._lock:
+            return {rid: (bool(r.has_detail), r.columns["acc_updated_at"])
+                    for rid, r in self._live(project_id)}
+
     def open_without_detail(self, project_id) -> list[str]:
         with self._lock:
             return [rid for rid, r in self._live(project_id)

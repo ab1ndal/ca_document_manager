@@ -1669,6 +1669,13 @@ class PostgresStore:
                          (scope_hash, project_id))
         return len(flips)
 
+    def detail_states(self, project_id) -> dict[str, tuple[bool, datetime | None]]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id, has_detail, acc_updated_at FROM rfis"
+                " WHERE project_id = %s AND deleted_at IS NULL", (project_id,)).fetchall()
+        return {r[0]: (bool(r[1]), r[2]) for r in rows}
+
     def open_without_detail(self, project_id) -> list[str]:
         with self._tx() as conn:
             rows = conn.execute(

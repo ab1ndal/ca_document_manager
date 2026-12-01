@@ -1124,3 +1124,117 @@ def test_fenced_run_does_not_rescope(clock, monkeypatch):
     assert res["status"] == "error" and res["error"] == "fenced"
     assert called == []
     assert store.get_project(PID)["scope_hash"] is None
+
+
+# ---------------------------------------------------------------- fix round 1
+
+def put_tag_sets(store, sets):
+    version = store.get_settings_doc(PID, "tag_sets:rfi")["version"]
+    store.put_settings_doc(PID, "tag_sets:rfi", sets, version, BY)
+
+
+def tag_set(word):
+    return {"id": "phase", "name": "Phase", "word": word, "values": {"from": 1, "to": 6},
+            "misspellings": []}
+
+
+TAG_LEAF = {"field": "title", "op": "has_tag", "tag": "phase", "match": "any", "values": [3]}
+
+
+class MidRun(WrappedAcc):
+    """Runs `action` once, after the first search page of the run was upserted."""
+
+    def __init__(self, inner, action):
+        super().__init__(inner)
+        self.action = action
+
+    def search_rfis(self, body):
+        page = self.inner.search_rfis(body)
+        if self.action is not None:
+            action, self.action = self.action, None
+            action()
+        return page
+
+
+def count_calls(monkeypatch, store, name):
+    calls = []
+    real = getattr(store, name)
+    monkeypatch.setattr(store, name, lambda *a, **kw: calls.append(a) or real(*a, **kw))
+    return calls
+
+
+def test_mid_run_tag_set_change_rescoped_at_end(clock):
+    inc = fx.make_rfi(status="closed", title="Door INC 3 detail")
+    ph = fx.make_rfi(status="closed", title="Door PH 3 detail")
+    store, acc = make_env(clock, [inc, ph])
+    put_tag_sets(store, [tag_set("INC")])
+    set_scope(store, TAG_LEAF)
+    assert sync_(acc, store, "full", clock)["status"] == "ok"
+    assert store.scope_ids(PID) == {inc["id"]}
+
+    clock.advance(minutes=10)
+    acc.edit(inc["id"], question="touched")  # the window has a page to upsert
+    res = sync_(MidRun(acc, lambda: put_tag_sets(store, [tag_set("PH")])), store,
+                "incremental", clock)
+    assert res["mode"] == "incremental" and res["status"] == "ok", res
+    assert store.scope_ids(PID) == {ph["id"]}
+    assert res["counts"]["rescoped"] == 2
+
+
+def test_incremental_mid_run_scope_change_rescoped_at_end(clock):
+    opened = fx.make_rfi()
+    closed = fx.make_rfi(status="closed")
+    store, acc = make_env(clock, [opened, closed])
+    sync_(acc, store, "full", clock)
+    clock.advance(minutes=10)
+    acc.edit(opened["id"], question="touched")
+    res = sync_(MidRun(acc, lambda: set_scope(store, status_in("closed"))), store,
+                "incremental", clock)
+    assert res["mode"] == "incremental" and res["status"] == "ok", res
+    assert store.scope_ids(PID) == {closed["id"]}
+
+
+def test_sync_reads_every_stored_rfi_once(clock, monkeypatch):
+    rfi = fx.make_rfi()
+    store, acc = make_env(clock, [rfi, other()])
+    sync_(acc, store, "full", clock)
+    clock.advance(minutes=10)
+    acc.edit(rfi["id"], title="changed")
+    calls = count_calls(monkeypatch, store, "list_rfis")
+    res = sync_(acc, store, "incremental", clock)
+    assert res["mode"] == "incremental" and res["status"] == "ok", res
+    assert len(calls) == 1  # one condition context for the run (its catalog reused at the end)
+
+
+def test_scoped_pre_state_is_one_bulk_read(clock, monkeypatch):
+    rows = [other() for _ in range(5)] + [fx.make_rfi(status="closed")]
+    store, acc = make_env(clock, rows)
+    set_scope(store, {"any": [status_in("closed")]}, mode="conditions")  # hint {}: lists all
+    sync_(acc, store, "full", clock)
+    clock.advance(minutes=10)
+    acc.add(other())  # new in ACC: never stored
+    get_rfi = count_calls(monkeypatch, store, "get_rfi")
+    bulk = count_calls(monkeypatch, store, "detail_states")
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    assert res["mode"] == "incremental" and res["status"] == "ok", res
+    assert [b["filter"] for b in reconcile_searches(acc)] == [{"includeHidden": True}]
+    assert len(bulk) == 1 and get_rfi == []
+    # unchanged open rows keep their current stored detail; the new one is read
+    assert set(detail_ids(acc)) == {r["id"] for r in acc.rfis.values()} - \
+        {r["id"] for r in rows}
+
+
+def test_empty_hint_value_lists_everything(clock):
+    store, acc = make_env(clock, [fx.make_rfi(), fx.make_rfi(status="closed")])
+    scope = {"all": [status_in("open"), status_in("closed")]}  # contradictory: hint status []
+    ctx = cp.context(store, PID)
+    assert sync.search_hint({"v": CONDITION_VERSION, "kind": "rfi", "root": scope},
+                            ctx) == {"status": []}
+    set_scope(store, scope, mode="conditions")
+    sync_(acc, store, "full", clock)
+    clock.advance(minutes=10)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    assert res["status"] == "ok", res
+    assert [b["filter"] for b in reconcile_searches(acc)] == [{"includeHidden": True}]
