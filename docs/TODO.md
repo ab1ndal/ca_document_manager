@@ -33,12 +33,16 @@ Pre-checks done 2026-12-01: frontend loads (incl. deep links, sign-in redirect p
 the API; CORS from the frontend origin OK; API health ok + syncing every 10 min; sign-in limited
 to the Entra group `CADocManager-Users` (48 people) — all 11 UCSF members are in it.
 
-1. **(you)** Quick visual check at https://proud-sea-07346c510.6.azurestaticapps.net — sign in,
+1. **(you)** Quick visual check at https://proud-sea-07346c510.6.azurestaticapps.net — sign-in works
+   (confirmed 2026-12-01);
    INC 1–6, Accept/Reject/Undo, RFI detail panel, attachments (zip + one file), Excel export
    (incl. INC 3 log), setup page (People, Fields).
 2. [x] APS callback for Azure added + verified.
 3. [x] Render verified 2026-12-01: live deploy is `230b586` ("Updated api") = `v1-final`; `main` is
    locked, so nothing new can reach it.
+3a. [~] Friendly address `calog.nyase.com`: **(IT)** add the CNAME in GoDaddy + the internal
+   nyase.com DNS (request: `docs/deploy/dns-request-calog.md`); then I attach it to the Static
+   Web App (free cert), add the Entra redirect and API origin. Old address keeps working.
 4. **(you)** Tonight's full sync (01:00–05:00 PT): `lastFullSuccessAt` should move past 2026-11-30.
 5. Me, if you want it before release: health alert (email when `/api/health` fails or is stale).
 6. **(you)** Tell users the new address; v1 stays up as fallback. → accept → I tag `v2.0.0`.
