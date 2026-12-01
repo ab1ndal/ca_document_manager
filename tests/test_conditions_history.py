@@ -138,3 +138,11 @@ def test_received_value_fallback_order():
     assert received_value({}, None, DEFAULT) is None
     reordered = copy.deepcopy(DEFAULT) | {"fallback": ["createdAt", "openedAt"]}
     assert received_value(data, None, reordered) == parse_ts("2026-01-01T00:00:00Z")
+
+
+def test_assignee_diff_variants_and_repeats_match_legacy():
+    c = compiled()
+    variant = [entry("2026-06-01T00:00:00Z", diffs=[assign(NYA) | {"propertyName": "AssignedToUsers"}])]
+    repeated = [entry("2026-06-02T00:00:00Z", diffs=[assign("OTHER"), assign(NYA)])]
+    for entries, at in ((variant, "2026-06-01T00:00:00Z"), (repeated, "2026-06-02T00:00:00Z")):
+        assert received_at(entries, c) == activity.received_at(entries, NYA) == parse_ts(at)

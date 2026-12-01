@@ -80,7 +80,7 @@ def compile_received(defn, ctx: ConditionContext) -> Compiled | CompileError:
 
 
 def _partial(entry: dict) -> dict:
-    """The entry's changed values as a partial RFI record: `propertyName -> newValue`, custom
+    """The entry's changed values as a partial RFI record: `propertyName -> [newValue, ...]`, custom
     attribute changes as `customAttributes` entries."""
     record: dict = {}
     custom: list[dict] = []
@@ -90,7 +90,10 @@ def _partial(entry: dict) -> dict:
         if diff.get("customAttributeId"):
             custom.append({"id": diff["customAttributeId"], "value": diff.get("newValue")})
         elif diff.get("propertyName"):
-            record[diff["propertyName"]] = diff.get("newValue")
+            name = str(diff["propertyName"])
+            # legacy treats any property naming "assignedTo" as the assignment
+            key = "assignedTo" if "assignedto" in name.lower() else name
+            record.setdefault(key, []).append(diff.get("newValue"))  # every newValue is seen
     if custom:
         record["customAttributes"] = custom
     return record
