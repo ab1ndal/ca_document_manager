@@ -1,0 +1,85 @@
+"""Per-project runtime registry: one client, view service and sync coordinator per project,
+built lazily from the project row and rebuilt when the row changes."""
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from backend.acc.client import AccClient
+from backend.app import RefreshCoordinator
+from backend.errors import NotFound
+from backend.views import ViewService
+
+SYNCABLE_STATUSES = ("setup", "active")
+
+
+@dataclass
+class ProjectRuntime:
+    project: dict
+    client: Any
+    views: ViewService
+    sync: RefreshCoordinator
+
+
+class ProjectRegistry:
+    def __init__(self, settings, store, sync_store, *, now: Callable | None = None,
+                 client_factory: Callable | None = None):
+        self.settings = settings
+        self.store = store
+        self.sync_store = sync_store
+        self.now = now
+        self.client_factory = client_factory or AccClient
+        self._lock = threading.Lock()
+        self._runtimes: dict[str, ProjectRuntime] = {}
+
+    def get(self, project_id: str) -> ProjectRuntime:
+        project = self.store.get_project(project_id)
+        if project is None:
+            with self._lock:
+                self._runtimes.pop(project_id, None)
+            raise NotFound(f"project {project_id!r} not found")
+        with self._lock:
+            cur = self._runtimes.get(project_id)
+            if cur is not None and cur.project.get("updated_at") == project.get("updated_at"):
+                return cur
+            rt = self._build(project, cur)
+            self._runtimes[project_id] = rt
+            return rt
+
+    def _build(self, project: dict, old: ProjectRuntime | None) -> ProjectRuntime:
+        pid = project["id"]
+        platform_id = (project.get("connector_settings") or {}).get("project_id")
+        client = self.client_factory(self.settings, self.sync_store, pid, platform_id)
+        views = ViewService(self.store, pid, now=self.now)
+        sync = old.sync if old is not None else None
+        if sync is None:
+            sync = RefreshCoordinator(self.sync_store, client, pid,
+                                      now=self.now or getattr(self.sync_store, "now", None))
+        else:
+            # Never two coordinators for one project. An idle one is repointed at the new
+            # client; a running one keeps its old client until the job ends.
+            with sync._mu:
+                if sync._job is None:
+                    sync.client = client
+        return ProjectRuntime(project, client, views, sync)
+
+    def invalidate(self, project_id: str) -> None:
+        with self._lock:
+            self._runtimes.pop(project_id, None)
+
+    def syncable(self) -> list[ProjectRuntime]:
+        out = []
+        for p in self.store.list_projects():
+            if p.get("status") not in SYNCABLE_STATUSES:
+                continue
+            if not (p.get("connector_settings") or {}).get("project_id"):
+                continue
+            ident = self.store.get_acc_identity(p["id"])
+            if not ident or not ident.get("connected") or not ident.get("user_id"):
+                continue
+            try:
+                out.append(self.get(p["id"]))
+            except NotFound:
+                continue
+        return out

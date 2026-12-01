@@ -145,6 +145,10 @@ class RefreshCoordinator:
         self._job: SyncJob | None = None
         self.last_job: SyncJob | None = None  # most recently launched (diagnostics / tests)
 
+    def is_running(self) -> bool:
+        with self._mu:
+            return self._job is not None
+
     # ------------------------------------------------------------ running syncs
 
     def _launch(self, mode: str, allow_full_fallback: bool) -> SyncJob | None:
