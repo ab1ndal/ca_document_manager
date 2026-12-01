@@ -1212,7 +1212,7 @@ def test_view_contract_and_url_encoded_name(env):
 
     picked = env.http.get(f"{BASE}/views/INC%203?fields=question,dueDate", headers=AUTH).json()
     assert "question" in picked["items"][0] and "createdAt" not in picked["items"][0]
-    assert env.http.get(f"{BASE}/views/Custom%20Search?q=Seq", headers=AUTH).status_code == 200
+    assert env.http.get(f"{BASE}/views/INC%203?q=Seq", headers=AUTH).status_code == 200
     r = env.http.get(f"{BASE}/views/INC%209", headers=AUTH)
     assert r.status_code == 404 and r.json() == {"error": "not_found"}
     assert env.acc.calls == []  # views never call ACC
@@ -1380,6 +1380,8 @@ def test_attachment_file_name_header_is_safe(env):
 
 def test_increments_config_unwraps_configs(env):
     assert env.http.get(f"{BASE}/config/increments", headers=AUTH).json() == {}
+    # the map is stored as given: a stale key of the retired "Custom Search" view round-trips
+    # untouched (kept, never deleted; the views just ignore it)
     configs = {"INC 3": {"searchTerm": "INC 3 OR INC3", "fields": ["title", "question"]},
                "Custom Search": {"searchTerm": "", "fields": []}}
     r = env.http.post(f"{BASE}/config/increments", headers=PM_AUTH, json={"configs": configs})
@@ -1390,6 +1392,18 @@ def test_increments_config_unwraps_configs(env):
                          json={"configs": ["no"]}).status_code == 422
     attrs = env.http.get(f"{BASE}/rfis/attributes", headers=AUTH).json()
     assert isinstance(attrs["attributes"], list) and attrs["attributes"]
+
+
+def test_custom_search_view_is_404(env):
+    """The views are INC 1-6 only: the retired "Custom Search" view is a plain 404."""
+    assert env.http.get(f"{BASE}/views/INC%203", headers=AUTH).status_code == 200
+    for method, path, body in [
+        ("GET", f"{BASE}/views/Custom%20Search", None),
+        ("POST", f"{BASE}/views/Custom%20Search/decisions", DECISION),
+        ("POST", f"{BASE}/views/Custom%20Search/seen", {"cutoff": "2026-11-25T12:00:00+00:00"}),
+    ]:
+        r = env.http.request(method, path, headers=PM_AUTH, json=body)
+        assert r.status_code == 404 and r.json() == {"error": "not_found"}, (method, path, r.text)
 
 
 def test_cors_preflight_post_allowed_and_foreign_origin_blocked(env):
@@ -2163,10 +2177,11 @@ def test_lookups_stored_name_beats_seed(env):
 
 
 def test_view_maps_location_ids(clock):
-    rfi = fx.make_rfi(locations=["l1", "unknown-loc"])
+    rfi = fx.make_rfi(title="INC 3 - located", rfiTypeId=fx.TYPE_INC3,
+                      locations=["l1", "unknown-loc"])
     env = make(clock, rfis=[rfi])
     env.store.set_locations(P, {"l1": "Level 1 › Area A"})
-    r = env.http.get(f"{BASE}/views/Custom%20Search?fields=locations", headers=AUTH)
+    r = env.http.get(f"{BASE}/views/INC%203?fields=locations", headers=AUTH)
     assert r.status_code == 200
     row = next(x for x in r.json()["items"] if x["id"] == rfi["id"])
     assert row["locations"] == ["Level 1 › Area A", "Unknown location"]

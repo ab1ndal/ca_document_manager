@@ -197,7 +197,7 @@ def classify(evidence: Iterable[Evidence], n: int) -> Classification | None:
 
 
 def parse_view_increment(view) -> int | None:
-    """'INC 3' -> 3; anything else (e.g. 'Custom Search') -> None."""
+    """'INC 3' -> 3; anything else (e.g. 'INC 7', 'Custom Search') -> None."""
     if not isinstance(view, str):
         return None
     m = VIEW_RE.match(view)

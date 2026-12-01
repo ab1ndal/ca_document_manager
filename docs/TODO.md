@@ -30,11 +30,12 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
 - [x] Download all attachments (zip) + per-file download
 - [x] Full ACC activity history + RFI comments in the panel (backfills over the next full syncs)
 - [x] Member initials (default from name, conflict-safe, editable in People)
+- [x] Custom Search view retired: views are INC 1–6 only (stored config/visit rows left as is)
 - [~] Postgres test run, then apply DB migrations 6–7 and backfill UCSF member initials
 - [ ] One-time live check: ACC comments call matches the docs
 
 ### Release
-- [ ] **(you)** Browser check of the RFI logs (checkpoint): sign-in, INC 1–6 + Custom Search,
+- [ ] **(you)** Browser check of the RFI logs (checkpoint): sign-in, INC 1–6,
       Accept/Reject/Undo, detail panel, attachments, export, setup page, People
 - [ ] Azure deployment — **(you)** OK each resource: App Service (API), Static Web App
       (frontend), Entra redirect URIs, Key Vault secrets, token encryption at rest, health alert

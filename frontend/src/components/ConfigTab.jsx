@@ -29,9 +29,9 @@ import {
 import { DEFAULT_FIELDS } from "@/lib/fieldDefaults";
 import { withFieldTypes } from "@/lib/fieldTypes";
 import { TimeoutError } from "@/lib/api";
+import { INCREMENTS, toIncrement } from "@/lib/increments";
 
 const TIMEOUT_MS = 10000;
-const INCREMENTS = ["INC 1", "INC 2", "INC 3", "INC 4", "INC 5", "INC 6", "Custom Search"];
 
 const REQUIRED_KEYS = new Set(["customIdentifier", "title", "question", "createdAt", "dueDate"]);
 
@@ -59,9 +59,7 @@ const renumber = (fields) => fields.map((field, idx) => ({ ...field, order: idx 
 export default function ConfigTab({ api, onSave, onCancel, initialIncrement, initialConfigs, fieldCatalog }) {
   // Open on the increment the user is working in on the main page, so edits
   // are saved to the increment they expect.
-  const [selectedIncrement, setSelectedIncrement] = useState(
-    INCREMENTS.includes(initialIncrement) ? initialIncrement : "Custom Search"
-  );
+  const [selectedIncrement, setSelectedIncrement] = useState(() => toIncrement(initialIncrement));
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
   const [allAttributes, setAllAttributes] = useState(() => fieldCatalog || []);

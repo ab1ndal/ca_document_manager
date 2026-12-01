@@ -34,7 +34,6 @@ from backend.store import STALE_INCREMENTAL_SECONDS, Decision, StoredRfi, is_can
 
 log = logging.getLogger(__name__)
 
-CUSTOM_SEARCH = "Custom Search"
 BUCKETS = ("items", "review", "rejected")
 
 WARN_DISCONNECTED = "ACC disconnected — ask an admin"
@@ -58,14 +57,13 @@ class ViewService:
     # ------------------------------------------------------------------ helpers
 
     @staticmethod
-    def _resolve(view) -> tuple[str, int | None]:
-        """Canonical view name and increment; NotFound for anything but INC 1-6 / Custom Search."""
+    def _resolve(view) -> tuple[str, int]:
+        """Canonical view name and increment; NotFound for anything but INC 1-6 (the retired
+        "Custom Search" view included)."""
         n = parse_view_increment(view)
-        if n is not None:
-            return f"INC {n}", n
-        if isinstance(view, str) and view.strip().lower() == CUSTOM_SEARCH.lower():
-            return CUSTOM_SEARCH, None
-        raise NotFound()
+        if n is None:
+            raise NotFound()
+        return f"INC {n}", n
 
     def _context(self) -> dict:
         identity = self.store.get_acc_identity(self.project_id)
@@ -114,7 +112,7 @@ class ViewService:
             return "updated"
         return None
 
-    def _bucket(self, rfi: StoredRfi, n: int | None, ctx: dict,
+    def _bucket(self, rfi: StoredRfi, n: int, ctx: dict,
                 decisions: dict[str, Decision]) -> tuple[str | None, dict]:
         """Decision-first bucketing. Returns (bucket or None = not shown, meta)."""
         data = rfi.data
@@ -122,9 +120,6 @@ class ViewService:
         sig = evidence_signature(ev)
         meta = {"signature": sig, "decision": None, "decisionVersion": None,
                 "decisionStale": False}
-        if n is None:
-            return "items", {**meta, "matchedBy": "text", "reason": ""}
-
         cls = classify(ev, n)
         meta["matchedBy"] = cls.matched_by if cls else ""
         meta["reason"] = cls.reason if cls else ""
@@ -191,10 +186,8 @@ class ViewService:
 
         rfis = (self.store.open_candidates(self.project_id, ctx["user_id"])
                 if ctx["user_id"] else [])
-        decisions = self.store.get_decisions(self.project_id, n) if n is not None else {}
-        terms = parse_query(q)
-        if n is not None:
-            terms = strip_increment_terms(terms, n)
+        decisions = self.store.get_decisions(self.project_id, n)
+        terms = strip_increment_terms(parse_query(q), n)
         last = self.store.get_last_seen(self.project_id, user.oid, name)
 
         out: dict[str, list[dict]] = {b: [] for b in BUCKETS}
@@ -314,8 +307,6 @@ class ViewService:
     def decide(self, view, rfi_id: str, decision: str | None, expected_version: int | None,
                signature: str, user) -> dict:
         name, n = self._resolve(view)
-        if n is None:
-            raise NotFound()
         ctx = self._context()
 
         def evaluate(rfi: StoredRfi | None) -> tuple[str | None, bool]:

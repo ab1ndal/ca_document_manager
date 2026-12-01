@@ -29,7 +29,7 @@ Roles per project: Admins (the user, IT — across all projects), Principals, PM
 | People + role on the project | — |
 | Field catalog (custom field / option ids → names) | `fieldList.json` `custom_groups` + export import |
 | Scope (which RFIs are "ours") | open + assigned to the connected account ("NYA Team"), `store.py` |
-| Base filters (with optional review pile) | INC 1–6 + Custom Search, `classify.py`, FiltersPanel, ConfigTab |
+| Base filters (with optional review pile) | INC 1–6 (Custom Search retired 2026-12-01), `classify.py`, FiltersPanel, ConfigTab |
 | Highlight rules | `flags.json` |
 | "Received by NYA" definition | first assignment to the connected account, `activity.py` |
 | Starter people | `SEED_PEOPLE`, `lookups.py` |

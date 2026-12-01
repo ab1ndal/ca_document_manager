@@ -5,6 +5,10 @@ Builds on: piece 1 (projects, roles, `access.py`, `audit_log`), piece 2 (field c
 `2026-12-01-field-catalog-design.md`). Used by: piece 4 (`2026-12-01-highlight-rules-design.md`).
 Order: 2 → 3 → 4.
 
+> **Update 2026-12-01:** the "Custom Search" view has been retired; the app's views are INC 1–6
+> only (`views.py` 404s anything else, the snapshot covers INC 1–6). Read the "Custom Search"
+> parts below (`custom-search` view, its proof) as superseded; saved views stay a future option.
+
 ## Intent
 
 UCSF rules live in code: scope (`store.is_candidate` + `pg_store` SQL), INC 1–6 with a review

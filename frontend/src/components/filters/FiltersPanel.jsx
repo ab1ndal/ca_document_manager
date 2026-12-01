@@ -3,8 +3,7 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Select, SelectTrigger, SelectContent, SelectItem, SelectValue } from "@/components/ui/select";
-
-const INCREMENTS = ["INC 1", "INC 2", "INC 3", "INC 4", "INC 5", "INC 6", "Custom Search"];
+import { INCREMENTS, toIncrement } from "@/lib/increments";
 
 // The Search button never stays disabled: a new search simply replaces the one in flight.
 function FiltersPanel({ filters, setFilters, onIncrementChange, search, loadingResults }) {
@@ -21,7 +20,7 @@ function FiltersPanel({ filters, setFilters, onIncrementChange, search, loadingR
           Increment
         </Label>
         <Select
-          value={filters.increment ?? "Custom Search"}
+          value={toIncrement(filters.increment)}
           onValueChange={(v) => onIncrementChange(v)}
         >
           <SelectTrigger id="filter-increment" className="bg-white/90">
