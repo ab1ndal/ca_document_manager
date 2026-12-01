@@ -53,27 +53,67 @@ def test_get_caches_runtime():
     assert reg.get("p1") is not a
 
 
-def test_get_rebuilds_after_update_keeps_running_coordinator():
-    reg, store, calls = make()
+@pytest.fixture
+def blocked_sync(monkeypatch):
+    """Make coordinator jobs block until released, so a job is genuinely running."""
+    gate = threading.Event()
+    monkeypatch.setattr("backend.app.run_sync", lambda *a, **k: gate.wait(5) and {"status": "ok"})
+    yield gate
+    gate.set()
+
+
+def test_get_rebuilds_after_update_idle_swaps_client():
+    reg, store, _ = make()
     add(store, "p1")
     old = reg.get("p1")
     store.now.advance(seconds=1)
     store.update_project("p1", {"name": "Renamed"}, "t")
-    idle = reg.get("p1")
-    assert idle is not old and idle.project["name"] == "Renamed"
-    assert idle.client is not old.client
-    assert idle.sync.client is idle.client  # idle coordinator is repointed at the new client
+    new = reg.get("p1")
+    assert new is not old and new.project["name"] == "Renamed"
+    assert new.sync is old.sync
+    assert new.client is not old.client and new.sync.client is new.client
 
-    gate = threading.Event()
-    idle.sync._job = type("J", (), {"done": gate})()  # a running job
-    assert idle.sync.is_running()
+
+def test_get_rebuilds_after_update_keeps_running_coordinator(blocked_sync):
+    reg, store, _ = make()
+    add(store, "p1")
+    old = reg.get("p1")
+    job = old.sync.start("incremental")
+    assert job is not None and old.sync.is_running()
     store.now.advance(seconds=1)
     store.update_project("p1", {"name": "Again"}, "t")
     new = reg.get("p1")
-    assert new is not idle and new.project["name"] == "Again"
-    assert new.sync is idle.sync
-    assert new.sync.client is idle.client  # untouched while running
-    idle.sync._job = None
+    assert new is not old and new.sync is old.sync
+    assert new.sync.client is old.client  # old client kept while running
+    blocked_sync.set()
+    job.done.wait(5)
+    again = reg.get("p1")
+    assert again is new and again.sync.client is again.client  # deferred swap retried
+
+
+def test_replace_client_if_idle(blocked_sync):
+    reg, store, _ = make()
+    add(store, "p1")
+    co = reg.get("p1").sync
+    first = co.client
+    assert co.replace_client_if_idle("c2") is True and co.client == "c2"
+    job = co.start("incremental")
+    assert co.replace_client_if_idle("c3") is False and co.client == "c2"
+    blocked_sync.set()
+    job.done.wait(5)
+    assert first is not co.client
+
+
+def test_syncable_isolates_failures():
+    def factory(settings, store, pid, plat):
+        if pid == "bad":
+            raise RuntimeError("boom")
+        return FakeClient(settings, store, pid, plat)
+
+    reg, store, _ = make(factory=factory)
+    add(store, "bad")
+    add(store, "good")
+    assert [r.project["id"] for r in reg.syncable()] == ["good"]
 
 
 def test_syncable_filters():

@@ -149,6 +149,14 @@ class RefreshCoordinator:
         with self._mu:
             return self._job is not None
 
+    def replace_client_if_idle(self, client) -> bool:
+        """Swap the client only when no job is running; True if swapped."""
+        with self._mu:
+            if self._job is not None:
+                return False
+            self.client = client
+            return True
+
     # ------------------------------------------------------------ running syncs
 
     def _launch(self, mode: str, allow_full_fallback: bool) -> SyncJob | None:

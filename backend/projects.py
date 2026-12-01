@@ -2,6 +2,7 @@
 built lazily from the project row and rebuilt when the row changes."""
 from __future__ import annotations
 
+import logging
 import threading
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -10,6 +11,8 @@ from backend.acc.client import AccClient
 from backend.app import RefreshCoordinator
 from backend.errors import NotFound
 from backend.views import ViewService
+
+logger = logging.getLogger(__name__)
 
 SYNCABLE_STATUSES = ("setup", "active")
 
@@ -42,6 +45,9 @@ class ProjectRegistry:
         with self._lock:
             cur = self._runtimes.get(project_id)
             if cur is not None and cur.project.get("updated_at") == project.get("updated_at"):
+                # retry a swap deferred because a job was running
+                if cur.sync.client is not cur.client:
+                    cur.sync.replace_client_if_idle(cur.client)
                 return cur
             rt = self._build(project, cur)
             self._runtimes[project_id] = rt
@@ -58,10 +64,8 @@ class ProjectRegistry:
                                       now=self.now or getattr(self.sync_store, "now", None))
         else:
             # Never two coordinators for one project. An idle one is repointed at the new
-            # client; a running one keeps its old client until the job ends.
-            with sync._mu:
-                if sync._job is None:
-                    sync.client = client
+            # client; a running one keeps its old client; get() retries the swap later.
+            sync.replace_client_if_idle(client)
         return ProjectRuntime(project, client, views, sync)
 
     def invalidate(self, project_id: str) -> None:
@@ -71,15 +75,17 @@ class ProjectRegistry:
     def syncable(self) -> list[ProjectRuntime]:
         out = []
         for p in self.store.list_projects():
-            if p.get("status") not in SYNCABLE_STATUSES:
-                continue
-            if not (p.get("connector_settings") or {}).get("project_id"):
-                continue
-            ident = self.store.get_acc_identity(p["id"])
-            if not ident or not ident.get("connected") or not ident.get("user_id"):
-                continue
             try:
+                if p.get("status") not in SYNCABLE_STATUSES:
+                    continue
+                if not (p.get("connector_settings") or {}).get("project_id"):
+                    continue
+                ident = self.store.get_acc_identity(p["id"])
+                if not ident or not ident.get("connected") or not ident.get("user_id"):
+                    continue
                 out.append(self.get(p["id"]))
             except NotFound:
                 continue
+            except Exception:  # noqa: BLE001 - one project must not block the others
+                logger.exception("project %s skipped this tick", p.get("id"))
         return out
