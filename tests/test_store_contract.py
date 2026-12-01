@@ -165,6 +165,31 @@ def test_replace_connection_compare_and_set(store, clock):
     assert store.get_acc_identity(pid2)["user_id"] == ME
 
 
+def test_pg_refresh_lock_is_per_project():
+    """F6: the in-process refresh lock (held across the token HTTP call) is per project, so
+    one hung refresh never stalls the other projects (no database needed)."""
+    from backend.pg_store import PostgresStore
+    pg = PostgresStore(None)
+    a, b = pg._refresh_lock_for("proj-a"), pg._refresh_lock_for("proj-b")
+    assert a is pg._refresh_lock_for("proj-a") and a is not b
+    held, release = threading.Event(), threading.Event()
+
+    def hung_refresh():
+        with a:
+            held.set()
+            release.wait(5)
+    t = threading.Thread(target=hung_refresh)
+    t.start()
+    assert held.wait(5)
+    try:
+        assert b.acquire(timeout=1)  # project B's refresh is not blocked by A's
+        b.release()
+        assert not a.acquire(blocking=False)  # A itself stays serialized
+    finally:
+        release.set()
+        t.join(5)
+
+
 def test_refresh_locked_newer_version_no_call(store, clock):
     store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
     v = store.get_credentials(P).version

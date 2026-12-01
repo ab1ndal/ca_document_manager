@@ -118,7 +118,10 @@ class PostgresStore:
         `psycopg.OperationalError` -> 503). Sync paths use a store without them."""
         self._pool = pool
         self.now = now or (lambda: datetime.now(UTC))
-        self._refresh_lock = threading.Lock()
+        # one in-process refresher per project (held across the token HTTP call, so per
+        # project: a hung refresh never stalls the others); the row lock covers other processes
+        self._refresh_locks: dict[str, threading.Lock] = {}
+        self._refresh_locks_mu = threading.Lock()
         self._checkout_timeout = checkout_timeout
         self._statement_timeout_ms = (int(statement_timeout_ms)
                                       if statement_timeout_ms is not None else None)
@@ -206,9 +209,16 @@ class PostgresStore:
             self._audit(conn, project_id, by, "disconnected", {})
             return int(generation)
 
+    def _refresh_lock_for(self, project_id) -> threading.Lock:
+        with self._refresh_locks_mu:
+            lock = self._refresh_locks.get(project_id)
+            if lock is None:
+                lock = self._refresh_locks[project_id] = threading.Lock()
+            return lock
+
     def refresh_locked(self, project_id, stale_version: int,
                        do_refresh: Callable[[str], dict]) -> Credentials:
-        with self._refresh_lock:  # one in-process refresher; the row lock covers other processes
+        with self._refresh_lock_for(project_id):
             expired: AccAuthExpired | None = None
             with self._pool.connection() as conn:
                 with conn.transaction():
