@@ -205,4 +205,33 @@ describe("api", () => {
     expect(api.forProject("a")).toBe(api.forProject("a"));
     expect(api.forProject("a")).not.toBe(api.forProject("b"));
   });
+
+  it("postForm sends FormData without a JSON content type and reads JSON", async () => {
+    const { createApi } = await load();
+    fetch.mockResolvedValue(resp(200, { ok: true }));
+    const api = createApi(async () => "t");
+    const form = new FormData();
+    form.append("dryRun", "true");
+    expect(await api.postForm("/x", form)).toEqual({ ok: true });
+    const [url, init] = fetch.mock.calls[0];
+    expect(url).toContain("/x");
+    expect(init.method).toBe("POST");
+    expect(init.body).toBe(form);
+    expect(init.headers.Authorization).toBe("Bearer t");
+    expect(Object.keys(init.headers).map((k) => k.toLowerCase())).not.toContain("content-type");
+  });
+
+  it("forProject.postForm prefixes the project path and maps errors", async () => {
+    const { createApi, ApiError } = await load();
+    fetch.mockResolvedValueOnce(resp(200, {}));
+    const p = createApi(async () => "t").forProject("p 1");
+    const form = new FormData();
+    await p.postForm("/fields/import", form);
+    expect(fetch.mock.calls[0][0]).toContain("/api/projects/p%201/fields/import");
+    expect(fetch.mock.calls[0][1].body).toBe(form);
+    fetch.mockResolvedValueOnce(resp(413, { error: "file_too_large" }));
+    const e = await p.postForm("/fields/import", form).catch((err) => err);
+    expect(e).toBeInstanceOf(ApiError);
+    expect(e.status).toBe(413);
+  });
 });

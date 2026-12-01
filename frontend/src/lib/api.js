@@ -133,6 +133,9 @@ export function createApi(getToken) {
       const { body, ...rest } = opts;
       return send(path, body === undefined ? {} : jsonInit(body), rest, (res) => res.blob());
     },
+    /** POST a FormData (file upload). No Content-Type: the browser sets the multipart boundary. */
+    postForm: (path, formData, opts) =>
+      send(path, { method: "POST", body: formData }, opts, (res) => res.json()),
   };
 
   // One wrapper per project id, so effects keyed on the api object stay stable.
@@ -148,6 +151,7 @@ export function createApi(getToken) {
         patch: (path, body, opts) => base.patch(prefix + path, body, opts),
         del: (path, opts) => base.del(prefix + path, opts),
         blob: (path, opts) => base.blob(prefix + path, opts),
+        postForm: (path, formData, opts) => base.postForm(prefix + path, formData, opts),
       };
       scoped.set(projectId, api);
     }
