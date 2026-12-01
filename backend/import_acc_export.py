@@ -31,8 +31,8 @@ from pathlib import Path
 
 from backend.acc.fields import BUILTIN_RFI_FIELDS, custom_key_allowed
 from backend.catalog import load_catalog
-from backend.fields import (attr_values, attribute_labels, norm_attr_name, norm_label,
-                            option_labels)
+from backend.fields import (_UUID, _UUID_TEXT, attr_values, attribute_labels, norm_attr_name,
+                            norm_label, option_labels)
 from backend.store import check_catalog_name, fold_name, plan_names
 
 logger = logging.getLogger(__name__)
@@ -45,7 +45,6 @@ MAX_CONFLICTS = 50
 
 _ID_HEADER = re.compile(
     r"^(id|#|no\.?|number|rfi|rfi\s*(#|no\.?|num(ber)?|id)|rfi\s*number)$", re.I)
-_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 _IDENT = re.compile(r"^0*(\d+)((?:\.\d+)?)$")
 _SPLIT = re.compile(r"\s*[;\n]\s*|\s*,\s*")
 _SPLIT_PEOPLE = re.compile(r"\s*[;\n]\s*")
@@ -423,8 +422,7 @@ def learn(rows: list[list], stored: list[dict], stored_people: dict[str, str] | 
 
 # ====================================================================== apply
 
-_UUID_ANYWHERE = re.compile(
-    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+_UUID_ANYWHERE = re.compile(_UUID_TEXT, re.I)
 UNNAMED_FIELD = "Unnamed field"
 
 
@@ -547,16 +545,9 @@ def import_export(path: str | Path, store, project_id: str, dry_run: bool = Fals
 
 
 def _store_from_env():
-    from backend import db
-    from backend.pg_store import PostgresStore
-    from backend.secrets_box import SecretBox
-    from backend.settings import Settings
+    from backend.pg_store import open_from_env
 
-    settings = Settings.from_env(require_entra=False)
-    pool = db.make_pool(settings, max_size=2)
-    pool.open()
-    db.migrate(pool)
-    return PostgresStore(pool, box=SecretBox.from_settings(settings)), pool
+    return open_from_env()
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -145,7 +145,9 @@ def _location_names(value, locations: dict | None):
     return out
 
 
-_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+_UUID_TEXT = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_UUID = re.compile(rf"^{_UUID_TEXT}$", re.I)
+UNLABELLED_OPTION = "Unlabelled option"  # an option with no name (its id is never shown)
 
 
 def _option_text(value, options: dict) -> str:
@@ -154,7 +156,7 @@ def _option_text(value, options: dict) -> str:
     if isinstance(value, str):
         if value in options:
             return str(options[value])
-        return "Unlabelled option" if _UUID.match(value) else value
+        return UNLABELLED_OPTION if _UUID.match(value) else value
     return str(value)
 
 

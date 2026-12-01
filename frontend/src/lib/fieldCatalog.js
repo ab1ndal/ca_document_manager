@@ -11,7 +11,8 @@ const CACHE_KIND = "fieldCatalog";
 const OLD_CACHE_KIND = "fieldTypes";
 
 // Same shape as the backend's opaque-id check (fields._UUID): a whole-string UUID, any case.
-const OPAQUE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const UUID_SOURCE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+const OPAQUE_ID = new RegExp(`^${UUID_SOURCE}$`, "i");
 
 export function isOpaqueId(s) {
   return typeof s === "string" && OPAQUE_ID.test(s);

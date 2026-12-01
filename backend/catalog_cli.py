@@ -32,21 +32,9 @@ IMPORT_BY = "seed:attribute_labels"
 
 
 def _store_from_env():
-    """(store, pool) for the configured Postgres database."""
-    from backend import db
-    from backend.pg_store import PostgresStore
-    from backend.secrets_box import SecretBox
-    from backend.settings import Settings
+    from backend.pg_store import open_from_env
 
-    settings = Settings.from_env(require_entra=False)  # also loads .env
-    pool = db.make_pool(settings, max_size=2)
-    pool.open()
-    try:
-        db.migrate(pool)
-    except BaseException:
-        pool.close()
-        raise
-    return PostgresStore(pool, box=SecretBox.from_settings(settings)), pool
+    return open_from_env()
 
 
 def _need_project(store, project_id: str) -> None:

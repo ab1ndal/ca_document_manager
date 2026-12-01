@@ -36,21 +36,10 @@ DEFAULT_BY = "cli"
 
 def _store_from_env():
     """(store, project id from ACC_PROJECT_ID, pool)."""
-    from backend import db
-    from backend.pg_store import PostgresStore
-    from backend.secrets_box import SecretBox
-    from backend.settings import Settings
+    from backend.pg_store import open_from_env
 
-    settings = Settings.from_env(require_entra=False)  # also loads .env
-    project_id = (os.environ.get("ACC_PROJECT_ID") or "").strip() or None
-    pool = db.make_pool(settings, max_size=2)
-    pool.open()
-    try:
-        db.migrate(pool)
-    except BaseException:
-        pool.close()
-        raise
-    return PostgresStore(pool, box=SecretBox.from_settings(settings)), project_id, pool
+    store, pool = open_from_env()  # loads .env first, so ACC_PROJECT_ID is set from it
+    return store, (os.environ.get("ACC_PROJECT_ID") or "").strip() or None, pool
 
 
 def _read_seed(path: str | None) -> dict[str, str]:

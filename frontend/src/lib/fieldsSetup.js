@@ -5,7 +5,7 @@
 // references for requests and React keys only; they are never rendered.
 
 import { NotFoundError } from "./api.js";
-import { isOpaqueId, normalizeCatalog } from "./fieldCatalog.js";
+import { UUID_SOURCE, isOpaqueId, normalizeCatalog } from "./fieldCatalog.js";
 import { describeSetupError } from "./setup.js";
 
 export const UNNAMED_FIELD = "Unnamed field";
@@ -22,7 +22,6 @@ export const IMPORT_ACCEPT = ".xlsx,.xlsm,.csv";
 const IMPORT_EXTENSIONS = [".xlsx", ".xlsm", ".csv"];
 const SOURCE_WORDS = { import: "From ACC export", manual: "Named by hand", sync: "From ACC" };
 // Any UUID inside a longer string (the catalog check, isOpaqueId, is whole-string only).
-const UUID_SOURCE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const HAS_UUID = new RegExp(UUID_SOURCE, "i");
 const UUID_ANYWHERE = new RegExp(UUID_SOURCE, "gi");
 const CONTROL = /\p{C}/u;

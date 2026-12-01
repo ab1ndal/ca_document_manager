@@ -845,18 +845,13 @@ def _build(project_id: str):
     """Settings, migrated pool (max_size=2), Postgres store and the project's ACC client.
     Returns (acc, store, pool, platform_id) - the platform project the client was built
     for, re-checked by every sync under the lock."""
-    from backend import db
     from backend.acc.client import AccClient
-    from backend.pg_store import PostgresStore
-    from backend.secrets_box import SecretBox
+    from backend.pg_store import open_store
     from backend.settings import Settings
 
     settings = Settings.from_env(require_entra=False)
-    pool = db.make_pool(settings, max_size=2)
-    pool.open()
+    store, pool = open_store(settings)
     try:
-        db.migrate(pool)
-        store = PostgresStore(pool, box=SecretBox.from_settings(settings))
         project = store.get_project(project_id)
         if project is None:
             raise ValueError(f"project {project_id!r} not found")

@@ -10,6 +10,7 @@ import re
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from backend.fields import UNLABELLED_OPTION
 from backend.rfi_columns import parse_ts
 
 PT = ZoneInfo("America/Los_Angeles")
@@ -171,7 +172,7 @@ def log_row(row: dict, *, user_id: str | None, received: datetime | None,
         "RFI Number": rfi_number(row.get("customIdentifier")),
         "Description": str(row.get("title") or ""),
         "SEQ": seq_text(row.get("locations"), row.get("title")),
-        "Trade Partner": "" if trade in (None, "Unlabelled option") else str(trade),
+        "Trade Partner": "" if trade in (None, UNLABELLED_OPTION) else str(trade),
         "RFI Rec'd": _iso(rec),
         "Due (+7 days)": _iso(rec + DUE_OFFSET) if rec else None,
         "Due (ACC)": _iso(calendar_date(row.get("dueDate"))),

@@ -12,23 +12,13 @@ from __future__ import annotations
 import argparse
 import sys
 
-from backend.secrets_box import SecretBox, TokenCryptoError, generate_key
+from backend.secrets_box import TokenCryptoError, generate_key
 
 
 def _store_from_env():
-    from backend import db
-    from backend.pg_store import PostgresStore
-    from backend.settings import Settings
+    from backend.pg_store import open_from_env
 
-    settings = Settings.from_env(require_entra=False)  # also loads .env; refuses prod w/o keys
-    pool = db.make_pool(settings, max_size=2)
-    pool.open()
-    try:
-        db.migrate(pool)
-        return PostgresStore(pool, box=SecretBox.from_settings(settings)), pool
-    except BaseException:
-        pool.close()
-        raise
+    return open_from_env()
 
 
 def main(argv: list[str] | None = None) -> int:

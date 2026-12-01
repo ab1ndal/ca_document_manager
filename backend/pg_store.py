@@ -1530,3 +1530,25 @@ class PostgresStore:
             except psycopg.Error:
                 conn.close()
         self._pool.putconn(conn)
+
+
+def open_store(settings) -> tuple[PostgresStore, ConnectionPool]:
+    """(store, pool) for a CLI: a small migrated pool and tokens sealed with the settings' keys.
+    The caller closes the pool."""
+    from backend import db
+
+    pool = db.make_pool(settings, max_size=2)
+    pool.open()
+    try:
+        db.migrate(pool)
+        return PostgresStore(pool, box=SecretBox.from_settings(settings)), pool
+    except BaseException:
+        pool.close()
+        raise
+
+
+def open_from_env() -> tuple[PostgresStore, ConnectionPool]:
+    """`open_store` with settings from the environment / `.env` (prod refuses without keys)."""
+    from backend.settings import Settings
+
+    return open_store(Settings.from_env(require_entra=False))
