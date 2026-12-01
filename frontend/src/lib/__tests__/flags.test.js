@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { activeFlagDefs, filterByFlags, flagCounts, isFlagged, rowFlagLabels, toggleFlag } from "../flags.js";
+import { activeFlagDefs, filterByFlags, flagCounts, isFlagged, rowFlagDefs, rowFlagLabels, toggleFlag, topFlagDef } from "../flags.js";
 
 const defs = [
   { key: "impacting_field", label: "Impacting work in field", color: "orange", active: true },
@@ -46,5 +46,27 @@ describe("flags", () => {
     expect(toggleFlag([], "a")).toEqual(["a"]);
     expect(toggleFlag(["a", "b"], "a")).toEqual(["b"]);
     expect(toggleFlag(undefined, "a")).toEqual(["a"]);
+  });
+
+  it("rowFlagDefs keeps def order, skips inactive and unknown keys", () => {
+    const d = [
+      { key: "b", label: "B", color: "red", active: true },
+      { key: "off", label: "Off", color: "red", active: false },
+      { key: "a", label: "A", color: "blue", active: true },
+    ];
+    const row = { flags: ["a", "off", "gone", "b"] };
+    expect(rowFlagDefs(row, d).map((x) => x.key)).toEqual(["b", "a"]);
+    expect(rowFlagDefs({ flags: [] }, d)).toEqual([]);
+    expect(rowFlagDefs({}, null)).toEqual([]);
+  });
+
+  it("topFlagDef is the first def the row carries", () => {
+    const d = [
+      { key: "b", label: "B", color: "red", active: true },
+      { key: "a", label: "A", color: "blue", active: true },
+    ];
+    expect(topFlagDef({ flags: ["a", "b"] }, d).key).toBe("b");
+    expect(topFlagDef({ flags: ["a"] }, d).key).toBe("a");
+    expect(topFlagDef({ flags: [] }, d)).toBeNull();
   });
 });

@@ -14,6 +14,15 @@ export function rowFlagLabels(row, defs) {
   return asDefs(defs).filter((d) => keys.has(d.key)).map((d) => d.label || "Flagged");
 }
 
+/** The row's active definitions, in definition (= priority) order; unknown keys are skipped. */
+export function rowFlagDefs(row, defs) {
+  const keys = new Set(Array.isArray(row?.flags) ? row.flags : []);
+  return activeFlagDefs(defs).filter((d) => keys.has(d.key));
+}
+
+/** Highest-priority definition the row carries, or null. */
+export const topFlagDef = (row, defs) => rowFlagDefs(row, defs)[0] || null;
+
 export const isFlagged = (row) => Array.isArray(row?.flags) && row.flags.length > 0;
 
 /** {key: number of rows carrying it} for every definition. */
