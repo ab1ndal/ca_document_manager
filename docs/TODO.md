@@ -84,7 +84,8 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
 - [x] Designs written: field catalog, condition builder (filters), highlight rules
 - [~] Piece 2 — field catalog per project: plan `docs/superpowers/plans/2026-12-01-field-catalog.md`;
       Task 0 baseline `backups/snapshot-field-catalog-baseline.json`; Tasks 1–5 and 7 merged;
-      next Task 6 (legacy source), then wave D (8, 9, 11, 13, 14). Decided: Increment options stay field-list-only until Piece 3;
+      building now in parallel: 6 (legacy source), 9 (import → catalog), 13 (table/config/export
+      read the catalog), 14 (setup "Fields" section); then 8, 11, 10, 12; 15–17 live with you. Decided: Increment options stay field-list-only until Piece 3;
       `python-multipart` OK
 - [ ] Piece 3 — condition builder: editable scope, base filters, saved views; UCSF proven
       identical (1 clean snapshot + 3 days side by side)  ← critical path for a 2nd project
