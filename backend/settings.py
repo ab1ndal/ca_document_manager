@@ -98,7 +98,7 @@ class Settings:
             aps_redirect_uri=_get("APS_REDIRECT_URI"),
             frontend_origins=origins,
             pg_host=_get("PG_HOST") or DEFAULT_PG_HOST,
-            pg_db=_get("PG_DB") or ("cadocmgr_dev" if app_env == "dev" else "cadocmgr"),
+            pg_db=_get("PG_DB") or "cadocmgr",
             pg_user=_get("PG_USER"),
             entra_tenant_id=_get("ENTRA_TENANT_ID"),
             entra_api_audience=_get("ENTRA_API_AUDIENCE"),

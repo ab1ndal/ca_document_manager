@@ -24,7 +24,7 @@ connected account, so "Open (Answered)" flags cannot show until scope becomes co
 
 ## Multi-project build status (2026-11-30)
 Piece 1 (projects + roles + setup) is **done**: plan `docs/superpowers/plans/2026-11-30-projects-roles-setup.md`,
-ledger `.superpowers/sdd/2026-11-30-projects-roles-setup/progress.md`. UCSF is registered in cadocmgr_dev and
+ledger `.superpowers/sdd/2026-11-30-projects-roles-setup/progress.md`. UCSF is registered in cadocmgr and
 its view snapshot is identical to the pre-build baseline. Branch not pushed yet; final whole-branch review pending.
 Next, per "Direction": piece 2 field catalog, piece 3 shared condition builder (base filters, scope, received
 date), piece 4 highlight rules, then Submittals / other connectors.
@@ -60,7 +60,7 @@ Known limits of piece 1:
 
 ## Deployment (later, needs user confirmation for each Azure resource)
 15. Azure hosting for API + frontend (same region as `nya-codesearch-cus`), Entra redirect URIs,
-    `cadocmgr` prod DB, `/api/health` alert on `stale=true`, re-measure view latency in-region
+    single DB `cadocmgr` (renamed from `cadocmgr_dev` on 2026-12-01; no separate dev DB), `/api/health` alert on `stale=true`, re-measure view latency in-region
     (laptop: ~0.9 s; expect tens of ms).
 16. Side-by-side run v1 vs v2; confirm Render/Vercel pinned to `v1-legacy` **before** merging
     to `main`; retire Render/Vercel/Upstash only after users accept v2.
@@ -70,5 +70,5 @@ Known limits of piece 1:
     `frontend/preview.html`, `frontend/src/__preview.jsx` (untracked; the latter stale since Task 10); untracked
     `backend/test_assignment.py`, `backend/tests_assignment.py`, `frontend/src.zip` (user's —
     ask before deleting); other session's `../cadm-wt/task4` worktree.
-18. Archived test project `zz-setup-test` (created during Task 11's manual check) lives in cadocmgr_dev;
+18. Archived test project `zz-setup-test` (created during Task 11's manual check) lives in cadocmgr;
     there is no delete API, so remove it by hand in the DB at cutover.

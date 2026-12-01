@@ -1,5 +1,5 @@
 """Live checks against real ACC (read-only) and the dev database (`PG_DB`, normally
-cadocmgr_dev) after a full sync. Run:
+cadocmgr) after a full sync. Run:
 `RUN_LIVE=1 LIVE_PROJECT=<project id> poetry run pytest -m live -v`.
 
 ACC is only searched/read; nothing is written to ACC. The latency bound is location-dependent

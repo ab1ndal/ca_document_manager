@@ -32,7 +32,7 @@ The backend reads `.env` in the repo root (see `backend/settings.py`):
 - `APS_CLIENT_ID` / `APS_CLIENT_SECRET` / `APS_REDIRECT_URI` — Autodesk OAuth app (callback e.g. `http://localhost:8000/callback`)
 - `FRONTEND_URL` — frontend origin(s), comma-separated; the first is the post-login redirect
 - `APP_ENV` (`dev`|`prod`, default `prod`), `BIND_HOST`, `AUTH_MODE` (`entra`|`dev`; `dev` only with `APP_ENV=dev`, loopback bind and local origins), `ENTRA_TENANT_ID` / `ENTRA_API_AUDIENCE` (required for `entra`)
-- `PG_HOST`, `PG_DB` (default `cadocmgr_dev` in dev, `cadocmgr` in prod), `PG_USER` — Postgres; `SYNC_EVERY_SECONDS` (default 600, 0 disables) / `FULL_SYNC_EVERY_SECONDS` (default 86400) — sync scheduler
+- `PG_HOST`, `PG_DB` (default `cadocmgr`, the single v2 database; tests use `PG_TEST_DB=cadocmgr_test`, which they wipe — never point it at `cadocmgr`), `PG_USER` — Postgres; `SYNC_EVERY_SECONDS` (default 600, 0 disables) / `FULL_SYNC_EVERY_SECONDS` (default 86400) — sync scheduler
 - `FIRM_ADMINS` / `FIRM_PRINCIPALS` — comma-separated emails; firm admins can create projects and manage any project, principals can see all projects
 - `ACC_PROJECT_ID` — only for the existing (pre-projects) project: used by `projects_cli register-existing`/`unregister-existing`. New projects are created in the app (setup page) and do not use it.
 
