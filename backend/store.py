@@ -126,6 +126,17 @@ def check_role(role: str) -> None:
         raise ValueError(f"invalid project role {role!r}")
 
 
+MAX_MEMBER_NAME_LENGTH = 200
+
+
+def check_member_name(name) -> str:
+    """A member's display name, trimmed ("" = not given); too long -> ValueError."""
+    text = str(name or "").strip()
+    if len(text) > MAX_MEMBER_NAME_LENGTH:
+        raise ValueError(f"name is longer than {MAX_MEMBER_NAME_LENGTH} characters")
+    return text
+
+
 # Where a person's name came from, by trust. A source overwrites names from its own or a
 # lower rank, never from a higher one ("export" = an ACC export imported by an admin;
 # "activity" = RFI activity-log actors and people snapshots).
@@ -448,15 +459,41 @@ class Store(Protocol):
         ...
 
     def list_members(self, project_id: str) -> list[dict]:
-        """`{email, name, role, status ("Active"|"Invited"), addedAt, addedBy}` (no ids)."""
+        """`{email, name, initials, role, status ("Active"|"Invited"), addedAt, addedBy}`
+        (no ids; "" for a missing name or initials)."""
         ...
 
-    def upsert_member(self, project_id: str, email: str, role: str, by: str) -> dict: ...
+    # Initials (see backend/initials.py) are unique per project, case-insensitively. They are
+    # derived automatically only while a member has none, when their name first becomes known
+    # (added with a name, named later, or named by sign-in); existing initials are never
+    # changed automatically. Every derivation/check runs under a per-project lock.
+    def upsert_member(self, project_id: str, email: str, role: str, by: str,
+                      name: str = "") -> dict:
+        """Add a member (audit `member_added`, with `initials` when derived from `name`) or
+        change their role (audit `role_changed`). A `name` for an existing member is
+        `fill_member_name` (never overwrites)."""
+        ...
+
+    def set_member_initials(self, project_id: str, email: str, initials: str,
+                            by: str) -> dict:
+        """Set initials by hand (1-4 letters A-Z, else ValueError). Held by another member ->
+        ValueError(INITIALS_TAKEN). Audit `member_initials_set {email, from, to}` when
+        changed. Unknown project or member -> KeyError. Returns the member."""
+        ...
+
+    def fill_member_name(self, project_id: str, email: str, name: str, by: str) -> dict:
+        """Set the display name only when empty, then initials (from the stored name) only
+        when empty. `{email, nameSet: bool, initials: newly set or ""}`; audit
+        `member_name_filled` with that detail when anything changed. Unknown member ->
+        KeyError; a too-long name -> ValueError."""
+        ...
+
     def remove_member(self, project_id: str, email: str, by: str) -> bool: ...
     def member_role(self, project_id: str, oid: str, emails: Iterable[str],
                     display_name: str = "") -> str | None:
         """Role of the member whose `entra_oid == oid`, else whose email is in `emails`
-        (an email match fills `entra_oid`/`display_name`)."""
+        (an email match fills `entra_oid`/`display_name`, and initials when it fills the name
+        and they are empty; not audited)."""
         ...
 
     def memberships(self, oid: str, emails: Iterable[str]) -> dict[str, str]:

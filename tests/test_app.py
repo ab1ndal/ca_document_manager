@@ -205,6 +205,7 @@ PROTECTED = [
     ("GET", f"{BASE}/members", None),
     ("POST", f"{BASE}/members", {"email": "new@nya.com", "role": "staff"}),
     ("DELETE", f"{BASE}/members/user%40nya.com", None),
+    ("PATCH", f"{BASE}/members/user%40nya.com", {"initials": "UU"}),
     ("GET", f"{BASE}/audit", None),
 ]
 PUBLIC = {"/api/acc/connect/start", "/callback", "/api/health"}
@@ -1116,7 +1117,7 @@ def test_staff_cannot_add_member(env):
     assert r.status_code == 200
     assert {m["email"]: m["role"] for m in r.json()["members"]} == {USER.upn: "staff",
                                                                     PM.upn: "pm"}
-    assert all(set(m) == {"email", "name", "role", "status", "addedAt", "addedBy"}
+    assert all(set(m) == {"email", "name", "initials", "role", "status", "addedAt", "addedBy"}
                for m in r.json()["members"])
 
 
@@ -1125,7 +1126,7 @@ def test_pm_adds_member_audited(env):
                       json={"email": " New.Person@NYA.com ", "role": "staff"})
     assert r.status_code == 200
     m = r.json()
-    assert set(m) == {"email", "name", "role", "status", "addedAt", "addedBy"}
+    assert set(m) == {"email", "name", "initials", "role", "status", "addedAt", "addedBy"}
     assert (m["email"], m["role"], m["status"], m["addedBy"]) == (
         "new.person@nya.com", "staff", "Invited", "pm@nya.com")
     r = env.http.post(f"{BASE}/members", headers=PM_AUTH,
@@ -1150,6 +1151,46 @@ def test_pm_adds_member_audited(env):
     assert all(set(e) == {"at", "by", "action", "detail"} for e in entries)
     assert len(env.http.get(f"{BASE}/audit?limit=1", headers=PM_AUTH).json()["entries"]) == 1
     assert env.http.get(f"{BASE}/audit?limit=0", headers=PM_AUTH).status_code == 422
+
+
+def test_member_added_with_name_gets_initials(env):
+    r = env.http.post(f"{BASE}/members", headers=PM_AUTH,
+                      json={"email": "es@nya.com", "role": "staff", "name": " Eleanor Siow "})
+    assert r.status_code == 200
+    assert (r.json()["name"], r.json()["initials"]) == ("Eleanor Siow", "ES")
+    r = env.http.post(f"{BASE}/members", headers=PM_AUTH,
+                      json={"email": "es2@nya.com", "role": "staff", "name": "Ella Sims"})
+    assert r.json()["initials"] == "ESI"
+    r = env.http.post(f"{BASE}/members", headers=PM_AUTH,
+                      json={"email": "x@nya.com", "role": "staff", "name": "x" * 201})
+    assert r.status_code == 400 and r.json()["error"] == "bad_request"
+    assert "x@nya.com" not in {m["email"] for m in env.store.list_members(P)}
+
+
+def test_set_member_initials_route(env):
+    env.store.upsert_member(P, "es@nya.com", "staff", "pm@nya.com", name="Eleanor Siow")
+    env.store.upsert_member(P, "yh@nya.com", "staff", "pm@nya.com", name="Yue Hua")
+    url = f"{BASE}/members/yh%40nya.com"
+    for headers in (AUTH, PRINCIPAL_AUTH):  # needs manage_members
+        assert env.http.patch(url, headers=headers, json={"initials": "YY"}).status_code == 403
+    r = env.http.patch(url, headers=PM_AUTH, json={"initials": " yhu "})
+    assert r.status_code == 200
+    assert (r.json()["email"], r.json()["initials"]) == ("yh@nya.com", "YHU")
+    r = env.http.patch(url, headers=PM_AUTH, json={"initials": "es"})
+    assert r.status_code == 409 and r.json() == {"error": "initials_taken"}
+    for bad in ({"initials": ""}, {"initials": "ABCDE"}, {"initials": "Y1"}, {}):
+        r = env.http.patch(url, headers=PM_AUTH, json=bad)
+        assert r.status_code == 400 and r.json()["error"] == "bad_request", bad
+    r = env.http.patch(f"{BASE}/members/nobody%40nya.com", headers=PM_AUTH,
+                       json={"initials": "NB"})
+    assert r.status_code == 404
+    r = env.http.patch(f"/api/projects/nope-1/members/yh%40nya.com", headers=ADMIN_AUTH,
+                       json={"initials": "NB"})
+    assert r.status_code == 404
+    assert {m["email"]: m["initials"] for m in env.store.list_members(P)}["yh@nya.com"] == "YHU"
+    entry = env.http.get(f"{BASE}/audit", headers=PM_AUTH).json()["entries"][0]
+    assert (entry["action"], entry["by"], entry["detail"]) == (
+        "member_initials_set", "pm@nya.com", {"email": "yh@nya.com", "from": "YH", "to": "YHU"})
 
 
 # ====================================================================== views

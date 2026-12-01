@@ -17,6 +17,7 @@ import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from backend.errors import AccAuthExpired, AccError, Conflict
+from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.rfi_columns import extract_columns, parse_ts
 from backend.store import (
     DECISIONS,
@@ -42,6 +43,7 @@ from backend.store import (
     normalize_platform_project_id,
     check_project_changes,
     check_project_name,
+    check_member_name,
     check_role,
     default_scope,
     normalize_emails,
@@ -433,7 +435,8 @@ class InMemoryStore:
 
     @staticmethod
     def _member_view(m) -> dict:
-        return {"email": m["user_key"], "name": m["display_name"] or "", "role": m["role"],
+        return {"email": m["user_key"], "name": m["display_name"] or "",
+                "initials": m["initials"] or "", "role": m["role"],
                 "status": "Active" if m["entra_oid"] else "Invited",
                 "addedAt": m["added_at"].isoformat(), "addedBy": m["added_by"]}
 
@@ -442,22 +445,78 @@ class InMemoryStore:
             rows = [m for (pid, _), m in self._members.items() if pid == project_id]
             return [self._member_view(m) for m in sorted(rows, key=lambda m: m["user_key"])]
 
-    def upsert_member(self, project_id, email, role, by) -> dict:
+    def _taken_initials(self, project_id, except_key) -> list[str]:
+        return [m["initials"] for (pid, k), m in self._members.items()
+                if pid == project_id and k != except_key and m["initials"]]
+
+    def _derive_initials(self, project_id, m) -> str:
+        """Give `m` initials from its stored name when it has none; the new value or ""."""
+        if m["initials"] or not m["display_name"]:
+            return ""
+        value = unique_initials(m["display_name"],
+                                self._taken_initials(project_id, m["user_key"]))
+        m["initials"] = value or None
+        return value
+
+    def _fill_name(self, project_id, m, name, by) -> dict:
+        name_set = bool(name) and not m["display_name"]
+        if name_set:
+            m["display_name"] = name
+        initials = self._derive_initials(project_id, m)
+        out = {"email": m["user_key"], "nameSet": name_set, "initials": initials}
+        if name_set or initials:
+            self._audit_add(project_id, by, "member_name_filled", out)
+        return out
+
+    def upsert_member(self, project_id, email, role, by, name="") -> dict:
         check_role(role)
         key = check_email(email)
+        name = check_member_name(name)
         with self._lock:
             self._need_project(project_id)
             m = self._members.get((project_id, key))
             if m is None:
-                m = {"user_key": key, "entra_oid": None, "display_name": None, "role": role,
-                     "added_at": self.now(), "added_by": by}
+                m = {"user_key": key, "entra_oid": None, "display_name": name or None,
+                     "initials": None, "role": role, "added_at": self.now(), "added_by": by}
+                initials = self._derive_initials(project_id, m)
                 self._members[(project_id, key)] = m
-                self._audit_add(project_id, by, "member_added", {"email": key, "role": role})
-            elif m["role"] != role:
-                self._audit_add(project_id, by, "role_changed",
-                                {"email": key, "from": m["role"], "to": role})
-                m["role"] = role
+                detail = {"email": key, "role": role}
+                if initials:
+                    detail["initials"] = initials
+                self._audit_add(project_id, by, "member_added", detail)
+            else:
+                if m["role"] != role:
+                    self._audit_add(project_id, by, "role_changed",
+                                    {"email": key, "from": m["role"], "to": role})
+                    m["role"] = role
+                if name:
+                    self._fill_name(project_id, m, name, by)
             return self._member_view(m)
+
+    def set_member_initials(self, project_id, email, initials, by) -> dict:
+        value = check_initials(initials)
+        key = (email or "").strip().lower()
+        with self._lock:
+            self._need_project(project_id)
+            m = self._members.get((project_id, key))
+            if m is None:
+                raise KeyError(key)
+            if value in {t.upper() for t in self._taken_initials(project_id, key)}:
+                raise ValueError(INITIALS_TAKEN)
+            if m["initials"] != value:
+                self._audit_add(project_id, by, "member_initials_set",
+                                {"email": key, "from": m["initials"] or "", "to": value})
+                m["initials"] = value
+            return self._member_view(m)
+
+    def fill_member_name(self, project_id, email, name, by) -> dict:
+        name = check_member_name(name)
+        key = (email or "").strip().lower()
+        with self._lock:
+            m = self._members.get((project_id, key))
+            if m is None:
+                raise KeyError(key)
+            return self._fill_name(project_id, m, name, by)
 
     def remove_member(self, project_id, email, by) -> bool:
         key = (email or "").strip().lower()
@@ -484,6 +543,7 @@ class InMemoryStore:
                 hit["entra_oid"] = oid
             if display_name and not hit["display_name"]:
                 hit["display_name"] = display_name
+                self._derive_initials(project_id, hit)
             return hit["role"]
 
     def memberships(self, oid, emails) -> dict[str, str]:
