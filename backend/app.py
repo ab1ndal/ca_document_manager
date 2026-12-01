@@ -47,10 +47,10 @@ from fastapi.responses import (
     HTMLResponse,
     JSONResponse,
     RedirectResponse,
-    Response,
     StreamingResponse,
 )
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
 from backend import attachments, db
 from backend.access import ACTIONS, Access, allowed, permissions, resolve_access
@@ -619,11 +619,6 @@ class IncrementsBody(BaseModel):
     configs: dict[str, Any]
 
 
-class ZipBody(BaseModel):
-    storageUrn: str
-    customIdentifier: str = ""
-
-
 class FileBody(BaseModel):
     ref: str
 
@@ -834,22 +829,29 @@ def _add_exception_handlers(app: FastAPI) -> None:
 
 
 def _rfi_folder(store, pid: str, rfi_id: str) -> tuple[dict, str]:
-    """(RFI data, attachment folder urn) of a stored, non-deleted RFI of `pid` whose folder is
-    on the project's download allow-list; anything else -> NotFound (no cross-project reach)."""
+    """(RFI data, attachment folder urn) of a stored, non-deleted RFI of `pid` (the store reads
+    by project, so the folder is that RFI's own); anything else -> NotFound (no cross-project
+    reach, and no folder id ever comes from the client)."""
     rfi = store.get_rfi(pid, rfi_id) if rfi_id else None
     if rfi is None or rfi.deleted_at is not None:
         raise NotFound()
     urn = str(rfi.data.get("virtualFolderUrn") or "").strip()
-    if not urn or urn not in store.rfi_folder_urns(pid):
+    if not urn:
         raise NotFound()
     return rfi.data, urn
 
 
-def _zip_response(client, urn: str, folder: str) -> StreamingResponse:
-    out, size = attachments.build_zip(client, client.folder_files(urn), folder)
-    return StreamingResponse(attachments.iter_file(out), media_type="application/zip", headers={
-        "Content-Disposition": f'attachment; filename="{folder}.zip"',
-        "Content-Length": str(size)})
+def _file_response(fileobj, media_type: str, filename: str) -> StreamingResponse:
+    """Stream a temporary file (rewound) to the client; it is closed (and its disk spill
+    deleted) when the body ends, and again by a background task if the client went away."""
+    fileobj.seek(0, os.SEEK_END)
+    size = fileobj.tell()
+    fileobj.seek(0)
+    return StreamingResponse(
+        attachments.iter_file(fileobj), media_type=media_type,
+        headers={"Content-Disposition": _content_disposition(filename),
+                 "Content-Length": str(size)},
+        background=BackgroundTask(fileobj.close))
 
 
 def _content_disposition(name: str) -> str:
@@ -1350,52 +1352,44 @@ def _add_routes(app: FastAPI) -> None:
 
     # ------------------------------------------------------------ files
 
-    @app.post("/api/projects/{pid}/download-zip")
-    def download_zip(request: Request, body: ZipBody,
-                     ctx: ProjectCtx = Depends(project_access("export"))):
-        """Every file of an RFI attachment folder as `<RFI number>/<file name>` (see
-        backend.attachments for limits, de-duplication and partial failure)."""
-        urn = body.storageUrn.strip()
-        if not urn:
-            return _bad_request("storageUrn required")
-        # only the attachment folder of an RFI stored in this project
-        if urn not in request.app.state.store.rfi_folder_urns(ctx.pid):
-            raise NotFound()
-        ident = body.customIdentifier.strip()
-        return _zip_response(ctx.runtime.client, urn, safe_filename(ident) if ident else "rfi")
-
     @app.get("/api/projects/{pid}/rfis/{rfi_id}/attachments")
     def rfi_attachments(request: Request, rfi_id: str,
                         ctx: ProjectCtx = Depends(project_access("export"))):
         """The RFI's files read from ACC now (user-triggered, for when a sync has not stored the
-        names yet): name, opaque ref, size, modified time. The names are written through."""
+        names yet): name, opaque ref, size, modified time. Names are written through when there
+        are any (an empty list would read as "synced" yet hide the files ACC counts)."""
         store = request.app.state.store
         _, urn = _rfi_folder(store, ctx.pid, rfi_id)
         files = ctx.runtime.client.folder_files(urn)
-        try:
-            store.set_attachment_names(ctx.pid, {rfi_id: [f["name"] for f in files if f["name"]]})
-        except _DB_ERRORS as e:
-            logger.warning("attachments: names not stored: %s", e)
+        names = [f["name"] for f in files if f["name"]]
+        if names:
+            try:
+                store.set_attachment_names(ctx.pid, {rfi_id: names})
+            except _DB_ERRORS as e:
+                logger.warning("attachments: names not stored: %s", e)
         return {"files": attachments.listing(files)}
 
     @app.post("/api/projects/{pid}/rfis/{rfi_id}/attachments/zip")
     def rfi_attachments_zip(request: Request, rfi_id: str,
                             ctx: ProjectCtx = Depends(project_access("export"))):
-        """Every file of the RFI's attachment folder (same zip as /download-zip)."""
+        """Every file of the RFI's attachment folder as `<RFI number>/<file name>` (see
+        backend.attachments for limits, de-duplication, deadline and partial failure)."""
         data, urn = _rfi_folder(request.app.state.store, ctx.pid, rfi_id)
         ident = str(data.get("customIdentifier") or "").strip()
-        return _zip_response(ctx.runtime.client, urn, safe_filename(ident) if ident else "rfi")
+        folder = safe_filename(ident) if ident else "rfi"
+        client = ctx.runtime.client
+        out, _ = attachments.build_zip(client, client.folder_files(urn), folder)
+        return _file_response(out, "application/zip", f"{folder}.zip")
 
     @app.post("/api/projects/{pid}/rfis/{rfi_id}/attachments/file")
     def rfi_attachment_file(request: Request, rfi_id: str, body: FileBody,
                             ctx: ProjectCtx = Depends(project_access("export"))):
         """One file by its opaque ref, resolved against a fresh listing of this RFI's own
-        (allow-listed) folder; a ref that matches nothing there -> 404."""
+        folder; a ref that matches nothing there -> 404."""
         _, urn = _rfi_folder(request.app.state.store, ctx.pid, rfi_id)
         client = ctx.runtime.client
         file = attachments.find_file(client.folder_files(urn), body.ref.strip())
         if file is None:
             raise NotFound()
-        content = attachments.download_one(client, file)
-        return Response(content, media_type="application/octet-stream",
-                        headers={"Content-Disposition": _content_disposition(file["name"])})
+        out = attachments.download_one(client, file)
+        return _file_response(out, "application/octet-stream", file["name"])

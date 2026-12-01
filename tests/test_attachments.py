@@ -173,4 +173,57 @@ def test_download_one_respects_limit():
     f = client.folder_files(FOLDER)[0]
     with pytest.raises(DownloadTooLarge):
         att.download_one(client, f, max_bytes=5)
-    assert att.download_one(client, f, max_bytes=10) == b"body-0"
+    assert not any("s3.example" in c["url"] for c in http.calls)  # known size: no fetch
+    with att.download_one(client, f, max_bytes=10) as out:
+        assert out.read() == b"body-0"
+
+
+class ChunkClient:
+    """iter_version yields `chunks[version]`; records closes and how far each stream got."""
+
+    def __init__(self, chunks, after=None):
+        self.chunks, self.after = chunks, after or {}
+        self.closed, self.yielded = [], []
+
+    def iter_version(self, version_id):
+        try:
+            for block in self.chunks[version_id]:
+                self.yielded.append(version_id)
+                yield block
+            hook = self.after.get(version_id)
+            if hook:
+                hook()
+        finally:
+            self.closed.append(version_id)
+
+
+def test_download_one_stops_streaming_once_over_the_cap():
+    client = ChunkClient({"v": [b"aaaa", b"bbbb", b"cccc", b"dddd"]})
+    with pytest.raises(DownloadTooLarge):
+        att.download_one(client, {"name": "x.pdf", "versionId": "v", "size": None}, max_bytes=6)
+    assert client.yielded == ["v", "v"] and client.closed == ["v"]  # aborted, stream closed
+
+
+def test_zip_deadline_lists_files_not_reached():
+    now = [0.0]
+    client = ChunkClient({"v0": [b"zero"], "v1": [b"one"], "v2": [b"two"]},
+                         after={"v0": lambda: now.__setitem__(0, 500.0)})
+    files = [{"name": f"f{i}.pdf", "versionId": f"v{i}", "size": None} for i in range(3)]
+    out, _ = att.build_zip(client, files, "R1", concurrency=1, deadline_seconds=200,
+                           clock=lambda: now[0])
+    with out:
+        entries = read_zip(out)
+    assert set(entries) == {"R1/f0.pdf", "R1/missing files.txt"}
+    text = entries["R1/missing files.txt"].decode()
+    assert "not downloaded in time" in text and "- f1.pdf" in text and "- f2.pdf" in text
+    assert "could not be downloaded" not in text
+    assert client.yielded == ["v0"]  # nothing fetched after the deadline
+
+
+def test_zip_with_nothing_in_time_is_an_error():
+    now = [1000.0]
+    client = ChunkClient({"v0": [b"zero"]})
+    clock = iter([0.0] + [1000.0] * 10)
+    with pytest.raises(AccError):
+        att.build_zip(client, [{"name": "a", "versionId": "v0", "size": None}], "R",
+                      deadline_seconds=200, clock=lambda: next(clock, now[0]))

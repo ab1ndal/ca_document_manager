@@ -355,7 +355,7 @@ def test_platform_project_not_set():
                  lambda: client.search_rfis({}), lambda: client.rfi_detail("r1"),
                  lambda: client.folder_contents("urn:x"),
                  lambda: client.folder_files("urn:x"),
-                 lambda: client.download_version("urn:v"),
+                 lambda: list(client.iter_version("urn:v")),
                  lambda: client.rfi_activities("r1")):
         with pytest.raises(AccError) as ei:
             call()
@@ -459,7 +459,7 @@ def test_download_quotes_and_no_bearer_on_s3():
         return orig(method, url, **kw)
 
     http.request = spy
-    data = make_client(http).download_version(VERSION)
+    data = b"".join(make_client(http).iter_version(VERSION))
     assert data == b"PDFBYTES"
     version, signed, s3 = http.calls
     assert f"/data/v1/projects/b.{PID}/versions/" in version["url"]  # DM needs b.
@@ -471,6 +471,7 @@ def test_download_quotes_and_no_bearer_on_s3():
     assert s3["url"] == "https://s3.example/file?sig=1"
     assert "Authorization" not in s3["headers"]
     assert s3["timeout"] == (10, 60)
+    assert s3["stream"] is True  # streamed, never the whole file in one read
     assert seen == [8]  # S3 GET does not take a permit
 
 
@@ -478,7 +479,7 @@ def test_download_bad_storage_urn_502():
     http = FakeHttp().route("GET", "/versions/", lambda *_: (200, {"data": {"relationships": {
         "storage": {"data": {"id": "urn:other:thing"}}}}}))
     with pytest.raises(AccError) as ei:
-        make_client(http).download_version(VERSION)
+        b"".join(make_client(http).iter_version(VERSION))
     assert ei.value.status == 502
 
 
@@ -510,10 +511,40 @@ def test_folder_files_all_pages_sizes_and_skips_folders():
     assert len(http.calls) == 2
 
 
+def test_download_streams_in_chunks_and_wraps_transport_errors():
+    import requests as rq
+    from tests.fakes import FakeResponse
+
+    class Broken(FakeResponse):
+        def iter_content(self, chunk_size=8192):
+            yield b"part"
+            raise rq.exceptions.ChunkedEncodingError("SECRET?sig=1")
+
+    http = download_http({"url": "https://s3.example/file?sig=SECRET"})
+    http.route("GET", "s3.example", lambda *_: Broken(200, b""))
+    http._routes.insert(0, http._routes.pop())
+    gen = make_client(http).iter_version(VERSION)
+    assert next(gen) == b"part"
+    with pytest.raises(AccError) as ei:
+        next(gen)
+    assert ei.value.status == 0 and "SECRET" not in str(ei.value)
+
+    http = download_http({"url": "https://s3.example/file"})
+    http.route("GET", "s3.example", lambda *_: (_ for _ in ()).throw(rq.exceptions.InvalidURL("x")))
+    http._routes.insert(0, http._routes.pop())
+    with pytest.raises(AccError) as ei:
+        list(make_client(http).iter_version(VERSION))
+    assert ei.value.status == 0
+
+    http = download_http({"url": "https://s3.example/file"})
+    chunks = list(make_client(http).iter_version(VERSION, chunk_size=3))
+    assert chunks == [b"PDF", b"BYT", b"ES"]
+
+
 def test_download_missing_url_502():
     http = download_http({"nourl": True})
     with pytest.raises(AccError) as ei:
-        make_client(http).download_version(VERSION)
+        b"".join(make_client(http).iter_version(VERSION))
     assert ei.value.status == 502
     assert not any("s3.example" in c["url"] for c in http.calls)
 
@@ -532,7 +563,7 @@ def test_s3_failure_does_not_leak_signed_url(caplog):
     # first-match routing: put the failing S3 route ahead of the default one
     http._routes.insert(0, http._routes.pop())
     with caplog.at_level("DEBUG"), pytest.raises(AccError) as ei:
-        make_client(http).download_version(VERSION)
+        b"".join(make_client(http).iter_version(VERSION))
     assert "SECRET" not in str(ei.value) and "SECRET" not in (ei.value.body or "")
     assert "SECRET" not in caplog.text
 

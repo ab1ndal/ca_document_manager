@@ -14,7 +14,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from urllib.parse import quote, urlencode, urlsplit
 
 import requests
@@ -54,6 +54,7 @@ def safe_filename(name: str | None) -> str:
         return "download.bin"
     for c in '<>:"/\\|?*':
         name = name.replace(c, "_")
+    name = "".join("_" if ord(c) < 0x20 or c == "\x7f" else c for c in name)  # no control chars
     return name.strip()[:180] or "download.bin"
 
 
@@ -139,7 +140,7 @@ class AccClient:
         return f"{BASE_URL}/{path.lstrip('/')}"
 
     def _send(self, method: str, url: str, *, headers: dict | None = None, params=None,
-              json=None, use_semaphore: bool = True):
+              json=None, use_semaphore: bool = True, stream: bool = False):
         """One HTTP attempt loop with retries. Returns the last response; raises AccError when
         every attempt failed without a response. The permit covers one send only."""
         last_exc: Exception | None = None
@@ -149,16 +150,18 @@ class AccClient:
                 if use_semaphore:
                     with ACC_SEMAPHORE:
                         resp = self.http.request(method, url, headers=headers, params=params,
-                                                 json=json, timeout=TIMEOUT)
+                                                 json=json, timeout=TIMEOUT, stream=stream)
                 else:
                     resp = self.http.request(method, url, headers=headers, params=params,
-                                             json=json, timeout=TIMEOUT)
+                                             json=json, timeout=TIMEOUT, stream=stream)
             except _TRANSIENT_EXC as e:
                 last_exc = e
             if resp is not None and resp.status_code not in RETRY_STATUSES:
                 return resp
             if attempt == MAX_ATTEMPTS - 1:
                 break
+            if stream and resp is not None:
+                resp.close()  # a streamed body is not read; free its connection before retrying
             delay = _backoff(attempt, resp.headers if resp is not None else None)
             # Never log the raw URL or exception text: a pre-signed URL is a credential.
             logger.warning("ACC %s %s: %s; retry in %.1fs", method, redact_url(url),
@@ -444,8 +447,10 @@ class AccClient:
 
     # ------------------------------------------------------------ download
 
-    def download_version(self, version_id: str) -> bytes:
-        """The bytes of one file version: version -> storage urn -> signed S3 URL -> S3 GET."""
+    def iter_version(self, version_id: str, chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
+        """The bytes of one file version, streamed in chunks (never the whole file in memory):
+        version -> storage urn -> signed S3 URL (ACC calls, semaphore) -> S3 GET (pre-signed,
+        unauthenticated, outside the semaphore). Closing the generator closes the response."""
         pid = _q(self._dm_project_id())  # Data Management needs the "b." prefixed id
         version = self.request("GET", f"data/v1/projects/{pid}/versions/{_q(version_id)}")
         storage = (((version.get("data") or {}).get("relationships") or {}).get("storage") or {})
@@ -462,9 +467,21 @@ class AccClient:
         if not url:
             raise AccError(502, "signed url missing")
 
-        # Pre-signed S3 URL: unauthenticated, outside the ACC semaphore.
-        resp = self._send("GET", url, use_semaphore=False)
-        if not (200 <= resp.status_code < 300):
-            # S3 error bodies can echo the signature; keep them out of the exception.
-            raise AccError(resp.status_code, f"S3 download failed: GET {redact_url(url)}")
-        return resp.content
+        # Never put the raw URL or exception text in errors: a pre-signed URL is a credential.
+        failed = f"S3 download failed: GET {redact_url(url)}"
+        try:
+            resp = self._send("GET", url, use_semaphore=False, stream=True)
+        except requests.RequestException as e:
+            raise AccError(NO_RESPONSE, f"{failed}: {type(e).__name__}") from None
+        try:
+            if not (200 <= resp.status_code < 300):
+                # S3 error bodies can echo the signature; keep them out of the exception.
+                raise AccError(resp.status_code, failed)
+            try:
+                for block in resp.iter_content(chunk_size):
+                    if block:
+                        yield block
+            except requests.RequestException as e:
+                raise AccError(NO_RESPONSE, f"{failed}: {type(e).__name__}") from None
+        finally:
+            resp.close()
