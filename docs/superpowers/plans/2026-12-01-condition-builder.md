@@ -24,6 +24,21 @@
 - **No React render-test infrastructure** (as piece 2): every string a component renders comes from a pure `src/lib/*.js` view-model with vitest tests.
 - `discipline` / `category` built-ins have `value_kind` `complex` in the catalog (spec lists them as options): not filterable until the catalog types them (Open question 10).
 
+
+## User decisions (2026-12-01)
+1. **Decisions table:** build the separate additive `view_decisions` table now (written together with
+   `review_decisions` via `mirror`). **End state differs from this plan's Phase F:** once UCSF has
+   switched and the result is accepted, port `view_decisions` INTO the existing `review_decisions`
+   table (add `view_id` / v2 `signature`, re-key it when no legacy writer remains) and drop
+   `view_decisions`, instead of dropping `review_decisions`. Task 25 must be rewritten to do that.
+2. **Increment options:** fix data first. Any RFI moving between INC buckets in `prove` blocks the
+   switch; correct the catalog's Increment options (or keep field-list-only for Increment) until
+   identical. UCSF never changes silently.
+3. **Search box:** starts empty and narrows the view's saved search (as planned).
+4. **Saved views:** build personal (private) views too, not only shared ones (as planned:
+   `visibility='private'`, `owner_key`).
+Still open: questions 5-11 below.
+
 ## Global Constraints
 
 - **UCSF never stops working.** `main` untouched; never push. Every commit keeps the suites green: `env -u PG_TEST_DB poetry run pytest -q -p no:cacheprovider`, with `PG_TEST_DB=cadocmgr_test` where a task touches the store, and `cd frontend && npx vitest run && npm run lint && npm run build`.

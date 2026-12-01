@@ -95,17 +95,23 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
       choice). Rollback: app setting `FIELD_CATALOG_SOURCE=legacy`.
   - [ ] Task 17 (after one release + **(you)** OK): delete `fieldList.json` + legacy path
   - [ ] **(you)** Try the setup page "Fields" section on Azure (rename/hide/import preview)
-- [~] Piece 3 — condition builder (next on the critical path; plan being written →
-      `docs/superpowers/plans/2026-12-01-condition-builder.md`): editable scope, base filters, saved views; UCSF proven
-      identical (1 clean snapshot + 3 days side by side)  ← critical path for a 2nd project
+- [~] Piece 3 — condition builder ← critical path for a 2nd project. Plan
+      `docs/superpowers/plans/2026-12-01-condition-builder.md` (26 tasks, waves A–I; migration 9).
+      Decided: separate `view_decisions` table now, ported into `review_decisions` at cleanup;
+      Increment moves block the switch (fix data first); search box narrows the saved search;
+      personal + shared views. Build: wave A (Tasks 1, 2, 7, 15) next. Hold points: UCSF seed only
+      after waves A–F deployed; switch only after prove identical + 3 days shadow, 0 mismatches.
+      **(you)** Still open: plan questions 5–11 (shadow sampling, received-check modes, rollback of
+      "Mark all seen", mode switch CLI-only, `/config/increments` 410, discipline/category filters,
+      cleanup timing).
 - [~] Piece 4 — highlight rules (replaces flags.json): plan
       `docs/superpowers/plans/2026-12-01-highlight-rules.md` (12 tasks; wave A = Tasks 1–4 can
       start before Piece 3; 6–10 need Piece 3's condition engine/editor). Hold points: Task 5
       (table/export look) needs your OK; Task 10 editor merges only after UCSF switches to rules.
       **(you)** Open questions: (1) a `flags.json` label with no catalog option → import an ACC
       export or drop it? (2) ship the new highlight look early or with the editor? (3) one day of
-      shadow checks enough (Piece 3 uses 3)? (4) switch other projects to rules? (5) Piece 3 or 4
-      adds the `highlight` target to `/conditions/try`?
+      shadow checks enough (Piece 3 uses 3)? (4) switch other projects to rules? (5) answered by Piece 3's
+      plan: Piece 3 builds the `highlight` Try-it hook. Piece 4 takes migration 10.
 
 ## Goal 3 — Submittals (after goals 1 and 2)
 - [ ] Not started
