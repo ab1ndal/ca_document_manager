@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 from backend import flags as flag_rules
 from backend import inc3_log
+from backend.attachments import file_refs
 from backend.activity import received_fallback
 from backend.classify import classify, collect_evidence, evidence_signature, parse_view_increment
 from backend.errors import Conflict, NotFound
@@ -291,6 +292,9 @@ class ViewService:
             # None = no file names stored (folder not read by a sync yet, or no attachments;
             # the frontend tells them apart with `attachmentsCount`)
             "attachmentNames": list(names) if names else None,
+            # the same names with the opaque ref the per-file download takes
+            "attachments": ([{"name": n, "ref": r} for n, r in zip(names, file_refs(names))]
+                            if names else None),
             "hasDetail": rfi.has_detail,
         }
 

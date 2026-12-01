@@ -25,19 +25,17 @@ checkout, 5 s statement timeout) and maps to 503 `{"error": "db_unavailable"}`.
 from __future__ import annotations
 
 import html
-import io
 import logging
 import math
 import os
 import re
 import threading
 import time
-import zipfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
 import psycopg
@@ -45,10 +43,16 @@ import psycopg_pool
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import (
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from pydantic import BaseModel
 
-from backend import db
+from backend import attachments, db
 from backend.access import ACTIONS, Access, allowed, permissions, resolve_access
 from backend.acc.client import authorize_url, safe_filename
 from backend.auth import TokenValidator, User, current_user
@@ -57,6 +61,7 @@ from backend.errors import (
     AccError,
     AuthRequired,
     Conflict,
+    DownloadTooLarge,
     Forbidden,
     NotFound,
     ServiceUnavailable,
@@ -619,6 +624,10 @@ class ZipBody(BaseModel):
     customIdentifier: str = ""
 
 
+class FileBody(BaseModel):
+    ref: str
+
+
 class SyncBody(BaseModel):
     mode: Literal["incremental", "full"] = "incremental"
 
@@ -808,6 +817,8 @@ def _add_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(AccAuthExpired, handler(409, lambda e: {"error": "acc_disconnected"}))
     app.add_exception_handler(AccError, handler(502, lambda e: {"error": "acc_error",
                                                                 "status": e.status}))
+    app.add_exception_handler(DownloadTooLarge, handler(413, lambda e: {
+        "error": "too_large", "maxFiles": e.max_files, "maxMb": e.max_bytes // (1024 * 1024)}))
     app.add_exception_handler(IntegrationRequired,
                               handler(409, lambda e: {"error": "integration_required"}))
     app.add_exception_handler(Conflict, handler(409, lambda e: {"error": "conflict",
@@ -820,6 +831,32 @@ def _add_exception_handlers(app: FastAPI) -> None:
 
     for exc_type in _DB_ERRORS:
         app.add_exception_handler(exc_type, db_down)
+
+
+def _rfi_folder(store, pid: str, rfi_id: str) -> tuple[dict, str]:
+    """(RFI data, attachment folder urn) of a stored, non-deleted RFI of `pid` whose folder is
+    on the project's download allow-list; anything else -> NotFound (no cross-project reach)."""
+    rfi = store.get_rfi(pid, rfi_id) if rfi_id else None
+    if rfi is None or rfi.deleted_at is not None:
+        raise NotFound()
+    urn = str(rfi.data.get("virtualFolderUrn") or "").strip()
+    if not urn or urn not in store.rfi_folder_urns(pid):
+        raise NotFound()
+    return rfi.data, urn
+
+
+def _zip_response(client, urn: str, folder: str) -> StreamingResponse:
+    out, size = attachments.build_zip(client, client.folder_files(urn), folder)
+    return StreamingResponse(attachments.iter_file(out), media_type="application/zip", headers={
+        "Content-Disposition": f'attachment; filename="{folder}.zip"',
+        "Content-Length": str(size)})
+
+
+def _content_disposition(name: str) -> str:
+    """attachment; an ASCII fallback name plus the UTF-8 name (RFC 6266 / 5987)."""
+    safe = attachments.unique_names([name])[0]
+    ascii_name = safe.encode("ascii", "replace").decode("ascii").replace("?", "_")
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(safe, safe='')}"
 
 
 # ====================================================================== project access
@@ -1316,17 +1353,49 @@ def _add_routes(app: FastAPI) -> None:
     @app.post("/api/projects/{pid}/download-zip")
     def download_zip(request: Request, body: ZipBody,
                      ctx: ProjectCtx = Depends(project_access("export"))):
+        """Every file of an RFI attachment folder as `<RFI number>/<file name>` (see
+        backend.attachments for limits, de-duplication and partial failure)."""
         urn = body.storageUrn.strip()
         if not urn:
             return _bad_request("storageUrn required")
         # only the attachment folder of an RFI stored in this project
         if urn not in request.app.state.store.rfi_folder_urns(ctx.pid):
             raise NotFound()
-        content, filename = ctx.runtime.client.download_first_file(urn)
         ident = body.customIdentifier.strip()
-        folder = safe_filename(ident) if ident else "rfi"
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(f"{folder}/{safe_filename(filename)}", content)
-        return Response(buf.getvalue(), media_type="application/zip", headers={
-            "Content-Disposition": f'attachment; filename="{folder}.zip"'})
+        return _zip_response(ctx.runtime.client, urn, safe_filename(ident) if ident else "rfi")
+
+    @app.get("/api/projects/{pid}/rfis/{rfi_id}/attachments")
+    def rfi_attachments(request: Request, rfi_id: str,
+                        ctx: ProjectCtx = Depends(project_access("export"))):
+        """The RFI's files read from ACC now (user-triggered, for when a sync has not stored the
+        names yet): name, opaque ref, size, modified time. The names are written through."""
+        store = request.app.state.store
+        _, urn = _rfi_folder(store, ctx.pid, rfi_id)
+        files = ctx.runtime.client.folder_files(urn)
+        try:
+            store.set_attachment_names(ctx.pid, {rfi_id: [f["name"] for f in files if f["name"]]})
+        except _DB_ERRORS as e:
+            logger.warning("attachments: names not stored: %s", e)
+        return {"files": attachments.listing(files)}
+
+    @app.post("/api/projects/{pid}/rfis/{rfi_id}/attachments/zip")
+    def rfi_attachments_zip(request: Request, rfi_id: str,
+                            ctx: ProjectCtx = Depends(project_access("export"))):
+        """Every file of the RFI's attachment folder (same zip as /download-zip)."""
+        data, urn = _rfi_folder(request.app.state.store, ctx.pid, rfi_id)
+        ident = str(data.get("customIdentifier") or "").strip()
+        return _zip_response(ctx.runtime.client, urn, safe_filename(ident) if ident else "rfi")
+
+    @app.post("/api/projects/{pid}/rfis/{rfi_id}/attachments/file")
+    def rfi_attachment_file(request: Request, rfi_id: str, body: FileBody,
+                            ctx: ProjectCtx = Depends(project_access("export"))):
+        """One file by its opaque ref, resolved against a fresh listing of this RFI's own
+        (allow-listed) folder; a ref that matches nothing there -> 404."""
+        _, urn = _rfi_folder(request.app.state.store, ctx.pid, rfi_id)
+        client = ctx.runtime.client
+        file = attachments.find_file(client.folder_files(urn), body.ref.strip())
+        if file is None:
+            raise NotFound()
+        content = attachments.download_one(client, file)
+        return Response(content, media_type="application/octet-stream",
+                        headers={"Content-Disposition": _content_disposition(file["name"])})

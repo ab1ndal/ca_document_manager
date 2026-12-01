@@ -561,6 +561,8 @@ def test_rfi_detail_full_record(memory_store):
     assert len(labels) == 3  # unnamed and empty attributes are hidden
     assert d["receivedByNyaAt"] == fx.BASE_TIME.isoformat()
     assert d["attachmentNames"] == ["A-101.pdf", "S-201.pdf"]
+    assert [a["name"] for a in d["attachments"]] == ["A-101.pdf", "S-201.pdf"]
+    assert len({a["ref"] for a in d["attachments"]}) == 2
     assert d["hasDetail"] is True
     assert "secret" not in str(d) and UNNAMED_ATTR not in str(d)
 
@@ -580,6 +582,7 @@ def test_rfi_detail_unknown_type_and_no_derived(memory_store):
     d = ViewService(store, P).rfi_detail(rfi["id"])
     assert d["typeName"] is None  # never the id
     assert d["attachmentNames"] is None  # folder not read yet
+    assert d["attachments"] is None
     from backend.rfi_columns import parse_ts
     assert d["receivedByNyaAt"] == parse_ts(rfi["createdAt"]).isoformat()  # same fallback as views
 

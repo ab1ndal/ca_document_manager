@@ -354,7 +354,8 @@ def test_platform_project_not_set():
     for call in (client.identify, client.rfi_types, client.location_nodes,
                  lambda: client.search_rfis({}), lambda: client.rfi_detail("r1"),
                  lambda: client.folder_contents("urn:x"),
-                 lambda: client.download_first_file("urn:x"),
+                 lambda: client.folder_files("urn:x"),
+                 lambda: client.download_version("urn:v"),
                  lambda: client.rfi_activities("r1")):
         with pytest.raises(AccError) as ei:
             call()
@@ -458,12 +459,10 @@ def test_download_quotes_and_no_bearer_on_s3():
         return orig(method, url, **kw)
 
     http.request = spy
-    data, name = make_client(http).download_first_file(FOLDER)
+    data = make_client(http).download_version(VERSION)
     assert data == b"PDFBYTES"
-    assert name == "a_b_c_.pdf"
-    contents, version, signed, s3 = http.calls
-    assert contents["url"].endswith(
-        f"data/v1/projects/b.{PID}/folders/urn%3Aadsk.wipprod%3Afs.folder%3Aco.ABC/contents")  # DM needs b.
+    version, signed, s3 = http.calls
+    assert f"/data/v1/projects/b.{PID}/versions/" in version["url"]  # DM needs b.
     assert "/versions/urn%3Aadsk.wipprod%3Afs.file%3Avf.XYZ%3Fversion%3D1" in version["url"]
     assert signed["url"].endswith(
         "oss/v2/buckets/wip.dm.prod/objects/abc%20def.pdf/signeds3download")
@@ -475,10 +474,46 @@ def test_download_quotes_and_no_bearer_on_s3():
     assert seen == [8]  # S3 GET does not take a permit
 
 
+def test_download_bad_storage_urn_502():
+    http = FakeHttp().route("GET", "/versions/", lambda *_: (200, {"data": {"relationships": {
+        "storage": {"data": {"id": "urn:other:thing"}}}}}))
+    with pytest.raises(AccError) as ei:
+        make_client(http).download_version(VERSION)
+    assert ei.value.status == 502
+
+
+def test_folder_files_all_pages_sizes_and_skips_folders():
+    def item(i, name, version, kind="items", **attrs):
+        out = {"type": kind, "id": f"urn:item:{i}", "attributes": {"displayName": name, **attrs}}
+        if version:
+            out["relationships"] = {"tip": {"data": {"id": version}}}
+        return out
+
+    pages = {
+        0: {"data": [item(1, " A.pdf ", "v1", lastModifiedTime="2026-11-30T10:00:00.000Z"),
+                     item(2, "Sub", None, kind="folders"),
+                     item(3, "no tip.pdf", None)],
+            "included": [{"type": "versions", "id": "v1", "attributes": {"storageSize": 1234}}],
+            "links": {"next": {"href": "https://x/contents?page%5Bnumber%5D=1"}}},
+        1: {"data": [item(4, "B.pdf", "v2")], "included": [], "links": {}},
+    }
+
+    def handler(method, url, headers, params, json, data):
+        return 200, pages[int((params or {}).get("page[number]", 0))]
+
+    http = FakeHttp().route("GET", "/contents", handler)
+    files = make_client(http).folder_files(FOLDER)
+    assert files == [
+        {"name": "A.pdf", "versionId": "v1", "size": 1234, "modifiedAt": "2026-11-30T10:00:00.000Z"},
+        {"name": "B.pdf", "versionId": "v2", "size": None, "modifiedAt": None},
+    ]
+    assert len(http.calls) == 2
+
+
 def test_download_missing_url_502():
     http = download_http({"nourl": True})
     with pytest.raises(AccError) as ei:
-        make_client(http).download_first_file(FOLDER)
+        make_client(http).download_version(VERSION)
     assert ei.value.status == 502
     assert not any("s3.example" in c["url"] for c in http.calls)
 
@@ -497,7 +532,7 @@ def test_s3_failure_does_not_leak_signed_url(caplog):
     # first-match routing: put the failing S3 route ahead of the default one
     http._routes.insert(0, http._routes.pop())
     with caplog.at_level("DEBUG"), pytest.raises(AccError) as ei:
-        make_client(http).download_first_file(FOLDER)
+        make_client(http).download_version(VERSION)
     assert "SECRET" not in str(ei.value) and "SECRET" not in (ei.value.body or "")
     assert "SECRET" not in caplog.text
 
