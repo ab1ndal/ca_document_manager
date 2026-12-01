@@ -1,0 +1,127 @@
+# v2 frontend -> Azure Static Web App (Free). See docs/deploy/azure.md.
+# Auth to Azure is OIDC only; the SWA deployment token is read at run time after login and
+# masked, so no long-lived deployment secret is stored in GitHub.
+name: v2 frontend
+
+on:
+  push:
+    branches: [v2]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/v2-frontend.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v2-frontend-deploy
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: "22"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+      VITE_ENTRA_TENANT_ID: ${{ vars.VITE_ENTRA_TENANT_ID }}
+      VITE_ENTRA_CLIENT_ID: ${{ vars.VITE_ENTRA_CLIENT_ID }}
+      VITE_ENTRA_API_SCOPE: ${{ vars.VITE_ENTRA_API_SCOPE }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Check build variables
+        run: |
+          missing=""
+          for v in VITE_API_BASE_URL VITE_ENTRA_TENANT_ID VITE_ENTRA_CLIENT_ID VITE_ENTRA_API_SCOPE; do
+            [ -n "${!v}" ] || missing="$missing $v"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository variables:$missing"
+            exit 1
+          fi
+          case "$VITE_API_BASE_URL" in
+            https://*) ;;
+            *) echo "::error::VITE_API_BASE_URL must be an https:// URL"; exit 1 ;;
+          esac
+
+      - run: npm ci --no-audit --no-fund
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+
+      # The CSP in staticwebapp.config.json names the API origin, known only at deploy time.
+      - name: Put the API origin into the CSP
+        run: |
+          api_origin=$(node -e 'console.log(new URL(process.env.VITE_API_BASE_URL).origin)')
+          cfg=dist/staticwebapp.config.json
+          sed -i "s#__API_ORIGIN__#${api_origin}#g" "$cfg"
+          if grep -q "__API_ORIGIN__" "$cfg"; then
+            echo "::error::API origin placeholder left in $cfg"; exit 1
+          fi
+          node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$cfg"
+          grep -o "connect-src[^;]*" "$cfg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          retention-days: 7
+          if-no-files-found: error
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: dist
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Get the Static Web App deployment token
+        env:
+          SWA_NAME: ${{ vars.AZURE_STATIC_WEB_APP_NAME }}
+          SWA_RG: ${{ vars.AZURE_STATIC_WEB_APP_RESOURCE_GROUP }}
+        run: |
+          token=$(az staticwebapp secrets list --name "$SWA_NAME" --resource-group "$SWA_RG" \
+                    --query "properties.apiKey" -o tsv)
+          if [ -z "$token" ]; then
+            echo "::error::Could not read the deployment token for $SWA_NAME"; exit 1
+          fi
+          echo "::add-mask::$token"
+          echo "SWA_DEPLOYMENT_TOKEN=$token" >> "$GITHUB_ENV"
+
+      - name: Deploy to Static Web App
+        uses: Azure/static-web-apps-deploy@v1
+        with:
+          azure_static_web_apps_api_token: ${{ env.SWA_DEPLOYMENT_TOKEN }}
+          action: upload
+          app_location: dist
+          output_location: ""
+          skip_app_build: true
+          skip_api_build: true

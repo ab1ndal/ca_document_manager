@@ -1,0 +1,115 @@
+# v2 API -> Azure App Service (Linux, Python 3.12). See docs/deploy/azure.md.
+# Auth to Azure is OIDC only (no stored credentials); the app is built on App Service by Oryx
+# (app setting SCM_DO_BUILD_DURING_DEPLOYMENT=true) from the requirements.txt exported here.
+name: v2 API
+
+on:
+  push:
+    branches: [v2]
+    paths:
+      - "backend/**"
+      - "pyproject.toml"
+      - "poetry.lock"
+      - ".github/workflows/v2-api.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One API deploy at a time; a newer push waits rather than cancelling a deploy mid-flight.
+concurrency:
+  group: v2-api-deploy
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.12"
+  POETRY_VERSION: "2.1.4"
+  POETRY_EXPORT_VERSION: "1.9.0"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Poetry
+        run: |
+          pipx install "poetry==${POETRY_VERSION}"
+          pipx inject poetry "poetry-plugin-export==${POETRY_EXPORT_VERSION}"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: poetry
+
+      - name: Install dependencies
+        run: |
+          poetry env use "$(which python)"
+          poetry check --lock
+          poetry install --no-interaction
+
+      # In-memory fakes only: PG_TEST_DB / RUN_LIVE are deliberately never set here.
+      - name: Test
+        run: poetry run pytest -q
+
+      - name: Export requirements.txt
+        run: poetry export --only main -f requirements.txt -o requirements.txt
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          zip -r -q dist/api.zip backend requirements.txt \
+            -x "*/__pycache__/*" "*.pyc" "*.pyo"
+          unzip -l dist/api.zip | tail -n 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: api-package
+          path: dist/api.zip
+          retention-days: 7
+          if-no-files-found: error
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: production
+      url: https://${{ vars.AZURE_WEBAPP_NAME }}.azurewebsites.net/api/health
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: api-package
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy to App Service
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ vars.AZURE_WEBAPP_NAME }}
+          package: api.zip
+
+      - name: Wait for /api/health
+        env:
+          HEALTH_URL: https://${{ vars.AZURE_WEBAPP_NAME }}.azurewebsites.net/api/health
+        run: |
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /tmp/health.json -w '%{http_code}' --max-time 20 "$HEALTH_URL" || true)
+            if [ "$code" = "200" ]; then
+              echo "healthy:"; cat /tmp/health.json; echo
+              exit 0
+            fi
+            echo "attempt $i: HTTP $code; retrying in 20s"
+            sleep 20
+          done
+          echo "::error::API did not report healthy at $HEALTH_URL"
+          exit 1
