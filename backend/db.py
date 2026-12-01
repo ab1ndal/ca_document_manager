@@ -46,6 +46,12 @@ def _reset(conn) -> None:
     conn.commit()
 
 
+def sync_pool_size(max_concurrent: int) -> int:
+    """Sync pool size: each running sync holds 2 connections (its session advisory lock and
+    its work), plus one spare."""
+    return 2 * max_concurrent + 1
+
+
 def make_pool(settings, max_size: int = 5, min_size: int = 1) -> ConnectionPool:
     conninfo = make_conninfo(
         host=settings.pg_host,

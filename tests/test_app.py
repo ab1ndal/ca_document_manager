@@ -23,6 +23,7 @@ from backend import app as app_mod
 from backend.app import RefreshCoordinator, Scheduler, create_app
 from backend.auth import User
 from backend.errors import AccAuthExpired, AccError, AuthRequired, ServiceUnavailable
+from backend.projects import ProjectRuntime
 from backend.settings import Settings
 from backend.sync import run_sync
 from tests import fixtures as fx
@@ -561,6 +562,34 @@ def test_lifespan_starts_when_migrate_fails(monkeypatch, clock):
         DownStore.down = True
 
 
+def test_lifespan_uses_separate_sync_pool(monkeypatch, clock):
+    pools: list[tuple[FakePool, dict]] = []
+    stores: list = []
+
+    def make_pool(settings, **kw):
+        p = FakePool()
+        pools.append((p, kw))
+        return p
+
+    def make_store(p, now=None, **kw):
+        stores.append((p, kw))
+        return InMemoryStore(now=clock)
+
+    monkeypatch.setattr(app_mod.db, "make_pool", make_pool)
+    monkeypatch.setattr(app_mod.db, "migrate", lambda p: None)
+    monkeypatch.setattr(app_mod, "PostgresStore", make_store)
+    app = create_app(settings=SETTINGS, validator=FakeValidator(), sync_every=0)
+    with TestClient(app):
+        assert len(pools) == 2 and all(p.opened for p, _ in pools)
+        (req_pool, req_kw), (sync_pool, sync_kw) = pools
+        assert "max_size" not in req_kw  # requests keep the existing pool (default size)
+        assert sync_kw["max_size"] == 2 * app_mod.MAX_CONCURRENT_SYNCS + 1 == 5
+        by_pool = {id(p): kw for p, kw in stores}
+        assert by_pool[id(req_pool)] == {"checkout_timeout": 3.0, "statement_timeout_ms": 5000}
+        assert by_pool[id(sync_pool)] == {}  # the sync store is on the sync pool
+    assert req_pool.closed and sync_pool.closed
+
+
 class FlakyStore(InMemoryStore):
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
@@ -792,29 +821,47 @@ def test_scheduler_disabled_with_zero(clock, monkeypatch):
     assert env.acc.calls == []  # first tick only after one interval
 
 
+def _interim_scheduler(env, clock, **kw):
+    rt = ProjectRuntime({"id": P}, env.acc, env.app.state.views, env.coord)
+    return Scheduler(lambda: [rt], env.store, every=600, full_every=86400, now=clock, **kw)
+
+
+def _tick_and_join(sch, coord) -> dict | None:
+    """One tick; waits for the job it started and returns its result (None if none started)."""
+    out = sch.tick()
+    if out.get(P) != "started":
+        return None
+    coord.last_job.done.wait(5)
+    return coord.last_job.result
+
+
 def test_scheduler_runs_on_interval(env, clock):
     full_sync(env, clock)
     waits: list[float] = []
 
     def wait(timeout):
+        job = env.coord.last_job
+        if job is not None:
+            job.done.wait(5)  # ticks are non-blocking; let the job finish before time moves
         waits.append(timeout)
         clock.advance(seconds=timeout)
         return len(waits) > 3  # stop after 3 ticks
 
-    sch = Scheduler(env.coord, env.store, P, every=600, full_every=86400, now=clock, wait=wait)
+    sch = _interim_scheduler(env, clock, wait=wait)
     sch.run()
+    env.coord.last_job.done.wait(5)
     assert waits == [600, 600, 600, 600]
     assert len(window_passes(env.acc)) == 3  # one incremental per tick, no users needed
     assert env.store.get_sync_state(P, "incremental")["last_started_at"] == clock() - timedelta(
         seconds=600)
 
-    # a sync already running (lock held elsewhere) -> the tick is skipped
+    # a sync already running (lock held elsewhere) -> reported as running, nothing started
     env.acc.calls.clear()
     with env.store.try_sync_lock(P):
-        assert sch.tick() is None
+        assert sch.tick() == {P: "running"}
     assert env.acc.calls == []
 
-    # a failing tick never kills the loop
+    # a failing sync never kills the loop
     env.acc.fail_with = RuntimeError("boom")
     waits.clear()
     sch.run()
@@ -824,39 +871,147 @@ def test_scheduler_runs_on_interval(env, clock):
 def test_scheduler_full_only_in_offhours_window(env, clock):
     """Daily full sync waits for 01:00-05:00 PT so on-open refreshes are not blocked during
     the working day (user goal: speed + latest data when viewed)."""
-    sch = Scheduler(env.coord, env.store, P, every=600, full_every=86400, now=clock,
-                    wait=lambda t: True)
-    assert sch.tick()["mode"] == "full"  # first ever: runs immediately (04:00 PT)
+    sch = _interim_scheduler(env, clock, wait=lambda t: True)
+    assert _tick_and_join(sch, env.coord)["mode"] == "full"  # first ever: immediately (04:00 PT)
     clock.advance(hours=30)  # 10:00 PT next day, 30 h old
-    assert sch.tick()["mode"] == "incremental"
+    assert _tick_and_join(sch, env.coord)["mode"] == "incremental"
 
 
 def test_scheduler_full_overdue_runs_outside_window(env, clock):
-    sch = Scheduler(env.coord, env.store, P, every=600, full_every=86400, now=clock,
-                    wait=lambda t: True)
-    sch.tick()  # first full at 04:00 PT
+    sch = _interim_scheduler(env, clock, wait=lambda t: True)
+    _tick_and_join(sch, env.coord)  # first full at 04:00 PT
     clock.advance(hours=49)  # 05:00 PT, > 2x interval overdue (window missed, e.g. host asleep)
-    assert sch.tick()["mode"] == "full"
+    assert _tick_and_join(sch, env.coord)["mode"] == "full"
 
 
 def test_scheduler_full_when_older_than_interval(env, clock):
-    sch = Scheduler(env.coord, env.store, P, every=600, full_every=86400, now=clock,
-                    wait=lambda t: True)
-    res = sch.tick()  # never had a full sync -> full
+    sch = _interim_scheduler(env, clock, wait=lambda t: True)
+    res = _tick_and_join(sch, env.coord)  # never had a full sync -> full
     assert res["mode"] == "full" and res["status"] == "ok"
 
     clock.advance(hours=1)
-    assert sch.tick()["mode"] == "incremental"
+    assert _tick_and_join(sch, env.coord)["mode"] == "incremental"
 
     clock.advance(hours=24)  # 25 h old, but 05:00 PT is outside the 01-05 PT window
-    assert sch.tick()["mode"] == "incremental"
+    assert _tick_and_join(sch, env.coord)["mode"] == "incremental"
 
     clock.advance(hours=20)  # 01:00 PT next night, inside the window
-    res = sch.tick()
+    res = _tick_and_join(sch, env.coord)
     assert res["mode"] == "full"
     assert env.store.get_sync_state(P, "full")["last_success_at"] == clock()
     clock.advance(minutes=10)
-    assert sch.tick()["mode"] == "incremental"
+    assert _tick_and_join(sch, env.coord)["mode"] == "incremental"
+
+
+# ---------------------------------------------------------------- Task 7: multi-project ticks
+
+class FakeSync:
+    """Coordinator stand-in: `start` never blocks; the test finishes jobs explicitly."""
+
+    def __init__(self):
+        self.running = False
+        self.started: list[str] = []
+        self.job = None
+        self.start_error: Exception | None = None
+
+    def is_running(self) -> bool:
+        return self.running
+
+    def start(self, mode: str):
+        if self.start_error is not None:
+            raise self.start_error
+        self.started.append(mode)
+        self.running = True
+        self.job = app_mod.SyncJob(mode)
+        return self.job
+
+    def finish(self, status: str = "ok") -> None:
+        if self.running:
+            self.job.result = {"status": status, "mode": self.job.mode, "changed": 0,
+                               "error": "boom" if status == "error" else None}
+            self.running = False
+            self.job.done.set()
+
+
+def _runtimes(*pids):
+    return {pid: ProjectRuntime({"id": pid}, None, None, FakeSync()) for pid in pids}
+
+
+def _multi(clock, rts, **kw):
+    store = InMemoryStore(now=clock)
+    return Scheduler(lambda: list(rts.values()), store, every=600, full_every=86400, now=clock,
+                     **kw), store
+
+
+def test_tick_starts_each_syncable_project(clock):
+    rts = _runtimes("A", "B")
+    sch, _ = _multi(clock, rts)
+    assert sch.tick() == {"A": "started", "B": "started"}
+    assert rts["A"].sync.started == ["full"] and rts["B"].sync.started == ["full"]
+    assert sch.tick() == {"A": "running", "B": "running"}  # not started twice
+    assert rts["A"].sync.started == ["full"]
+
+
+def test_slow_project_does_not_delay_others(clock):
+    rts = _runtimes("A", "B")
+    sch, _ = _multi(clock, rts)
+    sch.tick()
+    rts["B"].sync.finish("ok")  # A's job is still running (slow)
+    t0 = time.monotonic()
+    assert sch.tick() == {"A": "running", "B": "started"}
+    assert time.monotonic() - t0 < 1.0  # the tick never waits for a job
+    assert len(rts["B"].sync.started) == 2 and len(rts["A"].sync.started) == 1
+
+
+def test_failure_backs_off_per_project(clock):
+    rts = _runtimes("A", "B")
+    sch, _ = _multi(clock, rts)
+    seq_a: list[str] = []
+    for _ in range(36):
+        out = sch.tick()
+        seq_a.append(out["A"])
+        assert out["B"] == "started"  # B is never held back by A's failures
+        rts["A"].sync.finish("error")
+        rts["B"].sync.finish("ok")
+    s, b = "started", "backoff"
+    expected = ([s] + [b] * 1 + [s] + [b] * 2 + [s] + [b] * 4 + [s] + [b] * 8
+                + [s] + [b] * 8 + [s])  # 1, 2, 4, 8, capped at 8
+    assert seq_a[:len(expected)] == expected
+
+    # a start that raises counts as a failure; a success resets the count
+    sch2, _ = _multi(clock, rts)
+    rts["A"].sync.start_error = RuntimeError("cannot start")
+    assert sch2.tick()["A"] == "error"  # 1 failure
+    assert sch2.tick()["A"] == "backoff"
+    rts["A"].sync.start_error = None
+    assert sch2.tick()["A"] == "started"
+    rts["A"].sync.finish("ok")
+    assert sch2.tick()["A"] == "started"  # no back-off after a success
+    rts["A"].sync.finish("error")
+    assert sch2.tick()["A"] == "backoff"  # 1 failure again (count was reset)
+    assert sch2.tick()["A"] == "started"
+
+
+def test_cap_limits_concurrent_starts(clock):
+    rts = _runtimes("A", "B", "C")
+    sch, _ = _multi(clock, rts, max_concurrent=2)
+    rts["A"].sync.running = True  # e.g. a user refresh is running for A
+    assert sch.tick() == {"A": "running", "B": "started", "C": "capped"}
+    rts["A"].sync.running = False
+    rts["B"].sync.finish("ok")
+    out = sch.tick()
+    assert out["C"] == "started"  # the capped project goes first next time (no starvation)
+    assert list(out.values()).count("started") == 2 and "capped" in out.values()
+
+
+def test_full_due_is_per_project(clock):
+    rts = _runtimes("A", "B")
+    sch, store = _multi(clock, rts)
+    store.start_sync("A", "full")
+    store.finish_sync("A", "full", "ok", {}, [], None, None)
+    assert sch.full_due("A") is False and sch.full_due("B") is True
+    sch.tick()
+    assert rts["A"].sync.started == ["incremental"] and rts["B"].sync.started == ["full"]
 
 
 def test_access_log_redacts_oauth_query_values():

@@ -1,13 +1,15 @@
 """FastAPI (ASGI) application: Entra-authenticated API over the Postgres store.
 
 Views read Postgres only. ACC is touched by: the OAuth connect flow, the zip download, and the
-sync job, which runs (one at a time, under the advisory sync lock) from
+sync job, which runs (one at a time per project, under its advisory sync lock, on a separate
+sync pool) from
 
 - `POST /api/views/refresh` - an incremental delta fired by the UI after showing DB data
   ("show, then refresh"), capped at 12 s wall time, never raises;
-- the in-process `Scheduler` - an incremental every `SYNC_EVERY_SECONDS` (default 600, 0
-  disables) and a full sync (01-05 PT only) when the last full success is older than `FULL_SYNC_EVERY_SECONDS`
-  (default 86400);
+- the in-process `Scheduler` - per syncable project, without waiting (at most
+  `MAX_CONCURRENT_SYNCS` at once, failing projects back off), an incremental every
+  `SYNC_EVERY_SECONDS` (default 600, 0 disables) and a full sync (01-05 PT only) when the last
+  full success is older than `FULL_SYNC_EVERY_SECONDS` (default 86400);
 - `POST /api/sync` and an ACC (re)connect to a different account (full sync).
 
 Routes are plain `def` (run in the threadpool). Request-path DB access fails fast (3 s pool
@@ -340,31 +342,59 @@ class RedactOAuthQuery(logging.Filter):
         return True
 
 
-class Scheduler:
-    """Fixed-interval sync thread: every `every` seconds run an incremental, or a full sync
-    when the last full success is missing, or older than `full_every` and the Pacific hour is in
-    `full_hours`, or older than 2x `full_every`. Skips a tick while a
-    sync is running anywhere (lock). Errors are logged; the loop never exits on its own."""
+MAX_CONCURRENT_SYNCS = 2
+BACKOFF_MAX_TICKS = 8
 
-    def __init__(self, coordinator: RefreshCoordinator, store, project_id: str, *,
+
+class _ProjectSchedule:
+    """Scheduler bookkeeping for one project."""
+
+    def __init__(self):
+        self.job: SyncJob | None = None  # the last job this scheduler started, until harvested
+        self.failures = 0  # consecutive failed scheduled syncs
+        self.skip = 0  # ticks still to sit out (back-off)
+        self.last_start = -1  # tick number of the last start (fair ordering under the cap)
+
+
+class Scheduler:
+    """Fixed-interval, non-blocking sync scheduler over projects. Every `every` seconds each
+    project returned by `projects()` gets an incremental, or a full sync when its last full
+    success is missing, or older than `full_every` and the Pacific hour is in `full_hours`, or
+    older than 2x `full_every`. Syncs are started with `runtime.sync.start(mode)` and never
+    waited for, so one slow or failing project never delays another's start.
+
+    Per tick and project: `"running"` (its coordinator already has a job - scheduled or a user
+    refresh - or another process holds its sync lock), `"backoff"`, `"capped"` (already
+    `max_concurrent` projects running), `"started"`, or `"error"` (could not start).
+
+    Back-off: the consecutive-failure count comes from the result of the last job this
+    scheduler started for the project (status `"error"`, or a start that raised, is a
+    failure; `"ok"`/`"warning"` resets it; `"skipped"` leaves it unchanged). After 1, 2, 3, 4+
+    consecutive failures the project sits out 1, 2, 4, 8 ticks (capped at 8). Errors are logged;
+    the loop never exits on its own."""
+
+    def __init__(self, projects: Callable[[], list], store, *,
                  every: int, full_every: int, now: Callable[[], datetime] | None = None,
                  full_hours: tuple[int, int] = DEFAULT_FULL_SYNC_HOURS,
                  wait: Callable[[float], bool] | None = None,
-                 on_tick: Callable[[], None] | None = None):
-        self.coord = coordinator
+                 on_tick: Callable[[], None] | None = None,
+                 max_concurrent: int = MAX_CONCURRENT_SYNCS):
+        self.projects = projects
         self.store = store
-        self.pid = project_id
         self.every = every
         self.full_every = full_every
         self.full_hours = full_hours
+        self.max_concurrent = max(1, int(max_concurrent))
         self.now = now or _utcnow
         self._stop = threading.Event()
         self._wait = wait or self._stop.wait
         self._on_tick = on_tick
+        self._state: dict[str, _ProjectSchedule] = {}
+        self._ticks = 0
         self.thread: threading.Thread | None = None
 
-    def full_due(self) -> bool:
-        st = self.store.get_sync_state(self.pid, "full") or {}
+    def full_due(self, project_id: str) -> bool:
+        st = self.store.get_sync_state(project_id, "full") or {}
         last = st.get("last_success_at")
         if last is None:
             return True
@@ -375,21 +405,80 @@ class Scheduler:
         return (age >= timedelta(seconds=self.full_every)
                 and start <= self.now().astimezone(FULL_SYNC_TZ).hour < end)
 
-    def tick(self) -> dict | None:
+    def _failed(self, ps: _ProjectSchedule) -> None:
+        ps.failures += 1
+        ps.skip = min(2 ** (ps.failures - 1), BACKOFF_MAX_TICKS)
+
+    def _harvest(self, pid: str, ps: _ProjectSchedule) -> None:
+        """Fold the result of a finished scheduled job into the failure count."""
+        job = ps.job
+        if job is None or not job.done.is_set():
+            return
+        ps.job = None
+        res = job.result or {}
+        status = res.get("status")
+        logger.info("scheduled %s sync for %s: %s, changed=%s", res.get("mode"), pid, status,
+                    res.get("changed"))
+        if status == "error":
+            self._failed(ps)
+        elif status in ("ok", "warning"):
+            ps.failures = ps.skip = 0
+
+    def tick(self) -> dict[str, str]:
+        out: dict[str, str] = {}
         try:
             if self._on_tick is not None:
                 self._on_tick()
-            mode = "full" if self.full_due() else "incremental"
-            result = self.coord.run(mode)
-            if result is None:
-                logger.info("scheduled %s sync skipped: a sync is already running", mode)
-            else:
-                logger.info("scheduled %s sync: %s, changed=%s", result.get("mode"),
-                            result.get("status"), result.get("changed"))
-            return result
+            runtimes = list(self.projects())
         except Exception:  # noqa: BLE001 - never kills the loop
             logger.exception("scheduled sync tick failed")
-            return None
+            return out
+        self._ticks += 1
+        pids = [rt.project["id"] for rt in runtimes]
+        for pid in list(self._state):
+            if pid not in pids:
+                del self._state[pid]  # no longer syncable
+        running = 0
+        for rt in runtimes:
+            try:
+                if rt.sync.is_running():
+                    running += 1
+            except Exception:  # noqa: BLE001
+                logger.exception("project %s: could not read sync state", rt.project.get("id"))
+        # the project that started longest ago goes first, so the cap never starves one
+        order = sorted(runtimes,
+                       key=lambda rt: self._state.get(rt.project["id"],
+                                                      _ProjectSchedule()).last_start)
+        for rt in order:
+            pid = rt.project["id"]
+            ps = self._state.setdefault(pid, _ProjectSchedule())
+            try:
+                self._harvest(pid, ps)
+                if rt.sync.is_running():
+                    out[pid] = "running"
+                    continue
+                if ps.skip > 0:
+                    ps.skip -= 1
+                    out[pid] = "backoff"
+                    continue
+                if running >= self.max_concurrent:
+                    out[pid] = "capped"
+                    continue
+                mode = "full" if self.full_due(pid) else "incremental"
+                job = rt.sync.start(mode)
+                if job is None:  # another process holds the project's sync lock
+                    logger.info("scheduled %s sync for %s skipped: already running", mode, pid)
+                    out[pid] = "running"
+                    continue
+                ps.job, ps.last_start = job, self._ticks
+                running += 1
+                out[pid] = "started"
+            except Exception:  # noqa: BLE001 - one project never blocks the others
+                logger.exception("scheduled sync for %s could not start", pid)
+                self._failed(ps)
+                out[pid] = "error"
+        return {rt.project["id"]: out[rt.project["id"]]
+                for rt in runtimes if rt.project["id"] in out}
 
     def run(self) -> None:
         while not self._wait(self.every):
@@ -572,22 +661,34 @@ def create_app(settings: Settings | None = None, store=None, client=None, valida
         access = logging.getLogger("uvicorn.access")
         if not any(isinstance(f, RedactOAuthQuery) for f in access.filters):
             access.addFilter(RedactOAuthQuery())
-        pool = None
+        pool = sync_pool = None
         if app.state.store is None:
             # 3 warm connections: opening one from cold (Entra token + TLS) can exceed the 3 s request
             # checkout timeout during a sync, which would show users a needless 503.
             pool = db.make_pool(settings, min_size=3)
+            # Syncs get their own pool so they never starve requests: each running sync holds 2
+            # connections (its sync lock + work), plus one spare.
+            sync_pool = db.make_pool(settings, max_size=db.sync_pool_size(MAX_CONCURRENT_SYNCS),
+                                     min_size=1)
             pool.open()  # wait=False: an unreachable DB does not block startup here
+            sync_pool.open()
             app.state.db = DbState(pool, sleep=sleep, retry_seconds=migrate_retry_seconds)
             app.state.db.migrate_at_startup()
             request_store = PostgresStore(pool, checkout_timeout=REQUEST_CHECKOUT_TIMEOUT,
                                           statement_timeout_ms=REQUEST_STATEMENT_TIMEOUT_MS)
-            _wire(app, request_store, PostgresStore(pool), client, now)
+            _wire(app, request_store, PostgresStore(sync_pool), client, now)
         scheduler = None
         if every > 0 and settings.project_id is not None:  # interim until Task 8
-            scheduler = Scheduler(app.state.sync, app.state.sync_store, settings.project_id,
+            from backend.projects import ProjectRuntime  # backend.projects imports this module
+
+            # interim until Task 8: the single configured project as one runtime
+            interim = ProjectRuntime({"id": settings.project_id,
+                                      "connector_settings": {"project_id": settings.project_id}},
+                                     app.state.client, app.state.views, app.state.sync)
+            scheduler = Scheduler(lambda: [interim], app.state.sync_store,
                                   every=every, full_every=full_every, now=app.state.sync.now,
-                                  on_tick=app.state.db.ensure)
+                                  on_tick=app.state.db.ensure,
+                                  max_concurrent=MAX_CONCURRENT_SYNCS)
             scheduler.start()
         app.state.scheduler = scheduler
         try:
@@ -595,8 +696,9 @@ def create_app(settings: Settings | None = None, store=None, client=None, valida
         finally:
             if scheduler is not None:
                 scheduler.stop()
-            if pool is not None:
-                pool.close()
+            for p in (sync_pool, pool):
+                if p is not None:
+                    p.close()
 
     app = FastAPI(title="CA Document Manager", version=APP_VERSION, lifespan=lifespan)
     app.state.settings = settings
