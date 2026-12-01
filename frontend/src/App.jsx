@@ -50,7 +50,7 @@ function describeProjectsError(err) {
 
 function CenteredStatus({ children }) {
   return (
-    <div className="flex min-h-screen w-full flex-col items-center justify-center gap-4 bg-gradient-to-br from-white via-slate-50 to-sky-50 px-6 text-center">
+    <div className="flex min-h-screen w-full flex-col items-center justify-center gap-4 bg-nya-ground px-6 text-center">
       {children}
     </div>
   );
@@ -59,7 +59,7 @@ function CenteredStatus({ children }) {
 function Spinner({ label }) {
   return (
     <CenteredStatus>
-      <div className="h-10 w-10 animate-spin rounded-full border-4 border-slate-300 border-t-sky-600 motion-reduce:animate-none" aria-hidden="true" />
+      <div className="h-10 w-10 animate-spin rounded-full border-4 border-nya-rule border-t-nya-ink motion-reduce:animate-none" aria-hidden="true" />
       <p className="text-sm text-slate-600" role="status">{label}</p>
     </CenteredStatus>
   );
