@@ -29,7 +29,11 @@ import {
   SAVE_VIEW_FAILED,
   viewEmptyMessage,
   viewLoadError,
+  rowsRequestUrl,
+  sameRequestMode,
+  columnKeys,
 } from "../views.js";
+import { addColumn, toggleColumn } from "../viewsConfig.js";
 import { ApiError, ForbiddenError, NotFoundError, TimeoutError } from "../api.js";
 
 describe("tryItErrorText", () => {
@@ -536,5 +540,40 @@ describe("viewLoadError", () => {
     expect(viewLoadError(new NotFoundError(null), "INC 3")).toBe("This view is no longer available.");
     expect(viewLoadError(new ApiError(500, null), "")).toBe("Couldn't load this view.");
     expect(viewLoadError(null, "x")).toBe("");
+  });
+});
+
+describe("rowsRequestUrl", () => {
+  it("builds the URL from the mode the load was asked in", () => {
+    expect(rowsRequestUrl({ view: "inc-1", q: "roof", fieldKeys: ["title"], byId: true })).toBe(
+      "/views/inc-1/rows?q=roof&fields=title"
+    );
+    // A by-name load stays by name even if the page has since switched to saved views.
+    expect(rowsRequestUrl({ view: "INC 1", q: "", fieldKeys: [], byId: false })).toBe("/views/INC%201");
+    expect(rowsRequestUrl({ view: "INC 1" })).toBe("/views/INC%201");
+  });
+});
+
+describe("columnKeys", () => {
+  it("reads the columns the Views tab writes: enabled ones, in order", () => {
+    let cols = addColumn([], { key: "title", label: "Title", type: "string" });
+    cols = addColumn(cols, { key: "status", label: "Status", type: "string" });
+    cols = addColumn(cols, { key: "dueDate", label: "Due", type: "date" });
+    cols = toggleColumn(cols, "status");
+    expect(columnKeys(cols)).toEqual(["title", "dueDate"]);
+    expect(columnKeys([{ key: "b", enabled: true, order: 2 }, { key: "a", enabled: true, order: 1 }])).toEqual(["a", "b"]);
+    expect(columnKeys(null)).toEqual([]);
+    expect(columnKeys([null, { enabled: true }])).toEqual([]);
+  });
+});
+
+describe("sameRequestMode", () => {
+  it("is true only when both loads ask by id, or both by name", () => {
+    expect(sameRequestMode({ byId: true }, { byId: true })).toBe(true);
+    expect(sameRequestMode({ byId: false }, {})).toBe(true);
+    // a refresh started for a saved view, the page now shows increments: its reply is ignored
+    expect(sameRequestMode({ view: "inc-1", byId: true }, { view: "INC 1", byId: false })).toBe(false);
+    expect(sameRequestMode(null, { byId: false })).toBe(false);
+    expect(sameRequestMode({ byId: true }, null)).toBe(false);
   });
 });

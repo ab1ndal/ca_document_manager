@@ -31,7 +31,8 @@ import { fillFieldTypes, sourceColumns, sourcePickerFields } from "@/lib/fieldCa
 import { TimeoutError } from "@/lib/api";
 import { INCREMENTS, toIncrement } from "@/lib/increments";
 import { isConditionsMode } from "@/lib/views";
-import ViewsConfig from "@/components/ViewsConfig";
+// Conditions mode only: loaded on demand, so legacy pages never download the condition editor.
+const ViewsConfig = React.lazy(() => import("@/components/ViewsConfig"));
 
 const TIMEOUT_MS = 10000;
 
@@ -531,14 +532,16 @@ function IncrementConfigTab({
 export default function ConfigTab({ viewsListing, onViewsSaved, ...props }) {
   if (isConditionsMode(viewsListing)) {
     return (
-      <ViewsConfig
-        api={props.api}
-        initialListing={viewsListing}
-        fieldSource={props.fieldSource}
-        onReloadFields={props.onReloadFields}
-        onCancel={props.onCancel}
-        onSaved={onViewsSaved}
-      />
+      <React.Suspense fallback={<p className="p-6 text-sm text-slate-500" role="status">Loading views…</p>}>
+        <ViewsConfig
+          api={props.api}
+          initialListing={viewsListing}
+          fieldSource={props.fieldSource}
+          onReloadFields={props.onReloadFields}
+          onCancel={props.onCancel}
+          onSaved={onViewsSaved}
+        />
+      </React.Suspense>
     );
   }
   return <IncrementConfigTab {...props} />;

@@ -1,9 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader, CardContent } from "@/components/ui/card";
 import { AlertTriangle, ChevronLeft, ChevronRight, CloudOff, Eye, RefreshCw, Settings, Wrench } from "lucide-react";
-import FiltersPanel, { FiltersSheet } from "@/components/filters/FiltersPanel";
-import SaveViewDialog from "@/components/SaveViewDialog";
+import FiltersPanel from "@/components/filters/FiltersPanel";
 import RFITable from "@/components/RFITable";
 import ExportButton from "@/components/ExportButton";
 import ConfigTab from "@/components/ConfigTab";
@@ -28,6 +27,7 @@ import { DEFAULT_INCREMENT, toIncrement } from "@/lib/increments";
 import { clientErrors, emptyCondition } from "@/lib/conditions";
 import { describeSetupError } from "@/lib/setup";
 import {
+  columnKeys,
   isConditionsMode,
   normalizeViews,
   pickerGroups,
@@ -46,6 +46,10 @@ import {
   viewSummary,
   withView,
 } from "@/lib/views";
+
+// Conditions mode only: loaded on first Edit / Save as, so legacy pages never download them.
+const FiltersSheet = lazy(() => import("@/components/filters/FiltersSheet"));
+const SaveViewDialog = lazy(() => import("@/components/SaveViewDialog"));
 
 const CONFIG_TIMEOUT_MS = 8000;
 const TOAST_MS = 6000;
@@ -375,7 +379,7 @@ export default function MainPage({
   // Open the rows of `view` with its saved columns; a switch empties the search box.
   const openView = useCallback(
     (view, switching) => {
-      const keys = fieldKeysOf({ fields: Array.isArray(view.columns) ? view.columns : [] });
+      const keys = columnKeys(view.columns);
       loadedKeyRef.current = viewLoadKey(view, keys);
       setViewId(view.id);
       rememberView(projectId, view.id);
@@ -396,7 +400,7 @@ export default function MainPage({
       setViewId(null);
       return;
     }
-    const keys = fieldKeysOf({ fields: Array.isArray(view.columns) ? view.columns : [] });
+    const keys = columnKeys(view.columns);
     if (viewLoadKey(view, keys) !== loadedKeyRef.current) openView(view, view.id !== viewId);
   }, [listing, viewId, projectId, openView]);
   useEffect(() => {
@@ -441,8 +445,11 @@ export default function MainPage({
 
   // The Edit sheet; `before` is the draft to put back on Cancel.
   const [sheet, setSheet] = useState({ open: false, before: null });
+  // The sheet and dialog stay mounted once used (close animations, focus return).
+  const [editorUsed, setEditorUsed] = useState(false);
   const openSheet = () => {
     if (!selectedView) return;
+    setEditorUsed(true);
     if (!schema) loadSchema();
     setSaveErrors(null);
     setSheet({ open: true, before: draft });
@@ -491,6 +498,7 @@ export default function MainPage({
   const { canShared, sharedReason } = saveAsOptions(project, listing);
   const openSaveAs = () => {
     setSheet((s) => ({ ...s, open: false })); // the edit stays as a draft
+    setEditorUsed(true);
     setSaveAsOpen(true);
   };
   // Returns error lines for the dialog, or null when saved (the dialog then closes).
@@ -936,8 +944,8 @@ export default function MainPage({
         onDismissToast={dismissToast}
         focusFallbacks={detailFocusFallbacks}
       />
-      {conditions ? (
-        <>
+      {conditions && editorUsed ? (
+        <Suspense fallback={null}>
           <FiltersSheet
             open={sheet.open}
             onOpenChange={(open) => {
@@ -967,7 +975,7 @@ export default function MainPage({
             sharedReason={sharedReason}
             onSave={saveAs}
           />
-        </>
+        </Suspense>
       ) : null}
       {/* While the sheet is open its own copy shows the messages (the modal hides this one). */}
       {openRfi ? null : <Toaster toasts={toasts} onDismiss={dismissToast} />}

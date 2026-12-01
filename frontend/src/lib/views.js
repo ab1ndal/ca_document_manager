@@ -2,7 +2,7 @@
 // cached listing for first paint, the rows URL and the debounced Try-it runner. The view picker
 // replaces the Increment select only when the project's mode is "conditions".
 
-import { AuthError, ForbiddenError, NotFoundError, TimeoutError, isAbortError, viewPath } from "./api.js";
+import { AuthError, ForbiddenError, NotFoundError, TimeoutError, isAbortError, viewPath, viewUrl } from "./api.js";
 import { conditionLines, emptyCondition, nodeGroup } from "./conditions.js";
 import { isOpaqueId } from "./fieldCatalog.js";
 import { can } from "./projects.js";
@@ -70,6 +70,16 @@ export function viewRowsUrl(id, q, fields) {
   const qs = params.toString();
   return `${viewPath(id)}/rows${qs ? `?${qs}` : ""}`;
 }
+
+/**
+ * The rows URL of a load's args {view, q, fieldKeys, byId}: a saved view's rows by id, else
+ * today's increment by name. The mode travels with the args, never from the caller's state.
+ */
+export const rowsRequestUrl = ({ view, q, fieldKeys, byId }) =>
+  byId ? viewRowsUrl(view, q, fieldKeys) : viewUrl(view, q, fieldKeys);
+
+/** Whether two loads' args ask in the same mode (both by id, or both by name). */
+export const sameRequestMode = (a, b) => !!a && !!b && !!a.byId === !!b.byId;
 
 /**
  * Try it: `run(body, onResult)` posts `body` to /conditions/try `delayMs` after the last call,
@@ -198,6 +208,18 @@ export function rememberView(projectId, id) {
   } catch {
     /* storage blocked: the URL still carries the view */
   }
+}
+
+/**
+ * The field keys a view's rows are asked with: its enabled columns in `order`. Columns are the
+ * increment tab's {key, label, enabled, order, type} shape (the Views tab writes the same).
+ */
+export function columnKeys(columns) {
+  return (Array.isArray(columns) ? columns : [])
+    .filter((c) => c && typeof c.key === "string" && c.enabled)
+    .slice()
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+    .map((c) => c.key);
 }
 
 /** The View picker's groups, non-empty only: [{label: "Shared" | "My views", views}]. */

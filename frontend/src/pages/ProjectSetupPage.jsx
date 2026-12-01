@@ -8,7 +8,8 @@ import ConnectionSection from "@/components/setup/ConnectionSection";
 import PlatformProjectSection from "@/components/setup/PlatformProjectSection";
 import PeopleSection from "@/components/setup/PeopleSection";
 import FieldsSection from "@/components/setup/FieldsSection";
-import ConditionSettings from "@/components/setup/ConditionSettings";
+// Loaded on demand: keeps the condition editor out of the first-paint bundle.
+const ConditionSettings = React.lazy(() => import("@/components/setup/ConditionSettings"));
 import { Note, Section } from "@/components/setup/parts";
 import { can } from "@/lib/projects";
 import { NOT_SET_UP, PROJECT_STATUSES } from "@/lib/setup";
@@ -196,7 +197,9 @@ export default function ProjectSetupPage({
             <FieldsSection key={project.id} api={api} canEdit={can(project, "edit_settings")} onToast={toast} />
           ) : null}
           {can(project, "manage_members") ? (
-            <ConditionSettings key={`conditions-${project.id}`} api={api} canEdit={can(project, "edit_settings")} onToast={toast} />
+            <React.Suspense fallback={null}>
+              <ConditionSettings key={`conditions-${project.id}`} api={api} canEdit={can(project, "edit_settings")} onToast={toast} />
+            </React.Suspense>
           ) : null}
 
           <Section title="Coming later" description="These are set up for each project in a later release.">
