@@ -156,14 +156,14 @@ def scope_predicate(store, project_id: str, ctx: ConditionContext | None = None
                                         ctx.connection_user_id)
 
 
-def ensure_scope(store, project_id: str) -> int | None:
+def ensure_scope(store, project_id: str, ctx: ConditionContext | None = None) -> int | None:
     """Re-scope the project when its scope hash changed. **The caller holds the project's sync
     lock** (sync end, or a sync started by a scope / tag-set save); this never takes it.
     Returns the rows whose `in_scope` changed, or None when the stored rows are current or the
     scope can't be used (then the stored rows are kept and a warning is logged). Unknown
-    project -> KeyError."""
+    project -> KeyError. `ctx`: a context the caller already built (else one is built)."""
     project = _project(store, project_id)
-    got = scope_predicate(store, project_id)
+    got = scope_predicate(store, project_id, ctx)
     if isinstance(got, CompileError):
         logger.warning("project %s: scope not applied, stored rows kept: %s", project_id,
                        "; ".join(got.messages))
@@ -208,14 +208,16 @@ def live_scope_rows(store, project_id: str, ctx: ConditionContext
 
 # ---------------------------------------------------------------- received re-derivation
 
-def rederive_received(store, project_id: str, limit: int = 2000) -> int:
+def rederive_received(store, project_id: str, limit: int = 2000,
+                      ctx: ConditionContext | None = None) -> int:
     """Re-derive "Received by NYA" (v2) from stored activity entries (DB only, never ACC) for
     at most `limit` RFIs whose `received_def_hash` differs from the current definition's, in
     scope first. Stores the history time (None when no entry matches; the definition's
     fallback applies when read, `history.received_value`) with the hash. Returns the RFIs
     written; an unusable definition writes nothing (0, warning). The legacy `receivedAt` is
-    never touched."""
-    ctx = context(store, project_id)
+    never touched. `ctx`: a context the caller already built (else one is built)."""
+    if ctx is None:
+        ctx = context(store, project_id)
     defn = received_definition(store, project_id)
     compiled = compile_received(defn, ctx)
     if isinstance(compiled, CompileError):
