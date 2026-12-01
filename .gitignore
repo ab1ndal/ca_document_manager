@@ -211,5 +211,5 @@ marimo/_static/
 marimo/_lsp/
 __marimo__/
 
-# v2 config backups (scripts/import_upstash_config.py)
+# v2 config backups
 backups/
