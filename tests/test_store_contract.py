@@ -1569,7 +1569,7 @@ def test_set_platform_project_change_clears_lookups_when_unlocked(store, clock):
         "app_config": 1, "review_decisions": 0, "rfis": 0, "sync_state": 0, "user_visits": 0,
         "people": 0, "attachment_crawl": 0, "rfi_derived": 0, "attribute_labels": 0,
         "catalog_fields": 0, "catalog_options": 0, "catalog_versions": 0, "views": 0,
-        "view_decisions": 0}
+        "view_decisions": 0, "highlight_rules": 0}
 
 
 def test_set_platform_project_locked_while_sync_lock_held(store):
@@ -1682,7 +1682,7 @@ def test_register_existing_changes_no_data_rows(store, clock, rfi_factory):
     assert set(counts) == {"app_config", "review_decisions", "rfis", "sync_state",
                            "user_visits", "people", "attachment_crawl", "rfi_derived",
                            "attribute_labels", "catalog_fields", "catalog_options",
-                           "catalog_versions", "views", "view_decisions"}
+                           "catalog_versions", "views", "view_decisions", "highlight_rules"}
     assert counts["rfis"] == 2 and counts["review_decisions"] == 1
     assert counts["people"] == 3 and counts["sync_state"] == 1
     # candidates are still stamped with the (relabeled) connected user
@@ -2412,8 +2412,8 @@ def test_migration_9_is_additive_and_backfills_in_scope():
     from backend import db
     from backend.store import PROJECT_DATA_TABLES
 
-    assert db.MIGRATIONS[-1] == (9, db._MIGRATION_CONDITIONS)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 10))
+    assert db.MIGRATIONS[8] == (9, db._MIGRATION_CONDITIONS)
+    assert [v for v, _ in db.MIGRATIONS][:9] == list(range(1, 10))
     sql = db._MIGRATION_CONDITIONS
     assert db._BACKFILL_IN_SCOPE in sql
     assert sql.index("ADD COLUMN in_scope") < sql.index(db._BACKFILL_IN_SCOPE)
@@ -3129,3 +3129,389 @@ def test_platform_change_keeps_views_and_view_decisions(store):
     store.set_platform_project(VP, HUB, PLAT_B, "Project B", "US", "admin@nyase.com")
     assert store.get_view_def(VP, "inc-3") == v
     assert store.get_view_decisions(VP, "inc-3") == {"r1": d}
+
+
+# ====================================================================== highlight rules
+
+HP = "hl-1"  # highlight rules reference projects(id): the project must exist
+HCOND = {"v": 1, "kind": "rfi",
+         "root": {"all": [{"field": "status", "op": "in", "values": ["open"]}]}}
+RULE_ID_RE = r"hr_[0-9a-f]{6}"
+
+
+def _hproject(store, pid=HP):
+    store.create_project(pid, "Highlights", "acc", "admin@nyase.com")
+    return pid
+
+
+def _rule(store, name, pid=HP, color="red", by="pm@nyase.com", **kw):
+    return store.create_highlight_rule(pid, "rfi", name=name, color=color, condition=HCOND,
+                                       by=by, **kw)
+
+
+def test_migration_10_highlight_rules_is_additive():
+    import re
+
+    from backend import db
+    from backend.store import PROJECT_DATA_TABLES
+
+    assert db.MIGRATIONS[-1] == (10, db._MIGRATION_HIGHLIGHT_RULES)
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 11))
+    sql = db._MIGRATION_HIGHLIGHT_RULES
+    for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE"):
+        assert re.search(rf"\b{word}\b", sql, re.I) is None, word
+    # existing projects keep today's highlights; new ones default to rules
+    assert sql.index("DEFAULT 'legacy'") < sql.index("SET DEFAULT 'rules'")
+    assert "highlight_rules" in db.DATA_TABLES and "highlight_rules" in PROJECT_DATA_TABLES
+    assert db.DATA_TABLES.index("highlight_rules") < db.DATA_TABLES.index("projects")
+
+
+def test_rule_checks():
+    import re
+
+    from backend.store import MAX_RULES, check_rule_color, check_rule_name, new_rule_id
+
+    assert MAX_RULES == 30
+    assert check_rule_name("  Impacting work  ") == "Impacting work"
+    assert check_rule_name("x" * 60) == "x" * 60
+    for bad in ("", "   ", "x" * 61, "a\x07b", None, 5):
+        with pytest.raises(ValueError, match="invalid_name"):
+            check_rule_name(bad)
+    assert check_rule_color("amber") == "amber"
+    for bad in ("pink", "", None, "Red"):
+        with pytest.raises(ValueError, match="invalid_color"):
+            check_rule_color(bad)
+    assert re.fullmatch(RULE_ID_RE, new_rule_id())
+
+
+def test_highlight_rules_empty(store):
+    _hproject(store)
+    assert store.list_highlight_rules(HP, "rfi") == []
+    with pytest.raises(KeyError):
+        store.list_highlight_rules("nope-1", "rfi")
+
+
+def test_create_appends_and_audits(store, clock):
+    import re
+
+    _hproject(store)
+    t0 = clock()
+    a = _rule(store, "  Impacting work in field ", color="orange")
+    assert re.fullmatch(RULE_ID_RE, a["id"])
+    assert a == {"id": a["id"], "kind": "rfi", "name": "Impacting work in field",
+                 "color": "orange", "condition": HCOND, "position": 0, "enabled": True,
+                 "version": 1, "created_at": t0, "created_by": "pm@nyase.com",
+                 "updated_at": t0, "updated_by": "pm@nyase.com"}
+    clock.advance(minutes=1)
+    b = _rule(store, "INC 3 CCD", color="blue", enabled=False, rule_id="inc3_field_ccd")
+    assert (b["id"], b["position"], b["enabled"]) == ("inc3_field_ccd", 1, False)
+    assert store.list_highlight_rules(HP, "rfi") == [a, b]
+    with pytest.raises(ValueError):  # an existing id
+        _rule(store, "Other", rule_id="inc3_field_ccd")
+    with pytest.raises(KeyError):
+        _rule(store, "X", pid="nope-1")
+    (audit, *_) = store.list_audit(HP)
+    assert (audit["action"], audit["by"]) == ("highlight_rule_created", "pm@nyase.com")
+    d = audit["detail"]
+    assert (d["kind"], d["id"], d["name"], d["before"]) == ("rfi", b["id"], "INC 3 CCD", None)
+    assert d["after"]["id"] == b["id"] and d["after"]["color"] == "blue"
+    assert d["after"]["condition"] == HCOND and d["after"]["enabled"] is False
+    assert d["after"]["created_at"] == clock().isoformat()
+
+
+def test_create_duplicate_name_folded(store):
+    from backend.errors import DuplicateName
+
+    _hproject(store)
+    _rule(store, "Impacting work in field")
+    n = len(store.list_audit(HP))
+    with pytest.raises(DuplicateName) as e:
+        _rule(store, "  impacting  WORK in field")
+    assert e.value.what == "rule"
+    assert len(store.list_highlight_rules(HP, "rfi")) == 1
+    assert len(store.list_audit(HP)) == n
+
+
+def test_create_31st_rule_limit(store):
+    from backend.errors import RuleLimit
+
+    _hproject(store)
+    for i in range(30):
+        _rule(store, f"Rule {i}")
+    with pytest.raises(RuleLimit) as e:
+        _rule(store, "Rule 30")
+    assert e.value.limit == 30
+    assert len(store.list_highlight_rules(HP, "rfi")) == 30
+
+
+def test_create_invalid_name_color(store):
+    _hproject(store)
+    for name, color, err in (("", "red", "invalid_name"), ("x" * 61, "red", "invalid_name"),
+                             ("a\x07b", "red", "invalid_name"),
+                             ("Fine", "pink", "invalid_color")):
+        with pytest.raises(ValueError, match=err):
+            _rule(store, name, color=color)
+    with pytest.raises(ValueError):  # a condition must be an object
+        store.create_highlight_rule(HP, "rfi", name="C", color="red", condition=None, by="pm")
+    assert store.list_highlight_rules(HP, "rfi") == []
+    assert [a["action"] for a in store.list_audit(HP)] == ["project_created"]
+
+
+def test_update_version_conflict_returns_current_writes_nothing(store, clock):
+    from backend.errors import StaleRule
+
+    _hproject(store)
+    r = _rule(store, "Overdue")
+    clock.advance(minutes=1)
+    r2 = store.update_highlight_rule(HP, "rfi", r["id"], expected_version=1, by="b@nyase.com",
+                                     name="Overdue now", color="amber")
+    assert (r2["name"], r2["color"], r2["version"], r2["updated_at"], r2["updated_by"],
+            r2["created_at"], r2["position"]) == ("Overdue now", "amber", 2, clock(),
+                                                  "b@nyase.com", r["created_at"], 0)
+    (audit, *_) = store.list_audit(HP)
+    assert audit["action"] == "highlight_rule_updated"
+    assert audit["detail"]["before"]["name"] == "Overdue"
+    assert audit["detail"]["after"]["name"] == "Overdue now"
+    n = len(store.list_audit(HP))
+    with pytest.raises(StaleRule) as e:  # a second editor still holding version 1
+        store.update_highlight_rule(HP, "rfi", r["id"], expected_version=1, by="c@nyase.com",
+                                    name="Lost")
+    assert e.value.current == r2
+    assert store.list_highlight_rules(HP, "rfi") == [r2]
+    assert len(store.list_audit(HP)) == n
+    for bad in ({"name": " "}, {"color": "pink"}, {"condition": "x"}, {}):
+        with pytest.raises(ValueError):
+            store.update_highlight_rule(HP, "rfi", r["id"], expected_version=2, by="b", **bad)
+    assert store.list_highlight_rules(HP, "rfi") == [r2]
+
+
+def test_update_rename_duplicate_folded(store):
+    from backend.errors import DuplicateName
+
+    _hproject(store)
+    a = _rule(store, "Alpha")
+    _rule(store, "Beta")
+    with pytest.raises(DuplicateName):
+        store.update_highlight_rule(HP, "rfi", a["id"], expected_version=1, by="b",
+                                    name=" BETA ")
+    # renaming a rule to a case variant of its own name is fine
+    got = store.update_highlight_rule(HP, "rfi", a["id"], expected_version=1, by="b",
+                                      name="ALPHA")
+    assert got["name"] == "ALPHA"
+
+
+def test_update_enabled_only_audits_enabled_disabled(store):
+    _hproject(store)
+    r = _rule(store, "Overdue")
+    off = store.update_highlight_rule(HP, "rfi", r["id"], expected_version=1, by="b",
+                                      enabled=False)
+    assert (off["enabled"], off["version"]) == (False, 2)
+    on = store.update_highlight_rule(HP, "rfi", r["id"], expected_version=2, by="b",
+                                     enabled=True, name="Overdue")  # same name: not a change
+    assert (on["enabled"], on["version"]) == (True, 3)
+    store.update_highlight_rule(HP, "rfi", r["id"], expected_version=3, by="b",
+                                enabled=False, color="teal")
+    actions = [a["action"] for a in store.list_audit(HP)][:3]
+    assert actions == ["highlight_rule_updated", "highlight_rule_enabled",
+                       "highlight_rule_disabled"]
+    detail = store.list_audit(HP)[2]["detail"]
+    assert (detail["kind"], detail["id"], detail["name"]) == ("rfi", r["id"], "Overdue")
+    assert (detail["before"]["enabled"], detail["after"]["enabled"]) == (True, False)
+
+
+def test_update_unknown_keyerror(store):
+    _hproject(store)
+    with pytest.raises(KeyError):
+        store.update_highlight_rule(HP, "rfi", "hr_000000", expected_version=1, by="b",
+                                    name="X")
+    with pytest.raises(KeyError):
+        store.update_highlight_rule("nope-1", "rfi", "hr_000000", expected_version=1, by="b",
+                                    name="X")
+    with pytest.raises(KeyError):
+        store.delete_highlight_rule(HP, "rfi", "hr_000000", expected_version=1, by="b")
+
+
+def test_delete_compacts_positions_and_audits_before(store):
+    _hproject(store)
+    a, b, c = (_rule(store, n) for n in ("A", "B", "C"))
+    store.delete_highlight_rule(HP, "rfi", b["id"], expected_version=1, by="d@nyase.com")
+    rules = store.list_highlight_rules(HP, "rfi")
+    assert [(r["id"], r["position"], r["version"]) for r in rules] == [
+        (a["id"], 0, 1), (c["id"], 1, 1)]
+    (audit, *_) = store.list_audit(HP)
+    assert (audit["action"], audit["by"]) == ("highlight_rule_deleted", "d@nyase.com")
+    d = audit["detail"]
+    assert (d["kind"], d["id"], d["name"], d["after"]) == ("rfi", b["id"], "B", None)
+    assert d["before"]["condition"] == HCOND and d["before"]["position"] == 1
+    assert _rule(store, "b")["position"] == 2  # the name is free again
+
+
+def test_delete_stale_version(store):
+    from backend.errors import StaleRule
+
+    _hproject(store)
+    r = _rule(store, "A")
+    r2 = store.update_highlight_rule(HP, "rfi", r["id"], expected_version=1, by="b",
+                                     color="gray")
+    n = len(store.list_audit(HP))
+    with pytest.raises(StaleRule) as e:
+        store.delete_highlight_rule(HP, "rfi", r["id"], expected_version=1, by="b")
+    assert e.value.current == r2
+    assert store.list_highlight_rules(HP, "rfi") == [r2]
+    assert len(store.list_audit(HP)) == n
+
+
+def test_reorder_same_set_ok_versions_unchanged(store):
+    _hproject(store)
+    a, b, c = (_rule(store, n) for n in ("A", "B", "C"))
+    got = store.reorder_highlight_rules(HP, "rfi", [c["id"], a["id"], b["id"]], by="r")
+    assert [(r["id"], r["position"], r["version"]) for r in got] == [
+        (c["id"], 0, 1), (a["id"], 1, 1), (b["id"], 2, 1)]
+    assert store.list_highlight_rules(HP, "rfi") == got
+    (audit, *_) = store.list_audit(HP)
+    assert (audit["action"], audit["detail"]) == (
+        "highlight_rule_reordered",
+        {"kind": "rfi", "before": [a["id"], b["id"], c["id"]],
+         "after": [c["id"], a["id"], b["id"]]})
+
+
+def test_reorder_different_set_rules_changed(store):
+    from backend.errors import RulesChanged
+
+    _hproject(store)
+    a, b = _rule(store, "A"), _rule(store, "B")
+    current = store.list_highlight_rules(HP, "rfi")
+    n = len(store.list_audit(HP))
+    for ids in ([a["id"]], [a["id"], b["id"], "hr_ffffff"], [a["id"], a["id"]],
+                [a["id"], a["id"], b["id"]], "nope"):
+        with pytest.raises(RulesChanged) as e:
+            store.reorder_highlight_rules(HP, "rfi", ids, by="r")
+        assert e.value.current == current
+    assert store.list_highlight_rules(HP, "rfi") == current
+    assert len(store.list_audit(HP)) == n
+
+
+def test_replace_rules_one_audit_keeps_ids(store):
+    from backend.errors import DuplicateName, RuleLimit
+
+    _hproject(store)
+    old = _rule(store, "Old")
+    n = len(store.list_audit(HP))
+    given = [{"id": "impacting_field", "name": "Impacting work in field", "color": "red",
+              "condition": HCOND, "enabled": True},
+             {"id": "inc3_field_ccd", "name": "INC 3 CCD", "color": "blue",
+              "condition": HCOND, "enabled": False}]
+    assert store.replace_highlight_rules(HP, "rfi", given, by="import:flags.json") == 2
+    rules = store.list_highlight_rules(HP, "rfi")
+    assert [(r["id"], r["name"], r["color"], r["enabled"], r["position"], r["version"],
+             r["created_by"]) for r in rules] == [
+        ("impacting_field", "Impacting work in field", "red", True, 0, 1, "import:flags.json"),
+        ("inc3_field_ccd", "INC 3 CCD", "blue", False, 1, 1, "import:flags.json")]
+    audits = store.list_audit(HP)
+    assert len(audits) == n + 1
+    assert audits[0]["action"] == "highlight_rules_migrated"
+    d = audits[0]["detail"]
+    assert d["kind"] == "rfi"
+    assert [r["id"] for r in d["before"]] == [old["id"]]
+    assert [r["id"] for r in d["after"]] == ["impacting_field", "inc3_field_ccd"]
+    # invalid input writes nothing
+    for bad, err in (([{**given[0], "color": "pink"}], ValueError),
+                     ([given[0], {**given[1], "name": " impacting WORK in field"}],
+                      DuplicateName),
+                     ([given[0], {**given[1], "id": "impacting_field"}], ValueError),
+                     ([{**given[0], "id": f"r{i}", "name": f"R{i}"} for i in range(31)],
+                      RuleLimit)):
+        with pytest.raises(err):
+            store.replace_highlight_rules(HP, "rfi", bad, by="import:flags.json")
+        assert store.list_highlight_rules(HP, "rfi") == rules
+    assert len(store.list_audit(HP)) == n + 1
+
+
+def test_rules_project_isolation(store):
+    from backend.errors import RulesChanged
+
+    _hproject(store)
+    _hproject(store, "hl-2")
+    a = _rule(store, "Same name")
+    b = _rule(store, "Same name", pid="hl-2")  # names are per project
+    assert store.list_highlight_rules(HP, "rfi") == [a]
+    assert store.list_highlight_rules("hl-2", "rfi") == [b]
+    with pytest.raises(KeyError):  # another project's rule id
+        store.update_highlight_rule("hl-2", "rfi", a["id"], expected_version=1, by="b",
+                                    name="X")
+    with pytest.raises(KeyError):
+        store.delete_highlight_rule("hl-2", "rfi", a["id"], expected_version=1, by="b")
+    with pytest.raises(RulesChanged):
+        store.reorder_highlight_rules("hl-2", "rfi", [a["id"]], by="b")
+    assert store.list_highlight_rules(HP, "rfi") == [a]
+    assert store.project_row_counts(HP)["highlight_rules"] == 1
+
+
+def test_rules_bad_item_kind(store):
+    _hproject(store)
+    r = _rule(store, "A")
+    calls = (
+        lambda: store.list_highlight_rules(HP, "issue"),
+        lambda: store.create_highlight_rule(HP, "issue", name="B", color="red",
+                                            condition=HCOND, by="b"),
+        lambda: store.update_highlight_rule(HP, "issue", r["id"], expected_version=1, by="b",
+                                            name="X"),
+        lambda: store.delete_highlight_rule(HP, "issue", r["id"], expected_version=1, by="b"),
+        lambda: store.reorder_highlight_rules(HP, "issue", [r["id"]], by="b"),
+        lambda: store.replace_highlight_rules(HP, "issue", [], by="b"),
+    )
+    for call in calls:
+        with pytest.raises(ValueError):
+            call()
+    assert store.list_highlight_rules(HP, "rfi") == [r]
+
+
+def test_new_project_source_rules_existing_legacy(store, clock, rfi_factory):
+    from backend.store import HIGHLIGHT_SOURCES
+
+    assert HIGHLIGHT_SOURCES == ("legacy", "rules")
+    p = _hproject(store)
+    assert store.get_project(p)["highlight_source"] == "rules"
+    assert store.list_projects()[0]["highlight_source"] == "rules"
+    _legacy(store, clock, rfi_factory)
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    assert store.get_project(LEGACY)["highlight_source"] == "legacy"
+
+
+def test_set_highlight_source_audit_once(store, clock):
+    _hproject(store)
+    clock.advance(minutes=1)
+    got = store.set_highlight_source(HP, "legacy", by="admin@nyase.com")
+    assert got["highlight_source"] == "legacy" == store.get_project(HP)["highlight_source"]
+    assert (got["updated_at"], got["updated_by"]) == (clock(), "admin@nyase.com")
+    (audit, *_) = store.list_audit(HP)
+    assert (audit["action"], audit["by"], audit["detail"]) == (
+        "highlight_source_set", "admin@nyase.com", {"from": "rules", "to": "legacy"})
+    n = len(store.list_audit(HP))
+    store.set_highlight_source(HP, "legacy", by="admin@nyase.com")  # unchanged: no audit
+    assert len(store.list_audit(HP)) == n
+    with pytest.raises(ValueError):
+        store.set_highlight_source(HP, "auto", by="admin@nyase.com")
+    assert store.get_project(HP)["highlight_source"] == "legacy"
+    assert len(store.list_audit(HP)) == n
+    with pytest.raises(KeyError):
+        store.set_highlight_source("nope-1", "rules", by="admin@nyase.com")
+
+
+def test_unregister_existing_deletes_rules(store, clock, rfi_factory):
+    _legacy(store, clock, rfi_factory)
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    _rule(store, "A", pid=LEGACY)
+    store.unregister_existing(LEGACY, "admin@nya.com")
+    assert store.project_row_counts(LEGACY)["highlight_rules"] == 0
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    assert store.list_highlight_rules(LEGACY, "rfi") == []
+    _rule(store, "A", pid=LEGACY)
+
+
+def test_platform_change_keeps_highlight_rules(store):
+    _hproject(store)
+    store.set_platform_project(HP, HUB, PLAT_A, "Project A", "US", "admin@nyase.com")
+    r = _rule(store, "A")
+    store.set_platform_project(HP, HUB, PLAT_B, "Project B", "US", "admin@nyase.com")
+    assert store.list_highlight_rules(HP, "rfi") == [r]

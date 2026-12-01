@@ -87,3 +87,30 @@ class DuplicateName(Exception):
         super().__init__(f"duplicate {what} name {name!r}")
         self.name = name
         self.what = what
+
+
+class StaleRule(Exception):
+    """409: a highlight rule changed since the editor read it; `current` is the stored copy
+    (None: deleted meanwhile). Nothing was written."""
+
+    def __init__(self, current: dict | None):
+        version = current.get("version") if current else None
+        super().__init__(f"stale highlight rule (current version {version})")
+        self.current = current
+
+
+class RulesChanged(Exception):
+    """409: a reorder did not list exactly the stored highlight rules (someone added or
+    deleted one meanwhile); `current` is the stored list in priority order. Nothing written."""
+
+    def __init__(self, current: list[dict]):
+        super().__init__("highlight rules changed")
+        self.current = current
+
+
+class RuleLimit(Exception):
+    """422: a project and item kind already has `limit` highlight rules."""
+
+    def __init__(self, limit: int):
+        super().__init__(f"at most {limit} highlight rules")
+        self.limit = limit

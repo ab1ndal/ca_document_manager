@@ -10,7 +10,7 @@ import re
 import secrets
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable, ContextManager, Iterable, Protocol, runtime_checkable
 
 from backend.rfi_columns import extract_columns
@@ -33,7 +33,7 @@ PROJECT_UPDATE_KEYS = ("name", "status", "scope")
 PROJECT_DATA_TABLES = ("app_config", "review_decisions", "rfis", "sync_state", "user_visits",
                        "people", "attachment_crawl", "rfi_derived", "attribute_labels",
                        "catalog_fields", "catalog_options", "catalog_versions", "views",
-                       "view_decisions")
+                       "view_decisions", "highlight_rules")
 # The connection row (`acc_credentials`/`acc_identity`) of the single pre-projects install,
 # until `register_existing` relabels it to the project's id.
 LEGACY_CONNECTION_ID = "global"
@@ -690,6 +690,196 @@ def check_view_decisions(view_id: str, rows: list["ViewDecision"]) -> None:
         raise ValueError("one view decision per RFI")
 
 
+# Highlight rules (docs/superpowers/specs/2026-12-01-highlight-rules-design.md). Shared by
+# every Store implementation: each one locks the project row, reads the project's rules of
+# the kind, plans with the pure functions below and writes the planned rows with their audit
+# row, all in one transaction. Names are unique per project and kind (`fold_name`); position 0
+# is the highest priority. Which path serves a project's highlights: `projects.highlight_source`.
+
+HIGHLIGHT_SOURCES = ("legacy", "rules")
+MAX_RULES = 30
+MAX_RULE_NAME_LENGTH = 60
+RULE_COLS = ("id", "kind", "name", "color", "condition", "position", "enabled", "version",
+             "created_at", "created_by", "updated_at", "updated_by")
+RULE_UPDATE_KEYS = ("name", "color", "condition", "enabled")
+# generated ids are `hr_` + 6 hex digits; migrated rules keep their legacy flag keys
+RULE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+
+
+def check_highlight_source(source) -> None:
+    if source not in HIGHLIGHT_SOURCES:
+        raise ValueError(f"invalid highlight source {source!r}")
+
+
+def check_rule_name(name) -> str:
+    """Trimmed; 1-60 characters; no control (or other `C*` category) characters."""
+    if not isinstance(name, str):
+        raise ValueError("invalid_name")
+    name = name.strip()
+    if not 1 <= len(name) <= MAX_RULE_NAME_LENGTH or any(
+            unicodedata.category(c)[0] == "C" for c in name):
+        raise ValueError("invalid_name")
+    return name
+
+
+def check_rule_color(color) -> str:
+    """A palette id (backend/highlight_palette.py)."""
+    from backend.highlight_palette import PALETTE_IDS
+
+    if not isinstance(color, str) or color not in PALETTE_IDS:
+        raise ValueError("invalid_color")
+    return color
+
+
+def new_rule_id() -> str:
+    return f"hr_{secrets.token_hex(3)}"
+
+
+def _check_rule_condition(condition) -> dict:
+    """Only the shape: the condition's meaning is the engine's (validated by the API)."""
+    if not isinstance(condition, dict):
+        raise ValueError("invalid_condition")
+    return condition
+
+
+def _check_rule_enabled(enabled) -> bool:
+    if not isinstance(enabled, bool):
+        raise ValueError("rule enabled must be true or false")
+    return enabled
+
+
+def check_rule_changes(changes: dict) -> dict:
+    """`changes` (keys of RULE_UPDATE_KEYS, at least one) with the name trimmed."""
+    if not changes or set(changes) - set(RULE_UPDATE_KEYS):
+        raise ValueError(f"rule changes must use only {RULE_UPDATE_KEYS}")
+    out = dict(changes)
+    if "name" in out:
+        out["name"] = check_rule_name(out["name"])
+    if "color" in out:
+        check_rule_color(out["color"])
+    if "condition" in out:
+        _check_rule_condition(out["condition"])
+    if "enabled" in out:
+        _check_rule_enabled(out["enabled"])
+    return out
+
+
+def sort_rules(rules: list[dict]) -> list[dict]:
+    """Priority order (position, then id)."""
+    return sorted(rules, key=lambda r: (r["position"], r["id"]))
+
+
+def _check_rule_name_free(rules: list[dict], name: str, rule_id: str | None) -> None:
+    from backend.errors import DuplicateName
+
+    if any(r["id"] != rule_id and fold_name(r["name"]) == fold_name(name) for r in rules):
+        raise DuplicateName(name, "rule")
+
+
+def _rule_id(rule_id, taken: set[str]) -> str:
+    """A given id verbatim (malformed or taken -> ValueError), else a fresh generated one."""
+    if rule_id is None:
+        rule_id = new_rule_id()
+        while rule_id in taken:
+            rule_id = new_rule_id()
+        return rule_id
+    if not isinstance(rule_id, str) or not RULE_ID_RE.match(rule_id):
+        raise ValueError(f"invalid rule id {rule_id!r}")
+    if rule_id in taken:
+        raise ValueError(f"rule {rule_id!r} already exists")
+    return rule_id
+
+
+def plan_new_rule(rules: list[dict], kind: str, *, name, color, condition, enabled, by: str,
+                  now: datetime, rule_id=None) -> dict:
+    """The full row for `create_highlight_rule`, given the project's rules of `kind`: at the
+    bottom (`position` = max + 1), version 1. Invalid parts -> ValueError; the 31st rule ->
+    RuleLimit; a folded duplicate name -> DuplicateName(name, "rule")."""
+    from backend.errors import RuleLimit
+
+    check_item_kind(kind)
+    name = check_rule_name(name)
+    check_rule_color(color)
+    _check_rule_condition(condition)
+    _check_rule_enabled(enabled)
+    if len(rules) >= MAX_RULES:
+        raise RuleLimit(MAX_RULES)
+    _check_rule_name_free(rules, name, None)
+    return {"id": _rule_id(rule_id, {r["id"] for r in rules}), "kind": kind, "name": name,
+            "color": color, "condition": condition,
+            "position": max((r["position"] for r in rules), default=-1) + 1,
+            "enabled": enabled, "version": 1, "created_at": now, "created_by": by,
+            "updated_at": now, "updated_by": by}
+
+
+def plan_rule_update(rules: list[dict], current: dict, changes: dict, by: str,
+                     now: datetime) -> tuple[dict, str]:
+    """(the new row, its audit action) for `update_highlight_rule` (version + 1). Only
+    `enabled` actually changed -> `highlight_rule_enabled`/`_disabled`, else
+    `highlight_rule_updated`."""
+    changes = check_rule_changes(changes)
+    if "name" in changes:
+        _check_rule_name_free(rules, changes["name"], current["id"])
+    row = {**current, **changes, "version": current["version"] + 1, "updated_at": now,
+           "updated_by": by}
+    changed = {k for k in changes if changes[k] != current[k]}
+    if changed == {"enabled"}:
+        action = "highlight_rule_enabled" if row["enabled"] else "highlight_rule_disabled"
+    else:
+        action = "highlight_rule_updated"
+    return row, action
+
+
+def plan_rules_reorder(rules: list[dict], ids) -> list[str]:
+    """The stored ids in their current order; RulesChanged(current rules) unless `ids` lists
+    exactly those ids, each once."""
+    from backend.errors import RulesChanged
+
+    current = sort_rules(rules)
+    before = [r["id"] for r in current]
+    if (not isinstance(ids, list) or len(set(ids)) != len(ids)
+            or set(ids) != set(before)):
+        raise RulesChanged(current)
+    return before
+
+
+def plan_replace_rules(kind: str, given, by: str, now: datetime) -> list[dict]:
+    """The full rows for `replace_highlight_rules`: each `{id, name, color, condition,
+    enabled}` (a missing id is generated, `enabled` defaults to true), positions in list
+    order, version 1. Names and colors checked, ids unique, cap applied."""
+    from backend.errors import RuleLimit
+
+    check_item_kind(kind)
+    if not isinstance(given, list) or not all(isinstance(r, dict) for r in given):
+        raise ValueError("rules must be a list of objects")
+    if len(given) > MAX_RULES:
+        raise RuleLimit(MAX_RULES)
+    rows: list[dict] = []
+    for i, r in enumerate(given):
+        row = plan_new_rule(rows, kind, name=r.get("name"), color=r.get("color"),
+                            condition=r.get("condition"), enabled=r.get("enabled", True),
+                            by=by, now=now, rule_id=r.get("id"))
+        rows.append({**row, "position": i})
+    return rows
+
+
+def rule_audit(rule: dict | None) -> dict | None:
+    """A JSON copy of a rule for an audit detail (timestamps as UTC ISO text, whatever the
+    database session's time zone)."""
+    if rule is None:
+        return None
+    return {k: (v.astimezone(timezone.utc).isoformat() if isinstance(v, datetime) else v)
+            for k, v in rule.items()}
+
+
+def rule_audit_detail(kind: str, before: dict | None, after: dict | None) -> dict:
+    """`{kind, id, name, before, after}` (full rules; None for none); the name is after's,
+    else before's."""
+    rule = after or before
+    return {"kind": kind, "id": rule["id"], "name": rule["name"],
+            "before": rule_audit(before), "after": rule_audit(after)}
+
+
 # Shadow-mode counters (app_config key; each record is one atomic read-add-write).
 SHADOW_KEY = "shadow:conditions"
 
@@ -908,6 +1098,55 @@ class Store(Protocol):
     def reorder_views(self, project_id: str, kind: str, ids: list[str], by: str) -> None:
         """Positions of the shared views = their index in `ids` (exactly the shared ids, else
         ValueError); versions unchanged. Audit `views_reordered` `{before, after}` (ids)."""
+        ...
+
+    # highlight rules (`kind` must be in CATALOG_ITEM_KINDS, else ValueError; unknown project
+    # -> KeyError; every write audits in its own transaction, see `rule_audit_detail`)
+    def list_highlight_rules(self, project_id: str, kind: str) -> list[dict]:
+        """The project's rules of `kind` (RULE_COLS) in priority order (`sort_rules`)."""
+        ...
+
+    def create_highlight_rule(self, project_id: str, kind: str, *, name: str, color: str,
+                              condition: dict, enabled: bool = True, by: str,
+                              rule_id: str | None = None) -> dict:
+        """See `plan_new_rule` (ValueError, RuleLimit, DuplicateName). Audit
+        `highlight_rule_created` (`before: None`)."""
+        ...
+
+    def update_highlight_rule(self, project_id: str, kind: str, rule_id: str, *,
+                              expected_version: int, by: str, name=UNSET, color=UNSET,
+                              condition=UNSET, enabled=UNSET) -> dict:
+        """See `plan_rule_update` (nothing given / invalid -> ValueError, DuplicateName).
+        Unknown rule -> KeyError; version != `expected_version` -> StaleRule(current),
+        nothing written. Audit `highlight_rule_enabled`/`_disabled` when only `enabled`
+        changed, else `highlight_rule_updated`."""
+        ...
+
+    def delete_highlight_rule(self, project_id: str, kind: str, rule_id: str, *,
+                              expected_version: int, by: str) -> None:
+        """Hard delete; the rules below move up (positions compacted, versions unchanged).
+        Unknown -> KeyError; stale -> StaleRule(current). Audit `highlight_rule_deleted`
+        (`after: None`)."""
+        ...
+
+    def reorder_highlight_rules(self, project_id: str, kind: str, ids: list[str], *,
+                                by: str) -> list[dict]:
+        """Positions = index in `ids` (exactly the stored ids, each once, else
+        RulesChanged(current)); versions unchanged. Audit `highlight_rule_reordered`
+        `{kind, before, after}` (ids). Returns the rules in the new order."""
+        ...
+
+    def replace_highlight_rules(self, project_id: str, kind: str, rules: list[dict], *,
+                                by: str) -> int:
+        """One transaction: delete the kind's rules, insert `plan_replace_rules(rules)`.
+        Audit `highlight_rules_migrated` `{kind, before, after}` (full rules). Returns the
+        number inserted. Only for the legacy import (highlights_cli)."""
+        ...
+
+    def set_highlight_source(self, project_id: str, source: str, *, by: str) -> dict:
+        """Set `highlight_source` (HIGHLIGHT_SOURCES, else ValueError, nothing written) and
+        `updated_at`/`updated_by`; audit `highlight_source_set {from, to}` only when it
+        changed. Returns the project."""
         ...
 
     # condition-builder shadow mode (app_config SHADOW_KEY)
@@ -1160,11 +1399,13 @@ class Store(Protocol):
 
     # projects, members, audit (`by` = the acting user's upn; unknown project -> KeyError)
     def create_project(self, project_id: str, name: str, connector: str, by: str) -> dict:
-        """New project in status `setup`. Bad id/connector or duplicate id -> ValueError."""
+        """New project in status `setup`, `highlight_source` "rules". Bad id/connector or
+        duplicate id -> ValueError."""
         ...
 
     def get_project(self, project_id: str) -> dict | None:
-        """The project row, incl. `scope_version`, `scope_hash` and `conditions_mode`."""
+        """The project row, incl. `scope_version`, `scope_hash`, `conditions_mode` and
+        `highlight_source`."""
         ...
 
     def list_projects(self) -> list[dict]:
@@ -1184,7 +1425,7 @@ class Store(Protocol):
         project's platform lookups are cleared (`app_config` keys `rfi_types*`/`locations*`,
         `people`, `attachment_crawl`, `rfi_derived`, `attribute_labels`, and the field catalog
         `catalog_options`, `catalog_fields`, `catalog_versions`); the project's own settings
-        (`increments`, views, decisions) are kept. The same id only updates the
+        (`increments`, views, decisions, highlight rules) are kept. The same id only updates the
         hub/name/region. Audit `platform_project_set` (no raw ids). A changed id
         also clears the identified platform user in the same transaction (as
         `clear_connection_user`; its `connection_user_cleared` audit follows
@@ -1251,8 +1492,8 @@ class Store(Protocol):
     def register_existing(self, project_id: str, name: str, by: str,
                           seed_people: dict[str, str]) -> dict:
         """One transaction: create the project (status `active`, `connector_settings =
-        {"project_id": project_id}`), relabel the 'global' connection rows to `project_id`
-        (tokens and counters untouched), `merge_people(project_id, seed_people, "seed")`, audit
+        {"project_id": project_id}`, `highlight_source` "legacy": today's flags), relabel the
+        'global' connection rows to `project_id` (tokens and counters untouched), `merge_people(project_id, seed_people, "seed")`, audit
         `project_registered`. Already registered, a bad id/name, or nothing to register (no
         'global' connection and no data rows under the id) -> ValueError. Returns
         `{"connectionRelabeled": bool, "seedPeople": n, "rowsUnderProject": {table: count}}`
@@ -1262,6 +1503,7 @@ class Store(Protocol):
     def unregister_existing(self, project_id: str, by: str) -> None:
         """Reverse `register_existing`: relabel the connection back to 'global' and delete the
         project row with the rows that reference it: its field catalog (rebuilt by the next
-        sync) and its saved views (decisions, like `review_decisions`, stay under the id).
+        sync), its saved views (decisions, like `review_decisions`, stay under the id) and
+        its highlight rules.
         Unknown project -> KeyError; members or another project -> ValueError."""
         ...
