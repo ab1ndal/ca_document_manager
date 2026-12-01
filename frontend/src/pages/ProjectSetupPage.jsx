@@ -12,13 +12,10 @@ import FieldsSection from "@/components/setup/FieldsSection";
 const ConditionSettings = React.lazy(() => import("@/components/setup/ConditionSettings"));
 import { Note, Section } from "@/components/setup/parts";
 import { can } from "@/lib/projects";
-import { NOT_SET_UP, PROJECT_STATUSES } from "@/lib/setup";
+import { NOT_SET_UP, PROJECT_STATUSES, setupLaterItems, showConditionSettings } from "@/lib/setup";
 
 const TOAST_MS = 6000;
-
-const LATER = [
-  { title: "Highlight rules", text: "Which RFIs get flagged for attention." },
-];
+const VIEWS_TIMEOUT_MS = 8000;
 
 /** Connection + ACC project while the project's detail loads, or after it failed to. */
 function DetailPending({ state, onRetry }) {
@@ -82,6 +79,28 @@ export default function ProjectSetupPage({
   const [toasts, setToasts] = useState([]);
   const [connectionKey, setConnectionKey] = useState(0);
   const toastIdRef = useRef(0);
+  // The project's filter mode (GET /views): the condition settings exist only in conditions mode.
+  const [viewsListing, setViewsListing] = useState(null); // { projectId, listing }
+  const canManageMembers = can(project, "manage_members");
+
+  useEffect(() => {
+    if (!canManageMembers) return undefined;
+    let alive = true;
+    const projectId = project.id;
+    api.get("/views?kind=rfi", { timeoutMs: VIEWS_TIMEOUT_MS }).then(
+      (listing) => {
+        if (alive) setViewsListing({ projectId, listing });
+      },
+      () => {} // unknown mode: the page stays as in legacy mode
+    );
+    return () => {
+      alive = false;
+    };
+  }, [api, project.id, canManageMembers]);
+  const conditionSettings = showConditionSettings(
+    viewsListing?.projectId === project.id ? viewsListing.listing : null,
+    canManageMembers
+  );
 
   const dismissToast = useCallback((id) => setToasts((t) => t.filter((x) => x.id !== id)), []);
   const toast = useCallback(
@@ -196,7 +215,7 @@ export default function ProjectSetupPage({
           {can(project, "manage_members") ? (
             <FieldsSection key={project.id} api={api} canEdit={can(project, "edit_settings")} onToast={toast} />
           ) : null}
-          {can(project, "manage_members") ? (
+          {conditionSettings ? (
             <React.Suspense fallback={null}>
               <ConditionSettings key={`conditions-${project.id}`} api={api} canEdit={can(project, "edit_settings")} onToast={toast} />
             </React.Suspense>
@@ -204,7 +223,7 @@ export default function ProjectSetupPage({
 
           <Section title="Coming later" description="These are set up for each project in a later release.">
             <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200">
-              {LATER.map((item) => (
+              {setupLaterItems(conditionSettings).map((item) => (
                 <li key={item.title} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-3">
                   <div className="min-w-0">
                     <p className="text-sm font-medium text-slate-800">{item.title}</p>

@@ -184,9 +184,13 @@ export const newTagSet = () => ({ id: null, name: "", word: "", values: { from: 
 
 const slug = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 30);
 
-/** Gives every unsaved set an id from its name, unique among the others. */
-export function assignTagSetIds(sets) {
-  const taken = new Set(sets.map((s) => s.id).filter(Boolean));
+/**
+ * Gives every unsaved set an id from its name, unique among the others and never one of
+ * `savedSets` (the stored list), so a set removed in this draft cannot hand its id - and the
+ * filters that name it - to a new set.
+ */
+export function assignTagSetIds(sets, savedSets = []) {
+  const taken = new Set([...sets, ...(Array.isArray(savedSets) ? savedSets : [])].map((s) => s?.id).filter(Boolean));
   return sets.map((s) => {
     if (s.id) return s;
     const base = slug(s.name) || "tags";

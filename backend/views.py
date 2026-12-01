@@ -111,7 +111,13 @@ class LiveRowsCache:
                 rows = self._hit(key, version)
                 if rows is not None:
                     return rows
-            rows = load()
+            try:
+                rows = load()
+            except BaseException:
+                with self._mu:  # no rows: the next request loads again
+                    if self._loading.get(key) is lock:
+                        del self._loading[key]
+                raise
             with self._mu:
                 self._items[key] = (version, rows)
                 self._stores[key] = store
@@ -119,7 +125,11 @@ class LiveRowsCache:
                 while len(self._items) > self.max_projects:
                     old, _ = self._items.popitem(last=False)
                     self._stores.pop(old, None)
-                    self._loading.pop(old, None)
+                    held = self._loading.get(old)
+                    if held is not None and not held.locked():
+                        # a lock still held is a load in progress: kept, so a request for
+                        # that project waits for it instead of starting a second load
+                        del self._loading[old]
             return rows
 
     def clear(self) -> None:

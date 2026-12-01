@@ -11,6 +11,7 @@ from backend import conditions_legacy as L
 from backend.app_conditions import TRY_TARGETS
 from backend.conditions import project as cp
 from backend.store import MAX_PRIVATE_VIEWS
+from backend.views import LIVE_ROWS
 from tests import fixtures as fx
 from tests.fakes import InMemoryStore
 from tests.test_app import (ADMIN_AUTH, AUTH, BASE, OUTSIDER_AUTH, PM_AUTH, PRINCIPAL_AUTH, P,
@@ -810,3 +811,40 @@ def test_received_stored_normalized_and_unchanged_save_keeps_hash(cenv):
     assert current_hash() == before
     # scope is stored in full form as well (pinned in the settings test)
     assert "root" in cenv.store.get_project(P)["scope"]["rfi"]
+
+
+# ====================================================================== final review fixes
+
+def test_legacy_views_list_without_views_reads_no_rfis(env, monkeypatch):
+    calls = []
+    real = env.store.list_rfis
+    monkeypatch.setattr(env.store, "list_rfis", lambda *a, **kw: calls.append(a) or real(*a, **kw))
+    LIVE_ROWS.clear()  # a cold cache: a context would read every stored RFI
+    out = listed(env)
+    assert (out["mode"], out["views"]) == ("legacy", [])
+    assert calls == []
+    conditions(env, "legacy")  # views exist: their summaries need the context
+    assert listed(env)["views"] and calls
+
+
+def test_saves_during_a_running_sync_share_one_retry(cenv):
+    """Each scope / tags save while a sync holds the lock reuses the waiting follow-up."""
+    release, started = threading.Event(), []
+    cenv.coord.start = lambda mode, **kw: started.append(mode) or None  # always busy
+    cenv.coord.sleep = lambda seconds: release.wait(5)
+
+    def retries():
+        return [t for t in threading.enumerate() if t.name == "sync-incremental-retry"]
+
+    try:
+        for name in ("scope", "tags", "scope"):
+            cur = cenv.http.get(f"{BASE}/settings/{name}", headers=PM_AUTH).json()
+            r = cenv.http.put(f"{BASE}/settings/{name}", headers=PM_AUTH, json=cur)
+            assert r.status_code == 200, r.text
+        assert len(retries()) == 1
+    finally:
+        cenv.coord.start = lambda mode, **kw: object()  # the retry now starts and exits
+        release.set()
+    for t in retries():
+        t.join(5)
+    assert retries() == [] and cenv.coord._retrying == set()

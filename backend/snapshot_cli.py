@@ -44,7 +44,9 @@ intended and never counted (spec "stale stays stale"): a decision already stale 
 rejected) but stays stale (review) with conditions. The snapshot records per view the decided
 rows (`decisions`: {id: [decision, stale]}) and, with conditions, the stale rows whose view
 decision has no v2 signature (`staleAtMigration`: {id: [decided at, RFI updated in ACC]}), only
-when non-empty; neither is compared itself. A row is exempt only when the RFI was changed in
+when non-empty. Decisions are compared per RFI (value and staleness, so a decision lost or
+changed while the row stays in one bucket is a difference), after the exemption; the
+`staleAtMigration` marks are not compared themselves. A row is exempt only when the RFI was changed in
 ACC after the decision (an untouched RFI with no v2 signature is a migration fault and is
 reported), and every exempt row is printed as a `note:` line. With conditions a view whose
 review rules or filter could not be applied records `degraded` (always a difference), and
@@ -254,7 +256,8 @@ class Labels:
 ID_LABELS = Labels()
 
 
-# per-view keys that support the "stale stays stale" exemption; never compared themselves
+# per-view keys compared by `_decision_lines` (decisions, after the exemption) or only
+# supporting the "stale stays stale" exemption (staleAtMigration); not compared as raw values
 _DECISION_KEYS = ("decisions", "staleAtMigration")
 
 
@@ -295,10 +298,16 @@ def _stale_at_migration(fresh: dict, stale: dict) -> set[str]:
 
 
 def _excused(v: dict, rids: set[str]) -> dict:
-    """`v` with the exempt rows moved to review (and its counts to match)."""
+    """`v` with the exempt rows moved to review, their decisions marked stale (and its counts
+    to match)."""
     if not rids:
         return v
+    decisions = dict(v.get("decisions") or {})
+    for rid in rids:
+        if rid in decisions:
+            decisions[rid] = [decisions[rid][0], True]
     out = {b: [i for i in v.get(b, []) if i not in rids] for b in BUCKETS}
+    out["decisions"] = decisions
     out["review"] = sorted(out["review"] + sorted(rids))
     counts = dict(v.get("counts") or {})
     for rid in rids:
@@ -310,6 +319,25 @@ def _excused(v: dict, rids: set[str]) -> dict:
 
 
 DEGRADED = "  {side}: {what} could not be applied (not comparable)"
+
+
+def _decision_text(d) -> str:
+    if not d:
+        return "no decision"
+    return f"{d[0]} (stale)" if len(d) > 1 and d[1] else str(d[0])
+
+
+def _decision_lines(va: dict, vb: dict, labels: Labels) -> list[str]:
+    """Decision value / staleness differences per RFI (a decision lost, changed or freshened
+    in one side shows even when the row's bucket is the same)."""
+    da, db = va.get("decisions") or {}, vb.get("decisions") or {}
+    lines = []
+    for rid in sorted(set(da) | set(db), key=lambda r: (labels.rfi(r), r)):
+        a, b = da.get(rid), db.get(rid)
+        if (list(a) if a else None) != (list(b) if b else None):
+            lines.append(f"  decision {labels.rfi(rid)}: {_decision_text(a)} -> "
+                         f"{_decision_text(b)}")
+    return lines
 
 
 def diff_views(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
@@ -348,6 +376,7 @@ def diff_views(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
                 own.append(f"  flags {labels.rfi(rid)}: {fa[rid]} -> {fb[rid]}")
         if va.get("counts") != vb.get("counts"):
             own.append(f"  counts: {va.get('counts')} -> {vb.get('counts')}")
+        own += _decision_lines(va, vb, labels)
         compared_a = {k: v for k, v in va.items() if k not in _DECISION_KEYS}
         compared_b = {k: v for k, v in vb.items() if k not in _DECISION_KEYS}
         if own or compared_a != compared_b:

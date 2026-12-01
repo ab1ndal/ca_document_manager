@@ -177,8 +177,13 @@ def _view_json(view: dict, ctx: ProjectCtx, cctx: ConditionContext) -> dict:
     }
 
 
-def _views_json(store, ctx: ProjectCtx, cctx: ConditionContext) -> list[dict]:
-    return [_view_json(v, ctx, cctx) for v in store.list_views(ctx.pid, KIND, _me(ctx) or None)]
+def _views_json(store, ctx: ProjectCtx, cctx: ConditionContext | None) -> list[dict]:
+    """The user's views; `cctx` None -> built here only when there is a view to summarise
+    (the context's value lists read every stored RFI)."""
+    views = store.list_views(ctx.pid, KIND, _me(ctx) or None)
+    if views and cctx is None:
+        cctx = ctx.runtime.views.condition_context()
+    return [_view_json(v, ctx, cctx) for v in views]
 
 
 # ====================================================================== view bodies
@@ -572,10 +577,11 @@ def add_condition_routes(app: FastAPI) -> None:
         if kind != KIND:
             return _bad("unknown item kind")
         store = store_of(request)
-        cctx = ctx.runtime.views.condition_context()
+        # the condition context (a read of every stored RFI on a miss) only when a view's
+        # summary needs it: a legacy project without views reads no RFI here
         return {"mode": _mode(store, ctx.pid),
                 "canCreateShared": allowed(ctx.access, "edit_rules"),
-                "views": _views_json(store, ctx, cctx)}
+                "views": _views_json(store, ctx, None)}
 
     @app.post("/api/projects/{pid}/views", status_code=201)
     def create_view(request: Request, body: Any = Body(None),
@@ -632,7 +638,7 @@ def add_condition_routes(app: FastAPI) -> None:
             store.reorder_views(ctx.pid, KIND, ids, ctx.user.upn)
         except ValueError:
             return _err("invalid_order", 422)
-        return {"views": _views_json(store, ctx, ctx.runtime.views.condition_context())}
+        return {"views": _views_json(store, ctx, None)}
 
     @app.put("/api/projects/{pid}/views/{view}")
     def update_view(request: Request, view: str, body: Any = Body(None),

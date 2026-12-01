@@ -12,8 +12,8 @@ from datetime import datetime
 from backend.acc.fields import BUILTIN_RFI_FIELDS
 from backend.conditions import engine
 from backend.conditions.engine import Compiled
-from backend.conditions.model import (CONDITION_VERSION, CompileError, ConditionContext, kind_of,
-                                      leaves, parse)
+from backend.conditions.model import (CONDITION_VERSION, CompileError, ConditionContext, Group,
+                                      kind_of, leaves, parse)
 from backend.rfi_columns import parse_ts
 
 __all__ = ["DEFAULT_RECEIVED", "RECEIVED_LEAF_KINDS", "check_received_definition",
@@ -28,6 +28,8 @@ DEFAULT_RECEIVED: dict = {
     "fallback": ["openedAt", "createdAt"]}
 
 _UNUSABLE = "The received-by rule could not be read"
+_NO_ABSENCE = ("Received-by rules can't use \"is empty\" or \"None of\": an activity entry "
+               "only lists what changed, so almost every entry would match")
 _FALLBACK_KEYS = frozenset(f["key"] for f in BUILTIN_RFI_FIELDS
                            if f["type"] in ("datetime", "date")) - {"receivedByNyaAt"}
 
@@ -51,9 +53,18 @@ def _shape_problem(defn) -> str | None:
     return None
 
 
+def _groups(node):
+    if isinstance(node, Group):
+        yield node
+        for child in node.children:
+            yield from _groups(child)
+
+
 def check_received_definition(defn, ctx: ConditionContext) -> list[str]:
     """Plain-language problems with a definition; empty = usable. Only status, option and
-    people rules (what activity entries carry), at least one, nothing time-dependent."""
+    people rules (what activity entries carry), at least one, nothing time-dependent, and no
+    rule that holds on an absent value ("is empty", "None of"): a field an entry does not
+    carry counts as empty, so such a rule matches nearly every entry."""
     problem = _shape_problem(defn)
     if problem:
         return [problem]
@@ -65,6 +76,9 @@ def check_received_definition(defn, ctx: ConditionContext) -> list[str]:
     if any(kind_of(lf.field, ctx.catalog) not in (*RECEIVED_LEAF_KINDS, None)
            for lf in leaves(root)):
         return ["Received-by rules can only use status, option and people fields"]
+    if any(lf.op == "is_empty" for lf in leaves(root)) or any(
+            g.op == "none" for g in _groups(root)):
+        return [_NO_ABSENCE]
     if compiled.time_dependent:
         return ["Received-by rules cannot depend on today's date"]
     return []

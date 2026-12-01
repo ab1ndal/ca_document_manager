@@ -194,6 +194,7 @@ class RefreshCoordinator:
         self._mu = threading.Lock()
         self._job: SyncJob | None = None
         self.last_job: SyncJob | None = None  # most recently launched (diagnostics / tests)
+        self._retrying: set[str] = set()  # modes with a `start_soon` retry thread waiting
 
     def is_running(self) -> bool:
         with self._mu:
@@ -280,20 +281,39 @@ class RefreshCoordinator:
     def start_soon(self, mode: str, *, attempts: int = RECONNECT_SYNC_ATTEMPTS,
                    delay: float = RECONNECT_SYNC_DELAY) -> SyncJob | None:
         """Start now, or keep retrying in the background while another sync holds the lock
-        (e.g. a sync fenced by the reconnect is still unwinding)."""
+        (e.g. a sync fenced by the reconnect is still unwinding). A retry already waiting for
+        `mode` is reused (it starts after this call, so its run sees what the caller saved)."""
         job = self.start(mode)
         if job is not None:
             return job
+        with self._mu:
+            if mode in self._retrying:
+                return None
+            self._retrying.add(mode)
 
         def retry():
-            for _ in range(attempts):
-                self.sleep(delay)
-                try:
-                    if self.start(mode) is not None:
-                        return
-                except Exception:  # noqa: BLE001
-                    logger.exception("background %s sync could not start", mode)
-            logger.warning("background %s sync never got the lock", mode)
+            owned = True  # this thread holds the `_retrying` mark
+            try:
+                for _ in range(attempts):
+                    self.sleep(delay)
+                    with self._mu:  # from here a new caller queues its own follow-up
+                        self._retrying.discard(mode)
+                        owned = False
+                    try:
+                        if self.start(mode) is not None:
+                            return
+                    except Exception:  # noqa: BLE001
+                        logger.exception("background %s sync could not start", mode)
+                    with self._mu:
+                        if mode in self._retrying:  # another caller's retry took over
+                            return
+                        self._retrying.add(mode)
+                        owned = True
+                logger.warning("background %s sync never got the lock", mode)
+            finally:
+                if owned:
+                    with self._mu:
+                        self._retrying.discard(mode)
 
         threading.Thread(target=retry, daemon=True, name=f"sync-{mode}-retry").start()
         return None

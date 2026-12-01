@@ -1203,7 +1203,7 @@ def test_sync_reads_every_stored_rfi_once(clock, monkeypatch):
     calls = count_calls(monkeypatch, store, "list_rfis")
     res = sync_(acc, store, "incremental", clock)
     assert res["mode"] == "incremental" and res["status"] == "ok", res
-    assert len(calls) == 1  # one condition context for the run (its catalog reused at the end)
+    assert len(calls) == 0  # default scope / received: no value lists, no full read
 
 
 def test_scoped_pre_state_is_one_bulk_read(clock, monkeypatch):
@@ -1238,3 +1238,60 @@ def test_empty_hint_value_lists_everything(clock):
     res = sync_(acc, store, "incremental", clock)
     assert res["status"] == "ok", res
     assert [b["filter"] for b in reconcile_searches(acc)] == [{"includeHidden": True}]
+
+
+# ---------------------------------------------------------------- final review: latency
+
+def test_legacy_default_sync_reads_no_stored_rfis(clock, monkeypatch):
+    rfi = fx.make_rfi()
+    store, acc = make_env(clock, [rfi])
+    assert sync_(acc, store, "full", clock)["status"] == "ok"
+    clock.advance(minutes=10)
+    acc.edit(rfi["id"], title="changed")
+    calls = count_calls(monkeypatch, store, "list_rfis")
+    res = sync_(acc, store, "incremental", clock, lookups=False, allow_full_fallback=False)
+    assert res["mode"] == "incremental" and res["status"] == "ok", res
+    assert calls == []
+
+
+def test_scope_on_discipline_builds_value_lists(clock, monkeypatch):
+    rfi = fx.make_rfi(discipline=["Electrical"])
+    store, acc = make_env(clock, [rfi, fx.make_rfi(discipline=["Plumbing"])])
+    set_scope(store, {"field": "discipline", "op": "in", "values": ["Electrical"]})
+    calls = count_calls(monkeypatch, store, "list_rfis")
+    res = sync_(acc, store, "full", clock)
+    assert res["status"] == "ok", res
+    assert calls  # the scope's Discipline options are the stored values
+    assert store.scope_ids(PID) == {rfi["id"]}
+
+
+def test_bare_catalog_keeps_hashes():
+    from backend.conditions.fields import with_value_lists
+    from backend.catalog import load_catalog
+    store = InMemoryStore()
+    store.create_project(PID, "Project", "acc", "a@nya.com")
+    bare = load_catalog(store, PID)
+    assert with_value_lists(bare, []).version == bare.version
+    plain = cp.context(store, PID, only_for=[cp.scope_condition(store.get_project(PID))])
+    full = cp.context(store, PID)
+    defn = cp.received_definition(store, PID)
+    assert cp.received_hash(defn, plain.tag_sets, plain.catalog.version,
+                            plain.connection_user_id) == cp.received_hash(
+        defn, full.tag_sets, full.catalog.version, full.connection_user_id)
+
+
+def test_received_rederive_limit_on_open_vs_background(clock, monkeypatch):
+    store, acc = make_env(clock, [fx.make_rfi()])
+    limits = []
+    real = cp.rederive_received
+    monkeypatch.setattr(cp, "rederive_received",
+                        lambda s, p, limit=2000, ctx=None: limits.append(limit)
+                        or real(s, p, limit, ctx=ctx))
+    assert sync_(acc, store, "full", clock)["status"] == "ok"
+    clock.advance(minutes=10)
+    res = sync_(acc, store, "incremental", clock, lookups=False, allow_full_fallback=False)
+    assert res["status"] == "ok", res
+    clock.advance(minutes=10)
+    assert sync_(acc, store, "incremental", clock)["status"] == "ok"
+    assert limits == [sync.REDERIVE_LIMIT, sync.ON_OPEN_REDERIVE_LIMIT, sync.REDERIVE_LIMIT]
+    assert sync.ON_OPEN_REDERIVE_LIMIT == 200 and sync.REDERIVE_LIMIT == 2000
