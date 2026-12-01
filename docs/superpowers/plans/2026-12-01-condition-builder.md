@@ -65,6 +65,12 @@ returns 410 in conditions mode and INC-view edits are written back for rollback 
 - Location values have no name source yet (catalog has no location options); the engine/UI task
   that handles locations must supply names.
 - `normalize` has one copy (`backend/conditions/tags.py`); `classify.py` imports it.
+- Task 4 engine: read date-only fields (catalog type `date`, e.g. `dueDate`, stored as midnight
+  UTC) with `conditions.fields.date_values` — the stored calendar day, never shifted to PT.
+- Tasks 9/13: the conditions context catalog is `with_value_lists(load_catalog(...), store.list_rfis(pid))`
+  (Discipline/Category as option lists, conditions only; the project catalog stays unchanged);
+  cache it per data version; `/conditions/schema` options come from it.
+- "Any text" and the search box share `fields.search_text(row)`.
 - Tag parser deliberately differs from the classifier on repeated misspelled prefixes
   ("INC2/1NC3" -> {2, 3}, classifier {1, 2, 3}); `prove` will show it if UCSF has such text.
 
