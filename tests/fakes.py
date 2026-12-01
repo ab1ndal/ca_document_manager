@@ -17,7 +17,8 @@ from typing import Any, Callable, Iterable
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from backend.errors import AccAuthExpired, AccError, Conflict, StaleCatalog, StaleSettings
+from backend.errors import (AccAuthExpired, AccError, Conflict, StaleCatalog, StaleSettings,
+                            StaleView)
 from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.rfi_columns import extract_columns, parse_ts
 from backend.secrets_box import SecretBox, TokenCryptoError, generate_key
@@ -34,10 +35,21 @@ from backend.store import (
     PLATFORM_PROJECT_LOCKED,
     PROJECT_DATA_TABLES,
     SETTINGS_AUDIT_ACTIONS,
+    SHADOW_KEY,
     UNSET,
     Credentials,
     Decision,
     StoredRfi,
+    ViewDecision,
+    check_view_decisions,
+    empty_shadow,
+    plan_new_view,
+    plan_reorder,
+    plan_shadow,
+    plan_view_update,
+    sort_views,
+    view_audit_detail,
+    view_audited,
     check_conditions_mode,
     check_settings_key,
     clean_people,
@@ -151,6 +163,8 @@ class InMemoryStore:
         # (pid, kind) -> {"version": int, "fields": {key: row},
         #                 "options": {(key, option id): row}}
         self._catalogs: dict[tuple[str, str], dict] = {}
+        self._views: dict[str, dict[str, dict]] = {}  # pid -> view id -> row (VIEW_COLS)
+        self._view_decisions: dict[tuple[str, str, str], ViewDecision] = {}
 
     # ------------------------------------------------------------ credentials
 
@@ -380,8 +394,8 @@ class InMemoryStore:
                 "catalog_fields": len(cat["fields"]) if cat else 0,
                 "catalog_options": len(cat["options"]) if cat else 0,
                 "catalog_versions": 1 if cat else 0,
-                "views": 0,  # no view rows are written yet
-                "view_decisions": 0,
+                "views": len(self._views.get(project_id, {})),
+                "view_decisions": sum(1 for k in self._view_decisions if k[0] == project_id),
             }
             assert tuple(counts) == PROJECT_DATA_TABLES
             return counts
@@ -426,6 +440,7 @@ class InMemoryStore:
             self._drop_states(project_id)
             for k in [k for k in self._catalogs if k[0] == project_id]:
                 del self._catalogs[k]
+            self._views.pop(project_id, None)  # rows referencing the project; decisions stay
             del self._projects[project_id]
             self._audit_add(project_id, by, "project_unregistered", {})
 
@@ -654,25 +669,140 @@ class InMemoryStore:
                     if p == project_id and inc == increment}
 
     def decide_atomic(self, project_id, increment, rfi_id, decision, expected_version,
-                      expected_signature, evaluate, decided_by) -> Decision:
+                      expected_signature, evaluate, decided_by, *, mirror=None) -> Decision:
+        return self._decide(self._decisions, (project_id, increment, rfi_id), decision,
+                            expected_version, expected_signature, evaluate, decided_by,
+                            mirror, self._view_decisions)
+
+    def get_view_decisions(self, project_id, view_id) -> dict[str, ViewDecision]:
+        with self._lock:
+            return {rid: d for (p, v, rid), d in self._view_decisions.items()
+                    if p == project_id and v == view_id}
+
+    def decide_view_atomic(self, project_id, view_id, rfi_id, decision, expected_version,
+                           expected_signature, evaluate, decided_by, *,
+                           mirror=None) -> ViewDecision:
+        return self._decide(self._view_decisions, (project_id, view_id, rfi_id), decision,
+                            expected_version, expected_signature, evaluate, decided_by,
+                            mirror, self._decisions)
+
+    def _next_decision(self, table, key, decision, signature, by, expected_version=UNSET):
+        """The row replacing `table[key]` (version + 1); with `expected_version` (a CAS, not a
+        mirror) a different stored version -> Conflict."""
+        cur = table.get(key)
+        current = cur.version if cur else None
+        if expected_version is not UNSET and expected_version != current:
+            raise Conflict()
+        fields = dict(rfi_id=key[2], decision=decision, signature=signature,
+                      version=(current or 0) + 1, decided_at=self.now(), decided_by=by)
+        if table is self._decisions:
+            return Decision(increment=key[1], **fields)
+        return ViewDecision(view_id=key[1], **fields)
+
+    def _decide(self, table, key, decision, expected_version, expected_signature, evaluate,
+                decided_by, mirror, mirror_table):
         if decision not in DECISIONS:
             raise ValueError(f"invalid decision {decision!r}")
-        with self._lock:  # == one transaction with both rows locked
-            row = self._rfis.get((project_id, rfi_id))
-            sig, eligible = evaluate(row.frozen() if row else None)
+        with self._lock:  # == one transaction with the rows locked; written only at the end
+            row = self._rfis.get((key[0], key[2]))
+            stored = row.frozen() if row else None
+            sig, eligible = evaluate(stored)
             if not eligible or sig != expected_signature:
                 raise Conflict()
-            key = (project_id, increment, rfi_id)
-            current = self._decisions.get(key)
-            current_version = current.version if current else None
-            if expected_version != current_version:
-                raise Conflict()
-            new = Decision(rfi_id=rfi_id, increment=increment, decision=decision,
-                           signature=expected_signature,
-                           version=(current_version or 0) + 1,
-                           decided_at=self.now(), decided_by=decided_by)
-            self._decisions[key] = new
+            new = self._next_decision(table, key, decision, expected_signature, decided_by,
+                                      expected_version)
+            writes = [(table, key, new)]
+            target = mirror(stored) if mirror is not None else None
+            if target is not None:
+                mkey = (key[0], target[0], key[2])
+                writes.append((mirror_table, mkey, self._next_decision(
+                    mirror_table, mkey, decision, target[1], decided_by)))
+            for t, k, v in writes:
+                t[k] = v
             return new
+
+    def replace_view_decisions(self, project_id, view_id, rows) -> int:
+        rows = list(rows)
+        check_view_decisions(view_id, rows)
+        with self._lock:
+            for k in [k for k in self._view_decisions if k[:2] == (project_id, view_id)]:
+                del self._view_decisions[k]
+            for r in rows:
+                self._view_decisions[(project_id, view_id, r.rfi_id)] = r
+            return len(rows)
+
+    # ------------------------------------------------------------ saved views
+
+    def _project_views(self, project_id) -> list[dict]:
+        return list(self._views.get(project_id, {}).values())
+
+    def list_views(self, project_id, kind, owner_key) -> list[dict]:
+        check_item_kind(kind)
+        with self._lock:
+            return copy.deepcopy(sort_views(self._project_views(project_id), kind, owner_key))
+
+    def get_view_def(self, project_id, view_id) -> dict | None:
+        with self._lock:
+            return copy.deepcopy(self._views.get(project_id, {}).get(view_id))
+
+    def _view_for_write(self, project_id, view_id, expected_version) -> dict:
+        self._need_project(project_id)
+        cur = self._views.get(project_id, {}).get(view_id)
+        if cur is None:
+            raise KeyError(view_id)
+        if cur["version"] != expected_version:
+            raise StaleView(copy.deepcopy(cur))
+        return cur
+
+    def _audit_view(self, project_id, by, action, view_id, before, after) -> None:
+        if view_audited(before, after):
+            self._audit_add(project_id, by, action, view_audit_detail(view_id, before, after))
+
+    def create_view(self, project_id, kind, view, by) -> dict:
+        with self._lock:
+            self._need_project(project_id)
+            row = plan_new_view(self._project_views(project_id), kind, copy.deepcopy(view),
+                                by, self.now())
+            self._views.setdefault(project_id, {})[row["id"]] = row
+            self._audit_view(project_id, by, "view_created", row["id"], None, row)
+            return copy.deepcopy(row)
+
+    def update_view(self, project_id, view_id, changes, expected_version, by) -> dict:
+        with self._lock:
+            cur = self._view_for_write(project_id, view_id, expected_version)
+            row = plan_view_update(self._project_views(project_id), cur,
+                                   copy.deepcopy(changes), by, self.now())
+            self._views[project_id][view_id] = row
+            self._audit_view(project_id, by, "view_updated", view_id, cur, row)
+            return copy.deepcopy(row)
+
+    def delete_view(self, project_id, view_id, expected_version, by) -> None:
+        with self._lock:
+            cur = self._view_for_write(project_id, view_id, expected_version)
+            del self._views[project_id][view_id]
+            self._audit_view(project_id, by, "view_deleted", view_id, cur, None)
+
+    def reorder_views(self, project_id, kind, ids, by) -> None:
+        with self._lock:
+            self._need_project(project_id)
+            before = plan_reorder(self._project_views(project_id), kind, ids)
+            for position, view_id in enumerate(ids):
+                self._views[project_id][view_id]["position"] = position
+            self._audit_add(project_id, by, "views_reordered",
+                            {"before": before, "after": list(ids)})
+
+    # ------------------------------------------------------------ shadow mode
+
+    def record_shadow(self, project_id, checks, mismatches, last) -> None:
+        with self._lock:
+            self._need_project(project_id)
+            key = (project_id, SHADOW_KEY)
+            self._config[key] = plan_shadow(self._config.get(key), checks, mismatches,
+                                            copy.deepcopy(last), self.now())
+
+    def get_shadow(self, project_id) -> dict:
+        with self._lock:
+            return copy.deepcopy(self._config.get((project_id, SHADOW_KEY)) or empty_shadow())
 
     # ------------------------------------------------------------ rfis
 
@@ -917,6 +1047,19 @@ class InMemoryStore:
             cur = self._visits.get(key)
             if cur is None or cutoff > cur:
                 self._visits[key] = cutoff
+
+    def copy_visits(self, project_id, mapping) -> int:
+        with self._lock:
+            n = 0
+            for (pid, oid, view), seen in list(self._visits.items()):
+                new = mapping.get(view) if pid == project_id else None
+                if new is None or new == view:
+                    continue
+                cur = self._visits.get((pid, oid, new))
+                if cur is None or seen > cur:
+                    self._visits[(pid, oid, new)] = seen
+                    n += 1
+            return n
 
     # ------------------------------------------------------------ lookups
 
