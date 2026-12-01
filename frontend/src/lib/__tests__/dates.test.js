@@ -13,6 +13,14 @@ describe("dates (Pacific Time)", () => {
     expect(formatDateTime(undefined)).toBe("");
   });
 
+  it("short date-time is Pacific, no year, no zone", async () => {
+    const { formatShortDateTime } = await import("../dates.js");
+    expect(formatShortDateTime("2026-11-30T21:10:00Z")).toBe("Nov 30 1:10 PM");
+    expect(formatShortDateTime("2026-07-01T06:30:00Z")).toBe("Jun 30 11:30 PM");
+    expect(formatShortDateTime("garbage")).toBe("");
+    expect(formatShortDateTime(null)).toBe("");
+  });
+
   it("file stamp is Pacific and file-name safe", () => {
     expect(formatFileStamp("2026-07-01T06:30:00Z")).toBe("2026-06-30_23-30");
     expect(formatFileStamp("2026-03-01T20:05:00Z")).toBe("2026-03-01_12-05");
