@@ -14,17 +14,17 @@ from backend import flags as flag_rules
 from backend import inc3_log
 from backend.attachments import file_refs
 from backend.activity import received_fallback
+from backend.catalog import Catalog, load_catalog
+from backend.catalog_legacy import LEGACY_VERSION
 from backend.classify import classify, collect_evidence, evidence_signature, parse_view_increment
 from backend.errors import Conflict, NotFound
 from backend.history import activity_timeline, comment_list
 from backend.fields import (
     ROW_META,
-    attribute_labels,
     custom_field_order,
     flatten_custom_attributes,
     increment_options,
     matches_query,
-    option_labels,
     parse_query,
     pick_fields,
     strip_increment_terms,
@@ -49,10 +49,13 @@ INC3_LOG_FIELD = "inc3Log"
 
 
 class ViewService:
-    def __init__(self, store, project_id: str, now: Callable[[], datetime] | None = None):
+    def __init__(self, store, project_id: str, now: Callable[[], datetime] | None = None, *,
+                 catalog_source: str | None = None):
         self.store = store
         self.project_id = project_id
         self.now = now or getattr(store, "now", None) or (lambda: datetime.now(timezone.utc))
+        # None = `FIELD_CATALOG_SOURCE`, read per request (switching needs no rebuild)
+        self.catalog_source = catalog_source
 
     # ------------------------------------------------------------------ helpers
 
@@ -65,20 +68,40 @@ class ViewService:
             raise NotFound()
         return f"INC {n}", n
 
+    def _catalog(self) -> Catalog:
+        """The project's field catalog; built once per request (`_context` / `rfi_detail`),
+        never per RFI."""
+        return load_catalog(self.store, self.project_id, source=self.catalog_source)
+
+    @staticmethod
+    def _detail_order(catalog: Catalog) -> list[str]:
+        """Visible custom field keys in detail-panel order: the catalog's order, except that the
+        legacy source keeps today's order (field-list fields in file order, then learned names
+        by `norm_attr_name`), so UCSF is unchanged until the switch (removed in Task 17)."""
+        keys = [f.key for f in catalog.fields if f.origin == "custom" and f.visible]
+        if catalog.version == LEGACY_VERSION:
+            rank = {k: i for i, k in enumerate(
+                custom_field_order({"attributes": catalog.attribute_names()}))}
+            keys.sort(key=lambda k: rank.get(k, len(rank)))
+        return keys
+
     def _context(self) -> dict:
         identity = self.store.get_acc_identity(self.project_id)
         types = self.store.get_config(self.project_id, "rfi_types") or {}
-        learned = self.store.get_attribute_labels(self.project_id)
-        option_map = option_labels(learned)
+        catalog = self._catalog()
+        option_map = catalog.option_labels()
         return {
             "identity": identity,
             "user_id": identity.get("user_id") if identity else None,
             "types": types,
+            # user decision: Increment options stay field-list-only until piece 3, so a catalog
+            # name can never move an RFI between INC buckets
             "options": increment_options(),
             "locations": self.store.get_locations(self.project_id),
             "option_map": option_map,
-            "flags": flag_rules.resolve(flag_rules.load_rules(), attribute_labels(learned),
+            "flags": flag_rules.resolve(flag_rules.load_rules(), catalog.attribute_names(),
                                         option_map),
+            "catalog": catalog,
         }
 
     @staticmethod
@@ -265,16 +288,15 @@ class ViewService:
         if rfi is None or rfi.deleted_at is not None:
             raise NotFound()
         data = rfi.data
-        learned = self.store.get_attribute_labels(self.project_id)
+        catalog = self._catalog()
+        option_map = catalog.option_labels()
         flat = flatten_custom_attributes(data, self.store.get_locations(self.project_id),
-                                         options=option_labels(learned))
+                                         options=option_map)
         attr_ids = [a.get("id") for a in data.get("customAttributes") or []
                     if isinstance(a, dict) and a.get("id")]
         values = {aid: flat.pop(aid) for aid in attr_ids if aid in flat}
-        labels = attribute_labels(learned)
-        rank = {aid: i for i, aid in enumerate(custom_field_order(learned))}
-        shown = sorted((aid for aid in values if labels.get(aid)),
-                       key=lambda aid: rank.get(aid, len(rank)))
+        labels = catalog.attribute_names()
+        shown = [key for key in self._detail_order(catalog) if key in values]
         types = self.store.get_config(self.project_id, "rfi_types") or {}
         type_name = str(types.get(data.get("rfiTypeId")) or "").strip() or None
         extra = self.store.get_rfi_derived(self.project_id, [rfi_id]).get(rfi_id) or {}
@@ -283,8 +305,7 @@ class ViewService:
         history = self.store.get_rfi_history(self.project_id, rfi_id)
         people = self.store.get_people(self.project_id)
         timeline_ctx = {"people": people, "locations": self.store.get_locations(self.project_id),
-                        "types": types, "attr_labels": labels,
-                        "option_map": option_labels(learned)}
+                        "types": types, "attr_labels": labels, "option_map": option_map}
         return {
             # None = not read by a sync yet; names resolved here (no ids in the payload)
             "activity": activity_timeline(history.get("activity"), timeline_ctx),

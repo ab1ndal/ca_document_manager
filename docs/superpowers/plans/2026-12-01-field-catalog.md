@@ -35,7 +35,7 @@
 
 ## Review Focus
 
-1. **UCSF's learned labels name an Increment option the field list lacks.** Today `increment_options()` reads `fieldList.json` only; the catalog's Increment options are field list ∪ learned. Such an option would start counting as dropdown evidence and move RFIs between buckets. Expected: the Task 8 live `compare` stays identical; if it does not, stop and ask the user (see Open questions). Pinned in Task 8 (`test_increment_options_from_catalog_field_names_only`).
+1. **UCSF's learned labels name an Increment option the field list lacks.** Today `increment_options()` reads `fieldList.json` only; the catalog's Increment options are field list ∪ learned. Such an option would start counting as dropdown evidence and move RFIs between buckets. Expected: the Task 8 live `compare` stays identical; if it does not, stop and ask the user (see Open questions). **Resolved (user decision, Task 8):** Increment options stay field-list-only (`fields.increment_options()`) until piece 3; pinned by `test_increment_options_stay_field_list_only`.
 2. **ACC returns a dropdown value as label text with different case/spacing** ("inc  3" vs option "INC 3"). Expected: matches via `matches_option` rule 2; an *unnamed* option never matches by text; ids compare case-sensitively. Pinned in Task 5.
 3. **Two admins edit the Fields page at once / name two fields alike.** Expected: stale `version` → 409 with the fresh catalog, nothing written; case/space-folded duplicate among visible fields (incl. built-ins) or among options of one field → 409 with the exact copy. Pinned in Tasks 2 and 10.
 4. **Discovery breaks mid-sync or the run is fenced.** Expected: failing `record_discovered` = one warning `field list not updated`, run status `warning`, RFIs and watermark still stored; a fenced run records nothing. Pinned in Task 7.
@@ -214,12 +214,12 @@ File-disjointness inside each wave: A (acc/fields.py + `DiscoveredField` in stor
 
 **Interfaces — Consumes:** Task 5 `load_catalog`, Task 6. **Produces:**
 - `ViewService(store, project_id, now=None, *, catalog_source: str | None = None)`; `ViewService._catalog() -> Catalog` = `load_catalog(store, pid, source=self.catalog_source)`, read once per `_context()` / `rfi_detail()`.
-- `_context()`: `option_map = catalog.option_labels()`; `options` (increment) = `{oid: name}` of `catalog.field(classify.INCREMENT_ATTR)`'s **named** options (empty if absent); `flags = flag_rules.resolve(load_rules(), catalog.attribute_names(), option_map)`; new key `catalog`.
-- `rfi_detail()`: `customFields` = visible custom fields present on the RFI, in `catalog.fields` order, `label` = name; timeline ctx `attr_labels = catalog.attribute_names()`, `option_map = catalog.option_labels()`.
+- `_context()`: `option_map = catalog.option_labels()`; `options` (increment) = `fields.increment_options()` unchanged (**user decision:** field-list-only until piece 3; `catalog.py` has no increment-option API); `flags = flag_rules.resolve(load_rules(), catalog.attribute_names(), option_map)`; new key `catalog`.
+- `rfi_detail()`: `customFields` = visible custom fields present on the RFI, in `catalog.fields` order (legacy source: today's field-list-then-learned order, via `custom_field_order`, until Task 17), `label` = name; timeline ctx `attr_labels = catalog.attribute_names()`, `option_map = catalog.option_labels()`.
 - `build_lookups(store, pid, source=None)`: `options`/`attributes` from `load_catalog(...)` (same shapes).
 - `fields.increment_options`, `custom_field_order` lose their last production callers (deleted in Task 17, not now).
 
-- [ ] **Step 1: Write failing tests:** `test_increment_options_from_catalog_field_names_only` (catalog source: Increment field with one unnamed option → that option is no evidence); `test_view_catalog_source_catalog_uses_db_names` (rename via `update_catalog_field` changes the detail panel label); `test_rfi_detail_hides_hidden_custom_field`; `test_lookups_from_catalog`. Existing `test_views.py`, `test_flags.py`, `test_lookups.py` stay green unchanged (legacy default).
+- [ ] **Step 1: Write failing tests:** `test_increment_options_stay_field_list_only` (both sources: a catalog-named Increment option the field list lacks, an unnamed one, and a catalog rename of a field-list option give no new evidence; replaces the original `test_increment_options_from_catalog_field_names_only` per the user decision); `test_view_catalog_source_catalog_uses_db_names` (rename via `update_catalog_field` changes the detail panel label); `test_rfi_detail_hides_hidden_custom_field`; `test_lookups_from_catalog`. Existing `test_views.py`, `test_flags.py`, `test_lookups.py` stay green unchanged (legacy default).
 - [ ] **Step 2: Run** `poetry run pytest tests/test_views.py tests/test_lookups.py -q` — FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** `poetry run pytest -q` — PASS.

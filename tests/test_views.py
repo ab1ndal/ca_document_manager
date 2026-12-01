@@ -641,3 +641,144 @@ def test_rfi_detail_activity_and_comments(memory_store):
     text = str(d["activity"]) + str(d["comments"])
     for raw in ("U1", "U-nobody", fx.TYPE_INC3, fx.INCREMENT_ATTR, "aaaaaaaa", "'l1'"):
         assert raw not in text, raw
+
+
+# ====================================================================== field catalog (Task 8)
+
+NEW_INC_OPT = "99999999-0000-4000-8000-0000000000c2"  # an Increment option the field list lacks
+
+
+def name_catalog(store, fields=None, options=None):
+    if store.get_project(P) is None:
+        store.create_project(P, "Views", "acc", "x@nyase.com")
+    store.set_catalog_names(P, "rfi", "import", fields or {}, options or {}, "test")
+    return store.get_catalog(P, "rfi")["version"]
+
+
+def test_increment_options_stay_field_list_only(memory_store):
+    """User decision: Increment options come from the field list until piece 3, whatever the
+    catalog says. A catalog-named option the field list lacks, an unnamed (discovered) option
+    and a renamed field-list option give no new dropdown evidence; the field list's own
+    options still do, under their field-list names."""
+    from backend.store import DiscoveredField
+    unnamed = "99999999-0000-4000-8000-0000000000c3"
+    new_named = fx.make_rfi(customAttributes=[
+        {"id": fx.INCREMENT_ATTR, "values": [NEW_INC_OPT]}])
+    new_unnamed = fx.make_rfi(customAttributes=[
+        {"id": fx.INCREMENT_ATTR, "values": [unnamed]}])
+    listed = fx.make_rfi(customAttributes=[fx.increment_attr(2)])
+    store = seed(memory_store, [new_named, new_unnamed, listed])
+    store.create_project(P, "Views", "acc", "x@nyase.com")
+    store.record_discovered(P, "rfi", {fx.INCREMENT_ATTR: DiscoveredField(
+        {"options"}, {unnamed, NEW_INC_OPT, fx.INCREMENT_OPTIONS[2]})}, fx.BASE_TIME)
+    name_catalog(store, {fx.INCREMENT_ATTR: "Increment"},
+                 {fx.INCREMENT_ATTR: {NEW_INC_OPT: "INC 2",
+                                      fx.INCREMENT_OPTIONS[2]: "INC 5"}})
+    for source in ("catalog", "legacy"):
+        svc = ViewService(store, P, catalog_source=source)
+        res = svc.get_view("INC 2", ALICE)
+        shown = {r["id"] for b in ("items", "review", "rejected") for r in res[b]}
+        assert shown == {listed["id"]}, source
+        res5 = svc.get_view("INC 5", ALICE)
+        assert not any(res5[b] for b in ("items", "review", "rejected")), source
+
+
+def test_view_catalog_source_catalog_uses_db_names(memory_store):
+    rfi = fx.make_rfi(customAttributes=[fx.increment_attr(3),
+                                        {"id": VENDOR_ATTR, "values": ["V-7"]},
+                                        {"id": LEARNED_ATTR, "values": ["opt-yes"]}])
+    store = seed(memory_store, [rfi])
+    v = name_catalog(store, {VENDOR_ATTR: "Vendor ref", LEARNED_ATTR: "Impact"},
+                     {LEARNED_ATTR: {"opt-yes": "Rebar"}})
+    svc = ViewService(store, P, catalog_source="catalog")
+    d = svc.rfi_detail(rfi["id"])
+    # Increment is not in this project's catalog yet: not shown (no field-list names here)
+    assert d["customFields"] == [{"label": "Impact", "value": "Rebar"},
+                                 {"label": "Vendor ref", "value": "V-7"}]
+    store.update_catalog_field(P, "rfi", VENDOR_ATTR, name="Vendor RFI no.",
+                               expected_version=v, by="test")
+    labels = [f["label"] for f in svc.rfi_detail(rfi["id"])["customFields"]]
+    assert labels == ["Impact", "Vendor RFI no."]
+    row = row_of(svc.get_view("INC 3", ALICE, fields=[LEARNED_ATTR]), rfi["id"])[1]
+    assert row[LEARNED_ATTR] == "Rebar"
+    # the legacy source (default) still reads the field list + learned labels only
+    legacy = [f["label"] for f in ViewService(store, P).rfi_detail(rfi["id"])["customFields"]]
+    assert legacy == ["Increment", "Vendor's RFI Number"]
+
+
+def test_rfi_detail_hides_hidden_custom_field(memory_store):
+    rfi = fx.make_rfi(customAttributes=[{"id": VENDOR_ATTR, "values": ["V-7"]},
+                                        {"id": LEARNED_ATTR, "values": ["free text"]}])
+    store = seed(memory_store, [rfi])
+    v = name_catalog(store, {VENDOR_ATTR: "Vendor ref", LEARNED_ATTR: "Impact"})
+    store.update_catalog_field(P, "rfi", VENDOR_ATTR, hidden=True, expected_version=v,
+                               by="test")
+    d = ViewService(store, P, catalog_source="catalog").rfi_detail(rfi["id"])
+    assert d["customFields"] == [{"label": "Impact", "value": "free text"}]
+    assert "V-7" not in str(d)
+
+
+def test_view_source_follows_env(memory_store, monkeypatch):
+    rfi = fx.make_rfi(customAttributes=[{"id": VENDOR_ATTR, "values": ["V-7"]}])
+    store = seed(memory_store, [rfi])
+    name_catalog(store, {VENDOR_ATTR: "Vendor ref"})
+    svc = ViewService(store, P)
+    assert svc.rfi_detail(rfi["id"])["customFields"][0]["label"] == "Vendor's RFI Number"
+    monkeypatch.setenv("FIELD_CATALOG_SOURCE", "catalog")
+    assert svc.rfi_detail(rfi["id"])["customFields"][0]["label"] == "Vendor ref"
+
+
+def test_legacy_detail_order_is_field_list_then_learned_by_name(memory_store):
+    """The legacy source keeps today's detail-panel order exactly: field-list custom fields in
+    file order, then learned names alphabetically with ACC's "NN - " prefix ignored."""
+    zeta, alpha = "aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002"
+    rfi = fx.make_rfi(customAttributes=[
+        {"id": zeta, "values": ["z"]}, {"id": alpha, "values": ["a"]},
+        {"id": VENDOR_ATTR, "values": ["V-1"]},
+        {"id": "eb5a579a-543a-4241-ac84-c12be28a7d67", "values": ["CCD-1"]},
+        {"id": "7f2e3e37-8f64-47ef-b757-e53abab77e09", "values": ["free"]}])
+    store = seed(memory_store, [rfi])
+    store.merge_attribute_labels(P, {zeta: "01 - Zeta", alpha: "02 - Alpha"}, {})
+    labels = [f["label"] for f in ViewService(store, P).rfi_detail(rfi["id"])["customFields"]]
+    assert labels == ["CCD #, NMA/ACD #", "AHJ", "Vendor's RFI Number", "02 - Alpha",
+                      "01 - Zeta"]
+
+
+def test_legacy_context_equals_field_helpers(memory_store):
+    """Legacy source: cell and flag names are exactly today's `fields` helpers' maps."""
+    from backend.fields import attribute_labels, option_labels
+    store = seed(memory_store)
+    store.merge_attribute_labels(
+        P, {LEARNED_ATTR: "14 - Impact To Ongoing Work", fx.INCREMENT_ATTR: "Learned name"},
+        {LEARNED_ATTR: {REBAR: "Rebar"},
+         fx.INCREMENT_ATTR: {NEW_INC_OPT: "INC 9", fx.INCREMENT_OPTIONS[3]: "Renamed"}})
+    learned = store.get_attribute_labels(P)
+    ctx = ViewService(store, P)._context()
+    assert ctx["option_map"] == option_labels(learned)
+    assert ctx["catalog"].attribute_names() == attribute_labels(learned)
+    assert ctx["options"] == increment_options()
+
+
+def test_catalog_built_once_per_request(memory_store, monkeypatch):
+    from backend import views
+    calls = []
+    real = views.load_catalog
+
+    def counting(*a, **kw):
+        calls.append(1)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(views, "load_catalog", counting)
+    rfis = [fx.make_rfi(title=f"INC 3 - beam {i}") for i in range(5)]
+    store = seed(memory_store, rfis)
+    svc = ViewService(store, P)
+    res = svc.get_view("INC 3", ALICE, fields="*")
+    assert len(res["review"]) + len(res["items"]) == 5 and len(calls) == 1
+    calls.clear()
+    svc.rfi_detail(rfis[0]["id"])
+    assert len(calls) == 1
+    calls.clear()
+    bucket = "items" if res["items"] else "review"
+    r = res[bucket][0]
+    svc.decide("INC 3", r["id"], "accepted", r["decisionVersion"], r["signature"], ALICE)
+    assert len(calls) == 1
