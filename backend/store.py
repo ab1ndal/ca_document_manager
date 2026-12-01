@@ -324,6 +324,10 @@ class Store(Protocol):
         """Data of every non-deleted RFI (importer joins; not for request paths)."""
         ...
 
+    def rfi_folder_urns(self, project_id: str) -> set[str]:
+        """`virtualFolderUrn` of every non-deleted RFI of the project (download allow-list)."""
+        ...
+
     # locks
     def try_sync_lock(self, project_id: str, *, timeout: float | None = None
                       ) -> ContextManager[SyncLock | None]:

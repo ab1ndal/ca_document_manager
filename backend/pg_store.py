@@ -743,6 +743,14 @@ class PostgresStore:
                 " ORDER BY id COLLATE \"C\"", (project_id,)).fetchall()
         return [r[0] for r in rows]
 
+    def rfi_folder_urns(self, project_id) -> set[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT data->>'virtualFolderUrn' FROM rfis"
+                " WHERE project_id = %s AND deleted_at IS NULL"
+                "   AND COALESCE(data->>'virtualFolderUrn', '') <> ''", (project_id,)).fetchall()
+        return {r[0] for r in rows}
+
     # ------------------------------------------------------------ decisions
 
     def get_decisions(self, project_id, increment) -> dict[str, Decision]:

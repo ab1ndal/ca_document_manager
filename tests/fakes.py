@@ -734,6 +734,11 @@ class InMemoryStore:
                     "options": {k: dict(v) for k, v in
                                 self._attr_options.get(project_id, {}).items() if v}}
 
+    def rfi_folder_urns(self, project_id) -> set[str]:
+        with self._lock:
+            return {r.data["virtualFolderUrn"] for _, r in self._live(project_id)
+                    if r.data.get("virtualFolderUrn")}
+
     def list_rfis(self, project_id) -> list[dict]:
         with self._lock:
             return [copy.deepcopy(r.data) for _, r in self._live(project_id)]

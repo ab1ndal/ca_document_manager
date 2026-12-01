@@ -791,6 +791,18 @@ def test_list_rfis_live_only(store):
     assert store.list_rfis("other-project") == []
 
 
+def test_rfi_folder_urns_per_project_live_only(store):
+    a = fx.make_rfi(virtualFolderUrn="urn:folder:a")
+    gone = fx.make_rfi(virtualFolderUrn="urn:folder:gone")
+    bare = fx.make_rfi()
+    store.upsert_detail_rows(P, [a, gone, bare])
+    store.upsert_detail_rows("other-project", [fx.make_rfi(virtualFolderUrn="urn:folder:b")])
+    store.mark_deleted(P, {gone["id"]})
+    assert store.rfi_folder_urns(P) == {"urn:folder:a"}
+    assert store.rfi_folder_urns("other-project") == {"urn:folder:b"}
+    assert store.rfi_folder_urns("nobody") == set()
+
+
 # ====================================================================== Postgres only
 
 @pytest.fixture
