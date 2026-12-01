@@ -230,3 +230,20 @@ describe("isTransientError", () => {
     expect(isTransientError(new NotFoundError(null))).toBe(false);
   });
 });
+
+describe("condition settings on the setup page", () => {
+  it("shows them only in conditions mode, to member managers", async () => {
+    const { showConditionSettings } = await import("../setup.js");
+    expect(showConditionSettings({ mode: "conditions", views: [] }, true)).toBe(true);
+    expect(showConditionSettings({ mode: "conditions" }, false)).toBe(false);
+    for (const listing of [null, undefined, {}, { mode: "legacy" }, { mode: "shadow" }]) {
+      expect(showConditionSettings(listing, true)).toBe(false);
+    }
+  });
+
+  it("keeps the scope placeholder until the scope section is shown", async () => {
+    const { setupLaterItems } = await import("../setup.js");
+    expect(setupLaterItems(false).map((i) => i.title)).toEqual(["Scope & base filters", "Highlight rules"]);
+    expect(setupLaterItems(true).map((i) => i.title)).toEqual(["Highlight rules"]);
+  });
+});
