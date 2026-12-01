@@ -79,6 +79,8 @@ function Workspace({ api, onLogout }) {
   const [attempt, setAttempt] = useState(0);
   const [projectId, setProjectId] = useState(null);
   const [detail, setDetail] = useState(null); // {id, data}
+  const [detailFailed, setDetailFailed] = useState(null); // project id whose detail failed to load
+  const [detailAttempt, setDetailAttempt] = useState(0);
   const [notice, setNotice] = useState(readAccNotice); // one-shot toast for the next page
   // `?page=setup` opens project setup (only for projects the user may manage)
   const [page, setPage] = useState(() => (readLocation().page === SETUP_PAGE ? SETUP_PAGE : null));
@@ -149,15 +151,26 @@ function Workspace({ api, onLogout }) {
     api
       .forProject(projectId)
       .get("", { timeoutMs: LOAD_TIMEOUT_MS })
-      .then((data) => !cancelled && setDetail({ id: projectId, data }))
+      .then((data) => {
+        if (cancelled) return;
+        setDetail({ id: projectId, data });
+        setDetailFailed(null);
+      })
       .catch((err) => {
-        // otherwise the list entry (name, status, permissions) is enough to work with
-        if (!cancelled && isProjectGoneError(err)) recheckProjects(projectId);
+        if (cancelled) return;
+        if (isProjectGoneError(err)) recheckProjects(projectId);
+        // the RFI pages work from the list entry; setup shows the failure and offers a retry
+        else setDetailFailed(projectId);
       });
     return () => {
       cancelled = true;
     };
-  }, [api, projectId, recheckProjects]);
+  }, [api, projectId, recheckProjects, detailAttempt]);
+
+  const retryDetail = useCallback(() => {
+    setDetailFailed(null);
+    setDetailAttempt((n) => n + 1);
+  }, []);
 
   const project = useMemo(() => {
     const entry = projects?.find((p) => p.id === projectId);
@@ -166,6 +179,11 @@ function Workspace({ api, onLogout }) {
   }, [projects, projectId, detail]);
 
   const onSetupPage = page === SETUP_PAGE && canOpenSetup(project);
+  // lost the right to manage this project (own role changed, list reloaded): leave setup for
+  // good, so it doesn't reopen if the permission comes back later
+  if (page === SETUP_PAGE && project && !onSetupPage) setPage(null);
+  const detailState =
+    detail?.id === projectId ? "ready" : detailFailed === projectId ? "error" : "loading";
 
   useEffect(() => {
     if (projectId) writeLocation({ projectId, page: onSetupPage ? SETUP_PAGE : null });
@@ -279,6 +297,8 @@ function Workspace({ api, onLogout }) {
           onBack={() => showPage(null)}
           onNewProject={openNewProject}
           onProjectChanged={refreshProject}
+          detailState={detailState}
+          onRetryDetail={retryDetail}
           onLogout={onLogout}
           initialNotice={notice}
         />

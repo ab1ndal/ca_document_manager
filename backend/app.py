@@ -898,6 +898,17 @@ def _still_admin(settings: Settings, upn: str | None) -> bool:
     return bool(upn) and upn.strip().lower() in settings.firm_admins
 
 
+# Rows that pin the platform project: the store refuses a different pick once any exist (a held
+# sync lock refuses it too, but only for the length of a sync).
+_PLATFORM_PINNING_TABLES = ("rfis", "sync_state")
+
+
+def _platform_project_locked(store, pid: str) -> bool:
+    """Whether the project's platform project can no longer be changed (synced data exists)."""
+    counts = store.project_row_counts(pid)
+    return any(counts.get(t, 0) for t in _PLATFORM_PINNING_TABLES)
+
+
 def _connection_json(store, pid: str, *, details: bool) -> dict:
     """The project's ACC connection; account details only when `details`."""
     ident = store.get_acc_identity(pid)
@@ -954,9 +965,12 @@ def _add_routes(app: FastAPI) -> None:
         sync = store.sync_health(ctx.pid)
         if sync.get("lastError") and not _sees_errors(ctx.access):
             sync["lastError"] = "sync_failed"
-        return {**_project_json(ctx.runtime.project), "role": ctx.access.role,
-                "permissions": permissions(ctx.access), "connection": connection,
-                "sync": sync}
+        out = {**_project_json(ctx.runtime.project), "role": ctx.access.role,
+               "permissions": permissions(ctx.access), "connection": connection,
+               "sync": sync}
+        if allowed(ctx.access, "connect"):  # only those who can change the platform project
+            out["platformProjectLocked"] = _platform_project_locked(store, ctx.pid)
+        return out
 
     @app.post("/api/projects", status_code=201)
     def create_project(request: Request, body: CreateProjectBody,
@@ -1115,7 +1129,8 @@ def _add_routes(app: FastAPI) -> None:
             st.store.set_connection_user(ctx.pid, who["user_id"], who["name"],
                                          who.get("email") or "", ctx.user.upn)
         return {**_project_json(rt.project),
-                "connection": _connection_json(st.store, ctx.pid, details=True)}
+                "connection": _connection_json(st.store, ctx.pid, details=True),
+                "platformProjectLocked": _platform_project_locked(st.store, ctx.pid)}
 
     # ------------------------------------------------------------ members / audit
 

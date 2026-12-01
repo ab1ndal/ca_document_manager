@@ -19,6 +19,37 @@ const LATER = [
   { title: "Highlight rules", text: "Which RFIs get flagged for attention." },
 ];
 
+/** Connection + ACC project while the project's detail loads, or after it failed to. */
+function DetailPending({ state, onRetry }) {
+  if (state === "error") {
+    return (
+      <Section title="ACC connection and project">
+        <Note tone="error">
+          Couldn't load this project's ACC connection and project.{" "}
+          {onRetry ? (
+            <button type="button" className="font-medium underline underline-offset-2" onClick={onRetry}>
+              Try again
+            </button>
+          ) : null}
+        </Note>
+      </Section>
+    );
+  }
+  return (
+    <>
+      {["ACC connection", "ACC project"].map((title) => (
+        <Section key={title} title={title}>
+          <div className="flex flex-col gap-2.5" aria-busy="true" aria-label={`Loading the ${title}`}>
+            {[0, 1, 2].map((i) => (
+              <div key={i} className="h-4 w-2/3 animate-pulse rounded bg-slate-100 motion-reduce:animate-none" />
+            ))}
+          </div>
+        </Section>
+      ))}
+    </>
+  );
+}
+
 const STATUS_TONE = {
   setup: "border-amber-200 bg-amber-50 text-amber-800",
   active: "border-emerald-200 bg-emerald-50 text-emerald-700",
@@ -29,7 +60,8 @@ const STATUS_TONE = {
  * Project setup: details, ACC connection, ACC project, people, and placeholders for what comes
  * next. Opened with `?page=setup` by anyone with `manage_members`; Admin-only parts (details,
  * connection actions, ACC project) follow `manage_project` / `connect`. `onProjectChanged`
- * re-reads the project (list + detail) and resolves to the fresh detail.
+ * re-reads the project (list + detail) and resolves to the fresh detail. The connection and
+ * ACC project sections need the detail (`detailState` "loading" | "ready" | "error").
  */
 export default function ProjectSetupPage({
   api,
@@ -42,6 +74,8 @@ export default function ProjectSetupPage({
   onProjectChanged,
   onLogout,
   initialNotice,
+  detailState = "ready",
+  onRetryDetail,
 }) {
   const [notice, setNotice] = useState(initialNotice || null);
   const [toasts, setToasts] = useState([]);
@@ -121,28 +155,36 @@ export default function ProjectSetupPage({
           ) : null}
 
           <ProjectDetails
+            // re-seed the form whenever the server's name or status changes
+            key={JSON.stringify([project.name, project.status])}
             api={api}
             project={project}
             canEdit={can(project, "manage_project")}
             onSaved={onProjectChanged}
             onToast={toast}
           />
-          <ConnectionSection
-            api={api}
-            project={project}
-            canConnect={canConnect}
-            refreshKey={connectionKey}
-            onChanged={onProjectChanged}
-            onToast={toast}
-          />
-          <PlatformProjectSection
-            api={api}
-            project={project}
-            canEdit={canConnect}
-            connected={!!project.connection?.connected}
-            onSaved={refreshAll}
-            onToast={toast}
-          />
+          {detailState === "ready" ? (
+            <>
+              <ConnectionSection
+                api={api}
+                project={project}
+                canConnect={canConnect}
+                refreshKey={connectionKey}
+                onChanged={onProjectChanged}
+                onToast={toast}
+              />
+              <PlatformProjectSection
+                api={api}
+                project={project}
+                canEdit={canConnect}
+                connected={!!project.connection?.connected}
+                onSaved={refreshAll}
+                onToast={toast}
+              />
+            </>
+          ) : (
+            <DetailPending state={detailState} onRetry={onRetryDetail} />
+          )}
           <PeopleSection
             api={api}
             me={me}

@@ -934,6 +934,24 @@ def test_platform_project_locked_after_rfis_or_sync_state(env):
     assert env.store.get_project(pid)["connector_settings"]["project_id"] == "plat-b"
 
 
+def test_project_detail_platform_project_locked_flag(env):
+    # P has stored RFIs: locked; only connect-capable viewers (Admins) get the flag
+    assert env.http.get(BASE, headers=ADMIN_AUTH).json()["platformProjectLocked"] is True
+    for headers in (AUTH, PM_AUTH, PRINCIPAL_AUTH):
+        assert "platformProjectLocked" not in env.http.get(BASE, headers=headers).json()
+    # a new project: free (also after picking), locked from its first sync_state row
+    pid = _fresh(env)
+    url = f"/api/projects/{pid}"
+    assert env.http.get(url, headers=ADMIN_AUTH).json()["platformProjectLocked"] is False
+    r = env.http.put(f"{url}/platform-project", headers=ADMIN_AUTH, json=PLATFORM)
+    assert r.status_code == 200 and r.json()["platformProjectLocked"] is False
+    env.store.start_sync(pid, "incremental")
+    assert env.http.get(url, headers=ADMIN_AUTH).json()["platformProjectLocked"] is True
+    r = env.http.put(f"{url}/platform-project", headers=ADMIN_AUTH,
+                     json={**PLATFORM, "projectId": "plat-c"})
+    assert r.status_code == 409  # the flag and the store's refusal agree
+
+
 def test_platform_project_change_clears_lookups_when_unlocked(env):
     pid = _fresh(env)
     url = f"/api/projects/{pid}/platform-project"

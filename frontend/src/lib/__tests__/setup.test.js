@@ -5,6 +5,7 @@ import {
   describeSyncError,
   isLastPm,
   isPlatformLocked,
+  roleChangeWarnings,
   suggestProjectId,
   validateEmail,
   validateProjectId,
@@ -96,19 +97,40 @@ describe("isLastPm", () => {
 });
 
 describe("isPlatformLocked", () => {
-  it("is locked once the project has synced or tried to", () => {
-    const base = { platformProject: { name: "Tower" } };
-    expect(isPlatformLocked({ ...base, sync: { lastFullSuccessAt: "2026-11-01T00:00:00Z" } })).toBe(true);
-    expect(isPlatformLocked({ ...base, sync: { lastIncrementalSuccessAt: "2026-11-01T00:00:00Z" } })).toBe(true);
-    expect(isPlatformLocked({ ...base, sync: { running: true } })).toBe(true);
-    expect(isPlatformLocked({ ...base, sync: { lastError: "boom" } })).toBe(true);
+  it("follows the server's flag", () => {
+    expect(isPlatformLocked({ platformProject: { name: "Tower" }, platformProjectLocked: true })).toBe(true);
+    expect(isPlatformLocked({ platformProject: null, platformProjectLocked: true })).toBe(true);
+    expect(isPlatformLocked({ platformProject: { name: "Tower" }, platformProjectLocked: false })).toBe(false);
   });
 
-  it("is not locked without a platform project or any sync", () => {
-    expect(isPlatformLocked({ platformProject: null, sync: { lastFullSuccessAt: "x" } })).toBe(false);
-    expect(isPlatformLocked({ platformProject: { name: "Tower" }, sync: { running: false } })).toBe(false);
-    expect(isPlatformLocked({ platformProject: { name: "Tower" } })).toBe(false);
+  it("does not guess from sync health when the flag is absent", () => {
+    expect(isPlatformLocked({ platformProject: { name: "Tower" }, sync: { lastFullSuccessAt: "x", running: true } })).toBe(false);
     expect(isPlatformLocked(null)).toBe(false);
+  });
+});
+
+describe("roleChangeWarnings", () => {
+  const members = [
+    { email: "pm1@x.com", role: "pm" },
+    { email: "pm2@x.com", role: "pm" },
+    { email: "st@x.com", role: "staff" },
+  ];
+  const me = { upn: "PM1@x.com", isAdmin: false };
+
+  it("warns a non-Admin PM who demotes themselves even when other PMs exist", () => {
+    expect(roleChangeWarnings(members, members[0], "staff", me)).toEqual({ lastPm: false, self: true });
+  });
+
+  it("warns when the last PM is demoted", () => {
+    const one = [members[0], members[2]];
+    expect(roleChangeWarnings(one, members[0], "staff", { upn: "admin@x.com", isAdmin: true })).toEqual({ lastPm: true, self: false });
+  });
+
+  it("needs no confirmation otherwise", () => {
+    expect(roleChangeWarnings(members, members[1], "staff", me)).toBeNull();
+    expect(roleChangeWarnings(members, members[2], "pm", me)).toBeNull();
+    expect(roleChangeWarnings(members, members[0], "staff", { ...me, isAdmin: true })).toBeNull();
+    expect(roleChangeWarnings(members, members[0], "pm", me)).toBeNull();
   });
 });
 

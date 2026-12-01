@@ -71,14 +71,22 @@ export function isLastPm(members, email) {
 }
 
 /**
- * Whether the platform project can no longer be changed. The server refuses once the project
- * has synced rows or sync state; the detail's sync health is the closest signal the UI has (the
- * server's 409 `platform_project_locked` stays authoritative).
+ * What a role change costs, or null when it needs no confirmation: `lastPm` when it demotes
+ * the project's only PM, `self` when a non-Admin PM demotes themselves (they lose setup).
+ */
+export function roleChangeWarnings(members, member, nextRole, me) {
+  if (member?.role !== "pm" || nextRole === "pm") return null;
+  const lastPm = isLastPm(members, member.email);
+  const self = !me?.isAdmin && sameEmail(member.email, me?.upn);
+  return lastPm || self ? { lastPm, self } : null;
+}
+
+/**
+ * Whether the platform project can no longer be changed: the server's `platformProjectLocked`
+ * (synced data exists; sent to Admins). Its 409 `platform_project_locked` stays authoritative.
  */
 export function isPlatformLocked(project) {
-  if (!project?.platformProject) return false;
-  const s = project.sync || {};
-  return !!(s.running || s.lastIncrementalSuccessAt || s.lastFullSuccessAt || s.lastError);
+  return project?.platformProjectLocked === true;
 }
 
 // Stored sync errors are either these codes or raw text that may hold ACC URLs or ids; raw

@@ -44,7 +44,11 @@ export default function PlatformProjectSection({ api, project, canEdit: canEditR
 
   const fail = useCallback((err, fallback) => {
     const code = errorCode(err);
-    if (code === "platform_project_locked") setLockedByServer(true);
+    if (code === "platform_project_locked") {
+      setLockedByServer(true); // the section's own Locked line says it; no second note
+      setProblem(null);
+      return;
+    }
     setProblem({ tone: code === "integration_required" ? "warning" : "error", text: describeSetupError(err, fallback) });
   }, []);
 

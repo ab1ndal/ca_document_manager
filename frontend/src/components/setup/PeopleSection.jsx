@@ -7,7 +7,16 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Badge } from "@/components/Badges";
 import { ConfirmDialog, Note, Section } from "@/components/setup/parts";
 import { formatDate } from "@/lib/dates";
-import { PROJECT_ROLES, describeSetupError, isLastPm, roleLabel, sameEmail, validateEmail } from "@/lib/setup";
+import { NotFoundError } from "@/lib/api";
+import {
+  PROJECT_ROLES,
+  describeSetupError,
+  isLastPm,
+  roleChangeWarnings,
+  roleLabel,
+  sameEmail,
+  validateEmail,
+} from "@/lib/setup";
 
 const TIMEOUT_MS = 8000;
 
@@ -39,7 +48,8 @@ const LAST_PM_WARNING =
 
 /**
  * Who is on the project. Anyone with `manage_members` adds people by email, changes roles and
- * removes people; the server checks every change. Removing or demoting the last PM asks first.
+ * removes people; the server checks every change. Removing anyone asks first; so does demoting
+ * the last PM, or a non-Admin PM demoting themselves (they lose project setup).
  */
 export default function PeopleSection({ api, me, canManage, onChanged, onToast }) {
   const emailId = useId();
@@ -53,6 +63,9 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
   const [pending, setPending] = useState(null); // email being changed
   const [rowError, setRowError] = useState("");
   const [confirm, setConfirm] = useState(null); // {kind: "remove"|"demote", member, role?}
+  // what the dialog shows: the last confirm target, kept while it animates closed
+  const [shown, setShown] = useState(null);
+  if (confirm && confirm !== shown) setShown(confirm);
 
   const load = useCallback(async () => {
     setLoadError("");
@@ -82,7 +95,7 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
       setFormError(`Already on this project as ${roleLabel(role)}.`);
       return;
     }
-    if (existing && existing.role === "pm" && isLastPm(members, existing.email)) {
+    if (existing && roleChangeWarnings(members, existing, role, me)) {
       setConfirm({ kind: "demote", member: existing, role });
       return;
     }
@@ -128,7 +141,11 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
       if (isMe(member)) await onChanged();
     } catch (err) {
       setConfirm(null);
-      setRowError(describeSetupError(err, "Couldn't remove that person — please try again."));
+      setRowError(
+        err instanceof NotFoundError
+          ? "They're no longer on this project."
+          : describeSetupError(err, "Couldn't remove that person — please try again.")
+      );
       load();
     } finally {
       setPending(null);
@@ -137,14 +154,16 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
 
   const requestRole = (member, nextRole) => {
     if (nextRole === member.role) return;
-    if (member.role === "pm" && isLastPm(members, member.email)) setConfirm({ kind: "demote", member, role: nextRole });
+    if (roleChangeWarnings(members, member, nextRole, me)) setConfirm({ kind: "demote", member, role: nextRole });
     else changeRole(member, nextRole);
   };
 
-  const confirmMember = confirm?.member;
+  const confirmMember = shown?.member;
+  const confirmRole = shown?.role;
   const confirmName = confirmMember ? confirmMember.name || confirmMember.email : "";
   const lastPm = confirmMember ? isLastPm(members, confirmMember.email) : false;
-  const selfLosesAccess = confirmMember && isMe(confirmMember) && !me?.isAdmin;
+  const selfLosesAccess = !!confirmMember && isMe(confirmMember) && !me?.isAdmin;
+  const demoteWarnings = shown?.kind === "demote" ? roleChangeWarnings(members, confirmMember, confirmRole, me) : null;
 
   return (
     <Section
@@ -287,13 +306,17 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
       <ConfirmDialog
         open={confirm?.kind === "demote"}
         onOpenChange={(open) => !open && setConfirm(null)}
-        title={`Make ${confirmName} ${roleLabel(confirm?.role)}?`}
-        confirmLabel={`Make ${roleLabel(confirm?.role)}`}
+        title={`Make ${confirmName} ${roleLabel(confirmRole)}?`}
+        confirmLabel={`Make ${roleLabel(confirmRole)}`}
         busy={!!pending}
-        onConfirm={() => changeRole(confirmMember, confirm.role)}
+        onConfirm={() => changeRole(confirmMember, confirmRole)}
       >
-        <p className="font-medium text-amber-800">{LAST_PM_WARNING}</p>
-        {selfLosesAccess ? <p>This is you — you won't be able to manage people here afterwards.</p> : null}
+        {demoteWarnings?.lastPm ? <p className="font-medium text-amber-800">{LAST_PM_WARNING}</p> : null}
+        {demoteWarnings?.self ? (
+          <p className="font-medium text-amber-800">
+            This is you — as Staff you won't be able to open project setup or manage people here.
+          </p>
+        ) : null}
       </ConfirmDialog>
     </Section>
   );
