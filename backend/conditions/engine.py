@@ -1,0 +1,386 @@
+"""The condition engine (pure, no I/O): compile a condition once per request into nested
+closures, then evaluate stored RFI data cheaply.
+
+Reuses the model (`parse`, `validate`, `kind_of`), the tag parser (`find`, `find_labels`,
+`findings_key`) and the field accessors (`raw_values`, `date_values`, ...); operator semantics
+are spec §Operators.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import date, timedelta
+from typing import Literal
+
+from backend.conditions import fields as F
+from backend.conditions.model import (_UNREADABLE, CompileError, ConditionContext, Leaf, Node,
+                                      _describe_leaf, _field_name, kind_of, parse, validate)
+from backend.conditions.tags import Finding, find, find_labels, findings_key, normalize
+
+__all__ = ["SIGNATURE_VERSION", "Compiled", "CompiledBase", "compile", "compile_base",
+           "search_hint"]
+
+SIGNATURE_VERSION = 1
+
+Predicate = Callable[[dict], bool]
+_TIME_KEYS = frozenset({F.DAYS_OPEN_KEY, F.RECEIVED_KEY})
+
+
+# ---------------------------------------------------------------- leaves
+
+class _Tags:
+    """Tag findings of one field for a leaf, memoised per compile (shared by every leaf and by
+    the include / review halves of a base filter) per (tag set, text)."""
+
+    def __init__(self, key: str, kind: str, tagset, ctx: ConditionContext, memo: dict):
+        self.key, self.tagset, self.ctx, self.memo = key, tagset, ctx, memo
+        self.dropdown = kind != "text"
+
+    def __call__(self, data: dict) -> list[Finding]:
+        if self.dropdown:
+            labels = F.option_labels_for(data, self.key, self.ctx.catalog)
+            return [f for label in labels for f in self._find(label, clean_only=True)]
+        # Keyed by the stored text (`find` normalises on a miss), so a hit costs no
+        # normalisation; same result as `find` over `F.text_values`.
+        return [f for v in F.raw_values(data, self.key) if not isinstance(v, (dict, list))
+                for f in self._find(v)]
+
+    def _find(self, text, clean_only: bool = False) -> tuple[Finding, ...]:
+        k = (self.tagset.id, clean_only, text)
+        hit = self.memo.get(k)
+        if hit is None:
+            hit = tuple(find_labels((text,), self.tagset) if clean_only
+                        else find(text, self.tagset))
+            self.memo[k] = hit
+        return hit
+
+
+@dataclass
+class _LeafEval:
+    leaf: Leaf
+    kind: str | None
+    test: Predicate
+    text: str                     # plain-language description (explain "reason")
+    name: str                     # field name (explain "matchedBy")
+    tags: _Tags | None            # has_tag leaves only
+    wanted: frozenset[int]        # has_tag values
+
+    def tag_hits(self, data: dict) -> list[Finding]:
+        """Findings that made a clean / any has_tag leaf true."""
+        if self.tags is None or self.leaf.match not in ("clean", "any"):
+            return []
+        return [f for f in self.tags(data) if f.values & self.wanted
+                and (self.leaf.match == "any" or f.kind == "clean")]
+
+
+def _false(_data: dict) -> bool:
+    return False
+
+
+def _option_value(value) -> str | None:
+    """A stored option / location value as text (locations may be `{id, name}`)."""
+    if isinstance(value, dict):
+        return value.get("id")
+    return value
+
+
+def _leaf_test(leaf: Leaf, kind: str | None, ctx: ConditionContext,
+               tags: _Tags | None) -> Predicate:
+    key, op, catalog = leaf.field, leaf.op, ctx.catalog
+    if kind is None:
+        return _false
+
+    if op == "has_tag":
+        wanted = frozenset(leaf.values)
+        match = leaf.match
+        if match == "clean":
+            return lambda d: any(f.kind == "clean" and f.values & wanted for f in tags(d))
+        if match == "any":
+            return lambda d: any(f.values & wanted for f in tags(d))
+        if match == "other":
+            def other(d):
+                found = tags(d)
+                return bool(found) and not any(f.values & wanted for f in found)
+            return other
+        return lambda d: not tags(d)
+
+    if kind == "people":
+        if op == "is_empty":
+            return lambda d: not F.person_ids(F.raw_values(d, key))
+        ids = set()
+        for v in leaf.values:
+            if v == {"ref": "connection"}:
+                if ctx.connection_user_id:
+                    ids.add(ctx.connection_user_id)
+            else:
+                ids.add(v["person"])
+        if not ids:
+            return _false
+        return lambda d: not ids.isdisjoint(F.person_ids(F.raw_values(d, key)))
+
+    if kind == "date":
+        return _date_test(leaf, ctx)
+
+    if kind == "number":
+        n = leaf.value
+        if key == F.DAYS_OPEN_KEY:
+            def numbers(d):
+                x = F.days_open(d, ctx)
+                return () if x is None else (x,)
+        else:
+            def numbers(d):
+                return [v for v in F.raw_values(d, key)
+                        if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        if op == "more_than":
+            return lambda d: any(x > n for x in numbers(d))
+        return lambda d: any(x <= n for x in numbers(d))
+
+    if op == "has_value":
+        return lambda d: bool(F.raw_values(d, key))
+    if op == "is_empty":
+        return lambda d: not F.raw_values(d, key)
+
+    if op == "contains":
+        phrases = tuple(normalize(p).casefold() for p in leaf.values)
+        return lambda d: any(p in t.casefold() for t in F.text_values(d, key) for p in phrases)
+
+    # op == "in"
+    if kind == "status":
+        wanted_status = frozenset(leaf.values)
+        return lambda d: any(v in wanted_status for v in F.raw_values(d, key))
+    field = catalog.field(key)
+    if field is None:
+        return _false
+    ids = tuple(leaf.values)
+    return lambda d: any(field.matches_option(oid, _option_value(v))
+                         for v in F.raw_values(d, key) for oid in ids)
+
+
+def _date_test(leaf: Leaf, ctx: ConditionContext) -> Predicate:
+    key, op, catalog = leaf.field, leaf.op, ctx.catalog
+    today = F.today(ctx)
+
+    def dates(d):
+        return F.date_values(d, key, catalog)
+
+    if op == "is_empty":
+        return lambda d: not dates(d)
+    if op == "overdue":
+        return lambda d: d.get("status") not in F.CLOSED_STATUSES and any(
+            x < today for x in dates(d))
+    if op in ("before", "after"):
+        day = date.fromisoformat(leaf.value)
+        if op == "before":
+            return lambda d: any(x < day for x in dates(d))
+        return lambda d: any(x > day for x in dates(d))
+    n = timedelta(days=leaf.value)
+    if op == "within_next_days":
+        lo, hi = today, today + n
+    elif op == "within_last_days":
+        lo, hi = today - n, today
+    else:  # more_than_days_ago
+        limit = today - n
+        return lambda d: any(x < limit for x in dates(d))
+    return lambda d: any(lo <= x <= hi for x in dates(d))
+
+
+def _compile_leaf(leaf: Leaf, ctx: ConditionContext, memo: dict) -> _LeafEval:
+    kind = kind_of(leaf.field, ctx.catalog)
+    tags = None
+    if leaf.op == "has_tag" and kind is not None:
+        tags = _Tags(leaf.field, kind, ctx.tag_sets[leaf.tag], ctx, memo)
+    wanted = frozenset(leaf.values) if leaf.op == "has_tag" else frozenset()
+    return _LeafEval(leaf=leaf, kind=kind, test=_leaf_test(leaf, kind, ctx, tags),
+                     text=_describe_leaf(leaf, ctx), name=_field_name(leaf.field, ctx.catalog),
+                     tags=tags, wanted=wanted)
+
+
+# ---------------------------------------------------------------- groups
+
+@dataclass
+class _GroupEval:
+    op: str
+    children: tuple
+    test: Predicate
+
+
+def _build(node: Node, ctx: ConditionContext, memo: dict):
+    if isinstance(node, Leaf):
+        return _compile_leaf(node, ctx, memo)
+    kids = tuple(_build(c, ctx, memo) for c in node.children)
+    fns = tuple(k.test for k in kids)
+    if len(fns) == 1 and node.op != "none":
+        test = fns[0]
+    elif node.op == "all":
+        def test(d):
+            return all(f(d) for f in fns)
+    elif node.op == "any":
+        def test(d):
+            return any(f(d) for f in fns)
+    else:
+        def test(d):
+            return not any(f(d) for f in fns)
+    return _GroupEval(node.op, kids, test)
+
+
+def _true_leaves(node, data: dict, out: list[_LeafEval]) -> None:
+    """Leaves that hold and count towards the match: under true groups, never under `none`."""
+    if isinstance(node, _LeafEval):
+        if node.test(data):
+            out.append(node)
+    elif node.op != "none" and node.test(data):
+        for child in node.children:
+            _true_leaves(child, data, out)
+
+
+# ---------------------------------------------------------------- signature
+
+def _signature(evals: list[_LeafEval], data: dict) -> str:
+    tagged: dict[tuple[str, str], list] = {}
+    other: set[str] = set()
+    for ev in evals:
+        if ev.tags is not None:
+            k = (ev.leaf.field, ev.leaf.tag)
+            if k not in tagged:
+                tagged[k] = [ev.leaf.field, ev.leaf.tag, findings_key(ev.tags(data))]
+        elif ev.leaf.op != "has_tag":
+            other.add(ev.leaf.field)
+    payload = [SIGNATURE_VERSION, sorted(tagged.values()),
+               sorted([key, sorted(repr(v) for v in F.raw_values(data, key))]
+                      for key in other)]
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=str)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+# ---------------------------------------------------------------- Compiled
+
+class Compiled:
+    """A compiled condition. Build with `compile`; `matches` is the hot path."""
+
+    def __init__(self, root, evals: list[_LeafEval]):
+        self._root = root
+        self._evals = evals
+        self.matches: Predicate = root.test
+        self.reads: frozenset[str] = frozenset(ev.leaf.field for ev in evals)
+        self.time_dependent: bool = any(
+            ev.kind == "date" or ev.leaf.field in _TIME_KEYS for ev in evals)
+
+    def explain(self, data: dict) -> dict:
+        """`matchedBy`: field names of matched clean/any tag leaves (`name~raw` when only
+        misspelled findings matched); `reason`: the matched leaves' labels/descriptions."""
+        hit: list[_LeafEval] = []
+        _true_leaves(self._root, data, hit)
+        by_field: dict[str, list[Finding]] = {}
+        for ev in hit:
+            findings = ev.tag_hits(data)
+            if findings:
+                by_field.setdefault(ev.name, []).extend(findings)
+        matched = []
+        for name, findings in by_field.items():
+            typo_only = all(f.kind == "misspelled" for f in findings)
+            matched.append(f"{name}~{findings[0].raw}" if typo_only else name)
+        reason = dict.fromkeys(ev.text for ev in hit)
+        return {"matchedBy": ", ".join(matched), "reason": "; ".join(reason)}
+
+    def signature(self, data: dict) -> str:
+        """Changes when a tag the condition looks for, or any other field it reads, changes;
+        words outside tags don't count."""
+        return _signature(self._evals, data)
+
+
+def _collect(node, out: list[_LeafEval]) -> list[_LeafEval]:
+    if isinstance(node, _LeafEval):
+        out.append(node)
+    else:
+        for child in node.children:
+            _collect(child, out)
+    return out
+
+
+def _compile(cond, ctx: ConditionContext, memo: dict, *,
+             require_leaf: bool = False) -> Compiled | CompileError:
+    messages = validate(cond, ctx, require_leaf=require_leaf)
+    if messages:
+        return CompileError(tuple(messages))
+    _kind, root = parse(cond)
+    built = _build(root, ctx, memo)
+    return Compiled(built, _collect(built, []))
+
+
+def compile(cond: dict, ctx: ConditionContext) -> Compiled | CompileError:  # noqa: A001
+    """Parse, validate and build `cond` once; a `CompileError` (returned, never raised) when it
+    can't be used."""
+    return _compile(cond, ctx, {})
+
+
+# ---------------------------------------------------------------- base filters
+
+@dataclass
+class CompiledBase:
+    include: Compiled
+    review: Compiled | None
+
+    def bucket(self, data: dict) -> Literal["include", "review"] | None:
+        if self.include.matches(data):
+            return "include"
+        if self.review is not None and self.review.matches(data):
+            return "review"
+        return None
+
+    def signature(self, data: dict) -> str:
+        evals = self.include._evals + (self.review._evals if self.review is not None else [])
+        return _signature(evals, data)
+
+
+def compile_base(base: dict, ctx: ConditionContext) -> CompiledBase | CompileError:
+    """`base = {"include": cond, "review": cond | None}`; both need at least one rule. The two
+    halves share one tag-findings memo."""
+    if not isinstance(base, dict) or "include" not in base or not set(base) <= {
+            "include", "review"}:
+        return CompileError((_UNREADABLE,))
+    memo: dict = {}
+    include = _compile(base["include"], ctx, memo, require_leaf=True)
+    review = None
+    if base.get("review") is not None:
+        review = _compile(base["review"], ctx, memo, require_leaf=True)
+    errors = [c for c in (include, review) if isinstance(c, CompileError)]
+    if errors:
+        return CompileError(tuple(dict.fromkeys(m for e in errors for m in e.messages)))
+    return CompiledBase(include, review)
+
+
+# ---------------------------------------------------------------- sync search hint
+
+def search_hint(cond: dict, ctx: ConditionContext) -> dict:
+    """ACC search filters that select a superset of `cond`: only `status in` / `assignedTo in`
+    leaves directly under a top-level `all` (or a lone leaf root) narrow it; `{}` = list
+    everything (also for a condition that can't be used)."""
+    if validate(cond, ctx):
+        return {}
+    _kind, root = parse(cond)
+    if isinstance(root, Leaf):
+        top = (root,)
+    elif root.op == "all":
+        top = tuple(c for c in root.children if isinstance(c, Leaf))
+    else:
+        return {}
+    hint: dict[str, list] = {}
+    for lf in top:
+        if lf.op != "in":
+            continue
+        if lf.field == "status":
+            values = list(dict.fromkeys(lf.values))
+        elif lf.field == "assignedTo":
+            values = list(dict.fromkeys(
+                ctx.connection_user_id if v == {"ref": "connection"} else v["person"]
+                for v in lf.values if v != {"ref": "connection"} or ctx.connection_user_id))
+            if not values:
+                continue
+        else:
+            continue
+        if lf.field in hint:  # two leaves on one field: both hold, keep the common values
+            values = [v for v in hint[lf.field] if v in values]
+        hint[lf.field] = values
+    return hint
