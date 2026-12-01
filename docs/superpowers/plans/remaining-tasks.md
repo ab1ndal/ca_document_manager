@@ -22,6 +22,13 @@ Draft highlight-rules design: `docs/superpowers/specs/2026-11-30-highlight-rules
 (to be reworked onto the per-project model). Table scope today = open RFIs assigned to the
 connected account, so "Open (Answered)" flags cannot show until scope becomes configurable.
 
+## Multi-project build status (2026-11-30, end of session)
+Plan `docs/superpowers/plans/2026-11-30-projects-roles-setup.md` (subagent-driven; ledger in
+`.superpowers/sdd/2026-11-30-projects-roles-setup/progress.md` — read its RESUME POINT first).
+Done + reviewed: Tasks 0–8 (+ cleanup). UCSF registered as "19361 - UCSF HDH" in cadocmgr_dev;
+snapshot identical after Task 8. Task 9 (setup API) built; fix round 1 in flight. Remaining:
+Task 9 re-review, load UCSF members, Tasks 10–12, final review. Branch not pushed yet.
+
 ## Engineering
 6. **Restart the local API** after the catch-up full sync (started 2026-11-30 10:05 PT) so
    today's fixes (stale banner, admin-only flag note) are live.
