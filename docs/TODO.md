@@ -86,8 +86,12 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
 - [~] Piece 2 — field catalog per project: plan `docs/superpowers/plans/2026-12-01-field-catalog.md`;
       Task 0 baseline `backups/snapshot-field-catalog-baseline.json`; Tasks 1–7, 9, 11, 13, 14
       merged (frontend falls back to today's `/rfis/attributes` until the `/fields` routes
-      deploy); building: 8 (views read the catalog; live snapshot gate after), 10 (API routes);
-      then 12; 15–17 live with you. Decided: Increment options stay field-list-only until Piece 3;
+      deploy); built, merging next: 8
+      (views read the catalog; live snapshot gate). Task 10 (API routes, `fc/task10`) is built
+      but HELD unmerged: `GET /fields` reads the catalog source and the frontend switches to it
+      on 200, so it may only deploy after Task 12 + the UCSF seed/prove (Task 15), else UCSF's
+      custom columns would show unnamed/hidden. Order: 8 → 12 → 15 seed + prove → merge 10 →
+      16 switch default → 17 later. UCSF learned labels checked: all 75 valid for the catalog. Decided: Increment options stay field-list-only until Piece 3;
       `python-multipart` OK
 - [ ] Piece 3 — condition builder: editable scope, base filters, saved views; UCSF proven
       identical (1 clean snapshot + 3 days side by side)  ← critical path for a 2nd project
