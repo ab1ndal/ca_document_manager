@@ -10,7 +10,24 @@ import {
   viewRowsUrl,
   createTryIt,
   tryItText,
+  tryItErrorText,
+  TRY_IT_FAILED,
 } from "../views.js";
+import { ApiError, ForbiddenError, TimeoutError } from "../api.js";
+
+describe("tryItErrorText", () => {
+  it("passes the server's plain-language checks through, never ids", () => {
+    const err = new ApiError(422, { error: "invalid_condition", errors: ["Due date: 'before' needs a date", "a1b2c3d4-0000-4000-8000-000000000000"] });
+    expect(tryItErrorText(err)).toEqual(["Due date: 'before' needs a date"]);
+    expect(tryItErrorText(new ApiError(422, { messages: ["Add at least one condition"] }))).toEqual(["Add at least one condition"]);
+  });
+
+  it("falls back to setup wording, then to the Try-it default", () => {
+    expect(tryItErrorText(new ForbiddenError({}))).toEqual(["You don't have permission to do that."]);
+    expect(tryItErrorText(new TimeoutError(8000))).toEqual(["The server is taking too long to answer."]);
+    expect(tryItErrorText(new ApiError(422, { error: "weird_code" }))).toEqual([TRY_IT_FAILED]);
+  });
+});
 
 const view = (id, extra = {}) => ({
   id,

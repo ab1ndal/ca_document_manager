@@ -273,3 +273,250 @@ export function leafText(leaf, schema) {
   if (op === "in") return `${name} ${words} ${valueNames(leaf, field, schema)}`;
   return `${name} ${words}`;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Editor helpers: what each control offers and how a choice changes the rule. Components render
+// these lists as they are; keys are list keys only, never shown.
+
+/** What value control an operator needs: "list" | "phrases" | "days" | "date" | "tag" | "none". */
+export function opInput(op) {
+  if (op === "contains") return "phrases";
+  if (op === "in") return "list";
+  if (op in DAYS_OPS) return "days";
+  if (DATE_OPS.has(op)) return "date";
+  if (op === "has_tag") return "tag";
+  return "none";
+}
+
+/** Whether a group may be added inside the group at `path` (root = depth 1, at most 4). */
+export const canAddGroup = (path) => (Array.isArray(path) ? path.length : 0) + 2 <= MAX_DEPTH;
+
+/** Stable string for a path ("" = root), for list keys and error lookup. */
+export const pathKey = (path) => (Array.isArray(path) ? path.join(".") : "");
+
+/** clientErrors as {pathKey: [message]}. */
+export function errorsByPath(errors) {
+  const out = {};
+  for (const e of Array.isArray(errors) ? errors : []) {
+    const k = pathKey(e?.path);
+    (out[k] ??= []).push(e.message);
+  }
+  return out;
+}
+
+/** The group selector's choices: [{op, label}]. */
+export const GROUP_CHOICES = GROUP_OPS.map((op) => ({ op, label: GROUP_WORDS[op] }));
+
+const OP_CHOICE_WORDS = { has_tag: "has a tag" };
+
+/**
+ * The operator select's choices for a field: [{op, label}]. Day operators are worded up to
+ * the number ("is within the next"); `daysSuffix` gives the words after it.
+ */
+export function opChoices(field, schema) {
+  return operatorsFor(field, schema).map((op) => ({
+    op,
+    label: OP_CHOICE_WORDS[op] ?? OP_WORDS[op].split("…")[0].trim(),
+  }));
+}
+
+/** The words after a day operator's number: "days", "days ago". */
+export const daysSuffix = (op) => (op in DAYS_OPS ? OP_WORDS[op].split("…")[1].trim() : "");
+
+/** How a tag must match: [{match, label}] (worded to follow "{Tag} tag"). */
+export const TAG_MATCH_CHOICES = [
+  { match: "clean", label: "is any of" },
+  { match: "any", label: "is any of, incl. misspellings" },
+  { match: "other", label: "is a different value" },
+  { match: "none", label: "is missing" },
+];
+
+/** The tag set select's choices: [{id, name}] (an unnamed set reads "Unnamed tag set"). */
+export function tagSetChoices(schema) {
+  return (Array.isArray(schema?.tagSets) ? schema.tagSets : [])
+    .filter((t) => t && typeof t.id === "string")
+    .map((t) => ({ id: t.id, name: isName(t.name) ? t.name.trim() : "Unnamed tag set" }));
+}
+
+/**
+ * The field picker's choices: visible, named fields that have operators, as [{key, name}]. A
+ * field the rule already uses but the picker can't offer is listed first with `unavailable`.
+ */
+export function fieldChoices(schema, currentKey) {
+  const list = (Array.isArray(schema?.fields) ? schema.fields : [])
+    .filter((f) => f && typeof f.key === "string" && !f.hidden && isName(f.name) && operatorsFor(f.key, schema).length)
+    .map((f) => ({ key: f.key, name: f.name.trim() }));
+  if (currentKey && !list.some((f) => f.key === currentKey)) {
+    list.unshift({ key: currentKey, name: fieldName(currentKey, schema), unavailable: true });
+  }
+  return list;
+}
+
+const CLEARED = { op: null, values: undefined, value: undefined, tag: undefined, match: undefined, label: undefined };
+
+/** Patch for choosing `key` as the rule's field: its first operator, no values yet. */
+export function changeField(leaf, key, schema) {
+  if (leaf?.field === key) return {};
+  const first = operatorsFor(key, schema)[0] ?? null;
+  return { ...CLEARED, field: key, ...(first ? changeOp({ field: key }, first, schema) : {}) };
+}
+
+/** Patch for choosing operator `op`; values are kept while the kind of value stays the same. */
+export function changeOp(leaf, op, schema) {
+  if (leaf?.op === op) return {};
+  const before = opInput(leaf?.op);
+  const after = opInput(op);
+  const patch = { op, label: undefined };
+  if (before !== after) {
+    patch.values = after === "list" || after === "phrases" || after === "tag" ? [] : undefined;
+    patch.value = undefined;
+    patch.tag = undefined;
+    patch.match = undefined;
+  }
+  if (after === "tag" && !leaf?.tag) {
+    patch.tag = tagSetChoices(schema)[0]?.id;
+    patch.match = "clean";
+  }
+  return patch;
+}
+
+/** Patch for choosing a tag set; values outside its range would no longer fit, so they go. */
+export function changeTagSet(leaf, id) {
+  return leaf?.tag === id ? {} : { tag: id, values: [], label: undefined };
+}
+
+/** Patch for choosing how a tag must match; "is missing" takes no values. */
+export function changeMatch(leaf, match) {
+  return match === "none" ? { match, values: [], label: undefined } : { match, label: undefined };
+}
+
+/** List key of a value: people are objects, everything else a string or a number. */
+export function valueKey(value) {
+  if (isObject(value)) return value.ref ? `ref:${value.ref}` : `person:${value.person}`;
+  return `${typeof value}:${value}`;
+}
+
+const tagValueName = (set, n) => `${set && isName(set.name) ? `${set.name.trim()} ` : ""}${n}`;
+
+/**
+ * What the value picker offers for a rule: [{key, value, name, group?}]. Statuses by group,
+ * people with the connected ACC account first, named non-hidden options, tag values.
+ */
+export function valueChoices(leaf, schema) {
+  if (leaf?.op === "has_tag") {
+    const set = tagSet(leaf.tag, schema);
+    if (!set || !Number.isInteger(set.from) || !Number.isInteger(set.to) || set.to - set.from > 999) return [];
+    const out = [];
+    for (let n = set.from; n <= set.to; n += 1) out.push({ key: valueKey(n), value: n, name: tagValueName(set, n) });
+    return out;
+  }
+  const field = schemaField(leaf?.field, schema);
+  if (!field) return [];
+  if (leaf.field === "status") {
+    return (schema?.statusGroups ?? []).flatMap((g) =>
+      (g?.statuses ?? [])
+        .filter((s) => isName(s?.name))
+        .map((s) => ({ key: valueKey(s.id), value: s.id, name: s.name.trim(), group: isName(g?.name) ? g.name.trim() : undefined }))
+    );
+  }
+  if (field.valueKind === "people") {
+    const connection = { ref: "connection" };
+    return [
+      { key: valueKey(connection), value: connection, name: valueName(connection, leaf.field, field, schema) },
+      ...(schema?.people ?? [])
+        .filter((p) => p && isName(p.name))
+        .map((p) => ({ key: valueKey({ person: p.id }), value: { person: p.id }, name: p.name.trim() })),
+    ];
+  }
+  return (Array.isArray(field.options) ? field.options : [])
+    .filter((o) => o && !o.hidden && isName(o.name))
+    .map((o) => ({ key: valueKey(o.id), value: o.id, name: o.name.trim() }));
+}
+
+/**
+ * The rule's chosen values for display: {chips: [{key, value, name}], unknown: {count, text}}.
+ * Values with no known name are counted, never shown (`text` is the exact copy).
+ */
+export function chosenValues(leaf, schema) {
+  const values = Array.isArray(leaf?.values) ? leaf.values : [];
+  const field = schemaField(leaf?.field, schema);
+  const set = leaf?.op === "has_tag" ? tagSet(leaf.tag, schema) : null;
+  const chips = [];
+  let count = 0;
+  for (const value of values) {
+    let name;
+    if (leaf?.op === "contains") name = typeof value === "string" ? `“${value}”` : null;
+    else if (leaf?.op === "has_tag") name = Number.isInteger(value) ? tagValueName(set, value) : null;
+    else name = valueName(value, leaf?.field, field, schema);
+    if (name == null) count += 1;
+    else chips.push({ key: valueKey(value), value, name });
+  }
+  return { chips, unknown: { count, text: count ? unknownText(count) : "" } };
+}
+
+/** Patch adding or removing `value` from the rule's values. */
+export function toggleValue(leaf, value) {
+  const values = Array.isArray(leaf?.values) ? leaf.values : [];
+  const key = valueKey(value);
+  const has = values.some((v) => valueKey(v) === key);
+  return { values: has ? values.filter((v) => valueKey(v) !== key) : [...values, value], label: undefined };
+}
+
+/** Patch dropping the values `chosenValues` counts as no longer known. */
+export function dropUnknownValues(leaf, schema) {
+  const known = new Set(chosenValues(leaf, schema).chips.map((c) => c.key));
+  const values = Array.isArray(leaf?.values) ? leaf.values : [];
+  return { values: values.filter((v) => known.has(valueKey(v))), label: undefined };
+}
+
+/** Patch adding a typed phrase to a "contains" rule, or null when it is empty or already listed. */
+export function addPhrase(leaf, text) {
+  const phrase = String(text ?? "").trim().replace(/\s+/g, " ");
+  const values = Array.isArray(leaf?.values) ? leaf.values : [];
+  if (!phrase || values.some((v) => String(v).toLowerCase() === phrase.toLowerCase())) return null;
+  return { values: [...values, phrase], label: undefined };
+}
+
+/** Patch for a typed number of days: "" clears it; anything else that isn't whole stays as typed. */
+export function daysPatch(text) {
+  const t = String(text ?? "").trim();
+  if (t === "") return { value: undefined, label: undefined };
+  return { value: /^\d+$/.test(t) ? Number(t) : t, label: undefined };
+}
+
+/** Patch for a picked date ("YYYY-MM-DD" from a date input; "" clears it). */
+export const datePatch = (text) => ({ value: text ? String(text) : undefined, label: undefined });
+
+/** Picker search: choices whose name (or group) contains every typed word, case-insensitive. */
+export function filterChoices(choices, query) {
+  const list = Array.isArray(choices) ? choices : [];
+  const words = String(query ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return list;
+  return list.filter((c) => {
+    const hay = `${c.name} ${c.group ?? ""}`.toLowerCase();
+    return words.every((w) => hay.includes(w));
+  });
+}
+
+/**
+ * A condition for reading: [{depth, text, group?}] — groups as "All of", rules via `leafText`.
+ * A root with no rules reads `emptyText`.
+ */
+export function conditionLines(cond, schema, emptyText = "All RFIs in scope") {
+  const root = cond?.root;
+  const rootGroup = nodeGroup(root);
+  if (!rootGroup || rootGroup.children.length === 0) return [{ depth: 0, text: emptyText }];
+  const lines = [];
+  const walk = (node, depth) => {
+    const g = nodeGroup(node);
+    if (!g) {
+      lines.push({ depth, text: isObject(node) ? leafText(node, schema) : UNNAMED_FIELD });
+      return;
+    }
+    const label = isName(node.label) ? ` (${node.label.trim()})` : "";
+    lines.push({ depth, text: `${GROUP_WORDS[g.op]}${label}`, group: true });
+    g.children.forEach((c) => walk(c, depth + 1));
+  };
+  walk(root, 0);
+  return lines;
+}
