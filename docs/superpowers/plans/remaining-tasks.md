@@ -51,7 +51,12 @@ Known limits of piece 1:
    detail panel (2026-12-01). Still missing: **RFI comments** (only `commentsCount` is synced; needs a
    sync-time crawl), **activity history** (the activity crawl keeps only its signature + received
    time; persisting entries needs a store/PG change), **ball-in-court** (no stored field). Also:
-   `download-zip` zips only the first file of an RFI folder (the panel says so); the table shows
+   attachments — done 2026-12-01: "Download all" (table + panel) zips every file of the RFI folder
+   (`<RFI #>/<name>`, duplicates "name (2).ext", sub-folders skipped, 50 files / 500 MB -> 413
+   `too_large`, 3 parallel fetches, failed files listed in "missing files.txt"); the panel lists each
+   file with its own download (opaque ref resolved against the RFI's own folder, `export`), and reads
+   the folder on open only when a sync has not stored the names yet. Sizes/dates show only after such
+   a live read (sync stores names only). Browser-check both. The table shows
    the raw RFI type id if the "RFI Type" column is enabled (the panel shows the type name).
 10. **Per-engineer summary** (open/overdue per engineer, like rows 1–2 of the master sheet).
 11. **"Updated since last visit" gap:** optional `acc_data_changed_at` column so a change synced
