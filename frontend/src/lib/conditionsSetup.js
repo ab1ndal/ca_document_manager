@@ -72,3 +72,160 @@ export function settingsErrorText(err) {
       return describeSetupError(err);
   }
 }
+
+// ---- Scope, Received by NYA and Tags: gate, stored shapes, try-it bodies, parse box ----------
+
+export const MAX_TAG_SETS = 20;
+export const PARSE_DELAY_MS = 400;
+
+/** Editable only for people who may edit settings AND once the project uses the new filters. */
+export const settingsEditable = (canEditSettings, mode) => canEditSettings === true && mode === "conditions";
+
+/** The line shown above a read-only section; null when it is editable. */
+export function settingsReadOnlyNote(canEditSettings, mode) {
+  if (settingsEditable(canEditSettings, mode)) return null;
+  if (mode !== "conditions") return settingsErrorText({ error: "conditions_not_enabled" });
+  return "You can view these settings; only a project manager can change them.";
+}
+
+const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const isCondition = (v) => isObj(v) && isObj(v.root);
+const GROUP_KEYS = ["all", "any", "none"];
+const isBareRoot = (v) => isObj(v) && !("root" in v) && GROUP_KEYS.some((k) => Array.isArray(v[k]));
+
+/** A stored condition: either `{v, kind, root}` or a bare root group (`{all: [...]}`); null otherwise. */
+function toCondition(v) {
+  if (isCondition(v)) return v;
+  return isBareRoot(v) ? { v: 1, kind: "rfi", root: v } : null;
+}
+
+/** Writes `cond` back in the form `stored` had (a bare root stays bare). */
+const likeStored = (stored, cond) => (isBareRoot(stored) ? cond.root : cond);
+
+/** The scope document is the condition, or `{rfi: condition}` (either form); anything else reads as none. */
+export function scopeCondition(value) {
+  return toCondition(value?.rfi) ?? toCondition(value);
+}
+
+/** The scope document to save: keeps the stored wrapper and form; null starts from `{rfi: cond}`. */
+export function withScopeCondition(value, cond) {
+  if (toCondition(value) && !isObj(value?.rfi)) return likeStored(value, cond);
+  return { ...(isObj(value) ? value : {}), rfi: likeStored(value?.rfi, cond) };
+}
+
+/** The effective received definition when none is stored (backend history.DEFAULT_RECEIVED). */
+export const DEFAULT_RECEIVED = {
+  v: 1,
+  kind: "rfi",
+  when: "first_true_in_history",
+  condition: { all: [{ field: "assignedTo", op: "in", values: [{ ref: "connection" }] }] },
+  fallback: ["openedAt", "createdAt"],
+};
+
+/** The received definition's condition (stored as a bare root), or null. */
+export const receivedCondition = (value) => toCondition(value?.condition);
+
+/** The received definition to save: only the condition changes; a missing document starts from the default. */
+export function withReceivedCondition(value, cond) {
+  const base = isObj(value) && value.when ? value : DEFAULT_RECEIVED;
+  return { ...base, condition: likeStored(base.condition, cond) };
+}
+
+/** "Opened date, then Created date" for the fallback field keys, by name (unknown keys are skipped). */
+export function fallbackText(fallback, schema) {
+  const names = (Array.isArray(fallback) ? fallback : [])
+    .map((key) => (schema?.fields ?? []).find((f) => f.key === key)?.name)
+    .filter((n) => typeof n === "string" && n.trim() && !isOpaqueId(n.trim()));
+  return names.length ? names.join(", then ") : null;
+}
+
+/**
+ * Request body for POST /conditions/try for a scope or received draft; null while it has checks
+ * to pass. Received sends the whole definition (`doc` = the stored one), scope the condition.
+ */
+export function setupTryBody(target, cond, hasErrors, doc) {
+  if (hasErrors || !isCondition(cond)) return null;
+  if (target === "received") return { kind: "rfi", target, definition: withReceivedCondition(doc, cond) };
+  return { kind: "rfi", target, condition: cond };
+}
+
+/**
+ * A 409 stale_settings answer as what to do: adopt the server's {version, value} and drop the
+ * draft (a draft is never saved over someone else's change). null for any other error.
+ */
+export function staleOutcome(err) {
+  const body = err?.body ?? err;
+  if (body?.error !== "stale_settings") return null;
+  return {
+    version: body.version,
+    value: body.value ?? null,
+    message: "Someone else changed this. Their version is shown now and your edits were not saved.",
+  };
+}
+
+/** The tag sets of a tags document (a list, or `{tagSets: [...]}`). */
+export function tagSetsOf(value) {
+  const list = Array.isArray(value) ? value : Array.isArray(value?.tagSets) ? value.tagSets : [];
+  return list.filter(isObj).map((s) => ({
+    id: s.id,
+    name: s.name ?? "",
+    word: s.word ?? "",
+    values: { from: s.values?.from ?? 1, to: s.values?.to ?? 1 },
+    misspellings: Array.isArray(s.misspellings) ? s.misspellings.map(String) : [],
+  }));
+}
+
+/** The tags document to save, in the shape it came in. */
+export const withTagSets = (value, sets) =>
+  isObj(value) && !Array.isArray(value) ? { ...value, tagSets: sets } : sets;
+
+/** A blank set; its id is made from the name when it is first saved (see assignTagSetIds). */
+export const newTagSet = () => ({ id: null, name: "", word: "", values: { from: 1, to: 6 }, misspellings: [] });
+
+const slug = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 30);
+
+/** Gives every unsaved set an id from its name, unique among the others. */
+export function assignTagSetIds(sets) {
+  const taken = new Set(sets.map((s) => s.id).filter(Boolean));
+  return sets.map((s) => {
+    if (s.id) return s;
+    const base = slug(s.name) || "tags";
+    let id = base;
+    for (let n = 2; taken.has(id); n += 1) id = `${base}-${n}`;
+    taken.add(id);
+    return { ...s, id };
+  });
+}
+
+/** Two sets may not share a name; returns the message or null. */
+export function duplicateNameError(sets) {
+  const seen = new Set();
+  for (const s of sets) {
+    const n = fold(s.name);
+    if (n && seen.has(n)) return `Two tag sets are called “${n}”.`;
+    seen.add(n);
+  }
+  return null;
+}
+
+/** Misspellings box text <-> list: one per line (commas also split). */
+export const misspellingsFromText = (text) =>
+  String(text ?? "").split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
+export const misspellingsToText = (list) => (Array.isArray(list) ? list.join("\n") : "");
+
+/** Whole-list problem for a tags save: the first set with a problem, named; else null. */
+export function tagSetsProblem(sets) {
+  if (sets.length > MAX_TAG_SETS) return `Use at most ${MAX_TAG_SETS} tag sets.`;
+  for (const s of sets) {
+    const first = Object.values(tagSetErrors(s))[0];
+    if (first) return `${String(s.name ?? "").trim() || "A tag set"}: ${first}`;
+  }
+  return duplicateNameError(sets);
+}
+
+/** The live parse box's lines: a set not saved yet, nothing typed, or the findings. */
+export function parseBoxText(text, saved, findings) {
+  if (!saved) return ["Save this tag set to try it on text."];
+  if (!String(text ?? "").trim()) return ["Type some text, e.g. a title, to see which tags are found."];
+  return findings == null ? [] : findingsText(findings);
+}

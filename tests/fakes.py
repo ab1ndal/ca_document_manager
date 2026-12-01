@@ -110,6 +110,7 @@ class _Row:
     has_detail: bool
     deleted_at: datetime | None
     in_scope: bool = False
+    row_updated_at: datetime | None = None  # stamped on every real write, as in Postgres
 
     def frozen(self) -> StoredRfi:
         return StoredRfi(
@@ -820,7 +821,8 @@ class InMemoryStore:
             cols = extract_columns(data)
             sc = bool(scope(data)) if scope is not None else legacy_in_scope(data, user)
             if old is None:
-                self._rfis[key] = _Row(data, cols, now, now if sc else None, detail, None, sc)
+                self._rfis[key] = _Row(data, cols, now, now if sc else None, detail, None, sc,
+                                       now)
                 written += 1
                 continue
             was = old.deleted_at is None and old.in_scope
@@ -830,6 +832,7 @@ class InMemoryStore:
                 continue
             old.data, old.columns, old.deleted_at, old.in_scope = data, cols, None, sc
             old.has_detail = True if detail else old.has_detail
+            old.row_updated_at = now
             if sc and not was:
                 old.became_candidate_at = now
             written += 1
@@ -963,7 +966,7 @@ class InMemoryStore:
             for rid in ids:
                 r = self._rfis.get((project_id, rid))
                 if r and r.deleted_at is None:
-                    r.deleted_at = self.now()
+                    r.deleted_at = r.row_updated_at = self.now()
                     n += 1
             return n
 
@@ -1326,6 +1329,12 @@ class InMemoryStore:
         with self._lock:
             return {r.data["virtualFolderUrn"] for _, r in self._live(project_id)
                     if r.data.get("virtualFolderUrn")}
+
+    def get_rfi_data_version(self, project_id) -> str:
+        with self._lock:
+            rows = [r for (p, _), r in self._rfis.items() if p == project_id]
+            last = max((r.row_updated_at for r in rows if r.row_updated_at), default=None)
+            return f"{len(rows)}:{last.isoformat() if last else ''}"
 
     def list_rfis(self, project_id) -> list[dict]:
         with self._lock:

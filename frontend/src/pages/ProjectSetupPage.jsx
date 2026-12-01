@@ -8,6 +8,7 @@ import ConnectionSection from "@/components/setup/ConnectionSection";
 import PlatformProjectSection from "@/components/setup/PlatformProjectSection";
 import PeopleSection from "@/components/setup/PeopleSection";
 import FieldsSection from "@/components/setup/FieldsSection";
+import ConditionSettings from "@/components/setup/ConditionSettings";
 import { Note, Section } from "@/components/setup/parts";
 import { can } from "@/lib/projects";
 import { NOT_SET_UP, PROJECT_STATUSES } from "@/lib/setup";
@@ -15,7 +16,6 @@ import { NOT_SET_UP, PROJECT_STATUSES } from "@/lib/setup";
 const TOAST_MS = 6000;
 
 const LATER = [
-  { title: "Scope & base filters", text: "Which RFIs belong to the project's log." },
   { title: "Highlight rules", text: "Which RFIs get flagged for attention." },
 ];
 
@@ -194,6 +194,9 @@ export default function ProjectSetupPage({
           />
           {can(project, "manage_members") ? (
             <FieldsSection key={project.id} api={api} canEdit={can(project, "edit_settings")} onToast={toast} />
+          ) : null}
+          {can(project, "manage_members") ? (
+            <ConditionSettings key={`conditions-${project.id}`} api={api} canEdit={can(project, "edit_settings")} onToast={toast} />
           ) : null}
 
           <Section title="Coming later" description="These are set up for each project in a later release.">

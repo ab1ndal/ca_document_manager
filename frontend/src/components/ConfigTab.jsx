@@ -30,6 +30,8 @@ import { DEFAULT_FIELDS } from "@/lib/fieldDefaults";
 import { fillFieldTypes, sourceColumns, sourcePickerFields } from "@/lib/fieldCatalog";
 import { TimeoutError } from "@/lib/api";
 import { INCREMENTS, toIncrement } from "@/lib/increments";
+import { isConditionsMode } from "@/lib/views";
+import ViewsConfig from "@/components/ViewsConfig";
 
 const TIMEOUT_MS = 10000;
 
@@ -58,7 +60,7 @@ const renumber = (fields) => fields.map((field, idx) => ({ ...field, order: idx 
  * after the server copy has loaded: the save writes every increment, so saving on top of an
  * empty or stale copy would overwrite the other increments.
  */
-export default function ConfigTab({
+function IncrementConfigTab({
   api,
   onSave,
   onCancel,
@@ -520,4 +522,24 @@ export default function ConfigTab({
       </div>
     </div>
   );
+}
+
+/**
+ * The Config page. Conditions mode (`viewsListing.mode`): the Views tab. Otherwise today's
+ * per-increment tab, unchanged.
+ */
+export default function ConfigTab({ viewsListing, onViewsSaved, ...props }) {
+  if (isConditionsMode(viewsListing)) {
+    return (
+      <ViewsConfig
+        api={props.api}
+        initialListing={viewsListing}
+        fieldSource={props.fieldSource}
+        onReloadFields={props.onReloadFields}
+        onCancel={props.onCancel}
+        onSaved={onViewsSaved}
+      />
+    );
+  }
+  return <IncrementConfigTab {...props} />;
 }
