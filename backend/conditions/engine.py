@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Literal
 
+from backend.activity import _mentions
 from backend.conditions import fields as F
 from backend.conditions.model import (_UNREADABLE, CompileError, ConditionContext, Leaf, Node,
                                       _describe_leaf, _field_name, kind_of, parse, validate)
@@ -87,7 +88,7 @@ def _option_value(value) -> str | None:
 
 
 def _leaf_test(leaf: Leaf, kind: str | None, ctx: ConditionContext,
-               tags: _Tags | None) -> Predicate:
+               tags: _Tags | None, people_match: str = "ids") -> Predicate:
     key, op, catalog = leaf.field, leaf.op, ctx.catalog
     if kind is None:
         return _false
@@ -118,6 +119,8 @@ def _leaf_test(leaf: Leaf, kind: str | None, ctx: ConditionContext,
                 ids.add(v["person"])
         if not ids:
             return _false
+        if people_match == "mentions":  # activity-history semantics (`activity._mentions`)
+            return lambda d: any(_mentions(v, i) for v in F.raw_values(d, key) for i in ids)
         return lambda d: not ids.isdisjoint(F.person_ids(F.raw_values(d, key)))
 
     if kind == "date":
@@ -186,13 +189,14 @@ def _date_test(leaf: Leaf, ctx: ConditionContext) -> Predicate:
     return lambda d: any(lo <= x <= hi for x in dates(d))
 
 
-def _compile_leaf(leaf: Leaf, ctx: ConditionContext, memo: dict) -> _LeafEval:
+def _compile_leaf(leaf: Leaf, ctx: ConditionContext, memo: dict,
+                  people_match: str = "ids") -> _LeafEval:
     kind = kind_of(leaf.field, ctx.catalog)
     tags = None
     if leaf.op == "has_tag" and kind is not None:
         tags = _Tags(leaf.field, kind, ctx.tag_sets[leaf.tag], ctx, memo)
     wanted = frozenset(leaf.values) if leaf.op == "has_tag" else frozenset()
-    return _LeafEval(leaf=leaf, kind=kind, test=_leaf_test(leaf, kind, ctx, tags),
+    return _LeafEval(leaf=leaf, kind=kind, test=_leaf_test(leaf, kind, ctx, tags, people_match),
                      text=_describe_leaf(leaf, ctx), name=_field_name(leaf.field, ctx.catalog),
                      tags=tags, wanted=wanted)
 
@@ -206,10 +210,10 @@ class _GroupEval:
     test: Predicate
 
 
-def _build(node: Node, ctx: ConditionContext, memo: dict):
+def _build(node: Node, ctx: ConditionContext, memo: dict, people_match: str = "ids"):
     if isinstance(node, Leaf):
-        return _compile_leaf(node, ctx, memo)
-    kids = tuple(_build(c, ctx, memo) for c in node.children)
+        return _compile_leaf(node, ctx, memo, people_match)
+    kids = tuple(_build(c, ctx, memo, people_match) for c in node.children)
     fns = tuple(k.test for k in kids)
     if len(fns) == 1 and node.op != "none":
         test = fns[0]
@@ -299,20 +303,22 @@ def _collect(node, out: list[_LeafEval]) -> list[_LeafEval]:
     return out
 
 
-def _compile(cond, ctx: ConditionContext, memo: dict, *,
-             require_leaf: bool = False) -> Compiled | CompileError:
+def _compile(cond, ctx: ConditionContext, memo: dict, *, require_leaf: bool = False,
+             people_match: str = "ids") -> Compiled | CompileError:
     messages = validate(cond, ctx, require_leaf=require_leaf)
     if messages:
         return CompileError(tuple(messages))
     _kind, root = parse(cond)
-    built = _build(root, ctx, memo)
+    built = _build(root, ctx, memo, people_match)
     return Compiled(built, _collect(built, []))
 
 
-def compile(cond: dict, ctx: ConditionContext) -> Compiled | CompileError:  # noqa: A001
+def compile(cond: dict, ctx: ConditionContext, *,  # noqa: A001
+            people_match: Literal["ids", "mentions"] = "ids") -> Compiled | CompileError:
     """Parse, validate and build `cond` once; a `CompileError` (returned, never raised) when it
-    can't be used."""
-    return _compile(cond, ctx, {})
+    can't be used. `people_match="mentions"` matches people leaves the way the activity log does
+    (ids nested anywhere in the value, substring of plain text); used for received-by history."""
+    return _compile(cond, ctx, {}, people_match=people_match)
 
 
 # ---------------------------------------------------------------- base filters
