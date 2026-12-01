@@ -107,6 +107,10 @@ STATUS_OPTIONS: tuple[tuple[str, str], ...] = (
     ("void", "Void"),
 )
 
+# Built-ins whose value is a list of names the project defines (no option ids): conditions
+# filter them as options named by their distinct stored values (`conditions.fields`).
+VALUE_LIST_KEYS = ("discipline", "category")
+
 # Engine pseudo-field keys (condition builder); never catalog fields.
 RESERVED_FIELD_KEYS = frozenset({"daysOpen", "anyText"})
 BUILTIN_KEYS: frozenset[str] = frozenset(f["key"] for f in BUILTIN_RFI_FIELDS)
