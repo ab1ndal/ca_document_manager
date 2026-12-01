@@ -62,7 +62,8 @@ ALL / ANY. Server-side evaluation. Every editor has a **Try it** panel (counts +
 2. **Field catalog per project** — discovered by sync, named by import or by hand; replaces
    `fieldList.json` project data.
 3. **Condition builder + scope + base filters + received date** — UCSF's INC 1–6 re-expressed as
-   data and proven identical to today's classifier.
+   data and proven identical to today's classifier. **Saved views:** "Custom Search" can be saved
+   by users as new named views (user request 2026-11-30; visibility/permissions open).
 4. **Highlight rules** — draft design in `2026-11-30-highlight-rules-design.md`, to be reworked
    onto this model.
 5. After launch: self-service setup for non-admins, Submittals, other connectors.
