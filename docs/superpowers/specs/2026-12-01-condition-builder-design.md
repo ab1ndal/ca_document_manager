@@ -351,8 +351,8 @@ ucsf-hdh`; idempotent, refuses if views exist unless `--replace`; `--dry-run` pr
 3. `conditions_cli received-check --project ucsf-hdh`: read-only, fetches activity logs for all
    in-scope RFIs + 300 random others and compares `activity.received_at` with
    `history.received_at`. Must report 0 differences.
-4. Switch to `conditions` only when 2 and 3 are clean on three separate days and shadow shows 0
-   differences for 7 days. Rollback = set mode back to `legacy` (data untouched; both
+4. Switch to `conditions` when 2 and 3 are clean once and shadow shows 0 differences for 3 days
+   (user, 2026-12-01: "it should be ok from get go — we are only doing filters"). Rollback = set mode back to `legacy` (data untouched; both
    signatures kept).
 
 Known identity risks the proof covers: type names now go through the tag parser, not `TYPE_RE`
@@ -455,8 +455,9 @@ editor; its UCSF proof uses the same `snapshot_cli prove`.
 9. **Received date = first activity entry where the condition holds on its snapshot or
    changed values**, status/options/people leaves only. Cost: a definition based on another
    signal (e.g. a custom date field) needs a second `when` kind (additive).
-10. **Proof gates: prove + received-check clean on 3 days, shadow 0 differences for 7 days.**
-    Cost: about a week before UCSF switches.
+10. **Proof gates (set by user 2026-12-01): prove + received-check clean once, shadow 0
+    differences for 3 days.** Expected to match from day one (filters only). Cost: a rare
+    difference could surface after the switch; rollback is setting the mode back.
 11. **Small calls:** "within N days" split into next/last; `before`/`after` exclusive on PT
     days; view ids are slugs (UCSF `inc-1`…`inc-6`, `custom-search`); Try-it ≤ 10 examples +
     delta, no writes; limits depth 4 / 50 leaves / 200 values / 20 tag sets / 50 private views.
