@@ -216,3 +216,6 @@ backups/
 
 # CI build stamp (deploy package only)
 backend/BUILD
+
+# agent worktrees (Claude Code)
+.claude/worktrees/
