@@ -67,6 +67,7 @@ from backend.errors import (
     ServiceUnavailable,
 )
 from backend.fields import field_catalog, load_field_list
+from backend.initials import INITIALS_TAKEN
 from backend.lookups import build_lookups
 from backend.pg_store import PostgresStore
 from backend.settings import Settings
@@ -647,6 +648,11 @@ class PlatformProjectBody(BaseModel):
 class MemberBody(BaseModel):
     email: str = ""
     role: str = ""
+    name: str = ""  # optional: lets initials be derived before the first sign-in
+
+
+class MemberInitialsBody(BaseModel):
+    initials: str = ""
 
 
 # ====================================================================== dependencies
@@ -1221,8 +1227,23 @@ def _add_routes(app: FastAPI) -> None:
                    ctx: ProjectCtx = Depends(project_access("manage_members"))):
         try:
             return request.app.state.store.upsert_member(ctx.pid, body.email, body.role,
-                                                         ctx.user.upn)
+                                                         ctx.user.upn, name=body.name)
         except ValueError as e:
+            return _bad_request(str(e))
+
+    @app.patch("/api/projects/{pid}/members/{email}")
+    def set_member_initials(request: Request, email: str, body: MemberInitialsBody,
+                            ctx: ProjectCtx = Depends(project_access("manage_members"))):
+        """Initials typed by a PM/Admin: 1-4 letters A-Z, unique in the project (409
+        `initials_taken`); audited `member_initials_set`."""
+        try:
+            return request.app.state.store.set_member_initials(ctx.pid, email, body.initials,
+                                                               ctx.user.upn)
+        except KeyError:
+            raise NotFound() from None
+        except ValueError as e:
+            if str(e) == INITIALS_TAKEN:
+                return _error(INITIALS_TAKEN)
             return _bad_request(str(e))
 
     @app.delete("/api/projects/{pid}/members/{email}")

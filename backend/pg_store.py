@@ -17,6 +17,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from backend.errors import AccAuthExpired, Conflict
+from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.rfi_columns import extract_columns
 from backend.store import (
     DECISIONS,
@@ -40,6 +41,7 @@ from backend.store import (
     normalize_platform_project_id,
     check_project_changes,
     check_project_name,
+    check_member_name,
     check_role,
     clean_people,
     default_scope,
@@ -50,6 +52,7 @@ from backend.store import (
 UTC = timezone.utc
 BATCH_SIZE = 500
 SYNC_LOCK_CLASS = 1
+INITIALS_LOCK_CLASS = 3  # per-project xact lock serialising member initials changes
 _OPEN = list(OPEN_STATUSES)
 _IDENTITY_USER = "(SELECT user_id FROM acc_identity WHERE id = %(pid)s)"
 _RFI_COLS = "data, first_seen_at, became_candidate_at, acc_updated_at, has_detail, deleted_at"
@@ -85,9 +88,12 @@ def _project(row) -> dict:
     return dict(zip(_PROJECT_KEYS, row))
 
 
+_MEMBER_COLS = "user_key, entra_oid, display_name, initials, role, added_at, added_by"
+
+
 def _member_view(row) -> dict:
-    user_key, oid, name, role, added_at, added_by = row
-    return {"email": user_key, "name": name or "", "role": role,
+    user_key, oid, name, initials, role, added_at, added_by = row
+    return {"email": user_key, "name": name or "", "initials": initials or "", "role": role,
             "status": "Active" if oid else "Invited",
             "addedAt": added_at.isoformat(), "addedBy": added_by}
 
@@ -523,34 +529,123 @@ class PostgresStore:
     def list_members(self, project_id) -> list[dict]:
         with self._tx() as conn:
             rows = conn.execute(
-                "SELECT user_key, entra_oid, display_name, role, added_at, added_by"
+                f"SELECT {_MEMBER_COLS}"
                 " FROM project_members WHERE project_id = %s ORDER BY user_key",
                 (project_id,)).fetchall()
         return [_member_view(r) for r in rows]
 
-    def upsert_member(self, project_id, email, role, by) -> dict:
+    @staticmethod
+    def _member_row(conn, project_id, key):
+        return conn.execute(
+            f"SELECT {_MEMBER_COLS} FROM project_members WHERE project_id = %s AND user_key = %s",
+            (project_id, key)).fetchone()
+
+    @staticmethod
+    def _lock_initials(conn, project_id) -> None:
+        """Serialise initials changes in one project (taken before any member row lock)."""
+        conn.execute("SELECT pg_advisory_xact_lock(%s, %s)",
+                     (INITIALS_LOCK_CLASS, _lock_key(project_id)))
+
+    @staticmethod
+    def _derive_initials(conn, project_id, key) -> str:
+        """Give the member initials from their stored name when they have none (the caller
+        holds the initials lock); the new value or ""."""
+        row = conn.execute(
+            "SELECT display_name, initials FROM project_members"
+            " WHERE project_id = %s AND user_key = %s", (project_id, key)).fetchone()
+        if row is None or row[1] or not row[0]:
+            return ""
+        taken = [r[0] for r in conn.execute(
+            "SELECT initials FROM project_members WHERE project_id = %s AND user_key <> %s"
+            " AND initials IS NOT NULL", (project_id, key))]
+        value = unique_initials(row[0], taken)
+        if value:
+            conn.execute(
+                "UPDATE project_members SET initials = %s"
+                " WHERE project_id = %s AND user_key = %s AND initials IS NULL",
+                (value, project_id, key))
+        return value
+
+    def _fill_name(self, conn, project_id, key, name, by) -> dict:
+        name_set = False
+        if name:
+            name_set = conn.execute(
+                "UPDATE project_members SET display_name = %s WHERE project_id = %s"
+                " AND user_key = %s AND (display_name IS NULL OR display_name = '')"
+                " RETURNING 1", (name, project_id, key)).fetchone() is not None
+        initials = self._derive_initials(conn, project_id, key)
+        out = {"email": key, "nameSet": name_set, "initials": initials}
+        if name_set or initials:
+            self._audit(conn, project_id, by, "member_name_filled", out)
+        return out
+
+    def upsert_member(self, project_id, email, role, by, name="") -> dict:
         check_role(role)
         key = check_email(email)
-        cols = "user_key, entra_oid, display_name, role, added_at, added_by"
+        name = check_member_name(name)
         with self._tx() as conn:
             self._need_project(conn, project_id)
+            self._lock_initials(conn, project_id)
             old = conn.execute(
                 "SELECT role FROM project_members WHERE project_id = %s AND user_key = %s"
                 " FOR UPDATE", (project_id, key)).fetchone()
             if old is None:
-                row = conn.execute(
-                    "INSERT INTO project_members (project_id, user_key, role, added_at, added_by)"
-                    f" VALUES (%s, %s, %s, %s, %s) RETURNING {cols}",
-                    (project_id, key, role, self.now(), by)).fetchone()
-                self._audit(conn, project_id, by, "member_added", {"email": key, "role": role})
+                conn.execute(
+                    "INSERT INTO project_members"
+                    " (project_id, user_key, display_name, role, added_at, added_by)"
+                    " VALUES (%s, %s, %s, %s, %s, %s)",
+                    (project_id, key, name or None, role, self.now(), by))
+                initials = self._derive_initials(conn, project_id, key)
+                detail = {"email": key, "role": role}
+                if initials:
+                    detail["initials"] = initials
+                self._audit(conn, project_id, by, "member_added", detail)
             else:
-                row = conn.execute(
-                    "UPDATE project_members SET role = %s WHERE project_id = %s"
-                    f" AND user_key = %s RETURNING {cols}", (role, project_id, key)).fetchone()
                 if old[0] != role:
+                    conn.execute(
+                        "UPDATE project_members SET role = %s WHERE project_id = %s"
+                        " AND user_key = %s", (role, project_id, key))
                     self._audit(conn, project_id, by, "role_changed",
                                 {"email": key, "from": old[0], "to": role})
+                if name:
+                    self._fill_name(conn, project_id, key, name, by)
+            row = self._member_row(conn, project_id, key)
         return _member_view(row)
+
+    def set_member_initials(self, project_id, email, initials, by) -> dict:
+        value = check_initials(initials)
+        key = (email or "").strip().lower()
+        with self._tx() as conn:
+            self._need_project(conn, project_id)
+            self._lock_initials(conn, project_id)
+            old = conn.execute(
+                "SELECT initials FROM project_members WHERE project_id = %s AND user_key = %s"
+                " FOR UPDATE", (project_id, key)).fetchone()
+            if old is None:
+                raise KeyError(key)
+            if conn.execute(
+                    "SELECT 1 FROM project_members WHERE project_id = %s AND user_key <> %s"
+                    " AND upper(initials) = %s", (project_id, key, value)).fetchone():
+                raise ValueError(INITIALS_TAKEN)
+            if old[0] != value:
+                conn.execute(
+                    "UPDATE project_members SET initials = %s"
+                    " WHERE project_id = %s AND user_key = %s", (value, project_id, key))
+                self._audit(conn, project_id, by, "member_initials_set",
+                            {"email": key, "from": old[0] or "", "to": value})
+            row = self._member_row(conn, project_id, key)
+        return _member_view(row)
+
+    def fill_member_name(self, project_id, email, name, by) -> dict:
+        name = check_member_name(name)
+        key = (email or "").strip().lower()
+        with self._tx() as conn:
+            self._lock_initials(conn, project_id)
+            if conn.execute(
+                    "SELECT 1 FROM project_members WHERE project_id = %s AND user_key = %s"
+                    " FOR UPDATE", (project_id, key)).fetchone() is None:
+                raise KeyError(key)
+            return self._fill_name(conn, project_id, key, name, by)
 
     def remove_member(self, project_id, email, by) -> bool:
         key = (email or "").strip().lower()
@@ -578,15 +673,20 @@ class PostgresStore:
             user_key, role, member_oid, name = row
             if oid and member_oid == oid:
                 return role  # matched by account: nothing to fill
+            fill_name = bool(display_name) and not name
+            if fill_name:
+                self._lock_initials(conn, project_id)  # before any member row lock
             if oid and member_oid is None:
                 conn.execute(
                     "UPDATE project_members SET entra_oid = %s WHERE project_id = %s"
                     " AND user_key = %s", (oid, project_id, user_key))
-            if display_name and not name:
-                conn.execute(
-                    "UPDATE project_members SET display_name = %s"
-                    " WHERE project_id = %s AND user_key = %s",
-                    (display_name, project_id, user_key))
+            if fill_name:
+                filled = conn.execute(
+                    "UPDATE project_members SET display_name = %s WHERE project_id = %s"
+                    " AND user_key = %s AND (display_name IS NULL OR display_name = '')"
+                    " RETURNING 1", (display_name, project_id, user_key)).fetchone()
+                if filled:
+                    self._derive_initials(conn, project_id, user_key)
         return role
 
     def memberships(self, oid, emails) -> dict[str, str]:

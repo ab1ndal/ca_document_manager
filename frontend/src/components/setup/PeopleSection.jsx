@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useState } from "react";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Trash2, UserPlus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -9,13 +9,17 @@ import { ConfirmDialog, Note, Section } from "@/components/setup/parts";
 import { formatDate } from "@/lib/dates";
 import { NotFoundError } from "@/lib/api";
 import {
+  MAX_MEMBER_NAME_LENGTH,
   PROJECT_ROLES,
+  addMemberIntent,
   describeSetupError,
   isLastPm,
+  normalizeInitials,
   roleChangeWarnings,
   roleLabel,
   sameEmail,
   validateEmail,
+  validateInitials,
 } from "@/lib/setup";
 
 const TIMEOUT_MS = 8000;
@@ -43,6 +47,91 @@ function RoleSelect({ value, onChange, disabled, label, id }) {
   );
 }
 
+/**
+ * A member's initials, edited in place: saved on Enter or when focus leaves, Escape restores
+ * the saved value. `onSave(member, initials)` resolves to an error message, or null when saved.
+ */
+function InitialsInput({ member, who, disabled, onSave }) {
+  const saved = member.initials || "";
+  const errorId = useId();
+  const [draft, setDraft] = useState(saved);
+  const [error, setError] = useState("");
+  const [lastSaved, setLastSaved] = useState(saved);
+  const saving = useRef(false);
+  const rejected = useRef(null); // {value, message}: the last value the server refused
+  if (saved !== lastSaved) {
+    // the server value changed (saved here, or reloaded): show it
+    setLastSaved(saved);
+    setDraft(saved);
+    setError("");
+  }
+
+  const commit = async () => {
+    const next = normalizeInitials(draft);
+    if (next === saved) {
+      setDraft(saved);
+      setError("");
+      return;
+    }
+    const problem = validateInitials(next);
+    if (problem) {
+      setError(problem);
+      return;
+    }
+    if (saving.current) return; // Enter, then the blur as the field disables: save once
+    if (next === rejected.current?.value) {
+      setError(rejected.current.message); // just refused: don't resend on every blur
+      return;
+    }
+    saving.current = true;
+    setDraft(next);
+    try {
+      const problem = await onSave(member, next);
+      rejected.current = problem ? { value: next, message: problem } : null;
+      setError(problem || "");
+    } finally {
+      saving.current = false;
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-1">
+      <Input
+        value={draft}
+        maxLength={4}
+        autoComplete="off"
+        spellCheck={false}
+        placeholder="—"
+        disabled={disabled}
+        onChange={(e) => {
+          setDraft(e.target.value.toUpperCase());
+          setError("");
+        }}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            commit();
+          } else if (e.key === "Escape") {
+            setDraft(saved);
+            setError("");
+          }
+        }}
+        aria-label={`Initials for ${who}`}
+        aria-invalid={!!error || undefined}
+        aria-describedby={error ? errorId : undefined}
+        title="Used to suggest who an RFI goes to. Press Enter or click away to save."
+        className="h-8 w-[4.5rem] bg-white font-medium uppercase tracking-wide tabular-nums"
+      />
+      {error ? (
+        <p id={errorId} role="alert" className="max-w-[12rem] text-xs text-rose-700">
+          {error}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 const LAST_PM_WARNING =
   "They're the only PM on this project. Without a PM, only Admins can manage its people and settings.";
 
@@ -53,10 +142,12 @@ const LAST_PM_WARNING =
  */
 export default function PeopleSection({ api, me, canManage, onChanged, onToast }) {
   const emailId = useId();
+  const nameId = useId();
   const roleId = useId();
   const [members, setMembers] = useState(null); // null = loading
   const [loadError, setLoadError] = useState("");
   const [email, setEmail] = useState("");
+  const [name, setName] = useState("");
   const [role, setRole] = useState("staff");
   const [formError, setFormError] = useState("");
   const [adding, setAdding] = useState(false);
@@ -91,20 +182,36 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
       return;
     }
     const existing = members?.find((m) => sameEmail(m.email, email));
-    if (existing && existing.role === role) {
-      setFormError(`Already on this project as ${roleLabel(role)}.`);
+    const intent = addMemberIntent(existing, role, name);
+    if (intent === "duplicate") {
+      setFormError(
+        existing.name
+          ? `Already on this project as ${roleLabel(role)}.`
+          : `Already on this project as ${roleLabel(role)}. Add a name to save it for them.`
+      );
       return;
     }
-    if (existing && roleChangeWarnings(members, existing, role, me)) {
+    if (existing && intent !== "name" && roleChangeWarnings(members, existing, role, me)) {
       setConfirm({ kind: "demote", member: existing, role });
       return;
     }
     setAdding(true);
     setFormError("");
     try {
-      const saved = await api.post("/members", { email: email.trim(), role }, { timeoutMs: TIMEOUT_MS });
-      onToast(existing ? `${saved.email} is now ${roleLabel(saved.role)}.` : `${saved.email} added as ${roleLabel(saved.role)}.`, "success");
+      const body = { email: email.trim(), role };
+      if (name.trim()) body.name = name.trim();
+      const saved = await api.post("/members", body, { timeoutMs: TIMEOUT_MS });
+      const who = saved.name || saved.email;
+      const initials = saved.initials ? ` (${saved.initials})` : "";
+      const message = {
+        add: `${who} added as ${roleLabel(saved.role)}${initials}.`,
+        role: `${who} is now ${roleLabel(saved.role)}.`,
+        name: `Name saved for ${who}${initials}.`,
+        "role+name": `${who} is now ${roleLabel(saved.role)}${initials}.`,
+      }[intent];
+      onToast(message, "success");
       setEmail("");
+      setName("");
       await load();
     } catch (err) {
       setFormError(describeSetupError(err, "Couldn't add that person — please try again."));
@@ -117,10 +224,18 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
     setConfirm(null);
     setPending(member.email);
     setRowError("");
+    // from the add form (after a confirm): keep the name typed there
+    const fromForm = sameEmail(member.email, email);
+    const typedName = fromForm && !member.name ? name.trim() : "";
     try {
-      await api.post("/members", { email: member.email, role: nextRole }, { timeoutMs: TIMEOUT_MS });
-      onToast(`${member.name || member.email} is now ${roleLabel(nextRole)}.`, "success");
-      if (sameEmail(member.email, email)) setEmail("");
+      const body = { email: member.email, role: nextRole };
+      if (typedName) body.name = typedName;
+      const saved = await api.post("/members", body, { timeoutMs: TIMEOUT_MS });
+      onToast(`${saved.name || member.email} is now ${roleLabel(nextRole)}.`, "success");
+      if (fromForm) {
+        setEmail("");
+        setName("");
+      }
       await load();
       if (isMe(member)) await onChanged(); // your own permissions may have changed
     } catch (err) {
@@ -147,6 +262,29 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
           : describeSetupError(err, "Couldn't remove that person — please try again.")
       );
       load();
+    } finally {
+      setPending(null);
+    }
+  };
+
+  /** Save typed initials; the error text to show, or null once saved. */
+  const saveInitials = async (member, initials) => {
+    setPending(member.email);
+    try {
+      const saved = await api.patch(
+        `/members/${encodeURIComponent(member.email)}`,
+        { initials },
+        { timeoutMs: TIMEOUT_MS }
+      );
+      onToast(`${member.name || member.email} now goes by ${saved.initials}.`, "success");
+      await load();
+      return null;
+    } catch (err) {
+      if (err instanceof NotFoundError) {
+        load();
+        return "They're no longer on this project.";
+      }
+      return describeSetupError(err, "Couldn't save those initials — please try again.");
     } finally {
       setPending(null);
     }
@@ -191,6 +329,21 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
                 className="bg-white"
               />
             </div>
+            <div className="flex min-w-[12rem] flex-1 flex-col gap-1.5">
+              <Label htmlFor={nameId}>
+                Name <span className="font-normal text-slate-500">(optional)</span>
+              </Label>
+              <Input
+                id={nameId}
+                autoComplete="off"
+                placeholder="First Last"
+                maxLength={MAX_MEMBER_NAME_LENGTH}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                aria-describedby={`${emailId}-help`}
+                className="bg-white"
+              />
+            </div>
             <div className="flex flex-col gap-1.5">
               <Label htmlFor={roleId}>Role</Label>
               <RoleSelect id={roleId} value={role} onChange={setRole} disabled={adding} label="Role for the new person" />
@@ -200,7 +353,8 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
               {adding ? "Adding…" : "Add person"}
             </Button>
             <p id={`${emailId}-help`} className={`basis-full text-xs ${formError ? "text-rose-700" : "text-slate-500"}`} role={formError ? "alert" : undefined}>
-              {formError || "Use the email they sign in with. They show as Invited until their first sign-in."}
+              {formError ||
+                "Use the email they sign in with. They show as Invited until their first sign-in. A name sets their initials now; otherwise they're set when they first sign in."}
             </p>
           </form>
         ) : null}
@@ -232,10 +386,11 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
 
         {members && members.length > 0 ? (
           <div className="overflow-x-auto rounded-xl border border-slate-200">
-            <table className="w-full min-w-[40rem] text-sm">
+            <table className="w-full min-w-[46rem] text-sm">
               <thead className="bg-slate-50 text-left text-xs font-semibold text-slate-500">
                 <tr>
                   <th scope="col" className="px-3 py-2 font-semibold">Name</th>
+                  <th scope="col" className="px-3 py-2 font-semibold">Initials</th>
                   <th scope="col" className="px-3 py-2 font-semibold">Email</th>
                   <th scope="col" className="px-3 py-2 font-semibold">Role</th>
                   <th scope="col" className="px-3 py-2 font-semibold">Status</th>
@@ -252,6 +407,15 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
                       <td className="px-3 py-2 font-medium text-slate-800">
                         {m.name || <span className="font-normal text-slate-400">—</span>}
                         {isMe(m) ? <span className="ml-1.5 text-xs font-normal text-slate-500">(you)</span> : null}
+                      </td>
+                      <td className="px-3 py-1.5 align-top">
+                        {canManage ? (
+                          <InitialsInput member={m} who={who} disabled={busy} onSave={saveInitials} />
+                        ) : (
+                          <span className="font-medium tracking-wide text-slate-700">
+                            {m.initials || <span className="font-normal text-slate-400">—</span>}
+                          </span>
+                        )}
                       </td>
                       <td className="px-3 py-2 text-slate-700">{m.email}</td>
                       <td className="px-3 py-1.5">

@@ -1244,7 +1244,7 @@ def test_list_members_shape_has_no_ids(store, clock):
     store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
     store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com")
     (m,) = store.list_members("ucsf-1")
-    assert set(m) == {"email", "name", "role", "status", "addedAt", "addedBy"}
+    assert set(m) == {"email", "name", "initials", "role", "status", "addedAt", "addedBy"}
     assert m["status"] == "Invited" and m["addedBy"] == "x@nyase.com"
     assert store.list_members("nope-1") == []
 
@@ -1608,3 +1608,139 @@ def test_migrate_concurrent_idempotent(pg_store, second_pg_store):
     with pools[0].connection() as conn:
         rows = conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
     assert [r[0] for r in rows] == [m[0] for m in db.MIGRATIONS]
+
+
+# ------------------------------------------------------------ member initials
+
+def _initials(store, pid="ucsf-1") -> dict[str, str]:
+    return {m["email"]: m["initials"] for m in store.list_members(pid)}
+
+
+def test_member_added_with_name_gets_default_initials(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    m = store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com", name=" Ann  Bee ")
+    assert m["name"] == "Ann  Bee" and m["initials"] == "AB"
+    assert store.list_audit("ucsf-1")[0]["detail"] == {"email": "a@nyase.com", "role": "staff",
+                                                       "initials": "AB"}
+    m = store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com")
+    assert m["name"] == "" and m["initials"] == ""
+    assert store.list_audit("ucsf-1")[0]["detail"] == {"email": "b@nyase.com", "role": "staff"}
+
+
+def test_member_initials_conflict_chain(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.create_project("abc-2", "ABC", "acc", "x@nyase.com")
+    for email in ["a", "b", "c", "d"]:
+        store.upsert_member("ucsf-1", f"{email}@nyase.com", "staff", "x@nyase.com",
+                            name="Eleanor Siow")
+    assert _initials(store) == {"a@nyase.com": "ES", "b@nyase.com": "ESI",
+                                "c@nyase.com": "ESIO", "d@nyase.com": "ES2"}
+    # per project: another project starts over
+    m = store.upsert_member("abc-2", "a@nyase.com", "staff", "x@nyase.com", name="Eleanor Siow")
+    assert m["initials"] == "ES"
+
+
+def test_existing_member_name_and_initials_never_overwritten(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com", name="Ann Bee")
+    m = store.upsert_member("ucsf-1", "a@nyase.com", "pm", "x@nyase.com", name="Zed Yu")
+    assert (m["name"], m["initials"], m["role"]) == ("Ann Bee", "AB", "pm")
+    # an unnamed member gets the name (and initials) on a later add
+    store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com")
+    m = store.upsert_member("ucsf-1", "b@nyase.com", "staff", "y@nyase.com", name="Zed Yu")
+    assert (m["name"], m["initials"]) == ("Zed Yu", "ZY")
+    entry = store.list_audit("ucsf-1")[0]
+    assert (entry["by"], entry["action"], entry["detail"]) == (
+        "y@nyase.com", "member_name_filled",
+        {"email": "b@nyase.com", "nameSet": True, "initials": "ZY"})
+
+
+def test_sign_in_name_derives_initials_once(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com", name="Ann Bee")
+    store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com")
+    assert store.member_role("ucsf-1", "o2", {"b@nyase.com"}, "Alan Brown") == "staff"
+    assert _initials(store)["b@nyase.com"] == "ABR"  # AB is taken
+    # a later sign-in never changes either
+    store.set_member_initials("ucsf-1", "b@nyase.com", "al", "x@nyase.com")
+    assert store.member_role("ucsf-1", "o2", {"b@nyase.com"}, "Someone Else") == "staff"
+    assert _initials(store)["b@nyase.com"] == "AL"
+
+
+def test_sign_in_without_name_leaves_initials_empty(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com")
+    assert store.member_role("ucsf-1", "o1", {"a@nyase.com"}, "") == "staff"
+    assert _initials(store)["a@nyase.com"] == ""
+
+
+def test_set_member_initials_manual_unique_and_audited(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com", name="Ann Bee")
+    store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com", name="Cy Dee")
+    m = store.set_member_initials("ucsf-1", "B@nyase.com", " xy ", "y@nyase.com")
+    assert m["initials"] == "XY" and m["email"] == "b@nyase.com"
+    entry = store.list_audit("ucsf-1")[0]
+    assert entry["action"] == "member_initials_set"
+    assert entry["detail"] == {"email": "b@nyase.com", "from": "CD", "to": "XY"}
+    with pytest.raises(ValueError, match="initials_taken"):
+        store.set_member_initials("ucsf-1", "b@nyase.com", "ab", "y@nyase.com")
+    for bad in ["", "ABCDE", "A1"]:
+        with pytest.raises(ValueError):
+            store.set_member_initials("ucsf-1", "b@nyase.com", bad, "y@nyase.com")
+    # unchanged: no audit; its own value is not a conflict
+    n = len(store.list_audit("ucsf-1"))
+    assert store.set_member_initials("ucsf-1", "b@nyase.com", "XY", "y@nyase.com")["initials"] == "XY"
+    assert len(store.list_audit("ucsf-1")) == n
+    with pytest.raises(KeyError):
+        store.set_member_initials("ucsf-1", "zz@nyase.com", "ZZ", "y@nyase.com")
+    with pytest.raises(KeyError):
+        store.set_member_initials("nope-1", "a@nyase.com", "ZZ", "y@nyase.com")
+    # a manual value is never changed; a new member with that default gets the extended form
+    m = store.upsert_member("ucsf-1", "c@nyase.com", "staff", "x@nyase.com", name="Xavier Yates")
+    assert m["initials"] == "XYA" and _initials(store)["b@nyase.com"] == "XY"
+
+
+def test_fill_member_name(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com")
+    store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com", name="Ann Bee")
+    out = store.fill_member_name("ucsf-1", "A@nyase.com", "Al Bo", "cli@nyase.com")
+    assert out == {"email": "a@nyase.com", "nameSet": True, "initials": "ABO"}
+    entry = store.list_audit("ucsf-1")[0]
+    assert (entry["action"], entry["by"]) == ("member_name_filled", "cli@nyase.com")
+    # already named and initialled: nothing changes, no audit
+    n = len(store.list_audit("ucsf-1"))
+    out = store.fill_member_name("ucsf-1", "b@nyase.com", "Other Name", "cli@nyase.com")
+    assert out == {"email": "b@nyase.com", "nameSet": False, "initials": ""}
+    assert len(store.list_audit("ucsf-1")) == n
+    assert {m["email"]: m["name"] for m in store.list_members("ucsf-1")}["b@nyase.com"] == "Ann Bee"
+    with pytest.raises(KeyError):
+        store.fill_member_name("ucsf-1", "zz@nyase.com", "Zed", "cli@nyase.com")
+    with pytest.raises(ValueError):
+        store.fill_member_name("ucsf-1", "a@nyase.com", "x" * 201, "cli@nyase.com")
+
+
+def test_fill_member_name_derives_from_the_stored_name(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com")
+    store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com")
+    # a sign-in name with no letters gives no initials
+    store.member_role("ucsf-1", "o1", {"a@nyase.com"}, "123")
+    assert _initials(store)["a@nyase.com"] == ""
+    out = store.fill_member_name("ucsf-1", "a@nyase.com", "Ann Bee", "cli@nyase.com")
+    assert out == {"email": "a@nyase.com", "nameSet": False, "initials": ""}  # name kept
+    # a named member without initials (named before initials existed) gets them
+    _set_member_raw(store, "ucsf-1", "b@nyase.com", "Bo Cy")
+    out = store.fill_member_name("ucsf-1", "b@nyase.com", "Ignored Name", "cli@nyase.com")
+    assert out == {"email": "b@nyase.com", "nameSet": False, "initials": "BC"}
+
+
+def _set_member_raw(store, pid, email, name):
+    """A display name with no initials, as rows named before initials existed are."""
+    if isinstance(store, InMemoryStore):
+        store._members[(pid, email)]["display_name"] = name
+        return
+    with store._tx() as conn:
+        conn.execute("UPDATE project_members SET display_name = %s"
+                     " WHERE project_id = %s AND user_key = %s", (name, pid, email))

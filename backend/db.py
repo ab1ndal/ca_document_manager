@@ -274,6 +274,15 @@ ALTER TABLE rfi_derived ADD COLUMN activity_entries jsonb,
     ADD COLUMN comments_crawled_at timestamptz;
 """
 
+# Project member initials (backend/initials.py). Additive: existing members keep NULL until
+# named (or backfilled). Unique per project, case-insensitively; NULLs never conflict.
+# Self-contained (no dependency on any other migration), so its number can move at merge time.
+_MIGRATION_MEMBER_INITIALS = """
+ALTER TABLE project_members ADD COLUMN initials text;
+CREATE UNIQUE INDEX project_members_initials ON project_members (project_id, upper(initials))
+    WHERE initials IS NOT NULL;
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -282,6 +291,7 @@ MIGRATIONS: list[tuple[int, str]] = [
     (4, _MIGRATION_4),
     (5, _MIGRATION_5),
     (6, _MIGRATION_6),
+    (7, _MIGRATION_MEMBER_INITIALS),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
