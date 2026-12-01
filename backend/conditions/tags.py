@@ -1,0 +1,177 @@
+"""Generic tag parser (pure, no I/O): finds tags like "INC 3" or "WP 12" in free text.
+
+A tag set (project data) names the tag word, its value range and known misspellings. The grammar
+is `classify.TAG_RE` generalised to any word and value range; `classify` keeps its own copy until
+phase F, and tests/test_conditions_tags.py proves both agree on the classifier suite.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import unicodedata
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Iterable, Literal
+
+# --------------------------------------------------------------------------- normalisation
+
+_DASHES = re.compile("[‐-―−‑]")
+_WS = re.compile(r"\s+")
+
+
+def normalize(text) -> str:
+    """NFKC, unicode dashes -> '-', whitespace runs -> one space (same as `classify.normalize`)."""
+    if not text:
+        return ""
+    s = unicodedata.normalize("NFKC", str(text))
+    s = _DASHES.sub("-", s)
+    return _WS.sub(" ", s)
+
+
+# --------------------------------------------------------------------------- tag sets
+
+_TAGSET_KEYS = {"id", "name", "word", "values", "misspellings"}
+MAX_WORD = 20
+MAX_VALUE = 999
+
+
+def _nonblank(value) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+@dataclass(frozen=True)
+class TagSet:
+    id: str
+    name: str
+    word: str
+    values_from: int
+    values_to: int
+    misspellings: tuple[str, ...]
+
+    @classmethod
+    def from_json(cls, d) -> TagSet:
+        if not isinstance(d, dict) or set(d) != _TAGSET_KEYS:
+            raise ValueError("a tag set needs exactly id, name, word, values and misspellings")
+        if not _nonblank(d["id"]) or not _nonblank(d["name"]):
+            raise ValueError("a tag set needs an id and a name")
+        word = d["word"]
+        if not _nonblank(word) or len(word) > MAX_WORD:
+            raise ValueError(f"the tag word must be 1-{MAX_WORD} characters")
+        values = d["values"]
+        if not isinstance(values, dict) or set(values) != {"from", "to"}:
+            raise ValueError("values must be {from, to}")
+        lo, hi = values["from"], values["to"]
+        if not (_int(lo) and _int(hi) and 1 <= lo <= hi <= MAX_VALUE):
+            raise ValueError(f"values must satisfy 1 <= from <= to <= {MAX_VALUE}")
+        misspellings = d["misspellings"]
+        if not isinstance(misspellings, list) or not all(_nonblank(m) for m in misspellings):
+            raise ValueError("misspellings must be a list of non-empty strings")
+        return cls(id=d["id"], name=d["name"], word=word, values_from=lo, values_to=hi,
+                   misspellings=tuple(misspellings))
+
+    def to_json(self) -> dict:
+        return {"id": self.id, "name": self.name, "word": self.word,
+                "values": {"from": self.values_from, "to": self.values_to},
+                "misspellings": list(self.misspellings)}
+
+    def digest(self) -> str:
+        canonical = json.dumps(self.to_json(), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha1(canonical.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class Finding:
+    raw: str
+    values: frozenset[int]
+    kind: Literal["clean", "misspelled"]
+
+
+# --------------------------------------------------------------------------- grammar
+
+# Not preceded by a word character (letters, digits, '_') nor by '/', '\' or '.' (URLs, filenames).
+_LEFT = r"(?<![\w/\\.])"
+_SEP = r"[\s#:.\-]*"
+# A list followed by '/dd'-'/dddd' is a date ('3/4/2026'), by '.digit' a sheet number ('NC3.1').
+_TAIL = r"(?!/\d{2,4})(?!\.\d)"
+
+
+@dataclass(frozen=True)
+class _Grammar:
+    tag: re.Pattern       # one tag: prefix, separator, value list
+    token: re.Pattern     # inside a matched list: a repeated prefix or a value
+    word: str             # casefolded tag word (a repeated prefix equal to it, without '.', is clean)
+
+
+def _alternation(items: Iterable[str]) -> str:
+    return "|".join(re.escape(s) for s in sorted(set(items), key=lambda s: (-len(s), s)))
+
+
+@lru_cache(maxsize=64)
+def _grammar(tagset: TagSet) -> _Grammar:
+    word = re.escape(tagset.word)
+    # 'word' is clean; 'word.' + space is a company suffix ('Acme Inc. 3-inch'); 'word.'/'word_'
+    # directly followed by a value, and every listed misspelling, are misspelled.
+    misspelled = "|".join(p for p in (_alternation(tagset.misspellings), rf"{word}_", rf"{word}(?=\.\d)") if p)
+    clean = rf"{word}(?![._])"
+    prefix = rf"(?:(?P<clean>{clean})|(?P<misspelled>{misspelled}))"
+    prefix_any = rf"(?:{clean}|{misspelled})"
+    # Longest values first, none followed by another digit ('INC10', 'WP 120' -> nothing).
+    value = rf"(?:{_alternation(str(v) for v in range(tagset.values_from, tagset.values_to + 1))})(?!\d)"
+    joiner = rf"\s*(?:/|&|,|\band\b)\s*(?:{prefix_any}{_SEP})?"
+    # Atomic, so a date/sheet tail cannot be dodged by backtracking to a shorter list.
+    value_list = rf"(?P<list>(?>{value}(?:{joiner}{value}|-{value})*))"
+    tag = re.compile(_LEFT + prefix + _SEP + value_list + _TAIL, re.IGNORECASE)
+    prefixes = _alternation((*tagset.misspellings, f"{tagset.word}_", tagset.word))
+    token = re.compile(rf"(?P<p>{prefixes})(?P<dot>\.)?|(?P<v>{value})", re.IGNORECASE)
+    return _Grammar(tag=tag, token=token, word=tagset.word.casefold())
+
+
+def _parse_list(grammar: _Grammar, list_text: str) -> tuple[frozenset[int], bool]:
+    """Values named by a matched list (a dash between two values is an inclusive range) and
+    whether any repeated prefix in it is a misspelling."""
+    values: set[int] = set()
+    misspelled = False
+    prev: re.Match | None = None
+    for m in grammar.token.finditer(list_text):
+        if m.group("p") is not None:
+            misspelled = misspelled or m.group("p").casefold() != grammar.word or bool(m.group("dot"))
+            prev = None
+            continue
+        v = int(m.group("v"))
+        values.add(v)
+        if prev is not None and list_text[prev.end():m.start()] == "-":
+            a = int(prev.group("v"))
+            values.update(range(min(a, v), max(a, v) + 1))
+        prev = m
+    return frozenset(values), misspelled
+
+
+@lru_cache(maxsize=50_000)
+def _find(tagset: TagSet, text: str) -> tuple[Finding, ...]:
+    grammar = _grammar(tagset)
+    out: list[Finding] = []
+    for m in grammar.tag.finditer(text):
+        values, list_misspelled = _parse_list(grammar, m.group("list"))
+        kind = "clean" if m.group("clean") and not list_misspelled else "misspelled"
+        out.append(Finding(raw=m.group(0), values=values, kind=kind))
+    return tuple(out)
+
+
+def find(text, tagset: TagSet) -> list[Finding]:
+    """Every tag of `tagset` in `text`, in text order."""
+    return list(_find(tagset, normalize(text)))
+
+
+def find_labels(labels: Iterable, tagset: TagSet) -> list[Finding]:
+    """Dropdown rule: tags in curated option labels count only when clean."""
+    return [f for label in labels for f in find(label, tagset) if f.kind == "clean"]
+
+
+def findings_key(findings: Iterable[Finding]) -> list:
+    """Order-independent plain form of findings, for signatures."""
+    return sorted([f.raw, sorted(f.values), f.kind] for f in findings)
