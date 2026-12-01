@@ -92,8 +92,8 @@ export default function ConfigTab({ api, onSave, onCancel, initialIncrement, ini
     try {
       // Attributes and saved configs load in parallel.
       const [attrsData, savedConfigs] = await Promise.all([
-        api.get("/api/rfis/attributes", { timeoutMs: TIMEOUT_MS }),
-        api.get("/api/config/increments", { timeoutMs: TIMEOUT_MS }),
+        api.get("/rfis/attributes", { timeoutMs: TIMEOUT_MS }),
+        api.get("/config/increments", { timeoutMs: TIMEOUT_MS }),
       ]);
       const attributes = Array.isArray(attrsData) ? attrsData : (attrsData?.attributes || []);
       const fresh = savedConfigs || {};
@@ -226,7 +226,7 @@ export default function ConfigTab({ api, onSave, onCancel, initialIncrement, ini
         ])
       );
 
-      await api.post("/api/config/increments", { configs: updatedConfigs }, { timeoutMs: TIMEOUT_MS });
+      await api.post("/config/increments", { configs: updatedConfigs }, { timeoutMs: TIMEOUT_MS });
       setConfigs(updatedConfigs);
       touchedRef.current = false;
       onSave(updatedConfigs);

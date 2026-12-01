@@ -115,25 +115,50 @@ export function createApi(getToken) {
     }, opts);
   }
 
-  const jsonInit = (body) => ({
-    method: "POST",
+  const jsonInit = (body, method = "POST") => ({
+    method,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body ?? {}),
   });
 
-  return {
+  const base = {
     /** opts: {timeoutMs, signal} */
     get: (path, opts) => send(path, {}, opts, (res) => res.json()),
     post: (path, body, opts) => send(path, jsonInit(body), opts, (res) => res.json()),
-    /** GET a blob, or POST `opts.body` as JSON when given (e.g. /api/acc/download-zip). */
+    put: (path, body, opts) => send(path, jsonInit(body, "PUT"), opts, (res) => res.json()),
+    patch: (path, body, opts) => send(path, jsonInit(body, "PATCH"), opts, (res) => res.json()),
+    del: (path, opts) => send(path, { method: "DELETE" }, opts, (res) => res.json()),
+    /** GET a blob, or POST `opts.body` as JSON when given (e.g. /download-zip). */
     blob: (path, opts = {}) => {
       const { body, ...rest } = opts;
       return send(path, body === undefined ? {} : jsonInit(body), rest, (res) => res.blob());
     },
   };
+
+  // One wrapper per project id, so effects keyed on the api object stay stable.
+  const scoped = new Map();
+  const forProject = (projectId) => {
+    let api = scoped.get(projectId);
+    if (!api) {
+      const prefix = `/api/projects/${encodeURIComponent(projectId)}`;
+      api = {
+        get: (path, opts) => base.get(prefix + path, opts),
+        post: (path, body, opts) => base.post(prefix + path, body, opts),
+        put: (path, body, opts) => base.put(prefix + path, body, opts),
+        patch: (path, body, opts) => base.patch(prefix + path, body, opts),
+        del: (path, opts) => base.del(prefix + path, opts),
+        blob: (path, opts) => base.blob(prefix + path, opts),
+      };
+      scoped.set(projectId, api);
+    }
+    return api;
+  };
+
+  return { ...base, forProject };
 }
 
-export const viewPath = (view) => `/api/views/${encodeURIComponent(view)}`;
+/** Project-relative: use with `api.forProject(id)`. */
+export const viewPath = (view) => `/views/${encodeURIComponent(view)}`;
 
 export function viewUrl(view, q, fields) {
   const params = new URLSearchParams();

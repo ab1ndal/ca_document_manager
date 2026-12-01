@@ -52,15 +52,15 @@ const TextCell = ({ value, valueFormatted, clamp, tooltip }) => {
 const DownloadCell = (props) => {
   const storageUrn = props.value; // this is virtualFolderUrn
   const customIdentifier = props.data?.customIdentifier || "RFI";
-  const { api, onToast } = props.context || {};
+  const { api, onToast, canDownload } = props.context || {};
   const [loading, setLoading] = useState(false);
 
-  if (!storageUrn) return <span>-</span>;
+  if (!storageUrn || !canDownload) return <span>-</span>;
 
   const handleDownload = async () => {
     try {
       setLoading(true);
-      const blob = await api.blob("/api/acc/download-zip", {
+      const blob = await api.blob("/download-zip", {
         body: { storageUrn, customIdentifier },
         timeoutMs: DOWNLOAD_TIMEOUT_MS,
       });
@@ -239,6 +239,7 @@ const RFITable = ({
   onToast,
   onDecide,
   canDecide = true,
+  canDownload = true,
   pending,
   emptyMessage = "No RFIs in this list",
   flagDefs,
@@ -292,8 +293,8 @@ const RFITable = ({
   }, [enabledFields, lookups, showFlags, flagDefs]);
 
   const gridContext = useMemo(
-    () => ({ lookups, api, onToast, onDecide, canDecide, pending, flagDefs }),
-    [lookups, api, onToast, onDecide, canDecide, pending, flagDefs]
+    () => ({ lookups, api, onToast, onDecide, canDecide, canDownload, pending, flagDefs }),
+    [lookups, api, onToast, onDecide, canDecide, canDownload, pending, flagDefs]
   );
 
   // Names arrive in the background: redraw cells (incl. response authors) when they change.

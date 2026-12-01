@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { saveView, loadView } from "../viewCache.js";
+import { clearAllCaches, readView, saveView } from "../viewCache.js";
 
 function fakeStorage() {
   const m = new Map();
@@ -7,7 +7,7 @@ function fakeStorage() {
     get length() { return m.size; },
     key: (i) => [...m.keys()][i] ?? null,
     getItem: (k) => (m.has(k) ? m.get(k) : null),
-    setItem: (k, v) => m.set(k, v),
+    setItem: (k, v) => m.set(k, String(v)),
     removeItem: (k) => m.delete(k),
     _m: m,
   };
@@ -24,11 +24,19 @@ describe("viewCache", () => {
     vi.unstubAllGlobals();
   });
 
-  it("round-trips", () => {
-    saveView("INC 3", "abc", { items: [1] });
-    expect(loadView("INC 3", "abc")).toEqual({ items: [1] });
-    expect(ls._m.has("cadm:view:INC 3:abc")).toBe(true);
-    expect(loadView("INC 3", "other")).toBeNull();
+  it("round-trips under a project-keyed name", () => {
+    saveView("p1", "INC 3", "abc", { items: [1] });
+    expect(readView("p1", "INC 3", "abc")).toEqual({ items: [1] });
+    expect(ls._m.has("cadm:p1:view:INC 3:abc")).toBe(true);
+    expect(readView("p1", "INC 3", "other")).toBeNull();
+  });
+
+  it("isolates projects: project A's entry is not readable as B", () => {
+    saveView("A", "INC 3", "", { items: ["a"] });
+    expect(readView("B", "INC 3", "")).toBeNull();
+    saveView("B", "INC 3", "", { items: ["b"] });
+    expect(readView("A", "INC 3", "")).toEqual({ items: ["a"] });
+    expect(readView("B", "INC 3", "")).toEqual({ items: ["b"] });
   });
 
   it("returns null when storage throws", () => {
@@ -36,17 +44,30 @@ describe("viewCache", () => {
     vi.stubGlobal("window", {
       localStorage: { getItem: boom, setItem: boom, key: boom, get length() { return boom(); } },
     });
-    expect(() => saveView("a", "", {})).not.toThrow();
-    expect(loadView("a", "")).toBeNull();
+    expect(() => saveView("p", "a", "", {})).not.toThrow();
+    expect(readView("p", "a", "")).toBeNull();
+    expect(() => clearAllCaches()).not.toThrow();
   });
 
-  it("evicts oldest beyond 10 entries", () => {
+  it("evicts the oldest view entries beyond 10, leaving other caches alone", () => {
+    ls.setItem("cadm:p:lookups", "{}");
     let t = 1000;
     vi.spyOn(Date, "now").mockImplementation(() => t++);
-    for (let i = 0; i < 12; i++) saveView("v" + i, "", { i });
-    expect(ls._m.size).toBe(10);
-    expect(loadView("v0", "")).toBeNull();
-    expect(loadView("v1", "")).toBeNull();
-    expect(loadView("v11", "")).toEqual({ i: 11 });
+    for (let i = 0; i < 12; i++) saveView(i % 2 ? "p" : "q", "v" + i, "", { i });
+    expect([...ls._m.keys()].filter((k) => k.includes(":view:"))).toHaveLength(10);
+    expect(readView("q", "v0", "")).toBeNull();
+    expect(readView("p", "v1", "")).toBeNull();
+    expect(readView("p", "v11", "")).toEqual({ i: 11 });
+    expect(ls._m.has("cadm:p:lookups")).toBe(true);
+  });
+
+  it("clearAllCaches removes every cadm: key and nothing else", () => {
+    saveView("p", "INC 1", "", {});
+    ls.setItem("cadm:p:lookups", "{}");
+    ls.setItem("cadm:lastProject", "p");
+    ls.setItem("cadm:view:legacy:", "{}");
+    ls.setItem("msal.token", "keep");
+    clearAllCaches();
+    expect([...ls._m.keys()]).toEqual(["msal.token"]);
   });
 });

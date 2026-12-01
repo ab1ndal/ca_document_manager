@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { viewReducer, initialViewState } from "@/lib/viewState";
-import { saveView, loadView } from "@/lib/viewCache";
+import { saveView, readView } from "@/lib/viewCache";
 import {
   ApiError,
   ConflictError,
@@ -30,11 +30,13 @@ const optimisticBucket = (decision) =>
  * - load(view, q, fieldKeys): aborts the previous load; shows the cached copy at once on a
  *   view switch; first load = skeleton, later loads keep rows (loading=true -> thin bar);
  *   on success caches the response and fires a background refresh.
- * - refresh(): POST /api/views/refresh; changed > 0 -> silent reload. Failures only update
+ * - refresh(): POST views/refresh; changed > 0 -> silent reload. Failures only update
  *   `refreshInfo` (shown in SyncStatus), never the main error state.
  * - decide(row, decision): optimistic, settled by the server's {row, bucket}.
+ *
+ * `api` is the project-scoped api (`api.forProject(id)`); `projectId` keys the cached copies.
  */
-export function useView(api, { onToast } = {}) {
+export function useView(api, { projectId, onToast } = {}) {
   const [state, dispatch] = useReducer(viewReducer, initialViewState);
   const [slow, setSlow] = useState(false);
   const [refreshInfo, setRefreshInfo] = useState({ checking: false, result: null, at: null });
@@ -79,7 +81,7 @@ export function useView(api, { onToast } = {}) {
 
       dispatch({ type: "load/start", reqId, view, silent });
       if (!stateRef.current.data || stateRef.current.view !== view) {
-        const cached = loadView(view, q);
+        const cached = readView(projectId, view, q);
         if (cached) dispatch({ type: "load/cached", reqId, data: cached });
       }
 
@@ -98,12 +100,12 @@ export function useView(api, { onToast } = {}) {
         });
         if (reqIdRef.current !== reqId) return;
         dispatch({ type: "load/success", reqId, data });
-        saveView(view, q, data);
+        saveView(projectId, view, q, data);
         afterLoad?.();
       } catch (e) {
         if (isAbortError(e) || reqIdRef.current !== reqId) return;
         if (isOfflineError(e)) {
-          const cached = loadView(view, q);
+          const cached = readView(projectId, view, q);
           if (cached) {
             dispatch({ type: "load/success", reqId, data: cached, fromCache: true, error: e });
             return;
@@ -123,7 +125,7 @@ export function useView(api, { onToast } = {}) {
         }
       }
     },
-    [api]
+    [api, projectId]
   );
 
   const refresh = useCallback(() => {
@@ -133,7 +135,7 @@ export function useView(api, { onToast } = {}) {
     const p = (async () => {
       let result;
       try {
-        result = await api.post("/api/views/refresh", undefined, { timeoutMs: REFRESH_TIMEOUT_MS });
+        result = await api.post("/views/refresh", undefined, { timeoutMs: REFRESH_TIMEOUT_MS });
       } catch (e) {
         result = {
           done: false,
@@ -257,7 +259,7 @@ export function useView(api, { onToast } = {}) {
   const syncNow = useCallback(
     async (mode = "incremental") => {
       try {
-        const res = await api.post("/api/sync", { mode }, { timeoutMs: DECISION_TIMEOUT_MS });
+        const res = await api.post("/sync", { mode }, { timeoutMs: DECISION_TIMEOUT_MS });
         toast(res?.started ? (mode === "full" ? "Full sync started." : "Sync started.") : "A sync is already running.", "info");
       } catch (e) {
         toast(e instanceof TimeoutError ? "Sync request timed out." : "Couldn't start a sync.", "error");

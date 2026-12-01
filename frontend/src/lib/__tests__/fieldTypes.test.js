@@ -1,5 +1,5 @@
-import { describe, it, expect } from "vitest";
-import { withFieldTypes, inferType } from "../fieldTypes.js";
+import { describe, it, expect, afterEach, vi } from "vitest";
+import { withFieldTypes, inferType, readCachedCatalog, saveCachedCatalog } from "../fieldTypes.js";
 
 describe("withFieldTypes", () => {
   const catalog = [
@@ -36,5 +36,21 @@ describe("inferType", () => {
     expect(inferType("startDate")).toBe("date");
     expect(inferType("status")).toBe("string");
     expect(inferType("Attachments")).toBe("string");
+  });
+});
+
+describe("field catalog cache", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("is keyed by project", () => {
+    const m = new Map();
+    vi.stubGlobal("localStorage", {
+      getItem: (k) => (m.has(k) ? m.get(k) : null),
+      setItem: (k, v) => m.set(k, v),
+    });
+    saveCachedCatalog("A", [{ key: "x", type: "int" }]);
+    expect(m.has("cadm:A:fieldTypes")).toBe(true);
+    expect(readCachedCatalog("A")).toEqual([{ key: "x", type: "int" }]);
+    expect(readCachedCatalog("B")).toBeNull();
   });
 });

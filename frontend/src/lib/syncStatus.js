@@ -5,12 +5,13 @@ const REFRESH_ERRORS = {
   acc_disconnected: "ACC disconnected â€” ask an admin",
   db_unavailable: "Database unavailable",
   fenced: "Sync was superseded by a newer connection",
+  platform_project_changed: "ACC project changed — refresh again shortly",
   timeout: "ACC check timed out",
   offline: "Can't reach the server",
   unavailable: "ACC check unavailable",
 };
 
-/** Short text for the last /api/views/refresh result (null when there is nothing to say). */
+/** Short text for the last views/refresh result (null when there is nothing to say). */
 export function describeRefresh(result) {
   if (!result) return null;
   if (result.error) {

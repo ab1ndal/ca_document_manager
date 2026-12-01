@@ -1,7 +1,7 @@
-// Lookups (GET /api/lookups): ACC user id -> name, location id -> path, custom attribute labels.
-// Cached in localStorage so names show at once on the next visit; refreshed in the background.
+import { projectKey } from "./viewCache.js";
 
-const CACHE_KEY = "cadm:lookups";
+// Lookups (GET /api/projects/{id}/lookups): ACC user id -> name, location id -> path, custom attribute labels.
+// Cached in localStorage so names show at once on the next visit; refreshed in the background.
 
 export const EMPTY_LOOKUPS = Object.freeze({ people: {}, locations: {}, options: {}, attributes: {} });
 
@@ -17,18 +17,18 @@ export function normalizeLookups(raw) {
   };
 }
 
-export function readCachedLookups() {
+export function readCachedLookups(projectId) {
   try {
-    const raw = localStorage.getItem(CACHE_KEY);
+    const raw = localStorage.getItem(projectKey(projectId, "lookups"));
     return raw ? normalizeLookups(JSON.parse(raw)) : null;
   } catch {
     return null;
   }
 }
 
-export function saveCachedLookups(lookups) {
+export function saveCachedLookups(projectId, lookups) {
   try {
-    localStorage.setItem(CACHE_KEY, JSON.stringify(normalizeLookups(lookups)));
+    localStorage.setItem(projectKey(projectId, "lookups"), JSON.stringify(normalizeLookups(lookups)));
   } catch {
     /* storage full or blocked: names still load from the server */
   }

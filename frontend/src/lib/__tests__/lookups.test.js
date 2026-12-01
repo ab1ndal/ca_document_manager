@@ -29,22 +29,27 @@ describe("lookups cache", () => {
   });
   afterEach(() => vi.unstubAllGlobals());
 
-  it("round-trips", () => {
-    saveCachedLookups({ people: { U1: "Ann" }, locations: { l1: "L1" } });
-    expect(readCachedLookups().people).toEqual({ U1: "Ann" });
-    expect(readCachedLookups().locations).toEqual({ l1: "L1" });
+  it("round-trips per project", () => {
+    saveCachedLookups("p1", { people: { U1: "Ann" }, locations: { l1: "L1" } });
+    expect(readCachedLookups("p1").people).toEqual({ U1: "Ann" });
+    expect(readCachedLookups("p1").locations).toEqual({ l1: "L1" });
+    expect(ls._m.has("cadm:p1:lookups")).toBe(true);
+  });
+  it("is keyed by project: A's names are not B's", () => {
+    saveCachedLookups("A", { people: { U1: "Ann" } });
+    expect(readCachedLookups("B")).toBeNull();
   });
   it("is null when absent or corrupt", () => {
-    expect(readCachedLookups()).toBeNull();
-    ls.setItem("cadm:lookups", "{not json");
-    expect(readCachedLookups()).toBeNull();
+    expect(readCachedLookups("p1")).toBeNull();
+    ls.setItem("cadm:p1:lookups", "{not json");
+    expect(readCachedLookups("p1")).toBeNull();
   });
   it("never throws when storage fails", () => {
     vi.stubGlobal("localStorage", {
       getItem: () => { throw new Error("blocked"); },
       setItem: () => { throw new Error("full"); },
     });
-    expect(readCachedLookups()).toBeNull();
-    expect(() => saveCachedLookups({ people: {} })).not.toThrow();
+    expect(readCachedLookups("p")).toBeNull();
+    expect(() => saveCachedLookups("p", { people: {} })).not.toThrow();
   });
 });

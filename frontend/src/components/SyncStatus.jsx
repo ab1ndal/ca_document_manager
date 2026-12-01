@@ -5,9 +5,9 @@ import { describeRefresh, describeSynced } from "@/lib/syncStatus";
 
 /**
  * One-line sync state: last ACC sync (PT), "Checking ACC…" while the background refresh runs,
- * refresh problems (never a blocking error), and Sync now (+ Full sync for admins).
+ * refresh problems (never a blocking error), and Sync now (+ Full sync when `canFullSync`).
  */
-export default function SyncStatus({ sync, refreshInfo, onSyncNow, isAdmin }) {
+export default function SyncStatus({ sync, refreshInfo, onSyncNow, canFullSync = false }) {
   const [starting, setStarting] = useState(false);
   const result = refreshInfo?.result;
   const problem = describeRefresh(result);
@@ -41,7 +41,7 @@ export default function SyncStatus({ sync, refreshInfo, onSyncNow, isAdmin }) {
       <Button variant="link" size="sm" className="text-xs text-sky-700" onClick={() => run("incremental")} disabled={starting} title="Check ACC for changes now">
         {starting ? "Starting…" : "Sync now"}
       </Button>
-      {isAdmin ? (
+      {canFullSync ? (
         <Button variant="link" size="sm" className="text-xs text-slate-600" onClick={() => run("full")} disabled={starting} title="Re-read every RFI from ACC (slow)">
           Full sync
         </Button>

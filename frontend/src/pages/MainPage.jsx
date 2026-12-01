@@ -1,14 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader, CardContent } from "@/components/ui/card";
-import { AlertTriangle, ChevronLeft, ChevronRight, CloudOff, Eye, RefreshCw, Settings } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight, CloudOff, Eye, RefreshCw, Settings, Wrench } from "lucide-react";
 import FiltersPanel from "@/components/filters/FiltersPanel";
 import RFITable from "@/components/RFITable";
 import ExportButton from "@/components/ExportButton";
 import ConfigTab from "@/components/ConfigTab";
 import ReviewPanel from "@/components/ReviewPanel";
 import SyncStatus from "@/components/SyncStatus";
-import AccConnection from "@/components/AccConnection";
+import ProjectSwitcher from "@/components/ProjectSwitcher";
 import Toaster from "@/components/Toaster";
 import { Badge } from "@/components/Badges";
 import { getDefaultIncrementConfig } from "@/lib/fieldDefaults";
@@ -17,11 +17,12 @@ import { EMPTY_LOOKUPS, normalizeLookups, readCachedLookups, saveCachedLookups }
 import { formatDateTime } from "@/lib/dates";
 import { activeFlagDefs, filterByFlags, flagCounts, toggleFlag } from "@/lib/flags";
 import { AuthError, ForbiddenError, NotFoundError, TimeoutError } from "@/lib/api";
+import { projectKey } from "@/lib/viewCache";
+import { can } from "@/lib/projects";
 import { useView } from "@/hooks/useView";
 
 const DEFAULT_INCREMENT = "Custom Search";
 const CONFIG_TIMEOUT_MS = 8000;
-const CONFIG_CACHE_KEY = "cadm:config:increments";
 const TOAST_MS = 6000;
 const ERROR_TOAST_MS = 12000; // errors stay long enough to read and act on
 
@@ -36,19 +37,19 @@ const fieldKeysOf = (cfg) =>
     .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
     .map((f) => f.key);
 
-// Increment configs are cached locally so the first view can load without waiting for them.
-function readCachedConfigs() {
+// Increment configs are cached per project so the first view can load without waiting for them.
+function readCachedConfigs(projectId) {
   try {
-    const raw = window.localStorage.getItem(CONFIG_CACHE_KEY);
+    const raw = window.localStorage.getItem(projectKey(projectId, "increments"));
     return raw ? JSON.parse(raw) : null;
   } catch {
     return null;
   }
 }
 
-function writeCachedConfigs(configs) {
+function writeCachedConfigs(projectId, configs) {
   try {
-    window.localStorage.setItem(CONFIG_CACHE_KEY, JSON.stringify(configs || {}));
+    window.localStorage.setItem(projectKey(projectId, "increments"), JSON.stringify(configs || {}));
   } catch {
     /* best-effort */
   }
@@ -58,7 +59,7 @@ function describeLoadError(err, view) {
   if (!err) return "";
   if (err instanceof TimeoutError) return `${view} is taking too long to load.`;
   if (err instanceof AuthError) return "Your sign-in has expired — please sign in again.";
-  if (err instanceof ForbiddenError) return "You don't have access to this app — ask an admin.";
+  if (err instanceof ForbiddenError) return "You don't have access to this project — ask an Admin or your PM.";
   if (err instanceof NotFoundError) return `${view} isn't a known view.`;
   if (err.status === 0) return "Can't reach the server.";
   if (err.status === 503) return "The database is unavailable right now.";
@@ -100,7 +101,19 @@ function SkeletonTable() {
   );
 }
 
-export default function MainPage({ api, onLogout, initialNotice }) {
+/**
+ * One project's RFI views. `api` is scoped to the project (`api.forProject(id)`) and App keys
+ * this page by project id, so switching projects starts from a clean state.
+ * `project`: list entry + detail ({id, name, status, permissions, connection?, sync?}).
+ */
+export default function MainPage({ api, me, project, projects, onSelectProject, onLogout, initialNotice }) {
+  const projectId = project.id;
+  const isSetup = project.status === "setup";
+  const allowDecide = can(project, "decide");
+  const allowExport = can(project, "export");
+  const allowSettings = can(project, "edit_settings");
+  const allowFullSync = can(project, "connect");
+
   const [toasts, setToasts] = useState(() =>
     initialNotice ? [{ id: 1, message: initialNotice.message, kind: initialNotice.kind }] : []
   );
@@ -120,17 +133,15 @@ export default function MainPage({ api, onLogout, initialNotice }) {
     return () => clearTimeout(timer);
   }, [initialNotice, dismissToast]);
 
-  const v = useView(api, { onToast: toast });
+  const v = useView(api, { projectId, onToast: toast });
   const { load } = v;
 
-  const [me, setMe] = useState(null);
-  const [accConnected, setAccConnected] = useState(null);
   const [showSidebar, setShowSidebar] = useState(true);
   const [showConfig, setShowConfig] = useState(false);
   const [selectedFlags, setSelectedFlags] = useState([]); // "Flagged only" filter (flag keys)
-  const [allConfigs, setAllConfigs] = useState(() => readCachedConfigs() || {});
+  const [allConfigs, setAllConfigs] = useState(() => readCachedConfigs(projectId) || {});
   const [filters, setFilters] = useState(() => ({
-    searchText: configFor(readCachedConfigs(), DEFAULT_INCREMENT).searchTerm || "",
+    searchText: configFor(readCachedConfigs(projectId), DEFAULT_INCREMENT).searchTerm || "",
     increment: DEFAULT_INCREMENT,
   }));
 
@@ -141,40 +152,40 @@ export default function MainPage({ api, onLogout, initialNotice }) {
 
   const activeConfig = useMemo(() => configFor(allConfigs, filters.increment), [allConfigs, filters.increment]);
   // v1-imported configs carry no `type`; fill it from the field catalog so dates format in PT.
-  const [fieldCatalog, setFieldCatalog] = useState(readCachedCatalog);
+  const [fieldCatalog, setFieldCatalog] = useState(() => readCachedCatalog(projectId));
   useEffect(() => {
     let cancelled = false;
     api
-      .get("/api/rfis/attributes", { timeoutMs: CONFIG_TIMEOUT_MS })
+      .get("/rfis/attributes", { timeoutMs: CONFIG_TIMEOUT_MS })
       .then((res) => {
         const list = Array.isArray(res) ? res : res?.attributes;
         if (!cancelled && Array.isArray(list)) {
           setFieldCatalog(list);
-          saveCachedCatalog(list);
+          saveCachedCatalog(projectId, list);
         }
       })
       .catch(() => {}); // the key-name guess in withFieldTypes still applies
     return () => {
       cancelled = true;
     };
-  }, [api]);
+  }, [api, projectId]);
   // People / location names: cached copy at once, fresh copy in the background (never blocks).
-  const [lookups, setLookups] = useState(() => readCachedLookups() || EMPTY_LOOKUPS);
+  const [lookups, setLookups] = useState(() => readCachedLookups(projectId) || EMPTY_LOOKUPS);
   useEffect(() => {
     let cancelled = false;
     api
-      .get("/api/lookups", { timeoutMs: CONFIG_TIMEOUT_MS })
+      .get("/lookups", { timeoutMs: CONFIG_TIMEOUT_MS })
       .then((res) => {
         if (cancelled || !res) return;
         const next = normalizeLookups(res);
         setLookups(next);
-        saveCachedLookups(next);
+        saveCachedLookups(projectId, next);
       })
       .catch(() => {}); // cached names (or "Unknown user") still show
     return () => {
       cancelled = true;
     };
-  }, [api]);
+  }, [api, projectId]);
   const tableFields = useMemo(
     () => withFieldTypes(activeConfig.fields || [], fieldCatalog),
     [activeConfig.fields, fieldCatalog]
@@ -193,12 +204,17 @@ export default function MainPage({ api, onLogout, initialNotice }) {
 
   // First paint: light background, start the view at once (cached configs if any), then
   // fetch the saved configs and reload only if they differ from what we used.
+  // A project still in setup has no views yet: nothing to load.
   useEffect(() => {
     document.documentElement.classList.remove("dark");
     document.documentElement.style.backgroundColor = "#f7f9fc";
+    const restoreBackground = () => {
+      document.documentElement.style.backgroundColor = "";
+    };
+    if (isSetup) return restoreBackground;
 
     // Filters were initialised from the same cache (useState initialiser), so only load here.
-    const cached = readCachedConfigs();
+    const cached = readCachedConfigs(projectId);
     if (cached) {
       const cfg = configFor(cached, DEFAULT_INCREMENT);
       load(DEFAULT_INCREMENT, cfg.searchTerm || "", fieldKeysOf(cfg));
@@ -206,11 +222,11 @@ export default function MainPage({ api, onLogout, initialNotice }) {
 
     let cancelled = false;
     api
-      .get("/api/config/increments", { timeoutMs: CONFIG_TIMEOUT_MS })
+      .get("/config/increments", { timeoutMs: CONFIG_TIMEOUT_MS })
       .then((configs) => {
         if (cancelled) return;
         const fresh = configs || {};
-        writeCachedConfigs(fresh);
+        writeCachedConfigs(projectId, fresh);
         setAllConfigs(fresh);
         const inc = filtersRef.current.increment;
         if (!cached || JSON.stringify(configFor(cached, inc)) !== JSON.stringify(configFor(fresh, inc))) {
@@ -221,16 +237,11 @@ export default function MainPage({ api, onLogout, initialNotice }) {
         if (!cancelled && !cached) openIncrement(filtersRef.current.increment, {});
       });
 
-    api
-      .get("/api/me", { timeoutMs: CONFIG_TIMEOUT_MS })
-      .then((m) => !cancelled && setMe(m))
-      .catch(() => {});
-
     return () => {
       cancelled = true;
-      document.documentElement.style.backgroundColor = "";
+      restoreBackground();
     };
-  }, [api, load, openIncrement]);
+  }, [api, projectId, isSetup, load, openIncrement]);
 
   const handleIncrementChange = (inc) => openIncrement(inc, allConfigs);
 
@@ -242,7 +253,7 @@ export default function MainPage({ api, onLogout, initialNotice }) {
     // ConfigTab passes the saved configs; apply them so the table and search term update at once.
     if (updatedConfigs) {
       setAllConfigs(updatedConfigs);
-      writeCachedConfigs(updatedConfigs);
+      writeCachedConfigs(projectId, updatedConfigs);
       openIncrement(filters.increment, updatedConfigs);
     }
     setShowConfig(false);
@@ -280,16 +291,58 @@ export default function MainPage({ api, onLogout, initialNotice }) {
     [selectedFlags, activeFlags]
   );
   const tableRows = useMemo(() => filterByFlags(data?.items || [], shownFlags), [data, shownFlags]);
-  const showAccBanner = accConnected === false && !warnings.some((w) => /disconnected/i.test(w));
+  const showAccBanner =
+    project.connection?.connected === false && !warnings.some((w) => /disconnected/i.test(w));
+
+  const header = (
+    <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 rounded-2xl border border-slate-200 bg-white/80 px-6 py-4 shadow-sm backdrop-blur">
+      <div className="flex min-w-0 items-center gap-3">
+        <h1 className="shrink-0 text-xl font-semibold tracking-tight">CA Document Manager</h1>
+        <span className="h-6 w-px shrink-0 bg-slate-200" aria-hidden="true" />
+        <ProjectSwitcher projects={projects} projectId={projectId} onChange={onSelectProject} />
+      </div>
+
+      <div className="flex flex-wrap items-center justify-end gap-3">
+        {allowSettings && !isSetup && !showConfig ? (
+          <Button variant="outline" onClick={() => setShowConfig(true)}>
+            <Settings className="h-4 w-4" aria-hidden="true" />
+            Configure Table
+          </Button>
+        ) : null}
+        {me?.name ? <span className="hidden text-sm text-slate-500 md:inline">{me.name}</span> : null}
+        <Button variant="outline" onClick={onLogout} className="shadow-sm">
+          Sign out
+        </Button>
+      </div>
+    </header>
+  );
+
+  if (isSetup) {
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
+        <div className="flex w-full flex-col gap-4 px-4 py-4 lg:px-6">
+          {header}
+          <main className="flex min-h-[calc(100vh-8rem)] items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-white/60">
+            <div className="flex max-w-xl flex-col items-center gap-3 px-6 text-center" role="status">
+              <span className="flex h-12 w-12 items-center justify-center rounded-full border border-amber-200 bg-amber-50 text-amber-700">
+                <Wrench className="h-6 w-6" aria-hidden="true" />
+              </span>
+              <p className="text-base font-medium text-pretty text-slate-800">
+                Setup incomplete — an Admin is still setting up this project.
+              </p>
+            </div>
+          </main>
+        </div>
+        <Toaster toasts={toasts} onDismiss={dismissToast} />
+      </div>
+    );
+  }
 
   if (showConfig) {
     return (
       <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
         <div className="flex w-full flex-col gap-4 px-4 py-4 lg:px-6">
-          <header className="flex items-center justify-between rounded-2xl border border-slate-200 bg-white/80 px-6 py-4 shadow-sm backdrop-blur">
-            <h1 className="text-xl font-semibold tracking-tight">CA Document Manager</h1>
-            {me?.name ? <span className="text-sm text-slate-500">{me.name}</span> : null}
-          </header>
+          {header}
           <div className="h-[calc(100vh-8rem)] relative">
             <ConfigTab
               api={api}
@@ -311,26 +364,7 @@ export default function MainPage({ api, onLogout, initialNotice }) {
       <div className="flex w-full flex-col gap-4 px-4 py-4 lg:px-6">
 
         {/* TOP RIBBON */}
-        <header className="flex items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white/80 px-6 py-4 shadow-sm backdrop-blur">
-          <h1 className="text-xl font-semibold tracking-tight">CA Document Manager</h1>
-
-          <div className="flex flex-wrap items-center justify-end gap-3">
-            <AccConnection
-              api={api}
-              isAdmin={!!me?.isAdmin}
-              onStatus={setAccConnected}
-              onToast={toast}
-            />
-            <Button variant="outline" onClick={() => setShowConfig(true)}>
-              <Settings className="h-4 w-4" aria-hidden="true" />
-              Configure Table
-            </Button>
-            {me?.name ? <span className="hidden text-sm text-slate-500 md:inline">{me.name}</span> : null}
-            <Button variant="outline" onClick={onLogout} className="shadow-sm">
-              Sign out
-            </Button>
-          </div>
-        </header>
+        {header}
 
         {/* MAIN LAYOUT */}
         <div className="flex h-[calc(100vh-8rem)] gap-4">
@@ -389,7 +423,7 @@ export default function MainPage({ api, onLogout, initialNotice }) {
               </Banner>
             ) : null}
             {showAccBanner ? (
-              <Banner tone="rose">ACC is disconnected — showing the last synced data. An admin needs to reconnect.</Banner>
+              <Banner tone="rose">ACC is disconnected — showing the last synced data. An Admin needs to reconnect this project.</Banner>
             ) : null}
             {warnings.length > 0 ? (
               <Banner>
@@ -437,14 +471,16 @@ export default function MainPage({ api, onLogout, initialNotice }) {
                     <Button variant="outline" onClick={handleSearch} className="shadow-sm" title="Reload this view">
                       <RefreshCw className={`h-4 w-4 ${v.loading ? "animate-spin motion-reduce:animate-none" : ""}`} aria-hidden="true" /> Refresh
                     </Button>
-                    <ExportButton
-                      data={data}
-                      fields={tableFields}
-                      lookups={lookups}
-                      meta={{ view: shownView, q: filters.searchText }}
-                      api={api}
-                      onToast={toast}
-                    />
+                    {allowExport ? (
+                      <ExportButton
+                        data={data}
+                        fields={tableFields}
+                        lookups={lookups}
+                        meta={{ view: shownView, q: filters.searchText }}
+                        api={api}
+                        onToast={toast}
+                      />
+                    ) : null}
                   </div>
                 </div>
                 {activeFlags.length ? (
@@ -487,7 +523,7 @@ export default function MainPage({ api, onLogout, initialNotice }) {
                   sync={data?.sync}
                   refreshInfo={v.refreshInfo}
                   onSyncNow={v.syncNow}
-                  isAdmin={!!me?.isAdmin}
+                  canFullSync={allowFullSync}
                 />
               </CardHeader>
 
@@ -499,6 +535,7 @@ export default function MainPage({ api, onLogout, initialNotice }) {
                     rejected={data.rejected}
                     onDecide={v.decide}
                     canDecide={canDecide}
+                    allowDecide={allowDecide}
                     pending={v.pending}
                   />
                 </div>
@@ -521,7 +558,8 @@ export default function MainPage({ api, onLogout, initialNotice }) {
                     api={api}
                     onToast={toast}
                     onDecide={v.decide}
-                    canDecide={canDecide}
+                    canDecide={canDecide && allowDecide}
+                    canDownload={allowExport}
                     pending={v.pending}
                     emptyMessage={shownFlags.length ? "No flagged RFIs in this view." : emptyMessage}
                   />

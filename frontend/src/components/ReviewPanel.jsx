@@ -9,7 +9,7 @@ function RowSummary({ row }) {
   return (
     <div className="min-w-0 flex-1">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="font-semibold text-slate-800">{row.customIdentifier || row.id}</span>
+        <span className="font-semibold text-slate-800">{row.customIdentifier || "RFI"}</span>
         <NewStateBadge state={row.newState} />
         {row.decisionStale ? (
           <Badge className="border-amber-200 bg-amber-50 text-amber-800" title="The evidence changed since this RFI was decided">
@@ -24,13 +24,8 @@ function RowSummary({ row }) {
   );
 }
 
-/**
- * Shared Accept/Reject list for uncertain matches. Rendered even when the main table is empty.
- * canDecide=false (cached/offline data) disables the buttons; pending rows are disabled until
- * the server answers (bounded by the decision timeout).
- */
 /** Collapsed list of decided RFIs with Undo (returns the RFI to its automatic placement). */
-function DecidedList({ title, rows, verb, onDecide, canDecide, pending }) {
+function DecidedList({ title, rows, verb, onDecide, canDecide, allowDecide, pending }) {
   const [open, setOpen] = useState(false);
   return (
     <Collapsible open={open} onOpenChange={setOpen} className="border-t border-slate-100">
@@ -48,9 +43,11 @@ function DecidedList({ title, rows, verb, onDecide, canDecide, pending }) {
             {rows.map((row) => (
               <li key={row.id} className="flex items-start gap-3 px-4 py-2.5">
                 <RowSummary row={row} />
-                <Button size="sm" variant="outline" disabled={!canDecide || !!pending[row.id]} onClick={() => onDecide(row, null)} aria-label={`Undo ${verb} for RFI ${row.customIdentifier || "this RFI"}`}>
-                  <Undo2 className="h-3.5 w-3.5" /> Undo
-                </Button>
+                {allowDecide ? (
+                  <Button size="sm" variant="outline" disabled={!canDecide || !!pending[row.id]} onClick={() => onDecide(row, null)} aria-label={`Undo ${verb} for RFI ${row.customIdentifier || "this RFI"}`}>
+                    <Undo2 className="h-3.5 w-3.5" /> Undo
+                  </Button>
+                ) : null}
               </li>
             ))}
           </ul>
@@ -60,14 +57,24 @@ function DecidedList({ title, rows, verb, onDecide, canDecide, pending }) {
   );
 }
 
-export default function ReviewPanel({ review = [], accepted = [], rejected = [], onDecide, canDecide = true, pending = {} }) {
+/**
+ * Shared Accept/Reject list for uncertain matches. Rendered even when the main table is empty.
+ * allowDecide=false (no "decide" permission on this project) hides the buttons; canDecide=false
+ * (cached/offline data) disables them; pending rows are disabled until the server answers
+ * (bounded by the decision timeout).
+ */
+export default function ReviewPanel({ review = [], accepted = [], rejected = [], onDecide, canDecide = true, allowDecide = true, pending = {} }) {
 
   return (
     <div className="flex max-h-full flex-col rounded-2xl border border-slate-200 bg-white shadow-sm">
       <div className="flex items-center justify-between border-b border-slate-100 px-4 py-2.5">
         <div>
           <h2 className="text-sm font-semibold text-slate-700">Needs review ({review.length})</h2>
-          <p className="text-xs text-slate-500">Possible matches — Accept adds to the list for everyone, Reject hides it.</p>
+          <p className="text-xs text-slate-500">
+            {allowDecide
+              ? "Possible matches — Accept adds to the list for everyone, Reject hides it."
+              : "Possible matches — view only. Your PM or team decides which belong here."}
+          </p>
         </div>
       </div>
 
@@ -82,22 +89,24 @@ export default function ReviewPanel({ review = [], accepted = [], rejected = [],
               return (
                 <li key={row.id} className="flex items-start gap-3 px-4 py-2.5">
                   <RowSummary row={row} />
-                  <div className="flex shrink-0 gap-2">
-                    <Button size="sm" variant="outline" className="border-emerald-200 text-emerald-700 hover:bg-emerald-50 hover:text-emerald-800" disabled={!canDecide || busy} onClick={() => onDecide(row, "accepted")} aria-label={`Accept RFI ${rfi} into this increment`}>
-                      <Check className="h-3.5 w-3.5" /> Accept
-                    </Button>
-                    <Button size="sm" variant="outline" className="border-rose-200 text-rose-700 hover:bg-rose-50 hover:text-rose-800" disabled={!canDecide || busy} onClick={() => onDecide(row, "rejected")} aria-label={`Reject RFI ${rfi} from this increment`}>
-                      <X className="h-3.5 w-3.5" /> Reject
-                    </Button>
-                  </div>
+                  {allowDecide ? (
+                    <div className="flex shrink-0 gap-2">
+                      <Button size="sm" variant="outline" className="border-emerald-200 text-emerald-700 hover:bg-emerald-50 hover:text-emerald-800" disabled={!canDecide || busy} onClick={() => onDecide(row, "accepted")} aria-label={`Accept RFI ${rfi} into this increment`}>
+                        <Check className="h-3.5 w-3.5" /> Accept
+                      </Button>
+                      <Button size="sm" variant="outline" className="border-rose-200 text-rose-700 hover:bg-rose-50 hover:text-rose-800" disabled={!canDecide || busy} onClick={() => onDecide(row, "rejected")} aria-label={`Reject RFI ${rfi} from this increment`}>
+                        <X className="h-3.5 w-3.5" /> Reject
+                      </Button>
+                    </div>
+                  ) : null}
                 </li>
               );
             })}
           </ul>
         )}
 
-        <DecidedList title="Accepted" rows={accepted} verb="accept" onDecide={onDecide} canDecide={canDecide} pending={pending} />
-        <DecidedList title="Rejected" rows={rejected} verb="reject" onDecide={onDecide} canDecide={canDecide} pending={pending} />
+        <DecidedList title="Accepted" rows={accepted} verb="accept" onDecide={onDecide} canDecide={canDecide} allowDecide={allowDecide} pending={pending} />
+        <DecidedList title="Rejected" rows={rejected} verb="reject" onDecide={onDecide} canDecide={canDecide} allowDecide={allowDecide} pending={pending} />
       </div>
     </div>
   );

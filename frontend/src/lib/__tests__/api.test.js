@@ -35,7 +35,7 @@ describe("api", () => {
     const api = createApi(async () => "tok");
     expect(await api.get(viewUrl("INC 3", "a b", ["x", "y"]))).toEqual({ ok: 1 });
     const [url, init] = fetch.mock.calls[0];
-    expect(url).toContain("/api/views/INC%203?q=a+b&fields=x%2Cy");
+    expect(url).toContain("/views/INC%203?q=a+b&fields=x%2Cy");
     expect(init.headers.Authorization).toBe("Bearer tok");
   });
 
@@ -155,5 +155,54 @@ describe("api", () => {
     fetch.mockResolvedValue(resp(200, {}));
     await createApi(async () => "t").blob("/f");
     expect(fetch.mock.calls[0][1].method).toBeUndefined();
+  });
+
+  it("viewPath is project-relative", async () => {
+    const { viewPath } = await load();
+    expect(viewPath("INC 3")).toBe("/views/INC%203");
+  });
+
+  it("put, patch and del send their methods", async () => {
+    const { createApi } = await load();
+    fetch.mockResolvedValue(resp(200, {}));
+    const api = createApi(async () => "t");
+    await api.put("/a", { x: 1 });
+    await api.patch("/b", { y: 2 });
+    await api.del("/c");
+    const [put, patch, del] = fetch.mock.calls.map((c) => c[1]);
+    expect(put.method).toBe("PUT");
+    expect(put.body).toBe('{"x":1}');
+    expect(patch.method).toBe("PATCH");
+    expect(patch.body).toBe('{"y":2}');
+    expect(del.method).toBe("DELETE");
+    expect(del.body).toBeUndefined();
+  });
+
+  it("forProject prefixes and encodes the project id", async () => {
+    vi.stubEnv("VITE_API_BASE_URL", "");
+    const { createApi, viewUrl } = await load();
+    fetch.mockResolvedValue(resp(200, {}));
+    const p = createApi(async () => "t").forProject("a b/c");
+    await p.get(viewUrl("INC 3"));
+    await p.post("/views/refresh");
+    await p.put("/platform-project", {});
+    await p.patch("", { name: "n" });
+    await p.del("/members/x");
+    await p.blob("/download-zip", { body: {} });
+    expect(fetch.mock.calls.map((c) => [c[0], c[1].method])).toEqual([
+      ["/api/projects/a%20b%2Fc/views/INC%203", undefined],
+      ["/api/projects/a%20b%2Fc/views/refresh", "POST"],
+      ["/api/projects/a%20b%2Fc/platform-project", "PUT"],
+      ["/api/projects/a%20b%2Fc", "PATCH"],
+      ["/api/projects/a%20b%2Fc/members/x", "DELETE"],
+      ["/api/projects/a%20b%2Fc/download-zip", "POST"],
+    ]);
+  });
+
+  it("forProject is memoized per id", async () => {
+    const { createApi } = await load();
+    const api = createApi(async () => "t");
+    expect(api.forProject("a")).toBe(api.forProject("a"));
+    expect(api.forProject("a")).not.toBe(api.forProject("b"));
   });
 });
