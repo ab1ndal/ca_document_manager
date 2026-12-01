@@ -122,7 +122,12 @@ def test_activity_timeline_readable_and_id_free():
             {"propertyName": "syncVersion", "oldValue": "1", "newValue": "2"},
             {"propertyName": "title", "oldValue": "Old", "newValue": "N" * 400},
         ]),
-        entry("2026-01-03T08:00:00Z", verb="9f3c-weird!", actor=("", "")),
+        entry("2026-01-03T08:00:00Z", verb="9f3c-weird!", actor=("", ""), diffs=[
+            {"propertyName": "priority", "oldValue": None, "newValue": "High"}]),
+        # only hidden fields changed: left out
+        entry("2026-01-04T08:00:00Z", diffs=[
+            {"propertyName": "syncVersion", "oldValue": "2", "newValue": "3"}]),
+        entry("2026-01-05T08:00:00Z", verb="update"),
         "junk",
     ]
     got = activity_timeline(acts, CTX)
@@ -146,7 +151,8 @@ def test_activity_timeline_readable_and_id_free():
     assert set(changes) == {"Status", "Assigned to", "Due date", "Locations", "Type",
                             "Increment", "Title"}  # unnamed attribute + noise hidden
     assert first == {"at": "2026-01-03T08:00:00Z", "who": None, "action": "Updated",
-                     "changes": []}
+                     "changes": [{"field": "Priority", "kind": "text", "from": None,
+                                  "to": "High"}]}
     text = str(got)
     for raw in ("ZZZ999", "U2", "R9", "NOPE", "L-unknown", "T3", "A1", "o3", "secret",
                 "syncVersion", "9f3c"):

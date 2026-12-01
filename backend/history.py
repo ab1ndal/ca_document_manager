@@ -249,8 +249,10 @@ def activity_timeline(entries, ctx: dict) -> list[dict] | None:
         if at is None:
             continue
         changes = [c for c in (_change(d, ctx) for d in e.get("differences") or []) if c]
-        out.append({"at": at, "who": _actor(e, people), "action": _action(e.get("verb")),
-                    "changes": changes})
+        action = _action(e.get("verb"))
+        if action == "Updated" and not changes:
+            continue  # only hidden fields changed (sync versions, permissions...): noise
+        out.append({"at": at, "who": _actor(e, people), "action": action, "changes": changes})
     out.sort(key=lambda x: parse_ts(x["at"]), reverse=True)
     return out
 

@@ -264,7 +264,9 @@ class ViewService:
         Any non-deleted RFI of the project (the table scope is a filter, not a permission);
         unknown, other-project or deleted -> NotFound. Custom attributes come back only as
         labelled `customFields` (unnamed ones hidden, no ids); people stay ACC user ids for the
-        frontend's lookup names, like the table."""
+        frontend's lookup names, like the table. `activity` / `comments` (synced ACC activity
+        log and comments, None until a sync read them) are id-free: their people, locations,
+        type and custom attributes are resolved here (`backend.history`)."""
         rfi = self.store.get_rfi(self.project_id, rfi_id) if rfi_id else None
         if rfi is None or rfi.deleted_at is not None:
             raise NotFound()
