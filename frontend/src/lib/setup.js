@@ -64,6 +64,20 @@ export function validateInitials(value) {
   return null;
 }
 
+/**
+ * What submitting the add-person form does for `existing` (the member with that email, or
+ * undefined): "add" a new person; change their "role"; fill a missing "name" (the server only
+ * fills an empty name, and sets initials from it); both ("role+name"); or "duplicate" when
+ * nothing would change.
+ */
+export function addMemberIntent(existing, role, name) {
+  if (!existing) return "add";
+  const fillsName = !existing.name && !!String(name ?? "").trim();
+  const changesRole = existing.role !== role;
+  if (changesRole) return fillsName ? "role+name" : "role";
+  return fillsName ? "name" : "duplicate";
+}
+
 /** A project id derived from a name ("Main Hospital — Phase 2" -> "main-hospital-phase-2"). */
 export function suggestProjectId(name) {
   return String(name ?? "")

@@ -11,6 +11,7 @@ import { NotFoundError } from "@/lib/api";
 import {
   MAX_MEMBER_NAME_LENGTH,
   PROJECT_ROLES,
+  addMemberIntent,
   describeSetupError,
   isLastPm,
   normalizeInitials,
@@ -57,6 +58,7 @@ function InitialsInput({ member, who, disabled, onSave }) {
   const [error, setError] = useState("");
   const [lastSaved, setLastSaved] = useState(saved);
   const saving = useRef(false);
+  const rejected = useRef(null); // {value, message}: the last value the server refused
   if (saved !== lastSaved) {
     // the server value changed (saved here, or reloaded): show it
     setLastSaved(saved);
@@ -77,10 +79,16 @@ function InitialsInput({ member, who, disabled, onSave }) {
       return;
     }
     if (saving.current) return; // Enter, then the blur as the field disables: save once
+    if (next === rejected.current?.value) {
+      setError(rejected.current.message); // just refused: don't resend on every blur
+      return;
+    }
     saving.current = true;
     setDraft(next);
     try {
-      setError((await onSave(member, next)) || "");
+      const problem = await onSave(member, next);
+      rejected.current = problem ? { value: next, message: problem } : null;
+      setError(problem || "");
     } finally {
       saving.current = false;
     }
@@ -174,11 +182,16 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
       return;
     }
     const existing = members?.find((m) => sameEmail(m.email, email));
-    if (existing && existing.role === role) {
-      setFormError(`Already on this project as ${roleLabel(role)}.`);
+    const intent = addMemberIntent(existing, role, name);
+    if (intent === "duplicate") {
+      setFormError(
+        existing.name
+          ? `Already on this project as ${roleLabel(role)}.`
+          : `Already on this project as ${roleLabel(role)}. Add a name to save it for them.`
+      );
       return;
     }
-    if (existing && roleChangeWarnings(members, existing, role, me)) {
+    if (existing && intent !== "name" && roleChangeWarnings(members, existing, role, me)) {
       setConfirm({ kind: "demote", member: existing, role });
       return;
     }
@@ -189,12 +202,14 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
       if (name.trim()) body.name = name.trim();
       const saved = await api.post("/members", body, { timeoutMs: TIMEOUT_MS });
       const who = saved.name || saved.email;
-      onToast(
-        existing
-          ? `${who} is now ${roleLabel(saved.role)}.`
-          : `${who} added as ${roleLabel(saved.role)}${saved.initials ? ` (${saved.initials})` : ""}.`,
-        "success"
-      );
+      const initials = saved.initials ? ` (${saved.initials})` : "";
+      const message = {
+        add: `${who} added as ${roleLabel(saved.role)}${initials}.`,
+        role: `${who} is now ${roleLabel(saved.role)}.`,
+        name: `Name saved for ${who}${initials}.`,
+        "role+name": `${who} is now ${roleLabel(saved.role)}${initials}.`,
+      }[intent];
+      onToast(message, "success");
       setEmail("");
       setName("");
       await load();
@@ -209,10 +224,18 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
     setConfirm(null);
     setPending(member.email);
     setRowError("");
+    // from the add form (after a confirm): keep the name typed there
+    const fromForm = sameEmail(member.email, email);
+    const typedName = fromForm && !member.name ? name.trim() : "";
     try {
-      await api.post("/members", { email: member.email, role: nextRole }, { timeoutMs: TIMEOUT_MS });
-      onToast(`${member.name || member.email} is now ${roleLabel(nextRole)}.`, "success");
-      if (sameEmail(member.email, email)) setEmail("");
+      const body = { email: member.email, role: nextRole };
+      if (typedName) body.name = typedName;
+      const saved = await api.post("/members", body, { timeoutMs: TIMEOUT_MS });
+      onToast(`${saved.name || member.email} is now ${roleLabel(nextRole)}.`, "success");
+      if (fromForm) {
+        setEmail("");
+        setName("");
+      }
       await load();
       if (isMe(member)) await onChanged(); // your own permissions may have changed
     } catch (err) {

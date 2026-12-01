@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { ApiError, ConflictError, ForbiddenError, TimeoutError } from "../api.js";
 import {
+  addMemberIntent,
   describeSetupError,
   describeSyncError,
   isLastPm,
@@ -187,5 +188,25 @@ describe("validateInitials", () => {
     for (const bad of ["ABCDE", "E2", "E.S", "É", "E S"]) {
       expect(validateInitials(bad)).toMatch(/1 to 4 letters/);
     }
+  });
+});
+
+describe("addMemberIntent", () => {
+  const unnamed = { email: "a@x.com", role: "staff", name: "" };
+  const named = { email: "b@x.com", role: "staff", name: "Ann Bee" };
+
+  it("adds a new person", () => {
+    expect(addMemberIntent(undefined, "staff", "")).toBe("add");
+  });
+
+  it("fills a missing name for an existing member, even with the same role", () => {
+    expect(addMemberIntent(unnamed, "staff", " Ann Bee ")).toBe("name");
+    expect(addMemberIntent(unnamed, "pm", "Ann Bee")).toBe("role+name");
+  });
+
+  it("never refills a name that is already set", () => {
+    expect(addMemberIntent(named, "staff", "Other")).toBe("duplicate");
+    expect(addMemberIntent(named, "pm", "Other")).toBe("role");
+    expect(addMemberIntent(unnamed, "staff", "  ")).toBe("duplicate");
   });
 });
