@@ -15,9 +15,9 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
       question mentions; "INC 2-4" = 2, 3, 4
 - [x] RFI detail panel (full question, responses, people, dates) + Accept/Reject/Undo inside it
 - [x] Download all attachments (zip) + per-file download
-- [~] Full ACC activity history + RFI comments in the panel — final check, then merge
-- [~] Member initials (default from name, conflict-safe, editable) — final check, then merge
-- [ ] Apply DB migrations 6–7 and backfill UCSF member initials
+- [x] Full ACC activity history + RFI comments in the panel (backfills over the next full syncs)
+- [x] Member initials (default from name, conflict-safe, editable in People)
+- [~] Postgres test run, then apply DB migrations 6–7 and backfill UCSF member initials
 - [ ] One-time live check: ACC comments call matches the docs
 
 ### Release
