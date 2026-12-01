@@ -6,16 +6,20 @@ Detail and history: `docs/superpowers/plans/remaining-tasks.md`. Branch: `v2` (v
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
 ## Current status (2026-12-01, session 2)
-- `v2` pushed through `9f8253b`; since then merged locally: initials retry fix, Custom Search
-  removal (Postgres suite re-running, then push).
-- `main` is locked on GitHub (read-only, admins included) and tag `v1-final` is protected
-  (no move/delete), so Render/Vercel production stays on `v1-final` (`230b586`). Pushes to `v2`
-  only create Vercel *Preview* deployments.
-- **(you)** Restart the local API: stop the old process on port 8000, then
-  `poetry run python -m backend.main` (it is still on pre-migration code; harmless).
+- Local `v2` (not pushed yet — pushing deploys to Azure): merged initials retry, Custom Search
+  removal, field catalog plan + Tasks 1–4, CI/CD workflows, token encryption. Full suite incl.
+  Postgres: 891 passed; frontend 215 passed, lint + build clean.
+- **Deploy order (blocking):** (1) **(you)** stop the old local API on port 8000 — old code would
+  misread encrypted tokens once Azure writes them; (2) push `v2` → GitHub Actions deploys API +
+  frontend; (3) check `/api/health` on Azure; (4) `python -m backend.tokens_cli reseal`;
+  (5) restart local API on new code (`.env` now has `TOKEN_ENC_KEYS`, `SYNC_EVERY_SECONDS=0`).
+- **(you)** Autodesk APS app: add callback `https://nya-cadocmgr-api.azurewebsites.net/callback`
+  (only needed to Connect/reconnect ACC from Azure; syncing works without it).
 - **(you)** Render dashboard: confirm the service deploys from `main` (or turn Auto-Deploy off).
+- `main` locked on GitHub (read-only, admins included), tag `v1-final` protected: Render/Vercel
+  production stays on `v1-final` (`230b586`). `v2` pushes only make Vercel *Preview* builds.
 - Local `main` has one unpushed commit `1826cd1` ("pre-v2 snapshot") — the lock blocks pushing it.
-- Parallel agents: field-catalog plan (Piece 2) in progress.
+- `.env` backup before edits: `backups/.env.bak-20261201` (git-ignored).
 
 ## Goal 1 — UCSF moves from v1 to v2
 
@@ -40,18 +44,22 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
 - [ ] **(you)** Browser check of the RFI logs (checkpoint): sign-in, INC 1–6,
       Accept/Reject/Undo, detail panel, attachments, export, setup page, People
 - [x] v1 production pinned: `main` locked, `v1-final` tag protected
-- [~] Azure deployment — decided: new B1 Linux plan (centralus), Static Web App frontend,
-      GitHub Actions + OIDC deploying on push to `v2`; DB stays `cadocmgr` on
-      `nya-codesearch-cus`. Plan next; **(you)** OK each resource: App Service (API), Static Web
-      App, Entra redirect URIs, APS callback URL, Key Vault secrets, token encryption at rest,
-      health alert
+- [~] Azure deployment (RG `projectfinder`, centralus)
   - [x] Deployment as code: `.github/workflows/v2-api.yml`, `v2-frontend.yml`,
         `frontend/public/staticwebapp.config.json`, runbook `docs/deploy/azure.md`
-  - [ ] **(you)** Provision per `docs/deploy/azure.md` checklist (resources, MI in Postgres,
-        Key Vault, OIDC app, repo variables, `production` environment), then first deploy
-- [~] Token encryption at rest: code on `feat/token-encryption` (`TOKEN_ENC_KEYS`, Fernet,
-      legacy plaintext still reads; `python -m backend.tokens_cli reseal`). **(you)** generate
-      the key, put it in `.env` + Key Vault, deploy, run `reseal`; Postgres contract run pending
+  - [x] Provisioned: plan `cadocmgr-plan` (B1 Linux), web app `nya-cadocmgr-api` (Py 3.12,
+        Always On, HTTPS-only, MI, health check `/api/health`, app settings with Key Vault refs),
+        Key Vault `nya-cadocmgr-kv` (`aps-client-secret`, `token-enc-keys`), SWA
+        `nya-cadocmgr-web` (proud-sea-07346c510.6.azurestaticapps.net)
+  - [x] Postgres: MI role `nya-cadocmgr-api`; tables owned by NOLOGIN `cadocmgr_owner` (you + MI
+        members, per-DB default role) so migrations from either side work
+  - [~] Postgres firewall rules `cadoc-out-*` for the web app's outbound IPs (running)
+  - [x] GitHub OIDC app `cadocmgr-github-deploy` (federated: environment `production`, which is
+        limited to branch `v2`); repo variables set; Entra SPA redirect for the SWA added
+  - [ ] First deploy (push `v2`) → health check → `reseal` → health alert
+  - [ ] **(you)** APS callback URL (see status above)
+- [x] Token encryption at rest (`TOKEN_ENC_KEYS`, Fernet, legacy plaintext still reads;
+      `python -m backend.tokens_cli reseal` after first deploy)
 - [x] v1 and v2 use separate ACC token chains (v2 connected fresh in its setup page)
 - [ ] Side-by-side run v1 vs v2 → **(you)** accept → retire Render/Vercel/Upstash
 - [ ] Tag release `v2.0.0`
@@ -59,7 +67,10 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
 ## Goal 2 — Admins set up new projects (next project due a few weeks after 2026-11-30)
 - [x] Create project, connect ACC, pick ACC project, add people
 - [x] Designs written: field catalog, condition builder (filters), highlight rules
-- [~] Piece 2 — field catalog per project (plan being written → build)
+- [~] Piece 2 — field catalog per project: plan `docs/superpowers/plans/2026-12-01-field-catalog.md`;
+      Task 0 baseline `backups/snapshot-field-catalog-baseline.json`; Tasks 1–4 merged; next
+      wave B (5, 7). Decided: Increment options stay field-list-only until Piece 3;
+      `python-multipart` OK
 - [ ] Piece 3 — condition builder: editable scope, base filters, saved views; UCSF proven
       identical (1 clean snapshot + 3 days side by side)  ← critical path for a 2nd project
 - [ ] Piece 4 — highlight rules (replaces flags.json)
