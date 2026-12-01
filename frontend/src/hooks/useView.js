@@ -9,6 +9,7 @@ import {
   viewPath,
   viewUrl,
 } from "@/lib/api";
+import { viewRowsUrl } from "@/lib/views";
 
 // Responsiveness rule: nothing the UI waits on may block for long.
 export const VIEW_TIMEOUT_MS = 8000;
@@ -35,8 +36,10 @@ const optimisticBucket = (decision) =>
  * - decide(row, decision): optimistic, settled by the server's {row, bucket}.
  *
  * `api` is the project-scoped api (`api.forProject(id)`); `projectId` keys the cached copies.
+ * `byId`: `view` is a saved view's id (conditions mode): rows come from /views/{id}/rows;
+ * decisions and seen markers go to /views/{id}/... as by name.
  */
-export function useView(api, { projectId, onToast } = {}) {
+export function useView(api, { projectId, onToast, byId = false } = {}) {
   const [state, dispatch] = useReducer(viewReducer, initialViewState);
   const [slow, setSlow] = useState(false);
   const [refreshInfo, setRefreshInfo] = useState({ checking: false, result: null, at: null });
@@ -94,7 +97,8 @@ export function useView(api, { projectId, onToast } = {}) {
       }
 
       try {
-        const data = await api.get(viewUrl(view, q, fieldKeys), {
+        const url = byId ? viewRowsUrl(view, q, fieldKeys) : viewUrl(view, q, fieldKeys);
+        const data = await api.get(url, {
           timeoutMs: VIEW_TIMEOUT_MS,
           signal: ctrl.signal,
         });
@@ -125,7 +129,7 @@ export function useView(api, { projectId, onToast } = {}) {
         }
       }
     },
-    [api, projectId]
+    [api, projectId, byId]
   );
 
   const refresh = useCallback(() => {
