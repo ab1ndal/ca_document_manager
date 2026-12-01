@@ -74,6 +74,8 @@ TAG_RE = re.compile(_LEFT + _PREFIX + _SEP + _LIST + _TAIL, re.IGNORECASE)
 TYPE_RE = re.compile(r"(?<![A-Za-z0-9])INC\s*([1-6])(?!\d)", re.IGNORECASE)
 VIEW_RE = re.compile(r"^\s*INC\s*([1-6])\s*$", re.IGNORECASE)
 _LIST_DIGIT = re.compile(r"[1-6]")
+# A dash directly between two digits is an inclusive range ('2-4' = 2, 3, 4; '4-2' the same set).
+_LIST_RANGE = re.compile(r"([1-6])(?=-([1-6]))")
 # Prefix tokens repeated inside a matched list; any non-plain 'INC' makes the evidence a typo.
 _LIST_PREFIX = re.compile(r"(?P<p>Increment|INC_|INC|I NC|[L1|]NC|INK|IMC|ICN|NC)(?P<dot>\.)?", re.IGNORECASE)
 
@@ -82,10 +84,18 @@ def _list_has_typo(list_text: str) -> bool:
     return any(m.group("p").upper() != "INC" or m.group("dot") for m in _LIST_PREFIX.finditer(list_text))
 
 
+def _list_incs(list_text: str) -> frozenset[int]:
+    out = {int(d) for d in _LIST_DIGIT.findall(list_text)}
+    for m in _LIST_RANGE.finditer(list_text):
+        a, b = int(m.group(1)), int(m.group(2))
+        out.update(range(min(a, b), max(a, b) + 1))
+    return frozenset(out)
+
+
 def text_evidence(text, source: Source) -> list[Evidence]:
     out: list[Evidence] = []
     for m in TAG_RE.finditer(normalize(text)):
-        incs = frozenset(int(d) for d in _LIST_DIGIT.findall(m.group("list")))
+        incs = _list_incs(m.group("list"))
         kind = "exact" if m.group("exact") and not _list_has_typo(m.group("list")) else "typo"
         out.append(Evidence(source=source, raw=m.group(0), incs=incs, kind=kind))
     return out
@@ -143,6 +153,10 @@ def classify(evidence: Iterable[Evidence], n: int) -> Classification | None:
     T, D = _incs(ev, "type"), _incs(ev, "dropdown")
     Tt, Te, Q = _incs(ev, "title"), _incs(ev, "title", exact_only=True), _incs(ev, "question")
     if n not in T | D | Tt | Q:
+        return None
+    # A clean title tag that agrees with the Increment field (or the type) governs placement:
+    # an increment named only in the question is then not placed at all.
+    if n not in T | D | Tt and any(k in Te and (k in D or k in T) for k in range(1, 7)):
         return None
 
     def disagree(s: set[int]) -> bool:
