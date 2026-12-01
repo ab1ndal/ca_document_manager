@@ -403,6 +403,9 @@ class _ProjectSchedule:
         self.last_start = -1  # tick number of the last start (fair ordering under the cap)
 
 
+FIRST_TICK_SECONDS = 60  # scheduler: first tick this long after start
+
+
 class Scheduler:
     """Fixed-interval, non-blocking sync scheduler over projects. Every `every` seconds each
     project returned by `projects()` gets an incremental, or a full sync when its last full
@@ -531,7 +534,11 @@ class Scheduler:
                 for rt in runtimes if rt.project["id"] in out}
 
     def run(self) -> None:
-        while not self._wait(self.every):
+        # First tick soon after start: every deploy/restart would otherwise postpone sync by a
+        # whole interval (or forever, with restarts closer together than `every`).
+        delay = min(self.every, FIRST_TICK_SECONDS)
+        while not self._wait(delay):
+            delay = self.every
             try:
                 self.tick()
             except Exception:  # noqa: BLE001 - the loop never exits on its own

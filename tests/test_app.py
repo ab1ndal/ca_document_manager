@@ -1864,7 +1864,8 @@ def test_scheduler_runs_on_interval(env, clock):
     sch = _app_scheduler(env, clock, wait=wait)
     sch.run()
     env.coord.last_job.done.wait(5)
-    assert waits == [600, 600, 600, 600]
+    # first tick soon after start (a deploy/restart must not postpone sync a full interval)
+    assert waits == [60, 600, 600, 600]
     assert len(window_passes(env.acc)) == 3  # one incremental per tick, no users needed
     assert env.store.get_sync_state(P, "incremental")["last_started_at"] == clock() - timedelta(
         seconds=600)
