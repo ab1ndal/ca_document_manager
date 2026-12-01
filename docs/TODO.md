@@ -99,7 +99,7 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
       `docs/superpowers/plans/2026-12-01-condition-builder.md` (26 tasks, waves A–I; migration 9).
       Decided: separate `view_decisions` table now, ported into `review_decisions` at cleanup;
       Increment moves block the switch (fix data first); search box narrows the saved search;
-      personal + shared views. Task 0 baseline taken (`backups/snapshot-conditions-baseline.json`); wave A: Tasks 1 (model), 2 (tag parser), 15 (frontend libs) merged; 7 (migration 9) merged and rehearsed on a restored copy of production (applied in 4s; UCSF in_scope 66 = today's rule 66, 0 differences; backup `backups/cadocmgr-pre-migration9-20261201.dump`); Postgres suite, then push; then wave B (3, 8, 16). Hold points: UCSF seed only
+      personal + shared views. Task 0 baseline taken (`backups/snapshot-conditions-baseline.json`); wave A: Tasks 1 (model), 2 (tag parser), 15 (frontend libs) merged; 7 (migration 9) merged and rehearsed on a restored copy of production (applied in 4s; UCSF in_scope 66 = today's rule 66, 0 differences; backup `backups/cadocmgr-pre-migration9-20261201.dump`); suite 1241 passed; pushed (95c72da), deploying. Wave B building: 3 (field accessors incl. Discipline/Category filters), 8 (views + view decisions store), 16 (condition editor + Try-it components, not mounted yet). Hold points: UCSF seed only
       after waves A–F deployed; switch only after prove identical + 3 days shadow, 0 mismatches.
       Decided too: gate = buckets identical + 1 day shadow; mode switch CLI-only; cleanup after
       v1 retirement; keep tag-parser fix; Discipline/Category filterable now.
