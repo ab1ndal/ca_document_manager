@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -27,7 +27,7 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
 import { DEFAULT_FIELDS } from "@/lib/fieldDefaults";
-import { withFieldTypes } from "@/lib/fieldTypes";
+import { fillFieldTypes, sourceColumns, sourcePickerFields } from "@/lib/fieldCatalog";
 import { TimeoutError } from "@/lib/api";
 import { INCREMENTS, toIncrement } from "@/lib/increments";
 
@@ -52,17 +52,28 @@ const renumber = (fields) => fields.map((field, idx) => ({ ...field, order: idx 
 
 /**
  * Per-increment search term + column list. Opens at once from the configs and field catalog
- * the main page already has, then refreshes both from the server. Saving is only possible
+ * the main page already has, then refreshes both from the server (the catalog through
+ * `onReloadFields`). Columns the catalog hides or has no name for are not listed but stay in
+ * the saved config, so naming or un-hiding them restores them. Saving is only possible
  * after the server copy has loaded: the save writes every increment, so saving on top of an
  * empty or stale copy would overwrite the other increments.
  */
-export default function ConfigTab({ api, onSave, onCancel, initialIncrement, initialConfigs, fieldCatalog }) {
+export default function ConfigTab({
+  api,
+  onSave,
+  onCancel,
+  initialIncrement,
+  initialConfigs,
+  fieldSource,
+  fieldsFailed,
+  onReloadFields,
+}) {
   // Open on the increment the user is working in on the main page, so edits
   // are saved to the increment they expect.
   const [selectedIncrement, setSelectedIncrement] = useState(() => toIncrement(initialIncrement));
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
-  const [allAttributes, setAllAttributes] = useState(() => fieldCatalog || []);
+  const allAttributes = useMemo(() => sourcePickerFields(fieldSource), [fieldSource]);
   const [configs, setConfigs] = useState(() => initialConfigs || {});
   const [currentConfig, setCurrentConfig] = useState(
     () => (initialConfigs || {})[selectedIncrement] || defaultConfig()
@@ -78,7 +89,7 @@ export default function ConfigTab({ api, onSave, onCancel, initialIncrement, ini
   });
   const [loaded, setLoaded] = useState(false); // server copy of the configs is in hand
   const [loadError, setLoadError] = useState(false);
-  const [draggedIndex, setDraggedIndex] = useState(null);
+  const [draggedKey, setDraggedKey] = useState(null);
   const touchedRef = useRef(false); // the user edited before the server copy arrived
   const selectedRef = useRef(selectedIncrement);
   useEffect(() => {
@@ -88,14 +99,7 @@ export default function ConfigTab({ api, onSave, onCancel, initialIncrement, ini
   const loadConfiguration = useCallback(async () => {
     setLoadError(false);
     try {
-      // Attributes and saved configs load in parallel.
-      const [attrsData, savedConfigs] = await Promise.all([
-        api.get("/rfis/attributes", { timeoutMs: TIMEOUT_MS }),
-        api.get("/config/increments", { timeoutMs: TIMEOUT_MS }),
-      ]);
-      const attributes = Array.isArray(attrsData) ? attrsData : (attrsData?.attributes || []);
-      const fresh = savedConfigs || {};
-      setAllAttributes(attributes);
+      const fresh = (await api.get("/config/increments", { timeoutMs: TIMEOUT_MS })) || {};
       setConfigs(fresh);
       if (!touchedRef.current) setCurrentConfig(fresh[selectedRef.current] || defaultConfig());
       setLoaded(true);
@@ -108,6 +112,22 @@ export default function ConfigTab({ api, onSave, onCancel, initialIncrement, ini
   useEffect(() => {
     loadConfiguration();
   }, [loadConfiguration]);
+
+  // Fresh field catalog each time the tab opens (the main page holds it).
+  useEffect(() => {
+    onReloadFields?.();
+  }, [onReloadFields]);
+
+  const retryLoad = () => {
+    onReloadFields?.();
+    loadConfiguration();
+  };
+
+  // The columns as listed: catalog names for custom fields; hidden/unnamed ones left out.
+  const shownFields = useMemo(
+    () => sourceColumns(currentConfig.fields, fieldSource),
+    [currentConfig.fields, fieldSource]
+  );
 
   const edit = (update) => {
     touchedRef.current = true;
@@ -154,34 +174,40 @@ export default function ConfigTab({ api, onSave, onCancel, initialIncrement, ini
     }));
   };
 
-  // Keyboard-accessible alternative to drag-and-drop.
+  // Keyboard-accessible alternative to drag-and-drop: swap with the next listed column.
   const moveField = (index, delta) => {
+    const from = shownFields[index]?.key;
+    const to = shownFields[index + delta]?.key;
+    if (from === undefined || to === undefined) return;
     edit(prev => {
-      const target = index + delta;
-      if (target < 0 || target >= prev.fields.length) return prev;
       const next = [...prev.fields];
-      [next[index], next[target]] = [next[target], next[index]];
+      const i = next.findIndex(f => f.key === from);
+      const j = next.findIndex(f => f.key === to);
+      if (i < 0 || j < 0) return prev;
+      [next[i], next[j]] = [next[j], next[i]];
       return { ...prev, fields: renumber(next) };
     });
   };
 
-  const handleDragStart = (index) => {
-    setDraggedIndex(index);
+  const handleDragStart = (key) => {
+    setDraggedKey(key);
   };
 
-  const handleDragOver = (e, index) => {
+  const handleDragOver = (e, key) => {
     e.preventDefault();
-    if (draggedIndex === null || draggedIndex === index) return;
+    if (draggedKey === null || draggedKey === key) return;
 
     const newFields = [...currentConfig.fields];
-    const [draggedItem] = newFields.splice(draggedIndex, 1);
-    newFields.splice(index, 0, draggedItem);
+    const from = newFields.findIndex(f => f.key === draggedKey);
+    const to = newFields.findIndex(f => f.key === key);
+    if (from < 0 || to < 0) return;
+    const [draggedItem] = newFields.splice(from, 1);
+    newFields.splice(to, 0, draggedItem);
     edit(prev => ({ ...prev, fields: renumber(newFields) }));
-    setDraggedIndex(index);
   };
 
   const handleDragEnd = () => {
-    setDraggedIndex(null);
+    setDraggedKey(null);
   };
 
   const handleSearchTermChange = (value) => {
@@ -220,7 +246,7 @@ export default function ConfigTab({ api, onSave, onCancel, initialIncrement, ini
       const updatedConfigs = Object.fromEntries(
         Object.entries(merged).map(([inc, cfg]) => [
           inc,
-          { ...cfg, fields: withFieldTypes(cfg?.fields, allAttributes) },
+          { ...cfg, fields: fillFieldTypes(cfg?.fields, allAttributes) },
         ])
       );
 
@@ -253,7 +279,7 @@ export default function ConfigTab({ api, onSave, onCancel, initialIncrement, ini
     return acc;
   }, {});
 
-  const fieldCount = currentConfig.fields.length;
+  const fieldCount = shownFields.length;
 
   return (
     <div className="flex h-full flex-col gap-5 rounded-2xl border border-slate-200 bg-slate-50 p-6">
@@ -288,7 +314,7 @@ export default function ConfigTab({ api, onSave, onCancel, initialIncrement, ini
           <p className="flex-1">
             Couldn't load the saved settings, so saving is paused to avoid overwriting other increments.
           </p>
-          <Button size="sm" variant="outline" onClick={loadConfiguration}>Retry</Button>
+          <Button size="sm" variant="outline" onClick={retryLoad}>Retry</Button>
         </div>
       ) : null}
 
@@ -331,18 +357,18 @@ export default function ConfigTab({ api, onSave, onCancel, initialIncrement, ini
                 <p className="mt-1 text-xs">Add fields from Available fields.</p>
               </div>
             ) : (
-              currentConfig.fields.map((field, index) => {
+              shownFields.map((field, index) => {
                 const required = REQUIRED_KEYS.has(field.key);
                 const checkboxId = `config-field-${index}`;
                 return (
                   <div
                     key={field.key}
                     draggable
-                    onDragStart={() => handleDragStart(index)}
-                    onDragOver={(e) => handleDragOver(e, index)}
+                    onDragStart={() => handleDragStart(field.key)}
+                    onDragOver={(e) => handleDragOver(e, field.key)}
                     onDragEnd={handleDragEnd}
                     className={`group flex items-center gap-3 rounded-lg border border-slate-200 bg-white px-3 py-2 transition-colors hover:border-sky-300 ${
-                      draggedIndex === index ? "opacity-50" : ""
+                      draggedKey === field.key ? "opacity-50" : ""
                     }`}
                   >
                     <GripVertical className="h-4 w-4 shrink-0 cursor-grab text-slate-400 group-hover:text-sky-600" aria-hidden="true" />
@@ -416,7 +442,7 @@ export default function ConfigTab({ api, onSave, onCancel, initialIncrement, ini
           <CardContent className="flex-1 space-y-2 overflow-y-auto">
             {allAttributes.length === 0 ? (
               <p className="py-12 text-center text-sm text-slate-500">
-                {loadError ? "Fields couldn't be loaded." : "Loading fields…"}
+                {fieldsFailed ? "Fields couldn't be loaded." : "Loading fields…"}
               </p>
             ) : Object.keys(availableByCategory).length === 0 ? (
               <p className="py-12 text-center text-sm text-slate-500">All fields are already columns.</p>
