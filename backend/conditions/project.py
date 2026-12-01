@@ -1,0 +1,235 @@
+"""Glue between the pure condition engine and one project's stored settings: the condition
+context, the scope as a condition, the scope / received-definition hashes, the materialised
+`rfis.in_scope` (re-scoped under the sync lock) and the read-only stale fallback for views.
+
+Everything project-specific is read from the store (`projects.scope`, `projects.scope_hash`,
+`projects.conditions_mode`, the `tag_sets:rfi` / `received:rfi` settings documents, views);
+nothing about a particular project lives in code.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import logging
+from datetime import datetime
+
+from backend.catalog import load_catalog
+from backend.conditions.engine import compile
+from backend.conditions.fields import PT, RECEIVED_KEY, with_value_lists
+from backend.conditions.model import (CONDITION_VERSION, CompileError, ConditionContext,
+                                      referenced_tag_sets)
+from backend.conditions.tags import TagSet
+from backend.store import OPEN_STATUSES, ScopeFn, StoredRfi, check_conditions_mode
+
+__all__ = ["context", "effective_mode", "ensure_scope", "live_scope_rows", "load_tag_sets",
+           "received_definition", "received_hash", "scope_condition", "scope_hash",
+           "scope_predicate", "tag_sets_in_use"]
+
+logger = logging.getLogger(__name__)
+
+KIND = "rfi"
+LEGACY_SCOPE_KIND = "assigned_to_connection"
+HASH_VERSION = 1
+
+SCOPE_NOT_TIMED = "The scope can't depend on today's date (dates or days open)"
+SCOPE_NO_RECEIVED = "The scope can't use Received by NYA"
+
+# TODO(wave D merge): import DEFAULT_RECEIVED from backend.conditions.history
+_DEFAULT_RECEIVED = {
+    "v": 1, "kind": "rfi", "when": "first_true_in_history",
+    "condition": {"all": [{"field": "assignedTo", "op": "in", "values": [{"ref": "connection"}]}]},
+    "fallback": ["openedAt", "createdAt"],
+}
+
+
+# ---------------------------------------------------------------- settings as conditions
+
+def _legacy_scope(statuses) -> dict:
+    return {"v": CONDITION_VERSION, "kind": KIND, "root": {"all": [
+        {"field": "status", "op": "in", "values": list(statuses)},
+        {"field": "assignedTo", "op": "in", "values": [{"ref": "connection"}]}]}}
+
+
+def scope_condition(project: dict) -> dict:
+    """The project's scope as a condition: `projects.scope = {"rfi": cond}` -> cond; the legacy
+    `{"kind": "assigned_to_connection", "statuses": [...]}` -> `status in statuses AND assignedTo
+    in [connection]`; anything else -> that rule with the open statuses (today's default)."""
+    scope = (project or {}).get("scope")
+    if isinstance(scope, dict):
+        if isinstance(scope.get(KIND), dict):
+            return copy.deepcopy(scope[KIND])
+        statuses = scope.get("statuses")
+        if scope.get("kind") == LEGACY_SCOPE_KIND and isinstance(statuses, list):
+            return _legacy_scope(statuses)
+    return _legacy_scope(OPEN_STATUSES)
+
+
+def load_tag_sets(store, project_id: str) -> dict[str, TagSet]:
+    """id -> TagSet from the `tag_sets:rfi` document (absent -> none). An entry that can't be
+    read is skipped with a warning (leaves naming it then fail to compile, never crash)."""
+    value = store.get_settings_doc(project_id, "tag_sets:rfi")["value"] or []
+    out: dict[str, TagSet] = {}
+    for raw in value if isinstance(value, list) else []:
+        try:
+            ts = TagSet.from_json(raw)
+        except ValueError as e:
+            logger.warning("project %s: a stored tag set was skipped: %s", project_id, e)
+            continue
+        out[ts.id] = ts
+    return out
+
+
+def received_definition(store, project_id: str) -> dict:
+    """The `received:rfi` document, or the default definition when none is stored."""
+    value = store.get_settings_doc(project_id, "received:rfi")["value"]
+    return copy.deepcopy(value if value is not None else _DEFAULT_RECEIVED)
+
+
+def _received_condition(defn) -> dict | None:
+    """The definition's condition as a full condition (it may be stored as a bare root)."""
+    cond = defn.get("condition") if isinstance(defn, dict) else None
+    if not isinstance(cond, dict):
+        return None
+    if "root" in cond:
+        return cond
+    return {"v": CONDITION_VERSION, "kind": KIND, "root": cond}
+
+
+def context(store, project_id: str, *, catalog=None, now: datetime | None = None
+            ) -> ConditionContext:
+    """The project's condition context; one store read for each part. `catalog` defaults to the
+    project catalog with Discipline/Category as option lists of the stored values."""
+    if catalog is None:
+        catalog = with_value_lists(load_catalog(store, project_id), store.list_rfis(project_id))
+    identity = store.get_acc_identity(project_id)
+    return ConditionContext(
+        catalog=catalog,
+        tag_sets=load_tag_sets(store, project_id),
+        connection_user_id=(identity or {}).get("user_id") or None,
+        people_names=store.get_people(project_id),
+        now_pt=now if now is not None else datetime.now(PT))
+
+
+# ---------------------------------------------------------------- hashes
+
+def _hash(what: str, payload, cond: dict | None, tag_sets, catalog_version,
+          user_id) -> str:
+    used = sorted(referenced_tag_sets(cond)) if isinstance(cond, dict) else []
+    digests = {t: (tag_sets[t].digest() if t in tag_sets else None) for t in used}
+    raw = json.dumps([HASH_VERSION, what, payload, digests, catalog_version, user_id],
+                     sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def scope_hash(cond: dict, tag_sets, catalog_version, user_id) -> str:
+    """Changes with the scope, a tag set it uses, the catalog version or the connected user;
+    the rows' `in_scope` is current while `projects.scope_hash` equals it."""
+    return _hash("scope", cond, cond, tag_sets, catalog_version, user_id)
+
+
+def received_hash(defn: dict, tag_sets, catalog_version, user_id) -> str:
+    """As `scope_hash`, for a "Received by NYA" definition (`rfi_derived.received_def_hash`)."""
+    return _hash("received", defn, _received_condition(defn), tag_sets, catalog_version,
+                 user_id)
+
+
+# ---------------------------------------------------------------- scope
+
+def _project(store, project_id: str) -> dict:
+    project = store.get_project(project_id)
+    if project is None:
+        raise KeyError(project_id)
+    return project
+
+
+def scope_predicate(store, project_id: str, ctx: ConditionContext | None = None
+                    ) -> tuple[ScopeFn, str] | CompileError:
+    """The compiled scope and its hash, or a `CompileError` (returned) when it can't be used:
+    the scope is materialised, so it may not depend on today's date or on Received by NYA."""
+    cond = scope_condition(_project(store, project_id))
+    if ctx is None:
+        ctx = context(store, project_id)
+    compiled = compile(cond, ctx)
+    if isinstance(compiled, CompileError):
+        return compiled
+    if RECEIVED_KEY in compiled.reads:
+        return CompileError((SCOPE_NO_RECEIVED,))
+    if compiled.time_dependent:
+        return CompileError((SCOPE_NOT_TIMED,))
+    return compiled.matches, scope_hash(cond, ctx.tag_sets, ctx.catalog.version,
+                                        ctx.connection_user_id)
+
+
+def ensure_scope(store, project_id: str) -> int | None:
+    """Re-scope the project when its scope hash changed. **The caller holds the project's sync
+    lock** (sync end, or a sync started by a scope / tag-set save); this never takes it.
+    Returns the rows whose `in_scope` changed, or None when the stored rows are current or the
+    scope can't be used (then the stored rows are kept and a warning is logged). Unknown
+    project -> KeyError."""
+    project = _project(store, project_id)
+    got = scope_predicate(store, project_id)
+    if isinstance(got, CompileError):
+        logger.warning("project %s: scope not applied, stored rows kept: %s", project_id,
+                       "; ".join(got.messages))
+        return None
+    fn, h = got
+    if h == project.get("scope_hash"):
+        return None
+    return store.rescope(project_id, fn, h)
+
+
+def live_scope_rows(store, project_id: str, ctx: ConditionContext
+                    ) -> tuple[list[StoredRfi], bool]:
+    """The rows in scope for a view request, never writing: the stored rows when their hash is
+    current -> `(rows, False)`; else the scope evaluated in-process over every live row ->
+    `(rows, True)` (stale: show a warning; the next sync re-scopes). Rows that would newly enter
+    scope carry `became_candidate_at = first_seen_at`, as `rescope` sets. A scope that can't be
+    used keeps the stored rows (stale too)."""
+    project = _project(store, project_id)
+    got = scope_predicate(store, project_id, ctx)
+    if isinstance(got, CompileError):
+        logger.warning("project %s: scope not usable, stored rows shown: %s", project_id,
+                       "; ".join(got.messages))
+        return store.scope_rows(project_id), True
+    fn, h = got
+    stored = store.scope_rows(project_id)
+    if h == project.get("scope_hash"):
+        return stored, False
+    matched = {d["id"] for d in store.list_rfis(project_id) if fn(d)}
+    rows = [r for r in stored if r.data["id"] in matched]
+    have = {r.data["id"] for r in rows}
+    for rid in sorted(matched - have):
+        r = store.get_rfi(project_id, rid)
+        if r is None or r.deleted_at is not None:
+            continue
+        rows.append(StoredRfi(data=r.data, first_seen_at=r.first_seen_at,
+                              became_candidate_at=r.first_seen_at,
+                              acc_updated_at=r.acc_updated_at, has_detail=r.has_detail,
+                              deleted_at=None))
+    rows.sort(key=lambda r: r.data["id"].encode("utf-8"))
+    return rows, True
+
+
+# ---------------------------------------------------------------- mode, tag sets in use
+
+def effective_mode(project: dict, override: str | None = None) -> str:
+    """`override` (an in-process proof / test override, never stored) or the project's stored
+    `conditions_mode` (`legacy` when absent). An unknown override -> ValueError."""
+    if override is not None:
+        check_conditions_mode(override)
+        return override
+    return (project or {}).get("conditions_mode") or "legacy"
+
+
+def tag_sets_in_use(store, project_id: str) -> set[str]:
+    """Tag set ids referenced by the scope, the received definition and every shared view's
+    filter and base filter (include / review)."""
+    conds = [scope_condition(_project(store, project_id)),
+             _received_condition(received_definition(store, project_id))]
+    for view in store.list_views(project_id, KIND, None):
+        conds.append(view.get("filter"))
+        base = view.get("base_filter")
+        if isinstance(base, dict):
+            conds += [base.get("include"), base.get("review")]
+    return {t for c in conds if isinstance(c, dict) for t in referenced_tag_sets(c)}
