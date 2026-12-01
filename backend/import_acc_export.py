@@ -31,8 +31,8 @@ from pathlib import Path
 
 from backend.acc.fields import BUILTIN_RFI_FIELDS, custom_key_allowed
 from backend.catalog import load_catalog
-from backend.fields import (_UUID, _UUID_TEXT, attr_values, attribute_labels, norm_attr_name,
-                            norm_label, option_labels)
+from backend.fields import (_UUID, _UUID_TEXT, UNNAMED_FIELD, attr_values, attribute_labels,
+                            norm_attr_name, norm_label, option_labels)
 from backend.store import check_catalog_name, fold_name, plan_names
 
 logger = logging.getLogger(__name__)
@@ -423,7 +423,6 @@ def learn(rows: list[list], stored: list[dict], stored_people: dict[str, str] | 
 # ====================================================================== apply
 
 _UUID_ANYWHERE = re.compile(_UUID_TEXT, re.I)
-UNNAMED_FIELD = "Unnamed field"
 
 
 def _id_free(texts) -> list[str]:

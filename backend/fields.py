@@ -148,6 +148,7 @@ def _location_names(value, locations: dict | None):
 _UUID_TEXT = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _UUID = re.compile(rf"^{_UUID_TEXT}$", re.I)
 UNLABELLED_OPTION = "Unlabelled option"  # an option with no name (its id is never shown)
+UNNAMED_FIELD = "Unnamed field"  # a custom field with no name (its id is never shown)
 
 
 def _option_text(value, options: dict) -> str:

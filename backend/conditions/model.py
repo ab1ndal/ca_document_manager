@@ -13,7 +13,7 @@ from datetime import date, datetime
 from typing import TYPE_CHECKING, Literal, Union
 
 from backend.catalog import Catalog
-from backend.import_acc_export import UNNAMED_FIELD
+from backend.fields import UNNAMED_FIELD
 
 if TYPE_CHECKING:
     from backend.conditions.tags import TagSet

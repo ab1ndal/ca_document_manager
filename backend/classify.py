@@ -9,9 +9,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import unicodedata
 from dataclasses import dataclass
 from typing import Iterable, Literal
+
+from backend.conditions.tags import normalize
 
 CLASSIFIER_VERSION = 2
 INCREMENT_ATTR = "ba7a05f1-6973-45f6-afbd-62d30cf79979"
@@ -37,17 +38,9 @@ class Classification:
 
 # --------------------------------------------------------------------------- normalisation
 
-_DASHES = re.compile("[‐-―−‑]")
-_WS = re.compile(r"\s+")
 
 
-def normalize(text) -> str:
-    """NFKC, unicode dashes -> '-', whitespace runs -> one space."""
-    if not text:
-        return ""
-    s = unicodedata.normalize("NFKC", str(text))
-    s = _DASHES.sub("-", s)
-    return _WS.sub(" ", s)
+# normalize: one copy, in backend.conditions.tags (this module is deleted after the switch)
 
 
 # --------------------------------------------------------------------------- token grammar

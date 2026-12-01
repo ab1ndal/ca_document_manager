@@ -193,6 +193,5 @@ def test_digest_changes_with_misspellings():
 
 # --------------------------------------------------------------------------- normalize
 
-def test_normalize_matches_classify():
-    for text in ["INC–3", "INC‑3", "INC−3", "INC―3", "INC   3", "a \t\n b", None, "", "ＩＮＣ３"]:
-        assert T.normalize(text) == C.normalize(text)
+def test_classify_shares_normalize():
+    assert C.normalize is T.normalize  # one copy (classify is deleted after the switch)
