@@ -100,8 +100,7 @@ A **tag set** is project data (`tag_sets`, edited in Setup → Tags), referenced
 
 ```json
 { "id": "inc", "name": "Increment", "word": "INC", "values": {"from": 1, "to": 6},
-  "misspellings": ["Increment", "I NC", "LNC", "1NC", "|NC", "INK", "IMC", "ICN", "NC"],
-  "dash": "list" }
+  "misspellings": ["Increment", "I NC", "LNC", "1NC", "|NC", "INK", "IMC", "ICN", "NC"] }
 ```
 
 Parsing one text (`tags.find(text, tagset) -> [Finding{raw, values, kind: clean|misspelled}]`,
@@ -113,8 +112,9 @@ generalised from `classify.TAG_RE`, same normalisation):
    directly followed by a value is a **misspelling** ("INC.3", "INC_3").
 3. Separator: any of space `# : . -` (zero or more). Then a value list: values joined by `/`,
    `&`, `,`, `and`, each optionally repeating the word or a misspelling ("INC2/INC #3",
-   "INC2/NC3"). With `dash: "list"`, "2-4" means 2 and 4 (today's pinned UCSF behaviour);
-   with `dash: "range"` (default for new tag sets) it means 2, 3, 4.
+   "INC2/NC3"). A dash between values is
+   an **inclusive range** for all projects ("2-4" means 2, 3, 4; "4-2" the same; "2-4/6" mixes;
+   user rule 2026-12-01). There is no per-tag-set dash setting.
 4. A value must be in the set and not followed by another digit ("INC10", "INC 7" → nothing).
 5. Dates and sheet numbers are skipped: a list followed by `/dd`–`/dddd` ("INC 3/4/2026") or by
    `.digit` ("NC3.1", "INC.3.1") gives nothing.
@@ -132,9 +132,9 @@ selected option's catalog label; only clean findings count (labels are curated).
 | `other` | the field has findings and none names a value in V | has a different INC tag |
 | `none` | the field has no findings | has no INC tag |
 
-Examples (tag set `inc`, `dash: list`): "INC2 - WP 17-20" → {2} clean · "INC 3/4" → {3,4} ·
+Examples (tag set `inc`): "INC2 - WP 17-20" → {2} clean · "INC 3/4" → {3,4} ·
 "INC 3 and 4" → {3,4} · "NC3" → {3} misspelled · "INC2/INC.3" → {2,3} misspelled ·
-"INC 3, 4th floor" → {3,4} (known false positive, kept for identity) · "INC2-5" → {2,5} ·
+"INC 3, 4th floor" → {3,4} (known false positive, kept for identity) · "INC2-5" → {2,3,4,5} ·
 "INC 3/4/2026 minutes" → none · "Refer to sheet S-NC3.1" → none · "INC 7" → none.
 
 A base filter uses `clean` for auto-include and `any` for the review pile, which is how
@@ -298,7 +298,7 @@ Frontend work follows the impeccable + taste skills (project rule).
   (existing drag-and-drop), filter, saved search text, and — for `edit_settings` — **Base filter**
   with two condition editors: "Include" and "Send to review" (toggle "Use a review pile").
 - **Setup page** (piece-1 placeholders): Scope, Received by NYA, Tags (word, value range,
-  misspellings list, "2-4 means 2, 3, 4" checkbox, live parse box: type text → findings).
+  misspellings list, live parse box: type text → findings).
 - **Condition editor** (one component, reused by piece 4): rows "field · operator · value",
   "All of / Any of / None of" groups, Add condition / Add group; searchable pickers by name (named options,
   known people, "the connected account"). Keyboard operable, labelled.
@@ -312,7 +312,7 @@ Phase C writes UCSF's data with a CLI (`python -m backend.conditions_cli migrate
 ucsf-hdh`; idempotent, refuses if views exist unless `--replace`; `--dry-run` prints the JSON):
 
 - Tag set `inc`: word INC, values 1–6, misspellings Increment, I NC, LNC, 1NC, |NC, INK, IMC,
-  ICN, NC; `dash: list`; `word.`/`word_` + value misspelled (built-in rule).
+  ICN, NC; `word.`/`word_` + value misspelled (built-in rule).
 - Scope: `status in [open, openRev1, openRev2]` AND `assignedTo in [connection]`.
 - Received: the definition shown above.
 - Views `inc-1`…`inc-6`, for N (T = RFI type, D = Increment dropdown `ba7a05f1-…`, Ti =
@@ -363,8 +363,8 @@ relax the comparison.
 
 ## Tests
 
-- `tags`: every case in `tests/test_classify.py` (positives, typos, joiners, negatives, pinned
-  "INC2-5", "INC 3, 4th floor") through the generic parser with tag set `inc`; plus `dash: range`,
+- `tags`: every case in `tests/test_classify.py` (positives, typos, joiners, negatives, inclusive
+  ranges "INC2-5", "INC 3, 4th floor") through the generic parser with tag set `inc`; plus
   other words, out-of-set values, dropdown-label parsing.
 - Engine: table-driven per operator (PT day boundaries, missing values, label-text option values,
   `ref: connection`, empty groups, limits, unknown `v`, compile errors returned not raised).
@@ -438,8 +438,8 @@ editor; its UCSF proof uses the same `snapshot_cli prove`.
 2. **"has tag" has four match modes (clean / incl. misspellings / different tag / no tag)**
    instead of a general "is not". Enough to re-express INC 1–6 exactly. Cost: users wanting "is
    not" on other fields wait for a later operator (additive).
-3. **`dash: list` for UCSF** ("2-4" = 2 and 4, today's pinned behaviour); `range` default for new
-   tag sets. Cost if wrong: one setting flip plus a visible change to a few UCSF RFIs.
+3. **Dash ranges are inclusive for all projects** ("2-4" = 2, 3, 4; reconciled per user rule
+   2026-12-01; no `dash` setting). Cost if wrong: RFIs with ranges change evidence and return to review.
 4. **Scope is materialised (`in_scope`); no time-dependent or received-date leaves in scope.**
    Cost: "updated in the last 90 days" as scope is impossible without a non-materialised path.
 5. **Sync uses a superset search hint derived from scope**, falling back to open/all RFIs. Cost:

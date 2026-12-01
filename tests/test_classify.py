@@ -109,7 +109,33 @@ def test_company_suffix_and_filename_stay_negative():
 
 def test_pinned_list_behaviour():
     assert incs("INC 3, 4th floor") == {3, 4}
-    assert incs("INC2-5") == {2, 5}
+    assert incs("INC2-5") == {2, 3, 4, 5}  # dash ranges are inclusive (user rule 2026-12-01)
+
+
+@pytest.mark.parametrize("text,expected,kind", [
+    ("INC 2-4", {2, 3, 4}, "exact"),
+    ("INC 1-3", {1, 2, 3}, "exact"),
+    ("INC2-4/6", {2, 3, 4, 6}, "exact"),
+    ("INC 1/3-5", {1, 3, 4, 5}, "exact"),
+    ("INC 4-2", {2, 3, 4}, "exact"),          # reversed range = same set
+    ("INC 3-3", {3}, "exact"),
+    ("INC 5-6", {5, 6}, "exact"),
+    ("INC 3-4-2026", {3, 4}, "exact"),        # date-like tail: not a date to the grammar, still 3 and 4
+    ("NC2-4", {2, 3, 4}, "typo"),              # range in a typo prefix stays typo (review)
+    ("INC2-4/NC6", {2, 3, 4, 6}, "typo"),
+    ("INC 2-7", {2}, "exact"),                 # ranges only within 1-6
+    ("INC 2-4, 6", {2, 3, 4, 6}, "exact"),
+])
+def test_dash_ranges_are_inclusive(text, expected, kind):
+    assert incs(text) == expected
+    assert kinds(text) == {kind}
+
+
+def test_non_range_evidence_signature_unchanged():
+    # Literal pre-change values (computed before the edit); no ranges -> identical evidence.
+    rfi = fx.make_rfi(rfiTypeId=fx.TYPE_INC3, title="INC 3/4 - Beam", question="see INC2 and NC5, 3/4/2026")
+    ev = C.collect_evidence(rfi, fx.RFI_TYPES, OPTIONS)
+    assert C.evidence_signature(ev) == "92731d709e98866c"
 
 
 @pytest.mark.parametrize("text", [
