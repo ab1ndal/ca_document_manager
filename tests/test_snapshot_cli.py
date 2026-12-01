@@ -446,10 +446,14 @@ def conditions_store(memory_store, *, extra_rfis=(), saved=SAVED):
     return s
 
 
-def migrate(store):
-    """`conditions_cli.migrate_legacy` (Task 14), then the re-scope a sync would run."""
+def migrate(store, *, unread=()):
+    """`conditions_cli.migrate_legacy` (Task 14), then what a sync runs: the re-scope, the
+    activity crawl of the in-scope RFIs (all but `unread`; no entries) and the re-derive."""
     conditions_cli.migrate_legacy(store, P)
     cproject.ensure_scope(store, P)
+    store.set_activity_log(P, {rid: ("s", None, []) for rid in store.scope_ids(P)
+                               if rid not in unread})
+    cproject.rederive_received(store, P)
     return store
 
 
@@ -556,18 +560,24 @@ def test_prove_reports_degraded_view(memory_store, monkeypatch, capsys):
 
 
 def test_prove_reports_received_not_yet_derived(memory_store, monkeypatch, capsys):
-    store = migrate(conditions_store(memory_store))
-    entry = {"published": "2026-11-03T10:00:00.000Z",
-             "rfi": {"status": "open", "assignedTo": [{"id": fx.NYA_USER_ID}]}}
-    store.set_activity_log(P, {ID_05887: ("s", None, [entry])})
+    store = migrate(conditions_store(memory_store), unread={ID_05887})
+    # in scope, no activity history stored (rows from before activity entries were kept)
     code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
     assert code == 1
-    assert ("received: 1 RFIs not yet derived with the current definition (run a sync): "
-            "RFI 05887") in out.splitlines()
+    assert out.splitlines()[1:] == [
+        "received: 1 RFIs whose activity history has not been read yet (wait for the activity"
+        " crawl): RFI 05887"]
+    entry = {"published": "2026-11-03T10:00:00.000Z",
+             "rfi": {"status": "open", "assignedTo": [{"id": fx.NYA_USER_ID}]}}
+    store.set_activity_log(P, {ID_05887: ("s", None, [entry])})  # the crawl read it
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert code == 1
+    assert out.splitlines()[1:] == [
+        "received: 1 RFIs not yet derived with the current definition (run a sync): RFI 05887"]
     assert not UUID_RE.search(out)
     assert cproject.rederive_received(store, P) == 1  # what the next sync does
     _code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
-    assert "not yet derived" not in out
+    assert "not yet derived" not in out and "not been read" not in out
 
 
 def test_prove_detects_wrong_saved_query(memory_store, monkeypatch, capsys):
@@ -617,9 +627,12 @@ def test_prove_received_section(memory_store, monkeypatch, capsys):
                                    USER)["received"]
     assert set(legacy) == store.scope_ids(P)
     at = datetime(2026, 2, 3, 4, 5, tzinfo=timezone.utc)
-    # a v2 value derived with an older definition is not used: still identical
+    # a v2 value derived with an older definition is not used (no date line), but the RFI is
+    # reported as not yet derived: its date would come from the legacy fallback
     store.set_received_v2(P, {ID_05887: (at, "an-old-definition")})
-    assert snapshot_cli.prove(store, P, "conditions") == ([], [])
+    assert snapshot_cli.prove(store, P, "conditions") == ([
+        "received: 1 RFIs not yet derived with the current definition (run a sync): "
+        "RFI 05887"], [])
     store.set_received_v2(P, {ID_05887: (at, current)})
     code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
     assert code == 1

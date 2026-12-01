@@ -48,8 +48,9 @@ when non-empty; neither is compared itself. A row is exempt only when the RFI wa
 ACC after the decision (an untouched RFI with no v2 signature is a migration fault and is
 reported), and every exempt row is printed as a `note:` line. With conditions a view whose
 review rules or filter could not be applied records `degraded` (always a difference), and
-`receivedPending` lists in-scope RFIs whose "Received by NYA" is not yet derived with the
-current definition (they would fall back to the legacy value; always a difference). A snapshot
+`receivedPending` lists every in-scope RFI whose "Received by NYA" is not derived with the
+current definition (`underived`: history stored, a sync derives it; `unread`: no activity
+history stored yet) -- they fall back to the legacy value; always a difference. A snapshot
 never writes: the views are built with the shadow comparison switched off.
 """
 from __future__ import annotations
@@ -121,14 +122,23 @@ def _scope_section(views_service, mode: str
 _ALL = 10_000_000
 
 
-def _received_pending(views_service, ids: set[str], spec) -> list[str]:
-    """In-scope RFIs with stored activity entries whose "Received by NYA" was not derived with
-    the current definition (conditions only; they show the legacy value until a sync)."""
+def _received_pending(views_service, ids: set[str], spec) -> dict:
+    """Conditions only: EVERY in-scope RFI whose "Received by NYA" was not derived with the
+    current definition (it shows the legacy value, so `received` would match by construction):
+    `underived` = its activity history is stored (the next sync derives it); `unread` = no
+    activity history stored yet (the activity crawl reads it first)."""
+    out: dict[str, list[str]] = {"underived": [], "unread": []}
     if spec is None or not ids:
-        return []
+        return out
     store, pid = views_service.store, views_service.project_id
     current = spec[1]
-    return sorted(set(store.received_backlog(pid, current, _ALL)) & ids)
+    derived = store.get_rfi_derived(pid, sorted(ids))
+    with_history = set(store.received_backlog(pid, current, _ALL))
+    for rid in sorted(ids):
+        if (derived.get(rid) or {}).get("receivedDefHash") == current:
+            continue
+        out["underived" if rid in with_history else "unread"].append(rid)
+    return out
 
 
 def _received_section(views_service, ids: set[str], spec) -> dict:
@@ -432,15 +442,27 @@ def diff_received(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
     return ["received", *lines] if lines else []
 
 
-def diff_received_pending(a: list, b: list, labels: Labels = ID_LABELS) -> list[str]:
-    """RFIs whose "Received by NYA" is not yet derived with the current definition: they fall
-    back to the legacy value, so `received` could match by construction; always a difference."""
-    ids = set(a or []) | set(b or [])
-    if not ids:
-        return []
-    named = ", ".join(sorted((labels.rfi(i) for i in ids), reverse=True))
-    return [f"received: {len(ids)} RFIs not yet derived with the current definition "
-            f"(run a sync): {named}"]
+PENDING_WORDS = {
+    "underived": "not yet derived with the current definition (run a sync)",
+    "unread": "whose activity history has not been read yet (wait for the activity crawl)",
+}
+
+
+def diff_received_pending(a, b, labels: Labels = ID_LABELS) -> list[str]:
+    """In-scope RFIs whose "Received by NYA" is not derived with the current definition: they
+    fall back to the legacy value, so `received` could match by construction; always a
+    difference, each kind on its own line."""
+    def kinds(side) -> dict:
+        return {"underived": side} if isinstance(side, list) else (side or {})
+
+    ka, kb = kinds(a), kinds(b)
+    lines: list[str] = []
+    for kind, words in PENDING_WORDS.items():
+        ids = set(ka.get(kind) or []) | set(kb.get(kind) or [])
+        if ids:
+            named = ", ".join(sorted((labels.rfi(i) for i in ids), reverse=True))
+            lines.append(f"received: {len(ids)} RFIs {words}: {named}")
+    return lines
 
 
 def stale_at_migration_notes(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
