@@ -279,7 +279,8 @@ MIGRATIONS: list[tuple[int, str]] = [
     (3, _MIGRATION_3),
     (4, _MIGRATION_4),
     (5, _MIGRATION_5),
-    (6, _MIGRATION_MEMBER_INITIALS),
+    # 6 is the activity/comments branch's migration (it lands on v2 first)
+    (7, _MIGRATION_MEMBER_INITIALS),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",

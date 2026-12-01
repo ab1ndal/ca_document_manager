@@ -3,11 +3,13 @@
 Default initials come from the display name: the first letter of each name part, uppercase,
 at most 3 letters (with 4+ parts: the first two parts and the last). Only the letters A-Z count:
 accented letters fold to their base letter ("É" -> "E"), digits, punctuation and letters with no
-A-Z base are dropped, and a part left with no letters is ignored.
+A-Z base are dropped, and a part left with no letters is ignored (project names are English).
 
 Initials are unique per project, case-insensitively. On a conflict the default is extended with
 the next letters of the LAST name part (ES -> ESI -> ESIO, never past MAX_LENGTH letters), then
-with a number (ES2, ES3, ...). Initials typed by a person are 1-MAX_LENGTH letters A-Z.
+with a number (ES2, ES3, ...), shortening the letters so the whole value stays within
+MAX_LENGTH characters (MEH9 -> ME10 -> M100). Automatic values may therefore hold digits;
+initials typed by a person are 1-MAX_LENGTH letters A-Z.
 """
 from __future__ import annotations
 
@@ -56,9 +58,15 @@ def unique_initials(name: str | None, taken: Iterable[str | None]) -> str:
         if candidate not in used:
             return candidate
     n = 2
-    while f"{base}{n}" in used:
+    while True:
+        digits = str(n)
+        keep = MAX_LENGTH - len(digits)  # the letters kept so the value stays <= MAX_LENGTH
+        if keep < 1:
+            return ""  # 999 numbered variants of one default taken: leave it to a person
+        candidate = base[:keep] + digits
+        if candidate not in used:
+            return candidate
         n += 1
-    return f"{base}{n}"
 
 
 def check_initials(value) -> str:

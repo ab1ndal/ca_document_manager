@@ -51,6 +51,17 @@ def test_unique_initials_three_letter_default_extends_once():
     assert unique_initials("Mohamad El Hamoui", ["MEH", "MEHA"]) == "MEH2"
 
 
+def test_numbered_initials_never_exceed_four_characters():
+    taken = ["MEH", "MEHA"] + [f"MEH{n}" for n in range(2, 10)]
+    assert unique_initials("Mohamad El Hamoui", taken) == "ME10"
+    taken += [f"ME{n}" for n in range(10, 100)]
+    assert unique_initials("Mohamad El Hamoui", taken) == "M100"
+    taken += [f"M{n}" for n in range(100, 1000)]
+    assert unique_initials("Mohamad El Hamoui", taken) == ""  # left to a person
+    assert all(len(unique_initials("Mohamad El Hamoui", taken[:k])) <= 4
+               for k in range(0, len(taken), 37))
+
+
 def test_unique_initials_no_letters():
     assert unique_initials("", ["ES"]) == ""
     assert unique_initials("42", []) == ""

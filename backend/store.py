@@ -478,7 +478,10 @@ class Store(Protocol):
                             by: str) -> dict:
         """Set initials by hand (1-4 letters A-Z, else ValueError). Held by another member ->
         ValueError(INITIALS_TAKEN). Audit `member_initials_set {email, from, to}` when
-        changed. Unknown project or member -> KeyError. Returns the member."""
+        changed. Unknown project or member -> KeyError. Returns the member.
+        Automatic values may contain a digit (ES2, ME10) and so cannot be typed back here;
+        the UI never resubmits an unchanged value (it short-circuits), so keeping a numbered
+        default needs no call, and replacing it takes letters only."""
         ...
 
     def fill_member_name(self, project_id: str, email: str, name: str, by: str) -> dict:
