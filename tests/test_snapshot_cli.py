@@ -688,3 +688,55 @@ def test_format1_and_catalog_axis_still_work(memory_store, tmp_path, monkeypatch
     assert built.shadow_sample() is False
     with pytest.raises(ValueError):
         snapshot_cli.build_for_axis(built, "conditions", "shadow")
+
+
+# ---------------------------------------------------------------- final review: decisions
+
+def _view(items=(), review=(), rejected=(), decisions=None, stale_at_migration=None):
+    v = {"items": sorted(items), "review": sorted(review), "rejected": sorted(rejected),
+         "flags": {}, "counts": {"items": len(items), "review": len(review),
+                                 "rejected": len(rejected)}}
+    if decisions:
+        v["decisions"] = decisions
+    if stale_at_migration:
+        v["staleAtMigration"] = stale_at_migration
+    return v
+
+
+def test_diff_reports_lost_or_changed_decision_in_same_bucket():
+    legacy = _view(items=["r1", "r2"], decisions={"r1": ["accepted", False],
+                                                  "r2": ["accepted", False]})
+    cond = _view(items=["r1", "r2"], decisions={"r2": ["accepted", True]})
+    lines = snapshot_cli.diff_views({"INC 3": legacy}, {"INC 3": cond})
+    assert lines == ["INC 3", "  decision r1: accepted -> no decision",
+                     "  decision r2: accepted -> accepted (stale)"]
+    assert snapshot_cli.diff_views({"INC 3": legacy}, {"INC 3": legacy}) == []
+
+
+def test_diff_exempt_stale_at_migration_is_a_note_only():
+    fresh = _view(items=["r1"], decisions={"r1": ["accepted", False]})
+    stale = _view(review=["r1"], decisions={"r1": ["accepted", True]},
+                  stale_at_migration={"r1": ["2026-01-01T00:00:00+00:00",
+                                             "2026-02-01T00:00:00+00:00"]})
+    a, b = {"format": 2, "views": {"INC 3": fresh}}, {"format": 2, "views": {"INC 3": stale}}
+    assert snapshot_cli.diff(a, b) == []
+    assert snapshot_cli.stale_at_migration_notes(a, b) == [
+        "note: INC 3 r1 decision stale at migration and the RFI changed since: current in "
+        "first snapshot, stale in second snapshot (intended, not a failure)"]
+    # the exemption covers staleness only: a lost decision on the stale side still shows
+    lost = _view(review=["r1"], stale_at_migration={"r1": ["2026-01-01T00:00:00+00:00",
+                                                           "2026-02-01T00:00:00+00:00"]})
+    assert "INC 3" in snapshot_cli.diff(a, {"format": 2, "views": {"INC 3": lost}})
+
+
+def test_prove_reports_decision_lost_on_conditions_side(memory_store, monkeypatch, capsys):
+    """A decision made in legacy after the migration plan was read is not copied: prove shows
+    it even when the row stays in the same bucket."""
+    store = migrate(conditions_store(memory_store, saved={}))
+    others = [v for k, v in store.get_view_decisions(P, "inc-3").items() if k != ID_00928]
+    store.replace_view_decisions(P, "inc-3", others)
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert code == 1
+    lines = out.splitlines()
+    assert "  decision RFI 00928: accepted -> no decision" in lines
+    assert not UUID_RE.search(out)
