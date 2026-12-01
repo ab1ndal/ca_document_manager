@@ -263,6 +263,15 @@ _MIGRATION_5 = """
 ALTER TABLE oauth_states ADD COLUMN admin_emails text[];
 """
 
+# Full RFI activity log entries and RFI comments, kept with the activity signature. Additive:
+# existing rows keep NULL (= not read yet) and are back-filled by the capped sync crawl.
+_MIGRATION_6 = """
+ALTER TABLE rfi_derived ADD COLUMN activity_entries jsonb,
+    ADD COLUMN comments_signature text,
+    ADD COLUMN comments jsonb,
+    ADD COLUMN comments_crawled_at timestamptz;
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -270,6 +279,7 @@ MIGRATIONS: list[tuple[int, str]] = [
     (3, _MIGRATION_3),
     (4, _MIGRATION_4),
     (5, _MIGRATION_5),
+    (6, _MIGRATION_6),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",

@@ -1,0 +1,277 @@
+"""RFI comments and the full activity log: crawl signature, storage cleanup and the detail-panel
+timeline (pure helpers).
+
+The panel payload never carries ACC ids, option ids or property codes: people, locations, the
+RFI type and custom attributes are resolved to names (unknown -> neutral text), fields we have no
+label for are left out, and only RFI content (titles, text, statuses, dates) is shown as-is.
+
+Comment shape (APS `GET rfis/{id}/comments`): `{id, body, createdBy, createdAt, updatedAt,
+source: "web"|"email"}`. Activity entry shape: see `backend.activity`.
+"""
+from __future__ import annotations
+
+import math
+import re
+
+from backend.fields import _option_text, attr_values
+from backend.rfi_columns import parse_ts
+
+MAX_VALUE_CHARS = 200
+_MAX_DEPTH = 32
+_WORD_VERB = re.compile(r"^[A-Za-z][A-Za-z ]{0,39}$")
+
+UNKNOWN_USER = "Unknown user"
+UNKNOWN_LOCATION = "Unknown location"
+UNKNOWN_TYPE = "Unknown type"
+_NEUTRAL = {"role": "Role", "company": "Company", "group": "Group"}
+
+# ACC activity verbs we word ourselves; other plain-word verbs are humanized
+# ("statusChange" -> "Status change"); anything else reads "Updated".
+_VERBS = {
+    "create": "Created the RFI",
+    "created": "Created the RFI",
+    "update": "Updated",
+    "updated": "Updated",
+    "delete": "Deleted the RFI",
+    "deleted": "Deleted the RFI",
+}
+
+# propertyName -> (label, kind). kind: text | list | status | date | datetime | people |
+# location | type. Properties not listed here (sync versions, permissions, ...) are hidden.
+_PROPERTIES = {
+    "title": ("Title", "text"),
+    "question": ("Question", "text"),
+    "status": ("Status", "status"),
+    "dueDate": ("Due date", "date"),
+    "startDate": ("Start date", "date"),
+    "assignedTo": ("Assigned to", "people"),
+    "managerId": ("Manager", "people"),
+    "constructionManagerId": ("Construction manager", "people"),
+    "reviewers": ("Reviewers", "people"),
+    "coReviewers": ("Co-reviewers", "people"),
+    "architects": ("Architects", "people"),
+    "watchers": ("Watchers", "people"),
+    "distributionList": ("Distribution list", "people"),
+    "answeredBy": ("Answered by", "people"),
+    "closedBy": ("Closed by", "people"),
+    "respondedBy": ("Responded by", "people"),
+    "answeredAt": ("Answered", "datetime"),
+    "closedAt": ("Closed", "datetime"),
+    "respondedAt": ("Responded", "datetime"),
+    "priority": ("Priority", "text"),
+    "discipline": ("Discipline", "list"),
+    "category": ("Category", "list"),
+    "costImpact": ("Cost impact", "text"),
+    "scheduleImpact": ("Schedule impact", "text"),
+    "reference": ("Reference", "text"),
+    "locations": ("Locations", "location"),
+    "location": ("Locations", "location"),
+    "locationDescription": ("Location details", "text"),
+    "rfiTypeId": ("Type", "type"),
+    "officialResponse": ("Official response", "text"),
+    "suggestedAnswer": ("Suggested answer", "text"),
+}
+
+
+def comments_signature(row: dict) -> str | None:
+    """Comments are re-read when the RFI's `updatedAt` or `commentsCount` changes."""
+    if not isinstance(row, dict) or not row.get("updatedAt"):
+        return None
+    count = row.get("commentsCount")
+    return f"{row['updatedAt']}|{'' if count is None else count}"
+
+
+def has_no_comments(row: dict) -> bool:
+    """ACC says the RFI has no comments (`commentsCount` 0): no call needed."""
+    try:
+        return row.get("commentsCount") is not None and int(row["commentsCount"]) == 0
+    except (TypeError, ValueError):
+        return False
+
+
+def json_safe(value, depth: int = 0):
+    """A JSON value Postgres jsonb accepts: NUL characters removed, NaN/inf -> None."""
+    if depth > _MAX_DEPTH:
+        return None
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(k).replace("\x00", ""): json_safe(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v, depth + 1) for v in value]
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    return str(value).replace("\x00", "")
+
+
+def _text(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _when(value) -> str | None:
+    """The ISO timestamp as ACC sent it, when it parses."""
+    try:
+        return value if isinstance(value, str) and parse_ts(value) is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _clip(text: str) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= MAX_VALUE_CHARS else text[:MAX_VALUE_CHARS - 1].rstrip() + "…"
+
+
+def _person_name(value, people: dict) -> str:
+    if isinstance(value, dict):
+        kind = str(value.get("type") or value.get("objectType") or "").lower()
+        if kind in _NEUTRAL:
+            return _text(value.get("name")) or _NEUTRAL[kind]
+        for key in ("id", "oxygenId", "autodeskId"):
+            name = people.get(str(value.get(key) or ""))
+            if name:
+                return name
+        return _text(value.get("displayName")) or _text(value.get("name")) or UNKNOWN_USER
+    if isinstance(value, (str, int)) and str(value).strip():
+        return people.get(str(value).strip()) or UNKNOWN_USER
+    return ""
+
+
+def _items(value) -> list:
+    if value is None or value == "":
+        return []
+    if isinstance(value, str) and "," in value:
+        return [v.strip() for v in value.split(",") if v.strip()]
+    return value if isinstance(value, list) else [value]
+
+
+def _format(value, kind: str, ctx: dict) -> str | None:
+    if kind in ("status", "date", "datetime"):
+        return (_text(value) or None) if kind == "status" else _when(value)
+    if kind == "people":
+        names = [_person_name(v, ctx.get("people") or {}) for v in _items(value)]
+        return ", ".join(n for n in names if n) or None
+    if kind == "location":
+        locs = ctx.get("locations") or {}
+        names = []
+        for v in _items(value):
+            if isinstance(v, dict):
+                names.append(_text(v.get("name")) or locs.get(v.get("id")) or UNKNOWN_LOCATION)
+            elif str(v).strip():
+                names.append(locs.get(str(v).strip()) or UNKNOWN_LOCATION)
+        return ", ".join(names) or None
+    if kind == "type":
+        if not _text(value):
+            return None
+        return str((ctx.get("types") or {}).get(value) or "").strip() or UNKNOWN_TYPE
+    # text / list: plain values only (objects would be ids or structure)
+    parts = [str(v) if not isinstance(v, str) else v
+             for v in (value if isinstance(value, list) else [value])
+             if isinstance(v, (str, int, float)) and not isinstance(v, bool)]
+    text = _clip(", ".join(p.strip() for p in parts if str(p).strip()))
+    return text or None
+
+
+def _custom_change(diff: dict, ctx: dict) -> dict | None:
+    aid = str(diff.get("customAttributeId") or "")
+    label = (ctx.get("attr_labels") or {}).get(aid)
+    if not label:
+        return None  # unnamed custom fields are hidden (no-IDs rule)
+    options = (ctx.get("option_map") or {}).get(aid, {})
+
+    def fmt(value):
+        values = attr_values({"values": value})
+        return _clip(", ".join(_option_text(v, options) for v in values)) or None
+
+    return {"field": str(label), "kind": "text", "from": fmt(diff.get("oldValue")),
+            "to": fmt(diff.get("newValue"))}
+
+
+def _change(diff, ctx: dict) -> dict | None:
+    if not isinstance(diff, dict):
+        return None
+    if diff.get("customAttributeId"):
+        change = _custom_change(diff, ctx)
+    else:
+        spec = _PROPERTIES.get(str(diff.get("propertyName") or ""))
+        if spec is None:
+            return None
+        label, kind = spec
+        change = {"field": label,
+                  "kind": "text" if kind in ("people", "location", "type", "list") else kind,
+                  "from": _format(diff.get("oldValue"), kind, ctx),
+                  "to": _format(diff.get("newValue"), kind, ctx)}
+    if change is None or (change["from"] is None and change["to"] is None):
+        return None
+    if change["from"] == change["to"]:
+        return None
+    return change
+
+
+def _action(verb) -> str:
+    verb = _text(verb)
+    if not verb:
+        return "Updated"
+    known = _VERBS.get(verb.lower())
+    if known:
+        return known
+    if not _WORD_VERB.match(verb):
+        return "Updated"
+    words = re.sub(r"([a-z])([A-Z])", r"\1 \2", verb).strip().lower()
+    return words[0].upper() + words[1:]
+
+
+def _actor(entry: dict, people: dict) -> str | None:
+    actor = entry.get("actor")
+    if not isinstance(actor, dict):
+        return None
+    for key in ("id", "oxygenId", "autodeskId"):
+        name = people.get(str(actor.get(key) or ""))
+        if name:
+            return name
+    return _text(actor.get("displayName")) or _text(actor.get("name")) or None
+
+
+def activity_timeline(entries, ctx: dict) -> list[dict] | None:
+    """Stored activity entries -> `[{at, who, action, changes: [{field, kind, from, to}]}]`,
+    newest first. `who` None = unknown person. `kind` tells the UI how to show a value:
+    "status" (an ACC status, worded by the UI), "date" (a calendar day), "datetime", "text".
+    None when the log was never read."""
+    if entries is None:
+        return None
+    people = ctx.get("people") or {}
+    out = []
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        at = _when(e.get("published"))
+        if at is None:
+            continue
+        changes = [c for c in (_change(d, ctx) for d in e.get("differences") or []) if c]
+        out.append({"at": at, "who": _actor(e, people), "action": _action(e.get("verb")),
+                    "changes": changes})
+    out.sort(key=lambda x: parse_ts(x["at"]), reverse=True)
+    return out
+
+
+def comment_list(comments, people: dict) -> list[dict] | None:
+    """Stored comments -> `[{at, who, text, edited, viaEmail}]`, newest first; empty bodies
+    skipped. None when the comments were never read."""
+    if comments is None:
+        return None
+    out = []
+    for c in comments:
+        if not isinstance(c, dict):
+            continue
+        text = c.get("body") if isinstance(c.get("body"), str) else ""
+        at = _when(c.get("createdAt"))
+        if not text.strip() or at is None:
+            continue
+        updated = _when(c.get("updatedAt"))
+        name = people.get(str(c.get("createdBy") or "").strip()) or None
+        out.append({"at": at, "who": name, "text": text.strip(),
+                    "edited": bool(updated and parse_ts(updated) > parse_ts(at)),
+                    "viaEmail": str(c.get("source") or "").lower() == "email"})
+    out.sort(key=lambda x: parse_ts(x["at"]), reverse=True)
+    return out

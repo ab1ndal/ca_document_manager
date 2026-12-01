@@ -15,6 +15,7 @@ from backend import inc3_log
 from backend.activity import received_fallback
 from backend.classify import classify, collect_evidence, evidence_signature, parse_view_increment
 from backend.errors import Conflict, NotFound
+from backend.history import activity_timeline, comment_list
 from backend.fields import (
     ROW_META,
     attribute_labels,
@@ -283,7 +284,15 @@ class ViewService:
         extra = self.store.get_rfi_derived(self.project_id, [rfi_id]).get(rfi_id) or {}
         received = received_fallback(data, extra.get("receivedAt"))
         names = extra.get("attachmentNames")
+        history = self.store.get_rfi_history(self.project_id, rfi_id)
+        people = self.store.get_people(self.project_id)
+        timeline_ctx = {"people": people, "locations": self.store.get_locations(self.project_id),
+                        "types": types, "attr_labels": labels,
+                        "option_map": option_labels(learned)}
         return {
+            # None = not read by a sync yet; names resolved here (no ids in the payload)
+            "activity": activity_timeline(history.get("activity"), timeline_ctx),
+            "comments": comment_list(history.get("comments"), people),
             "rfi": flat,
             "typeName": type_name,
             "customFields": [{"label": labels[aid], "value": values[aid]} for aid in shown],

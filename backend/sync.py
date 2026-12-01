@@ -31,6 +31,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from backend.activity import activity_signature, harvest_people, received_at
+from backend.history import comments_signature, has_no_comments, json_safe
 from backend.errors import AccAuthExpired, AccError
 from backend.lookups import (crawl_signature, item_names,
                              location_paths, people_from_items)
@@ -546,34 +547,54 @@ class _Run:
 
     # ------------------------------------------------------------ activity log
 
-    def _activities(self, job):
-        row, sig = job
+    def _fetch(self, call, rid: str):
+        """(kind, data): "ok" + result, "gone" (ACC 404), or "failed" + error text."""
         try:
-            return row["id"], sig, "ok", self.acc.rfi_activities(row["id"])
+            return "ok", call(rid)
         except AccError as e:
             if e.status == 404:
-                return row["id"], sig, "gone", None
-            return row["id"], sig, "failed", str(e)
+                return "gone", None
+            return "failed", str(e)
         except Exception as e:  # noqa: BLE001 - incl. AccAuthExpired: one warning, run goes on
-            return row["id"], sig, "failed", str(e) or type(e).__name__
+            return "failed", str(e) or type(e).__name__
+
+    def _history(self, job):
+        """One RFI's activity log and/or comments (only the parts that are due)."""
+        row, act_sig, com_sig = job
+        rid = row["id"]
+        act = self._fetch(self.acc.rfi_activities, rid) if act_sig else None
+        if not com_sig:
+            com = None
+        elif has_no_comments(row):
+            com = ("ok", [])  # ACC says there are none: no call
+        else:
+            com = self._fetch(self.acc.rfi_comments, rid)
+        return rid, act_sig, act, com_sig, com
 
     def crawl_activities(self, rows: list[dict]) -> None:
-        """Read the activity logs of `rows` whose `updatedAt` changed since the last read: NYA
-        candidates first, then newest first, within the per-run cap and time budget. Names
-        (and companies) are merged as source "activity"; the earliest assignment to the
-        connected ACC user is stored as the RFI's "received by NYA" time."""
+        """Read the activity logs and comments of `rows` whose `updatedAt` (comments: also
+        `commentsCount`) changed since the last read, or that were never stored in full (a
+        gradual backfill): NYA candidates first, then newest first, within the per-run cap and
+        time budget. Activity entries and comments are stored per RFI (replaced when re-read);
+        names (and companies) are merged as source "activity"; the earliest assignment to the
+        connected ACC user is stored as the RFI's "received by NYA" time. A failed part is
+        retried next run and costs only a warning."""
         user_id = (self.store.get_acc_identity(self.pid) or {}).get("user_id")
-        sigs: dict[str, str] = {}
-        by_id: dict[str, dict] = {}
+        wanted: dict[str, tuple[dict, str | None, str | None]] = {}
         for r in rows:
-            sig = activity_signature(r) if r.get("id") else None
-            if sig:
-                sigs[r["id"]] = sig
-                by_id[r["id"]] = r
-        if not sigs:
+            if not r.get("id"):
+                continue
+            wanted[r["id"]] = (r, activity_signature(r), comments_signature(r))
+        if not wanted:
             return
-        stored = self.store.get_activity_signatures(self.pid, ids=list(sigs))
-        due = [(by_id[rid], sig) for rid, sig in sigs.items() if stored.get(rid) != sig]
+        stored = self.store.get_history_signatures(self.pid, list(wanted))
+        due = []
+        for rid, (r, act_sig, com_sig) in wanted.items():
+            have_act, have_com = stored.get(rid, (None, None))
+            job = (r, act_sig if act_sig and act_sig != have_act else None,
+                   com_sig if com_sig and com_sig != have_com else None)
+            if job[1] or job[2]:
+                due.append(job)
         if not due:
             return
         due.sort(key=lambda j: (str(j[0].get("updatedAt") or ""), j[0]["id"]), reverse=True)
@@ -583,7 +604,7 @@ class _Run:
         budget = FULL_ACTIVITY_BUDGET_SECONDS if full else INCREMENTAL_ACTIVITY_BUDGET_SECONDS
         deadline = time.monotonic() + budget
         limit = min(cap, len(due))
-        done = failed = 0
+        done = failed = com_done = com_failed = 0
         i = 0
         while i < limit and time.monotonic() < deadline:
             self.guard()
@@ -591,29 +612,44 @@ class _Run:
             i += len(chunk)
             people: dict[str, str] = {}
             companies: dict[str, str] = {}
-            results: dict[str, tuple[str, datetime | None]] = {}
-            for rid, sig, kind, data in self.executor.map(self._activities, chunk):
-                if kind == "failed":
-                    logger.warning("sync %s: activity log of %s failed: %s", self.pid, rid, data)
-                    failed += 1
-                    continue
-                received = None
-                if kind == "ok":
-                    names, comps = harvest_people(data)
-                    people.update(names)
-                    companies.update(comps)
-                    received = received_at(data, user_id)
-                results[rid] = (sig, received)
-                done += 1
+            results: dict[str, tuple[str, datetime | None, list[dict]]] = {}
+            comments: dict[str, tuple[str, list[dict]]] = {}
+            for rid, act_sig, act, com_sig, com in self.executor.map(self._history, chunk):
+                if act is not None:
+                    kind, data = act
+                    if kind == "failed":
+                        logger.warning("sync %s: activity log of %s failed: %s", self.pid, rid,
+                                       data)
+                        failed += 1
+                    else:
+                        entries = json_safe(data) if kind == "ok" else []
+                        names, comps = harvest_people(entries)
+                        people.update(names)
+                        companies.update(comps)
+                        results[rid] = (act_sig, received_at(entries, user_id), entries)
+                        done += 1
+                if com is not None:
+                    kind, data = com
+                    if kind == "failed":
+                        logger.warning("sync %s: comments of %s failed: %s", self.pid, rid, data)
+                        com_failed += 1
+                    else:
+                        comments[rid] = (com_sig, json_safe(data) if kind == "ok" else [])
+                        com_done += 1
             if people:
                 self.add("people_changed", self.store.merge_people(
                     self.pid, people, "activity", companies=companies))
-            self.store.set_activity_results(self.pid, results)
+            self.store.set_activity_log(self.pid, results)
+            self.store.set_rfi_comments(self.pid, comments)
         self.add("activity_rfis", done)
-        self.add("activities_pending", len(due) - done - failed)
+        self.add("comment_rfis", com_done)
+        self.add("activities_pending", len(due) - i)
         if failed:
             self.add("activity_failed", failed)
             self.warn(f"activity log: {failed} RFI(s) could not be read (retried next run)")
+        if com_failed:
+            self.add("comment_failed", com_failed)
+            self.warn(f"comments: {com_failed} RFI(s) could not be read (retried next run)")
 
 
 def _effective_kind(store: Store, project_id: str, mode: str) -> tuple[str, datetime | None]:

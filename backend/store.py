@@ -210,6 +210,10 @@ class AccLike(Protocol):
         """Every activity-log entry of one RFI (all pages; AccError(404) when it is gone)."""
         ...
 
+    def rfi_comments(self, rfi_id: str) -> list[dict]:
+        """Every comment of one RFI (all pages; AccError(404) when it is gone)."""
+        ...
+
     def folder_contents(self, folder_urn: str) -> list[dict]:
         """Items of an RFI attachment folder (read-only; AccError(404) when it is gone)."""
         ...
@@ -380,6 +384,28 @@ class Store(Protocol):
     def set_activity_results(self, project_id: str,
                              results: dict[str, tuple[str, datetime | None]]) -> None:
         """Merge rfi_id -> (signature, received_at) from an activity crawl."""
+        ...
+
+    def set_activity_log(self, project_id: str,
+                         results: dict[str, tuple[str, datetime | None, list[dict]]]) -> None:
+        """Merge rfi_id -> (signature, received_at, entries) from an activity crawl: like
+        `set_activity_results`, and the RFI's stored activity entries are replaced."""
+        ...
+
+    def set_rfi_comments(self, project_id: str,
+                         results: dict[str, tuple[str, list[dict]]]) -> None:
+        """Merge rfi_id -> (comments signature, comments): replaces that RFI's comments."""
+        ...
+
+    def get_history_signatures(self, project_id: str, ids: Iterable[str]
+                               ) -> dict[str, tuple[str | None, str | None]]:
+        """rfi_id -> (activity signature when entries are stored, comments signature when
+        comments are stored), for `ids` with either."""
+        ...
+
+    def get_rfi_history(self, project_id: str, rfi_id: str) -> dict:
+        """{"activity": [entry] | None, "comments": [comment] | None} of one RFI
+        (None = never read)."""
         ...
 
     def set_attachment_names(self, project_id: str, names: dict[str, list[str]]) -> None:

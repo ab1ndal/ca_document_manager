@@ -601,3 +601,32 @@ def test_rfi_detail_any_project_rfi_not_only_table_scope(memory_store):
     closed = fx.make_rfi(status="closed", assignedTo=[{"id": fx.OTHER_USER_ID, "type": "user"}])
     store = seed(memory_store, [closed])
     assert ViewService(store, P).rfi_detail(closed["id"])["rfi"]["status"] == "closed"
+
+
+def test_rfi_detail_activity_and_comments(memory_store):
+    rfi = fx.make_rfi(commentsCount=1)
+    store = seed(memory_store, [rfi])
+    d = ViewService(store, P).rfi_detail(rfi["id"])
+    assert d["activity"] is None and d["comments"] is None  # never read by a sync yet
+    store.merge_people(P, {"U1": "Ann Arch"}, "export")
+    store.set_locations(P, {"l1": "Level 1"})
+    store.set_activity_log(P, {rfi["id"]: (rfi["updatedAt"], None, [
+        {"published": "2026-11-02T10:00:00Z", "verb": "update", "actor": {"id": "U1"},
+         "differences": [{"propertyName": "rfiTypeId", "newValue": fx.TYPE_INC3},
+                         {"propertyName": "locations", "newValue": ["l1"]},
+                         {"customAttributeId": fx.INCREMENT_ATTR,
+                          "newValue": ["aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"]}]}])})
+    store.set_rfi_comments(P, {rfi["id"]: ("sig", [
+        {"id": "c1", "body": "See SK-1", "createdBy": "U1", "createdAt": "2026-11-03T00:00:00Z"},
+        {"id": "c2", "body": "Ok", "createdBy": "U-nobody", "createdAt": "2026-11-04T00:00:00Z"}])})
+    d = ViewService(store, P).rfi_detail(rfi["id"])
+    (entry,) = d["activity"]
+    assert entry["who"] == "Ann Arch" and entry["action"] == "Updated"
+    assert {c["field"]: c["to"] for c in entry["changes"]} == {
+        "Type": "INC 3 - Structural RFI", "Locations": "Level 1",
+        "Increment": "Unlabelled option"}
+    assert [(c["who"], c["text"]) for c in d["comments"]] == [(None, "Ok"),
+                                                              ("Ann Arch", "See SK-1")]
+    text = str(d["activity"]) + str(d["comments"])
+    for raw in ("U1", "U-nobody", fx.TYPE_INC3, fx.INCREMENT_ATTR, "aaaaaaaa", "'l1'"):
+        assert raw not in text, raw
