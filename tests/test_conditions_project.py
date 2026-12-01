@@ -254,3 +254,64 @@ def test_tag_sets_in_use(memory_store):
         "name": "Plain", "visibility": "shared", "filter": cond({"all": []}),
         "base_filter": {"include": cond(tag_leaf("i2")), "review": None}}, "pm@nyase.com")
     assert cp.tag_sets_in_use(store, P) == {"s", "r", "f", "i", "v", "i2"}
+
+
+# ---------------------------------------------------------------- received re-derivation
+
+def _entry(published, assigned=None, diff_to=None):
+    e = {"published": published, "rfi": {"status": "open",
+                                         "assignedTo": [{"id": u} for u in (assigned or [])]}}
+    if diff_to:
+        e["differences"] = [{"propertyName": "assignedTo", "newValue": diff_to}]
+    return e
+
+
+def test_rederive_received_db_only(memory_store):
+    store = project(memory_store)  # no ACC client exists here: stored entries only
+    a, b, c = (fx.make_rfi() for _ in range(3))
+    store.upsert_search_rows(P, [a, b, c])
+    store.set_activity_log(P, {
+        a["id"]: ("s", None, [_entry("2026-11-03T10:00:00.000Z", [ME]),
+                              _entry("2026-11-02T10:00:00.000Z", [OTHER]),
+                              _entry("2026-11-04T10:00:00.000Z", [ME])]),
+        b["id"]: ("s", None, [_entry("2026-11-05T10:00:00.000Z", [OTHER])]),
+    })  # c: no stored entries -> not in the backlog
+    ctx = cp.context(store, P)
+    h = cp.received_hash(cp.received_definition(store, P), ctx.tag_sets, ctx.catalog.version,
+                         ctx.connection_user_id)
+    assert cp.rederive_received(store, P) == 2
+    got = store.get_rfi_derived(P, [a["id"], b["id"], c["id"]])
+    assert got[a["id"]]["receivedAtV2"] == datetime(2026, 11, 3, 10, tzinfo=ZoneInfo("UTC"))
+    assert got[a["id"]]["receivedDefHash"] == h
+    # no history match: stored as None (the fallback applies when read), hash recorded
+    assert got[b["id"]]["receivedAtV2"] is None and got[b["id"]]["receivedDefHash"] == h
+    assert c["id"] not in got
+    assert got[a["id"]]["receivedAt"] is None  # legacy column never touched
+    assert cp.rederive_received(store, P) == 0  # current: nothing left
+    # a definition change re-derives, bounded by `limit`
+    store.put_settings_doc(P, "received:rfi", {**cp.received_definition(store, P), "condition": {
+        "all": [{"field": "assignedTo", "op": "in", "values": [{"ref": "connection"}]},
+                {"field": "status", "op": "in", "values": ["open"]}]}}, 0, "a@nyase.com")
+    assert cp.rederive_received(store, P, limit=1) == 1
+    assert cp.rederive_received(store, P) == 1
+    assert cp.rederive_received(store, P) == 0
+
+
+def test_rederive_received_unusable_definition_writes_nothing(memory_store, caplog):
+    store = project(memory_store)
+    a = fx.make_rfi()
+    store.upsert_search_rows(P, [a])
+    store.set_activity_log(P, {a["id"]: ("s", None, [_entry("2026-11-03T10:00:00.000Z", [ME])])})
+    store.put_settings_doc(P, "received:rfi", {
+        **cp.received_definition(store, P),
+        "condition": {"all": [{"field": "dueDate", "op": "overdue"}]}}, 0, "a@nyase.com")
+    with caplog.at_level("WARNING"):
+        assert cp.rederive_received(store, P) == 0
+    assert "received" in caplog.text.lower()
+    assert store.get_rfi_derived(P, [a["id"]])[a["id"]]["receivedDefHash"] is None
+
+
+def test_default_received_is_history_constant(memory_store):
+    from backend.conditions.history import DEFAULT_RECEIVED
+    assert cp.received_definition(project(memory_store), P) == DEFAULT_RECEIVED
+    assert not hasattr(cp, "_DEFAULT_RECEIVED")

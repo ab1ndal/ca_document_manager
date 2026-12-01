@@ -17,13 +17,14 @@ from datetime import datetime
 from backend.catalog import load_catalog
 from backend.conditions.engine import compile
 from backend.conditions.fields import PT, RECEIVED_KEY, with_value_lists
+from backend.conditions.history import DEFAULT_RECEIVED, compile_received, received_at
 from backend.conditions.model import (CONDITION_VERSION, CompileError, ConditionContext,
                                       referenced_tag_sets)
 from backend.conditions.tags import TagSet
 from backend.store import OPEN_STATUSES, ScopeFn, StoredRfi, check_conditions_mode
 
 __all__ = ["context", "effective_mode", "ensure_scope", "live_scope_rows", "load_tag_sets",
-           "received_definition", "received_hash", "scope_condition", "scope_hash",
+           "received_definition", "received_hash", "rederive_received", "scope_condition", "scope_hash",
            "scope_predicate", "tag_sets_in_use"]
 
 logger = logging.getLogger(__name__)
@@ -35,12 +36,6 @@ HASH_VERSION = 1
 SCOPE_NOT_TIMED = "The scope can't depend on today's date (dates or days open)"
 SCOPE_NO_RECEIVED = "The scope can't use Received by NYA"
 
-# TODO(wave D merge): import DEFAULT_RECEIVED from backend.conditions.history
-_DEFAULT_RECEIVED = {
-    "v": 1, "kind": "rfi", "when": "first_true_in_history",
-    "condition": {"all": [{"field": "assignedTo", "op": "in", "values": [{"ref": "connection"}]}]},
-    "fallback": ["openedAt", "createdAt"],
-}
 
 
 # ---------------------------------------------------------------- settings as conditions
@@ -83,7 +78,7 @@ def load_tag_sets(store, project_id: str) -> dict[str, TagSet]:
 def received_definition(store, project_id: str) -> dict:
     """The `received:rfi` document, or the default definition when none is stored."""
     value = store.get_settings_doc(project_id, "received:rfi")["value"]
-    return copy.deepcopy(value if value is not None else _DEFAULT_RECEIVED)
+    return copy.deepcopy(value if value is not None else DEFAULT_RECEIVED)
 
 
 def _received_condition(defn) -> dict | None:
@@ -209,6 +204,31 @@ def live_scope_rows(store, project_id: str, ctx: ConditionContext
                               deleted_at=None))
     rows.sort(key=lambda r: r.data["id"].encode("utf-8"))
     return rows, True
+
+
+# ---------------------------------------------------------------- received re-derivation
+
+def rederive_received(store, project_id: str, limit: int = 2000) -> int:
+    """Re-derive "Received by NYA" (v2) from stored activity entries (DB only, never ACC) for
+    at most `limit` RFIs whose `received_def_hash` differs from the current definition's, in
+    scope first. Stores the history time (None when no entry matches; the definition's
+    fallback applies when read, `history.received_value`) with the hash. Returns the RFIs
+    written; an unusable definition writes nothing (0, warning). The legacy `receivedAt` is
+    never touched."""
+    ctx = context(store, project_id)
+    defn = received_definition(store, project_id)
+    compiled = compile_received(defn, ctx)
+    if isinstance(compiled, CompileError):
+        logger.warning("project %s: received definition not applied: %s", project_id,
+                       "; ".join(compiled.messages))
+        return 0
+    h = received_hash(defn, ctx.tag_sets, ctx.catalog.version, ctx.connection_user_id)
+    backlog = store.received_backlog(project_id, h, limit)
+    if not backlog:
+        return 0
+    store.set_received_v2(project_id, {rid: (received_at(entries, compiled), h)
+                                       for rid, entries in backlog.items()})
+    return len(backlog)
 
 
 # ---------------------------------------------------------------- mode, tag sets in use
