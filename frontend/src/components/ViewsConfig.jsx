@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, GripVertical, Plus, Save } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -21,6 +21,7 @@ import {
   moveColumn,
   nudgeColumn,
   pickView,
+  reconcileListing,
   putBody,
   removeColumn,
   replaceView,
@@ -187,29 +188,48 @@ export default function ViewsConfig({ api, initialListing, fieldSource, onReload
   const canEditBase = view?.canEditBase === true;
   const opts = { canEditBase };
 
-  useEffect(() => {
-    onReloadFields?.();
-  }, [onReloadFields]);
-
-  const load = useCallback(async () => {
-    setLoadError("");
-    try {
-      const [rawViews, rawSchema] = await Promise.all([
-        api.get("/views?kind=rfi", { timeoutMs: TIMEOUT_MS }),
-        api.get("/conditions/schema?kind=rfi", { timeoutMs: TIMEOUT_MS }),
-      ]);
-      const next = normalizeViews(rawViews);
-      if (!next) throw new Error("bad views");
-      setListing(next);
-      setSchema(rawSchema);
-    } catch (err) {
-      console.error("Failed to load views:", err);
-      setLoadError(describeSetupError(err, "Couldn't load the views."));
-    }
-  }, [api]);
+  // Latest values for the async load and the parent's callbacks: new function identities on a
+  // parent render must not re-run effects, and a reply must see the current draft state.
+  const latest = useRef({});
+  const dirty = !!(view && draft && isDraftDirty(draft, view, opts));
+  latest.current = { listing, selectedId: view?.id ?? null, dirty, onReloadFields, initialListing };
 
   useEffect(() => {
-    load();
+    latest.current.onReloadFields?.();
+  }, []);
+
+  // `withViews` false: the page already holds the listing, so only the schema is fetched.
+  const load = useCallback(
+    async (withViews = true) => {
+      setLoadError("");
+      try {
+        const [rawViews, rawSchema] = await Promise.all([
+          withViews ? api.get("/views?kind=rfi", { timeoutMs: TIMEOUT_MS }) : Promise.resolve(null),
+          api.get("/conditions/schema?kind=rfi", { timeoutMs: TIMEOUT_MS }),
+        ]);
+        if (withViews) {
+          const next = normalizeViews(rawViews);
+          if (!next) throw new Error("bad views");
+          const { listing: l, notice: n } = reconcileListing(
+            latest.current.listing,
+            next,
+            latest.current.selectedId,
+            latest.current.dirty
+          );
+          setListing(l);
+          if (n) setNotice(n);
+        }
+        setSchema(rawSchema);
+      } catch (err) {
+        console.error("Failed to load views:", err);
+        setLoadError(describeSetupError(err, "Couldn't load the views."));
+      }
+    },
+    [api]
+  );
+
+  useEffect(() => {
+    load(!latest.current.initialListing);
   }, [load]);
 
   // The draft follows the selected view; a saved or adopted copy (new version) restarts it.
@@ -224,7 +244,6 @@ export default function ViewsConfig({ api, initialListing, fieldSource, onReload
   }, [stamp]);
 
   const set = (patch) => setDraft((d) => ({ ...d, ...patch }));
-  const dirty = !!(view && draft && isDraftDirty(draft, view, opts));
   const blockers = view && draft ? saveBlockers(draft, view, schema, opts) : [];
 
   const select = (id) => {
@@ -268,7 +287,7 @@ export default function ViewsConfig({ api, initialListing, fieldSource, onReload
         {loadError ? (
           <div role="alert" className="flex items-center gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-900">
             <p className="flex-1">{loadError}</p>
-            <Button size="sm" variant="outline" onClick={load}>Retry</Button>
+            <Button size="sm" variant="outline" onClick={() => load(true)}>Retry</Button>
           </div>
         ) : (
           <p className="text-sm text-slate-500">Loading views…</p>
@@ -284,7 +303,7 @@ export default function ViewsConfig({ api, initialListing, fieldSource, onReload
       {loadError ? (
         <div role="alert" className="flex items-center gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-900">
           <p className="flex-1">{loadError}</p>
-          <Button size="sm" variant="outline" onClick={load}>Retry</Button>
+          <Button size="sm" variant="outline" onClick={() => load(true)}>Retry</Button>
         </div>
       ) : null}
 

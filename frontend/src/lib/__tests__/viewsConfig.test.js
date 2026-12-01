@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   STALE_VIEW_TEXT, editableViews, pickView, viewListItem, replaceView, draftFromView, draftBaseFilter,
   draftChanges, isDraftDirty, putBody, saveBlockers, visibilityOptions, tryBody, tryBaseBody, saveOutcome,
-  toggleColumn, removeColumn, addColumn, moveColumn, nudgeColumn, saveBarText, NAME_REQUIRED,
+  toggleColumn, removeColumn, addColumn, moveColumn, nudgeColumn, saveBarText, NAME_REQUIRED, reconcileListing,
 } from "../viewsConfig.js";
 import { SHARED_REASON } from "../views.js";
 import { ApiError } from "../api.js";
@@ -145,5 +145,23 @@ describe("saveBarText", () => {
     expect(saveBarText({ dirty: true, saving: false, blockers: [NAME_REQUIRED] })).toBe(NAME_REQUIRED);
     expect(saveBarText({ dirty: true, saving: false, blockers: [] })).toBe("Unsaved changes");
     expect(saveBarText({ dirty: false, saving: false, blockers: [] })).toBe("No changes");
+  });
+});
+
+describe("reconcileListing", () => {
+  const cur = { mode: "conditions", views: [view("a", { version: 3 }), view("b")] };
+  const next = { mode: "conditions", views: [view("a", { version: 4, name: "Theirs" }), view("b")] };
+  it("dirty draft + newer version: keeps the on-screen view and shows the notice", () => {
+    const out = reconcileListing(cur, next, "a", true);
+    expect(out.notice).toBe(STALE_VIEW_TEXT);
+    expect(out.listing.views[0]).toBe(cur.views[0]);
+    expect(out.listing.views[1]).toBe(next.views[1]);
+  });
+  it("clean draft: adopts the reload", () => {
+    expect(reconcileListing(cur, next, "a", false)).toEqual({ listing: next, notice: "" });
+  });
+  it("dirty but the edited view did not change: adopts", () => {
+    expect(reconcileListing(cur, next, "b", true).listing).toBe(next);
+    expect(reconcileListing(null, next, null, false).listing).toBe(next);
   });
 });

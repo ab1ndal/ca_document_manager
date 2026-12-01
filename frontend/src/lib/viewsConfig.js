@@ -50,6 +50,21 @@ export function replaceView(listing, view) {
   return { ...listing, views: listing.views.map((v) => (v.id === view.id ? view : v)) };
 }
 
+/**
+ * A freshly loaded listing against the one on screen: {listing, notice}. While the draft of the
+ * selected view is unsaved and the reload carries a newer version of that view, the on-screen
+ * copy stays (the draft keeps its edits) and the stale notice is shown; otherwise the reload is
+ * adopted.
+ */
+export function reconcileListing(current, incoming, selectedId, dirty) {
+  const mine = current?.views?.find((v) => v.id === selectedId);
+  const theirs = incoming?.views?.find((v) => v.id === selectedId);
+  if (dirty && mine && theirs && theirs.version !== mine.version) {
+    return { listing: replaceView(incoming, mine), notice: STALE_VIEW_TEXT };
+  }
+  return { listing: incoming, notice: "" };
+}
+
 const hasReviewPile = (view) => isObject(view?.baseFilter) && isObject(view.baseFilter.review);
 
 /** Whether a view has a base filter at all (only then is the Base filter section offered). */
