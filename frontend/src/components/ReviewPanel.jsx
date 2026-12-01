@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Badge, NewStateBadge } from "@/components/Badges";
 import { reasonLabel, statusLabel } from "@/lib/labels";
+import { REVIEW_HEADING_ID } from "@/lib/focus";
 
 function RowSummary({ row, onOpen }) {
   return (
@@ -80,7 +81,7 @@ export default function ReviewPanel({ review = [], accepted = [], rejected = [],
     <div className="flex max-h-full flex-col rounded-2xl border border-slate-200 bg-white shadow-sm">
       <div className="flex items-center justify-between border-b border-slate-100 px-4 py-2.5">
         <div>
-          <h2 className="text-sm font-semibold text-slate-700">Needs review ({review.length})</h2>
+          <h2 id={REVIEW_HEADING_ID} tabIndex={-1} className="text-sm font-semibold text-slate-700 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600">Needs review ({review.length})</h2>
           <p className="text-xs text-slate-500">
             {allowDecide
               ? "Possible matches — Accept adds to the list for everyone, Reject hides it."

@@ -3,6 +3,7 @@ import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { Check, ChevronLeft, ChevronRight, Download, FileText, Undo2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge, NewStateBadge } from "@/components/Badges";
+import Toaster from "@/components/Toaster";
 import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { NotFoundError, TimeoutError, isAbortError } from "@/lib/api";
 import { downloadErrorText, fetchRfiZip, saveBlob } from "@/lib/attachments";
@@ -38,31 +39,36 @@ function loadErrorText(e) {
   return "Couldn't load the full RFI.";
 }
 
-/** The stored RFI for `rfiId` (database only); `error` keeps the last good data visible. */
-function useRfiDetail(api, rfiId) {
+/**
+ * The stored RFI for `rfiId` (database only). `openSeq` changes on every open/step, so a
+ * reopened RFI starts from loading and fresh data, never an earlier result or error; within
+ * one open, a failed Retry keeps the RFI already shown.
+ */
+function useRfiDetail(api, rfiId, openSeq) {
   const [attempt, setAttempt] = useState(0);
   // `key` = the request a result belongs to; loading is "no result for the current request yet".
-  const [res, setRes] = useState({ key: null, id: null, detail: null, error: null });
-  const key = rfiId ? `${rfiId}#${attempt}` : null;
+  const [res, setRes] = useState({ key: null, session: null, detail: null, error: null });
+  const session = rfiId ? `${openSeq}:${rfiId}` : null;
+  const key = session ? `${session}#${attempt}` : null;
 
   useEffect(() => {
     if (!rfiId) return undefined;
     const ctrl = new AbortController();
-    const reqKey = `${rfiId}#${attempt}`;
+    const reqSession = `${openSeq}:${rfiId}`;
+    const reqKey = `${reqSession}#${attempt}`;
     api
       .get(rfiDetailPath(rfiId), { timeoutMs: DETAIL_TIMEOUT_MS, signal: ctrl.signal })
-      .then((detail) => setRes({ key: reqKey, id: rfiId, detail, error: null }))
+      .then((detail) => setRes({ key: reqKey, session: reqSession, detail, error: null }))
       .catch((error) => {
         if (isAbortError(error)) return;
-        // a failed retry keeps the RFI already shown
-        setRes((s) => ({ key: reqKey, id: rfiId, detail: s.id === rfiId ? s.detail : null, error }));
+        setRes((s) => ({ key: reqKey, session: reqSession, detail: s.session === reqSession ? s.detail : null, error }));
       });
     return () => ctrl.abort();
-  }, [api, rfiId, attempt]);
+  }, [api, rfiId, openSeq, attempt]);
 
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
   return {
-    detail: res.id === rfiId ? res.detail : null,
+    detail: session && res.session === session ? res.detail : null,
     error: res.key === key ? res.error : null,
     loading: !!key && res.key !== key,
     retry,
@@ -244,13 +250,18 @@ function ReviewBar({ placement, onDecide, canDecide, allowDecide, pending }) {
  * `placement` ({bucket, row} in the loaded increment view, or null) adds the review bar: why
  * the RFI is placed there, and Accept / Reject / Undo through the same `onDecide` as the
  * Needs review list (`allowDecide` = permission, `canDecide` = live data, `pending` = in flight).
+ * `openSeq` changes per open/step (fresh fetch). `toasts`/`onDismissToast`: the page's messages
+ * shown inside the sheet while it is open (a modal hides everything outside it from screen
+ * readers, and a click outside would close it). `focusFallbacks` -> where focus goes on close
+ * when the opener is gone.
  */
 export default function RFIDetailPanel({
-  open, rfiId, row, list, onNavigate, onClose, api, lookups, canDownload, onToast,
+  open, rfiId, openSeq = 0, row, list, onNavigate, onClose, api, lookups, canDownload, onToast,
   placement, onDecide, canDecide = false, allowDecide = false, pending = {},
+  toasts = [], onDismissToast, focusFallbacks,
 }) {
-  const { detail, error, loading, retry } = useRfiDetail(api, open ? rfiId : null);
-  const returnFocus = useReturnFocus();
+  const { detail, error, loading, retry } = useRfiDetail(api, open ? rfiId : null, openSeq);
+  const returnFocus = useReturnFocus(focusFallbacks);
   const contentRef = useRef(null);
   const bodyRef = useRef(null);
 
@@ -405,6 +416,7 @@ export default function RFIDetailPanel({
             </Section>
           </div>
 
+          <Toaster toasts={toasts} onDismiss={onDismissToast} inline />
           <ReviewBar placement={placement} onDecide={onDecide} canDecide={canDecide} allowDecide={allowDecide} pending={pending} />
         </DialogPrimitive.Content>
       </DialogPrimitive.Portal>

@@ -1,6 +1,6 @@
 // Pure helpers for the RFI detail panel (GET /api/projects/{id}/rfis/{rfiId}).
 // Names come from the same lookups as the table; ids are never returned for display.
-import { formatLookupValue, listLabel, matchedByLabel, reasonLabel } from "./labels.js";
+import { formatLookupValue, humanize, listLabel, matchedByLabel, reasonLabel } from "./labels.js";
 
 const DAY_MS = 86400000;
 const TZ = "America/Los_Angeles";
@@ -84,17 +84,16 @@ export function peopleRows(rfi, people) {
   });
 }
 
-const capitalize = (v) => {
-  const s = String(v);
-  return s ? s[0].toUpperCase() + s.slice(1) : s;
-};
+// ACC enum values that humanize() would word badly; anything else is humanized, never raw.
+const ENUM_WORDS = { tbd: "TBD", na: "N/A", "n/a": "N/A" };
+const enumText = (v) => ENUM_WORDS[String(v).toLowerCase()] ?? humanize(v);
 
 const DETAIL_FIELDS = [
-  ["priority", "Priority", capitalize],
+  ["priority", "Priority", enumText],
   ["discipline", "Discipline", listLabel],
   ["category", "Category", listLabel],
-  ["costImpact", "Cost impact", String],
-  ["scheduleImpact", "Schedule impact", String],
+  ["costImpact", "Cost impact", enumText],
+  ["scheduleImpact", "Schedule impact", enumText],
   ["reference", "Reference", String],
   ["locations", "Locations", listLabel],
   ["locationDescription", "Location details", String],

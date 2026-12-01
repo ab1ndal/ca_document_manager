@@ -105,6 +105,20 @@ describe("detailRows", () => {
       { label: "Increment", value: "INC 3" },
     ]);
   });
+  it("impact and priority enums read as words, never raw codes", () => {
+    const rows = detailRows({
+      rfi: { priority: "veryHigh", costImpact: "tbd", scheduleImpact: "notApplicable", reference: "SK-12" },
+      customFields: [],
+    });
+    expect(rows).toEqual([
+      { label: "Priority", value: "Very high" },
+      { label: "Cost impact", value: "TBD" },
+      { label: "Schedule impact", value: "Not applicable" },
+      { label: "Reference", value: "SK-12" },
+    ]);
+    const words = detailRows({ rfi: { costImpact: "yes", scheduleImpact: "unknown_impact" }, customFields: [] });
+    expect(words.map((r) => r.value)).toEqual(["Yes", "Unknown impact"]);
+  });
   it("unknown type is neutral text, never the id", () => {
     expect(detailRows({ typeName: null, rfi: { rfiTypeId: "abc" }, customFields: [] })).toEqual([]);
   });

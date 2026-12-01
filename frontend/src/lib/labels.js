@@ -19,7 +19,7 @@ const STATUS = {
 };
 
 /** "camelCase2" -> "Camel case 2" (fallback for enum values we have no label for). */
-function humanize(value) {
+export function humanize(value) {
   const words = String(value)
     .replace(/[_-]+/g, " ")
     .replace(/([a-z])([A-Z0-9])/g, "$1 $2")
