@@ -57,6 +57,10 @@ Known limits of piece 1:
 13. **Deferred review minors** from the paused session's ledger
     (`.superpowers/sdd/2026-11-25-search-reliability/progress.md`).
 14. **Code-review pass** over the whole branch before merge.
+14a. **In-app RFI assignment suggestions** (user, 2026-12-01; details to be defined later). Based on the
+     user's prototype `backend/test_assignment.py` + `backend/tests_assignment.py` (untracked;
+     embeds RFI title + question, matches people's skill lists). Prerequisite: every person on the
+     project added first, with their initials. No people/initials in code.
 
 ## Deployment (later, needs user confirmation for each Azure resource)
 15. Azure hosting for API + frontend (same region as `nya-codesearch-cus`), Entra redirect URIs,
