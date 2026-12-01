@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -173,12 +173,14 @@ def test_compare_section_only_in_one_file(memory_store, tmp_path, capsys):
     assert capsys.readouterr().out.splitlines() == ["values: only in first snapshot",
                                                     "fields: only in first snapshot",
                                                     "scope: only in first snapshot",
-                                                    "received: only in first snapshot"]
+                                                    "received: only in first snapshot",
+                                                    "receivedPending: only in first snapshot"]
     assert snapshot_cli.main(["compare", b, a]) == 1
     assert capsys.readouterr().out.splitlines() == ["values: only in second snapshot",
                                                     "fields: only in second snapshot",
                                                     "scope: only in second snapshot",
-                                                    "received: only in second snapshot"]
+                                                    "received: only in second snapshot",
+                                                    "receivedPending: only in second snapshot"]
 
 
 def test_sections_registry():
@@ -481,15 +483,26 @@ def test_prove_stale_stays_stale_is_not_a_difference(memory_store, monkeypatch, 
     other freshness difference still is."""
     store = conditions_store(memory_store, saved={})  # no saved search: INC 3 lists 00928
     original = store.get_rfi(P, ID_00928).data
-    store.upsert_detail_rows(P, [{**original, "title": "INC2/3 - ALL - Box Column Corner Welds"}])
+    later = memory_store.now() + timedelta(hours=1)  # ACC stamps every edit after the decision
+    store.upsert_detail_rows(P, [{**original, "updatedAt": fx.iso(later),
+                                  "title": "INC2/3 - ALL - Box Column Corner Welds"}])
     migrate(store)
     assert store.get_view_decisions(P, "inc-3")[ID_00928].signature is None
-    store.upsert_detail_rows(P, [original])  # edited back
+    store.upsert_detail_rows(P, [{**original, "updatedAt": fx.iso(later + timedelta(hours=1))}])
     legacy = snapshot_cli.snapshot(ViewService(store, P, conditions_mode="legacy"), USER)
     cond = snapshot_cli.snapshot(ViewService(store, P, conditions_mode="conditions"), USER)
     assert ID_00928 in legacy["views"]["INC 3"]["items"]
     assert ID_00928 in cond["views"]["INC 3"]["review"]
-    assert snapshot_cli.prove(store, P, "conditions") == ([], [])
+    lines, notes = snapshot_cli.prove(store, P, "conditions")
+    assert lines == []
+    # never silent: every exempt row is a note (INC 2's rejection is stale at migration too)
+    assert notes == [
+        "note: INC 2 RFI 00928 decision stale at migration and the RFI changed since: current"
+        " in legacy, stale in conditions (intended, not a failure)",
+        "note: INC 3 RFI 00928 decision stale at migration and the RFI changed since: current"
+        " in legacy, stale in conditions (intended, not a failure)"]
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert code == 0 and out.splitlines() == ["identical", *notes]
     # the same bucket move with a (wrong) v2 signature is a real difference
     d = store.get_view_decisions(P, "inc-3")[ID_00928]
     others = [v for k, v in store.get_view_decisions(P, "inc-3").items() if k != ID_00928]
@@ -503,6 +516,58 @@ def test_prove_stale_stays_stale_is_not_a_difference(memory_store, monkeypatch, 
     assert "  items: -RFI 00928" in lines and "  review: +RFI 00928" in lines
     assert any(line.startswith("  counts:") for line in lines)
     assert not UUID_RE.search(out)
+
+
+def test_prove_reports_unsigned_decision_on_untouched_rfi(memory_store, monkeypatch, capsys):
+    """A decision fresh in legacy whose v2 signature is None (a migration or mirror fault) on
+    an RFI not changed since the decision is a difference, never exempt."""
+    store = migrate(conditions_store(memory_store, saved={}))
+    d = store.get_view_decisions(P, "inc-3")[ID_05887]
+    assert d.signature is not None and d.decision == "rejected"
+    others = [v for k, v in store.get_view_decisions(P, "inc-3").items() if k != ID_05887]
+    store.replace_view_decisions(P, "inc-3", [*others, ViewDecision(
+        ID_05887, "inc-3", d.decision, None, d.version, d.decided_at, d.decided_by)])
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert code == 1
+    lines = out.splitlines()
+    assert "  rejected: -RFI 05887" in lines and "  review: +RFI 05887" in lines
+    assert not any(line.startswith("note:") for line in lines)
+    assert not UUID_RE.search(out)
+
+
+def test_prove_reports_degraded_view(memory_store, monkeypatch, capsys):
+    """A conditions view whose review rules could not be applied may match legacy by chance;
+    it is always a difference."""
+    store = migrate(conditions_store(memory_store))
+    v = store.get_settings_doc(P, "tag_sets:rfi")["version"]
+    store.put_settings_doc(P, "tag_sets:rfi", [], v, BY)  # the INC base filters' tag set
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert code == 1
+    lines = out.splitlines()
+    for n in range(1, 7):
+        at = lines.index(f"INC {n}")
+        assert lines[at + 1] == ("  conditions: review rules could not be applied "
+                                 "(not comparable)")
+    assert not UUID_RE.search(out)
+    # a degraded view is a difference even when both files are degraded alike
+    cond = snapshot_cli.snapshot(ViewService(store, P, conditions_mode="conditions"), USER)
+    assert cond["views"]["INC 1"]["degraded"] == ["review rules"]
+    assert "INC 1" in snapshot_cli.diff(cond, cond)
+
+
+def test_prove_reports_received_not_yet_derived(memory_store, monkeypatch, capsys):
+    store = migrate(conditions_store(memory_store))
+    entry = {"published": "2026-11-03T10:00:00.000Z",
+             "rfi": {"status": "open", "assignedTo": [{"id": fx.NYA_USER_ID}]}}
+    store.set_activity_log(P, {ID_05887: ("s", None, [entry])})
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert code == 1
+    assert ("received: 1 RFIs not yet derived with the current definition (run a sync): "
+            "RFI 05887") in out.splitlines()
+    assert not UUID_RE.search(out)
+    assert cproject.rederive_received(store, P) == 1  # what the next sync does
+    _code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert "not yet derived" not in out
 
 
 def test_prove_detects_wrong_saved_query(memory_store, monkeypatch, capsys):
@@ -594,13 +659,15 @@ def test_format1_and_catalog_axis_still_work(memory_store, tmp_path, monkeypatch
     code, out, _ = prove_cli(store, monkeypatch, capsys)
     assert code == 0 and out.splitlines()[0] == "identical"
     snap = snapshot_cli.snapshot(ViewService(store, P), USER)
-    assert set(snap) == {"format", "views", "values", "fields", "scope", "received"}
+    assert set(snap) == {"format", "views", "values", "fields", "scope", "received",
+                         "receivedPending"}
     assert snapshot_cli.diff(as_format1(snap), {"format": 2, "views": snap["views"]}) == []
     a, b = write(tmp_path, "a.json", as_format1(snap)), write(tmp_path, "b.json", snap)
     assert snapshot_cli.main(["compare", a, b]) == 1
     assert capsys.readouterr().out.splitlines() == [
         "values: only in second snapshot", "fields: only in second snapshot",
-        "scope: only in second snapshot", "received: only in second snapshot"]
+        "scope: only in second snapshot", "received: only in second snapshot",
+        "receivedPending: only in second snapshot"]
     assert snapshot_cli.AXES["conditions"] == ("legacy", "conditions")
     built = snapshot_cli.build_for_axis(ViewService(store, P, catalog_source="catalog"),
                                         "conditions", "conditions")
