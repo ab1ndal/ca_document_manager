@@ -18,7 +18,7 @@ import { formatDateTime } from "@/lib/dates";
 import { activeFlagDefs, filterByFlags, flagCounts, toggleFlag } from "@/lib/flags";
 import { AuthError, ForbiddenError, NotFoundError, TimeoutError } from "@/lib/api";
 import { projectKey } from "@/lib/viewCache";
-import { can } from "@/lib/projects";
+import { can, isProjectGoneError } from "@/lib/projects";
 import { useView } from "@/hooks/useView";
 
 const DEFAULT_INCREMENT = "Custom Search";
@@ -60,7 +60,9 @@ function describeLoadError(err, view) {
   if (err instanceof TimeoutError) return `${view} is taking too long to load.`;
   if (err instanceof AuthError) return "Your sign-in has expired — please sign in again.";
   if (err instanceof ForbiddenError) return "You don't have access to this project — ask an Admin or your PM.";
-  if (err instanceof NotFoundError) return `${view} isn't a known view.`;
+  // Views are only INC 1-6 / Custom Search, which the server always knows: a 404 means the
+  // project itself is gone (archived, removed, or no longer visible to this user).
+  if (err instanceof NotFoundError) return "This project is no longer available.";
   if (err.status === 0) return "Can't reach the server.";
   if (err.status === 503) return "The database is unavailable right now.";
   return `Couldn't load ${view}.`;
@@ -106,7 +108,7 @@ function SkeletonTable() {
  * this page by project id, so switching projects starts from a clean state.
  * `project`: list entry + detail ({id, name, status, permissions, connection?, sync?}).
  */
-export default function MainPage({ api, me, project, projects, onSelectProject, onLogout, initialNotice }) {
+export default function MainPage({ api, me, project, projects, onSelectProject, onProjectGone, onLogout, initialNotice }) {
   const projectId = project.id;
   const isSetup = project.status === "setup";
   const allowDecide = can(project, "decide");
@@ -135,6 +137,11 @@ export default function MainPage({ api, me, project, projects, onSelectProject, 
 
   const v = useView(api, { projectId, onToast: toast });
   const { load } = v;
+
+  // 404/403 on a view: the project went away mid-session; App reloads the list and moves on.
+  useEffect(() => {
+    if (isProjectGoneError(v.error)) onProjectGone?.(projectId);
+  }, [v.error, onProjectGone, projectId]);
 
   const [showSidebar, setShowSidebar] = useState(true);
   const [showConfig, setShowConfig] = useState(false);
@@ -557,10 +564,7 @@ export default function MainPage({ api, me, project, projects, onSelectProject, 
                     lookups={lookups}
                     api={api}
                     onToast={toast}
-                    onDecide={v.decide}
-                    canDecide={canDecide && allowDecide}
                     canDownload={allowExport}
-                    pending={v.pending}
                     emptyMessage={shownFlags.length ? "No flagged RFIs in this view." : emptyMessage}
                   />
                 ) : v.loading ? (

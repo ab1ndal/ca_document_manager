@@ -2,16 +2,35 @@
 // links are shareable; the last choice is remembered in localStorage. The server checks every
 // request; `can` only decides what the UI shows.
 
+import { ForbiddenError, NotFoundError } from "./api.js";
+
 const LAST_PROJECT_KEY = "cadm:lastProject";
 
 const isVisible = (projects, id) => !!id && projects.some((p) => p.id === id);
 
-/** The URL's project if visible to the user, else the remembered one, else the first; null when none. */
+/**
+ * The URL's project if visible to the user, else the remembered one, else the first active one
+ * (Admins also see setup and archived projects), else the first; null when none.
+ */
 export function pickProjectId(projects, urlId, storedId) {
   if (!Array.isArray(projects) || projects.length === 0) return null;
   if (isVisible(projects, urlId)) return urlId;
   if (isVisible(projects, storedId)) return storedId;
-  return projects[0].id;
+  return (projects.find((p) => p.status === "active") ?? projects[0]).id;
+}
+
+/**
+ * A 404/403 on a project route: the project was removed or archived, or the user's access was
+ * revoked (the UI only asks for views and project data the server always knows).
+ */
+export function isProjectGoneError(err) {
+  return err instanceof NotFoundError || err instanceof ForbiddenError;
+}
+
+/** After reloading the project list: keep `currentId` if still visible, else pick another. */
+export function reconcileProject(projects, currentId) {
+  if (isVisible(projects || [], currentId)) return { projectId: currentId, gone: false };
+  return { projectId: pickProjectId(projects, null, null), gone: true };
 }
 
 /** Whether the project's permissions (from /api/projects) include `action`. */

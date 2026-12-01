@@ -5,7 +5,7 @@ const REFRESH_ERRORS = {
   acc_disconnected: "ACC disconnected — ask an admin",
   db_unavailable: "Database unavailable",
   fenced: "Sync was superseded by a newer connection",
-  platform_project_changed: "ACC project changed � refresh again shortly",
+  platform_project_changed: "ACC project changed — refresh again shortly",
   timeout: "ACC check timed out",
   offline: "Can't reach the server",
   unavailable: "ACC check unavailable",

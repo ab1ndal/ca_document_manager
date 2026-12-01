@@ -237,10 +237,7 @@ const RFITable = ({
   onGridReadyApi,
   api,
   onToast,
-  onDecide,
-  canDecide = true,
   canDownload = true,
-  pending,
   emptyMessage = "No RFIs in this list",
   flagDefs,
 }) => {
@@ -293,8 +290,8 @@ const RFITable = ({
   }, [enabledFields, lookups, showFlags, flagDefs]);
 
   const gridContext = useMemo(
-    () => ({ lookups, api, onToast, onDecide, canDecide, canDownload, pending, flagDefs }),
-    [lookups, api, onToast, onDecide, canDecide, canDownload, pending, flagDefs]
+    () => ({ lookups, api, onToast, canDownload, flagDefs }),
+    [lookups, api, onToast, canDownload, flagDefs]
   );
 
   // Names arrive in the background: redraw cells (incl. response authors) when they change.

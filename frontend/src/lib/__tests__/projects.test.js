@@ -1,7 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { ApiError, ForbiddenError, NotFoundError, TimeoutError } from "../api.js";
 import {
   can,
+  isProjectGoneError,
   pickProjectId,
+  reconcileProject,
   readLastProject,
   readLocation,
   saveLastProject,
@@ -27,6 +30,50 @@ describe("pickProjectId", () => {
   it("is null without projects", () => {
     expect(pickProjectId([], "a", "a")).toBeNull();
     expect(pickProjectId(null, "a", "a")).toBeNull();
+  });
+  it("prefers the first active project over setup/archived ones in the fallback", () => {
+    const mixed = [
+      { ...P("s"), status: "setup" },
+      { ...P("z"), status: "archived" },
+      { ...P("act"), status: "active" },
+    ];
+    expect(pickProjectId(mixed, null, null)).toBe("act");
+    expect(pickProjectId(mixed, "gone", "gone")).toBe("act");
+  });
+  it("still honours an explicit URL or stored choice of a setup project", () => {
+    const mixed = [{ ...P("s"), status: "setup" }, P("act")];
+    expect(pickProjectId(mixed, "s", null)).toBe("s");
+    expect(pickProjectId(mixed, null, "s")).toBe("s");
+  });
+  it("falls back to the first project when none is active", () => {
+    const none = [{ ...P("s"), status: "setup" }, { ...P("z"), status: "archived" }];
+    expect(pickProjectId(none, null, null)).toBe("s");
+  });
+});
+
+describe("isProjectGoneError", () => {
+  it("is true for 404 and 403 (project removed, archived or access revoked)", () => {
+    expect(isProjectGoneError(new NotFoundError({}))).toBe(true);
+    expect(isProjectGoneError(new ForbiddenError({}))).toBe(true);
+  });
+  it("is false for network, timeout and server errors", () => {
+    expect(isProjectGoneError(new ApiError(0, null))).toBe(false);
+    expect(isProjectGoneError(new TimeoutError(8000))).toBe(false);
+    expect(isProjectGoneError(new ApiError(503, {}))).toBe(false);
+    expect(isProjectGoneError(null)).toBe(false);
+  });
+});
+
+describe("reconcileProject", () => {
+  const list = [P("a"), { ...P("s"), status: "setup" }, P("b")];
+  it("keeps a project that is still visible", () => {
+    expect(reconcileProject(list, "b")).toEqual({ projectId: "b", gone: false });
+  });
+  it("moves to another project (active first) when the current one is gone", () => {
+    expect(reconcileProject([{ ...P("s"), status: "setup" }, P("b")], "a")).toEqual({ projectId: "b", gone: true });
+  });
+  it("is null when no project is left", () => {
+    expect(reconcileProject([], "a")).toEqual({ projectId: null, gone: true });
   });
 });
 

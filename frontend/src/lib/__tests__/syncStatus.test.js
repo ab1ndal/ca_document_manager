@@ -8,7 +8,7 @@ describe("syncStatus", () => {
     expect(describeRefresh({ done: true, changed: 0, error: "db_unavailable" })).toMatch(/Database/);
     expect(describeRefresh({ done: true, changed: 0, error: "fenced" })).toMatch(/superseded/);
     expect(describeRefresh({ done: true, changed: 0, error: "platform_project_changed" })).toBe(
-      "ACC project changed — refresh again shortly"
+      "ACC project changed \u2014 refresh again shortly" // escaped: catches a mis-encoded dash
     );
     expect(describeRefresh({ done: true, changed: 0, error: "429 Too Many" })).toBe("ACC check failed: 429 Too Many");
   });
