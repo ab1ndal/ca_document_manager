@@ -36,6 +36,7 @@ from backend.store import (
     check_email,
     check_new_project,
     check_platform_project,
+    normalize_platform_project_id,
     check_project_changes,
     check_project_name,
     check_role,
@@ -254,6 +255,17 @@ class PostgresStore:
                         {"name": name, "email": email or ""})
             return int(row[0])
 
+    def clear_connection_user(self, project_id, by) -> bool:
+        with self._tx() as conn:
+            row = conn.execute(
+                "UPDATE acc_identity SET user_id = NULL, name = NULL, email = '',"
+                "  version = version + 1 WHERE id = %s AND user_id IS NOT NULL"
+                " RETURNING version", (project_id,)).fetchone()
+            if row is None:
+                return False
+            self._audit(conn, project_id, by, "connection_user_cleared", {})
+        return True
+
     # ------------------------------------------------------------ oauth state
 
     def create_oauth_state(self, project_id, admin_oid, admin_upn) -> tuple[str, str]:
@@ -431,7 +443,8 @@ class PostgresStore:
                                " FOR UPDATE", (project_id,)).fetchone()
             if row is None:
                 raise KeyError(project_id)
-            changed = (row[0] or {}).get("project_id") != settings["project_id"]
+            old = normalize_platform_project_id((row[0] or {}).get("project_id"))
+            changed = old != settings["project_id"]
             if changed:
                 # a running sync (holding the session lock) is about to write rows: locked too
                 (free,) = conn.execute("SELECT pg_try_advisory_xact_lock(%s, %s)",

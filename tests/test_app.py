@@ -799,6 +799,74 @@ def test_platform_project_identify_403_keeps_settings(env):
     assert r.status_code == 200 and r.json()["connection"]["connected"] is False
 
 
+@pytest.mark.parametrize("err, status, code", [
+    (AccError(403, "not provisioned"), 409, "integration_required"),
+    (AccError(500, "boom"), 502, "acc_error"),
+    (AccAuthExpired(), 409, "acc_disconnected")])
+def test_platform_repick_identify_failure_clears_identity(env, err, status, code):
+    """A changed pick that cannot be verified leaves the project unidentified (not syncable),
+    so no sync can write sync_state and lock in the unverified project."""
+    pid = _fresh(env)
+    url = f"/api/projects/{pid}/platform-project"
+    assert env.http.put(url, headers=ADMIN_AUTH, json=PLATFORM).status_code == 200
+    assert env.store.get_acc_identity(pid)["user_id"] == fx.NYA_USER_ID
+    client = env.app.state.registry.get(pid).client
+
+    def fail():
+        raise err
+    client.identify = fail
+    r = env.http.put(url, headers=ADMIN_AUTH, json={**PLATFORM, "projectId": "plat-c"})
+    assert r.status_code == status and r.json()["error"] == code
+    assert env.store.get_project(pid)["connector_settings"]["project_id"] == "plat-c"  # kept
+    assert env.store.get_acc_identity(pid) is None
+    assert env.store.get_credentials(pid) is not None
+    assert pid not in [rt.project["id"] for rt in env.app.state.registry.syncable()]
+    assert env.store.get_sync_state(pid, "incremental") is None
+    assert env.store.get_sync_state(pid, "full") is None
+    entry = env.store.list_audit(pid)[0]
+    assert (entry["action"], entry["by"]) == ("connection_user_cleared", "admin@nya.com")
+    # a later successful PUT identifies it again
+    del client.identify
+    assert env.http.put(url, headers=ADMIN_AUTH,
+                        json={**PLATFORM, "projectId": "plat-c"}).status_code == 200
+    assert env.store.get_acc_identity(pid)["user_id"] == fx.NYA_USER_ID
+
+
+def test_platform_repick_while_disconnected_clears_identity(env):
+    """Disconnected: the pick is saved, the old identity dropped, so a failed identify at the
+    next callback cannot restore an identity that was never proven against the new pick."""
+    pid = _fresh(env)
+    url = f"/api/projects/{pid}/platform-project"
+    assert env.http.put(url, headers=ADMIN_AUTH, json=PLATFORM).status_code == 200
+    env.store.clear_connection(pid, by="admin@nya.com")
+    r = env.http.put(url, headers=ADMIN_AUTH, json={**PLATFORM, "projectId": "plat-c"})
+    assert r.status_code == 200 and r.json()["connection"]["connected"] is False
+    assert env.store.get_acc_identity(pid) is None
+    assert env.store.list_audit(pid)[0]["action"] == "connection_user_cleared"
+
+
+def test_platform_same_pick_identify_failure_keeps_identity(env):
+    """Re-PUT of the same (locked) platform project: allowed; a failed identify changes
+    nothing about the proven identity."""
+    before = env.store.get_acc_identity(P)
+
+    def fail():
+        raise AccError(403, "not provisioned")
+    env.acc.identify = fail
+    r = env.http.put(f"{BASE}/platform-project", headers=ADMIN_AUTH,
+                     json={**PLATFORM, "projectId": f"b.{P}", "name": "Same"})
+    assert r.status_code == 409 and r.json() == {"error": "integration_required"}
+    assert env.store.get_project(P)["connector_settings"]["name"] == "Same"
+    assert env.store.get_acc_identity(P) == before
+    assert all(a["action"] != "connection_user_cleared" for a in env.store.list_audit(P))
+
+
+def test_create_project_rejects_reserved_global_id(env):
+    r = env.http.post("/api/projects", headers=ADMIN_AUTH, json={"id": "global", "name": "G"})
+    assert r.status_code == 400 and "reserved" in r.json()["detail"]
+    assert env.store.get_project("global") is None
+
+
 def test_platform_project_locked_after_rfis_or_sync_state(env):
     # P has stored RFIs: a different platform project is refused, the same one is renamed
     r = env.http.put(f"{BASE}/platform-project", headers=ADMIN_AUTH, json=PLATFORM)

@@ -39,6 +39,8 @@ def default_scope() -> dict:
 def check_new_project(project_id: str, connector: str) -> None:
     if not PROJECT_ID_RE.match(project_id or ""):
         raise ValueError(f"invalid project id {project_id!r}")
+    if project_id == LEGACY_CONNECTION_ID:
+        raise ValueError(f"project id {project_id!r} is reserved")
     if connector not in PROJECT_CONNECTORS:
         raise ValueError(f"unknown connector {connector!r}")
 
@@ -257,6 +259,12 @@ class Store(Protocol):
         ...
 
     # oauth state
+    def clear_connection_user(self, project_id: str, by: str) -> bool:
+        """Forget the identified platform user (tokens kept): `get_acc_identity` -> None, so
+        the project is not syncable until identified again. Audit `connection_user_cleared`;
+        False (no audit) when nobody was identified."""
+        ...
+
     def create_oauth_state(self, project_id: str | None, admin_oid: str,
                            admin_upn: str) -> tuple[str, str]: ...
 

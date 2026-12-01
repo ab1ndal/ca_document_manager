@@ -71,6 +71,7 @@ from backend.store import (
     RUNNING_HEARTBEAT_SECONDS,
     SYNC_KINDS,
     check_project_name,
+    normalize_platform_project_id,
 )
 from backend.sync import run_sync
 
@@ -1090,21 +1091,32 @@ def _add_routes(app: FastAPI) -> None:
     def set_platform_project(request: Request, body: PlatformProjectBody,
                              ctx: ProjectCtx = Depends(project_access("connect"))):
         st = request.app.state
+        before = (st.store.get_project(ctx.pid) or {}).get("connector_settings") or {}
+        old = normalize_platform_project_id(before.get("project_id"))
         try:
-            st.store.set_platform_project(ctx.pid, body.hubId, body.projectId, body.name,
-                                          body.region, ctx.user.upn)
+            project = st.store.set_platform_project(ctx.pid, body.hubId, body.projectId,
+                                                    body.name, body.region, ctx.user.upn)
         except ValueError as e:
             if str(e) == PLATFORM_PROJECT_LOCKED:
                 return _error(PLATFORM_PROJECT_LOCKED)
             return _bad_request(str(e))
+        changed = project["connector_settings"]["project_id"] != old
         st.registry.invalidate(ctx.pid)  # a client for the new platform project
         rt = st.registry.get(ctx.pid)
-        if st.store.get_credentials(ctx.pid) is not None:
-            # prove the account against the chosen project (not connected: the callback does)
-            # IntegrationRequired keeps the settings; the account stays unidentified until it works
-            who = _platform_call(rt.client.identify)
-            st.store.set_connection_user(ctx.pid, who["user_id"], who["name"],
-                                         who.get("email") or "", ctx.user.upn)
+        identified = False
+        try:
+            if st.store.get_credentials(ctx.pid) is not None:
+                # prove the account against the chosen project (not connected: the callback
+                # does); on failure the settings are kept
+                who = _platform_call(rt.client.identify)
+                st.store.set_connection_user(ctx.pid, who["user_id"], who["name"],
+                                             who.get("email") or "", ctx.user.upn)
+                identified = True
+        finally:
+            if changed and not identified:
+                # an identity proven against the previous pick must not make an unverified
+                # pick syncable (a failing sync would write sync_state and lock it in)
+                st.store.clear_connection_user(ctx.pid, ctx.user.upn)
         return {**_project_json(rt.project),
                 "connection": _connection_json(st.store, ctx.pid, details=True)}
 

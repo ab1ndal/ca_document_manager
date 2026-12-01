@@ -38,6 +38,7 @@ from backend.store import (
     check_email,
     check_new_project,
     check_platform_project,
+    normalize_platform_project_id,
     check_project_changes,
     check_project_name,
     check_role,
@@ -215,6 +216,17 @@ class InMemoryStore:
                             {"name": name, "email": email or ""})
             return c["generation"]
 
+    def clear_connection_user(self, project_id, by) -> bool:
+        with self._lock:
+            c = self._conns.get(project_id)
+            ident = c["identity"] if c else None
+            if ident is None or ident["user_id"] is None:
+                return False
+            ident.update(user_id=None, name="", email="")
+            c["generation"] += 1
+            self._audit_add(project_id, by, "connection_user_cleared", {})
+            return True
+
     def _identity_user(self, connection_id) -> str | None:
         c = self._conns.get(connection_id)
         ident = c["identity"] if c else None
@@ -367,7 +379,8 @@ class InMemoryStore:
         with self._lock:
             self._need_project(project_id)
             p = self._projects[project_id]
-            old = (p.get("connector_settings") or {}).get("project_id")
+            old = normalize_platform_project_id(
+                (p.get("connector_settings") or {}).get("project_id"))
             changed = old != settings["project_id"]
             if changed:
                 mutex = self._sync_locks.get(project_id)

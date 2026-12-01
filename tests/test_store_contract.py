@@ -930,6 +930,46 @@ def test_create_project_rejects_bad_id(store, bad):
         store.create_project(bad, "X", "acc", "a@nyase.com")
 
 
+def test_create_project_rejects_reserved_global_id(store):
+    with pytest.raises(ValueError, match="reserved"):
+        store.create_project("global", "Global", "acc", "a@nyase.com")
+    assert store.get_project("global") is None
+
+
+def test_clear_connection_user(store, clock):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    assert store.clear_connection_user("ucsf-1", "y@nyase.com") is False  # nothing to clear
+    store.replace_connection("ucsf-1", "at", "rt", 3600, ME, "NYA", email="n@acc.com",
+                             by="x@nyase.com")
+    assert store.clear_connection_user("ucsf-1", "y@nyase.com") is True
+    assert store.get_acc_identity("ucsf-1") is None  # unidentified: never syncable
+    assert store.get_credentials("ucsf-1").access_token == "at"  # tokens kept
+    entry = store.list_audit("ucsf-1")[0]
+    assert (entry["action"], entry["by"]) == ("connection_user_cleared", "y@nyase.com")
+    assert store.clear_connection_user("ucsf-1", "y@nyase.com") is False
+    store.set_connection_user("ucsf-1", OTHER, "Other", "", "y@nyase.com")  # identify again
+    assert store.get_acc_identity("ucsf-1")["user_id"] == OTHER
+
+
+def _set_raw_settings(store, pid, settings):
+    if hasattr(store, "_pool"):
+        from psycopg.types.json import Jsonb
+        with store._pool.connection() as conn:
+            conn.execute("UPDATE projects SET connector_settings = %s WHERE id = %s",
+                         (Jsonb(settings), pid))
+    else:
+        store._projects[pid]["connector_settings"] = settings
+
+
+def test_set_platform_project_legacy_b_prefixed_stored_id_is_same(store, rfi_factory):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    _set_raw_settings(store, "ucsf-1", {"project_id": f"b.{PLAT_A}"})  # legacy shape
+    store.upsert_detail_rows("ucsf-1", [rfi_factory(status="closed")])  # locked
+    p = store.set_platform_project("ucsf-1", HUB, PLAT_A, "Project A", "US", "y@nyase.com")
+    assert p["connector_settings"]["project_id"] == PLAT_A
+    assert store.list_audit("ucsf-1")[0]["detail"]["changed"] is False
+
+
 def test_create_project_bad_connector_and_duplicate(store):
     with pytest.raises(ValueError):
         store.create_project("ucsf-1", "X", "nope", "a@nyase.com")
