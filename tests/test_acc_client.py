@@ -316,6 +316,38 @@ def test_identify_403_raises():
         assert ei.value.status == 403
 
 
+def test_exchange_code_stores_nothing_and_identify_with_raw_token():
+    """F2: the new account is verified with its raw token before anything is stored."""
+    store = connected_store(token="old-at", refresh="old-rt")
+    creds0, ident0 = store.get_credentials(PID), store.get_acc_identity(PID)
+    http = identify_http()
+    http.route("POST", "authentication/v2/token",
+               lambda *_: (200, {"access_token": "new-at", "refresh_token": "new-rt",
+                                 "expires_in": 3600}))
+    client = make_client(http, store=store)
+    tok = client.exchange_code("code")
+    assert (tok["access_token"], tok["refresh_token"], tok["expires_in"]) == (
+        "new-at", "new-rt", 3600)
+    assert store.get_credentials(PID) == creds0 and store.get_acc_identity(PID) == ident0
+    who = client.identify(access_token="new-at")
+    assert who["user_id"] == "acc-u"
+    rfi_calls = [c for c in http.calls if "authentication" not in c["url"]]
+    assert rfi_calls and all(c["headers"]["Authorization"] == "Bearer new-at"
+                             for c in rfi_calls)
+    assert store.get_credentials(PID) == creds0  # still nothing stored
+
+    # a raw-token 401 never refreshes the stored (other account's) credentials
+    http = identify_http(me_status=401)
+    with pytest.raises(AccAuthExpired):
+        make_client(http, store=store).identify(access_token="new-at")
+    assert token_calls(http) == [] and store.get_credentials(PID) == creds0
+
+    no_refresh = FakeHttp().route("POST", "authentication/v2/token",
+                                  lambda *_: (200, {"access_token": "a", "expires_in": 60}))
+    with pytest.raises(AccError):
+        make_client(no_refresh, store=store).exchange_code("code")
+
+
 def test_platform_project_not_set():
     client = AccClient(make_settings(), connected_store(), PID, None, http=FakeHttp(),
                        sleep=Sleeps())

@@ -66,6 +66,7 @@ from backend.lookups import build_lookups
 from backend.pg_store import PostgresStore
 from backend.settings import Settings
 from backend.store import (
+    CONNECTION_CHANGED,
     LEGACY_CONNECTION_ID,
     PLATFORM_PROJECT_LOCKED,
     RUNNING_HEARTBEAT_SECONDS,
@@ -674,23 +675,29 @@ def _html_error(message: str, status: int = 400) -> HTMLResponse:
 
 # ====================================================================== app factory
 
-def connect_and_identify(store, client, project_id: str, code: str, by: str) -> None:
-    """Exchange the code, then identify the platform account. `connect_with_code` blanks the
-    connection's user, so if identifying fails the prior identity (if any) is restored and the
-    error re-raised: a failed reconnect never leaves the project unidentified."""
-    prior = store.get_acc_identity(project_id)
-    client.connect_with_code(code, by=by)
-    try:
-        who = client.identify()
-        store.set_connection_user(project_id, who["user_id"], who["name"], who["email"], by)
-    except Exception:
-        if prior is not None:
-            try:
-                store.set_connection_user(project_id, prior["user_id"], prior["name"],
-                                          prior.get("email") or "", by)
-            except Exception:
-                logger.exception("could not restore the prior ACC identity")
-        raise
+def connect_and_identify(store, client, project_id: str, code: str, by: str, *,
+                         expect_platform: str) -> None:
+    """Exchange the code and prove the new account against `expect_platform` (the platform
+    project `client` was built for) with the new, not yet stored token; then store tokens
+    and identity in one compare-and-set write (the pick and the connection generation must
+    still be what they were before verifying). Any failure stores nothing: the prior
+    connection (tokens, identity, generation) is left exactly as it was."""
+    generation = store.connection_generation(project_id)
+    tok = client.exchange_code(code)
+    who = client.identify(access_token=tok["access_token"])
+    store.replace_connection(project_id, tok["access_token"], tok["refresh_token"],
+                             int(tok["expires_in"]), who["user_id"], who["name"],
+                             email=who.get("email") or "", by=by,
+                             expect_platform=expect_platform, expect_generation=generation)
+
+
+def _connect_failure(e: Exception) -> dict:
+    """Audit detail of a failed connect: a stable reason (never ACC text)."""
+    if isinstance(e, ValueError):
+        return {"reason": CONNECTION_CHANGED}
+    if isinstance(e, AccAuthExpired):
+        return {"reason": "acc_disconnected"}
+    return {"reason": "acc_error", "status": getattr(e, "status", None)}
 
 
 def _wire(app: FastAPI, store, sync_store, client_factory, now) -> None:
@@ -903,6 +910,11 @@ def _still_admin(settings: Settings, upn: str | None) -> bool:
 _PLATFORM_PINNING_TABLES = ("rfis", "sync_state")
 
 
+def _platform_of(project: dict) -> str | None:
+    """The platform project id a runtime (and its client) was built for."""
+    return (project.get("connector_settings") or {}).get("project_id")
+
+
 def _platform_project_locked(store, pid: str) -> bool:
     """Whether the project's platform project can no longer be changed (synced data exists)."""
     counts = store.project_row_counts(pid)
@@ -1065,19 +1077,26 @@ def _add_routes(app: FastAPI) -> None:
             resp = land("denied")
         else:
             rt = st.registry.get(project_id)
-            has_platform = bool((project.get("connector_settings") or {}).get("project_id"))
+            platform = _platform_of(rt.project)
             before = (st.store.get_acc_identity(project_id) or {}).get("user_id")
             try:
-                if has_platform:
-                    connect_and_identify(st.store, rt.client, project_id, code, admin_upn)
+                if platform:
+                    connect_and_identify(st.store, rt.client, project_id, code, admin_upn,
+                                         expect_platform=platform)
                 else:  # identified once its platform project is chosen
                     rt.client.connect_with_code(code, by=admin_upn)
-            except (AccError, AccAuthExpired) as e:
+            except (AccError, AccAuthExpired, ValueError) as e:
+                # nothing was stored: the prior connection is untouched
                 logger.error("ACC connect failed: %s", e)
+                try:
+                    st.store.add_audit(project_id, admin_upn, "connect_failed",
+                                       _connect_failure(e))
+                except Exception:  # noqa: BLE001 - the browser still lands on setup
+                    logger.exception("could not audit the failed connect")
                 resp = land("error")
             else:
                 after = (st.store.get_acc_identity(project_id) or {}).get("user_id")
-                if has_platform and after and after != before:
+                if platform and after and after != before:
                     logger.info("ACC identity changed; starting a full sync")
                     rt.sync.start_soon("full")
                 resp = land("connected")
@@ -1124,10 +1143,18 @@ def _add_routes(app: FastAPI) -> None:
         rt = st.registry.get(ctx.pid)
         if st.store.get_credentials(ctx.pid) is not None:
             # prove the account against the chosen project (not connected: the callback
-            # does); on failure the settings are kept and the account stays unidentified
+            # does); on failure the settings are kept and the account stays unidentified.
+            # Published only if the pick and connection are still what was verified.
+            generation = st.store.connection_generation(ctx.pid)
             who = _platform_call(rt.client.identify)
-            st.store.set_connection_user(ctx.pid, who["user_id"], who["name"],
-                                         who.get("email") or "", ctx.user.upn)
+            try:
+                st.store.set_connection_user(
+                    ctx.pid, who["user_id"], who["name"], who.get("email") or "",
+                    ctx.user.upn, expect_platform=_platform_of(rt.project),
+                    expect_generation=generation)
+            except (ValueError, KeyError):
+                logger.info("platform project %s: changed while verifying", ctx.pid)
+                return _error(CONNECTION_CHANGED)
         return {**_project_json(rt.project),
                 "connection": _connection_json(st.store, ctx.pid, details=True),
                 "platformProjectLocked": _platform_project_locked(st.store, ctx.pid)}

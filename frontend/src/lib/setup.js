@@ -110,6 +110,7 @@ const CODE_MESSAGES = {
   platform_project_locked: LOCKED_NOTE,
   integration_required: INTEGRATION_REMINDER,
   acc_disconnected: "The ACC connection has expired — reconnect, then try again.",
+  connection_changed: "The ACC settings changed while this was being checked — reload the page and try again.",
   db_unavailable: "The database is unavailable right now.",
 };
 

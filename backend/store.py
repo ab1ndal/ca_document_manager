@@ -62,6 +62,8 @@ def check_project_changes(changes: dict) -> None:
 
 
 PLATFORM_PROJECT_LOCKED = "platform_project_locked"
+# compare-and-set refusal: the platform project or connection changed while identifying
+CONNECTION_CHANGED = "connection_changed"
 # app_config keys holding platform-project lookups (cleared when the platform project changes)
 PLATFORM_CONFIG_PREFIXES = ("rfi_types", "locations")
 
@@ -238,10 +240,17 @@ class Store(Protocol):
 
     def replace_connection(self, project_id: str, access_token: str, refresh_token: str,
                            expires_in: int, user_id: str, name: str, *, email: str = "",
-                           by: str = "system") -> int:
+                           by: str = "system", expect_platform: str | None = None,
+                           expect_generation: int | None = None) -> int:
         """Atomically save the project's credentials, set its identity (connected_at = now,
         connected_by = `by`), delete that project's pending oauth states, bump both counters
-        and audit `connected`. Returns the new connection generation."""
+        and audit `connected`. Returns the new connection generation.
+
+        Compare-and-set (each check only when given, values captured before identifying):
+        the project's stored platform project id (normalized) must equal `expect_platform`
+        and the connection generation must equal `expect_generation` (0 = no connection
+        yet); otherwise ValueError("connection_changed") and nothing is written (no audit,
+        pending states kept)."""
         ...
 
     def clear_connection(self, project_id: str, *, by: str = "system") -> int:
@@ -263,10 +272,18 @@ class Store(Protocol):
         connection generation; `connected_at` ISO or None); None without a connected user."""
         ...
 
+    def connection_generation(self, project_id: str) -> int:
+        """The connection generation (`get_acc_identity()["version"]`), also while nobody is
+        identified; 0 when the project never had a connection."""
+        ...
+
     def set_connection_user(self, project_id: str, user_id: str, name: str, email: str,
-                            by: str) -> int:
+                            by: str, *, expect_platform: str | None = None,
+                            expect_generation: int | None = None) -> int:
         """Set the connected platform account of an existing connection (tokens untouched);
-        bumps the generation, audits `connection_user_set`. No identity row -> KeyError."""
+        bumps the generation, audits `connection_user_set`. No identity row -> KeyError.
+        Compare-and-set as `replace_connection` (`expect_platform` / `expect_generation`):
+        a mismatch -> ValueError("connection_changed"), nothing written, no audit."""
         ...
 
     # oauth state

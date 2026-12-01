@@ -26,6 +26,7 @@ from backend.store import (
     STALE_FULL_SECONDS,
     STALE_INCREMENTAL_SECONDS,
     SYNC_KINDS,
+    CONNECTION_CHANGED,
     LEGACY_CONNECTION_ID,
     PLATFORM_CONFIG_PREFIXES,
     PLATFORM_PROJECT_LOCKED,
@@ -138,12 +139,31 @@ class PostgresStore:
                 "SELECT access_token, refresh_token, expires_at, version"
                 " FROM acc_credentials WHERE id = %s", (project_id,)).fetchone())
 
+    @staticmethod
+    def _check_platform(conn, project_id, expect_platform) -> None:
+        """Compare-and-set: the stored platform project (row locked until commit, so a
+        concurrent set_platform_project waits) must still be `expect_platform`."""
+        row = conn.execute("SELECT connector_settings FROM projects WHERE id = %s FOR UPDATE",
+                           (project_id,)).fetchone()
+        stored = normalize_platform_project_id((row[0] or {}).get("project_id")) if row else None
+        if stored is None or stored != normalize_platform_project_id(expect_platform):
+            raise ValueError(CONNECTION_CHANGED)
+
+    def connection_generation(self, project_id) -> int:
+        with self._tx() as conn:
+            row = conn.execute("SELECT version FROM acc_identity WHERE id = %s",
+                               (project_id,)).fetchone()
+        return int(row[0]) if row else 0
+
     def replace_connection(self, project_id, access_token, refresh_token, expires_in, user_id,
-                           name, *, email="", by="system") -> int:
+                           name, *, email="", by="system", expect_platform=None,
+                           expect_generation=None) -> int:
         now = self.now()
         with self._tx() as conn:
-            # lock order everywhere: acc_credentials, then acc_identity
+            # lock order everywhere: acc_credentials, then projects, then acc_identity
             conn.execute("SELECT 1 FROM acc_credentials WHERE id = %s FOR UPDATE", (project_id,))
+            if expect_platform is not None:
+                self._check_platform(conn, project_id, expect_platform)
             generation, cred_version = conn.execute(
                 "INSERT INTO acc_identity (id, user_id, name, email, connected, version,"
                 "                          credentials_version, connected_at, connected_by)"
@@ -156,6 +176,10 @@ class PostgresStore:
                 "   last_error = NULL"
                 " RETURNING version, credentials_version",
                 (project_id, user_id, name, email or "", now, by)).fetchone()
+            # the upsert locked the identity row: version - 1 is the generation it replaced
+            # (a first insert returns 1, i.e. replaced 0); raising rolls everything back
+            if expect_generation is not None and int(generation) != int(expect_generation) + 1:
+                raise ValueError(CONNECTION_CHANGED)
             conn.execute(
                 "INSERT INTO acc_credentials (id, access_token, refresh_token, expires_at, version)"
                 " VALUES (%s, %s, %s, %s, %s)"
@@ -243,14 +267,20 @@ class PostgresStore:
                 "connected_at": at.astimezone(UTC).isoformat() if at else None,
                 "connected_by": by}
 
-    def set_connection_user(self, project_id, user_id, name, email, by) -> int:
+    def set_connection_user(self, project_id, user_id, name, email, by, *,
+                            expect_platform=None, expect_generation=None) -> int:
         with self._tx() as conn:
+            # lock order everywhere: projects, then acc_identity
+            if expect_platform is not None:
+                self._check_platform(conn, project_id, expect_platform)
             row = conn.execute(
                 "UPDATE acc_identity SET user_id = %s, name = %s, email = %s,"
                 "  version = version + 1 WHERE id = %s RETURNING version",
                 (user_id, name, email or "", project_id)).fetchone()
             if row is None:
                 raise KeyError(project_id)
+            if expect_generation is not None and int(row[0]) != int(expect_generation) + 1:
+                raise ValueError(CONNECTION_CHANGED)  # rolls the update back
             self._audit(conn, project_id, by, "connection_user_set",
                         {"name": name, "email": email or ""})
             return int(row[0])

@@ -335,7 +335,9 @@ class AccClient:
     def authorize_url(self, state: str) -> str:
         return authorize_url(self.settings, state)
 
-    def connect_with_code(self, code: str, *, by: str = "system") -> None:
+    def exchange_code(self, code: str) -> dict:
+        """Exchange an authorization code for tokens (`access_token`, `refresh_token`,
+        `expires_in`). Stores nothing: the caller verifies the account first."""
         resp = self._token_post({
             "grant_type": "authorization_code",
             "client_id": self.settings.aps_client_id,
@@ -348,21 +350,40 @@ class AccClient:
         tok = self._token_body(resp)
         if not tok.get("refresh_token"):
             raise AccError(502, "token response missing refresh_token")
-        self.store.replace_connection(self.project_id, tok["access_token"],
-                                      tok["refresh_token"], int(tok["expires_in"]), None,
-                                      "", by=by)
+        return {"access_token": tok["access_token"], "refresh_token": tok["refresh_token"],
+                "expires_in": int(tok["expires_in"])}
 
-    def identify(self) -> dict:
-        """The platform account behind the connection, proven against `platform_project_id`
-        (`users/me` plus a 1-row RFI search). ACC 403 -> AccError(403)."""
-        me = self.request("GET", self._rfi_path("users/me"))
+    def connect_with_code(self, code: str, *, by: str = "system") -> None:
+        """Exchange the code and store the tokens with no identified platform user (a
+        project without a platform project: identified once one is chosen)."""
+        tok = self.exchange_code(code)
+        self.store.replace_connection(self.project_id, tok["access_token"],
+                                      tok["refresh_token"], tok["expires_in"], None, "", by=by)
+
+    def _request_with_token(self, method: str, path: str, token: str, *, json=None) -> dict:
+        """One call with a raw (not stored) access token: no refresh; 401 -> AccAuthExpired."""
+        resp = self._send(method, self._url(path), headers=self._auth_headers(token), json=json)
+        if resp.status_code == 401:
+            raise AccAuthExpired()
+        return self._checked(resp)
+
+    def identify(self, access_token: str | None = None) -> dict:
+        """The platform account behind the connection - or behind `access_token`, a token not
+        stored yet - proven against `platform_project_id` (`users/me` plus a 1-row RFI
+        search). ACC 403 -> AccError(403)."""
+        if access_token is None:
+            call = self.request
+        else:
+            def call(method, path, *, json=None):
+                return self._request_with_token(method, path, access_token, json=json)
+        me = call("GET", self._rfi_path("users/me"))
         user = me.get("user") or {}
         user_id = user.get("id")
         if not user_id:
             raise AccError(502, "users/me returned no user id")
         email = user.get("email") or ""
-        self.request("POST", self._rfi_path("search:rfis"),
-                     json={"limit": 1, "offset": 0, "filter": {"includeHidden": True}})
+        call("POST", self._rfi_path("search:rfis"),
+             json={"limit": 1, "offset": 0, "filter": {"includeHidden": True}})
         return {"user_id": user_id, "name": user.get("name") or email, "email": email}
 
     # ------------------------------------------------------------ hubs / projects

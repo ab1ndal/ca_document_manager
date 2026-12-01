@@ -84,6 +84,87 @@ def test_replace_connection_without_user_then_identified(store, clock):
     assert (ident["user_id"], ident["name"], ident["connected"]) == (ME, "NYA", True)
 
 
+def test_connection_generation_without_identified_user(store, clock):
+    """The generation is readable before anyone is identified (0 without any connection)."""
+    assert store.connection_generation(P) == 0
+    g1 = store.replace_connection(P, "at", "rt", 3600, None, "", by="admin@nya.com")
+    assert store.get_acc_identity(P) is None
+    assert store.connection_generation(P) == g1
+    g2 = store.set_connection_user(P, ME, "NYA", "", "admin@nya.com")
+    assert store.connection_generation(P) == g2 == store.get_acc_identity(P)["version"]
+
+
+def _picked(store, pid=P, platform="plat-a"):
+    store.create_project(pid, "Picked", "acc", "admin@nya.com")
+    store.set_platform_project(pid, "b.hub", platform, "Plat", "US", "admin@nya.com")
+    return pid
+
+
+def test_set_connection_user_compare_and_set(store, clock):
+    """F1: an identity proven before the pick/connection changed is never published."""
+    pid = _picked(store, "cas-1")
+    store.replace_connection(pid, "at", "rt", 3600, None, "", by="admin@nya.com")
+    gen = store.connection_generation(pid)
+    audit0 = store.list_audit(pid)
+    # the pick changed while identifying -> rejected, nothing written, no audit
+    store.set_platform_project(pid, "b.hub", "plat-b", "Plat B", "US", "admin@nya.com")
+    audit1 = store.list_audit(pid)
+    assert len(audit1) == len(audit0) + 1
+    with pytest.raises(ValueError, match="connection_changed"):
+        store.set_connection_user(pid, ME, "NYA", "", "admin@nya.com",
+                                  expect_platform="plat-a", expect_generation=gen)
+    assert store.get_acc_identity(pid) is None
+    assert store.list_audit(pid) == audit1
+    # the generation moved (another connect/identify) -> rejected
+    gen = store.connection_generation(pid)
+    store.replace_connection(pid, "at2", "rt2", 3600, None, "", by="admin@nya.com")
+    with pytest.raises(ValueError, match="connection_changed"):
+        store.set_connection_user(pid, ME, "NYA", "", "admin@nya.com",
+                                  expect_platform="plat-b", expect_generation=gen)
+    assert store.get_acc_identity(pid) is None
+    # unchanged (the "b." prefix is normalized) -> published
+    gen = store.connection_generation(pid)
+    g = store.set_connection_user(pid, ME, "NYA", "n@acc.com", "admin@nya.com",
+                                  expect_platform="b.plat-b", expect_generation=gen)
+    assert g > gen and store.get_acc_identity(pid)["user_id"] == ME
+    assert store.list_audit(pid)[0]["action"] == "connection_user_set"
+
+
+def test_replace_connection_compare_and_set(store, clock):
+    """F1/F2: a verified (re)connect is stored only when nothing changed while verifying."""
+    pid = _picked(store, "cas-2")
+    store.replace_connection(pid, "at", "rt", 3600, None, "", by="admin@nya.com")
+    store.set_connection_user(pid, ME, "NYA", "", "admin@nya.com")
+    gen = store.connection_generation(pid)
+    creds, ident = store.get_credentials(pid), store.get_acc_identity(pid)
+    state, nonce = store.create_oauth_state(pid, "oid", "admin@nya.com")
+    audit0 = store.list_audit(pid)
+    for kw in ({"expect_platform": "plat-x", "expect_generation": gen},
+               {"expect_platform": "plat-a", "expect_generation": gen - 1}):
+        with pytest.raises(ValueError, match="connection_changed"):
+            store.replace_connection(pid, "at-b", "rt-b", 3600, OTHER, "Other",
+                                     by="admin@nya.com", **kw)
+        assert store.get_credentials(pid) == creds
+        assert store.get_acc_identity(pid) == ident
+        assert store.connection_generation(pid) == gen
+        assert store.list_audit(pid) == audit0
+    assert store.consume_oauth_state(state, nonce) is not None  # pending states kept
+    g = store.replace_connection(pid, "at-b", "rt-b", 3600, OTHER, "Other",
+                                 by="admin@nya.com", expect_platform="b.plat-a",
+                                 expect_generation=gen)
+    assert g > gen and store.get_acc_identity(pid)["user_id"] == OTHER
+    assert store.get_credentials(pid).access_token == "at-b"
+    # a first connect (no connection row yet) expects generation 0
+    pid2 = _picked(store, "cas-3")
+    with pytest.raises(ValueError, match="connection_changed"):
+        store.replace_connection(pid2, "at", "rt", 3600, ME, "NYA",
+                                 expect_platform="plat-a", expect_generation=1)
+    assert store.get_credentials(pid2) is None and store.connection_generation(pid2) == 0
+    store.replace_connection(pid2, "at", "rt", 3600, ME, "NYA",
+                             expect_platform="plat-a", expect_generation=0)
+    assert store.get_acc_identity(pid2)["user_id"] == ME
+
+
 def test_refresh_locked_newer_version_no_call(store, clock):
     store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
     v = store.get_credentials(P).version

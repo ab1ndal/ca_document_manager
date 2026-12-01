@@ -93,11 +93,17 @@ class FakeClient(FakeAcc):
     def authorize_url(self, state: str) -> str:
         return f"https://developer.api.autodesk.com/authentication/v2/authorize?state={state}"
 
-    def connect_with_code(self, code: str, *, by: str = "system") -> None:
+    def exchange_code(self, code: str) -> dict:
         self.connect_codes.append(code)
-        self.store.replace_connection(self.project_id, "at-new", "rt-new", 3600, None, "", by=by)
+        return {"access_token": "at-new", "refresh_token": "rt-new", "expires_in": 3600}
 
-    def identify(self) -> dict:
+    def connect_with_code(self, code: str, *, by: str = "system") -> None:
+        tok = self.exchange_code(code)
+        self.store.replace_connection(self.project_id, tok["access_token"],
+                                      tok["refresh_token"], tok["expires_in"], None, "", by=by)
+
+    def identify(self, access_token: str | None = None) -> dict:
+        self.identify_tokens = getattr(self, "identify_tokens", []) + [access_token]
         uid, name = self.next_user
         return {"user_id": uid, "name": name, "email": ""}
 
@@ -569,7 +575,8 @@ def test_callback_audit_by_is_state_upn(env):
     r = _callback_for(env, P, upn="boss@nya.com")
     assert r.status_code == 302 and r.headers["location"] == landing("connected")
     log = [(a["action"], a["by"]) for a in env.store.list_audit(P)[:2]]
-    assert log == [("connection_user_set", "boss@nya.com"), ("connected", "boss@nya.com")]
+    # tokens + verified identity stored in one write: one `connected` entry
+    assert log[0] == ("connected", "boss@nya.com") and log[1][0] != "connected"
     assert env.store.get_acc_identity(P)["connected_by"] == "boss@nya.com"
 
 
@@ -593,7 +600,7 @@ def test_callback_error_param_redirects(env):
 
     # a connect failure is a redirect too (the browser is mid-navigation), nothing stored
     state, nonce = env.store.create_oauth_state(P, "oid-admin", "admin@nya.com")
-    env.acc.connect_with_code = lambda code, **kw: (_ for _ in ()).throw(AccError(400, "bad"))
+    env.acc.exchange_code = lambda code: (_ for _ in ()).throw(AccError(400, "bad"))
     r = env.http.get(f"/callback?code=x&state={state}",
                      headers={"Cookie": f"acc_oauth_nonce={nonce}"}, follow_redirects=False)
     assert r.status_code == 302 and r.headers["location"] == landing("error")
@@ -619,7 +626,7 @@ def test_callback_identity_change_triggers_full_sync(env, clock):
 
 
 def _failing_identify(env):
-    def boom():
+    def boom(access_token=None):
         raise AccError(403, "forbidden")
     env.acc.identify = boom
 
@@ -631,14 +638,36 @@ def _callback(env):
 
 
 def test_callback_identify_failure_keeps_prior_identity(env):
-    before = env.store.get_acc_identity(P)
+    """F2: a reconnect whose account cannot be verified leaves the prior connection exactly as
+    it was - tokens, identity (incl. email) and generation - and audits a failed connect."""
+    env.store.set_connection_user(P, fx.NYA_USER_ID, "NYA", "nya@acc.com", "admin@nya.com")
+    before, creds = env.store.get_acc_identity(P), env.store.get_credentials(P)
+    gen, audit = env.store.connection_generation(P), env.store.list_audit(P)
     assert before["user_id"] == fx.NYA_USER_ID
     _failing_identify(env)
     r = _callback(env)
     assert r.status_code == 302 and r.headers["location"] == landing("error")
-    after = env.store.get_acc_identity(P)
-    assert (after["user_id"], after["name"]) == (before["user_id"], before["name"])
+    assert env.store.get_acc_identity(P) == before  # user, name, email, version, connected_*
+    assert env.store.get_credentials(P) == creds  # the new account's tokens never stored
+    assert env.store.connection_generation(P) == gen
+    new = env.store.list_audit(P)[:-len(audit)]
+    assert [(a["action"], a["by"], a["detail"]) for a in new] == [
+        ("connect_failed", "admin@nya.com", {"reason": "acc_error", "status": 403})]
     assert env.coord.last_job is None  # no full sync
+
+
+def test_callback_verifies_new_token_before_storing(env):
+    """F2: the new account is identified with its own (not yet stored) token; tokens and
+    identity are then stored together in one write."""
+    env.acc.next_user = ("NEWUSER0001", "Someone Else")
+    gen = env.store.connection_generation(P)
+    r = _callback(env)
+    assert r.status_code == 302 and r.headers["location"] == landing("connected")
+    assert env.acc.identify_tokens == ["at-new"]
+    assert env.store.get_credentials(P).access_token == "at-new"
+    ident = env.store.get_acc_identity(P)
+    assert ident["user_id"] == "NEWUSER0001" and ident["version"] == gen + 1
+    assert [a["action"] for a in env.store.list_audit(P)[:1]] == ["connected"]
 
 
 def test_callback_identify_failure_without_prior_identity(clock):
@@ -830,6 +859,51 @@ def test_platform_repick_identify_failure_clears_identity(env, err, status, code
     assert env.http.put(url, headers=ADMIN_AUTH,
                         json={**PLATFORM, "projectId": "plat-c"}).status_code == 200
     assert env.store.get_acc_identity(pid)["user_id"] == fx.NYA_USER_ID
+
+
+def test_platform_identify_overlapping_repick_publishes_nothing(env):
+    """F1: request A (plat-b) pauses in identify(); request B saves plat-c and fails to
+    verify. A's late identity must not be published against plat-c (it would make the
+    unverified pick syncable, and the first failed sync would lock it in)."""
+    pid = _fresh(env)
+    url = f"/api/projects/{pid}/platform-project"
+    client = env.app.state.registry.get(pid).client
+    calls = []
+
+    def identify():
+        calls.append(len(calls))
+        if len(calls) == 1:  # A, paused: B runs to completion meanwhile
+            rb = env.http.put(url, headers=ADMIN_AUTH, json={**PLATFORM, "projectId": "plat-c"})
+            assert rb.status_code == 409 and rb.json()["error"] == "integration_required"
+            return {"user_id": fx.NYA_USER_ID, "name": "NYA", "email": ""}
+        raise AccError(403, "not provisioned")  # B
+    client.identify = identify
+    ra = env.http.put(url, headers=ADMIN_AUTH, json=PLATFORM)
+    assert ra.status_code == 409 and ra.json() == {"error": "connection_changed"}
+    assert env.store.get_project(pid)["connector_settings"]["project_id"] == "plat-c"
+    assert env.store.get_acc_identity(pid) is None
+    assert pid not in [rt.project["id"] for rt in env.app.state.registry.syncable()]
+    assert all(a["action"] != "connection_user_set" for a in env.store.list_audit(pid))
+
+
+def test_callback_identify_overlapping_repick_publishes_nothing(clock):
+    """F1 via the OAuth callback: the pick changes while the callback verifies the account."""
+    env = make(clock)
+    pid = _fresh(env, connect=False)
+    url = f"/api/projects/{pid}/platform-project"
+    assert env.http.put(url, headers=ADMIN_AUTH, json=PLATFORM).status_code == 200
+    client = env.app.state.registry.get(pid).client
+
+    def identify(access_token=None):
+        env.store.set_platform_project(pid, "b.hub-1", "plat-c", "Project C", "US",
+                                       "admin@nya.com")
+        return {"user_id": fx.NYA_USER_ID, "name": "NYA", "email": ""}
+    client.identify = identify
+    r = _callback_for(env, pid)
+    assert r.status_code == 302 and r.headers["location"] == landing("error", pid)
+    assert env.store.get_acc_identity(pid) is None
+    assert env.store.get_credentials(pid) is None  # nothing stored
+    assert env.store.list_audit(pid)[0]["action"] == "connect_failed"
 
 
 def test_platform_repick_while_disconnected_clears_identity(env):

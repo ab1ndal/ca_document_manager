@@ -155,6 +155,9 @@ describe("describeSetupError", () => {
     expect(exists).not.toMatch(/project_exists/);
     expect(describeSetupError(new ConflictError(null, { error: "platform_project_locked" }))).toMatch(/Locked/);
     expect(describeSetupError(new ConflictError(null, { error: "integration_required" }))).toMatch(/Custom Integrations/);
+    const changed = describeSetupError(new ConflictError(null, { error: "connection_changed" }));
+    expect(changed).toMatch(/changed while/i);
+    expect(changed).not.toMatch(/connection_changed/);
   });
 
   it("covers access, network, timeout and unknown errors with neutral text", () => {

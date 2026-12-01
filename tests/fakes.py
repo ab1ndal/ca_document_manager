@@ -26,6 +26,7 @@ from backend.store import (
     STALE_FULL_SECONDS,
     STALE_INCREMENTAL_SECONDS,
     SYNC_KINDS,
+    CONNECTION_CHANGED,
     LEGACY_CONNECTION_ID,
     PLATFORM_PROJECT_LOCKED,
     PROJECT_DATA_TABLES,
@@ -145,9 +146,29 @@ class InMemoryStore:
             c = self._conns.get(project_id)
             return c["creds"] if c else None
 
-    def replace_connection(self, project_id, access_token, refresh_token, expires_in, user_id,
-                           name, *, email="", by="system") -> int:
+    def _check_expected(self, project_id, expect_platform, expect_generation):
+        """Caller holds _lock. The compare-and-set of replace_connection/set_connection_user."""
+        if expect_platform is not None:
+            p = self._projects.get(project_id)
+            stored = normalize_platform_project_id(
+                ((p or {}).get("connector_settings") or {}).get("project_id"))
+            if p is None or stored != normalize_platform_project_id(expect_platform):
+                raise ValueError(CONNECTION_CHANGED)
+        if expect_generation is not None:
+            c = self._conns.get(project_id)
+            if (c["generation"] if c else 0) != int(expect_generation):
+                raise ValueError(CONNECTION_CHANGED)
+
+    def connection_generation(self, project_id) -> int:
         with self._lock:
+            c = self._conns.get(project_id)
+            return c["generation"] if c else 0
+
+    def replace_connection(self, project_id, access_token, refresh_token, expires_in, user_id,
+                           name, *, email="", by="system", expect_platform=None,
+                           expect_generation=None) -> int:
+        with self._lock:
+            self._check_expected(project_id, expect_platform, expect_generation)
             c = self._conn(project_id)
             c["generation"] += 1
             c["cred_version"] += 1
@@ -205,11 +226,13 @@ class InMemoryStore:
                     "connected_at": at.isoformat() if at else None,
                     "connected_by": ident["connected_by"]}
 
-    def set_connection_user(self, project_id, user_id, name, email, by) -> int:
+    def set_connection_user(self, project_id, user_id, name, email, by, *,
+                            expect_platform=None, expect_generation=None) -> int:
         with self._lock:
             c = self._conns.get(project_id)
             if c is None or c["identity"] is None:
                 raise KeyError(project_id)
+            self._check_expected(project_id, expect_platform, expect_generation)
             c["identity"].update(user_id=user_id, name=name, email=email or "")
             c["generation"] += 1
             self._audit_add(project_id, by, "connection_user_set",
