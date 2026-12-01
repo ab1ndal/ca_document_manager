@@ -210,19 +210,27 @@ def test_saved_inc_term_does_not_hide_typos(svc):
     assert ids(res["items"]) == [ID_05891] and ids(res["review"]) == [ID_00928]
 
 
-def test_custom_search_or_quotes(svc):
-    res = svc.get_view("Custom Search", ALICE, q='"North Penthouse" OR "Box Column"')
-    assert res["increment"] is None
-    assert ids(res["items"]) == [ID_05891, ID_00928]
-    assert res["review"] == [] and res["rejected"] == []
-    for r in res["items"]:
-        assert r["matchedBy"] == "text"
-        assert r["decision"] is None and r["decisionStale"] is False
+def test_search_or_quotes(svc):
+    res = svc.get_view("INC 3", ALICE, q='"North Penthouse" OR "Box Column"')
+    assert res["increment"] == 3
+    assert ids(res["items"]) == [ID_05891] and ids(res["review"]) == [ID_00928]
     assert res["items"][0]["signature"] == sig_of(fx.RFI_05891)
-    # no query → every candidate
-    assert len(svc.get_view("Custom Search", ALICE)["items"]) == 4
     # an OR inside quotes is one literal term
-    assert svc.get_view("Custom Search", ALICE, q='"Penthouse OR Box"')["items"] == []
+    res = svc.get_view("INC 3", ALICE, q='"Penthouse OR Box"')
+    assert res["items"] == [] and res["review"] == [] and res["rejected"] == []
+
+
+def test_custom_search_view_retired(svc):
+    """Only INC 1-6 exist: the old "Custom Search" view is NotFound everywhere."""
+    for name in ("Custom Search", "custom search", " Custom Search "):
+        with pytest.raises(NotFound):
+            svc.get_view(name, ALICE)
+        with pytest.raises(NotFound):
+            svc.get_view(name, ALICE, q="Penthouse")
+        with pytest.raises(NotFound):
+            svc.decide(name, ID_05887, "accepted", None, "x", ALICE)
+        with pytest.raises(NotFound):
+            svc.mark_seen(name, ALICE, "2026-11-25T12:00:00+00:00")
 
 
 # ====================================================================== newState / visits
@@ -308,7 +316,7 @@ def test_no_acc_calls(clock, monkeypatch):
     r = res["items"][0]
     svc.decide("INC 3", r["id"], "rejected", None, r["signature"], ALICE)
     svc.mark_seen("INC 3", ALICE, res["generatedAt"])
-    svc.get_view("Custom Search", ALICE, q="Penthouse")
+    svc.get_view("INC 3", ALICE, q="Penthouse")
 
     # disconnected ACC and no type snapshot degrade to warnings, rows still served
     store.clear_connection(P)
@@ -371,7 +379,7 @@ def test_contract_keys_always_present(svc, store):
     r = row_of(svc.get_view("INC 3", ALICE), ID_00928)[1]
     svc.decide("INC 3", ID_00928, "rejected", None, r["signature"], ALICE)
     for view, fields in [("INC 3", None), ("INC 3", ["dueDate"]), ("INC 3", "title,nope"),
-                         ("Custom Search", []), ("INC 2", None)]:
+                         ("INC 3", []), ("INC 2", None)]:
         res = svc.get_view(view, ALICE, fields=fields)
         assert {"view", "increment", "generatedAt", "items", "review", "rejected",
                 "warnings", "sync", "counts", "flagDefs"} <= set(res)
@@ -455,8 +463,8 @@ def test_flags_inactive_until_labels_learned(memory_store):
     assert {d["key"]: d["active"] for d in res["flagDefs"]}["impacting_field"] is True
     (row,) = res["items"]
     assert row["flags"] == ["impacting_field"]
-    custom = svc.get_view("Custom Search", ALICE, q="flagged")
-    assert custom["items"][0]["flags"] == ["impacting_field"]
+    searched = svc.get_view("INC 3", ALICE, q="flagged")
+    assert searched["items"][0]["flags"] == ["impacting_field"]
     # learned option labels are used when flattening
     row = svc.get_view("INC 3", ALICE, fields=[IMPACT])["items"][0]
     assert row[IMPACT] == "Rebar"

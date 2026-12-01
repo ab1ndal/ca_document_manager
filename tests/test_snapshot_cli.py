@@ -22,7 +22,7 @@ def make_service(memory_store, rfis=None):
 
 def test_snapshot_excludes_volatile_fields(memory_store):
     snap = snapshot_cli.snapshot(make_service(memory_store), USER)
-    assert list(snap) == ["INC 1", "INC 2", "INC 3", "INC 4", "INC 5", "INC 6", "Custom Search"]
+    assert list(snap) == ["INC 1", "INC 2", "INC 3", "INC 4", "INC 5", "INC 6"]
     inc3 = snap["INC 3"]
     assert set(inc3) == {"items", "review", "rejected", "flags", "counts"}
     assert inc3["items"] == sorted([fx.RFI_05891["id"], fx.RFI_05887["id"]])
@@ -37,10 +37,13 @@ def test_snapshot_excludes_volatile_fields(memory_store):
 
 def test_snapshot_uses_saved_search_term(memory_store):
     svc = make_service(memory_store)
-    memory_store.set_config(P, "increments", {"Custom Search": {"searchTerm": "zzz-no-match"}})
+    # a stale "Custom Search" entry (the retired view) is ignored, not an error
+    memory_store.set_config(P, "increments", {"INC 3": {"searchTerm": "zzz-no-match"},
+                                              "Custom Search": {"searchTerm": ""}})
     snap = snapshot_cli.snapshot(svc, USER)
-    assert snap["Custom Search"]["items"] == []
-    assert snap["Custom Search"]["review"] == []
+    assert snap["INC 3"]["items"] == []
+    assert snap["INC 3"]["review"] == []
+    assert "Custom Search" not in snap
 
 
 def write(tmp_path, name, data):

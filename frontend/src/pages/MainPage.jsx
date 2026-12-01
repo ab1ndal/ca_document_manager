@@ -23,8 +23,8 @@ import { can, isProjectGoneError } from "@/lib/projects";
 import { useView } from "@/hooks/useView";
 import { findPlacement } from "@/lib/rfiDetail";
 import { REVIEW_HEADING_ID } from "@/lib/focus";
+import { DEFAULT_INCREMENT, toIncrement } from "@/lib/increments";
 
-const DEFAULT_INCREMENT = "Custom Search";
 const CONFIG_TIMEOUT_MS = 8000;
 const TOAST_MS = 6000;
 const ERROR_TOAST_MS = 12000; // errors stay long enough to read and act on
@@ -63,7 +63,7 @@ function describeLoadError(err, view) {
   if (err instanceof TimeoutError) return `${view} is taking too long to load.`;
   if (err instanceof AuthError) return "Your sign-in has expired — please sign in again.";
   if (err instanceof ForbiddenError) return "You don't have access to this project — ask an Admin or your PM.";
-  // Views are only INC 1-6 / Custom Search, which the server always knows: a 404 means the
+  // Views are only INC 1-6, which the server always knows: a 404 means the
   // project itself is gone (archived, removed, or no longer visible to this user).
   if (err instanceof NotFoundError) return "This project is no longer available.";
   if (err.status === 0) return "Can't reach the server.";
@@ -235,7 +235,8 @@ export default function MainPage({
 
   // Load `inc` with its saved search term and columns.
   const openIncrement = useCallback(
-    (inc, configs) => {
+    (name, configs) => {
+      const inc = toIncrement(name); // never ask the server for a retired or unknown view
       const cfg = configFor(configs, inc);
       const q = cfg.searchTerm || "";
       setFilters({ increment: inc, searchText: q });

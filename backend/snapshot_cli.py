@@ -17,7 +17,7 @@ from pathlib import Path
 
 from backend.auth import User
 
-VIEWS = tuple(f"INC {n}" for n in range(1, 7)) + ("Custom Search",)
+VIEWS = tuple(f"INC {n}" for n in range(1, 7))
 BUCKETS = ("items", "review", "rejected")
 STABLE_COUNTS = ("items", "review", "rejected")
 SNAPSHOT_USER = User("snapshot", "snapshot@localhost", "Snapshot", True)

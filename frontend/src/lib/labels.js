@@ -34,13 +34,12 @@ export function statusLabel(value) {
   return STATUS[String(value).toLowerCase()] ?? humanize(value);
 }
 
-// Classifier evidence sources (backend/classify.py SOURCES) and the custom-search marker.
+// Classifier evidence sources (backend/classify.py SOURCES).
 const SOURCES = {
   type: "RFI type",
   dropdown: "Increment field",
   title: "Title",
   question: "Question",
-  text: "Search text",
 };
 
 const sourceLabel = (s) => SOURCES[s] ?? humanize(s);

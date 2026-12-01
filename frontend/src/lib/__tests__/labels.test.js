@@ -35,7 +35,6 @@ describe("matchedByLabel", () => {
   it("maps classifier sources", () => {
     expect(matchedByLabel("type")).toBe("RFI type");
     expect(matchedByLabel("dropdown, title")).toBe("Increment field, Title");
-    expect(matchedByLabel("text")).toBe("Search text");
   });
   it("shows typo-only matches as near matches", () =>
     expect(matchedByLabel("title~INC3x")).toBe("Title (near match: INC3x)"));
