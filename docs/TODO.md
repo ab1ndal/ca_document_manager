@@ -83,17 +83,15 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
 ## Goal 2 — Admins set up new projects (next project due a few weeks after 2026-11-30)
 - [x] Create project, connect ACC, pick ACC project, add people
 - [x] Designs written: field catalog, condition builder (filters), highlight rules
-- [~] Piece 2 — field catalog per project: plan `docs/superpowers/plans/2026-12-01-field-catalog.md`;
-      Task 0 baseline `backups/snapshot-field-catalog-baseline.json`; Tasks 1–7, 9, 11, 13, 14
-      merged (frontend falls back to today's `/rfis/attributes` until the `/fields` routes
-      deploy); deployed (2fc926c,
-      frontend still on today's field list). Task 8 merged locally: live UCSF snapshot with
-      pre- vs post-Task-8 code `identical` (views + cell values); suite 960 passed; pushed. Task 12 (prove) building. Task 10 (API routes, `fc/task10`) is built
-      but HELD unmerged: `GET /fields` reads the catalog source and the frontend switches to it
-      on 200, so it may only deploy after Task 12 + the UCSF seed/prove (Task 15), else UCSF's
-      custom columns would show unnamed/hidden. Order: 8 → 12 → 15 seed + prove → merge 10 →
-      16 switch default → 17 later. UCSF learned labels checked: all 75 valid for the catalog. Decided: Increment options stay field-list-only until Piece 3;
-      `python-multipart` OK
+- [~] Piece 2 — field catalog per project: plan `docs/superpowers/plans/2026-12-01-field-catalog.md`.
+      Tasks 1–14 built and merged; 1–9, 11, 13, 14 deployed. Task 15 done on live UCSF
+      (2026-12-01): DB backup `backups/cadocmgr-pre-catalog-seed-20261201.dump`; seed named 20
+      fields + 90 options (export `backups/catalog-seed-<ucsf>.json`); `prove --axis catalog`
+      = identical (views, values, fields). Only difference: detail-panel custom-field order
+      (legacy = field-list order, catalog = by name). Task 10 (fields API) merged, suite
+      running, then push. Next: **(you)** decide detail-panel order, then Task 16 (switch default
+      `FIELD_CATALOG_SOURCE` → catalog), Task 17 later (delete fieldList.json + legacy path).
+      Decided: Increment options stay field-list-only until Piece 3; `python-multipart` added.
 - [ ] Piece 3 — condition builder: editable scope, base filters, saved views; UCSF proven
       identical (1 clean snapshot + 3 days side by side)  ← critical path for a 2nd project
 - [ ] Piece 4 — highlight rules (replaces flags.json)
