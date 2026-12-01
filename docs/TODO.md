@@ -88,8 +88,7 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
       merged (frontend falls back to today's `/rfis/attributes` until the `/fields` routes
       deploy); deployed (2fc926c,
       frontend still on today's field list). Task 8 merged locally: live UCSF snapshot with
-      pre- vs post-Task-8 code `identical` (views + cell values); Postgres suite running, then
-      push. Task 12 (prove) building. Task 10 (API routes, `fc/task10`) is built
+      pre- vs post-Task-8 code `identical` (views + cell values); suite 960 passed; pushed. Task 12 (prove) building. Task 10 (API routes, `fc/task10`) is built
       but HELD unmerged: `GET /fields` reads the catalog source and the frontend switches to it
       on 200, so it may only deploy after Task 12 + the UCSF seed/prove (Task 15), else UCSF's
       custom columns would show unnamed/hidden. Order: 8 → 12 → 15 seed + prove → merge 10 →
