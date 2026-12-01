@@ -12,6 +12,7 @@ import threading
 import time
 import zipfile
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
@@ -27,6 +28,7 @@ from backend.auth import User
 from backend.errors import AccAuthExpired, AccError, AuthRequired, ServiceUnavailable
 from backend.projects import ProjectRuntime
 from backend.settings import Settings
+from backend.store import DiscoveredField
 from backend.sync import NO_PICK_CHECK, run_sync
 from tests import fixtures as fx
 from tests.fakes import FakeAcc, InMemoryStore
@@ -218,6 +220,10 @@ PROTECTED = [
     ("DELETE", f"{BASE}/members/user%40nya.com", None),
     ("PATCH", f"{BASE}/members/user%40nya.com", {"initials": "UU"}),
     ("GET", f"{BASE}/audit", None),
+    ("GET", f"{BASE}/fields", None),
+    ("PATCH", f"{BASE}/fields/status", {"hidden": True, "version": 0}),
+    ("PATCH", f"{BASE}/fields/status/options/open", {"hidden": True, "version": 0}),
+    ("POST", f"{BASE}/fields/import", None),
 ]
 PUBLIC = {"/api/acc/connect/start", "/callback", "/api/health"}
 
@@ -226,7 +232,9 @@ def _template(path: str) -> str:
     return (path.replace(BASE, "/api/projects/{pid}").replace("INC%203", "{view}")
             .replace("hubs/b.hub-1/", "hubs/{hub_id}/")
             .replace("members/user%40nya.com", "members/{email}")
-            .replace(f"rfis/{fx.RFI_05887['id']}", "rfis/{rfi_id}"))
+            .replace(f"rfis/{fx.RFI_05887['id']}", "rfis/{rfi_id}")
+            .replace("fields/status/options/open", "fields/{key}/options/{option_id}")
+            .replace("fields/status", "fields/{key}"))
 
 
 def test_requires_bearer_except_oauth_routes(env):
@@ -2261,3 +2269,259 @@ def test_syncable_needs_platform_project_and_connection(env):
     other = _second_project(env.store, "other-1")
     env.store.replace_connection(other, "at", "rt", 3600, "U9", "Someone")
     assert [rt.project["id"] for rt in env.app.state.registry.syncable()] == [P]
+
+
+# ====================================================================== field catalog (Task 10)
+
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+IMPACT = "743dfa2d-01d5-405c-ac06-56636ca2ec4f"
+REBAR = "00000000-0000-4000-8000-00000000a001"
+STAIRS = "00000000-0000-4000-8000-00000000a002"
+EXPORT_CSV = Path(__file__).parent / "data" / "acc_rfi_export_sample.csv"
+
+
+def _named_custom(store):
+    """IMPACT named by an import with two options (STAIRS unnamed)."""
+    store.set_catalog_names(P, "rfi", "import", {IMPACT: "Impact"},
+                            {IMPACT: {REBAR: "Rebar"}}, "import")
+    store.record_discovered(P, "rfi", {IMPACT: DiscoveredField({"options"}, {REBAR, STAIRS})},
+                            store.now())
+    return store.get_catalog(P, "rfi")["version"]
+
+
+def _fields(env, headers=AUTH, query="kind=rfi"):
+    return env.http.get(f"{BASE}/fields?{query}", headers=headers)
+
+
+def test_fields_visible_only_for_staff(env):
+    _named_custom(env.store)
+    r = _fields(env)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["projectId"] == P and body["itemKind"] == "rfi"
+    by_key = {f["key"]: f for f in body["fields"]}
+    assert by_key[IMPACT]["name"] == "Impact"
+    assert [o["name"] for o in by_key[IMPACT]["options"]] == ["Rebar"]
+    assert all(f["name"] for f in body["fields"]) and all("usage" not in f for f in body["fields"])
+    assert _fields(env, query="").status_code == 200  # kind defaults to rfi
+    r = _fields(env, query="kind=submittal")
+    assert r.status_code == 400 and r.json()["error"] == "bad_request"
+
+
+def test_fields_all_requires_edit_settings(env):
+    _named_custom(env.store)
+    r = _fields(env, query="kind=rfi&all=1")
+    assert r.status_code == 403 and r.json() == {"error": "forbidden"}
+    r = _fields(env, PM_AUTH, "kind=rfi&all=1")
+    assert r.status_code == 200
+    impact = next(f for f in r.json()["fields"] if f["key"] == IMPACT)
+    assert "usage" in impact and {o["id"] for o in impact["options"]} == {REBAR, STAIRS}
+    assert next(o for o in impact["options"] if o["id"] == STAIRS)["name"] is None
+    assert _fields(env, ADMIN_AUTH, "all=1").status_code == 200
+
+
+def test_fields_other_project_404(env):
+    """The existing project_access pattern: unknown or archived -> 404, not a member -> 403."""
+    other = _second_project(env.store, "other-1", members=[("out@nya.com", "staff")])
+    r = env.http.get(f"/api/projects/{other}/fields", headers=AUTH)
+    assert r.status_code == 403 and r.json() == {"error": "forbidden"}
+    archived = _second_project(env.store, "other-2", status="archived",
+                               members=[("user@nya.com", "staff")])
+    for pid in (archived, "no-such"):
+        r = env.http.get(f"/api/projects/{pid}/fields", headers=AUTH)
+        assert r.status_code == 404 and r.json()["error"] == "not_found", pid
+        r = env.http.patch(f"/api/projects/{pid}/fields/status", headers=ADMIN_AUTH
+                           if pid == "no-such" else AUTH, json={"hidden": True, "version": 0})
+        assert r.status_code == 404 and r.json()["error"] == "not_found", pid
+
+
+def _patch(env, path, body, headers=PM_AUTH):
+    return env.http.patch(f"{BASE}/fields/{path}", json=body, headers=headers)
+
+
+def test_patch_field_name_and_audit(env):
+    v = _named_custom(env.store)
+    r = _patch(env, IMPACT, {"name": "  Impact to work ", "version": v})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["version"] == v + 1
+    impact = next(f for f in body["fields"] if f["key"] == IMPACT)
+    assert impact["name"] == "Impact to work" and impact["nameSource"] == "manual"
+    assert "usage" in impact
+    entry = env.store.list_audit(P, 5)[0]
+    assert entry["action"] == "field_updated" and entry["by"] == PM.upn
+    assert entry["detail"]["after"]["name"] == "Impact to work"
+    # an empty name clears the manual name (back to the import name); hiding works
+    r = _patch(env, IMPACT, {"name": "", "hidden": True, "version": v + 1})
+    assert r.status_code == 200, r.text
+    impact = next(f for f in r.json()["fields"] if f["key"] == IMPACT)
+    assert impact["name"] == "Impact" and impact["hidden"] is True
+    assert IMPACT not in {f["key"] for f in _fields(env).json()["fields"]}
+    # a built-in can be hidden, an option named
+    r = _patch(env, "priority", {"hidden": True, "version": v + 2})
+    assert r.status_code == 200, r.text
+    r = _patch(env, f"{IMPACT}/options/{STAIRS}", {"name": "Stairs", "version": v + 3})
+    assert r.status_code == 200, r.text
+    assert env.store.list_audit(P, 1)[0]["action"] == "option_updated"
+
+
+def test_patch_stale_version_409_with_catalog(env):
+    v = _named_custom(env.store)
+    r = _patch(env, IMPACT, {"name": "X", "version": v - 1})
+    assert r.status_code == 409
+    body = r.json()
+    assert body["error"] == "stale_catalog" and body["code"] == "stale_catalog"
+    assert body["catalog"]["version"] == v
+    assert "usage" in next(f for f in body["catalog"]["fields"] if f["key"] == IMPACT)
+    assert env.store.get_catalog(P, "rfi")["version"] == v
+
+
+def test_patch_duplicate_name_409(env):
+    v = _named_custom(env.store)
+    r = _patch(env, IMPACT, {"name": "  title ", "version": v})
+    assert r.status_code == 409
+    assert r.json() == {"error": "duplicate_name", "code": "duplicate_name",
+                        "what": "field", "name": "title"}
+    r = _patch(env, f"{IMPACT}/options/{STAIRS}", {"name": "REBAR", "version": v})
+    assert r.status_code == 409 and r.json()["what"] == "option"
+
+
+def test_patch_invalid_name_400(env):
+    v = _named_custom(env.store)
+    for path, body in ((IMPACT, {"name": "x" * 121, "version": v}),
+                       (IMPACT, {"name": "bad\x07", "version": v}),
+                       (IMPACT, {"name": 5, "version": v}),
+                       ("status", {"name": "Status", "version": v})):
+        r = _patch(env, path, body)
+        assert r.status_code == 400 and r.json()["error"] == "invalid_name", body
+        assert r.json()["code"] == "invalid_name"
+    for body in ({"name": "X"}, {"version": v}, {"hidden": "yes", "version": v},
+                 {"name": "X", "version": "1"}, {"name": "X", "version": True}, ["x"]):
+        r = _patch(env, IMPACT, body)
+        assert r.status_code == 400 and r.json()["error"] == "bad_request", body
+    assert env.store.get_catalog(P, "rfi")["version"] == v
+
+
+def test_patch_unknown_key_404(env):
+    v = _named_custom(env.store)
+    for path in ("00000000-0000-4000-8000-0000000000ff", f"{IMPACT}/options/nope"):
+        r = _patch(env, path, {"name": "X", "version": v})
+        assert r.status_code == 404 and r.json()["error"] == "not_found", path
+        assert r.json()["code"] == "not_found"
+
+
+def test_patch_option_on_builtin_404(env):
+    v = _named_custom(env.store)
+    r = _patch(env, "status/options/open", {"name": "Opened", "version": v})
+    assert r.status_code == 404 and r.json()["error"] == "not_found"
+
+
+def test_patch_staff_403(env):
+    v = _named_custom(env.store)
+    r = _patch(env, IMPACT, {"name": "X", "version": v}, headers=AUTH)
+    assert r.status_code == 403
+    r = _patch(env, f"{IMPACT}/options/{REBAR}", {"name": "X", "version": v}, headers=AUTH)
+    assert r.status_code == 403
+    assert env.store.get_catalog(P, "rfi")["version"] == v
+
+
+def _import_env(clock):
+    from tests.test_import_acc_export import stored_rfis
+    return make(clock, rfis=stored_rfis())
+
+
+def _upload(env, name, data, dry=None, headers=PM_AUTH):
+    form = {} if dry is None else {"dryRun": dry}
+    return env.http.post(f"{BASE}/fields/import", files={"file": (name, data, "text/csv")},
+                         data=form, headers=headers)
+
+
+def test_import_upload_dry_run_and_apply(clock):
+    env = _import_env(clock)
+    data = EXPORT_CSV.read_bytes()
+    v0 = env.store.get_catalog(P, "rfi")["version"]
+    r = _upload(env, "log.csv", data, dry="true")
+    assert r.status_code == 200, r.text
+    ui = r.json()
+    assert ui["dryRun"] is True and ui["fieldsNamed"] > 0
+    assert not UUID_RE.search(r.text)
+    assert env.store.get_catalog(P, "rfi")["version"] == v0
+    assert not [a for a in env.store.list_audit(P) if a["action"] == "fields_imported"]
+    r = _upload(env, "log.csv", data)
+    assert r.status_code == 200, r.text
+    assert r.json()["dryRun"] is False and not UUID_RE.search(r.text)
+    names = {f["field_key"]: f["name_import"] for f in env.store.get_catalog(P, "rfi")["fields"]}
+    assert names[IMPACT] == "14 - Impact To Ongoing Work"
+
+
+def test_import_upload_xlsx(clock):
+    import csv
+    from openpyxl import Workbook
+    env = _import_env(clock)
+    wb = Workbook()
+    with open(EXPORT_CSV, encoding="utf-8-sig", newline="") as f:
+        for row in csv.reader(f):
+            wb.active.append(row)
+    buf = io.BytesIO()
+    wb.save(buf)
+    r = _upload(env, "RFI Log.XLSX", buf.getvalue(), dry="1")
+    assert r.status_code == 200, r.text
+    assert r.json()["fieldsNamed"] > 0 and not UUID_RE.search(r.text)
+
+
+def test_import_audit_fields_imported(clock):
+    env = _import_env(clock)
+    r = _upload(env, "log.csv", EXPORT_CSV.read_bytes(), dry="0")
+    assert r.status_code == 200, r.text
+    entry = env.store.list_audit(P, 1)[0]
+    assert entry["action"] == "fields_imported" and entry["by"] == PM.upn
+    assert entry["detail"]["fieldsNamed"] == r.json()["fieldsNamed"]
+    assert not UUID_RE.search(str(entry["detail"]))
+
+
+def test_import_rejects_extension_and_size(clock, monkeypatch):
+    env = _import_env(clock)
+    v0 = env.store.get_catalog(P, "rfi")["version"]
+    r = _upload(env, "log.pdf", b"%PDF")
+    assert r.status_code == 400 and r.json()["error"] == "unsupported_file"
+    assert r.json()["code"] == "unsupported_file"
+    r = env.http.post(f"{BASE}/fields/import", data={"dryRun": "1"}, headers=PM_AUTH)
+    assert r.status_code == 400 and r.json()["error"] == "unsupported_file"
+    r = _upload(env, "log.xlsx", b"not a workbook")
+    assert r.status_code == 400 and r.json()["error"] == "unreadable_file"
+    r = _upload(env, "log.csv", b"just,some\ncells,here\n")
+    assert r.status_code == 400 and r.json()["error"] == "unreadable_file"
+    monkeypatch.setattr(app_mod, "IMPORT_MAX_BYTES", 1024)
+    r = _upload(env, "log.csv", b"x" * 2048)
+    assert r.status_code == 413
+    assert r.json() == {"error": "file_too_large", "code": "file_too_large", "maxMb": 10}
+    assert _upload(env, "log.csv", EXPORT_CSV.read_bytes(), headers=AUTH).status_code == 403
+    assert env.store.get_catalog(P, "rfi")["version"] == v0
+    assert not [a for a in env.store.list_audit(P) if a["action"] == "fields_imported"]
+
+
+def test_rfi_attributes_alias_shape_unchanged(env):
+    from backend.fields import field_catalog
+    env.store.merge_attribute_labels(P, {IMPACT: "14 - Impact To Ongoing Work"},
+                                     {IMPACT: {REBAR: "Rebar"}})
+    learned = env.store.get_attribute_labels(P)
+    attrs = env.http.get(f"{BASE}/rfis/attributes", headers=AUTH).json()["attributes"]
+
+    def sig(rows):
+        return {(a["key"], a["label"], a["type"], a["category"]) for a in rows}
+
+    assert sig(attrs) == sig(field_catalog(learned))
+    by_key = {a["key"]: a for a in attrs}
+    assert by_key[IMPACT]["options"] == [{"key": REBAR, "label": "Rebar"}]
+    assert "options" not in by_key["status"]  # legacy shape: options on custom fields only
+
+
+def test_rfi_attributes_db_down_builtins_only(env, monkeypatch):
+    def down(*a, **k):
+        raise ServiceUnavailable()
+
+    monkeypatch.setattr(env.store, "get_attribute_labels", down)
+    r = env.http.get(f"{BASE}/rfis/attributes", headers=AUTH)
+    assert r.status_code == 200
+    keys = [a["key"] for a in r.json()["attributes"]]
+    assert "status" in keys and not any(UUID_RE.fullmatch(k) for k in keys)
