@@ -7,8 +7,8 @@ import {
   TimeoutError,
   isAbortError,
   viewPath,
-  viewUrl,
 } from "@/lib/api";
+import { rowsRequestUrl, sameRequestMode } from "@/lib/views";
 
 // Responsiveness rule: nothing the UI waits on may block for long.
 export const VIEW_TIMEOUT_MS = 8000;
@@ -35,8 +35,10 @@ const optimisticBucket = (decision) =>
  * - decide(row, decision): optimistic, settled by the server's {row, bucket}.
  *
  * `api` is the project-scoped api (`api.forProject(id)`); `projectId` keys the cached copies.
+ * `byId`: `view` is a saved view's id (conditions mode): rows come from /views/{id}/rows;
+ * decisions and seen markers go to /views/{id}/... as by name.
  */
-export function useView(api, { projectId, onToast } = {}) {
+export function useView(api, { projectId, onToast, byId = false } = {}) {
   const [state, dispatch] = useReducer(viewReducer, initialViewState);
   const [slow, setSlow] = useState(false);
   const [refreshInfo, setRefreshInfo] = useState({ checking: false, result: null, at: null });
@@ -55,7 +57,9 @@ export function useView(api, { projectId, onToast } = {}) {
   const reqIdRef = useRef(0);
   const loadCtrlRef = useRef(null);
   const slowTimerRef = useRef(null);
-  const argsRef = useRef(null); // {view, q, fieldKeys} of the latest load
+  // {view, q, fieldKeys, byId} of the latest load: every reload (refresh, retry, conflict)
+  // repeats it as it was asked, so a request never mixes one mode's view with the other's URL.
+  const argsRef = useRef(null);
   const refreshPromiseRef = useRef(null);
   const lastRefreshAtRef = useRef(0);
   const mountedRef = useRef(true);
@@ -72,12 +76,13 @@ export function useView(api, { projectId, onToast } = {}) {
   // ------------------------------------------------------------------ load
 
   const fetchView = useCallback(
-    async ({ view, q, fieldKeys }, { silent = false, afterLoad } = {}) => {
+    async (args, { silent = false, afterLoad } = {}) => {
+      const { view, q } = args;
       loadCtrlRef.current?.abort();
       const ctrl = new AbortController();
       loadCtrlRef.current = ctrl;
       const reqId = ++reqIdRef.current;
-      argsRef.current = { view, q, fieldKeys };
+      argsRef.current = args;
 
       dispatch({ type: "load/start", reqId, view, silent });
       if (!stateRef.current.data || stateRef.current.view !== view) {
@@ -94,7 +99,7 @@ export function useView(api, { projectId, onToast } = {}) {
       }
 
       try {
-        const data = await api.get(viewUrl(view, q, fieldKeys), {
+        const data = await api.get(rowsRequestUrl(args), {
           timeoutMs: VIEW_TIMEOUT_MS,
           signal: ctrl.signal,
         });
@@ -132,6 +137,7 @@ export function useView(api, { projectId, onToast } = {}) {
     if (refreshPromiseRef.current) return refreshPromiseRef.current;
     lastRefreshAtRef.current = Date.now();
     setRefreshInfo((r) => ({ ...r, checking: true }));
+    const startedFor = argsRef.current;
     const p = (async () => {
       let result;
       try {
@@ -147,6 +153,9 @@ export function useView(api, { projectId, onToast } = {}) {
       lastRefreshAtRef.current = Date.now();
       if (!mountedRef.current) return result;
       setRefreshInfo({ checking: false, result, at: new Date().toISOString() });
+      // The page switched between saved views and increments meanwhile: that load fetched (and
+      // refreshes) on its own, so this reply reloads nothing.
+      if (!sameRequestMode(startedFor, argsRef.current)) return result;
       // `changed` is only a yes/no signal: reload the current view without a loading state.
       if (result && Number(result.changed) > 0 && argsRef.current) {
         fetchView(argsRef.current, { silent: true });
@@ -163,8 +172,8 @@ export function useView(api, { projectId, onToast } = {}) {
   }, [api, fetchView]);
 
   const load = useCallback(
-    (view, q = "", fieldKeys = []) => fetchView({ view, q, fieldKeys }, { afterLoad: refresh }),
-    [fetchView, refresh]
+    (view, q = "", fieldKeys = []) => fetchView({ view, q, fieldKeys, byId }, { afterLoad: refresh }),
+    [fetchView, refresh, byId]
   );
 
   const retry = useCallback(() => {
