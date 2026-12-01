@@ -7,6 +7,7 @@ import ProjectDetails from "@/components/setup/ProjectDetails";
 import ConnectionSection from "@/components/setup/ConnectionSection";
 import PlatformProjectSection from "@/components/setup/PlatformProjectSection";
 import PeopleSection from "@/components/setup/PeopleSection";
+import FieldsSection from "@/components/setup/FieldsSection";
 import { Note, Section } from "@/components/setup/parts";
 import { can } from "@/lib/projects";
 import { NOT_SET_UP, PROJECT_STATUSES } from "@/lib/setup";
@@ -14,7 +15,6 @@ import { NOT_SET_UP, PROJECT_STATUSES } from "@/lib/setup";
 const TOAST_MS = 6000;
 
 const LATER = [
-  { title: "Fields", text: "Which RFI fields the tables and exports show." },
   { title: "Scope & base filters", text: "Which RFIs belong to the project's log." },
   { title: "Highlight rules", text: "Which RFIs get flagged for attention." },
 ];
@@ -192,6 +192,9 @@ export default function ProjectSetupPage({
             onChanged={onProjectChanged}
             onToast={toast}
           />
+          {can(project, "manage_members") ? (
+            <FieldsSection key={project.id} api={api} canEdit={can(project, "edit_settings")} onToast={toast} />
+          ) : null}
 
           <Section title="Coming later" description="These are set up for each project in a later release.">
             <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200">
