@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -72,6 +73,7 @@ def stored_rfis():
 @pytest.fixture
 def store(clock):
     s = InMemoryStore(now=clock)
+    s.create_project(P, "Import", "acc", "x@nyase.com")
     s.upsert_detail_rows(P, stored_rfis())
     return s
 
@@ -204,3 +206,115 @@ def test_cli(store, monkeypatch, capsys, tmp_path):
     bad = tmp_path / "bad.csv"
     bad.write_text("a,b,c\n1,2,3\n", encoding="utf-8")
     assert imp.main(["--project", P, str(bad)]) == 2
+
+
+# ====================================================================== catalog (Task 9)
+
+_UUID_ANY = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+VENDOR_HEADER = "Vendor Ref"
+IMPACT_HEADER = "14 - Impact To Ongoing Work"
+
+
+def _cat_fields(store):
+    return {r["field_key"]: r for r in store.get_catalog(P, "rfi")["fields"]}
+
+
+def _cat_options(store):
+    return {(r["field_key"], r["option_id"]): r for r in store.get_catalog(P, "rfi")["options"]}
+
+
+def test_import_fills_name_import(store):
+    summary = imp.import_export(SAMPLE, store, P, by="ann@example.com")
+    fields = _cat_fields(store)
+    assert fields[IMPACT]["name_import"] == IMPACT_HEADER
+    assert fields[IMPACT]["name_manual"] is None
+    assert fields[IMPACT]["updated_by"] == "ann@example.com"
+    assert _cat_options(store)[(IMPACT, DECK)]["name_import"] == "Metal Deck"
+    ui = summary["ui"]
+    assert ui["fieldsNamed"] >= 5 and ui["optionsNamed"] >= 7 and ui["peopleNamed"] == 4
+    assert {"header": IMPACT_HEADER, "field": IMPACT_HEADER} in ui["columns"]
+    assert ui["kept"] == []
+    again = imp.import_export(SAMPLE, store, P)["ui"]
+    assert (again["fieldsNamed"], again["optionsNamed"]) == (0, 0)
+
+
+def test_import_never_overwrites_manual_and_reports_kept(store):
+    imp.import_export(SAMPLE, store, P)
+    version = store.get_catalog(P, "rfi")["version"]
+    store.update_catalog_field(P, "rfi", IMPACT, name="Impact", expected_version=version,
+                               by="pm@example.com")
+    ui = imp.import_export(SAMPLE, store, P)["ui"]
+    row = _cat_fields(store)[IMPACT]
+    assert row["name_manual"] == "Impact"
+    assert row["name_import"] == IMPACT_HEADER
+    assert {"header": IMPACT_HEADER, "name": "Impact"} in ui["kept"]
+    assert {"header": IMPACT_HEADER, "field": "Impact"} in ui["columns"]
+
+
+def test_import_catalog_manual_name_is_known(store):
+    # the catalog's manual name wins over the field list's name for the same attribute
+    store.set_catalog_names(P, "rfi", "sync", {VENDOR: "x"}, {}, "sync")
+    version = store.get_catalog(P, "rfi")["version"]
+    store.update_catalog_field(P, "rfi", VENDOR, name=VENDOR_HEADER, expected_version=version,
+                               by="pm@example.com")
+    summary = imp.import_export(SAMPLE, store, P, dry_run=True)
+    assert not any(VENDOR_HEADER in c for c in summary["conflicts"])
+
+
+def test_import_creates_unseen_field(store):
+    assert _cat_fields(store) == {}
+    imp.import_export(SAMPLE, store, P)
+    row = _cat_fields(store)[TRADE]
+    assert row["origin"] == "custom" and row["name_import"] == "Trade Partner"
+    assert row["first_seen_at"] is None and row["value_kind"] == "unknown"
+
+
+def test_import_dry_run_writes_nothing_to_catalog(store):
+    summary = imp.import_export(SAMPLE, store, P, dry_run=True)
+    assert store.get_catalog(P, "rfi") == {"version": 0, "fields": [], "options": []}
+    ui = summary["ui"]
+    assert ui["dryRun"] is True
+    assert ui["fieldsNamed"] >= 5 and ui["optionsNamed"] >= 7
+    assert {"header": IMPACT_HEADER, "field": IMPACT_HEADER} in ui["columns"]
+
+
+def test_import_ui_summary_has_no_uuid(store):
+    for dry in (True, False):
+        ui = imp.import_export(SAMPLE, store, P, dry_run=dry)["ui"]
+        assert not _UUID_ANY.search(json.dumps(ui)), ui
+        assert set(ui) == {"dryRun", "rows", "joined", "unmatched", "ambiguous", "columns",
+                           "fieldsNamed", "optionsNamed", "peopleNamed", "kept", "conflicts",
+                           "unusedColumns"}
+
+
+def test_import_ui_drops_text_carrying_ids():
+    assert imp._id_free(["ok", f"has {IMPACT} id", "fine"]) == ["ok", "fine"]
+
+
+def test_import_skips_reserved_and_builtin_keys(store, monkeypatch):
+    real = imp.learn
+
+    def fake_learn(*a, **kw):
+        learned = real(*a, **kw)
+        learned.attributes["daysOpen"] = "Days Open"
+        learned.attributes["title"] = "Title"
+        learned.options["anyText"] = {"o1": "x"}
+        return learned
+
+    monkeypatch.setattr(imp, "learn", fake_learn)
+    imp.import_export(SAMPLE, store, P)
+    assert not set(_cat_fields(store)) & {"daysOpen", "title", "anyText"}
+
+
+def test_import_still_writes_legacy_labels(store):
+    imp.import_export(SAMPLE, store, P)
+    labels = store.get_attribute_labels(P)
+    assert labels["attributes"][IMPACT] == IMPACT_HEADER
+    assert labels["options"][IMPACT][DECK] == "Metal Deck"
+
+
+def test_conflict_text_names_the_catalog(store):
+    summary = imp.import_export(SAMPLE, store, P, dry_run=True)
+    vendor = [c for c in summary["conflicts"] if VENDOR_HEADER in c]
+    assert vendor and all("the catalog calls" in c for c in vendor)
+    assert not any("field list" in c for c in summary["conflicts"])

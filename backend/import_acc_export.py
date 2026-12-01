@@ -9,8 +9,10 @@ RFIs by RFI number lets us pair:
 - people columns ("Assigned to", "Manager", "Created by", ...) with stored user ids
   (source "export", the highest-ranked name source).
 
-Learned labels are merged into Postgres (never deleted). Unknown headers and odd cells are
-skipped, never fatal.
+Learned names land in the project's field catalog as import names (`name_import`; a name
+given by hand always wins) and, until the legacy source is removed, also in the old
+`attribute_labels` table. Nothing is ever deleted. Unknown headers and odd cells are skipped,
+never fatal. `import_export` returns the full (CLI) summary plus an id-free `ui` part.
 
 CLI: `python -m backend.import_acc_export --project <id> <export.xlsx|csv> [--dry-run]`
 """
@@ -27,8 +29,11 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
-from backend.fields import (attr_values, attribute_labels, load_field_list, norm_attr_name,
-                            norm_label, option_labels)
+from backend.acc.fields import BUILTIN_RFI_FIELDS, custom_key_allowed
+from backend.catalog import load_catalog
+from backend.fields import (attr_values, attribute_labels, norm_attr_name, norm_label,
+                            option_labels)
+from backend.store import check_catalog_name, fold_name, plan_names
 
 logger = logging.getLogger(__name__)
 
@@ -271,8 +276,8 @@ def _learn_options(attr_id: str, name: str, pairs, known_labels: dict[str, str],
                 progress = True
     for oid, label in labels.items():
         if oid in known_labels and norm_label(known_labels[oid]) != norm_label(label):
-            learned.conflict(f'{name}: export says "{label}", field list says '
-                             f'"{known_labels[oid]}" (field list kept)')
+            learned.conflict(f'{name}: export says "{label}", the catalog calls it '
+                             f'"{known_labels[oid]}" (catalog name kept)')
     return {k: v for k, v in labels.items() if v and v != k}
 
 
@@ -352,8 +357,7 @@ def learn(rows: list[list], stored: list[dict], stored_people: dict[str, str] | 
     name_index: dict[str, set[str]] = defaultdict(set)
     for aid, name in known_names.items():
         name_index[norm_attr_name(name)].add(aid)
-    core = {norm_label(g.get("label")) for g in load_field_list().get("groups", [])
-            if g.get("category") != "customAttributes"} | _CORE_HEADERS
+    core = {norm_label(f["name"]) for f in BUILTIN_RFI_FIELDS} | _CORE_HEADERS
 
     values = [_stored_values(rfi) for _, rfi in joined]
     attr_ids = sorted({a for v in values for a in v})
@@ -394,7 +398,7 @@ def learn(rows: list[list], stored: list[dict], stored_people: dict[str, str] | 
         learned.columns.append({"header": header, "attribute": aid, "score": round(score, 3)})
         known = known_names.get(aid)
         if known and norm_attr_name(known) != norm_attr_name(header):
-            learned.conflict(f'column "{header}" matched the attribute the field list calls '
+            learned.conflict(f'column "{header}" matched the attribute the catalog calls '
                              f'"{known}"')
         pairs = [(cells[j] if j < len(cells) else "", v.get(aid, []))
                  for (cells, _), v in zip(joined, values)]
@@ -419,20 +423,107 @@ def learn(rows: list[list], stored: list[dict], stored_people: dict[str, str] | 
 
 # ====================================================================== apply
 
-def import_export(path: str | Path, store, project_id: str, dry_run: bool = False) -> dict:
-    """Read `path`, learn from the stored RFIs and merge the result (unless `dry_run`).
-    Returns a summary dict."""
+_UUID_ANYWHERE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+UNNAMED_FIELD = "Unnamed field"
+
+
+def _id_free(texts) -> list[str]:
+    """`texts` without any entry that carries an id (the UI never shows ids)."""
+    return [t for t in texts if not _UUID_ANYWHERE.search(t)]
+
+
+def _allowed(names: dict) -> dict:
+    """Only keys a custom field may have (built-in and reserved keys are never stored)."""
+    out = {}
+    for key, value in names.items():
+        if custom_key_allowed(key):
+            out[key] = value
+        else:
+            logger.info("import: skipped reserved field key %r", key)
+    return out
+
+
+def _valid(name: str) -> str | None:
+    try:
+        return check_catalog_name(name)
+    except ValueError:
+        return None
+
+
+def _ui_summary(learned: Learned, catalog, dry_run: bool, named: dict[str, int],
+                people_named: int) -> dict:
+    """The id-free summary the setup page shows: each matched column with the field's
+    resulting display name (a name given by hand wins over the column header)."""
+    columns: list[dict] = []
+    kept: list[dict] = []
+    for col in learned.columns:
+        key, header = col["attribute"], col["header"]
+        if not custom_key_allowed(key):
+            continue
+        f = catalog.field(key)
+        if f is not None and f.name_source == "manual":
+            name = f.name
+            if fold_name(name) != fold_name(header):
+                kept.append({"header": header, "name": name})
+        else:
+            name = _valid(header) or (f.name if f is not None and f.name else UNNAMED_FIELD)
+        columns.append({"header": header, "field": name})
+    def clean(entries: list[dict]) -> list[dict]:
+        return [e for e in entries if len(_id_free(e.values())) == len(e)]
+
+    return {
+        "dryRun": dry_run,
+        "rows": learned.rows,
+        "joined": learned.joined,
+        "unmatched": learned.unmatched,
+        "ambiguous": learned.ambiguous,
+        "columns": clean(columns),
+        "fieldsNamed": named["fields"],
+        "optionsNamed": named["options"],
+        "peopleNamed": people_named,
+        "kept": clean(kept),
+        "conflicts": _id_free(learned.conflicts),
+        "unusedColumns": _id_free(learned.unused_columns),
+    }
+
+
+def import_export(path: str | Path, store, project_id: str, dry_run: bool = False,
+                  by: str = "import") -> dict:
+    """Read `path`, learn from the stored RFIs and store the names (unless `dry_run`): as
+    import names in the project's field catalog (`by` = who imported) and, while the legacy
+    source exists, in the old learned-labels table. Returns the CLI summary; its `ui` key is
+    the id-free part for the setup page."""
     rows = read_rows(path)
     stored = store.list_rfis(project_id)
     current = store.get_attribute_labels(project_id)
+    catalog = load_catalog(store, project_id, source="catalog")
+    # Known names: the legacy maps, with the catalog's names on top (a manual name counts).
+    known_names = {**attribute_labels(current), **catalog.attribute_names()}
+    known_options = option_labels(current)
+    for key, labels in catalog.option_labels().items():
+        known_options.setdefault(key, {}).update(labels)
     learned = learn(rows, stored, stored_people=store.get_people(project_id),
-                    known_names=attribute_labels(current), known_options=option_labels(current))
+                    known_names=known_names, known_options=known_options)
+    field_names = _allowed(learned.attributes)
+    option_names = _allowed(learned.options)
     counts = {"attributes": 0, "options": 0}
     people_changed = 0
-    if not dry_run:
+    if dry_run:
+        cat_rows = store.get_catalog(project_id, "rfi")
+        _, _, named = plan_names(
+            {r["field_key"]: r for r in cat_rows["fields"]},
+            {(r["field_key"], r["option_id"]): r for r in cat_rows["options"]},
+            "import", field_names, option_names, by, datetime.now())
+    else:
+        named = store.set_catalog_names(project_id, "rfi", "import", field_names,
+                                        option_names, by)
+        # legacy dual write; removed with the legacy source (Task 17)
         counts = store.merge_attribute_labels(project_id, learned.attributes, learned.options)
         if learned.people:
             people_changed = store.merge_people(project_id, learned.people, "export")
+    ui = _ui_summary(learned, catalog, dry_run, named,
+                     len(learned.people) if dry_run else people_changed)
     return {
         "file": str(path),
         "dryRun": dry_run,
@@ -449,6 +540,9 @@ def import_export(path: str | Path, store, project_id: str, dry_run: bool = Fals
         "peopleLearned": people_changed,
         "conflicts": learned.conflicts,
         "unusedColumns": learned.unused_columns,
+        "catalogFieldsNamed": named["fields"],
+        "catalogOptionsNamed": named["options"],
+        "ui": ui,
     }
 
 
