@@ -59,6 +59,34 @@ def check_project_changes(changes: dict) -> None:
         raise ValueError("project name is required")
 
 
+PLATFORM_PROJECT_LOCKED = "platform_project_locked"
+# app_config keys holding platform-project lookups (cleared when the platform project changes)
+PLATFORM_CONFIG_PREFIXES = ("rfi_types", "locations")
+
+
+def is_platform_config_key(key: str) -> bool:
+    return any(key.startswith(p) for p in PLATFORM_CONFIG_PREFIXES)
+
+
+def normalize_platform_project_id(value) -> str:
+    """The ACC project id without the Data Management "b." prefix."""
+    pid = str(value or "").strip()
+    return pid[2:] if pid.startswith("b.") else pid
+
+
+def check_platform_project(hub_id, platform_project_id, name, region) -> dict:
+    """The `connector_settings` to store, or ValueError naming the missing field."""
+    settings = {"hub_id": str(hub_id or "").strip(),
+                "project_id": normalize_platform_project_id(platform_project_id),
+                "name": str(name or "").strip(), "region": str(region or "").strip()}
+    labels = {"hub_id": "hub", "project_id": "platform project",
+              "name": "platform project name", "region": "region"}
+    for key, label in labels.items():
+        if not settings[key]:
+            raise ValueError(f"{label} is required")
+    return settings
+
+
 def normalize_emails(emails) -> list[str]:
     """Lowercased, trimmed, de-duplicated emails; None/blank entries skipped."""
     return sorted({e.strip().lower() for e in emails or () if e and e.strip()})
@@ -347,6 +375,18 @@ class Store(Protocol):
 
     def update_project(self, project_id: str, changes: dict, by: str) -> dict:
         """Only `name`, `status`, `scope`; anything else -> ValueError."""
+        ...
+
+    def set_platform_project(self, project_id: str, hub_id: str, platform_project_id: str,
+                             name: str, region: str, by: str) -> dict:
+        """One transaction. Saves `connector_settings = {hub_id, project_id, name, region}`
+        (ACC project id without "b."; any field blank -> ValueError naming it). When the
+        platform project id changes: if the project has any `rfis` or `sync_state` row (or its
+        sync lock is held) -> ValueError("platform_project_locked"), nothing changed; else the
+        project's platform lookups are cleared (`app_config` keys `rfi_types*`/`locations*`,
+        `people`, `attachment_crawl`, `rfi_derived`, `attribute_labels`). The same id only
+        updates the hub/name/region. Audit `platform_project_set` (no raw ids). Returns the
+        project; unknown project -> KeyError."""
         ...
 
     def list_members(self, project_id: str) -> list[dict]:

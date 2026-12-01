@@ -27,13 +27,16 @@ from backend.store import (
     STALE_INCREMENTAL_SECONDS,
     SYNC_KINDS,
     LEGACY_CONNECTION_ID,
+    PLATFORM_PROJECT_LOCKED,
     PROJECT_DATA_TABLES,
     Credentials,
     Decision,
     StoredRfi,
     clean_people,
     is_candidate,
+    is_platform_config_key,
     check_new_project,
+    check_platform_project,
     check_project_changes,
     check_project_name,
     check_role,
@@ -355,6 +358,33 @@ class InMemoryStore:
             p.update(copy.deepcopy(changes))
             p["updated_at"], p["updated_by"] = self.now(), by
             self._audit_add(project_id, by, "project_updated", {"changes": changes})
+            return copy.deepcopy(p)
+
+    def set_platform_project(self, project_id, hub_id, platform_project_id, name, region,
+                             by) -> dict:
+        settings = check_platform_project(hub_id, platform_project_id, name, region)
+        with self._lock:
+            self._need_project(project_id)
+            p = self._projects[project_id]
+            old = (p.get("connector_settings") or {}).get("project_id")
+            changed = old != settings["project_id"]
+            if changed:
+                mutex = self._sync_locks.get(project_id)
+                if (any(k[0] == project_id for k in self._rfis)
+                        or any(k[0] == project_id for k in self._sync)
+                        or (mutex is not None and mutex.locked())):
+                    raise ValueError(PLATFORM_PROJECT_LOCKED)
+                for key in [k for k in self._config
+                            if k[0] == project_id and is_platform_config_key(k[1])]:
+                    del self._config[key]
+                for table in (self._locations, self._people, self._companies, self._crawl,
+                              self._derived, self._attr_names, self._attr_options):
+                    table.pop(project_id, None)
+            p["connector_settings"] = settings
+            p["updated_at"], p["updated_by"] = self.now(), by
+            self._audit_add(project_id, by, "platform_project_set",
+                            {"name": settings["name"], "region": settings["region"],
+                             "changed": changed})
             return copy.deepcopy(p)
 
     @staticmethod

@@ -1044,6 +1044,131 @@ def test_list_audit_newest_first(store, clock):
     assert all(a["action"] != "global_thing" for a in store.list_audit("ucsf-1"))
 
 
+def test_refresh_invalid_grant_disconnect_audited_by_system(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.replace_connection("ucsf-1", "at", "rt", 3600, ME, "NYA", by="x@nyase.com")
+    version = store.get_credentials("ucsf-1").version
+
+    def dead(refresh_token):
+        raise AccAuthExpired()
+
+    with pytest.raises(AccAuthExpired):
+        store.refresh_locked("ucsf-1", version, dead)
+    entry = store.list_audit("ucsf-1")[0]
+    assert (entry["action"], entry["by"]) == ("disconnected", "system")
+
+
+# ====================================================================== platform project
+
+HUB = "b.0a1b2c3d-hub"
+PLAT_A = "11111111-2222-3333-4444-555555555555"
+PLAT_B = "66666666-7777-8888-9999-000000000000"
+
+
+def _lookups(store, pid, clock, rfi_id="rfi-1"):
+    """Platform-project lookups plus the project's own increments config."""
+    store.set_config(pid, "increments", {"INC 1": {"searchTerm": "x"}})
+    store.set_config(pid, "rfi_types", fx.RFI_TYPES)
+    store.set_config(pid, "rfi_types_at", clock().isoformat())
+    store.set_locations(pid, {"loc-1": "Level 1"})
+    store.set_config(pid, "locations_at", clock().isoformat())
+    store.merge_people(pid, {OTHER: "Other Person"}, "export", {OTHER: "Other Co"})
+    store.set_crawl_signatures(pid, {rfi_id: "crawl-sig"})
+    store.set_activity_results(pid, {rfi_id: ("act-sig", clock())})
+    store.set_attachment_names(pid, {rfi_id: ["Sheet.pdf"]})
+    store.merge_attribute_labels(pid, {"attr-1": "Increment"}, {"attr-1": {"o1": "INC 3"}})
+
+
+def _has_lookups(store, pid) -> dict:
+    return {
+        "rfi_types": store.get_config(pid, "rfi_types") is not None,
+        "rfi_types_at": store.get_config(pid, "rfi_types_at") is not None,
+        "locations": bool(store.get_locations(pid)),
+        "locations_at": store.get_config(pid, "locations_at") is not None,
+        "people": bool(store.get_people(pid)),
+        "crawl": bool(store.get_crawl_signatures(pid)),
+        "derived": bool(store.get_rfi_derived(pid, ["rfi-1"])),
+        "labels": bool(store.get_attribute_labels(pid)["attributes"]),
+    }
+
+
+def test_set_platform_project_saves_settings_and_audits(store, clock):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    clock.advance(minutes=1)
+    p = store.set_platform_project("ucsf-1", HUB, f"b.{PLAT_A}", " Project A ", "US",
+                                   "y@nyase.com")
+    assert p["connector_settings"] == {"hub_id": HUB, "project_id": PLAT_A,  # "b." stripped
+                                       "name": "Project A", "region": "US"}
+    assert p["updated_by"] == "y@nyase.com" and p["updated_at"] == clock()
+    assert store.get_project("ucsf-1") == p
+    entry = store.list_audit("ucsf-1")[0]
+    assert (entry["action"], entry["by"]) == ("platform_project_set", "y@nyase.com")
+    assert PLAT_A not in str(entry["detail"]) and HUB not in str(entry["detail"])  # no raw ids
+    assert entry["detail"]["name"] == "Project A"
+
+
+@pytest.mark.parametrize("hub, pid, name, region", [
+    ("", PLAT_A, "A", "US"), (HUB, "", "A", "US"), (HUB, "b.", "A", "US"),
+    (HUB, PLAT_A, " ", "US"), (HUB, PLAT_A, "A", ""), (HUB, PLAT_A, None, None)])
+def test_set_platform_project_requires_every_field(store, hub, pid, name, region):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    with pytest.raises(ValueError) as e:
+        store.set_platform_project("ucsf-1", hub, pid, name, region, "y@nyase.com")
+    assert str(e.value) != "platform_project_locked"
+    assert store.get_project("ucsf-1")["connector_settings"] == {}
+    with pytest.raises(KeyError):
+        store.set_platform_project("nope-1", HUB, PLAT_A, "A", "US", "y@nyase.com")
+
+
+@pytest.mark.parametrize("data", ["rfis", "sync_state"])
+def test_set_platform_project_locked_once_data_exists(store, clock, rfi_factory, data):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.set_platform_project("ucsf-1", HUB, PLAT_A, "Project A", "US", "y@nyase.com")
+    if data == "rfis":
+        store.upsert_detail_rows("ucsf-1", [rfi_factory(status="closed")])
+    else:
+        store.start_sync("ucsf-1", "incremental")
+    _lookups(store, "ucsf-1", clock)
+    before = store.get_project("ucsf-1")
+    for new in (PLAT_B, f"b.{PLAT_B}"):
+        with pytest.raises(ValueError, match="^platform_project_locked$"):
+            store.set_platform_project("ucsf-1", HUB, new, "Project B", "US", "z@nyase.com")
+    assert store.get_project("ucsf-1") == before
+    assert all(_has_lookups(store, "ucsf-1").values())
+    # the same platform project (with or without "b.") may still be renamed
+    p = store.set_platform_project("ucsf-1", HUB, f"b.{PLAT_A}", "Project A2", "US",
+                                   "z@nyase.com")
+    assert p["connector_settings"]["name"] == "Project A2"
+    assert all(_has_lookups(store, "ucsf-1").values())  # same project: lookups kept
+
+
+def test_set_platform_project_change_clears_lookups_when_unlocked(store, clock):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.create_project("abc-2", "ABC", "acc", "x@nyase.com")
+    store.set_platform_project("ucsf-1", HUB, PLAT_A, "Project A", "US", "y@nyase.com")
+    _lookups(store, "ucsf-1", clock)
+    _lookups(store, "abc-2", clock)
+    p = store.set_platform_project("ucsf-1", HUB, PLAT_B, "Project B", "EMEA", "y@nyase.com")
+    assert p["connector_settings"]["project_id"] == PLAT_B
+    assert not any(_has_lookups(store, "ucsf-1").values())
+    assert store.get_config("ucsf-1", "increments") == {"INC 1": {"searchTerm": "x"}}
+    assert all(_has_lookups(store, "abc-2").values())  # other projects untouched
+    assert store.project_row_counts("ucsf-1") == {
+        "app_config": 1, "review_decisions": 0, "rfis": 0, "sync_state": 0, "user_visits": 0,
+        "people": 0, "attachment_crawl": 0, "rfi_derived": 0, "attribute_labels": 0}
+
+
+def test_set_platform_project_locked_while_sync_lock_held(store):
+    """A sync holding the lock is about to write rows: the platform project cannot change."""
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.set_platform_project("ucsf-1", HUB, PLAT_A, "Project A", "US", "y@nyase.com")
+    with store.try_sync_lock("ucsf-1") as lock:
+        assert lock is not None
+        with pytest.raises(ValueError, match="^platform_project_locked$"):
+            store.set_platform_project("ucsf-1", HUB, PLAT_B, "Project B", "US", "y@nyase.com")
+    store.set_platform_project("ucsf-1", HUB, PLAT_B, "Project B", "US", "y@nyase.com")
+
+
 # ====================================================================== register existing
 
 LEGACY = "0e3f6c8a-1b2d-4c5e-9f70-1a2b3c4d5e6f"  # shaped like an ACC project id

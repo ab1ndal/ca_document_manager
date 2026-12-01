@@ -27,11 +27,14 @@ from backend.store import (
     STALE_INCREMENTAL_SECONDS,
     SYNC_KINDS,
     LEGACY_CONNECTION_ID,
+    PLATFORM_CONFIG_PREFIXES,
+    PLATFORM_PROJECT_LOCKED,
     PROJECT_DATA_TABLES,
     Credentials,
     Decision,
     StoredRfi,
     check_new_project,
+    check_platform_project,
     check_project_changes,
     check_project_name,
     check_role,
@@ -418,6 +421,41 @@ class PostgresStore:
                 raise KeyError(project_id)
             self._audit(conn, project_id, by, "project_updated", {"changes": changes})
         return _project(row)
+
+    def set_platform_project(self, project_id, hub_id, platform_project_id, name, region,
+                             by) -> dict:
+        settings = check_platform_project(hub_id, platform_project_id, name, region)
+        with self._tx() as conn:
+            row = conn.execute("SELECT connector_settings FROM projects WHERE id = %s"
+                               " FOR UPDATE", (project_id,)).fetchone()
+            if row is None:
+                raise KeyError(project_id)
+            changed = (row[0] or {}).get("project_id") != settings["project_id"]
+            if changed:
+                # a running sync (holding the session lock) is about to write rows: locked too
+                (free,) = conn.execute("SELECT pg_try_advisory_xact_lock(%s, %s)",
+                                       (SYNC_LOCK_CLASS, _lock_key(project_id))).fetchone()
+                (has_data,) = conn.execute(
+                    "SELECT EXISTS (SELECT 1 FROM rfis WHERE project_id = %(p)s)"
+                    "    OR EXISTS (SELECT 1 FROM sync_state WHERE project_id = %(p)s)",
+                    {"p": project_id}).fetchone()
+                if has_data or not free:
+                    raise ValueError(PLATFORM_PROJECT_LOCKED)
+                conn.execute("DELETE FROM app_config WHERE project_id = %s AND ("
+                             + " OR ".join("starts_with(key, %s)"
+                                           for _ in PLATFORM_CONFIG_PREFIXES)
+                             + ")", (project_id, *PLATFORM_CONFIG_PREFIXES))
+                # table names are constants, never input
+                for table in ("people", "attachment_crawl", "rfi_derived", "attribute_labels"):
+                    conn.execute(f"DELETE FROM {table} WHERE project_id = %s", (project_id,))
+            out = conn.execute(
+                "UPDATE projects SET connector_settings = %s, updated_at = %s, updated_by = %s"
+                f" WHERE id = %s RETURNING {_PROJECT_COLS}",
+                (Jsonb(settings), self.now(), by, project_id)).fetchone()
+            self._audit(conn, project_id, by, "platform_project_set",
+                        {"name": settings["name"], "region": settings["region"],
+                         "changed": changed})
+        return _project(out)
 
     def list_members(self, project_id) -> list[dict]:
         with self._tx() as conn:
