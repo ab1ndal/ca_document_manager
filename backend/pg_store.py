@@ -1407,6 +1407,13 @@ class PostgresStore:
                         catalog_audit_detail(key, option_id, before, after))
         return version
 
+    def get_rfi_data_version(self, project_id) -> str:
+        with self._tx() as conn:
+            count, last = conn.execute(
+                "SELECT count(*), max(row_updated_at) FROM rfis WHERE project_id = %s",
+                (project_id,)).fetchone()
+        return f"{int(count)}:{last.isoformat() if last else ''}"
+
     def list_rfis(self, project_id) -> list[dict]:
         with self._tx() as conn:
             rows = conn.execute(
