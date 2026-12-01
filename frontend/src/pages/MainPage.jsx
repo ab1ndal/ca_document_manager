@@ -108,7 +108,18 @@ function SkeletonTable() {
  * this page by project id, so switching projects starts from a clean state.
  * `project`: list entry + detail ({id, name, status, permissions, connection?, sync?}).
  */
-export default function MainPage({ api, me, project, projects, onSelectProject, onProjectGone, onLogout, initialNotice }) {
+export default function MainPage({
+  api,
+  me,
+  project,
+  projects,
+  onSelectProject,
+  onOpenSetup,
+  onNewProject,
+  onProjectGone,
+  onLogout,
+  initialNotice,
+}) {
   const projectId = project.id;
   const isSetup = project.status === "setup";
   const allowDecide = can(project, "decide");
@@ -306,7 +317,14 @@ export default function MainPage({ api, me, project, projects, onSelectProject, 
       <div className="flex min-w-0 items-center gap-3">
         <h1 className="shrink-0 text-xl font-semibold tracking-tight">CA Document Manager</h1>
         <span className="h-6 w-px shrink-0 bg-slate-200" aria-hidden="true" />
-        <ProjectSwitcher projects={projects} projectId={projectId} onChange={onSelectProject} />
+        <ProjectSwitcher
+          projects={projects}
+          projectId={projectId}
+          onChange={onSelectProject}
+          onOpenSetup={onOpenSetup}
+          onNewProject={onNewProject}
+          isAdmin={!!me?.isAdmin}
+        />
       </div>
 
       <div className="flex flex-wrap items-center justify-end gap-3">
@@ -337,6 +355,11 @@ export default function MainPage({ api, me, project, projects, onSelectProject, 
               <p className="text-base font-medium text-pretty text-slate-800">
                 Setup incomplete — an Admin is still setting up this project.
               </p>
+              {onOpenSetup && can(project, "manage_members") ? (
+                <Button variant="outline" onClick={onOpenSetup}>
+                  Open project setup
+                </Button>
+              ) : null}
             </div>
           </main>
         </div>

@@ -1,0 +1,120 @@
+// Project setup helpers: client-side validation that mirrors the server's rules (the server
+// still checks everything) and copy for the setup API's error codes. No raw ids or codes reach
+// the UI.
+
+import { AccDisconnectedError, ForbiddenError, NotFoundError, TimeoutError } from "./api.js";
+
+const PROJECT_ID_RE = /^[a-z0-9][a-z0-9-]{1,39}$/;
+const RESERVED_IDS = new Set(["global"]); // the pre-projects connection row
+const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s.]+$/;
+const MAX_EMAIL_LENGTH = 254;
+
+export const PROJECT_ROLES = [
+  { value: "pm", label: "PM" },
+  { value: "staff", label: "Staff" },
+];
+
+export const PROJECT_STATUSES = [
+  { value: "setup", label: "Setting up" },
+  { value: "active", label: "Active" },
+  { value: "archived", label: "Archived" },
+];
+
+export const roleLabel = (role) => PROJECT_ROLES.find((r) => r.value === role)?.label ?? "Member";
+
+export const INTEGRATION_REMINDER =
+  "Before connecting, ask the owner's ACC account admin to add our app under Account Admin → Custom Integrations.";
+export const RECONNECT_WARNING =
+  "This project's scope uses the connected account. Signing in as a different account changes which RFIs are included.";
+export const LOCKED_NOTE = "Locked — this project already has synced data.";
+export const NOT_SET_UP = "Not set up yet";
+
+/** null when `id` is a valid new project id, else what to fix. */
+export function validateProjectId(id) {
+  const value = String(id ?? "").trim();
+  if (!value) return "Enter a project ID.";
+  if (value.length < 2) return "Use at least 2 characters.";
+  if (value.length > 40) return "Use at most 40 characters.";
+  if (!PROJECT_ID_RE.test(value)) {
+    return "Use lowercase letters, numbers and hyphens, starting with a letter or number.";
+  }
+  if (RESERVED_IDS.has(value)) return "That ID is reserved — choose another.";
+  return null;
+}
+
+/** null when `email` looks like an address (trimmed, any case), else what to fix. */
+export function validateEmail(email) {
+  const value = String(email ?? "").trim();
+  if (!value) return "Enter an email address.";
+  if (value.length > MAX_EMAIL_LENGTH || !EMAIL_RE.test(value)) return "Enter a valid email address.";
+  return null;
+}
+
+/** A project id derived from a name ("Main Hospital — Phase 2" -> "main-hospital-phase-2"). */
+export function suggestProjectId(name) {
+  return String(name ?? "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "") // accents left as combining marks by NFKD
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+/, "")
+    .slice(0, 40)
+    .replace(/-+$/, "");
+}
+
+export const sameEmail = (a, b) => String(a ?? "").trim().toLowerCase() === String(b ?? "").trim().toLowerCase();
+
+/** Whether `email` is the project's only PM (removing or demoting them leaves no PM). */
+export function isLastPm(members, email) {
+  const pms = (members || []).filter((m) => m.role === "pm");
+  return pms.length === 1 && sameEmail(pms[0].email, email);
+}
+
+/**
+ * Whether the platform project can no longer be changed. The server refuses once the project
+ * has synced rows or sync state; the detail's sync health is the closest signal the UI has (the
+ * server's 409 `platform_project_locked` stays authoritative).
+ */
+export function isPlatformLocked(project) {
+  if (!project?.platformProject) return false;
+  const s = project.sync || {};
+  return !!(s.running || s.lastIncrementalSuccessAt || s.lastFullSuccessAt || s.lastError);
+}
+
+// Stored sync errors are either these codes or raw text that may hold ACC URLs or ids; raw
+// text is never shown.
+const SYNC_ERRORS = {
+  acc_disconnected: "The ACC connection has expired — reconnect to resume syncing.",
+  full_sync_required: "ACC needs a full sync. It will run on the next scheduled full sync.",
+  platform_project_changed: "The ACC project changed during a sync. The next sync uses the new one.",
+  fenced: "A newer connection replaced the one this sync was using.",
+  db_unavailable: "The database was unavailable during the last sync.",
+};
+
+/** Words for the connection's last sync error; null when there is none. */
+export function describeSyncError(code) {
+  if (!code) return null;
+  return SYNC_ERRORS[code] ?? "The last sync didn't finish. It will try again.";
+}
+
+const CODE_MESSAGES = {
+  project_exists: "A project with that ID already exists — choose another.",
+  platform_project_locked: LOCKED_NOTE,
+  integration_required: INTEGRATION_REMINDER,
+  acc_disconnected: "The ACC connection has expired — reconnect, then try again.",
+  db_unavailable: "The database is unavailable right now.",
+};
+
+/** User-facing text for a setup API failure; `fallback` for anything unrecognised. */
+export function describeSetupError(err, fallback = "Something went wrong — please try again.") {
+  const code = err?.body?.error;
+  if (code && CODE_MESSAGES[code]) return CODE_MESSAGES[code];
+  if (err instanceof AccDisconnectedError) return CODE_MESSAGES.acc_disconnected;
+  if (err instanceof TimeoutError) return "The server is taking too long to answer.";
+  if (err instanceof ForbiddenError) return "You don't have permission to do that.";
+  if (err instanceof NotFoundError) return "This project is no longer available.";
+  if (err?.status === 0) return "Can't reach the server.";
+  if (err?.status === 503) return CODE_MESSAGES.db_unavailable;
+  if (code === "acc_error") return "ACC didn't answer as expected — please try again.";
+  return fallback;
+}

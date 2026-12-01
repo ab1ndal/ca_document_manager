@@ -1,0 +1,147 @@
+import { describe, it, expect } from "vitest";
+import { ApiError, ConflictError, ForbiddenError, TimeoutError } from "../api.js";
+import {
+  describeSetupError,
+  describeSyncError,
+  isLastPm,
+  isPlatformLocked,
+  suggestProjectId,
+  validateEmail,
+  validateProjectId,
+} from "../setup.js";
+
+describe("validateProjectId", () => {
+  it("accepts lowercase letters, digits and hyphens", () => {
+    expect(validateProjectId("ucsf-hdh")).toBeNull();
+    expect(validateProjectId("p1")).toBeNull();
+    expect(validateProjectId("a".repeat(40))).toBeNull();
+  });
+
+  it("rejects uppercase, too short, a leading hyphen and other characters", () => {
+    expect(validateProjectId("UCSF")).toEqual(expect.any(String));
+    expect(validateProjectId("a")).toEqual(expect.any(String));
+    expect(validateProjectId("-x")).toEqual(expect.any(String));
+    expect(validateProjectId("a b")).toEqual(expect.any(String));
+    expect(validateProjectId("a_b")).toEqual(expect.any(String));
+    expect(validateProjectId("a".repeat(41))).toEqual(expect.any(String));
+  });
+
+  it("asks for an id when blank", () => {
+    expect(validateProjectId("")).toMatch(/required|enter/i);
+    expect(validateProjectId(null)).toMatch(/required|enter/i);
+    expect(validateProjectId("   ")).toMatch(/required|enter/i);
+  });
+
+  it("reserves 'global'", () => {
+    expect(validateProjectId("global")).toEqual(expect.any(String));
+  });
+});
+
+describe("validateEmail", () => {
+  it("accepts a plain address, trimmed and any case", () => {
+    expect(validateEmail("pat@example.com")).toBeNull();
+    expect(validateEmail("  Pat.Lee@Example.co.uk ")).toBeNull();
+  });
+
+  it("asks for an email when blank", () => {
+    expect(validateEmail("")).toMatch(/required|enter/i);
+    expect(validateEmail(undefined)).toMatch(/required|enter/i);
+  });
+
+  it("rejects malformed addresses", () => {
+    for (const bad of ["pat", "pat@", "@example.com", "pat@example", "pat @example.com", "pat@example.", "a@b@c.com"]) {
+      expect(validateEmail(bad)).toEqual(expect.any(String));
+    }
+  });
+
+  it("rejects over-long addresses", () => {
+    expect(validateEmail(`${"a".repeat(250)}@x.com`)).toEqual(expect.any(String));
+  });
+});
+
+describe("suggestProjectId", () => {
+  it("slugs a name into a valid id", () => {
+    expect(suggestProjectId("Main Hospital — Phase 2")).toBe("main-hospital-phase-2");
+    expect(validateProjectId(suggestProjectId("Main Hospital — Phase 2"))).toBeNull();
+  });
+
+  it("trims to 40 characters without a trailing hyphen", () => {
+    const id = suggestProjectId(`${"word ".repeat(20)}`);
+    expect(id.length).toBeLessThanOrEqual(40);
+    expect(id.endsWith("-")).toBe(false);
+  });
+
+  it("is empty when nothing usable remains", () => {
+    expect(suggestProjectId("!!!")).toBe("");
+    expect(suggestProjectId("")).toBe("");
+  });
+});
+
+describe("isLastPm", () => {
+  const members = [
+    { email: "a@x.com", role: "pm" },
+    { email: "b@x.com", role: "staff" },
+  ];
+
+  it("is true for the only PM", () => {
+    expect(isLastPm(members, "a@x.com")).toBe(true);
+    expect(isLastPm(members, "A@X.com")).toBe(true);
+  });
+
+  it("is false for staff or when another PM exists", () => {
+    expect(isLastPm(members, "b@x.com")).toBe(false);
+    expect(isLastPm([...members, { email: "c@x.com", role: "pm" }], "a@x.com")).toBe(false);
+    expect(isLastPm([], "a@x.com")).toBe(false);
+  });
+});
+
+describe("isPlatformLocked", () => {
+  it("is locked once the project has synced or tried to", () => {
+    const base = { platformProject: { name: "Tower" } };
+    expect(isPlatformLocked({ ...base, sync: { lastFullSuccessAt: "2026-11-01T00:00:00Z" } })).toBe(true);
+    expect(isPlatformLocked({ ...base, sync: { lastIncrementalSuccessAt: "2026-11-01T00:00:00Z" } })).toBe(true);
+    expect(isPlatformLocked({ ...base, sync: { running: true } })).toBe(true);
+    expect(isPlatformLocked({ ...base, sync: { lastError: "boom" } })).toBe(true);
+  });
+
+  it("is not locked without a platform project or any sync", () => {
+    expect(isPlatformLocked({ platformProject: null, sync: { lastFullSuccessAt: "x" } })).toBe(false);
+    expect(isPlatformLocked({ platformProject: { name: "Tower" }, sync: { running: false } })).toBe(false);
+    expect(isPlatformLocked({ platformProject: { name: "Tower" } })).toBe(false);
+    expect(isPlatformLocked(null)).toBe(false);
+  });
+});
+
+describe("describeSyncError", () => {
+  it("is null without an error", () => {
+    expect(describeSyncError(null)).toBeNull();
+    expect(describeSyncError("")).toBeNull();
+  });
+
+  it("words known codes and never echoes raw text", () => {
+    expect(describeSyncError("acc_disconnected")).toMatch(/reconnect/i);
+    const raw = describeSyncError("GET https://developer.api.autodesk.com/x/b.123 failed: 500");
+    expect(raw).not.toMatch(/autodesk|b\.123|500/);
+    expect(raw).toMatch(/didn't finish/);
+  });
+});
+
+describe("describeSetupError", () => {
+  it("names known server codes without exposing them", () => {
+    const exists = describeSetupError(new ConflictError(null, { error: "project_exists" }));
+    expect(exists).toMatch(/already/i);
+    expect(exists).not.toMatch(/project_exists/);
+    expect(describeSetupError(new ConflictError(null, { error: "platform_project_locked" }))).toMatch(/Locked/);
+    expect(describeSetupError(new ConflictError(null, { error: "integration_required" }))).toMatch(/Custom Integrations/);
+  });
+
+  it("covers access, network, timeout and unknown errors with neutral text", () => {
+    expect(describeSetupError(new ForbiddenError(null))).toMatch(/permission|access/i);
+    expect(describeSetupError(new ApiError(0, null))).toMatch(/reach the server/i);
+    expect(describeSetupError(new TimeoutError(8000))).toMatch(/too long/i);
+    const unknown = describeSetupError(new ApiError(502, { error: "acc_error", status: 500 }), "Couldn't save.");
+    expect(unknown).toMatch(/ACC|Couldn't save/);
+    expect(unknown).not.toMatch(/acc_error/);
+    expect(describeSetupError(new ApiError(500, null), "Couldn't save.")).toBe("Couldn't save.");
+  });
+});

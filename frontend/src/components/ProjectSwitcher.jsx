@@ -1,6 +1,8 @@
 import React from "react";
-import { FolderKanban } from "lucide-react";
+import { FolderKanban, Plus, Settings2 } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
+import { can } from "@/lib/projects";
 
 const STATUS_NOTE = { setup: "Setting up", archived: "Archived" };
 
@@ -14,13 +16,7 @@ function ProjectName({ project }) {
   );
 }
 
-/**
- * Header project picker: only the projects the user can see. With one project it is a plain
- * label. Radix Select gives arrow-key / type-ahead navigation and Escape to close.
- */
-export default function ProjectSwitcher({ projects, projectId, onChange }) {
-  const current = projects.find((p) => p.id === projectId) || null;
-
+function Picker({ projects, current, projectId, onChange }) {
   if (projects.length <= 1) {
     return current ? (
       <div className="flex h-9 min-w-0 max-w-[22rem] items-center gap-2 px-1 text-sm font-medium text-slate-700">
@@ -51,5 +47,37 @@ export default function ProjectSwitcher({ projects, projectId, onChange }) {
         ))}
       </SelectContent>
     </Select>
+  );
+}
+
+/**
+ * Header project picker: only the projects the user can see. With one project it is a plain
+ * label. Radix Select gives arrow-key / type-ahead navigation and Escape to close.
+ * Next to it: "Project setup" (when the current project allows `manage_members` and
+ * `onOpenSetup` is given) and "New project" (Admins, when `onNewProject` is given).
+ */
+export default function ProjectSwitcher({ projects, projectId, onChange, onOpenSetup, onNewProject, isAdmin }) {
+  const current = projects.find((p) => p.id === projectId) || null;
+  const showSetup = !!onOpenSetup && can(current, "manage_members");
+  const showNew = !!onNewProject && !!isAdmin;
+
+  return (
+    <div className="flex min-w-0 items-center gap-1.5">
+      <Picker projects={projects} current={current} projectId={projectId} onChange={onChange} />
+      {showSetup ? (
+        <Button variant="ghost" size="sm" onClick={onOpenSetup} className="text-slate-600" title="Project setup">
+          <Settings2 aria-hidden="true" />
+          <span className="hidden lg:inline">Project setup</span>
+          <span className="sr-only lg:hidden">Project setup</span>
+        </Button>
+      ) : null}
+      {showNew ? (
+        <Button variant="ghost" size="sm" onClick={onNewProject} className="text-slate-600" title="New project">
+          <Plus aria-hidden="true" />
+          <span className="hidden lg:inline">New project</span>
+          <span className="sr-only lg:hidden">New project</span>
+        </Button>
+      ) : null}
+    </div>
   );
 }

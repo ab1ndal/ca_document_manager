@@ -4,11 +4,14 @@ import { useIsAuthenticated, useMsal } from "@azure/msal-react";
 import MainPage from "./pages/MainPage";
 import LoginPage from "./pages/LoginPage";
 import NoProjectsPage from "./pages/NoProjectsPage";
+import ProjectSetupPage from "./pages/ProjectSetupPage";
+import NewProjectDialog from "./components/setup/NewProjectDialog";
 import { Button } from "./components/ui/button";
 import { apiScopes } from "./lib/authConfig";
 import { AuthError, TimeoutError, createApi } from "./lib/api";
 import { clearAllCaches } from "./lib/viewCache";
 import {
+  can,
   isProjectGoneError,
   pickProjectId,
   readLastProject,
@@ -19,6 +22,9 @@ import {
 } from "./lib/projects";
 
 const LOAD_TIMEOUT_MS = 8000;
+
+const SETUP_PAGE = "setup";
+const canOpenSetup = (project) => can(project, "manage_members");
 
 const PROJECT_GONE_NOTICE = { message: "This project is no longer available.", kind: "warning" };
 
@@ -74,6 +80,9 @@ function Workspace({ api, onLogout }) {
   const [projectId, setProjectId] = useState(null);
   const [detail, setDetail] = useState(null); // {id, data}
   const [notice, setNotice] = useState(readAccNotice); // one-shot toast for the next page
+  // `?page=setup` opens project setup (only for projects the user may manage)
+  const [page, setPage] = useState(() => (readLocation().page === SETUP_PAGE ? SETUP_PAGE : null));
+  const [newProjectOpen, setNewProjectOpen] = useState(false);
   const projectIdRef = useRef(projectId);
   useEffect(() => {
     projectIdRef.current = projectId;
@@ -135,7 +144,6 @@ function Workspace({ api, onLogout }) {
 
   useEffect(() => {
     if (!projectId) return undefined;
-    writeLocation({ projectId, page: readLocation().page });
     saveLastProject(projectId);
     let cancelled = false;
     api
@@ -157,9 +165,67 @@ function Workspace({ api, onLogout }) {
     return detail?.id === projectId ? { ...entry, ...detail.data } : entry;
   }, [projects, projectId, detail]);
 
-  const selectProject = useCallback((id) => {
-    setNotice(null); // a pending notice belongs to the project it was raised for
-    setProjectId(id);
+  const onSetupPage = page === SETUP_PAGE && canOpenSetup(project);
+
+  useEffect(() => {
+    if (projectId) writeLocation({ projectId, page: onSetupPage ? SETUP_PAGE : null });
+  }, [projectId, onSetupPage]);
+
+  const selectProject = useCallback(
+    (id) => {
+      setNotice(null); // a pending notice belongs to the project it was raised for
+      setProjectId(id);
+      // setup stays open across projects the user may manage, else back to the RFIs
+      if (!canOpenSetup(projects?.find((p) => p.id === id))) setPage(null);
+    },
+    [projects]
+  );
+
+  /**
+   * Re-read the visible projects and the current project's detail after a setup change (name,
+   * status, connection, platform project, own role). Resolves to the fresh detail, or null.
+   */
+  const refreshProject = useCallback(async () => {
+    const id = projectIdRef.current;
+    if (!id) return null;
+    const opts = { timeoutMs: LOAD_TIMEOUT_MS };
+    const [res, data] = await Promise.all([
+      api.get("/api/projects", opts).catch(() => null),
+      api.forProject(id).get("", opts).catch(() => null),
+    ]);
+    if (Array.isArray(res?.projects)) {
+      const next = reconcileProject(res.projects, projectIdRef.current);
+      setProjects(res.projects);
+      if (next.gone) {
+        setNotice(PROJECT_GONE_NOTICE);
+        setProjectId(next.projectId);
+        return null;
+      }
+    }
+    if (data && projectIdRef.current === id) setDetail({ id, data });
+    return data;
+  }, [api]);
+
+  // A new project (from the New project dialog) opens on its setup page.
+  const openCreatedProject = useCallback(
+    async (created) => {
+      const res = await api.get("/api/projects", { timeoutMs: LOAD_TIMEOUT_MS }).catch(() => null);
+      setProjects((list) => {
+        if (Array.isArray(res?.projects)) return res.projects;
+        // list unavailable: show it until the next reload; its detail brings the permissions
+        return [...(list || []).filter((p) => p.id !== created.id), { ...created, permissions: [] }];
+      });
+      setNotice(null);
+      setProjectId(created.id);
+      setPage(SETUP_PAGE);
+    },
+    [api]
+  );
+
+  const openNewProject = useCallback(() => setNewProjectOpen(true), []);
+  const showPage = useCallback((next) => {
+    setNotice(null); // a notice is shown once, on the page it was raised for
+    setPage(next);
   }, []);
 
   if (loadError) {
@@ -181,20 +247,63 @@ function Workspace({ api, onLogout }) {
     );
   }
   if (projects === null) return <Spinner label="Loading your projects…" />;
-  if (!project) return <NoProjectsPage me={me} onLogout={onLogout} />;
+
+  const newProjectDialog = me?.isAdmin ? (
+    <NewProjectDialog
+      api={api}
+      open={newProjectOpen}
+      onOpenChange={setNewProjectOpen}
+      onCreated={openCreatedProject}
+    />
+  ) : null;
+
+  if (!project) {
+    return (
+      <>
+        <NoProjectsPage me={me} onLogout={onLogout} onNewProject={me?.isAdmin ? openNewProject : undefined} />
+        {newProjectDialog}
+      </>
+    );
+  }
+
+  if (onSetupPage) {
+    return (
+      <>
+        <ProjectSetupPage
+          key={project.id}
+          api={api.forProject(project.id)}
+          me={me}
+          project={project}
+          projects={projects}
+          onSelectProject={selectProject}
+          onBack={() => showPage(null)}
+          onNewProject={openNewProject}
+          onProjectChanged={refreshProject}
+          onLogout={onLogout}
+          initialNotice={notice}
+        />
+        {newProjectDialog}
+      </>
+    );
+  }
 
   return (
-    <MainPage
-      key={project.id}
-      api={api.forProject(project.id)}
-      me={me}
-      project={project}
-      projects={projects}
-      onSelectProject={selectProject}
-      onProjectGone={recheckProjects}
-      onLogout={onLogout}
-      initialNotice={notice}
-    />
+    <>
+      <MainPage
+        key={project.id}
+        api={api.forProject(project.id)}
+        me={me}
+        project={project}
+        projects={projects}
+        onSelectProject={selectProject}
+        onOpenSetup={() => showPage(SETUP_PAGE)}
+        onNewProject={openNewProject}
+        onProjectGone={recheckProjects}
+        onLogout={onLogout}
+        initialNotice={notice}
+      />
+      {newProjectDialog}
+    </>
   );
 }
 

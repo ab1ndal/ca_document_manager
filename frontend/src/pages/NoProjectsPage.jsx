@@ -1,9 +1,12 @@
 import React from "react";
-import { FolderX } from "lucide-react";
+import { FolderX, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
-/** Signed in, but a member of no project (and not an Admin or Principal). */
-export default function NoProjectsPage({ me, onLogout }) {
+/**
+ * Signed in, but a member of no project (and not an Admin or Principal) - or an Admin before
+ * the first project exists, who gets `onNewProject`.
+ */
+export default function NoProjectsPage({ me, onLogout, onNewProject }) {
   return (
     <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
       <div className="flex w-full flex-col gap-4 px-4 py-4 lg:px-6">
@@ -23,9 +26,19 @@ export default function NoProjectsPage({ me, onLogout }) {
               <FolderX className="h-6 w-6" aria-hidden="true" />
             </span>
             <h2 className="text-lg font-semibold text-slate-800">No projects to show</h2>
-            <p className="text-sm text-pretty text-slate-600">
-              You're not on any projects yet — ask an Admin or your PM.
-            </p>
+            {onNewProject ? (
+              <>
+                <p className="text-sm text-pretty text-slate-600">Create the first project to get started.</p>
+                <Button onClick={onNewProject} className="mt-1">
+                  <Plus aria-hidden="true" />
+                  New project
+                </Button>
+              </>
+            ) : (
+              <p className="text-sm text-pretty text-slate-600">
+                You're not on any projects yet — ask an Admin or your PM.
+              </p>
+            )}
           </div>
         </main>
       </div>
