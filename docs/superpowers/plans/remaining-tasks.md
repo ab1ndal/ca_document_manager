@@ -80,7 +80,7 @@ Known limits of piece 1:
     after a user's visit is never missed (smaller now with on-open refresh + 24 h window).
 12. **Task 11 docs:** run commands, env vars (`SYNC_EVERY_SECONDS`, `FULL_SYNC_EVERY_SECONDS`,
     `PG_*`, `ENTRA_*`, `AUTH_MODE`), import scripts, rollback (v1-legacy, Upstash kept 2 weeks,
-    config backup in `backups/`), desktop exe unsupported (`app_launcher.py` broken on v2).
+    config backup in `backups/`), desktop exe retired (launchers + pywebview/pythonnet/pyinstaller removed from v2, 2026-12-01; unused in v1 too; `main` stays frozen).
 13. **Deferred review minors** from the paused session's ledger
     (`.superpowers/sdd/2026-11-25-search-reliability/progress.md`).
 14. **Code-review pass** over the whole branch before merge.
