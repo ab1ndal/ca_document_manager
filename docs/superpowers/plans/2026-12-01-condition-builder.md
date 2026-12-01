@@ -39,6 +39,17 @@
    `visibility='private'`, `owner_key`).
 Still open: questions 5-11 below.
 
+## Integration notes from wave A (2026-12-01)
+- Task 3 imports `PSEUDO_FIELDS` (Days open / Any text) from `backend/conditions/model.py`; don't redefine.
+- Depth limit counts groups only, root = 1 (backend Task 1 and frontend Task 15 agree).
+- Task 13: each `/conditions/schema` field must carry `options: [{id, name}]` (catalog shape), or
+  `leafText` shows dropdown values as "N values are no longer known".
+- Location values have no name source yet (catalog has no location options); the engine/UI task
+  that handles locations must supply names.
+- `normalize` has one copy (`backend/conditions/tags.py`); `classify.py` imports it.
+- Tag parser deliberately differs from the classifier on repeated misspelled prefixes
+  ("INC2/1NC3" -> {2, 3}, classifier {1, 2, 3}); `prove` will show it if UCSF has such text.
+
 ## Global Constraints
 
 - **UCSF never stops working.** `main` untouched; never push. Every commit keeps the suites green: `env -u PG_TEST_DB poetry run pytest -q -p no:cacheprovider`, with `PG_TEST_DB=cadocmgr_test` where a task touches the store, and `cd frontend && npx vitest run && npm run lint && npm run build`.
