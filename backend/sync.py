@@ -1052,7 +1052,8 @@ class _Run:
         self.history_fields = history_names.merge_latest(self.history_fields, fields)
         self.history_options = history_names.merge_latest(self.history_options, options)
 
-    def crawl_activities(self, rows: list[dict], first=()) -> None:
+    def crawl_activities(self, rows: list[dict], first=(), *, cap: int | None = None,
+                         budget: float | None = None) -> list[str]:
         """Read the activity logs and comments of `rows` whose `updatedAt` (comments: also
         `commentsCount`) changed since the last read, or that were never stored in full (a
         gradual backfill): NYA candidates first, then newest first, within the per-run cap and
@@ -1062,7 +1063,8 @@ class _Run:
         names are harvested (`record_history_names`; the stored, trimmed entries keep them too,
         which `catalog_cli names-from-history` reads). A failed part is
         retried next run and costs only a warning. Ids in `first` (marked stale: changed
-        without a new `updatedAt`) lead the order."""
+        without a new `updatedAt`) lead the order. `cap` / `budget` override the run kind's
+        defaults. Returns the ids it tried (read, failed or unsaved)."""
         user_id = (self.store.get_acc_identity(self.pid) or {}).get("user_id")
         wanted: dict[str, tuple[dict, str | None, str | None]] = {}
         for r in rows:
@@ -1070,7 +1072,7 @@ class _Run:
                 continue
             wanted[r["id"]] = (r, activity_signature(r), comments_signature(r))
         if not wanted:
-            return
+            return []
         stored = self.store.get_history_signatures(self.pid, list(wanted))
         due = []
         for rid, (r, act_sig, com_sig) in wanted.items():
@@ -1080,7 +1082,7 @@ class _Run:
             if job[1] or job[2]:
                 due.append(job)
         if not due:
-            return
+            return []
         due.sort(key=lambda j: (str(j[0].get("updatedAt") or ""), j[0]["id"]), reverse=True)
         if self.scoped:
             due.sort(key=lambda j: 0 if self.scope_fn(j[0]) else 1)  # in scope first
@@ -1090,11 +1092,14 @@ class _Run:
         if first:
             due.sort(key=lambda j: 0 if j[0]["id"] in first else 1)  # stale history first
         full = self.kind == "full"
-        cap = FULL_ACTIVITY_MAX_RFIS if full else INCREMENTAL_ACTIVITY_MAX_RFIS
-        budget = FULL_ACTIVITY_BUDGET_SECONDS if full else INCREMENTAL_ACTIVITY_BUDGET_SECONDS
+        if cap is None:
+            cap = FULL_ACTIVITY_MAX_RFIS if full else INCREMENTAL_ACTIVITY_MAX_RFIS
+        if budget is None:
+            budget = FULL_ACTIVITY_BUDGET_SECONDS if full else INCREMENTAL_ACTIVITY_BUDGET_SECONDS
         deadline = time.monotonic() + budget
         limit = min(cap, len(due))
-        done = failed = com_done = com_failed = unsaved = 0
+        done = failed = com_done = com_failed = unsaved = found = found_v2 = 0
+        tried: list[str] = []
         i = 0
         while i < limit and time.monotonic() < deadline:
             self.guard()
@@ -1106,6 +1111,7 @@ class _Run:
             comments: dict[str, tuple[str, list[dict]]] = {}
             received_v2: dict[str, tuple[datetime | None, str]] = {}
             for rid, act_sig, act, com_sig, com in self.executor.map(self._history, chunk):
+                tried.append(rid)
                 if act is not None:
                     kind, data = act
                     if kind == "failed":
@@ -1133,6 +1139,8 @@ class _Run:
             if self._save_history(people, companies, results, comments):
                 done += len(results)
                 com_done += len(comments)
+                found += sum(1 for _, at, _ in results.values() if at is not None)
+                found_v2 += sum(1 for at, _ in received_v2.values() if at is not None)
                 if received_v2:
                     try:
                         self.store.set_received_v2(self.pid, received_v2)
@@ -1144,6 +1152,10 @@ class _Run:
         self.add("activity_rfis", done)
         self.add("comment_rfis", com_done)
         self.add("activities_pending", len(due) - i)
+        if found:
+            self.add("received_found", found)
+        if found_v2:
+            self.add("received_v2_found", found_v2)
         if failed:
             self.add("activity_failed", failed)
             self.warn(f"activity log: {failed} RFI(s) could not be read (retried next run)")
@@ -1157,6 +1169,7 @@ class _Run:
             self.add("history_unsaved", unsaved)
             self.warn(f"activity/comments: {unsaved} RFI(s) could not be saved"
                       " (retried next run)")
+        return tried
 
 
 def _effective_kind(store: Store, project_id: str, mode: str) -> tuple[str, datetime | None]:
