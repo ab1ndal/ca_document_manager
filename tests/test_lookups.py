@@ -383,7 +383,7 @@ def no_sleep(_):
 def test_backfill_attachments_batches_under_the_lock(clock):
     store, acc, rfis = backfill_env(clock)
     out = sync.backfill_attachments(acc, store, PID, expect_platform=NO_PICK_CHECK, batch=2,
-                                    sleep=no_sleep)
+                                    sleep=no_sleep, yield_seconds=0)
     assert out["status"] == "ok", out
     assert out["counts"]["attachment_folders"] == 5 and out["batches"] == 3
     assert out["counts"]["attachments_pending"] == 0
@@ -423,9 +423,20 @@ def test_backfill_waits_for_the_lock_between_batches(clock):
             other.__exit__(None, None, None)  # ... and finishes
 
     out = sync.backfill_attachments(acc, store, PID, expect_platform=NO_PICK_CHECK, batch=2,
-                                    sleep=sleep)
+                                    sleep=sleep, yield_seconds=0)
     assert out["status"] == "ok", out
     assert len(waits) == 2 and out["counts"]["attachment_folders"] == 3
+
+
+def test_backfill_yields_the_lock_between_batches(clock):
+    """Released for `yield_seconds` (default BACKFILL_YIELD_SECONDS) between batches so the
+    scheduler and the on-open refresh, which try the lock once, get in."""
+    store, acc, rfis = backfill_env(clock, n=3)
+    waits = []
+    out = sync.backfill_attachments(acc, store, PID, expect_platform=NO_PICK_CHECK, batch=2,
+                                    sleep=waits.append)
+    assert out["status"] == "ok", out
+    assert waits == [sync.BACKFILL_YIELD_SECONDS] and sync.BACKFILL_YIELD_SECONDS == 90.0
 
 
 def test_backfill_gives_up_on_the_lock_with_pending(clock, monkeypatch):
