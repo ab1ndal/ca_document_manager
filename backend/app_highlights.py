@@ -46,6 +46,7 @@ NAME_CONTROL = "Use a name without control characters"
 COLOR_UNKNOWN = "Pick one of the highlight colors"
 CONDITION_OTHER_KIND = "This condition is for a different kind of item"
 UPDATE_KEYS = ("name", "color", "condition", "enabled")
+MAX_VERSION_DIGITS = 18  # a DELETE ?version= longer than this is a 400, never parsed
 
 
 # ====================================================================== helpers
@@ -96,12 +97,28 @@ def _condition_messages(cond, cctx: ConditionContext) -> list[str]:
     return validate(cond, cctx, require_leaf=True)
 
 
-def _rules_ctx(views, rules: list[dict]) -> ConditionContext | None:
+class _Unreadable:
+    """Stands in for the condition context when it could not be built: every rule reads as
+    unreadable (`warning`: plain words, or with the error text for Admins), the list still
+    loads - as the view does."""
+
+    def __init__(self, warning: str):
+        self.warning = warning
+
+
+def _rules_ctx(views, rules: list[dict], access=None) -> ConditionContext | _Unreadable | None:
     """One condition context for the request's rules (None when there are none). It reads
-    every stored RFI only when a rule uses a value-list field (`ViewService.rules_context`)."""
+    every stored RFI only when a rule uses a value-list field (`ViewService.rules_context`).
+    A failure -> `_Unreadable` (raw error text only for Admins, as `public_error`)."""
     if not rules:
         return None
-    return views.rules_context([r.get("condition") for r in rules])
+    try:
+        return views.rules_context([r.get("condition") for r in rules])
+    except Exception as e:  # noqa: BLE001 - the list loads without summaries, and says so
+        logger.warning("highlight rules: no condition context", exc_info=True)
+        if access is not None and allowed(access, "connect"):
+            return _Unreadable(f"{RULE_UNREADABLE}: {type(e).__name__}: {e}")
+        return _Unreadable(RULE_UNREADABLE)
 
 
 def _summary(cond, cctx: ConditionContext) -> str:
@@ -142,19 +159,23 @@ class _Authors:
         return self._names.get(text.strip().lower()) or text
 
 
-def _rule_json(rule: dict, cctx: ConditionContext, authors: _Authors) -> dict:
+def _rule_json(rule: dict, cctx: ConditionContext | _Unreadable, authors: _Authors) -> dict:
     cond = rule.get("condition")
+    if isinstance(cctx, _Unreadable):
+        summary, warnings = RULE_UNREADABLE, [cctx.warning]
+    else:
+        summary, warnings = _summary(cond, cctx), _warnings(cond, cctx)
     return {
         "id": rule["id"], "name": rule["name"], "color": rule["color"],
         "enabled": rule["enabled"], "position": rule["position"], "version": rule["version"],
-        "condition": cond, "summary": _summary(cond, cctx), "warnings": _warnings(cond, cctx),
+        "condition": cond, "summary": summary, "warnings": warnings,
         "createdBy": authors(rule.get("created_by")), "createdAt": _iso(rule.get("created_at")),
         "updatedBy": authors(rule.get("updated_by")), "updatedAt": _iso(rule.get("updated_at")),
     }
 
 
 def _rules_json(store, ctx: ProjectCtx, rules: list[dict]) -> list[dict]:
-    cctx = _rules_ctx(ctx.runtime.views, rules)
+    cctx = _rules_ctx(ctx.runtime.views, rules, ctx.access)
     authors = _Authors(store, ctx.pid)
     return [_rule_json(r, cctx, authors) for r in rules]
 
@@ -164,7 +185,7 @@ def _one_json(store, ctx: ProjectCtx, rule: dict | None,
     if rule is None:
         return None
     if cctx is None:
-        cctx = _rules_ctx(ctx.runtime.views, [rule])
+        cctx = _rules_ctx(ctx.runtime.views, [rule], ctx.access)
     return _rule_json(rule, cctx, _Authors(store, ctx.pid))
 
 
@@ -297,17 +318,18 @@ def add_highlight_routes(app: FastAPI) -> None:
     def delete_highlight_rule(request: Request, rule_id: str,
                               version: str | None = Query(None), kind: str = KIND,
                               ctx: ProjectCtx = Depends(project_access("edit_rules"))):
+        store = store_of(request)
+        if _find(store, ctx.pid, rule_id) is None:  # as PUT: unknown rule first, then kind
+            raise NotFound()
         if kind != KIND:
             return _bad("unknown item kind")
-        store = store_of(request)
-        if _find(store, ctx.pid, rule_id) is None:
-            raise NotFound()
         # parsed here, not by FastAPI, so a bad value gets this API's 400 shape
-        if version is None or not version.strip():
+        text = (version or "").strip()
+        if not text:
             return _bad("version is required")
-        if not version.strip().isascii() or not version.strip().isdigit():
+        if not (text.isascii() and text.isdigit() and len(text) <= MAX_VERSION_DIGITS):
             return _bad("version must be a whole number")
-        version = int(version)
+        version = int(text)
         try:
             store.delete_highlight_rule(ctx.pid, KIND, rule_id, expected_version=version,
                                         by=ctx.user.upn)

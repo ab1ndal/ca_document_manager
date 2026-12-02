@@ -2914,3 +2914,32 @@ def test_delete_bad_version_uses_the_api_error_shape(env):
         assert r.status_code == 400, bad
         assert r.json()["error"] == "bad_request" and "detail" in r.json(), bad
     assert len(env.store.list_highlight_rules(P, "rfi")) == 1
+
+
+def test_highlight_rules_get_survives_a_context_failure(env, monkeypatch):
+    """The failure the view survives: GET still lists the rules, each unreadable; the raw
+    error text only for admins."""
+    from backend.highlights import RULE_UNREADABLE
+    from backend.views import ViewService
+
+    hl_seed(env.store, "A")
+    hl_seed(env.store, "B")
+
+    def boom(*a, **k):
+        raise RuntimeError("catalog read failed")
+    monkeypatch.setattr(ViewService, "rules_context", boom)
+    staff = hl_rules(env)
+    assert [r["name"] for r in staff] == ["A", "B"]
+    assert all(r["warnings"] == [RULE_UNREADABLE] and r["summary"] == RULE_UNREADABLE
+               for r in staff)
+    admin = hl_rules(env, ADMIN_AUTH)
+    assert all(RULE_UNREADABLE in r["warnings"][0] and "catalog read failed" in r["warnings"][0]
+               for r in admin)
+    assert not any("catalog read failed" in w for r in staff for w in r["warnings"])
+
+
+def test_delete_huge_version_is_the_api_400(env):
+    rule = hl_seed(env.store)
+    r = env.http.delete(f"{HL}/{rule['id']}?version={'9' * 400}", headers=AUTH)
+    assert r.status_code == 400 and r.json()["error"] == "bad_request"
+    assert len(env.store.list_highlight_rules(P, "rfi")) == 1
