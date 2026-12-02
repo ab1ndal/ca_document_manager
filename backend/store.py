@@ -566,6 +566,16 @@ def new_view_id(name) -> str:
     return f"{slug[:40].strip('-') or 'view'}-{secrets.token_hex(3)}"
 
 
+def view_columns_ok(columns: object) -> bool:
+    """View columns: ConfigTab's field objects (`{key, label, type, enabled, order}`, the
+    shape the frontend reads and writes), each with a text key; a plain key (older rows) is
+    accepted too."""
+    return isinstance(columns, list) and all(
+        (isinstance(c, str) and c) or (isinstance(c, dict) and isinstance(c.get("key"), str)
+                                       and c["key"])
+        for c in columns)
+
+
 def _check_view(row: dict) -> dict:
     """`row` with its name trimmed; any invalid part -> ValueError."""
     row = dict(row, name=check_catalog_name(row.get("name")))
@@ -579,9 +589,8 @@ def _check_view(row: dict) -> dict:
         raise ValueError("view filters must be objects")
     if not isinstance(row.get("query"), str):
         raise ValueError("view query must be text")
-    if not isinstance(row.get("columns"), list) or not all(
-            isinstance(c, str) for c in row["columns"]):
-        raise ValueError("view columns must be a list of field keys")
+    if not view_columns_ok(row.get("columns")):
+        raise ValueError("view columns must be a list of fields with a key")
     if row.get("owner_key") is not None and not isinstance(row["owner_key"], str):
         raise ValueError("view owner must be text")
     return row

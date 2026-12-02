@@ -1283,7 +1283,7 @@ def _mirror_into_views(store, pid: str, configs: dict, by: str) -> None:
     """`config:increments` -> the `inc-N` views' query / columns (only what changed; on a
     concurrent edit re-read and retry once). Best effort: the legacy write stands."""
     from backend.classify import parse_view_increment
-    from backend.conditions_legacy import legacy_view_query
+    from backend.conditions_legacy import legacy_columns, legacy_view_query
     from backend.errors import StaleView
 
     for name, cfg in configs.items():
@@ -1292,7 +1292,7 @@ def _mirror_into_views(store, pid: str, configs: dict, by: str) -> None:
             continue
         try:
             want = {"query": legacy_view_query(cfg.get("searchTerm") or "", n),
-                    "columns": [str(c) for c in (cfg.get("fields") or [])]}
+                    "columns": legacy_columns(cfg.get("fields"))}
             for attempt in range(2):
                 view = store.get_view_def(pid, f"inc-{n}")
                 if view is None:

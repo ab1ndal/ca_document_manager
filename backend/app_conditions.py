@@ -50,8 +50,9 @@ from backend.conditions.model import (ALL_IN_SCOPE, CONDITION_VERSION, CONNECTIO
                                       CompileError, ConditionContext, describe, kind_of,
                                       validate)
 from backend.conditions.tags import TagSet, find
+from backend.conditions_legacy import legacy_columns
 from backend.errors import DuplicateName, Forbidden, NotFound, StaleSettings, StaleView
-from backend.store import TOO_MANY_PRIVATE_VIEWS, check_catalog_name
+from backend.store import TOO_MANY_PRIVATE_VIEWS, check_catalog_name, view_columns_ok
 from backend.views import ViewService, _owner_key
 
 __all__ = ["TRY_TARGETS", "TryRequest", "add_condition_routes", "stored_view",
@@ -173,7 +174,8 @@ def _view_json(view: dict, ctx: ProjectCtx, cctx: ConditionContext) -> dict:
         "canEditBase": shared and allowed(ctx.access, "edit_settings"),
         "filter": view["filter"], "baseFilter": view.get("base_filter"),
         "filterSummary": _summary(view["filter"], cctx),
-        "query": view.get("query") or "", "columns": list(view.get("columns") or []),
+        "query": view.get("query") or "", "columns": legacy_columns(
+            view.get("columns"), cctx.catalog if cctx is not None else None),
     }
 
 
@@ -197,8 +199,7 @@ _VIEW_KEYS: dict[str, tuple[str, Callable[[Any], bool], str]] = {
     "baseFilter": ("base_filter", lambda v: v is None or isinstance(v, dict),
                    "baseFilter must be an object or null"),
     "query": ("query", lambda v: isinstance(v, str), "query must be text"),
-    "columns": ("columns", lambda v: isinstance(v, list) and all(isinstance(c, str) for c in v),
-                "columns must be a list of field keys"),
+    "columns": ("columns", view_columns_ok, "columns must be a list of fields with a key"),
 }
 
 
@@ -789,15 +790,22 @@ def _stale_view(view: dict, ctx: ProjectCtx, cctx: ConditionContext) -> JSONResp
 def _mirror_increments(store, pid: str, view: dict) -> None:
     """An `inc-N` view's query / columns also go to the legacy `config:increments` (rollback
     until phase F). Best effort after the view write."""
+    from backend.catalog import load_catalog
     from backend.conditions_legacy import mirror_config
 
     mirrored = mirror_config(view)
     if mirrored is None:
         return
-    key, value = mirrored
     try:
         configs = store.get_config(pid, "increments") or {}
         configs = dict(configs) if isinstance(configs, dict) else {}
+        try:
+            catalog = load_catalog(store, pid)
+        except Exception:  # noqa: BLE001 - labels then come from the field list
+            logger.warning("view %s: catalog unavailable for the config mirror", view.get("id"),
+                           exc_info=True)
+            catalog = None
+        key, value = mirror_config(view, configs.get(mirrored[0]), catalog)
         configs[key] = value
         store.set_config(pid, "increments", configs)
     except Exception:  # noqa: BLE001 - the view write stands; the mirror is for rollback

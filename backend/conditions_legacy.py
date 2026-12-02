@@ -13,11 +13,14 @@ import re
 
 from backend import classify
 from backend.conditions import history
-from backend.fields import increment_options, parse_query, strip_increment_terms
+from backend.acc.fields import BUILTIN_RFI_FIELDS
+from backend.fields import (_UUID, UNNAMED_FIELD, increment_options, parse_query,
+                            strip_increment_terms)
 from backend.store import OPEN_STATUSES
 
-__all__ = ["LEGACY_TAG_SET", "legacy_base_filter", "legacy_received", "legacy_scope",
-           "legacy_signature_fresh", "legacy_view", "legacy_view_query", "mirror_config"]
+__all__ = ["LEGACY_TAG_SET", "column_keys", "legacy_base_filter", "legacy_columns",
+           "legacy_received", "legacy_scope", "legacy_signature_fresh", "legacy_view",
+           "legacy_view_query", "mirror_config"]
 
 LEGACY_TAG_SET: dict = {
     "id": "inc", "name": "Increment", "word": "INC", "values": {"from": 1, "to": 6},
@@ -99,22 +102,98 @@ def legacy_view_query(search_term: str | None, n: int) -> str:
                        for t in strip_increment_terms(parse_query(search_term), n))
 
 
-def legacy_view(n: int, saved_cfg: dict | None) -> dict:
-    """View `inc-n` from today's saved INC n config (`{"searchTerm", "fields"}`)."""
+_BUILTINS = {b["key"]: b for b in BUILTIN_RFI_FIELDS}
+
+
+def _field_meta(key: str, catalog) -> tuple[str, str]:
+    """(label, type) for `key` as the field list shows it: the catalog's name, else the
+    built-in's, else the neutral "Unnamed field" (an id is never a label)."""
+    f = catalog.field(key) if catalog is not None else None
+    b = _BUILTINS.get(key)
+    name = (f.name if f is not None else None) or (b["name"] if b else None) or UNNAMED_FIELD
+    type_ = (f.type if f is not None else None) or (b["type"] if b else None) or "string"
+    return name, type_
+
+
+def _is_label(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and not _UUID.match(value.strip())
+
+
+def _order(entry: object, position: int) -> float:
+    order = entry.get("order") if isinstance(entry, dict) else None
+    ok = isinstance(order, (int, float)) and not isinstance(order, bool)
+    return float(order) if ok else float(position)
+
+
+def legacy_columns(fields: object, catalog=None) -> list[dict]:
+    """ConfigTab's `{key, type, label, order, enabled}` column objects from a saved `fields`
+    list (also view `columns`) in `order` (stable; a missing order or a plain-string key - the
+    older shape, enabled - counts as its list position), renumbered 1..n; an object without
+    `enabled` is off, as the legacy table shows it. Entries without a text key are skipped and a repeated key keeps its first
+    entry; a missing label/type (or a raw id as the label) comes from `catalog` / the field
+    list. Other keys of an object are kept."""
+    entries: list[tuple[float, int, dict]] = []
+    seen: set[str] = set()
+    for i, entry in enumerate(fields if isinstance(fields, list) else []):
+        if isinstance(entry, str):
+            col = {"key": entry, "enabled": True}
+        elif isinstance(entry, dict) and isinstance(entry.get("key"), str):
+            col = copy.deepcopy(entry)
+            col["enabled"] = bool(entry.get("enabled"))
+        else:
+            continue
+        if not col["key"] or col["key"] in seen:
+            continue
+        seen.add(col["key"])
+        entries.append((_order(entry, i + 1), i, col))
+    entries.sort(key=lambda e: (e[0], e[1]))
+    out = []
+    for pos, (_, _, col) in enumerate(entries, start=1):
+        label, type_ = _field_meta(col["key"], catalog)
+        if not _is_label(col.get("label")):
+            col["label"] = label
+        if not isinstance(col.get("type"), str) or not col["type"]:
+            col["type"] = type_
+        out.append({"key": col.pop("key"), "type": col.pop("type"), "label": col.pop("label"),
+                    "order": pos, "enabled": col.pop("enabled"),
+                    **{k: v for k, v in col.items() if k != "order"}})
+    return out
+
+
+def column_keys(columns: object) -> list[str]:
+    """The enabled column keys in order (what a table shows)."""
+    return [c["key"] for c in legacy_columns(columns) if c["enabled"]]
+
+
+def legacy_view(n: int, saved_cfg: dict | None, catalog=None) -> dict:
+    """View `inc-n` from today's saved INC n config (`{"searchTerm", "fields"}`); its columns
+    are the config's field objects (`legacy_columns`)."""
     cfg = saved_cfg if isinstance(saved_cfg, dict) else {}
     return {"id": f"inc-{n}", "name": f"INC {n}", "visibility": "shared", "owner_key": None,
             "filter": _cond({"all": []}), "base_filter": legacy_base_filter(n),
             "query": legacy_view_query(cfg.get("searchTerm") or "", n),
-            "columns": list(cfg.get("fields") or []), "position": n}
+            "columns": legacy_columns(cfg.get("fields"), catalog), "position": n}
 
 
-def mirror_config(view: dict) -> tuple[str, dict] | None:
-    """For an `inc-N` view, the legacy config key and value it writes back (rollback)."""
+def mirror_config(view: dict, saved_cfg: dict | None = None,
+                  catalog=None) -> tuple[str, dict] | None:
+    """For an `inc-N` view, the legacy config key and value it writes back (rollback), in
+    ConfigTab's shape and merged with the saved INC N config `saved_cfg`: the view's columns
+    in its order (a field the config had keeps its label/type), then the config's other fields
+    switched off (nothing is lost); other config keys are kept."""
     m = _INC_VIEW.match(str(view.get("id") or ""))
     if m is None:
         return None
-    return f"INC {m.group(1)}", {"searchTerm": view.get("query") or "",
-                                 "fields": list(view.get("columns") or [])}
+    saved = saved_cfg if isinstance(saved_cfg, dict) else {}
+    before = {c["key"]: c for c in legacy_columns(saved.get("fields"), catalog)}
+    cols = legacy_columns(view.get("columns"), catalog)
+    in_view = {c["key"] for c in cols}
+    merged = [{**c, **{k: v for k, v in before.get(c["key"], {}).items()
+                       if k not in ("enabled", "order")}} for c in cols]
+    merged += [{**c, "enabled": False, "order": len(cols) + i}
+               for i, c in enumerate((c for k, c in before.items() if k not in in_view), 1)]
+    return f"INC {m.group(1)}", {**saved, "searchTerm": view.get("query") or "",
+                                 "fields": legacy_columns(merged, catalog)}
 
 
 # ---------------------------------------------------------------- decisions

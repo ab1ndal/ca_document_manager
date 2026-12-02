@@ -283,19 +283,123 @@ def test_view_query_parses_back_to_the_stripped_terms(term):
         assert parse_query(L.legacy_view_query(term, n)) == want, (term, n)
 
 
+# The live `config:increments` field shape (ConfigTab): objects with key/type/label/order/enabled.
+CUSTOM_NAMED = "1a2b3c4d-0000-4000-8000-00000000000a"
+CUSTOM_UNNAMED = "1a2b3c4d-0000-4000-8000-00000000000b"
+INC2_FIELDS = [
+    {"key": "title", "type": "string", "label": "Title", "order": 2, "enabled": True},
+    {"key": "customIdentifier", "type": "string", "label": "RFI#", "order": 1, "enabled": True},
+    {"key": "status", "type": "string", "label": "Status", "order": 3, "enabled": False},
+    {"key": "question", "type": "string", "label": "Question", "order": 4, "enabled": True},
+    "priority",                     # older shape: a plain key (order = its list position)
+    {"label": "no key", "order": 9, "enabled": True},  # malformed: skipped, never a crash
+    42,
+    {"key": "createdAt", "type": "datetime", "label": "Created At", "order": 5, "enabled": True},
+    {"key": "dueDate", "type": "date", "label": "Due (per ACC)", "order": 6, "enabled": True},
+    {"key": "title", "type": "string", "label": "Title again", "order": 7, "enabled": True},
+]
+INC2_ENABLED = ["customIdentifier", "title", "question", "priority", "createdAt", "dueDate"]
+
+FIELD_CATALOG = build_catalog("p1", "rfi", {
+    "version": 1,
+    "fields": [{"field_key": CUSTOM_NAMED, "origin": "custom", "name_manual": "Spec Section",
+                "value_kind": "text", "hidden": False},
+               {"field_key": CUSTOM_UNNAMED, "origin": "custom", "value_kind": "text",
+                "hidden": False}],
+    "options": []}, TYPES)
+
+
 def test_legacy_view():
     cfg = {"searchTerm": "INC 4 OR door", "fields": ["title", "status"]}
-    assert L.legacy_view(4, cfg) == {
+    view = L.legacy_view(4, cfg)
+    assert view == {
         "id": "inc-4", "name": "INC 4", "visibility": "shared", "owner_key": None,
         "filter": {"v": 1, "kind": "rfi", "root": {"all": []}},
         "base_filter": L.legacy_base_filter(4), "query": "door",
-        "columns": ["title", "status"], "position": 4}
+        "columns": [
+            {"key": "title", "type": "string", "label": "Title", "order": 1, "enabled": True},
+            {"key": "status", "type": "string", "label": "Status", "order": 2,
+             "enabled": True}],
+        "position": 4}
     bare = L.legacy_view(2, None)
     assert bare["query"] == "" and bare["columns"] == []
 
 
+def test_legacy_view_columns_from_the_saved_object_shape():
+    view = L.legacy_view(2, {"searchTerm": "", "fields": copy.deepcopy(INC2_FIELDS)})
+    cols = view["columns"]
+    assert all(isinstance(c, dict) and isinstance(c["key"], str) for c in cols)
+    assert L.column_keys(cols) == INC2_ENABLED
+    # disabled kept in its place
+    assert [c["key"] for c in cols] == ["customIdentifier", "title", "status", "question",
+                                        "priority", "createdAt", "dueDate"]
+    assert [c["order"] for c in cols] == list(range(1, len(cols) + 1))
+    by_key = {c["key"]: c for c in cols}
+    assert by_key["status"]["enabled"] is False
+    assert by_key["dueDate"] == {"key": "dueDate", "type": "date", "label": "Due (per ACC)",
+                                 "order": 7, "enabled": True}
+    assert by_key["title"]["label"] == "Title"  # first entry of a duplicated key wins
+    # a plain key sits at its list position, labelled like the field list
+    assert by_key["priority"] == {"key": "priority", "type": "string", "label": "Priority",
+                                  "order": 5, "enabled": True}
+    # the store accepts it (the live failure: "view columns must be a list of field keys")
+    from backend.store import _check_view
+    _check_view(view)
+
+
+def test_legacy_columns_ignore_junk():
+    assert L.legacy_columns(None) == [] and L.legacy_columns("title") == []
+    assert L.legacy_columns([None, {}, {"key": ""}, {"key": 3}, ""]) == []
+    # an object without `enabled` is hidden, as the legacy table shows it
+    assert L.legacy_columns([{"key": "title", "label": "Title"}])[0]["enabled"] is False
+    # a raw UUID is never a label when the catalog has a name; unnamed -> neutral text
+    cols = L.legacy_columns([{"key": CUSTOM_NAMED, "label": CUSTOM_NAMED, "enabled": True},
+                             CUSTOM_UNNAMED], FIELD_CATALOG)
+    assert [c["label"] for c in cols] == ["Spec Section", "Unnamed field"]
+
+
 def test_mirror_config_only_inc_views():
     view = L.legacy_view(3, {"searchTerm": "door", "fields": ["title"]})
-    assert L.mirror_config(view) == ("INC 3", {"searchTerm": "door", "fields": ["title"]})
+    assert L.mirror_config(view) == ("INC 3", {"searchTerm": "door", "fields": [
+        {"key": "title", "type": "string", "label": "Title", "order": 1, "enabled": True}]})
     for vid in ("custom-search", "inc-7", "inc-0", "my-view", "inc-3x"):
         assert L.mirror_config({**view, "id": vid}) is None
+
+
+def test_legacy_config_round_trip():
+    cfg = {"searchTerm": "slab", "fields": copy.deepcopy(INC2_FIELDS)}
+    key, out = L.mirror_config(L.legacy_view(2, cfg), cfg, FIELD_CATALOG)
+    assert key == "INC 2" and out["searchTerm"] == "slab"
+    assert all(isinstance(f, dict) for f in out["fields"])
+    enabled = [f for f in out["fields"] if f["enabled"]]
+    assert [f["key"] for f in sorted(enabled, key=lambda f: f["order"])] == INC2_ENABLED
+    by_key = {f["key"]: f for f in out["fields"]}
+    assert by_key["dueDate"]["label"] == "Due (per ACC)" and by_key["dueDate"]["type"] == "date"
+    assert by_key["customIdentifier"]["label"] == "RFI#"
+    assert by_key["status"]["enabled"] is False
+    # and back again: the same view
+    assert L.legacy_view(2, out)["columns"] == L.legacy_view(2, cfg)["columns"]
+
+
+def test_mirror_config_merges_with_the_saved_fields():
+    saved = {"searchTerm": "old", "fields": [
+        {"key": "title", "type": "string", "label": "My title", "order": 1, "enabled": True},
+        {"key": "status", "type": "string", "label": "Status", "order": 2, "enabled": True},
+        {"key": "question", "type": "string", "label": "Question", "order": 3,
+         "enabled": False}]}
+    view = {"id": "inc-5", "query": "new", "columns": [
+        "dueDate", {"key": "title", "enabled": True, "order": 2}, CUSTOM_NAMED, CUSTOM_UNNAMED]}
+    key, out = L.mirror_config(view, saved, FIELD_CATALOG)
+    assert key == "INC 5"
+    assert out == {"searchTerm": "new", "fields": [
+        {"key": "dueDate", "type": "date", "label": "Due (per ACC)", "order": 1,
+         "enabled": True},
+        {"key": "title", "type": "string", "label": "My title", "order": 2, "enabled": True},
+        {"key": CUSTOM_NAMED, "type": "string", "label": "Spec Section", "order": 3,
+         "enabled": True},
+        {"key": CUSTOM_UNNAMED, "type": "string", "label": "Unnamed field", "order": 4,
+         "enabled": True},
+        # previously configured, no longer in the view: kept, switched off
+        {"key": "status", "type": "string", "label": "Status", "order": 5, "enabled": False},
+        {"key": "question", "type": "string", "label": "Question", "order": 6,
+         "enabled": False}]}

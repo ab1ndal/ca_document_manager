@@ -250,6 +250,8 @@ def test_create_view_422_messages(cenv):
         assert r.status_code == 422 and r.json()["error"] == "invalid_name"
     assert new_view(cenv, visibility="public").status_code == 400
     assert new_view(cenv, columns="title").status_code == 400
+    assert new_view(cenv, columns=[{"label": "no key"}]).status_code == 400
+    assert new_view(cenv, columns=[3]).status_code == 400
     for i in range(MAX_PRIVATE_VIEWS):
         cenv.store.create_view(P, "rfi", {"name": f"V{i}", "visibility": "private",
                                           "owner_key": "user@nya.com", "filter": EMPTY}, BY)
@@ -263,6 +265,22 @@ def test_create_view_422_messages(cenv):
     assert (r.json()["columns"], r.json()["query"], r.json()["baseFilter"]) == (
         src["columns"], src["query"], None)
 
+
+def test_view_columns_are_the_field_objects(cenv):
+    """The Views tab sends ConfigTab's {key, label, type, enabled, order} objects; a view saved
+    with plain keys (older rows) reads back as objects too."""
+    cols = [{"key": "title", "label": "Title", "type": "string", "enabled": True, "order": 1},
+            {"key": "status", "label": "Status", "type": "string", "enabled": False,
+             "order": 2}]
+    r = new_view(cenv, name="Objects", columns=cols)
+    assert r.status_code == 201, r.text
+    assert r.json()["columns"] == cols
+    r = new_view(cenv, name="Keys", columns=["title", "dueDate"])
+    assert r.status_code == 201, r.text
+    assert r.json()["columns"] == [
+        {"key": "title", "type": "string", "label": "Title", "order": 1, "enabled": True},
+        {"key": "dueDate", "type": "date", "label": "Due (per ACC)", "order": 2,
+         "enabled": True}]
 
 def test_put_view_409_stale_with_current(cenv):
     v = new_view(cenv, name="Mine").json()
@@ -300,11 +318,30 @@ def test_duplicate_view_name_409(cenv):
 
 
 def test_put_inc_view_mirrors_config_increments(cenv):
+    cenv.store.set_config(P, "increments", {"INC 2": {"searchTerm": "x", "fields": [
+        {"key": "title", "type": "string", "label": "My title", "order": 1, "enabled": True},
+        {"key": "question", "type": "string", "label": "Question", "order": 2,
+         "enabled": True}]}})
+    cols = [{"key": "dueDate", "label": "Due (per ACC)", "type": "date", "enabled": True,
+             "order": 1},
+            {"key": "title", "label": "Title", "type": "string", "enabled": True, "order": 2},
+            {"key": "status", "label": "Status", "type": "string", "enabled": False,
+             "order": 3}]
     r = cenv.http.put(f"{BASE}/views/inc-2", headers=PM_AUTH,
-                      json={"version": 1, "query": "slab OR edge", "columns": ["title", "status"]})
+                      json={"version": 1, "query": "slab OR edge", "columns": cols})
     assert r.status_code == 200, r.text
+    assert r.json()["columns"] == cols
+    # the legacy config gets ConfigTab's object shape (rollback), merged with what it had
     assert cenv.store.get_config(P, "increments")["INC 2"] == {
-        "searchTerm": "slab OR edge", "fields": ["title", "status"]}
+        "searchTerm": "slab OR edge", "fields": [
+            {"key": "dueDate", "type": "date", "label": "Due (per ACC)", "order": 1,
+             "enabled": True},
+            {"key": "title", "type": "string", "label": "My title", "order": 2,
+             "enabled": True},
+            {"key": "status", "type": "string", "label": "Status", "order": 3,
+             "enabled": False},
+            {"key": "question", "type": "string", "label": "Question", "order": 4,
+             "enabled": False}]}
     # a name-only edit does not touch the config
     cenv.store.set_config(P, "increments", {})
     cenv.http.put(f"{BASE}/views/inc-2", headers=PM_AUTH, json={"version": 2, "name": "Inc two"})
@@ -735,13 +772,21 @@ def test_tag_set_in_use_409(cenv):
 
 def test_config_increments_410_in_conditions_and_mirrors_in_legacy(env):
     conditions(env, "legacy")
-    configs = {"INC 3": {"searchTerm": "slab OR INC 3", "fields": ["title", "status"]},
+    configs = {"INC 3": {"searchTerm": "slab OR INC 3", "fields": [
+                   {"key": "status", "type": "string", "label": "Status", "order": 2,
+                    "enabled": True},
+                   {"key": "title", "type": "string", "label": "Title", "order": 1,
+                    "enabled": True},
+                   {"key": "question", "type": "string", "label": "Question", "order": 3,
+                    "enabled": False}]},
                "INC 9": {"searchTerm": "x"}}
     r = env.http.post(f"{BASE}/config/increments", headers=PM_AUTH, json={"configs": configs})
     assert r.status_code == 200
     assert env.store.get_config(P, "increments") == configs
     v3 = env.store.get_view_def(P, "inc-3")
-    assert (v3["query"], v3["columns"], v3["version"]) == ("slab", ["title", "status"], 2)
+    assert (v3["query"], v3["version"]) == ("slab", 2)
+    assert [(c["key"], c["enabled"], c["order"]) for c in v3["columns"]] == [
+        ("title", True, 1), ("status", True, 2), ("question", False, 3)]
     assert env.store.get_view_def(P, "inc-2")["version"] == 1
     # the same again: nothing to change, no version bump
     env.http.post(f"{BASE}/config/increments", headers=PM_AUTH, json={"configs": configs})
