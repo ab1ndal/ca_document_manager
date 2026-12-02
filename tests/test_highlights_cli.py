@@ -106,8 +106,6 @@ def test_import_refuses_rerun_without_replace(cli, capsys):
     highlights_cli.import_legacy(cli, PID)
     with pytest.raises(ValueError, match="rules_exist"):
         highlights_cli.import_legacy(cli, PID)
-    with pytest.raises(ValueError, match="rules_exist"):
-        highlights_cli.import_legacy(cli, PID, dry_run=True)
     code, _, err = run(capsys, "import-legacy", "--project", PID)
     assert code == 2 and "--replace" in err
     assert len(audits(cli, "highlight_rules_migrated")) == 1
@@ -165,6 +163,7 @@ def test_unknown_project(cli, capsys):
 
 
 def test_set_source_cli(cli, capsys):
+    highlights_cli.import_legacy(cli, PID)
     before = len(audits(cli, "highlight_source_set"))
     code, out, _ = run(capsys, "set-source", "--project", PID, "rules", "--by", "pm@nya.com")
     assert code == 0
@@ -181,3 +180,66 @@ def test_set_source_cli(cli, capsys):
     assert audits(cli, "highlight_source_set")[0]["by"] == "highlights_cli"
     with pytest.raises(SystemExit):
         highlights_cli.main(["set-source", "--project", PID, "bogus"])
+
+
+def test_import_dry_run_previews_when_rules_exist(cli, capsys):
+    highlights_cli.import_legacy(cli, PID)
+    before = cli.list_highlight_rules(PID, KIND)
+    out = highlights_cli.import_legacy(cli, PID, dry_run=True)
+    assert out["written"] is False and len(out["rules"]) == 2 and out["note"]
+    code, out, err = run(capsys, "import-legacy", "--project", PID, "--dry-run")
+    assert code == 0 and json.loads(out)["written"] is False
+    assert "note:" in err and "--replace" in err
+    assert cli.list_highlight_rules(PID, KIND) == before
+    assert len(audits(cli, "highlight_rules_migrated")) == 1
+
+
+def test_import_rule_without_attributes_is_missing(cli, capsys, monkeypatch):
+    """Legacy treats a rule with no attributes as inactive (it highlights nothing); converted,
+    it would be a status-only rule highlighting every open RFI. Refused, listed by name."""
+    rules = load_rules() + [{"key": "bare", "label": "Bare rule", "color": "orange",
+                             "status": ["open"], "attributes": {}}]
+    monkeypatch.setattr(highlights_cli.flags, "load_rules", lambda: rules)
+    out = highlights_cli.import_legacy(cli, PID)
+    assert out["written"] is False and out["rules"] == []
+    assert len(out["missing"]) == 1 and "Bare rule" in out["missing"][0]
+    code, _, err = run(capsys, "import-legacy", "--project", PID)
+    assert code == 2 and "Bare rule" in err
+    assert cli.list_highlight_rules(PID, KIND) == []
+
+
+def test_import_race_with_the_app_never_replaces_new_rules(cli, capsys, monkeypatch):
+    """A rule created from the app between the CLI's check and its write: refused by the
+    store's expect-empty precondition, the app's rule kept."""
+    real = cli.list_highlight_rules
+    calls = {"n": 0}
+
+    def first_empty(pid, kind):
+        calls["n"] += 1
+        if calls["n"] == 1:  # the CLI's check sees none; then someone adds one
+            cli.create_highlight_rule(PID, KIND, name="From the app", color="red", by=ADMIN,
+                                      condition={"v": 1, "kind": "rfi", "root": {"all": [
+                                          {"field": "status", "op": "in",
+                                           "values": ["open"]}]}})
+            return []
+        return real(pid, kind)
+    monkeypatch.setattr(cli, "list_highlight_rules", first_empty)
+    code, _, err = run(capsys, "import-legacy", "--project", PID)
+    assert code == 2 and "--replace" in err
+    assert [r["name"] for r in real(PID, KIND)] == ["From the app"]
+    assert audits(cli, "highlight_rules_migrated") == []
+
+
+def test_set_source_rules_without_enabled_rules_needs_force(cli, capsys):
+    cli.create_highlight_rule(PID, KIND, name="Off", color="red", by=ADMIN, enabled=False,
+                              condition={"v": 1, "kind": "rfi", "root": {"all": [
+                                  {"field": "status", "op": "in", "values": ["open"]}]}})
+    with pytest.raises(ValueError, match="no_enabled_rules"):
+        highlights_cli.set_source(cli, PID, "rules")
+    code, out, err = run(capsys, "set-source", "--project", PID, "rules")
+    assert code == 2 and out == "" and "--force" in err and "no enabled" in err
+    assert cli.get_project(PID)["highlight_source"] == "legacy"
+    code, out, _ = run(capsys, "set-source", "--project", PID, "rules", "--force")
+    assert code == 0 and cli.get_project(PID)["highlight_source"] == "rules"
+    # back to legacy never needs --force
+    assert run(capsys, "set-source", "--project", PID, "legacy")[0] == 0

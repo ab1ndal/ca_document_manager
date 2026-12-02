@@ -17,8 +17,8 @@ from typing import Any, Callable, Iterable
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from backend.errors import (AccAuthExpired, AccError, Conflict, StaleCatalog, StaleRule,
-                            StaleSettings, StaleView)
+from backend.errors import (AccAuthExpired, AccError, Conflict, RulesChanged, StaleCatalog,
+                            StaleRule, StaleSettings, StaleView)
 from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.rfi_columns import extract_columns, parse_ts
 from backend.secrets_box import SecretBox, TokenCryptoError, generate_key
@@ -859,6 +859,8 @@ class InMemoryStore:
             cur = self._current_rule(rules, rule_id, expected_version)
             row, action = plan_rule_update(list(rules.values()), cur,
                                            copy.deepcopy(changes), by, self.now())
+            if action is None:  # nothing changed
+                return copy.deepcopy(cur)
             rules[rule_id] = row
             self._audit_add(project_id, by, action, rule_audit_detail(kind, cur, row))
             return copy.deepcopy(row)
@@ -878,17 +880,21 @@ class InMemoryStore:
         with self._lock:
             rules = self._kind_rules(project_id, kind)
             before = plan_rules_reorder(copy.deepcopy(list(rules.values())), ids)
+            if before == list(ids):  # same order: nothing written
+                return copy.deepcopy(sort_rules(list(rules.values())))
             for position, rule_id in enumerate(ids):
                 rules[rule_id]["position"] = position
             self._audit_add(project_id, by, "highlight_rule_reordered",
                             {"kind": kind, "before": before, "after": list(ids)})
             return copy.deepcopy(sort_rules(list(rules.values())))
 
-    def replace_highlight_rules(self, project_id, kind, rules, *, by) -> int:
+    def replace_highlight_rules(self, project_id, kind, rules, *, by, expect_empty=False) -> int:
         with self._lock:
             stored = self._kind_rules(project_id, kind)
             rows = plan_replace_rules(kind, copy.deepcopy(rules), by, self.now())
             before = sort_rules(list(stored.values()))
+            if expect_empty and before:
+                raise RulesChanged(copy.deepcopy(before))
             self._rules[(project_id, kind)] = {r["id"]: r for r in rows}
             self._audit_add(project_id, by, "highlight_rules_migrated",
                             {"kind": kind, "before": [rule_audit(r) for r in before],

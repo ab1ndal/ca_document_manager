@@ -2775,13 +2775,31 @@ def test_audit_row_per_write(env):
     env.http.put(f"{HL}/{rid}", headers=AUTH, json={"version": 1, "name": "A2"})
     env.http.put(f"{HL}/{rid}", headers=AUTH, json={"version": 2, "enabled": False})
     env.http.put(f"{HL}/{rid}", headers=AUTH, json={"version": 3, "enabled": True})
-    env.http.put(f"{HL}/order", headers=AUTH, json={"kind": "rfi", "ids": [rid]})
+    other = env.http.post(HL, headers=AUTH, json=hl_body("B")).json()["id"]
+    env.http.put(f"{HL}/order", headers=AUTH, json={"kind": "rfi", "ids": [other, rid]})
     env.http.delete(f"{HL}/{rid}?version=4", headers=AUTH)
     rows = [a for a in env.store.list_audit(P) if a["action"].startswith("highlight_")]
     assert [a["action"] for a in reversed(rows)] == [
         "highlight_rule_created", "highlight_rule_updated", "highlight_rule_disabled",
-        "highlight_rule_enabled", "highlight_rule_reordered", "highlight_rule_deleted"]
+        "highlight_rule_enabled", "highlight_rule_created", "highlight_rule_reordered",
+        "highlight_rule_deleted"]
     assert {a["by"] for a in rows} == {USER.upn}
+
+
+def test_noop_put_and_same_order_reorder_not_audited(env):
+    a = env.http.post(HL, headers=AUTH, json=hl_body("A")).json()
+    b = env.http.post(HL, headers=AUTH, json=hl_body("B")).json()
+    n = len(env.store.list_audit(P))
+    same = env.http.put(f"{HL}/{a['id']}", headers=AUTH, json={
+        "version": 1, "name": "A", "color": a["color"], "condition": a["condition"],
+        "enabled": True})
+    assert same.status_code == 200 and same.json()["version"] == 1
+    order = env.http.put(f"{HL}/order", headers=AUTH,
+                         json={"kind": "rfi", "ids": [a["id"], b["id"]]})
+    assert order.status_code == 200
+    assert [r["id"] for r in order.json()["rules"]] == [a["id"], b["id"]]
+    assert len(env.store.list_audit(P)) == n
+    assert [r["version"] for r in hl_rules(env)] == [1, 1]
 
 
 def _strings(value):
@@ -2860,3 +2878,68 @@ def test_try_highlight_requires_edit_rules(env):
     for headers in (AUTH, PM_AUTH, ADMIN_AUTH):
         r = env.http.post(f"{BASE}/conditions/try", headers=headers, json=body)
         assert r.status_code == 200, r.text
+
+
+def test_highlight_rule_warnings_name_a_deleted_tag_set_or_unknown_field(env):
+    from backend import highlights
+
+    hl_seed(env.store, "Tags", condition={"v": 1, "kind": "rfi", "root": {
+        "field": "title", "op": "has_tag", "tag": "gone", "match": "any", "values": [4]}})
+    hl_seed(env.store, "Lost", condition={"v": 1, "kind": "rfi", "root": {
+        "field": "0b7e9d1c-1111-4222-8333-944455556666", "op": "in", "values": ["x"]}})
+    tags, lost = hl_rules(env)
+    assert any("tag set no longer exists" in w for w in tags["warnings"])
+    assert lost["warnings"] == [highlights.FIELD_GONE]
+
+
+def test_put_and_delete_enforce_kind(env):
+    rule = hl_seed(env.store)
+    r = env.http.put(f"{HL}/{rule['id']}", headers=AUTH,
+                     json={"kind": "submittal", "version": 1, "name": "Y"})
+    assert r.status_code == 400 and r.json()["error"] == "bad_request"
+    r = env.http.delete(f"{HL}/{rule['id']}?version=1&kind=submittal", headers=AUTH)
+    assert r.status_code == 400 and r.json()["error"] == "bad_request"
+    assert hl_rules(env)[0]["name"] == "Seeded"
+    ok = env.http.put(f"{HL}/{rule['id']}", headers=AUTH,
+                      json={"kind": "rfi", "version": 1, "name": "Y"})
+    assert ok.status_code == 200
+    assert env.http.delete(f"{HL}/{rule['id']}?version=2&kind=rfi",
+                           headers=AUTH).status_code == 204
+
+
+def test_delete_bad_version_uses_the_api_error_shape(env):
+    rule = hl_seed(env.store)
+    for bad in ("abc", "1.5", "", "true"):
+        r = env.http.delete(f"{HL}/{rule['id']}?version={bad}", headers=AUTH)
+        assert r.status_code == 400, bad
+        assert r.json()["error"] == "bad_request" and "detail" in r.json(), bad
+    assert len(env.store.list_highlight_rules(P, "rfi")) == 1
+
+
+def test_highlight_rules_get_survives_a_context_failure(env, monkeypatch):
+    """The failure the view survives: GET still lists the rules, each unreadable; the raw
+    error text only for admins."""
+    from backend.highlights import RULE_UNREADABLE
+    from backend.views import ViewService
+
+    hl_seed(env.store, "A")
+    hl_seed(env.store, "B")
+
+    def boom(*a, **k):
+        raise RuntimeError("catalog read failed")
+    monkeypatch.setattr(ViewService, "rules_context", boom)
+    staff = hl_rules(env)
+    assert [r["name"] for r in staff] == ["A", "B"]
+    assert all(r["warnings"] == [RULE_UNREADABLE] and r["summary"] == RULE_UNREADABLE
+               for r in staff)
+    admin = hl_rules(env, ADMIN_AUTH)
+    assert all(RULE_UNREADABLE in r["warnings"][0] and "catalog read failed" in r["warnings"][0]
+               for r in admin)
+    assert not any("catalog read failed" in w for r in staff for w in r["warnings"])
+
+
+def test_delete_huge_version_is_the_api_400(env):
+    rule = hl_seed(env.store)
+    r = env.http.delete(f"{HL}/{rule['id']}?version={'9' * 400}", headers=AUTH)
+    assert r.status_code == 400 and r.json()["error"] == "bad_request"
+    assert len(env.store.list_highlight_rules(P, "rfi")) == 1

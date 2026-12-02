@@ -159,3 +159,13 @@ def test_convert_output_has_no_labels_in_values():
                 continue
             known = {o.id for o in cat.field(lf["field"]).options}
             assert lf["values"] and set(lf["values"]) <= known
+
+
+def test_convert_rule_without_attributes_is_missing():
+    """Legacy: inactive (highlights nothing). Converted it would match every open RFI."""
+    for attrs in ({}, None):
+        rules = [{"key": "k", "label": "Bare", "color": "red", "status": ["open"],
+                  "attributes": attrs}]
+        result = convert_legacy(rules, catalog())
+        assert result.rules == []
+        assert result.missing == ["Bare: lists no attributes (it highlights nothing today)"]

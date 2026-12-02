@@ -5,6 +5,7 @@ Every implementation takes an injectable clock `now: Callable[[], datetime]` in 
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
 import re
@@ -882,17 +883,26 @@ def plan_new_rule(rules: list[dict], kind: str, *, name, color, condition, enabl
             "updated_at": now, "updated_by": by}
 
 
+def _same_value(a, b) -> bool:
+    """Type-strict equality (`1 == True` in Python, not in a condition); key order ignored."""
+    return json.dumps(a, sort_keys=True, default=str) == json.dumps(b, sort_keys=True,
+                                                                    default=str)
+
+
 def plan_rule_update(rules: list[dict], current: dict, changes: dict, by: str,
-                     now: datetime) -> tuple[dict, str]:
+                     now: datetime) -> tuple[dict, str | None]:
     """(the new row, its audit action) for `update_highlight_rule` (version + 1). Only
     `enabled` actually changed -> `highlight_rule_enabled`/`_disabled`, else
-    `highlight_rule_updated`."""
+    `highlight_rule_updated`. Nothing actually changed -> (`current`, None): write nothing,
+    no audit, no version bump."""
     changes = check_rule_changes(changes)
+    changed = {k for k in changes if not _same_value(changes[k], current[k])}
+    if not changed:
+        return current, None
     if "name" in changes:
         _check_rule_name_free(rules, changes["name"], current["id"])
     row = {**current, **changes, "version": current["version"] + 1, "updated_at": now,
            "updated_by": by}
-    changed = {k for k in changes if changes[k] != current[k]}
     if changed == {"enabled"}:
         action = "highlight_rule_enabled" if row["enabled"] else "highlight_rule_disabled"
     else:
@@ -1189,7 +1199,8 @@ class Store(Protocol):
         """See `plan_rule_update` (nothing given / invalid -> ValueError, DuplicateName).
         Unknown rule -> KeyError; version != `expected_version` -> StaleRule(current),
         nothing written. Audit `highlight_rule_enabled`/`_disabled` when only `enabled`
-        changed, else `highlight_rule_updated`."""
+        changed, else `highlight_rule_updated`. Nothing actually changed -> the current rule,
+        nothing written (no audit, no version bump)."""
         ...
 
     def delete_highlight_rule(self, project_id: str, kind: str, rule_id: str, *,
@@ -1203,14 +1214,17 @@ class Store(Protocol):
                                 by: str) -> list[dict]:
         """Positions = index in `ids` (exactly the stored ids, each once, else
         RulesChanged(current)); versions unchanged. Audit `highlight_rule_reordered`
-        `{kind, before, after}` (ids). Returns the rules in the new order."""
+        `{kind, before, after}` (ids); the stored order again writes and audits nothing.
+        Returns the rules in the new order."""
         ...
 
     def replace_highlight_rules(self, project_id: str, kind: str, rules: list[dict], *,
-                                by: str) -> int:
+                                by: str, expect_empty: bool = False) -> int:
         """One transaction: delete the kind's rules, insert `plan_replace_rules(rules)`.
         Audit `highlight_rules_migrated` `{kind, before, after}` (full rules). Returns the
-        number inserted. Only for the legacy import (highlights_cli)."""
+        number inserted. `expect_empty`: the kind has rules (checked under the same lock as the
+        write) -> RulesChanged(current), nothing written. Only for the legacy import
+        (highlights_cli)."""
         ...
 
     def set_highlight_source(self, project_id: str, source: str, *, by: str) -> dict:

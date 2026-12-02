@@ -16,8 +16,8 @@ import psycopg
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
-from backend.errors import (AccAuthExpired, Conflict, DuplicateName, StaleCatalog, StaleRule,
-                            StaleSettings, StaleView)
+from backend.errors import (AccAuthExpired, Conflict, DuplicateName, RulesChanged,
+                            StaleCatalog, StaleRule, StaleSettings, StaleView)
 from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.rfi_columns import extract_columns
 from backend.secrets_box import SecretBox, TokenCryptoError
@@ -1083,6 +1083,8 @@ class PostgresStore:
         with self._rule_names(changes.get("name")), self._tx() as conn:
             rules, cur = self._locked_rules(conn, project_id, kind, rule_id, expected_version)
             row, action = plan_rule_update(rules, cur, changes, by, self.now())
+            if action is None:  # nothing changed: no write, no audit, no version bump
+                return cur
             conn.execute(
                 "UPDATE highlight_rules SET name = %(name)s, color = %(color)s,"
                 " condition = %(condition)s, enabled = %(enabled)s, version = %(version)s,"
@@ -1118,15 +1120,19 @@ class PostgresStore:
         with self._tx() as conn:
             rules, _ = self._locked_rules(conn, project_id, kind)
             before = plan_rules_reorder(rules, ids)
+            if before == list(ids):  # same order: nothing written
+                return rules
             self._set_positions(conn, project_id, kind, ids)
             self._audit(conn, project_id, by, "highlight_rule_reordered",
                         {"kind": kind, "before": before, "after": list(ids)})
             return self._rules(conn, project_id, kind)
 
-    def replace_highlight_rules(self, project_id, kind, rules, *, by) -> int:
+    def replace_highlight_rules(self, project_id, kind, rules, *, by, expect_empty=False) -> int:
         rows = plan_replace_rules(kind, rules, by, self.now())
         with self._rule_names(next((r["name"] for r in rows), "")), self._tx() as conn:
             before, _ = self._locked_rules(conn, project_id, kind)
+            if expect_empty and before:
+                raise RulesChanged(before)
             conn.execute("DELETE FROM highlight_rules WHERE project_id = %s AND item_kind = %s",
                          (project_id, kind))
             with conn.cursor() as cur:

@@ -5,6 +5,7 @@ Postgres variants are marked `db` and skip when PG_TEST_DB is unset.
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 import threading
 import time
@@ -3472,6 +3473,25 @@ def test_replace_rules_one_audit_keeps_ids(store):
     assert len(store.list_audit(HP)) == n + 1
 
 
+def test_replace_rules_expect_empty_refuses_when_rules_exist(store):
+    """The import's precondition: checked and replaced under the same lock, so a rule created
+    (e.g. from the app) between the CLI's check and its write is never silently replaced."""
+    from backend.errors import RulesChanged
+
+    _hproject(store)
+    given = [{"id": "impacting_field", "name": "Impacting", "color": "red",
+              "condition": HCOND, "enabled": True}]
+    assert store.replace_highlight_rules(HP, "rfi", given, by="i", expect_empty=True) == 1
+    current = store.list_highlight_rules(HP, "rfi")
+    n = len(store.list_audit(HP))
+    with pytest.raises(RulesChanged) as e:
+        store.replace_highlight_rules(HP, "rfi", [{**given[0], "name": "Other"}], by="i",
+                                      expect_empty=True)
+    assert e.value.current == current
+    assert store.list_highlight_rules(HP, "rfi") == current
+    assert len(store.list_audit(HP)) == n
+
+
 def test_rules_project_isolation(store):
     from backend.errors import RulesChanged
 
@@ -3560,3 +3580,43 @@ def test_platform_change_keeps_highlight_rules(store):
     r = _rule(store, "A")
     store.set_platform_project(HP, HUB, PLAT_B, "Project B", "US", "admin@nyase.com")
     assert store.list_highlight_rules(HP, "rfi") == [r]
+
+
+def test_noop_rule_update_and_same_order_reorder_write_nothing(store):
+    """Saving a rule unchanged, or dropping it where it was: no version bump, no audit (a
+    stale version is still 409)."""
+    from backend.errors import StaleRule
+
+    _hproject(store)
+    a, b = _rule(store, "A"), _rule(store, "B")
+    n = len(store.list_audit(HP))
+    same = store.update_highlight_rule(HP, "rfi", a["id"], expected_version=1, by="x",
+                                       name="  A ", color="red",
+                                       condition=json.loads(json.dumps(HCOND)), enabled=True)
+    assert same["version"] == 1 and same["updated_by"] == a["updated_by"]
+    assert store.list_highlight_rules(HP, "rfi")[0] == a
+    rules = store.reorder_highlight_rules(HP, "rfi", [a["id"], b["id"]], by="x")
+    assert [r["id"] for r in rules] == [a["id"], b["id"]]
+    assert store.list_highlight_rules(HP, "rfi") == [a, b]
+    assert len(store.list_audit(HP)) == n
+    with pytest.raises(StaleRule):
+        store.update_highlight_rule(HP, "rfi", a["id"], expected_version=7, by="x", name="A")
+    # a real change still bumps and audits
+    renamed = store.update_highlight_rule(HP, "rfi", a["id"], expected_version=1, by="x",
+                                          name="a")
+    assert renamed["version"] == 2 and len(store.list_audit(HP)) == n + 1
+
+
+def test_rule_update_compares_condition_type_strictly(store):
+    """1 == True in Python: a condition edit from 1 to true is still a change."""
+    _hproject(store)
+    one = {"v": 1, "kind": "rfi", "root": {"field": "x", "op": "eq", "value": 1}}
+    rule = store.create_highlight_rule(HP, "rfi", name="A", color="red", condition=one,
+                                       by="x")
+    got = store.update_highlight_rule(HP, "rfi", rule["id"], expected_version=1, by="x",
+                                      condition={**one, "root": {**one["root"], "value": True}})
+    assert got["version"] == 2 and got["condition"]["root"]["value"] is True
+    # key order alone is not a change
+    same = store.update_highlight_rule(HP, "rfi", rule["id"], expected_version=2, by="x",
+                                       condition=dict(reversed(list(got["condition"].items()))))
+    assert same["version"] == 2

@@ -664,13 +664,13 @@ AXES: dict[str, tuple[str, str]] = {"catalog": ("legacy", "catalog"),
 
 def _rebuild(views_service, **changes) -> ViewService:
     """The same project's views with `catalog_source` / `conditions_mode` / `highlight_source`
-    replaced; the shadow comparison is always off (it would write, and a snapshot never
-    writes)."""
+    replaced; both shadow comparisons are always off (the conditions one would write, the
+    highlight one would count and log every differing row; a snapshot does neither)."""
     kw = {"catalog_source": views_service.catalog_source,
           "conditions_mode": views_service.conditions_mode,
           "highlight_source": views_service.highlight_source, **changes}
     return ViewService(views_service.store, views_service.project_id, now=views_service.now,
-                       shadow_sample=_never, **kw)
+                       shadow_sample=_never, highlight_shadow=False, **kw)
 
 
 def build_for_axis(views_service, axis: str, value: str) -> ViewService:
@@ -758,7 +758,8 @@ def prove(store, project_id: str, axis: str) -> tuple[list[str], list[str]]:
     first, second = AXES[axis]
     memo = MemoStore(store)
     at = _now(store)
-    base = ViewService(memo, project_id, now=lambda: at, shadow_sample=_never)
+    base = ViewService(memo, project_id, now=lambda: at, shadow_sample=_never,
+                       highlight_shadow=False)
     a, b = build_for_axis(base, axis, first), build_for_axis(base, axis, second)
     labels = prove_labels(memo, project_id, [a, b], first, second)
     snap_a, snap_b = snapshot(a, SNAPSHOT_USER), snapshot(b, SNAPSHOT_USER)

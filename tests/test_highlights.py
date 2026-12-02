@@ -3,6 +3,7 @@ the legacy (`flags.json`) source and its shadow comparison, wired into ViewServi
 from __future__ import annotations
 
 import logging
+import re
 
 import pytest
 
@@ -307,3 +308,125 @@ def test_for_view_without_project_row_is_legacy(memory_store):
     svc = ViewService(store, P)
     assert svc._highlight_source() == "legacy"
     assert views_mod.ViewService(store, P, highlight_source="rules")._highlight_source() == "rules"
+
+
+def test_shadow_logs_a_mismatch_once_per_project_and_rfi(memory_store, caplog):
+    """Every request re-checks every row; the log names each mismatching RFI only once per
+    process (the counters keep counting)."""
+    other = impact_rfi(DECK, title="INC 3 - other", customIdentifier="00102")
+    store = seed(memory_store, [other], source="legacy")
+    add_rule(store, "Deck", cond(impact_in(DECK)))
+    svc = ViewService(store, P, conditions_mode="legacy")
+    with caplog.at_level(logging.WARNING, logger="backend.highlights"):
+        for _ in range(3):
+            svc.get_view("INC 3", ALICE)
+    assert sum("highlight shadow mismatch" in m for m in caplog.messages) == 1
+    assert highlights.SHADOW.counts()[P] == {"checked": 3, "mismatches": 3}
+
+
+def test_shadow_log_set_is_bounded(monkeypatch, caplog):
+    monkeypatch.setattr(highlights, "SHADOW_LOG_MAX", 2)
+    counter = highlights.ShadowCounter()
+    with caplog.at_level(logging.WARNING, logger="backend.highlights"):
+        for n in range(5):
+            counter.record("p", f"{n:05d}", ["a"], [])
+    mismatches = [m for m in caplog.messages if "highlight shadow mismatch" in m]
+    assert len(mismatches) == 2
+    assert sum("not logged" in m for m in caplog.messages) == 1  # said once, then quiet
+    assert counter.counts()["p"] == {"checked": 5, "mismatches": 5}
+
+
+def test_rules_context_failure_all_rules_inactive_view_warns(memory_store, monkeypatch):
+    """The condition context can't be built: every rule inactive, the view still renders and
+    says so (loud, for everyone), never a 500."""
+    r = impact_rfi(REBAR)
+    store = seed(memory_store, [r])
+    a = add_rule(store, "Rebar", cond(impact_in(REBAR)))
+    b = add_rule(store, "Open", cond(status_in("open")))
+
+    def boom(*a, **k):
+        raise RuntimeError("catalog read failed")
+    monkeypatch.setattr(ViewService, "rules_context", boom)
+    res = ViewService(store, P, conditions_mode="legacy").get_view("INC 3", ALICE)
+    assert res["flagDefs"] == [
+        {"key": a["id"], "label": "Rebar", "color": "red", "active": False},
+        {"key": b["id"], "label": "Open", "color": "red", "active": False}]
+    assert flags_by_id(res)[r["id"]] == []
+    assert highlights.WARN_RULES_UNREADABLE in res["warnings"]
+    ev = highlights.for_view(store, P, None, boom, "rules")
+    assert [x.error for x in ev.rules] == [highlights.RULE_UNREADABLE] * 2
+
+
+def test_rules_ok_no_unreadable_warning(memory_store):
+    store = seed(memory_store, [impact_rfi(REBAR)])
+    add_rule(store, "Rebar", cond(impact_in(REBAR)))
+    res = ViewService(store, P).get_view("INC 3", ALICE)
+    assert highlights.WARN_RULES_UNREADABLE not in res["warnings"]
+
+
+def test_conditions_shadow_does_not_double_count_highlight_checks(memory_store):
+    """A sampled conditions-shadow request builds the view twice (legacy + conditions); the
+    highlight shadow counts each row of the request once."""
+    r = impact_rfi(REBAR)
+    store = seed(memory_store, [r], source="legacy")
+    add_rule(store, "Rebar", cond(impact_in(REBAR)), rule_id="impacting_field")
+    store.create_view(P, "rfi", {"name": "INC 3", "visibility": "shared", "filter": cond(),
+                                 "base_filter": None}, BY)
+    svc = ViewService(store, P, conditions_mode="shadow", shadow_sample=lambda: True)
+    res = svc.get_view("INC 3", ALICE)
+    assert len(all_rows(res)) == 1
+    assert highlights.SHADOW.counts()[P]["checked"] == 1
+
+
+def test_highlight_shadow_off_never_counts(memory_store):
+    store = seed(memory_store, [impact_rfi(REBAR)], source="legacy")
+    add_rule(store, "Deck", cond(impact_in(DECK)))
+    res = ViewService(store, P, highlight_shadow=False).get_view("INC 3", ALICE)
+    assert all_rows(res)
+    assert P not in highlights.SHADOW.counts()
+
+
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+
+
+def test_rule_naming_a_deleted_tag_set_is_inactive_with_a_plain_reason(memory_store):
+    r = impact_rfi(REBAR)
+    store = seed(memory_store, [r])
+    gone = add_rule(store, "Gone tags", cond({"field": "title", "op": "has_tag", "tag": "gone",
+                                             "match": "any", "values": [4]}))
+    good = add_rule(store, "Rebar", cond(impact_in(REBAR)))
+    res = ViewService(store, P).get_view("INC 3", ALICE)
+    assert [d["active"] for d in res["flagDefs"]] == [False, True]
+    assert flags_by_id(res)[r["id"]] == [good["id"]]
+    (compiled, _) = highlights.compile_rules(store.list_highlight_rules(P, "rfi"),
+                                             cproject.context(store, P))
+    assert compiled.key == gone["id"] and "tag set no longer exists" in compiled.error
+
+
+def test_rule_naming_an_unknown_field_is_inactive_with_a_plain_reason(memory_store):
+    """A field the catalog no longer knows would silently match nothing; the rule is inactive
+    and says why (no id in the reason)."""
+    r = impact_rfi(REBAR)
+    store = seed(memory_store, [r])
+    unknown = "0b7e9d1c-1111-4222-8333-944455556666"
+    lost = add_rule(store, "Lost field", cond(status_in("open"),
+                                              {"field": unknown, "op": "in", "values": ["x"]}))
+    good = add_rule(store, "Rebar", cond(impact_in(REBAR)))
+    res = ViewService(store, P).get_view("INC 3", ALICE)
+    assert [d["active"] for d in res["flagDefs"]] == [False, True]
+    assert flags_by_id(res)[r["id"]] == [good["id"]]
+    (compiled, _) = highlights.compile_rules(store.list_highlight_rules(P, "rfi"),
+                                             cproject.context(store, P))
+    assert compiled.key == lost["id"] and compiled.error == highlights.FIELD_GONE
+    assert not UUID_RE.search(compiled.error)
+
+
+def test_shadow_log_rfis_without_a_number_dedupe_by_id(caplog):
+    counter = highlights.ShadowCounter()
+    with caplog.at_level(logging.WARNING, logger="backend.highlights"):
+        for _ in range(2):
+            counter.record("p", None, ["a"], [], rfi_id="id-one")
+            counter.record("p", "", ["a"], [], rfi_id="id-two")
+    lines = [m for m in caplog.messages if "highlight shadow mismatch" in m]
+    assert len(lines) == 2
+    assert all("(no number)" in m and "id-" not in m for m in lines)
