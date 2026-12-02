@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 import re
 
-from backend.fields import _option_text, attr_values
+from backend.fields import _option_text, attr_values, date_value_text
 from backend.rfi_columns import parse_ts
 
 MAX_VALUE_CHARS = 200
@@ -211,15 +211,18 @@ def _custom_change(diff: dict, ctx: dict) -> dict | None:
     aid = str(diff.get("customAttributeId") or "")
     label = (ctx.get("attr_labels") or {}).get(aid)
     if not label:
-        return None  # unnamed custom fields are hidden (no-IDs rule)
+        return None  # a field the catalog does not know (no label, and ids are never shown)
     options = (ctx.get("option_map") or {}).get(aid, {})
+    is_date = aid in (ctx.get("date_keys") or ())
 
     def fmt(value):
         values = attr_values({"values": value})
+        if is_date:
+            values = [date_value_text(v) for v in values]
         return _clip(", ".join(_option_text(v, options) for v in values)) or None
 
-    return {"field": str(label), "kind": "text", "from": fmt(diff.get("oldValue")),
-            "to": fmt(diff.get("newValue"))}
+    return {"field": str(label), "kind": "date" if is_date else "text",
+            "from": fmt(diff.get("oldValue")), "to": fmt(diff.get("newValue"))}
 
 
 def _change(diff, ctx: dict) -> dict | None:

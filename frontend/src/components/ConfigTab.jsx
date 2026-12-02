@@ -27,7 +27,8 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
 import { DEFAULT_FIELDS } from "@/lib/fieldDefaults";
-import { fillFieldTypes, sourceColumns, sourcePickerFields } from "@/lib/fieldCatalog";
+import { NAME_MISSING, NAME_MISSING_HINT, fillFieldTypes, sourceColumns, sourcePickerFields } from "@/lib/fieldCatalog";
+import { Badge } from "@/components/Badges";
 import { TimeoutError } from "@/lib/api";
 import { INCREMENTS, toIncrement } from "@/lib/increments";
 import { isConditionsMode } from "@/lib/views";
@@ -481,6 +482,11 @@ function IncrementConfigTab({
                       >
                         <Plus className="text-slate-500" aria-hidden="true" />
                         <span className="truncate">{attr.label}</span>
+                        {attr.unnamed ? (
+                          <Badge className="ml-auto border-amber-200 bg-amber-50 text-amber-800" title={NAME_MISSING_HINT}>
+                            {NAME_MISSING}
+                          </Badge>
+                        ) : null}
                       </Button>
                     ))}
                   </CollapsibleContent>

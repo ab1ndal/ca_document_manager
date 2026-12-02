@@ -22,6 +22,22 @@ export function formatDate(value) {
   return d ? dateFmt.format(d) : String(value);
 }
 
+// 13-digit epoch milliseconds (2001-2286) at midnight UTC: how ACC stores some date custom
+// fields. Same rule as the server (`backend/fields.py:epoch_ms_date`): a number, never text,
+// on a whole UTC day, so a 13-digit code or an ordinary large number is never shown as a date.
+const EPOCH_MS_MIN = 1e12;
+const EPOCH_MS_MAX = 1e13 - 1;
+const MS_PER_DAY = 86_400_000;
+
+/** "MM/DD/YYYY" of an epoch-milliseconds date value (its UTC day, like any date-only value), else "". */
+function epochMsDay(value) {
+  if (typeof value !== "number" || !Number.isInteger(value)) return "";
+  if (value < EPOCH_MS_MIN || value > EPOCH_MS_MAX || value % MS_PER_DAY !== 0) return "";
+  const d = new Date(value);
+  const p2 = (n) => String(n).padStart(2, "0");
+  return `${p2(d.getUTCMonth() + 1)}/${p2(d.getUTCDate())}/${d.getUTCFullYear()}`;
+}
+
 /**
  * A calendar date with no time of day (e.g. an RFI due date). ACC stores these as midnight UTC
  * ("2026-12-04T00:00:00.000Z"); converting to PT would show the previous day, so the UTC
@@ -29,6 +45,8 @@ export function formatDate(value) {
  */
 export function formatCalendarDate(value) {
   if (value === null || value === undefined || value === "") return "";
+  const epoch = epochMsDay(value);
+  if (epoch) return epoch;
   const m = typeof value === "string" ? /^(\d{4})-(\d{2})-(\d{2})/.exec(value) : null;
   if (m && valid(value)) return `${m[2]}/${m[3]}/${m[1]}`;
   if (m && DATE_ONLY.test(value)) return `${m[2]}/${m[3]}/${m[1]}`;

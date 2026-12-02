@@ -464,7 +464,7 @@ def _ui_summary(learned: Learned, catalog, dry_run: bool, named: dict[str, int],
             if fold_name(name) != fold_name(header):
                 kept.append({"header": header, "name": name})
         else:
-            name = _valid(header) or (f.name if f is not None and f.name else UNNAMED_FIELD)
+            name = _valid(header) or (f.label if f is not None else UNNAMED_FIELD)
         columns.append({"header": header, "field": name})
     def clean(entries: list[dict]) -> list[dict]:
         return [e for e in entries if len(_id_free(e.values())) == len(e)]

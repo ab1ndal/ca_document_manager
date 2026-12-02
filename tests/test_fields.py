@@ -166,7 +166,7 @@ def test_flatten_uses_learned_option_labels():
         {"id": "743dfa2d-01d5-405c-ac06-56636ca2ec4f",
          "values": ["o-rebar", "0b9d7c1e-1111-4222-8333-944455556666"]}]}
     out = flatten_custom_attributes(rfi, labels=LEARNED)
-    assert out["743dfa2d-01d5-405c-ac06-56636ca2ec4f"] == "Rebar, Unlabelled option"
+    assert out["743dfa2d-01d5-405c-ac06-56636ca2ec4f"] == "Rebar, Unnamed option"
 
 
 def test_field_catalog_adds_learned_attributes():

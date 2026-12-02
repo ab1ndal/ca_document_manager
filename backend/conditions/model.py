@@ -24,7 +24,6 @@ MAX_LEAVES = 50
 MAX_VALUES = 200
 MAX_TAG_SETS = 20
 
-UNNAMED_OPTION = "Unnamed option"
 CONNECTION_PERSON = "The connected ACC account"
 ALL_IN_SCOPE = "All RFIs in scope"
 
@@ -203,7 +202,7 @@ def _field_name(field_key: str, catalog: Catalog) -> str:
     if field_key in PSEUDO_FIELDS:
         return PSEUDO_FIELDS[field_key][0]
     f = catalog.field(field_key)
-    return f.name if f is not None and f.name else UNNAMED_FIELD
+    return f.label if f is not None else UNNAMED_FIELD
 
 
 def _allowed_ops(field_key: str, kind: str) -> tuple[str, ...]:
@@ -334,7 +333,7 @@ def _value_texts(leaf: Leaf, kind: str | None, ctx: ConditionContext) -> list[st
             if oid in res.named:
                 texts.append(res.named[oid])
             elif oid in res.unnamed:
-                texts.append(UNNAMED_OPTION)
+                texts.append(res.field.option(oid).label)  # "Unnamed option N"
             else:
                 unknown += 1
     if unknown:

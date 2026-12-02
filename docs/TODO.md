@@ -5,7 +5,35 @@ Detail and history: `docs/superpowers/plans/remaining-tasks.md`. Branch: `v2` (v
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
-## Current status (2026-12-01, session 3)
+## Current status (2026-12-02, session 4) — start here
+- **Piece 3 ON for UCSF** (`conditions_mode = conditions`, 2026-12-02 ~02:40 UTC). Gates: DB backup
+  `backups/cadocmgr-pre-conditions-20261202.dump`; full sync (6514 RFIs; 1 private RFI 403 = no view
+  permission, logged); `migrate-legacy` (6 views, 3 fresh decisions, 1 visit); incremental sync;
+  `prove --axis conditions` = identical (no notes); `received-check` DB 0 / `--live` 0; snapshots
+  `snapshot-post-seed-20261202.json` vs `snapshot-after-conditions-20261202.json` identical.
+  Skipped: Task 20 browser check (needs sign-in) and the 3-day shadow (v2 not main log).
+  **(you)** open INC 1–6 on calog: picker, Accept/Reject/Undo, export, received date in detail panel.
+  Rollback: `python -m backend.conditions_cli mode --project <ucsf id> legacy --confirm`.
+- Live bug found + fixed on the way (deployed `+5cf9f1bb1f2c`): saved views' columns are ConfigTab's
+  field objects (backend wanted key strings → migrate failed, conditions mode would show no
+  columns, rollback mirror would break ConfigTab); INC views with no saved fields get the default
+  columns; column validation capped and normalised.
+- `feat/unnamed-fields`: review done, 3 Important fixed (strict epoch-ms dates: numbers at midnight
+  UTC only; stable "Unnamed field N"; no number→date flip), PG 1559 green. **(you)** OK to merge.
+- Piece 4: Tasks 7–9 reviewed (no Critical/Important) and merged into `wip/piece-4` (pushed);
+  in-memory 1439 green; PG suite not yet run on it (test DB currently at migration 9). Minor items
+  in the Piece 4 ledger. Next: PG suite → Task 10 editor → Task 11 prep fixes → deploy → Task 11.
+- Live minor: a condition nested ~400 deep → RecursionError 500 (`conditions/model.py:_parse_node`);
+  fix with a depth cap (fold into Piece 4 prep).
+- Branches pruned: 84 local + 5 remote merged branches and 22 worktrees removed. Left: `v2`, `main`,
+  `wip/piece-4` (wt `p4`), `feat/unnamed-fields` (wt), `wt/task4` (other session). Piece 3 ledger
+  copied to `.superpowers/sdd/2026-12-01-condition-builder/progress.md` (main repo).
+- Test-env gotchas: worktree poetry envs lack deps → run tests with the main venv
+  (`…/virtualenvs/ca-document-manager-UreN34eP-py3.11/Scripts/python -m pytest`); `PG_TEST_DB` must
+  be exported (not read from `.env`); switching branches between PG runs can leave newer
+  migrations in `cadocmgr_test` (TRUNCATE FK errors) → make `truncate_all` truncate every table.
+
+## Status (2026-12-01, session 3)
 - Piece 3 merged to `v2` (dark for legacy projects); see resume point.
 
 ## Status (2026-12-01, session 2)
@@ -28,36 +56,66 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
   one "Unlabelled option" text (was 3); net −31 lines, behaviour unchanged.
 - Desktop app retired (unused in v1 too): launchers and pywebview/pythonnet/pyinstaller gone.
 
-## Resume point (end of session 3, 2026-12-01) — start here
-**State**
-- Users still only use `v1-final` (v1 just pulled ACC RFIs; staff re-keyed them into the CA log
-  spreadsheet). v2 is new work: no check-ins needed between waves.
-- **Piece 3 (condition builder) code-complete and merged to `v2`** (user OK: "merge if ready").
-  Tasks 1–19 built + per-task reviewed + whole-branch review + one fix wave. Gates: Postgres-incl.
-  1516 passed, vitest 404, lint, build. **Dark for UCSF**: `conditions_mode = legacy`, new UI only
-  when `GET /views` says `conditions`; legacy page-open/sync do no extra full RFI reads.
-- `feat/login-picker` (in progress): NYA sign-in redesign + "Choose a project" after every
-  sign-in (deep links `?project=` still go direct; user chose "every sign-in").
-- DNS: office DNS has `calog` → SWA; **public GoDaddy does not** (`nslookup calog.nyase.com
-  ns27.domaincontrol.com` = NXDOMAIN; zone serial 2026110900). IT added it in a cPanel zone,
-  which is not authoritative — must be added + saved in GoDaddy DNS.
-- Full sync not re-run since 2026-11-30 18:10 UTC (24 h elapsed after the 01–05 PT window);
-  next one 2026-12-02 ~09:00 UTC.
-- SDD ledger with every ruling: `../cadm-wt/wip/.superpowers/sdd/2026-12-01-condition-builder/progress.md`.
+## Resume point (end of session 3, 2026-12-02 ~00:45 UTC) — superseded by session 4 above
+**Live (v2, Azure)**
+- https://calog.nyase.com live (GoDaddy CNAME, SWA custom domain Ready, cert OK; Entra SPA
+  redirect added; API `FRONTEND_URL=https://calog.nyase.com,https://proud-sea-…` — CORS OK).
+  **(you)** sign in once on calog + try an ACC reconnect redirect.
+- API build `+f2a84547bd6f` = Piece 3 merged, **dark for UCSF** (`conditions_mode = legacy`).
+- Frontend `b736cb2` = NYA sign-in screen + "Choose a project" after every fresh sign-in
+  (deep links `?project=` go direct). **(you)** check it once on the live app.
+- Users still only use `v1-final`; v2 is new work. "Always syncing" — user: not a problem.
+
+**UCSF field names (live DB, done this session)**
+- Manual names: `08 - Actionable By` (field 7f25c95d, epoch-ms dates) and
+  `11 - CCD Submission Due Date` (cde11098). ACC export import (older 2000 RFIs) applied:
+  13 option names (CCD Status "NMA Concurred"; CCD Author(s) DEG/SGH/SGH (Subslab Drainage)/
+  Arup Elec/Mazzetti/Arup/R+C …), 30 people. Kept catalog name "NMA Issued" vs export
+  "NMA Issued At Risk" (ask user). Exports in `backups/acc-report-20261202{,b,c}/` (git-ignored).
+- **Still unnamed: 6 custom fields, 38 option values** — they are NOT in ACC's RFI template any
+  more, so no export names them. **(you)** give names (or "obsolete") using example RFIs in
+  `backups/unnamed-fields-ucsf.md`. `backups/acc-report-20261202c/report.xlsx` is actually a
+  10 MB **PDF** RFI report — read it next session (install `pypdf` in a scratch venv, not the
+  project) and look for labels next to known values (e.g. RFI 01606 field 7 "October 7, 2025").
+
+**Branches waiting (all pushed as backup; none on v2)**
+- `feat/unnamed-fields` (2 commits on v2 b736cb2): never hide unnamed custom fields ("Unnamed
+  field N"/"Unnamed option N", "Name missing" badge, setup "Fields missing names" list, admin
+  warning), epoch-ms → dates. In-memory 1388 + vitest 442 green. **Postgres suite was running at
+  handoff** (check it finished before starting another PG run); **review not yet dispatched** —
+  diff packaged at `../cadm-wt/unnamed-fields/.superpowers/sdd/2026-12-01-highlight-rules/review-b736cb2..a3ebdcf.diff`.
+  Then ask user before merging to v2.
+- **Piece 4 (highlight rules)** integration branch `wip/piece-4` (worktree `../cadm-wt/p4`) =
+  v2 + Tasks 1 (migration **10**), 2, 5, 6 merged and reviewed. Tasks 7 (`hl/task7`, API),
+  8 (`hl/task8`, highlights_cli + equivalence: 0 mismatches), 9 (`hl/task9`, snapshot axis) are
+  built, **reviews not yet dispatched** (diffs packaged in each worktree's `.superpowers/sdd/`).
+  Then Task 10 (editor page) and Task 11 (UCSF import → prove → switch; user present).
+  Before Task 11 fix the carried items in the Piece 4 ledger (shadow log flood, rules-source ctx
+  exception → 500, etc.). Task 6 live gate: after Piece 4 deploys (migration 10), compare
+  `snapshot_cli take` vs `backups/snapshot-pre-highlights.json` — must be identical.
+  Open Q2: user OK on the table visual (no row tint; marker + Highlights chips) before push.
+- SDD ledgers (every ruling, deferred minor, carry): Piece 3
+  `../cadm-wt/wip/.superpowers/sdd/2026-12-01-condition-builder/progress.md`; Piece 4
+  `.superpowers/sdd/2026-12-01-highlight-rules/progress.md` (main repo).
 
 **Next, in order**
-1. GoDaddy record live → 4 steps in `docs/deploy/dns-request-calog.md`.
-2. Ship `feat/login-picker` after review + user look.
-3. **(you)** Task 20: browser check of the new UI (needs a project in `conditions` mode — use a
-   test project, or do it right after step 4).
-4. Task 21 (user present): DB backup → `conditions_cli migrate-legacy --project <ucsf>` (while
-   no one is deciding) → wait for a sync → `snapshot_cli prove --axis conditions` must exit 0
-   (read every `note:` line) → `conditions_cli received-check` DB **and** `--live` = 0.
-   Then Task 22 (new projects start in conditions mode) and Task 24 `conditions_cli mode
-   --project <ucsf> conditions --confirm`.
-5. Piece 4 (highlight rules) — in progress: Tasks 1–2 building (session 3); merge to `v2` only
-   switched on (export header "Flags" → "Highlights" waits with it).
-6. User visual check → release → tag `v2.0.0` → retire Render/Vercel/Upstash + Render APS callback.
+1. Finish the PG run + review of `feat/unnamed-fields` → user OK → merge to v2.
+2. Piece 4: review Tasks 7–9 → merge into `wip/piece-4` → PG suite → Task 10 → Task 11 (user).
+3. Piece 3 switch for UCSF (user present): Task 20 browser check → Task 21 DB backup →
+   `conditions_cli migrate-legacy` (while idle) → sync → `snapshot_cli prove --axis conditions`
+   exit 0 (read every `note:`) → `received-check` DB and `--live` = 0 → Task 22 → Task 24 mode.
+4. Remaining unnamed fields (user names) → then release → tag `v2.0.0` → retire Render/Vercel.
+
+**NYA workflow today (user, 2026-12-02) and the order of work**
+1. App collects RFIs from ACC. 2. Someone copies them from the app into Excel logs (one row per
+RFI). 3. Team adds its own columns there (e.g. who at NYA is responsible). 4. Response written →
+reviewed → uploaded to ACC; HBW closes it. **Goal:** app becomes the log (no copy, one place).
+**Order (user):** finish Step 1 fully (complete, correct ACC data) and eliminate Step 2 first;
+NYA's own fields + review workflow (Steps 3/4 → "Editable custom fields" below) come after.
+Design notes so far: fields probably per project, not per view (one owner per RFI even when it
+sits in INC 2 and INC 3); an NYA status (drafting → in review → uploaded) for Step 4; one-time
+import of the Excel logs by RFI number; `backend/test_assignment.py` (user's skill-match
+prototype) could later suggest the responsible person. Still need 1–2 real log files.
 
 **Later features (user, 2026-12-01) — design talk first for each**
 - **Save RFIs to NYA's Azure storage.** Export/download RFIs (data + attachments) straight into
@@ -69,6 +127,12 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
   internal status) that users edit in the table; = the queued "internal custom fields" item.
   Needs: field definitions per view (type, options), values stored per RFI per view (or per
   project), edit permission, audit, export columns, and how they survive RFI re-sync.
+  **Prefill from NYA's existing exports (user, 2026-12-01):** import the CA log spreadsheets the
+  team already keeps (rows re-keyed from v1 exports + NYA's own columns) — match rows to RFIs by
+  RFI number, map each extra column to a custom field (preview + per-column choice, like
+  `catalog_cli`/`import_acc_export`), dry-run report of matched / unmatched / conflicting values,
+  never overwrite a value already edited in the app. **(you)** send 1–2 real log files (any INC)
+  so the column mapping can be designed from them.
 - **All RFIs ever assigned to NYA (incl. answered/closed).** A view whose list is "assigned to NYA
   at any time", not just open + currently assigned. Builds on Piece 3: received-by-NYA date from
   activity history (`receivedAtV2`) = "was assigned to NYA at some point". Notes: scope today is

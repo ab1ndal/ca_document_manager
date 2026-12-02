@@ -65,12 +65,35 @@ def test_migrate_legacy_writes_everything_and_keeps_mode(store):
     assert store.get_settings_doc(PID, "received:rfi")["value"] == legacy_received()
     views = {v["id"]: v for v in store.list_views(PID, "rfi", None)}
     assert sorted(views) == [f"inc-{n}" for n in range(1, 7)]
-    assert views["inc-3"]["columns"] == ["title", "status"]
+    assert [c["key"] for c in views["inc-3"]["columns"]] == ["title", "status"]
     assert views["inc-3"]["query"] == "slab"
     assert views["inc-3"]["name"] == "INC 3"
     assert store.get_project(PID)["conditions_mode"] == "legacy"
     assert not any(a["action"] == "conditions_mode_set" for a in store.list_audit(PID))
 
+
+def test_migrate_legacy_takes_the_saved_field_objects(store):
+    """The live shape (ConfigTab): field objects; INC 1 none. Was "view columns must be a list
+    of field keys"."""
+    store.set_config(PID, "increments", {
+        "INC 1": {"searchTerm": ""},
+        "INC 2": {"searchTerm": "slab", "fields": [
+            {"key": "customIdentifier", "type": "string", "label": "RFI#", "order": 1,
+             "enabled": True},
+            {"key": "title", "type": "string", "label": "Title", "order": 2, "enabled": True},
+            {"key": "question", "type": "string", "label": "Question", "order": 3,
+             "enabled": False},
+            {"key": "dueDate", "type": "date", "label": "Due (per ACC)", "order": 4,
+             "enabled": True}]}})
+    out = conditions_cli.migrate_legacy(store, PID)
+    assert out["views"] == 6
+    cols = store.get_view_def(PID, "inc-2")["columns"]
+    assert [(c["key"], c["label"], c["enabled"]) for c in cols] == [
+        ("customIdentifier", "RFI#", True), ("title", "Title", True),
+        ("question", "Question", False), ("dueDate", "Due (per ACC)", True)]
+    # no saved fields: the defaults the legacy table shows
+    assert [c["key"] for c in store.get_view_def(PID, "inc-1")["columns"]] == [
+        "customIdentifier", "title", "question", "createdAt", "dueDate", "status"]
 
 def test_migrate_refuses_when_views_exist_and_replace_works(store):
     conditions_cli.migrate_legacy(store, PID)

@@ -6,6 +6,7 @@ Every implementation takes an injectable clock `now: Callable[[], datetime]` in 
 from __future__ import annotations
 
 import logging
+import math
 import re
 import secrets
 import unicodedata
@@ -305,11 +306,17 @@ def fold_name(s) -> str:
 def widen_kind(stored: str, seen: Iterable[str]) -> str:
     """The value kind after seeing `seen`: unchanged when nothing was seen or everything seen
     equals it, the seen kind when only `unknown` was stored and one kind was seen, else
-    `text` (the kind every value can be shown as)."""
+    `text` (the kind every value can be shown as). A stored `number` seen only as `date`
+    becomes `date`: before epoch-millisecond values were read as dates such a field was
+    recorded as a number, and a rescan of its (all-date) values corrects it. This is safe for
+    real number fields because a number only infers as `date` when it is a 13-digit epoch at
+    exactly midnight UTC (`fields.epoch_ms_date`), which ordinary numbers and codes are not; a
+    `date` field later seen as `number` widens to `text` (never back to `number`: a true date
+    field could then show its dates as plain numbers)."""
     seen = set(seen)
     if not seen or seen == {stored}:
         return stored
-    if stored == "unknown" and len(seen) == 1:
+    if (stored == "unknown" and len(seen) == 1) or (stored == "number" and seen == {"date"}):
         return next(iter(seen))
     return "text"
 
@@ -566,6 +573,69 @@ def new_view_id(name) -> str:
     return f"{slug[:40].strip('-') or 'view'}-{secrets.token_hex(3)}"
 
 
+MAX_VIEW_COLUMNS = 300
+MAX_COLUMN_TEXT = 200
+VIEW_COLUMN_PROPS = ("key", "label", "type", "order", "enabled", "category")
+
+
+def _column_text(value: object) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= MAX_COLUMN_TEXT
+
+
+def _column_order(value: object) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def _column_ok(c: object) -> bool:
+    if isinstance(c, str):
+        return _column_text(c)
+    return (isinstance(c, dict) and _column_text(c.get("key"))
+            and all(c.get(k) is None or _column_text(c[k]) for k in ("label", "type", "category"))
+            and (c.get("order") is None or _column_order(c["order"])))
+
+
+def view_columns_ok(columns: object) -> bool:
+    """View columns: ConfigTab's field objects (`{key, label, type, enabled, order}`, the
+    shape the frontend reads and writes) or plain keys (older rows): at most
+    MAX_VIEW_COLUMNS, text of at most MAX_COLUMN_TEXT, a finite number as the order."""
+    return (isinstance(columns, list) and len(columns) <= MAX_VIEW_COLUMNS
+            and all(_column_ok(c) for c in columns))
+
+
+def normalize_view_columns(columns: object) -> list[dict]:
+    """Columns as stored: field objects with only VIEW_COLUMN_PROPS, in `order` (stable; a
+    missing or bad order, or a plain key - enabled - counts as its list position), renumbered
+    1..n, one per key (the first wins); `enabled` is a bool (absent = off, as the legacy table
+    shows it). Lenient: invalid entries and props are dropped, never an error."""
+    entries: list[tuple[float, int, dict]] = []
+    seen: set[str] = set()
+    for i, c in enumerate(columns if isinstance(columns, list) else []):
+        if isinstance(c, str):
+            col = {"key": c, "enabled": True}
+        elif isinstance(c, dict):
+            col = {k: c[k] for k in ("key", "label", "type", "category") if _column_text(c.get(k))}
+            col["enabled"] = bool(c.get("enabled"))
+        else:
+            continue
+        key = col.get("key")
+        if not _column_text(key) or key in seen:
+            continue
+        seen.add(key)
+        order = c.get("order") if isinstance(c, dict) else None
+        entries.append((float(order) if _column_order(order) else float(i + 1), i, col))
+    entries.sort(key=lambda e: (e[0], e[1]))
+    out = []
+    for pos, (_, _, col) in enumerate(entries, start=1):
+        row = {"key": col["key"]}
+        row.update({k: col[k] for k in ("label", "type") if k in col})
+        row.update(order=pos, enabled=col["enabled"])
+        if "category" in col:
+            row["category"] = col["category"]
+        out.append(row)
+    return out
+
+
 def _check_view(row: dict) -> dict:
     """`row` with its name trimmed; any invalid part -> ValueError."""
     row = dict(row, name=check_catalog_name(row.get("name")))
@@ -579,9 +649,9 @@ def _check_view(row: dict) -> dict:
         raise ValueError("view filters must be objects")
     if not isinstance(row.get("query"), str):
         raise ValueError("view query must be text")
-    if not isinstance(row.get("columns"), list) or not all(
-            isinstance(c, str) for c in row["columns"]):
-        raise ValueError("view columns must be a list of field keys")
+    if not view_columns_ok(row.get("columns")):
+        raise ValueError("view columns must be a list of fields with a key")
+    row["columns"] = normalize_view_columns(row["columns"])
     if row.get("owner_key") is not None and not isinstance(row["owner_key"], str):
         raise ValueError("view owner must be text")
     return row
@@ -1378,6 +1448,12 @@ class Store(Protocol):
 
     def list_rfis(self, project_id: str) -> list[dict]:
         """Data of every non-deleted RFI (importer joins; not for request paths)."""
+        ...
+
+    def list_custom_attributes(self, project_id: str) -> list[tuple[str, list]]:
+        """`(customIdentifier or "", customAttributes list)` of every non-deleted RFI, in one
+        query that reads only those two parts of the stored JSON (field usage counts on the
+        setup page; a non-list `customAttributes` reads as [])."""
         ...
 
     def get_rfi_data_version(self, project_id: str) -> str:

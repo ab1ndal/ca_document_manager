@@ -1138,10 +1138,10 @@ def _catalog_update(store, pid: str, kind: str, write: Callable[[], Any]) -> Any
 
 def _legacy_attribute(f) -> dict:
     """A visible catalog field in the old `/rfis/attributes` shape (options: custom fields'
-    named, non-hidden ones, as the field list had them)."""
-    out = {"key": f.key, "label": f.name, "type": f.type, "category": f.category}
+    non-hidden ones; unnamed fields and options under their neutral "Unnamed ..." label)."""
+    out = {"key": f.key, "label": f.label, "type": f.type, "category": f.category}
     if f.origin == "custom":
-        options = [{"key": o.id, "label": o.name} for o in f.options if o.name and not o.hidden]
+        options = [{"key": o.id, "label": o.label} for o in f.options if not o.hidden]
         if options:
             out["options"] = options
     return out
@@ -1283,16 +1283,21 @@ def _mirror_into_views(store, pid: str, configs: dict, by: str) -> None:
     """`config:increments` -> the `inc-N` views' query / columns (only what changed; on a
     concurrent edit re-read and retry once). Best effort: the legacy write stands."""
     from backend.classify import parse_view_increment
-    from backend.conditions_legacy import legacy_view_query
+    from backend.conditions_legacy import legacy_columns, legacy_view_query
     from backend.errors import StaleView
 
+    catalog = None
+    try:
+        catalog = load_catalog(store, pid)
+    except Exception:  # noqa: BLE001 - labels then come from the field list
+        logger.warning("project %s: catalog unavailable for the view mirror", pid, exc_info=True)
     for name, cfg in configs.items():
         n = parse_view_increment(name)
         if n is None or not isinstance(cfg, dict):
             continue
         try:
             want = {"query": legacy_view_query(cfg.get("searchTerm") or "", n),
-                    "columns": [str(c) for c in (cfg.get("fields") or [])]}
+                    "columns": legacy_columns(cfg.get("fields"), catalog)}
             for attempt in range(2):
                 view = store.get_view_def(pid, f"inc-{n}")
                 if view is None:

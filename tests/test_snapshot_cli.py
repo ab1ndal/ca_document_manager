@@ -123,7 +123,7 @@ def test_snapshot_values_section_has_flattened_custom_cells(memory_store):
     listed = {i for b in ("items", "review", "rejected") for i in snap["views"]["INC 3"][b]}
     assert set(inc3) == listed  # every listed row, all buckets
     assert inc3[fx.RFI_05887["id"]] == {fx.INCREMENT_ATTR: "INC 3"}
-    assert inc3[rid] == {fx.INCREMENT_ATTR: "INC 3", OTHER_ATTR: "Unlabelled option"}
+    assert inc3[rid] == {fx.INCREMENT_ATTR: "INC 3", OTHER_ATTR: "Unnamed option"}
     assert inc3[fx.RFI_00928["id"]] == {}  # no customAttributes at all
     assert UNKNOWN_OPTION not in json.dumps(values)
 
@@ -257,14 +257,15 @@ UNNAMED_ATTR = "e0000000-0000-0000-0000-000000000001"
 INC3_OPTION = fx.INCREMENT_OPTIONS[3]
 
 
-def ucsf_store(memory_store, *, seed=True):
-    """The UCSF fixture: real RFIs (one also carrying a learned and an unnamed attribute),
-    learned labels, then `seed_legacy` (when `seed`)."""
+def ucsf_store(memory_store, *, seed=True, unnamed=True):
+    """The UCSF fixture: real RFIs (one also carrying a learned and, when `unnamed`, an unnamed
+    attribute), learned labels, then `seed_legacy` (when `seed`)."""
     memory_store.create_project(P, "UCSF", "acc", "admin@nya.com")
     rfis = fx.real_rfis()
     rfis[0]["customAttributes"] = [fx.increment_attr(3),
-                                   {"id": LEARNED_ATTR, "values": [LEARNED_OPT]},
-                                   {"id": UNNAMED_ATTR, "values": ["free text"]}]
+                                   {"id": LEARNED_ATTR, "values": [LEARNED_OPT]}]
+    if unnamed:
+        rfis[0]["customAttributes"].append({"id": UNNAMED_ATTR, "values": ["free text"]})
     make_service(memory_store, rfis)
     memory_store.merge_attribute_labels(P, {LEARNED_ATTR: "Impact To Ongoing Work"},
                                         {LEARNED_ATTR: {LEARNED_OPT: "Yes"}})
@@ -281,7 +282,7 @@ def test_fields_section_visible_only(memory_store):
     fields = snap["fields"]
     custom = {e[0]: e for e in fields["customAttributes"]}
     assert TRADE not in custom  # hidden
-    assert UNNAMED_ATTR not in custom  # unnamed
+    assert custom[UNNAMED_ATTR][1].startswith("Unnamed field ")  # shown under a neutral label
     assert custom[LEARNED_ATTR] == [LEARNED_ATTR, "Impact To Ongoing Work", "string",
                                     [[LEARNED_OPT, "Yes"]]]
     assert custom[fx.INCREMENT_ATTR][1] == "Increment"
@@ -338,8 +339,18 @@ def prove_cli(store, monkeypatch, capsys, axis="catalog", project=P):
     return code, captured.out, captured.err
 
 
-def test_prove_identical_after_seed_legacy(memory_store, monkeypatch, capsys):
+def test_prove_reports_unnamed_field_only_in_catalog(memory_store, monkeypatch, capsys):
+    """No field list or export names the field, so the legacy source cannot know it; the
+    catalog shows it under a neutral label (never hidden for lack of a name, never its id)."""
     store = ucsf_store(memory_store)
+    code, out, _ = prove_cli(store, monkeypatch, capsys)
+    assert code == 1
+    assert "customAttributes: field 'Unnamed field 3' only in catalog" in out
+    assert UNNAMED_ATTR not in out
+
+
+def test_prove_identical_after_seed_legacy(memory_store, monkeypatch, capsys):
+    store = ucsf_store(memory_store, unnamed=False)
     code, out, _ = prove_cli(store, monkeypatch, capsys)
     assert code == 0
     lines = out.splitlines()
@@ -355,7 +366,7 @@ def test_prove_identical_after_seed_legacy(memory_store, monkeypatch, capsys):
 
 
 def test_prove_no_note_when_detail_order_agrees(memory_store, monkeypatch, capsys):
-    store = ucsf_store(memory_store)
+    store = ucsf_store(memory_store, unnamed=False)
     monkeypatch.setattr(ViewService, "_detail_order", staticmethod(
         lambda catalog: sorted(catalog.attribute_names())))
     code, out, _ = prove_cli(store, monkeypatch, capsys)
@@ -387,7 +398,7 @@ def test_prove_unseeded_catalog_differs_without_ids(memory_store, monkeypatch, c
 
 
 def test_prove_reads_the_store_once(memory_store, monkeypatch, capsys):
-    store = ucsf_store(memory_store)
+    store = ucsf_store(memory_store, unnamed=False)
     before = store.get_catalog(P, "rfi")
     calls = []
     real = store.get_catalog
@@ -670,7 +681,7 @@ def test_take_conditions_mode_override_not_persisted(memory_store, tmp_path, mon
 
 
 def test_format1_and_catalog_axis_still_work(memory_store, tmp_path, monkeypatch, capsys):
-    store = ucsf_store(memory_store)
+    store = ucsf_store(memory_store, unnamed=False)
     code, out, _ = prove_cli(store, monkeypatch, capsys)
     assert code == 0 and out.splitlines()[0] == "identical"
     snap = snapshot_cli.snapshot(ViewService(store, P), USER)

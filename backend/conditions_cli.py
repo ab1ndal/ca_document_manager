@@ -73,7 +73,7 @@ def _plan(store, pid: str) -> dict:
     saved = store.get_config(pid, "increments") or {}
     views, bases = [], {}
     for n in INCS:
-        view = legacy_view(n, saved.get(f"INC {n}"))
+        view = legacy_view(n, saved.get(f"INC {n}"), ctx.catalog)
         base = compile_base(view["base_filter"], ctx)
         if isinstance(base, CompileError):
             raise ValueError(f"legacy view inc-{n} does not compile: {'; '.join(base.messages)}")

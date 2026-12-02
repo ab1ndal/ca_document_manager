@@ -10,10 +10,11 @@ import ReviewPanel from "@/components/ReviewPanel";
 import RFIDetailPanel from "@/components/RFIDetailPanel";
 import SyncStatus from "@/components/SyncStatus";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
+import { AppTitle } from "@/components/BrandMark";
 import Toaster from "@/components/Toaster";
 import { Badge } from "@/components/Badges";
 import { getDefaultIncrementConfig } from "@/lib/fieldDefaults";
-import { loadFieldSource, readCachedFieldSource, sourceColumns } from "@/lib/fieldCatalog";
+import { loadFieldSource, readCachedFieldSource, sourceColumns, unnamedFieldsWarning } from "@/lib/fieldCatalog";
 import { EMPTY_LOOKUPS, normalizeLookups, readCachedLookups, saveCachedLookups } from "@/lib/lookups";
 import { formatDateTime } from "@/lib/dates";
 import { activeFlagDefs, filterByFlags, flagChip, flagCounts, toggleFlag } from "@/lib/flags";
@@ -155,6 +156,7 @@ export default function MainPage({
   project,
   projects,
   onSelectProject,
+  onShowProjects,
   onOpenSetup,
   onNewProject,
   onProjectGone,
@@ -593,18 +595,21 @@ export default function MainPage({
     [selectedFlags, activeFlags]
   );
   const tableRows = useMemo(() => filterByFlags(data?.items || [], shownFlags), [data, shownFlags]);
+  // Loud, not silent: people who can name fields hear about ACC fields that have none.
+  const unnamedWarning = allowSettings ? unnamedFieldsWarning(fieldSource?.catalog) : "";
   const showAccBanner =
     project.connection?.connected === false && !warnings.some((w) => /disconnected/i.test(w));
 
   const header = (
     <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 rounded-2xl border border-slate-200 bg-white/80 px-6 py-4 shadow-sm backdrop-blur">
       <div className="flex min-w-0 items-center gap-3">
-        <h1 className="shrink-0 text-xl font-semibold tracking-tight">CA Document Manager</h1>
+        <AppTitle />
         <span className="h-6 w-px shrink-0 bg-slate-200" aria-hidden="true" />
         <ProjectSwitcher
           projects={projects}
           projectId={projectId}
           onChange={onSelectProject}
+          onShowAll={onShowProjects}
           onOpenSetup={onOpenSetup}
           onNewProject={onNewProject}
           isAdmin={!!me?.isAdmin}
@@ -765,6 +770,17 @@ export default function MainPage({
             ) : null}
             {showAccBanner ? (
               <Banner tone="rose">ACC is disconnected — showing the last synced data. An Admin needs to reconnect this project.</Banner>
+            ) : null}
+            {unnamedWarning ? (
+              <Banner
+                action={
+                  onOpenSetup && can(project, "manage_members") ? (
+                    <Button size="sm" variant="outline" onClick={onOpenSetup}>Name fields</Button>
+                  ) : null
+                }
+              >
+                {unnamedWarning}
+              </Banner>
             ) : null}
             {warnings.length > 0 ? (
               <Banner>

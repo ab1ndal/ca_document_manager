@@ -3,17 +3,17 @@ import { InteractionRequiredAuthError, InteractionStatus } from "@azure/msal-bro
 import { useIsAuthenticated, useMsal } from "@azure/msal-react";
 import MainPage from "./pages/MainPage";
 import LoginPage from "./pages/LoginPage";
-import NoProjectsPage from "./pages/NoProjectsPage";
+import ProjectPickerPage from "./pages/ProjectPickerPage";
 import ProjectSetupPage from "./pages/ProjectSetupPage";
 import NewProjectDialog from "./components/setup/NewProjectDialog";
 import { Button } from "./components/ui/button";
 import { apiScopes } from "./lib/authConfig";
 import { AuthError, TimeoutError, createApi } from "./lib/api";
 import { clearAllCaches } from "./lib/viewCache";
+import { afterRecheck, startNotice, startProjectId, takeFreshSignIn } from "./lib/projectPicker";
 import {
   can,
   isProjectGoneError,
-  pickProjectId,
   readLastProject,
   readLocation,
   reconcileProject,
@@ -50,7 +50,7 @@ function describeProjectsError(err) {
 
 function CenteredStatus({ children }) {
   return (
-    <div className="flex min-h-screen w-full flex-col items-center justify-center gap-4 bg-gradient-to-br from-white via-slate-50 to-sky-50 px-6 text-center">
+    <div className="flex min-h-screen w-full flex-col items-center justify-center gap-4 bg-nya-ground px-6 text-center">
       {children}
     </div>
   );
@@ -59,7 +59,7 @@ function CenteredStatus({ children }) {
 function Spinner({ label }) {
   return (
     <CenteredStatus>
-      <div className="h-10 w-10 animate-spin rounded-full border-4 border-slate-300 border-t-sky-600 motion-reduce:animate-none" aria-hidden="true" />
+      <div className="h-10 w-10 animate-spin rounded-full border-4 border-nya-rule border-t-nya-ink motion-reduce:animate-none" aria-hidden="true" />
       <p className="text-sm text-slate-600" role="status">{label}</p>
     </CenteredStatus>
   );
@@ -67,7 +67,9 @@ function Spinner({ label }) {
 
 /**
  * Signed in: loads /api/me and the visible projects once, keeps the selected project in the URL
- * (`?project=`) and localStorage, and renders that project's page. The selected project's
+ * (`?project=`) and localStorage, and renders that project's page. With no project selected -
+ * right after a fresh sign-in (unless the URL names a visible project), from the header's "All
+ * projects", or when the user has none - it shows the "Choose a project" page. The selected project's
  * detail (connection, sync) loads in the background; the list entry already carries the
  * permissions, so the page never waits for it. A 404/403 on the selected project (archived,
  * removed, access revoked) reloads the list and moves to another project.
@@ -107,7 +109,11 @@ function Workspace({ api, onLogout }) {
         const list = Array.isArray(res?.projects) ? res.projects : [];
         setMe(who);
         setProjects(list);
-        setProjectId(pickProjectId(list, readLocation().projectId, readLastProject()));
+        // taken here, after the cancel check: StrictMode's first (cancelled) run must not eat it
+        const start = { urlId: readLocation().projectId, storedId: readLastProject(), freshSignIn: takeFreshSignIn() };
+        setProjectId(startProjectId(list, start));
+        const linkNotice = startNotice(list, start);
+        if (linkNotice) setNotice(linkNotice);
       })
       .catch((err) => {
         if (!cancelled) setLoadError(err);
@@ -129,7 +135,8 @@ function Workspace({ api, onLogout }) {
         .then((res) => {
           const list = Array.isArray(res?.projects) ? res.projects : [];
           const current = projectIdRef.current;
-          const next = reconcileProject(list, current);
+          // on the picker (no project selected) the list refreshes but nothing moves
+          const next = afterRecheck(list, current);
           setProjects(list);
           if (next.gone) {
             setNotice(current === goneId ? PROJECT_GONE_NOTICE : null);
@@ -185,9 +192,11 @@ function Workspace({ api, onLogout }) {
   const detailState =
     detail?.id === projectId ? "ready" : detailFailed === projectId ? "error" : "loading";
 
+  const listLoaded = projects !== null;
   useEffect(() => {
     if (projectId) writeLocation({ projectId, page: onSetupPage ? SETUP_PAGE : null });
-  }, [projectId, onSetupPage]);
+    else if (listLoaded) writeLocation({ projectId: null, page: null }); // the picker
+  }, [projectId, onSetupPage, listLoaded]);
 
   const selectProject = useCallback(
     (id) => {
@@ -241,6 +250,11 @@ function Workspace({ api, onLogout }) {
   );
 
   const openNewProject = useCallback(() => setNewProjectOpen(true), []);
+  const showProjects = useCallback(() => {
+    setNotice(null);
+    setPage(null);
+    setProjectId(null);
+  }, []);
   const showPage = useCallback((next) => {
     setNotice(null); // a notice is shown once, on the page it was raised for
     setPage(next);
@@ -278,7 +292,15 @@ function Workspace({ api, onLogout }) {
   if (!project) {
     return (
       <>
-        <NoProjectsPage me={me} onLogout={onLogout} onNewProject={me?.isAdmin ? openNewProject : undefined} />
+        <ProjectPickerPage
+          projects={projects}
+          lastProjectId={readLastProject()}
+          me={me}
+          notice={notice}
+          onChoose={selectProject}
+          onNewProject={me?.isAdmin ? openNewProject : undefined}
+          onLogout={onLogout}
+        />
         {newProjectDialog}
       </>
     );
@@ -294,6 +316,7 @@ function Workspace({ api, onLogout }) {
           project={project}
           projects={projects}
           onSelectProject={selectProject}
+          onShowProjects={showProjects}
           onBack={() => showPage(null)}
           onNewProject={openNewProject}
           onProjectChanged={refreshProject}
@@ -316,6 +339,7 @@ function Workspace({ api, onLogout }) {
         project={project}
         projects={projects}
         onSelectProject={selectProject}
+        onShowProjects={showProjects}
         onOpenSetup={() => showPage(SETUP_PAGE)}
         onNewProject={openNewProject}
         onProjectGone={recheckProjects}

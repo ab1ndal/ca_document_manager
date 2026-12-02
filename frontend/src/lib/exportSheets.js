@@ -1,4 +1,5 @@
 import { formatDateTime } from "./dates.js";
+import { columnHeader } from "./fieldCatalog.js";
 import { flagName, rowFlagDefs, topFlagDef } from "./flags.js";
 import { paletteEntry } from "./highlightPalette.js";
 import { reasonLabel, statusLabel } from "./labels.js";
@@ -19,7 +20,7 @@ export function buildSheets(data, fields, meta = {}) {
     .filter((f) => f?.enabled)
     .slice()
     .sort((a, b) => Number(a?.order ?? 0) - Number(b?.order ?? 0));
-  const fieldCols = enabled.map((f) => ({ key: f.key, header: f.label ?? f.key, type: f.type || "string" }));
+  const fieldCols = enabled.map((f) => ({ key: f.key, header: columnHeader(f), type: f.type || "string" }));
 
   const stateCol = { key: "newState", header: "New/Updated", type: "string" };
   // Highlights column whenever the view defines rules (names, never rule keys); its cell is

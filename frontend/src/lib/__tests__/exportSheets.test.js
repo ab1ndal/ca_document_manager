@@ -115,3 +115,40 @@ describe("buildSheets", () => {
     expect(text).not.toMatch(/hr_|impacting_field/);
   });
 });
+
+describe("buildSheets with unnamed ACC fields", () => {
+  const UNNAMED = "aaaaaaaa-0000-4000-8000-000000000003";
+  const DATE = "aaaaaaaa-0000-4000-8000-000000000004";
+  const catalog = normalizeCatalog({
+    projectId: "p1",
+    itemKind: "rfi",
+    version: 4,
+    unnamedFields: 2,
+    fields: [
+      { key: "customIdentifier", origin: "builtin", name: "RFI #", type: "string", category: "core", hidden: false },
+      { key: UNNAMED, origin: "custom", name: null, label: "Unnamed field 1", unnamed: true, type: "string", category: "customAttributes", hidden: false },
+      { key: DATE, origin: "custom", name: null, label: "Unnamed field 2", unnamed: true, type: "date", category: "customAttributes", hidden: false },
+    ],
+  });
+  const saved = [
+    { key: "customIdentifier", label: "RFI#", enabled: true, order: 1 },
+    { key: UNNAMED, label: UNNAMED, enabled: true, order: 2 },
+    { key: DATE, enabled: true, order: 3 },
+  ];
+
+  it("exports unnamed columns under their neutral labels, dates typed as dates, never an id", () => {
+    const rows = [{ id: "r1", customIdentifier: "05900", [UNNAMED]: "Unnamed option 2", [DATE]: "2026-10-30" }];
+    const [included] = buildSheets({ items: rows }, resolveColumns(saved, catalog), { view: "INC 3" });
+    const cols = included.columns.filter((c) => c.key === UNNAMED || c.key === DATE);
+    expect(cols).toEqual([
+      { key: UNNAMED, header: "Unnamed field 1", type: "string" },
+      { key: DATE, header: "Unnamed field 2", type: "date" },
+    ]);
+    for (const c of included.columns) expect(c.header).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-/i);
+  });
+
+  it("a column without any usable label is headed neutrally, not by its id", () => {
+    const [included] = buildSheets({ items: [] }, [{ key: UNNAMED, enabled: true, order: 1 }], { view: "INC 3" });
+    expect(included.columns.find((c) => c.key === UNNAMED).header).toBe("Unnamed field");
+  });
+});

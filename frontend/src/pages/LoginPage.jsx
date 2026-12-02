@@ -1,60 +1,55 @@
 import React from "react";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
+import { Loader2 } from "lucide-react";
+import { MicrosoftMark, NyaLogo } from "@/components/BrandMark";
 
+/**
+ * Sign-in: one ruled block on a quiet ground, laid out like a drawing's title block - the firm
+ * on the top row, the tool and its one action below. The only call is Microsoft sign-in.
+ */
 function LoginPage({ onLogin, loading, error }) {
   return (
-    <div className="min-h-screen bg-gradient-to-br from-sky-900 via-slate-900 to-blue-800 text-white">
-      <div className="mx-auto flex max-w-6xl flex-col gap-10 px-6 py-12">
-        <header className="flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <div className="leading-tight">
-              <h1 className="text-2xl font-semibold">CA Document Manager</h1>
-            </div>
-          </div>
-          <div className="hidden items-center gap-3 text-sm font-medium text-sky-50/80 sm:flex">
-            <span className="h-2 w-2 rounded-full bg-emerald-300" aria-hidden="true" />
-            Secure Microsoft sign-in
-          </div>
-        </header>
-
-        <div className="mx-auto w-full max-w-md pt-6 sm:pt-16">
-          <Card className="border-white/15 bg-white/10 text-white shadow-xl shadow-slate-900/30 backdrop-blur-lg">
-            <CardContent className="space-y-6 p-8">
-              <div>
-                <h2 className="text-2xl font-semibold">Sign in to continue</h2>
-              </div>
-
-              <div className="space-y-3">
-                <p className="text-sm text-sky-100/80">
-                  Sign in with your work Microsoft account.
-                </p>
-              </div>
-
-              {error ? (
-                <div role="alert" className="rounded-lg border border-rose-200/50 bg-rose-50/10 px-4 py-3 text-sm text-rose-50">
-                  {error}
-                </div>
-              ) : null}
-
-              <Button
-                size="lg"
-                className="w-full rounded-xl bg-white text-slate-900 hover:bg-slate-100"
-                onClick={onLogin}
-                disabled={loading}
-              >
-                {loading ? "Signing in…" : "Continue with Microsoft"}
-              </Button>
-
-              <div className="flex items-center justify-between text-xs text-sky-100/70">
-                <span>Microsoft Entra ID</span>
-                <span>Session ends when the tab closes</span>
-              </div>
-            </CardContent>
-          </Card>
+    <main className="flex min-h-dvh w-full items-center justify-center bg-nya-ground px-4 py-10 text-slate-900 selection:bg-nya-wash selection:text-nya-ink sm:px-6">
+      <section
+        aria-labelledby="login-title"
+        className="w-full max-w-[25rem] border border-nya-rule border-t-4 border-t-nya bg-white shadow-[0_1px_2px_rgb(20_40_20/0.05),0_12px_32px_-16px_rgb(20_40_20/0.18)]"
+      >
+        <div className="flex items-center gap-3 border-b border-nya-rule px-6 py-4 sm:px-8">
+          <NyaLogo className="h-9" />
+          <p className="text-sm font-semibold leading-tight text-slate-800">Nabih Youssef Associates</p>
         </div>
-      </div>
-    </div>
+
+        <div className="px-6 pb-8 pt-7 sm:px-8">
+          <h1 id="login-title" className="text-[1.625rem] font-semibold leading-tight tracking-tight text-balance">
+            CA Document Manager
+          </h1>
+          <p className="mt-2 text-[0.9375rem] leading-relaxed text-pretty text-slate-600">
+            Review and export RFIs from Autodesk Construction Cloud, project by project.
+          </p>
+
+          {error ? (
+            <div role="alert" className="mt-6 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+              {error}
+            </div>
+          ) : null}
+
+          <button
+            type="button"
+            onClick={onLogin}
+            disabled={loading}
+            aria-busy={loading || undefined}
+            className="mt-7 inline-flex h-11 w-full items-center rounded-md justify-center gap-3 bg-nya-ink px-5 text-[0.9375rem] font-semibold text-white transition-colors duration-150 hover:bg-nya-ink-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nya-ink disabled:cursor-wait disabled:opacity-80 motion-reduce:transition-none"
+          >
+            {loading ? (
+              <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+            ) : (
+              <MicrosoftMark />
+            )}
+            {loading ? "Signing in…" : "Sign in with Microsoft"}
+          </button>
+          <p className="mt-3 text-center text-sm text-slate-600">Use your NYA work account.</p>
+        </div>
+      </section>
+    </main>
   );
 }
 

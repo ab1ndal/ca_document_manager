@@ -2,6 +2,7 @@
 // Names come from the same lookups as the table; ids are never returned for display.
 import { formatCalendarDate, formatDateTime } from "./dates.js";
 import { formatLookupValue, humanize, listLabel, matchedByLabel, reasonLabel, statusLabel } from "./labels.js";
+import { NAME_MISSING_HINT, UNNAMED_FIELD, fieldLabel } from "./fieldCatalog.js";
 
 const DAY_MS = 86400000;
 const TZ = "America/Los_Angeles";
@@ -100,7 +101,12 @@ const DETAIL_FIELDS = [
   ["locationDescription", "Location details", String],
 ];
 
-/** Type, workflow fields and the server's labelled custom fields -> [{label, value}]. */
+/**
+ * Type, workflow fields and the server's labelled custom fields -> [{label, value, unnamed?, hint?}].
+ * A custom field without a name keeps its neutral label ("Unnamed field 2"), is marked
+ * `unnamed` with the hint for its badge, and is never left out; date fields read MM/DD/YYYY.
+ * A label that is an id (never expected) reads "Unnamed field".
+ */
 export function detailRows(detail) {
   const rfi = detail?.rfi || {};
   const rows = [];
@@ -111,7 +117,12 @@ export function detailRows(detail) {
     if (value) rows.push({ label, value });
   }
   for (const f of detail?.customFields || []) {
-    if (f?.label && !isEmpty(f.value)) rows.push({ label: String(f.label), value: String(f.value) });
+    if (!f || isEmpty(f.value)) continue;
+    const label = fieldLabel({ name: f.label }); // never an id; "Unnamed field" if unusable
+    const value = f.type === "date" ? formatCalendarDate(f.value) : String(f.value);
+    const row = { label, value };
+    if (f.unnamed || label === UNNAMED_FIELD) Object.assign(row, { unnamed: true, hint: NAME_MISSING_HINT });
+    rows.push(row);
   }
   return rows;
 }

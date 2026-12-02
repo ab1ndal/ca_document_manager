@@ -18,6 +18,12 @@ import {
   samplesText,
   usageText,
   validateName,
+  splitCustomRows,
+  missingFacts,
+  missingNamesIntro,
+  kindText,
+  FIELDS_DESCRIPTION,
+  MISSING_NAMES_TITLE,
 } from "../fieldsSetup.js";
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
@@ -207,7 +213,7 @@ describe("importPreview", () => {
 describe("itemLabel / savedText", () => {
   it("names rows for screen readers without ids", () => {
     const [loc, , inc] = customRows(catalog);
-    expect(itemLabel(loc)).toBe("the unnamed field (Used on 5 RFIs, e.g. 05123)");
+    expect(itemLabel(loc)).toBe("Unnamed field (Used on 5 RFIs, e.g. 05123)");
     expect(itemLabel(inc)).toBe("Increment");
     expect(itemLabel(inc.options[1], inc)).toBe("INC 1 in Increment");
   });
@@ -306,5 +312,51 @@ describe("patchCatalog", () => {
     const api2 = { patch: vi.fn().mockRejectedValue(dup) };
     await expect(patchCatalog(api2, "/fields/x", { name: "A" }, 1)).rejects.toBe(dup);
     expect(api2.patch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("fields missing names", () => {
+  // the server's neutral labels (numbered by place among all custom fields)
+  const labelled = {
+    ...catalog,
+    fields: catalog.fields.map((f) =>
+      f.key === LOC
+        ? { ...f, label: "Unnamed field 1", unnamed: true, options: [{ ...f.options[0], label: "Unnamed option 1", unnamed: true }] }
+        : f.key === DEAD
+          ? { ...f, label: "Unnamed field 2", unnamed: true }
+          : f
+    ),
+  };
+
+  it("lists unnamed fields that hold values, with label, type, count and examples", () => {
+    const { missing, rest } = splitCustomRows(labelled);
+    expect(missing.map((r) => r.title)).toEqual(["Unnamed field 1"]);
+    expect(missingFacts(missing[0])).toBe("Dropdown · Used on 5 RFIs, e.g. 05123");
+    expect(missing[0].options[0].title).toBe("Unnamed option 1");
+    // unused unnamed fields and named fields stay in the main list; nothing is dropped
+    expect(rest.map((r) => r.title)).toEqual(["Unnamed field 2", "Increment", "CCD number"]);
+    expect(missing.length + rest.length).toBe(4);
+  });
+
+  it("a hidden unnamed field is the admin's choice, not missing", () => {
+    const hidden = { ...labelled, fields: labelled.fields.map((f) => (f.key === LOC ? { ...f, hidden: true } : f)) };
+    expect(splitCustomRows(hidden).missing).toEqual([]);
+  });
+
+  it("words the list and value types", () => {
+    expect(MISSING_NAMES_TITLE).toBe("Fields missing names");
+    expect(missingNamesIntro(0)).toBe("");
+    expect(missingNamesIntro(1)).toMatch(/^This ACC field holds values on RFIs but has no name\./);
+    expect(missingNamesIntro(8)).toMatch(/^These 8 ACC fields hold values/);
+    expect(kindText("date")).toBe("Date");
+    expect(kindText("number")).toBe("Number");
+    expect(kindText(undefined)).toBe("Unknown type");
+    expect(FIELDS_DESCRIPTION).toMatch(/only hidden fields are left out/);
+  });
+
+  it("no missing-names string is an id", () => {
+    const { missing, rest } = splitCustomRows(labelled);
+    const all = [...missing, ...rest].flatMap((r) => [r.title, missingFacts(r), itemLabel(r), ...r.options.map((o) => itemLabel(o, r))]);
+    for (const text of all) expect(text).not.toMatch(UUID_RE);
   });
 });
