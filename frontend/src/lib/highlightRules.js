@@ -185,13 +185,18 @@ export const REMOVED_TEXT =
   "Someone removed this rule. Your changes are still here — save them as a new rule, or cancel.";
 
 /**
- * A failed rule write as what to do: removed (404, or a stale answer with no current rule),
- * stale (someone saved first; `rule` = theirs), list_changed (reorder; `rules` = current list),
- * or error (words only).
+ * A failed rule write as what to do: removed (a save/delete of one rule answered 404
+ * not_found — `ruleWrite`; the page confirms by reloading, since a gone project answers the
+ * same), gone (any other 404: the project), stale (someone saved first; `rule` = theirs),
+ * list_changed (reorder; `rules` = current list), or error (words only).
  */
-export function writeOutcome(err) {
+export function writeOutcome(err, { ruleWrite = false } = {}) {
   const body = err?.body;
-  if (err?.status === 404) return { kind: "removed", text: REMOVED_TEXT };
+  if (err?.status === 404) {
+    return ruleWrite && body?.error === "not_found"
+      ? { kind: "removed", text: REMOVED_TEXT }
+      : { kind: "gone", text: errorText(err) };
+  }
   if (body?.error === "stale_rule") {
     if (!isObject(body.rule)) return { kind: "removed", text: REMOVED_TEXT };
     return { kind: "stale", text: conflictText(body), rule: body.rule };
@@ -200,4 +205,21 @@ export function writeOutcome(err) {
     return { kind: "list_changed", text: conflictText(body), rules: Array.isArray(body.rules) ? body.rules : null };
   }
   return { kind: "error", text: errorText(err) };
+}
+
+/** True when `fresh` (a reloaded GET payload) came back and no longer has rule `id`. */
+export function ruleRemoved(fresh, id) {
+  if (!isObject(fresh) || !Array.isArray(fresh.rules)) return false;
+  return !fresh.rules.some((r) => isObject(r) && r.id === id);
+}
+
+/**
+ * An open draft after its rule's on/off switch: `toggled` = the rule as switched (its old
+ * version), `fresh` = the server's answer. The draft follows (version + enabled) only when it
+ * was based on the version that was switched; a draft of an older version is left alone, so
+ * its Save still meets the stale warning instead of overwriting someone else's change.
+ */
+export function followToggle(draft, toggled, fresh) {
+  if (!draft || draft.id !== toggled?.id || draft.version !== toggled?.version) return draft;
+  return { ...draft, version: fresh.version, enabled: fresh.enabled };
 }

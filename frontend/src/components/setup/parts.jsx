@@ -91,9 +91,11 @@ export function StatusDot({ tone = "slate", children }) {
 /**
  * Confirmation for a destructive or consequential action. Radix traps focus, closes on Escape
  * and returns focus to the opener. `busy` keeps it open while the action runs.
+ * `focusFallbacks` () => elements to focus instead when the opener is gone (e.g. its row was
+ * deleted), so focus never drops to the page body.
  */
-export function ConfirmDialog({ open, onOpenChange, title, children, confirmLabel, destructive = false, busy = false, onConfirm }) {
-  const returnFocus = useReturnFocus();
+export function ConfirmDialog({ open, onOpenChange, title, children, confirmLabel, destructive = false, busy = false, onConfirm, focusFallbacks }) {
+  const returnFocus = useReturnFocus(focusFallbacks);
   return (
     <Dialog open={open} onOpenChange={(next) => !busy && onOpenChange(next)}>
       <DialogContent className="max-w-md gap-5 rounded-2xl border-slate-200 bg-white" {...returnFocus}>

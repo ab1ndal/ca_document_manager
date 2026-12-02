@@ -9,11 +9,14 @@ import RuleList from "@/components/highlights/RuleList";
 // Loaded on demand: keeps the condition editor out of the list's first paint.
 const RuleEditor = React.lazy(() => import("@/components/highlights/RuleEditor"));
 import {
+  REMOVED_TEXT,
   draftBody,
   draftFor,
   duplicateDraft,
   errorText,
+  followToggle,
   moveRule,
+  ruleRemoved,
   ruleRows,
   writeOutcome,
 } from "@/lib/highlightRules";
@@ -70,6 +73,9 @@ export default function HighlightsPage({
   const toastIdRef = useRef(0);
   const nameRef = useRef(null);
   const openerRef = useRef(null);
+  const lastOpenerRef = useRef(null); // focus target when a dialog closes over a closed editor
+  const newRuleRef = useRef(null);
+  const deletedAtRef = useRef(0);
   const openedRef = useRef(0);
   const listRef = useRef(null);
   const focusAfterMove = useRef(null);
@@ -194,6 +200,7 @@ export default function HighlightsPage({
     setEditor(null);
     const opener = openerRef.current;
     openerRef.current = null;
+    lastOpenerRef.current = opener;
     if (opener?.isConnected) setTimeout(() => opener.focus(), 0);
   };
 
@@ -222,39 +229,22 @@ export default function HighlightsPage({
       reload();
     } catch (err) {
       if (!alive.current) return;
-      const out = writeOutcome(err);
+      const out = writeOutcome(err, { ruleWrite: !!draft.id });
       if (out.kind === "removed") {
-        // keep the draft; it can only be saved as a new rule now
-        setEditor((e) =>
-          e && {
-            ...e,
-            saving: false,
-            draft: { ...e.draft, id: null, version: null },
-            title: "New highlight rule",
-            note: { tone: "warning", text: out.text },
-          }
-        );
-        reload();
+        // a gone project answers 404 too: only a reloaded list without the rule says "removed"
+        const fresh = await reload();
+        if (!alive.current) return;
+        if (ruleRemoved(fresh, draft.id)) asNewRule(REMOVED_TEXT);
+        else patchEditor({ saving: false, error: errorText(err) });
+      } else if (out.kind === "gone") {
+        patchEditor({ saving: false, error: out.text });
+        onProjectGone?.(project.id);
       } else if (out.kind === "stale") {
-        const current = out.rule;
         setEditor((e) =>
           e && {
             ...e,
             saving: false,
-            note: {
-              tone: "warning",
-              text: out.text,
-              action: {
-                label: "Reload",
-                run: async () => {
-                  await reload();
-                  // the draft stays; saving now replaces their version, knowingly
-                  setEditor((x) =>
-                    x && { ...x, draft: { ...x.draft, version: current.version }, note: { tone: "info", text: STALE_REBASED } }
-                  );
-                },
-              },
-            },
+            note: { tone: "warning", text: out.text, action: { label: "Reload", run: () => rebase(draft.id) } },
           }
         );
       } else {
@@ -263,12 +253,47 @@ export default function HighlightsPage({
     }
   };
 
+  /** The open draft's rule is gone: keep the draft; it can only be saved as a new rule now. */
+  const asNewRule = (text) =>
+    setEditor((e) =>
+      e && {
+        ...e,
+        saving: false,
+        draft: { ...e.draft, id: null, version: null },
+        title: "New highlight rule",
+        note: { tone: "warning", text },
+      }
+    );
+
+  /** After a stale save: reload, then base the kept draft on the version now stored. */
+  const rebase = async (id) => {
+    const fresh = await reload();
+    if (!alive.current || !fresh) return;
+    const current = (fresh.rules || []).find((r) => r?.id === id);
+    if (!current) {
+      asNewRule(REMOVED_TEXT);
+      return;
+    }
+    // the draft stays; saving now replaces their version, knowingly
+    setEditor((x) =>
+      x && x.draft.id === id
+        ? { ...x, draft: { ...x.draft, version: current.version }, note: { tone: "info", text: STALE_REBASED } }
+        : x
+    );
+  };
+
   /** A list action failed: say so in words; reload when the list is out of date. */
-  const listFailure = (err) => {
-    const out = writeOutcome(err);
+  const listFailure = async (err, ruleId = null) => {
+    const out = writeOutcome(err, { ruleWrite: !!ruleId });
     if (out.kind === "removed") {
-      setListNote({ tone: "warning", text: RELOADED_REMOVED });
-      reload();
+      const fresh = await reload();
+      if (!alive.current || !fresh) return;
+      setListNote(
+        ruleRemoved(fresh, ruleId) ? { tone: "warning", text: RELOADED_REMOVED } : { tone: "error", text: errorText(err) }
+      );
+    } else if (out.kind === "gone") {
+      setListNote({ tone: "error", text: out.text });
+      onProjectGone?.(project.id);
     } else if (out.kind === "stale") {
       setListNote({ tone: "warning", text: out.text, reload: true });
     } else if (out.kind === "list_changed") {
@@ -283,7 +308,6 @@ export default function HighlightsPage({
   const move = async (from, to) => {
     if (busyId) return;
     const ids = moveRule(rules.map((r) => r.id), from, to);
-    const before = payload;
     const moved = rules[from];
     // optimistic: the list moves at once, the server confirms
     setPayload((p) => ({ ...p, rules: ids.map((id) => rules.find((r) => r.id === id)) }));
@@ -296,7 +320,8 @@ export default function HighlightsPage({
       if (alive.current && Array.isArray(res?.rules)) setPayload((p) => ({ ...p, rules: res.rules }));
     } catch (err) {
       if (!alive.current) return;
-      if (writeOutcome(err).kind === "error") setPayload(before);
+      // the order on screen is unconfirmed (a timeout may still have saved it): read it back
+      if (writeOutcome(err).kind === "error") reload();
       listFailure(err);
     } finally {
       if (alive.current) setBusyId(null);
@@ -312,13 +337,14 @@ export default function HighlightsPage({
       const fresh = await api.put(rulePath(row.id), { version: rule.version, enabled: !rule.enabled }, { timeoutMs: TIMEOUT_MS });
       if (!alive.current) return;
       setPayload((p) => ({ ...p, rules: p.rules.map((r) => (r.id === row.id ? fresh : r)) }));
-      // an open editor on this rule keeps its draft but follows the switch (a later Save must
-      // not switch it back) and the new version
-      const follow = (d) => ({ ...d, version: fresh.version, enabled: fresh.enabled });
-      setEditor((e) => (e && e.draft.id === row.id ? { ...e, draft: follow(e.draft), saved: follow(e.saved) } : e));
+      // an open editor on the version just switched follows the switch (a later Save must not
+      // switch it back); a draft of an older version is left to meet the stale warning
+      setEditor((e) =>
+        e ? { ...e, draft: followToggle(e.draft, rule, fresh), saved: followToggle(e.saved, rule, fresh) } : e
+      );
       setAnnounce(`"${row.name}" is ${fresh.enabled ? "on" : "off"}.`);
     } catch (err) {
-      if (alive.current) listFailure(err);
+      if (alive.current) listFailure(err, row.id);
     } finally {
       if (alive.current) setBusyId(null);
     }
@@ -332,15 +358,17 @@ export default function HighlightsPage({
       return;
     }
     setDeleting(true);
+    deletedAtRef.current = rules.indexOf(rule);
     try {
       await api.del(`${rulePath(rule.id)}?version=${encodeURIComponent(rule.version)}`, { timeoutMs: TIMEOUT_MS });
       if (!alive.current) return;
       toast(`Deleted "${row.name}".`, "success");
       setListNote(null);
       if (editor?.draft.id === rule.id) setEditor(null);
-      reload();
+      // reloaded before the dialog closes, so its focus fallback finds the next row
+      await reload();
     } catch (err) {
-      if (alive.current) listFailure(err);
+      if (alive.current) await listFailure(err, rule.id);
     } finally {
       if (alive.current) {
         setDeleting(false);
@@ -350,6 +378,11 @@ export default function HighlightsPage({
   };
 
   const ruleById = (id) => rules.find((r) => r.id === id);
+  // after a delete: the row now at the deleted position (else the last), else "New rule"
+  const afterDeleteFocus = () => {
+    const edits = [...(listRef.current?.querySelectorAll('[data-focus-key$=":edit"]') ?? [])];
+    return [edits[Math.min(deletedAtRef.current, edits.length - 1)], newRuleRef.current];
+  };
   const atLimit = rules.length >= 30;
 
   const header = (
@@ -382,6 +415,7 @@ export default function HighlightsPage({
   const newRuleButton =
     canEdit && loadState === "ready" ? (
       <Button
+        ref={newRuleRef}
         onClick={(e) => openEditor(draftFor(null, palette), "New highlight rule", e.currentTarget)}
         disabled={atLimit}
         title={atLimit ? "A project can have up to 30 highlight rules." : undefined}
@@ -535,8 +569,12 @@ export default function HighlightsPage({
         destructive
         busy={deleting}
         onConfirm={remove}
+        focusFallbacks={afterDeleteFocus}
       >
         <p>RFIs it matches will no longer be highlighted with it. This can't be undone.</p>
+        {confirm?.kind === "delete" && editor?.draft.id === confirm.row?.id && dirty ? (
+          <p className="font-medium text-slate-800">Your unsaved changes to this rule in the editor will be lost too.</p>
+        ) : null}
       </ConfirmDialog>
       <ConfirmDialog
         open={confirm?.kind === "discard"}
@@ -547,9 +585,10 @@ export default function HighlightsPage({
         onConfirm={() => {
           const then = confirm?.then;
           setConfirm(null);
-          setEditor(null);
+          // `then` opens the next editor, closes this one (focus back to its opener) or leaves
           then?.();
         }}
+        focusFallbacks={() => [lastOpenerRef.current, newRuleRef.current]}
       >
         <p>The rule you are editing has changes that are not saved.</p>
       </ConfirmDialog>

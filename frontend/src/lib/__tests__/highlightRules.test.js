@@ -8,7 +8,9 @@ import {
   draftFor,
   duplicateDraft,
   duplicateName,
+  followToggle,
   ruleActions,
+  ruleRemoved,
   writeOutcome,
   conflictText,
   errorText,
@@ -348,9 +350,15 @@ describe("ruleActions (read-only row model)", () => {
 });
 
 describe("writeOutcome", () => {
-  it("treats a 404 as a rule someone removed", () => {
-    expect(writeOutcome(new NotFoundError(null))).toEqual({ kind: "removed", text: REMOVED_TEXT });
+  it("treats a rule save/delete 404 (not_found) as a rule someone removed", () => {
+    const nf = new NotFoundError({ error: "not_found" });
+    expect(writeOutcome(nf, { ruleWrite: true })).toEqual({ kind: "removed", text: REMOVED_TEXT });
     expect(REMOVED_TEXT).toBe("Someone removed this rule. Your changes are still here — save them as a new rule, or cancel.");
+  });
+
+  it("treats any other 404 (create, reorder, no body) as the project being gone", () => {
+    expect(writeOutcome(new NotFoundError({ error: "not_found" }))).toMatchObject({ kind: "gone" });
+    expect(writeOutcome(new NotFoundError(null), { ruleWrite: true })).toMatchObject({ kind: "gone" });
   });
 
   it("treats a stale save as a conflict, and a stale save of a deleted rule as removed", () => {
@@ -371,5 +379,33 @@ describe("writeOutcome", () => {
       kind: "error",
       text: "A project can have up to 30 highlight rules.",
     });
+  });
+});
+
+describe("followToggle", () => {
+  const draft = (over = {}) => ({ id: "hr_4f2a9c", version: 3, name: "Mine", color: "red", condition: null, enabled: true, ...over });
+
+  it("follows the switch when the draft is on the version that was switched", () => {
+    expect(followToggle(draft(), rule({ version: 3 }), rule({ version: 4, enabled: false }))).toEqual(
+      draft({ version: 4, enabled: false })
+    );
+  });
+
+  it("leaves a draft of an older version alone, so Save still meets the stale warning", () => {
+    const d = draft({ version: 1 });
+    expect(followToggle(d, rule({ version: 2 }), rule({ version: 3 }))).toBe(d);
+  });
+
+  it("leaves a draft of another rule alone", () => {
+    const d = draft({ id: "hr_000001" });
+    expect(followToggle(d, rule(), rule({ version: 4 }))).toBe(d);
+  });
+});
+
+describe("ruleRemoved", () => {
+  it("is true only when a fresh list came back without the rule", () => {
+    expect(ruleRemoved({ rules: [rule({ id: "b" })] }, "a")).toBe(true);
+    expect(ruleRemoved({ rules: [rule({ id: "a" })] }, "a")).toBe(false);
+    expect(ruleRemoved(null, "a")).toBe(false);
   });
 });

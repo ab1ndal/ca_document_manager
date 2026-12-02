@@ -73,6 +73,14 @@ export default function RuleEditor({
     <section
       aria-labelledby={headingId}
       className="flex flex-col gap-5 rounded-2xl border border-slate-200 bg-white px-5 py-5 shadow-sm"
+      onKeyDown={(e) => {
+        // Escape closes the panel (the page asks first when there are unsaved changes). Keys
+        // from portaled menus/listboxes (a select's or value picker's own Escape) bubble here
+        // through React but sit outside this section in the DOM: those are not ours.
+        if (e.key !== "Escape" || saving || e.defaultPrevented || !e.currentTarget.contains(e.target)) return;
+        e.preventDefault();
+        onCancel();
+      }}
     >
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">

@@ -171,7 +171,7 @@ export default function RuleList({ rows, busyId = null, moving = false, editingI
                 {can.toggle ? <EnabledSwitch row={row} disabled={busy} onToggle={onToggle} /> : null}
                 <span className="mx-1 hidden h-5 w-px bg-slate-200 sm:block" aria-hidden="true" />
                 {can.edit ? (
-                  <IconAction label={`Edit "${row.name}"`} disabled={busy} onClick={(e) => onEdit(row, e.currentTarget)}>
+                  <IconAction label={`Edit "${row.name}"`} disabled={busy} onClick={(e) => onEdit(row, e.currentTarget)} dataKey={`${i}:edit`}>
                     <Pencil aria-hidden="true" />
                   </IconAction>
                 ) : null}
