@@ -30,6 +30,7 @@ KIND = "rfi"
 SOURCES = ("legacy", "rules")
 DEFAULT_SOURCE = "legacy"  # a project without a row (or an unknown value) keeps today's flags
 RULE_UNREADABLE = "This rule could not be read"
+SHADOW_LOG_MAX = 2000  # (project, RFI) mismatches logged per process; then one "not logged" line
 
 
 @dataclass(frozen=True)
@@ -97,25 +98,40 @@ def row_highlights(data: dict, compiled: list[CompiledRule],
 
 
 class ShadowCounter:
-    """Per-process counts of legacy-vs-rules comparisons per project (reset on restart)."""
+    """Per-process counts of legacy-vs-rules comparisons per project (reset on restart). A
+    mismatch is logged once per (project, RFI) per process (at most `SHADOW_LOG_MAX` of them;
+    then one line saying the rest are only counted), never once per row per request."""
 
     def __init__(self):
         self._mu = threading.Lock()
         self._counts: dict[str, dict[str, int]] = {}
+        self._logged: set[tuple[str, str]] = set()
+        self._log_full = False
 
     def record(self, project_id: str, rfi_number, legacy_keys: list[str],
                rule_keys: list[str]) -> bool:
         """Count one check; a mismatch when the lists differ in content or order. Returns
         whether they matched."""
         same = list(legacy_keys) == list(rule_keys)
+        number = str(rfi_number or "").strip() or "(no number)"
+        log_it = say_full = False
         with self._mu:
             c = self._counts.setdefault(project_id, {"checked": 0, "mismatches": 0})
             c["checked"] += 1
             c["mismatches"] += 0 if same else 1
-        if not same:
-            logger.warning("highlight shadow mismatch %s RFI %s: %s -> %s", project_id,
-                           str(rfi_number or "").strip() or "(no number)",
+            key = (project_id, number)
+            if not same and key not in self._logged:
+                if len(self._logged) < SHADOW_LOG_MAX:
+                    self._logged.add(key)
+                    log_it = True
+                elif not self._log_full:
+                    self._log_full = say_full = True
+        if log_it:
+            logger.warning("highlight shadow mismatch %s RFI %s: %s -> %s", project_id, number,
                            list(legacy_keys), list(rule_keys))
+        elif say_full:
+            logger.warning("highlight shadow: further mismatching RFIs are counted but not "
+                           "logged (see the admin health counts)")
         return same
 
     def counts(self) -> dict[str, dict[str, int]]:
@@ -125,6 +141,8 @@ class ShadowCounter:
     def clear(self) -> None:
         with self._mu:
             self._counts.clear()
+            self._logged.clear()
+            self._log_full = False
 
 
 SHADOW = ShadowCounter()

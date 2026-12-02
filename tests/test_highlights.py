@@ -307,3 +307,29 @@ def test_for_view_without_project_row_is_legacy(memory_store):
     svc = ViewService(store, P)
     assert svc._highlight_source() == "legacy"
     assert views_mod.ViewService(store, P, highlight_source="rules")._highlight_source() == "rules"
+
+
+def test_shadow_logs_a_mismatch_once_per_project_and_rfi(memory_store, caplog):
+    """Every request re-checks every row; the log names each mismatching RFI only once per
+    process (the counters keep counting)."""
+    other = impact_rfi(DECK, title="INC 3 - other", customIdentifier="00102")
+    store = seed(memory_store, [other], source="legacy")
+    add_rule(store, "Deck", cond(impact_in(DECK)))
+    svc = ViewService(store, P, conditions_mode="legacy")
+    with caplog.at_level(logging.WARNING, logger="backend.highlights"):
+        for _ in range(3):
+            svc.get_view("INC 3", ALICE)
+    assert sum("highlight shadow mismatch" in m for m in caplog.messages) == 1
+    assert highlights.SHADOW.counts()[P] == {"checked": 3, "mismatches": 3}
+
+
+def test_shadow_log_set_is_bounded(monkeypatch, caplog):
+    monkeypatch.setattr(highlights, "SHADOW_LOG_MAX", 2)
+    counter = highlights.ShadowCounter()
+    with caplog.at_level(logging.WARNING, logger="backend.highlights"):
+        for n in range(5):
+            counter.record("p", f"{n:05d}", ["a"], [])
+    mismatches = [m for m in caplog.messages if "highlight shadow mismatch" in m]
+    assert len(mismatches) == 2
+    assert sum("not logged" in m for m in caplog.messages) == 1  # said once, then quiet
+    assert counter.counts()["p"] == {"checked": 5, "mismatches": 5}
