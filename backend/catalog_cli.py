@@ -183,7 +183,7 @@ def names_from_history(store, project_id: str, client=None, dry_run: bool = Fals
         found_f = history_names.merge_latest(found_f, f)
         found_o = history_names.merge_latest(found_o, o)
     if dry_run:
-        f_names, o_names = history_names.preview(store, project_id, found_f, found_o)
+        f_names, o_names, _ = history_names.preview(store, project_id, found_f, found_o)
         counts = {"fieldsNamed": len(f_names),
                   "optionsNamed": sum(len(v) for v in o_names.values())}
         left_f = fields - set(f_names)

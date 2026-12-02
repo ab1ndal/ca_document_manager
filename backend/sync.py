@@ -629,6 +629,8 @@ class _Run:
             named = out["fieldsNamed"] + out["optionsNamed"]
             if named:
                 self.add("names_from_history", named)
+            if out["cleared"]:
+                self.add("names_cleared_from_history", out["cleared"])
         except Fenced:
             raise
         except Exception as e:  # noqa: BLE001 - names are best-effort
@@ -827,7 +829,8 @@ class _Run:
         time budget. Activity entries and comments are stored per RFI (replaced when re-read);
         names (and companies) are merged as source "activity"; the earliest assignment to the
         connected ACC user is stored as the RFI's "received by NYA" time; custom field/option
-        names are harvested from the full entries (`record_history_names`). A failed part is
+        names are harvested (`record_history_names`; the stored, trimmed entries keep them too,
+        which `catalog_cli names-from-history` reads). A failed part is
         retried next run and costs only a warning."""
         user_id = (self.store.get_acc_identity(self.pid) or {}).get("user_id")
         wanted: dict[str, tuple[dict, str | None, str | None]] = {}
@@ -881,7 +884,7 @@ class _Run:
                         names, comps = harvest_people(entries)  # full snapshots: more names
                         people.update(names)
                         companies.update(comps)
-                        self._harvest_names(rid, entries)  # before trimming: names go
+                        self._harvest_names(rid, entries)  # field/option names
                         kept = json_safe(trim_activity(entries))
                         results[rid] = (act_sig, received_at(entries, user_id), kept)
                         if self.received is not None:  # v2 from what is stored, as re-derived

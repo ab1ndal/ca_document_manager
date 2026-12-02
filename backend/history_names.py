@@ -5,7 +5,8 @@ search, detail and exports no longer name them (the catalog shows "Unnamed field
 "Unnamed option N"). Every activity-log entry still carries the names as they were then: in
 `differences` (`customAttributeId`, `propertyName`, option values `{"name", "id"}`) and in the
 `rfi.customAttributes` snapshot (`id`, `name`, `values`). Names change over time (a field or an
-option renamed in the template), so the entry with the latest `published` wins.
+option renamed in the template), so the entry with the latest `published` wins (compared as
+times: parsed with `parse_ts`, kept as normalised UTC ISO text; an unparseable time is skipped).
 
 `harvest` is pure. `apply` merges what was harvested with what is remembered (project config
 `CONFIG_KEY`, the published time per field/option, so an older RFI read later cannot overwrite
@@ -14,14 +15,18 @@ a newer name) and writes the names as `name_sync` (manual > import > sync is unc
   or was written from history (a name ACC's search gives today is never replaced);
 - duplicates: when two options of one field (or two fields) would show the same folded name,
   only the one with the newer `published` gets it, a tie or a clash with an existing name gives
-  it to none (it stays "Unnamed ..."; never guess).
-A name a history name lost to keeps the history name it had before (names are never cleared).
+  it to none (it stays "Unnamed ..."; never guess). Names of hidden rows count as taken (the
+  row may be shown again). A row that history named before and that now gets no name (lost a
+  contest, e.g. an ACC admin deleted a field and created a new one with the same name) has its
+  `name_sync` cleared (compare-and-clear), so it reads "Unnamed ..." again.
 Used by the sync's activity crawl and `catalog_cli names-from-history`.
 """
 from __future__ import annotations
 
 from collections.abc import Iterable
+from datetime import datetime, timezone
 
+from backend.rfi_columns import parse_ts
 from backend.store import catalog_display_name, check_catalog_name, fold_name
 
 CONFIG_KEY = "catalog:history_names"
@@ -49,7 +54,19 @@ def _key(value) -> str | None:
     return value if custom_key_allowed(value) else None
 
 
+def norm_ts(value) -> str | None:
+    """`value` (ACC ISO time) as fixed-width UTC ISO text (compares as time), else None."""
+    try:
+        at = parse_ts(value) if isinstance(value, (str, datetime)) else None
+    except (TypeError, ValueError):
+        return None
+    if at is None:
+        return None
+    return at.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
 def _put(out: dict, key, published: str, name: str) -> None:
+    """Keep the later of `out[key]` and (published, name); `published` normalised."""
     have = out.get(key)
     if have is None or published > have[0]:
         out[key] = (published, name)
@@ -64,8 +81,8 @@ def harvest(entries: Iterable) -> tuple[FieldNames, OptionNames]:
     for entry in entries or ():
         if not isinstance(entry, dict):
             continue
-        published = entry.get("published")
-        if not isinstance(published, str) or not published:
+        published = norm_ts(entry.get("published"))
+        if published is None:
             continue
         blobs = []
         diffs = entry.get("differences")
@@ -96,10 +113,12 @@ def harvest(entries: Iterable) -> tuple[FieldNames, OptionNames]:
 
 
 def merge_latest(a: dict, b: dict) -> dict:
-    """`a` updated with `b` where `b`'s published time is later."""
-    out = dict(a)
-    for k, (published, name) in b.items():
-        _put(out, k, published, name)
+    """`a` updated with `b` where `b`'s published time is later (unparseable times dropped)."""
+    out = {}
+    for src in (a, b):
+        for k, (published, name) in src.items():
+            if (published := norm_ts(published)) is not None:
+                _put(out, k, published, name)
     return out
 
 
@@ -113,7 +132,8 @@ def state_json(fields: FieldNames, options: OptionNames) -> dict:
 def _stamp(v) -> Stamp | None:
     if (isinstance(v, (list, tuple)) and len(v) == 2
             and all(isinstance(x, str) and x for x in v)):
-        return v[0], v[1]
+        published = norm_ts(v[0])
+        return (published, v[1]) if published is not None else None
     return None
 
 
@@ -145,8 +165,10 @@ def _owned(row: dict, prev: Stamp | None) -> bool:
     return not row.get("name_sync") or (prev is not None and row["name_sync"] == prev[1])
 
 
-def _resolve(rows: dict, prev: dict, merged: dict, fixed_extra: Iterable[str] = ()) -> dict:
-    """{row id: name} history gives, one scope (all fields, or one field's options)."""
+def _resolve(rows: dict, prev: dict, merged: dict, fixed_extra: Iterable[str] = ()
+             ) -> tuple[dict, dict]:
+    """({row id: name} history gives, {row id: its history name to clear}), one scope (all
+    fields, or one field's options). Hidden rows' names count as taken."""
     cands = {rid: merged[rid] for rid, row in rows.items()
              if rid in merged and _owned(row, prev.get(rid))}
     fixed = {fold_name(n) for n in fixed_extra}
@@ -163,31 +185,38 @@ def _resolve(rows: dict, prev: dict, merged: dict, fixed_extra: Iterable[str] = 
         if len(members) > 1 and members[0][0] == members[1][0]:
             continue  # a tie: never guess
         out[members[0][1]] = members[0][2]
-    return out
+    clear = {rid: rows[rid]["name_sync"] for rid in cands
+             if rid not in out and rows[rid].get("name_sync")}
+    return out, clear
 
 
 def plan(catalog: dict, prev: tuple[FieldNames, OptionNames],
          merged: tuple[FieldNames, OptionNames]
-         ) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
-    """Names to write as `name_sync` (changed rows only), as `set_catalog_names` maps."""
+         ) -> tuple[dict[str, str], dict[str, dict[str, str]], dict]:
+    """Names to write as `name_sync` (changed rows only), as `set_catalog_names` maps, and the
+    history names to clear (its `clear` argument)."""
     from backend.acc.fields import BUILTIN_RFI_FIELDS
 
     fields = {r["field_key"]: r for r in catalog["fields"] if r["origin"] == "custom"}
     builtin_names = [f["name"] for f in BUILTIN_RFI_FIELDS]
     builtin_names += [catalog_display_name(r) for r in catalog["fields"]
                       if r["origin"] != "custom" and catalog_display_name(r)]
-    field_out = {k: n for k, n in _resolve(fields, prev[0], merged[0], builtin_names).items()
-                 if fields[k]["name_sync"] != n}
+    won, lost = _resolve(fields, prev[0], merged[0], builtin_names)
+    field_out = {k: n for k, n in won.items() if fields[k]["name_sync"] != n}
+    clear: dict = {"fields": lost, "options": {}}
     by_field: dict[str, dict] = {}
     for r in catalog["options"]:
         if r["field_key"] in fields:
             by_field.setdefault(r["field_key"], {})[(r["field_key"], r["option_id"])] = r
     option_out: dict[str, dict[str, str]] = {}
     for key, rows in by_field.items():
-        for rid, n in _resolve(rows, prev[1], merged[1]).items():
+        won, lost = _resolve(rows, prev[1], merged[1])
+        for rid, n in won.items():
             if rows[rid]["name_sync"] != n:
                 option_out.setdefault(key, {})[rid[1]] = n
-    return field_out, option_out
+        for rid, n in lost.items():
+            clear["options"].setdefault(key, {})[rid[1]] = n
+    return field_out, option_out, clear
 
 
 def _planned(store, project_id: str, fields: FieldNames, options: OptionNames):
@@ -197,27 +226,30 @@ def _planned(store, project_id: str, fields: FieldNames, options: OptionNames):
 
 
 def preview(store, project_id: str, fields: FieldNames, options: OptionNames
-            ) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
-    """The names `apply` would write (as `plan`); reads only."""
+            ) -> tuple[dict[str, str], dict[str, dict[str, str]], dict]:
+    """What `apply` would write and clear (as `plan`); reads only."""
     return _planned(store, project_id, fields, options)[2]
 
 
 def apply(store, project_id: str, fields: FieldNames, options: OptionNames, *,
           dry_run: bool = False) -> dict[str, int]:
-    """Merge harvested names into the remembered state and write the changed names as
-    `name_sync` (`by` "sync"). `dry_run` writes nothing. Returns
-    `{"fieldsNamed": n, "optionsNamed": n}`."""
-    prev, merged, (field_names, option_names) = _planned(store, project_id, fields, options)
+    """Merge harvested names into the remembered state, write the changed names as
+    `name_sync` (`by` "sync") and clear history names that lost (compare-and-clear).
+    `dry_run` writes nothing. Returns `{"fieldsNamed": n, "optionsNamed": n, "cleared": n}`
+    (as planned)."""
+    prev, merged, (field_names, option_names, clear) = _planned(store, project_id, fields,
+                                                                options)
+    out = {"fieldsNamed": len(field_names),
+           "optionsNamed": sum(len(v) for v in option_names.values()),
+           "cleared": len(clear["fields"]) + sum(len(v) for v in clear["options"].values())}
     if dry_run:
-        return {"fieldsNamed": len(field_names),
-                "optionsNamed": sum(len(v) for v in option_names.values())}
-    counts = {"fields": 0, "options": 0}
-    if field_names or option_names:
-        counts = store.set_catalog_names(project_id, ITEM_KIND, "sync", field_names,
-                                         option_names, BY)
+        return out
+    if any(out.values()):
+        store.set_catalog_names(project_id, ITEM_KIND, "sync", field_names, option_names, BY,
+                                clear=clear)
     if merged != prev:
         store.set_config(project_id, CONFIG_KEY, state_json(*merged))
-    return {"fieldsNamed": counts["fields"], "optionsNamed": counts["options"]}
+    return out
 
 
 def unnamed(catalog: dict) -> tuple[set[str], set[tuple[str, str]]]:
