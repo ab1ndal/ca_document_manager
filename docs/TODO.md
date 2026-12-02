@@ -6,6 +6,14 @@ Detail and history: `docs/superpowers/plans/remaining-tasks.md`. Branch: `v2` (v
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
 ## Current status (2026-12-02, session 4) — start here
+- **In flight (2026-12-02 evening):** attachment real names + every folder read + open-RFI refresh
+  every 10 min + history names without ids — deployed `+b8010e5e4b84` (migration 11; backup
+  `backups/cadocmgr-pre-attachments-20261202.dump`); attachment backfill running
+  (`python -m backend.sync --project <ucsf id> --backfill-attachments`, ~70 min, read-only ACC).
+  Building: Find RFI by number (`feat/find-rfi`; closed RFIs can't be opened today), history +
+  comments backfill (`feat/backfill-history`). After the history backfill: design for closed RFIs
+  in the views (scope = ever received by NYA). Audits: `../_scratch/audit_rfis.py` (random N or
+  `--open`) — rerun after backfills.
 - **Piece 3 ON for UCSF** (`conditions_mode = conditions`, 2026-12-02 ~02:40 UTC). Gates: DB backup
   `backups/cadocmgr-pre-conditions-20261202.dump`; full sync (6514 RFIs; 1 private RFI 403 = no view
   permission, logged); `migrate-legacy` (6 views, 3 fresh decisions, 1 visit); incremental sync;
@@ -176,7 +184,7 @@ to the Entra group `CADocManager-Users` (48 people) — all 11 UCSF members are 
 2. [x] APS callback for Azure added + verified.
 3. [x] Render verified 2026-12-01: live deploy is `230b586` ("Updated api") = `v1-final`; `main` is
    locked, so nothing new can reach it.
-3a. [~] Friendly address `calog.nyase.com`: **(IT)** add the CNAME in GoDaddy + the internal
+3a. [x] Friendly address `calog.nyase.com` live (2026-12-02): CNAME in GoDaddy + the internal
    nyase.com DNS (request sent 2026-12-01; `docs/deploy/dns-request-calog.md`); then I attach it to the Static
    Web App (free cert), add the Entra redirect and API origin. Old address keeps working.
 4. **(you)** Tonight's full sync (01:00–05:00 PT): `lastFullSuccessAt` should move past 2026-11-30.
@@ -227,7 +235,7 @@ to the Entra group `CADocManager-Users` (48 people) — all 11 UCSF members are 
 - [x] Token encryption at rest (`TOKEN_ENC_KEYS`, Fernet, legacy plaintext still reads;
       `python -m backend.tokens_cli reseal` after first deploy)
 - [x] v1 and v2 use separate ACC token chains (v2 connected fresh in its setup page)
-- [ ] Side-by-side run v1 vs v2 → **(you)** accept → retire Render/Vercel/Upstash
+- [~] Retire v1 (user, 2026-12-02): **(you)** suspend Render service + redirect/pause Vercel (steps in session 4); Upstash (v1 Redis: per-user ACC sessions + increment config, already ported) kept 2 weeks then deleted; remove Render callback from the APS app; tell users calog.nyase.com
 - [ ] Tag release `v2.0.0`
 
 ## Goal 2 — Admins set up new projects (only UCSF today; 2nd project coming soon)
@@ -241,7 +249,7 @@ to the Entra group `CADocManager-Users` (48 people) — all 11 UCSF members are 
       choice). Rollback: app setting `FIELD_CATALOG_SOURCE=legacy`.
   - [ ] Task 17 (after one release + **(you)** OK): delete `fieldList.json` + legacy path
   - [ ] **(you)** Try the setup page "Fields" section on Azure (rename/hide/import preview)
-- [~] Piece 3 — condition builder ← critical path for a 2nd project. Plan
+- [x] Piece 3 — condition builder: ON for UCSF 2026-12-02 (see current status). Plan
       `docs/superpowers/plans/2026-12-01-condition-builder.md` (26 tasks, waves A–I; migration 9).
       Decided: separate `view_decisions` table now, ported into `review_decisions` at cleanup;
       Increment moves block the switch (fix data first); search box narrows the saved search;
@@ -249,7 +257,7 @@ to the Entra group `CADocManager-Users` (48 people) — all 11 UCSF members are 
       after waves A–F deployed; switch once prove is identical.
       Decided too: gate = buckets identical (no shadow wait: v2 not the main log yet); mode switch CLI-only; cleanup after
       v1 retirement; keep tag-parser fix; Discipline/Category filterable now.
-- [~] Piece 4 — highlight rules (replaces flags.json): plan
+- [x] Piece 4 — highlight rules: ON for UCSF 2026-12-02 (see current status). Plan
       `docs/superpowers/plans/2026-12-01-highlight-rules.md` (12 tasks; wave A = Tasks 1–4 can
       start before Piece 3; 6–10 need Piece 3's condition engine/editor). Hold points: Task 5
       (table/export look) needs your OK; Task 10 editor merges only after UCSF switches to rules.
@@ -258,7 +266,7 @@ to the Entra group `CADocManager-Users` (48 people) — all 11 UCSF members are 
       Decided: unmatched labels shown to you to decide; new look ships with the editor; no
       shadow wait; new projects start on rules; migration 10; Piece 3 builds the Try-it hook.
 
-- [ ] **Next, once Pieces 3 + 4 are wrapped up — internal custom fields:** your own columns (not
+- [ ] **Next after Step 1 (complete ACC data) + the Excel-log export — internal custom fields:** your own columns (not
       from ACC) in the log, tracked per major filter/view, e.g. UCSF's INC 2 and INC 3 carry
       different extra columns and values for the same RFI. Builds on Piece 3 views
       (`views.columns`, `view_id`) + Piece 2 catalog (new `internal` origin). Starts with a
