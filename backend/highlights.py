@@ -30,6 +30,8 @@ KIND = "rfi"
 SOURCES = ("legacy", "rules")
 DEFAULT_SOURCE = "legacy"  # a project without a row (or an unknown value) keeps today's flags
 RULE_UNREADABLE = "This rule could not be read"
+WARN_RULES_UNREADABLE = ("Highlight rules could not be checked — rows are not highlighted; "
+                         "reload, or ask an admin if this stays")
 SHADOW_LOG_MAX = 2000  # (project, RFI) mismatches logged per process; then one "not logged" line
 
 
@@ -156,6 +158,7 @@ class HighlightEval:
     row: Callable[[dict], list[str]]
     legacy_inactive: bool = False
     rules: list[CompiledRule] = field(default_factory=list)
+    unreadable: bool = False  # rules source: the rules could not be compiled at all
 
 
 def _conditions(rules: list[dict]) -> list:
@@ -170,11 +173,11 @@ def for_view(store, project_id: str, catalog, cond_ctx_factory: Callable[[list],
     only for the shadow."""
     if source == "rules":
         enabled = _enabled_in_order(store.list_highlight_rules(project_id, KIND))
-        compiled = compile_rules(enabled, cond_ctx_factory(_conditions(enabled))) if enabled else []
+        compiled, unreadable = _compile_for_view(project_id, enabled, cond_ctx_factory)
         logged: set = set()
         return HighlightEval(defs=[r.definition() for r in compiled],
                              row=lambda data: row_highlights(data, compiled, logged),
-                             rules=compiled)
+                             rules=compiled, unreadable=unreadable)
 
     legacy = flag_rules.resolve(flag_rules.load_rules(), catalog.attribute_names(),
                                 catalog.option_labels())
@@ -199,6 +202,24 @@ def for_view(store, project_id: str, catalog, cond_ctx_factory: Callable[[list],
         return keys
 
     return HighlightEval(defs=defs, row=row, legacy_inactive=inactive)
+
+
+def _compile_for_view(project_id: str, enabled: list[dict],
+                      cond_ctx_factory: Callable[[list], Any]) -> tuple[list[CompiledRule], bool]:
+    """The enabled rules compiled for a rules-source view, and whether the condition context
+    could not be built (then every rule is inactive with `RULE_UNREADABLE`; the view renders
+    and warns)."""
+    if not enabled:
+        return [], False
+    try:
+        ctx = cond_ctx_factory(_conditions(enabled))
+    except Exception:  # noqa: BLE001 - the view renders without highlights, and says so
+        logger.warning("highlight rules for %s not checked: no condition context", project_id,
+                       exc_info=True)
+        return [CompiledRule(str(r.get("id")), str(r.get("name") or r.get("id")),
+                             color_or_gray(r.get("color")), False, RULE_UNREADABLE, None)
+                for r in enabled], True
+    return compile_rules(enabled, ctx), False
 
 
 def _shadow_rules(store, project_id: str,

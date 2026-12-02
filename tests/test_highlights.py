@@ -333,3 +333,31 @@ def test_shadow_log_set_is_bounded(monkeypatch, caplog):
     assert len(mismatches) == 2
     assert sum("not logged" in m for m in caplog.messages) == 1  # said once, then quiet
     assert counter.counts()["p"] == {"checked": 5, "mismatches": 5}
+
+
+def test_rules_context_failure_all_rules_inactive_view_warns(memory_store, monkeypatch):
+    """The condition context can't be built: every rule inactive, the view still renders and
+    says so (loud, for everyone), never a 500."""
+    r = impact_rfi(REBAR)
+    store = seed(memory_store, [r])
+    a = add_rule(store, "Rebar", cond(impact_in(REBAR)))
+    b = add_rule(store, "Open", cond(status_in("open")))
+
+    def boom(*a, **k):
+        raise RuntimeError("catalog read failed")
+    monkeypatch.setattr(ViewService, "rules_context", boom)
+    res = ViewService(store, P, conditions_mode="legacy").get_view("INC 3", ALICE)
+    assert res["flagDefs"] == [
+        {"key": a["id"], "label": "Rebar", "color": "red", "active": False},
+        {"key": b["id"], "label": "Open", "color": "red", "active": False}]
+    assert flags_by_id(res)[r["id"]] == []
+    assert highlights.WARN_RULES_UNREADABLE in res["warnings"]
+    ev = highlights.for_view(store, P, None, boom, "rules")
+    assert [x.error for x in ev.rules] == [highlights.RULE_UNREADABLE] * 2
+
+
+def test_rules_ok_no_unreadable_warning(memory_store):
+    store = seed(memory_store, [impact_rfi(REBAR)])
+    add_rule(store, "Rebar", cond(impact_in(REBAR)))
+    res = ViewService(store, P).get_view("INC 3", ALICE)
+    assert highlights.WARN_RULES_UNREADABLE not in res["warnings"]

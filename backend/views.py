@@ -472,6 +472,9 @@ class ViewService:
         if getattr(user, "is_admin", False) and ctx["highlights"].legacy_inactive:
             # only an admin can fix this (import an ACC export), so only admins see it
             warnings.append(flag_rules.WARN_FLAGS_INACTIVE)
+        if ctx["highlights"].unreadable:
+            # anyone could mistake "no highlights" for "nothing matched": say it to everyone
+            warnings.append(highlights.WARN_RULES_UNREADABLE)
         return sync
 
     # ------------------------------------------------------------------ saved views
