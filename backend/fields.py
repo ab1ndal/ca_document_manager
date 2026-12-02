@@ -164,28 +164,25 @@ def unnamed_option_label(n: int) -> str:
 
 
 # Epoch milliseconds with 13 digits: 2001-09-09 .. 2286-11-20. ACC date custom fields can be
-# stored this way (a "number" that is really a date picker value, midnight UTC).
+# stored this way (a "number" that is really a date picker value, always midnight UTC).
 _EPOCH_MS_MIN, _EPOCH_MS_MAX = 10 ** 12, 10 ** 13 - 1
-_EPOCH_MS_TEXT = re.compile(r"^\d{13}$")
+_MS_PER_DAY = 86_400_000
 
 
 def epoch_ms_date(value) -> date | None:
-    """The calendar day of a 13-digit epoch-milliseconds value (int, integral float or a
-    13-digit string), else None. The UTC day: ACC stores a date-only value as midnight UTC and
-    the app shows such dates by their stored day (as the due date), so PT never shifts it to
-    the day before."""
+    """The calendar day of a 13-digit epoch-milliseconds date value, else None. Only a number
+    (int or integral float, never text) at exactly midnight UTC counts: ACC stores a date-only
+    value that way, while a 13-digit code ("2024010112345") or an ordinary large number almost
+    never lands on a whole day and must not be shown as a date. The UTC day: the app shows such
+    dates by their stored day (as the due date), so PT never shifts it to the day before."""
     if isinstance(value, bool):
         return None
     if isinstance(value, float):
         if not value.is_integer():
             return None
         value = int(value)
-    if isinstance(value, str):
-        text = value.strip()
-        if not _EPOCH_MS_TEXT.match(text):
-            return None
-        value = int(text)
-    if not isinstance(value, int) or not _EPOCH_MS_MIN <= value <= _EPOCH_MS_MAX:
+    if (not isinstance(value, int) or not _EPOCH_MS_MIN <= value <= _EPOCH_MS_MAX
+            or value % _MS_PER_DAY):
         return None
     return datetime.fromtimestamp(value / 1000, tz=timezone.utc).date()
 

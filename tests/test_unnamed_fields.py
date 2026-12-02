@@ -53,9 +53,14 @@ def no_uuid(obj, allowed=()) -> list[str]:
 
 @pytest.mark.parametrize("value, day", [
     (OCT_30, date(2026, 10, 30)), (float(OCT_30), date(2026, 10, 30)),
-    (str(OCT_30), date(2026, 10, 30)), (" 1793318400000 ", date(2026, 10, 30)),
-    (1793318400000 + 25 * 3600 * 1000, date(2026, 10, 31)),
-    (999_999_999_999, None), (10 ** 13, None), (1793318400000.5, None), (True, None),
+    (OCT_30 + 86_400_000, date(2026, 10, 31)),
+    # Only numbers at midnight UTC (how ACC stores a date-only value) are dates: a 13-digit
+    # code ("PO 2024010112345") or an ordinary large number is not.
+    (str(OCT_30), None), (" 1793318400000 ", None), ("2024010112345", None),
+    (2024010112345, None), (OCT_30 + 25 * 3600 * 1000, None), (OCT_30 + 1, None),
+    (-OCT_30, None), (-86_400_000 * 20_000, None), (86_400_000 * 11, None),
+    (999_999_999_999, None), (10 ** 13, None), (86_400_000 * 120_000, None),
+    (1793318400000.5, None), (True, None),
     ("2026-10-30", None), ("12345", None), (42, None), (None, None)])
 def test_epoch_ms_date(value, day):
     assert epoch_ms_date(value) == day
@@ -65,7 +70,11 @@ def test_date_value_text_and_kind():
     assert date_value_text(OCT_30) == "2026-10-30"
     assert date_value_text("2026-10-30T00:00:00Z") == "2026-10-30T00:00:00Z"
     assert infer_value_kind(OCT_30) == "date"
-    assert infer_value_kind(str(OCT_30)) == "date"
+    assert infer_value_kind(float(OCT_30)) == "date"
+    assert infer_value_kind(str(OCT_30)) == "number"     # text is never an epoch date
+    assert infer_value_kind("2024010112345") == "number"  # a 13-digit code
+    assert infer_value_kind(2024010112345) == "number"    # not midnight UTC
+    assert infer_value_kind(OCT_30 + 1) == "number"
     assert infer_value_kind(42) == "number"
     found = discover_rfi({"customAttributes": [{"id": DATE_ATTR, "values": [OCT_30]}]})
     assert found[DATE_ATTR].kinds == {"date"}

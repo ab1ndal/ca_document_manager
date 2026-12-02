@@ -126,8 +126,9 @@ _NUMBER = re.compile(r"^-?\d+(\.\d+)?$")
 
 
 def infer_value_kind(value) -> str:
-    """Kind of one stored custom-attribute value: options (UUID), date (ISO text or 13-digit
-    epoch milliseconds, how ACC stores some date fields), number or text."""
+    """Kind of one stored custom-attribute value: options (UUID), date (ISO text, or a 13-digit
+    epoch-milliseconds number at midnight UTC, how ACC stores some date fields), number or
+    text."""
     if isinstance(value, bool):
         return "text"
     if epoch_ms_date(value) is not None:

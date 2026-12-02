@@ -22,15 +22,18 @@ export function formatDate(value) {
   return d ? dateFmt.format(d) : String(value);
 }
 
-// 13-digit epoch milliseconds (2001-2286): how ACC stores some date custom fields.
-const EPOCH_MS = /^\d{13}$/;
+// 13-digit epoch milliseconds (2001-2286) at midnight UTC: how ACC stores some date custom
+// fields. Same rule as the server (`backend/fields.py:epoch_ms_date`): a number, never text,
+// on a whole UTC day, so a 13-digit code or an ordinary large number is never shown as a date.
+const EPOCH_MS_MIN = 1e12;
+const EPOCH_MS_MAX = 1e13 - 1;
+const MS_PER_DAY = 86_400_000;
 
 /** "MM/DD/YYYY" of an epoch-milliseconds date value (its UTC day, like any date-only value), else "". */
 function epochMsDay(value) {
-  const text = typeof value === "number" ? (Number.isInteger(value) ? String(value) : "") : typeof value === "string" ? value.trim() : "";
-  if (!EPOCH_MS.test(text)) return "";
-  const d = new Date(Number(text));
-  if (Number.isNaN(d.getTime())) return "";
+  if (typeof value !== "number" || !Number.isInteger(value)) return "";
+  if (value < EPOCH_MS_MIN || value > EPOCH_MS_MAX || value % MS_PER_DAY !== 0) return "";
+  const d = new Date(value);
   const p2 = (n) => String(n).padStart(2, "0");
   return `${p2(d.getUTCMonth() + 1)}/${p2(d.getUTCDate())}/${d.getUTCFullYear()}`;
 }
