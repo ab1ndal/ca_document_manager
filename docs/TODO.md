@@ -28,36 +28,55 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
   one "Unlabelled option" text (was 3); net −31 lines, behaviour unchanged.
 - Desktop app retired (unused in v1 too): launchers and pywebview/pythonnet/pyinstaller gone.
 
-## Resume point (end of session 3, 2026-12-01) — start here
-**State**
-- Users still only use `v1-final` (v1 just pulled ACC RFIs; staff re-keyed them into the CA log
-  spreadsheet). v2 is new work: no check-ins needed between waves.
-- **Piece 3 (condition builder) code-complete and merged to `v2`** (user OK: "merge if ready").
-  Tasks 1–19 built + per-task reviewed + whole-branch review + one fix wave. Gates: Postgres-incl.
-  1516 passed, vitest 404, lint, build. **Dark for UCSF**: `conditions_mode = legacy`, new UI only
-  when `GET /views` says `conditions`; legacy page-open/sync do no extra full RFI reads.
-- `feat/login-picker` (in progress): NYA sign-in redesign + "Choose a project" after every
-  sign-in (deep links `?project=` still go direct; user chose "every sign-in").
-- DNS: office DNS has `calog` → SWA; **public GoDaddy does not** (`nslookup calog.nyase.com
-  ns27.domaincontrol.com` = NXDOMAIN; zone serial 2026110900). IT added it in a cPanel zone,
-  which is not authoritative — must be added + saved in GoDaddy DNS.
-- Full sync not re-run since 2026-11-30 18:10 UTC (24 h elapsed after the 01–05 PT window);
-  next one 2026-12-02 ~09:00 UTC.
-- SDD ledger with every ruling: `../cadm-wt/wip/.superpowers/sdd/2026-12-01-condition-builder/progress.md`.
+## Resume point (end of session 3, 2026-12-02 ~00:45 UTC) — start here
+**Live (v2, Azure)**
+- https://calog.nyase.com live (GoDaddy CNAME, SWA custom domain Ready, cert OK; Entra SPA
+  redirect added; API `FRONTEND_URL=https://calog.nyase.com,https://proud-sea-…` — CORS OK).
+  **(you)** sign in once on calog + try an ACC reconnect redirect.
+- API build `+f2a84547bd6f` = Piece 3 merged, **dark for UCSF** (`conditions_mode = legacy`).
+- Frontend `b736cb2` = NYA sign-in screen + "Choose a project" after every fresh sign-in
+  (deep links `?project=` go direct). **(you)** check it once on the live app.
+- Users still only use `v1-final`; v2 is new work. "Always syncing" — user: not a problem.
+
+**UCSF field names (live DB, done this session)**
+- Manual names: `08 - Actionable By` (field 7f25c95d, epoch-ms dates) and
+  `11 - CCD Submission Due Date` (cde11098). ACC export import (older 2000 RFIs) applied:
+  13 option names (CCD Status "NMA Concurred"; CCD Author(s) DEG/SGH/SGH (Subslab Drainage)/
+  Arup Elec/Mazzetti/Arup/R+C …), 30 people. Kept catalog name "NMA Issued" vs export
+  "NMA Issued At Risk" (ask user). Exports in `backups/acc-report-20261202{,b,c}/` (git-ignored).
+- **Still unnamed: 6 custom fields, 38 option values** — they are NOT in ACC's RFI template any
+  more, so no export names them. **(you)** give names (or "obsolete") using example RFIs in
+  `backups/unnamed-fields-ucsf.md`. `backups/acc-report-20261202c/report.xlsx` is actually a
+  10 MB **PDF** RFI report — read it next session (install `pypdf` in a scratch venv, not the
+  project) and look for labels next to known values (e.g. RFI 01606 field 7 "October 7, 2025").
+
+**Branches waiting (all pushed as backup; none on v2)**
+- `feat/unnamed-fields` (2 commits on v2 b736cb2): never hide unnamed custom fields ("Unnamed
+  field N"/"Unnamed option N", "Name missing" badge, setup "Fields missing names" list, admin
+  warning), epoch-ms → dates. In-memory 1388 + vitest 442 green. **Postgres suite was running at
+  handoff** (check it finished before starting another PG run); **review not yet dispatched** —
+  diff packaged at `../cadm-wt/unnamed-fields/.superpowers/sdd/2026-12-01-highlight-rules/review-b736cb2..a3ebdcf.diff`.
+  Then ask user before merging to v2.
+- **Piece 4 (highlight rules)** integration branch `wip/piece-4` (worktree `../cadm-wt/p4`) =
+  v2 + Tasks 1 (migration **10**), 2, 5, 6 merged and reviewed. Tasks 7 (`hl/task7`, API),
+  8 (`hl/task8`, highlights_cli + equivalence: 0 mismatches), 9 (`hl/task9`, snapshot axis) are
+  built, **reviews not yet dispatched** (diffs packaged in each worktree's `.superpowers/sdd/`).
+  Then Task 10 (editor page) and Task 11 (UCSF import → prove → switch; user present).
+  Before Task 11 fix the carried items in the Piece 4 ledger (shadow log flood, rules-source ctx
+  exception → 500, etc.). Task 6 live gate: after Piece 4 deploys (migration 10), compare
+  `snapshot_cli take` vs `backups/snapshot-pre-highlights.json` — must be identical.
+  Open Q2: user OK on the table visual (no row tint; marker + Highlights chips) before push.
+- SDD ledgers (every ruling, deferred minor, carry): Piece 3
+  `../cadm-wt/wip/.superpowers/sdd/2026-12-01-condition-builder/progress.md`; Piece 4
+  `.superpowers/sdd/2026-12-01-highlight-rules/progress.md` (main repo).
 
 **Next, in order**
-1. GoDaddy record live → 4 steps in `docs/deploy/dns-request-calog.md`.
-2. Ship `feat/login-picker` after review + user look.
-3. **(you)** Task 20: browser check of the new UI (needs a project in `conditions` mode — use a
-   test project, or do it right after step 4).
-4. Task 21 (user present): DB backup → `conditions_cli migrate-legacy --project <ucsf>` (while
-   no one is deciding) → wait for a sync → `snapshot_cli prove --axis conditions` must exit 0
-   (read every `note:` line) → `conditions_cli received-check` DB **and** `--live` = 0.
-   Then Task 22 (new projects start in conditions mode) and Task 24 `conditions_cli mode
-   --project <ucsf> conditions --confirm`.
-5. Piece 4 (highlight rules) — in progress: Tasks 1–2 building (session 3); merge to `v2` only
-   switched on (export header "Flags" → "Highlights" waits with it).
-6. User visual check → release → tag `v2.0.0` → retire Render/Vercel/Upstash + Render APS callback.
+1. Finish the PG run + review of `feat/unnamed-fields` → user OK → merge to v2.
+2. Piece 4: review Tasks 7–9 → merge into `wip/piece-4` → PG suite → Task 10 → Task 11 (user).
+3. Piece 3 switch for UCSF (user present): Task 20 browser check → Task 21 DB backup →
+   `conditions_cli migrate-legacy` (while idle) → sync → `snapshot_cli prove --axis conditions`
+   exit 0 (read every `note:`) → `received-check` DB and `--live` = 0 → Task 22 → Task 24 mode.
+4. Remaining unnamed fields (user names) → then release → tag `v2.0.0` → retire Render/Vercel.
 
 **Later features (user, 2026-12-01) — design talk first for each**
 - **Save RFIs to NYA's Azure storage.** Export/download RFIs (data + attachments) straight into
