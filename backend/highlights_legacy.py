@@ -6,8 +6,10 @@ id whose display name folds equal to it. A legacy status expands through `flags`
 
 Anything that can't be resolved is reported in `missing` by name ("<attribute>" or
 "<attribute>: <label>", never ids) and then no rules are returned: the user decides what to do
-with each (import an ACC export that names it, or drop it from the rule). Deleted with the
-legacy flags path (plan Task 12).
+with each (import an ACC export that names it, or drop it from the rule). A rule without any
+attribute is reported too ("<rule label>: ..."): `flags.py` treats it as inactive (it highlights
+nothing), but converted it would be a status-only rule highlighting every open RFI. Deleted with
+the legacy flags path (plan Task 12).
 """
 from __future__ import annotations
 
@@ -17,6 +19,8 @@ from backend.catalog import Catalog
 from backend.conditions.model import CONDITION_VERSION
 from backend.flags import _STATUS_ALIASES, _find_attr
 from backend.store import fold_name
+
+NO_ATTRIBUTES = "lists no attributes (it highlights nothing today)"
 
 
 @dataclass(frozen=True)
@@ -40,6 +44,9 @@ def convert_legacy(rules: list[dict], catalog: Catalog) -> ConvertResult:
     out: list[dict] = []
     missing: list[str] = []
     for rule in rules:
+        if not rule.get("attributes"):  # legacy: no conditions -> inactive
+            missing.append(f"{rule.get('label') or rule['key']}: {NO_ATTRIBUTES}")
+            continue
         leaves: list[dict] = []
         statuses = _status_values(rule.get("status"))
         if statuses:
