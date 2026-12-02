@@ -1696,6 +1696,17 @@ def _add_routes(app: FastAPI) -> None:
 
     _add_field_routes(app)  # /fields... and /rfis/attributes (before /rfis/{rfi_id})
 
+    # declared before /rfis/{rfi_id}, which would take "find" for an RFI id
+    @app.get("/api/projects/{pid}/rfis/find")
+    def find_rfi(number: str = "", ctx: ProjectCtx = Depends(project_access("view"))):
+        """Stored, non-deleted RFIs of this project by typed number, open or closed (database
+        only): `{"rfis": [{id, number, title, status, match}]}`, see ViewService.find_rfis.
+        Empty, too long or odd text -> 400 bad_number."""
+        try:
+            return {"rfis": ctx.runtime.views.find_rfis(number)}
+        except ValueError:
+            return _error("bad_number", 400)
+
     # declared after /rfis/attributes so that path keeps matching the field catalog
     @app.get("/api/projects/{pid}/rfis/{rfi_id}")
     def rfi_detail(rfi_id: str, ctx: ProjectCtx = Depends(project_access("view"))):

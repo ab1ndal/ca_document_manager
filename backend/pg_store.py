@@ -23,6 +23,8 @@ from backend.rfi_columns import extract_columns
 from backend.secrets_box import SecretBox, TokenCryptoError
 from backend.store import (
     DECISIONS,
+    FIND_CANDIDATES,
+    FIND_LIMIT,
     OAUTH_STATE_TTL_SECONDS,
     OPEN_STATUSES,
     STALE_SIGNATURE,
@@ -85,6 +87,9 @@ from backend.store import (
     rule_audit,
     rule_audit_detail,
     sort_rules,
+    number_key,
+    number_text,
+    rank_number_matches,
 )
 
 UTC = timezone.utc
@@ -144,6 +149,11 @@ def _lock_key(project_id: str) -> int:
     """crc32 of the project id as a signed int4 (pg_try_advisory_lock(int, int))."""
     c = zlib.crc32(project_id.encode("utf-8"))
     return c - (1 << 32) if c >= (1 << 31) else c
+
+
+def _like_prefix(text: str) -> str:
+    """A LIKE pattern (ESCAPE '!') matching values that start with `text` literally."""
+    return text.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
 
 
 def _rfi(row) -> StoredRfi:
@@ -1939,6 +1949,28 @@ class PostgresStore:
                 f"SELECT {_RFI_COLS} FROM rfis WHERE project_id = %s AND id = %s",
                 (project_id, rfi_id)).fetchone()
         return _rfi(row) if row else None
+
+    def find_rfis_by_number(self, project_id, text, limit=FIND_LIMIT):
+        # Candidates in one read of the project's live rows: every number that starts with
+        # the text (without leading zeros, or as stored); the same-number ones (the exact and
+        # suffix matches) first, then in `rank_number_matches`' prefix order. That Python rule
+        # then decides each match, so every store shares one definition.
+        q, key = number_text(text), number_key(text)
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT ident, {_RFI_COLS} FROM ("
+                f" SELECT custom_identifier AS ident, id, {_RFI_COLS},"
+                r"  regexp_replace(lower(btrim(custom_identifier)), '^0+([0-9])', '\1') AS k,"
+                "   lower(btrim(custom_identifier)) AS lit"
+                "  FROM rfis WHERE project_id = %(pid)s AND deleted_at IS NULL"
+                "   AND custom_identifier IS NOT NULL) t"
+                " WHERE k LIKE %(kp)s ESCAPE '!' OR lit LIKE %(lp)s ESCAPE '!'"
+                " ORDER BY split_part(k, '.', 1) = %(key)s DESC, length(k),"
+                "  k COLLATE \"C\", id COLLATE \"C\""
+                " LIMIT %(n)s",
+                {"pid": project_id, "kp": _like_prefix(key), "lp": _like_prefix(q),
+                 "key": key, "n": max(FIND_CANDIDATES, 5 * limit)}).fetchall()
+        return rank_number_matches([(r[0], _rfi(r[1:])) for r in rows], text, limit)
 
     def get_rfis(self, project_id, ids) -> dict[str, StoredRfi]:
         ids = sorted({str(i) for i in ids})

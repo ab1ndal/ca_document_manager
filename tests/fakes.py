@@ -24,6 +24,7 @@ from backend.rfi_columns import extract_columns, parse_ts
 from backend.secrets_box import SecretBox, TokenCryptoError, generate_key
 from backend.store import (
     DECISIONS,
+    FIND_LIMIT,
     OAUTH_STATE_TTL_SECONDS,
     OPEN_STATUSES,
     STALE_SIGNATURE,
@@ -55,6 +56,7 @@ from backend.store import (
     check_settings_key,
     clean_people,
     is_candidate,
+    rank_number_matches,
     legacy_in_scope,
     is_platform_config_key,
     catalog_audit_detail,
@@ -1077,6 +1079,12 @@ class InMemoryStore:
         with self._lock:
             r = self._rfis.get((project_id, rfi_id))
             return r.frozen() if r else None
+
+    def find_rfis_by_number(self, project_id, text, limit=FIND_LIMIT):
+        with self._lock:
+            rows = [(r.columns["custom_identifier"], r.frozen())
+                    for _, r in self._live(project_id) if r.columns["custom_identifier"]]
+        return rank_number_matches(rows, text, limit)
 
     def get_rfis(self, project_id, ids) -> dict[str, StoredRfi]:
         with self._lock:

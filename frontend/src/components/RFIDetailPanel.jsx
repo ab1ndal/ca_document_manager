@@ -466,6 +466,18 @@ function ReviewBar({ placement, onDecide, canDecide, allowDecide, pending }) {
   );
 }
 
+/** Bottom bar for an RFI opened by its number that the current view does not list. */
+function NotInViewBar({ view }) {
+  return (
+    <footer className="shrink-0 border-t border-slate-200 bg-slate-50 px-6 py-3" aria-live="polite">
+      <p className="text-sm font-semibold text-slate-900">Not in this view</p>
+      <p className="text-xs text-slate-600">
+        Opened by its number{view ? ` — ${view} doesn't list it` : ""}, so there is nothing to accept or reject here.
+      </p>
+    </footer>
+  );
+}
+
 /**
  * Right-side sheet with one whole RFI. Shows the row it was opened from at once, then the
  * stored detail (GET /rfis/{id}, database only). `list` = the rows it was opened from, in
@@ -476,12 +488,13 @@ function ReviewBar({ placement, onDecide, canDecide, allowDecide, pending }) {
  * `openSeq` changes per open/step (fresh fetch). `toasts`/`onDismissToast`: the page's messages
  * shown inside the sheet while it is open (a modal hides everything outside it from screen
  * readers, and a click outside would close it). `focusFallbacks` -> where focus goes on close
- * when the opener is gone.
+ * when the opener is gone. `notInView` (opened by its number, not listed in the current view):
+ * a note naming the view (a string) instead of the review bar.
  */
 export default function RFIDetailPanel({
   open, rfiId, openSeq = 0, row, list, onNavigate, onClose, api, lookups, canDownload,
   placement, onDecide, canDecide = false, allowDecide = false, pending = {},
-  toasts = [], onDismissToast, focusFallbacks,
+  toasts = [], onDismissToast, focusFallbacks, notInView = null,
 }) {
   const { detail, error, loading, retry } = useRfiDetail(api, open ? rfiId : null, openSeq);
   const returnFocus = useReturnFocus(focusFallbacks);
@@ -663,6 +676,7 @@ export default function RFIDetailPanel({
 
           <Toaster toasts={toasts} onDismiss={onDismissToast} inline />
           <ReviewBar placement={placement} onDecide={onDecide} canDecide={canDecide} allowDecide={allowDecide} pending={pending} />
+          {!placement && notInView !== null ? <NotInViewBar view={notInView} /> : null}
         </DialogPrimitive.Content>
       </DialogPrimitive.Portal>
     </DialogPrimitive.Root>

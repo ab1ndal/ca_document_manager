@@ -667,6 +667,31 @@ def test_rfi_detail_any_project_rfi_not_only_table_scope(memory_store):
     assert ViewService(store, P).rfi_detail(closed["id"])["rfi"]["status"] == "closed"
 
 
+def test_find_rfis_any_project_rfi_by_number(memory_store):
+    """Closed and out-of-scope RFIs are found too (they are in no view); ids only to open."""
+    closed = fx.make_rfi(customIdentifier="02027", title="Door hardware", status="closed",
+                         assignedTo=[{"id": fx.OTHER_USER_ID, "type": "user"}])
+    rev = fx.make_rfi(customIdentifier="02027.1", title="Door hardware rev", status="openRev1")
+    odd = fx.make_rfi(customIdentifier="02028", title=None, status="someNewState")
+    gone, theirs = fx.make_rfi(customIdentifier="02029"), fx.make_rfi(customIdentifier="02027")
+    store = seed(memory_store, [closed, rev, odd, gone])
+    store.mark_deleted(P, {gone["id"]})
+    store.upsert_detail_rows("other-1", [theirs])
+    svc = ViewService(store, P)
+    assert svc.find_rfis(" 2027 ") == [
+        {"id": closed["id"], "number": "02027", "title": "Door hardware", "status": "Closed",
+         "match": "exact"},
+        {"id": rev["id"], "number": "02027.1", "title": "Door hardware rev",
+         "status": "Open (Rev. 1)", "match": "suffix"}]
+    assert [f["number"] for f in svc.find_rfis("0202")] == ["02027", "02028", "02027.1"]
+    assert svc.find_rfis("2028")[0] == {"id": odd["id"], "number": "02028", "title": "",
+                                        "status": "Some new state", "match": "exact"}
+    assert svc.find_rfis("2029") == []
+    for bad in ("", "  ", "20%", "x" * 41):
+        with pytest.raises(ValueError):
+            svc.find_rfis(bad)
+
+
 def test_rfi_detail_activity_and_comments(memory_store):
     rfi = fx.make_rfi(commentsCount=1)
     store = seed(memory_store, [rfi])

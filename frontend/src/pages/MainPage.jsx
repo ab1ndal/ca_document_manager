@@ -10,6 +10,7 @@ import ReviewPanel from "@/components/ReviewPanel";
 import RFIDetailPanel from "@/components/RFIDetailPanel";
 import SyncStatus from "@/components/SyncStatus";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
+import FindRfi from "@/components/FindRfi";
 import { AppTitle } from "@/components/BrandMark";
 import Toaster from "@/components/Toaster";
 import { Badge } from "@/components/Badges";
@@ -23,6 +24,7 @@ import { projectKey } from "@/lib/viewCache";
 import { can, isProjectGoneError } from "@/lib/projects";
 import { useView } from "@/hooks/useView";
 import { findPlacement } from "@/lib/rfiDetail";
+import { readRfiParam, writeRfiParam } from "@/lib/findRfi";
 import { REVIEW_HEADING_ID } from "@/lib/focus";
 import { DEFAULT_INCREMENT, toIncrement } from "@/lib/increments";
 import { clientErrors, emptyCondition } from "@/lib/conditions";
@@ -242,7 +244,29 @@ export default function MainPage({
     openSeqRef.current += 1;
     setOpenRfi({ id: row.id, row, list: Array.isArray(list) ? list : [row], seq: openSeqRef.current });
   }, []);
-  const closeDetail = useCallback(() => setOpenRfi(null), []);
+  // Opened by its number (Find RFI or the ?rfi= link): any stored RFI, in this view or not;
+  // the number stays in the URL while it is open, so the link can be shared.
+  // The link is searched once: cleared when that search answers (no re-search when the box
+  // remounts after Configure Table); a link that opened nothing leaves the URL.
+  const [initialRfi, setInitialRfi] = useState(() => readRfiParam(window.location.search));
+  const initialRfiDone = useCallback((opened) => {
+    setInitialRfi("");
+    if (!opened) writeRfiParam("");
+  }, []);
+  const findProjectGone = useCallback(() => onProjectGone?.(projectId), [onProjectGone, projectId]);
+  const openFound = useCallback((found) => {
+    if (!found?.id) return;
+    openSeqRef.current += 1;
+    const row = { id: found.id, customIdentifier: found.number, title: found.title };
+    setOpenRfi({ id: found.id, row, list: [row], seq: openSeqRef.current, byNumber: true });
+    writeRfiParam(found.number);
+  }, []);
+  const closeDetail = useCallback(() => {
+    setOpenRfi(null);
+    writeRfiParam("");
+  }, []);
+  // another project (App keys this page by project) does not inherit the link
+  useEffect(() => () => writeRfiParam(""), []);
   const resultsHeadingRef = useRef(null);
   // On close, when the opener is gone (its review row moved after a decision, or the grid
   // re-rendered the cell): the grid's focused cell, else the review list, else the results.
@@ -571,6 +595,12 @@ export default function MainPage({
     () => (isInc && openRfi ? findPlacement(data, openRfi.id) : null),
     [isInc, data, openRfi]
   );
+  // An RFI opened by its number: its row in this view's results, if the view lists it.
+  const openListedRow = useMemo(() => {
+    if (!openRfi?.byNumber || !data) return null;
+    const all = [...(data.items || []), ...(data.review || []), ...(data.rejected || [])];
+    return all.find((r) => r?.id === openRfi.id) || null;
+  }, [openRfi, data]);
   const counts = data?.counts || {};
   const warnings = data?.warnings || [];
   const offline = v.fromCache && !!v.error;
@@ -618,6 +648,15 @@ export default function MainPage({
       </div>
 
       <div className="flex flex-wrap items-center justify-end gap-3">
+        {!isSetup && !showConfig ? (
+          <FindRfi
+            api={api}
+            onOpen={openFound}
+            initialNumber={initialRfi}
+            onInitialDone={initialRfiDone}
+            onProjectGone={findProjectGone}
+          />
+        ) : null}
         {allowSettings && !isSetup && !showConfig ? (
           <Button variant="outline" onClick={() => setShowConfig(true)}>
             <Settings className="h-4 w-4" aria-hidden="true" />
@@ -958,7 +997,7 @@ export default function MainPage({
         open={!!openRfi}
         rfiId={openRfi?.id}
         openSeq={openRfi?.seq ?? 0}
-        row={openPlacement?.row ?? openRfi?.row}
+        row={openPlacement?.row ?? openListedRow ?? openRfi?.row}
         list={openRfi?.list}
         placement={openPlacement}
         onDecide={v.decide}
@@ -974,6 +1013,7 @@ export default function MainPage({
         toasts={openRfi ? toasts : []}
         onDismissToast={dismissToast}
         focusFallbacks={detailFocusFallbacks}
+        notInView={openRfi?.byNumber && data && !openListedRow ? shownView || "" : null}
       />
       {conditions && editorUsed ? (
         <Suspense fallback={null}>
