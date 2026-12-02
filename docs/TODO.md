@@ -18,20 +18,31 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
   field objects (backend wanted key strings → migrate failed, conditions mode would show no
   columns, rollback mirror would break ConfigTab); INC views with no saved fields get the default
   columns; column validation capped and normalised.
-- `feat/unnamed-fields`: review done, 3 Important fixed (strict epoch-ms dates: numbers at midnight
-  UTC only; stable "Unnamed field N"; no number→date flip), PG 1559 green. **(you)** OK to merge.
-- Piece 4: Tasks 7–9 reviewed (no Critical/Important) and merged into `wip/piece-4` (pushed);
-  in-memory 1439 green; PG suite not yet run on it (test DB currently at migration 9). Minor items
-  in the Piece 4 ledger. Next: PG suite → Task 10 editor → Task 11 prep fixes → deploy → Task 11.
-- Live minor: a condition nested ~400 deep → RecursionError 500 (`conditions/model.py:_parse_node`);
-  fix with a depth cap (fold into Piece 4 prep).
-- Branches pruned: 84 local + 5 remote merged branches and 22 worktrees removed. Left: `v2`, `main`,
-  `wip/piece-4` (wt `p4`), `feat/unnamed-fields` (wt), `wt/task4` (other session). Piece 3 ledger
-  copied to `.superpowers/sdd/2026-12-01-condition-builder/progress.md` (main repo).
-- Test-env gotchas: worktree poetry envs lack deps → run tests with the main venv
+- **Piece 4 ON for UCSF** (highlight rules; deployed `+8078c242a5bc`, migration 10; `highlight_source
+  = rules` ~04:15 UTC). Gates: DB backup `backups/cadocmgr-pre-highlights-20261202.dump`; snapshot
+  pre/post deploy differ only by `highlights: only in second snapshot`; `import-legacy` dry run →
+  2 rules ("Impacting work in field", "INC 3 field – requires CCD"), nothing missing; `prove --axis
+  highlights` identical; switch; snapshots before/after switch identical. Skipped: 1-day shadow.
+  Editor page `?page=highlights` (Task 10) is live. **(you)** browser check: create/edit/Try it/
+  reorder/on-off/delete, a 409 from a second tab, read-only as Staff; table look (marker + chips, no
+  row tint) and export column "Highlights" (inactive rules not exported) — say if you want changes.
+  Rollback: `python -m backend.highlights_cli set-source --project <ucsf id> legacy`.
+- **Field names from ACC history** (deployed `+d981b0441db9`): RFI activity logs carry the field /
+  option names at the time → sync learns them (`name_sync`, latest wins, duplicates left unnamed);
+  backfill `catalog_cli names-from-history`. UCSF: all 6 unnamed fields named (incl. "12 - Concrete
+  Pour Areas", "Foundation Pour Area", "NYA Response", "Non-Material Change Type", "08 - Date Closed",
+  "Materiality") + 37/38 options (`name_import`; `backups/names-from-history-ucsf.json`). **(you)**
+  name "Foundation Pour Area / Unnamed option 22" (last seen as "Area 10", now taken by another).
+- Also live: unnamed custom fields shown (never hidden) with stable numbers; strict epoch-ms dates;
+  condition depth cap (deep input = clean error); view request reads the project row once.
+- Branches: only `v2`, `main`, `wt/task4` (other session's worktree, 0 commits ahead) remain.
+- Test env: worktree poetry envs lack deps → use the main venv
   (`…/virtualenvs/ca-document-manager-UreN34eP-py3.11/Scripts/python -m pytest`); `PG_TEST_DB` must
-  be exported (not read from `.env`); switching branches between PG runs can leave newer
-  migrations in `cadocmgr_test` (TRUNCATE FK errors) → make `truncate_all` truncate every table.
+  be exported; `truncate_all` now empties every table, but `test_migrate_concurrent_idempotent` still
+  fails while `cadocmgr_test` holds a newer branch's migration (expected).
+- **Next (Step 1 = complete ACC data, then the copy step):** activity backlog (`activities_pending`
+  ~5960) so received dates + history names cover every RFI; real Excel log file from the user →
+  export in the log's layout (eliminates Step 2); then NYA internal fields (Steps 3/4).
 
 ## Status (2026-12-01, session 3)
 - Piece 3 merged to `v2` (dark for legacy projects); see resume point.
