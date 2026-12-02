@@ -5,7 +5,35 @@ Detail and history: `docs/superpowers/plans/remaining-tasks.md`. Branch: `v2` (v
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
-## Current status (2026-12-01, session 3)
+## Current status (2026-12-02, session 4) — start here
+- **Piece 3 ON for UCSF** (`conditions_mode = conditions`, 2026-12-02 ~02:40 UTC). Gates: DB backup
+  `backups/cadocmgr-pre-conditions-20261202.dump`; full sync (6514 RFIs; 1 private RFI 403 = no view
+  permission, logged); `migrate-legacy` (6 views, 3 fresh decisions, 1 visit); incremental sync;
+  `prove --axis conditions` = identical (no notes); `received-check` DB 0 / `--live` 0; snapshots
+  `snapshot-post-seed-20261202.json` vs `snapshot-after-conditions-20261202.json` identical.
+  Skipped: Task 20 browser check (needs sign-in) and the 3-day shadow (v2 not main log).
+  **(you)** open INC 1–6 on calog: picker, Accept/Reject/Undo, export, received date in detail panel.
+  Rollback: `python -m backend.conditions_cli mode --project <ucsf id> legacy --confirm`.
+- Live bug found + fixed on the way (deployed `+5cf9f1bb1f2c`): saved views' columns are ConfigTab's
+  field objects (backend wanted key strings → migrate failed, conditions mode would show no
+  columns, rollback mirror would break ConfigTab); INC views with no saved fields get the default
+  columns; column validation capped and normalised.
+- `feat/unnamed-fields`: review done, 3 Important fixed (strict epoch-ms dates: numbers at midnight
+  UTC only; stable "Unnamed field N"; no number→date flip), PG 1559 green. **(you)** OK to merge.
+- Piece 4: Tasks 7–9 reviewed (no Critical/Important) and merged into `wip/piece-4` (pushed);
+  in-memory 1439 green; PG suite not yet run on it (test DB currently at migration 9). Minor items
+  in the Piece 4 ledger. Next: PG suite → Task 10 editor → Task 11 prep fixes → deploy → Task 11.
+- Live minor: a condition nested ~400 deep → RecursionError 500 (`conditions/model.py:_parse_node`);
+  fix with a depth cap (fold into Piece 4 prep).
+- Branches pruned: 84 local + 5 remote merged branches and 22 worktrees removed. Left: `v2`, `main`,
+  `wip/piece-4` (wt `p4`), `feat/unnamed-fields` (wt), `wt/task4` (other session). Piece 3 ledger
+  copied to `.superpowers/sdd/2026-12-01-condition-builder/progress.md` (main repo).
+- Test-env gotchas: worktree poetry envs lack deps → run tests with the main venv
+  (`…/virtualenvs/ca-document-manager-UreN34eP-py3.11/Scripts/python -m pytest`); `PG_TEST_DB` must
+  be exported (not read from `.env`); switching branches between PG runs can leave newer
+  migrations in `cadocmgr_test` (TRUNCATE FK errors) → make `truncate_all` truncate every table.
+
+## Status (2026-12-01, session 3)
 - Piece 3 merged to `v2` (dark for legacy projects); see resume point.
 
 ## Status (2026-12-01, session 2)
@@ -28,7 +56,7 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
   one "Unlabelled option" text (was 3); net −31 lines, behaviour unchanged.
 - Desktop app retired (unused in v1 too): launchers and pywebview/pythonnet/pyinstaller gone.
 
-## Resume point (end of session 3, 2026-12-02 ~00:45 UTC) — start here
+## Resume point (end of session 3, 2026-12-02 ~00:45 UTC) — superseded by session 4 above
 **Live (v2, Azure)**
 - https://calog.nyase.com live (GoDaddy CNAME, SWA custom domain Ready, cert OK; Entra SPA
   redirect added; API `FRONTEND_URL=https://calog.nyase.com,https://proud-sea-…` — CORS OK).
