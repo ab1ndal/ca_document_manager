@@ -1406,6 +1406,116 @@ def backfill_attachments(acc: AccLike, store: Store, project_id: str, *, expect_
     return result("warning" if warnings else "ok")
 
 
+# ====================================================================== history backfill
+
+HISTORY_BACKFILL_BATCH = 200  # RFIs per lock hold (~1 min at 8 concurrent ACC calls)
+HISTORY_BACKFILL_BATCH_BUDGET_SECONDS = 600.0
+# another backfill may hold the lock batch after batch (it re-takes it within milliseconds)
+HISTORY_BACKFILL_LOCK_WAIT_SECONDS = 1800.0
+HISTORY_BACKFILL_LOCK_RETRY_SECONDS = 2.0
+# pause with the lock released between batches: longer than BACKFILL_LOCK_RETRY_SECONDS, so
+# a waiting attachment backfill (or a sync) gets its turn
+HISTORY_BACKFILL_YIELD_SECONDS = BACKFILL_LOCK_RETRY_SECONDS + 2.0
+HISTORY_BACKFILL_ABORT_MIN = 4  # abort when > half of a batch (>= this many RFIs) fails
+_HISTORY_COUNTS = ("activity_rfis", "comment_rfis", "activity_failed", "comment_failed",
+                   "history_unsaved", "people_changed", "names_from_history",
+                   "names_cleared_from_history", "received_found", "received_v2_found")
+
+
+def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_platform,
+                     batch: int = HISTORY_BACKFILL_BATCH,
+                     now: Callable[[], datetime] | None = None,
+                     sleep: Callable[[float], None] = time.sleep) -> dict:
+    """One-off: read the activity log and comments of every RFI whose stored history is not
+    current (never read, read under another `updatedAt` / `commentsCount`, or marked stale),
+    `batch` at a time, doing per RFI exactly what the sync's activity crawl does
+    (`_Run.crawl_activities`: trimmed log + comments stored, names merged as "activity",
+    received-by-NYA dates (legacy and v2) derived, custom field/option names harvested and
+    recorded per batch, stale marks cleared by the new signatures; stale RFIs first).
+
+    Signatures come from ACC search rows (one read-only paging pass, as a full sync hashes
+    them), so the next syncs find nothing due. Each batch takes the project's sync lock
+    (polling up to HISTORY_BACKFILL_LOCK_WAIT_SECONDS while a sync or another backfill holds
+    it), re-checks the platform pick like `run_sync`, is fenced like a sync and releases the
+    lock, pausing HISTORY_BACKFILL_YIELD_SECONDS before the next. Each RFI is tried at most
+    once per call; one still due after its batch failed (5xx, timeout, 401/403, refused
+    comments, not saved) and is retried by the next call. When more than half of a batch
+    fails it stops (`history_failing`). Writes no sync_state. Returns {"status":
+    ok|warning|incomplete|skipped|error, "batches", "counts" (history_pending = RFIs still
+    due, None when unknown; history_failed; the crawl's counts), "warnings", "error"}."""
+    clock = now or _utcnow
+    counts: dict = {"history_pending": None, "history_failed": 0}
+    warnings: list[str] = []
+    tried: set[str] = set()
+    rows: list[dict] | None = None
+    batches = 0
+
+    def result(status: str, error: str | None = None) -> dict:
+        if rows is not None:
+            counts["history_pending"] = len(history_due(store, project_id, rows))
+            if status in ("ok", "warning") and counts["history_pending"]:
+                status = "incomplete"
+        return {"status": status, "batches": batches, "counts": counts, "warnings": warnings,
+                "error": error}
+
+    while batches < BACKFILL_MAX_BATCHES:
+        if batches:
+            sleep(HISTORY_BACKFILL_YIELD_SECONDS)
+        cm, held = _acquire_lock(store, project_id, sleep, HISTORY_BACKFILL_LOCK_WAIT_SECONDS,
+                                 HISTORY_BACKFILL_LOCK_RETRY_SECONDS)
+        if held is None:
+            return result("incomplete", "locked")
+        executor = ThreadPoolExecutor(DETAIL_WORKERS, thread_name_prefix="acc-history")
+        run = _Run(acc, store, project_id, "full", held, 3, executor, clock)
+        error = None
+        read: list[str] = []
+        try:
+            if expect_platform is not NO_PICK_CHECK and not _pick_still_valid(
+                    store, project_id, expect_platform):
+                return result("skipped", PLATFORM_PICK_CHANGED)
+            run.gen = acc.credentials_version()
+            run.load_scope()  # DB only: crawl order + the received-by definition (v2 dates)
+            if rows is None:
+                seen, _ = run.page_verified({}, "createdAt", "backfill", upsert=False)
+                rows = list(seen.values())
+            read = run.crawl_activities(
+                [r for r in rows if r.get("id") not in tried],
+                first=store.stale_history_ids(project_id), cap=batch,
+                budget=HISTORY_BACKFILL_BATCH_BUDGET_SECONDS)
+            tried.update(read)
+            run.record_history_names()
+        except Fenced as e:
+            error = "fenced"
+            logger.error("history backfill %s fenced: %s", project_id, e)
+        except AccAuthExpired:
+            error = "acc_disconnected"
+        except Exception as e:  # noqa: BLE001 - reported with the counts so far
+            logger.exception("history backfill %s failed", project_id)
+            error = (str(e) or type(e).__name__)[:MAX_ERROR_LEN]
+        finally:
+            executor.shutdown(wait=True, cancel_futures=True)
+            cm.__exit__(None, None, None)
+        batches += 1
+        for k in _HISTORY_COUNTS:
+            if run.counts.get(k):
+                counts[k] = counts.get(k, 0) + int(run.counts[k])
+        warnings.extend(run.warnings)
+        ids = set(read)
+        failed = len(history_due(store, project_id, [r for r in rows or () if r["id"] in ids]))
+        counts["history_failed"] += failed
+        if error:
+            return result("error", error)
+        logger.info("history backfill %s: batch %d read %d RFIs (%d failed)", project_id,
+                    batches, len(read), failed)
+        if len(read) >= HISTORY_BACKFILL_ABORT_MIN and failed * 2 > len(read):
+            warnings.append(f"activity log / comments could not be read for {failed} of "
+                            f"{len(read)} RFIs in the last batch: stopped")
+            return result("error", "history_failing")
+        if not read or not run.counts.get("activities_pending"):
+            break
+    return result("warning" if warnings else "ok")
+
+
 # ====================================================================== CLI
 
 def _build(project_id: str):
@@ -1429,6 +1539,29 @@ def _build(project_id: str):
         raise
 
 
+def _backfill_history_cli(project_id: str) -> int:
+    acc, store, pool, platform = _build(project_id)
+    try:
+        result = backfill_history(acc, store, project_id, expect_platform=platform)
+    finally:
+        pool.close()
+    print(json.dumps(result, default=str), flush=True)
+    c = result.get("counts") or {}
+    pending = c.get("history_pending")
+    print(f"history backfill {result['status']}: read {c.get('activity_rfis', 0)} "
+          f"(comments {c.get('comment_rfis', 0)}), failed {c.get('history_failed', 0)}, "
+          f"pending {'unknown' if pending is None else pending}, "
+          f"names learned {c.get('names_from_history', 0)}, "
+          f"received dates {c.get('received_found', 0)} (v2 {c.get('received_v2_found', 0)}), "
+          f"batches {result.get('batches', 0)}", flush=True)
+    if result["status"] in ("ok", "warning"):
+        return 0
+    print(f"history backfill {result['status']} ({result.get('error') or 'not finished'}): "
+          f"{'an unknown number of' if pending is None else pending} RFIs still pending; "
+          "run it again later", file=sys.stderr, flush=True)
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m backend.sync",
                                      description="Sync ACC RFIs into Postgres.")
@@ -1437,9 +1570,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--backfill-attachments", action="store_true",
                         help="one-off: read every RFI's attachment folder and records whose "
                              "crawl is not current, in batches under the sync lock")
+    parser.add_argument("--backfill-history", action="store_true",
+                        help="one-off: read every RFI's activity log and comments whose stored "
+                             "copy is not current, in batches under the sync lock")
     parser.add_argument("--every", type=float, default=None, metavar="SECONDS",
                         help="repeat forever with this pause; errors are logged, never fatal")
     args = parser.parse_args(argv)
+    if args.backfill_history:
+        if args.backfill_attachments or args.mode or args.every is not None:
+            parser.error("--backfill-history takes no --backfill-attachments / --mode / --every")
+        return _backfill_history_cli(args.project)
     if args.backfill_attachments:
         if args.mode or args.every is not None:
             parser.error("--backfill-attachments takes no --mode / --every")
