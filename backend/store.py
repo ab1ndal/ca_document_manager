@@ -1207,10 +1207,12 @@ class Store(Protocol):
         ...
 
     def replace_highlight_rules(self, project_id: str, kind: str, rules: list[dict], *,
-                                by: str) -> int:
+                                by: str, expect_empty: bool = False) -> int:
         """One transaction: delete the kind's rules, insert `plan_replace_rules(rules)`.
         Audit `highlight_rules_migrated` `{kind, before, after}` (full rules). Returns the
-        number inserted. Only for the legacy import (highlights_cli)."""
+        number inserted. `expect_empty`: the kind has rules (checked under the same lock as the
+        write) -> RulesChanged(current), nothing written. Only for the legacy import
+        (highlights_cli)."""
         ...
 
     def set_highlight_source(self, project_id: str, source: str, *, by: str) -> dict:

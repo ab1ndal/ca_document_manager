@@ -3472,6 +3472,25 @@ def test_replace_rules_one_audit_keeps_ids(store):
     assert len(store.list_audit(HP)) == n + 1
 
 
+def test_replace_rules_expect_empty_refuses_when_rules_exist(store):
+    """The import's precondition: checked and replaced under the same lock, so a rule created
+    (e.g. from the app) between the CLI's check and its write is never silently replaced."""
+    from backend.errors import RulesChanged
+
+    _hproject(store)
+    given = [{"id": "impacting_field", "name": "Impacting", "color": "red",
+              "condition": HCOND, "enabled": True}]
+    assert store.replace_highlight_rules(HP, "rfi", given, by="i", expect_empty=True) == 1
+    current = store.list_highlight_rules(HP, "rfi")
+    n = len(store.list_audit(HP))
+    with pytest.raises(RulesChanged) as e:
+        store.replace_highlight_rules(HP, "rfi", [{**given[0], "name": "Other"}], by="i",
+                                      expect_empty=True)
+    assert e.value.current == current
+    assert store.list_highlight_rules(HP, "rfi") == current
+    assert len(store.list_audit(HP)) == n
+
+
 def test_rules_project_isolation(store):
     from backend.errors import RulesChanged
 

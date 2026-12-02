@@ -16,8 +16,8 @@ import psycopg
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
-from backend.errors import (AccAuthExpired, Conflict, DuplicateName, StaleCatalog, StaleRule,
-                            StaleSettings, StaleView)
+from backend.errors import (AccAuthExpired, Conflict, DuplicateName, RulesChanged,
+                            StaleCatalog, StaleRule, StaleSettings, StaleView)
 from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.rfi_columns import extract_columns
 from backend.secrets_box import SecretBox, TokenCryptoError
@@ -1123,10 +1123,12 @@ class PostgresStore:
                         {"kind": kind, "before": before, "after": list(ids)})
             return self._rules(conn, project_id, kind)
 
-    def replace_highlight_rules(self, project_id, kind, rules, *, by) -> int:
+    def replace_highlight_rules(self, project_id, kind, rules, *, by, expect_empty=False) -> int:
         rows = plan_replace_rules(kind, rules, by, self.now())
         with self._rule_names(next((r["name"] for r in rows), "")), self._tx() as conn:
             before, _ = self._locked_rules(conn, project_id, kind)
+            if expect_empty and before:
+                raise RulesChanged(before)
             conn.execute("DELETE FROM highlight_rules WHERE project_id = %s AND item_kind = %s",
                          (project_id, kind))
             with conn.cursor() as cur:
