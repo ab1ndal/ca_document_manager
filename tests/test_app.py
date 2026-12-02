@@ -201,6 +201,7 @@ PROTECTED = [
     ("POST", f"{BASE}/views/refresh", None),
     ("POST", f"{BASE}/sync", None),
     ("GET", f"{BASE}/rfis/attributes", None),
+    ("GET", f"{BASE}/rfis/find?number=5887", None),
     ("GET", f"{BASE}/rfis/{fx.RFI_05887['id']}", None),
     ("GET", f"{BASE}/lookups", None),
     ("GET", f"{BASE}/config/increments", None),
@@ -2256,6 +2257,41 @@ def test_rfi_detail_route_access(env):
     # the outsider reads their own project's RFI there
     assert env.http.get(f"/api/projects/{other}/rfis/{theirs['id']}",
                         headers=OUTSIDER_AUTH).status_code == 200
+
+
+def test_find_rfi_route(env):
+    closed = fx.make_rfi(customIdentifier="02027", title="Door hardware", status="closed",
+                         assignedTo=[{"id": fx.OTHER_USER_ID, "type": "user"}])
+    rev = fx.make_rfi(customIdentifier="02027.1", status="open")
+    gone = fx.make_rfi(customIdentifier="02029")
+    env.store.upsert_detail_rows(P, [closed, rev, gone])
+    env.store.mark_deleted(P, {gone["id"]})
+    other = _second_project(env.store, "other-1", members=[(OUTSIDER.upn, "staff")])
+    theirs = fx.make_rfi(customIdentifier="02029")
+    env.store.upsert_detail_rows(other, [theirs])
+    r = env.http.get(f"{BASE}/rfis/find", params={"number": "2027"}, headers=AUTH)
+    assert r.status_code == 200
+    assert r.json() == {"rfis": [
+        {"id": closed["id"], "number": "02027", "title": "Door hardware", "status": "Closed",
+         "match": "exact"},
+        {"id": rev["id"], "number": "02027.1", "title": rev["title"], "status": "Open",
+         "match": "suffix"}]}
+    # deleted in ACC, or another project's RFI: never found through P (even by an admin)
+    for headers in (AUTH, ADMIN_AUTH):
+        r = env.http.get(f"{BASE}/rfis/find", params={"number": "02029"}, headers=headers)
+        assert r.status_code == 200 and r.json() == {"rfis": []}
+    assert env.http.get(f"/api/projects/{other}/rfis/find", params={"number": "2029"},
+                        headers=OUTSIDER_AUTH).json()["rfis"][0]["id"] == theirs["id"]
+    # "view" is enough; an outsider of P is refused
+    for headers in (PM_AUTH, PRINCIPAL_AUTH):
+        assert env.http.get(f"{BASE}/rfis/find?number=2027", headers=headers).status_code == 200
+    r = env.http.get(f"{BASE}/rfis/find?number=2027", headers=OUTSIDER_AUTH)
+    assert r.status_code == 403 and r.json() == {"error": "forbidden"}
+    # bad or missing text -> 400 in the API's error shape
+    for query in ("", "?number=", "?number=%20%20", "?number=20%25", f"?number={'9' * 41}"):
+        r = env.http.get(f"{BASE}/rfis/find{query}", headers=AUTH)
+        assert r.status_code == 400 and r.json() == {"error": "bad_number"}, query
+    assert env.acc.calls == []  # database only, never ACC
 
 
 # ====================================================================== lookups

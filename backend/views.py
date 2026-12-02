@@ -47,10 +47,23 @@ from backend.fields import (
     strip_increment_terms,
 )
 from backend.rfi_columns import extract_columns, parse_ts
+from backend.acc.fields import STATUS_OPTIONS
 from backend.store import (STALE_INCREMENTAL_SECONDS, Decision, StoredRfi,
-                           ViewDecision, fold_name, is_candidate)
+                           ViewDecision, check_rfi_number, fold_name, is_candidate)
 
 log = logging.getLogger(__name__)
+
+_STATUS_WORDS = dict(STATUS_OPTIONS)  # ACC status code -> the words the app shows
+
+
+def status_words(code) -> str:
+    """An ACC status code in the app's words ("openRev1" -> "Open (Rev. 1)"); an unknown code
+    as plain words ("someNewState" -> "Some new state"), like the frontend's statusLabel."""
+    code = str(code or "").strip()
+    if code in _STATUS_WORDS:
+        return _STATUS_WORDS[code]
+    words = re.sub(r"(?<=[a-z])(?=[A-Z0-9])", " ", code.replace("_", " ")).strip().lower()
+    return words[:1].upper() + words[1:]
 
 BUCKETS = ("items", "review", "rejected")
 
@@ -819,6 +832,18 @@ class ViewService:
         if field.type == "date":
             out["type"] = "date"  # "YYYY-MM-DD"; the panel shows the app's date format
         return out
+
+    def find_rfis(self, text) -> list[dict]:
+        """Live RFIs of this project by typed number (any status, in a view or not; the store's
+        `find_rfis_by_number` rule): `{id, number, title, status, match}`, status in the app's
+        words. The id is only for opening the detail panel. Bad text -> ValueError."""
+        number = check_rfi_number(text)
+        return [{"id": row.data.get("id"),
+                 "number": str(row.data.get("customIdentifier") or ""),
+                 "title": str(row.data.get("title") or ""),
+                 "status": status_words(row.data.get("status")),
+                 "match": kind}
+                for kind, row in self.store.find_rfis_by_number(self.project_id, number)]
 
     def rfi_detail(self, rfi_id: str) -> dict:
         """One stored RFI of this project for the detail panel; the store only (never ACC).
