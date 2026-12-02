@@ -398,7 +398,9 @@ def catalog_json(catalog: Catalog, *, all_: bool = False, usage: dict | None = N
     `usage` (zeros when `usage` lacks it). Unnamed fields and options carry `"name": null`,
     `"unnamed": true` and their neutral `label` ("Unnamed field 2"); named ones' label is
     their name. `unnamedFields`: how many custom fields have no name, are not hidden and were
-    seen carrying a value (the main page's admin warning; no RFI scan)."""
+    seen carrying a value (the main page's admin warning; no RFI scan, so it can include a
+    field whose values have since been removed: the warning points at the whole Fields section,
+    not only its "Fields missing names" list, which needs values on stored RFIs)."""
     usage = usage or {}
     out = []
     for f in catalog.fields if all_ else catalog.visible_fields():

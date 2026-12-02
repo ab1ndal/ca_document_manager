@@ -59,14 +59,16 @@ export function columnHeader(col) {
 }
 
 /**
- * The admin warning for the main page ("2 ACC fields have no name yet — set them in Project
- * setup."), from the catalog's `unnamedFields` count (unnamed, not hidden, seen with values);
- * "" when there are none.
+ * The admin warning for the main page ("2 ACC fields have no name yet — name them in Project
+ * setup → Fields."), from the catalog's `unnamedFields` count (unnamed, not hidden, ever seen
+ * with values; no RFI scan). The setup page's "Fields missing names" list only holds fields
+ * with values on stored RFIs today, so the warning points at the whole Fields section, where
+ * every unnamed field is listed first; "" when there are none.
  */
 export function unnamedFieldsWarning(catalog) {
   const n = catalog?.unnamedFields;
   if (typeof n !== "number" || !Number.isFinite(n) || n < 1) return "";
-  return `${n === 1 ? "1 ACC field has" : `${n} ACC fields have`} no name yet — set ${n === 1 ? "it" : "them"} in Project setup.`;
+  return `${n === 1 ? "1 ACC field has" : `${n} ACC fields have`} no name yet — name ${n === 1 ? "it" : "them"} in Project setup → Fields.`;
 }
 
 /** GET /fields JSON -> {projectId, version, fields}, or null when the shape is wrong. */

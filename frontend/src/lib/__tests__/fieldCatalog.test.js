@@ -442,10 +442,10 @@ describe("unnamed fields", () => {
 
   it("admin warning from the catalog's unnamedFields count", () => {
     expect(unnamedFieldsWarning(normalizeCatalog(rawCatalog(1, { unnamedFields: 8 })))).toBe(
-      "8 ACC fields have no name yet — set them in Project setup."
+      "8 ACC fields have no name yet — name them in Project setup → Fields."
     );
     expect(unnamedFieldsWarning(normalizeCatalog(rawCatalog(1, { unnamedFields: 1 })))).toBe(
-      "1 ACC field has no name yet — set it in Project setup."
+      "1 ACC field has no name yet — name it in Project setup → Fields."
     );
     expect(unnamedFieldsWarning(normalizeCatalog(rawCatalog(1, { unnamedFields: 0 })))).toBe("");
     expect(unnamedFieldsWarning(normalizeCatalog(rawCatalog()))).toBe("");
