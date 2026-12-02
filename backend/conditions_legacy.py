@@ -18,7 +18,7 @@ from backend.fields import (_UUID, UNNAMED_FIELD, increment_options, parse_query
                             strip_increment_terms)
 from backend.store import OPEN_STATUSES
 
-__all__ = ["LEGACY_TAG_SET", "column_keys", "legacy_base_filter", "legacy_columns",
+__all__ = ["DEFAULT_FIELDS", "LEGACY_TAG_SET", "column_keys", "legacy_base_filter", "legacy_columns",
            "legacy_received", "legacy_scope", "legacy_signature_fresh", "legacy_view",
            "legacy_view_query", "mirror_config"]
 
@@ -104,6 +104,25 @@ def legacy_view_query(search_term: str | None, n: int) -> str:
 
 _BUILTINS = {b["key"]: b for b in BUILTIN_RFI_FIELDS}
 
+# The legacy table's columns for an increment with no saved fields: a copy of the frontend's
+# DEFAULT_FIELDS (frontend/src/lib/fieldDefaults.js; pinned by tests/test_conditions_legacy.py).
+DEFAULT_FIELDS: tuple[dict, ...] = (
+    {"key": "customIdentifier", "label": "RFI#", "order": 1, "enabled": True, "type": "string"},
+    {"key": "title", "label": "Title", "order": 2, "enabled": True, "type": "string"},
+    {"key": "question", "label": "Question", "order": 3, "enabled": True, "type": "string"},
+    {"key": "createdAt", "label": "Created At", "order": 4, "enabled": True,
+     "type": "datetime"},
+    {"key": "dueDate", "label": "Due (per ACC)", "order": 5, "enabled": True, "type": "date"},
+    {"key": "status", "label": "Status", "order": 6, "enabled": True, "type": "string"},
+)
+
+
+def _saved_fields(saved_cfg: object) -> list:
+    """A saved INC config's fields; none saved (no config, no or empty `fields`) -> the
+    defaults the legacy table shows then."""
+    fields = saved_cfg.get("fields") if isinstance(saved_cfg, dict) else None
+    return fields if isinstance(fields, list) and fields else [dict(f) for f in DEFAULT_FIELDS]
+
 
 def _field_meta(key: str, catalog) -> tuple[str, str]:
     """(label, type) for `key` as the field list shows it: the catalog's name, else the
@@ -172,7 +191,7 @@ def legacy_view(n: int, saved_cfg: dict | None, catalog=None) -> dict:
     return {"id": f"inc-{n}", "name": f"INC {n}", "visibility": "shared", "owner_key": None,
             "filter": _cond({"all": []}), "base_filter": legacy_base_filter(n),
             "query": legacy_view_query(cfg.get("searchTerm") or "", n),
-            "columns": legacy_columns(cfg.get("fields"), catalog), "position": n}
+            "columns": legacy_columns(_saved_fields(cfg), catalog), "position": n}
 
 
 def mirror_config(view: dict, saved_cfg: dict | None = None,
@@ -185,7 +204,7 @@ def mirror_config(view: dict, saved_cfg: dict | None = None,
     if m is None:
         return None
     saved = saved_cfg if isinstance(saved_cfg, dict) else {}
-    before = {c["key"]: c for c in legacy_columns(saved.get("fields"), catalog)}
+    before = {c["key"]: c for c in legacy_columns(_saved_fields(saved), catalog)}
     cols = legacy_columns(view.get("columns"), catalog)
     in_view = {c["key"] for c in cols}
     merged = [{**c, **{k: v for k, v in before.get(c["key"], {}).items()

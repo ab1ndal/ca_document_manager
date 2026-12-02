@@ -322,7 +322,8 @@ def test_legacy_view():
              "enabled": True}],
         "position": 4}
     bare = L.legacy_view(2, None)
-    assert bare["query"] == "" and bare["columns"] == []
+    assert bare["query"] == "" and L.column_keys(bare["columns"]) == [
+        f["key"] for f in L.DEFAULT_FIELDS]
 
 
 def test_legacy_view_columns_from_the_saved_object_shape():
@@ -359,8 +360,9 @@ def test_legacy_columns_ignore_junk():
 
 
 def test_mirror_config_only_inc_views():
-    view = L.legacy_view(3, {"searchTerm": "door", "fields": ["title"]})
-    assert L.mirror_config(view) == ("INC 3", {"searchTerm": "door", "fields": [
+    saved = {"searchTerm": "door", "fields": ["title"]}
+    view = L.legacy_view(3, saved)
+    assert L.mirror_config(view, saved) == ("INC 3", {"searchTerm": "door", "fields": [
         {"key": "title", "type": "string", "label": "Title", "order": 1, "enabled": True}]})
     for vid in ("custom-search", "inc-7", "inc-0", "my-view", "inc-3x"):
         assert L.mirror_config({**view, "id": vid}) is None
@@ -403,3 +405,37 @@ def test_mirror_config_merges_with_the_saved_fields():
         {"key": "status", "type": "string", "label": "Status", "order": 5, "enabled": False},
         {"key": "question", "type": "string", "label": "Question", "order": 6,
          "enabled": False}]}
+
+
+def _frontend_default_fields() -> list[dict]:
+    """DEFAULT_FIELDS as written in frontend/src/lib/fieldDefaults.js (the legacy fallback)."""
+    import pathlib
+    import re as _re
+    src = (pathlib.Path(__file__).resolve().parents[1] / "frontend" / "src" / "lib"
+           / "fieldDefaults.js").read_text(encoding="utf-8")
+    block = src[src.index("DEFAULT_FIELDS = ["):src.index("];")]
+    out = []
+    for obj in _re.findall(r"\{([^}]*)\}", block):
+        pairs = dict(_re.findall(r'(\w+):\s*("[^"]*"|\d+|true|false)', obj))
+        out.append({k: (v.strip('"') if v.startswith('"') else
+                        v == "true" if v in ("true", "false") else int(v))
+                    for k, v in pairs.items()})
+    assert out
+    return out
+
+
+def test_default_fields_match_the_frontend():
+    assert list(L.DEFAULT_FIELDS) == _frontend_default_fields()
+
+
+def test_legacy_view_without_saved_fields_uses_the_defaults():
+    """MainPage shows DEFAULT_FIELDS when an increment has no saved config (UCSF INC 1/5/6)."""
+    want = [{"key": f["key"], "type": f["type"], "label": f["label"], "order": f["order"],
+             "enabled": True} for f in L.DEFAULT_FIELDS]
+    for cfg in (None, {}, {"searchTerm": "x"}, {"searchTerm": "", "fields": []}):
+        assert L.legacy_view(1, cfg)["columns"] == want, cfg
+    key, out = L.mirror_config({"id": "inc-1", "query": "", "columns": ["status", "title"]})
+    assert key == "INC 1"
+    assert [(f["key"], f["enabled"]) for f in out["fields"]] == [
+        ("status", True), ("title", True), ("customIdentifier", False), ("question", False),
+        ("createdAt", False), ("dueDate", False)]
