@@ -77,15 +77,18 @@ def test_clear_manual_falls_back_to_import(memory_store):
     assert (c.field(ATTR).name, c.field(ATTR).name_source) == ("From export", "import")
 
 
-def test_visibility_unnamed_or_hidden():
+def test_visibility_only_hidden_hides():
+    """User rule: hidden info is read as missing info, so an unnamed field is shown (under a
+    neutral label); only an admin's hide hides."""
     c = build([frow(ATTR, manual="Named"), frow(ATTR2), frow(ATTR3, manual="Hid", hidden=True),
                frow("title", origin="builtin", hidden=True)])
     assert c.field(ATTR).visible
-    assert not c.field(ATTR2).visible
+    assert c.field(ATTR2).visible and c.field(ATTR2).unnamed
+    assert c.field(ATTR2).label == "Unnamed field 1"
     assert not c.field(ATTR3).visible
     assert not c.field("title").visible and c.field("title").hidden
     keys = [f.key for f in c.visible_fields()]
-    assert ATTR in keys and ATTR2 not in keys and ATTR3 not in keys and "title" not in keys
+    assert ATTR in keys and ATTR2 in keys and ATTR3 not in keys and "title" not in keys
     assert "question" in keys
     assert c.field("nope") is None
 
@@ -115,6 +118,66 @@ def test_builtins_first_then_custom_by_name():
     status = c.field("status")
     assert (status.origin, status.name, status.name_source, status.value_kind) == (
         "builtin", "Status", "builtin", "options")
+
+
+def test_unnamed_numbering_stable_by_first_seen_then_key():
+    """"Unnamed field N" follows the catalog's unnamed order (first seen, then key), whatever
+    order the rows come in; ids are never shown."""
+    rows = [frow(ATTR3, first=T0 + timedelta(days=2)), frow(ATTR, first=T0),
+            frow(ATTR2, first=T0), frow("d0000000-0000-0000-0000-000000000001", manual="Named")]
+    c = build(rows)
+    assert [(f.key, f.label) for f in c.unnamed_fields()] == [
+        (ATTR, "Unnamed field 1"), (ATTR2, "Unnamed field 2"), (ATTR3, "Unnamed field 3")]
+    again = build(list(reversed(rows)))
+    assert {f.key: f.label for f in again.unnamed_fields()} == {
+        f.key: f.label for f in c.unnamed_fields()}
+    assert c.attribute_labels()[ATTR2] == "Unnamed field 2"
+    assert ATTR2 not in c.attribute_names()  # names (for matching) stay real names only
+    # a hidden unnamed field keeps its number but is not listed as needing a name
+    hid = build([frow(ATTR, first=T0, hidden=True), frow(ATTR2, first=T0)])
+    assert hid.field(ATTR2).label == "Unnamed field 2"
+    assert [f.key for f in hid.unnamed_fields()] == [ATTR2]
+
+
+def test_unnamed_options_numbered_per_field_by_first_seen():
+    c = build([frow(ATTR, manual="Trade", kind="options"), frow(ATTR2, kind="options")],
+              [orow(ATTR, OPT3, first=T0 + timedelta(days=1)), orow(ATTR, OPT2, first=T0),
+               orow(ATTR, OPT1, manual="Schuff"), orow(ATTR2, OPT1, first=T0)])
+    assert [o.label for o in c.field(ATTR).options] == [
+        "Schuff", "Unnamed option 1", "Unnamed option 2"]
+    assert c.field(ATTR).option(OPT3).label == "Unnamed option 2"
+    assert c.field(ATTR2).option(OPT1).label == "Unnamed option 1"  # per field
+    assert c.option_display_labels() == {
+        ATTR: {OPT1: "Schuff", OPT2: "Unnamed option 1", OPT3: "Unnamed option 2"},
+        ATTR2: {OPT1: "Unnamed option 1"}}
+    assert c.option_labels() == {ATTR: {OPT1: "Schuff"}}  # matching: real names only
+
+
+def test_date_kind_custom_field_is_date_type():
+    c = build([frow(ATTR, kind="date"), frow(ATTR2, kind="number", manual="Count")])
+    assert c.field(ATTR).type == "date" and c.field(ATTR2).type == "string"
+    assert c.date_keys() == frozenset({ATTR})
+
+
+def test_catalog_json_counts_unnamed_fields_seen_with_values():
+    c = build([frow(ATTR, first=T0), frow(ATTR2, first=T0, hidden=True), frow(ATTR3),
+               frow("d0000000-0000-0000-0000-000000000001", manual="Named", first=T0)])
+    assert catalog_json(c)["unnamedFields"] == 1
+    assert catalog_json(c, all_=True)["unnamedFields"] == 1
+
+
+def test_no_uuid_in_any_catalog_label():
+    """An id that leaked into a name column counts as no name, so no label is ever an id."""
+    c = build([frow(ATTR, first=T0), frow(ATTR2, sync=ATTR2)],
+              [orow(ATTR, OPT1, imp=OPT1), orow(ATTR, OPT2, first=T0)], rfi_types=fx.RFI_TYPES)
+    assert c.field(ATTR2).unnamed and c.field(ATTR).option(OPT1).name is None
+    labels = [f.label for f in c.fields] + [o.label for f in c.fields for o in f.options]
+    labels += list(c.attribute_labels().values())
+    labels += [v for m in c.option_display_labels().values() for v in m.values()]
+    for f in catalog_json(c, all_=True)["fields"]:
+        labels.append(f["label"])
+        labels += [o["label"] for o in f["options"]]
+    assert labels and not [x for x in labels if UUID_RE.search(x)]
 
 
 def test_rfi_type_options_from_config():
@@ -160,8 +223,8 @@ def test_resolve_named_unnamed_unknown():
 def test_option_text_neutral():
     f = increment_catalog()
     assert f.option_text(OPT1) == "INC 3"
-    assert f.option_text(OPT2) == UNLABELLED_OPTION == "Unlabelled option"
-    assert f.option_text(OPT3) == "Unlabelled option"
+    assert f.option_text(OPT2) == "Unnamed option 1"  # known, unnamed: numbered
+    assert f.option_text(OPT3) == UNLABELLED_OPTION == "Unnamed option"  # unknown id
 
 
 # ---------------------------------------------------------------- option matching
@@ -187,7 +250,7 @@ def test_matches_option_unnamed_id_only():
     f = increment_catalog()
     assert f.matches_option(OPT2, OPT2)
     assert not f.matches_option(OPT2, "")
-    assert not f.matches_option(OPT2, "Unlabelled option")
+    assert not f.matches_option(OPT2, "Unnamed option")
     assert not f.matches_option(OPT3, "anything")  # unknown option: id only
     assert f.matches_option(OPT3, OPT3)
 
@@ -229,16 +292,23 @@ def test_catalog_json_visible_vs_all_has_no_unnamed_in_visible():
     vis = catalog_json(c)
     assert (vis["projectId"], vis["itemKind"], vis["version"]) == (PID, "rfi", 42)
     by_key = {f["key"]: f for f in vis["fields"]}
-    assert ATTR2 not in by_key and ATTR3 not in by_key
+    assert ATTR3 not in by_key  # hidden by an admin
+    assert by_key[ATTR2]["name"] is None and by_key[ATTR2]["unnamed"] is True
+    assert by_key[ATTR2]["label"] == "Unnamed field 1"
     inc = by_key[ATTR]
-    assert inc == {"key": ATTR, "origin": "custom", "name": "Increment", "nameSource": "manual",
+    assert inc == {"key": ATTR, "origin": "custom", "name": "Increment", "label": "Increment",
+                   "unnamed": False, "nameSource": "manual",
                    "type": "string", "valueKind": "options", "category": "customAttributes",
                    "hidden": False,
-                   "options": [{"id": OPT1, "name": "INC 1", "nameSource": "manual",
-                                "hidden": False}]}
-    assert by_key["status"]["options"][0] == {"id": "draft", "name": "Draft",
-                                              "nameSource": "builtin", "hidden": False}
-    assert all(f["name"] for f in vis["fields"])
+                   "options": [{"id": OPT1, "name": "INC 1", "label": "INC 1", "unnamed": False,
+                                "nameSource": "manual", "hidden": False},
+                               {"id": OPT2, "name": None, "label": "Unnamed option 1",
+                                "unnamed": True, "nameSource": None, "hidden": False}]}
+    assert by_key["status"]["options"][0] == {"id": "draft", "name": "Draft", "label": "Draft",
+                                              "unnamed": False, "nameSource": "builtin",
+                                              "hidden": False}
+    assert all(f["label"] and not UUID_RE.search(f["label"]) for f in vis["fields"])
+    assert vis["unnamedFields"] == 0  # ATTR2 was never seen carrying a value
     assert "usage" not in inc
     json.dumps(vis)
 

@@ -1428,6 +1428,14 @@ class PostgresStore:
                 " ORDER BY id COLLATE \"C\"", (project_id,)).fetchall()
         return [r[0] for r in rows]
 
+    def list_custom_attributes(self, project_id) -> list[tuple[str, list]]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT COALESCE(data->>'customIdentifier', ''), data->'customAttributes'"
+                " FROM rfis WHERE project_id = %s AND deleted_at IS NULL"
+                " ORDER BY id COLLATE \"C\"", (project_id,)).fetchall()
+        return [(ident, attrs if isinstance(attrs, list) else []) for ident, attrs in rows]
+
     def rfi_folder_urns(self, project_id) -> set[str]:
         with self._tx() as conn:
             rows = conn.execute(

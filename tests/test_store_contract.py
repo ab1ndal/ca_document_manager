@@ -1097,6 +1097,19 @@ def test_list_rfis_live_only(store):
     assert store.list_rfis("other-project") == []
 
 
+def test_list_custom_attributes_live_only(store):
+    attrs = [{"id": "a1", "values": ["x"]}]
+    r1 = fx.make_rfi(customIdentifier="001", customAttributes=attrs)
+    r2 = fx.make_rfi(customIdentifier="002", customAttributes=attrs)
+    r3 = fx.make_rfi(customIdentifier="003")
+    r3.pop("customAttributes", None)
+    store.upsert_detail_rows(P, [r1, r2, r3])
+    store.mark_deleted(P, {r1["id"]})
+    got = sorted(store.list_custom_attributes(P))
+    assert got == [("002", attrs), ("003", [])]
+    assert store.list_custom_attributes("other-project") == []
+
+
 def test_rfi_data_version_moves_only_on_row_writes(store, clock):
     v0 = store.get_rfi_data_version(P)
     r1, r2 = fx.make_rfi(), fx.make_rfi()
@@ -2027,7 +2040,9 @@ def test_widen_kind_rules():
     assert widen_kind("unknown", ["date", "text"]) == "text"
     assert widen_kind("options", ["options", "options"]) == "options"
     assert widen_kind("options", ["text"]) == "text"
-    assert widen_kind("number", ["date"]) == "text"
+    assert widen_kind("number", ["date"]) == "date"  # epoch-ms values recorded as numbers
+    assert widen_kind("number", ["date", "number"]) == "text"
+    assert widen_kind("date", ["number"]) == "text"
 
 
 def test_check_catalog_name_and_fold():

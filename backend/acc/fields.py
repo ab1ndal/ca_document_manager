@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 import re
 
-from backend.fields import _UUID, attr_values
+from backend.fields import _UUID, attr_values, epoch_ms_date
 from backend.store import DiscoveredField
 
 logger = logging.getLogger(__name__)
@@ -126,9 +126,12 @@ _NUMBER = re.compile(r"^-?\d+(\.\d+)?$")
 
 
 def infer_value_kind(value) -> str:
-    """Kind of one stored custom-attribute value: options (UUID), date, number or text."""
+    """Kind of one stored custom-attribute value: options (UUID), date (ISO text or 13-digit
+    epoch milliseconds, how ACC stores some date fields), number or text."""
     if isinstance(value, bool):
         return "text"
+    if epoch_ms_date(value) is not None:
+        return "date"
     if isinstance(value, (int, float)):
         return "number"
     if isinstance(value, str):

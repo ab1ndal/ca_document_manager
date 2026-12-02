@@ -565,7 +565,7 @@ def test_rfi_detail_full_record(memory_store):
     assert {"label": "Increment", "value": "INC 3"} in d["customFields"]
     # learned names (not in the field list) come after the field-list ones
     assert d["customFields"][-1] == {"label": "14 - Impact To Ongoing Work",
-                                     "value": "Yes, Unlabelled option"}
+                                     "value": "Yes, Unnamed option"}
     assert len(labels) == 3  # unnamed and empty attributes are hidden
     assert d["receivedByNyaAt"] == fx.BASE_TIME.isoformat()
     assert d["attachmentNames"] == ["A-101.pdf", "S-201.pdf"]
@@ -635,7 +635,7 @@ def test_rfi_detail_activity_and_comments(memory_store):
     assert entry["who"] == "Ann Arch" and entry["action"] == "Updated"
     assert {c["field"]: c["to"] for c in entry["changes"]} == {
         "Type": "INC 3 - Structural RFI", "Locations": "Level 1",
-        "Increment": "Unlabelled option"}
+        "Increment": "Unnamed option"}
     assert [(c["who"], c["text"]) for c in d["comments"]] == [(None, "Ok"),
                                                               ("Ann Arch", "See SK-1")]
     text = str(d["activity"]) + str(d["comments"])

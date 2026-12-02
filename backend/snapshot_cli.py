@@ -87,13 +87,14 @@ def _custom_attr_ids(data: dict | None) -> list[str]:
 
 
 def fields_section(catalog) -> dict:
-    """Visible fields per category: `[key, name, type, sorted [[option id, name], ...]]`,
-    sorted by key (order is compared as a set). Options: named and not hidden (what pickers
-    show; a hidden option's name still reaches cells, which the `values` section compares)."""
+    """Visible fields per category: `[key, label, type, sorted [[option id, label], ...]]`,
+    sorted by key (order is compared as a set). Options: not hidden (what pickers show; a
+    hidden option's label still reaches cells, which the `values` section compares). Unnamed
+    fields and options by their neutral "Unnamed ..." label."""
     out: dict[str, list] = {}
     for f in catalog.visible_fields():
-        options = sorted([o.id, o.name] for o in f.options if o.name and not o.hidden)
-        out.setdefault(f.category, []).append([f.key, f.name, f.type, options])
+        options = sorted([o.id, o.label] for o in f.options if not o.hidden)
+        out.setdefault(f.category, []).append([f.key, f.label, f.type, options])
     return {cat: sorted(entries, key=lambda e: e[0]) for cat, entries in out.items()}
 
 
@@ -624,7 +625,7 @@ def _detail_order_notes(first: ViewService, second: ViewService, labels: Labels)
     width = max(len(labels.first), len(labels.second)) + 1
 
     def order_line(side: str, catalog, keys: list[str]) -> str:
-        names = catalog.attribute_names()
+        names = catalog.attribute_labels()
         return f"  {(side + ':').ljust(width)} " + " | ".join(names[k] for k in keys)
 
     return [

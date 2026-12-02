@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import date, datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
@@ -147,8 +148,53 @@ def _location_names(value, locations: dict | None):
 
 _UUID_TEXT = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _UUID = re.compile(rf"^{_UUID_TEXT}$", re.I)
-UNLABELLED_OPTION = "Unlabelled option"  # an option with no name (its id is never shown)
 UNNAMED_FIELD = "Unnamed field"  # a custom field with no name (its id is never shown)
+UNNAMED_OPTION = "Unnamed option"  # an option with no name: numbered per field when known
+UNLABELLED_OPTION = UNNAMED_OPTION  # an option id the catalog does not know (never shown raw)
+
+
+def unnamed_field_label(n: int) -> str:
+    """The neutral, numbered label of the n-th unnamed custom field ("Unnamed field 2")."""
+    return f"{UNNAMED_FIELD} {n}" if n > 0 else UNNAMED_FIELD
+
+
+def unnamed_option_label(n: int) -> str:
+    """The neutral, numbered label of a field's n-th unnamed option ("Unnamed option 1")."""
+    return f"{UNNAMED_OPTION} {n}" if n > 0 else UNNAMED_OPTION
+
+
+# Epoch milliseconds with 13 digits: 2001-09-09 .. 2286-11-20. ACC date custom fields can be
+# stored this way (a "number" that is really a date picker value, midnight UTC).
+_EPOCH_MS_MIN, _EPOCH_MS_MAX = 10 ** 12, 10 ** 13 - 1
+_EPOCH_MS_TEXT = re.compile(r"^\d{13}$")
+
+
+def epoch_ms_date(value) -> date | None:
+    """The calendar day of a 13-digit epoch-milliseconds value (int, integral float or a
+    13-digit string), else None. The UTC day: ACC stores a date-only value as midnight UTC and
+    the app shows such dates by their stored day (as the due date), so PT never shifts it to
+    the day before."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        if not value.is_integer():
+            return None
+        value = int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not _EPOCH_MS_TEXT.match(text):
+            return None
+        value = int(text)
+    if not isinstance(value, int) or not _EPOCH_MS_MIN <= value <= _EPOCH_MS_MAX:
+        return None
+    return datetime.fromtimestamp(value / 1000, tz=timezone.utc).date()
+
+
+def date_value_text(value):
+    """A date custom-field value for display: epoch milliseconds -> "YYYY-MM-DD"; anything
+    else (ISO text) unchanged."""
+    d = epoch_ms_date(value)
+    return d.isoformat() if d is not None else value
 
 
 def _option_text(value, options: dict) -> str:
@@ -162,13 +208,16 @@ def _option_text(value, options: dict) -> str:
 
 
 def flatten_custom_attributes(rfi: dict, locations: dict | None = None,
-                              labels: dict | None = None, options: dict | None = None) -> dict:
+                              labels: dict | None = None, options: dict | None = None,
+                              dates=None) -> dict:
     """Return a new dict with customAttributes flattened to {attr_id: "label, label"}.
     Option ids use the field list plus learned `labels` (`Store.get_attribute_labels()`), or a
     precomputed `options` map (`option_labels(labels)`); unknown option ids read
-    "Unlabelled option", free text is kept. A `locations` list (ids or {id, name}) becomes a
-    list of names, using `locations` (id -> path) when known."""
+    "Unnamed option", free text is kept. A `locations` list (ids or {id, name}) becomes a
+    list of names, using `locations` (id -> path) when known. Attributes in `dates` (date
+    custom fields) read epoch-millisecond values as "YYYY-MM-DD" (stored data unchanged)."""
     out = {k: v for k, v in rfi.items() if k != "customAttributes"}
+    dates = dates or ()
     mapping = options if options is not None else option_labels(labels)
     for attr in rfi.get("customAttributes") or []:
         if not isinstance(attr, dict):
@@ -178,6 +227,8 @@ def flatten_custom_attributes(rfi: dict, locations: dict | None = None,
         if not attr_id or not values:
             continue
         options_ = mapping.get(attr_id, {})
+        if attr_id in dates:
+            values = [date_value_text(v) for v in values]
         out[attr_id] = ", ".join(_option_text(v, options_) for v in values)
     if "locations" in out:
         out["locations"] = _location_names(out["locations"], locations)

@@ -185,7 +185,7 @@ def test_operator_not_allowed_for_kind():
     assert validate(leaf("discipline", "is_empty"), CTX) == [
         "Discipline: 'is empty' can't be used on this field"]
     assert validate(leaf(UNNAMED_ATTR, "contains", values=["x"]), CTX) == [
-        "Unnamed field: 'contains' can't be used on this field"]
+        "Unnamed field 1: 'contains' can't be used on this field"]
 
 
 def test_overdue_only_on_due_date():
@@ -351,9 +351,9 @@ def test_describe_names_only():
         {"field": "title", "op": "has_tag", "tag": "wp", "values": [3], "match": "clean"}]})
     text = describe(c, CTX)
     assert text == (
-        "Increment is any of INC 3, Unnamed option, 1 value is no longer known and "
+        "Increment is any of INC 3, Unnamed option 1, 1 value is no longer known and "
         "Increment is any of 2 values are no longer known and "
-        "Unnamed field has any value and "
+        "Unnamed field 1 has any value and "
         "Unnamed field is any of 1 value is no longer known and "
         "Assigned To is any of 1 value is no longer known and "
         "Title has a tag that is no longer known")
