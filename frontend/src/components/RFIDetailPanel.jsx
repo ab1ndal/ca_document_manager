@@ -11,6 +11,7 @@ import {
   downloadErrorText,
   REFRESHED_TEXT,
   downloadFileOrRefresh,
+  fetchRfiFile,
   fetchRfiZip,
   fileErrorText,
   fileMeta,
@@ -146,7 +147,8 @@ function LongText({ children }) {
 
 /**
  * Per-file downloads of one RFI: `busy` ("zip" or a file ref), the last message, and `run`
- * for any download. `onRefreshed(files)` gets the re-read folder when a stored name was stale.
+ * for any download. `onRefreshed(files)` gets the re-read folder when a stored name was stale
+ * (without it, a stale file is reported as no longer in ACC).
  */
 function useFileDownloads(api, rfiId, onRefreshed) {
   const [busy, setBusy] = useState(null);
@@ -167,9 +169,11 @@ function useFileDownloads(api, rfiId, onRefreshed) {
   };
   const downloadFile = (f) => run(f.ref,
     async () => {
+      // without a list to refresh, a stale file reads "no longer in ACC — reopen the RFI"
+      if (!onRefreshed) return void saveBlob(await fetchRfiFile(api, { rfiId, ref: f.ref }), f.name);
       const res = await downloadFileOrRefresh(api, { rfiId, ref: f.ref });
       if (res.blob) return void saveBlob(res.blob, f.name);
-      onRefreshed?.(res.refreshed);
+      onRefreshed(res.refreshed);
       return REFRESHED_TEXT;
     },
     (e) => fileErrorText(e, f.name));
