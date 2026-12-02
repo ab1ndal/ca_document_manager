@@ -1403,12 +1403,13 @@ class InMemoryStore:
             self._catalog_write(cat, fields, options, n > 0)
             return n
 
-    def set_catalog_names(self, project_id, kind, source, fields, options, by) -> dict:
+    def set_catalog_names(self, project_id, kind, source, fields, options, by, *,
+                          clear=None) -> dict:
         check_item_kind(kind)
         with self._lock:
             cat = self._catalog(project_id, kind)
             new_fields, new_options, counts = plan_names(
-                cat["fields"], cat["options"], source, fields, options, by, self.now())
+                cat["fields"], cat["options"], source, fields, options, by, self.now(), clear)
             self._catalog_write(cat, new_fields, new_options, any(counts.values()))
             return counts
 

@@ -1537,13 +1537,15 @@ class PostgresStore:
             self._write_catalog(conn, project_id, kind, new_fields, new_options, n > 0)
         return n
 
-    def set_catalog_names(self, project_id, kind, source, fields, options, by) -> dict:
+    def set_catalog_names(self, project_id, kind, source, fields, options, by, *,
+                          clear=None) -> dict:
         check_item_kind(kind)
         with self._tx() as conn:
             self._lock_catalog(conn, project_id, kind)
             cur_fields, cur_options = self._catalog_rows(conn, project_id, kind)
             new_fields, new_options, counts = plan_names(cur_fields, cur_options, source,
-                                                         fields, options, by, self.now())
+                                                         fields, options, by, self.now(),
+                                                         clear)
             self._write_catalog(conn, project_id, kind, new_fields, new_options,
                                 any(counts.values()))
         return counts
