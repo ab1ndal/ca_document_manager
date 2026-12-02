@@ -799,6 +799,20 @@ def test_config_increments_410_in_conditions_and_mirrors_in_legacy(env):
     assert env.store.get_config(P, "increments") == configs
 
 
+def test_config_increments_mirror_labels_columns_from_the_catalog(env):
+    """A saved field without a label (a custom field) gets its catalog name in the view, and
+    saving the same config again changes nothing (no phantom version bump)."""
+    conditions(env, "legacy")
+    configs = {"INC 3": {"searchTerm": "", "fields": [
+        {"key": fx.INCREMENT_ATTR, "order": 1, "enabled": True},
+        {"key": "title", "type": "string", "label": "Title", "order": 2, "enabled": True}]}}
+    assert env.http.post(f"{BASE}/config/increments", headers=PM_AUTH,
+                         json={"configs": configs}).status_code == 200
+    v3 = env.store.get_view_def(P, "inc-3")
+    assert v3["columns"][0]["label"] == "Increment"  # the catalog's name
+    env.http.post(f"{BASE}/config/increments", headers=PM_AUTH, json={"configs": configs})
+    assert env.store.get_view_def(P, "inc-3")["version"] == v3["version"]
+
 def test_admin_health_shadow(env):
     conditions(env, "shadow")
     env.store.record_shadow(P, 5, 1, {"view": "INC 3", "lines": ["x"]})

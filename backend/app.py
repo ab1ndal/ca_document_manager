@@ -1286,13 +1286,18 @@ def _mirror_into_views(store, pid: str, configs: dict, by: str) -> None:
     from backend.conditions_legacy import legacy_columns, legacy_view_query
     from backend.errors import StaleView
 
+    catalog = None
+    try:
+        catalog = load_catalog(store, pid)
+    except Exception:  # noqa: BLE001 - labels then come from the field list
+        logger.warning("project %s: catalog unavailable for the view mirror", pid, exc_info=True)
     for name, cfg in configs.items():
         n = parse_view_increment(name)
         if n is None or not isinstance(cfg, dict):
             continue
         try:
             want = {"query": legacy_view_query(cfg.get("searchTerm") or "", n),
-                    "columns": legacy_columns(cfg.get("fields"))}
+                    "columns": legacy_columns(cfg.get("fields"), catalog)}
             for attempt in range(2):
                 view = store.get_view_def(pid, f"inc-{n}")
                 if view is None:
