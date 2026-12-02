@@ -82,9 +82,23 @@ export function formatBytes(n) {
   return `${shown} ${UNITS[unit]}`;
 }
 
-/** "1.5 MB · Nov 30, 2026" with whatever is known. */
-export function fileMeta(file) {
-  return [formatBytes(file?.size), file?.modifiedAt ? formatDate(file.modifiedAt) : ""].filter(Boolean).join(" · ");
+/**
+ * "1.5 MB · Nov 30, 2026" with whatever is known. A file attached to a response says so
+ * ("From a response · Nov 20, 2026", the day it was added) unless `origin` is false (it is
+ * already shown under its response).
+ */
+export function fileMeta(file, { origin = true } = {}) {
+  const fromResponse = origin && file?.kind === "response";
+  const day = file?.modifiedAt || (fromResponse ? file?.addedAt : null);
+  return [fromResponse ? "From a response" : "", formatBytes(file?.size), day ? formatDate(day) : ""]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+/** The synced files attached to one response (`detail.attachments[].responseId`). */
+export function responseFiles(detail, responseId) {
+  if (!responseId || !Array.isArray(detail?.attachments)) return [];
+  return detail.attachments.filter((f) => f.kind === "response" && f.responseId === responseId);
 }
 
 const tooLarge = (e) => e instanceof ApiError && e.status === 413 && e.body?.error === "too_large";

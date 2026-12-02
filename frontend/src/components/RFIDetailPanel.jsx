@@ -15,6 +15,7 @@ import {
   fileErrorText,
   fileMeta,
   listRfiFiles,
+  responseFiles,
   saveBlob,
 } from "@/lib/attachments";
 import { formatCalendarDate, formatDate, formatDateTime } from "@/lib/dates";
@@ -143,7 +144,91 @@ function LongText({ children }) {
   );
 }
 
-function Responses({ responses, people }) {
+/**
+ * Per-file downloads of one RFI: `busy` ("zip" or a file ref), the last message, and `run`
+ * for any download. `onRefreshed(files)` gets the re-read folder when a stored name was stale.
+ */
+function useFileDownloads(api, rfiId, onRefreshed) {
+  const [busy, setBusy] = useState(null);
+  const [message, setMessage] = useState(null); // {text, tone: "error" | "info"}
+
+  // `work` may resolve to a note for the user (e.g. the list was refreshed).
+  const run = async (key, work, failText) => {
+    setBusy(key);
+    setMessage(null);
+    try {
+      const note = await work();
+      if (note) setMessage({ text: note, tone: "info" });
+    } catch (e) {
+      setMessage({ text: failText(e), tone: "error" });
+    } finally {
+      setBusy(null);
+    }
+  };
+  const downloadFile = (f) => run(f.ref,
+    async () => {
+      const res = await downloadFileOrRefresh(api, { rfiId, ref: f.ref });
+      if (res.blob) return void saveBlob(res.blob, f.name);
+      onRefreshed?.(res.refreshed);
+      return REFRESHED_TEXT;
+    },
+    (e) => fileErrorText(e, f.name));
+  return { busy, message, run, downloadFile };
+}
+
+function DownloadMessage({ message }) {
+  if (message?.tone === "error") return <p role="alert" className="text-sm text-rose-700">{message.text}</p>;
+  if (message?.tone === "info") return <p role="status" className="text-sm text-slate-600">{message.text}</p>;
+  return null;
+}
+
+/** A bordered list of files, each with its download (when allowed and the file has a ref). */
+function FileList({ files, canDownload, busy, onDownload, origin = true, className = "" }) {
+  return (
+    <ul className={`divide-y divide-slate-100 rounded-xl border border-slate-200 ${className}`}>
+      {files.map((f, i) => {
+        const meta = fileMeta(f, { origin });
+        const mine = busy === f.ref;
+        return (
+          <li key={f.ref || `${f.name}-${i}`} className="flex items-center gap-3 py-2 pl-3 pr-2">
+            <FileText className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
+            <div className="min-w-0 flex-1">
+              <p className="break-words text-sm text-slate-800">{f.name}</p>
+              {meta ? <p className="text-xs text-slate-500 tabular-nums">{meta}</p> : null}
+            </div>
+            {canDownload && f.ref ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="shrink-0 text-slate-700"
+                onClick={() => onDownload(f)}
+                disabled={!!busy}
+                aria-label={`Download ${f.name}`}
+              >
+                <Download aria-hidden="true" />
+                {mine ? "Downloading…" : "Download"}
+              </Button>
+            ) : null}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/** One response's own files (synced attachment records tie a file to its response). */
+function ResponseFiles({ files, canDownload, api, rfiId }) {
+  const { busy, message, downloadFile } = useFileDownloads(api, rfiId);
+  return (
+    <div className="mt-3 space-y-2">
+      <FileList files={files} canDownload={canDownload} busy={busy} onDownload={downloadFile} origin={false} className="bg-white" />
+      <DownloadMessage message={message} />
+    </div>
+  );
+}
+
+function Responses({ responses, people, detail, canDownload, api, rfiId }) {
   const list = sortResponses(responses);
   if (!list.length) return <Muted>No responses yet.</Muted>;
   return (
@@ -151,6 +236,7 @@ function Responses({ responses, people }) {
       {list.map((r, i) => {
         const at = r.updatedAt || r.createdAt;
         const status = statusLabel(r.status);
+        const files = responseFiles(detail, r.id);
         return (
           <li key={r.id ?? i} className="rounded-xl border border-slate-200 bg-slate-50/60 px-4 py-3">
             <p className="flex flex-wrap items-baseline gap-x-2 text-xs text-slate-500">
@@ -161,6 +247,7 @@ function Responses({ responses, people }) {
             <div className="mt-1.5">
               <LongText>{r.text || "No text."}</LongText>
             </div>
+            {files.length ? <ResponseFiles files={files} canDownload={canDownload} api={api} rfiId={rfiId} /> : null}
           </li>
         );
       })}
@@ -268,8 +355,7 @@ function Attachments({ rfi, detail, canDownload, api }) {
   const [live, setLive] = useState(null);
   const [listError, setListError] = useState(null);
   const [listTry, setListTry] = useState(0);
-  const [busy, setBusy] = useState(null); // "zip" or a file ref
-  const [message, setMessage] = useState(null); // {text, tone: "error" | "info"}
+  const { busy, message, run, downloadFile } = useFileDownloads(api, rfiId, setLive);
 
   useEffect(() => {
     if (!needList || live) return undefined;
@@ -284,30 +370,9 @@ function Attachments({ rfi, detail, canDownload, api }) {
   const listing = needList && !live && !listError;
   const total = Math.max(count, files.length);
 
-  // `work` may resolve to a note for the user (e.g. the list was refreshed).
-  const run = async (key, work, failText) => {
-    setBusy(key);
-    setMessage(null);
-    try {
-      const note = await work();
-      if (note) setMessage({ text: note, tone: "info" });
-    } catch (e) {
-      setMessage({ text: failText(e), tone: "error" });
-    } finally {
-      setBusy(null);
-    }
-  };
   const downloadAll = () => run("zip",
     async () => { saveBlob(await fetchRfiZip(api, { rfiId }), `${ident || "rfi"}.zip`); },
     (e) => downloadErrorText(e, ident));
-  const downloadFile = (f) => run(f.ref,
-    async () => {
-      const res = await downloadFileOrRefresh(api, { rfiId, ref: f.ref });
-      if (res.blob) return void saveBlob(res.blob, f.name);
-      setLive(res.refreshed);
-      return REFRESHED_TEXT;
-    },
-    (e) => fileErrorText(e, f.name));
 
   if (!total) return <Muted>No attachments.</Muted>;
   const perFile = canDownload && files.some((f) => f.ref);
@@ -316,37 +381,7 @@ function Attachments({ rfi, detail, canDownload, api }) {
 
   return (
     <div className="space-y-3">
-      {files.length ? (
-        <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200">
-          {files.map((f, i) => {
-            const meta = fileMeta(f);
-            const mine = busy === f.ref;
-            return (
-              <li key={f.ref || `${f.name}-${i}`} className="flex items-center gap-3 py-2 pl-3 pr-2">
-                <FileText className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
-                <div className="min-w-0 flex-1">
-                  <p className="break-words text-sm text-slate-800">{f.name}</p>
-                  {meta ? <p className="text-xs text-slate-500 tabular-nums">{meta}</p> : null}
-                </div>
-                {canDownload && f.ref ? (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="shrink-0 text-slate-700"
-                    onClick={() => downloadFile(f)}
-                    disabled={!!busy}
-                    aria-label={`Download ${f.name}`}
-                  >
-                    <Download aria-hidden="true" />
-                    {mine ? "Downloading…" : "Download"}
-                  </Button>
-                ) : null}
-              </li>
-            );
-          })}
-        </ul>
-      ) : null}
+      {files.length ? <FileList files={files} canDownload={canDownload} busy={busy} onDownload={downloadFile} /> : null}
       {listing ? <Muted>Reading the file list from ACC…</Muted> : null}
       {listError ? (
         <div className="flex flex-wrap items-center gap-3 text-sm text-slate-600">
@@ -367,8 +402,7 @@ function Attachments({ rfi, detail, canDownload, api }) {
           {busy === "zip" ? "Preparing zip…" : zipCount > 1 ? `Download all ${zipCount} (.zip)` : "Download (.zip)"}
         </Button>
       ) : null}
-      {message?.tone === "error" ? <p role="alert" className="text-sm text-rose-700">{message.text}</p> : null}
-      {message?.tone === "info" ? <p role="status" className="text-sm text-slate-600">{message.text}</p> : null}
+      <DownloadMessage message={message} />
     </div>
   );
 }
@@ -554,7 +588,7 @@ export default function RFIDetailPanel({
             </Section>
 
             <Section title="Responses" count={Array.isArray(rfi.responses) ? rfi.responses.length : undefined}>
-              {missing("responses") ? <Muted>{gap}</Muted> : <Responses responses={rfi.responses} people={people} />}
+              {missing("responses") ? <Muted>{gap}</Muted> : <Responses responses={rfi.responses} people={people} detail={detail} canDownload={canDownload} api={api} rfiId={rfi.id} />}
             </Section>
 
             {rfi.officialResponse ? (

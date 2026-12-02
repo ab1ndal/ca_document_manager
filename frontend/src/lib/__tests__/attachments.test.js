@@ -11,6 +11,7 @@ import {
   fileMeta,
   formatBytes,
   listRfiFiles,
+  responseFiles,
 } from "../attachments.js";
 
 const tooLarge = new ApiError(413, { error: "too_large", maxFiles: 50, maxMb: 500 });
@@ -126,5 +127,29 @@ describe("downloadFileOrRefresh", () => {
     await expect(downloadFileOrRefresh(api(timeout, { files: [] }), { rfiId: "r1", ref: "x" })).rejects.toBe(timeout);
     const gone = new NotFoundError({});
     await expect(downloadFileOrRefresh(api(gone, new ApiError(502, {})), { rfiId: "r1", ref: "x" })).rejects.toBe(gone);
+  });
+});
+
+describe("response files", () => {
+  const detail = {
+    attachments: [
+      { name: "L2 HSS support.pdf", ref: "a", kind: null, responseId: null, addedAt: null },
+      { name: "RFI-5369-NYA SSK.pdf", ref: "b", kind: "response", responseId: "resp-1", addedAt: "2026-11-20T18:00:00Z" },
+      { name: "Other.pdf", ref: "c", kind: "response", responseId: "resp-2", addedAt: null },
+    ],
+  };
+
+  it("lists the files attached to one response", () => {
+    expect(responseFiles(detail, "resp-1").map((f) => f.name)).toEqual(["RFI-5369-NYA SSK.pdf"]);
+    expect(responseFiles(detail, "nope")).toEqual([]);
+    expect(responseFiles(detail, undefined)).toEqual([]);
+    expect(responseFiles(null, "resp-1")).toEqual([]);
+  });
+
+  it("marks a response file in the attachment list", () => {
+    expect(fileMeta(detail.attachments[1])).toMatch(/^From a response · .+/);
+    expect(fileMeta(detail.attachments[2])).toBe("From a response");
+    expect(fileMeta(detail.attachments[0])).toBe("");
+    expect(fileMeta(detail.attachments[1], { origin: false })).toBe("");
   });
 });
