@@ -1,7 +1,9 @@
 // The project's field catalog (GET /api/projects/{id}/fields): which RFI fields exist, their
 // display names, formatting types and dropdown options. Pickers, table columns and exports read
-// it through these helpers so a raw attribute or option id never reaches the UI: unnamed or
-// hidden fields are skipped, and without a catalog UUID-keyed saved columns are skipped too.
+// it through these helpers so a raw attribute or option id never reaches the UI. Only an admin's
+// hide hides a field: an unnamed one is shown under the server's neutral label ("Unnamed field
+// 2") and marked `unnamed` (user rule: hidden info is read as missing info). Without a catalog,
+// UUID-keyed saved columns are skipped (no label to show for them).
 
 import { projectKey } from "./viewCache.js";
 
@@ -27,8 +29,45 @@ export function inferType(key) {
 }
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
-const isNamed = (x) => typeof x?.name === "string" && x.name.trim() !== "";
-const isVisible = (x) => isNamed(x) && !x.hidden;
+const isVisible = (x) => !x.hidden;
+
+export const UNNAMED_FIELD = "Unnamed field";
+export const UNNAMED_OPTION = "Unnamed option";
+/** Tooltip / note for a field shown under its neutral label. */
+export const NAME_MISSING = "Name missing";
+export const NAME_MISSING_HINT =
+  "This ACC field has no name yet — an admin can name it in Project setup → Fields.";
+
+const shown = (s) => (typeof s === "string" && s.trim() !== "" && !isOpaqueId(s.trim()) ? s.trim() : null);
+
+/** True when a catalog field or option has no name of its own (shown under a neutral label). */
+export const isUnnamed = (x) => x?.unnamed === true || shown(x?.name) === null;
+
+/** What a reader sees for a field: its name, else the server's neutral label, never an id. */
+export function fieldLabel(f) {
+  return shown(f?.name) ?? shown(f?.label) ?? UNNAMED_FIELD;
+}
+
+/** What a reader sees for an option: its name, else the server's neutral label, never an id. */
+export function optionLabel(o) {
+  return shown(o?.name) ?? shown(o?.label) ?? UNNAMED_OPTION;
+}
+
+/** A table / export column header: its label, never an id ("Unnamed field" if none is usable). */
+export function columnHeader(col) {
+  return shown(col?.label) ?? (isOpaqueId(col?.key) || !shown(col?.key) ? UNNAMED_FIELD : col.key);
+}
+
+/**
+ * The admin warning for the main page ("2 ACC fields have no name yet — set them in Project
+ * setup."), from the catalog's `unnamedFields` count (unnamed, not hidden, seen with values);
+ * "" when there are none.
+ */
+export function unnamedFieldsWarning(catalog) {
+  const n = catalog?.unnamedFields;
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 1) return "";
+  return `${n === 1 ? "1 ACC field has" : `${n} ACC fields have`} no name yet — set ${n === 1 ? "it" : "them"} in Project setup.`;
+}
 
 /** GET /fields JSON -> {projectId, version, fields}, or null when the shape is wrong. */
 export function normalizeCatalog(raw) {
@@ -37,10 +76,12 @@ export function normalizeCatalog(raw) {
   if (typeof projectId !== "string" || !projectId) return null;
   if (typeof version !== "number" || !Number.isFinite(version)) return null;
   if (!Array.isArray(fields)) return null;
+  const unnamed = raw.unnamedFields;
   return {
     projectId,
     version,
     fields: fields.filter((f) => isObject(f) && typeof f.key === "string" && f.key),
+    ...(typeof unnamed === "number" && Number.isFinite(unnamed) ? { unnamedFields: unnamed } : {}),
   };
 }
 
@@ -70,17 +111,18 @@ export function saveCachedFieldCatalog(projectId, catalog) {
 
 /**
  * Fields a user can pick as columns, in catalog order, in the shape ConfigTab renders:
- * [{key, label, type, category, options?: [{key, label}]}]. Visible fields only (named and not
- * hidden); options only when named and not hidden.
+ * [{key, label, type, category, unnamed?, options?: [{key, label}]}]. Every field and option
+ * an admin has not hidden; unnamed ones under their neutral label, marked `unnamed: true`.
  */
 export function pickerFields(catalog) {
   if (!catalog) return [];
   return catalog.fields.filter(isVisible).map((f) => {
-    const out = { key: f.key, label: f.name, type: f.type || inferType(f.key), category: f.category };
+    const out = { key: f.key, label: fieldLabel(f), type: f.type || inferType(f.key), category: f.category };
+    if (isUnnamed(f)) out.unnamed = true;
     if (Array.isArray(f.options) && f.options.length) {
       out.options = f.options
         .filter((o) => isObject(o) && isVisible(o))
-        .map((o) => ({ key: o.id, label: o.name }));
+        .map((o) => ({ key: o.id, label: optionLabel(o) }));
     }
     return out;
   });
@@ -88,10 +130,11 @@ export function pickerFields(catalog) {
 
 /**
  * Saved column config -> the columns to show (table and export alike). Keeps saved order and
- * enabled flags; never mutates the input. A saved field the catalog does not list as visible is
- * left out of the result only, so un-hiding or naming it restores the column.
- * Header: a custom field always shows its catalog name (renames propagate); a built-in keeps the
- * label the user saved. Without a catalog, UUID-keyed (custom) fields are skipped.
+ * enabled flags; never mutates the input. A saved field the catalog hides (or no longer lists)
+ * is left out of the result only, so un-hiding it restores the column.
+ * Header: a custom field always shows its catalog label (renames propagate; unnamed ones read
+ * "Unnamed field N" and carry `unnamed: true`); a built-in keeps the label the user saved.
+ * Without a catalog, UUID-keyed (custom) fields are skipped.
  */
 export function resolveColumns(savedFields, catalog) {
   const saved = Array.isArray(savedFields) ? savedFields : [];
@@ -106,8 +149,12 @@ export function resolveColumns(savedFields, catalog) {
     if (!isObject(f)) continue;
     const field = byKey.get(f.key);
     if (!field || !isVisible(field)) continue;
-    const label = field.origin === "custom" ? field.name : f.label || field.name;
-    out.push({ ...f, label, type: field.type || f.type || inferType(f.key) });
+    const custom = field.origin === "custom";
+    const label = custom ? fieldLabel(field) : shown(f.label) ?? fieldLabel(field);
+    const col = { ...f, label, type: field.type || f.type || inferType(f.key) };
+    if (custom && isUnnamed(field)) col.unnamed = true;
+    else delete col.unnamed;
+    out.push(col);
   }
   return out;
 }

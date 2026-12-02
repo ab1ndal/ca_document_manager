@@ -13,6 +13,13 @@ import {
   sourcePickerFields,
   loadFieldSource,
   readCachedFieldSource,
+  fieldLabel,
+  optionLabel,
+  isUnnamed,
+  columnHeader,
+  unnamedFieldsWarning,
+  UNNAMED_FIELD,
+  NAME_MISSING_HINT,
 } from "../fieldCatalog.js";
 
 const INC = "ba7a05f1-1111-4222-8333-944455556666";
@@ -49,7 +56,7 @@ function rawCatalog(version = 42, overrides = {}) {
         type: "string", valueKind: "options", category: "customAttributes", hidden: false,
         options: [
           { id: OPT1, name: "INC 1", nameSource: "manual", hidden: false },
-          { id: OPT2, name: null, hidden: false },
+          { id: OPT2, name: null, label: "Unnamed option 1", unnamed: true, hidden: false },
           { id: OPT3, name: "INC 9", nameSource: "import", hidden: true },
         ],
       },
@@ -58,7 +65,7 @@ function rawCatalog(version = 42, overrides = {}) {
         type: "string", valueKind: "text", category: "customAttributes", hidden: true, options: [],
       },
       {
-        key: SECRET, origin: "custom", name: null, nameSource: null,
+        key: SECRET, origin: "custom", name: null, label: "Unnamed field 1", unnamed: true, nameSource: null,
         type: "string", valueKind: "unknown", category: "customAttributes", hidden: false, options: [],
       },
     ],
@@ -175,12 +182,14 @@ describe("field catalog cache", () => {
 });
 
 describe("pickerFields", () => {
-  it("offers visible fields only, with named, unhidden options", () => {
+  it("offers every unhidden field and option; unnamed ones under their neutral label", () => {
     const out = pickerFields(normalizeCatalog(rawCatalog()));
-    expect(out.map((f) => f.key)).toEqual(["status", "dueDate", INC]);
+    expect(out.map((f) => f.key)).toEqual(["status", "dueDate", INC, SECRET]);
     const inc = out.find((f) => f.key === INC);
     expect(inc).toMatchObject({ label: "Increment", type: "string", category: "customAttributes" });
-    expect(inc.options).toEqual([{ key: OPT1, label: "INC 1" }]);
+    expect(inc.unnamed).toBeUndefined();
+    expect(inc.options).toEqual([{ key: OPT1, label: "INC 1" }, { key: OPT2, label: "Unnamed option 1" }]);
+    expect(out.find((f) => f.key === SECRET)).toMatchObject({ label: "Unnamed field 1", unnamed: true });
     expect(out[0].options).toEqual([{ key: "open", label: "Open" }]);
     expect(out[1]).toEqual({ key: "dueDate", label: "Due Date", type: "date", category: "dates" });
   });
@@ -209,10 +218,13 @@ describe("resolveColumns", () => {
     const input = saved();
     const copy = JSON.parse(JSON.stringify(input));
     const out = resolveColumns(input, normalizeCatalog(rawCatalog()));
-    expect(out.map((f) => f.key)).toEqual(["dueDate", INC, "status"]);
+    expect(out.map((f) => f.key)).toEqual(["dueDate", INC, SECRET, "status"]);
     expect(out[0]).toEqual({ key: "dueDate", label: "Due (per ACC)", type: "date", order: 1, enabled: true });
     expect(out[1]).toMatchObject({ label: "Increment", order: 2, enabled: false, type: "string" });
-    expect(out[2]).toMatchObject({ label: "Status", type: "string" });
+    expect(out[1].unnamed).toBeUndefined();
+    // an unnamed field keeps its column, under the catalog's neutral label, marked unnamed
+    expect(out[2]).toMatchObject({ label: "Unnamed field 1", unnamed: true, order: 4 });
+    expect(out[3]).toMatchObject({ label: "Status", type: "string" });
     expect(input).toEqual(copy); // the saved config is not mutated
   });
 
@@ -393,5 +405,51 @@ describe("field sources", () => {
       expect(readCachedFieldSource("p1").catalog.version).toBe(2);
       expect(storage._m.has("cadm:p1:fieldTypes")).toBe(false);
     });
+  });
+});
+
+describe("unnamed fields", () => {
+  it("labels: name, else the server's neutral label, else a generic one; never an id", () => {
+    expect(fieldLabel({ name: "Zone" })).toBe("Zone");
+    expect(fieldLabel({ name: null, label: "Unnamed field 3" })).toBe("Unnamed field 3");
+    expect(fieldLabel({ name: SECRET, label: SECRET })).toBe(UNNAMED_FIELD);
+    expect(fieldLabel({})).toBe("Unnamed field");
+    expect(optionLabel({ name: null, label: "Unnamed option 2" })).toBe("Unnamed option 2");
+    expect(optionLabel({ name: OPT1 })).toBe("Unnamed option");
+    expect(isUnnamed({ name: "X" })).toBe(false);
+    expect(isUnnamed({ name: "X", unnamed: true })).toBe(true);
+    expect(isUnnamed({ name: SECRET })).toBe(true);
+  });
+
+  it("an older cached catalog without labels still shows unnamed fields, never their ids", () => {
+    const old = rawCatalog();
+    old.fields = old.fields.map((f) => {
+      const copy = { ...f };
+      delete copy.label;
+      delete copy.unnamed;
+      return copy;
+    });
+    const cols = resolveColumns([{ key: SECRET, label: SECRET, enabled: true }], normalizeCatalog(old));
+    expect(cols).toEqual([expect.objectContaining({ key: SECRET, label: "Unnamed field", unnamed: true })]);
+  });
+
+  it("column headers are never ids", () => {
+    expect(columnHeader({ key: SECRET, label: "Unnamed field 2" })).toBe("Unnamed field 2");
+    expect(columnHeader({ key: SECRET })).toBe("Unnamed field");
+    expect(columnHeader({ key: SECRET, label: SECRET })).toBe("Unnamed field");
+    expect(columnHeader({ key: "title" })).toBe("title");
+  });
+
+  it("admin warning from the catalog's unnamedFields count", () => {
+    expect(unnamedFieldsWarning(normalizeCatalog(rawCatalog(1, { unnamedFields: 8 })))).toBe(
+      "8 ACC fields have no name yet — set them in Project setup."
+    );
+    expect(unnamedFieldsWarning(normalizeCatalog(rawCatalog(1, { unnamedFields: 1 })))).toBe(
+      "1 ACC field has no name yet — set it in Project setup."
+    );
+    expect(unnamedFieldsWarning(normalizeCatalog(rawCatalog(1, { unnamedFields: 0 })))).toBe("");
+    expect(unnamedFieldsWarning(normalizeCatalog(rawCatalog()))).toBe("");
+    expect(unnamedFieldsWarning(null)).toBe("");
+    expect(NAME_MISSING_HINT).toBe("This ACC field has no name yet — an admin can name it in Project setup → Fields.");
   });
 });

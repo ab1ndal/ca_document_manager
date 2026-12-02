@@ -6,6 +6,7 @@ import { Badge, NewStateBadge } from "@/components/Badges";
 import { formatDate, formatDateTime } from "@/lib/dates";
 import { statusLabel, userName } from "@/lib/labels";
 import { formatCell } from "@/lib/cellFormat";
+import { NAME_MISSING, NAME_MISSING_HINT, columnHeader } from "@/lib/fieldCatalog";
 import { activeFlagDefs, isFlagged, rowFlagLabels } from "@/lib/flags";
 import { downloadErrorText, fetchRfiZip, saveBlob } from "@/lib/attachments";
 
@@ -185,6 +186,16 @@ const DEFAULT_COL_DEF = {
   cellStyle: { wordBreak: 'normal', lineHeight: '1.5', paddingTop: '8px', paddingBottom: '8px', textAlign: 'left', whiteSpace: 'pre-wrap' },
 };
 
+/** Header text of an unnamed field's column, with its "Name missing" mark (sort/filter stay AG Grid's). */
+function UnnamedHeader({ displayName }) {
+  return (
+    <span className="inline-flex min-w-0 items-center gap-1.5">
+      <span className="truncate">{displayName}</span>
+      <Badge className="border-amber-200 bg-amber-50 text-amber-800">{NAME_MISSING}</Badge>
+    </span>
+  );
+}
+
 /** Column sizing and rendering by field key/type: narrow fixed columns for short values. */
 function fieldColumn(field, lookups) {
   const key = field.key;
@@ -193,13 +204,18 @@ function fieldColumn(field, lookups) {
 
   const col = {
     field: key,
-    headerName: field.label ?? key,
+    headerName: columnHeader(field),
     flex: 1,
     minWidth: 140,
     valueFormatter: (p) => display(p.value),
     filterValueGetter: (p) => display(p.data?.[key]),
     cellRenderer: TextCell,
   };
+  if (field.unnamed) {
+    // Loud, not silent: the column shows under its neutral label with a "Name missing" mark.
+    col.headerTooltip = NAME_MISSING_HINT;
+    col.headerComponentParams = { innerHeaderComponent: UnnamedHeader };
+  }
 
   if (t === "array[object]") {
     return { ...col, valueFormatter: undefined, filterValueGetter: undefined, cellRenderer: ResponsesCell, flex: 3, minWidth: 380 };

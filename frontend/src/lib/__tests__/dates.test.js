@@ -29,3 +29,14 @@ describe("formatCalendarDate (due dates stored as midnight UTC)", () => {
     expect(formatCalendarDate("not a date")).toBe("not a date");
   });
 });
+
+describe("formatCalendarDate with epoch milliseconds", () => {
+  it("reads 13-digit epoch ms (number or text) as its stored UTC day", async () => {
+    const { formatCalendarDate } = await import("../dates.js");
+    expect(formatCalendarDate(1793318400000)).toBe("10/30/2026");
+    expect(formatCalendarDate("1793318400000")).toBe("10/30/2026");
+    expect(formatCalendarDate("2026-10-30")).toBe("10/30/2026");
+    expect(formatCalendarDate(12345)).toBe("12345");
+    expect(formatCalendarDate(1793318400000.5)).toBe("1793318400000.5");
+  });
+});

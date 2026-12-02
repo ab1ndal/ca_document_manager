@@ -18,6 +18,7 @@ import {
   saveBlob,
 } from "@/lib/attachments";
 import { formatCalendarDate, formatDate, formatDateTime } from "@/lib/dates";
+import { NAME_MISSING } from "@/lib/fieldCatalog";
 import { statusLabel, userName } from "@/lib/labels";
 import {
   attachmentSummary,
@@ -104,7 +105,18 @@ function FieldList({ rows }) {
     <dl className="grid grid-cols-[minmax(7rem,10rem)_1fr] gap-x-4 gap-y-1.5 text-sm">
       {rows.map((r) => (
         <React.Fragment key={r.label}>
-          <dt className="text-slate-500">{r.label}</dt>
+          <dt className="text-slate-500">
+            {r.label}
+            {r.unnamed ? (
+              <>
+                {" "}
+                <Badge className="ml-0.5 border-amber-200 bg-amber-50 align-middle text-amber-800" title={r.hint}>
+                  {NAME_MISSING}
+                </Badge>
+                <span className="sr-only"> — {r.hint}</span>
+              </>
+            ) : null}
+          </dt>
           <dd className="min-w-0 break-words text-slate-800">{r.value}</dd>
         </React.Fragment>
       ))}

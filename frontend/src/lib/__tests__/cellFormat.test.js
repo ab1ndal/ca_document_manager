@@ -51,3 +51,12 @@ describe("makeExportFormatter (Excel)", () => {
     expect(fmt([{ createdBy: "Q7", text: "x" }], "array[object]")).toContain("Unknown user: x");
   });
 });
+
+describe("date custom fields stored as epoch milliseconds", () => {
+  it("table and export show the calendar date, not the number", () => {
+    const field = { key: "aaaaaaaa-0000-4000-8000-000000000004", type: "date" };
+    expect(formatCell(1793318400000, field, {})).toBe("10/30/2026");
+    expect(formatCell("2026-10-30", field, {})).toBe("10/30/2026");
+    expect(makeExportFormatter({})(1793318400000, "date")).toBe("10/30/2026");
+  });
+});
