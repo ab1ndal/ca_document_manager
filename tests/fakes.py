@@ -1077,6 +1077,11 @@ class InMemoryStore:
             r = self._rfis.get((project_id, rfi_id))
             return r.frozen() if r else None
 
+    def get_rfis(self, project_id, ids) -> dict[str, StoredRfi]:
+        with self._lock:
+            return {str(i): r.frozen() for i in set(ids)
+                    if (r := self._rfis.get((project_id, str(i)))) is not None}
+
     def all_ids(self, project_id) -> set[str]:
         with self._lock:
             return {rid for rid, _ in self._live(project_id)}

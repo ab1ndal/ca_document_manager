@@ -1899,6 +1899,16 @@ class PostgresStore:
                 (project_id, rfi_id)).fetchone()
         return _rfi(row) if row else None
 
+    def get_rfis(self, project_id, ids) -> dict[str, StoredRfi]:
+        ids = sorted({str(i) for i in ids})
+        if not ids:
+            return {}
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT id, {_RFI_COLS} FROM rfis WHERE project_id = %s AND id = ANY(%s)",
+                (project_id, ids)).fetchall()
+        return {r[0]: _rfi(r[1:]) for r in rows}
+
     def all_ids(self, project_id) -> set[str]:
         with self._tx() as conn:
             rows = conn.execute(

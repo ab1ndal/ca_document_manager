@@ -744,6 +744,17 @@ def test_detail_states(store, rfi_factory):
     assert store.detail_states("other-project") == {}
 
 
+def test_get_rfis_bulk(store, rfi_factory):
+    a, b, gone = rfi_factory(status="open"), rfi_factory(status="closed"), rfi_factory()
+    store.upsert_search_rows(P, [a, b, gone])
+    store.upsert_detail_rows(P, [a])
+    store.mark_deleted(P, {gone["id"]})
+    got = store.get_rfis(P, [a["id"], b["id"], gone["id"], "missing"])
+    assert got == {r["id"]: store.get_rfi(P, r["id"]) for r in (a, b, gone)}
+    assert got[gone["id"]].deleted_at is not None and got[a["id"]].has_detail
+    assert store.get_rfis(P, []) == {} and store.get_rfis("other-project", [a["id"]]) == {}
+
+
 def test_mark_deleted_and_undelete(store, clock, rfi_factory):
     store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
     t0 = clock()
