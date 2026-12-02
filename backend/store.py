@@ -403,10 +403,13 @@ def plan_discovered(fields: dict[str, dict], options: dict[tuple[str, str], dict
 
 
 def plan_names(fields: dict[str, dict], options: dict[tuple[str, str], dict], source: str,
-               field_names: dict, option_names: dict, by: str, now: datetime
+               field_names: dict, option_names: dict, by: str, now: datetime,
+               clear: dict | None = None
                ) -> tuple[list[dict], list[dict], dict[str, int]]:
     """Rows to upsert for `set_catalog_names` and the changed counts. Unknown source ->
-    ValueError; built-in/reserved keys, blank ids and invalid names are skipped."""
+    ValueError; built-in/reserved keys, blank ids and invalid names are skipped. `clear`
+    (`{"fields": {key: expected name}, "options": {key: {option id: expected name}}}`)
+    empties `name_<source>` of rows that still hold the expected name (`_plan_clear`)."""
     from backend.acc.fields import custom_key_allowed
 
     if source not in CATALOG_NAME_COLUMNS:
@@ -444,7 +447,38 @@ def plan_names(fields: dict[str, dict], options: dict[tuple[str, str], dict], so
                 new[col], new["updated_at"], new["updated_by"] = name, now, by
                 new_options[(key, oid)] = new
                 counts["options"] += 1
+    _plan_clear(fields, options, col, clear or {}, by, now, new_fields, new_options, counts)
     return list(new_fields.values()), list(new_options.values()), counts
+
+
+def _plan_clear(fields, options, col, clear: dict, by, now, new_fields, new_options,
+                counts) -> None:
+    """Compare-and-clear: `col` of an existing custom row set to None only while it still
+    holds the expected name (a name written since is kept). Rows named in this same call are
+    left alone."""
+    def cleared(row, expected):
+        if row is None or not isinstance(expected, str) or row[col] != expected:
+            return None
+        new = dict(row)
+        new[col], new["updated_at"], new["updated_by"] = None, now, by
+        return new
+
+    for key, expected in (clear.get("fields") or {}).items():
+        row = fields.get(key)
+        if key in new_fields or (row is not None and row["origin"] != "custom"):
+            continue
+        if (new := cleared(row, expected)) is not None:
+            new_fields[key] = new
+            counts["fields"] += 1
+    for key, labels in (clear.get("options") or {}).items():
+        if not isinstance(labels, dict):
+            continue
+        for oid, expected in labels.items():
+            if (key, oid) in new_options:
+                continue
+            if (new := cleared(options.get((key, oid)), expected)) is not None:
+                new_options[(key, oid)] = new
+                counts["options"] += 1
 
 
 def _visible_name(name: str | None, hidden: bool) -> str | None:
@@ -1185,10 +1219,11 @@ class Store(Protocol):
 
     def set_catalog_names(self, project_id: str, kind: str, source: str,
                           fields: dict[str, str], options: dict[str, dict[str, str]],
-                          by: str) -> dict[str, int]:
+                          by: str, *, clear: dict | None = None) -> dict[str, int]:
         """Write only `name_<source>` (`"seed"` writes `name_manual`), creating missing custom
-        field/option rows (unseen, `value_kind` unknown); see `plan_names`. Returns
-        `{"fields": n, "options": n}` changed."""
+        field/option rows (unseen, `value_kind` unknown); `clear` empties that column of rows
+        still holding an expected name (compare-and-clear); see `plan_names`. Returns
+        `{"fields": n, "options": n}` changed (written or cleared)."""
         ...
 
     def update_catalog_field(self, project_id: str, kind: str, key: str, *, name=UNSET,
