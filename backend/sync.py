@@ -7,6 +7,12 @@
   detail-fetching candidates that dropped out (404 = deleted). Then fetch details for open
   window rows whose stored detail is missing or older than the search row's `updatedAt`, plus
   open rows still missing a detail. The watermark advances only when the window verified.
+  ACC changes some fields (assignedTo, responses, draftResponses) without moving `updatedAt`,
+  so every incremental also re-reads every open RFI (one search pass, concurrent; skipped when
+  the reconcile search already lists every open RFI): rows whose stored content changed are
+  upserted (in scope / candidate re-evaluated), get a detail call and an activity re-read
+  (counts `open_refreshed` / `open_changed`). Background runs also re-read the details of a
+  rotating slice of `OPEN_DETAIL_SLICE` open RFIs (detail-only fields such as draftResponses).
 - **full**: page every RFI (`createdAt ASC`) with count verification, confirm missing ids by
   detail call (404 = deleted; quarantined when too many are missing), fetch details for every
   open row, and set both watermarks.
@@ -63,6 +69,10 @@ WINDOW_OVERLAP = timedelta(minutes=15)
 OPEN_END = "9999-12-31T23:59:59Z"
 DETAIL_WORKERS = 8
 DETAIL_CHUNK = 40  # detail fetches between two fencing checks / heartbeats
+# Background incremental runs re-read this many open RFI details (rotating, cursor in config
+# OPEN_DETAIL_CURSOR): detail-only fields change without moving updatedAt.
+OPEN_DETAIL_SLICE = 40
+OPEN_DETAIL_CURSOR = "open_detail_cursor"
 QUARANTINE_MIN = 20
 QUARANTINE_FRACTION = 0.02
 MAX_ERROR_LEN = 500
@@ -131,6 +141,13 @@ def _is_open(row: dict) -> bool:
     return row.get("status") in OPEN_STATUSES
 
 
+def _covers_open(flt: dict) -> bool:
+    """A search filter that lists every open RFI (no filter but a status list holding all the
+    open statuses)."""
+    return (set(flt) <= {"status"}
+            and set(flt.get("status") or OPEN_STATUSES) >= set(OPEN_STATUSES))
+
+
 def _ids_text(ids) -> str:
     ids = sorted(ids)
     more = f" (+{len(ids) - MAX_IDS_IN_WARNING} more)" if len(ids) > MAX_IDS_IN_WARNING else ""
@@ -150,7 +167,8 @@ class _Run:
 
     def __init__(self, acc: AccLike, store: Store, project_id: str, kind: str, lock: SyncLock,
                  max_attempts: int, executor: ThreadPoolExecutor,
-                 now: Callable[[], datetime] = _utcnow, rederive_limit: int = REDERIVE_LIMIT):
+                 now: Callable[[], datetime] = _utcnow, rederive_limit: int = REDERIVE_LIMIT,
+                 open_detail_slice: bool = True):
         self.acc = acc
         self.store = store
         self.pid = project_id
@@ -169,6 +187,13 @@ class _Run:
         self.pre: dict[str, tuple[bool, datetime | None]] = {}
         self.pre_complete = False  # pre holds every live row (no per-row lookups)
         self.rows_seen: dict[str, dict] = {}  # search rows of this run (lookups step input)
+        # open rows whose stored content a non-window search changed (same updatedAt):
+        # detail + activity re-read. `_checked`: ids already compared by this run.
+        self.silent_changes: dict[str, dict] = {}
+        self._checked: set[str] = set()
+        self.open_detail_slice = open_detail_slice  # off for the on-open refresh
+        self.force_activity: dict[str, dict] = {}  # its activity log is re-read (lookups)
+        self.open_seen: set[str] = set()  # open RFIs listed by this run's open refresh
         self.discovery = Discovery()  # custom fields/options seen by this run (recorded once)
         # custom field/option names read from activity logs (recorded once, after the fields)
         self.history_fields: history_names.FieldNames = {}
@@ -329,13 +354,45 @@ class _Run:
             has_detail, updated = self.pre.get(row["id"], (False, None))
         return bool(has_detail) and updated is not None and updated == parse_ts(row.get("updatedAt"))
 
+    def note_changes(self, rows: list[dict]) -> None:
+        """Before a non-window search page is upserted: remember the pre-run detail state of
+        its open rows (as `snapshot_pre`) and which ones the upsert will change although ACC
+        kept `updatedAt` (assignedTo, responses...). Each id is compared once per run; the
+        stored rows of a page are read at once."""
+        todo = []
+        with self._mu:
+            for r in rows:
+                if _is_open(r) and r["id"] not in self._checked:
+                    self._checked.add(r["id"])
+                    todo.append(r)
+        if not todo:
+            return
+        stored_rows = self.store.get_rfis(self.pid, [r["id"] for r in todo])
+        for r in todo:
+            rid = r["id"]
+            stored = stored_rows.get(rid)
+            if stored is None:
+                continue  # new to us: the search upsert stores it, the detail step fetches it
+            with self._mu:
+                self.pre.setdefault(rid, (stored.has_detail and stored.deleted_at is None,
+                                          stored.acc_updated_at))
+            # a stored value ACC now reports differently (keys the stored row lacks are only
+            # written: a search-only key must not cost a detail call on every run)
+            old = stored.data
+            if stored.deleted_at is not None or any(
+                    k in old and old[k] != v for k, v in strip_per_user(r).items()):
+                with self._mu:
+                    self.silent_changes[rid] = r
+
     # ------------------------------------------------------------ search
 
-    def page_all(self, flt: dict, sort_field: str, snapshot: bool = False
+    def page_all(self, flt: dict, sort_field: str, snapshot: bool = False,
+                 on_page: Callable[[list[dict]], None] | None = None
                  ) -> tuple[dict[str, dict], bool]:
         """One paging pass; each page is upserted as it arrives. Returns (rows by id, verified),
         where verified means every page reported the same total and it equals the unique count.
-        `snapshot` records the pre-upsert detail state of open rows (see `snapshot_pre`)."""
+        `snapshot` records the pre-upsert detail state of open rows (see `snapshot_pre`);
+        `on_page` sees each page before it is upserted."""
         rows: dict[str, dict] = {}
         totals: set = set()
         offset = 0
@@ -354,6 +411,8 @@ class _Run:
             if results:
                 if snapshot:
                     self.snapshot_pre(results)
+                if on_page is not None:
+                    on_page(results)
                 self.add("upserted", self.store.upsert_search_rows(
                     self.pid, [strip_per_user(r) for r in results], scope=self.scope_fn))
             self.discovery.add_all(results)
@@ -494,17 +553,21 @@ class _Run:
         self.timed("window", t)
         return window, verified
 
-    def _reconcile(self, user_id: str | None) -> set[str]:
-        t = time.monotonic()
+    def _reconcile_filter(self, user_id: str | None) -> dict:
         if self.scoped:
             # the scope's search hint: a superset of the scope (`{}` = every RFI); the rows
             # are upserted with the scope, so `in_scope` decides. An empty value list (leaves
             # that contradict) is no filter for that key: ACC could list nothing for it.
-            flt = {k: list(v) for k, v in self.scope_hint.items() if v}
-        else:
-            flt = {"status": list(OPEN_STATUSES), "assignedTo": [user_id]}
-        current, _ = self.page_all(flt, "createdAt", snapshot=True)
+            return {k: list(v) for k, v in self.scope_hint.items() if v}
+        return {"status": list(OPEN_STATUSES), "assignedTo": [user_id]}
+
+    def _reconcile(self, user_id: str | None) -> set[str]:
+        t = time.monotonic()
+        flt = self._reconcile_filter(user_id)
+        current, _ = self.page_all(flt, "createdAt", snapshot=True, on_page=self.note_changes)
         self.add("candidates", len(current))
+        if _covers_open(flt):  # this pass listed every open RFI: it is the open refresh too
+            self.note_open(current)
         # stored candidates ACC no longer lists: closed, reassigned or deleted without
         # (or ahead of) an updatedAt the window could see. A detail call decides.
         stored = (self.store.scope_ids(self.pid) if self.scoped
@@ -514,6 +577,37 @@ class _Run:
         self.fetch_details(reconciled)
         self.timed("reconcile", t)
         return reconciled
+
+    def _open_refresh(self) -> None:
+        """Re-read every open RFI (search rows): ACC changes some fields without moving
+        `updatedAt`. Changed rows are upserted and noted (`note_changes`)."""
+        t = time.monotonic()
+        rows, _ = self.page_all({"status": list(OPEN_STATUSES)}, "createdAt",
+                                on_page=self.note_changes)
+        self.note_open(rows)
+        self.timed("open_refresh", t)
+
+    def note_open(self, rows: dict[str, dict]) -> None:
+        """The open RFIs an open-covering pass listed (the rotating detail slice's ids)."""
+        ids = {rid for rid, r in rows.items() if _is_open(r)}
+        with self._mu:
+            self.open_seen |= ids
+        self.add("open_refreshed", len(ids))
+
+    def _open_detail_slice(self, skip: set[str]) -> set[str]:
+        """The next OPEN_DETAIL_SLICE stored open RFIs after the config cursor (wrapping),
+        not in `skip` (fetched anyway); the cursor moves to the last one."""
+        if not self.open_detail_slice or OPEN_DETAIL_SLICE <= 0:
+            return set()
+        ids = sorted(self.open_seen - skip)
+        if not ids:
+            return set()
+        cursor = self.store.get_config(self.pid, OPEN_DETAIL_CURSOR)
+        cursor = cursor if isinstance(cursor, str) else ""
+        ordered = [i for i in ids if i > cursor] + [i for i in ids if i <= cursor]
+        pick = ordered[:OPEN_DETAIL_SLICE]
+        self.store.set_config(self.pid, OPEN_DETAIL_CURSOR, pick[-1])
+        return set(pick)
 
     def incremental(self, watermark: datetime) -> bool:
         ident = self.store.get_acc_identity(self.pid) or {}
@@ -532,15 +626,26 @@ class _Run:
                     rid = rfi.data.get("id")
                     if rid:
                         self.pre[rid] = (rfi.has_detail, rfi.acc_updated_at)
-            # the window and the candidate search run concurrently (guard() before every page)
-            with ThreadPoolExecutor(2, thread_name_prefix="acc-search") as pool:
+            # the window, candidate and open searches run concurrently (guard() before every
+            # page); the open pass is skipped when the reconcile search lists every open RFI
+            open_pass = not _covers_open(self._reconcile_filter(user_id))
+            with ThreadPoolExecutor(3, thread_name_prefix="acc-search") as pool:
                 win_f = pool.submit(self._window, watermark)
                 rec_f = pool.submit(self._reconcile, user_id)
+                open_f = pool.submit(self._open_refresh) if open_pass else None
                 window, verified = win_f.result()
                 reconciled = rec_f.result()
+                if open_f is not None:
+                    open_f.result()
         else:
             self.warn("no ACC identity; candidate reconciliation skipped")
-            window, verified = self._window(watermark)
+            with ThreadPoolExecutor(2, thread_name_prefix="acc-search") as pool:
+                win_f = pool.submit(self._window, watermark)
+                open_f = pool.submit(self._open_refresh)
+                window, verified = win_f.result()
+                open_f.result()
+        changed = {rid: r for rid, r in self.silent_changes.items() if rid not in window}
+        self.counts["open_changed"] = len(changed)
 
         self.custom_attributes({"updatedAt": closed_range(watermark - WINDOW_OVERLAP)},
                                "updatedAt", window)
@@ -552,9 +657,14 @@ class _Run:
         wanted |= set(self.store.open_without_detail(self.pid))
         if self.scoped:
             wanted |= set(self.store.scope_without_detail(self.pid))
-        self.fetch_details(wanted - reconciled)
+        wanted |= set(changed)  # changed without a new updatedAt: the detail may differ too
+        wanted -= reconciled
+        rotating = self._open_detail_slice(wanted | reconciled)
+        self.counts["open_details"] = len(rotating)
+        self.fetch_details(wanted | rotating)
         self.timed("details", t)
         self.rows_seen = window
+        self.force_activity = changed  # e.g. an assignment: "received by NYA" re-read
         return verified
 
     def full(self) -> bool:
@@ -656,7 +766,8 @@ class _Run:
         self.timed("lookups", t)
         t = time.monotonic()
         try:
-            self.crawl_activities(list(self.rows_seen.values()))
+            self.crawl_activities(list({**self.force_activity, **self.rows_seen}.values()),
+                                  force=set(self.force_activity))
         except Fenced:
             raise
         except Exception as e:  # noqa: BLE001 - best-effort
@@ -822,7 +933,7 @@ class _Run:
         self.history_fields = history_names.merge_latest(self.history_fields, fields)
         self.history_options = history_names.merge_latest(self.history_options, options)
 
-    def crawl_activities(self, rows: list[dict]) -> None:
+    def crawl_activities(self, rows: list[dict], force=()) -> None:
         """Read the activity logs and comments of `rows` whose `updatedAt` (comments: also
         `commentsCount`) changed since the last read, or that were never stored in full (a
         gradual backfill): NYA candidates first, then newest first, within the per-run cap and
@@ -831,7 +942,8 @@ class _Run:
         connected ACC user is stored as the RFI's "received by NYA" time; custom field/option
         names are harvested (`record_history_names`; the stored, trimmed entries keep them too,
         which `catalog_cli names-from-history` reads). A failed part is
-        retried next run and costs only a warning."""
+        retried next run and costs only a warning. Ids in `force` (changed without a new
+        `updatedAt`) re-read their activity log whatever the stored signature."""
         user_id = (self.store.get_acc_identity(self.pid) or {}).get("user_id")
         wanted: dict[str, tuple[dict, str | None, str | None]] = {}
         for r in rows:
@@ -844,7 +956,7 @@ class _Run:
         due = []
         for rid, (r, act_sig, com_sig) in wanted.items():
             have_act, have_com = stored.get(rid, (None, None))
-            job = (r, act_sig if act_sig and act_sig != have_act else None,
+            job = (r, act_sig if act_sig and (act_sig != have_act or rid in force) else None,
                    com_sig if com_sig and com_sig != have_com else None)
             if job[1] or job[2]:
                 due.append(job)
@@ -969,7 +1081,8 @@ def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: Sy
     executor = ThreadPoolExecutor(DETAIL_WORKERS, thread_name_prefix="acc-detail")
     # the on-open refresh (no lookups) re-derives fewer received dates: it is awaited by a page
     run = _Run(acc, store, project_id, kind, lock, max_attempts, executor, now,
-               REDERIVE_LIMIT if lookups else ON_OPEN_REDERIVE_LIMIT)
+               REDERIVE_LIMIT if lookups else ON_OPEN_REDERIVE_LIMIT,
+               open_detail_slice=lookups)
     error: str | None = None
     verified = False
     try:
