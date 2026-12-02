@@ -47,8 +47,8 @@ from backend.conditions.history import (check_received_definition, compile_recei
                                         received_at)
 from backend.conditions.model import (ALL_IN_SCOPE, CONDITION_VERSION, CONNECTION_PERSON,
                                       DUE_DATE_KEY, MAX_TAG_SETS, OPERATORS, PSEUDO_FIELDS,
-                                      CompileError, ConditionContext, describe, kind_of,
-                                      validate)
+                                      TOO_DEEP, CompileError, ConditionContext, describe,
+                                      kind_of, too_deep, validate)
 from backend.conditions.tags import TagSet, find
 from backend.conditions_legacy import legacy_columns
 from backend.errors import DuplicateName, Forbidden, NotFound, StaleSettings, StaleView
@@ -212,6 +212,8 @@ def _view_changes(body: dict, *, skip_null: tuple[str, ...] = ()) -> dict | JSON
             continue
         if not check(body[api_key]):
             return _bad(message)
+        if too_deep(body[api_key]):
+            return _invalid([TOO_DEEP])
         out[store_key] = copy.deepcopy(body[api_key])
     return out
 
@@ -739,6 +741,9 @@ def add_condition_routes(app: FastAPI) -> None:
         need = TRY_ACCESS.get(target)
         if need is not None and not allowed(ctx.access, need):
             raise Forbidden()
+        if too_deep(body):
+            return _json({**_failed([TOO_DEEP]),
+                          "durationMs": round((time.perf_counter() - t0) * 1000.0, 1)})
         store = store_of(request)
         view = None
         if body.get("viewId") is not None:
@@ -831,6 +836,8 @@ def _add_settings_routes(app: FastAPI, name: str) -> None:
         store = request.app.state.store
         if _mode(store, ctx.pid) != "conditions":
             return _err("conditions_not_enabled", 409)
+        if too_deep(body["value"]):
+            return _invalid([TOO_DEEP])
         cctx = ctx.runtime.views.condition_context()
         value, error = _check_settings(name, copy.deepcopy(body["value"]), store, ctx.pid, cctx)
         if error is not None:

@@ -11,9 +11,10 @@ import pytest
 
 from backend.catalog import build_catalog
 from backend.conditions import CompileError, ConditionContext, describe, validate
+from backend.conditions.engine import compile as compile_condition
 from backend.conditions.model import (MAX_DEPTH, MAX_LEAVES, MAX_TAG_SETS, MAX_VALUES,
                                       OPERATORS, Group, Leaf, kind_of, leaves, parse,
-                                      referenced_fields, referenced_tag_sets)
+                                      referenced_fields, referenced_tag_sets, too_deep)
 
 INC_ATTR = "a0000000-0000-0000-0000-000000000001"
 TEXT_ATTR = "a0000000-0000-0000-0000-000000000002"
@@ -127,6 +128,18 @@ def test_bad_shapes_are_compile_errors(bad):
 def test_limits_depth_leaves_values():
     assert validate(nested(MAX_DEPTH), CTX) == []
     assert validate(nested(MAX_DEPTH + 1), CTX) == ["Groups can be nested at most 4 deep"]
+
+    # far past the limit: a clean error, never a RecursionError (parse stops at the limit)
+    for depth in (400, 5000):
+        deep = nested(depth)
+        assert parse(deep) == CompileError(("Groups can be nested at most 4 deep",))
+        assert validate(deep, CTX) == ["Groups can be nested at most 4 deep"]
+        assert describe(deep, CTX) == "Groups can be nested at most 4 deep"
+        assert compile_condition(deep, CTX) == CompileError(
+            ("Groups can be nested at most 4 deep",))
+
+    assert not too_deep(nested(MAX_DEPTH)) and not too_deep({"a": [1, {"b": []}]}, 4)
+    assert too_deep({"a": [1, {"b": []}]}, 3) and too_deep(nested(5000))
 
     one = {"field": "status", "op": "in", "values": ["open"]}
     assert validate(cond({"all": [one] * MAX_LEAVES}), CTX) == []
