@@ -55,7 +55,7 @@ from fastapi.responses import (
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
-from backend import attachments, db
+from backend import attachments, db, highlights
 from backend.access import ACTIONS, Access, allowed, permissions, resolve_access
 from backend.acc.client import authorize_url, safe_filename
 from backend.auth import TokenValidator, User, current_user
@@ -1315,6 +1315,7 @@ def _add_routes(app: FastAPI) -> None:
     from backend.projects import is_syncable  # backend.projects imports this module
     from backend.app_conditions import (  # imports this module
         VIEW_DECISION_ERRORS, add_condition_routes, stored_view)
+    from backend.app_highlights import add_highlight_routes  # imports this module
 
     # ------------------------------------------------------------ identity / projects
 
@@ -1618,6 +1619,7 @@ def _add_routes(app: FastAPI) -> None:
         return {"ok": True}
 
     add_condition_routes(app)  # saved views, Try it, schema, settings (/views/order first)
+    add_highlight_routes(app)  # /highlight-rules (/highlight-rules/order first)
 
     # ------------------------------------------------------------ sync / health
 
@@ -1656,11 +1658,15 @@ def _add_routes(app: FastAPI) -> None:
     @app.get("/api/admin/health")
     def admin_health(request: Request, user: User = Depends(require_admin)):
         store = request.app.state.store
+        shadow = highlights.SHADOW.counts()  # per process (reset on restart)
         projects = [{"id": p["id"], "name": p["name"], "status": p["status"],
                      "syncable": syncable, "connected": bool((ident or {}).get("connected")),
                      "sync": store.sync_health(p["id"]),
                      "conditionsMode": p.get("conditions_mode") or "legacy",
-                     "conditionsShadow": store.get_shadow(p["id"])}
+                     "conditionsShadow": store.get_shadow(p["id"]),
+                     "highlightSource": p.get("highlight_source") or highlights.DEFAULT_SOURCE,
+                     "highlightShadowChecked": shadow.get(p["id"], {}).get("checked", 0),
+                     "highlightShadowMismatches": shadow.get(p["id"], {}).get("mismatches", 0)}
                     for p, ident, syncable in _syncable_health(store)]
         return {"version": APP_VERSION, "db": True, "projects": projects}
 

@@ -239,6 +239,11 @@ PROTECTED = [
     ("PUT", f"{BASE}/settings/received", {"version": 0, "value": None}),
     ("GET", f"{BASE}/settings/tags", None),
     ("PUT", f"{BASE}/settings/tags", {"version": 0, "value": []}),
+    ("GET", f"{BASE}/highlight-rules", None),
+    ("POST", f"{BASE}/highlight-rules", {"kind": "rfi", "name": "X", "color": "red"}),
+    ("PUT", f"{BASE}/highlight-rules/order", {"kind": "rfi", "ids": []}),
+    ("PUT", f"{BASE}/highlight-rules/hr_000001", {"version": 1, "name": "X"}),
+    ("DELETE", f"{BASE}/highlight-rules/hr_000001?version=1", None),
 ]
 PUBLIC = {"/api/acc/connect/start", "/callback", "/api/health"}
 
@@ -250,7 +255,8 @@ def _template(path: str) -> str:
             .replace("members/user%40nya.com", "members/{email}")
             .replace(f"rfis/{fx.RFI_05887['id']}", "rfis/{rfi_id}")
             .replace("fields/status/options/open", "fields/{key}/options/{option_id}")
-            .replace("fields/status", "fields/{key}"))
+            .replace("fields/status", "fields/{key}")
+            .replace("highlight-rules/hr_000001", "highlight-rules/{rule_id}"))
 
 
 def test_requires_bearer_except_oauth_routes(env):
@@ -2557,3 +2563,299 @@ def test_app_version_carries_build_commit(tmp_path, monkeypatch):
     monkeypatch.setenv("APP_VERSION", "2.1.0")
     build.write_text("019e028abcdef")
     assert _app_version(build) == "2.1.0+019e028abcde"
+
+
+# ====================================================================== highlight rules (piece 4)
+
+HL = f"{BASE}/highlight-rules"
+IMPORTED_BY = "Set up from the previous highlight settings"
+RULE_KEYS = {"id", "name", "color", "enabled", "position", "version", "condition", "summary",
+             "warnings", "createdBy", "createdAt", "updatedBy", "updatedAt"}
+
+
+def hl_cond(*words) -> dict:
+    return {"v": 1, "kind": "rfi", "root": {"field": "title", "op": "contains",
+                                            "values": list(words) or ["x"]}}
+
+
+def hl_body(name="Impact", color="orange", condition=None, enabled=True) -> dict:
+    return {"kind": "rfi", "name": name, "color": color,
+            "condition": condition if condition is not None else hl_cond(),
+            "enabled": enabled}
+
+
+def hl_seed(store, name="Seeded", *, pid=P, by="pm@nya.com", condition=None, color="red",
+            **kw) -> dict:
+    return store.create_highlight_rule(pid, "rfi", name=name, color=color,
+                                       condition=condition or hl_cond(), by=by, **kw)
+
+
+def hl_rules(env, headers=AUTH) -> list[dict]:
+    r = env.http.get(HL, headers=headers)
+    assert r.status_code == 200, r.text
+    return r.json()["rules"]
+
+
+def test_highlight_rules_get_staff_and_unassigned_principal_200(env):
+    hl_seed(env.store)
+    staff = env.http.get(HL, headers=AUTH)
+    assert staff.status_code == 200
+    body = staff.json()
+    assert body["canEdit"] is True
+    assert [p["id"] for p in body["palette"]] == ["red", "orange", "amber", "green", "teal",
+                                                 "blue", "purple", "gray"]
+    assert body["palette"][0] == {"id": "red", "name": "Red"}
+    (rule,) = body["rules"]
+    assert set(rule) == RULE_KEYS
+    assert rule["name"] == "Seeded" and rule["warnings"] == [] and rule["summary"]
+    pr = env.http.get(HL, headers=PRINCIPAL_AUTH)
+    assert pr.status_code == 200 and pr.json()["canEdit"] is False
+    assert pr.json()["rules"][0]["id"] == rule["id"]
+    assert env.http.get(f"{HL}?kind=submittal", headers=AUTH).status_code == 400
+
+
+def test_highlight_rules_write_unassigned_principal_403(env):
+    rule = hl_seed(env.store)
+    h = PRINCIPAL_AUTH
+    assert env.http.post(HL, headers=h, json=hl_body()).status_code == 403
+    assert env.http.put(f"{HL}/order", headers=h,
+                        json={"kind": "rfi", "ids": [rule["id"]]}).status_code == 403
+    assert env.http.put(f"{HL}/{rule['id']}", headers=h,
+                        json={"version": 1, "name": "Y"}).status_code == 403
+    assert env.http.delete(f"{HL}/{rule['id']}?version=1", headers=h).status_code == 403
+    assert [r["name"] for r in env.store.list_highlight_rules(P, "rfi")] == ["Seeded"]
+
+
+def test_staff_can_create_update_reorder_delete(env):
+    a = env.http.post(HL, headers=AUTH, json=hl_body("A"))
+    b = env.http.post(HL, headers=AUTH, json=hl_body("B", "blue"))
+    assert a.status_code == 201 and b.status_code == 201, a.text
+    a, b = a.json(), b.json()
+    assert set(a) == RULE_KEYS and a["createdBy"] == "Ursula"
+    u = env.http.put(f"{HL}/{a['id']}", headers=AUTH,
+                     json={"version": 1, "name": "A2", "color": "green", "enabled": False})
+    assert u.status_code == 200, u.text
+    assert (u.json()["name"], u.json()["color"], u.json()["enabled"],
+            u.json()["version"]) == ("A2", "green", False, 2)
+    o = env.http.put(f"{HL}/order", headers=AUTH, json={"kind": "rfi",
+                                                       "ids": [b["id"], a["id"]]})
+    assert o.status_code == 200, o.text
+    assert [r["id"] for r in o.json()["rules"]] == [b["id"], a["id"]]
+    assert set(o.json()["rules"][0]) == RULE_KEYS
+    d = env.http.delete(f"{HL}/{a['id']}?version=2", headers=AUTH)
+    assert d.status_code == 204
+    assert [r["id"] for r in hl_rules(env)] == [b["id"]]
+
+
+def test_create_returns_201_at_bottom(env):
+    first = hl_seed(env.store, "First")
+    r = env.http.post(HL, headers=PM_AUTH, json=hl_body("  Second  ", "teal"))
+    assert r.status_code == 201
+    rule = r.json()
+    assert rule["name"] == "Second" and rule["position"] == 1 and rule["version"] == 1
+    assert rule["id"].startswith("hr_") and rule["color"] == "teal"
+    assert [x["id"] for x in hl_rules(env)] == [first["id"], rule["id"]]
+
+
+def test_update_stale_409_with_current_rule_and_author_name(env):
+    rid = env.http.post(HL, headers=PM_AUTH, json=hl_body("Mine")).json()["id"]
+    assert env.http.put(f"{HL}/{rid}", headers=PM_AUTH,
+                        json={"version": 1, "name": "Mine v2"}).status_code == 200
+    r = env.http.put(f"{HL}/{rid}", headers=AUTH, json={"version": 1, "name": "Theirs"})
+    assert r.status_code == 409
+    body = r.json()
+    assert body["error"] == "stale_rule"
+    assert body["rule"]["version"] == 2 and body["rule"]["name"] == "Mine v2"
+    assert body["rule"]["updatedBy"] == "Pam"
+    assert env.store.list_highlight_rules(P, "rfi")[0]["name"] == "Mine v2"
+
+
+def test_delete_stale_409(env):
+    rule = hl_seed(env.store)
+    env.store.update_highlight_rule(P, "rfi", rule["id"], expected_version=1,
+                                    by="pm@nya.com", name="Renamed")
+    r = env.http.delete(f"{HL}/{rule['id']}?version=1", headers=AUTH)
+    assert r.status_code == 409
+    assert r.json()["error"] == "stale_rule" and r.json()["rule"]["name"] == "Renamed"
+    assert len(env.store.list_highlight_rules(P, "rfi")) == 1
+    assert env.http.delete(f"{HL}/{rule['id']}", headers=AUTH).status_code == 400
+
+
+def test_reorder_changed_set_409(env):
+    a, b = hl_seed(env.store, "A"), hl_seed(env.store, "B")
+    r = env.http.put(f"{HL}/order", headers=AUTH, json={"kind": "rfi", "ids": [b["id"]]})
+    assert r.status_code == 409
+    assert r.json()["error"] == "rules_changed"
+    assert [x["id"] for x in r.json()["rules"]] == [a["id"], b["id"]]
+    assert set(r.json()["rules"][0]) == RULE_KEYS
+    assert [x["id"] for x in env.store.list_highlight_rules(P, "rfi")] == [a["id"], b["id"]]
+
+
+def test_reorder_route_not_shadowed_by_id_route(env):
+    a, b = hl_seed(env.store, "A"), hl_seed(env.store, "B")
+    r = env.http.put(f"{HL}/order", headers=AUTH,
+                     json={"kind": "rfi", "ids": [b["id"], a["id"]]})
+    assert r.status_code == 200 and "rules" in r.json()
+    for bad in ([["x"]], [{"id": a["id"]}], [1, 2], "abc", None, {"a": 1}):
+        r = env.http.put(f"{HL}/order", headers=AUTH, json={"kind": "rfi", "ids": bad})
+        assert r.status_code == 422 and r.json()["error"] == "invalid_order", (bad, r.text)
+    assert env.http.put(f"{HL}/order", headers=AUTH,
+                        json={"kind": "submittal", "ids": []}).status_code == 400
+
+
+def test_invalid_condition_422_messages(env):
+    no_leaves = hl_body(condition={"v": 1, "kind": "rfi", "root": {"all": []}})
+    r = env.http.post(HL, headers=AUTH, json=no_leaves)
+    assert r.status_code == 422
+    assert r.json() == {"error": "invalid_rule", "messages": ["Add at least one condition"]}
+    r = env.http.post(HL, headers=AUTH, json=hl_body(condition={**hl_cond(), "v": 9}))
+    assert r.status_code == 422 and r.json()["error"] == "invalid_rule"
+    assert r.json()["messages"] and all(isinstance(m, str) and m for m in r.json()["messages"])
+    r = env.http.post(HL, headers=AUTH,
+                      json=hl_body(condition={**hl_cond(), "kind": "submittal"}))
+    assert r.status_code == 422 and r.json()["messages"]
+    for body in (hl_body(name="   "), hl_body(name="x" * 61), hl_body(name="a\x07b"),
+                 hl_body(name=5), hl_body(color="pink"), hl_body(color=None)):
+        r = env.http.post(HL, headers=AUTH, json=body)
+        assert r.status_code == 422 and r.json()["error"] == "invalid_rule", body
+        assert r.json()["messages"]
+    rule = hl_seed(env.store)
+    r = env.http.put(f"{HL}/{rule['id']}", headers=AUTH, json={
+        "version": 1, "condition": {"v": 1, "kind": "rfi", "root": {"any": []}}})
+    assert r.status_code == 422 and r.json()["messages"] == ["Add at least one condition"]
+    assert env.http.post(HL, headers=AUTH, json=[1]).status_code == 400
+    assert env.http.post(HL, headers=AUTH,
+                         json={**hl_body(), "enabled": "yes"}).status_code == 400
+    assert env.http.post(HL, headers=AUTH,
+                         json={**hl_body(), "kind": "submittal"}).status_code == 400
+    assert env.http.put(f"{HL}/{rule['id']}", headers=AUTH,
+                        json={"version": 1}).status_code == 400
+    assert env.http.put(f"{HL}/{rule['id']}", headers=AUTH,
+                        json={"name": "No version"}).status_code == 400
+    assert [r["name"] for r in env.store.list_highlight_rules(P, "rfi")] == ["Seeded"]
+    assert env.store.list_highlight_rules(P, "rfi")[0]["version"] == 1
+
+
+def test_duplicate_name_422(env):
+    hl_seed(env.store, "Impact")
+    r = env.http.post(HL, headers=AUTH, json=hl_body("  impact "))
+    assert r.status_code == 422
+    assert r.json() == {"error": "invalid_rule",
+                        "messages": ['Another rule is already called "impact"']}
+    other = hl_seed(env.store, "Other")
+    r = env.http.put(f"{HL}/{other['id']}", headers=AUTH, json={"version": 1, "name": "IMPACT"})
+    assert r.status_code == 422
+    assert r.json()["messages"] == ['Another rule is already called "IMPACT"']
+
+
+def test_31st_rule_422(env):
+    for i in range(30):
+        hl_seed(env.store, f"Rule {i}")
+    r = env.http.post(HL, headers=AUTH, json=hl_body("One more"))
+    assert r.status_code == 422 and r.json() == {"error": "rule_limit", "limit": 30}
+    assert len(env.store.list_highlight_rules(P, "rfi")) == 30
+
+
+def test_other_project_rule_id_404(env):
+    other = _second_project(env.store, "other-1")
+    theirs = hl_seed(env.store, "Theirs", pid=other)
+    for headers in (AUTH, ADMIN_AUTH):
+        assert env.http.put(f"{HL}/{theirs['id']}", headers=headers,
+                            json={"version": 1, "name": "Mine"}).status_code == 404
+        assert env.http.delete(f"{HL}/{theirs['id']}?version=1",
+                               headers=headers).status_code == 404
+        assert env.http.put(f"{HL}/hr_ffffff", headers=headers,
+                            json={"version": 1, "name": "Mine"}).status_code == 404
+    assert env.store.list_highlight_rules(other, "rfi")[0]["name"] == "Theirs"
+
+
+def test_audit_row_per_write(env):
+    rid = env.http.post(HL, headers=AUTH, json=hl_body("A")).json()["id"]
+    env.http.put(f"{HL}/{rid}", headers=AUTH, json={"version": 1, "name": "A2"})
+    env.http.put(f"{HL}/{rid}", headers=AUTH, json={"version": 2, "enabled": False})
+    env.http.put(f"{HL}/{rid}", headers=AUTH, json={"version": 3, "enabled": True})
+    env.http.put(f"{HL}/order", headers=AUTH, json={"kind": "rfi", "ids": [rid]})
+    env.http.delete(f"{HL}/{rid}?version=4", headers=AUTH)
+    rows = [a for a in env.store.list_audit(P) if a["action"].startswith("highlight_")]
+    assert [a["action"] for a in reversed(rows)] == [
+        "highlight_rule_created", "highlight_rule_updated", "highlight_rule_disabled",
+        "highlight_rule_enabled", "highlight_rule_reordered", "highlight_rule_deleted"]
+    assert {a["by"] for a in rows} == {USER.upn}
+
+
+def _strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for v in value.values():
+            yield from _strings(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _strings(v)
+
+
+def test_get_has_no_raw_ids_except_rule_and_condition(env):
+    attr = "0f7c2a3e-1b2c-4d5e-8f90-123456789abc"  # a custom attribute nobody named
+    env.http.get(BASE, headers=PM_AUTH)  # signs in: the member row gets "Pam"
+    hl_seed(env.store, "Unknown field", condition={
+        "v": 1, "kind": "rfi", "root": {"field": attr, "op": "in", "values": [attr]}})
+    hl_seed(env.store, "Broken", condition={**hl_cond(), "v": 9})
+    hl_seed(env.store, "Imported", by="import:flags.json", rule_id="impacting_field")
+    hl_seed(env.store, "Outsider made", by="someone@else.com")
+    body = env.http.get(HL, headers=AUTH).json()
+    by_name = {r["name"]: r for r in body["rules"]}
+    assert by_name["Unknown field"]["createdBy"] == "Pam"
+    assert by_name["Imported"]["createdBy"] == IMPORTED_BY
+    assert by_name["Imported"]["updatedBy"] == IMPORTED_BY
+    assert by_name["Outsider made"]["createdBy"] == "someone@else.com"  # not a member: the upn
+    assert by_name["Broken"]["warnings"] and by_name["Broken"]["summary"]
+    for rule in body["rules"]:
+        texts = list(_strings([rule["summary"], rule["warnings"], rule["createdBy"],
+                               rule["updatedBy"]]))
+        assert all(texts[:1]), rule  # a summary is always there
+        if rule["name"] != "Outsider made":
+            assert not any("@" in t for t in texts), rule
+        assert not any(UUID_RE.search(t) or "import:" in t for t in texts), rule
+    assert not any(UUID_RE.search(t) for t in _strings(body["palette"]))
+
+
+def test_get_reads_every_rfi_only_for_value_list_rules(env, monkeypatch):
+    calls = []
+    real = env.store.list_rfis
+    monkeypatch.setattr(env.store, "list_rfis",
+                        lambda *a, **k: calls.append(1) or real(*a, **k))
+    hl_seed(env.store)
+    assert hl_rules(env) and calls == []
+    r = env.http.post(HL, headers=AUTH, json=hl_body("Two"))
+    assert r.status_code == 201 and calls == []
+
+
+def test_admin_health_shadow_counts(env):
+    from backend import highlights
+    highlights.SHADOW.clear()
+    try:
+        highlights.SHADOW.record(P, "001", ["a"], ["a"])
+        highlights.SHADOW.record(P, "002", ["a"], ["b"])
+        other = _second_project(env.store, "other-1")
+        body = env.http.get("/api/admin/health", headers=ADMIN_AUTH).json()
+        proj = {p["id"]: p for p in body["projects"]}
+        assert proj[P]["highlightSource"] == "legacy"
+        assert proj[P]["highlightShadowChecked"] == 2
+        assert proj[P]["highlightShadowMismatches"] == 1
+        assert proj[other]["highlightSource"] == "rules"
+        assert proj[other]["highlightShadowChecked"] == 0
+        assert proj[other]["highlightShadowMismatches"] == 0
+        public = env.http.get("/api/health").json()
+        assert not any(k.startswith("highlight") for k in public)
+    finally:
+        highlights.SHADOW.clear()
+
+
+def test_try_highlight_requires_edit_rules(env):
+    body = {"kind": "rfi", "target": "highlight", "condition": hl_cond("x")}
+    for headers in (PRINCIPAL_AUTH, OUTSIDER_AUTH):
+        assert env.http.post(f"{BASE}/conditions/try", headers=headers,
+                             json=body).status_code == 403
+    for headers in (AUTH, PM_AUTH, ADMIN_AUTH):
+        r = env.http.post(f"{BASE}/conditions/try", headers=headers, json=body)
+        assert r.status_code == 200, r.text
