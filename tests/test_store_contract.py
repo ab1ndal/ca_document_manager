@@ -16,7 +16,7 @@ import pytest
 from backend.rfi_columns import parse_ts
 from backend.errors import AccAuthExpired, AccError, Conflict
 from backend.secrets_box import PREFIX, SecretBox, TokenCryptoError, generate_key
-from backend.store import OPEN_STATUSES, Decision, StoredRfi
+from backend.store import OPEN_STATUSES, STALE_SIGNATURE, Decision, StoredRfi
 from tests import fixtures as fx
 from tests.fakes import InMemoryStore
 
@@ -753,6 +753,32 @@ def test_get_rfis_bulk(store, rfi_factory):
     assert got == {r["id"]: store.get_rfi(P, r["id"]) for r in (a, b, gone)}
     assert got[gone["id"]].deleted_at is not None and got[a["id"]].has_detail
     assert store.get_rfis(P, []) == {} and store.get_rfis("other-project", [a["id"]]) == {}
+
+
+def test_mark_history_stale(store, rfi_factory):
+    from datetime import datetime, timezone
+    when = datetime(2026, 3, 3, tzinfo=timezone.utc)
+    read, never, crawled, gone = (rfi_factory(status="open") for _ in range(4))
+    store.upsert_search_rows(P, [read, never, crawled, gone])
+    store.set_activity_log(P, {read["id"]: ("sig-1", when, [{"id": "e1"}])})
+    store.set_crawl_signatures(P, {crawled["id"]: "2|t", read["id"]: "1|t"})
+    assert store.stale_history_ids(P) == set()
+    store.mark_history_stale(P, [read["id"], never["id"], gone["id"]])
+    store.mark_deleted(P, {gone["id"]})
+    assert store.stale_history_ids(P) == {read["id"], never["id"]}  # live only
+    assert store.get_history_signatures(P, [read["id"]])[read["id"]][0] == STALE_SIGNATURE
+    assert store.get_rfi_derived(P, [read["id"]])[read["id"]]["receivedAt"] == when  # kept
+    assert store.get_rfi_history(P, read["id"])["activity"] == [{"id": "e1"}]
+    crawl = store.get_crawl_signatures(P)
+    assert crawl[read["id"]] == STALE_SIGNATURE and crawl[crawled["id"]] == "2|t"
+    assert never["id"] not in crawl  # never crawled: nothing to mark
+    store.mark_history_stale(P, [])
+    # a successful read clears it
+    store.set_activity_log(P, {read["id"]: ("sig-2", when, [])})
+    store.set_activity_log(P, {never["id"]: ("sig-3", None, [])})
+    store.set_crawl_signatures(P, {read["id"]: "1|t"})
+    assert store.stale_history_ids(P) == set()
+    assert store.stale_history_ids("other-project") == set()
 
 
 def test_mark_deleted_and_undelete(store, clock, rfi_factory):
