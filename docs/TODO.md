@@ -136,7 +136,27 @@ sits in INC 2 and INC 3); an NYA status (drafting → in review → uploaded) fo
 import of the Excel logs by RFI number; `backend/test_assignment.py` (user's skill-match
 prototype) could later suggest the responsible person. Still need 1–2 real log files.
 
-**Later features (user, 2026-12-01) — design talk first for each**
+**User decisions 2026-12-02 (session 4)**
+- Co-reviewer counts as "received by NYA" (change the received definition; today = assigned only).
+- Closed RFIs in the views: scope = every RFI that ever reached NYA (open + closed), status filter
+  (default open). After the history backfill. Find RFI by number (live) covers closed RFIs now.
+- Health alert recipients: project team address (UCSF: `nhph@nyase.com`; per project) + admin
+  `abindal@nyase.com`.
+- Submittals: grouped by increment like RFIs, same kind of filters. NYA's INC 3 log
+  (`backups/nya-logs/INC 3 - RFI & Submittal Log.xlsx`, git-ignored; sheets RFIs, Submittals, Running
+  Narrative, ACD NMA log, record-shop audit, …) defines the columns; many are NYA-internal (Engr
+  initials, hot/critical flags, notes, drawing impact, INFO/NMA/ACD, colour = workflow status).
+  ACC Submittals API readable (UCSF: 2,968 items, 275 packages, 437 specs).
+- **People: active/inactive per project, never deleted.** Assignments reference a person (not the
+  initials text); inactive people can't sign in / aren't assignable / not in counts, but keep showing
+  by name+initials in history, logs, exports. "Remove" → "Mark inactive" (reversible); hard delete
+  admin-only and only if unused. Companies (HDR, HBW, OTIS, CDC, PNA) + XX = labels, not people.
+  **(you)** map initials CB, YH, JB, SJ, MP, NR, RO, AC, JK, CT, SP, MJ, JP, JCK, YC → name, email,
+  active on UCSF (app has AG, AM, AZ, DT, EE, ES, JR, MEH, MG, MR, SN, VK).
+- **Security (you):** the log's "Read Me - RFIs" sheet holds the shared ACC account password in plain
+  text — rotate it and move it to a vault.
+
+ features (user, 2026-12-01) — design talk first for each**
 - **Save RFIs to NYA's Azure storage.** Export/download RFIs (data + attachments) straight into
   NYA's Azure file storage; user will provide SAS keys. Keep SAS keys in Key Vault
   (`nya-cadocmgr-kv`) as app settings, never in the repo or the browser; server-side upload;
