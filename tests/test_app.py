@@ -2860,3 +2860,15 @@ def test_try_highlight_requires_edit_rules(env):
     for headers in (AUTH, PM_AUTH, ADMIN_AUTH):
         r = env.http.post(f"{BASE}/conditions/try", headers=headers, json=body)
         assert r.status_code == 200, r.text
+
+
+def test_highlight_rule_warnings_name_a_deleted_tag_set_or_unknown_field(env):
+    from backend import highlights
+
+    hl_seed(env.store, "Tags", condition={"v": 1, "kind": "rfi", "root": {
+        "field": "title", "op": "has_tag", "tag": "gone", "match": "any", "values": [4]}})
+    hl_seed(env.store, "Lost", condition={"v": 1, "kind": "rfi", "root": {
+        "field": "0b7e9d1c-1111-4222-8333-944455556666", "op": "in", "values": ["x"]}})
+    tags, lost = hl_rules(env)
+    assert any("tag set no longer exists" in w for w in tags["warnings"])
+    assert lost["warnings"] == [highlights.FIELD_GONE]

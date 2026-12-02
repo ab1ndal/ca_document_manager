@@ -28,11 +28,10 @@ from fastapi.responses import JSONResponse, Response
 
 from backend.access import allowed
 from backend.app import ProjectCtx, _iso, project_access
-from backend.conditions.engine import compile as compile_condition
 from backend.conditions.model import CompileError, ConditionContext, describe, validate
 from backend.errors import DuplicateName, NotFound, RuleLimit, RulesChanged, StaleRule
 from backend.highlight_palette import PALETTE
-from backend.highlights import KIND, RULE_UNREADABLE
+from backend.highlights import KIND, RULE_UNREADABLE, compile_rule
 from backend.store import MAX_RULE_NAME_LENGTH, check_rule_color, check_rule_name
 
 __all__ = ["add_highlight_routes"]
@@ -116,7 +115,7 @@ def _summary(cond, cctx: ConditionContext) -> str:
 def _warnings(cond, cctx: ConditionContext) -> list[str]:
     """Why the rule can't be checked right now (enabled or not); [] when it compiles."""
     try:
-        got = compile_condition(cond, cctx)
+        got = compile_rule(cond, cctx)
     except Exception:  # noqa: BLE001
         logger.warning("highlight rule compile failed", exc_info=True)
         return [RULE_UNREADABLE]

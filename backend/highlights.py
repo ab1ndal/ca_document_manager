@@ -21,7 +21,7 @@ from typing import Any, Callable
 
 from backend import flags as flag_rules
 from backend.conditions.engine import compile as compile_condition
-from backend.conditions.model import CompileError
+from backend.conditions.model import CompileError, kind_of, referenced_fields
 from backend.highlight_palette import color_or_gray
 
 logger = logging.getLogger(__name__)
@@ -32,6 +32,7 @@ DEFAULT_SOURCE = "legacy"  # a project without a row (or an unknown value) keeps
 RULE_UNREADABLE = "This rule could not be read"
 WARN_RULES_UNREADABLE = ("Highlight rules could not be checked — rows are not highlighted; "
                          "reload, or ask an admin if this stays")
+FIELD_GONE = "A field this rule uses no longer exists"
 SHADOW_LOG_MAX = 2000  # (project, RFI) mismatches logged per process; then one "not logged" line
 
 
@@ -54,6 +55,18 @@ def _enabled_in_order(rules: list[dict]) -> list[dict]:
     return sorted(rules, key=lambda r: r.get("position", 0))  # stable: store order on ties
 
 
+def compile_rule(cond, cond_ctx):
+    """Piece 3's `compile`, stricter for highlights: a field the catalog no longer knows (which
+    the engine evaluates as false, so the rule would silently match nothing) is a
+    `CompileError` too. May raise like `compile`."""
+    got = compile_condition(cond, cond_ctx)
+    if isinstance(got, CompileError):
+        return got
+    if any(kind_of(key, cond_ctx.catalog) is None for key in referenced_fields(cond)):
+        return CompileError((FIELD_GONE,))
+    return got
+
+
 def compile_rules(rules: list[dict], cond_ctx) -> list[CompiledRule]:
     """The enabled `rules` in priority order, each compiled once. Never raises: a rule whose
     condition can't be used (or whose compile fails unexpectedly) is inactive with a plain
@@ -64,7 +77,7 @@ def compile_rules(rules: list[dict], cond_ctx) -> list[CompiledRule]:
         label = str(rule.get("name") or key)
         color = color_or_gray(rule.get("color"))
         try:
-            got = compile_condition(rule.get("condition"), cond_ctx)
+            got = compile_rule(rule.get("condition"), cond_ctx)
         except Exception as e:  # noqa: BLE001 - a broken rule never breaks the view
             logger.warning("highlight rule %s not checked: %s", key, e, exc_info=True)
             out.append(CompiledRule(key, label, color, False, RULE_UNREADABLE, None))

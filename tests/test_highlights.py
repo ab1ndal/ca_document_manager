@@ -3,6 +3,7 @@ the legacy (`flags.json`) source and its shadow comparison, wired into ViewServi
 from __future__ import annotations
 
 import logging
+import re
 
 import pytest
 
@@ -383,3 +384,38 @@ def test_highlight_shadow_off_never_counts(memory_store):
     res = ViewService(store, P, highlight_shadow=False).get_view("INC 3", ALICE)
     assert all_rows(res)
     assert P not in highlights.SHADOW.counts()
+
+
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+
+
+def test_rule_naming_a_deleted_tag_set_is_inactive_with_a_plain_reason(memory_store):
+    r = impact_rfi(REBAR)
+    store = seed(memory_store, [r])
+    gone = add_rule(store, "Gone tags", cond({"field": "title", "op": "has_tag", "tag": "gone",
+                                             "match": "any", "values": [4]}))
+    good = add_rule(store, "Rebar", cond(impact_in(REBAR)))
+    res = ViewService(store, P).get_view("INC 3", ALICE)
+    assert [d["active"] for d in res["flagDefs"]] == [False, True]
+    assert flags_by_id(res)[r["id"]] == [good["id"]]
+    (compiled, _) = highlights.compile_rules(store.list_highlight_rules(P, "rfi"),
+                                             cproject.context(store, P))
+    assert compiled.key == gone["id"] and "tag set no longer exists" in compiled.error
+
+
+def test_rule_naming_an_unknown_field_is_inactive_with_a_plain_reason(memory_store):
+    """A field the catalog no longer knows would silently match nothing; the rule is inactive
+    and says why (no id in the reason)."""
+    r = impact_rfi(REBAR)
+    store = seed(memory_store, [r])
+    unknown = "0b7e9d1c-1111-4222-8333-944455556666"
+    lost = add_rule(store, "Lost field", cond(status_in("open"),
+                                              {"field": unknown, "op": "in", "values": ["x"]}))
+    good = add_rule(store, "Rebar", cond(impact_in(REBAR)))
+    res = ViewService(store, P).get_view("INC 3", ALICE)
+    assert [d["active"] for d in res["flagDefs"]] == [False, True]
+    assert flags_by_id(res)[r["id"]] == [good["id"]]
+    (compiled, _) = highlights.compile_rules(store.list_highlight_rules(P, "rfi"),
+                                             cproject.context(store, P))
+    assert compiled.key == lost["id"] and compiled.error == highlights.FIELD_GONE
+    assert not UUID_RE.search(compiled.error)
