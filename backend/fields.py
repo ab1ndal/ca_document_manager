@@ -214,7 +214,7 @@ def _option_text(value, options: dict) -> str:
     if isinstance(value, str):
         if value in options:
             return str(options[value])
-        return UNLABELLED_OPTION if _UUID.match(value) else value
+        return UNLABELLED_OPTION if _UUID.match(value.strip()) else value
     return str(value)
 
 

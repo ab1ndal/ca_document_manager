@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 import re
 
+from backend.acc.fields import STATUS_OPTIONS
 from backend.fields import (UNLABELLED_OPTION, _option_text, attr_values, date_value_text,
                             is_uuid)
 from backend.rfi_columns import parse_ts
@@ -25,6 +26,7 @@ UNKNOWN_USER = "Unknown user"
 UNKNOWN_LOCATION = "Unknown location"
 UNKNOWN_TYPE = "Unknown type"
 _NEUTRAL = {"role": "Role", "company": "Company", "group": "Group"}
+_STATUS_WORDS = dict(STATUS_OPTIONS)  # ACC status code -> the words the app shows
 
 # ACC activity verbs we word ourselves; other plain-word verbs are humanized
 # ("statusChange" -> "Status change"); anything else reads "Updated".
@@ -185,6 +187,8 @@ def _format(value, kind: str, ctx: dict) -> str | None:
     if kind == "status":
         return _plain(value) or None
     if kind in ("date", "datetime"):
+        if isinstance(value, dict):  # {"name": <ISO text>}
+            value = value.get("name")
         return _when(value)
     if kind == "people":
         names = [_person_name(v, ctx.get("people") or {}) for v in _items(value)]
@@ -194,7 +198,9 @@ def _format(value, kind: str, ctx: dict) -> str | None:
         names = []
         for v in _items(value):
             if isinstance(v, dict):
-                names.append(_text(v.get("name")) or locs.get(v.get("id")) or UNKNOWN_LOCATION)
+                name = _text(v.get("name"))
+                names.append((name if name and not is_uuid(name) else "")
+                             or locs.get(v.get("id")) or UNKNOWN_LOCATION)
             elif str(v).strip():
                 names.append(locs.get(str(v).strip()) or UNKNOWN_LOCATION)
         return ", ".join(names) or None
@@ -263,9 +269,22 @@ def _change(diff, ctx: dict) -> dict | None:
                   "to": _format(diff.get("newValue"), kind, ctx)}
     if change is None or (change["from"] is None and change["to"] is None):
         return None
+    if change["kind"] == "status":
+        _status_words(change)
     if change["from"] == change["to"]:
         return None
     return change
+
+
+def _status_words(change: dict) -> None:
+    """Known ACC status codes -> the app's words ("openRev1" -> "Open (Rev. 1)"), shown as
+    text; a code we do not know keeps kind "status" (the UI words it)."""
+    values = [v for v in (change["from"], change["to"]) if v is not None]
+    if values and all(v in _STATUS_WORDS for v in values):
+        change["kind"] = "text"
+        for side in ("from", "to"):
+            if change[side] is not None:
+                change[side] = _STATUS_WORDS[change[side]]
 
 
 def _action(verb) -> str:
@@ -295,7 +314,8 @@ def _actor(entry: dict, people: dict) -> str | None:
 def activity_timeline(entries, ctx: dict) -> list[dict] | None:
     """Stored activity entries -> `[{at, who, action, changes: [{field, kind, from, to}]}]`,
     newest first. `who` None = unknown person. `kind` tells the UI how to show a value:
-    "status" (an ACC status) or "enum" (priority / impact), both worded by the UI; "date"
+    "status" (an ACC status code we have no words for) or "enum" (priority / impact), both
+    worded by the UI; "date"
     (a calendar day), "datetime", "text".
     None when the log was never read."""
     if entries is None:

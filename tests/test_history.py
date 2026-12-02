@@ -168,8 +168,8 @@ def test_activity_timeline_readable_and_id_free():
     assert second["who"] == "Zed From Entry"  # entry name when the lookup has none
     assert second["action"] == "Updated"
     changes = {c["field"]: c for c in second["changes"]}
-    assert changes["Status"] == {"field": "Status", "kind": "status", "from": "draft",
-                                 "to": "open"}
+    assert changes["Status"] == {"field": "Status", "kind": "text", "from": "Draft",
+                                 "to": "Open"}  # the app's status words
     assert changes["Assigned to"]["to"] == "Bo Builder, Role, Unknown user"
     assert changes["Due date"] == {"field": "Due date", "kind": "date", "from": None,
                                    "to": "2026-02-01T00:00:00.000Z"}
@@ -456,3 +456,24 @@ def test_real_shaped_activity_log_payload_has_no_ids_or_dicts():
     assert changes["Priority"]["to"] == "high"
     assert changes["CCD"]["from"] == "Pending"
     assert changes["Note"]["to"] == "see A-101"
+
+
+def test_status_words_dates_in_objects_and_padded_ids():
+    from backend.fields import _option_text
+    got = activity_timeline([entry("2026-01-02T08:00:00Z", diffs=[
+        {"propertyName": "status", "oldValue": "openRev1", "newValue": {"name": "answered"}},
+        {"propertyName": "dueDate", "oldValue": None,
+         "newValue": {"name": "2026-02-01T00:00:00.000Z"}},
+        {"propertyName": "closedAt", "oldValue": None, "newValue": {"id": OPT_NEW}},
+    ]), entry("2026-01-01T08:00:00Z", diffs=[
+        {"propertyName": "status", "oldValue": "open", "newValue": "someNewState"}])], CTX_REAL)
+    changes = {c["field"]: c for c in got[0]["changes"]}
+    assert changes["Status"] == {"field": "Status", "kind": "text", "from": "Open (Rev. 1)",
+                                 "to": "Answered"}
+    assert changes["Due date"]["to"] == "2026-02-01T00:00:00.000Z"
+    assert "Closed" not in changes  # no usable value
+    # a status we have no words for: codes kept, the UI words them
+    assert got[1]["changes"][0] == {"field": "Status", "kind": "status", "from": "open",
+                                    "to": "someNewState"}
+    assert _option_text(f"  {OPT_NEW} ", {}) == "Unnamed option"
+    assert not _UUID_RE.search(str(got))
