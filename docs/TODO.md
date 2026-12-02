@@ -78,6 +78,17 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
    exit 0 (read every `note:`) → `received-check` DB and `--live` = 0 → Task 22 → Task 24 mode.
 4. Remaining unnamed fields (user names) → then release → tag `v2.0.0` → retire Render/Vercel.
 
+**NYA workflow today (user, 2026-12-02) and the order of work**
+1. App collects RFIs from ACC. 2. Someone copies them from the app into Excel logs (one row per
+RFI). 3. Team adds its own columns there (e.g. who at NYA is responsible). 4. Response written →
+reviewed → uploaded to ACC; HBW closes it. **Goal:** app becomes the log (no copy, one place).
+**Order (user):** finish Step 1 fully (complete, correct ACC data) and eliminate Step 2 first;
+NYA's own fields + review workflow (Steps 3/4 → "Editable custom fields" below) come after.
+Design notes so far: fields probably per project, not per view (one owner per RFI even when it
+sits in INC 2 and INC 3); an NYA status (drafting → in review → uploaded) for Step 4; one-time
+import of the Excel logs by RFI number; `backend/test_assignment.py` (user's skill-match
+prototype) could later suggest the responsible person. Still need 1–2 real log files.
+
 **Later features (user, 2026-12-01) — design talk first for each**
 - **Save RFIs to NYA's Azure storage.** Export/download RFIs (data + attachments) straight into
   NYA's Azure file storage; user will provide SAS keys. Keep SAS keys in Key Vault
