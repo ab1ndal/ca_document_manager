@@ -178,6 +178,12 @@ describe("api", () => {
     expect(del.body).toBeUndefined();
   });
 
+  it("del resolves to null on 204 No Content", async () => {
+    const { createApi } = await load();
+    fetch.mockResolvedValue({ ok: true, status: 204, json: async () => { throw new SyntaxError("Unexpected end of JSON input"); } });
+    await expect(createApi(async () => "t").del("/rule")).resolves.toBeNull();
+  });
+
   it("forProject prefixes and encodes the project id", async () => {
     vi.stubEnv("VITE_API_BASE_URL", "");
     const { createApi, viewUrl } = await load();

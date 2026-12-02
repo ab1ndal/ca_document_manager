@@ -171,7 +171,6 @@ export function isTransientError(err) {
 
 /** "Coming later" placeholders on the setup page; the scope one until conditions mode has it. */
 const LATER_SCOPE = { title: "Scope & base filters", text: "Which RFIs belong to the project's log." };
-const LATER_HIGHLIGHT = { title: "Highlight rules", text: "Which RFIs get flagged for attention." };
 
 /**
  * The setup page's condition settings (Scope / Received by NYA / Tags) are shown only for a
@@ -184,5 +183,5 @@ export function showConditionSettings(listing, canManageMembers) {
 
 /** The "Coming later" items: the scope placeholder stays until the scope section is shown. */
 export function setupLaterItems(conditionSettingsShown) {
-  return conditionSettingsShown ? [LATER_HIGHLIGHT] : [LATER_SCOPE, LATER_HIGHLIGHT];
+  return conditionSettingsShown ? [] : [LATER_SCOPE];
 }

@@ -127,7 +127,8 @@ export function createApi(getToken) {
     post: (path, body, opts) => send(path, jsonInit(body), opts, (res) => res.json()),
     put: (path, body, opts) => send(path, jsonInit(body, "PUT"), opts, (res) => res.json()),
     patch: (path, body, opts) => send(path, jsonInit(body, "PATCH"), opts, (res) => res.json()),
-    del: (path, opts) => send(path, { method: "DELETE" }, opts, (res) => res.json()),
+    // 204 No Content (e.g. a deleted highlight rule) has no body to read
+    del: (path, opts) => send(path, { method: "DELETE" }, opts, (res) => (res.status === 204 ? null : res.json())),
     /** GET a blob, or POST `opts.body` as JSON when given (e.g. an attachments zip). */
     blob: (path, opts = {}) => {
       const { body, ...rest } = opts;

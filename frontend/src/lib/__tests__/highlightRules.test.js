@@ -3,6 +3,15 @@ import { ApiError, ConflictError, ForbiddenError, NotFoundError } from "../api.j
 import { UUID_SOURCE } from "../fieldCatalog.js";
 import {
   MIGRATED_BY,
+  REMOVED_TEXT,
+  draftBody,
+  draftFor,
+  duplicateDraft,
+  duplicateName,
+  followToggle,
+  ruleActions,
+  ruleRemoved,
+  writeOutcome,
   conflictText,
   errorText,
   moveRule,
@@ -249,5 +258,154 @@ describe("no ids in any view-model string", () => {
     for (const s of strings(row)) expect(s).not.toMatch(ID_RE);
     expect(row.name).toBe("Unnamed rule");
     expect(row.changedText).toBe("Last changed 11/30/2026 1:10 PM PT");
+  });
+});
+
+describe("duplicateName", () => {
+  it("adds (copy)", () => {
+    expect(duplicateName("Impacting field work", [])).toBe("Impacting field work (copy)");
+  });
+
+  it("stays within 60 characters, cutting the name and keeping (copy)", () => {
+    const out = duplicateName("x".repeat(60), []);
+    expect([...out].length).toBe(60);
+    expect(out).toBe(`${"x".repeat(53)} (copy)`);
+  });
+
+  it("drops spaces left at the cut", () => {
+    expect(duplicateName(`${"a".repeat(52)}  bbbbbbb`, [])).toBe(`${"a".repeat(52)} (copy)`);
+  });
+
+  it("counts characters, not UTF-16 units", () => {
+    const out = duplicateName("\u{1F7E7}".repeat(60), []);
+    expect([...out].length).toBe(60);
+  });
+
+  it("numbers the copy when the name is taken (folded)", () => {
+    const rules = [{ id: "a", name: "Late answers (COPY)" }, { id: "b", name: "late  answers (copy 2)" }];
+    expect(duplicateName("Late answers", rules)).toBe("Late answers (copy 3)");
+  });
+
+  it("names an unnamed rule's copy plainly", () => {
+    expect(duplicateName("", [])).toBe("Unnamed rule (copy)");
+  });
+});
+
+describe("drafts", () => {
+  it("copies a rule into a new draft (no id, no version)", () => {
+    const d = duplicateDraft(rule(), [rule()]);
+    expect(d).toMatchObject({ id: null, version: null, name: "Impacting field work (copy)", color: "orange", enabled: true });
+    expect(d.condition).toEqual(rule().condition);
+    expect(d.condition).not.toBe(rule().condition);
+  });
+
+  it("edits a rule from its stored values", () => {
+    expect(draftFor(rule())).toMatchObject({ id: "hr_4f2a9c", version: 3, name: "Impacting field work", color: "orange" });
+  });
+
+  it("starts a new rule empty with the first palette color", () => {
+    expect(draftFor(null, PALETTE)).toMatchObject({ id: null, version: null, name: "", color: "red", enabled: true });
+  });
+
+  it("builds create and update bodies", () => {
+    const d = draftFor(rule());
+    expect(draftBody({ ...d, name: "  New name " })).toEqual({
+      version: 3,
+      name: "New name",
+      color: "orange",
+      condition: rule().condition,
+      enabled: true,
+    });
+    expect(draftBody({ ...d, id: null, version: null })).toEqual({
+      kind: "rfi",
+      name: "Impacting field work",
+      color: "orange",
+      condition: rule().condition,
+      enabled: true,
+    });
+  });
+});
+
+describe("ruleActions (read-only row model)", () => {
+  const rows = (canEdit) => ruleRows(payload([rule({ id: "a" }), rule({ id: "b", name: "B" })], { canEdit }));
+
+  it("offers no action at all without edit_rules", () => {
+    rows(false).forEach((row, i) => {
+      expect(Object.values(ruleActions(row, i, 2)).some(Boolean)).toBe(false);
+    });
+  });
+
+  it("offers every action to an editor, without moving past the ends", () => {
+    const [first, second] = rows(true);
+    expect(ruleActions(first, 0, 2)).toEqual({
+      moveUp: false, moveDown: true, toggle: true, edit: true, duplicate: true, remove: true,
+    });
+    expect(ruleActions(second, 1, 2)).toMatchObject({ moveUp: true, moveDown: false });
+  });
+
+  it("does not offer Duplicate at the rule limit", () => {
+    const [row] = rows(true);
+    expect(ruleActions(row, 0, 30).duplicate).toBe(false);
+  });
+});
+
+describe("writeOutcome", () => {
+  it("treats a rule save/delete 404 (not_found) as a rule someone removed", () => {
+    const nf = new NotFoundError({ error: "not_found" });
+    expect(writeOutcome(nf, { ruleWrite: true })).toEqual({ kind: "removed", text: REMOVED_TEXT });
+    expect(REMOVED_TEXT).toBe("Someone removed this rule. Your changes are still here — save them as a new rule, or cancel.");
+  });
+
+  it("treats any other 404 (create, reorder, no body) as the project being gone", () => {
+    expect(writeOutcome(new NotFoundError({ error: "not_found" }))).toMatchObject({ kind: "gone" });
+    expect(writeOutcome(new NotFoundError(null), { ruleWrite: true })).toMatchObject({ kind: "gone" });
+  });
+
+  it("treats a stale save as a conflict, and a stale save of a deleted rule as removed", () => {
+    const stale = writeOutcome(new ConflictError(null, { error: "stale_rule", rule: rule({ updatedBy: "Sam Lee" }) }));
+    expect(stale).toMatchObject({ kind: "stale", text: "Sam Lee changed this rule. Reload it to see their changes." });
+    expect(stale.rule.version).toBe(3);
+    expect(writeOutcome(new ConflictError(null, { error: "stale_rule", rule: null })).kind).toBe("removed");
+  });
+
+  it("hands back the current list on a reorder conflict", () => {
+    const out = writeOutcome(new ConflictError(null, { error: "rules_changed", rules: [rule()] }));
+    expect(out).toMatchObject({ kind: "list_changed", text: "The list changed — reloaded." });
+    expect(out.rules).toHaveLength(1);
+  });
+
+  it("words everything else with errorText", () => {
+    expect(writeOutcome(new ApiError(422, { error: "rule_limit", limit: 30 }))).toEqual({
+      kind: "error",
+      text: "A project can have up to 30 highlight rules.",
+    });
+  });
+});
+
+describe("followToggle", () => {
+  const draft = (over = {}) => ({ id: "hr_4f2a9c", version: 3, name: "Mine", color: "red", condition: null, enabled: true, ...over });
+
+  it("follows the switch when the draft is on the version that was switched", () => {
+    expect(followToggle(draft(), rule({ version: 3 }), rule({ version: 4, enabled: false }))).toEqual(
+      draft({ version: 4, enabled: false })
+    );
+  });
+
+  it("leaves a draft of an older version alone, so Save still meets the stale warning", () => {
+    const d = draft({ version: 1 });
+    expect(followToggle(d, rule({ version: 2 }), rule({ version: 3 }))).toBe(d);
+  });
+
+  it("leaves a draft of another rule alone", () => {
+    const d = draft({ id: "hr_000001" });
+    expect(followToggle(d, rule(), rule({ version: 4 }))).toBe(d);
+  });
+});
+
+describe("ruleRemoved", () => {
+  it("is true only when a fresh list came back without the rule", () => {
+    expect(ruleRemoved({ rules: [rule({ id: "b" })] }, "a")).toBe(true);
+    expect(ruleRemoved({ rules: [rule({ id: "a" })] }, "a")).toBe(false);
+    expect(ruleRemoved(null, "a")).toBe(false);
   });
 });
