@@ -84,7 +84,7 @@ def test_visibility_only_hidden_hides():
                frow("title", origin="builtin", hidden=True)])
     assert c.field(ATTR).visible
     assert c.field(ATTR2).visible and c.field(ATTR2).unnamed
-    assert c.field(ATTR2).label == "Unnamed field 1"
+    assert c.field(ATTR2).label == "Unnamed field 2"  # its place among all custom fields
     assert not c.field(ATTR3).visible
     assert not c.field("title").visible and c.field("title").hidden
     keys = [f.key for f in c.visible_fields()]
@@ -121,7 +121,7 @@ def test_builtins_first_then_custom_by_name():
 
 
 def test_unnamed_numbering_stable_by_first_seen_then_key():
-    """"Unnamed field N" follows the catalog's unnamed order (first seen, then key), whatever
+    """"Unnamed field N" is the place among all custom fields (first seen, then key), whatever
     order the rows come in; ids are never shown."""
     rows = [frow(ATTR3, first=T0 + timedelta(days=2)), frow(ATTR, first=T0),
             frow(ATTR2, first=T0), frow("d0000000-0000-0000-0000-000000000001", manual="Named")]
@@ -151,6 +151,30 @@ def test_unnamed_options_numbered_per_field_by_first_seen():
         ATTR: {OPT1: "Schuff", OPT2: "Unnamed option 1", OPT3: "Unnamed option 2"},
         ATTR2: {OPT1: "Unnamed option 1"}}
     assert c.option_labels() == {ATTR: {OPT1: "Schuff"}}  # matching: real names only
+
+
+def test_naming_one_field_or_option_keeps_the_others_numbers(memory_store):
+    """Numbers are positions among all custom fields (options: among the field's options) by
+    first seen, then id; naming one leaves a gap instead of renumbering the rest (table,
+    export headers, condition text and setup list would all shift)."""
+    s = memory_store
+    s.create_project(PID, "Catalog", "acc", "x@nyase.com")
+    s.record_discovered(PID, "rfi", {
+        ATTR: DiscoveredField(kinds={"text"}, options=set())}, T0)
+    s.record_discovered(PID, "rfi", {
+        ATTR2: DiscoveredField(kinds={"options"}, options={OPT1})}, T0 + timedelta(days=1))
+    s.record_discovered(PID, "rfi", {
+        ATTR2: DiscoveredField(kinds={"options"}, options={OPT2})}, T0 + timedelta(days=2))
+    c = load_catalog(s, PID, source="catalog")
+    assert (c.field(ATTR).label, c.field(ATTR2).label) == ("Unnamed field 1", "Unnamed field 2")
+    assert [o.label for o in c.field(ATTR2).options] == ["Unnamed option 1", "Unnamed option 2"]
+    v = s.get_catalog(PID, "rfi")["version"]
+    v = s.update_catalog_field(PID, "rfi", ATTR, name="Vendor ref", expected_version=v, by="a@x")
+    s.update_catalog_option(PID, "rfi", ATTR2, OPT1, name="Schuff", expected_version=v, by="a@x")
+    c = load_catalog(s, PID, source="catalog")
+    assert c.field(ATTR2).label == "Unnamed field 2"
+    assert c.field(ATTR2).option(OPT2).label == "Unnamed option 2"
+    assert catalog_json(c)["fields"][-1]["label"] == "Unnamed field 2"
 
 
 def test_date_kind_custom_field_is_date_type():
@@ -223,7 +247,7 @@ def test_resolve_named_unnamed_unknown():
 def test_option_text_neutral():
     f = increment_catalog()
     assert f.option_text(OPT1) == "INC 3"
-    assert f.option_text(OPT2) == "Unnamed option 1"  # known, unnamed: numbered
+    assert f.option_text(OPT2) == "Unnamed option 2"  # known, unnamed: numbered by place
     assert f.option_text(OPT3) == UNLABELLED_OPTION == "Unnamed option"  # unknown id
 
 
@@ -294,7 +318,7 @@ def test_catalog_json_visible_vs_all_has_no_unnamed_in_visible():
     by_key = {f["key"]: f for f in vis["fields"]}
     assert ATTR3 not in by_key  # hidden by an admin
     assert by_key[ATTR2]["name"] is None and by_key[ATTR2]["unnamed"] is True
-    assert by_key[ATTR2]["label"] == "Unnamed field 1"
+    assert by_key[ATTR2]["label"] == "Unnamed field 2"
     inc = by_key[ATTR]
     assert inc == {"key": ATTR, "origin": "custom", "name": "Increment", "label": "Increment",
                    "unnamed": False, "nameSource": "manual",
@@ -302,7 +326,7 @@ def test_catalog_json_visible_vs_all_has_no_unnamed_in_visible():
                    "hidden": False,
                    "options": [{"id": OPT1, "name": "INC 1", "label": "INC 1", "unnamed": False,
                                 "nameSource": "manual", "hidden": False},
-                               {"id": OPT2, "name": None, "label": "Unnamed option 1",
+                               {"id": OPT2, "name": None, "label": "Unnamed option 2",
                                 "unnamed": True, "nameSource": None, "hidden": False}]}
     assert by_key["status"]["options"][0] == {"id": "draft", "name": "Draft", "label": "Draft",
                                               "unnamed": False, "nameSource": "builtin",

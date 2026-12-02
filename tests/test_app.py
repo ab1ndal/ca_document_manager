@@ -2318,7 +2318,7 @@ def test_fields_visible_only_for_staff(env):
     by_key = {f["key"]: f for f in body["fields"]}
     assert by_key[IMPACT]["name"] == "Impact"
     # an unnamed option is listed under its neutral label (never hidden for lack of a name)
-    assert [o["label"] for o in by_key[IMPACT]["options"]] == ["Rebar", "Unnamed option 1"]
+    assert [o["label"] for o in by_key[IMPACT]["options"]] == ["Rebar", "Unnamed option 2"]
     assert all(f["label"] for f in body["fields"]) and all("usage" not in f for f in body["fields"])
     assert _fields(env, query="").status_code == 200  # kind defaults to rfi
     r = _fields(env, query="kind=submittal")

@@ -47,7 +47,7 @@ class CatalogOption:
     name_source: NameSource | None
     hidden: bool
     last_seen_at: datetime | None
-    unnamed_number: int = 0      # 1-based among the field's unnamed options (0 = named)
+    unnamed_number: int = 0      # 1-based among all the field's options (0 = named)
 
     @property
     def label(self) -> str:
@@ -66,7 +66,7 @@ class CatalogField:
     category: str                # ConfigTab group (core, dates, ..., customAttributes)
     hidden: bool
     options: tuple[CatalogOption, ...]   # sorted by name (natural), unnamed last
-    unnamed_number: int = 0      # 1-based among the project's unnamed custom fields (0 = named)
+    unnamed_number: int = 0      # 1-based among all the project's custom fields (0 = named)
     seen: bool = False           # a sync saw it carrying a value (custom fields)
     _by_id: dict = dc_field(default=None, init=False, repr=False, compare=False, hash=False)
 
@@ -79,8 +79,8 @@ class CatalogField:
 
     @property
     def label(self) -> str:
-        """What a reader sees: the name, else "Unnamed field N" (numbered by the catalog's
-        unnamed order, first seen then key, so stable per project; never the id)."""
+        """What a reader sees: the name, else "Unnamed field N" (N = its place among all
+        custom fields, first seen then key, so naming another never renumbers it; never the id)."""
         return self.name or unnamed_field_label(self.unnamed_number)
 
     @property
@@ -217,23 +217,29 @@ def _named(row: dict) -> tuple[str | None, NameSource | None]:
     return None, None
 
 
+def _positions(rows: list[dict], id_col: str) -> dict[str, int]:
+    """id -> 1-based position among ALL `rows` (named or not) by first seen, then id: the
+    stable "Unnamed ... N" number. Naming one row leaves a gap; nothing is renumbered."""
+    ordered = sorted(rows, key=lambda r: (_seen_key(r), r[id_col]))
+    return {r[id_col]: i for i, r in enumerate(ordered, 1)}
+
+
 def _sorted_options(rows: list[dict]) -> tuple[CatalogOption, ...]:
-    """Named options by natural name (then id), unnamed last by first seen, then id; unnamed
-    ones numbered 1.. in that order."""
+    """Named options by natural name (then id), unnamed last by first seen, then id; an unnamed
+    one numbered by its position among all the field's options (`_positions`)."""
     def key(row):
         name, _ = _named(row)
         if name:
             return (0, _natural(name), (False, 0.0), row["option_id"])
         return (1, (), _seen_key(row), row["option_id"])
 
+    numbers = _positions(rows, "option_id")
     out = []
-    unnamed = 0
     for row in sorted(rows, key=key):
         name, source = _named(row)
-        if not name:
-            unnamed += 1
         out.append(CatalogOption(row["option_id"], name, source, bool(row.get("hidden")),
-                                 row.get("last_seen_at"), 0 if name else unnamed))
+                                 row.get("last_seen_at"),
+                                 0 if name else numbers[row["option_id"]]))
     return tuple(out)
 
 
@@ -253,8 +259,9 @@ def build_catalog(project_id: str, item_kind: ItemKind, rows: dict,
                   rfi_types: dict[str, str]) -> Catalog:
     """Pure: `rows` in the `Store.get_catalog` shape + the synced RFI type map -> Catalog.
     Built-ins first in connector order (hidden from a stored built-in row), then custom fields
-    by display name (natural), unnamed last by first seen, then key (and numbered 1.. in that
-    order: "Unnamed field 1", ...). A custom field whose values are dates gets type `date`."""
+    by display name (natural), unnamed last by first seen, then key; an unnamed one numbered
+    by its position among all custom fields by first seen, then key ("Unnamed field 3"; stable
+    when another field is named). A custom field whose values are dates gets type `date`."""
     field_rows = rows.get("fields") or []
     builtin_rows = {r["field_key"]: r for r in field_rows if r.get("origin") == "builtin"}
     opts_by_field: dict[str, list[dict]] = {}
@@ -279,18 +286,16 @@ def build_catalog(project_id: str, item_kind: ItemKind, rows: dict,
             return (0, _natural(name), (False, 0.0), row["field_key"])
         return (1, (), _seen_key(row), row["field_key"])
 
-    unnamed = 0
+    numbers = _positions(custom, "field_key")
     for row in sorted(custom, key=custom_key):
         name, source = _named(row)
-        if not name:
-            unnamed += 1
         kind = row.get("value_kind") or "unknown"
         fields.append(CatalogField(
             key=row["field_key"], origin="custom", name=name, name_source=source,
             type=_CUSTOM_DATE_TYPE if kind == "date" else _CUSTOM_TYPE, value_kind=kind,
             category=_CUSTOM_CATEGORY, hidden=bool(row.get("hidden")),
             options=_sorted_options(opts_by_field.get(row["field_key"], [])),
-            unnamed_number=0 if name else unnamed,
+            unnamed_number=0 if name else numbers[row["field_key"]],
             seen=row.get("first_seen_at") is not None))
     return Catalog(project_id, item_kind, int(rows.get("version") or 0), tuple(fields))
 

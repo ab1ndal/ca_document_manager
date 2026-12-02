@@ -343,7 +343,7 @@ def test_prove_reports_unnamed_field_only_in_catalog(memory_store, monkeypatch, 
     store = ucsf_store(memory_store)
     code, out, _ = prove_cli(store, monkeypatch, capsys)
     assert code == 1
-    assert "customAttributes: field 'Unnamed field 1' only in catalog" in out
+    assert "customAttributes: field 'Unnamed field 3' only in catalog" in out
     assert UNNAMED_ATTR not in out
 
 

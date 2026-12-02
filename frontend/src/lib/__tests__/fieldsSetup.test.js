@@ -316,7 +316,7 @@ describe("patchCatalog", () => {
 });
 
 describe("fields missing names", () => {
-  // the server's neutral labels (numbered by the catalog's unnamed order)
+  // the server's neutral labels (numbered by place among all custom fields)
   const labelled = {
     ...catalog,
     fields: catalog.fields.map((f) =>

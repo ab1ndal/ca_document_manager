@@ -2,6 +2,8 @@
 name every field and option exactly as today's `backend.fields` helpers do."""
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from backend import fields
@@ -73,7 +75,9 @@ def test_legacy_visible_set_equals_field_catalog(learned):
     assert got == {(g["key"], g["label"]) for g in fields.field_catalog(learned)}
     # an unnamed field is shown too, under its neutral label (never hidden for lack of a name)
     unnamed = [f for f in catalog.visible_fields() if not f.name]
-    assert [f.label for f in unnamed] == [f"Unnamed field {i}" for i in range(1, len(unnamed) + 1)]
+    labels = [f.label for f in unnamed]
+    assert len(set(labels)) == len(labels)
+    assert all(re.fullmatch(r"Unnamed field [1-9]\d*", label) for label in labels)
 
 
 def test_legacy_visible_types_and_categories_equal_field_catalog():
