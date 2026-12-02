@@ -897,6 +897,23 @@ def _rfi_folder(store, pid: str, rfi_id: str) -> tuple[dict, str]:
     return rfi.data, urn
 
 
+def _known_files(store, pid: str, rfi_id: str) -> list[dict] | None:
+    """The stored attachment records of an RFI (real names), or None; a DB error -> None
+    (the folder names are shown instead, never an id-only one)."""
+    try:
+        return (store.get_rfi_derived(pid, [rfi_id]).get(rfi_id) or {}).get("attachmentFiles")
+    except _DB_ERRORS as e:
+        logger.warning("attachments: stored names not read: %s", e)
+        return None
+
+
+def _shown_files(store, pid: str, rfi_id: str, files: list[dict]) -> list[dict]:
+    """A fresh folder listing with each file's shown name (stored real name, else the folder
+    name, never an id-only name) in "name"; "file" keeps the folder name."""
+    shown = attachments.shown_for_listing(files, _known_files(store, pid, rfi_id))
+    return [{**f, "file": f.get("name"), "name": n} for f, n in zip(files, shown)]
+
+
 def _file_response(fileobj, media_type: str, filename: str) -> StreamingResponse:
     """Stream a temporary file (rewound) to the client; it is closed (and its disk spill
     deleted) when the body ends, and again by a background task if the client went away."""
@@ -1714,18 +1731,33 @@ def _add_routes(app: FastAPI) -> None:
     def rfi_attachments(request: Request, rfi_id: str,
                         ctx: ProjectCtx = Depends(project_access("export"))):
         """The RFI's files read from ACC now (user-triggered, for when a sync has not stored the
-        names yet): name, opaque ref, size, modified time. Names are written through when there
-        are any (an empty list would read as "synced" yet hide the files ACC counts)."""
+        names yet): shown name, opaque ref, size, modified time. The attachment records (real
+        names of files stored under ACC's internal names) are read too, best effort: a failed
+        read keeps the stored real names, else the folder names (never an id-only one). Names
+        and records are written through when there are any (an empty list would read as
+        "synced" yet hide the files ACC counts)."""
         store = request.app.state.store
         _, urn = _rfi_folder(store, ctx.pid, rfi_id)
-        files = ctx.runtime.client.folder_files(urn)
-        names = [f["name"] for f in files if f["name"]]
-        if names:
+        client = ctx.runtime.client
+        files = client.folder_files(urn)
+        try:
+            records = client.rfi_attachments(rfi_id)
+        except AccAuthExpired:
+            raise
+        except Exception as e:  # noqa: BLE001 - best effort: folder / stored names instead
+            logger.warning("attachments: records of %s not read: %s", rfi_id,
+                           str(e) or type(e).__name__)
+            records = None
+        names = [f["name"] for f in files]
+        entries = attachments.file_entries(
+            names, records, known=_known_files(store, ctx.pid, rfi_id) if records is None else None)
+        if any(names):
             try:
-                store.set_attachment_names(ctx.pid, {rfi_id: names})
+                store.set_attachment_names(ctx.pid, {rfi_id: names}, files={rfi_id: entries})
             except _DB_ERRORS as e:
                 logger.warning("attachments: names not stored: %s", e)
-        return {"files": attachments.listing(files)}
+        shown = attachments.shown_names(entries)
+        return {"files": attachments.listing([{**f, "shown": n} for f, n in zip(files, shown)])}
 
     @app.post("/api/projects/{pid}/rfis/{rfi_id}/attachments/zip")
     def rfi_attachments_zip(request: Request, rfi_id: str,
@@ -1736,7 +1768,8 @@ def _add_routes(app: FastAPI) -> None:
         ident = str(data.get("customIdentifier") or "").strip()
         folder = safe_filename(ident) if ident else "rfi"
         client = ctx.runtime.client
-        out, _ = attachments.build_zip(client, client.folder_files(urn), folder)
+        files = _shown_files(request.app.state.store, ctx.pid, rfi_id, client.folder_files(urn))
+        out, _ = attachments.build_zip(client, files, folder)
         return _file_response(out, "application/zip", f"{folder}.zip")
 
     @app.post("/api/projects/{pid}/rfis/{rfi_id}/attachments/file")
@@ -1744,10 +1777,13 @@ def _add_routes(app: FastAPI) -> None:
                             ctx: ProjectCtx = Depends(project_access("export"))):
         """One file by its opaque ref, resolved against a fresh listing of this RFI's own
         folder; a ref that matches nothing there -> 404."""
-        _, urn = _rfi_folder(request.app.state.store, ctx.pid, rfi_id)
+        store = request.app.state.store
+        _, urn = _rfi_folder(store, ctx.pid, rfi_id)
         client = ctx.runtime.client
-        file = attachments.find_file(client.folder_files(urn), body.ref.strip())
+        files = client.folder_files(urn)
+        file = attachments.find_file(files, body.ref.strip())
         if file is None:
             raise NotFound()
+        shown = _shown_files(store, ctx.pid, rfi_id, files)[files.index(file)]["name"]
         out = attachments.download_one(client, file)
-        return _file_response(out, "application/octet-stream", file["name"])
+        return _file_response(out, "application/octet-stream", shown)

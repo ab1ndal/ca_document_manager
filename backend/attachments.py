@@ -106,10 +106,12 @@ def find_file(files: list[dict], ref: str) -> dict | None:
 
 
 def listing(files: list[dict]) -> list[dict]:
-    """Client-facing file list: name, opaque ref, size and modified time (no ids)."""
+    """Client-facing file list: shown name (`shown`, else the folder name), opaque ref (by
+    folder name), size and modified time (no ids)."""
     refs = file_refs(f.get("name") or "" for f in files)
-    return [{"name": f.get("name") or UNNAMED, "ref": ref, "size": f.get("size"),
-             "modifiedAt": f.get("modifiedAt")} for f, ref in zip(files, refs)]
+    return [{"name": f.get("shown") or f.get("name") or UNNAMED, "ref": ref,
+             "size": f.get("size"), "modifiedAt": f.get("modifiedAt")}
+            for f, ref in zip(files, refs)]
 
 
 # ---------------------------------------------------------------- shown names (attachment records)

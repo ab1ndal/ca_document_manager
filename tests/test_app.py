@@ -1398,6 +1398,64 @@ def test_rfi_attachments_empty_listing_is_not_stored(env):
     assert env.store.get_rfi_derived(P, [rfi["id"]]) == {}  # still "not synced", not "no files"
 
 
+UUID_PDF = "5c84c8fa-0392-4b0b-a175-59178229cd8c.pdf"
+
+
+def _response_file_env(env):
+    """05369: the response file sits in the folder under ACC's internal name."""
+    rfi = _files_env(env)
+    env.acc.files = [("L2 HSS support.pdf", b"one"), (UUID_PDF, b"two"),
+                     (UUID_PDF.replace("5c84", "7e00"), b"three")]
+    env.acc.attachment_records[rfi["id"]] = [
+        {"attachmentType": "rfiResponse", "displayName": "RFI-5369-NYA SSK.pdf",
+         "domainEntityId": "resp-1", "fileName": UUID_PDF, "createdBy": "U1",
+         "createdAt": None, "deletedAt": None}]
+    return rfi
+
+
+def test_attachments_listing_uses_real_names_and_stores_records(env):
+    rfi = _response_file_env(env)
+    r = env.http.get(f"{BASE}/rfis/{rfi['id']}/attachments", headers=AUTH)
+    assert r.status_code == 200
+    files = r.json()["files"]
+    assert [f["name"] for f in files] == ["L2 HSS support.pdf", "RFI-5369-NYA SSK.pdf",
+                                          "Attachment 3.pdf"]
+    assert "5c84c8fa" not in str([f["name"] for f in files])
+    detail = env.http.get(f"{BASE}/rfis/{rfi['id']}", headers=AUTH).json()
+    assert detail["attachments"][1]["responseId"] == "resp-1"
+    assert [a["ref"] for a in detail["attachments"]] == [f["ref"] for f in files]
+    # the download resolves the ref to the real file and names it by its real name
+    got = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/file", headers=AUTH,
+                        json={"ref": files[1]["ref"]})
+    assert got.status_code == 200 and got.content == b"two"
+    assert "RFI-5369-NYA%20SSK.pdf" in got.headers["content-disposition"]
+    got = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/file", headers=AUTH,
+                        json={"ref": files[2]["ref"]})
+    assert "Attachment%203.pdf" in got.headers["content-disposition"]
+
+
+def test_attachments_zip_uses_stored_real_names(env):
+    rfi = _response_file_env(env)
+    env.http.get(f"{BASE}/rfis/{rfi['id']}/attachments", headers=AUTH)  # stores the records
+    env.acc.calls.clear()
+    r = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/zip", headers=AUTH)
+    assert r.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+        assert {n: zf.read(n) for n in zf.namelist()} == {
+            "05887/L2 HSS support.pdf": b"one", "05887/RFI-5369-NYA SSK.pdf": b"two",
+            "05887/Attachment 3.pdf": b"three"}
+    assert not [c for c in env.acc.calls if c[0] == "rfi_attachments"]  # DB names only
+
+
+def test_attachments_listing_records_failure_falls_back(env):
+    rfi = _response_file_env(env)
+    env.acc.attachment_records[rfi["id"]] = AccError(500, "boom")
+    r = env.http.get(f"{BASE}/rfis/{rfi['id']}/attachments", headers=AUTH)
+    assert r.status_code == 200
+    assert [f["name"] for f in r.json()["files"]] == [
+        "L2 HSS support.pdf", "Attachment 2.pdf", "Attachment 3.pdf"]
+
+
 def test_attachment_file_name_header_is_safe(env):
     rfi = _files_env(env)
     env.acc.files = [("Plan\r\nX: y é.pdf", b"x")]
