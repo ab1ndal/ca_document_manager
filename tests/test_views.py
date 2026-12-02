@@ -575,6 +575,59 @@ def test_rfi_detail_full_record(memory_store):
     assert "secret" not in str(d) and UNNAMED_ATTR not in str(d)
 
 
+UUID_PDF = "5c84c8fa-0392-4b0b-a175-59178229cd8c.pdf"
+
+
+def response_files(store, rid, people=None):
+    """05369 shape: an original file in the folder, a response file under ACC's internal name
+    whose real name is only in the attachment records."""
+    from backend.attachments import file_entries
+    folder = ["L2 HSS support.pdf", UUID_PDF, UUID_PDF.replace("5c84", "7e00")]
+    records = [{"attachmentType": "rfiResponse", "displayName": "RFI-5369-NYA SSK.pdf",
+                "domainEntityId": "resp-1", "fileName": UUID_PDF, "createdBy": "U1",
+                "createdAt": "2026-11-20T18:00:00.000Z", "deletedAt": None}]
+    store.set_attachment_names(P, {rid: folder}, files={rid: file_entries(folder, records)})
+    if people:
+        store.merge_people(P, people, "attachment")
+    return folder
+
+
+def test_rfi_detail_attachments_real_names_and_responses(memory_store):
+    rfi = fx.make_rfi(responses=[{"id": "resp-1", "text": "See SSK", "createdBy": "U1",
+                                  "createdAt": "2026-11-20T18:00:00.000Z"}])
+    store = seed(memory_store, [rfi])
+    folder = response_files(store, rfi["id"], {"U1": "Ann Lee"})
+    d = ViewService(store, P).rfi_detail(rfi["id"])
+    from backend.attachments import file_refs
+    assert d["attachmentNames"] == ["L2 HSS support.pdf", "RFI-5369-NYA SSK.pdf",
+                                    "Attachment 3.pdf"]
+    assert d["attachments"] == [
+        {"name": "L2 HSS support.pdf", "ref": file_refs(folder)[0], "kind": None,
+         "responseId": None, "addedBy": None, "addedAt": None},
+        {"name": "RFI-5369-NYA SSK.pdf", "ref": file_refs(folder)[1], "kind": "response",
+         "responseId": "resp-1", "addedBy": "Ann Lee", "addedAt": "2026-11-20T18:00:00.000Z"},
+        {"name": "Attachment 3.pdf", "ref": file_refs(folder)[2], "kind": None,
+         "responseId": None, "addedBy": None, "addedAt": None}]
+    assert all("createdBy" not in a for a in d["attachments"])  # people as names only
+
+
+def test_rfi_detail_read_folder_without_files(memory_store):
+    rfi = fx.make_rfi()
+    store = seed(memory_store, [rfi])
+    store.set_attachment_names(P, {rfi["id"]: []}, files={rfi["id"]: []})
+    d = ViewService(store, P).rfi_detail(rfi["id"])
+    assert d["attachments"] == [] and d["attachmentNames"] == []  # read: no files
+
+
+def test_inc3_log_ssk_from_real_names(memory_store):
+    r = fx.make_rfi(customIdentifier="05369", title="INC 3 - Seq 15 - Beam",
+                    rfiTypeId=fx.TYPE_INC3)
+    store = seed(memory_store, [r])
+    response_files(store, r["id"])
+    (row,) = ViewService(store, P).get_view("INC 3", ALICE, fields=["inc3Log"])["items"]
+    assert row["inc3Log"]["SSK#"] == "RFI-5369-NYA SSK"
+
+
 def test_rfi_detail_custom_fields_follow_field_list_order(memory_store):
     rfi = fx.make_rfi(customAttributes=[{"id": VENDOR_ATTR, "values": ["V-1"]},
                                         fx.increment_attr(3)])

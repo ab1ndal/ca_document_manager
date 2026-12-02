@@ -23,7 +23,7 @@ from typing import Any, Callable
 
 from backend import flags as flag_rules
 from backend import highlights, inc3_log
-from backend.attachments import file_refs
+from backend.attachments import display_files
 from backend.activity import received_fallback
 from backend.catalog import Catalog, load_catalog
 from backend.catalog_legacy import LEGACY_VERSION
@@ -357,7 +357,7 @@ class ViewService:
             if self._wants(fields, INC3_LOG_FIELD, star=False):
                 row[INC3_LOG_FIELD] = inc3_log.log_row(
                     row, user_id=ctx["user_id"], received=received,
-                    attachment_names=extra.get("attachmentNames"))
+                    attachment_names=[f["name"] for f in display_files(extra) or []])
         if fields is None:
             return pick_fields(row, None)
         if fields == "*":
@@ -849,7 +849,7 @@ class ViewService:
         spec = (self._received_spec(self._conditions_context(catalog))
                 if self.effective_mode() == "conditions" else None)
         received = self._received(data, extra, spec)
-        names = extra.get("attachmentNames")
+        files = display_files(extra)
         history = self.store.get_rfi_history(self.project_id, rfi_id)
         people = self.store.get_people(self.project_id)
         timeline_ctx = {"people": people, "locations": self.store.get_locations(self.project_id),
@@ -865,12 +865,17 @@ class ViewService:
             "customFields": [self._custom_field(catalog.field(aid), labels[aid], values[aid])
                              for aid in shown],
             "receivedByNyaAt": received.isoformat() if received else None,
-            # None = no file names stored (folder not read by a sync yet, or no attachments;
-            # the frontend tells them apart with `attachmentsCount`)
-            "attachmentNames": list(names) if names else None,
-            # the same names with the opaque ref the per-file download takes
-            "attachments": ([{"name": n, "ref": r} for n, r in zip(names, file_refs(names))]
-                            if names else None),
+            # None = no files stored (folder not read by a sync yet); [] = read, no files.
+            # Shown names: ACC's real name of a file stored under an internal one, never an
+            # id-only name ("Attachment N")
+            "attachmentNames": [f["name"] for f in files] if files is not None else None,
+            # with the opaque ref the per-file download takes, the response a file was
+            # attached to (`responseId`, matches `rfi.responses[].id`) and who added it when
+            "attachments": ([{"name": f["name"], "ref": f["ref"], "kind": f["kind"],
+                              "responseId": f["responseId"],
+                              "addedBy": people.get(f["createdBy"]) if f["createdBy"] else None,
+                              "addedAt": f["createdAt"]} for f in files]
+                            if files is not None else None),
             "hasDetail": rfi.has_detail,
         }
 
