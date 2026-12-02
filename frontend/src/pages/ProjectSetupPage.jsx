@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, ArrowRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
 import { AppTitle } from "@/components/BrandMark";
@@ -70,6 +70,7 @@ export default function ProjectSetupPage({
   onSelectProject,
   onShowProjects,
   onBack,
+  onOpenHighlights,
   onNewProject,
   onProjectChanged,
   onLogout,
@@ -224,19 +225,34 @@ export default function ProjectSetupPage({
             </React.Suspense>
           ) : null}
 
-          <Section title="Coming later" description="These are set up for each project in a later release.">
-            <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200">
-              {setupLaterItems(conditionSettings).map((item) => (
-                <li key={item.title} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-3">
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-slate-800">{item.title}</p>
-                    <p className="text-xs text-slate-500">{item.text}</p>
-                  </div>
-                  <span className="text-sm text-slate-400">{NOT_SET_UP}</span>
-                </li>
-              ))}
-            </ul>
-          </Section>
+          {onOpenHighlights ? (
+            <Section
+              title="Highlight rules"
+              description="Which RFIs get marked for attention, with a named color, in the table and the export."
+              actions={
+                <Button variant="outline" onClick={onOpenHighlights}>
+                  Manage highlights
+                  <ArrowRight aria-hidden="true" />
+                </Button>
+              }
+            />
+          ) : null}
+
+          {setupLaterItems(conditionSettings).length ? (
+            <Section title="Coming later" description="These are set up for each project in a later release.">
+              <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+                {setupLaterItems(conditionSettings).map((item) => (
+                  <li key={item.title} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-3">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-slate-800">{item.title}</p>
+                      <p className="text-xs text-slate-500">{item.text}</p>
+                    </div>
+                    <span className="text-sm text-slate-400">{NOT_SET_UP}</span>
+                  </li>
+                ))}
+              </ul>
+            </Section>
+          ) : null}
         </main>
       </div>
       <Toaster toasts={toasts} onDismiss={dismissToast} />

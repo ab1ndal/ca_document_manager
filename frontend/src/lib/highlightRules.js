@@ -110,3 +110,94 @@ export function moveRule(ids, from, to) {
   next.splice(at, 0, moved);
   return next;
 }
+
+const COPY = " (copy)";
+const KIND = "rfi";
+
+/** `name` cut to `max` characters (code points), without spaces left at the cut. */
+const cut = (name, max) => [...name].slice(0, Math.max(0, max)).join("").trimEnd();
+
+/**
+ * The name for a duplicate of `name`: "{name} (copy)" within 60 characters (the name is cut,
+ * the suffix kept); "(copy 2)", "(copy 3)"… when another rule already has that name.
+ */
+export function duplicateName(name, rules) {
+  const base = shownText(name) || "Unnamed rule";
+  const taken = new Set((Array.isArray(rules) ? rules : []).filter(isObject).map((r) => fold(r.name)));
+  for (let n = 1; ; n += 1) {
+    const suffix = n === 1 ? COPY : ` (copy ${n})`;
+    const candidate = `${cut(base, MAX_NAME_LENGTH - [...suffix].length)}${suffix}`;
+    if (!taken.has(fold(candidate))) return candidate;
+  }
+}
+
+const copyCondition = (cond) => (isObject(cond) ? JSON.parse(JSON.stringify(cond)) : null);
+
+/**
+ * The editor's draft {id, version, name, color, condition, enabled} for a stored rule, or a new
+ * empty rule (first palette color) when `rule` is null.
+ */
+export function draftFor(rule, palette) {
+  if (!isObject(rule)) {
+    return { id: null, version: null, name: "", color: paletteOf(palette)[0]?.id ?? UNKNOWN_COLOR, condition: null, enabled: true };
+  }
+  return {
+    id: rule.id,
+    version: rule.version ?? null,
+    name: typeof rule.name === "string" ? rule.name : "",
+    color: rule.color,
+    condition: copyCondition(rule.condition),
+    enabled: rule.enabled !== false,
+  };
+}
+
+/** A new draft copying `rule` (saved at the bottom of the list). */
+export function duplicateDraft(rule, rules) {
+  return { ...draftFor(rule), id: null, version: null, name: duplicateName(rule?.name, rules) };
+}
+
+/** The request body for a draft: POST for a new rule (no id), else PUT with its version. */
+export function draftBody(draft) {
+  const parts = {
+    name: String(draft?.name ?? "").trim(),
+    color: draft?.color,
+    condition: draft?.condition,
+    enabled: draft?.enabled !== false,
+  };
+  return draft?.id ? { version: draft.version, ...parts } : { kind: KIND, ...parts };
+}
+
+/** What a list row offers: nothing without edit rights; no move past either end. */
+export function ruleActions(row, index, count) {
+  const edit = row?.canEdit === true;
+  return {
+    moveUp: edit && index > 0,
+    moveDown: edit && index < count - 1,
+    toggle: edit,
+    edit,
+    duplicate: edit && count < MAX_RULES,
+    remove: edit,
+  };
+}
+
+/** Shown when a save or delete finds the rule gone (someone else deleted it). */
+export const REMOVED_TEXT =
+  "Someone removed this rule. Your changes are still here — save them as a new rule, or cancel.";
+
+/**
+ * A failed rule write as what to do: removed (404, or a stale answer with no current rule),
+ * stale (someone saved first; `rule` = theirs), list_changed (reorder; `rules` = current list),
+ * or error (words only).
+ */
+export function writeOutcome(err) {
+  const body = err?.body;
+  if (err?.status === 404) return { kind: "removed", text: REMOVED_TEXT };
+  if (body?.error === "stale_rule") {
+    if (!isObject(body.rule)) return { kind: "removed", text: REMOVED_TEXT };
+    return { kind: "stale", text: conflictText(body), rule: body.rule };
+  }
+  if (body?.error === "rules_changed") {
+    return { kind: "list_changed", text: conflictText(body), rules: Array.isArray(body.rules) ? body.rules : null };
+  }
+  return { kind: "error", text: errorText(err) };
+}

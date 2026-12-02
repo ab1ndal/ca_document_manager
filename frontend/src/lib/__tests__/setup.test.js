@@ -243,7 +243,7 @@ describe("condition settings on the setup page", () => {
 
   it("keeps the scope placeholder until the scope section is shown", async () => {
     const { setupLaterItems } = await import("../setup.js");
-    expect(setupLaterItems(false).map((i) => i.title)).toEqual(["Scope & base filters", "Highlight rules"]);
-    expect(setupLaterItems(true).map((i) => i.title)).toEqual(["Highlight rules"]);
+    expect(setupLaterItems(false).map((i) => i.title)).toEqual(["Scope & base filters"]);
+    expect(setupLaterItems(true)).toEqual([]); // highlight rules have their own page
   });
 });

@@ -158,6 +158,7 @@ export default function MainPage({
   onSelectProject,
   onShowProjects,
   onOpenSetup,
+  onOpenHighlights,
   onNewProject,
   onProjectGone,
   onLogout,
@@ -840,39 +841,52 @@ export default function MainPage({
                     ) : null}
                   </div>
                 </div>
-                {activeFlags.length ? (
-                  <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Highlighted:">
-                    <span className="text-xs font-semibold text-slate-600">Highlighted:</span>
-                    {activeFlags.map(flagChip).map(({ key, name, color }) => {
-                      const on = shownFlags.includes(key);
-                      return (
-                        <button
-                          key={key}
-                          type="button"
-                          aria-pressed={on}
-                          title={on ? `Showing only "${name}" rows — click to show all` : `Show only rows highlighted "${name}"`}
-                          onClick={() => setSelectedFlags((cur) => toggleFlag(cur, key))}
-                          style={
-                            on
-                              ? { background: color.marker, borderColor: color.marker, color: "#fff" }
-                              : { background: color.chip.bg, borderColor: color.chip.border, color: color.chip.text }
-                          }
-                          className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold hover:brightness-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-700"
-                        >
-                          {name}
-                          <span className="rounded-full bg-white/60 px-1.5 text-slate-900">
-                            {flagCountByKey[key] ?? 0}
-                          </span>
-                        </button>
-                      );
-                    })}
-                    {shownFlags.length ? (
+                {activeFlags.length || onOpenHighlights ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {activeFlags.length ? (
+                      <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Highlighted:">
+                        <span className="text-xs font-semibold text-slate-600">Highlighted:</span>
+                        {activeFlags.map(flagChip).map(({ key, name, color }) => {
+                          const on = shownFlags.includes(key);
+                          return (
+                            <button
+                              key={key}
+                              type="button"
+                              aria-pressed={on}
+                              title={on ? `Showing only "${name}" rows — click to show all` : `Show only rows highlighted "${name}"`}
+                              onClick={() => setSelectedFlags((cur) => toggleFlag(cur, key))}
+                              style={
+                                on
+                                  ? { background: color.marker, borderColor: color.marker, color: "#fff" }
+                                  : { background: color.chip.bg, borderColor: color.chip.border, color: color.chip.text }
+                              }
+                              className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold hover:brightness-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-700"
+                            >
+                              {name}
+                              <span className="rounded-full bg-white/60 px-1.5 text-slate-900">
+                                {flagCountByKey[key] ?? 0}
+                              </span>
+                            </button>
+                          );
+                        })}
+                        {shownFlags.length ? (
+                          <button
+                            type="button"
+                            className="text-xs font-semibold text-slate-600 underline underline-offset-2 hover:text-slate-900"
+                            onClick={() => setSelectedFlags([])}
+                          >
+                            Show all
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                    {onOpenHighlights ? (
                       <button
                         type="button"
-                        className="text-xs font-semibold text-slate-600 underline underline-offset-2 hover:text-slate-900"
-                        onClick={() => setSelectedFlags([])}
+                        onClick={onOpenHighlights}
+                        className="text-xs font-semibold text-sky-800 underline decoration-sky-800/30 underline-offset-2 hover:decoration-sky-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600"
                       >
-                        Show all
+                        Manage highlights
                       </button>
                     ) : null}
                   </div>

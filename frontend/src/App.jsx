@@ -5,6 +5,8 @@ import MainPage from "./pages/MainPage";
 import LoginPage from "./pages/LoginPage";
 import ProjectPickerPage from "./pages/ProjectPickerPage";
 import ProjectSetupPage from "./pages/ProjectSetupPage";
+// Loaded on demand: the RFI page never needs the highlights editor.
+const HighlightsPage = React.lazy(() => import("./pages/HighlightsPage"));
 import NewProjectDialog from "./components/setup/NewProjectDialog";
 import { Button } from "./components/ui/button";
 import { apiScopes } from "./lib/authConfig";
@@ -24,6 +26,8 @@ import {
 const LOAD_TIMEOUT_MS = 8000;
 
 const SETUP_PAGE = "setup";
+const HIGHLIGHTS_PAGE = "highlights"; // every project member (view); editing needs edit_rules
+const PAGES = [SETUP_PAGE, HIGHLIGHTS_PAGE];
 const canOpenSetup = (project) => can(project, "manage_members");
 
 const PROJECT_GONE_NOTICE = { message: "This project is no longer available.", kind: "warning" };
@@ -84,8 +88,9 @@ function Workspace({ api, onLogout }) {
   const [detailFailed, setDetailFailed] = useState(null); // project id whose detail failed to load
   const [detailAttempt, setDetailAttempt] = useState(0);
   const [notice, setNotice] = useState(readAccNotice); // one-shot toast for the next page
-  // `?page=setup` opens project setup (only for projects the user may manage)
-  const [page, setPage] = useState(() => (readLocation().page === SETUP_PAGE ? SETUP_PAGE : null));
+  // `?page=setup` opens project setup (only for projects the user may manage), `?page=highlights`
+  // the highlight rules
+  const [page, setPage] = useState(() => (PAGES.includes(readLocation().page) ? readLocation().page : null));
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const projectIdRef = useRef(projectId);
   useEffect(() => {
@@ -186,6 +191,7 @@ function Workspace({ api, onLogout }) {
   }, [projects, projectId, detail]);
 
   const onSetupPage = page === SETUP_PAGE && canOpenSetup(project);
+  const onHighlightsPage = page === HIGHLIGHTS_PAGE && !!project;
   // lost the right to manage this project (own role changed, list reloaded): leave setup for
   // good, so it doesn't reopen if the permission comes back later
   if (page === SETUP_PAGE && project && !onSetupPage) setPage(null);
@@ -194,16 +200,20 @@ function Workspace({ api, onLogout }) {
 
   const listLoaded = projects !== null;
   useEffect(() => {
-    if (projectId) writeLocation({ projectId, page: onSetupPage ? SETUP_PAGE : null });
+    const shown = onSetupPage ? SETUP_PAGE : onHighlightsPage ? HIGHLIGHTS_PAGE : null;
+    if (projectId) writeLocation({ projectId, page: shown });
     else if (listLoaded) writeLocation({ projectId: null, page: null }); // the picker
-  }, [projectId, onSetupPage, listLoaded]);
+  }, [projectId, onSetupPage, onHighlightsPage, listLoaded]);
 
   const selectProject = useCallback(
     (id) => {
       setNotice(null); // a pending notice belongs to the project it was raised for
       setProjectId(id);
-      // setup stays open across projects the user may manage, else back to the RFIs
-      if (!canOpenSetup(projects?.find((p) => p.id === id))) setPage(null);
+      // setup stays open across projects the user may manage, else back to the RFIs; highlights
+      // stays open (every member may see them)
+      setPage((current) =>
+        current === SETUP_PAGE && !canOpenSetup(projects?.find((p) => p.id === id)) ? null : current
+      );
     },
     [projects]
   );
@@ -318,6 +328,7 @@ function Workspace({ api, onLogout }) {
           onSelectProject={selectProject}
           onShowProjects={showProjects}
           onBack={() => showPage(null)}
+          onOpenHighlights={() => showPage(HIGHLIGHTS_PAGE)}
           onNewProject={openNewProject}
           onProjectChanged={refreshProject}
           detailState={detailState}
@@ -325,6 +336,29 @@ function Workspace({ api, onLogout }) {
           onLogout={onLogout}
           initialNotice={notice}
         />
+        {newProjectDialog}
+      </>
+    );
+  }
+
+  if (onHighlightsPage) {
+    return (
+      <>
+        <React.Suspense fallback={<Spinner label="Loading highlights…" />}>
+          <HighlightsPage
+            key={project.id}
+            api={api.forProject(project.id)}
+            me={me}
+            project={project}
+            projects={projects}
+            onSelectProject={selectProject}
+            onShowProjects={showProjects}
+            onNewProject={openNewProject}
+            onBack={() => showPage(null)}
+            onProjectGone={recheckProjects}
+            onLogout={onLogout}
+          />
+        </React.Suspense>
         {newProjectDialog}
       </>
     );
@@ -341,6 +375,7 @@ function Workspace({ api, onLogout }) {
         onSelectProject={selectProject}
         onShowProjects={showProjects}
         onOpenSetup={() => showPage(SETUP_PAGE)}
+        onOpenHighlights={() => showPage(HIGHLIGHTS_PAGE)}
         onNewProject={openNewProject}
         onProjectGone={recheckProjects}
         onLogout={onLogout}
