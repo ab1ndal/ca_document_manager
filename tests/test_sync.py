@@ -1295,3 +1295,47 @@ def test_received_rederive_limit_on_open_vs_background(clock, monkeypatch):
     assert sync_(acc, store, "incremental", clock)["status"] == "ok"
     assert limits == [sync.REDERIVE_LIMIT, sync.ON_OPEN_REDERIVE_LIMIT, sync.REDERIVE_LIMIT]
     assert sync.ON_OPEN_REDERIVE_LIMIT == 200 and sync.REDERIVE_LIMIT == 2000
+
+
+# ---------------------------------------------------------------- names from activity history
+
+REMOVED_OPT = "7c1d2e3f-2222-4a5e-9a59-6a0f3e1c0abc"
+
+
+def _name_entry(published, field_name, option_name):
+    return {"id": f"n-{published}", "published": published, "verb": "update",
+            "differences": [{"customAttributeId": NEW_ATTR, "propertyName": field_name + " ",
+                             "oldValue": [],
+                             "newValue": [{"name": option_name, "id": REMOVED_OPT}]}],
+            "rfi": {"customAttributes": [{"id": NEW_ATTR, "values": [REMOVED_OPT]}]}}
+
+
+def test_crawl_names_removed_field_from_history(clock):
+    rfi = fx.make_rfi(customAttributes=[{"id": NEW_ATTR, "values": [REMOVED_OPT]}])
+    store, acc = make_env(clock, [rfi])
+    acc.activities[rfi["id"]] = [_name_entry("2026-03-01T00:00:00Z", "CCD Status", "Area 4"),
+                                 _name_entry("2026-04-01T00:00:00Z", "02 - CCD Status",
+                                             "Area 10")]
+    res = sync_(acc, store, "full", clock)
+    assert res["status"] == "ok", res
+    assert catalog_keys(store)[NEW_ATTR]["name_sync"] == "02 - CCD Status"
+    opts = {(o["field_key"], o["option_id"]): o for o in store.get_catalog(PID, "rfi")["options"]}
+    assert opts[(NEW_ATTR, REMOVED_OPT)]["name_sync"] == "Area 10"
+    assert res["counts"]["names_from_history"] == 2
+
+
+def test_crawl_history_names_failure_is_warning(clock, monkeypatch):
+    from backend import history_names
+
+    rfi = fx.make_rfi(customAttributes=[{"id": NEW_ATTR, "values": [REMOVED_OPT]}])
+    store, acc = make_env(clock, [rfi])
+    acc.activities[rfi["id"]] = [_name_entry("2026-03-01T00:00:00Z", "Area", "Area 4")]
+
+    def boom(*a, **kw):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(history_names, "apply", boom)
+    res = sync_(acc, store, "full", clock)
+    assert res["status"] == "warning" and res["error"] is None
+    assert "field names from activity history not updated" in res["warnings"]
+    assert catalog_keys(store)[NEW_ATTR]["name_sync"] is None

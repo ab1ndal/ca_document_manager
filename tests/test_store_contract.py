@@ -2081,6 +2081,25 @@ def test_set_catalog_names_import_never_touches_manual(store, clock):
         store.set_catalog_names(CP, "rfi", "manual", {ATTR: "x"}, {}, "x")
 
 
+def test_set_catalog_names_clear_only_when_unchanged(store, clock):
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, clock())
+    store.set_catalog_names(CP, "rfi", "sync", {ATTR: "Area"}, {ATTR: {OPT1: "A 4"}}, "sync")
+    store.set_catalog_names(CP, "rfi", "import", {}, {ATTR: {OPT1: "Imp"}}, "import")
+    v = _version(store)
+    # a name that changed since (compare-and-clear) is kept; nothing changes, no bump
+    n = store.set_catalog_names(CP, "rfi", "sync", {}, {}, "sync",
+                                clear={"fields": {ATTR: "Other"}, "options": {}})
+    assert n == {"fields": 0, "options": 0} and _version(store) == v
+    n = store.set_catalog_names(CP, "rfi", "sync", {}, {}, "sync",
+                                clear={"fields": {ATTR: "Area"},
+                                       "options": {ATTR: {OPT1: "A 4"}}})
+    assert n == {"fields": 1, "options": 1} and _version(store) == v + 1
+    assert _fields(store)[ATTR]["name_sync"] is None
+    opt = _options(store)[(ATTR, OPT1)]
+    assert (opt["name_sync"], opt["name_import"]) == (None, "Imp")  # only the sync column
+
+
 def test_set_catalog_names_seed_writes_manual(store):
     _cat_project(store)
     n = store.set_catalog_names(CP, "rfi", "seed", {ATTR: "Increment"}, {ATTR: {OPT1: "INC 1"}},
