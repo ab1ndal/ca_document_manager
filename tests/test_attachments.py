@@ -227,3 +227,99 @@ def test_zip_with_nothing_in_time_is_an_error():
     with pytest.raises(AccError):
         att.build_zip(client, [{"name": "a", "versionId": "v0", "size": None}], "R",
                       deadline_seconds=200, clock=lambda: next(clock, now[0]))
+
+
+# ---------------------------------------------------------------- attachment records -> names
+
+UUID_PDF = "5c84c8fa-0392-4b0b-a175-59178229cd8c.pdf"
+
+
+def rec(file_name, display, *, kind="rfiResponse", response="resp-1", deleted=None, **kw):
+    return {"attachmentId": "a-" + display, "rfiId": "r1", "attachmentType": kind,
+            "displayName": display, "domainEntityId": response, "fileName": file_name,
+            "createdBy": "U1", "createdAt": "2026-03-04T05:06:07Z", "deletedAt": deleted, **kw}
+
+
+def test_is_id_name():
+    assert att.is_id_name(UUID_PDF)
+    assert att.is_id_name("5C84C8FA-0392-4B0B-A175-59178229CD8C")
+    assert att.is_id_name("5c84c8fa-0392-4b0b-a175-59178229cd8c.PDF")
+    for name in ("RFI-5369-NYA SSK.pdf", "", None, "5c84c8fa-0392-4b0b-a175.pdf",
+                 "x5c84c8fa-0392-4b0b-a175-59178229cd8c.pdf"):
+        assert not att.is_id_name(name)
+
+
+def test_file_entries_real_names_kinds_and_responses():
+    folder = ["L2 HSS support.pdf", UUID_PDF, "Sheet.pdf", "Other.pdf"]
+    records = [rec(UUID_PDF, "RFI-5369-NYA SSK.pdf"),
+               rec("Sheet.pdf", "Sheet.pdf", kind="rfi", response=None, createdAt=None),
+               rec("Other.pdf", "Other.pdf", kind="rfiOfficialResponse", response="resp-2"),
+               rec("not-in-folder.pdf", "Ghost.pdf")]
+    got = att.file_entries(folder, records)
+    assert got == [
+        {"file": "L2 HSS support.pdf", "name": None, "kind": None, "responseId": None,
+         "createdBy": None, "createdAt": None},
+        {"file": UUID_PDF, "name": "RFI-5369-NYA SSK.pdf", "kind": "response",
+         "responseId": "resp-1", "createdBy": "U1", "createdAt": "2026-03-04T05:06:07Z"},
+        {"file": "Sheet.pdf", "name": "Sheet.pdf", "kind": "rfi", "responseId": None,
+         "createdBy": "U1", "createdAt": None},
+        {"file": "Other.pdf", "name": "Other.pdf", "kind": "response", "responseId": "resp-2",
+         "createdBy": "U1", "createdAt": "2026-03-04T05:06:07Z"},
+    ]
+    assert att.shown_names(got) == ["L2 HSS support.pdf", "RFI-5369-NYA SSK.pdf", "Sheet.pdf",
+                                    "Other.pdf"]
+
+
+def test_file_entries_matches_display_name_unknown_type_and_duplicates():
+    folder = ["A.pdf", "A.pdf", "B.pdf"]
+    records = [rec("x-1", "A.pdf", kind="rfi", response=None),
+               rec("x-2", "A.pdf", kind="somethingNew", response="e1"),
+               rec("x-3", "B.pdf", kind="", response="e2")]
+    got = att.file_entries(folder, records)
+    assert [(e["name"], e["kind"], e["responseId"]) for e in got] == [
+        ("A.pdf", "rfi", None), ("A.pdf", None, None), ("B.pdf", None, None)]
+
+
+def test_file_entries_deleted_records_name_only():
+    """A deleted record never ties a file to a response; its name still beats an id."""
+    other = UUID_PDF.replace("5c84", "6d95")
+    folder = [UUID_PDF, other]
+    records = [rec(UUID_PDF, "Old.pdf", deleted="2026-01-01T00:00:00Z"),
+               rec(UUID_PDF, "New.pdf"),
+               rec(other, "Gone.pdf", deleted="2026-01-01T00:00:00Z")]
+    got = att.file_entries(folder, records)
+    assert [(e["name"], e["kind"]) for e in got] == [("New.pdf", "response"), ("Gone.pdf", None)]
+
+
+def test_file_entries_without_records_keeps_known_names():
+    known = [{"file": UUID_PDF, "name": "RFI-5369-NYA SSK.pdf", "kind": "response",
+              "responseId": "resp-1", "createdBy": "U1", "createdAt": None}]
+    got = att.file_entries(["New.pdf", UUID_PDF], None, known=known)
+    assert got[0]["name"] is None and got[1] == known[0]
+    assert att.file_entries([UUID_PDF], None) == [
+        {"file": UUID_PDF, "name": None, "kind": None, "responseId": None, "createdBy": None,
+         "createdAt": None}]
+    assert att.file_entries([], [rec(UUID_PDF, "X.pdf")]) == []
+
+
+def test_shown_names_never_an_id():
+    entries = att.file_entries(["Plan.pdf", UUID_PDF, UUID_PDF.replace(".pdf", "")], None)
+    assert att.shown_names(entries) == ["Plan.pdf", "Attachment 2.pdf", "Attachment 3"]
+    # a real name that is itself an id is no better
+    entries = att.file_entries([UUID_PDF], [rec(UUID_PDF, UUID_PDF)])
+    assert att.shown_names(entries) == ["Attachment 1.pdf"]
+
+
+def test_display_files_from_a_derived_row():
+    names = ["Plan.pdf", UUID_PDF]
+    files = att.file_entries(names, [rec(UUID_PDF, "RFI-5369-NYA SSK.pdf")])
+    got = att.display_files({"attachmentNames": names, "attachmentFiles": files})
+    assert [(f["name"], f["kind"], f["responseId"]) for f in got] == [
+        ("Plan.pdf", None, None), ("RFI-5369-NYA SSK.pdf", "response", "resp-1")]
+    assert [f["ref"] for f in got] == att.file_refs(names)  # refs follow the folder names
+    # rows written before the records existed: folder names only, ids neutral
+    got = att.display_files({"attachmentNames": names, "attachmentFiles": None})
+    assert [f["name"] for f in got] == ["Plan.pdf", "Attachment 2.pdf"]
+    assert att.display_files({"attachmentNames": [], "attachmentFiles": []}) == []
+    assert att.display_files({}) is None
+    assert att.display_files(None) is None

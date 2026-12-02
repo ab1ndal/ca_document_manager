@@ -27,6 +27,7 @@ import binascii
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -109,6 +110,122 @@ def listing(files: list[dict]) -> list[dict]:
     refs = file_refs(f.get("name") or "" for f in files)
     return [{"name": f.get("name") or UNNAMED, "ref": ref, "size": f.get("size"),
              "modifiedAt": f.get("modifiedAt")} for f, ref in zip(files, refs)]
+
+
+# ---------------------------------------------------------------- shown names (attachment records)
+#
+# Files attached to an RFI response land in the RFI's attachment folder under ACC's internal
+# name ("5c84c8fa-....pdf"); the real name is only in ACC's attachment records
+# (`AccClient.rfi_attachments`). The folder stays the base list (the records may miss files
+# added another way); a record names a folder file when its `fileName` (else its
+# `displayName`) is that file's folder name. Folder names stay the download identity (refs
+# and `find_file` resolve against a fresh folder listing); only what is shown changes.
+
+_ID_NAME = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+                      r"(\.[A-Za-z0-9]{1,10})?$", re.I)
+NEUTRAL_NAME = "Attachment {n}"
+_RESPONSE_TYPES = frozenset({"rfiresponse", "rfiofficialresponse"})
+
+
+def is_id_name(name) -> bool:
+    """True when a file name is only an id (a UUID, optionally with an extension)."""
+    return isinstance(name, str) and bool(_ID_NAME.match(name.strip()))
+
+
+def _kind(record: dict) -> str | None:
+    t = str(record.get("attachmentType") or "").strip().lower()
+    if t in _RESPONSE_TYPES:
+        return "response"
+    return "rfi" if t == "rfi" else None
+
+
+def _entry(file: str, record: dict | None = None, *, tie: bool = True) -> dict:
+    if record is None:
+        return {"file": file, "name": None, "kind": None, "responseId": None,
+                "createdBy": None, "createdAt": None}
+    kind = _kind(record) if tie else None
+    name = str(record.get("displayName") or "").strip() or None
+    return {"file": file, "name": name, "kind": kind,
+            "responseId": (str(record.get("domainEntityId") or "") or None)
+            if kind == "response" else None,
+            "createdBy": (str(record.get("createdBy") or "") or None) if tie else None,
+            "createdAt": record.get("createdAt") if tie else None}
+
+
+def file_entries(folder_names: Iterable[str], records: list[dict] | None, *,
+                 known: list[dict] | None = None) -> list[dict]:
+    """One entry per folder file, in folder order: {"file": folder name, "name": real name or
+    None, "kind": "rfi" | "response" | None, "responseId", "createdBy" (ACC user id),
+    "createdAt"}. A live record (no `deletedAt`) names the file and ties it to its response;
+    a deleted one only names it. `records` None (not read): entries of `known` (stored
+    earlier) with the same folder name are kept, so a failed read never loses a real name.
+    Records for files not in the folder are ignored."""
+    live = [r for r in records or [] if isinstance(r, dict) and not r.get("deletedAt")]
+    dead = [r for r in records or [] if isinstance(r, dict) and r.get("deletedAt")]
+    spare = [dict(e) for e in known or [] if isinstance(e, dict) and e.get("file")]
+
+    def take(pool: list[dict], key: str, value: str):
+        for i, item in enumerate(pool):
+            if str(item.get(key) or "").strip() == value:
+                return pool.pop(i)
+        return None
+
+    out: list[dict] = []
+    for file in folder_names:
+        file = str(file or "")
+        r = take(live, "fileName", file) or take(live, "displayName", file)
+        if r is not None:
+            out.append(_entry(file, r))
+            continue
+        r = take(dead, "fileName", file) or take(dead, "displayName", file)
+        if r is not None:
+            out.append(_entry(file, r, tie=False))
+            continue
+        k = take(spare, "file", file) if records is None else None
+        base = _entry(file)
+        if k is not None:
+            base.update({key: k.get(key) for key in base if key != "file"})
+        out.append(base)
+    return out
+
+
+def shown_names(entries: list[dict]) -> list[str]:
+    """The name to show per entry: the real name, else the folder name; never an id (an
+    id-only name -> neutral "Attachment N" with its extension, N = position)."""
+    out = []
+    for n, e in enumerate(entries, 1):
+        name = str(e.get("name") or "").strip()
+        if not name or is_id_name(name):
+            name = str(e.get("file") or "").strip()
+        if not name or is_id_name(name):
+            ext = os.path.splitext(name)[1] if name else ""
+            name = NEUTRAL_NAME.format(n=n) + ext
+        out.append(name)
+    return out
+
+
+def display_files(derived: dict | None) -> list[dict] | None:
+    """Files of a stored RFI (`Store.get_rfi_derived` row) as shown: [{"name" (shown), "ref"
+    (opaque, by folder name), "kind", "responseId", "createdBy", "createdAt"}]. None = never
+    read (no records and no folder names); [] = read, no files."""
+    if not derived:
+        return None
+    entries = derived.get("attachmentFiles")
+    if entries is None:
+        names = derived.get("attachmentNames")
+        if not names:
+            return None
+        entries = file_entries(names, None)
+    refs = file_refs(e.get("file") or "" for e in entries)
+    return [{"name": name, "ref": ref, "kind": e.get("kind"), "responseId": e.get("responseId"),
+             "createdBy": e.get("createdBy"), "createdAt": e.get("createdAt")}
+            for e, name, ref in zip(entries, shown_names(entries), refs)]
+
+
+def shown_for_listing(files: list[dict], known: list[dict] | None) -> list[str]:
+    """Shown names for a fresh folder listing (`client.folder_files`), using the stored
+    records `known` (no ACC call)."""
+    return shown_names(file_entries([f.get("name") or "" for f in files], None, known=known))
 
 
 # ---------------------------------------------------------------- limits and fetching
