@@ -2890,3 +2890,27 @@ def test_highlight_rule_warnings_name_a_deleted_tag_set_or_unknown_field(env):
     tags, lost = hl_rules(env)
     assert any("tag set no longer exists" in w for w in tags["warnings"])
     assert lost["warnings"] == [highlights.FIELD_GONE]
+
+
+def test_put_and_delete_enforce_kind(env):
+    rule = hl_seed(env.store)
+    r = env.http.put(f"{HL}/{rule['id']}", headers=AUTH,
+                     json={"kind": "submittal", "version": 1, "name": "Y"})
+    assert r.status_code == 400 and r.json()["error"] == "bad_request"
+    r = env.http.delete(f"{HL}/{rule['id']}?version=1&kind=submittal", headers=AUTH)
+    assert r.status_code == 400 and r.json()["error"] == "bad_request"
+    assert hl_rules(env)[0]["name"] == "Seeded"
+    ok = env.http.put(f"{HL}/{rule['id']}", headers=AUTH,
+                      json={"kind": "rfi", "version": 1, "name": "Y"})
+    assert ok.status_code == 200
+    assert env.http.delete(f"{HL}/{rule['id']}?version=2&kind=rfi",
+                           headers=AUTH).status_code == 204
+
+
+def test_delete_bad_version_uses_the_api_error_shape(env):
+    rule = hl_seed(env.store)
+    for bad in ("abc", "1.5", "", "true"):
+        r = env.http.delete(f"{HL}/{rule['id']}?version={bad}", headers=AUTH)
+        assert r.status_code == 400, bad
+        assert r.json()["error"] == "bad_request" and "detail" in r.json(), bad
+    assert len(env.store.list_highlight_rules(P, "rfi")) == 1

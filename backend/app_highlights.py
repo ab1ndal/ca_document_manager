@@ -269,6 +269,8 @@ def add_highlight_routes(app: FastAPI) -> None:
             raise NotFound()
         if not isinstance(body, dict):
             return _bad("expected a JSON object")
+        if body.get("kind", KIND) != KIND:
+            return _bad("unknown item kind")
         version = body.get("version")
         if not _is_int(version):
             return _bad("version is required")
@@ -293,13 +295,19 @@ def add_highlight_routes(app: FastAPI) -> None:
 
     @app.delete("/api/projects/{pid}/highlight-rules/{rule_id}")
     def delete_highlight_rule(request: Request, rule_id: str,
-                              version: int | None = Query(None),
+                              version: str | None = Query(None), kind: str = KIND,
                               ctx: ProjectCtx = Depends(project_access("edit_rules"))):
+        if kind != KIND:
+            return _bad("unknown item kind")
         store = store_of(request)
         if _find(store, ctx.pid, rule_id) is None:
             raise NotFound()
-        if version is None:
+        # parsed here, not by FastAPI, so a bad value gets this API's 400 shape
+        if version is None or not version.strip():
             return _bad("version is required")
+        if not version.strip().isascii() or not version.strip().isdigit():
+            return _bad("version must be a whole number")
+        version = int(version)
         try:
             store.delete_highlight_rule(ctx.pid, KIND, rule_id, expected_version=version,
                                         by=ctx.user.upn)
