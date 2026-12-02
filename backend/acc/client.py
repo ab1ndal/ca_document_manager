@@ -278,6 +278,37 @@ class AccClient:
                 break
         return out
 
+    def rfi_attachments(self, rfi_id: str) -> list[dict]:
+        """The attachment records of one RFI (`GET rfis/{id}/attachments`, read-only): the
+        real file name (`displayName`) of each file, its internal `fileName` in the attachment
+        folder, `attachmentType` ("rfi" / "rfiResponse"), `domainEntityId` (the response),
+        `createdBy/At`, `deletedAt`. Follows `pagination` (nextToken, or limit/offset with
+        `totalResults`) up to FOLDER_MAX_PAGES pages; none = one page. AccError(404) when the
+        RFI is gone. It may not list files added to the folder another way."""
+        path = self._rfi_path(f"rfis/{_q(rfi_id)}/attachments")
+        out: list[dict] = []
+        params: dict[str, Any] = {"limit": PAGE_LIMIT}
+        seen_tokens: set[str] = set()
+        offset = 0
+        for _ in range(FOLDER_MAX_PAGES):
+            page = self.request("GET", path, params=dict(params))
+            raw = page.get("results") or []
+            out.extend(r for r in raw if isinstance(r, dict))
+            pagination = page.get("pagination") or {}
+            token = pagination.get("nextToken")
+            if token:
+                if token in seen_tokens or not raw:
+                    break
+                seen_tokens.add(token)
+                params = {"limit": PAGE_LIMIT, "nextToken": token}
+                continue
+            total = pagination.get("totalResults")
+            offset += len(raw)
+            if not raw or total is None or offset >= int(total):
+                break
+            params = {"limit": PAGE_LIMIT, "offset": offset}
+        return out
+
     def _dm_project_id(self) -> str:
         """Data Management endpoints need the "b."-prefixed project id; RFI endpoints do not."""
         pid = self._platform_id()

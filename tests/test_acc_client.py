@@ -664,3 +664,56 @@ def test_store_calls_use_project_and_paths_use_platform_project():
     assert call["url"].endswith("construction/rfis/v3/projects/plat-1/rfis/r1")
     assert call["headers"]["Authorization"] == "Bearer tok-x"
     assert client.credentials_version() == store.get_acc_identity("proj-x")["version"]
+
+
+# ---------------------------------------------------------------- RFI attachment records
+
+def _record(i, **kw):
+    return {"attachmentId": f"a{i}", "rfiId": "r1", "attachmentType": "rfiResponse",
+            "displayName": f"Real {i}.pdf", "fileName": f"5c84c8fa-0392-4b0b-a175-{i:012d}.pdf",
+            "domainEntityId": "resp-1", "createdBy": "U1", "createdAt": None,
+            "deletedAt": None, **kw}
+
+
+def test_rfi_attachments_single_page_without_pagination():
+    http = FakeHttp().route("GET", "/rfis/r%201/attachments",
+                            lambda *_: (200, {"results": [_record(1), "junk"]}))
+    out = make_client(http).rfi_attachments("r 1")
+    assert [r["displayName"] for r in out] == ["Real 1.pdf"]
+    assert "construction/rfis/v3/projects/proj-1/rfis/r%201/attachments" in http.calls[0]["url"]
+    assert http.calls[0]["method"] == "GET"
+
+
+def test_rfi_attachments_paginates_by_offset():
+    pages = {0: [_record(i) for i in range(200)], 200: [_record(200)]}
+
+    def handler(method, url, headers, params, *_):
+        off = int((params or {}).get("offset") or 0)
+        return 200, {"results": pages[off],
+                     "pagination": {"limit": 200, "offset": off, "totalResults": 201}}
+
+    http = FakeHttp().route("GET", "/attachments", handler)
+    out = make_client(http).rfi_attachments("r1")
+    assert len(out) == 201
+    assert [int((c["params"] or {}).get("offset") or 0) for c in http.calls] == [0, 200]
+    assert all(c["params"]["limit"] == 200 for c in http.calls)
+
+
+def test_rfi_attachments_follows_next_token_and_stops_on_repeat():
+    def handler(method, url, headers, params, *_):
+        token = (params or {}).get("nextToken")
+        if token is None:
+            return 200, {"results": [_record(1)], "pagination": {"nextToken": "t2"}}
+        return 200, {"results": [_record(2)], "pagination": {"nextToken": "t2"}}
+
+    http = FakeHttp().route("GET", "/attachments", handler)
+    out = make_client(http).rfi_attachments("r1")
+    assert [r["attachmentId"] for r in out] == ["a1", "a2"]
+    assert len(http.calls) == 2
+
+
+def test_rfi_attachments_404_raises():
+    http = FakeHttp().route("GET", "/attachments", lambda *_: (404, {}))
+    with pytest.raises(AccError) as e:
+        make_client(http).rfi_attachments("r1")
+    assert e.value.status == 404
