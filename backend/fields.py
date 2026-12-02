@@ -196,12 +196,31 @@ def date_value_text(value):
 
 def _option_text(value, options: dict) -> str:
     """Option id -> label. An unknown option id is never shown raw (user rule: no IDs in the UI);
-    free-text values (text/number attributes) are shown as they are."""
+    free-text values (text/number attributes) are shown as they are. ACC activity differences
+    carry objects: an option `{"id", "name"}` reads as the catalog label for its id, else its
+    own name; a text value `{"name": text}` as the text; nothing usable -> "Unnamed option"."""
+    if isinstance(value, dict):
+        vid = value.get("id")
+        if isinstance(vid, str) and vid in options:
+            return str(options[vid])
+        name = value.get("name")
+        if isinstance(name, str) and name.strip():
+            return _option_text(name.strip(), options)
+        if isinstance(name, (int, float)) and not isinstance(name, bool):
+            return str(name)
+        return UNLABELLED_OPTION if value.get("id") else ""
+    if isinstance(value, list):
+        return ", ".join(_option_text(v, options) for v in value if v is not None and v != "")
     if isinstance(value, str):
         if value in options:
             return str(options[value])
         return UNLABELLED_OPTION if _UUID.match(value) else value
     return str(value)
+
+
+def is_uuid(value) -> bool:
+    """A whole value that is an ACC id (never shown in the UI)."""
+    return isinstance(value, str) and bool(_UUID.match(value.strip()))
 
 
 def flatten_custom_attributes(rfi: dict, locations: dict | None = None,

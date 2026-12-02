@@ -13,7 +13,8 @@ from __future__ import annotations
 import math
 import re
 
-from backend.fields import _option_text, attr_values, date_value_text
+from backend.fields import (UNLABELLED_OPTION, _option_text, attr_values, date_value_text,
+                            is_uuid)
 from backend.rfi_columns import parse_ts
 
 MAX_VALUE_CHARS = 200
@@ -181,8 +182,10 @@ def _items(value) -> list:
 
 
 def _format(value, kind: str, ctx: dict) -> str | None:
-    if kind in ("status", "date", "datetime"):
-        return (_text(value) or None) if kind == "status" else _when(value)
+    if kind == "status":
+        return _plain(value) or None
+    if kind in ("date", "datetime"):
+        return _when(value)
     if kind == "people":
         names = [_person_name(v, ctx.get("people") or {}) for v in _items(value)]
         return ", ".join(n for n in names if n) or None
@@ -196,15 +199,32 @@ def _format(value, kind: str, ctx: dict) -> str | None:
                 names.append(locs.get(str(v).strip()) or UNKNOWN_LOCATION)
         return ", ".join(names) or None
     if kind == "type":
+        types = ctx.get("types") or {}
+        if isinstance(value, dict):
+            known = str(types.get(str(value.get("id") or "")) or "").strip()
+            name = _text(value.get("name"))
+            return known or (name if name and not is_uuid(name) else UNKNOWN_TYPE)
         if not _text(value):
             return None
-        return str((ctx.get("types") or {}).get(value) or "").strip() or UNKNOWN_TYPE
-    # text / list: plain values only (objects would be ids or structure)
-    parts = [str(v) if not isinstance(v, str) else v
-             for v in (value if isinstance(value, list) else [value])
-             if isinstance(v, (str, int, float)) and not isinstance(v, bool)]
-    text = _clip(", ".join(p.strip() for p in parts if str(p).strip()))
+        return str(types.get(value) or "").strip() or UNKNOWN_TYPE
+    # text / list / enum / status: plain values; an object reads as its name, an id never shows
+    parts = [_plain(v) for v in (value if isinstance(value, list) else [value])]
+    text = _clip(", ".join(p for p in parts if p))
     return text or None
+
+
+def _plain(value) -> str:
+    """One text/list value for display: text as is, an object by its name, an id (or an object
+    without a usable name) as the neutral option text."""
+    if isinstance(value, dict):
+        name = value.get("name")
+        if isinstance(name, str) and name.strip():
+            return _plain(name)
+        return UNLABELLED_OPTION if value.get("id") else ""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return ""
+    text = str(value).strip()
+    return UNLABELLED_OPTION if is_uuid(text) else text
 
 
 def _custom_change(diff: dict, ctx: dict) -> dict | None:
@@ -217,9 +237,11 @@ def _custom_change(diff: dict, ctx: dict) -> dict | None:
 
     def fmt(value):
         values = attr_values({"values": value})
-        if is_date:
-            values = [date_value_text(v) for v in values]
-        return _clip(", ".join(_option_text(v, options) for v in values)) or None
+        if is_date:  # a date may come wrapped as {"name": <epoch ms or ISO text>}
+            values = [date_value_text(v.get("name") if isinstance(v, dict) and "id" not in v
+                                      else v) for v in values]
+        texts = (_option_text(v, options) for v in values)
+        return _clip(", ".join(t for t in texts if t)) or None
 
     return {"field": str(label), "kind": "date" if is_date else "text",
             "from": fmt(diff.get("oldValue")), "to": fmt(diff.get("newValue"))}

@@ -367,3 +367,92 @@ def test_timeline_enum_kind_for_priority_and_impacts():
         {"propertyName": "priority", "oldValue": None, "newValue": "high"}])], CTX)
     assert {c["field"]: c["kind"] for c in got[0]["changes"]} == {"Cost impact": "enum",
                                                                   "Priority": "enum"}
+
+
+# ACC custom-attribute differences carry option objects ({"name", "id"}) or text objects
+# ({"name": text}), never bare ids: the panel shows the catalog label / text, never the dict.
+_UUID_RE = __import__("re").compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", __import__("re").I)
+OPT_HDR = "8dc0bc2a-1111-4222-8333-444455556666"
+OPT_CCD = "bae46532-1111-4222-8333-444455556666"
+OPT_NEW = "0c0c0c0c-1111-4222-8333-444455556666"
+ATTR_FIRM = "a1a1a1a1-1111-4222-8333-444455556666"
+ATTR_CCD = "a2a2a2a2-1111-4222-8333-444455556666"
+ATTR_NOTE = "a3a3a3a3-1111-4222-8333-444455556666"
+ATTR_DATE = "a4a4a4a4-1111-4222-8333-444455556666"
+TYPE_ID = "7e7e7e7e-1111-4222-8333-444455556666"
+USER_ID = "5a5a5a5a-1111-4222-8333-444455556666"
+LOC_ID = "6b6b6b6b-1111-4222-8333-444455556666"
+CTX_REAL = {
+    "people": {USER_ID: "Ann Arch"},
+    "locations": {LOC_ID: "Level 1"},
+    "types": {TYPE_ID: "General RFI"},
+    "attr_labels": {ATTR_FIRM: "Design firm", ATTR_CCD: "CCD", ATTR_NOTE: "Note",
+                    ATTR_DATE: "Needed by"},
+    "option_map": {ATTR_FIRM: {OPT_HDR: "HDR Inc."}},
+    "date_keys": {ATTR_DATE},
+}
+
+
+def test_custom_attribute_object_values_read_as_labels_and_text():
+    got = activity_timeline([entry("2026-01-02T08:00:00Z", diffs=[
+        {"customAttributeId": ATTR_FIRM, "oldValue": [],
+         "newValue": [{"id": OPT_HDR, "name": "HDR"}]},
+        {"customAttributeId": ATTR_CCD, "oldValue": None,
+         "newValue": [{"id": OPT_CCD, "name": "No CCD Required"}]},
+        {"customAttributeId": ATTR_NOTE, "oldValue": [{"name": "old text"}],
+         "newValue": [{"name": "new text"}]},
+        {"customAttributeId": ATTR_DATE, "oldValue": None,
+         "newValue": [{"name": 1767225600000}]},
+    ])], CTX_REAL)
+    changes = {c["field"]: c for c in got[0]["changes"]}
+    assert changes["Design firm"]["to"] == "HDR Inc."  # catalog label wins
+    assert changes["CCD"]["to"] == "No CCD Required"  # else the option's own name
+    assert (changes["Note"]["from"], changes["Note"]["to"]) == ("old text", "new text")
+    assert changes["Needed by"]["to"] == "2026-01-01"
+
+
+def test_custom_attribute_object_without_usable_name_is_neutral():
+    got = activity_timeline([entry("2026-01-02T08:00:00Z", diffs=[
+        {"customAttributeId": ATTR_CCD, "oldValue": [],
+         "newValue": [{"id": OPT_NEW}, {"id": OPT_NEW, "name": OPT_NEW}, {"name": ""}]},
+    ])], CTX_REAL)
+    assert got[0]["changes"][0]["to"] == "Unnamed option, Unnamed option"
+    assert not _UUID_RE.search(str(got))
+
+
+def test_real_shaped_activity_log_payload_has_no_ids_or_dicts():
+    acts = [
+        entry("2026-01-01T08:00:00Z", verb="create", actor=(USER_ID, "Ann Arch")),
+        entry("2026-01-02T08:00:00Z", actor=(USER_ID, "Ann Arch"), diffs=[
+            {"propertyName": "assignedTo", "oldValue": [{"id": USER_ID, "type": "user"}],
+             "newValue": [{"id": OPT_NEW, "type": "company", "name": "HDR"},
+                          {"id": OPT_NEW, "type": "user"}]},
+            {"propertyName": "rfiTypeId", "oldValue": {"id": TYPE_ID, "name": "General"},
+             "newValue": {"id": OPT_NEW, "name": "Design"}},
+            {"propertyName": "locations", "oldValue": [{"id": LOC_ID}],
+             "newValue": [{"id": OPT_NEW, "name": "Roof"}]},
+            {"propertyName": "discipline", "oldValue": [],
+             "newValue": [{"id": OPT_NEW, "name": "Architectural"}, {"id": OPT_HDR}]},
+            {"propertyName": "category", "oldValue": None, "newValue": OPT_CCD},
+            {"propertyName": "priority", "oldValue": {"id": OPT_NEW}, "newValue": "high"},
+            {"customAttributeId": ATTR_FIRM, "oldValue": [],
+             "newValue": [{"id": OPT_HDR, "name": "HDR"}]},
+            {"customAttributeId": ATTR_CCD, "oldValue": [{"id": OPT_NEW, "name": "Pending"}],
+             "newValue": [{"id": OPT_CCD, "name": "No CCD Required"}]},
+            {"customAttributeId": ATTR_NOTE, "oldValue": [], "newValue": [{"name": "see A-101"}]},
+        ]),
+    ]
+    got = activity_timeline(acts, CTX_REAL)
+    text = str(got)
+    assert not _UUID_RE.search(text), text
+    assert "'id'" not in text and "'name'" not in text
+    changes = {c["field"]: c for c in got[0]["changes"]}
+    assert changes["Assigned to"]["to"] == "HDR, Unknown user"
+    assert (changes["Type"]["from"], changes["Type"]["to"]) == ("General RFI", "Design")
+    assert (changes["Locations"]["from"], changes["Locations"]["to"]) == ("Level 1", "Roof")
+    assert changes["Discipline"]["to"] == "Architectural, Unnamed option"
+    assert changes["Category"]["to"] == "Unnamed option"
+    assert changes["Priority"]["to"] == "high"
+    assert changes["CCD"]["from"] == "Pending"
+    assert changes["Note"]["to"] == "see A-101"
