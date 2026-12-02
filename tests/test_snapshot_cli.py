@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -905,3 +906,22 @@ def test_compare_old_snapshot_reports_section_only_in_second(memory_store, monke
     assert snapshot_cli.main(["compare", a, b]) == 1
     assert "highlights: only in second snapshot" in capsys.readouterr().out
     assert snapshot_cli.main(["compare", a, a]) == 0
+
+
+def test_prove_and_take_never_run_the_highlight_shadow(memory_store, tmp_path, monkeypatch,
+                                                       capsys, caplog):
+    """A legacy project with (differing) rules: prove / take never compare or count the
+    highlight shadow, and never log a shadow line."""
+    from backend import highlights
+
+    store = highlights_store(memory_store, monkeypatch)
+    store.reorder_highlight_rules(P, "rfi", ["open_two", "open_one"], by="t")  # mismatches
+    store.set_highlight_source(P, "legacy", by="t")
+    highlights.SHADOW.clear()
+    with caplog.at_level(logging.WARNING, logger="backend.highlights"):
+        prove_cli(store, monkeypatch, capsys, axis="highlights")
+        monkeypatch.setattr(snapshot_cli, "_store_from_env", lambda: (store, None))
+        assert snapshot_cli.main(["take", "--project", P, "--out",
+                                  str(tmp_path / "s.json")]) == 0
+    assert P not in highlights.SHADOW.counts()
+    assert not any("highlight shadow" in m for m in caplog.messages)
