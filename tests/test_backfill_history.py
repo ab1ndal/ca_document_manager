@@ -1,0 +1,291 @@
+"""One-off activity log + comments backfill (`sync.backfill_history`; fakes only, never live)."""
+from __future__ import annotations
+
+import time
+import types
+
+import pytest
+
+from backend import catalog_cli, sync
+from backend.errors import AccAuthExpired, AccError
+from backend.rfi_columns import parse_ts
+from backend.sync import NO_PICK_CHECK, run_sync
+from tests import fixtures as fx
+from tests.test_activity import assign, entry, make_env
+
+PID = fx.PROJECT_ID
+NYA = fx.NYA_USER_ID
+FIELD = "f0000000-0000-0000-0000-00000000000a"
+OPT = "a0000000-0000-0000-0000-00000000000a"
+
+
+def calls(acc, name):
+    return [arg for n, arg in acc.calls if n == name]
+
+
+def no_sleep(_):
+    raise AssertionError("no wait expected")
+
+
+def env(clock, monkeypatch, n=5, comments=1):
+    """n RFIs synced (rows stored) while the activity crawl reads none of them."""
+    rfis = [fx.make_rfi(status="closed", commentsCount=comments,
+                        customAttributes=[{"id": FIELD, "values": [OPT]}]) for _ in range(n)]
+    store, acc = make_env(clock, rfis)
+    for i, r in enumerate(rfis):
+        acc.activities[r["id"]] = [entry(f"2026-02-0{1 + i % 8}T08:00:00Z",
+                                         actor=(f"P{i}", f"Person {i}"), diffs=[assign(NYA)])]
+        acc.comments[r["id"]] = [{"id": f"c-{r['id']}", "body": "Hello"}]
+    with monkeypatch.context() as m:
+        m.setattr(sync, "FULL_ACTIVITY_MAX_RFIS", 0)
+        assert run_sync(acc, store, PID, "full", now=clock,
+                        expect_platform=NO_PICK_CHECK)["status"] in ("ok", "warning")
+    assert store.get_history_signatures(PID, [r["id"] for r in rfis]) == {}
+    acc.calls.clear()
+    return store, acc, rfis
+
+
+def test_backfill_history_reads_everything_in_batches(clock, monkeypatch):
+    store, acc, rfis = env(clock, monkeypatch)
+    waits = []
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, batch=2,
+                                sleep=waits.append)
+    assert out["status"] == "ok", out
+    assert out["batches"] == 3
+    c = out["counts"]
+    assert c["activity_rfis"] == 5 and c["comment_rfis"] == 5 and c["history_pending"] == 0
+    assert c.get("history_failed", 0) == 0 and c["received_found"] == 5
+    assert sorted(calls(acc, "rfi_activities")) == sorted(r["id"] for r in rfis)
+    assert sorted(calls(acc, "rfi_comments")) == sorted(r["id"] for r in rfis)
+    for i, r in enumerate(rfis):
+        h = store.get_rfi_history(PID, r["id"])
+        assert h["activity"] and h["comments"][0]["body"] == "Hello"
+        d = store.get_rfi_derived(PID, [r["id"]])[r["id"]]
+        assert d["receivedAt"] == parse_ts(f"2026-02-0{1 + i % 8}T08:00:00Z")
+        assert d["receivedAtV2"] == d["receivedAt"]  # default definition: assigned to NYA
+    assert store.get_people(PID)["P3"] == "Person 3"
+    # yields the lock between batches (not after the last one)
+    assert waits == [sync.BACKFILL_YIELD_SECONDS] * 2
+    # nothing due: no reads
+    acc.calls.clear()
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, batch=2,
+                                sleep=no_sleep)
+    assert out["status"] == "ok" and out["counts"].get("activity_rfis", 0) == 0
+    assert calls(acc, "rfi_activities") == [] and calls(acc, "rfi_comments") == []
+
+
+def test_next_full_sync_finds_nothing_due(clock, monkeypatch):
+    """Signatures come from the ACC search rows, as the regular crawl computes them."""
+    store, acc, rfis = env(clock, monkeypatch, n=3)
+    stored = store.get_rfi(PID, rfis[0]["id"]).data
+    store.upsert_detail_rows(PID, [{**stored, "updatedAt": "2020-01-01T00:00:00.000Z"}])
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert out["status"] == "ok", out
+    assert calls(acc, "search_rfis")
+    acc.calls.clear()
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert calls(acc, "rfi_activities") == [] and calls(acc, "rfi_comments") == []
+
+
+def test_stale_history_is_read_and_cleared(clock, monkeypatch):
+    store, acc, rfis = env(clock, monkeypatch, n=3)
+    sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    store.mark_history_stale(PID, [rfis[1]["id"]])
+    assert store.stale_history_ids(PID) == {rfis[1]["id"]}
+    acc.calls.clear()
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert out["status"] == "ok", out
+    assert calls(acc, "rfi_activities") == [rfis[1]["id"]]
+    assert store.stale_history_ids(PID) == set()
+
+
+def test_names_learned_from_history(clock, monkeypatch):
+    store, acc, rfis = env(clock, monkeypatch, n=2, comments=0)
+    catalog_cli.discover(store, PID)
+    acc.activities[rfis[0]["id"]] = [{
+        "published": "2026-01-01T00:00:00Z",
+        "differences": [{"customAttributeId": FIELD, "propertyName": "Materiality",
+                         "oldValue": [], "newValue": [{"name": "Non-Material", "id": OPT}]}]}]
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert out["status"] == "ok", out
+    assert out["counts"]["names_from_history"] == 2  # the field and its option
+    assert calls(acc, "rfi_comments") == []  # commentsCount 0: no call
+
+
+def test_failures_are_retried_next_run(clock, monkeypatch):
+    store, acc, rfis = env(clock, monkeypatch, n=6)
+    acc.activities[rfis[2]["id"]] = AccError(503, "busy")
+    acc.comments[rfis[4]["id"]] = AccAuthExpired()
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert out["status"] == "incomplete", out
+    assert out["counts"]["history_failed"] == 2 and out["counts"]["history_pending"] == 2
+    acc.activities[rfis[2]["id"]] = []
+    acc.comments[rfis[4]["id"]] = []
+    acc.calls.clear()
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert out["status"] == "ok", out
+    assert calls(acc, "rfi_activities") == [rfis[2]["id"]]
+    assert calls(acc, "rfi_comments") == [rfis[4]["id"]]
+
+
+@pytest.mark.parametrize("error", [AccError(403, "forbidden"), AccError(500, "boom")])
+def test_aborts_when_most_of_a_batch_fails(clock, monkeypatch, error):
+    store, acc, rfis = env(clock, monkeypatch, n=8)
+    for r in rfis:
+        acc.activities[r["id"]] = error
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, batch=4,
+                                sleep=no_sleep)
+    assert out["status"] == "error" and out["error"] == "history_failing"
+    assert out["batches"] == 1 and len(calls(acc, "rfi_activities")) == 4
+    assert out["counts"]["history_pending"] == 8
+    assert any("stopped" in w for w in out["warnings"])
+
+
+def test_aborts_after_the_first_chunk_when_it_mostly_fails(clock, monkeypatch):
+    """A dead token / 403 costs one chunk of calls, not a whole batch."""
+    store, acc, rfis = env(clock, monkeypatch, n=40, comments=0)
+    for r in rfis:
+        acc.activities[r["id"]] = AccError(403, "forbidden")
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert out["status"] == "error" and out["error"] == "history_failing"
+    assert len(calls(acc, "rfi_activities")) == sync.CRAWL_CHUNK
+    assert out["counts"]["history_failed"] == sync.CRAWL_CHUNK
+    assert out["counts"]["history_pending"] == 40
+
+
+def test_activity_404_is_read_as_empty(clock, monkeypatch):
+    store, acc, rfis = env(clock, monkeypatch, n=2)
+    acc.activities[rfis[0]["id"]] = AccError(404, "gone")
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert out["status"] == "ok", out
+    assert out["counts"]["history_pending"] == 0 and out["counts"]["history_failed"] == 0
+    assert store.get_rfi_history(PID, rfis[0]["id"])["activity"] == []
+    acc.calls.clear()
+    sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert calls(acc, "rfi_activities") == []
+
+
+def test_batch_cut_short_by_its_budget_continues_next_batch(clock, monkeypatch):
+    store, acc, rfis = env(clock, monkeypatch, n=3, comments=0)
+    t = [0.0]
+    real = acc.rfi_activities
+
+    def slow(rid):
+        t[0] += sync.HISTORY_BACKFILL_BATCH_BUDGET_SECONDS + 1  # each read outlasts the budget
+        return real(rid)
+
+    monkeypatch.setattr(acc, "rfi_activities", slow)
+    monkeypatch.setattr(sync, "time", types.SimpleNamespace(monotonic=lambda: t[0],
+                                                            sleep=time.sleep))
+    monkeypatch.setattr(sync, "CRAWL_CHUNK", 1)
+    waits = []
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK,
+                                sleep=waits.append)
+    assert out["status"] == "ok", out
+    assert out["batches"] == 3 and out["counts"]["activity_rfis"] == 3
+    assert len(waits) == 2
+
+
+def test_search_count_mismatch_is_incomplete(clock, monkeypatch):
+    store, acc, rfis = env(clock, monkeypatch, n=3)
+    real = acc.search_rfis
+
+    def short(body):
+        page = real(body)
+        page["pagination"]["totalResults"] = 4  # ACC says one more than it lists
+        return page
+
+    monkeypatch.setattr(acc, "search_rfis", short)
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert out["status"] == "incomplete" and out["error"] == "search_count_mismatch"
+    assert out["counts"]["activity_rfis"] == 3 and out["counts"]["history_pending"] == 0
+
+
+def test_waits_for_the_lock_and_gives_up(clock, monkeypatch):
+    store, acc, rfis = env(clock, monkeypatch, n=3)
+    other = store.try_sync_lock(PID)
+    assert other.__enter__() is not None  # another sync / backfill holds it
+    waits = []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        if len(waits) == 2:
+            other.__exit__(None, None, None)
+
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=sleep,
+                                yield_seconds=0)
+    assert out["status"] == "ok", out
+    assert len(waits) == 2
+
+    monkeypatch.setattr(sync, "HISTORY_BACKFILL_LOCK_WAIT_SECONDS", 30.0)
+    store.mark_history_stale(PID, [rfis[0]["id"]])
+    waits.clear()
+    with store.try_sync_lock(PID) as held:
+        assert held is not None
+        out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK,
+                                    sleep=waits.append)
+    assert out["status"] == "incomplete" and out["error"] == "locked"
+    assert sum(waits) >= 30.0 and out["counts"]["history_pending"] is None
+
+
+def test_connection_change_fences(clock, monkeypatch):
+    store, acc, rfis = env(clock, monkeypatch, n=3)
+    real = acc.rfi_activities
+
+    def flip(rid):
+        acc.cred_version += 1  # reconnected while the batch runs
+        return real(rid)
+
+    monkeypatch.setattr(acc, "rfi_activities", flip)
+    monkeypatch.setattr(sync, "CRAWL_CHUNK", 1)
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert out["status"] == "error" and out["error"] == "fenced"
+    assert out["counts"]["history_pending"] >= 2
+
+
+def test_cli_exit_code_and_summary(monkeypatch, capsys):
+    results = iter([
+        {"status": "incomplete", "batches": 1, "error": None, "warnings": [],
+         "counts": {"activity_rfis": 3, "history_failed": 1, "history_pending": 7}},
+        {"status": "ok", "batches": 2, "error": None, "warnings": [],
+         "counts": {"activity_rfis": 9, "history_pending": 0, "names_from_history": 2,
+                    "received_found": 4}}])
+
+    class Pool:
+        def close(self):
+            pass
+
+    monkeypatch.setattr(sync, "_build", lambda pid: (None, None, Pool(), "plat"))
+    monkeypatch.setattr(sync, "backfill_history", lambda *a, **k: next(results))
+    assert sync.main(["--project", PID, "--backfill-history"]) == 1
+    err = capsys.readouterr().err
+    assert "7 RFIs still pending" in err and "run it again" in err
+    assert sync.main(["--project", PID, "--backfill-history"]) == 0
+    out = capsys.readouterr().out
+    assert "read 9" in out and "names learned 2" in out and "received dates 4" in out
+    with pytest.raises(SystemExit):
+        sync.main(["--project", PID, "--backfill-history", "--backfill-attachments"])
+    with pytest.raises(SystemExit):
+        sync.main(["--project", PID, "--mode", "full", "--batch", "50"])
+
+
+def test_cli_batch_and_yield_seconds(monkeypatch):
+    seen = []
+
+    class Pool:
+        def close(self):
+            pass
+
+    def fake(*a, **k):
+        seen.append((k["batch"], k["yield_seconds"]))
+        return {"status": "ok", "batches": 1, "error": None, "warnings": [],
+                "counts": {"history_pending": 0, "attachments_pending": 0}}
+
+    monkeypatch.setattr(sync, "_build", lambda pid: (None, None, Pool(), "plat"))
+    monkeypatch.setattr(sync, "backfill_history", fake)
+    monkeypatch.setattr(sync, "backfill_attachments", fake)
+    assert sync.main(["--project", PID, "--backfill-history"]) == 0
+    assert sync.main(["--project", PID, "--backfill-history", "--batch", "50",
+                      "--yield-seconds", "30"]) == 0
+    assert sync.main(["--project", PID, "--backfill-attachments", "--yield-seconds", "0"]) == 0
+    assert seen == [(200, 90.0), (50, 30.0), (200, 0.0)]
