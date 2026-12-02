@@ -207,7 +207,9 @@ def test_changed_detail_fetches_capped_with_warning(clock, monkeypatch):
     assert res["status"] == "warning" and res["counts"]["open_changed"] == 2
     assert any("2 open RFIs changed" in w for w in res["warnings"])
     assert len(detail_ids(acc)) == 1
-    assert len([c for c in acc.calls if c[0] == "rfi_activities"]) == 1  # history: 1 too
+    # details are capped; history is queued for every changed RFI (none lost over the cap)
+    assert len([c for c in acc.calls if c[0] == "rfi_activities"]) == 2
+    assert store.stale_history_ids(PID) == set()
     assert all(store.get_rfi(PID, r["id"]).data["responses"] == [{"id": "x"}] for r in rfis)
 
 

@@ -711,11 +711,13 @@ class _Run:
                     open_f.result()
         changed = sorted(rid for rid in self.silent_changes if rid not in window)
         self.counts["open_changed"] = len(changed)
-        if len(changed) > OPEN_CHANGED_MAX:
-            self.warn(f"{len(changed)} open RFIs changed without a new updatedAt; details and"
-                      f" history re-read for {OPEN_CHANGED_MAX} this run")
-            changed = changed[:OPEN_CHANGED_MAX]
+        # every changed id is marked stale (a cheap DB write; the crawls limit themselves and
+        # retry), so ids over the detail cap are never lost: the next run sees them unchanged
         self.mark_stale(changed)
+        if len(changed) > OPEN_CHANGED_MAX:
+            self.warn(f"{len(changed)} open RFIs changed without a new updatedAt; details re-read"
+                      f" for {OPEN_CHANGED_MAX} this run, history and attachments queued for all")
+            changed = changed[:OPEN_CHANGED_MAX]
 
         self.custom_attributes({"updatedAt": closed_range(watermark - WINDOW_OVERLAP)},
                                "updatedAt", window)
