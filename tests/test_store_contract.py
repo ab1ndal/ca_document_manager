@@ -1009,7 +1009,7 @@ def test_activity_signatures_and_derived(store):
     store.set_attachment_names(P, {"r1": ["SSK-01.pdf", "a.pdf"], "r3": ["b.pdf"]})
     store.set_activity_results(P, {"r1": ("u1b", t1)})
     got = store.get_rfi_derived(P, ["r1", "r2", "r3", "nope"])
-    v2 = {"receivedAtV2": None, "receivedDefHash": None}
+    v2 = {"receivedAtV2": None, "receivedDefHash": None, "attachmentFiles": None}
     assert got["r1"] == {"receivedAt": t1, "attachmentNames": ["SSK-01.pdf", "a.pdf"], **v2}
     assert got["r2"] == {"receivedAt": None, "attachmentNames": [], **v2}
     assert got["r3"] == {"receivedAt": None, "attachmentNames": ["b.pdf"], **v2}
@@ -1022,6 +1022,29 @@ def test_activity_signatures_and_derived(store):
     many = {f"x{i}": (f"s{i}", None) for i in range(1100)}
     store.set_activity_results(P, many)
     assert len(store.get_activity_signatures(P)) == 1102  # r1, r2 + 1100
+
+
+def test_attachment_files(store):
+    """Per-file records (real name, response tie) are stored next to the folder names; a
+    names-only write clears them (they described another listing)."""
+    files = [{"file": "5c84c8fa-0392-4b0b-a175-59178229cd8c.pdf", "name": "RFI-5369-NYA SSK.pdf",
+              "kind": "response", "responseId": "resp-1", "createdBy": "U1",
+              "createdAt": None},
+             {"file": "L2 HSS support.pdf", "name": None, "kind": None, "responseId": None,
+              "createdBy": None, "createdAt": None}]
+    store.set_attachment_names(P, {"r1": [f["file"] for f in files], "r2": ["a.pdf"]},
+                               files={"r1": files})
+    got = store.get_rfi_derived(P, ["r1", "r2"])
+    assert got["r1"]["attachmentNames"] == [f["file"] for f in files]
+    assert got["r1"]["attachmentFiles"] == files
+    assert got["r2"]["attachmentFiles"] is None
+    store.set_activity_results(P, {"r1": ("u1", None)})  # other writes keep them
+    assert store.get_rfi_derived(P, ["r1"])["r1"]["attachmentFiles"] == files
+    store.set_attachment_names(P, {"r1": ["b.pdf"]})
+    assert store.get_rfi_derived(P, ["r1"])["r1"] == {
+        "receivedAt": None, "attachmentNames": ["b.pdf"], "receivedAtV2": None,
+        "receivedDefHash": None, "attachmentFiles": None}
+    assert store.get_rfi_derived("other-project", ["r1"]) == {}
 
 
 def test_activity_log_and_comments_history(store):
@@ -2730,13 +2753,13 @@ def test_rfi_derived_new_keys(store):
     store.set_activity_results(P, {"r1": ("u1", t1)})
     assert store.get_rfi_derived(P, ["r1"])["r1"] == {
         "receivedAt": t1, "attachmentNames": [], "receivedAtV2": None,
-        "receivedDefHash": None}
+        "receivedDefHash": None, "attachmentFiles": None}
     store.set_received_v2(P, {"r1": (t2, "H"), "r2": (None, "H")})
     got = store.get_rfi_derived(P, ["r1", "r2"])
     assert got["r1"] == {"receivedAt": t1, "attachmentNames": [], "receivedAtV2": t2,
-                         "receivedDefHash": "H"}
+                         "receivedDefHash": "H", "attachmentFiles": None}
     assert got["r2"] == {"receivedAt": None, "attachmentNames": [], "receivedAtV2": None,
-                         "receivedDefHash": "H"}
+                         "receivedDefHash": "H", "attachmentFiles": None}
     store.set_activity_results(P, {"r1": ("u1b", None)})  # legacy writes keep v2
     assert store.get_rfi_derived(P, ["r1"])["r1"]["receivedAtV2"] == t2
 
@@ -3220,8 +3243,7 @@ def test_migration_10_highlight_rules_is_additive():
     from backend import db
     from backend.store import PROJECT_DATA_TABLES
 
-    assert db.MIGRATIONS[-1] == (10, db._MIGRATION_HIGHLIGHT_RULES)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 11))
+    assert db.MIGRATIONS[9] == (10, db._MIGRATION_HIGHLIGHT_RULES)
     sql = db._MIGRATION_HIGHLIGHT_RULES
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE"):
         assert re.search(rf"\b{word}\b", sql, re.I) is None, word
@@ -3229,6 +3251,19 @@ def test_migration_10_highlight_rules_is_additive():
     assert sql.index("DEFAULT 'legacy'") < sql.index("SET DEFAULT 'rules'")
     assert "highlight_rules" in db.DATA_TABLES and "highlight_rules" in PROJECT_DATA_TABLES
     assert db.DATA_TABLES.index("highlight_rules") < db.DATA_TABLES.index("projects")
+
+
+def test_migration_11_attachment_files_is_additive():
+    import re
+
+    from backend import db
+
+    assert db.MIGRATIONS[-1] == (11, db._MIGRATION_ATTACHMENT_FILES)
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 12))
+    sql = db._MIGRATION_ATTACHMENT_FILES
+    for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "NOT NULL"):
+        assert re.search(rf"{word}", sql, re.I) is None, word
+    assert "ADD COLUMN attachment_files jsonb" in sql
 
 
 def test_rule_checks():

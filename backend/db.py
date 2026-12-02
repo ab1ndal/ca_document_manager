@@ -412,6 +412,13 @@ CREATE TABLE highlight_rules (
 CREATE UNIQUE INDEX highlight_rules_name ON highlight_rules (project_id, item_kind, lower(name));
 """
 
+# Attachment records (ACC's per-file records: the real name of a file stored under an internal
+# name, its kind and the response it belongs to), one list per RFI in folder order next to the
+# folder names. Nullable and additive: NULL = only the folder names are known.
+_MIGRATION_ATTACHMENT_FILES = """
+ALTER TABLE rfi_derived ADD COLUMN attachment_files jsonb;
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -424,6 +431,7 @@ MIGRATIONS: list[tuple[int, str]] = [
     (8, _MIGRATION_FIELD_CATALOG),
     (9, _MIGRATION_CONDITIONS),
     (10, _MIGRATION_HIGHLIGHT_RULES),
+    (11, _MIGRATION_ATTACHMENT_FILES),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",

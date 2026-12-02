@@ -1258,12 +1258,15 @@ class InMemoryStore:
                 e = d.setdefault(str(rid), {"sig": None, "received": None, "names": None})
                 e["sig"], e["received"] = str(sig), received
 
-    def set_attachment_names(self, project_id, names) -> None:
+    def set_attachment_names(self, project_id, names, *, files=None) -> None:
+        files = files or {}
         with self._lock:
             d = self._derived.setdefault(project_id, {})
             for rid, lst in (names or {}).items():
                 e = d.setdefault(str(rid), {"sig": None, "received": None, "names": None})
                 e["names"] = [str(x) for x in lst or []]
+                f = files.get(rid)
+                e["files"] = jsonlib.loads(jsonlib.dumps(list(f))) if f is not None else None
 
     @staticmethod
     def _derived_row(d: dict, rid: str) -> dict:
@@ -1310,6 +1313,7 @@ class InMemoryStore:
             d = self._derived.get(project_id, {})
             return {i: {"receivedAt": d[i]["received"],
                         "attachmentNames": list(d[i]["names"] or []),
+                        "attachmentFiles": copy.deepcopy(d[i].get("files")),
                         "receivedAtV2": d[i].get("received_v2"),
                         "receivedDefHash": d[i].get("received_def_hash")}
                     for i in ids if i in d}

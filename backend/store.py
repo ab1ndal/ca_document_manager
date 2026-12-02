@@ -1431,14 +1431,17 @@ class Store(Protocol):
         (None = never read)."""
         ...
 
-    def set_attachment_names(self, project_id: str, names: dict[str, list[str]]) -> None:
-        """Merge rfi_id -> attachment display names (replaces that RFI's list)."""
+    def set_attachment_names(self, project_id: str, names: dict[str, list[str]], *,
+                             files: dict[str, list[dict]] | None = None) -> None:
+        """Merge rfi_id -> attachment folder file names (replaces that RFI's list) and, per
+        RFI, its attachment records from `files` (`backend.attachments.file_entries`, same
+        order); an RFI not in `files` gets None (records unknown for this listing)."""
         ...
 
     def get_rfi_derived(self, project_id: str, ids: Iterable[str]) -> dict[str, dict]:
         """rfi_id -> {"receivedAt": datetime|None, "attachmentNames": [str],
-        "receivedAtV2": datetime|None, "receivedDefHash": str|None} for `ids` that have
-        derived data."""
+        "attachmentFiles": [dict]|None, "receivedAtV2": datetime|None,
+        "receivedDefHash": str|None} for `ids` that have derived data."""
         ...
 
     # custom attribute labels learned from an ACC RFI export

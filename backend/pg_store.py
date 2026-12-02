@@ -1363,8 +1363,11 @@ class PostgresStore:
             return {"activity": None, "comments": None}
         return {"activity": row[0], "comments": row[1]}
 
-    def set_attachment_names(self, project_id, names) -> None:
-        items = [(str(k), Jsonb([str(x) for x in v or []])) for k, v in (names or {}).items()]
+    def set_attachment_names(self, project_id, names, *, files=None) -> None:
+        files = files or {}
+        items = [(str(k), Jsonb([str(x) for x in v or []]),
+                  Jsonb(list(files[k])) if files.get(k) is not None else None)
+                 for k, v in (names or {}).items()]
         if not items:
             return
         now = self.now()
@@ -1373,12 +1376,15 @@ class PostgresStore:
                 batch = items[i:i + BATCH_SIZE]
                 conn.execute(
                     "INSERT INTO rfi_derived (project_id, rfi_id, attachment_names,"
-                    "  row_updated_at)"
-                    " SELECT %s, r, n, %s FROM unnest(%s::text[], %s::jsonb[]) AS x(r, n)"
+                    "  attachment_files, row_updated_at)"
+                    " SELECT %s, r, n, f, %s"
+                    " FROM unnest(%s::text[], %s::jsonb[], %s::jsonb[]) AS x(r, n, f)"
                     " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
                     "   attachment_names = excluded.attachment_names,"
+                    "   attachment_files = excluded.attachment_files,"
                     "   row_updated_at = excluded.row_updated_at",
-                    (project_id, now, [b[0] for b in batch], [b[1] for b in batch]))
+                    (project_id, now, [b[0] for b in batch], [b[1] for b in batch],
+                     [b[2] for b in batch]))
 
     def get_rfi_derived(self, project_id, ids) -> dict[str, dict]:
         ids = list(ids)
@@ -1387,9 +1393,10 @@ class PostgresStore:
         with self._tx() as conn:
             rows = conn.execute(
                 "SELECT rfi_id, received_at, attachment_names, received_at_v2,"
-                "  received_def_hash FROM rfi_derived"
+                "  received_def_hash, attachment_files FROM rfi_derived"
                 " WHERE project_id = %s AND rfi_id = ANY(%s)", (project_id, ids)).fetchall()
         return {r[0]: {"receivedAt": r[1], "attachmentNames": list(r[2] or []),
+                       "attachmentFiles": list(r[5]) if r[5] is not None else None,
                        "receivedAtV2": r[3], "receivedDefHash": r[4]} for r in rows}
 
     def set_received_v2(self, project_id, values) -> None:
