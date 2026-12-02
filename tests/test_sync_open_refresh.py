@@ -269,3 +269,19 @@ def test_scope_hint_covering_open_rows_is_not_searched_twice(clock):
     assert len(open_searches(acc)) == 1  # the reconcile pass is the open pass
     assert res["counts"]["open_refreshed"] == 1 and res["counts"]["open_changed"] == 1
     assert store.get_rfi(PID, theirs["id"]).data["assignedTo"][0]["id"] == OTHER2
+
+
+def test_silent_response_change_rereads_attachment_folder(clock):
+    """A response (with its file) added without a new `updatedAt`: the open refresh finds the
+    change, so the attachment folder and records are re-read in the same incremental run."""
+    rfi = other(attachmentsCount=0, virtualFolderUrn="urn:f1")
+    store, acc = make_env(clock, [rfi])
+    sync_(acc, store, "full", clock)
+    acc.edit(rfi["id"], bump=False, responses=[
+        {"id": "resp-1", "createdAt": "2026-03-03T10:00:00Z", "updatedAt": "2026-03-03T10:00:00Z",
+         "text": "see SSK"}])
+    clock.advance(hours=2)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    assert res["status"] in ("ok", "warning"), res
+    assert ("rfi_attachments", rfi["id"]) in acc.calls
