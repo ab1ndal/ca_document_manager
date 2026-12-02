@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from backend import flags as flag_rules
-from backend import inc3_log
+from backend import highlights, inc3_log
 from backend.attachments import file_refs
 from backend.activity import received_fallback
 from backend.catalog import Catalog, load_catalog
@@ -164,7 +164,8 @@ def _owner_key(user) -> str:
 class ViewService:
     def __init__(self, store, project_id: str, now: Callable[[], datetime] | None = None, *,
                  catalog_source: str | None = None, conditions_mode: str | None = None,
-                 shadow_sample: Callable[[], bool] | None = None):
+                 shadow_sample: Callable[[], bool] | None = None,
+                 highlight_source: str | None = None):
         self.store = store
         self.project_id = project_id
         self.now = now or getattr(store, "now", None) or (lambda: datetime.now(timezone.utc))
@@ -173,6 +174,8 @@ class ViewService:
         # None = the project's `conditions_mode`, read per request; else an in-process override
         self.conditions_mode = conditions_mode
         self.shadow_sample = shadow_sample or _default_sample
+        # None = the project's `highlight_source`, read per request; else an in-process override
+        self.highlight_source = highlight_source
         # (data version, project catalog, catalog with value lists): the conditions catalog
         # needs every stored RFI, so it is rebuilt only when a sync ran or the catalog changed
         self._conditions_catalog: tuple | None = None
@@ -210,7 +213,37 @@ class ViewService:
             keys.sort(key=lambda k: rank.get(k, len(rank)))
         return keys
 
+    def _highlight_source(self) -> str:
+        """`legacy` | `rules`: the override, else the project's column (a project without a
+        row, or an unknown value, keeps the legacy flags)."""
+        source = self.highlight_source
+        if source is None:
+            source = (self.store.get_project(self.project_id) or {}).get("highlight_source")
+        return source if source in highlights.SOURCES else highlights.DEFAULT_SOURCE
+
+    def _highlights(self, catalog: Catalog,
+                    cctx: ConditionContext | None = None) -> highlights.HighlightEval:
+        """The request's highlights. Rules compile with `cctx` when the request already built
+        one (conditions mode); otherwise with a context built only when there is an enabled
+        rule: the bare catalog (no read of every RFI) unless a rule uses a value-list field,
+        then the cached conditions context."""
+        def factory(conds: list) -> ConditionContext:
+            if cctx is not None:
+                return cctx
+            if cproject.needs_value_lists(conds):
+                return self._conditions_context(catalog)
+            return cproject.context(self.store, self.project_id, catalog=catalog,
+                                    now=self.now().astimezone(PT))
+
+        return highlights.for_view(self.store, self.project_id, catalog, factory,
+                                   self._highlight_source())
+
     def _context(self) -> dict:
+        ctx = self._base_context()
+        ctx["highlights"] = self._highlights(ctx["catalog"])
+        return ctx
+
+    def _base_context(self) -> dict:
         identity = self.store.get_acc_identity(self.project_id)
         types = self.store.get_config(self.project_id, "rfi_types") or {}
         catalog = self._catalog()
@@ -224,8 +257,6 @@ class ViewService:
             "options": increment_options(),
             "locations": self.store.get_locations(self.project_id),
             "option_map": option_map,
-            "flags": flag_rules.resolve(flag_rules.load_rules(), catalog.attribute_names(),
-                                        option_map),
             "catalog": catalog,
         }
 
@@ -302,7 +333,7 @@ class ViewService:
         row = flatten_custom_attributes(rfi.data, ctx["locations"], options=ctx["option_map"])
         row.update(meta)
         row["newState"] = new_state
-        row["flags"] = flag_rules.row_flags(rfi.data, ctx["flags"])
+        row["flags"] = ctx["highlights"].row(rfi.data)
         if derived is not None:
             extra = derived.get(rfi.data.get("id")) or {}
             received = self._received(rfi.data, extra, ctx.get("received"))
@@ -406,7 +437,7 @@ class ViewService:
             "sync": sync,
             "counts": {"items": len(out["items"]), "review": len(out["review"]),
                        "rejected": len(out["rejected"]), "new": new, "updated": updated},
-            "flagDefs": [f.definition() for f in ctx["flags"]],
+            "flagDefs": ctx["highlights"].defs,
             "durationMs": duration_ms,  # for Server-Timing; not part of the view contract
         }
 
@@ -430,7 +461,7 @@ class ViewService:
             warnings.append(WARN_STALE)
         if pending:
             warnings.append(f"details pending for {pending} RFIs")
-        if getattr(user, "is_admin", False) and any(not f.active for f in ctx["flags"]):
+        if getattr(user, "is_admin", False) and ctx["highlights"].legacy_inactive:
             # only an admin can fix this (import an ACC export), so only admins see it
             warnings.append(flag_rules.WARN_FLAGS_INACTIVE)
         return sync
@@ -504,8 +535,9 @@ class ViewService:
     def _conditions_ctx(self) -> tuple[dict, ConditionContext]:
         """The request context (as `_context`, with the v2 received definition) and the
         condition context, sharing one catalog read."""
-        ctx = self._context()
+        ctx = self._base_context()
         cctx = self._conditions_context(ctx["catalog"])
+        ctx["highlights"] = self._highlights(ctx["catalog"], cctx)
         ctx["received"] = self._received_spec(cctx)
         return ctx, cctx
 
@@ -665,7 +697,7 @@ class ViewService:
             "sync": sync,
             "counts": {"items": len(out["items"]), "review": len(out["review"]),
                        "rejected": len(out["rejected"]), "new": new, "updated": updated},
-            "flagDefs": [f.definition() for f in ctx["flags"]],
+            "flagDefs": ctx["highlights"].defs,
             "durationMs": duration_ms,  # for Server-Timing; not part of the view contract
         }
 

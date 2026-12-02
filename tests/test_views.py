@@ -782,3 +782,29 @@ def test_catalog_built_once_per_request(memory_store, monkeypatch):
     r = res[bucket][0]
     svc.decide("INC 3", r["id"], "accepted", r["decisionVersion"], r["signature"], ALICE)
     assert len(calls) == 1
+
+
+def test_highlight_source_override_not_persisted(memory_store):
+    """`highlight_source=` is in-process only: the project's stored source is unchanged and a
+    service without the override reads it per request (switching needs no rebuild)."""
+    r = impact_rfi()
+    store = seed(memory_store, [r])
+    store.create_project(P, "Proj", "acc", "test@nya.com")
+    store.set_highlight_source(P, "legacy", by="test@nya.com")
+    store.merge_attribute_labels(P, {IMPACT: "14 - Impact To Ongoing Work"},
+                                 {IMPACT: {REBAR: "Rebar"}})
+    rule = store.create_highlight_rule(
+        P, "rfi", name="Rebar", color="red", by="test@nya.com",
+        condition={"v": 1, "kind": "rfi",
+                   "root": {"all": [{"field": IMPACT, "op": "in", "values": [REBAR]}]}})
+    plain = ViewService(store, P)
+    assert plain.get_view("INC 3", ALICE)["items"][0]["flags"] == ["impacting_field"]
+    override = ViewService(store, P, highlight_source="rules")
+    res = override.get_view("INC 3", ALICE)
+    assert res["items"][0]["flags"] == [rule["id"]]
+    assert [d["key"] for d in res["flagDefs"]] == [rule["id"]]
+    assert store.get_project(P)["highlight_source"] == "legacy"
+    assert plain.get_view("INC 3", ALICE)["items"][0]["flags"] == ["impacting_field"]
+    # the stored source is read per request: a switch needs no rebuild
+    store.set_highlight_source(P, "rules", by="test@nya.com")
+    assert plain.get_view("INC 3", ALICE)["items"][0]["flags"] == [rule["id"]]
