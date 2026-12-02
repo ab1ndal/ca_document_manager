@@ -2775,13 +2775,31 @@ def test_audit_row_per_write(env):
     env.http.put(f"{HL}/{rid}", headers=AUTH, json={"version": 1, "name": "A2"})
     env.http.put(f"{HL}/{rid}", headers=AUTH, json={"version": 2, "enabled": False})
     env.http.put(f"{HL}/{rid}", headers=AUTH, json={"version": 3, "enabled": True})
-    env.http.put(f"{HL}/order", headers=AUTH, json={"kind": "rfi", "ids": [rid]})
+    other = env.http.post(HL, headers=AUTH, json=hl_body("B")).json()["id"]
+    env.http.put(f"{HL}/order", headers=AUTH, json={"kind": "rfi", "ids": [other, rid]})
     env.http.delete(f"{HL}/{rid}?version=4", headers=AUTH)
     rows = [a for a in env.store.list_audit(P) if a["action"].startswith("highlight_")]
     assert [a["action"] for a in reversed(rows)] == [
         "highlight_rule_created", "highlight_rule_updated", "highlight_rule_disabled",
-        "highlight_rule_enabled", "highlight_rule_reordered", "highlight_rule_deleted"]
+        "highlight_rule_enabled", "highlight_rule_created", "highlight_rule_reordered",
+        "highlight_rule_deleted"]
     assert {a["by"] for a in rows} == {USER.upn}
+
+
+def test_noop_put_and_same_order_reorder_not_audited(env):
+    a = env.http.post(HL, headers=AUTH, json=hl_body("A")).json()
+    b = env.http.post(HL, headers=AUTH, json=hl_body("B")).json()
+    n = len(env.store.list_audit(P))
+    same = env.http.put(f"{HL}/{a['id']}", headers=AUTH, json={
+        "version": 1, "name": "A", "color": a["color"], "condition": a["condition"],
+        "enabled": True})
+    assert same.status_code == 200 and same.json()["version"] == 1
+    order = env.http.put(f"{HL}/order", headers=AUTH,
+                         json={"kind": "rfi", "ids": [a["id"], b["id"]]})
+    assert order.status_code == 200
+    assert [r["id"] for r in order.json()["rules"]] == [a["id"], b["id"]]
+    assert len(env.store.list_audit(P)) == n
+    assert [r["version"] for r in hl_rules(env)] == [1, 1]
 
 
 def _strings(value):

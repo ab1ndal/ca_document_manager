@@ -1083,6 +1083,8 @@ class PostgresStore:
         with self._rule_names(changes.get("name")), self._tx() as conn:
             rules, cur = self._locked_rules(conn, project_id, kind, rule_id, expected_version)
             row, action = plan_rule_update(rules, cur, changes, by, self.now())
+            if action is None:  # nothing changed: no write, no audit, no version bump
+                return cur
             conn.execute(
                 "UPDATE highlight_rules SET name = %(name)s, color = %(color)s,"
                 " condition = %(condition)s, enabled = %(enabled)s, version = %(version)s,"
@@ -1118,6 +1120,8 @@ class PostgresStore:
         with self._tx() as conn:
             rules, _ = self._locked_rules(conn, project_id, kind)
             before = plan_rules_reorder(rules, ids)
+            if before == list(ids):  # same order: nothing written
+                return rules
             self._set_positions(conn, project_id, kind, ids)
             self._audit(conn, project_id, by, "highlight_rule_reordered",
                         {"kind": kind, "before": before, "after": list(ids)})

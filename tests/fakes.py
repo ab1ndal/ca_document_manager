@@ -859,6 +859,8 @@ class InMemoryStore:
             cur = self._current_rule(rules, rule_id, expected_version)
             row, action = plan_rule_update(list(rules.values()), cur,
                                            copy.deepcopy(changes), by, self.now())
+            if action is None:  # nothing changed
+                return copy.deepcopy(cur)
             rules[rule_id] = row
             self._audit_add(project_id, by, action, rule_audit_detail(kind, cur, row))
             return copy.deepcopy(row)
@@ -878,6 +880,8 @@ class InMemoryStore:
         with self._lock:
             rules = self._kind_rules(project_id, kind)
             before = plan_rules_reorder(copy.deepcopy(list(rules.values())), ids)
+            if before == list(ids):  # same order: nothing written
+                return copy.deepcopy(sort_rules(list(rules.values())))
             for position, rule_id in enumerate(ids):
                 rules[rule_id]["position"] = position
             self._audit_add(project_id, by, "highlight_rule_reordered",

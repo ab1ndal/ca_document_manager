@@ -5,6 +5,7 @@ Postgres variants are marked `db` and skip when PG_TEST_DB is unset.
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 import threading
 import time
@@ -3579,3 +3580,28 @@ def test_platform_change_keeps_highlight_rules(store):
     r = _rule(store, "A")
     store.set_platform_project(HP, HUB, PLAT_B, "Project B", "US", "admin@nyase.com")
     assert store.list_highlight_rules(HP, "rfi") == [r]
+
+
+def test_noop_rule_update_and_same_order_reorder_write_nothing(store):
+    """Saving a rule unchanged, or dropping it where it was: no version bump, no audit (a
+    stale version is still 409)."""
+    from backend.errors import StaleRule
+
+    _hproject(store)
+    a, b = _rule(store, "A"), _rule(store, "B")
+    n = len(store.list_audit(HP))
+    same = store.update_highlight_rule(HP, "rfi", a["id"], expected_version=1, by="x",
+                                       name="  A ", color="red",
+                                       condition=json.loads(json.dumps(HCOND)), enabled=True)
+    assert same["version"] == 1 and same["updated_by"] == a["updated_by"]
+    assert store.list_highlight_rules(HP, "rfi")[0] == a
+    rules = store.reorder_highlight_rules(HP, "rfi", [a["id"], b["id"]], by="x")
+    assert [r["id"] for r in rules] == [a["id"], b["id"]]
+    assert store.list_highlight_rules(HP, "rfi") == [a, b]
+    assert len(store.list_audit(HP)) == n
+    with pytest.raises(StaleRule):
+        store.update_highlight_rule(HP, "rfi", a["id"], expected_version=7, by="x", name="A")
+    # a real change still bumps and audits
+    renamed = store.update_highlight_rule(HP, "rfi", a["id"], expected_version=1, by="x",
+                                          name="a")
+    assert renamed["version"] == 2 and len(store.list_audit(HP)) == n + 1
