@@ -383,6 +383,34 @@ CREATE TABLE view_decisions (
 );
 """
 
+# Highlight rules (docs/superpowers/specs/2026-12-01-highlight-rules-design.md): one row per
+# rule, per project and item kind, in priority order (position 0 = highest), plus the
+# per-project switch between the legacy flags.json path and the rules. The column is added
+# with default 'legacy' so every existing project keeps today's highlights, then the default
+# becomes 'rules' for projects created afterwards. Additive and self-contained (depends only
+# on `projects` from migration 4).
+_MIGRATION_HIGHLIGHT_RULES = """
+ALTER TABLE projects ADD COLUMN highlight_source text NOT NULL DEFAULT 'legacy'
+    CHECK (highlight_source IN ('legacy', 'rules'));
+ALTER TABLE projects ALTER COLUMN highlight_source SET DEFAULT 'rules';
+
+CREATE TABLE highlight_rules (
+    project_id text NOT NULL REFERENCES projects(id),
+    item_kind  text NOT NULL DEFAULT 'rfi' CHECK (item_kind IN ('rfi')),
+    id         text NOT NULL,
+    name       text NOT NULL,
+    color      text NOT NULL,
+    condition  jsonb NOT NULL,
+    position   int NOT NULL,
+    enabled    boolean NOT NULL DEFAULT true,
+    version    int NOT NULL DEFAULT 1,
+    created_at timestamptz NOT NULL, created_by text NOT NULL,
+    updated_at timestamptz NOT NULL, updated_by text NOT NULL,
+    PRIMARY KEY (project_id, item_kind, id)
+);
+CREATE UNIQUE INDEX highlight_rules_name ON highlight_rules (project_id, item_kind, lower(name));
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -394,11 +422,12 @@ MIGRATIONS: list[tuple[int, str]] = [
     (7, _MIGRATION_MEMBER_INITIALS),
     (8, _MIGRATION_FIELD_CATALOG),
     (9, _MIGRATION_CONDITIONS),
+    (10, _MIGRATION_HIGHLIGHT_RULES),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
                "review_decisions", "rfis", "sync_state", "user_visits", "people",
-               "attachment_crawl", "rfi_derived", "attribute_labels", "projects",
+               "attachment_crawl", "rfi_derived", "attribute_labels", "highlight_rules", "projects",
                "project_members", "audit_log", "catalog_options", "catalog_fields",
                "catalog_versions", "views", "view_decisions")
 

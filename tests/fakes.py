@@ -17,8 +17,8 @@ from typing import Any, Callable, Iterable
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from backend.errors import (AccAuthExpired, AccError, Conflict, StaleCatalog, StaleSettings,
-                            StaleView)
+from backend.errors import (AccAuthExpired, AccError, Conflict, StaleCatalog, StaleRule,
+                            StaleSettings, StaleView)
 from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.rfi_columns import extract_columns, parse_ts
 from backend.secrets_box import SecretBox, TokenCryptoError, generate_key
@@ -73,6 +73,15 @@ from backend.store import (
     plan_field_update,
     plan_names,
     plan_option_update,
+    check_highlight_source,
+    check_rule_changes,
+    plan_new_rule,
+    plan_replace_rules,
+    plan_rule_update,
+    plan_rules_reorder,
+    rule_audit,
+    rule_audit_detail,
+    sort_rules,
 )
 
 UTC = timezone.utc
@@ -166,6 +175,7 @@ class InMemoryStore:
         self._catalogs: dict[tuple[str, str], dict] = {}
         self._views: dict[str, dict[str, dict]] = {}  # pid -> view id -> row (VIEW_COLS)
         self._view_decisions: dict[tuple[str, str, str], ViewDecision] = {}
+        self._rules: dict[tuple[str, str], dict[str, dict]] = {}  # (pid, kind) -> id -> rule
 
     # ------------------------------------------------------------ credentials
 
@@ -397,6 +407,8 @@ class InMemoryStore:
                 "catalog_versions": 1 if cat else 0,
                 "views": len(self._views.get(project_id, {})),
                 "view_decisions": sum(1 for k in self._view_decisions if k[0] == project_id),
+                "highlight_rules": sum(len(v) for k, v in self._rules.items()
+                                       if k[0] == project_id),
             }
             assert tuple(counts) == PROJECT_DATA_TABLES
             return counts
@@ -416,6 +428,7 @@ class InMemoryStore:
             self.create_project(project_id, name, "acc", by)
             p = self._projects[project_id]
             p["status"], p["connector_settings"] = "active", {"project_id": project_id}
+            p["highlight_source"] = "legacy"  # today's flags until switched
             self._audit.pop()  # registered, not created: one audit entry
             if legacy is not None:
                 self._conns[project_id] = self._conns.pop(LEGACY_CONNECTION_ID)
@@ -442,6 +455,8 @@ class InMemoryStore:
             for k in [k for k in self._catalogs if k[0] == project_id]:
                 del self._catalogs[k]
             self._views.pop(project_id, None)  # rows referencing the project; decisions stay
+            for k in [k for k in self._rules if k[0] == project_id]:
+                del self._rules[k]
             del self._projects[project_id]
             self._audit_add(project_id, by, "project_unregistered", {})
 
@@ -476,7 +491,8 @@ class InMemoryStore:
                 "connector_settings": {}, "item_kinds": ["rfi"], "scope": default_scope(),
                 "status": "setup", "created_at": now, "created_by": by,
                 "updated_at": now, "updated_by": by,
-                "scope_version": 0, "scope_hash": None, "conditions_mode": "legacy"}
+                "scope_version": 0, "scope_hash": None, "conditions_mode": "legacy",
+                "highlight_source": "rules"}
             self._audit_add(project_id, by, "project_created",
                             {"name": name, "connector": connector})
             return copy.deepcopy(self._projects[project_id])
@@ -798,6 +814,98 @@ class InMemoryStore:
                 self._views[project_id][view_id]["position"] = position
             self._audit_add(project_id, by, "views_reordered",
                             {"before": before, "after": list(ids)})
+
+    # ------------------------------------------------------------ highlight rules
+
+    def _kind_rules(self, project_id, kind) -> dict[str, dict]:
+        """Caller holds _lock. The rules of (project, kind), id -> row; checks both."""
+        check_item_kind(kind)
+        self._need_project(project_id)
+        return self._rules.setdefault((project_id, kind), {})
+
+    def _current_rule(self, rules, rule_id, expected_version) -> dict:
+        cur = rules.get(rule_id)
+        if cur is None:
+            raise KeyError(rule_id)
+        if cur["version"] != expected_version:
+            raise StaleRule(copy.deepcopy(cur))
+        return cur
+
+    def list_highlight_rules(self, project_id, kind) -> list[dict]:
+        with self._lock:
+            return copy.deepcopy(sort_rules(list(self._kind_rules(project_id, kind).values())))
+
+    def create_highlight_rule(self, project_id, kind, *, name, color, condition,
+                              enabled=True, by, rule_id=None) -> dict:
+        with self._lock:
+            rules = self._kind_rules(project_id, kind)
+            row = plan_new_rule(list(rules.values()), kind, name=name, color=color,
+                                condition=copy.deepcopy(condition), enabled=enabled, by=by,
+                                now=self.now(), rule_id=rule_id)
+            rules[row["id"]] = row
+            self._audit_add(project_id, by, "highlight_rule_created",
+                            rule_audit_detail(kind, None, row))
+            return copy.deepcopy(row)
+
+    def update_highlight_rule(self, project_id, kind, rule_id, *, expected_version, by,
+                              name=UNSET, color=UNSET, condition=UNSET,
+                              enabled=UNSET) -> dict:
+        changes = {k: v for k, v in (("name", name), ("color", color),
+                                     ("condition", condition), ("enabled", enabled))
+                   if v is not UNSET}
+        with self._lock:
+            rules = self._kind_rules(project_id, kind)
+            check_rule_changes(changes)
+            cur = self._current_rule(rules, rule_id, expected_version)
+            row, action = plan_rule_update(list(rules.values()), cur,
+                                           copy.deepcopy(changes), by, self.now())
+            rules[rule_id] = row
+            self._audit_add(project_id, by, action, rule_audit_detail(kind, cur, row))
+            return copy.deepcopy(row)
+
+    def delete_highlight_rule(self, project_id, kind, rule_id, *, expected_version,
+                              by) -> None:
+        with self._lock:
+            rules = self._kind_rules(project_id, kind)
+            cur = self._current_rule(rules, rule_id, expected_version)
+            del rules[rule_id]
+            for position, r in enumerate(sort_rules(list(rules.values()))):
+                r["position"] = position
+            self._audit_add(project_id, by, "highlight_rule_deleted",
+                            rule_audit_detail(kind, cur, None))
+
+    def reorder_highlight_rules(self, project_id, kind, ids, *, by) -> list[dict]:
+        with self._lock:
+            rules = self._kind_rules(project_id, kind)
+            before = plan_rules_reorder(copy.deepcopy(list(rules.values())), ids)
+            for position, rule_id in enumerate(ids):
+                rules[rule_id]["position"] = position
+            self._audit_add(project_id, by, "highlight_rule_reordered",
+                            {"kind": kind, "before": before, "after": list(ids)})
+            return copy.deepcopy(sort_rules(list(rules.values())))
+
+    def replace_highlight_rules(self, project_id, kind, rules, *, by) -> int:
+        with self._lock:
+            stored = self._kind_rules(project_id, kind)
+            rows = plan_replace_rules(kind, copy.deepcopy(rules), by, self.now())
+            before = sort_rules(list(stored.values()))
+            self._rules[(project_id, kind)] = {r["id"]: r for r in rows}
+            self._audit_add(project_id, by, "highlight_rules_migrated",
+                            {"kind": kind, "before": [rule_audit(r) for r in before],
+                             "after": [rule_audit(r) for r in rows]})
+            return len(rows)
+
+    def set_highlight_source(self, project_id, source, *, by) -> dict:
+        check_highlight_source(source)
+        with self._lock:
+            self._need_project(project_id)
+            p = self._projects[project_id]
+            before = p["highlight_source"]
+            p["highlight_source"], p["updated_at"], p["updated_by"] = source, self.now(), by
+            if before != source:
+                self._audit_add(project_id, by, "highlight_source_set",
+                                {"from": before, "to": source})
+            return copy.deepcopy(p)
 
     # ------------------------------------------------------------ shadow mode
 

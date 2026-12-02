@@ -16,7 +16,8 @@ import psycopg
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
-from backend.errors import AccAuthExpired, Conflict, StaleCatalog, StaleSettings, StaleView
+from backend.errors import (AccAuthExpired, Conflict, DuplicateName, StaleCatalog, StaleRule,
+                            StaleSettings, StaleView)
 from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.rfi_columns import extract_columns
 from backend.secrets_box import SecretBox, TokenCryptoError
@@ -73,6 +74,16 @@ from backend.store import (
     sort_views,
     view_audit_detail,
     view_audited,
+    RULE_COLS,
+    check_highlight_source,
+    check_rule_changes,
+    plan_new_rule,
+    plan_replace_rules,
+    plan_rule_update,
+    plan_rules_reorder,
+    rule_audit,
+    rule_audit_detail,
+    sort_rules,
 )
 
 UTC = timezone.utc
@@ -112,6 +123,18 @@ def _view_params(project_id: str, row: dict) -> dict:
                                       and row[c] is not None else row[c]) for c in VIEW_COLS}}
 
 
+# highlight_rules columns in RULE_COLS order (the rule dict's `kind` is `item_kind`)
+_RULE_SQL_COLS = ", ".join("item_kind" if c == "kind" else c for c in RULE_COLS)
+_INSERT_RULE = (f"INSERT INTO highlight_rules (project_id, {_RULE_SQL_COLS})"
+                f" VALUES (%(pid)s, {', '.join(f'%({c})s' for c in RULE_COLS)})")
+_RULE_NAME_INDEX = "highlight_rules_name"
+
+
+def _rule_params(project_id: str, row: dict) -> dict:
+    return {"pid": project_id,
+            **{c: (Jsonb(row[c]) if c == "condition" else row[c]) for c in RULE_COLS}}
+
+
 _SYNC_COLS = ("last_started_at", "last_finished_at", "last_success_at", "heartbeat_at",
               "watermark", "status", "counts", "warnings", "error")
 
@@ -137,7 +160,7 @@ def _creds(row, box: SecretBox) -> Credentials | None:
 
 _PROJECT_KEYS = ("id", "name", "connector", "connector_settings", "item_kinds", "scope",
                  "status", "created_at", "created_by", "updated_at", "updated_by",
-                 "scope_version", "scope_hash", "conditions_mode")
+                 "scope_version", "scope_hash", "conditions_mode", "highlight_source")
 _PROJECT_COLS = ", ".join(_PROJECT_KEYS)
 
 
@@ -479,10 +502,11 @@ class PostgresStore:
                     "    OR EXISTS (SELECT 1 FROM acc_identity WHERE id = %(p)s)",
                     {"p": project_id}).fetchone()[0]:
                 raise ValueError(f"project {project_id!r} already has a connection")
+            # highlight_source 'legacy': the existing project keeps today's flags until switched
             conn.execute(
                 "INSERT INTO projects (id, name, connector, connector_settings, scope, status,"
-                " created_at, created_by, updated_at, updated_by)"
-                " VALUES (%s, %s, 'acc', %s, %s, 'active', %s, %s, %s, %s)",
+                " highlight_source, created_at, created_by, updated_at, updated_by)"
+                " VALUES (%s, %s, 'acc', %s, %s, 'active', 'legacy', %s, %s, %s, %s)",
                 (project_id, name, Jsonb({"project_id": project_id}), Jsonb(default_scope()),
                  now, by, now, by))
             if has_legacy:
@@ -519,9 +543,10 @@ class PostgresStore:
             conn.execute("UPDATE acc_credentials SET id = %s WHERE id = %s", (legacy, project_id))
             conn.execute("UPDATE acc_identity SET id = %s WHERE id = %s", (legacy, project_id))
             conn.execute("DELETE FROM oauth_states WHERE project_id = %s", (project_id,))
-            # the rows referencing the project row (constants, not input); view decisions
-            # have no foreign key and stay, as review_decisions do
-            for table in (*_CAT_TABLES, "views"):
+            # the rows referencing the project row (constants, not input: the catalog, views
+            # and highlight rules); view decisions have no foreign key and stay, as
+            # review_decisions do
+            for table in (*_CAT_TABLES, "views", "highlight_rules"):
                 conn.execute(f"DELETE FROM {table} WHERE project_id = %s", (project_id,))
             conn.execute("DELETE FROM projects WHERE id = %s", (project_id,))
             self._audit(conn, project_id, by, "project_unregistered", {})
@@ -990,6 +1015,142 @@ class PostgresStore:
                     [(i, project_id, vid) for i, vid in enumerate(ids)])
             self._audit(conn, project_id, by, "views_reordered",
                         {"before": before, "after": list(ids)})
+
+    # ------------------------------------------------------------ highlight rules
+
+    @staticmethod
+    def _rules(conn, project_id, kind) -> list[dict]:
+        rows = conn.execute(
+            f"SELECT {_RULE_SQL_COLS} FROM highlight_rules"
+            " WHERE project_id = %s AND item_kind = %s", (project_id, kind)).fetchall()
+        return sort_rules([dict(zip(RULE_COLS, r)) for r in rows])
+
+    def _locked_rules(self, conn, project_id, kind, rule_id=None, expected_version=None):
+        """(the kind's rules, the rule `rule_id` row-locked and checked against
+        `expected_version`) with the project row locked (serialises the cap, names and
+        positions); unknown project or rule -> KeyError, stale -> StaleRule(current)."""
+        self._lock_project(conn, project_id)
+        if rule_id is not None:
+            conn.execute("SELECT 1 FROM highlight_rules"
+                         " WHERE project_id = %s AND item_kind = %s AND id = %s FOR UPDATE",
+                         (project_id, kind, rule_id))
+        rules = self._rules(conn, project_id, kind)
+        if rule_id is None:
+            return rules, None
+        cur = next((r for r in rules if r["id"] == rule_id), None)
+        if cur is None:
+            raise KeyError(rule_id)
+        if cur["version"] != expected_version:
+            raise StaleRule(cur)
+        return rules, cur
+
+    @contextmanager
+    def _rule_names(self, name):
+        """Map the unique index on lower(name) to DuplicateName (the planned check
+        already catches it under the project lock; this is the database's backstop)."""
+        try:
+            yield
+        except psycopg.errors.UniqueViolation as e:
+            if e.diag.constraint_name == _RULE_NAME_INDEX:
+                raise DuplicateName(name, "rule") from None
+            raise
+
+    def list_highlight_rules(self, project_id, kind) -> list[dict]:
+        check_item_kind(kind)
+        with self._tx() as conn:
+            self._need_project(conn, project_id)
+            return self._rules(conn, project_id, kind)
+
+    def create_highlight_rule(self, project_id, kind, *, name, color, condition,
+                              enabled=True, by, rule_id=None) -> dict:
+        check_item_kind(kind)
+        with self._rule_names(name), self._tx() as conn:
+            rules, _ = self._locked_rules(conn, project_id, kind)
+            row = plan_new_rule(rules, kind, name=name, color=color, condition=condition,
+                                enabled=enabled, by=by, now=self.now(), rule_id=rule_id)
+            conn.execute(_INSERT_RULE, _rule_params(project_id, row))
+            self._audit(conn, project_id, by, "highlight_rule_created",
+                        rule_audit_detail(kind, None, row))
+        return row
+
+    def update_highlight_rule(self, project_id, kind, rule_id, *, expected_version, by,
+                              name=UNSET, color=UNSET, condition=UNSET,
+                              enabled=UNSET) -> dict:
+        check_item_kind(kind)
+        changes = check_rule_changes(
+            {k: v for k, v in (("name", name), ("color", color), ("condition", condition),
+                               ("enabled", enabled)) if v is not UNSET})
+        with self._rule_names(changes.get("name")), self._tx() as conn:
+            rules, cur = self._locked_rules(conn, project_id, kind, rule_id, expected_version)
+            row, action = plan_rule_update(rules, cur, changes, by, self.now())
+            conn.execute(
+                "UPDATE highlight_rules SET name = %(name)s, color = %(color)s,"
+                " condition = %(condition)s, enabled = %(enabled)s, version = %(version)s,"
+                " updated_at = %(updated_at)s, updated_by = %(updated_by)s"
+                " WHERE project_id = %(pid)s AND item_kind = %(kind)s AND id = %(id)s",
+                _rule_params(project_id, row))
+            self._audit(conn, project_id, by, action, rule_audit_detail(kind, cur, row))
+        return row
+
+    @staticmethod
+    def _set_positions(conn, project_id, kind, ids) -> None:
+        with conn.cursor() as cur:
+            cur.executemany(
+                "UPDATE highlight_rules SET position = %s"
+                " WHERE project_id = %s AND item_kind = %s AND id = %s AND position <> %s",
+                [(i, project_id, kind, rid, i) for i, rid in enumerate(ids)])
+
+    def delete_highlight_rule(self, project_id, kind, rule_id, *, expected_version,
+                              by) -> None:
+        check_item_kind(kind)
+        with self._tx() as conn:
+            rules, cur = self._locked_rules(conn, project_id, kind, rule_id, expected_version)
+            conn.execute("DELETE FROM highlight_rules"
+                         " WHERE project_id = %s AND item_kind = %s AND id = %s",
+                         (project_id, kind, rule_id))
+            self._set_positions(conn, project_id, kind,
+                                [r["id"] for r in rules if r["id"] != rule_id])
+            self._audit(conn, project_id, by, "highlight_rule_deleted",
+                        rule_audit_detail(kind, cur, None))
+
+    def reorder_highlight_rules(self, project_id, kind, ids, *, by) -> list[dict]:
+        check_item_kind(kind)
+        with self._tx() as conn:
+            rules, _ = self._locked_rules(conn, project_id, kind)
+            before = plan_rules_reorder(rules, ids)
+            self._set_positions(conn, project_id, kind, ids)
+            self._audit(conn, project_id, by, "highlight_rule_reordered",
+                        {"kind": kind, "before": before, "after": list(ids)})
+            return self._rules(conn, project_id, kind)
+
+    def replace_highlight_rules(self, project_id, kind, rules, *, by) -> int:
+        rows = plan_replace_rules(kind, rules, by, self.now())
+        with self._rule_names(next((r["name"] for r in rows), "")), self._tx() as conn:
+            before, _ = self._locked_rules(conn, project_id, kind)
+            conn.execute("DELETE FROM highlight_rules WHERE project_id = %s AND item_kind = %s",
+                         (project_id, kind))
+            with conn.cursor() as cur:
+                cur.executemany(_INSERT_RULE, [_rule_params(project_id, r) for r in rows])
+            self._audit(conn, project_id, by, "highlight_rules_migrated",
+                        {"kind": kind, "before": [rule_audit(r) for r in before],
+                         "after": [rule_audit(r) for r in rows]})
+        return len(rows)
+
+    def set_highlight_source(self, project_id, source, *, by) -> dict:
+        check_highlight_source(source)
+        with self._tx() as conn:
+            cur = conn.execute("SELECT highlight_source FROM projects WHERE id = %s FOR UPDATE",
+                               (project_id,)).fetchone()
+            if cur is None:
+                raise KeyError(project_id)
+            row = conn.execute(
+                "UPDATE projects SET highlight_source = %s, updated_at = %s, updated_by = %s"
+                f" WHERE id = %s RETURNING {_PROJECT_COLS}",
+                (source, self.now(), by, project_id)).fetchone()
+            if cur[0] != source:
+                self._audit(conn, project_id, by, "highlight_source_set",
+                            {"from": cur[0], "to": source})
+        return _project(row)
 
     # ------------------------------------------------------------ lookups
 
