@@ -1053,7 +1053,8 @@ class _Run:
         self.history_options = history_names.merge_latest(self.history_options, options)
 
     def crawl_activities(self, rows: list[dict], first=(), *, cap: int | None = None,
-                         budget: float | None = None) -> list[str]:
+                         budget: float | None = None,
+                         stop: Callable[[list[str]], bool] | None = None) -> list[str]:
         """Read the activity logs and comments of `rows` whose `updatedAt` (comments: also
         `commentsCount`) changed since the last read, or that were never stored in full (a
         gradual backfill): NYA candidates first, then newest first, within the per-run cap and
@@ -1064,7 +1065,8 @@ class _Run:
         which `catalog_cli names-from-history` reads). A failed part is
         retried next run and costs only a warning. Ids in `first` (marked stale: changed
         without a new `updatedAt`) lead the order. `cap` / `budget` override the run kind's
-        defaults. Returns the ids it tried (read, failed or unsaved)."""
+        defaults; `stop(ids tried so far)`, asked after each chunk, ends the crawl early.
+        Returns the ids it tried (read, failed or unsaved)."""
         user_id = (self.store.get_acc_identity(self.pid) or {}).get("user_id")
         due = history_due(self.store, self.pid, rows)
         if not due:
@@ -1135,6 +1137,8 @@ class _Run:
                                          self.kind)
             else:
                 unsaved += len(set(results) | set(comments))
+            if stop is not None and stop(tried):
+                break
         self.add("activity_rfis", done)
         self.add("comment_rfis", com_done)
         self.add("activities_pending", len(due) - i)
@@ -1301,6 +1305,10 @@ BACKFILL_MAX_BATCHES = 1000
 BACKFILL_LOCK_WAIT_SECONDS = 300.0  # per acquisition: a scheduled sync may hold the lock
 BACKFILL_LOCK_RETRY_SECONDS = 10.0
 BACKFILL_ABORT_MIN_FOLDERS = 4  # abort when > half of a batch's records reads fail (>= this)
+# pause with the lock released between batches: the scheduler and the on-open refresh try the
+# lock once (a busy lock = skipped), so they need a real gap to keep the views fresh
+BACKFILL_YIELD_SECONDS = 90.0
+SEARCH_COUNT_MISMATCH = "search_count_mismatch"
 
 
 def _due_count(store: Store, project_id: str, rows: list[dict]) -> int:
@@ -1331,7 +1339,8 @@ def _acquire_lock(store: Store, project_id: str, sleep: Callable[[float], None],
 
 def backfill_attachments(acc: AccLike, store: Store, project_id: str, *, expect_platform,
                          batch: int = BACKFILL_BATCH, now: Callable[[], datetime] | None = None,
-                         sleep: Callable[[float], None] = time.sleep) -> dict:
+                         sleep: Callable[[float], None] = time.sleep,
+                         yield_seconds: float = BACKFILL_YIELD_SECONDS) -> dict:
     """One-off: read the attachment folders + records of every RFI whose crawl signature is
     not current (e.g. after `CRAWL_SIGNATURE_VERSION` changed), `batch` at a time.
 
@@ -1341,7 +1350,9 @@ def backfill_attachments(acc: AccLike, store: Store, project_id: str, *, expect_
     running sync, re-checks the platform pick like `run_sync`, is fenced like a sync and
     releases the lock. Each RFI is tried at most once per call. When more than half of a
     batch's records reads fail, it stops (`records_failing`): nothing is marked read.
-    Writes no sync_state. Returns {"status": ok|warning|incomplete|skipped|error, "batches",
+    Between batches the lock is released for `yield_seconds`. A search pass whose row count
+    never matched ACC's total ends `incomplete` (`search_count_mismatch`). Writes no
+    sync_state. Returns {"status": ok|warning|incomplete|skipped|error, "batches",
     "counts" (attachments_pending = RFIs still due, None when unknown), "warnings", "error"};
     `incomplete` = RFIs still due (or the lock never came free)."""
     clock = now or _utcnow
@@ -1349,6 +1360,7 @@ def backfill_attachments(acc: AccLike, store: Store, project_id: str, *, expect_
     warnings: list[str] = []
     tried: set[str] = set()
     rows: list[dict] | None = None
+    verified = True
     batches = 0
 
     def result(status: str, error: str | None = None) -> dict:
@@ -1356,10 +1368,14 @@ def backfill_attachments(acc: AccLike, store: Store, project_id: str, *, expect_
             counts["attachments_pending"] = _due_count(store, project_id, rows)
             if status in ("ok", "warning") and counts["attachments_pending"]:
                 status = "incomplete"
+        if status in ("ok", "warning") and not verified:
+            status, error = "incomplete", SEARCH_COUNT_MISMATCH
         return {"status": status, "batches": batches, "counts": counts, "warnings": warnings,
                 "error": error}
 
     while batches < BACKFILL_MAX_BATCHES:
+        if batches and yield_seconds > 0:
+            sleep(yield_seconds)
         cm, held = _acquire_lock(store, project_id, sleep, BACKFILL_LOCK_WAIT_SECONDS,
                                  BACKFILL_LOCK_RETRY_SECONDS)
         if held is None:
@@ -1373,7 +1389,7 @@ def backfill_attachments(acc: AccLike, store: Store, project_id: str, *, expect_
                 return result("skipped", PLATFORM_PICK_CHANGED)
             run.gen = acc.credentials_version()
             if rows is None:
-                seen, _ = run.page_verified({}, "createdAt", "backfill", upsert=False)
+                seen, verified = run.page_verified({}, "createdAt", "backfill", upsert=False)
                 rows = list(seen.values())
             tried.update(run.crawl_attachments(
                 [r for r in rows if r.get("id") not in tried], cap=batch,
@@ -1413,9 +1429,6 @@ HISTORY_BACKFILL_BATCH_BUDGET_SECONDS = 600.0
 # another backfill may hold the lock batch after batch (it re-takes it within milliseconds)
 HISTORY_BACKFILL_LOCK_WAIT_SECONDS = 1800.0
 HISTORY_BACKFILL_LOCK_RETRY_SECONDS = 2.0
-# pause with the lock released between batches: longer than BACKFILL_LOCK_RETRY_SECONDS, so
-# a waiting attachment backfill (or a sync) gets its turn
-HISTORY_BACKFILL_YIELD_SECONDS = BACKFILL_LOCK_RETRY_SECONDS + 2.0
 HISTORY_BACKFILL_ABORT_MIN = 4  # abort when > half of a batch (>= this many RFIs) fails
 _HISTORY_COUNTS = ("activity_rfis", "comment_rfis", "activity_failed", "comment_failed",
                    "history_unsaved", "people_changed", "names_from_history",
@@ -1425,7 +1438,8 @@ _HISTORY_COUNTS = ("activity_rfis", "comment_rfis", "activity_failed", "comment_
 def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_platform,
                      batch: int = HISTORY_BACKFILL_BATCH,
                      now: Callable[[], datetime] | None = None,
-                     sleep: Callable[[float], None] = time.sleep) -> dict:
+                     sleep: Callable[[float], None] = time.sleep,
+                     yield_seconds: float = BACKFILL_YIELD_SECONDS) -> dict:
     """One-off: read the activity log and comments of every RFI whose stored history is not
     current (never read, read under another `updatedAt` / `commentsCount`, or marked stale),
     `batch` at a time, doing per RFI exactly what the sync's activity crawl does
@@ -1437,10 +1451,12 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
     them), so the next syncs find nothing due. Each batch takes the project's sync lock
     (polling up to HISTORY_BACKFILL_LOCK_WAIT_SECONDS while a sync or another backfill holds
     it), re-checks the platform pick like `run_sync`, is fenced like a sync and releases the
-    lock, pausing HISTORY_BACKFILL_YIELD_SECONDS before the next. Each RFI is tried at most
-    once per call; one still due after its batch failed (5xx, timeout, 401/403, refused
-    comments, not saved) and is retried by the next call. When more than half of a batch
-    fails it stops (`history_failing`). Writes no sync_state. Returns {"status":
+    lock, pausing `yield_seconds` before the next. Each RFI is tried at most once per call;
+    one still due after its batch failed (5xx, timeout, 401/403, refused comments, not saved)
+    and is retried by the next call. When more than half of the RFIs tried in a batch so far
+    fail (checked after every chunk) it stops (`history_failing`). A search pass whose row
+    count never matched ACC's total ends `incomplete` (`search_count_mismatch`). Writes no
+    sync_state. Returns {"status":
     ok|warning|incomplete|skipped|error, "batches", "counts" (history_pending = RFIs still
     due, None when unknown; history_failed; the crawl's counts), "warnings", "error"}."""
     clock = now or _utcnow
@@ -1448,6 +1464,7 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
     warnings: list[str] = []
     tried: set[str] = set()
     rows: list[dict] | None = None
+    verified = True
     batches = 0
 
     def result(status: str, error: str | None = None) -> dict:
@@ -1455,12 +1472,22 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
             counts["history_pending"] = len(history_due(store, project_id, rows))
             if status in ("ok", "warning") and counts["history_pending"]:
                 status = "incomplete"
+        if status in ("ok", "warning") and not verified:
+            status, error = "incomplete", SEARCH_COUNT_MISMATCH
         return {"status": status, "batches": batches, "counts": counts, "warnings": warnings,
                 "error": error}
 
+    def failing(ids) -> int:
+        """How many of `ids` (tried) are still due; 0 when too few to judge or most read."""
+        if len(ids) < HISTORY_BACKFILL_ABORT_MIN:
+            return 0
+        want = set(ids)
+        failed = len(history_due(store, project_id, [r for r in rows if r["id"] in want]))
+        return failed if failed * 2 > len(ids) else 0
+
     while batches < BACKFILL_MAX_BATCHES:
-        if batches:
-            sleep(HISTORY_BACKFILL_YIELD_SECONDS)
+        if batches and yield_seconds > 0:
+            sleep(yield_seconds)
         cm, held = _acquire_lock(store, project_id, sleep, HISTORY_BACKFILL_LOCK_WAIT_SECONDS,
                                  HISTORY_BACKFILL_LOCK_RETRY_SECONDS)
         if held is None:
@@ -1476,12 +1503,13 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
             run.gen = acc.credentials_version()
             run.load_scope()  # DB only: crawl order + the received-by definition (v2 dates)
             if rows is None:
-                seen, _ = run.page_verified({}, "createdAt", "backfill", upsert=False)
+                seen, verified = run.page_verified({}, "createdAt", "backfill", upsert=False)
                 rows = list(seen.values())
             read = run.crawl_activities(
                 [r for r in rows if r.get("id") not in tried],
                 first=store.stale_history_ids(project_id), cap=batch,
-                budget=HISTORY_BACKFILL_BATCH_BUDGET_SECONDS)
+                budget=HISTORY_BACKFILL_BATCH_BUDGET_SECONDS,
+                stop=lambda ids: failing(ids) > 0)
             tried.update(read)
             run.record_history_names()
         except Fenced as e:
@@ -1539,10 +1567,10 @@ def _build(project_id: str):
         raise
 
 
-def _backfill_history_cli(project_id: str) -> int:
+def _backfill_history_cli(project_id: str, opts: dict) -> int:
     acc, store, pool, platform = _build(project_id)
     try:
-        result = backfill_history(acc, store, project_id, expect_platform=platform)
+        result = backfill_history(acc, store, project_id, expect_platform=platform, **opts)
     finally:
         pool.close()
     print(json.dumps(result, default=str), flush=True)
@@ -1573,19 +1601,38 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--backfill-history", action="store_true",
                         help="one-off: read every RFI's activity log and comments whose stored "
                              "copy is not current, in batches under the sync lock")
+    parser.add_argument("--batch", type=int, default=None, metavar="N",
+                        help=f"backfills: RFIs per lock hold (default {BACKFILL_BATCH})")
+    parser.add_argument("--yield-seconds", type=float, default=None, metavar="SECONDS",
+                        help="backfills: pause with the lock released between batches, so "
+                             "scheduled syncs and on-open refreshes run "
+                             f"(default {BACKFILL_YIELD_SECONDS:g})")
     parser.add_argument("--every", type=float, default=None, metavar="SECONDS",
                         help="repeat forever with this pause; errors are logged, never fatal")
+    parser.epilog = ("A backfill that exits 1 (RFIs still pending, e.g. failed reads or RFIs "
+                     "a sync changed meanwhile) is safe to run again: it resumes.")
     args = parser.parse_args(argv)
+    backfill = args.backfill_history or args.backfill_attachments
+    if (args.batch is not None or args.yield_seconds is not None) and not backfill:
+        parser.error("--batch / --yield-seconds only with a backfill")
+    if args.batch is not None and args.batch < 1:
+        parser.error("--batch must be >= 1")
+    if args.yield_seconds is not None and args.yield_seconds < 0:
+        parser.error("--yield-seconds must be >= 0")
+    opts = {"batch": BACKFILL_BATCH if args.batch is None else args.batch,
+            "yield_seconds": (BACKFILL_YIELD_SECONDS if args.yield_seconds is None
+                              else args.yield_seconds)}
     if args.backfill_history:
         if args.backfill_attachments or args.mode or args.every is not None:
             parser.error("--backfill-history takes no --backfill-attachments / --mode / --every")
-        return _backfill_history_cli(args.project)
+        return _backfill_history_cli(args.project, opts)
     if args.backfill_attachments:
         if args.mode or args.every is not None:
             parser.error("--backfill-attachments takes no --mode / --every")
         acc, store, pool, platform = _build(args.project)
         try:
-            result = backfill_attachments(acc, store, args.project, expect_platform=platform)
+            result = backfill_attachments(acc, store, args.project, expect_platform=platform,
+                                          **opts)
         finally:
             pool.close()
         print(json.dumps(result, default=str), flush=True)
