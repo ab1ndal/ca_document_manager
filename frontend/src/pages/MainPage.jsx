@@ -10,6 +10,7 @@ import ReviewPanel from "@/components/ReviewPanel";
 import RFIDetailPanel from "@/components/RFIDetailPanel";
 import SyncStatus from "@/components/SyncStatus";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
+import { AppTitle } from "@/components/BrandMark";
 import Toaster from "@/components/Toaster";
 import { Badge } from "@/components/Badges";
 import { getDefaultIncrementConfig } from "@/lib/fieldDefaults";
@@ -155,6 +156,7 @@ export default function MainPage({
   project,
   projects,
   onSelectProject,
+  onShowProjects,
   onOpenSetup,
   onNewProject,
   onProjectGone,
@@ -599,12 +601,13 @@ export default function MainPage({
   const header = (
     <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 rounded-2xl border border-slate-200 bg-white/80 px-6 py-4 shadow-sm backdrop-blur">
       <div className="flex min-w-0 items-center gap-3">
-        <h1 className="shrink-0 text-xl font-semibold tracking-tight">CA Document Manager</h1>
+        <AppTitle />
         <span className="h-6 w-px shrink-0 bg-slate-200" aria-hidden="true" />
         <ProjectSwitcher
           projects={projects}
           projectId={projectId}
           onChange={onSelectProject}
+          onShowAll={onShowProjects}
           onOpenSetup={onOpenSetup}
           onNewProject={onNewProject}
           isAdmin={!!me?.isAdmin}

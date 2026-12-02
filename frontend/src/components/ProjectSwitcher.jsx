@@ -1,8 +1,9 @@
 import React from "react";
-import { FolderKanban, Plus, Settings2 } from "lucide-react";
+import { FolderKanban, LayoutList, Plus, Settings2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { can } from "@/lib/projects";
+import { switcherActions } from "@/lib/projectPicker";
 
 const STATUS_NOTE = { setup: "Setting up", archived: "Archived" };
 
@@ -53,17 +54,30 @@ function Picker({ projects, current, projectId, onChange }) {
 /**
  * Header project picker: only the projects the user can see. With one project it is a plain
  * label. Radix Select gives arrow-key / type-ahead navigation and Escape to close.
- * Next to it: "Project setup" (when the current project allows `manage_members` and
- * `onOpenSetup` is given) and "New project" (Admins, when `onNewProject` is given).
+ * Next to it: "All projects" (back to the Choose a project page, when `onShowAll` is given),
+ * "Project setup" (when the current project allows `manage_members` and `onOpenSetup` is
+ * given) and "New project" (Admins, when `onNewProject` is given).
  */
-export default function ProjectSwitcher({ projects, projectId, onChange, onOpenSetup, onNewProject, isAdmin }) {
+export default function ProjectSwitcher({ projects, projectId, onChange, onShowAll, onOpenSetup, onNewProject, isAdmin }) {
   const current = projects.find((p) => p.id === projectId) || null;
-  const showSetup = !!onOpenSetup && can(current, "manage_members");
-  const showNew = !!onNewProject && !!isAdmin;
+  const actions = switcherActions({
+    canShowAll: !!onShowAll,
+    canOpenSetup: !!onOpenSetup && can(current, "manage_members"),
+    canCreate: !!onNewProject && !!isAdmin,
+  });
+  const showSetup = actions.includes("setup");
+  const showNew = actions.includes("new");
 
   return (
     <div className="flex min-w-0 items-center gap-1.5">
       <Picker projects={projects} current={current} projectId={projectId} onChange={onChange} />
+      {actions.includes("all") ? (
+        <Button variant="ghost" size="sm" onClick={onShowAll} className="text-slate-600" title="All projects">
+          <LayoutList aria-hidden="true" />
+          <span className="hidden lg:inline">All projects</span>
+          <span className="sr-only lg:hidden">All projects</span>
+        </Button>
+      ) : null}
       {showSetup ? (
         <Button variant="ghost" size="sm" onClick={onOpenSetup} className="text-slate-600" title="Project setup">
           <Settings2 aria-hidden="true" />
