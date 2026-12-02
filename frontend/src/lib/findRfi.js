@@ -1,7 +1,8 @@
 // "Find RFI" by number: GET /rfis/find (stored RFIs of the project, open or closed) and the
 // `?rfi=<number>` deep link. Results carry the RFI id only to open the detail panel; it is never
 // shown.
-import { AuthError, ForbiddenError, TimeoutError } from "./api.js";
+import { AuthError } from "./api.js";
+import { describeSetupError } from "./setup.js";
 
 export const RFI_PARAM = "rfi";
 
@@ -19,14 +20,11 @@ export function stepActive(index, delta, count) {
 
 export const noMatchText = (text) => `No RFI numbered “${String(text ?? "").trim()}”.`;
 
+/** A failed search in words: a bad number, else the app's shared error words. */
 export function findErrorText(err) {
   if (err?.status === 400) return "Type an RFI number, e.g. 02027.";
-  if (err instanceof TimeoutError) return "The search is taking too long — try again.";
   if (err instanceof AuthError) return "Your sign-in has expired — please sign in again.";
-  if (err instanceof ForbiddenError) return "You don't have access to this project.";
-  if (err?.status === 0) return "Can't reach the server.";
-  if (err?.status === 503) return "The database is unavailable right now.";
-  return "Couldn't search right now — try again.";
+  return describeSetupError(err, "Couldn't search right now — try again.");
 }
 
 export const readRfiParam = (search) => (new URLSearchParams(search || "").get(RFI_PARAM) || "").trim();
@@ -39,4 +37,10 @@ export function searchWithRfi(search, number) {
   else params.delete(RFI_PARAM);
   const out = params.toString();
   return out ? `?${out}` : "";
+}
+
+/** Set (or with "" remove) `?rfi=` in the address bar, without a history entry. */
+export function writeRfiParam(number) {
+  const { pathname, search, hash } = window.location;
+  window.history.replaceState({}, "", `${pathname}${searchWithRfi(search, number)}${hash}`);
 }

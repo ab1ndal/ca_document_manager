@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { ApiError, AuthError, ForbiddenError, TimeoutError } from "../api.js";
+import { ApiError, AuthError, NotFoundError, TimeoutError } from "../api.js";
 import {
   directPick,
   findErrorText,
@@ -44,14 +44,14 @@ describe("messages", () => {
   it("says plainly when nothing has the number", () => {
     expect(noMatchText(" 2027 ")).toBe("No RFI numbered “2027”.");
   });
-  it("words errors without codes", () => {
+  it("words errors without codes (the app's shared error words)", () => {
     expect(findErrorText(new ApiError(400, { error: "bad_number" }))).toBe(
       "Type an RFI number, e.g. 02027."
     );
-    expect(findErrorText(new TimeoutError(8000))).toBe("The search is taking too long — try again.");
-    expect(findErrorText(new ApiError(0, null))).toBe("Can't reach the server.");
     expect(findErrorText(new AuthError(null))).toBe("Your sign-in has expired — please sign in again.");
-    expect(findErrorText(new ForbiddenError(null))).toBe("You don't have access to this project.");
+    expect(findErrorText(new TimeoutError(8000))).toBe("The server is taking too long to answer.");
+    expect(findErrorText(new ApiError(0, null))).toBe("Can't reach the server.");
+    expect(findErrorText(new NotFoundError(null))).toBe("This project is no longer available.");
     expect(findErrorText(new ApiError(503, null))).toBe("The database is unavailable right now.");
     expect(findErrorText(new ApiError(500, null))).toBe("Couldn't search right now — try again.");
   });
