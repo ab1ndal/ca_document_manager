@@ -23,6 +23,9 @@ MAX_DEPTH = 4
 MAX_LEAVES = 50
 MAX_VALUES = 200
 MAX_TAG_SETS = 20
+# JSON nesting (dicts and lists) a condition body may have; a valid condition at MAX_DEPTH is
+# about 15 deep, so this only stops hostile or broken input before recursive code runs.
+MAX_JSON_DEPTH = 64
 
 CONNECTION_PERSON = "The connected ACC account"
 ALL_IN_SCOPE = "All RFIs in scope"
@@ -60,6 +63,7 @@ _ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 _UNREADABLE = "This filter could not be read"
 _NEWER = "This filter was saved by a newer version of the app"
+TOO_DEEP = f"Groups can be nested at most {MAX_DEPTH} deep"
 
 
 # ---------------------------------------------------------------- types
@@ -104,6 +108,10 @@ class _Unreadable(Exception):
     pass
 
 
+class _TooDeep(Exception):
+    pass
+
+
 # ---------------------------------------------------------------- parse
 
 def _opt_str(value) -> str | None:
@@ -112,7 +120,9 @@ def _opt_str(value) -> str | None:
     return value
 
 
-def _parse_node(node) -> Node:
+def _parse_node(node, depth: int = 0) -> Node:
+    """`depth` = groups above `node`; a group deeper than MAX_DEPTH stops the parse there, so
+    any nesting (however deep) is rejected without recursing through it."""
     if not isinstance(node, dict):
         raise _Unreadable
     if "field" in node:
@@ -132,7 +142,9 @@ def _parse_node(node) -> Node:
     ops = [k for k in _GROUP_OPS if k in node]
     if len(ops) != 1 or not set(node) <= {ops[0], "label"} or not isinstance(node[ops[0]], list):
         raise _Unreadable
-    return Group(ops[0], tuple(_parse_node(c) for c in node[ops[0]]),
+    if depth >= MAX_DEPTH:
+        raise _TooDeep
+    return Group(ops[0], tuple(_parse_node(c, depth + 1) for c in node[ops[0]]),
                  _opt_str(node.get("label")))
 
 
@@ -155,14 +167,32 @@ def parse(cond: dict) -> tuple[str, Node] | CompileError:
         root = _parse_node(cond["root"])
     except _Unreadable:
         return CompileError((_UNREADABLE,))
+    except _TooDeep:
+        return CompileError((TOO_DEEP,))
     messages = []
-    if _depth(root) > MAX_DEPTH:
-        messages.append(f"Groups can be nested at most {MAX_DEPTH} deep")
     if sum(1 for _ in leaves(root)) > MAX_LEAVES:
         messages.append(f"A condition can have at most {MAX_LEAVES} rules")
     if messages:
         return CompileError(tuple(messages))
     return cond["kind"], root
+
+
+def too_deep(value, limit: int = MAX_JSON_DEPTH) -> bool:
+    """True when the JSON `value` nests dicts/lists more than `limit` deep. Iterative, so a
+    request body can be checked before anything recursive (deepcopy, parse) touches it."""
+    stack = [(value, 1)]
+    while stack:
+        item, level = stack.pop()
+        if isinstance(item, dict):
+            children = item.values()
+        elif isinstance(item, list):
+            children = item
+        else:
+            continue
+        if level > limit:
+            return True
+        stack.extend((c, level + 1) for c in children)
+    return False
 
 
 def leaves(node: Node) -> Iterator[Leaf]:
