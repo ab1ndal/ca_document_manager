@@ -254,6 +254,9 @@ def number_match(identifier, text) -> str | None:
     padded_start = q.startswith("0") and len(q) < len(lit.split(".", 1)[0])
     if not padded_start and key == qkey:
         return "exact"
+    # A typed text with a dot has no suffix matches. The Postgres candidate order
+    # (`split_part(k, '.', 1) = key` first) then never matches either, but the exact row is
+    # still first there: no candidate starting with the text is shorter than it.
     if not padded_start and "." in key and key.split(".", 1)[0] == qkey:
         return "suffix"
     if key.startswith(qkey) or lit.startswith(q):
