@@ -174,13 +174,15 @@ def test_compare_section_only_in_one_file(memory_store, tmp_path, capsys):
                                                     "fields: only in first snapshot",
                                                     "scope: only in first snapshot",
                                                     "received: only in first snapshot",
-                                                    "receivedPending: only in first snapshot"]
+                                                    "receivedPending: only in first snapshot",
+                                                    "highlights: only in first snapshot"]
     assert snapshot_cli.main(["compare", b, a]) == 1
     assert capsys.readouterr().out.splitlines() == ["values: only in second snapshot",
                                                     "fields: only in second snapshot",
                                                     "scope: only in second snapshot",
                                                     "received: only in second snapshot",
-                                                    "receivedPending: only in second snapshot"]
+                                                    "receivedPending: only in second snapshot",
+                                                    "highlights: only in second snapshot"]
 
 
 def test_sections_registry():
@@ -673,14 +675,14 @@ def test_format1_and_catalog_axis_still_work(memory_store, tmp_path, monkeypatch
     assert code == 0 and out.splitlines()[0] == "identical"
     snap = snapshot_cli.snapshot(ViewService(store, P), USER)
     assert set(snap) == {"format", "views", "values", "fields", "scope", "received",
-                         "receivedPending"}
+                         "receivedPending", "highlights"}
     assert snapshot_cli.diff(as_format1(snap), {"format": 2, "views": snap["views"]}) == []
     a, b = write(tmp_path, "a.json", as_format1(snap)), write(tmp_path, "b.json", snap)
     assert snapshot_cli.main(["compare", a, b]) == 1
     assert capsys.readouterr().out.splitlines() == [
         "values: only in second snapshot", "fields: only in second snapshot",
         "scope: only in second snapshot", "received: only in second snapshot",
-        "receivedPending: only in second snapshot"]
+        "receivedPending: only in second snapshot", "highlights: only in second snapshot"]
     assert snapshot_cli.AXES["conditions"] == ("legacy", "conditions")
     built = snapshot_cli.build_for_axis(ViewService(store, P, catalog_source="catalog"),
                                         "conditions", "conditions")
@@ -740,3 +742,155 @@ def test_prove_reports_decision_lost_on_conditions_side(memory_store, monkeypatc
     lines = out.splitlines()
     assert "  decision RFI 00928: accepted -> no decision" in lines
     assert not UUID_RE.search(out)
+
+
+# ---------------------------------------------------------------- axis highlights (piece 4)
+
+LEGACY_FLAGS = [
+    {"key": "open_one", "label": "Open work", "color": "orange", "status": ["open"],
+     "attributes": {"04 - Increment": ["INC 3"]}},
+    {"key": "open_two", "label": "Open or answered", "color": "red",
+     "status": ["open", "answered"], "attributes": {"04 - Increment": ["INC 3"]}},
+]
+
+
+def highlights_store(memory_store, monkeypatch, *, imported=True):
+    """The UCSF fixture with two legacy flags (on the Increment field, which the fixture catalog names, so they convert) and, when
+    `imported`, the same flags as the project's rules (what the legacy import writes)."""
+    from backend import flags as flag_rules
+    from backend import highlights_legacy
+
+    monkeypatch.setattr(flag_rules, "load_rules", lambda: [dict(r) for r in LEGACY_FLAGS])
+    store = ucsf_store(memory_store)
+    if imported:
+        result = highlights_legacy.convert_legacy(
+            flag_rules.load_rules(), ViewService(store, P)._catalog())
+        assert not result.missing
+        store.replace_highlight_rules(P, "rfi", result.rules, by="t")
+    return store
+
+
+def hl_snap(store, source):
+    svc = snapshot_cli.build_for_axis(ViewService(store, P), "highlights", source)
+    return snapshot_cli.snapshot(svc, USER)["highlights"]
+
+
+def rule_row(store, rule_id):
+    return next(r for r in store.list_highlight_rules(P, "rfi") if r["id"] == rule_id)
+
+
+def test_highlights_section_keeps_order(memory_store, monkeypatch):
+    store = highlights_store(memory_store, monkeypatch)
+    section = hl_snap(store, "legacy")
+    assert set(section) == set(snapshot_cli.VIEWS)
+    inc3 = section["INC 3"]
+    assert inc3["defs"] == [["open_one", "Open work", "orange", True],
+                            ["open_two", "Open or answered", "red", True]]
+    assert inc3["rows"]  # some listed row carries a highlight
+    assert all(keys in (["open_one", "open_two"], ["open_two"]) for keys in inc3["rows"].values())
+    assert any(keys == ["open_one", "open_two"] for keys in inc3["rows"].values())
+    assert hl_snap(store, "rules") == section
+    assert "highlights" in snapshot_cli.SECTIONS
+    assert snapshot_cli.AXES["highlights"] == ("legacy", "rules")
+
+
+def test_prove_highlights_identical_after_import(memory_store, monkeypatch, capsys):
+    store = highlights_store(memory_store, monkeypatch)
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="highlights")
+    assert code == 0 and out.splitlines()[0] == "identical"
+    assert not UUID_RE.search(out)
+
+
+def test_prove_highlights_detects_order_change(memory_store, monkeypatch, capsys):
+    store = highlights_store(memory_store, monkeypatch)
+    store.reorder_highlight_rules(P, "rfi", ["open_two", "open_one"], by="t")
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="highlights")
+    assert code == 1
+    assert "highlights" in out and "rule order" in out
+    assert "'Open work'" in out and "'Open or answered'" in out
+    assert "RFI " in out and not UUID_RE.search(out)
+
+
+def test_prove_highlights_detects_extra_match(memory_store, monkeypatch, capsys):
+    store = highlights_store(memory_store, monkeypatch)
+    row = rule_row(store, "open_one")
+    cond = json.loads(json.dumps(row["condition"]))
+    cond["root"] = {"all": [{"field": "status", "op": "in",
+                             "values": ["open", "answered", "closed", "draft"]}]}
+    store.update_highlight_rule(P, "rfi", "open_one", condition=cond,
+                                expected_version=row["version"], by="t")
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="highlights")
+    assert code == 1
+    assert "no highlights -> ['Open work']" in out
+    assert "RFI " in out and not UUID_RE.search(out)
+
+
+def test_prove_highlights_detects_missing_rule(memory_store, monkeypatch, capsys):
+    store = highlights_store(memory_store, monkeypatch)
+    store.delete_highlight_rule(P, "rfi", "open_one", by="t",
+                                expected_version=rule_row(store, "open_one")["version"])
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="highlights")
+    assert code == 1 and "rule 'Open work' only in legacy" in out
+
+
+def test_take_highlight_source_not_persisted(memory_store, tmp_path, monkeypatch):
+    store = highlights_store(memory_store, monkeypatch)
+    project_before = store.get_project(P)
+    rules_before = store.list_highlight_rules(P, "rfi")
+    monkeypatch.setattr(snapshot_cli, "_store_from_env", lambda: (store, None))
+
+    def take(*extra):
+        out = tmp_path / f"hl{len(extra)}.json"
+        assert snapshot_cli.main(["take", "--project", P, "--out", str(out), *extra]) == 0
+        return json.loads(out.read_text(encoding="utf-8"))["highlights"]
+
+    legacy = take("--highlight-source", "legacy")
+    assert take("--highlight-source", "rules") == legacy
+    assert take() == legacy
+    assert store.get_project(P) == project_before
+    assert store.list_highlight_rules(P, "rfi") == rules_before
+    with pytest.raises(SystemExit):
+        snapshot_cli.main(["take", "--project", P, "--out", str(tmp_path / "x.json"),
+                           "--highlight-source", "bogus"])
+
+
+def test_highlight_axis_keeps_other_overrides(memory_store):
+    svc = ViewService(memory_store, P, catalog_source="legacy", conditions_mode="conditions")
+    built = snapshot_cli.build_for_axis(svc, "highlights", "rules")
+    assert (built.catalog_source, built.conditions_mode, built.highlight_source) == (
+        "legacy", "conditions", "rules")
+    back = snapshot_cli.build_for_axis(built, "catalog", "catalog")
+    assert back.highlight_source == "rules" and back.conditions_mode == "conditions"
+
+
+def test_diff_highlights_names_rules_and_rfis_and_never_stays_silent():
+    def d(*keys):
+        return [[k, k.upper(), "red", True] for k in keys]
+
+    a = {"INC 1": {"defs": d("x", "y"), "rows": {"r1": ["x", "y"], "r2": ["y"]}}}
+    b = {"INC 1": {"defs": d("y", "x"), "rows": {"r1": ["y", "x"], "r3": ["x"]}}}
+    labels = snapshot_cli.Labels(rfi=lambda r: f"RFI {r}")
+    out = "\n".join(snapshot_cli.diff_highlights(a, b, labels))
+    assert "rule order: ['X', 'Y'] -> ['Y', 'X']" in out
+    assert "RFI r1: ['X', 'Y'] -> ['Y', 'X']" in out
+    assert "RFI r2: ['Y'] -> no highlights" in out
+    assert "RFI r3: no highlights -> ['X']" in out
+    c = {"INC 1": {"defs": [["x", "X", "blue", False], *d("y")], "rows": {}}}
+    out = "\n".join(snapshot_cli.diff_highlights(
+        {"INC 1": {"defs": d("x", "y"), "rows": {}}, "INC 2": {"defs": [], "rows": {}}}, c))
+    assert "rule 'X' color: 'red' -> 'blue'" in out and "rule 'X' active: True -> False" in out
+    assert "INC 2" in out and "view only in first snapshot" in out
+    # extra data no rule names still fails
+    assert snapshot_cli.diff_highlights({"INC 1": {"defs": [], "rows": {}, "extra": 1}},
+                                        {"INC 1": {"defs": [], "rows": {}}})
+
+
+def test_compare_old_snapshot_reports_section_only_in_second(memory_store, monkeypatch,
+                                                              tmp_path, capsys):
+    store = highlights_store(memory_store, monkeypatch)
+    new = snapshot_cli.snapshot(ViewService(store, P), USER)
+    old = {k: v for k, v in new.items() if k != "highlights"}
+    a, b = write(tmp_path, "old.json", old), write(tmp_path, "new.json", new)
+    assert snapshot_cli.main(["compare", a, b]) == 1
+    assert "highlights: only in second snapshot" in capsys.readouterr().out
+    assert snapshot_cli.main(["compare", a, a]) == 0
