@@ -32,7 +32,7 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
   backfill `catalog_cli names-from-history`. UCSF: all 6 unnamed fields named (incl. "12 - Concrete
   Pour Areas", "Foundation Pour Area", "NYA Response", "Non-Material Change Type", "08 - Date Closed",
   "Materiality") + 37/38 options (`name_import`; `backups/names-from-history-ucsf.json`). **(you)**
-  name "Foundation Pour Area / Unnamed option 22" (last seen as "Area 10", now taken by another).
+  Option 22 named "Area 10 (old list)" by the user (2026-12-02; 4 RFIs: 00421, 00517, 00547, 00558) — UCSF has no unnamed fields or options left.
 - Also live: unnamed custom fields shown (never hidden) with stable numbers; strict epoch-ms dates;
   condition depth cap (deep input = clean error); view request reads the project row once.
 - Branches: only `v2`, `main`, `wt/task4` (other session's worktree, 0 commits ahead) remain.
