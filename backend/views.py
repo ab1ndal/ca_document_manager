@@ -228,15 +228,20 @@ class ViewService:
         rule: the bare catalog (no read of every RFI) unless a rule uses a value-list field,
         then the cached conditions context."""
         def factory(conds: list) -> ConditionContext:
-            if cctx is not None:
-                return cctx
-            if cproject.needs_value_lists(conds):
-                return self._conditions_context(catalog)
-            return cproject.context(self.store, self.project_id, catalog=catalog,
-                                    now=self.now().astimezone(PT))
+            return cctx if cctx is not None else self.rules_context(conds, catalog)
 
         return highlights.for_view(self.store, self.project_id, catalog, factory,
                                    self._highlight_source())
+
+    def rules_context(self, conds: list, catalog: Catalog | None = None) -> ConditionContext:
+        """The condition context to compile, validate or describe `conds` (highlight rule
+        conditions): the bare catalog (no read of every RFI) unless one of them uses a
+        value-list field (Discipline / Category), then the cached conditions context."""
+        catalog = catalog if catalog is not None else self._catalog()
+        if cproject.needs_value_lists(conds):
+            return self._conditions_context(catalog)
+        return cproject.context(self.store, self.project_id, catalog=catalog,
+                                now=self.now().astimezone(PT))
 
     def _context(self) -> dict:
         ctx = self._base_context()
