@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Loader2, Search } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { directPick, findErrorText, findPath, noMatchText, stepActive } from "@/lib/findRfi";
+import { isProjectGoneError } from "@/lib/projects";
 
 const FIND_TIMEOUT_MS = 8000;
 
@@ -51,9 +52,11 @@ export function FindRfiResults({ listId, query, results, active, message, idFor,
 /**
  * Header box: type an RFI number, Enter. One match opens it (`onOpen(result)`); several show a
  * list (arrows + Enter, or click); none says so. Any stored RFI of the project, open or closed.
- * `initialNumber` (the `?rfi=` deep link) is searched once on mount.
+ * `initialNumber` (the `?rfi=` deep link) is searched on mount; when that search has an answer,
+ * `onInitialDone(opened)` (the page then stops passing it, so a remount does not search again).
+ * A reply saying the project is gone (404/403) calls `onProjectGone()`.
  */
-export default function FindRfi({ api, onOpen, initialNumber = "" }) {
+export default function FindRfi({ api, onOpen, initialNumber = "", onInitialDone, onProjectGone }) {
   const [text, setText] = useState(initialNumber);
   const [query, setQuery] = useState("");
   const [results, setResults] = useState([]);
@@ -63,6 +66,11 @@ export default function FindRfi({ api, onOpen, initialNumber = "" }) {
   const [loading, setLoading] = useState(false);
   const reqRef = useRef(0);
   const boxRef = useRef(null);
+  // the page's callbacks, read at call time (a new function never restarts a search)
+  const callbacks = useRef({});
+  useEffect(() => {
+    callbacks.current = { onOpen, onInitialDone, onProjectGone };
+  });
   const baseId = useId();
   const inputId = `${baseId}-input`;
   const listId = `${baseId}-list`;
@@ -76,20 +84,21 @@ export default function FindRfi({ api, onOpen, initialNumber = "" }) {
   const pick = useCallback(
     (r) => {
       close();
-      onOpen?.(r);
+      callbacks.current.onOpen?.(r);
     },
-    [close, onOpen]
+    [close]
   );
 
+  /** Resolves to whether an RFI was opened; null when a newer search or unmount replaced it. */
   const search = useCallback(
     (value) => {
       const q = String(value ?? "").trim();
-      if (!q) return;
+      if (!q) return Promise.resolve(false);
       const req = ++reqRef.current;
       setLoading(true);
-      api.get(findPath(q), { timeoutMs: FIND_TIMEOUT_MS }).then(
+      return api.get(findPath(q), { timeoutMs: FIND_TIMEOUT_MS }).then(
         (res) => {
-          if (req !== reqRef.current) return;
+          if (req !== reqRef.current) return null;
           setLoading(false);
           const rfis = Array.isArray(res?.rfis) ? res.rfis : [];
           const one = directPick(rfis);
@@ -98,31 +107,41 @@ export default function FindRfi({ api, onOpen, initialNumber = "" }) {
             setResults([]);
             setMessage("");
             pick(one);
-            return;
+            return true;
           }
           setResults(rfis);
           setMessage(rfis.length ? "" : noMatchText(q));
           setActive(rfis.length ? 0 : -1);
           setOpen(true);
+          return false;
         },
         (err) => {
-          if (req !== reqRef.current) return;
+          if (req !== reqRef.current) return null;
           setLoading(false);
+          if (isProjectGoneError(err)) {
+            callbacks.current.onProjectGone?.();
+            return false;
+          }
           setQuery(q);
           setResults([]);
           setMessage(findErrorText(err));
           setActive(-1);
           setOpen(true);
+          return false;
         }
       );
     },
     [api, pick]
   );
 
-  // the ?rfi= deep link: once, on mount
+  // the ?rfi= deep link: on mount, until it has an answer
   const initialRef = useRef(initialNumber);
   useEffect(() => {
-    if (initialRef.current) search(initialRef.current);
+    if (initialRef.current) {
+      search(initialRef.current).then((opened) => {
+        if (opened !== null) callbacks.current.onInitialDone?.(opened);
+      });
+    }
     return () => {
       reqRef.current += 1; // drop a reply that lands after unmount
     };
@@ -155,9 +174,11 @@ export default function FindRfi({ api, onOpen, initialNumber = "" }) {
   };
 
   const listed = open && results.length > 0;
-  const live = !open
-    ? ""
-    : message || `${results.length} matching RFIs. Use the arrow keys, then Enter to open one.`;
+  const live = loading
+    ? "Searching…"
+    : !open
+      ? ""
+      : message || `${results.length} matching RFIs. Use the arrow keys, then Enter to open one.`;
 
   return (
     <div
@@ -196,7 +217,7 @@ export default function FindRfi({ api, onOpen, initialNumber = "" }) {
         className="h-9 w-40 border-slate-200 bg-white pl-8 pr-8 tabular-nums shadow-sm placeholder:text-slate-500 focus-visible:ring-2 focus-visible:ring-sky-600"
       />
       {loading ? (
-        <Loader2 className="absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 animate-spin text-slate-400 motion-reduce:animate-none" aria-label="Searching" />
+        <Loader2 className="absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 animate-spin text-slate-400 motion-reduce:animate-none" aria-hidden="true" />
       ) : null}
       <span className="sr-only" role="status" aria-live="polite">
         {live}

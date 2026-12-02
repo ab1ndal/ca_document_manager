@@ -24,7 +24,7 @@ import { projectKey } from "@/lib/viewCache";
 import { can, isProjectGoneError } from "@/lib/projects";
 import { useView } from "@/hooks/useView";
 import { findPlacement } from "@/lib/rfiDetail";
-import { readRfiParam, searchWithRfi } from "@/lib/findRfi";
+import { readRfiParam, writeRfiParam } from "@/lib/findRfi";
 import { REVIEW_HEADING_ID } from "@/lib/focus";
 import { DEFAULT_INCREMENT, toIncrement } from "@/lib/increments";
 import { clientErrors, emptyCondition } from "@/lib/conditions";
@@ -66,11 +66,6 @@ const SCHEMA_FAILED = "Couldn't load the fields — please try again.";
 
 // Reload a view's rows when any of these change (a Save bumps the version).
 const viewLoadKey = (view, keys) => `${view.id}|${view.version}|${view.query ?? ""}|${keys.join(",")}`;
-
-function writeRfiToUrl(number) {
-  const { pathname, search, hash } = window.location;
-  window.history.replaceState({}, "", `${pathname}${searchWithRfi(search, number)}${hash}`);
-}
 
 function writeViewToUrl(id) {
   const { pathname, search, hash } = window.location;
@@ -251,20 +246,27 @@ export default function MainPage({
   }, []);
   // Opened by its number (Find RFI or the ?rfi= link): any stored RFI, in this view or not;
   // the number stays in the URL while it is open, so the link can be shared.
-  const [initialRfi] = useState(() => readRfiParam(window.location.search));
+  // The link is searched once: cleared when that search answers (no re-search when the box
+  // remounts after Configure Table); a link that opened nothing leaves the URL.
+  const [initialRfi, setInitialRfi] = useState(() => readRfiParam(window.location.search));
+  const initialRfiDone = useCallback((opened) => {
+    setInitialRfi("");
+    if (!opened) writeRfiParam("");
+  }, []);
+  const findProjectGone = useCallback(() => onProjectGone?.(projectId), [onProjectGone, projectId]);
   const openFound = useCallback((found) => {
     if (!found?.id) return;
     openSeqRef.current += 1;
     const row = { id: found.id, customIdentifier: found.number, title: found.title };
     setOpenRfi({ id: found.id, row, list: [row], seq: openSeqRef.current, byNumber: true });
-    writeRfiToUrl(found.number);
+    writeRfiParam(found.number);
   }, []);
   const closeDetail = useCallback(() => {
     setOpenRfi(null);
-    writeRfiToUrl("");
+    writeRfiParam("");
   }, []);
   // another project (App keys this page by project) does not inherit the link
-  useEffect(() => () => writeRfiToUrl(""), []);
+  useEffect(() => () => writeRfiParam(""), []);
   const resultsHeadingRef = useRef(null);
   // On close, when the opener is gone (its review row moved after a decision, or the grid
   // re-rendered the cell): the grid's focused cell, else the review list, else the results.
@@ -646,7 +648,15 @@ export default function MainPage({
       </div>
 
       <div className="flex flex-wrap items-center justify-end gap-3">
-        {!isSetup && !showConfig ? <FindRfi api={api} onOpen={openFound} initialNumber={initialRfi} /> : null}
+        {!isSetup && !showConfig ? (
+          <FindRfi
+            api={api}
+            onOpen={openFound}
+            initialNumber={initialRfi}
+            onInitialDone={initialRfiDone}
+            onProjectGone={findProjectGone}
+          />
+        ) : null}
         {allowSettings && !isSetup && !showConfig ? (
           <Button variant="outline" onClick={() => setShowConfig(true)}>
             <Settings className="h-4 w-4" aria-hidden="true" />

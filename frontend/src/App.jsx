@@ -13,6 +13,7 @@ import { apiScopes } from "./lib/authConfig";
 import { AuthError, TimeoutError, createApi } from "./lib/api";
 import { clearAllCaches } from "./lib/viewCache";
 import { afterRecheck, startNotice, startProjectId, takeFreshSignIn } from "./lib/projectPicker";
+import { writeRfiParam } from "./lib/findRfi";
 import {
   can,
   isProjectGoneError,
@@ -208,6 +209,7 @@ function Workspace({ api, onLogout }) {
   const selectProject = useCallback(
     (id) => {
       setNotice(null); // a pending notice belongs to the project it was raised for
+      writeRfiParam(""); // an ?rfi= link belongs to the project it was opened in
       setProjectId(id);
       // setup stays open across projects the user may manage, else back to the RFIs; highlights
       // stays open (every member may see them)
