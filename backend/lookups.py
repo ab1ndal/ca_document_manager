@@ -56,7 +56,9 @@ def crawl_signature(row: dict) -> str | None:
     """Signature of an RFI's attachment state, or None when it has no attachment folder.
     Every RFI with a folder is crawled: ACC's `attachmentsCount` leaves out files attached to
     responses. The folder is re-read when this changes: the count, updatedAt, or the
-    responses (id + created/updated time; adding a response file need not move updatedAt)."""
+    responses (id + created/updated time). Only rows a run sees are compared: an incremental
+    sees rows whose updatedAt moved, so a response change that leaves updatedAt alone is
+    picked up by the next full sync (all rows), not by incrementals."""
     if not row.get("virtualFolderUrn"):
         return None
     try:
