@@ -13,6 +13,7 @@ import { cn } from "@/lib/utils";
  *
  *   rows        ruleRows(payload)
  *   busyId      id of the row whose action is running (its controls are disabled)
+ *   moving      a list action is running: every Move button waits (one reorder at a time)
  *   editingId   id of the rule open in the editor (row marked "Editing")
  *   onMove(index, to) / onToggle(row) / onEdit(row, opener) / onDuplicate(row, opener) / onDelete(row)
  */
@@ -66,7 +67,9 @@ function EnabledSwitch({ row, disabled, onToggle }) {
   );
 }
 
-function IconAction({ label, onClick, disabled, children, dataKey }) {
+// `waiting`: another action is running - the button keeps focus (a moved row's arrow stays
+// focused) but does nothing until it ends.
+function IconAction({ label, onClick, disabled, waiting = false, children, dataKey }) {
   return (
     <Button
       type="button"
@@ -76,7 +79,8 @@ function IconAction({ label, onClick, disabled, children, dataKey }) {
       aria-label={label}
       title={label}
       disabled={disabled}
-      onClick={onClick}
+      aria-disabled={waiting || undefined}
+      onClick={waiting ? undefined : onClick}
       data-focus-key={dataKey}
     >
       {children}
@@ -84,7 +88,7 @@ function IconAction({ label, onClick, disabled, children, dataKey }) {
   );
 }
 
-export default function RuleList({ rows, busyId = null, editingId = null, onMove, onToggle, onEdit, onDuplicate, onDelete }) {
+export default function RuleList({ rows, busyId = null, moving = false, editingId = null, onMove, onToggle, onEdit, onDuplicate, onDelete }) {
   const count = rows.length;
   return (
     <ol className="divide-y divide-slate-100 overflow-hidden rounded-xl border border-slate-200" aria-label="Highlight rules, first is shown first">
@@ -113,7 +117,8 @@ export default function RuleList({ rows, busyId = null, editingId = null, onMove
                 <span className="flex flex-col">
                   <IconAction
                     label={`Move "${row.name}" up`}
-                    disabled={!can.moveUp || busy}
+                    disabled={!can.moveUp}
+                    waiting={moving}
                     onClick={() => onMove(i, i - 1)}
                     dataKey={`${i}:up`}
                   >
@@ -121,7 +126,8 @@ export default function RuleList({ rows, busyId = null, editingId = null, onMove
                   </IconAction>
                   <IconAction
                     label={`Move "${row.name}" down`}
-                    disabled={!can.moveDown || busy}
+                    disabled={!can.moveDown}
+                    waiting={moving}
                     onClick={() => onMove(i, i + 1)}
                     dataKey={`${i}:down`}
                   >

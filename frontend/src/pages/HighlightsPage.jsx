@@ -70,6 +70,7 @@ export default function HighlightsPage({
   const toastIdRef = useRef(0);
   const nameRef = useRef(null);
   const openerRef = useRef(null);
+  const openedRef = useRef(0);
   const listRef = useRef(null);
   const focusAfterMove = useRef(null);
   const alive = useRef(true);
@@ -168,7 +169,8 @@ export default function HighlightsPage({
   }, [project.name]);
 
   // Focus: the editor's Name on open; the moved row's same arrow after a move.
-  const editorKey = editor ? `${editor.draft.id ?? "new"}:${editor.title}` : "";
+  // `opened` changes only when an editor is opened, never on a save failure (focus stays put)
+  const editorKey = editor ? String(editor.opened) : "";
   useEffect(() => {
     if (editorKey) setTimeout(() => nameRef.current?.focus(), 0);
   }, [editorKey]);
@@ -198,7 +200,8 @@ export default function HighlightsPage({
   const openEditor = (draft, title, opener) =>
     guard(() => {
       openerRef.current = opener ?? null;
-      setEditor({ draft, saved: draft, title, note: null, error: "", saving: false });
+      openedRef.current += 1;
+      setEditor({ draft, saved: draft, title, note: null, error: "", saving: false, opened: openedRef.current });
     });
 
   const patchEditor = (patch) => setEditor((e) => (e ? { ...e, ...patch } : e));
@@ -227,7 +230,7 @@ export default function HighlightsPage({
             ...e,
             saving: false,
             draft: { ...e.draft, id: null, version: null },
-            title: "Save as a new rule",
+            title: "New highlight rule",
             note: { tone: "warning", text: out.text },
           }
         );
@@ -309,12 +312,10 @@ export default function HighlightsPage({
       const fresh = await api.put(rulePath(row.id), { version: rule.version, enabled: !rule.enabled }, { timeoutMs: TIMEOUT_MS });
       if (!alive.current) return;
       setPayload((p) => ({ ...p, rules: p.rules.map((r) => (r.id === row.id ? fresh : r)) }));
-      // an open editor on this rule keeps its draft but follows the new version
-      setEditor((e) =>
-        e && e.draft.id === row.id
-          ? { ...e, draft: { ...e.draft, version: fresh.version }, saved: { ...e.saved, version: fresh.version } }
-          : e
-      );
+      // an open editor on this rule keeps its draft but follows the switch (a later Save must
+      // not switch it back) and the new version
+      const follow = (d) => ({ ...d, version: fresh.version, enabled: fresh.enabled });
+      setEditor((e) => (e && e.draft.id === row.id ? { ...e, draft: follow(e.draft), saved: follow(e.saved) } : e));
       setAnnounce(`"${row.name}" is ${fresh.enabled ? "on" : "off"}.`);
     } catch (err) {
       if (alive.current) listFailure(err);
@@ -432,6 +433,7 @@ export default function HighlightsPage({
         <RuleList
           rows={rows}
           busyId={busyId}
+          moving={!!busyId}
           editingId={editor?.draft.id ?? null}
           onMove={move}
           onToggle={toggle}
