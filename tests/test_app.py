@@ -1685,7 +1685,8 @@ def test_view_statement_timeout_returns_503_fast(clock, backend, request):
     t0 = time.monotonic()
     r = http.get(f"{BASE}/views/INC%203", headers=AUTH)  # statement timeout
     assert r.status_code == 503 and r.json() == {"error": "db_unavailable"}
-    assert time.monotonic() - t0 < 3
+    # well under the 10 s sleep; 3 s was flaky from a laptop to Azure (~2.5-3 s of round trips)
+    assert time.monotonic() - t0 < 5
 
     held = [pool.getconn() for _ in range(pool.max_size)]  # exhaust the pool
     try:

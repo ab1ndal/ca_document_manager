@@ -215,16 +215,20 @@ class ViewService:
             keys.sort(key=lambda k: rank.get(k, len(rank)))
         return keys
 
-    def _highlight_source(self) -> str:
+    def _highlight_source(self, project: dict | None = None) -> str:
         """`legacy` | `rules`: the override, else the project's column (a project without a
-        row, or an unknown value, keeps the legacy flags)."""
+        row, or an unknown value, keeps the legacy flags). `project`: the row the request
+        already read (saves a round trip)."""
         source = self.highlight_source
         if source is None:
-            source = (self.store.get_project(self.project_id) or {}).get("highlight_source")
+            if project is None:
+                project = self.store.get_project(self.project_id)
+            source = (project or {}).get("highlight_source")
         return source if source in highlights.SOURCES else highlights.DEFAULT_SOURCE
 
     def _highlights(self, catalog: Catalog, cctx: ConditionContext | None = None, *,
-                    shadow: bool = True) -> highlights.HighlightEval:
+                    shadow: bool = True, project: dict | None = None
+                    ) -> highlights.HighlightEval:
         """The request's highlights. Rules compile with `cctx` when the request already built
         one (conditions mode); otherwise with a context built only when there is an enabled
         rule: the bare catalog (no read of every RFI) unless a rule uses a value-list field,
@@ -233,7 +237,7 @@ class ViewService:
             return cctx if cctx is not None else self.rules_context(conds, catalog)
 
         return highlights.for_view(self.store, self.project_id, catalog, factory,
-                                   self._highlight_source(),
+                                   self._highlight_source(project),
                                    shadow=shadow and self.highlight_shadow)
 
     def rules_context(self, conds: list, catalog: Catalog | None = None) -> ConditionContext:
@@ -246,9 +250,9 @@ class ViewService:
         return cproject.context(self.store, self.project_id, catalog=catalog,
                                 now=self.now().astimezone(PT))
 
-    def _context(self) -> dict:
+    def _context(self, project: dict | None = None) -> dict:
         ctx = self._base_context()
-        ctx["highlights"] = self._highlights(ctx["catalog"])
+        ctx["highlights"] = self._highlights(ctx["catalog"], project=project)
         return ctx
 
     def _base_context(self) -> dict:
@@ -392,23 +396,25 @@ class ViewService:
         otherwise today's INC 1-6 view, compared (sampled) with the conditions result in
         `shadow` mode."""
         t0 = time.perf_counter()
-        mode = self.effective_mode()
+        project = self.store.get_project(self.project_id) or {}  # read once per request
+        mode = cproject.effective_mode(project, self.conditions_mode)
         if mode == "conditions":
             saved = self._alias(view)
             terms = parse_query(q)
             n = parse_view_increment(saved["name"])
             if n is not None:
                 terms = strip_increment_terms(terms, n)
-            return self._view_rows(saved, user, terms, fields, t0=t0)
+            return self._view_rows(saved, user, terms, fields, t0=t0, project=project)
         name, n = self._resolve(view)
-        result = self._legacy_view(name, n, user, q, fields, t0)
+        result = self._legacy_view(name, n, user, q, fields, t0, project=project)
         if mode == "shadow" and self._sampled():
             self._shadow(name, n, result, user, q)
         return result
 
-    def _legacy_view(self, name: str, n: int, user, q: str, fields, t0: float) -> dict:
+    def _legacy_view(self, name: str, n: int, user, q: str, fields, t0: float, *,
+                     project: dict | None = None) -> dict:
         fields = self._parse_fields(fields)
-        ctx = self._context()
+        ctx = self._context(project)
         warnings = self._base_warnings(ctx)
 
         rfis = (self.store.open_candidates(self.project_id, ctx["user_id"])
@@ -546,13 +552,14 @@ class ViewService:
         return defn, cproject.received_hash(defn, cctx.tag_sets, cctx.catalog.version,
                                             cctx.connection_user_id)
 
-    def _conditions_ctx(self, *, highlight_shadow: bool = True
+    def _conditions_ctx(self, *, highlight_shadow: bool = True, project: dict | None = None
                         ) -> tuple[dict, ConditionContext]:
         """The request context (as `_context`, with the v2 received definition) and the
         condition context, sharing one catalog read."""
         ctx = self._base_context()
         cctx = self._conditions_context(ctx["catalog"])
-        ctx["highlights"] = self._highlights(ctx["catalog"], cctx, shadow=highlight_shadow)
+        ctx["highlights"] = self._highlights(ctx["catalog"], cctx, shadow=highlight_shadow,
+                                             project=project)
         ctx["received"] = self._received_spec(cctx)
         return ctx, cctx
 
@@ -663,10 +670,10 @@ class ViewService:
 
     def _view_rows(self, view: dict, user, terms: list[str], fields, *,
                    saved_query: bool = True, t0: float | None = None,
-                   highlight_shadow: bool = True) -> dict:
+                   highlight_shadow: bool = True, project: dict | None = None) -> dict:
         t0 = time.perf_counter() if t0 is None else t0
         fields = self._parse_fields(fields)
-        ctx, cctx = self._conditions_ctx(highlight_shadow=highlight_shadow)
+        ctx, cctx = self._conditions_ctx(highlight_shadow=highlight_shadow, project=project)
         warnings = self._base_warnings(ctx)
         plan = self._plan(view, cctx, warnings)
         rfis, scope_warnings = self._scope(cctx, user)

@@ -808,3 +808,14 @@ def test_highlight_source_override_not_persisted(memory_store):
     # the stored source is read per request: a switch needs no rebuild
     store.set_highlight_source(P, "rules", by="test@nya.com")
     assert plain.get_view("INC 3", ALICE)["items"][0]["flags"] == [rule["id"]]
+
+
+def test_get_view_reads_the_project_row_once(store, monkeypatch):
+    """The by-name view reads `projects` once per request (mode + highlight source share it):
+    every extra read is a database round trip on each table load."""
+    svc = ViewService(store, P)
+    calls = []
+    real = store.get_project
+    monkeypatch.setattr(store, "get_project", lambda pid: calls.append(pid) or real(pid))
+    svc.get_view("INC 3", ALICE)
+    assert len(calls) == 1
