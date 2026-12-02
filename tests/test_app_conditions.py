@@ -579,6 +579,31 @@ def test_try_examples_max_10_and_why_has_no_ids(clock):
             assert fx.NYA_USER_ID not in e["why"], e["why"]
 
 
+def test_deeply_nested_condition_is_a_clean_error_not_a_500(cenv):
+    # the live crash was ~400 groups deep; the body is written by hand because json.dumps
+    # of something this deep can itself hit the recursion limit under pytest
+    depth = 450
+    leaf = '{"field": "title", "op": "contains", "values": ["x"]}'
+    deep = '{"v": 1, "kind": "rfi", "root": ' + '{"all": [' * depth + leaf + ']}' * depth + '}'
+    hdrs = {**PM_AUTH, "Content-Type": "application/json"}
+    msg = "Groups can be nested at most 4 deep"
+    for target in ("filter", "highlight", "scope"):
+        body = f'{{"kind": "rfi", "target": "{target}", "condition": {deep}}}'
+        r = cenv.http.post(f"{BASE}/conditions/try", headers=hdrs, content=body)
+        assert r.status_code < 500, (target, r.text)
+        assert msg in r.json()["errors"], (target, r.json())
+    body = ('{"name": "Deep", "visibility": "private", "query": "", "columns": ["title"], '
+            f'"filter": {deep}}}')
+    r = cenv.http.post(f"{BASE}/views", headers=hdrs, content=body)
+    assert r.status_code == 422 and r.json()["error"] == "invalid_condition", r.text
+    assert msg in r.json()["messages"]
+    cur = cenv.http.get(f"{BASE}/settings/scope", headers=PM_AUTH).json()
+    body = f'{{"version": {cur["version"]}, "value": {{"rfi": {deep}}}}}'
+    r = cenv.http.put(f"{BASE}/settings/scope", headers=hdrs, content=body)
+    assert r.status_code == 422 and r.json()["error"] == "invalid_condition", r.text
+    assert msg in r.json()["messages"]
+
+
 def test_try_highlight_needs_edit_rules(cenv):
     body = {"kind": "rfi", "target": "highlight", "condition": title_has("inc")}
     for headers in (PRINCIPAL_AUTH,):

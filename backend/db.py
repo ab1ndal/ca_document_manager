@@ -4,6 +4,7 @@ from __future__ import annotations
 import threading
 import time
 
+from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg_pool import ConnectionPool
 
@@ -446,11 +447,11 @@ def migrate(pool: ConnectionPool) -> list[int]:
                     " version int PRIMARY KEY,"
                     " applied_at timestamptz NOT NULL DEFAULT now())")
                 done = {r[0] for r in conn.execute("SELECT version FROM schema_migrations")}
-                for version, sql in MIGRATIONS:
+                for version, ddl in MIGRATIONS:
                     if version in done:
                         continue
                     with conn.transaction():
-                        conn.execute(sql)
+                        conn.execute(ddl)
                         conn.execute("INSERT INTO schema_migrations (version) VALUES (%s)",
                                      (version,))
                     applied_now.append(version)
@@ -463,6 +464,15 @@ def migrate(pool: ConnectionPool) -> list[int]:
 
 
 def truncate_all(pool: ConnectionPool) -> None:
-    """Empty every data table (tests only). Keeps schema_migrations."""
+    """Empty every data table (tests only). Keeps schema_migrations.
+
+    Every table in the current schema, not just DATA_TABLES: a test database can carry tables
+    from a newer branch's migration (with foreign keys to ours), and TRUNCATE refuses to empty
+    a referenced table unless its referrers are in the same statement."""
     with pool.connection() as conn:
-        conn.execute("TRUNCATE " + ", ".join(DATA_TABLES))
+        tables = [r[0] for r in conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+            " AND tablename <> %s ORDER BY tablename", ("schema_migrations",)).fetchall()]
+        if tables:
+            conn.execute(sql.SQL("TRUNCATE {}").format(
+                sql.SQL(", ").join(sql.Identifier(t) for t in tables)))
