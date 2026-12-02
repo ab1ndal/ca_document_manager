@@ -2736,6 +2736,35 @@ def test_new_view_id_slug():
     assert len(new_view_id("x" * 200)) == 40 + 7
 
 
+def test_view_columns_checked_and_normalised_on_write(store):
+    """Columns are stored as ConfigTab's field objects: known props only, in `order`,
+    renumbered, one per key; junk is refused (a bad order would break the jsonb write)."""
+    _vproject(store)
+    cols = [{"key": "status", "label": "Status", "type": "string", "order": 3,
+             "enabled": False, "category": "core", "extra": "dropped"},
+            "title",
+            {"key": "dueDate", "label": "Due (per ACC)", "type": "date", "order": 1,
+             "enabled": True},
+            {"key": "status", "order": 9, "enabled": True}]
+    v = store.create_view(VP, "rfi", _shared("Cols", columns=cols), "pm@nyase.com")
+    want = [{"key": "dueDate", "label": "Due (per ACC)", "type": "date", "order": 1,
+             "enabled": True},
+            {"key": "title", "order": 2, "enabled": True},
+            {"key": "status", "label": "Status", "type": "string", "order": 3,
+             "enabled": False, "category": "core"}]
+    assert v["columns"] == want and store.get_view_def(VP, v["id"])["columns"] == want
+    v2 = store.update_view(VP, v["id"], {"columns": want}, 1, "pm@nyase.com")
+    assert v2["columns"] == want
+    for bad in ([{"key": "x", "order": float("nan")}], [{"key": "x", "order": float("inf")}],
+                [{"key": "x", "order": True}], [{"key": "x", "order": "1"}],
+                [{"key": "x" * 201}], ["x" * 201], [{"key": "x", "label": "l" * 201}],
+                [{"key": "x", "type": "t" * 201}], [{"key": "x", "label": 3}],
+                [f"k{i}" for i in range(301)], [{"key": ""}], [""], [None], [{"label": "x"}]):
+        with pytest.raises(ValueError):
+            store.create_view(VP, "rfi", _shared("Bad", columns=bad), "pm@nyase.com")
+    assert store.create_view(VP, "rfi", _shared("Many", columns=[f"k{i}" for i in range(300)]),
+                             "pm@nyase.com")["columns"][-1]["order"] == 300
+
 def test_views_crud_versions_and_409(store, clock):
     from backend.errors import StaleView
 
@@ -2746,7 +2775,8 @@ def test_views_crud_versions_and_409(store, clock):
                           "pm@nyase.com")
     assert v == {"id": "inc-3", "item_kind": "rfi", "name": "INC 3", "visibility": "shared",
                  "owner_key": None, "filter": FLT, "base_filter": BASE, "query": "fire",
-                 "columns": ["title"], "position": 3, "version": 1, "created_at": t0,
+                 "columns": [{"key": "title", "order": 1, "enabled": True}], "position": 3,
+                 "version": 1, "created_at": t0,
                  "created_by": "pm@nyase.com", "updated_at": t0, "updated_by": "pm@nyase.com"}
     assert store.get_view_def(VP, "inc-3") == v
     assert store.get_view_def(VP, "nope") is None
