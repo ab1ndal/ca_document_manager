@@ -190,14 +190,24 @@ def plan(catalog: dict, prev: tuple[FieldNames, OptionNames],
     return field_out, option_out
 
 
+def _planned(store, project_id: str, fields: FieldNames, options: OptionNames):
+    prev = state_from_json(store.get_config(project_id, CONFIG_KEY))
+    merged = (merge_latest(prev[0], fields), merge_latest(prev[1], options))
+    return prev, merged, plan(store.get_catalog(project_id, ITEM_KIND), prev, merged)
+
+
+def preview(store, project_id: str, fields: FieldNames, options: OptionNames
+            ) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    """The names `apply` would write (as `plan`); reads only."""
+    return _planned(store, project_id, fields, options)[2]
+
+
 def apply(store, project_id: str, fields: FieldNames, options: OptionNames, *,
           dry_run: bool = False) -> dict[str, int]:
     """Merge harvested names into the remembered state and write the changed names as
     `name_sync` (`by` "sync"). `dry_run` writes nothing. Returns
     `{"fieldsNamed": n, "optionsNamed": n}`."""
-    prev = state_from_json(store.get_config(project_id, CONFIG_KEY))
-    merged = (merge_latest(prev[0], fields), merge_latest(prev[1], options))
-    field_names, option_names = plan(store.get_catalog(project_id, ITEM_KIND), prev, merged)
+    prev, merged, (field_names, option_names) = _planned(store, project_id, fields, options)
     if dry_run:
         return {"fieldsNamed": len(field_names),
                 "optionsNamed": sum(len(v) for v in option_names.values())}

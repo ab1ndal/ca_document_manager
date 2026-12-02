@@ -4,6 +4,7 @@ CLI (run from the repo root):
   python -m backend.catalog_cli seed-legacy --project <id> [--dry-run]
       [--out backups/catalog-seed-<id>.json]
   python -m backend.catalog_cli discover --project <id>
+  python -m backend.catalog_cli names-from-history --project <id> [--dry-run] [--per 6]
 
 `seed-legacy` writes the `fieldList.json` custom field and option names as manual names
 (`by` "seed:fieldList.json") and the project's learned export labels as import names, then
@@ -13,6 +14,11 @@ counts 0. After a real run it writes the whole catalog (`catalog_json(..., all_=
 `--out`. `--dry-run` computes the same counts against a copy of the catalog and writes nothing
 (no file either). `discover` only rescans. Both read the DB only (no ACC). Exit codes: 0 ok,
 2 unknown project / refused. Deleted with `fieldList.json` (Task 17): `seed-legacy` goes.
+
+`names-from-history` names custom fields/options still unnamed in the catalog from RFI activity
+logs (`history_names`, as the sync does): for each it reads up to `--per` example RFIs' logs via
+the project's ACC client (read-only), then writes `name_sync` (`--dry-run` writes nothing) and
+prints counts and what stays unnamed (labels, never ids). Exit 1 when every read failed.
 """
 from __future__ import annotations
 
@@ -22,6 +28,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from backend import history_names
 from backend.catalog import catalog_json, load_catalog
 from backend.catalog_legacy import legacy_rows
 from backend.discovery import ITEM_KIND, Discovery, rescan
@@ -96,6 +103,102 @@ def discover(store, project_id: str) -> dict:
             "discovered": rescan(store, project_id, datetime.now(timezone.utc))}
 
 
+def _client_for(store, project_id: str):
+    from backend.conditions_cli import _client_for as build
+
+    return build(store, project_id)
+
+
+def _attr_values(values) -> list[str]:
+    out = []
+    for v in values if isinstance(values, list) else ():
+        vid = v.get("id") if isinstance(v, dict) else v
+        if isinstance(vid, str) and vid:
+            out.append(vid)
+    return out
+
+
+def _examples(store, project_id: str, fields: set[str], options: set[tuple[str, str]],
+              per: int) -> list[str]:
+    """Ids of up to `per` stored RFIs carrying each of `fields` / `options`."""
+    want: dict = {}
+    picked: list[str] = []
+    for rfi in store.list_rfis(project_id):
+        rid = rfi.get("id")
+        attrs = rfi.get("customAttributes")
+        if not rid or not isinstance(attrs, list):
+            continue
+        hit = False
+        for a in attrs:
+            key = a.get("id") if isinstance(a, dict) else None
+            if not isinstance(key, str):
+                continue
+            targets: list = [key] if key in fields else []
+            targets += [(key, oid) for oid in _attr_values(a.get("values"))
+                        if (key, oid) in options]
+            for t in targets:
+                if len(want.setdefault(t, [])) < per:
+                    want[t].append(rid)
+                    hit = True
+        if hit:
+            picked.append(rid)
+    return picked
+
+
+def _still_unnamed(catalog, fields: set[str], options: set[tuple[str, str]]) -> dict:
+    """Labels ("Unnamed field 2", "Materiality / Unnamed option 1") of what stays unnamed."""
+    out_f, out_o = [], []
+    for f in catalog.fields:
+        if f.key in fields:
+            out_f.append(f.label)
+        for o in f.options:
+            if (f.key, o.id) in options:
+                out_o.append(f"{f.label} / {o.label}")
+    return {"fields": out_f, "options": out_o}
+
+
+def names_from_history(store, project_id: str, client=None, dry_run: bool = False,
+                       per: int = 6) -> dict:
+    """Name still-unnamed custom fields/options from example RFIs' activity logs (read-only
+    ACC calls; `client` defaults to the project's ACC client). Unknown project -> KeyError."""
+    _need_project(store, project_id)
+    catalog = load_catalog(store, project_id, ITEM_KIND, source="catalog")
+    fields = {f.key for f in catalog.fields if f.origin == "custom" and not f.name}
+    options = {(f.key, o.id) for f in catalog.fields if f.origin == "custom"
+               for o in f.options if not o.name}
+    rids = _examples(store, project_id, fields, options, max(1, per))
+    if rids and client is None:
+        client = _client_for(store, project_id)
+    found_f: history_names.FieldNames = {}
+    found_o: history_names.OptionNames = {}
+    failed = 0
+    for rid in rids:
+        try:
+            entries = client.rfi_activities(rid)
+        except Exception as e:  # noqa: BLE001 - one RFI; counted and reported
+            print(f"activity log not read: {type(e).__name__}", file=sys.stderr)
+            failed += 1
+            continue
+        f, o = history_names.harvest(entries)
+        found_f = history_names.merge_latest(found_f, f)
+        found_o = history_names.merge_latest(found_o, o)
+    if dry_run:
+        f_names, o_names = history_names.preview(store, project_id, found_f, found_o)
+        counts = {"fieldsNamed": len(f_names),
+                  "optionsNamed": sum(len(v) for v in o_names.values())}
+        left_f = fields - set(f_names)
+        left_o = options - {(k, oid) for k, v in o_names.items() for oid in v}
+    else:
+        counts = history_names.apply(store, project_id, found_f, found_o)
+        now_f, now_o = history_names.unnamed(store.get_catalog(project_id, ITEM_KIND))
+        left_f, left_o = fields & now_f, options & now_o
+        catalog = load_catalog(store, project_id, ITEM_KIND, source="catalog")  # new names
+    return {"projectId": project_id, "unnamedFields": len(fields),
+            "unnamedOptions": len(options), "rfisRead": len(rids) - failed,
+            "readFailed": failed, **counts,
+            "stillUnnamed": _still_unnamed(catalog, left_f, left_o), "dryRun": dry_run}
+
+
 def _write_catalog(store, project_id: str, out: str) -> None:
     path = Path(out)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -117,6 +220,12 @@ def main(argv: list[str] | None = None) -> int:
                                     "(default backups/catalog-seed-<id>.json)")
     disc = sub.add_parser("discover", help="rescan stored RFIs for custom fields and options")
     disc.add_argument("--project", required=True, help="the project id")
+    hist = sub.add_parser("names-from-history",
+                          help="name unnamed custom fields/options from RFI activity logs")
+    hist.add_argument("--project", required=True, help="the project id")
+    hist.add_argument("--dry-run", action="store_true", help="report only; change nothing")
+    hist.add_argument("--per", type=int, default=6,
+                      help="example RFIs read per unnamed field or option (default 6)")
     args = parser.parse_args(argv)
 
     pool = None
@@ -124,6 +233,9 @@ def main(argv: list[str] | None = None) -> int:
         store, pool = _store_from_env()
         if args.cmd == "discover":
             out = discover(store, args.project)
+        elif args.cmd == "names-from-history":
+            out = names_from_history(store, args.project, dry_run=args.dry_run,
+                                     per=args.per)
         else:
             out = {"projectId": args.project,
                    **seed_legacy(store, args.project, dry_run=args.dry_run)}
@@ -140,6 +252,8 @@ def main(argv: list[str] | None = None) -> int:
         if pool is not None:
             pool.close()
     print(json.dumps(out, indent=2, ensure_ascii=False))
+    if args.cmd == "names-from-history" and out["readFailed"] and not out["rfisRead"]:
+        return 1  # every activity log read failed: nothing was learned
     return 0
 
 
