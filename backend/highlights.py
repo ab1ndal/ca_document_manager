@@ -124,9 +124,10 @@ class ShadowCounter:
         self._log_full = False
 
     def record(self, project_id: str, rfi_number, legacy_keys: list[str],
-               rule_keys: list[str]) -> bool:
+               rule_keys: list[str], rfi_id=None) -> bool:
         """Count one check; a mismatch when the lists differ in content or order. Returns
-        whether they matched."""
+        whether they matched. An RFI without a number is told apart by `rfi_id` for the
+        once-only log (the message never shows the id)."""
         same = list(legacy_keys) == list(rule_keys)
         number = str(rfi_number or "").strip() or "(no number)"
         log_it = say_full = False
@@ -134,7 +135,8 @@ class ShadowCounter:
             c = self._counts.setdefault(project_id, {"checked": 0, "mismatches": 0})
             c["checked"] += 1
             c["mismatches"] += 0 if same else 1
-            key = (project_id, number)
+            key = (project_id, number if str(rfi_number or "").strip()
+                   else f"id:{rfi_id}")
             if not same and key not in self._logged:
                 if len(self._logged) < SHADOW_LOG_MAX:
                     self._logged.add(key)
@@ -208,7 +210,7 @@ def for_view(store, project_id: str, catalog, cond_ctx_factory: Callable[[list],
         keys = flag_rules.row_flags(data, legacy)
         try:
             SHADOW.record(project_id, data.get("customIdentifier"), keys,
-                          row_highlights(data, shadow, logged))
+                          row_highlights(data, shadow, logged), rfi_id=data.get("id"))
         except Exception:  # noqa: BLE001 - the shadow never affects the legacy answer
             if "shadow" not in logged:
                 logged.add("shadow")

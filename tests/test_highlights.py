@@ -419,3 +419,14 @@ def test_rule_naming_an_unknown_field_is_inactive_with_a_plain_reason(memory_sto
                                              cproject.context(store, P))
     assert compiled.key == lost["id"] and compiled.error == highlights.FIELD_GONE
     assert not UUID_RE.search(compiled.error)
+
+
+def test_shadow_log_rfis_without_a_number_dedupe_by_id(caplog):
+    counter = highlights.ShadowCounter()
+    with caplog.at_level(logging.WARNING, logger="backend.highlights"):
+        for _ in range(2):
+            counter.record("p", None, ["a"], [], rfi_id="id-one")
+            counter.record("p", "", ["a"], [], rfi_id="id-two")
+    lines = [m for m in caplog.messages if "highlight shadow mismatch" in m]
+    assert len(lines) == 2
+    assert all("(no number)" in m and "id-" not in m for m in lines)
