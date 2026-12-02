@@ -307,7 +307,11 @@ def widen_kind(stored: str, seen: Iterable[str]) -> str:
     equals it, the seen kind when only `unknown` was stored and one kind was seen, else
     `text` (the kind every value can be shown as). A stored `number` seen only as `date`
     becomes `date`: before epoch-millisecond values were read as dates such a field was
-    recorded as a number, and a rescan of its (all-date) values corrects it."""
+    recorded as a number, and a rescan of its (all-date) values corrects it. This is safe for
+    real number fields because a number only infers as `date` when it is a 13-digit epoch at
+    exactly midnight UTC (`fields.epoch_ms_date`), which ordinary numbers and codes are not; a
+    `date` field later seen as `number` widens to `text` (never back to `number`: a true date
+    field could then show its dates as plain numbers)."""
     seen = set(seen)
     if not seen or seen == {stored}:
         return stored

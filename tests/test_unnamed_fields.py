@@ -95,6 +95,30 @@ def test_rescan_turns_a_number_field_of_epoch_values_into_a_date_field(memory_st
     assert s.get_rfi(P, rfi["id"]).data["customAttributes"][0]["values"] == [OCT_30]
 
 
+def _sync_batch(s, values, at):
+    """One incremental sync batch: discover the RFIs' custom fields and record them."""
+    found = discover_rfi({"customAttributes": [{"id": DATE_ATTR, "values": list(values)}]})
+    s.record_discovered(P, "rfi", found, at)
+    return load_catalog(s, P, source="catalog").field(DATE_ATTR).value_kind
+
+
+def test_one_large_number_does_not_turn_a_number_field_into_a_date(memory_store):
+    """A batch with one ordinary 13-digit number (not on a whole UTC day) leaves a number field
+    a number, so the next ordinary number cannot widen it to text for good."""
+    s = memory_store
+    s.create_project(P, "Numbers", "acc", "x@nyase.com")
+    s.record_discovered(P, "rfi", {DATE_ATTR: DiscoveredField(kinds={"number"}, options=set())}, T0)
+    assert _sync_batch(s, [2024010112345], T0) == "number"
+    assert _sync_batch(s, [42], T0) == "number"
+
+
+def test_a_number_field_of_midnight_epoch_values_becomes_a_date(memory_store):
+    s = memory_store
+    s.create_project(P, "Dates", "acc", "x@nyase.com")
+    s.record_discovered(P, "rfi", {DATE_ATTR: DiscoveredField(kinds={"number"}, options=set())}, T0)
+    assert _sync_batch(s, [OCT_30, OCT_30 + 86_400_000], T0) == "date"
+
+
 def test_flatten_reads_epoch_dates_only_for_date_fields():
     rfi = {"customAttributes": [{"id": DATE_ATTR, "values": [OCT_30]},
                                 {"id": NAMED_ATTR, "values": [OCT_30]}]}
