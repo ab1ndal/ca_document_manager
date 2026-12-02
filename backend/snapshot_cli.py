@@ -4,8 +4,9 @@ CLI:
   python -m backend.snapshot_cli take --project <id> --out backups/snapshot-<label>.json
                                       [--catalog-source legacy|catalog]
                                       [--conditions-mode legacy|conditions]
+                                      [--highlight-source legacy|rules]
   python -m backend.snapshot_cli compare <a.json> <b.json>   (exit 0 identical, 1 different)
-  python -m backend.snapshot_cli prove --project <id> --axis catalog|conditions
+  python -m backend.snapshot_cli prove --project <id> --axis catalog|conditions|highlights
                                       (exit 0 identical, 1 different, 2 unknown axis/project)
 
 Format 2 (`{"format": 2, <section>: ...}`) holds one entry per section:
@@ -23,10 +24,14 @@ Format 2 (`{"format": 2, <section>: ...}`) holds one entry per section:
   the next sync) / `{"broken": true}` when the scope can't be applied.
 - `received`: `{rfi id: iso | None}` "Received by NYA" over the section's scope ids, by the
   mode's rule (conditions: the v2 value when derived with the current definition, else legacy).
+- `highlights`: per view, `{"defs": [[key, label, color, active], ...]}` (the view's `flagDefs`
+  in response order) and `{"rows": {rfi id: [flag keys in row order]}}` for every listed row
+  with at least one key. Unlike `views.flags` (sorted) the order is compared: priority is the
+  order. An older file without the section reports `highlights: only in <the other>`.
 A file without `"format"` is format 1 (just the `views` mapping); `compare` reads either.
 A later piece adds a section by adding its differ to `SECTIONS`.
 
-`take --catalog-source` / `--conditions-mode` build the views from that catalog source /
+`take --catalog-source` / `--conditions-mode` / `--highlight-source` build the views from that catalog source /
 conditions mode for this run only (never written to the DB or the environment).
 `prove --axis catalog|conditions` reads the store once (through `MemoStore`: memoized,
 read-only), builds the snapshot for each value of the axis (`AXES`) side
@@ -52,8 +57,10 @@ reported), and every exempt row is printed as a `note:` line. With conditions a 
 review rules or filter could not be applied records `degraded` (always a difference), and
 `receivedPending` lists every in-scope RFI whose "Received by NYA" is not derived with the
 current definition (`underived`: history stored, a sync derives it; `unread`: no activity
-history stored yet) -- they fall back to the legacy value; always a difference. A snapshot
-never writes: the views are built with the shadow comparison switched off.
+history stored yet) -- they fall back to the legacy value; always a difference. Axis
+`highlights` (piece 4; the gate before a project is switched to highlight rules): the legacy
+flags against the project's rules (`highlight_source`), the other axes as the project has them.
+A snapshot never writes: the views are built with the shadow comparison switched off.
 """
 from __future__ import annotations
 
@@ -175,6 +182,7 @@ def snapshot(views_service, user, project_id: str | None = None) -> dict:
 
     views: dict[str, dict] = {}
     values: dict[str, dict] = {}
+    highlight_section: dict[str, dict] = {}
     for view in VIEWS:
         cfg = saved.get(view) if isinstance(saved, dict) else None
         q = (cfg.get("searchTerm") or "") if isinstance(cfg, dict) else ""
@@ -185,11 +193,14 @@ def snapshot(views_service, user, project_id: str | None = None) -> dict:
         except NotFound:
             continue
         flags: dict[str, list] = {}
+        marks: dict[str, list] = {}
         cells: dict[str, dict] = {}
         decided: dict[str, list] = {}
         for bucket in BUCKETS:
             for row in res[bucket]:
                 flags[row["id"]] = sorted(row.get("flags") or [])
+                if row.get("flags"):
+                    marks[row["id"]] = list(row["flags"])  # row order = priority order
                 # an empty attribute has no cell (flatten skips it), so it is left out here too
                 cells[row["id"]] = {a: row[a] for a in attr_ids(row["id"]) if a in row}
                 if row.get("decision") is not None:
@@ -222,11 +233,16 @@ def snapshot(views_service, user, project_id: str | None = None) -> dict:
                 entry["degraded"] = degraded
         views[view] = entry
         values[view] = cells
+        highlight_section[view] = {
+            "defs": [[d.get("key"), d.get("label"), d.get("color"), bool(d.get("active"))]
+                     for d in res.get("flagDefs") or []],
+            "rows": marks}
     scope, scope_ids, spec = _scope_section(views_service, mode)
     return {"format": FORMAT, "views": views, "values": values,
             "fields": fields_section(views_service._catalog()),
             "scope": scope, "received": _received_section(views_service, scope_ids, spec),
-            "receivedPending": _received_pending(views_service, scope_ids, spec)}
+            "receivedPending": _received_pending(views_service, scope_ids, spec),
+            "highlights": highlight_section}
 
 
 def normalize(snap: dict) -> dict:
@@ -494,6 +510,59 @@ def diff_received_pending(a, b, labels: Labels = ID_LABELS) -> list[str]:
     return lines
 
 
+def _rule_text(keys: list, names: dict) -> str:
+    """Rule labels in order; a rule without a label shows neutrally, never its key."""
+    return "[" + ", ".join(repr(names.get(k) or "unnamed rule") for k in keys) + "]"
+
+
+def diff_highlights(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
+    """Highlight differences per view: the rule list (a rule only on one side, order, name,
+    color, active) and each row's keys in order (a missing, extra or reordered rule). Rules are
+    named by label and RFIs by number, never by id. Anything else that differs is still
+    reported, so a difference never passes silently."""
+    lines: list[str] = []
+    for view in sorted(set(a) | set(b)):
+        va, vb = a.get(view), b.get(view)
+        if va == vb:
+            continue
+        if va is None or vb is None:
+            lines += [view, f"  view only in {labels.side(vb is None)}"]
+            continue
+        own: list[str] = []
+        da, db = va.get("defs") or [], vb.get("defs") or []
+        ma = {d[0]: d for d in da}
+        mb = {d[0]: d for d in db}
+        names = {k: d[1] for k, d in {**mb, **ma}.items()}
+        for key in [d[0] for d in da if d[0] not in mb] + [d[0] for d in db if d[0] not in ma]:
+            own.append(f"  rule {(names.get(key) or 'unnamed rule')!r} only in "
+                       f"{labels.side(key in ma)}")
+        order_a = [d[0] for d in da if d[0] in mb]
+        order_b = [d[0] for d in db if d[0] in ma]
+        if order_a != order_b:
+            own.append(f"  rule order: {_rule_text(order_a, names)} -> "
+                       f"{_rule_text(order_b, names)}")
+        for key in order_a:
+            ea, eb = ma[key], mb[key]
+            for i, what in ((1, "name"), (2, "color"), (3, "active")):
+                if ea[i] != eb[i]:
+                    own.append(f"  rule {(ea[1] or 'unnamed rule')!r} {what}: "
+                               f"{ea[i]!r} -> {eb[i]!r}")
+        ra, rb = va.get("rows") or {}, vb.get("rows") or {}
+        for rid in sorted(set(ra) | set(rb), key=lambda r: (labels.rfi(r), r)):
+            ka, kb = ra.get(rid), rb.get(rid)
+            if ka == kb:
+                continue
+            ta = _rule_text(ka, names) if ka is not None else "no highlights"
+            tb = _rule_text(kb, names) if kb is not None else "no highlights"
+            if ta == tb:  # same names, different rules (duplicate names)
+                tb += " (different rules with the same names)"
+            own.append(f"  {labels.rfi(rid)}: {ta} -> {tb}")
+        if not own:  # a difference no rule above names (malformed or extra data): never silent
+            own.append("  highlights differ (not comparable by name)")
+        lines += [view, *own]
+    return ["highlights", *lines] if lines else []
+
+
 def stale_at_migration_notes(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
     """One `note:` line per exempt stale-at-migration row (never silent, never a failure)."""
     a, b = normalize(a), normalize(b)
@@ -521,6 +590,7 @@ SECTIONS: dict[str, Callable[..., list[str]]] = {
     "scope": diff_scope,
     "received": diff_received,
     "receivedPending": diff_received_pending,
+    "highlights": diff_highlights,
 }
 
 
@@ -587,14 +657,17 @@ class MemoStore:
 
 # axis -> the two values `prove` builds side by side (first, second); pieces 3/4 add entries
 AXES: dict[str, tuple[str, str]] = {"catalog": ("legacy", "catalog"),
-                                    "conditions": ("legacy", "conditions")}
+                                    "conditions": ("legacy", "conditions"),
+                                    "highlights": ("legacy", "rules")}
 
 
 def _rebuild(views_service, **changes) -> ViewService:
-    """The same project's views with `catalog_source` / `conditions_mode` replaced; the shadow
-    comparison is always off (it would write, and a snapshot never writes)."""
+    """The same project's views with `catalog_source` / `conditions_mode` / `highlight_source`
+    replaced; the shadow comparison is always off (it would write, and a snapshot never
+    writes)."""
     kw = {"catalog_source": views_service.catalog_source,
-          "conditions_mode": views_service.conditions_mode, **changes}
+          "conditions_mode": views_service.conditions_mode,
+          "highlight_source": views_service.highlight_source, **changes}
     return ViewService(views_service.store, views_service.project_id, now=views_service.now,
                        shadow_sample=_never, **kw)
 
@@ -607,6 +680,8 @@ def build_for_axis(views_service, axis: str, value: str) -> ViewService:
         raise ValueError(f"axis {axis!r} has no value {value!r}")
     if axis == "conditions":
         return _rebuild(views_service, conditions_mode=value)
+    if axis == "highlights":
+        return _rebuild(views_service, highlight_source=value)
     return _rebuild(views_service, catalog_source=value)  # axis "catalog": the catalog source
 
 
@@ -701,7 +776,7 @@ def _store_from_env():
 
 
 def _take(out_path: str, project_id: str, catalog_source: str | None = None,
-          conditions_mode: str | None = None) -> int:
+          conditions_mode: str | None = None, highlight_source: str | None = None) -> int:
     from backend.projects import ProjectRegistry
 
     pool = None
@@ -716,7 +791,9 @@ def _take(out_path: str, project_id: str, catalog_source: str | None = None,
             return 2
         # this run only: nothing is written (and the shadow comparison is off)
         changes = {k: v for k, v in (("catalog_source", catalog_source),
-                                     ("conditions_mode", conditions_mode)) if v is not None}
+                                     ("conditions_mode", conditions_mode),
+                                     ("highlight_source", highlight_source))
+                   if v is not None}
         snap = snapshot(_rebuild(views, **changes), SNAPSHOT_USER)
     finally:
         if pool is not None:
@@ -778,6 +855,8 @@ def main(argv: list[str] | None = None) -> int:
                       help="build the views from this field catalog source (this run only)")
     take.add_argument("--conditions-mode", choices=AXES["conditions"],
                       help="build the views in this conditions mode (this run only)")
+    take.add_argument("--highlight-source", choices=AXES["highlights"],
+                      help="build the highlights from this source (this run only)")
     cmp_ = sub.add_parser("compare", help="diff two snapshots, format 1 or 2 (exit 1 if different)")
     cmp_.add_argument("a")
     cmp_.add_argument("b")
@@ -787,7 +866,8 @@ def main(argv: list[str] | None = None) -> int:
     prove_.add_argument("--axis", required=True, help=f"one of: {', '.join(sorted(AXES))}")
     args = parser.parse_args(argv)
     if args.cmd == "take":
-        return _take(args.out, args.project, args.catalog_source, args.conditions_mode)
+        return _take(args.out, args.project, args.catalog_source, args.conditions_mode,
+                     args.highlight_source)
     if args.cmd == "prove":
         return _prove(args.project, args.axis)
     return _compare(args.a, args.b)
