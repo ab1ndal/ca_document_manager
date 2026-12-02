@@ -1066,21 +1066,7 @@ class _Run:
         without a new `updatedAt`) lead the order. `cap` / `budget` override the run kind's
         defaults. Returns the ids it tried (read, failed or unsaved)."""
         user_id = (self.store.get_acc_identity(self.pid) or {}).get("user_id")
-        wanted: dict[str, tuple[dict, str | None, str | None]] = {}
-        for r in rows:
-            if not r.get("id"):
-                continue
-            wanted[r["id"]] = (r, activity_signature(r), comments_signature(r))
-        if not wanted:
-            return []
-        stored = self.store.get_history_signatures(self.pid, list(wanted))
-        due = []
-        for rid, (r, act_sig, com_sig) in wanted.items():
-            have_act, have_com = stored.get(rid, (None, None))
-            job = (r, act_sig if act_sig and act_sig != have_act else None,
-                   com_sig if com_sig and com_sig != have_com else None)
-            if job[1] or job[2]:
-                due.append(job)
+        due = history_due(self.store, self.pid, rows)
         if not due:
             return []
         due.sort(key=lambda j: (str(j[0].get("updatedAt") or ""), j[0]["id"]), reverse=True)
@@ -1170,6 +1156,28 @@ class _Run:
             self.warn(f"activity/comments: {unsaved} RFI(s) could not be saved"
                       " (retried next run)")
         return tried
+
+
+def history_due(store: Store, project_id: str, rows: list[dict]
+                ) -> list[tuple[dict, str | None, str | None]]:
+    """(row, activity signature or None, comments signature or None) of the `rows` whose
+    activity log and/or comments are due: never stored in full, or stored under another
+    signature (incl. STALE_SIGNATURE). None = that part is current (or has no signature)."""
+    wanted: dict[str, tuple[dict, str | None, str | None]] = {}
+    for r in rows:
+        if r.get("id"):
+            wanted[r["id"]] = (r, activity_signature(r), comments_signature(r))
+    if not wanted:
+        return []
+    stored = store.get_history_signatures(project_id, list(wanted))
+    due = []
+    for rid, (r, act_sig, com_sig) in wanted.items():
+        have_act, have_com = stored.get(rid, (None, None))
+        job = (r, act_sig if act_sig and act_sig != have_act else None,
+               com_sig if com_sig and com_sig != have_com else None)
+        if job[1] or job[2]:
+            due.append(job)
+    return due
 
 
 def _effective_kind(store: Store, project_id: str, mode: str) -> tuple[str, datetime | None]:
