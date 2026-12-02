@@ -71,13 +71,26 @@ def test_people_from_items():
 
 
 def test_crawl_signature():
-    assert crawl_signature({"attachmentsCount": 0, "virtualFolderUrn": "u"}) is None
+    """Every RFI with a folder is crawled (ACC's attachmentsCount leaves out response files);
+    the signature moves with the count, updatedAt and the responses."""
     assert crawl_signature({"attachmentsCount": 2}) is None
-    assert crawl_signature({"attachmentsCount": None, "virtualFolderUrn": "u"}) is None
-    a = crawl_signature({"attachmentsCount": 2, "virtualFolderUrn": "u", "updatedAt": "t1"})
-    b = crawl_signature({"attachmentsCount": 3, "virtualFolderUrn": "u", "updatedAt": "t1"})
-    c = crawl_signature({"attachmentsCount": 2, "virtualFolderUrn": "u", "updatedAt": "t2"})
-    assert a and len({a, b, c}) == 3
+    assert crawl_signature({"attachmentsCount": 2, "virtualFolderUrn": ""}) is None
+    base = {"attachmentsCount": 0, "virtualFolderUrn": "u", "updatedAt": "t1", "responses": []}
+    a = crawl_signature(base)
+    assert a and crawl_signature({**base, "attachmentsCount": None}) == a
+    b = crawl_signature({**base, "attachmentsCount": 3})
+    c = crawl_signature({**base, "updatedAt": "t2"})
+    resp = {"id": "p1", "createdAt": "t0", "updatedAt": "t0", "text": "x"}
+    d = crawl_signature({**base, "responses": [resp]})
+    e = crawl_signature({**base, "responses": [{**resp, "updatedAt": "t3"}]})
+    assert len({a, b, c, d, e}) == 5
+    # response text alone (or order) does not move it; the old "count|updatedAt" format is
+    # never produced, so every stored row is due once after this change
+    assert crawl_signature({**base, "responses": [{**resp, "text": "y"}]}) == d
+    two = [resp, {**resp, "id": "p2"}]
+    assert crawl_signature({**base, "responses": two}) == crawl_signature(
+        {**base, "responses": two[::-1]})
+    assert crawl_signature({**base, "attachmentsCount": 2}) != "2|t1"
 
 
 def test_no_people_in_code():
@@ -225,6 +238,142 @@ def test_crawl_auth_expired_is_warning_not_error(clock):
     acc.add(r)
     res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert res["error"] is None and res["status"] == "warning"
+
+
+# ---------------------------------------------------------------- attachment records
+
+UUID_PDF = "5c84c8fa-0392-4b0b-a175-59178229cd8c.pdf"
+
+
+def named_item(name):
+    return {"type": "items", "id": "item-" + name, "attributes": {"displayName": name}}
+
+
+def response_record(file_name, display, response="resp-1", kind="rfiResponse", **kw):
+    return {"attachmentId": "a-" + display, "attachmentType": kind, "displayName": display,
+            "domainEntityId": response, "fileName": file_name, "createdBy": "U1",
+            "createdAt": None, "deletedAt": None, **kw}
+
+
+def record_calls(acc):
+    return [arg for name, arg in acc.calls if name == "rfi_attachments"]
+
+
+def files_of(store, rid):
+    return store.get_rfi_derived(PID, [rid])[rid]["attachmentFiles"]
+
+
+def test_crawl_reads_records_and_count_zero_folders(clock):
+    """05369: the response file is in the folder under its internal name, the real name is in
+    the records; ACC counts 0 attachments (response files are not counted)."""
+    r = fx.make_rfi(status="closed")
+    store, acc = make_env(clock)
+    with_folder(acc, r, [named_item("L2 HSS support.pdf"), named_item(UUID_PDF)], count=0)
+    acc.attachment_records[r["id"]] = [response_record(UUID_PDF, "RFI-5369-NYA SSK.pdf")]
+    acc.add(r)
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert res["status"] == "ok", res
+    assert record_calls(acc) == [r["id"]]
+    got = store.get_rfi_derived(PID, [r["id"]])[r["id"]]
+    assert got["attachmentNames"] == ["L2 HSS support.pdf", UUID_PDF]  # download identity
+    assert [(f["name"], f["kind"], f["responseId"]) for f in got["attachmentFiles"]] == [
+        (None, None, None), ("RFI-5369-NYA SSK.pdf", "response", "resp-1")]
+
+
+def test_crawl_empty_folder_stores_empty_lists(clock):
+    r, gone = fx.make_rfi(status="closed"), fx.make_rfi(status="closed")
+    store, acc = make_env(clock)
+    with_folder(acc, r, [], count=0)
+    with_folder(acc, gone, AccError(404, "no folder"), count=0)
+    acc.add(r)
+    acc.add(gone)
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    for rid in (r["id"], gone["id"]):
+        assert files_of(store, rid) == []
+        assert store.get_rfi_derived(PID, [rid])[rid]["attachmentNames"] == []
+    assert record_calls(acc) == [r["id"]]  # no folder -> no records read
+
+
+def test_crawl_records_failure_keeps_folder_and_known_names_then_retries(clock):
+    r = fx.make_rfi(status="closed")
+    store, acc = make_env(clock)
+    with_folder(acc, r, [named_item(UUID_PDF)], count=0)
+    acc.attachment_records[r["id"]] = [response_record(UUID_PDF, "RFI-5369-NYA SSK.pdf")]
+    acc.add(r)
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    # a new file arrives (the response moves the signature) and the records call fails
+    clock.advance(minutes=5)
+    acc.folders[r["virtualFolderUrn"]] = [named_item(UUID_PDF), named_item("New.pdf")]
+    acc.attachment_records[r["id"]] = AccError(500, "boom")
+    acc.edit(r["id"], responses=[{"id": "resp-2", "createdAt": "t", "updatedAt": "t"}])
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert res["status"] == "warning" and res["error"] is None
+    assert [w for w in res["warnings"] if "attachment names" in w]
+    assert [f["name"] for f in files_of(store, r["id"])] == ["RFI-5369-NYA SSK.pdf", None]
+    # not marked as read: retried next run, and then the real names land
+    acc.attachment_records[r["id"]] = [response_record(UUID_PDF, "RFI-5369-NYA SSK.pdf"),
+                                       response_record("New.pdf", "New.pdf", "resp-2")]
+    acc.calls.clear()
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert res["status"] == "ok", res
+    assert record_calls(acc) == [r["id"]]
+    assert files_of(store, r["id"])[1]["responseId"] == "resp-2"
+
+
+def test_crawl_records_refused_is_not_retried(clock):
+    r = fx.make_rfi(status="closed")
+    store, acc = make_env(clock)
+    with_folder(acc, r, [named_item("A.pdf")])
+    acc.attachment_records[r["id"]] = AccError(403, "forbidden")
+    acc.add(r)
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert res["status"] == "warning"
+    assert files_of(store, r["id"])[0]["file"] == "A.pdf"
+    acc.calls.clear()
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert folder_calls(acc) == [] and record_calls(acc) == []
+
+
+def test_old_signatures_are_due_once(clock):
+    r = fx.make_rfi(status="closed")
+    store, acc = make_env(clock)
+    with_folder(acc, r, [named_item("A.pdf")], count=1)
+    acc.add(r)
+    store.set_crawl_signatures(PID, {r["id"]: f"1|{r['updatedAt']}"})  # before this change
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert folder_calls(acc) == [r["virtualFolderUrn"]]
+    acc.calls.clear()
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert folder_calls(acc) == []
+
+
+def test_backfill_attachments_batches_under_the_lock(clock):
+    store, acc = make_env(clock)
+    rfis = [fx.make_rfi(status="closed") for _ in range(5)]
+    for r in rfis:
+        with_folder(acc, r, [named_item(UUID_PDF)], count=0)
+        acc.attachment_records[r["id"]] = [response_record(UUID_PDF, f"{r['id']}.pdf")]
+        acc.add(r)
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    store.set_crawl_signatures(PID, {r["id"]: "old" for r in rfis})  # rows from before
+    acc.calls.clear()
+    out = sync.backfill_attachments(acc, store, PID, expect_platform=NO_PICK_CHECK, batch=2)
+    assert out["status"] == "ok", out
+    assert out["counts"]["attachment_folders"] == 5 and out["batches"] == 3
+    assert sorted(record_calls(acc)) == sorted(r["id"] for r in rfis)
+    assert all(files_of(store, r["id"])[0]["name"] == f"{r['id']}.pdf" for r in rfis)
+    # nothing due: no ACC reads
+    acc.calls.clear()
+    out = sync.backfill_attachments(acc, store, PID, expect_platform=NO_PICK_CHECK, batch=2)
+    assert out["counts"].get("attachment_folders", 0) == 0 and record_calls(acc) == []
+
+
+def test_backfill_attachments_skips_when_locked(clock):
+    store, acc = make_env(clock)
+    with store.try_sync_lock(PID) as held:
+        assert held is not None
+        out = sync.backfill_attachments(acc, store, PID, expect_platform=NO_PICK_CHECK)
+    assert out["status"] == "skipped"
 
 
 def test_locations_refreshed_on_full(clock):

@@ -10,6 +10,9 @@ Response-text "Name (Company):" prefixes are unreliable and deliberately not use
 """
 from __future__ import annotations
 
+import hashlib
+import json
+
 PATH_SEPARATOR = " › "
 
 _USER_PAIRS = (("createUserId", "createUserName"), ("lastModifiedUserId", "lastModifiedUserName"))
@@ -44,16 +47,27 @@ def item_names(items) -> list[str]:
     return out
 
 
+# Bumped when what a crawl stores changes, so every stored row is read again once
+# ("v2": attachment records with the real file names; folders read regardless of the count).
+CRAWL_SIGNATURE_VERSION = "v2"
+
+
 def crawl_signature(row: dict) -> str | None:
-    """Signature of an RFI's attachment state, or None when there is nothing to crawl.
-    A folder is re-read only when this changes (attachmentsCount or updatedAt)."""
+    """Signature of an RFI's attachment state, or None when it has no attachment folder.
+    Every RFI with a folder is crawled: ACC's `attachmentsCount` leaves out files attached to
+    responses. The folder is re-read when this changes: the count, updatedAt, or the
+    responses (id + created/updated time; adding a response file need not move updatedAt)."""
+    if not row.get("virtualFolderUrn"):
+        return None
     try:
         count = int(row.get("attachmentsCount") or 0)
     except (TypeError, ValueError):
         count = 0
-    if count <= 0 or not row.get("virtualFolderUrn"):
-        return None
-    return f"{count}|{row.get('updatedAt') or ''}"
+    responses = sorted(
+        (str(r.get("id") or ""), str(r.get("createdAt") or ""), str(r.get("updatedAt") or ""))
+        for r in row.get("responses") or [] if isinstance(r, dict))
+    digest = hashlib.sha1(json.dumps(responses).encode("utf-8")).hexdigest()[:12]
+    return f"{CRAWL_SIGNATURE_VERSION}|{count}|{row.get('updatedAt') or ''}|{digest}"
 
 
 def location_paths(nodes) -> dict[str, str]:

@@ -49,6 +49,7 @@ from backend.conditions.model import CompileError
 from backend.discovery import ITEM_KIND, Discovery, rescan
 from backend.history import comments_signature, has_no_comments, json_safe, trim_activity
 from backend.errors import AccAuthExpired, AccError
+from backend.attachments import file_entries
 from backend.lookups import (crawl_signature, item_names,
                              location_paths, people_from_items)
 from backend.rfi_columns import extract_columns, parse_ts
@@ -682,20 +683,39 @@ class _Run:
         self.counts["locations"] = len(paths)
 
     def _folder(self, job):
+        """(rid, sig, kind, folder items | error text, records, records state). The attachment
+        records (real file names) are read after a folder read: state "ok", "refused" (ACC
+        said 400/403/404: not retried until the signature moves) or "failed" (retried)."""
         row, sig = job
         try:
-            return row["id"], sig, "ok", self.acc.folder_contents(row["virtualFolderUrn"])
+            items = self.acc.folder_contents(row["virtualFolderUrn"])
         except AccError as e:
             if e.status == 404:
-                return row["id"], sig, "gone", None
-            return row["id"], sig, "failed", str(e)
+                return row["id"], sig, "gone", None, [], "ok"
+            return row["id"], sig, "failed", str(e), None, None
         except Exception as e:  # noqa: BLE001 - incl. AccAuthExpired: one warning, run goes on
-            return row["id"], sig, "failed", str(e) or type(e).__name__
+            return row["id"], sig, "failed", str(e) or type(e).__name__, None, None
+        try:
+            return row["id"], sig, "ok", items, self.acc.rfi_attachments(row["id"]), "ok"
+        except AccError as e:
+            state = "refused" if e.status in (400, 403, 404) else "failed"
+            logger.warning("sync %s: attachment records of %s not read: %s", self.pid,
+                           row["id"], e)
+            return row["id"], sig, "ok", items, None, state
+        except Exception as e:  # noqa: BLE001 - best effort: the folder names are kept
+            logger.warning("sync %s: attachment records of %s not read: %s", self.pid,
+                           row["id"], str(e) or type(e).__name__)
+            return row["id"], sig, "ok", items, None, "failed"
 
-    def crawl_attachments(self, rows: list[dict]) -> None:
-        """Read the attachment folders of `rows` whose (attachmentsCount, updatedAt) changed
-        since the last successful read, newest first, within the per-run cap and time budget.
-        Each folder's creator/modifier names are merged as source "attachment"."""
+    def crawl_attachments(self, rows: list[dict], *, cap: int | None = None,
+                          budget: float | None = None) -> None:
+        """Read the attachment folders (and attachment records) of `rows` whose crawl
+        signature changed since the last successful read, newest first, within the per-run
+        cap and time budget (defaults by run kind). Each folder's creator/modifier names are
+        merged as source "attachment"; per RFI the folder file names and their records
+        (`backend.attachments.file_entries`: real name, response) are stored. A failed
+        records read keeps the folder names and the real names stored before (one warning)
+        and is retried next run. Returns the ids it tried (read or failed)."""
         sigs: dict[str, str] = {}
         by_id: dict[str, dict] = {}
         for r in rows:
@@ -704,18 +724,21 @@ class _Run:
                 sigs[r["id"]] = sig
                 by_id[r["id"]] = r
         if not sigs:
-            return
+            return []
         stored = self.store.get_crawl_signatures(self.pid, ids=list(sigs))
         due = [(by_id[rid], sig) for rid, sig in sigs.items() if stored.get(rid) != sig]
         if not due:
-            return
+            return []
         due.sort(key=lambda j: (str(j[0].get("updatedAt") or ""), j[0]["id"]), reverse=True)
         full = self.kind == "full"
-        cap = FULL_CRAWL_MAX_FOLDERS if full else INCREMENTAL_CRAWL_MAX_FOLDERS
-        budget = FULL_CRAWL_BUDGET_SECONDS if full else INCREMENTAL_CRAWL_BUDGET_SECONDS
+        if cap is None:
+            cap = FULL_CRAWL_MAX_FOLDERS if full else INCREMENTAL_CRAWL_MAX_FOLDERS
+        if budget is None:
+            budget = FULL_CRAWL_BUDGET_SECONDS if full else INCREMENTAL_CRAWL_BUDGET_SECONDS
         deadline = time.monotonic() + budget
         limit = min(cap, len(due))
-        done = failed = 0
+        done = failed = unnamed = 0
+        tried: list[str] = []
         i = 0
         while i < limit and time.monotonic() < deadline:
             self.guard()
@@ -724,7 +747,12 @@ class _Run:
             people: dict[str, str] = {}
             crawled: dict[str, str] = {}
             names: dict[str, list[str]] = {}
-            for rid, sig, kind, data in self.executor.map(self._folder, chunk):
+            files: dict[str, list[dict]] = {}
+            results = list(self.executor.map(self._folder, chunk))
+            missing = [rid for rid, _, kind, _, recs, _ in results if kind == "ok" and recs is None]
+            known = self.store.get_rfi_derived(self.pid, missing) if missing else {}
+            for rid, sig, kind, data, records, rec_state in results:
+                tried.append(rid)
                 if kind == "failed":
                     logger.warning("sync %s: attachment folder of %s failed: %s", self.pid, rid,
                                    data)
@@ -733,18 +761,28 @@ class _Run:
                 if kind == "ok":
                     people.update(people_from_items(data))
                 names[rid] = item_names(data) if kind == "ok" else []
-                crawled[rid] = sig
+                files[rid] = file_entries(names[rid], records,
+                                          known=(known.get(rid) or {}).get("attachmentFiles"))
+                if rec_state != "ok":
+                    unnamed += 1
+                if rec_state != "failed":
+                    crawled[rid] = sig
                 done += 1
             if people:
                 self.add("people_changed",
                          self.store.merge_people(self.pid, people, "attachment"))
-            self.store.set_attachment_names(self.pid, names)
+            self.store.set_attachment_names(self.pid, names, files=files)
             self.store.set_crawl_signatures(self.pid, crawled)
         self.add("attachment_folders", done)
         self.add("attachments_pending", len(due) - done - failed)
         if failed:
             self.add("attachment_failed", failed)
             self.warn(f"attachment folders: {failed} could not be read (retried next run)")
+        if unnamed:
+            self.add("attachment_records_failed", unnamed)
+            self.warn(f"attachment names: the file records of {unnamed} RFIs could not be read "
+                      "(folder names kept)")
+        return tried
 
 
     # ------------------------------------------------------------ activity log
@@ -1038,6 +1076,71 @@ def run_sync(acc: AccLike, store: Store, project_id: str, mode: str, *,
                            allow_full_fallback, lookups, expect_platform=expect_platform)
 
 
+# ====================================================================== attachment backfill
+
+BACKFILL_BATCH = FULL_CRAWL_MAX_FOLDERS
+BACKFILL_BATCH_BUDGET_SECONDS = 600.0
+BACKFILL_MAX_BATCHES = 1000
+
+
+def backfill_attachments(acc: AccLike, store: Store, project_id: str, *, expect_platform,
+                         batch: int = BACKFILL_BATCH, now: Callable[[], datetime] | None = None
+                         ) -> dict:
+    """One-off: read the attachment folders + records of every stored RFI whose crawl
+    signature is not current (e.g. after `CRAWL_SIGNATURE_VERSION` changed), `batch` at a
+    time. Each batch takes the project's sync lock (another holder -> stop; `skipped` when
+    no batch ran), re-checks the platform pick like `run_sync`, is fenced like a sync, and
+    releases the lock so scheduled syncs and on-open refreshes run between batches. Each RFI
+    is tried at most once per call (failures are retried by later syncs). Writes no
+    sync_state. Returns {"status", "batches", "counts", "warnings", "error"}."""
+    clock = now or _utcnow
+    counts: dict[str, int] = {}
+    warnings: list[str] = []
+    tried: set[str] = set()
+    batches = 0
+
+    def result(status: str, error: str | None = None) -> dict:
+        return {"status": status, "batches": batches, "counts": counts, "warnings": warnings,
+                "error": error}
+
+    while batches < BACKFILL_MAX_BATCHES:
+        with store.try_sync_lock(project_id) as held:
+            if held is None:
+                logger.info("backfill %s: another sync holds the lock", project_id)
+                return result("skipped" if not batches else "warning", "locked")
+            if expect_platform is not NO_PICK_CHECK and not _pick_still_valid(
+                    store, project_id, expect_platform):
+                return result("skipped", PLATFORM_PICK_CHANGED)
+            executor = ThreadPoolExecutor(DETAIL_WORKERS, thread_name_prefix="acc-backfill")
+            run = _Run(acc, store, project_id, "full", held, 3, executor, clock)
+            error = None
+            try:
+                run.gen = acc.credentials_version()
+                rows = [r for r in store.list_rfis(project_id) if r.get("id") not in tried]
+                tried.update(run.crawl_attachments(rows, cap=batch,
+                                                   budget=BACKFILL_BATCH_BUDGET_SECONDS))
+            except Fenced as e:
+                error = "fenced"
+                logger.error("backfill %s fenced: %s", project_id, e)
+            except AccAuthExpired:
+                error = "acc_disconnected"
+            finally:
+                executor.shutdown(wait=True, cancel_futures=True)
+        batches += 1
+        for k, v in run.counts.items():
+            if k.startswith("attachment") or k == "people_changed":
+                counts[k] = counts.get(k, 0) + int(v or 0)
+        counts["attachments_pending"] = int(run.counts.get("attachments_pending", 0))
+        warnings.extend(run.warnings)
+        if error:
+            return result("error", error)
+        logger.info("backfill %s: batch %d read %d folders, %d pending", project_id, batches,
+                    run.counts.get("attachment_folders", 0), counts["attachments_pending"])
+        if not run.counts.get("attachment_folders") or not counts["attachments_pending"]:
+            break
+    return result("warning" if warnings else "ok")
+
+
 # ====================================================================== CLI
 
 def _build(project_id: str):
@@ -1065,10 +1168,25 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m backend.sync",
                                      description="Sync ACC RFIs into Postgres.")
     parser.add_argument("--project", required=True, help="the project id")
-    parser.add_argument("--mode", choices=SYNC_KINDS, required=True)
+    parser.add_argument("--mode", choices=SYNC_KINDS)
+    parser.add_argument("--backfill-attachments", action="store_true",
+                        help="one-off: read every RFI's attachment folder and records whose "
+                             "crawl is not current, in batches under the sync lock")
     parser.add_argument("--every", type=float, default=None, metavar="SECONDS",
                         help="repeat forever with this pause; errors are logged, never fatal")
     args = parser.parse_args(argv)
+    if args.backfill_attachments:
+        if args.mode or args.every is not None:
+            parser.error("--backfill-attachments takes no --mode / --every")
+        acc, store, pool, platform = _build(args.project)
+        try:
+            result = backfill_attachments(acc, store, args.project, expect_platform=platform)
+        finally:
+            pool.close()
+        print(json.dumps(result, default=str), flush=True)
+        return 0 if result["status"] in ("ok", "warning") else 1
+    if not args.mode:
+        parser.error("--mode is required")
     if args.every is not None and args.every <= 0:
         parser.error("--every must be > 0")
 

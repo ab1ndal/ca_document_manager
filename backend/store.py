@@ -1038,6 +1038,10 @@ class AccLike(Protocol):
         """Items of an RFI attachment folder (read-only; AccError(404) when it is gone)."""
         ...
 
+    def rfi_attachments(self, rfi_id: str) -> list[dict]:
+        """ACC's attachment records of one RFI (real file names; all pages; read-only)."""
+        ...
+
     def location_nodes(self) -> list[dict]:
         """Every node of the project's default locations tree (id, parentId, type, name)."""
         ...

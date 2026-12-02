@@ -1592,6 +1592,8 @@ class FakeAcc:
         self._shift_pages: set[int] = set()
         # read-only lookup sources: folder urn -> items (or an exception to raise)
         self.folders: dict[str, Any] = {}
+        # rfi id -> attachment records (or an exception to raise); missing = none
+        self.attachment_records: dict[str, Any] = {}
         self.locations: list[dict] = []
         self.location_error: Exception | None = None
         # rfi id -> activity entries (or an exception to raise); missing = no activity
@@ -1663,6 +1665,14 @@ class FakeAcc:
         self._enter("rfi_comments", rfi_id)
         with self._lock:
             items = self.comments.get(rfi_id, [])
+        if isinstance(items, BaseException):
+            raise items
+        return copy.deepcopy(items)
+
+    def rfi_attachments(self, rfi_id: str) -> list[dict]:
+        self._enter("rfi_attachments", rfi_id)
+        with self._lock:
+            items = self.attachment_records.get(rfi_id, [])
         if isinstance(items, BaseException):
             raise items
         return copy.deepcopy(items)
