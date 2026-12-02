@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 import re
 
+from backend.attachments import shown_names
 from backend.fields import _option_text, attr_values, date_value_text
 from backend.rfi_columns import parse_ts
 
@@ -35,6 +36,21 @@ _VERBS = {
     "delete": "Deleted the RFI",
     "deleted": "Deleted the RFI",
 }
+
+# What an activity entry is about (`model`; entries stored before it was kept: inferred) ->
+# wording per verb. The RFI itself uses _VERBS.
+_MODEL_WORDS = {
+    "response": ("Added a response", "Edited a response", "Deleted a response"),
+    "officialresponse": ("Added an official response", "Edited the official response",
+                         "Deleted the official response"),
+    "comment": ("Commented", "Edited a comment", "Deleted a comment"),
+    "attachment": ("Added an attachment", "Updated an attachment", "Removed an attachment"),
+}
+_VERB_INDEX = {"create": 0, "created": 0, "add": 0, "added": 0, "update": 1, "updated": 1,
+               "edit": 1, "edited": 1, "delete": 2, "deleted": 2, "remove": 2, "removed": 2}
+# differences listing files (`[{displayName, fileName, ...}]`): shown by their real names
+_ATTACHMENT_PROPERTIES = {"responseAttachments": "Attachments", "attachments": "Attachments",
+                          "officialResponseAttachments": "Attachments"}
 
 # propertyName -> (label, kind). kind: text | list | enum | status | date | datetime | people |
 # location | type. Properties not listed here (sync versions, permissions, ...) are hidden.
@@ -93,7 +109,7 @@ def has_no_comments(row: dict) -> bool:
 # the condition-builder leaves (status, people/roles, type, custom attributes, locations, due
 # date, priority, impacts, discipline/category). Long text (question, responses, official
 # response, description, suggested answer...) is dropped: the stored RFI has the current text.
-ACTIVITY_ENTRY_KEYS = ("id", "published", "actor", "verb", "differences")
+ACTIVITY_ENTRY_KEYS = ("id", "published", "actor", "verb", "model", "differences")
 ACTIVITY_SNAPSHOT_KEYS = (
     "id", "status", "previousStatus", "assignedTo", "managerId", "constructionManagerId",
     "reviewers", "coReviewers", "architects", "watchers", "distributionList", "createdBy",
@@ -225,9 +241,26 @@ def _custom_change(diff: dict, ctx: dict) -> dict | None:
             "from": fmt(diff.get("oldValue")), "to": fmt(diff.get("newValue"))}
 
 
+def _file_names(value) -> str | None:
+    """Files of an attachment difference by their real names (`displayName`; an id-only or
+    missing one -> "Attachment N"), never ACC's internal file name or urn."""
+    files = [v for v in _items(value) if isinstance(v, dict)]
+    if not files:
+        return None
+    entries = [{"name": _text(f.get("displayName")) or _text(f.get("name")) or None,
+                "file": _text(f.get("fileName"))} for f in files]
+    return _clip(", ".join(shown_names(entries)))
+
+
 def _change(diff, ctx: dict) -> dict | None:
     if not isinstance(diff, dict):
         return None
+    files_label = _ATTACHMENT_PROPERTIES.get(str(diff.get("propertyName") or ""))
+    if files_label:
+        old, new = _file_names(diff.get("oldValue")), _file_names(diff.get("newValue"))
+        if (old is None and new is None) or old == new:
+            return None
+        return {"field": files_label, "kind": "text", "from": old, "to": new}
     if diff.get("customAttributeId"):
         change = _custom_change(diff, ctx)
     else:
@@ -259,6 +292,37 @@ def _action(verb) -> str:
     return words[0].upper() + words[1:]
 
 
+def _model(entry: dict) -> str:
+    """What the entry is about: "response", "officialresponse", "comment", "attachment" or
+    "rfi". Without `model` (entries stored before it was kept) a response is recognised by its
+    response differences."""
+    model = re.sub(r"[^a-z]", "", _text(entry.get("model")).lower())
+    if not model:
+        props = {str(d.get("propertyName") or "") for d in entry.get("differences") or []
+                 if isinstance(d, dict)}
+        return "response" if any(p.startswith("response") for p in props) else "rfi"
+    if model in ("rfiresponse", "response"):
+        return "response"
+    if "officialresponse" in model:
+        return "officialresponse"
+    if "comment" in model:
+        return "comment"
+    if "attachment" in model:
+        return "attachment"
+    if "response" in model:
+        return "response"
+    return "rfi"
+
+
+def _entry_action(entry: dict) -> str:
+    words = _MODEL_WORDS.get(_model(entry))
+    if words is not None:
+        i = _VERB_INDEX.get(_text(entry.get("verb")).lower())
+        if i is not None:
+            return words[i]
+    return _action(entry.get("verb"))
+
+
 def _actor(entry: dict, people: dict) -> str | None:
     actor = entry.get("actor")
     if not isinstance(actor, dict):
@@ -287,7 +351,7 @@ def activity_timeline(entries, ctx: dict) -> list[dict] | None:
         if at is None:
             continue
         changes = [c for c in (_change(d, ctx) for d in e.get("differences") or []) if c]
-        action = _action(e.get("verb"))
+        action = _entry_action(e)
         if action == "Updated" and not changes:
             continue  # only hidden fields changed (sync versions, permissions...): noise
         out.append({"at": at, "who": _actor(e, people), "action": action, "changes": changes})

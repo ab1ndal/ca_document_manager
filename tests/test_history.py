@@ -84,7 +84,7 @@ def test_json_safe_replaces_lone_surrogates():
 
 
 def test_trim_activity_keeps_entry_and_condition_leaves_only():
-    assert ACTIVITY_ENTRY_KEYS == ("id", "published", "actor", "verb", "differences")
+    assert ACTIVITY_ENTRY_KEYS == ("id", "published", "actor", "verb", "model", "differences")
     for leaf in ("status", "assignedTo", "rfiTypeId", "customAttributes", "locations", "dueDate",
                  "priority", "costImpact", "scheduleImpact", "discipline", "category",
                  "managerId", "reviewers"):
@@ -98,7 +98,7 @@ def test_trim_activity_keeps_entry_and_condition_leaves_only():
                         "customAttributes": [{"id": "a", "values": ["o"]}]},
               extra="dropped")
     (got,) = trim_activity([e, "junk"])
-    assert set(got) == {"id", "published", "actor", "verb", "differences", "rfi"}
+    assert set(got) == {"id", "published", "actor", "verb", "differences", "rfi"}  # no model sent
     assert got["rfi"] == {"status": "open", "assignedTo": [{"id": "U1"}],
                           "customAttributes": [{"id": "a", "values": ["o"]}]}
     assert got["differences"] == e["differences"]
@@ -195,6 +195,51 @@ def test_activity_timeline_verbs():
         "create", "statusChange", "comment", "attachmentAdded")], CTX)
     assert {g["action"] for g in got} == {"Created the RFI", "Status change", "Comment",
                                           "Attachment added"}
+
+
+RESPONSE_FILE = {"displayName": "RFI-5369-NYA SSK.pdf", "attachmentType": "rfiResponse",
+                 "fileName": "5c84c8fa-0392-4b0b-a175-59178229cd8c.pdf",
+                 "urn": "urn:adsk.wipprod:dm.lineage:XYZ", "domainEntityId": "resp-1"}
+
+
+def test_activity_timeline_response_comment_and_attachment_models():
+    """Real-shaped entries: a response created with a file (05369), a response edit, a
+    comment, an attachment record; the RFI's own create keeps its wording."""
+    unnamed = {**RESPONSE_FILE, "displayName": "",
+               "fileName": "7e00c8fa-0392-4b0b-a175-59178229cd8c.dwg"}
+    acts = [
+        entry("2026-01-01T00:00:00Z", verb="create", model="rfi"),
+        entry("2026-01-02T00:00:00Z", verb="create", model="response", diffs=[
+            {"propertyName": "responseAttachments", "oldValue": None,
+             "newValue": [RESPONSE_FILE, unnamed]}]),
+        entry("2026-01-03T00:00:00Z", verb="update", model="response"),
+        entry("2026-01-04T00:00:00Z", verb="create", model="comment"),
+        entry("2026-01-05T00:00:00Z", verb="create", model="attachment"),
+        entry("2026-01-06T00:00:00Z", verb="delete", model="attachment"),
+        entry("2026-01-07T00:00:00Z", verb="delete", model="response"),
+        entry("2026-01-08T00:00:00Z", verb="create", model="officialResponse"),
+    ]
+    got = {g["at"][:10]: g for g in activity_timeline(acts, CTX)}
+    assert {k: g["action"] for k, g in got.items()} == {
+        "2026-01-01": "Created the RFI", "2026-01-02": "Added a response",
+        "2026-01-03": "Edited a response", "2026-01-04": "Commented",
+        "2026-01-05": "Added an attachment", "2026-01-06": "Removed an attachment",
+        "2026-01-07": "Deleted a response", "2026-01-08": "Added an official response"}
+    assert got["2026-01-02"]["changes"] == [
+        {"field": "Attachments", "kind": "text", "from": None,
+         "to": "RFI-5369-NYA SSK.pdf, Attachment 2.dwg"}]
+    text = str(activity_timeline(acts, CTX))
+    assert "5c84c8fa" not in text and "7e00c8fa" not in text and "XYZ" not in text
+
+
+def test_activity_timeline_infers_response_without_model():
+    """Entries stored before `model` was kept: a create carrying response attachments is a
+    response, not the RFI."""
+    acts = [entry("2026-01-02T00:00:00Z", verb="create", diffs=[
+        {"propertyName": "responseAttachments", "oldValue": None, "newValue": [RESPONSE_FILE]}])]
+    (got,) = activity_timeline(acts, CTX)
+    assert got["action"] == "Added a response"
+    assert got["changes"][0]["to"] == "RFI-5369-NYA SSK.pdf"
 
 
 # ====================================================================== sync crawl
