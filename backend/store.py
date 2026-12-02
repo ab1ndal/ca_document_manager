@@ -18,6 +18,9 @@ from typing import Any, Callable, ContextManager, Iterable, Protocol, runtime_ch
 from backend.rfi_columns import extract_columns
 
 OPEN_STATUSES = ("open", "openRev1", "openRev2")
+# Activity / attachment-crawl signature of an RFI whose history must be re-read (it changed
+# without a new updatedAt): never equal to a real signature, so the crawls pick it up.
+STALE_SIGNATURE = "stale"
 SYNC_KINDS = ("incremental", "full")
 DECISIONS = ("accepted", "rejected", None)
 OAUTH_STATE_TTL_SECONDS = 600
@@ -1351,6 +1354,11 @@ class Store(Protocol):
     def candidate_ids(self, project_id: str, user_id: str) -> set[str]: ...
     def open_candidates(self, project_id: str, user_id: str) -> list[StoredRfi]: ...
     def get_rfi(self, project_id: str, rfi_id: str) -> StoredRfi | None: ...
+    def get_rfis(self, project_id: str, ids: Iterable[str]) -> dict[str, StoredRfi]:
+        """rfi_id -> stored row (deleted rows included) for the `ids` that exist, in one
+        read (the sync's open refresh compares a search page with it)."""
+        ...
+
     def all_ids(self, project_id: str) -> set[str]: ...
     def mark_deleted(self, project_id: str, ids: set[str]) -> int: ...
 
@@ -1428,6 +1436,16 @@ class Store(Protocol):
                                ) -> dict[str, tuple[str | None, str | None]]:
         """rfi_id -> (activity signature when entries are stored, comments signature when
         comments are stored), for `ids` with either."""
+        ...
+
+    def mark_history_stale(self, project_id: str, ids: Iterable[str]) -> None:
+        """Set the activity signature of `ids` (and the attachment-crawl signature of those
+        already crawled) to STALE_SIGNATURE: the next crawls re-read them, and keep retrying
+        until a read succeeds. Stored entries, comments and received dates are kept."""
+        ...
+
+    def stale_history_ids(self, project_id: str) -> set[str]:
+        """Live RFIs whose activity or attachment-crawl signature is STALE_SIGNATURE."""
         ...
 
     def get_rfi_history(self, project_id: str, rfi_id: str) -> dict:

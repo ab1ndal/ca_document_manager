@@ -14,7 +14,9 @@ import math
 import re
 
 from backend.attachments import shown_names
-from backend.fields import _option_text, attr_values, date_value_text
+from backend.acc.fields import STATUS_OPTIONS
+from backend.fields import (UNLABELLED_OPTION, _option_text, attr_values, date_value_text,
+                            is_uuid)
 from backend.rfi_columns import parse_ts
 
 MAX_VALUE_CHARS = 200
@@ -25,6 +27,7 @@ UNKNOWN_USER = "Unknown user"
 UNKNOWN_LOCATION = "Unknown location"
 UNKNOWN_TYPE = "Unknown type"
 _NEUTRAL = {"role": "Role", "company": "Company", "group": "Group"}
+_STATUS_WORDS = dict(STATUS_OPTIONS)  # ACC status code -> the words the app shows
 
 # ACC activity verbs we word ourselves; other plain-word verbs are humanized
 # ("statusChange" -> "Status change"); anything else reads "Updated".
@@ -197,8 +200,12 @@ def _items(value) -> list:
 
 
 def _format(value, kind: str, ctx: dict) -> str | None:
-    if kind in ("status", "date", "datetime"):
-        return (_text(value) or None) if kind == "status" else _when(value)
+    if kind == "status":
+        return _plain(value) or None
+    if kind in ("date", "datetime"):
+        if isinstance(value, dict):  # {"name": <ISO text>}
+            value = value.get("name")
+        return _when(value)
     if kind == "people":
         names = [_person_name(v, ctx.get("people") or {}) for v in _items(value)]
         return ", ".join(n for n in names if n) or None
@@ -207,20 +214,39 @@ def _format(value, kind: str, ctx: dict) -> str | None:
         names = []
         for v in _items(value):
             if isinstance(v, dict):
-                names.append(_text(v.get("name")) or locs.get(v.get("id")) or UNKNOWN_LOCATION)
+                name = _text(v.get("name"))
+                names.append((name if name and not is_uuid(name) else "")
+                             or locs.get(v.get("id")) or UNKNOWN_LOCATION)
             elif str(v).strip():
                 names.append(locs.get(str(v).strip()) or UNKNOWN_LOCATION)
         return ", ".join(names) or None
     if kind == "type":
+        types = ctx.get("types") or {}
+        if isinstance(value, dict):
+            known = str(types.get(str(value.get("id") or "")) or "").strip()
+            name = _text(value.get("name"))
+            return known or (name if name and not is_uuid(name) else UNKNOWN_TYPE)
         if not _text(value):
             return None
-        return str((ctx.get("types") or {}).get(value) or "").strip() or UNKNOWN_TYPE
-    # text / list: plain values only (objects would be ids or structure)
-    parts = [str(v) if not isinstance(v, str) else v
-             for v in (value if isinstance(value, list) else [value])
-             if isinstance(v, (str, int, float)) and not isinstance(v, bool)]
-    text = _clip(", ".join(p.strip() for p in parts if str(p).strip()))
+        return str(types.get(value) or "").strip() or UNKNOWN_TYPE
+    # text / list / enum / status: plain values; an object reads as its name, an id never shows
+    parts = [_plain(v) for v in (value if isinstance(value, list) else [value])]
+    text = _clip(", ".join(p for p in parts if p))
     return text or None
+
+
+def _plain(value) -> str:
+    """One text/list value for display: text as is, an object by its name, an id (or an object
+    without a usable name) as the neutral option text."""
+    if isinstance(value, dict):
+        name = value.get("name")
+        if isinstance(name, str) and name.strip():
+            return _plain(name)
+        return UNLABELLED_OPTION if value.get("id") else ""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return ""
+    text = str(value).strip()
+    return UNLABELLED_OPTION if is_uuid(text) else text
 
 
 def _custom_change(diff: dict, ctx: dict) -> dict | None:
@@ -233,9 +259,11 @@ def _custom_change(diff: dict, ctx: dict) -> dict | None:
 
     def fmt(value):
         values = attr_values({"values": value})
-        if is_date:
-            values = [date_value_text(v) for v in values]
-        return _clip(", ".join(_option_text(v, options) for v in values)) or None
+        if is_date:  # a date may come wrapped as {"name": <epoch ms or ISO text>}
+            values = [date_value_text(v.get("name") if isinstance(v, dict) and "id" not in v
+                                      else v) for v in values]
+        texts = (_option_text(v, options) for v in values)
+        return _clip(", ".join(t for t in texts if t)) or None
 
     return {"field": str(label), "kind": "date" if is_date else "text",
             "from": fmt(diff.get("oldValue")), "to": fmt(diff.get("newValue"))}
@@ -274,9 +302,22 @@ def _change(diff, ctx: dict) -> dict | None:
                   "to": _format(diff.get("newValue"), kind, ctx)}
     if change is None or (change["from"] is None and change["to"] is None):
         return None
+    if change["kind"] == "status":
+        _status_words(change)
     if change["from"] == change["to"]:
         return None
     return change
+
+
+def _status_words(change: dict) -> None:
+    """Known ACC status codes -> the app's words ("openRev1" -> "Open (Rev. 1)"), shown as
+    text; a code we do not know keeps kind "status" (the UI words it)."""
+    values = [v for v in (change["from"], change["to"]) if v is not None]
+    if values and all(v in _STATUS_WORDS for v in values):
+        change["kind"] = "text"
+        for side in ("from", "to"):
+            if change[side] is not None:
+                change[side] = _STATUS_WORDS[change[side]]
 
 
 def _action(verb) -> str:
@@ -337,7 +378,8 @@ def _actor(entry: dict, people: dict) -> str | None:
 def activity_timeline(entries, ctx: dict) -> list[dict] | None:
     """Stored activity entries -> `[{at, who, action, changes: [{field, kind, from, to}]}]`,
     newest first. `who` None = unknown person. `kind` tells the UI how to show a value:
-    "status" (an ACC status) or "enum" (priority / impact), both worded by the UI; "date"
+    "status" (an ACC status code we have no words for) or "enum" (priority / impact), both
+    worded by the UI; "date"
     (a calendar day), "datetime", "text".
     None when the log was never read."""
     if entries is None:

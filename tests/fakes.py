@@ -26,6 +26,7 @@ from backend.store import (
     DECISIONS,
     OAUTH_STATE_TTL_SECONDS,
     OPEN_STATUSES,
+    STALE_SIGNATURE,
     RUNNING_HEARTBEAT_SECONDS,
     STALE_FULL_SECONDS,
     STALE_INCREMENTAL_SECONDS,
@@ -1077,6 +1078,11 @@ class InMemoryStore:
             r = self._rfis.get((project_id, rfi_id))
             return r.frozen() if r else None
 
+    def get_rfis(self, project_id, ids) -> dict[str, StoredRfi]:
+        with self._lock:
+            return {str(i): r.frozen() for i in set(ids)
+                    if (r := self._rfis.get((project_id, str(i)))) is not None}
+
     def all_ids(self, project_id) -> set[str]:
         with self._lock:
             return {rid for rid, _ in self._live(project_id)}
@@ -1301,6 +1307,23 @@ class InMemoryStore:
                 if act is not None or com is not None:
                     out[i] = (act, com)
             return out
+
+    def mark_history_stale(self, project_id, ids) -> None:
+        with self._lock:
+            d = self._derived.setdefault(project_id, {})
+            crawl = self._crawl.get(project_id, {})
+            for rid in {str(i) for i in ids}:
+                self._derived_row(d, rid)["sig"] = STALE_SIGNATURE
+                if rid in crawl:
+                    crawl[rid] = STALE_SIGNATURE
+
+    def stale_history_ids(self, project_id) -> set[str]:
+        with self._lock:
+            live = {rid for rid, _ in self._live(project_id)}
+            d = self._derived.get(project_id, {})
+            crawl = self._crawl.get(project_id, {})
+            return ({rid for rid, e in d.items() if e.get("sig") == STALE_SIGNATURE}
+                    | {rid for rid, s in crawl.items() if s == STALE_SIGNATURE}) & live
 
     def get_rfi_history(self, project_id, rfi_id) -> dict:
         with self._lock:

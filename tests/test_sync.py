@@ -577,7 +577,8 @@ def test_production_callers_always_pass_expect_platform():
 
 # ---------------------------------------------------------------- Task 8b: speed + changed
 
-def test_overlap_does_not_refetch_unchanged_detail(clock):
+def test_overlap_does_not_refetch_unchanged_detail(clock, monkeypatch):
+    monkeypatch.setattr(sync, "OPEN_DETAIL_SLICE", 0)  # no rotating open-detail re-reads
     # updated inside the 15-min overlap, so every incremental window keeps returning it
     recent = fx.make_rfi(updatedAt=fx.iso(clock() - timedelta(minutes=1)))
     store, acc = make_env(clock, [recent])
@@ -923,9 +924,11 @@ def status_in(*values):
 
 
 def reconcile_searches(acc):
-    """Incremental searches that are neither the window nor the attributes pass."""
+    """Incremental searches that are neither the window, the attributes pass nor the open
+    refresh (every open RFI)."""
     return [b for b in searches(acc) if "updatedAt" not in (b.get("filter") or {})
-            and "fields" not in b]
+            and "fields" not in b
+            and b.get("filter") != {"status": OPEN, "includeHidden": True}]
 
 
 def test_legacy_mode_search_bodies_unchanged(clock):
@@ -1207,6 +1210,7 @@ def test_sync_reads_every_stored_rfi_once(clock, monkeypatch):
 
 
 def test_scoped_pre_state_is_one_bulk_read(clock, monkeypatch):
+    monkeypatch.setattr(sync, "OPEN_DETAIL_SLICE", 0)  # no rotating open-detail re-reads
     rows = [other() for _ in range(5)] + [fx.make_rfi(status="closed")]
     store, acc = make_env(clock, rows)
     set_scope(store, {"any": [status_in("closed")]}, mode="conditions")  # hint {}: lists all

@@ -25,6 +25,7 @@ from backend.store import (
     DECISIONS,
     OAUTH_STATE_TTL_SECONDS,
     OPEN_STATUSES,
+    STALE_SIGNATURE,
     RUNNING_HEARTBEAT_SECONDS,
     STALE_FULL_SECONDS,
     STALE_INCREMENTAL_SECONDS,
@@ -1354,6 +1355,39 @@ class PostgresStore:
                 (project_id, ids)).fetchall()
         return {r[0]: (r[1], r[2]) for r in rows}
 
+    def mark_history_stale(self, project_id, ids) -> None:
+        ids = sorted({str(i) for i in ids})
+        if not ids:
+            return
+        now = self.now()
+        with self._tx() as conn:
+            for i in range(0, len(ids), BATCH_SIZE):
+                batch = ids[i:i + BATCH_SIZE]
+                conn.execute(
+                    "INSERT INTO rfi_derived (project_id, rfi_id, activity_signature,"
+                    "  row_updated_at)"
+                    " SELECT %s, r, %s, %s FROM unnest(%s::text[]) AS x(r)"
+                    " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
+                    "   activity_signature = excluded.activity_signature,"
+                    "   row_updated_at = excluded.row_updated_at",
+                    (project_id, STALE_SIGNATURE, now, batch))
+                conn.execute(
+                    "UPDATE attachment_crawl SET signature = %s"
+                    " WHERE project_id = %s AND rfi_id = ANY(%s)",
+                    (STALE_SIGNATURE, project_id, batch))
+
+    def stale_history_ids(self, project_id) -> set[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT d.rfi_id FROM rfi_derived d JOIN rfis r"
+                "  ON r.project_id = d.project_id AND r.id = d.rfi_id AND r.deleted_at IS NULL"
+                " WHERE d.project_id = %s AND d.activity_signature = %s"
+                " UNION SELECT a.rfi_id FROM attachment_crawl a JOIN rfis r"
+                "  ON r.project_id = a.project_id AND r.id = a.rfi_id AND r.deleted_at IS NULL"
+                " WHERE a.project_id = %s AND a.signature = %s",
+                (project_id, STALE_SIGNATURE, project_id, STALE_SIGNATURE)).fetchall()
+        return {r[0] for r in rows}
+
     def get_rfi_history(self, project_id, rfi_id) -> dict:
         with self._tx() as conn:
             row = conn.execute(
@@ -1905,6 +1939,16 @@ class PostgresStore:
                 f"SELECT {_RFI_COLS} FROM rfis WHERE project_id = %s AND id = %s",
                 (project_id, rfi_id)).fetchone()
         return _rfi(row) if row else None
+
+    def get_rfis(self, project_id, ids) -> dict[str, StoredRfi]:
+        ids = sorted({str(i) for i in ids})
+        if not ids:
+            return {}
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT id, {_RFI_COLS} FROM rfis WHERE project_id = %s AND id = ANY(%s)",
+                (project_id, ids)).fetchall()
+        return {r[0]: _rfi(r[1:]) for r in rows}
 
     def all_ids(self, project_id) -> set[str]:
         with self._tx() as conn:
