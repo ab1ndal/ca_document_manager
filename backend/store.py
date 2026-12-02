@@ -208,6 +208,77 @@ def legacy_in_scope(data: dict, user_id: str | None) -> bool:
     return is_candidate(extract_columns(data), False, user_id)
 
 
+# ---------------------------------------------------------------- find an RFI by its number
+
+FIND_LIMIT = 10
+FIND_CANDIDATES = 50  # rows a store reads for `rank_number_matches` (exact/suffix ones first)
+RFI_NUMBER_MAX = 40
+_RFI_NUMBER = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._/-]*")
+_LEADING_ZEROS = re.compile(r"^0+([0-9])")  # SQL mirror in PostgresStore.find_rfis_by_number
+NUMBER_MATCH_KINDS = ("exact", "suffix", "prefix")
+
+
+def check_rfi_number(text) -> str:
+    """A typed RFI number -> the text to look up (trimmed, one leading '#' dropped). Empty,
+    longer than RFI_NUMBER_MAX or with characters other than letters, digits, space and
+    `._/-` (after a letter or digit) -> ValueError."""
+    value = str(text or "").strip()
+    if value.startswith("#"):
+        value = value[1:].strip()
+    if not value or len(value) > RFI_NUMBER_MAX or not _RFI_NUMBER.fullmatch(value):
+        raise ValueError("bad_number")
+    return value
+
+
+def number_text(value) -> str:
+    return str(value or "").strip(" ").lower()  # SQL: lower(btrim(...))
+
+
+def number_key(value) -> str:
+    """An RFI number without case and without leading zeros before a digit
+    ("02027.1" -> "2027.1", "000" -> "0")."""
+    return _LEADING_ZEROS.sub(r"\1", number_text(value))
+
+
+def number_match(identifier, text) -> str | None:
+    """How a stored `customIdentifier` matches a typed number: "exact" (same text, or the same
+    number with other leading zeros: "2027" -> "02027"), "suffix" (the number with a suffix:
+    "2027" -> "02027.1"), "prefix" (starts with it: "0202" -> "02021") or None. A zero-led text
+    shorter than the stored number ("0202" vs "00202") is the start of a number, not RFI 202."""
+    lit, q = number_text(identifier), number_text(text)
+    if not lit or not q:
+        return None
+    if lit == q:
+        return "exact"
+    key, qkey = number_key(lit), number_key(q)
+    padded_start = q.startswith("0") and len(q) < len(lit.split(".", 1)[0])
+    if not padded_start and key == qkey:
+        return "exact"
+    if not padded_start and "." in key and key.split(".", 1)[0] == qkey:
+        return "suffix"
+    if key.startswith(qkey) or lit.startswith(q):
+        return "prefix"
+    return None
+
+
+def rank_number_matches(rows: Iterable[tuple[str, "StoredRfi"]], text: str,
+                        limit: int = FIND_LIMIT) -> list[tuple[str, "StoredRfi"]]:
+    """(customIdentifier, row) candidates -> [(kind, row)], at most `limit`: the exact and
+    suffix matches when there are any (exact first), else the prefix matches; within a kind
+    the shortest number first, then byte order of the number, then RFI id."""
+    found = []
+    for ident, row in rows:
+        kind = number_match(ident, text)
+        if kind is not None:
+            key = number_key(ident)
+            found.append((NUMBER_MATCH_KINDS.index(kind), len(key), key,
+                          str(row.data.get("id") or ""), kind, row))
+    if any(f[0] < 2 for f in found):
+        found = [f for f in found if f[0] < 2]
+    found.sort(key=lambda f: f[:4])
+    return [(f[4], f[5]) for f in found[:max(0, limit)]]
+
+
 @dataclass(frozen=True)
 class Credentials:
     """Stored ACC OAuth tokens.
@@ -1354,6 +1425,12 @@ class Store(Protocol):
     def candidate_ids(self, project_id: str, user_id: str) -> set[str]: ...
     def open_candidates(self, project_id: str, user_id: str) -> list[StoredRfi]: ...
     def get_rfi(self, project_id: str, rfi_id: str) -> StoredRfi | None: ...
+    def find_rfis_by_number(self, project_id: str, text: str,
+                            limit: int = FIND_LIMIT) -> list[tuple[str, StoredRfi]]:
+        """Live (non-deleted) rows of the project whose `customIdentifier` matches the typed
+        number, as `rank_number_matches` orders and limits them: [(kind, row)]."""
+        ...
+
     def get_rfis(self, project_id: str, ids: Iterable[str]) -> dict[str, StoredRfi]:
         """rfi_id -> stored row (deleted rows included) for the `ids` that exist, in one
         read (the sync's open refresh compares a search page with it)."""

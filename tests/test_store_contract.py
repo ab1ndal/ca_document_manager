@@ -755,6 +755,51 @@ def test_get_rfis_bulk(store, rfi_factory):
     assert store.get_rfis(P, []) == {} and store.get_rfis("other-project", [a["id"]]) == {}
 
 
+def _found(store, number, project=P, **kw):
+    return [(kind, row.data["customIdentifier"]) for kind, row in
+            store.find_rfis_by_number(project, number, **kw)]
+
+
+def test_find_rfis_by_number(store):
+    idents = ["02027", "02027.1", "02020", "02021", "02029", "2027A", "00202", "1"]
+    rows = {i: fx.make_rfi(customIdentifier=i, status="closed") for i in idents}
+    store.upsert_search_rows(P, list(rows.values()))
+    # exact first (leading zeros optional), then the same number with a suffix
+    assert _found(store, "02027") == [("exact", "02027"), ("suffix", "02027.1")]
+    assert _found(store, "2027") == [("exact", "02027"), ("suffix", "02027.1")]
+    assert _found(store, " 002027.1 ") == [("exact", "02027.1")]
+    assert _found(store, "202") == [("exact", "00202")]  # 00202 is RFI 202
+    assert _found(store, "2027a") == [("exact", "2027A")]  # case-insensitive
+    # a zero-led text shorter than the stored number is the start of a number, not RFI 202:
+    # prefix matches, shortest first, then byte order
+    assert _found(store, "0202") == [("prefix", "00202"), ("prefix", "02020"),
+                                     ("prefix", "02021"), ("prefix", "02027"),
+                                     ("prefix", "02029"), ("prefix", "2027A"),
+                                     ("prefix", "02027.1")]
+    assert _found(store, "9") == []
+    # LIKE wildcards in the text are literal
+    assert _found(store, "202_") == [] and _found(store, "20%") == []
+    row = store.find_rfis_by_number(P, "02027")[0][1]
+    assert row == store.get_rfi(P, rows["02027"]["id"])
+
+
+def test_find_rfis_by_number_limit_deleted_and_other_project(store):
+    many = [fx.make_rfi(customIdentifier=f"3{n:03d}") for n in range(15)]
+    store.upsert_search_rows(P, many)
+    found = _found(store, "3")
+    assert len(found) == 10 and found[:2] == [("prefix", "3000"), ("prefix", "3001")]
+    assert len(_found(store, "3", limit=3)) == 3
+    gone, theirs = fx.make_rfi(customIdentifier="04444"), fx.make_rfi(customIdentifier="04444")
+    store.upsert_search_rows(P, [gone])
+    store.mark_deleted(P, {gone["id"]})
+    store.upsert_search_rows("other-project", [theirs])
+    assert _found(store, "4444") == []
+    assert _found(store, "4444", project="other-project") == [("exact", "04444")]
+    blank = fx.make_rfi(customIdentifier=None)
+    store.upsert_search_rows(P, [blank])
+    assert blank["id"] not in [r.data["id"] for _, r in store.find_rfis_by_number(P, "3")]
+
+
 def test_mark_history_stale(store, rfi_factory):
     from datetime import datetime, timezone
     when = datetime(2026, 3, 3, tzinfo=timezone.utc)
@@ -3711,3 +3756,12 @@ def test_rule_update_compares_condition_type_strictly(store):
     same = store.update_highlight_rule(HP, "rfi", rule["id"], expected_version=2, by="x",
                                        condition=dict(reversed(list(got["condition"].items()))))
     assert same["version"] == 2
+
+
+def test_check_rfi_number():
+    from backend.store import RFI_NUMBER_MAX, check_rfi_number
+    assert check_rfi_number(" 02027 ") == "02027"
+    assert check_rfi_number("#2027.1") == "2027.1" and check_rfi_number("# A-12") == "A-12"
+    for bad in (None, "", "  ", "#", ".1", "20%", "2027;", "x" * (RFI_NUMBER_MAX + 1)):
+        with pytest.raises(ValueError):
+            check_rfi_number(bad)
