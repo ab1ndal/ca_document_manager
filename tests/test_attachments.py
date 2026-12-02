@@ -323,3 +323,12 @@ def test_display_files_from_a_derived_row():
     assert att.display_files({"attachmentNames": [], "attachmentFiles": []}) == []
     assert att.display_files({}) is None
     assert att.display_files(None) is None
+
+
+def test_dot_only_names_are_never_path_parts():
+    from backend.acc.client import safe_filename
+    assert att.unique_names(["..", ".", " . ", "a.pdf"]) == [
+        att.UNNAMED, f"{att.UNNAMED} (2)", f"{att.UNNAMED} (3)", "a.pdf"]
+    for bad in ("..", ".", "...", " .. "):
+        assert safe_filename(bad) == "download.bin"
+    assert safe_filename(".env") == ".env"

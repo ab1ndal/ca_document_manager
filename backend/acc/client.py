@@ -57,7 +57,8 @@ def safe_filename(name: str | None) -> str:
     for c in '<>:"/\\|?*':
         name = name.replace(c, "_")
     name = "".join("_" if ord(c) < 0x20 or c == "\x7f" else c for c in name)  # no control chars
-    return name.strip()[:180] or "download.bin"
+    name = name.strip()[:180]
+    return name if name.strip(". ") else "download.bin"  # never "", "." or ".." (a path part)
 
 
 def _retry_after(headers) -> float | None:

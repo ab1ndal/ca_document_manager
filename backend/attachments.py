@@ -60,7 +60,8 @@ def unique_names(names: Iterable[str]) -> list[str]:
     out: list[str] = []
     taken: set[str] = set()
     for raw in names:
-        name = safe_filename(raw or UNNAMED)
+        raw = str(raw or "")
+        name = safe_filename(raw if raw.strip(". ") else UNNAMED)
         stem, ext = os.path.splitext(name)
         candidate, n = name, 1
         while candidate.lower() in taken:
