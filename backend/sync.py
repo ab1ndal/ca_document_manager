@@ -1302,6 +1302,25 @@ def _due_count(store: Store, project_id: str, rows: list[dict]) -> int:
     return sum(1 for rid, sig in sigs.items() if stored.get(rid) != sig)
 
 
+def _acquire_lock(store: Store, project_id: str, sleep: Callable[[float], None],
+                  wait: float, retry: float):
+    """(context manager, held lock) of the project's sync lock, polling every `retry` seconds
+    for up to `wait` seconds while another sync / backfill holds it; (None, None) if it never
+    came free. The caller exits the context manager to release it."""
+    waited = 0.0
+    while True:
+        cm = store.try_sync_lock(project_id)
+        held = cm.__enter__()
+        if held is not None:
+            return cm, held
+        cm.__exit__(None, None, None)
+        if waited >= wait:
+            return None, None
+        logger.info("backfill %s: a sync holds the lock; waiting", project_id)
+        sleep(retry)
+        waited += retry
+
+
 def backfill_attachments(acc: AccLike, store: Store, project_id: str, *, expect_platform,
                          batch: int = BACKFILL_BATCH, now: Callable[[], datetime] | None = None,
                          sleep: Callable[[float], None] = time.sleep) -> dict:
@@ -1332,22 +1351,9 @@ def backfill_attachments(acc: AccLike, store: Store, project_id: str, *, expect_
         return {"status": status, "batches": batches, "counts": counts, "warnings": warnings,
                 "error": error}
 
-    def acquire():
-        waited = 0.0
-        while True:
-            cm = store.try_sync_lock(project_id)
-            held = cm.__enter__()
-            if held is not None:
-                return cm, held
-            cm.__exit__(None, None, None)
-            if waited >= BACKFILL_LOCK_WAIT_SECONDS:
-                return None, None
-            logger.info("backfill %s: a sync holds the lock; waiting", project_id)
-            sleep(BACKFILL_LOCK_RETRY_SECONDS)
-            waited += BACKFILL_LOCK_RETRY_SECONDS
-
     while batches < BACKFILL_MAX_BATCHES:
-        cm, held = acquire()
+        cm, held = _acquire_lock(store, project_id, sleep, BACKFILL_LOCK_WAIT_SECONDS,
+                                 BACKFILL_LOCK_RETRY_SECONDS)
         if held is None:
             return result("incomplete", "locked")
         executor = ThreadPoolExecutor(DETAIL_WORKERS, thread_name_prefix="acc-backfill")
