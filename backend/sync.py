@@ -332,11 +332,12 @@ class _Run:
 
     # ------------------------------------------------------------ search
 
-    def page_all(self, flt: dict, sort_field: str, snapshot: bool = False
+    def page_all(self, flt: dict, sort_field: str, snapshot: bool = False, upsert: bool = True
                  ) -> tuple[dict[str, dict], bool]:
-        """One paging pass; each page is upserted as it arrives. Returns (rows by id, verified),
-        where verified means every page reported the same total and it equals the unique count.
-        `snapshot` records the pre-upsert detail state of open rows (see `snapshot_pre`)."""
+        """One paging pass; each page is upserted as it arrives (`upsert=False`: read only).
+        Returns (rows by id, verified), where verified means every page reported the same total
+        and it equals the unique count. `snapshot` records the pre-upsert detail state of open
+        rows (see `snapshot_pre`)."""
         rows: dict[str, dict] = {}
         totals: set = set()
         offset = 0
@@ -352,12 +353,13 @@ class _Run:
             total = (page.get("pagination") or {}).get("totalResults")
             totals.add(total)
             self.add("searched", len(results))
-            if results:
+            if results and upsert:
                 if snapshot:
                     self.snapshot_pre(results)
                 self.add("upserted", self.store.upsert_search_rows(
                     self.pid, [strip_per_user(r) for r in results], scope=self.scope_fn))
-            self.discovery.add_all(results)
+            if upsert:
+                self.discovery.add_all(results)
             for r in results:
                 rows[r["id"]] = r
             offset += len(page.get("results") or [])
@@ -367,13 +369,13 @@ class _Run:
                     and len(rows) == int(next(iter(totals))))
         return rows, verified
 
-    def page_verified(self, flt: dict, sort_field: str, label: str, snapshot: bool = False
-                      ) -> tuple[dict[str, dict], bool]:
+    def page_verified(self, flt: dict, sort_field: str, label: str, snapshot: bool = False,
+                      upsert: bool = True) -> tuple[dict[str, dict], bool]:
         """Page with count verification, retrying up to `max_attempts` passes. Returns the union
         of rows seen in every pass and whether any pass verified."""
         seen: dict[str, dict] = {}
         for attempt in range(1, self.max_attempts + 1):
-            rows, verified = self.page_all(flt, sort_field, snapshot)
+            rows, verified = self.page_all(flt, sort_field, snapshot, upsert)
             seen.update(rows)
             with self._mu:
                 self.counts[f"{label}_attempts"] = attempt
@@ -685,7 +687,8 @@ class _Run:
     def _folder(self, job):
         """(rid, sig, kind, folder items | error text, records, records state). The attachment
         records (real file names) are read after a folder read: state "ok", "refused" (ACC
-        said 400/403/404: not retried until the signature moves) or "failed" (retried)."""
+        said 400/404: not retried until the signature moves) or "failed" (anything else, incl.
+        401/403 and a lost connection: retried next run)."""
         row, sig = job
         try:
             items = self.acc.folder_contents(row["virtualFolderUrn"])
@@ -698,7 +701,7 @@ class _Run:
         try:
             return row["id"], sig, "ok", items, self.acc.rfi_attachments(row["id"]), "ok"
         except AccError as e:
-            state = "refused" if e.status in (400, 403, 404) else "failed"
+            state = "refused" if e.status in (400, 404) else "failed"
             logger.warning("sync %s: attachment records of %s not read: %s", self.pid,
                            row["id"], e)
             return row["id"], sig, "ok", items, None, state
@@ -737,7 +740,7 @@ class _Run:
             budget = FULL_CRAWL_BUDGET_SECONDS if full else INCREMENTAL_CRAWL_BUDGET_SECONDS
         deadline = time.monotonic() + budget
         limit = min(cap, len(due))
-        done = failed = unnamed = 0
+        done = failed = unnamed = retry = 0
         tried: list[str] = []
         i = 0
         while i < limit and time.monotonic() < deadline:
@@ -767,6 +770,8 @@ class _Run:
                     unnamed += 1
                 if rec_state != "failed":
                     crawled[rid] = sig
+                else:
+                    retry += 1
                 done += 1
             if people:
                 self.add("people_changed",
@@ -778,6 +783,8 @@ class _Run:
         if failed:
             self.add("attachment_failed", failed)
             self.warn(f"attachment folders: {failed} could not be read (retried next run)")
+        if retry:
+            self.add("attachment_records_retry", retry)
         if unnamed:
             self.add("attachment_records_failed", unnamed)
             self.warn(f"attachment names: the file records of {unnamed} RFIs could not be read "
@@ -1078,65 +1085,107 @@ def run_sync(acc: AccLike, store: Store, project_id: str, mode: str, *,
 
 # ====================================================================== attachment backfill
 
-BACKFILL_BATCH = FULL_CRAWL_MAX_FOLDERS
-BACKFILL_BATCH_BUDGET_SECONDS = 600.0
+BACKFILL_BATCH = 200  # folders per lock hold (~1 min): scheduled syncs run in between
+BACKFILL_BATCH_BUDGET_SECONDS = 300.0
 BACKFILL_MAX_BATCHES = 1000
+BACKFILL_LOCK_WAIT_SECONDS = 300.0  # per acquisition: a scheduled sync may hold the lock
+BACKFILL_LOCK_RETRY_SECONDS = 10.0
+BACKFILL_ABORT_MIN_FOLDERS = 4  # abort when > half of a batch's records reads fail (>= this)
+
+
+def _due_count(store: Store, project_id: str, rows: list[dict]) -> int:
+    sigs = {r["id"]: crawl_signature(r) for r in rows if r.get("id")}
+    sigs = {k: v for k, v in sigs.items() if v}
+    stored = store.get_crawl_signatures(project_id, ids=list(sigs)) if sigs else {}
+    return sum(1 for rid, sig in sigs.items() if stored.get(rid) != sig)
 
 
 def backfill_attachments(acc: AccLike, store: Store, project_id: str, *, expect_platform,
-                         batch: int = BACKFILL_BATCH, now: Callable[[], datetime] | None = None
-                         ) -> dict:
-    """One-off: read the attachment folders + records of every stored RFI whose crawl
-    signature is not current (e.g. after `CRAWL_SIGNATURE_VERSION` changed), `batch` at a
-    time. Each batch takes the project's sync lock (another holder -> stop; `skipped` when
-    no batch ran), re-checks the platform pick like `run_sync`, is fenced like a sync, and
-    releases the lock so scheduled syncs and on-open refreshes run between batches. Each RFI
-    is tried at most once per call (failures are retried by later syncs). Writes no
-    sync_state. Returns {"status", "batches", "counts", "warnings", "error"}."""
+                         batch: int = BACKFILL_BATCH, now: Callable[[], datetime] | None = None,
+                         sleep: Callable[[float], None] = time.sleep) -> dict:
+    """One-off: read the attachment folders + records of every RFI whose crawl signature is
+    not current (e.g. after `CRAWL_SIGNATURE_VERSION` changed), `batch` at a time.
+
+    Signatures are computed from ACC search rows (one read-only paging pass, the same rows a
+    full sync hashes), never from stored rows, so the next syncs agree on what is current.
+    Each batch takes the project's sync lock, waiting up to BACKFILL_LOCK_WAIT_SECONDS for a
+    running sync, re-checks the platform pick like `run_sync`, is fenced like a sync and
+    releases the lock. Each RFI is tried at most once per call. When more than half of a
+    batch's records reads fail, it stops (`records_failing`): nothing is marked read.
+    Writes no sync_state. Returns {"status": ok|warning|incomplete|skipped|error, "batches",
+    "counts" (attachments_pending = RFIs still due, None when unknown), "warnings", "error"};
+    `incomplete` = RFIs still due (or the lock never came free)."""
     clock = now or _utcnow
-    counts: dict[str, int] = {}
+    counts: dict = {"attachments_pending": None}
     warnings: list[str] = []
     tried: set[str] = set()
+    rows: list[dict] | None = None
     batches = 0
 
     def result(status: str, error: str | None = None) -> dict:
+        if rows is not None:
+            counts["attachments_pending"] = _due_count(store, project_id, rows)
+            if status in ("ok", "warning") and counts["attachments_pending"]:
+                status = "incomplete"
         return {"status": status, "batches": batches, "counts": counts, "warnings": warnings,
                 "error": error}
 
+    def acquire():
+        waited = 0.0
+        while True:
+            cm = store.try_sync_lock(project_id)
+            held = cm.__enter__()
+            if held is not None:
+                return cm, held
+            cm.__exit__(None, None, None)
+            if waited >= BACKFILL_LOCK_WAIT_SECONDS:
+                return None, None
+            logger.info("backfill %s: a sync holds the lock; waiting", project_id)
+            sleep(BACKFILL_LOCK_RETRY_SECONDS)
+            waited += BACKFILL_LOCK_RETRY_SECONDS
+
     while batches < BACKFILL_MAX_BATCHES:
-        with store.try_sync_lock(project_id) as held:
-            if held is None:
-                logger.info("backfill %s: another sync holds the lock", project_id)
-                return result("skipped" if not batches else "warning", "locked")
+        cm, held = acquire()
+        if held is None:
+            return result("incomplete", "locked")
+        executor = ThreadPoolExecutor(DETAIL_WORKERS, thread_name_prefix="acc-backfill")
+        run = _Run(acc, store, project_id, "full", held, 3, executor, clock)
+        error = None
+        try:
             if expect_platform is not NO_PICK_CHECK and not _pick_still_valid(
                     store, project_id, expect_platform):
                 return result("skipped", PLATFORM_PICK_CHANGED)
-            executor = ThreadPoolExecutor(DETAIL_WORKERS, thread_name_prefix="acc-backfill")
-            run = _Run(acc, store, project_id, "full", held, 3, executor, clock)
-            error = None
-            try:
-                run.gen = acc.credentials_version()
-                rows = [r for r in store.list_rfis(project_id) if r.get("id") not in tried]
-                tried.update(run.crawl_attachments(rows, cap=batch,
-                                                   budget=BACKFILL_BATCH_BUDGET_SECONDS))
-            except Fenced as e:
-                error = "fenced"
-                logger.error("backfill %s fenced: %s", project_id, e)
-            except AccAuthExpired:
-                error = "acc_disconnected"
-            finally:
-                executor.shutdown(wait=True, cancel_futures=True)
+            run.gen = acc.credentials_version()
+            if rows is None:
+                seen, _ = run.page_verified({}, "createdAt", "backfill", upsert=False)
+                rows = list(seen.values())
+            tried.update(run.crawl_attachments(
+                [r for r in rows if r.get("id") not in tried], cap=batch,
+                budget=BACKFILL_BATCH_BUDGET_SECONDS))
+        except Fenced as e:
+            error = "fenced"
+            logger.error("backfill %s fenced: %s", project_id, e)
+        except AccAuthExpired:
+            error = "acc_disconnected"
+        finally:
+            executor.shutdown(wait=True, cancel_futures=True)
+            cm.__exit__(None, None, None)
         batches += 1
         for k, v in run.counts.items():
-            if k.startswith("attachment") or k == "people_changed":
+            if (k.startswith("attachment") and k != "attachments_pending") \
+                    or k == "people_changed":
                 counts[k] = counts.get(k, 0) + int(v or 0)
-        counts["attachments_pending"] = int(run.counts.get("attachments_pending", 0))
         warnings.extend(run.warnings)
         if error:
             return result("error", error)
-        logger.info("backfill %s: batch %d read %d folders, %d pending", project_id, batches,
-                    run.counts.get("attachment_folders", 0), counts["attachments_pending"])
-        if not run.counts.get("attachment_folders") or not counts["attachments_pending"]:
+        done = int(run.counts.get("attachment_folders", 0))
+        retry = int(run.counts.get("attachment_records_retry", 0))
+        logger.info("backfill %s: batch %d read %d folders", project_id, batches, done)
+        if done >= BACKFILL_ABORT_MIN_FOLDERS and retry * 2 > done:
+            warnings.append(f"attachment records could not be read for {retry} of {done} RFIs "
+                            "in the last batch: stopped")
+            return result("error", "records_failing")
+        if not done or not run.counts.get("attachments_pending"):
             break
     return result("warning" if warnings else "ok")
 
@@ -1184,7 +1233,13 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             pool.close()
         print(json.dumps(result, default=str), flush=True)
-        return 0 if result["status"] in ("ok", "warning") else 1
+        if result["status"] in ("ok", "warning"):
+            return 0
+        pending = (result.get("counts") or {}).get("attachments_pending")
+        print(f"backfill {result['status']} ({result.get('error') or 'not finished'}): "
+              f"{'an unknown number of' if pending is None else pending} RFIs still pending; "
+              "run it again later", file=sys.stderr, flush=True)
+        return 1
     if not args.mode:
         parser.error("--mode is required")
     if args.every is not None and args.every <= 0:

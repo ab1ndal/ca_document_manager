@@ -320,11 +320,12 @@ def test_crawl_records_failure_keeps_folder_and_known_names_then_retries(clock):
     assert files_of(store, r["id"])[1]["responseId"] == "resp-2"
 
 
-def test_crawl_records_refused_is_not_retried(clock):
+@pytest.mark.parametrize("status", [400, 404])
+def test_crawl_records_refused_is_not_retried(clock, status):
     r = fx.make_rfi(status="closed")
     store, acc = make_env(clock)
     with_folder(acc, r, [named_item("A.pdf")])
-    acc.attachment_records[r["id"]] = AccError(403, "forbidden")
+    acc.attachment_records[r["id"]] = AccError(status, "refused")
     acc.add(r)
     res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert res["status"] == "warning"
@@ -332,6 +333,21 @@ def test_crawl_records_refused_is_not_retried(clock):
     acc.calls.clear()
     run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     assert folder_calls(acc) == [] and record_calls(acc) == []
+
+
+@pytest.mark.parametrize("error", [AccError(401, "x"), AccError(403, "forbidden"),
+                                   AccAuthExpired()])
+def test_crawl_records_auth_errors_are_retried(clock, error):
+    """A 403 may be a passing permission or token problem: never mark the RFI as read."""
+    r = fx.make_rfi(status="closed")
+    store, acc = make_env(clock)
+    with_folder(acc, r, [named_item("A.pdf")])
+    acc.attachment_records[r["id"]] = error
+    acc.add(r)
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    acc.calls.clear()
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert record_calls(acc) == [r["id"]]
 
 
 def test_old_signatures_are_due_once(clock):
@@ -347,9 +363,9 @@ def test_old_signatures_are_due_once(clock):
     assert folder_calls(acc) == []
 
 
-def test_backfill_attachments_batches_under_the_lock(clock):
+def backfill_env(clock, n=5):
     store, acc = make_env(clock)
-    rfis = [fx.make_rfi(status="closed") for _ in range(5)]
+    rfis = [fx.make_rfi(status="closed") for _ in range(n)]
     for r in rfis:
         with_folder(acc, r, [named_item(UUID_PDF)], count=0)
         acc.attachment_records[r["id"]] = [response_record(UUID_PDF, f"{r['id']}.pdf")]
@@ -357,23 +373,98 @@ def test_backfill_attachments_batches_under_the_lock(clock):
     run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
     store.set_crawl_signatures(PID, {r["id"]: "old" for r in rfis})  # rows from before
     acc.calls.clear()
-    out = sync.backfill_attachments(acc, store, PID, expect_platform=NO_PICK_CHECK, batch=2)
+    return store, acc, rfis
+
+
+def no_sleep(_):
+    raise AssertionError("no wait expected")
+
+
+def test_backfill_attachments_batches_under_the_lock(clock):
+    store, acc, rfis = backfill_env(clock)
+    out = sync.backfill_attachments(acc, store, PID, expect_platform=NO_PICK_CHECK, batch=2,
+                                    sleep=no_sleep)
     assert out["status"] == "ok", out
     assert out["counts"]["attachment_folders"] == 5 and out["batches"] == 3
+    assert out["counts"]["attachments_pending"] == 0
     assert sorted(record_calls(acc)) == sorted(r["id"] for r in rfis)
     assert all(files_of(store, r["id"])[0]["name"] == f"{r['id']}.pdf" for r in rfis)
-    # nothing due: no ACC reads
+    # nothing due: no folder / record reads
     acc.calls.clear()
     out = sync.backfill_attachments(acc, store, PID, expect_platform=NO_PICK_CHECK, batch=2)
     assert out["counts"].get("attachment_folders", 0) == 0 and record_calls(acc) == []
 
 
-def test_backfill_attachments_skips_when_locked(clock):
-    store, acc = make_env(clock)
+def test_backfill_signatures_come_from_acc_search_like_sync(clock):
+    """The stored row may differ from the search row (here: its responses); the backfill hashes
+    what ACC search returns, so the next full sync finds nothing due."""
+    store, acc, rfis = backfill_env(clock, n=2)
+    stored = store.get_rfi(PID, rfis[0]["id"]).data
+    store.upsert_detail_rows(PID, [{**stored, "responses": [
+        {"id": "only-in-detail", "createdAt": "t", "updatedAt": "t"}]}])
+    out = sync.backfill_attachments(acc, store, PID, expect_platform=NO_PICK_CHECK)
+    assert out["status"] == "ok", out
+    assert [n for n, _ in acc.calls if n == "search_rfis"]  # current rows from ACC
+    assert store.get_rfi(PID, rfis[0]["id"]).data["responses"][0]["id"] == "only-in-detail"
+    acc.calls.clear()
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert folder_calls(acc) == [] and record_calls(acc) == []
+
+
+def test_backfill_waits_for_the_lock_between_batches(clock):
+    store, acc, rfis = backfill_env(clock, n=3)
+    other = store.try_sync_lock(PID)
+    assert other.__enter__() is not None  # a scheduled sync holds it
+    waits = []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        if len(waits) == 2:
+            other.__exit__(None, None, None)  # ... and finishes
+
+    out = sync.backfill_attachments(acc, store, PID, expect_platform=NO_PICK_CHECK, batch=2,
+                                    sleep=sleep)
+    assert out["status"] == "ok", out
+    assert len(waits) == 2 and out["counts"]["attachment_folders"] == 3
+
+
+def test_backfill_gives_up_on_the_lock_with_pending(clock, monkeypatch):
+    monkeypatch.setattr(sync, "BACKFILL_LOCK_WAIT_SECONDS", 30.0)
+    store, acc, rfis = backfill_env(clock, n=3)
+    waits = []
     with store.try_sync_lock(PID) as held:
         assert held is not None
-        out = sync.backfill_attachments(acc, store, PID, expect_platform=NO_PICK_CHECK)
-    assert out["status"] == "skipped"
+        out = sync.backfill_attachments(acc, store, PID, expect_platform=NO_PICK_CHECK,
+                                        sleep=waits.append)
+    assert out["status"] == "incomplete" and out["error"] == "locked"
+    assert sum(waits) >= 30.0 and out["counts"]["attachments_pending"] is None
+    assert record_calls(acc) == []
+
+
+def test_backfill_aborts_when_records_keep_failing(clock):
+    store, acc, rfis = backfill_env(clock, n=6)
+    for r in rfis:
+        acc.attachment_records[r["id"]] = AccError(403, "forbidden")
+    out = sync.backfill_attachments(acc, store, PID, expect_platform=NO_PICK_CHECK, batch=4,
+                                    sleep=no_sleep)
+    assert out["status"] == "error" and out["error"] == "records_failing"
+    assert out["batches"] == 1 and len(record_calls(acc)) == 4
+    assert out["counts"]["attachments_pending"] == 6  # none of them is marked as read
+
+
+def test_backfill_cli_exit_code(monkeypatch, capsys):
+    results = iter([{"status": "incomplete", "counts": {"attachments_pending": 7}},
+                    {"status": "ok", "counts": {"attachments_pending": 0}}])
+
+    class Pool:
+        def close(self):
+            pass
+
+    monkeypatch.setattr(sync, "_build", lambda pid: (None, None, Pool(), "plat"))
+    monkeypatch.setattr(sync, "backfill_attachments", lambda *a, **k: next(results))
+    assert sync.main(["--project", PID, "--backfill-attachments"]) == 1
+    assert "7 RFIs still pending" in capsys.readouterr().err
+    assert sync.main(["--project", PID, "--backfill-attachments"]) == 0
 
 
 def test_locations_refreshed_on_full(clock):
