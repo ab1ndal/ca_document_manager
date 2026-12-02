@@ -5,6 +5,7 @@ Every implementation takes an injectable clock `now: Callable[[], datetime]` in 
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
 import re
@@ -882,6 +883,12 @@ def plan_new_rule(rules: list[dict], kind: str, *, name, color, condition, enabl
             "updated_at": now, "updated_by": by}
 
 
+def _same_value(a, b) -> bool:
+    """Type-strict equality (`1 == True` in Python, not in a condition); key order ignored."""
+    return json.dumps(a, sort_keys=True, default=str) == json.dumps(b, sort_keys=True,
+                                                                    default=str)
+
+
 def plan_rule_update(rules: list[dict], current: dict, changes: dict, by: str,
                      now: datetime) -> tuple[dict, str | None]:
     """(the new row, its audit action) for `update_highlight_rule` (version + 1). Only
@@ -889,7 +896,7 @@ def plan_rule_update(rules: list[dict], current: dict, changes: dict, by: str,
     `highlight_rule_updated`. Nothing actually changed -> (`current`, None): write nothing,
     no audit, no version bump."""
     changes = check_rule_changes(changes)
-    changed = {k for k in changes if changes[k] != current[k]}
+    changed = {k for k in changes if not _same_value(changes[k], current[k])}
     if not changed:
         return current, None
     if "name" in changes:

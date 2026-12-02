@@ -3605,3 +3605,18 @@ def test_noop_rule_update_and_same_order_reorder_write_nothing(store):
     renamed = store.update_highlight_rule(HP, "rfi", a["id"], expected_version=1, by="x",
                                           name="a")
     assert renamed["version"] == 2 and len(store.list_audit(HP)) == n + 1
+
+
+def test_rule_update_compares_condition_type_strictly(store):
+    """1 == True in Python: a condition edit from 1 to true is still a change."""
+    _hproject(store)
+    one = {"v": 1, "kind": "rfi", "root": {"field": "x", "op": "eq", "value": 1}}
+    rule = store.create_highlight_rule(HP, "rfi", name="A", color="red", condition=one,
+                                       by="x")
+    got = store.update_highlight_rule(HP, "rfi", rule["id"], expected_version=1, by="x",
+                                      condition={**one, "root": {**one["root"], "value": True}})
+    assert got["version"] == 2 and got["condition"]["root"]["value"] is True
+    # key order alone is not a change
+    same = store.update_highlight_rule(HP, "rfi", rule["id"], expected_version=2, by="x",
+                                       condition=dict(reversed(list(got["condition"].items()))))
+    assert same["version"] == 2
