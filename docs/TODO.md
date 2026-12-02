@@ -69,6 +69,12 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
   internal status) that users edit in the table; = the queued "internal custom fields" item.
   Needs: field definitions per view (type, options), values stored per RFI per view (or per
   project), edit permission, audit, export columns, and how they survive RFI re-sync.
+  **Prefill from NYA's existing exports (user, 2026-12-01):** import the CA log spreadsheets the
+  team already keeps (rows re-keyed from v1 exports + NYA's own columns) — match rows to RFIs by
+  RFI number, map each extra column to a custom field (preview + per-column choice, like
+  `catalog_cli`/`import_acc_export`), dry-run report of matched / unmatched / conflicting values,
+  never overwrite a value already edited in the app. **(you)** send 1–2 real log files (any INC)
+  so the column mapping can be designed from them.
 - **All RFIs ever assigned to NYA (incl. answered/closed).** A view whose list is "assigned to NYA
   at any time", not just open + currently assigned. Builds on Piece 3: received-by-NYA date from
   activity history (`receivedAtV2`) = "was assigned to NYA at some point". Notes: scope today is
