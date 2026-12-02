@@ -39,6 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
+from backend import history_names
 from backend.activity import activity_signature, harvest_people, received_at
 from backend.catalog import load_catalog
 from backend.conditions import history as chistory
@@ -169,6 +170,9 @@ class _Run:
         self.pre_complete = False  # pre holds every live row (no per-row lookups)
         self.rows_seen: dict[str, dict] = {}  # search rows of this run (lookups step input)
         self.discovery = Discovery()  # custom fields/options seen by this run (recorded once)
+        # custom field/option names read from activity logs (recorded once, after the fields)
+        self.history_fields: history_names.FieldNames = {}
+        self.history_options: history_names.OptionNames = {}
         self._comments_strikes = 0  # consecutive refused comment reads (breaker)
         self._comments_off = False
         # project scope (condition builder), set by load_scope at run start. scope_fn None =
@@ -610,6 +614,29 @@ class _Run:
             self.warn("field list not updated")
         self.timed("fields", t)
 
+    def record_history_names(self) -> None:
+        """Name custom fields/options from the activity logs this run read (`history_names`;
+        also when the field list changed: a name remembered earlier may now have its row).
+        Fenced first. Never fails the run: any error is one warning."""
+        if not (self.history_fields or self.history_options
+                or self.counts.get("fields_changed")):
+            return
+        t = time.monotonic()
+        self.guard()
+        try:
+            out = history_names.apply(self.store, self.pid, self.history_fields,
+                                      self.history_options)
+            named = out["fieldsNamed"] + out["optionsNamed"]
+            if named:
+                self.add("names_from_history", named)
+        except Fenced:
+            raise
+        except Exception as e:  # noqa: BLE001 - names are best-effort
+            logger.warning("sync %s %s: names from activity history not recorded: %s",
+                           self.pid, self.kind, (str(e) or type(e).__name__)[:200])
+            self.warn("field names from activity history not updated")
+        self.timed("history_names", t)
+
     # ------------------------------------------------------------ lookups
 
     def lookups(self) -> None:
@@ -784,13 +811,23 @@ class _Run:
             logger.exception("sync %s %s: saving activity/comments failed", self.pid, self.kind)
             return False
 
+    def _harvest_names(self, rid: str, entries: list) -> None:
+        try:
+            fields, options = history_names.harvest(entries)
+        except Exception:  # noqa: BLE001 - names are best-effort
+            logger.exception("sync %s: names in the activity log of %s skipped", self.pid, rid)
+            return
+        self.history_fields = history_names.merge_latest(self.history_fields, fields)
+        self.history_options = history_names.merge_latest(self.history_options, options)
+
     def crawl_activities(self, rows: list[dict]) -> None:
         """Read the activity logs and comments of `rows` whose `updatedAt` (comments: also
         `commentsCount`) changed since the last read, or that were never stored in full (a
         gradual backfill): NYA candidates first, then newest first, within the per-run cap and
         time budget. Activity entries and comments are stored per RFI (replaced when re-read);
         names (and companies) are merged as source "activity"; the earliest assignment to the
-        connected ACC user is stored as the RFI's "received by NYA" time. A failed part is
+        connected ACC user is stored as the RFI's "received by NYA" time; custom field/option
+        names are harvested from the full entries (`record_history_names`). A failed part is
         retried next run and costs only a warning."""
         user_id = (self.store.get_acc_identity(self.pid) or {}).get("user_id")
         wanted: dict[str, tuple[dict, str | None, str | None]] = {}
@@ -844,6 +881,7 @@ class _Run:
                         names, comps = harvest_people(entries)  # full snapshots: more names
                         people.update(names)
                         companies.update(comps)
+                        self._harvest_names(rid, entries)  # before trimming: names go
                         kept = json_safe(trim_activity(entries))
                         results[rid] = (act_sig, received_at(entries, user_id), kept)
                         if self.received is not None:  # v2 from what is stored, as re-derived
@@ -939,6 +977,7 @@ def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: Sy
         if lookups:  # off for the on-open refresh: names/folders/activities come from background syncs
             run.lookups()
         run.record_fields(run_start)  # DB only and cheap: also on the on-open refresh
+        run.record_history_names()  # after the fields: names land on rows recorded just now
         run.refresh_scope()  # re-scope on a changed scope hash, then received v2 re-derivation
         run.guard()  # still the same connection before publishing a watermark
     except Fenced as e:
