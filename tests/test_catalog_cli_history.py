@@ -114,3 +114,57 @@ def test_cli_all_reads_failed_exit_1(env, monkeypatch, capsys):
     monkeypatch.setattr(catalog_cli, "_store_from_env", lambda: (store, None))
     monkeypatch.setattr(catalog_cli, "_client_for", lambda s, pid: client)
     assert catalog_cli.main(["names-from-history", "--project", PID]) == 1
+
+
+# ---------------------------------------------------------------- review fixes
+
+def test_stored_logs_first_no_acc_calls(env):
+    store, rfis, client = env
+    store.set_activity_log(PID, {rid: ("sig", None, acts)
+                                 for rid, acts in client.activities.items()})
+    out = catalog_cli.names_from_history(store, PID, client=client)
+    assert out["storedLogsRead"] == 2 and out["fieldsNamed"] == 1 and out["optionsNamed"] == 2
+    # only the field no stored log names is read live, from RFIs without a stored log
+    assert out["stillUnnamed"]["fields"] == ["Unnamed field 2"]
+    assert not set(client.calls) & set(client.activities)
+
+
+def test_no_live_reads_nothing_from_acc(env):
+    store, rfis, client = env
+    store.set_activity_log(PID, {rfis[0]["id"]: ("sig", None, client.activities[rfis[0]["id"]])})
+    out = catalog_cli.names_from_history(store, PID, client=client, live=False)
+    assert client.calls == [] and out["rfisRead"] == 0
+    assert out["fieldsNamed"] == 1 and out["optionsNamed"] == 1
+
+
+def test_busy_sync_lock_skips(env):
+    store, _, client = env
+    with store.try_sync_lock(PID):
+        with pytest.raises(catalog_cli.Busy):
+            catalog_cli.names_from_history(store, PID, client=client)
+    assert client.calls == [] and store.get_config(PID, hn.CONFIG_KEY) is None
+
+
+def test_cli_busy_exit_1(env, monkeypatch, capsys):
+    store, _, client = env
+    monkeypatch.setattr(catalog_cli, "_store_from_env", lambda: (store, None))
+    monkeypatch.setattr(catalog_cli, "_client_for", lambda s, pid: client)
+    with store.try_sync_lock(PID):
+        assert catalog_cli.main(["names-from-history", "--project", PID]) == 1
+    assert "sync" in capsys.readouterr().err
+
+
+def test_connection_change_mid_run_writes_nothing(env):
+    store, rfis, client = env
+    real = client.rfi_activities
+
+    def reconnect(rid):
+        store.replace_connection(PID, "a2", "r2", 3600, "someone", "Someone")
+        return real(rid)
+
+    client.rfi_activities = reconnect
+    version = store.get_catalog(PID, "rfi")["version"]
+    with pytest.raises(ValueError):
+        catalog_cli.names_from_history(store, PID, client=client)
+    assert store.get_catalog(PID, "rfi")["version"] == version
+    assert store.get_config(PID, hn.CONFIG_KEY) is None

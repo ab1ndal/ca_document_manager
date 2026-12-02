@@ -16,9 +16,12 @@ counts 0. After a real run it writes the whole catalog (`catalog_json(..., all_=
 2 unknown project / refused. Deleted with `fieldList.json` (Task 17): `seed-legacy` goes.
 
 `names-from-history` names custom fields/options still unnamed in the catalog from RFI activity
-logs (`history_names`, as the sync does): for each it reads up to `--per` example RFIs' logs via
-the project's ACC client (read-only), then writes `name_sync` (`--dry-run` writes nothing) and
-prints counts and what stays unnamed (labels, never ids). Exit 1 when every read failed.
+logs (`history_names`, as the sync does): first every stored (crawled) log (DB only), then for
+each one still unnamed up to `--per` example RFIs without a stored log, read live via the
+project's ACC client (read-only; `--no-live` skips this). It runs under the project's sync lock
+(a running sync -> exit 1, nothing done) and writes `name_sync` only if the ACC connection is
+unchanged (else exit 2; `--dry-run` writes nothing); prints counts and what stays unnamed
+(labels, never ids). Exit 1 also when every live read failed and no stored log was read.
 """
 from __future__ import annotations
 
@@ -119,14 +122,14 @@ def _attr_values(values) -> list[str]:
 
 
 def _examples(store, project_id: str, fields: set[str], options: set[tuple[str, str]],
-              per: int) -> list[str]:
-    """Ids of up to `per` stored RFIs carrying each of `fields` / `options`."""
+              per: int, skip: set[str] = frozenset()) -> list[str]:
+    """Ids of up to `per` stored RFIs (not in `skip`) carrying each of `fields` / `options`."""
     want: dict = {}
     picked: list[str] = []
     for rfi in store.list_rfis(project_id):
         rid = rfi.get("id")
         attrs = rfi.get("customAttributes")
-        if not rid or not isinstance(attrs, list):
+        if not rid or rid in skip or not isinstance(attrs, list):
             continue
         hit = False
         for a in attrs:
@@ -157,45 +160,80 @@ def _still_unnamed(catalog, fields: set[str], options: set[tuple[str, str]]) -> 
     return {"fields": out_f, "options": out_o}
 
 
+class Busy(Exception):
+    """Another session holds the project's sync lock."""
+
+
+def _planned(store, project_id, fields, options, found_f, found_o):
+    """(counts, field keys left unnamed, option ids left unnamed) if the found names were
+    applied now (a read: nothing written)."""
+    f_names, o_names, clear = history_names.preview(store, project_id, found_f, found_o)
+    counts = {"fieldsNamed": len(f_names),
+              "optionsNamed": sum(len(v) for v in o_names.values()),
+              "cleared": len(clear["fields"]) + sum(len(v) for v in clear["options"].values())}
+    return (counts, fields - set(f_names),
+            options - {(k, oid) for k, v in o_names.items() for oid in v})
+
+
 def names_from_history(store, project_id: str, client=None, dry_run: bool = False,
-                       per: int = 6) -> dict:
-    """Name still-unnamed custom fields/options from example RFIs' activity logs (read-only
-    ACC calls; `client` defaults to the project's ACC client). Unknown project -> KeyError."""
+                       per: int = 6, live: bool = True) -> dict:
+    """Name still-unnamed custom fields/options from activity logs: first every stored
+    (crawled) log, no ACC call; then, unless `live` is False, up to `per` example RFIs without
+    a stored log per field/option still unnamed, read from ACC (read-only; `client` defaults
+    to the project's ACC client). Runs under the project's sync lock (held elsewhere -> Busy)
+    and writes only while the lock is alive and the ACC connection unchanged (else
+    ValueError, nothing written). Unknown project -> KeyError."""
     _need_project(store, project_id)
-    catalog = load_catalog(store, project_id, ITEM_KIND, source="catalog")
-    fields = {f.key for f in catalog.fields if f.origin == "custom" and not f.name}
-    options = {(f.key, o.id) for f in catalog.fields if f.origin == "custom"
-               for o in f.options if not o.name}
-    rids = _examples(store, project_id, fields, options, max(1, per))
-    if rids and client is None:
-        client = _client_for(store, project_id)
-    found_f: history_names.FieldNames = {}
-    found_o: history_names.OptionNames = {}
-    failed = 0
-    for rid in rids:
-        try:
-            entries = client.rfi_activities(rid)
-        except Exception as e:  # noqa: BLE001 - one RFI; counted and reported
-            print(f"activity log not read: {type(e).__name__}", file=sys.stderr)
-            failed += 1
-            continue
-        f, o = history_names.harvest(entries)
-        found_f = history_names.merge_latest(found_f, f)
-        found_o = history_names.merge_latest(found_o, o)
-    if dry_run:
-        f_names, o_names, _ = history_names.preview(store, project_id, found_f, found_o)
-        counts = {"fieldsNamed": len(f_names),
-                  "optionsNamed": sum(len(v) for v in o_names.values())}
-        left_f = fields - set(f_names)
-        left_o = options - {(k, oid) for k, v in o_names.items() for oid in v}
-    else:
-        counts = history_names.apply(store, project_id, found_f, found_o)
-        now_f, now_o = history_names.unnamed(store.get_catalog(project_id, ITEM_KIND))
-        left_f, left_o = fields & now_f, options & now_o
-        catalog = load_catalog(store, project_id, ITEM_KIND, source="catalog")  # new names
+    with store.try_sync_lock(project_id) as lock:
+        if lock is None:
+            raise Busy(project_id)
+        gen = (store.get_acc_identity(project_id) or {}).get("version")
+        catalog = load_catalog(store, project_id, ITEM_KIND, source="catalog")
+        fields = {f.key for f in catalog.fields if f.origin == "custom" and not f.name}
+        options = {(f.key, o.id) for f in catalog.fields if f.origin == "custom"
+                   for o in f.options if not o.name}
+        found: list[dict] = [{}, {}]
+
+        def take(entries) -> None:
+            f, o = history_names.harvest(entries)
+            found[0] = history_names.merge_latest(found[0], f)
+            found[1] = history_names.merge_latest(found[1], o)
+
+        stored: set[str] = set()
+        if fields or options:
+            ids = [r["id"] for r in store.list_rfis(project_id) if r.get("id")]
+            sigs = store.get_history_signatures(project_id, ids)
+            stored = {rid for rid, (act, _) in sigs.items() if act is not None}
+            for rid in sorted(stored):
+                take(store.get_rfi_history(project_id, rid).get("activity") or [])
+        _, left_f, left_o = _planned(store, project_id, fields, options, *found)
+        rids = (_examples(store, project_id, left_f, left_o, max(1, per), skip=stored)
+                if live else [])
+        if rids and client is None:
+            client = _client_for(store, project_id)
+        failed = 0
+        for rid in rids:
+            try:
+                entries = client.rfi_activities(rid)
+            except Exception as e:  # noqa: BLE001 - one RFI; counted and reported
+                print(f"activity log not read: {type(e).__name__}", file=sys.stderr)
+                failed += 1
+                continue
+            take(entries)
+        if dry_run:
+            counts, left_f, left_o = _planned(store, project_id, fields, options, *found)
+        else:
+            if not lock.alive() or (
+                    (store.get_acc_identity(project_id) or {}).get("version") != gen):
+                raise ValueError("the sync lock was lost or the ACC connection changed;"
+                                 " nothing written")
+            counts = history_names.apply(store, project_id, *found)
+            now_f, now_o = history_names.unnamed(store.get_catalog(project_id, ITEM_KIND))
+            left_f, left_o = fields & now_f, options & now_o
+            catalog = load_catalog(store, project_id, ITEM_KIND, source="catalog")
     return {"projectId": project_id, "unnamedFields": len(fields),
-            "unnamedOptions": len(options), "rfisRead": len(rids) - failed,
-            "readFailed": failed, **counts,
+            "unnamedOptions": len(options), "storedLogsRead": len(stored),
+            "rfisRead": len(rids) - failed, "readFailed": failed, **counts,
             "stillUnnamed": _still_unnamed(catalog, left_f, left_o), "dryRun": dry_run}
 
 
@@ -226,6 +264,8 @@ def main(argv: list[str] | None = None) -> int:
     hist.add_argument("--dry-run", action="store_true", help="report only; change nothing")
     hist.add_argument("--per", type=int, default=6,
                       help="example RFIs read per unnamed field or option (default 6)")
+    hist.add_argument("--no-live", action="store_true",
+                      help="stored activity logs only; no ACC calls")
     args = parser.parse_args(argv)
 
     pool = None
@@ -235,7 +275,7 @@ def main(argv: list[str] | None = None) -> int:
             out = discover(store, args.project)
         elif args.cmd == "names-from-history":
             out = names_from_history(store, args.project, dry_run=args.dry_run,
-                                     per=args.per)
+                                     per=args.per, live=not args.no_live)
         else:
             out = {"projectId": args.project,
                    **seed_legacy(store, args.project, dry_run=args.dry_run)}
@@ -245,6 +285,9 @@ def main(argv: list[str] | None = None) -> int:
     except KeyError as e:
         print(f"unknown project: {e}", file=sys.stderr)
         return 2
+    except Busy:
+        print("skipped: a sync of this project is running; try again later", file=sys.stderr)
+        return 1
     except ValueError as e:
         print(f"refused: {e}", file=sys.stderr)
         return 2
@@ -252,7 +295,8 @@ def main(argv: list[str] | None = None) -> int:
         if pool is not None:
             pool.close()
     print(json.dumps(out, indent=2, ensure_ascii=False))
-    if args.cmd == "names-from-history" and out["readFailed"] and not out["rfisRead"]:
+    if (args.cmd == "names-from-history" and out["readFailed"] and not out["rfisRead"]
+            and not out["storedLogsRead"]):
         return 1  # every activity log read failed: nothing was learned
     return 0
 
