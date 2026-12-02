@@ -361,3 +361,25 @@ def test_rules_ok_no_unreadable_warning(memory_store):
     add_rule(store, "Rebar", cond(impact_in(REBAR)))
     res = ViewService(store, P).get_view("INC 3", ALICE)
     assert highlights.WARN_RULES_UNREADABLE not in res["warnings"]
+
+
+def test_conditions_shadow_does_not_double_count_highlight_checks(memory_store):
+    """A sampled conditions-shadow request builds the view twice (legacy + conditions); the
+    highlight shadow counts each row of the request once."""
+    r = impact_rfi(REBAR)
+    store = seed(memory_store, [r], source="legacy")
+    add_rule(store, "Rebar", cond(impact_in(REBAR)), rule_id="impacting_field")
+    store.create_view(P, "rfi", {"name": "INC 3", "visibility": "shared", "filter": cond(),
+                                 "base_filter": None}, BY)
+    svc = ViewService(store, P, conditions_mode="shadow", shadow_sample=lambda: True)
+    res = svc.get_view("INC 3", ALICE)
+    assert len(all_rows(res)) == 1
+    assert highlights.SHADOW.counts()[P]["checked"] == 1
+
+
+def test_highlight_shadow_off_never_counts(memory_store):
+    store = seed(memory_store, [impact_rfi(REBAR)], source="legacy")
+    add_rule(store, "Deck", cond(impact_in(DECK)))
+    res = ViewService(store, P, highlight_shadow=False).get_view("INC 3", ALICE)
+    assert all_rows(res)
+    assert P not in highlights.SHADOW.counts()

@@ -165,7 +165,7 @@ class ViewService:
     def __init__(self, store, project_id: str, now: Callable[[], datetime] | None = None, *,
                  catalog_source: str | None = None, conditions_mode: str | None = None,
                  shadow_sample: Callable[[], bool] | None = None,
-                 highlight_source: str | None = None):
+                 highlight_source: str | None = None, highlight_shadow: bool = True):
         self.store = store
         self.project_id = project_id
         self.now = now or getattr(store, "now", None) or (lambda: datetime.now(timezone.utc))
@@ -176,6 +176,8 @@ class ViewService:
         self.shadow_sample = shadow_sample or _default_sample
         # None = the project's `highlight_source`, read per request; else an in-process override
         self.highlight_source = highlight_source
+        # False: the legacy source never compares with (or counts) the project's rules
+        self.highlight_shadow = highlight_shadow
         # (data version, project catalog, catalog with value lists): the conditions catalog
         # needs every stored RFI, so it is rebuilt only when a sync ran or the catalog changed
         self._conditions_catalog: tuple | None = None
@@ -221,8 +223,8 @@ class ViewService:
             source = (self.store.get_project(self.project_id) or {}).get("highlight_source")
         return source if source in highlights.SOURCES else highlights.DEFAULT_SOURCE
 
-    def _highlights(self, catalog: Catalog,
-                    cctx: ConditionContext | None = None) -> highlights.HighlightEval:
+    def _highlights(self, catalog: Catalog, cctx: ConditionContext | None = None, *,
+                    shadow: bool = True) -> highlights.HighlightEval:
         """The request's highlights. Rules compile with `cctx` when the request already built
         one (conditions mode); otherwise with a context built only when there is an enabled
         rule: the bare catalog (no read of every RFI) unless a rule uses a value-list field,
@@ -231,7 +233,8 @@ class ViewService:
             return cctx if cctx is not None else self.rules_context(conds, catalog)
 
         return highlights.for_view(self.store, self.project_id, catalog, factory,
-                                   self._highlight_source())
+                                   self._highlight_source(),
+                                   shadow=shadow and self.highlight_shadow)
 
     def rules_context(self, conds: list, catalog: Catalog | None = None) -> ConditionContext:
         """The condition context to compile, validate or describe `conds` (highlight rule
@@ -543,12 +546,13 @@ class ViewService:
         return defn, cproject.received_hash(defn, cctx.tag_sets, cctx.catalog.version,
                                             cctx.connection_user_id)
 
-    def _conditions_ctx(self) -> tuple[dict, ConditionContext]:
+    def _conditions_ctx(self, *, highlight_shadow: bool = True
+                        ) -> tuple[dict, ConditionContext]:
         """The request context (as `_context`, with the v2 received definition) and the
         condition context, sharing one catalog read."""
         ctx = self._base_context()
         cctx = self._conditions_context(ctx["catalog"])
-        ctx["highlights"] = self._highlights(ctx["catalog"], cctx)
+        ctx["highlights"] = self._highlights(ctx["catalog"], cctx, shadow=highlight_shadow)
         ctx["received"] = self._received_spec(cctx)
         return ctx, cctx
 
@@ -658,10 +662,11 @@ class ViewService:
                                t0=t0)
 
     def _view_rows(self, view: dict, user, terms: list[str], fields, *,
-                   saved_query: bool = True, t0: float | None = None) -> dict:
+                   saved_query: bool = True, t0: float | None = None,
+                   highlight_shadow: bool = True) -> dict:
         t0 = time.perf_counter() if t0 is None else t0
         fields = self._parse_fields(fields)
-        ctx, cctx = self._conditions_ctx()
+        ctx, cctx = self._conditions_ctx(highlight_shadow=highlight_shadow)
         warnings = self._base_warnings(ctx)
         plan = self._plan(view, cctx, warnings)
         rfis, scope_warnings = self._scope(cctx, user)
@@ -731,8 +736,9 @@ class ViewService:
                          if fold_name(v["name"]) == fold_name(name)), None)
             if view is None:
                 return
+            # the legacy build already counted this request's highlight shadow
             other = self._view_rows(view, user, strip_increment_terms(parse_query(q), n), None,
-                                    saved_query=False)
+                                    saved_query=False, highlight_shadow=False)
             lines = self._differences(result, other, view["id"])
             last = None
             if lines:
