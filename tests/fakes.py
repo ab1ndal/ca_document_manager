@@ -1347,6 +1347,15 @@ class InMemoryStore:
         with self._lock:
             return [copy.deepcopy(r.data) for _, r in self._live(project_id)]
 
+    def list_custom_attributes(self, project_id) -> list[tuple[str, list]]:
+        with self._lock:
+            out = []
+            for _, r in self._live(project_id):
+                attrs = r.data.get("customAttributes")
+                out.append((str(r.data.get("customIdentifier") or ""),
+                            copy.deepcopy(attrs) if isinstance(attrs, list) else []))
+            return out
+
     # ------------------------------------------------------------ locks
 
     @contextmanager

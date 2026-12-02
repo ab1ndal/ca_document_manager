@@ -1138,10 +1138,10 @@ def _catalog_update(store, pid: str, kind: str, write: Callable[[], Any]) -> Any
 
 def _legacy_attribute(f) -> dict:
     """A visible catalog field in the old `/rfis/attributes` shape (options: custom fields'
-    named, non-hidden ones, as the field list had them)."""
-    out = {"key": f.key, "label": f.name, "type": f.type, "category": f.category}
+    non-hidden ones; unnamed fields and options under their neutral "Unnamed ..." label)."""
+    out = {"key": f.key, "label": f.label, "type": f.type, "category": f.category}
     if f.origin == "custom":
-        options = [{"key": o.id, "label": o.name} for o in f.options if o.name and not o.hidden]
+        options = [{"key": o.id, "label": o.label} for o in f.options if not o.hidden]
         if options:
             out["options"] = options
     return out

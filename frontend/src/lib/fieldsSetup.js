@@ -5,7 +5,7 @@
 // references for requests and React keys only; they are never rendered.
 
 import { NotFoundError } from "./api.js";
-import { UUID_SOURCE, isOpaqueId, normalizeCatalog } from "./fieldCatalog.js";
+import { UUID_SOURCE, fieldLabel, isOpaqueId, normalizeCatalog, optionLabel } from "./fieldCatalog.js";
 import { describeSetupError } from "./setup.js";
 
 export const UNNAMED_FIELD = "Unnamed field";
@@ -21,6 +21,19 @@ export const IMPORT_ACCEPT = ".xlsx,.xlsm,.csv";
 
 const IMPORT_EXTENSIONS = [".xlsx", ".xlsm", ".csv"];
 const SOURCE_WORDS = { import: "From ACC export", manual: "Named by hand", sync: "From ACC" };
+// What kind of values a field holds (catalog valueKind), in words.
+const KIND_WORDS = {
+  options: "Dropdown",
+  text: "Text",
+  number: "Number",
+  date: "Date",
+  people: "People",
+  location: "Location",
+  complex: "List",
+};
+export const FIELDS_DESCRIPTION =
+  "Name the custom fields ACC sends and hide the ones nobody needs. A field without a name still shows in tables and exports, as “Unnamed field 1” and so on, until you name it; only hidden fields are left out.";
+export const MISSING_NAMES_TITLE = "Fields missing names";
 // Any UUID inside a longer string (the catalog check, isOpaqueId, is whole-string only).
 const HAS_UUID = new RegExp(UUID_SOURCE, "i");
 const UUID_ANYWHERE = new RegExp(UUID_SOURCE, "gi");
@@ -59,6 +72,9 @@ export function samplesText(usage) {
 
 export const sourceText = (nameSource) => SOURCE_WORDS[nameSource] ?? "";
 
+/** The value type in words ("Dropdown", "Date", …); "Unknown type" when not known yet. */
+export const kindText = (valueKind) => KIND_WORDS[valueKind] ?? "Unknown type";
+
 const customFields = (catalog) => (catalog?.fields || []).filter((f) => f.origin === "custom");
 const needsName = (x) => shownName(x.name) === null && usageCount(x) > 0;
 const unnamedFirst = (rows) => [...rows.filter((r) => r.unnamed), ...rows.filter((r) => !r.unnamed)];
@@ -75,7 +91,7 @@ function optionRow(o) {
   return {
     id: o.id,
     name: name ?? "",
-    title: name ?? UNNAMED_OPTION,
+    title: name ?? optionLabel(o),
     unnamed: name === null,
     needsName: needsName(o),
     source: name === null ? "" : sourceText(o.nameSource),
@@ -103,9 +119,10 @@ export function customRows(catalog) {
     return {
       key: f.key,
       name: name ?? "",
-      title: name ?? UNNAMED_FIELD,
+      title: name ?? fieldLabel(f),
       unnamed: name === null,
       needsName: needsName(f),
+      kind: kindText(f.valueKind),
       source: name === null ? "" : sourceText(f.nameSource),
       usage: usageText(f.usage),
       samples: samplesText(f.usage),
@@ -115,6 +132,30 @@ export function customRows(catalog) {
     };
   });
   return unnamedFirst(rows);
+}
+
+/**
+ * The custom rows split for the editor: `missing` = unnamed, not hidden and carrying values on
+ * RFIs (the "Fields missing names" list at the top: neutral label, value type, RFI count and
+ * example RFI numbers); `rest` = every other custom field (unnamed first, as `customRows`).
+ */
+export function splitCustomRows(catalog) {
+  const rows = customRows(catalog);
+  const isMissing = (r) => r.needsName && !r.hidden;
+  return { missing: rows.filter(isMissing), rest: rows.filter((r) => !isMissing(r)) };
+}
+
+/** "Dropdown · Used on 133 RFIs, e.g. 05887, 05891": the facts line of a missing-name row. */
+export function missingFacts(row) {
+  return [row.kind, row.usage].filter(Boolean).join(" · ");
+}
+
+/** The line under "Fields missing names". */
+export function missingNamesIntro(n) {
+  if (!n) return "";
+  return n === 1
+    ? "This ACC field holds values on RFIs but has no name. It shows under the label below in tables, the RFI panel and exports until you name it."
+    : `These ${n} ACC fields hold values on RFIs but have no name. They show under the labels below in tables, the RFI panel and exports until you name them.`;
 }
 
 /** Built-in fields: [{key, title, hidden}] in catalog order. */
@@ -213,8 +254,8 @@ const isStale = (err) => err?.status === 409 && err?.body?.error === "stale_cata
 /** How a field (or one of `field`'s options) is named for screen readers. */
 export function itemLabel(row, field = null) {
   const usage = row.usage ? ` (${row.usage})` : "";
-  if (field) return row.unnamed ? `an unnamed option of ${field.title}${usage}` : `${row.title} in ${field.title}`;
-  return row.unnamed ? `the unnamed field${usage}` : row.title;
+  if (field) return row.unnamed ? `${row.title} of ${field.title}${usage}` : `${row.title} in ${field.title}`;
+  return row.unnamed ? `${row.title}${usage}` : row.title;
 }
 
 /** The toast after a saved change: `change` is {name} or {hidden}; `title` the row's title before it. */

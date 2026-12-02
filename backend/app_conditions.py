@@ -444,7 +444,8 @@ def _operators(key: str, kind: str | None) -> list[str]:
 
 
 def _options(field) -> list[dict]:
-    return [{"id": o.id, "name": o.name} for o in field.options if o.name and not o.hidden]
+    return [{"id": o.id, "name": o.label, **({"unnamed": True} if not o.name else {})}
+            for o in field.options if not o.hidden]
 
 
 def schema_json(store, pid: str, cctx: ConditionContext) -> dict:
@@ -455,7 +456,9 @@ def schema_json(store, pid: str, cctx: ConditionContext) -> dict:
         ops = _operators(f.key, kind)
         if not ops:
             continue
-        entry = {"key": f.key, "name": f.name, "valueKind": kind, "operators": ops}
+        entry = {"key": f.key, "name": f.label, "valueKind": kind, "operators": ops}
+        if f.unnamed:
+            entry["unnamed"] = True
         if kind in ("status", "options", "location"):
             entry["options"] = _options(f)
         fields.append(entry)

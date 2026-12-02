@@ -253,3 +253,26 @@ describe("neighbors", () => {
     expect(neighbors(null, "a")).toEqual({ index: -1, total: 0, prev: null, next: null });
   });
 });
+
+describe("detailRows with unnamed ACC fields", () => {
+  const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+  it("shows them under their neutral labels, marked, with dates formatted; never an id", () => {
+    const rows = detailRows({
+      rfi: {},
+      customFields: [
+        { label: "Vendor ref", value: "V-7" },
+        { label: "Unnamed field 1", value: "Needs a site visit", unnamed: true },
+        { label: "Unnamed field 3", value: "2026-10-30", unnamed: true, type: "date" },
+        { label: "aaaaaaaa-0000-4000-8000-000000000001", value: "leaked" },
+        { label: "Unnamed field 2", value: "", unnamed: true },
+      ],
+    });
+    expect(rows).toEqual([
+      { label: "Vendor ref", value: "V-7" },
+      { label: "Unnamed field 1", value: "Needs a site visit", unnamed: true, hint: "This ACC field has no name yet — an admin can name it in Project setup → Fields." },
+      { label: "Unnamed field 3", value: "10/30/2026", unnamed: true, hint: "This ACC field has no name yet — an admin can name it in Project setup → Fields." },
+      { label: "Unnamed field", value: "leaked", unnamed: true, hint: "This ACC field has no name yet — an admin can name it in Project setup → Fields." },
+    ]);
+    for (const r of rows) for (const v of Object.values(r)) expect(String(v)).not.toMatch(UUID);
+  });
+});

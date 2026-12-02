@@ -20,7 +20,8 @@ from datetime import datetime
 from typing import Literal
 
 from backend.acc.fields import BUILTIN_RFI_FIELDS, STATUS_OPTIONS, custom_key_allowed
-from backend.fields import _UUID, UNLABELLED_OPTION, attr_values
+from backend.fields import (_UUID, UNLABELLED_OPTION, attr_values, unnamed_field_label,  # noqa: F401
+                            unnamed_option_label)
 from backend.store import fold_name
 
 ItemKind = Literal["rfi"]
@@ -31,6 +32,7 @@ ValueKind = Literal["options", "text", "number", "date", "people", "location", "
 CATALOG_SOURCES = ("legacy", "catalog")
 _SOURCE_ENV = "FIELD_CATALOG_SOURCE"
 _CUSTOM_TYPE = "string"
+_CUSTOM_DATE_TYPE = "date"  # a custom field whose values are dates (ACC stores midnight UTC)
 _CUSTOM_CATEGORY = "customAttributes"
 _MAX_EXAMPLES = 2
 _MAX_SAMPLES = 3
@@ -45,6 +47,12 @@ class CatalogOption:
     name_source: NameSource | None
     hidden: bool
     last_seen_at: datetime | None
+    unnamed_number: int = 0      # 1-based among all the field's options (0 = named)
+
+    @property
+    def label(self) -> str:
+        """What a reader sees: the name, else "Unnamed option N" (never the id)."""
+        return self.name or unnamed_option_label(self.unnamed_number)
 
 
 @dataclass(frozen=True)
@@ -58,22 +66,38 @@ class CatalogField:
     category: str                # ConfigTab group (core, dates, ..., customAttributes)
     hidden: bool
     options: tuple[CatalogOption, ...]   # sorted by name (natural), unnamed last
+    unnamed_number: int = 0      # 1-based among all the project's custom fields (0 = named)
+    seen: bool = False           # a sync saw it carrying a value (custom fields)
     _by_id: dict = dc_field(default=None, init=False, repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "_by_id", {o.id: o for o in self.options})
 
     @property
+    def unnamed(self) -> bool:
+        return not self.name
+
+    @property
+    def label(self) -> str:
+        """What a reader sees: the name, else "Unnamed field N" (N = its place among all
+        custom fields, first seen then key, so naming another never renumbers it; never the id)."""
+        return self.name or unnamed_field_label(self.unnamed_number)
+
+    @property
     def visible(self) -> bool:
-        return self.name is not None and not self.hidden
+        """Shown in pickers, tables, the detail panel and exports. Only an admin's `hidden`
+        hides a field: an unnamed field is shown under its neutral label (user rule: hidden
+        info is read as missing info)."""
+        return not self.hidden
 
     def option(self, option_id: str) -> CatalogOption | None:
         return self._by_id.get(option_id)
 
     def option_text(self, option_id: str) -> str:
-        """The option's name, else the neutral "Unlabelled option" (ids are never shown)."""
+        """The option's label ("Unnamed option N" when it has no name); an id the catalog does
+        not know reads "Unnamed option" (ids are never shown)."""
         opt = self.option(option_id)
-        return opt.name if opt is not None and opt.name else UNLABELLED_OPTION
+        return opt.label if opt is not None else unnamed_option_label(0)
 
     def matches_option(self, option_id: str, value: object) -> bool:
         """Does a stored RFI value of this field match option `option_id`?
@@ -117,8 +141,28 @@ class Catalog:
         return [f for f in self.fields if f.visible]
 
     def attribute_names(self) -> dict[str, str]:
-        """Custom key -> name, named fields only (hidden included: hidden is display-only)."""
+        """Custom key -> name, named fields only (hidden included: hidden is display-only).
+        For matching by name (flag rules, imports); display uses `attribute_labels`."""
         return {f.key: f.name for f in self.fields if f.origin == "custom" and f.name}
+
+    def attribute_labels(self) -> dict[str, str]:
+        """Custom key -> display label, every custom field ("Unnamed field N" when unnamed)."""
+        return {f.key: f.label for f in self.fields if f.origin == "custom"}
+
+    def option_display_labels(self) -> dict[str, dict[str, str]]:
+        """Custom key -> {option id -> display label}, every option ("Unnamed option N" when
+        unnamed; hidden included); fields without options are left out. For cell text."""
+        return {f.key: {o.id: o.label for o in f.options}
+                for f in self.fields if f.origin == "custom" and f.options}
+
+    def date_keys(self) -> frozenset[str]:
+        """Custom fields whose values are dates (epoch milliseconds read as dates)."""
+        return frozenset(f.key for f in self.fields
+                         if f.origin == "custom" and f.value_kind == "date")
+
+    def unnamed_fields(self) -> list[CatalogField]:
+        """Custom fields without a name that are not hidden, in catalog (numbering) order."""
+        return [f for f in self.fields if f.origin == "custom" and f.unnamed and not f.hidden]
 
     def option_labels(self) -> dict[str, dict[str, str]]:
         """Custom key -> {option id -> name}, named options only (hidden included); fields
@@ -168,24 +212,34 @@ def _named(row: dict) -> tuple[str | None, NameSource | None]:
     for col, source in (("name_manual", "manual"), ("name_import", "import"),
                         ("name_sync", "sync")):
         value = row.get(col)
-        if value:
+        if value and not _UUID.match(str(value).strip()):  # an id in a name column is no name
             return value, source
     return None, None
 
 
+def _positions(rows: list[dict], id_col: str) -> dict[str, int]:
+    """id -> 1-based position among ALL `rows` (named or not) by first seen, then id: the
+    stable "Unnamed ... N" number. Naming one row leaves a gap; nothing is renumbered."""
+    ordered = sorted(rows, key=lambda r: (_seen_key(r), r[id_col]))
+    return {r[id_col]: i for i, r in enumerate(ordered, 1)}
+
+
 def _sorted_options(rows: list[dict]) -> tuple[CatalogOption, ...]:
-    """Named options by natural name (then id), unnamed last by first seen, then id."""
+    """Named options by natural name (then id), unnamed last by first seen, then id; an unnamed
+    one numbered by its position among all the field's options (`_positions`)."""
     def key(row):
         name, _ = _named(row)
         if name:
             return (0, _natural(name), (False, 0.0), row["option_id"])
         return (1, (), _seen_key(row), row["option_id"])
 
+    numbers = _positions(rows, "option_id")
     out = []
     for row in sorted(rows, key=key):
         name, source = _named(row)
         out.append(CatalogOption(row["option_id"], name, source, bool(row.get("hidden")),
-                                 row.get("last_seen_at")))
+                                 row.get("last_seen_at"),
+                                 0 if name else numbers[row["option_id"]]))
     return tuple(out)
 
 
@@ -205,7 +259,9 @@ def build_catalog(project_id: str, item_kind: ItemKind, rows: dict,
                   rfi_types: dict[str, str]) -> Catalog:
     """Pure: `rows` in the `Store.get_catalog` shape + the synced RFI type map -> Catalog.
     Built-ins first in connector order (hidden from a stored built-in row), then custom fields
-    by display name (natural), unnamed last by first seen, then key."""
+    by display name (natural), unnamed last by first seen, then key; an unnamed one numbered
+    by its position among all custom fields by first seen, then key ("Unnamed field 3"; stable
+    when another field is named). A custom field whose values are dates gets type `date`."""
     field_rows = rows.get("fields") or []
     builtin_rows = {r["field_key"]: r for r in field_rows if r.get("origin") == "builtin"}
     opts_by_field: dict[str, list[dict]] = {}
@@ -230,13 +286,17 @@ def build_catalog(project_id: str, item_kind: ItemKind, rows: dict,
             return (0, _natural(name), (False, 0.0), row["field_key"])
         return (1, (), _seen_key(row), row["field_key"])
 
+    numbers = _positions(custom, "field_key")
     for row in sorted(custom, key=custom_key):
         name, source = _named(row)
+        kind = row.get("value_kind") or "unknown"
         fields.append(CatalogField(
             key=row["field_key"], origin="custom", name=name, name_source=source,
-            type=_CUSTOM_TYPE, value_kind=row.get("value_kind") or "unknown",
+            type=_CUSTOM_DATE_TYPE if kind == "date" else _CUSTOM_TYPE, value_kind=kind,
             category=_CUSTOM_CATEGORY, hidden=bool(row.get("hidden")),
-            options=_sorted_options(opts_by_field.get(row["field_key"], []))))
+            options=_sorted_options(opts_by_field.get(row["field_key"], [])),
+            unnamed_number=0 if name else numbers[row["field_key"]],
+            seen=row.get("first_seen_at") is not None))
     return Catalog(project_id, item_kind, int(rows.get("version") or 0), tuple(fields))
 
 
@@ -282,12 +342,13 @@ def option_usage_key(field_key: str, option_id: str) -> str:
 
 def catalog_usage(store, project_id: str, item_kind: ItemKind = "rfi") -> dict[str, Usage]:
     """Per custom field key and per `option_usage_key(field, option)`: how many stored RFIs
-    carry it, the highest RFI numbers and (text fields) sample values. One pass over the
-    project's stored RFIs; ids never appear in examples or samples."""
+    carry it, the highest RFI numbers and (text fields) sample values. One query reading only
+    the RFI numbers and custom attributes (`Store.list_custom_attributes`), one pass over them;
+    ids never appear in examples or samples."""
     kinds = {r["field_key"]: r.get("value_kind")
              for r in store.get_catalog(project_id, item_kind).get("fields") or []}
-    rfis = sorted(store.list_rfis(project_id),
-                  key=lambda r: _natural(str(r.get("customIdentifier") or "")), reverse=True)
+    rfis = sorted(store.list_custom_attributes(project_id),
+                  key=lambda r: _natural(r[0]), reverse=True)
     counts: dict[str, int] = {}
     examples: dict[str, list[str]] = {}
     samples: dict[str, list[str]] = {}
@@ -298,10 +359,9 @@ def catalog_usage(store, project_id: str, item_kind: ItemKind = "rfi") -> dict[s
         if ident and len(ex) < _MAX_EXAMPLES:
             ex.append(ident)
 
-    for rfi in rfis:
-        ident = str(rfi.get("customIdentifier") or "")
+    for ident, attrs in rfis:
         seen: dict[str, list] = {}
-        for attr in rfi.get("customAttributes") or []:
+        for attr in attrs or []:
             if not isinstance(attr, dict) or not attr.get("id"):
                 continue
             values = attr_values(attr)
@@ -333,25 +393,33 @@ def _usage_json(u: Usage | None) -> dict:
 
 
 def catalog_json(catalog: Catalog, *, all_: bool = False, usage: dict | None = None) -> dict:
-    """The frontend JSON (`GET /fields`). Default: visible fields with their named, non-hidden
-    options only. `all_=True`: every field and option (unnamed ones with `"name": null`) plus
-    per field/option `usage` (zeros when `usage` lacks it)."""
+    """The frontend JSON (`GET /fields`). Default: visible (not hidden) fields, named or not,
+    with their non-hidden options. `all_=True`: every field and option plus per field/option
+    `usage` (zeros when `usage` lacks it). Unnamed fields and options carry `"name": null`,
+    `"unnamed": true` and their neutral `label` ("Unnamed field 2"); named ones' label is
+    their name. `unnamedFields`: how many custom fields have no name, are not hidden and were
+    seen carrying a value (the main page's admin warning; no RFI scan, so it can include a
+    field whose values have since been removed: the warning points at the whole Fields section,
+    not only its "Fields missing names" list, which needs values on stored RFIs)."""
     usage = usage or {}
     out = []
     for f in catalog.fields if all_ else catalog.visible_fields():
         options = []
         for o in f.options:
-            if not all_ and (not o.name or o.hidden):
+            if not all_ and o.hidden:
                 continue
-            oj = {"id": o.id, "name": o.name, "nameSource": o.name_source, "hidden": o.hidden}
+            oj = {"id": o.id, "name": o.name, "label": o.label, "unnamed": not o.name,
+                  "nameSource": o.name_source, "hidden": o.hidden}
             if all_:
                 oj["usage"] = _usage_json(usage.get(option_usage_key(f.key, o.id)))
             options.append(oj)
-        fj = {"key": f.key, "origin": f.origin, "name": f.name, "nameSource": f.name_source,
+        fj = {"key": f.key, "origin": f.origin, "name": f.name, "label": f.label,
+              "unnamed": f.unnamed, "nameSource": f.name_source,
               "type": f.type, "valueKind": f.value_kind, "category": f.category,
               "hidden": f.hidden, "options": options}
         if all_:
             fj["usage"] = _usage_json(usage.get(f.key))
         out.append(fj)
     return {"projectId": catalog.project_id, "itemKind": catalog.item_kind,
-            "version": catalog.version, "fields": out}
+            "version": catalog.version, "fields": out,
+            "unnamedFields": sum(1 for f in catalog.unnamed_fields() if f.seen)}

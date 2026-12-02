@@ -2,6 +2,8 @@
 name every field and option exactly as today's `backend.fields` helpers do."""
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from backend import fields
@@ -69,13 +71,18 @@ def test_legacy_field_list_wins_over_learned(store):
 @pytest.mark.parametrize("learned", [{}, LEARNED], ids=["field-list-only", "learned"])
 def test_legacy_visible_set_equals_field_catalog(learned):
     catalog = legacy_catalog_from(learned)
-    got = {(f.key, f.name) for f in catalog.visible_fields()}
+    got = {(f.key, f.name) for f in catalog.visible_fields() if f.name}
     assert got == {(g["key"], g["label"]) for g in fields.field_catalog(learned)}
+    # an unnamed field is shown too, under its neutral label (never hidden for lack of a name)
+    unnamed = [f for f in catalog.visible_fields() if not f.name]
+    labels = [f.label for f in unnamed]
+    assert len(set(labels)) == len(labels)
+    assert all(re.fullmatch(r"Unnamed field [1-9]\d*", label) for label in labels)
 
 
 def test_legacy_visible_types_and_categories_equal_field_catalog():
     catalog = legacy_catalog_from(LEARNED)
-    got = {(f.key, f.name, f.type, f.category) for f in catalog.visible_fields()}
+    got = {(f.key, f.name, f.type, f.category) for f in catalog.visible_fields() if f.name}
     assert got == {(g["key"], g["label"], g["type"], g["category"])
                    for g in fields.field_catalog(LEARNED)}
 

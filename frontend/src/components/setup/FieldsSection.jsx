@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
-import { ChevronRight, FileUp } from "lucide-react";
+import { AlertTriangle, ChevronRight, FileUp } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -20,15 +20,19 @@ import {
   builtinRows,
   builtinSummary,
   checkImportFile,
-  customRows,
+  FIELDS_DESCRIPTION,
+  MISSING_NAMES_TITLE,
   errorText,
   fieldPath,
   fieldsHeader,
   importPreview,
   isFieldsUnavailable,
   itemLabel,
+  missingFacts,
+  missingNamesIntro,
   patchCatalog,
   savedText,
+  splitCustomRows,
   validateName,
 } from "@/lib/fieldsSetup";
 
@@ -138,9 +142,11 @@ function HideToggle({ checked, disabled, label, onChange }) {
 
 /** The name, badges and where-it-came-from lines shared by field and option rows. */
 function ItemBody({ row, canEdit, busy, nameLabel, placeholder, onRename }) {
-  const meta = [row.source, row.usage].filter(Boolean).join(" · ");
+  // An unnamed row says what it is called meanwhile ("Unnamed field 2") and what it holds.
+  const meta = row.unnamed ? missingFacts(row) : [row.source, row.usage].filter(Boolean).join(" · ");
   return (
     <div className="flex min-w-0 flex-1 flex-col gap-1">
+      {canEdit && row.unnamed ? <span className="text-sm font-medium text-slate-800">{row.title}</span> : null}
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         {canEdit ? (
           <div className="min-w-[12rem] flex-1">
@@ -278,6 +284,7 @@ export default function FieldsSection({ api, canEdit, onToast }) {
   const [upload, setUpload] = useState(null); // {file, preview, busy, error}
   const [builtinsOpen, setBuiltinsOpen] = useState(false);
   const versionRef = useRef(null);
+  const missingId = useId();
 
   const adopt = useCallback((next) => {
     if (!next) return;
@@ -373,7 +380,7 @@ export default function FieldsSection({ api, canEdit, onToast }) {
     }
   };
 
-  const description = "Name the custom fields ACC sends and hide the ones nobody needs. Unnamed and hidden fields stay out of tables and exports.";
+  const description = FIELDS_DESCRIPTION;
 
   if (loadState === "unavailable") {
     return (
@@ -383,7 +390,7 @@ export default function FieldsSection({ api, canEdit, onToast }) {
     );
   }
 
-  const rows = catalog ? customRows(catalog) : [];
+  const { missing, rest: rows } = catalog ? splitCustomRows(catalog) : { missing: [], rest: [] };
   const builtins = catalog ? builtinRows(catalog) : [];
 
   return (
@@ -438,7 +445,29 @@ export default function FieldsSection({ api, canEdit, onToast }) {
           </div>
         ) : null}
 
-        {catalog && rows.length === 0 ? (
+        {missing.length ? (
+          <section
+            aria-labelledby={`${missingId}-title`}
+            className="overflow-hidden rounded-xl border border-amber-200 bg-amber-50/60"
+          >
+            <div className="flex items-start gap-3 px-4 pt-3.5 pb-3">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+              <div className="min-w-0">
+                <h4 id={`${missingId}-title`} className="text-sm font-semibold text-amber-950">
+                  {MISSING_NAMES_TITLE} <span className="font-normal tabular-nums text-amber-900">· {missing.length}</span>
+                </h4>
+                <p className="mt-0.5 max-w-[72ch] text-sm text-amber-900">{missingNamesIntro(missing.length)}</p>
+              </div>
+            </div>
+            <ul className="divide-y divide-amber-100 border-t border-amber-200 bg-white/70">
+              {missing.map((row) => (
+                <CustomFieldRow key={row.key} row={row} canEdit={canEdit} pending={pending} onRename={rename} onHide={hide} />
+              ))}
+            </ul>
+          </section>
+        ) : null}
+
+        {catalog && rows.length === 0 && missing.length === 0 ? (
           <p className="rounded-xl border border-dashed border-slate-200 px-4 py-6 text-center text-sm text-slate-500">
             {canEdit
               ? "No custom fields yet. They appear here once a sync finds them on RFIs, or when you import an ACC export."
@@ -448,7 +477,7 @@ export default function FieldsSection({ api, canEdit, onToast }) {
 
         {rows.length ? (
           <div>
-            <h4 className="mb-2 text-sm font-semibold text-slate-800">Custom fields</h4>
+            <h4 className="mb-2 text-sm font-semibold text-slate-800">{missing.length ? "Other custom fields" : "Custom fields"}</h4>
             <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200">
               {rows.map((row) => (
                 <CustomFieldRow key={row.key} row={row} canEdit={canEdit} pending={pending} onRename={rename} onHide={hide} />

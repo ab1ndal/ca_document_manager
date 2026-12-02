@@ -20,7 +20,7 @@ from backend.acc.fields import BUILTIN_KEYS, VALUE_LIST_KEYS
 from backend.catalog import Catalog, CatalogField, CatalogOption, _sorted_options
 from backend.conditions.model import PSEUDO_FIELDS, ConditionContext
 from backend.conditions.tags import normalize
-from backend.fields import attr_values, search_text
+from backend.fields import attr_values, epoch_ms_date, search_text
 from backend.inc3_log import PT, calendar_date
 from backend.inc3_log import pt_date as _instant_pt_date
 from backend.store import OPEN_STATUSES, fold_name
@@ -112,11 +112,15 @@ def person_ids(value) -> set[str]:
 def pt_date(value, *, date_only: bool = False) -> date | None:
     """The Pacific calendar date of a stored timestamp; a bare `YYYY-MM-DD` is that date.
     `date_only` fields (ACC stores them as midnight UTC) read as their UTC calendar day, the
-    day the table shows. Unreadable values -> None."""
+    day the table shows; so do 13-digit epoch milliseconds (how ACC stores some date custom
+    fields). Unreadable values -> None."""
     if value is None or value == "":
         return None
     if isinstance(value, date) and not isinstance(value, datetime):
         return value
+    epoch_day = epoch_ms_date(value)
+    if epoch_day is not None:
+        return epoch_day
     if date_only or (isinstance(value, str) and _BARE_DATE.match(value)):
         return calendar_date(value)
     return _instant_pt_date(value)

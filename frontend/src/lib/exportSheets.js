@@ -1,4 +1,5 @@
 import { formatDateTime } from "./dates.js";
+import { columnHeader } from "./fieldCatalog.js";
 import { rowFlagLabels } from "./flags.js";
 import { reasonLabel, statusLabel } from "./labels.js";
 import { describeSyncError } from "./setup.js";
@@ -13,7 +14,7 @@ export function buildSheets(data, fields, meta = {}) {
     .filter((f) => f?.enabled)
     .slice()
     .sort((a, b) => Number(a?.order ?? 0) - Number(b?.order ?? 0));
-  const fieldCols = enabled.map((f) => ({ key: f.key, header: f.label ?? f.key, type: f.type || "string" }));
+  const fieldCols = enabled.map((f) => ({ key: f.key, header: columnHeader(f), type: f.type || "string" }));
 
   const stateCol = { key: "newState", header: "New/Updated", type: "string" };
   // Flags column whenever the view defines flags (labels, never rule keys).

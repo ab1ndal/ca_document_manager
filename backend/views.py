@@ -214,7 +214,8 @@ class ViewService:
         identity = self.store.get_acc_identity(self.project_id)
         types = self.store.get_config(self.project_id, "rfi_types") or {}
         catalog = self._catalog()
-        option_map = catalog.option_labels()
+        # cell text: every option's label ("Unnamed option N" when unnamed, never an id)
+        option_map = catalog.option_display_labels()
         return {
             "identity": identity,
             "user_id": identity.get("user_id") if identity else None,
@@ -224,8 +225,10 @@ class ViewService:
             "options": increment_options(),
             "locations": self.store.get_locations(self.project_id),
             "option_map": option_map,
+            "date_keys": catalog.date_keys(),
+            # flag rules match real names only
             "flags": flag_rules.resolve(flag_rules.load_rules(), catalog.attribute_names(),
-                                        option_map),
+                                        catalog.option_labels()),
             "catalog": catalog,
         }
 
@@ -299,7 +302,8 @@ class ViewService:
 
     def _row(self, rfi: StoredRfi, meta: dict, new_state: str | None, fields, ctx: dict,
              derived: dict[str, dict] | None = None) -> dict:
-        row = flatten_custom_attributes(rfi.data, ctx["locations"], options=ctx["option_map"])
+        row = flatten_custom_attributes(rfi.data, ctx["locations"], options=ctx["option_map"],
+                                        dates=ctx["date_keys"])
         row.update(meta)
         row["newState"] = new_state
         row["flags"] = flag_rules.row_flags(rfi.data, ctx["flags"])
@@ -755,11 +759,21 @@ class ViewService:
 
     # ------------------------------------------------------------------ one RFI (detail panel)
 
+    @staticmethod
+    def _custom_field(field, label: str, value) -> dict:
+        out = {"label": label, "value": value}
+        if field.unnamed:
+            out["unnamed"] = True  # the panel marks it: an admin can name it in setup
+        if field.type == "date":
+            out["type"] = "date"  # "YYYY-MM-DD"; the panel shows the app's date format
+        return out
+
     def rfi_detail(self, rfi_id: str) -> dict:
         """One stored RFI of this project for the detail panel; the store only (never ACC).
         Any non-deleted RFI of the project (the table scope is a filter, not a permission);
         unknown, other-project or deleted -> NotFound. Custom attributes come back only as
-        labelled `customFields` (unnamed ones hidden, no ids); people stay ACC user ids for the
+        labelled `customFields` (no ids; an unnamed one as "Unnamed field N" with
+        `"unnamed": true`, a date one with `"type": "date"`); people stay ACC user ids for the
         frontend's lookup names, like the table. `activity` / `comments` (synced ACC activity
         log and comments, None until a sync read them) are id-free: their people, locations,
         type and custom attributes are resolved here (`backend.history`)."""
@@ -768,13 +782,14 @@ class ViewService:
             raise NotFound()
         data = rfi.data
         catalog = self._catalog()
-        option_map = catalog.option_labels()
+        option_map = catalog.option_display_labels()
+        dates = catalog.date_keys()
         flat = flatten_custom_attributes(data, self.store.get_locations(self.project_id),
-                                         options=option_map)
+                                         options=option_map, dates=dates)
         attr_ids = [a.get("id") for a in data.get("customAttributes") or []
                     if isinstance(a, dict) and a.get("id")]
         values = {aid: flat.pop(aid) for aid in attr_ids if aid in flat}
-        labels = catalog.attribute_names()
+        labels = catalog.attribute_labels()
         shown = [key for key in self._detail_order(catalog) if key in values]
         types = self.store.get_config(self.project_id, "rfi_types") or {}
         type_name = str(types.get(data.get("rfiTypeId")) or "").strip() or None
@@ -786,14 +801,17 @@ class ViewService:
         history = self.store.get_rfi_history(self.project_id, rfi_id)
         people = self.store.get_people(self.project_id)
         timeline_ctx = {"people": people, "locations": self.store.get_locations(self.project_id),
-                        "types": types, "attr_labels": labels, "option_map": option_map}
+                        "types": types, "attr_labels": labels, "option_map": option_map,
+                        "date_keys": dates}
         return {
             # None = not read by a sync yet; names resolved here (no ids in the payload)
             "activity": activity_timeline(history.get("activity"), timeline_ctx),
             "comments": comment_list(history.get("comments"), people),
             "rfi": flat,
             "typeName": type_name,
-            "customFields": [{"label": labels[aid], "value": values[aid]} for aid in shown],
+            # unnamed fields under their neutral label, marked so the panel can say so
+            "customFields": [self._custom_field(catalog.field(aid), labels[aid], values[aid])
+                             for aid in shown],
             "receivedByNyaAt": received.isoformat() if received else None,
             # None = no file names stored (folder not read by a sync yet, or no attachments;
             # the frontend tells them apart with `attachmentsCount`)
