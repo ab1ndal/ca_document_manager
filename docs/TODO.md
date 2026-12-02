@@ -20,7 +20,7 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
   `prove --axis conditions` = identical (no notes); `received-check` DB 0 / `--live` 0; snapshots
   `snapshot-post-seed-20261202.json` vs `snapshot-after-conditions-20261202.json` identical.
   Skipped: Task 20 browser check (needs sign-in) and the 3-day shadow (v2 not main log).
-  **(you)** open INC 1–6 on calog: picker, Accept/Reject/Undo, export, received date in detail panel.
+  Browser-checked on calog by the user (2026-12-02).
   Rollback: `python -m backend.conditions_cli mode --project <ucsf id> legacy --confirm`.
 - Live bug found + fixed on the way (deployed `+5cf9f1bb1f2c`): saved views' columns are ConfigTab's
   field objects (backend wanted key strings → migrate failed, conditions mode would show no
@@ -213,7 +213,7 @@ to the Entra group `CADocManager-Users` (48 people) — all 11 UCSF members are 
 - [ ] One-time live check: ACC comments call matches the docs (do once local API restarted)
 
 ### Release
-- [ ] **(you)** Browser check of the RFI logs (checkpoint): sign-in, INC 1–6,
+- [x] Browser check on calog done by the user (2026-12-02): sign-in, INC 1–6,
       Accept/Reject/Undo, detail panel, attachments, export, setup page, People
 - [x] v1 production pinned: `main` locked, `v1-final` tag protected
 - [~] Azure deployment (RG `projectfinder`, centralus)
