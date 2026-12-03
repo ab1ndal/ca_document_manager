@@ -36,6 +36,7 @@ fastembed = ">=0.7.4,<0.8.0"
 [tool.poetry.group.dev.dependencies]
 httpx = "^0.28.1"
 pytest = "^9.2.0"
+pytest-xdist = "^3.8.0"
 
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]
@@ -46,4 +47,5 @@ testpaths = ["tests"]
 markers = [
     "db: needs PG_TEST_DB (Postgres)",
     "live: hits live ACC; run with RUN_LIVE=1",
+    "timing: wall-clock budget; skipped under xdist (-n), runs in the serial suite",
 ]

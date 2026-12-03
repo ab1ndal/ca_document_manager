@@ -15,14 +15,27 @@ def _legacy_field_source(monkeypatch):
     monkeypatch.setenv("FIELD_CATALOG_SOURCE", "legacy")
 
 
+def pytest_configure(config):
+    """Postgres variants share one test database (`PG_TEST_DB`, wiped per test): never run
+    them on several xdist workers at once. The fast suite (`PG_TEST_DB` unset) may use -n."""
+    if os.environ.get("PG_TEST_DB") and getattr(config.option, "numprocesses", None):
+        raise pytest.UsageError(
+            "PG_TEST_DB is set: run the Postgres tests without -n (one process); "
+            "use -n only for the fast suite with PG_TEST_DB unset")
+
+
 def pytest_collection_modifyitems(config, items):
     run_live = os.environ.get("RUN_LIVE") == "1"
     skip_live = pytest.mark.skip(reason="live ACC test; set RUN_LIVE=1")
+    parallel = bool(os.environ.get("PYTEST_XDIST_WORKER"))
+    skip_timing = pytest.mark.skip(reason="wall-clock timing test: run without -n")
     for item in items:
         if "pg_store" in getattr(item, "fixturenames", ()):
             item.add_marker(pytest.mark.db)
         if "live" in item.keywords and not run_live:
             item.add_marker(skip_live)
+        if parallel and "timing" in item.keywords:
+            item.add_marker(skip_timing)
 
 
 @pytest.fixture

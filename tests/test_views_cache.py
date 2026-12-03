@@ -138,6 +138,7 @@ def test_any_write_is_a_miss():
     assert rid in {r["id"] for r in decided["rejected"]}
 
 
+@pytest.mark.timing
 def test_closed_group_warm_within_budget_cold_not_slower():
     store = _store(_rows(), widened=True)
     svc = ViewService(store, P, conditions_mode="conditions")
