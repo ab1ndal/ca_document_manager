@@ -1019,7 +1019,7 @@ def test_rescope_at_sync_end_after_scope_change(clock):
     assert res["counts"]["rescoped"] == 2
     assert store.get_project(PID)["scope_hash"] not in (None, first_hash)
     row = store.get_rfi(PID, closed["id"])
-    assert row.became_candidate_at == row.first_seen_at
+    assert row.became_candidate_at is None  # rescope keeps it: never "new"
 
 
 def test_scope_change_mid_run_rescoped_at_end(clock):

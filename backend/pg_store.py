@@ -183,7 +183,8 @@ def _creds(row, box: SecretBox) -> Credentials | None:
 
 _PROJECT_KEYS = ("id", "name", "connector", "connector_settings", "item_kinds", "scope",
                  "status", "created_at", "created_by", "updated_at", "updated_by",
-                 "scope_version", "scope_hash", "conditions_mode", "highlight_source")
+                 "scope_version", "scope_hash", "conditions_mode", "highlight_source",
+                 "involvement_hash")
 _PROJECT_COLS = ", ".join(_PROJECT_KEYS)
 
 
@@ -1463,25 +1464,49 @@ class PostgresStore:
                        "nyaSeenAccount": r[9], "viewGroup": r[10], "detailStale": bool(r[11])}
                 for r in rows}
 
+    # The history half (Store protocol): a received date marks the RFI; the earliest sighting
+    # wins (time, source 'history', the identity account); last seen only moves forward; a
+    # None date never clears anything.
+    _RECEIVED_V2_UPSERT = """
+        INSERT INTO rfi_derived AS d (project_id, rfi_id, received_at_v2, received_def_hash,
+                                      row_updated_at, nya_first_seen_at, nya_last_seen_at,
+                                      nya_seen_source, nya_seen_account)
+        SELECT %(pid)s, x.r, x.t, x.h, %(now)s, x.t, x.t,
+               CASE WHEN x.t IS NOT NULL THEN 'history' END,
+               CASE WHEN x.t IS NOT NULL THEN %(user)s::text END
+        FROM unnest(%(ids)s::text[], %(t)s::timestamptz[], %(h)s::text[]) AS x(r, t, h)
+        ON CONFLICT (project_id, rfi_id) DO UPDATE SET
+            received_at_v2 = excluded.received_at_v2,
+            received_def_hash = excluded.received_def_hash,
+            row_updated_at = excluded.row_updated_at,
+            nya_first_seen_at = CASE WHEN excluded.received_at_v2 IS NOT NULL AND
+                (d.nya_first_seen_at IS NULL OR excluded.received_at_v2 < d.nya_first_seen_at)
+                THEN excluded.received_at_v2 ELSE d.nya_first_seen_at END,
+            nya_seen_source = CASE WHEN excluded.received_at_v2 IS NOT NULL AND
+                (d.nya_first_seen_at IS NULL OR excluded.received_at_v2 < d.nya_first_seen_at)
+                THEN 'history' ELSE d.nya_seen_source END,
+            nya_seen_account = CASE WHEN excluded.received_at_v2 IS NOT NULL AND
+                (d.nya_first_seen_at IS NULL OR excluded.received_at_v2 < d.nya_first_seen_at)
+                THEN excluded.nya_seen_account ELSE d.nya_seen_account END,
+            nya_last_seen_at = CASE WHEN excluded.received_at_v2 IS NULL THEN d.nya_last_seen_at
+                ELSE GREATEST(d.nya_last_seen_at, excluded.received_at_v2) END
+    """
+
     def set_received_v2(self, project_id, values) -> None:
         items = [(str(k), v[0], str(v[1])) for k, v in (values or {}).items()]
         if not items:
             return
         now = self.now()
         with self._tx() as conn:
+            ident = conn.execute("SELECT user_id FROM acc_identity WHERE id = %s",
+                                 (project_id,)).fetchone()
+            user_id = ident[0] if ident else None
             for i in range(0, len(items), BATCH_SIZE):
                 batch = items[i:i + BATCH_SIZE]
-                conn.execute(
-                    "INSERT INTO rfi_derived (project_id, rfi_id, received_at_v2,"
-                    "  received_def_hash, row_updated_at)"
-                    " SELECT %s, r, t, h, %s"
-                    " FROM unnest(%s::text[], %s::timestamptz[], %s::text[]) AS x(r, t, h)"
-                    " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
-                    "   received_at_v2 = excluded.received_at_v2,"
-                    "   received_def_hash = excluded.received_def_hash,"
-                    "   row_updated_at = excluded.row_updated_at",
-                    (project_id, now, [b[0] for b in batch], [b[1] for b in batch],
-                     [b[2] for b in batch]))
+                conn.execute(self._RECEIVED_V2_UPSERT, {
+                    "pid": project_id, "now": now, "user": user_id,
+                    "ids": [b[0] for b in batch], "t": [b[1] for b in batch],
+                    "h": [b[2] for b in batch]})
 
     def received_backlog(self, project_id, def_hash, limit) -> dict[str, list[dict]]:
         with self._tx() as conn:
@@ -1980,16 +2005,47 @@ class PostgresStore:
             flips = [(rid, not was) for rid, data, was in rows if bool(scope(data)) != was]
             for i in range(0, len(flips), BATCH_SIZE):
                 batch = flips[i:i + BATCH_SIZE]
-                conn.execute(
-                    "UPDATE rfis SET in_scope = x.sc,"
-                    "  became_candidate_at = CASE WHEN x.sc THEN rfis.first_seen_at"
-                    "    ELSE rfis.became_candidate_at END"
+                conn.execute(  # became_candidate_at kept: a scope edit is never "new"
+                    "UPDATE rfis SET in_scope = x.sc"
                     " FROM unnest(%s::text[], %s::boolean[]) AS x(id, sc)"
                     " WHERE rfis.project_id = %s AND rfis.id = x.id",
                     ([b[0] for b in batch], [b[1] for b in batch], project_id))
             conn.execute("UPDATE projects SET scope_hash = %s WHERE id = %s",
                          (scope_hash, project_id))
         return len(flips)
+
+    def refresh_involvement(self, project_id, involved, involvement_hash) -> dict:
+        now = self.now()
+        with self._tx() as conn:
+            if conn.execute("SELECT 1 FROM projects WHERE id = %s FOR UPDATE",
+                            (project_id,)).fetchone() is None:
+                raise KeyError(project_id)
+            ident = conn.execute("SELECT user_id FROM acc_identity WHERE id = %s",
+                                 (project_id,)).fetchone()
+            user_id = ident[0] if ident else None
+            rows = conn.execute(
+                "SELECT r.id, r.data, r.status, d.view_group, d.nya_first_seen_at IS NOT NULL,"
+                "  COALESCE(d.detail_stale, false)"
+                f" FROM {_RFI_FROM} WHERE r.project_id = %s ORDER BY r.id FOR UPDATE OF r",
+                (project_id,)).fetchall()
+            marked = regrouped = 0
+            todo = []  # (id, group, inv, detail_stale): rows whose derived columns change
+            for rid, data, status, old_group, was_marked, stale in rows:
+                inv = bool(involved(data))
+                grp = view_group(status, inv)
+                marked += inv and not was_marked
+                regrouped += grp != old_group
+                if inv or grp != old_group:
+                    todo.append((rid, grp, inv, stale))
+            for i in range(0, len(todo), BATCH_SIZE):
+                batch = todo[i:i + BATCH_SIZE]
+                conn.execute(self._DERIVED_UPSERT, {  # detail_stale written back unchanged
+                    "pid": project_id, "now": now, "user": user_id,
+                    "ids": [b[0] for b in batch], "g": [b[1] for b in batch],
+                    "inv": [b[2] for b in batch], "ds": [b[3] for b in batch]})
+            conn.execute("UPDATE projects SET involvement_hash = %s WHERE id = %s",
+                         (involvement_hash, project_id))
+        return {"marked": int(marked), "regrouped": int(regrouped)}
 
     def detail_states(self, project_id) -> dict[str, tuple[bool, datetime | None]]:
         with self._tx() as conn:

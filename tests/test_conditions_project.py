@@ -209,7 +209,7 @@ def test_live_scope_rows_stale_fallback_no_writes(memory_store, clock):
     assert stale is True
     assert [r.data["id"] for r in rows] == sorted([a["id"], b["id"]])  # live only, by id
     newly = next(r for r in rows if r.data["id"] == b["id"])
-    assert newly.became_candidate_at == newly.first_seen_at == t0  # as a re-scope would set
+    assert newly.became_candidate_at is None  # kept, as a re-scope does (never "new")
     assert store.scope_ids(P) == {a["id"]}  # stored rows untouched
     # the later re-scope agrees with the in-process rows
     cp.ensure_scope(store, P)

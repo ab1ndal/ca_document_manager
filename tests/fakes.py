@@ -503,7 +503,8 @@ class InMemoryStore:
                 "connector_settings": {}, "item_kinds": ["rfi"], "scope": default_scope(),
                 "status": "setup", "created_at": now, "created_by": by,
                 "updated_at": now, "updated_by": by,
-                "scope_version": 0, "scope_hash": None, "conditions_mode": "legacy",
+                "scope_version": 0, "scope_hash": None, "involvement_hash": None,
+                "conditions_mode": "legacy",
                 "highlight_source": "rules"}
             self._audit_add(project_id, by, "project_created",
                             {"name": name, "connector": connector})
@@ -1076,12 +1077,31 @@ class InMemoryStore:
                     continue
                 sc = bool(scope(copy.deepcopy(r.data)))
                 if sc != r.in_scope:
-                    if sc:
-                        r.became_candidate_at = r.first_seen_at
-                    r.in_scope = sc
+                    r.in_scope = sc  # became_candidate_at kept: a scope edit is never "new"
                     changed += 1
             self._projects[project_id]["scope_hash"] = scope_hash
             return changed
+
+    def refresh_involvement(self, project_id, involved, involvement_hash) -> dict:
+        with self._lock:
+            self._need_project(project_id)
+            user = self._identity_user(project_id)
+            now = self.now()
+            derived = self._derived.setdefault(project_id, {})
+            marked = regrouped = 0
+            for (p, rid), r in sorted(self._rfis.items()):
+                if p != project_id:
+                    continue
+                inv = bool(involved(copy.deepcopy(r.data)))
+                grp = view_group(r.columns["status"], inv)
+                e = self._derived_row(derived, rid)
+                if inv and e.get("nya_first_seen_at") is None:
+                    marked += 1
+                if e.get("view_group") != grp:
+                    regrouped += 1
+                self._write_involvement(derived, rid, inv, grp, user, now, stale=None)
+            self._projects[project_id]["involvement_hash"] = involvement_hash
+            return {"marked": marked, "regrouped": regrouped}
 
     # ------------------------------------------------------------ condition-builder settings
 
@@ -1435,9 +1455,18 @@ class InMemoryStore:
     def set_received_v2(self, project_id, values) -> None:
         with self._lock:
             d = self._derived.setdefault(project_id, {})
+            user = self._identity_user(project_id)
             for rid, (received, def_hash) in (values or {}).items():
                 e = self._derived_row(d, rid)
                 e["received_v2"], e["received_def_hash"] = received, str(def_hash)
+                if received is None:
+                    continue  # never clears a mark
+                first = e.get("nya_first_seen_at")
+                if first is None or received < first:  # first sighting wins
+                    e["nya_first_seen_at"], e["nya_seen_source"] = received, "history"
+                    e["nya_seen_account"] = user
+                last = e.get("nya_last_seen_at")
+                e["nya_last_seen_at"] = received if last is None else max(last, received)
 
     def received_backlog(self, project_id, def_hash, limit) -> dict[str, list[dict]]:
         with self._lock:

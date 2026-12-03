@@ -2711,7 +2711,7 @@ def test_scope_rows_ids_without_detail(store, rfi_factory):
     assert store.scope_rows("other-project") == []
 
 
-def test_rescope_newly_in_gets_first_seen_and_sets_hash(store, clock, rfi_factory):
+def test_rescope_newly_in_keeps_became_and_sets_hash(store, clock, rfi_factory):
     store.create_project(P, "Proj", "acc", "a@nyase.com")
     store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
     t0 = clock()
@@ -2724,7 +2724,7 @@ def test_rescope_newly_in_gets_first_seen_and_sets_hash(store, clock, rfi_factor
     changed = store.rescope(P, lambda d: d["title"].startswith("X"), "hash-1")
     assert changed == 3  # a out, b in, gone in
     assert store.scope_ids(P) == {b["id"]}
-    assert store.get_rfi(P, b["id"]).became_candidate_at == t0  # first_seen_at, not "new"
+    assert store.get_rfi(P, b["id"]).became_candidate_at is None  # kept: never "new"
     assert store.get_rfi(P, a["id"]).became_candidate_at == t0  # left scope: kept
     assert store.get_project(P)["scope_hash"] == "hash-1"
     assert store.get_project(P)["updated_at"] == t0  # not a project edit
@@ -2855,7 +2855,9 @@ def test_rfi_derived_new_keys(store):
     store.set_received_v2(P, {"r1": (t2, "H"), "r2": (None, "H")})
     got = store.get_rfi_derived(P, ["r1", "r2"])
     assert got["r1"] == {"receivedAt": t1, "attachmentNames": [], "receivedAtV2": t2,
-                         "receivedDefHash": "H", "attachmentFiles": None, **INV0}
+                         "receivedDefHash": "H", "attachmentFiles": None,
+                         **INV0, "nyaFirstSeenAt": t2, "nyaLastSeenAt": t2,
+                         "nyaSeenSource": "history"}  # history half marks it
     assert got["r2"] == {"receivedAt": None, "attachmentNames": [], "receivedAtV2": None,
                          "receivedDefHash": "H", "attachmentFiles": None, **INV0}
     store.set_activity_results(P, {"r1": ("u1b", None)})  # legacy writes keep v2
@@ -4059,3 +4061,148 @@ def test_legacy_coreviewer_then_assignee_gets_candidate_at(store, clock, rfi_fac
     t1 = clock.advance(minutes=1)
     store.upsert_search_rows(P, [{**r, "assignedTo": [{"id": ME}]}], involved=_widened)
     assert store.get_rfi(P, r["id"]).became_candidate_at == t1
+
+
+# ---------------------------------------------------------- history half, refresh_involvement
+
+def test_set_received_v2_marks_history_first_sighting(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    clock()
+    r = rfi_factory(status="closed", assignedTo=[{"id": OTHER}])
+    store.upsert_search_rows(P, [r])
+    assert _d(store, r["id"])["nyaFirstSeenAt"] is None
+    mar3 = fx.BASE_TIME - timedelta(days=30)
+    store.set_received_v2(P, {r["id"]: (mar3, "h1")})
+    d = _d(store, r["id"])
+    assert (d["nyaFirstSeenAt"], d["nyaLastSeenAt"], d["nyaSeenSource"], d["nyaSeenAccount"],
+            d["receivedAtV2"]) == (mar3, mar3, "history", ME, mar3)
+    t1 = clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**r, "assignedTo": [{"id": ME}]}])  # later current mark
+    d = _d(store, r["id"])
+    assert (d["nyaFirstSeenAt"], d["nyaLastSeenAt"], d["nyaSeenSource"]) == (mar3, t1, "history")
+
+
+def test_set_received_v2_earlier_history_replaces_later_current(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    r = rfi_factory(status="open")
+    store.upsert_search_rows(P, [r])
+    earlier = t0 - timedelta(days=10)
+    store.set_received_v2(P, {r["id"]: (earlier, "h1")})
+    d = _d(store, r["id"])
+    assert (d["nyaFirstSeenAt"], d["nyaLastSeenAt"], d["nyaSeenSource"]) == (earlier, t0, "history")
+    # a later history date never replaces the first sighting
+    s = rfi_factory(status="open")
+    store.upsert_search_rows(P, [s])
+    later = t0 + timedelta(days=1)
+    store.set_received_v2(P, {s["id"]: (later, "h1")})
+    d = _d(store, s["id"])
+    assert (d["nyaFirstSeenAt"], d["nyaLastSeenAt"], d["nyaSeenSource"]) == (t0, later, "current")
+
+
+def test_set_received_v2_none_never_clears_mark(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    r = rfi_factory(status="open")
+    store.upsert_search_rows(P, [r])
+    store.set_received_v2(P, {r["id"]: (None, "h2")})
+    d = _d(store, r["id"])
+    assert (d["nyaFirstSeenAt"], d["nyaLastSeenAt"], d["nyaSeenSource"], d["nyaSeenAccount"],
+            d["receivedAtV2"], d["receivedDefHash"]) == (t0, t0, "current", ME, None, "h2")
+    u = rfi_factory(status="open", assignedTo=[{"id": OTHER}])
+    store.upsert_search_rows(P, [u])
+    store.set_received_v2(P, {u["id"]: (None, "h2")})
+    assert _d(store, u["id"])["nyaFirstSeenAt"] is None
+
+
+def test_set_received_v2_earlier_history_replaces_account(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    r = rfi_factory(status="open")
+    store.upsert_search_rows(P, [r])
+    assert _d(store, r["id"])["nyaSeenAccount"] == ME
+    store.replace_connection(P, "at2", "rt2", 3600, OTHER, "NYA 2")
+    store.set_received_v2(P, {r["id"]: (t0 + timedelta(days=1), "h1")})  # later: account kept
+    assert _d(store, r["id"])["nyaSeenAccount"] == ME
+    earlier = t0 - timedelta(days=2)
+    store.set_received_v2(P, {r["id"]: (earlier, "h1")})
+    d = _d(store, r["id"])
+    assert (d["nyaFirstSeenAt"], d["nyaSeenSource"], d["nyaSeenAccount"]) == (
+        earlier, "history", OTHER)
+
+
+def test_refresh_involvement_marks_regroups_sets_hash(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    clock()
+    co = rfi_factory(status="open", assignedTo=[{"id": OTHER}], coReviewers=[{"id": ME}])
+    mine = rfi_factory(status="open")
+    gone = rfi_factory(status="closed", assignedTo=[{"id": OTHER}], coReviewers=[{"id": ME}])
+    store.upsert_search_rows(P, [co, mine, gone])
+    store.mark_deleted(P, {gone["id"]})
+    assert _d(store, co["id"])["viewGroup"] == 2
+    assert store.get_project(P)["involvement_hash"] is None
+    t1 = clock.advance(minutes=1)
+    got = store.refresh_involvement(P, _widened, "inv-1")
+    assert got == {"marked": 2, "regrouped": 1}  # co + gone marked; co 2 -> 1
+    d = _d(store, co["id"])
+    assert (d["viewGroup"], d["nyaFirstSeenAt"], d["nyaLastSeenAt"], d["nyaSeenSource"],
+            d["nyaSeenAccount"]) == (1, t1, t1, "current", ME)
+    assert _d(store, gone["id"])["nyaFirstSeenAt"] == t1  # deleted rows too
+    assert store.get_project(P)["involvement_hash"] == "inv-1"
+    assert store.refresh_involvement(P, _widened, "inv-1") == {"marked": 0, "regrouped": 0}
+    with pytest.raises(KeyError):
+        store.refresh_involvement("nope-1", _widened, "h")
+
+
+def test_refresh_involvement_narrower_rule_keeps_marks(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    r = rfi_factory(status="open")
+    store.upsert_search_rows(P, [r])
+    clock.advance(minutes=1)
+    got = store.refresh_involvement(P, lambda d: False, "inv-none")
+    assert got == {"marked": 0, "regrouped": 1}
+    d = _d(store, r["id"])
+    assert (d["viewGroup"], d["nyaFirstSeenAt"], d["nyaLastSeenAt"], d["nyaSeenSource"]) == (
+        2, t0, t0, "current")
+
+
+def test_refresh_involvement_never_touches_became_candidate_at(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    clock()
+    every = lambda d: True  # noqa: E731
+    co = rfi_factory(status="open", assignedTo=[{"id": OTHER}], coReviewers=[{"id": ME}])
+    closed = rfi_factory(status="closed")
+    store.upsert_search_rows(P, [co, closed], scope=every)
+    store.upsert_search_rows(P, [{"id": closed["id"], "status": "open"}], scope=every)
+    before = {i: (store.get_rfi(P, i).became_candidate_at, _d(store, i)["detailStale"])
+              for i in (co["id"], closed["id"])}
+    scope_before = store.scope_ids(P)
+    clock.advance(minutes=1)
+    store.refresh_involvement(P, _widened, "inv-1")
+    assert _d(store, co["id"])["viewGroup"] == 1
+    after = {i: (store.get_rfi(P, i).became_candidate_at, _d(store, i)["detailStale"])
+             for i in (co["id"], closed["id"])}
+    assert after == before
+    assert store.get_rfi(P, co["id"]).became_candidate_at is None  # no "new" badge
+    assert store.scope_ids(P) == scope_before
+
+
+def test_rescope_keeps_became_candidate_at(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    clock()
+    b = rfi_factory(status="closed", title="X b")
+    store.upsert_search_rows(P, [b])
+    assert store.get_rfi(P, b["id"]).became_candidate_at is None
+    clock.advance(minutes=5)
+    assert store.rescope(P, lambda d: d["title"].startswith("X"), "hash-1") == 1
+    assert store.scope_ids(P) == {b["id"]}
+    assert store.get_rfi(P, b["id"]).became_candidate_at is None  # kept, never "new"

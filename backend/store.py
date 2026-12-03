@@ -1425,9 +1425,20 @@ class Store(Protocol):
 
     def rescope(self, project_id: str, scope: ScopeFn, scope_hash: str) -> int:
         """One transaction with the project row locked: recompute `in_scope` of every row
-        (deleted ones too); rows newly in scope get `became_candidate_at = first_seen_at` (a
-        scope edit never makes rows "new"); set `projects.scope_hash`. Returns the rows whose
-        `in_scope` changed. Unknown project -> KeyError."""
+        (deleted ones too); `became_candidate_at` is never touched (a scope edit never makes
+        rows "new"); set `projects.scope_hash`. Returns the rows whose `in_scope` changed.
+        Unknown project -> KeyError."""
+        ...
+
+    def refresh_involvement(self, project_id: str, involved: ScopeFn,
+                            involvement_hash: str) -> dict:
+        """The rule-change pass, DB only. One transaction with the project row locked: for
+        every row (deleted ones too) `inv = involved(data)`; inv -> the sticky mark as in an
+        upsert (first seen / source 'current' / account kept when set, else now / identity
+        user; last seen = now); not inv -> mark unchanged (nothing clears a mark).
+        `view_group` recomputed. Never touches `became_candidate_at`, `in_scope` or
+        `detail_stale`. Sets `projects.involvement_hash`. Returns `{"marked": rows newly
+        marked, "regrouped": rows whose group changed}`. Unknown project -> KeyError."""
         ...
 
     # condition-builder project settings
@@ -1453,7 +1464,11 @@ class Store(Protocol):
     # received-by v2 (beside the legacy `receivedAt`, which it never touches)
     def set_received_v2(self, project_id: str,
                         values: dict[str, tuple[datetime | None, str]]) -> None:
-        """Upsert rfi_id -> (received_at_v2, definition hash)."""
+        """Upsert rfi_id -> (received_at_v2, definition hash). The history half of the NYA
+        mark, per non-None date `at`: `nya_first_seen_at = LEAST(old, at)`; when `at`
+        replaces the first sighting (unmarked, or `at` earlier) the source becomes 'history'
+        and the account the current identity user; `nya_last_seen_at = GREATEST(old, at)`.
+        A None date never clears a mark."""
         ...
 
     def received_backlog(self, project_id: str, def_hash: str, limit: int
@@ -1688,8 +1703,8 @@ class Store(Protocol):
         ...
 
     def get_project(self, project_id: str) -> dict | None:
-        """The project row, incl. `scope_version`, `scope_hash`, `conditions_mode` and
-        `highlight_source`."""
+        """The project row, incl. `scope_version`, `scope_hash`, `involvement_hash`,
+        `conditions_mode` and `highlight_source`."""
         ...
 
     def list_projects(self) -> list[dict]:

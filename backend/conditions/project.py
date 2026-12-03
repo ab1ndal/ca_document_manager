@@ -9,7 +9,6 @@ nothing about a particular project lives in code.
 from __future__ import annotations
 
 import copy
-import dataclasses
 import hashlib
 import json
 import logging
@@ -201,8 +200,8 @@ def live_scope_rows(store, project_id: str, ctx: ConditionContext
     """The rows in scope for a view request, never writing: the stored rows when their hash is
     current -> `(rows, False)`; else the scope evaluated in-process over every live row ->
     `(rows, True)` (stale: show a warning; the next sync re-scopes). Rows that would newly enter
-    scope carry `became_candidate_at = first_seen_at`, as `rescope` sets. A scope that can't be
-    used keeps the stored rows (stale too)."""
+    scope keep their `became_candidate_at`, as `rescope` does. A scope that can't be used keeps
+    the stored rows (stale too)."""
     project = _project(store, project_id)
     got = scope_predicate(store, project_id, ctx)
     if isinstance(got, CompileError):
@@ -220,7 +219,7 @@ def live_scope_rows(store, project_id: str, ctx: ConditionContext
         r = store.get_rfi(project_id, rid)
         if r is None or r.deleted_at is not None:
             continue
-        rows.append(dataclasses.replace(r, became_candidate_at=r.first_seen_at))
+        rows.append(r)
     rows.sort(key=lambda r: r.data["id"].encode("utf-8"))
     return rows, True
 
