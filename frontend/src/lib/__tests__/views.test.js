@@ -531,7 +531,7 @@ describe("saveViewErrorText", () => {
 
 describe("viewEmptyMessage", () => {
   it("words an empty list for a view with and without a review pile", () => {
-    expect(viewEmptyMessage({ hasReview: true, reviewCount: 2 })).toBe("No RFIs included yet. Check Needs review below.");
+    expect(viewEmptyMessage({ hasReview: true, reviewCount: 2 })).toBe("No RFIs included yet. Check Needs review above.");
     expect(viewEmptyMessage({ hasReview: true, reviewCount: 0 })).toBe("No RFIs in this view yet.");
     expect(viewEmptyMessage({ hasReview: false, q: "roof" })).toBe(
       "No RFIs match this search. Try fewer words, or OR between alternatives."

@@ -336,7 +336,7 @@ export function saveViewErrorText(err) {
 
 /** The table's empty text for a view. */
 export function viewEmptyMessage({ hasReview, reviewCount = 0, q = "" }) {
-  if (hasReview) return reviewCount ? "No RFIs included yet. Check Needs review below." : "No RFIs in this view yet.";
+  if (hasReview) return reviewCount ? "No RFIs included yet. Check Needs review above." : "No RFIs in this view yet.";
   return q ? "No RFIs match this search. Try fewer words, or OR between alternatives." : "No RFIs match this view's filters.";
 }
 
