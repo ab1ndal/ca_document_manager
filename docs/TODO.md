@@ -153,10 +153,13 @@ prototype) could later suggest the responsible person. Still need 1–2 real log
   admin-only and only if unused. Companies (HDR, HBW, OTIS, CDC, PNA) + XX = labels, not people.
   Initials mapped by the user (2026-12-02): CB Corey Barber, YH Yue Hua, JB Jonathan Buckalew, SJ Shahab
   Jaberansari, MP Mathew Picardal, RO Ramsey Othman, AC Annie Chin, JK Jasper Kwan, JCK Julie Katsuyama,
-  CT Charlene Tu, MJ Milad Jalala, YC Yeh Chang — active; NR Noel Raine, JP Jung-Koo Park — inactive;
+  CT Charlene Tu, MJ Milad Jalala, YC Yeh Chang — active; NR, JP — inactive (statuses in the git-ignored
+  `backups/people-ucsf.md`, not in the repo);
   SP = Side Plate (outside party); XX = Xulai Xu (active). Added to UCSF as staff with these initials
-  (2026-12-02): CB YH JB SJ MP RO AC JK JCK CT MJ YC XX DK (Dae Hwan Kim) → 26 members. Inactive, to add once
-  active/inactive exists: NR Noel Raine, JP Jung-Koo Park.
+  (2026-12-02): CB YH JB SJ MP RO AC JK JCK CT MJ YC XX DK (Dae Hwan Kim) → 26 members. NR and JP get
+  added once inactive people exist. Two inactive statuses needed: firm-level (left the company: no
+  sign-in or assignment anywhere) and per-project (still at NYA, off this project). History never
+  changes; initials stay reserved.
   Other sign-in-group people: not on UCSF (maybe future projects).
 - **Internal assignee ("Engr"/who has it) can be: NYA person, outside person (no sign-in; name,
   company, optional email) or outside company/group (label + initials).** All three active/inactive
