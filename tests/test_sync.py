@@ -1006,6 +1006,7 @@ def test_rescope_at_sync_end_after_scope_change(clock):
     opened = fx.make_rfi()
     closed = fx.make_rfi(status="closed")
     store, acc = make_env(clock, [opened, closed])
+    set_scope(store, status_in("open"))  # the default scope (NYA_SCOPE) matches every row
     res = sync_(acc, store, "full", clock)
     assert store.scope_ids(PID) == {opened["id"]}
     first_hash = store.get_project(PID)["scope_hash"]

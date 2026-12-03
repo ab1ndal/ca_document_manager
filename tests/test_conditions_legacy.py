@@ -244,7 +244,7 @@ def test_legacy_tag_set_scope_and_received():
         {"field": "assignedTo", "op": "in", "values": [{"ref": "connection"}]}]}}
     assert validate(scope, CTX, require_leaf=True) == []
     received = L.legacy_received()
-    assert received == history.DEFAULT_RECEIVED == {
+    assert received == history.LEGACY_RECEIVED == {
         "v": 1, "kind": "rfi", "when": "first_true_in_history",
         "condition": {"all": [{"field": "assignedTo", "op": "in",
                                "values": [{"ref": "connection"}]}]},

@@ -5,6 +5,7 @@ Every implementation takes an injectable clock `now: Callable[[], datetime]` in 
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
@@ -55,8 +56,13 @@ PROJECT_DATA_TABLES = ("app_config", "review_decisions", "rfis", "sync_state", "
 LEGACY_CONNECTION_ID = "global"
 
 
+# The scope of a new project: no extra condition (the view list is the NYA mark, R3);
+# `conditions.project.NYA_SCOPE`. Stored scopes are never rewritten.
+_NYA_SCOPE = {"v": 1, "kind": "rfi", "root": {"all": []}}
+
+
 def default_scope() -> dict:
-    return {"kind": "assigned_to_connection", "statuses": list(OPEN_STATUSES)}
+    return {"rfi": copy.deepcopy(_NYA_SCOPE)}
 
 
 # Condition builder: which path serves a project's views (`projects.conditions_mode`), and

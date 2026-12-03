@@ -263,11 +263,16 @@ def test_stale_scope_hash_uses_in_process_rows_with_warning(store):
     # a scope edit not yet materialised (the next sync re-scopes)
     v = store.get_settings_doc(P, "scope")["version"]
     store.put_settings_doc(P, "scope", {"rfi": cond(
-        {"field": "status", "op": "in", "values": ["open"]})}, v, BY)
+        {"field": "status", "op": "in", "values": ["closed"]})}, v, BY)
     res = svc(store).get_view_rows(everything["id"], ALICE)
     assert WARN_SCOPE_UPDATING in res["warnings"]
     titles = {r["title"] for r in res["items"]}
-    assert "INC 3 - Someone else's" in titles and "INC 3 - Closed one" not in titles
+    assert "INC 3 - Closed one" in titles and "INC 1 - Footing" not in titles
+    # never listed: not NYA-marked (someone else's RFI), whatever the scope says
+    store.put_settings_doc(P, "scope", {"rfi": cond({"all": []})}, v + 1, BY)
+    titles = {r["title"] for r in svc(store).get_view_rows(everything["id"], ALICE)["items"]}
+    assert "INC 3 - Someone else's" not in titles and "INC 3 - Closed one" in titles
+    v += 1
     # a scope that can't be applied: the last saved list; only admins are told why
     store.put_settings_doc(P, "scope", {"rfi": {"v": 99, "kind": "rfi", "root": {"all": []}}},
                            v + 1, BY)

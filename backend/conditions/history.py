@@ -21,9 +21,13 @@ __all__ = ["DEFAULT_RECEIVED", "LEGACY_RECEIVED", "RECEIVED_LEAF_KINDS", "check_
 
 RECEIVED_LEAF_KINDS = ("status", "options", "people")
 WHEN = "first_true_in_history"
+# NYA took part = assignee or co-reviewer (closed RFIs in the views); projects without a
+# stored `received:rfi` (created after migration 12) use it.
 DEFAULT_RECEIVED: dict = {
     "v": 1, "kind": "rfi", "when": WHEN,
-    "condition": {"all": [{"field": "assignedTo", "op": "in",
+    "condition": {"any": [{"field": "assignedTo", "op": "in",
+                           "values": [{"ref": "connection"}]},
+                          {"field": "coReviewers", "op": "in",
                            "values": [{"ref": "connection"}]}]},
     "fallback": ["openedAt", "createdAt"]}
 # The assignee-only rule every project had before closed RFIs in the views; migration 12 pins

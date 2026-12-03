@@ -10,6 +10,7 @@ import pytest
 from backend import conditions_legacy as L
 from backend.app_conditions import TRY_TARGETS
 from backend.conditions import project as cp
+from backend.conditions.history import DEFAULT_RECEIVED
 from backend.store import MAX_PRIVATE_VIEWS
 from backend.views import LIVE_ROWS
 from tests import fixtures as fx
@@ -676,10 +677,10 @@ def test_settings_get_effective_values_never_null(env):
         r = env.http.get(f"{BASE}/settings/{name}", headers=AUTH)
         assert r.status_code == 200 and r.json()["value"] is not None, name
     scope = env.http.get(f"{BASE}/settings/scope", headers=AUTH).json()
-    assert scope["value"] == {"rfi": L.legacy_scope()}  # the legacy shape, normalized
+    assert scope["value"] == {"rfi": cp.NYA_SCOPE}  # a new project: no extra condition
     rec = env.http.get(f"{BASE}/settings/received", headers=AUTH).json()
     assert rec["version"] == 0
-    assert rec["value"]["condition"] == cond(L.legacy_received()["condition"])
+    assert rec["value"]["condition"] == cond(DEFAULT_RECEIVED["condition"])
     assert rec["value"]["fallback"] == ["openedAt", "createdAt"]
     assert env.http.get(f"{BASE}/settings/tags", headers=AUTH).json() == {"version": 0,
                                                                             "value": []}

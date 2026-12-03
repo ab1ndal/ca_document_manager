@@ -22,11 +22,14 @@ from backend.conditions.history import DEFAULT_RECEIVED, compile_received, recei
 from backend.conditions.model import (CONDITION_VERSION, CompileError, ConditionContext,
                                       referenced_fields, referenced_tag_sets)
 from backend.conditions.tags import TagSet
-from backend.store import OPEN_STATUSES, ScopeFn, StoredRfi, check_conditions_mode
+from backend.store import (_NYA_SCOPE, OPEN_STATUSES, ScopeFn, StoredRfi,
+                           check_conditions_mode)
 
-__all__ = ["context", "effective_mode", "needs_value_lists", "ensure_scope", "live_scope_rows", "load_tag_sets",
-           "received_definition", "received_hash", "rederive_received", "scope_condition", "scope_hash",
-           "scope_predicate", "tag_sets_in_use"]
+__all__ = ["NYA_SCOPE", "apply_rules", "context", "effective_mode", "ensure_involvement",
+           "ensure_scope", "involvement_current", "involvement_predicate", "live_scope_rows",
+           "load_tag_sets", "needs_value_lists", "received_definition", "received_hash",
+           "rederive_received", "scope_condition", "scope_hash", "scope_predicate",
+           "tag_sets_in_use"]
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +39,10 @@ HASH_VERSION = 1
 
 SCOPE_NOT_TIMED = "The scope can't depend on today's date (dates or days open)"
 SCOPE_NO_RECEIVED = "The scope can't use Received by NYA"
+# A new project's scope (`store.default_scope()`): no extra condition, the view list is the
+# NYA mark (R3). An empty `all` matches every row.
+NYA_SCOPE = _NYA_SCOPE
+REDERIVE_BATCH = 2000
 
 
 
@@ -201,7 +208,15 @@ def live_scope_rows(store, project_id: str, ctx: ConditionContext
     current -> `(rows, False)`; else the scope evaluated in-process over every live row ->
     `(rows, True)` (stale: show a warning; the next sync re-scopes). Rows that would newly enter
     scope keep their `became_candidate_at`, as `rescope` does. A scope that can't be used keeps
-    the stored rows (stale too)."""
+    the stored rows (stale too). Only NYA-marked rows (`nya_first_seen_at` set) are returned,
+    each with its stored `view_group`; the mark is never evaluated here (`ensure_involvement`
+    writes it under the sync lock)."""
+    rows, stale = _scope_rows(store, project_id, ctx)
+    return [r for r in rows if r.nya_first_seen_at is not None], stale
+
+
+def _scope_rows(store, project_id: str, ctx: ConditionContext
+                ) -> tuple[list[StoredRfi], bool]:
     project = _project(store, project_id)
     got = scope_predicate(store, project_id, ctx)
     if isinstance(got, CompileError):
@@ -226,12 +241,12 @@ def live_scope_rows(store, project_id: str, ctx: ConditionContext
 
 # ---------------------------------------------------------------- received re-derivation
 
-def rederive_received(store, project_id: str, limit: int = 2000,
+def rederive_received(store, project_id: str, limit: int | None = REDERIVE_BATCH,
                       ctx: ConditionContext | None = None) -> int:
     """Re-derive "Received by NYA" (v2) from stored activity entries (DB only, never ACC) for
-    at most `limit` RFIs whose `received_def_hash` differs from the current definition's, in
-    scope first. Stores the history time (None when no entry matches; the definition's
-    fallback applies when read, `history.received_value`) with the hash. Returns the RFIs
+    at most `limit` RFIs (None: every one, in batches of REDERIVE_BATCH until none is left)
+    whose `received_def_hash` differs from the current definition's, in scope first. Stores
+    the history time (None when no entry matches; the definition's fallback applies when read, `history.received_value`) with the hash. Returns the RFIs
     written; an unusable definition writes nothing (0, warning). The legacy `receivedAt` is
     never touched. `ctx`: a context the caller already built (else one is built)."""
     if ctx is None:
@@ -243,12 +258,79 @@ def rederive_received(store, project_id: str, limit: int = 2000,
                        "; ".join(compiled.messages))
         return 0
     h = received_hash(defn, ctx.tag_sets, ctx.catalog.version, ctx.connection_user_id)
-    backlog = store.received_backlog(project_id, h, limit)
-    if not backlog:
-        return 0
-    store.set_received_v2(project_id, {rid: (received_at(entries, compiled), h)
-                                       for rid, entries in backlog.items()})
-    return len(backlog)
+    done = 0
+    while True:
+        batch = REDERIVE_BATCH if limit is None else limit - done
+        backlog = store.received_backlog(project_id, h, batch) if batch > 0 else {}
+        if not backlog:
+            return done
+        store.set_received_v2(project_id, {rid: (received_at(entries, compiled), h)
+                                           for rid, entries in backlog.items()})
+        done += len(backlog)
+        if limit is not None:
+            return done
+
+
+# ---------------------------------------------------------------- NYA involvement (mark, group)
+
+def involvement_predicate(store, project_id: str, ctx: ConditionContext | None = None
+                          ) -> tuple[ScopeFn, str] | CompileError:
+    """The received rule on current RFI data (assignee / co-reviewer now; history people
+    matching) and its hash (`received_hash`, compared with `projects.involvement_hash`), or a
+    `CompileError` (returned) when the rule can't be used."""
+    if ctx is None:
+        ctx = context(store, project_id)
+    defn = received_definition(store, project_id)
+    compiled = compile_received(defn, ctx)
+    if isinstance(compiled, CompileError):
+        return compiled
+    return compiled.matches, received_hash(defn, ctx.tag_sets, ctx.catalog.version,
+                                           ctx.connection_user_id)
+
+
+def involvement_current(store, project_id: str, ctx: ConditionContext | None = None) -> bool:
+    """True when the stored marks / groups were written under the current received rule
+    (`projects.involvement_hash`); an unusable rule -> False (stored rows, stale warning).
+    Read only: involvement is never evaluated in-process (its history half needs the
+    re-derivation)."""
+    project = _project(store, project_id)
+    got = involvement_predicate(store, project_id, ctx)
+    return not isinstance(got, CompileError) and got[1] == project.get("involvement_hash")
+
+
+def ensure_involvement(store, project_id: str, ctx: ConditionContext | None = None
+                       ) -> dict | None:
+    """The rule-change pass (`store.refresh_involvement`) when the received rule's hash differs
+    from `projects.involvement_hash`. **The caller holds the project's sync lock.** Returns
+    `{"marked", "regrouped"}`, or None when current or the rule can't be used (stored marks
+    kept, a warning). Unknown project -> KeyError."""
+    project = _project(store, project_id)
+    got = involvement_predicate(store, project_id, ctx)
+    if isinstance(got, CompileError):
+        logger.warning("project %s: received rule not applied to the NYA marks, stored rows "
+                       "kept: %s", project_id, "; ".join(got.messages))
+        return None
+    fn, h = got
+    if h == project.get("involvement_hash"):
+        return None
+    return store.refresh_involvement(project_id, fn, h)
+
+
+def apply_rules(store, project_id: str, ctx: ConditionContext | None = None, *,
+                rederive_limit: int | None) -> dict:
+    """The rule pipeline (R7), in order: (1) re-derive received dates from stored history:
+    every one when the involvement hash is stale (a rule change: the marks' history half is
+    complete before the groups), else at most `rederive_limit` (None: every one); (2)
+    `ensure_involvement`; (3) `ensure_scope`. **The caller holds the project's sync lock.**
+    Returns `{"received_rederived", "marked", "regrouped", "rescoped"}`."""
+    if ctx is None:
+        ctx = context(store, project_id)
+    stale = not involvement_current(store, project_id, ctx)
+    n = rederive_received(store, project_id, limit=None if stale else rederive_limit, ctx=ctx)
+    inv = ensure_involvement(store, project_id, ctx) or {}
+    rescoped = ensure_scope(store, project_id, ctx)
+    return {"received_rederived": int(n or 0), "marked": int(inv.get("marked", 0)),
+            "regrouped": int(inv.get("regrouped", 0)), "rescoped": int(rescoped or 0)}
 
 
 # ---------------------------------------------------------------- mode, tag sets in use

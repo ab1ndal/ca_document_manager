@@ -1385,7 +1385,7 @@ def test_create_and_get_project(store, clock):
     assert p["id"] == "ucsf-1" and p["name"] == "UCSF" and p["connector"] == "acc"
     assert p["status"] == "setup" and p["connector_settings"] == {}
     assert p["item_kinds"] == ["rfi"]
-    assert p["scope"] == {"kind": "assigned_to_connection", "statuses": list(OPEN_STATUSES)}
+    assert p["scope"] == {"rfi": {"v": 1, "kind": "rfi", "root": {"all": []}}}  # NYA_SCOPE (closed RFIs)
     assert store.get_project("ucsf-1") == p
     assert store.get_project("nope-1") is None
     store.create_project("abc-2", "Alpha", "acc", "a@nyase.com")

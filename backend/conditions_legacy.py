@@ -48,8 +48,8 @@ def legacy_scope() -> dict:
 
 
 def legacy_received() -> dict:
-    """Spec §3: first time the RFI was assigned to the connected account."""
-    return copy.deepcopy(history.DEFAULT_RECEIVED)
+    """Spec §3: first time the RFI was assigned to the connected account (LEGACY_RECEIVED)."""
+    return copy.deepcopy(history.LEGACY_RECEIVED)
 
 
 # ---------------------------------------------------------------- base filters

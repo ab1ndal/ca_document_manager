@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from backend import activity
 from backend.catalog import build_catalog
 from backend.conditions import CompileError, ConditionContext, compile
-from backend.conditions.history import (DEFAULT_RECEIVED, RECEIVED_LEAF_KINDS,
+from backend.conditions.history import (DEFAULT_RECEIVED, LEGACY_RECEIVED, RECEIVED_LEAF_KINDS,
                                         check_received_definition, compile_received,
                                         received_at, received_value)
 from backend.history import trim_activity
@@ -17,7 +17,8 @@ from tests import fixtures as fx
 from tests.test_activity import assign, entry
 
 NYA = fx.NYA_USER_ID
-DEFAULT = DEFAULT_RECEIVED
+# the assignee-only rule: equal to `activity.received_at` (the legacy received date)
+DEFAULT = LEGACY_RECEIVED
 ATTR = "a0000000-0000-0000-0000-000000000001"
 OPT = "b0000000-0000-0000-0000-000000000003"
 CATALOG = build_catalog("p1", "rfi", {"version": 1, "fields": [
@@ -61,6 +62,31 @@ def test_default_is_the_spec_definition():
         "fallback": ["openedAt", "createdAt"]}
     assert RECEIVED_LEAF_KINDS == ("status", "options", "people")
     assert check_received_definition(DEFAULT, CTX) == []
+
+
+def test_default_received_matches_assignee_or_coreviewer():
+    co_leaf = {"field": "coReviewers", "op": "in", "values": [{"ref": "connection"}]}
+    assert DEFAULT_RECEIVED == {**LEGACY_RECEIVED, "condition": {"any": [CONNECTION_LEAF, co_leaf]}}
+    assert LEGACY_RECEIVED["condition"] == {"all": [CONNECTION_LEAF]}
+    assert check_received_definition(DEFAULT_RECEIVED, CTX) == []
+    c = compiled(DEFAULT_RECEIVED)
+    me = [{"id": NYA, "type": "user"}]
+    other = [{"id": "OTHER", "type": "user"}]
+    # current data: assignee or co-reviewer, any status
+    assert c.matches({"status": "open", "assignedTo": me, "coReviewers": []})
+    assert c.matches({"status": "closed", "assignedTo": other, "coReviewers": me})
+    assert not c.matches({"status": "open", "assignedTo": other, "coReviewers": other})
+    assert not c.matches({"status": "open"})
+    # history: a co-reviewer change counts, earlier than the assignment
+    acts = [entry("2026-03-05T10:00:00Z", diffs=[assign(NYA)]),
+            entry("2026-03-02T10:00:00Z", diffs=[{"propertyName": "coReviewers",
+                                                  "oldValue": [], "newValue": me}]),
+            entry("2026-03-01T10:00:00Z", diffs=[assign("OTHER")])]
+    assert received_at(acts, c) == parse_ts("2026-03-02T10:00:00Z")
+    assert received_at(acts, compiled()) == parse_ts("2026-03-05T10:00:00Z")
+    snap = [entry("2026-03-04T10:00:00Z", snapshot={"assignedTo": other, "coReviewers": me})]
+    assert received_at(snap, c) == parse_ts("2026-03-04T10:00:00Z")
+    assert received_at(snap, compiled()) is None
 
 
 def test_equals_activity_received_at_on_fixtures():
