@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import hmac
 import json as jsonlib
 import re
@@ -196,6 +197,7 @@ class InMemoryStore:
         self._views: dict[str, dict[str, dict]] = {}  # pid -> view id -> row (VIEW_COLS)
         self._view_decisions: dict[tuple[str, str, str], ViewDecision] = {}
         self._rules: dict[tuple[str, str], dict[str, dict]] = {}  # (pid, kind) -> id -> rule
+        self._generation = 0  # view_generation: moved by every write method
 
     # ------------------------------------------------------------ credentials
 
@@ -1763,6 +1765,51 @@ class InMemoryStore:
         finally:
             self.sync_locks_held.pop(project_id, None)
             mutex.release()
+
+    # ------------------------------------------------------------ view generation
+
+    def view_generation(self, project_id) -> str:
+        # conservative: one counter for the whole store, moved after every write method
+        # (`_bumps_generation`), so a missed write can only cost a cache miss. A method a
+        # test patched on the instance (monkeypatch) makes it another store: part of the key.
+        patched = sorted((k, id(v)) for k, v in vars(self).items()
+                         if callable(v) and hasattr(type(self), k))
+        with self._lock:
+            return f"{self._generation}:{patched}" if patched else str(self._generation)
+
+
+# Methods that never move `view_generation`: reads (also every get_* / list_*) and writes
+# views never read. Every other public method moves it after it ran (raised too).
+_GENERATION_NEUTRAL = frozenset({
+    "raw_tokens", "connection_generation", "refresh_locked", "project_row_counts",
+    "member_role", "memberships", "scope_ids", "scope_rows", "scope_without_detail",
+    "view_rows", "view_group_counts", "view_health", "history_unread_ids", "rfi_marks",
+    "detail_due", "nonterminal_without_detail", "detail_states", "open_without_detail",
+    "candidate_ids", "open_candidates", "find_rfis_by_number", "all_ids",
+    "list_live_statuses", "sync_health", "received_backlog", "stale_history_ids",
+    "rfi_folder_urns", "try_sync_lock", "view_generation",
+    # writes no view reads
+    "set_raw_tokens", "reseal_tokens", "create_oauth_state", "consume_oauth_state",
+    "add_audit", "start_sync", "heartbeat", "finish_sync", "set_last_seen", "copy_visits",
+    "set_crawl_signatures", "record_shadow",
+})
+
+
+def _bumps_generation(fn):
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            with self._lock:
+                self._generation += 1
+    return wrapper
+
+
+for _name, _fn in list(vars(InMemoryStore).items()):
+    if (callable(_fn) and not _name.startswith("_") and not _name.startswith(("get_", "list_"))
+            and _name not in _GENERATION_NEUTRAL):
+        setattr(InMemoryStore, _name, _bumps_generation(_fn))
 
 
 # ====================================================================== http

@@ -1259,6 +1259,58 @@ def test_rfi_data_version_moves_only_on_row_writes(store, clock):
     assert store.get_rfi_data_version("other-project") == store.get_rfi_data_version("none")
 
 
+def test_view_generation_moves_on_view_input_writes_only(store, clock):
+    from tests.test_views_conditions import BY
+    import backend.conditions_legacy as L
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = fx.make_rfi()
+    store.upsert_detail_rows(P, [r])
+    seen = {store.view_generation(P)}
+
+    def moved(label):
+        g = store.view_generation(P)
+        assert g not in seen, label
+        seen.add(g)
+
+    # reads never move it
+    g = store.view_generation(P)
+    store.get_rfi(P, r["id"]), store.get_project(P), store.list_views(P, "rfi", None)
+    store.get_rfi_derived(P, [r["id"]]), store.view_rows(P, None), store.sync_health(P)
+    assert store.view_generation(P) == g
+    # writes views never read never move it
+    store.set_last_seen(P, "oid-1", "inc-3", clock())
+    store.start_sync(P, "incremental")
+    store.heartbeat(P, "incremental")
+    store.finish_sync(P, "incremental", "ok", {}, [], None, clock())
+    store.add_audit(P, BY, "x", {})
+    store.set_crawl_signatures(P, {r["id"]: "sig"})
+    assert store.view_generation(P) == g
+    # every view input moves it
+    clock.advance(seconds=1)
+    store.upsert_detail_rows(P, [{**r, "title": "changed"}])
+    moved("rfi data")
+    store.set_activity_log(P, {r["id"]: ("s1", None, [])})
+    moved("derived row")
+    store.set_config(P, "rfi_types", {"t": "Type"})
+    moved("config")
+    v = store.get_settings_doc(P, "tag_sets:rfi")["version"]
+    store.put_settings_doc(P, "tag_sets:rfi", [L.LEGACY_TAG_SET], v, BY)
+    moved("settings doc")
+    view = store.create_view(P, "rfi", L.legacy_view(3, None), BY)
+    moved("view")
+    store.decide_view_atomic(P, view["id"], r["id"], "accepted", None, "sig",
+                             lambda _rfi: ("sig", True), BY)
+    moved("view decision")
+    store.set_conditions_mode(P, "conditions", BY)
+    moved("project row")
+    store.merge_people(P, {"u1": "Una"}, "activity")
+    moved("people")
+    store.mark_deleted(P, {r["id"]})
+    moved("deleted")
+    assert store.view_generation(P) == store.view_generation(P)
+
+
 def test_rfi_folder_urns_per_project_live_only(store):
     a = fx.make_rfi(virtualFolderUrn="urn:folder:a")
     gone = fx.make_rfi(virtualFolderUrn="urn:folder:gone")

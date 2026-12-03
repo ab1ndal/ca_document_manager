@@ -174,6 +174,9 @@ class HighlightEval:
     legacy_inactive: bool = False
     rules: list[CompiledRule] = field(default_factory=list)
     unreadable: bool = False  # rules source: the rules could not be compiled at all
+    # False: `row` has side effects (the legacy source counting its shadow): rows built with
+    # it must not be cached
+    pure: bool = True
 
 
 def _conditions(rules: list[dict]) -> list:
@@ -217,7 +220,7 @@ def for_view(store, project_id: str, catalog, cond_ctx_factory: Callable[[list],
                 logger.warning("highlight shadow for %s failed", project_id, exc_info=True)
         return keys
 
-    return HighlightEval(defs=defs, row=row, legacy_inactive=inactive)
+    return HighlightEval(defs=defs, row=row, legacy_inactive=inactive, pure=False)
 
 
 def _compile_for_view(project_id: str, enabled: list[dict],

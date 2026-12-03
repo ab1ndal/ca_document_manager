@@ -25,7 +25,7 @@ from backend import flags as flag_rules
 from backend import highlights, inc3_log
 from backend.attachments import display_files
 from backend.activity import received_fallback
-from backend.catalog import Catalog, load_catalog
+from backend.catalog import Catalog, default_source, load_catalog
 from backend.catalog_legacy import LEGACY_VERSION
 from backend.conditions import project as cproject
 from backend.conditions.engine import Compiled, CompiledBase, compile_base
@@ -44,6 +44,7 @@ from backend.fields import (
     matches_query,
     parse_query,
     pick_fields,
+    search_text,
     strip_increment_terms,
 )
 from backend.rfi_columns import extract_columns, parse_ts
@@ -161,6 +162,65 @@ LIVE_ROWS = LiveRowsCache(LIVE_ROWS_MAX_PROJECTS)  # process-wide, shared by eve
 
 
 @dataclass
+class _Placed:
+    """One listed RFI of a built group: its search text (lower case, for `q`), the inputs of
+    the per-user `newState` (created, became candidate, first seen, ACC updated), its bucket
+    and its row as built with `newState` None."""
+    hay: str
+    when: tuple
+    bucket: str
+    row: dict
+
+
+@dataclass
+class _GroupResult:
+    """A saved view's group before per-user state (`newState`, "new"/"updated" counts) and the
+    request's `q`: every listed row, sorted per bucket, plus what the payload needs from the
+    build. Shared between requests: never mutated."""
+    placed: list[_Placed]
+    pending: int
+    warnings: list[str]
+    counts_by_group: dict[int, int] | None
+    in_scope: int
+    ctx: dict
+
+
+class GroupResultCache:
+    """Built group results (`_GroupResult`) per (store, project, view, group, fields, view
+    generation, ...), the `GROUP_CACHE_MAX` most recently used process-wide (LRU). The key
+    holds `Store.view_generation`, so any write to a view input is a miss; the store is kept
+    alive while its results are cached (its id is part of the key)."""
+
+    def __init__(self, max_items: int):
+        self.max_items = max_items
+        self._mu = threading.Lock()
+        self._items: OrderedDict[tuple, tuple[Any, _GroupResult]] = OrderedDict()
+
+    def get(self, key: tuple) -> _GroupResult | None:
+        with self._mu:
+            got = self._items.get(key)
+            if got is None:
+                return None
+            self._items.move_to_end(key)
+            return got[1]
+
+    def put(self, key: tuple, store, result: _GroupResult) -> None:
+        with self._mu:
+            self._items[key] = (store, result)
+            self._items.move_to_end(key)
+            while len(self._items) > self.max_items:
+                self._items.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._mu:
+            self._items.clear()
+
+
+GROUP_CACHE_MAX = 12  # a closed group of a big project is a few MB of rows
+GROUP_CACHE = GroupResultCache(GROUP_CACHE_MAX)  # process-wide, shared by every ViewService
+
+
+@dataclass
 class _ViewPlan:
     """One saved view compiled for a request. A part that can't be used is None (skipped with
     a warning, never a 500 or a blank view)."""
@@ -207,6 +267,8 @@ class ViewService:
         # (data version, project catalog, catalog with value lists): the conditions catalog
         # needs every stored RFI, so it is rebuilt only when a sync ran or the catalog changed
         self._conditions_catalog: tuple | None = None
+        # request contexts per kind: (key with the view generation, context) - `_cached_ctx`
+        self._ctx_cache: dict[Any, tuple] = {}
 
     def effective_mode(self) -> str:
         """`legacy` | `shadow` | `conditions`: the override, else the project's column."""
@@ -318,16 +380,22 @@ class ViewService:
         """User rule 2026-11-25: flag ACC activity from the last 24 h. "new" = created in ACC, or
         assigned to NYA after our first import, within the window; "updated" = changed in ACC
         within the window. The user's "mark all seen" cutoff narrows the window."""
+        return self._new_state_at(parse_ts(rfi.data.get("createdAt")), rfi.became_candidate_at,
+                                  rfi.first_seen_at, rfi.acc_updated_at, last)
+
+    def _new_state_at(self, created: datetime | None, joined: datetime | None,
+                      first_seen: datetime, updated: datetime | None,
+                      last: datetime | None) -> str | None:
+        """`_new_state` from the RFI's created / became-candidate / first-seen / ACC-updated
+        times."""
         cutoff = self.now() - NEW_WINDOW
         if last is not None and last > cutoff:
             cutoff = last
-        created = parse_ts(rfi.data.get("createdAt"))
         if created is not None and created > cutoff:
             return "new"
-        joined = rfi.became_candidate_at
-        if joined is not None and joined > cutoff and joined > rfi.first_seen_at:
+        if joined is not None and joined > cutoff and joined > first_seen:
             return "new"
-        if rfi.acc_updated_at is not None and rfi.acc_updated_at > cutoff:
+        if updated is not None and updated > cutoff:
             return "updated"
         return None
 
@@ -425,6 +493,7 @@ class ViewService:
         Unknown group -> ValueError("invalid_group")."""
         t0 = time.perf_counter()
         group = _group_key(group)
+        gen = self.store.view_generation(self.project_id)  # first: see get_view_rows
         project = self.store.get_project(self.project_id) or {}  # read once per request
         mode = cproject.effective_mode(project, self.conditions_mode)
         if mode == "conditions":
@@ -434,17 +503,17 @@ class ViewService:
             if n is not None:
                 terms = strip_increment_terms(terms, n)
             return self._view_rows(saved, user, terms, fields, t0=t0, project=project,
-                                   group=group, notices=notices)
+                                   group=group, notices=notices, gen=gen)
         name, n = self._resolve(view)
-        result = self._legacy_view(name, n, user, q, fields, t0, project=project)
+        result = self._legacy_view(name, n, user, q, fields, t0, project=project, gen=gen)
         if mode == "shadow" and self._sampled():
             self._shadow(name, n, result, user, q)
         return result
 
     def _legacy_view(self, name: str, n: int, user, q: str, fields, t0: float, *,
-                     project: dict | None = None) -> dict:
+                     project: dict | None = None, gen: str | None = None) -> dict:
         fields = self._parse_fields(fields)
-        ctx = self._context(project)
+        ctx = self._cached_ctx(gen, "legacy", lambda: self._context(project))
         warnings = self._base_warnings(ctx)
 
         rfis = (self.store.open_candidates(self.project_id, ctx["user_id"])
@@ -757,20 +826,21 @@ class ViewService:
         (`_group_payload`); other modes ignore `group` and `notices`."""
         t0 = time.perf_counter()
         group = _group_key(group)
+        # read first: whatever is read after it is at least as new, so a result cached under
+        # it is never older than the generation it is filed under
+        gen = self.store.view_generation(self.project_id)
         project = self.store.get_project(self.project_id) or {}  # read once per request
         view = self._own_view(view_id, user)
         grouped = cproject.effective_mode(project, self.conditions_mode) == "conditions"
         return self._view_rows(view, user, parse_query(q), fields, t0=t0, project=project,
-                               group=group if grouped else None, notices=notices)
+                               group=group if grouped else None, notices=notices, gen=gen)
 
-    def _view_rows(self, view: dict, user, terms: list[str], fields, *,
-                   saved_query: bool = True, t0: float | None = None,
-                   highlight_shadow: bool = True, project: dict | None = None,
-                   group: str | None = None, notices: bool = False) -> dict:
-        """`group` None: every scope row (the shadow comparison, non-conditions modes)."""
-        t0 = time.perf_counter() if t0 is None else t0
-        fields = self._parse_fields(fields)
-        ctx, cctx = self._conditions_ctx(highlight_shadow=highlight_shadow, project=project)
+    def _build_group(self, view: dict, user, terms: list[str], fields, ctx: dict,
+                     cctx: ConditionContext, *, saved_query: bool, project: dict | None,
+                     group: str | None) -> _GroupResult:
+        """The view's rows before per-user state: scope / group rows -> view filter -> base
+        filter (decision-first) -> saved query -> `terms`, each built with `newState` None,
+        sorted per bucket (RFI number, newest first)."""
         warnings = self._base_warnings(ctx)
         plan = self._plan(view, cctx, warnings)
         counts_by_group = None
@@ -784,11 +854,9 @@ class ViewService:
         decisions = (self.store.get_view_decisions(self.project_id, view["id"])
                      if plan.base is not None else {})
         saved = parse_query(view.get("query")) if saved_query else []
-        last = self.store.get_last_seen(self.project_id, user.oid, view["id"])
 
-        out: dict[str, list[dict]] = {b: [] for b in BUCKETS}
-        new = updated = pending = 0
-        shown: list[tuple[StoredRfi, str, dict, str | None]] = []
+        pending = 0
+        shown: list[tuple[StoredRfi, str, dict]] = []
         for rfi in rfis:
             if not rfi.has_detail:
                 pending += 1
@@ -798,20 +866,85 @@ class ViewService:
             if (bucket is None or not matches_query(rfi.data, saved)
                     or not matches_query(rfi.data, terms)):
                 continue
-            state = self._new_state(rfi, last)
+            shown.append((rfi, bucket, meta))
+        derived = self._derived([s[0] for s in shown], fields)
+        placed = [_Placed(search_text(rfi.data).lower(),
+                          (parse_ts(rfi.data.get("createdAt")), rfi.became_candidate_at,
+                           rfi.first_seen_at, rfi.acc_updated_at),
+                          bucket, self._row(rfi, meta, None, fields, ctx, derived))
+                  for rfi, bucket, meta in shown]
+        # one stable sort of every bucket at once: a bucket's rows keep the order a sort of
+        # that bucket alone gives (and so does any subset of them, e.g. after `q`)
+        placed.sort(key=lambda p: str(p.row.get("customIdentifier") or ""), reverse=True)
+        return _GroupResult(placed, pending, warnings, counts_by_group, len(rfis), ctx)
+
+    def _ctx_key(self, gen: str, kind) -> tuple:
+        """What a cached request context depends on besides the store (`gen`): the catalog
+        source (`FIELD_CATALOG_SOURCE` when not overridden) and the Pacific date ("today" of
+        date conditions)."""
+        return (gen, kind, self.catalog_source or default_source(),
+                self.now().astimezone(PT).date())
+
+    def _cached_ctx(self, gen: str | None, kind, build: Callable[[], Any]):
+        """`build()` (a request context), reused while `gen` and `_ctx_key` are unchanged
+        (one entry per kind); `gen` None = always built."""
+        if gen is None:
+            return build()
+        key = self._ctx_key(gen, kind)
+        hit = self._ctx_cache.get(kind)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        value = build()
+        self._ctx_cache[kind] = (key, value)
+        return value
+
+    def _view_rows(self, view: dict, user, terms: list[str], fields, *,
+                   saved_query: bool = True, t0: float | None = None,
+                   highlight_shadow: bool = True, project: dict | None = None,
+                   group: str | None = None, notices: bool = False,
+                   gen: str | None = None) -> dict:
+        """`group` None: every scope row (the shadow comparison, non-conditions modes).
+        `gen` (`Store.view_generation`, read before anything else of the request): the
+        request context and, for a group, the built group (`GROUP_CACHE`) are reused while it
+        is unchanged; None = built from the store."""
+        t0 = time.perf_counter() if t0 is None else t0
+        fields = self._parse_fields(fields)
+        key = None
+        if gen is not None and group is not None:
+            key = (id(self.store), self.project_id, view["id"], group,
+                   fields if not isinstance(fields, list) else tuple(fields), saved_query,
+                   highlight_shadow, bool(getattr(user, "is_admin", False)),
+                   self._ctx_key(gen, "group"), self.conditions_mode,
+                   self.highlight_source, self.highlight_shadow)
+        built = GROUP_CACHE.get(key) if key is not None else None
+        if built is None:
+            ctx, cctx = self._cached_ctx(gen, ("conditions", highlight_shadow), lambda: (
+                self._conditions_ctx(highlight_shadow=highlight_shadow, project=project)))
+            cache = key is not None and not terms and ctx["highlights"].pure
+            built = self._build_group(view, user, [] if cache else terms, fields, ctx, cctx,
+                                      saved_query=saved_query, project=project, group=group)
+            if cache:
+                GROUP_CACHE.put(key, self.store, built)
+        ctx = built.ctx
+        warnings = list(built.warnings)
+        last = self.store.get_last_seen(self.project_id, user.oid, view["id"])
+
+        out: dict[str, list[dict]] = {b: [] for b in BUCKETS}
+        new = updated = 0
+        lowered = [t.lower() for t in terms]
+        for p in built.placed:
+            if lowered and not any(t in p.hay for t in lowered):
+                continue
+            state = self._new_state_at(*p.when, last)
             new += state == "new"
             updated += state == "updated"
-            shown.append((rfi, bucket, meta, state))
-        derived = self._derived([s[0] for s in shown], fields)
-        for rfi, bucket, meta, state in shown:
-            out[bucket].append(self._row(rfi, meta, state, fields, ctx, derived))
-        for rows in out.values():
-            rows.sort(key=lambda r: str(r.get("customIdentifier") or ""), reverse=True)
+            out[p.bucket].append({**p.row, "newState": state})
 
-        sync = self._sync_warnings(warnings, user, ctx, pending)
+        sync = self._sync_warnings(warnings, user, ctx, built.pending)
         base = view.get("base_filter")
         duration_ms = (time.perf_counter() - t0) * 1000.0
-        log.info("view %s: %d in scope, %.1f ms", view["id"], len(rfis), duration_ms)
+        log.info("view %s: %d in scope, %.1f ms", view["id"], built.in_scope, duration_ms)
+        counts_by_group = built.counts_by_group
         extra = ({} if counts_by_group is None
                  else self._group_payload(group, counts_by_group, notices))
         return {
