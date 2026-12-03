@@ -2,6 +2,9 @@
 // The server derives each row (`inc3Log` field of GET /api/views/{view}?fields=inc3Log); this
 // module only orders columns and turns "YYYY-MM-DD" dates into real dates for Excel.
 
+import { exportGroupLabel } from "./viewGroups.js";
+import { rowsRequestUrl } from "./views.js";
+
 export const INC3_LOG_COLUMNS = [
   "Hot RFIs",
   "RFI Number",
@@ -69,11 +72,16 @@ export function buildInc3LogRows(rows) {
 
 const SUGGESTED_NOTE = "Suggested from the response text — please check.";
 
-/** The team's master-sheet layout: exact headers/order, real dates, suggested cells italic. */
-export function buildInc3LogWorkbook(ExcelJS, rows, exportedAt) {
+/**
+ * The team's master-sheet layout: exact headers/order, real dates, suggested cells italic.
+ * `group` (conditions mode) is named in the workbook's subject ("Show: Closed"); the RFIs
+ * sheet's header row stays the master sheet's so the rows paste as they are.
+ */
+export function buildInc3LogWorkbook(ExcelJS, rows, exportedAt, { group } = {}) {
   const wb = new ExcelJS.Workbook();
   wb.creator = "CA Document Manager";
   wb.created = exportedAt;
+  if (group) wb.subject = `Show: ${exportGroupLabel(group)}`;
   const ws = wb.addWorksheet("RFIs", { views: [{ state: "frozen", ySplit: 1 }] });
   ws.columns = INC3_LOG_COLUMNS.map((header) => ({
     header,
@@ -93,4 +101,16 @@ export function buildInc3LogWorkbook(ExcelJS, rows, exportedAt) {
     });
   }
   return wb;
+}
+
+const INC3_TIMEOUT_MS = 15000;
+
+/**
+ * The view's rows with the server-derived `inc3Log` field, from the same endpoint as the shown
+ * list (a saved view's rows by id, else the increment by name) and for the shown group.
+ */
+export async function fetchInc3LogRows(api, { view, viewId, byId = false, q = "", group = null }) {
+  const url = rowsRequestUrl({ view: byId ? viewId || view : view, q, fieldKeys: [INC3_LOG_FIELD], byId, group });
+  const res = await api.get(url, { timeoutMs: INC3_TIMEOUT_MS });
+  return res?.items || [];
 }

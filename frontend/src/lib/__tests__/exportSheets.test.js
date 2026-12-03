@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { buildSheets } from "../exportSheets.js";
+import { buildSheets, exportFileName } from "../exportSheets.js";
 import { normalizeCatalog, resolveColumns } from "../fieldCatalog.js";
 
 describe("buildSheets with catalog-resolved columns", () => {
@@ -150,5 +150,30 @@ describe("buildSheets with unnamed ACC fields", () => {
   it("a column without any usable label is headed neutrally, not by its id", () => {
     const [included] = buildSheets({ items: [] }, [{ key: UNNAMED, enabled: true, order: 1 }], { view: "INC 3" });
     expect(included.columns.find((c) => c.key === UNNAMED).header).toBe("Unnamed field");
+  });
+});
+
+describe("export follows the shown group", () => {
+  it("About names the group as 'Show: <label>' right after the view; no group (legacy) adds nothing", () => {
+    const about = buildSheets(base, fields, { view: "INC 3", group: "closed" }).at(-1);
+    expect(about.rows[1]).toEqual({ item: "Show", value: "Closed" });
+    expect(about.rows.map((r) => `${r.item}: ${r.value}`)).toContain("Show: Closed");
+    const legacy = buildSheets(base, fields, { view: "INC 3" }).at(-1).rows;
+    expect(legacy.find((r) => r.item === "Show")).toBeUndefined();
+  });
+
+  it("the default group is named too", () => {
+    const about = buildSheets(base, fields, { view: "INC 3", group: "with_nya" }).at(-1).rows;
+    expect(about.find((r) => r.item === "Show").value).toBe("With NYA now");
+  });
+
+  it("file names carry the group slug; without a group (legacy) they stay as before", () => {
+    expect(exportFileName("RFI_Export", "INC 3", "open_other", "2026-12-03_10-00")).toBe(
+      "RFI_Export_INC_3_Open_with_others_2026-12-03_10-00.xlsx"
+    );
+    expect(exportFileName("INC3_Log", "INC 3", "all", "S")).toBe("INC3_Log_INC_3_All_S.xlsx");
+    expect(exportFileName("INC3_Log", "INC 3", "with_nya", "S")).toBe("INC3_Log_INC_3_With_NYA_now_S.xlsx");
+    expect(exportFileName("RFI_Export", "INC 3", null, "S")).toBe("RFI_Export_INC_3_S.xlsx");
+    expect(exportFileName("RFI_Export", "", undefined, "S")).toBe("RFI_Export_view_S.xlsx");
   });
 });

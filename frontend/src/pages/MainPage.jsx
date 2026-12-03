@@ -1,7 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader, CardContent } from "@/components/ui/card";
-import { AlertTriangle, ChevronLeft, ChevronRight, CloudOff, Eye, RefreshCw, Settings, Wrench } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight, Clock, CloudOff, Eye, RefreshCw, Settings, Wrench } from "lucide-react";
 import FiltersPanel from "@/components/filters/FiltersPanel";
 import RFITable from "@/components/RFITable";
 import ExportButton from "@/components/ExportButton";
@@ -11,6 +11,7 @@ import RFIDetailPanel from "@/components/RFIDetailPanel";
 import SyncStatus from "@/components/SyncStatus";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
 import FindRfi from "@/components/FindRfi";
+import GroupSwitch from "@/components/GroupSwitch";
 import { AppTitle } from "@/components/BrandMark";
 import Toaster from "@/components/Toaster";
 import { Badge } from "@/components/Badges";
@@ -29,6 +30,7 @@ import { REVIEW_HEADING_ID } from "@/lib/focus";
 import { DEFAULT_INCREMENT, toIncrement } from "@/lib/increments";
 import { clientErrors, emptyCondition } from "@/lib/conditions";
 import { describeSetupError } from "@/lib/setup";
+import { coverageText, detailWaitingText, goneText, groupFromUrl, searchWithGroup } from "@/lib/viewGroups";
 import {
   columnKeys,
   isConditionsMode,
@@ -70,6 +72,11 @@ const viewLoadKey = (view, keys) => `${view.id}|${view.version}|${view.query ?? 
 function writeViewToUrl(id) {
   const { pathname, search, hash } = window.location;
   window.history.replaceState({}, "", `${pathname}${searchWithView(search, id)}${hash}`);
+}
+
+function writeGroupToUrl(key) {
+  const { pathname, search, hash } = window.location;
+  window.history.replaceState({}, "", `${pathname}${searchWithGroup(search, key)}${hash}`);
 }
 
 const configFor = (configs, inc) => configs?.[inc] || getDefaultIncrementConfig();
@@ -392,6 +399,10 @@ export default function MainPage({
   // ------------------------------------------------------------------ saved views (conditions)
 
   const [viewId, setViewId] = useState(null);
+  // The shown group (conditions mode): from the URL's ?show= (links share it), else "With NYA
+  // now"; per user, never saved into the view nor remembered per view.
+  const [group, setGroup] = useState(() => groupFromUrl(window.location.search));
+  const groupRef = useRef(group);
   const selectedView = useMemo(
     () => (conditions && viewId ? listing.views.find((x) => x.id === viewId) ?? null : null),
     [conditions, listing, viewId]
@@ -412,10 +423,18 @@ export default function MainPage({
       rememberView(projectId, view.id);
       writeViewToUrl(view.id);
       if (switching) setFilters((f) => ({ ...f, searchText: "" }));
-      load(view.id, switching ? "" : filtersRef.current.searchText, keys);
+      load(view.id, switching ? "" : filtersRef.current.searchText, keys, groupRef.current);
     },
     [load, projectId]
   );
+
+  const handleGroupChange = (key) => {
+    if (key === groupRef.current) return;
+    groupRef.current = key;
+    setGroup(key);
+    writeGroupToUrl(key);
+    if (selectedView) openView(selectedView, false);
+  };
 
   // Pick the view (URL, remembered, first shared, first of mine) whenever the listing changes,
   // and reload its rows when a save changed it.
@@ -603,6 +622,16 @@ export default function MainPage({
   }, [openRfi, data]);
   const counts = data?.counts || {};
   const warnings = data?.warnings || [];
+  // The group switch shows when the server answers with groups (conditions mode); while another
+  // group loads (no rows yet) it keeps the last counts so the control does not jump away.
+  const [shownGroupCounts, setShownGroupCounts] = useState(null);
+  const responseGroupCounts = conditions ? data?.groupCounts ?? null : null;
+  if ((data || !conditions) && responseGroupCounts !== shownGroupCounts) setShownGroupCounts(responseGroupCounts);
+  // Exports follow (and name) the group the rows came from; legacy rows have none.
+  const exportGroup = responseGroupCounts ? data?.group || group : null;
+  const historyUnread = Number(data?.coverage?.historyUnread ?? 0);
+  const goneFromAcc = Number(data?.notices?.goneFromAcc ?? 0);
+  const detailWaiting = Number(data?.notices?.detailWaiting ?? 0);
   const offline = v.fromCache && !!v.error;
   const canDecide = isInc && !!data && !v.fromCache;
   const newCount = (counts.new ?? 0) + (counts.updated ?? 0);
@@ -829,6 +858,13 @@ export default function MainPage({
                 ))}
               </Banner>
             ) : null}
+            {historyUnread > 0 ? <Banner>{coverageText(historyUnread)}</Banner> : null}
+            {goneFromAcc > 0 ? <Banner>{goneText(goneFromAcc)}</Banner> : null}
+            {detailWaiting > 0 ? (
+              <Banner tone="slate" icon={Clock}>
+                {detailWaitingText(detailWaiting)} — the next syncs re-read them.
+              </Banner>
+            ) : null}
 
             <Card className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
               {/* Thin progress bar: later loads keep the rows visible. */}
@@ -873,13 +909,17 @@ export default function MainPage({
                         data={data}
                         fields={tableFields}
                         lookups={lookups}
-                        meta={{ view: shownView, q: filters.searchText }}
+                        meta={{ view: shownView, q: filters.searchText, viewId: selectedView?.id, byId: conditions }}
+                        group={exportGroup}
                         api={api}
                         onToast={toast}
                       />
                     ) : null}
                   </div>
                 </div>
+                {shownGroupCounts ? (
+                  <GroupSwitch value={group} counts={shownGroupCounts} onChange={handleGroupChange} />
+                ) : null}
                 {activeFlags.length || onOpenHighlights ? (
                   <div className="flex flex-wrap items-center gap-2">
                     {activeFlags.length ? (

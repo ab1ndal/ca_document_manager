@@ -13,6 +13,7 @@ export const GROUPS = [
 ];
 
 const URL_PARAM = "show";
+
 const byKey = new Map(GROUPS.map((g) => [g.key, g]));
 
 export const isGroup = (key) => typeof key === "string" && byKey.has(key);
@@ -59,3 +60,28 @@ export const exportGroupSlug = (key) =>
   groupOf(key)
     .label.replace(/[^A-Za-z0-9]+/g, "_")
     .replace(/^_|_$/g, "");
+
+const KEYS = GROUPS.map((g) => g.key);
+
+/**
+ * The group a key press moves to from `current` (radio-group keys: arrows wrap, Home/End
+ * jump), or null for any other key.
+ */
+export function nextGroupKey(current, key) {
+  const i = Math.max(0, KEYS.indexOf(current));
+  const n = KEYS.length;
+  switch (key) {
+    case "ArrowRight":
+    case "ArrowDown":
+      return KEYS[(i + 1) % n];
+    case "ArrowLeft":
+    case "ArrowUp":
+      return KEYS[(i - 1 + n) % n];
+    case "Home":
+      return KEYS[0];
+    case "End":
+      return KEYS[n - 1];
+    default:
+      return null;
+  }
+}

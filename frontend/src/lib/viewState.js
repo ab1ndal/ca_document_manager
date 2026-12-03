@@ -77,7 +77,8 @@ function placeRow(data, id, row, bucket) {
 export function viewReducer(state, action) {
   switch (action.type) {
     case "load/start": {
-      const changed = action.view !== state.view;
+      // `reset`: the same view asked for another group: its rows are another list.
+      const changed = action.view !== state.view || !!action.reset;
       return {
         ...state,
         view: action.view,

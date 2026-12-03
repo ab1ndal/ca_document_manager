@@ -25,6 +25,18 @@ describe("viewReducer", () => {
     expect(viewReducer(s, { type: "load/success", reqId: 2, data: data() }).data).not.toBeNull();
   });
 
+  it("a group switch (reset) on the same view starts fresh: no old group's rows, new viewGen", () => {
+    const s = loaded();
+    const r = viewReducer(s, { type: "load/start", reqId: 2, view: "INC 1", reset: true });
+    expect(r.data).toBeNull();
+    expect(r.loading).toBe(true);
+    expect(r.viewGen).toBe(s.viewGen + 1);
+    expect(r.pending).toEqual({});
+    // a decision settling from the previous group's list does not land in the new one
+    const after = viewReducer({ ...r, data: data() }, { type: "decide/settled", rfiId: "a", row: null, bucket: null, viewGen: s.viewGen });
+    expect(after.data.items.map((x) => x.id)).toEqual(["a", "b"]);
+  });
+
   it("clears data when view changes, keeps otherwise", () => {
     const s = loaded();
     expect(viewReducer(s, { type: "load/start", reqId: 2, view: "INC 1" }).data).not.toBeNull();

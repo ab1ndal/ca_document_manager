@@ -27,8 +27,8 @@ const optimisticBucket = (decision) =>
 /**
  * View loading, decisions, seen markers and the background ACC refresh.
  *
- * - load(view, q, fieldKeys): aborts the previous load; shows the cached copy at once on a
- *   view switch; first load = skeleton, later loads keep rows (loading=true -> thin bar);
+ * - load(view, q, fieldKeys, group): aborts the previous load; shows the cached copy at once on
+ *   a view or group switch (cached per group); first load = skeleton, later loads keep rows (loading=true -> thin bar);
  *   on success caches the response and fires a background refresh.
  * - refresh(): POST views/refresh; changed > 0 -> silent reload. Failures only update
  *   `refreshInfo` (shown in SyncStatus), never the main error state.
@@ -57,7 +57,7 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
   const reqIdRef = useRef(0);
   const loadCtrlRef = useRef(null);
   const slowTimerRef = useRef(null);
-  // {view, q, fieldKeys, byId} of the latest load: every reload (refresh, retry, conflict)
+  // {view, q, fieldKeys, byId, group} of the latest load: every reload (refresh, retry, conflict)
   // repeats it as it was asked, so a request never mixes one mode's view with the other's URL.
   const argsRef = useRef(null);
   const refreshPromiseRef = useRef(null);
@@ -77,16 +77,17 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
 
   const fetchView = useCallback(
     async (args, { silent = false, afterLoad } = {}) => {
-      const { view, q } = args;
+      const { view, q, group } = args;
+      const groupChanged = (argsRef.current?.group ?? null) !== (group ?? null);
       loadCtrlRef.current?.abort();
       const ctrl = new AbortController();
       loadCtrlRef.current = ctrl;
       const reqId = ++reqIdRef.current;
       argsRef.current = args;
 
-      dispatch({ type: "load/start", reqId, view, silent });
-      if (!stateRef.current.data || stateRef.current.view !== view) {
-        const cached = readView(projectId, view, q);
+      dispatch({ type: "load/start", reqId, view, silent, reset: groupChanged });
+      if (!stateRef.current.data || stateRef.current.view !== view || groupChanged) {
+        const cached = readView(projectId, view, q, group);
         if (cached) dispatch({ type: "load/cached", reqId, data: cached });
       }
 
@@ -105,12 +106,12 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
         });
         if (reqIdRef.current !== reqId) return;
         dispatch({ type: "load/success", reqId, data });
-        saveView(projectId, view, q, data);
+        saveView(projectId, view, q, data, group);
         afterLoad?.();
       } catch (e) {
         if (isAbortError(e) || reqIdRef.current !== reqId) return;
         if (isOfflineError(e)) {
-          const cached = readView(projectId, view, q);
+          const cached = readView(projectId, view, q, group);
           if (cached) {
             dispatch({ type: "load/success", reqId, data: cached, fromCache: true, error: e });
             return;
@@ -172,7 +173,8 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
   }, [api, fetchView]);
 
   const load = useCallback(
-    (view, q = "", fieldKeys = []) => fetchView({ view, q, fieldKeys, byId }, { afterLoad: refresh }),
+    (view, q = "", fieldKeys = [], group = null) =>
+      fetchView({ view, q, fieldKeys, byId, group }, { afterLoad: refresh }),
     [fetchView, refresh, byId]
   );
 

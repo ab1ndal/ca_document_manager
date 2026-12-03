@@ -4,6 +4,18 @@ import { flagName, rowFlagDefs, topFlagDef } from "./flags.js";
 import { paletteEntry } from "./highlightPalette.js";
 import { reasonLabel, statusLabel } from "./labels.js";
 import { describeSyncError } from "./setup.js";
+import { exportGroupLabel, exportGroupSlug } from "./viewGroups.js";
+
+const safeName = (s) => String(s || "view").replace(/[^A-Za-z0-9_-]+/g, "_");
+
+/**
+ * "<prefix>_<view>_<group>_<stamp>.xlsx": the shown group's slug when there is one (conditions
+ * mode), else "<prefix>_<view>_<stamp>.xlsx" as before groups.
+ */
+export function exportFileName(prefix, view, group, stamp) {
+  const parts = [prefix, safeName(view), ...(group ? [exportGroupSlug(group)] : []), stamp];
+  return `${parts.join("_")}.xlsx`;
+}
 
 const highlightFill = (row, defs) => {
   const top = topFlagDef(row, defs);
@@ -13,7 +25,8 @@ const highlightFill = (row, defs) => {
 /**
  * Build worksheet descriptions for the Excel export.
  * data: view response; fields: [{key,label,type,enabled,order}];
- * meta: {view, q, exportedAt}. Each sheet: {name, columns:[{header,key,type}], rows}.
+ * meta: {view, q, exportedAt, group}; `group` (conditions mode) names the shown group in About
+ * ("Show: <label>"), absent on legacy views. Each sheet: {name, columns:[{header,key,type}], rows}.
  */
 export function buildSheets(data, fields, meta = {}) {
   const enabled = (fields || [])
@@ -60,6 +73,7 @@ export function buildSheets(data, fields, meta = {}) {
   const warnings = data?.warnings || [];
   const about = [
     ["View", meta.view ?? data?.view ?? ""],
+    ...(meta.group ? [["Show", exportGroupLabel(meta.group)]] : []),
     ["Search", meta.q ?? ""],
     ["Exported at", formatDateTime(meta.exportedAt ?? new Date())],
     ["Data generated at", formatDateTime(data?.generatedAt)],

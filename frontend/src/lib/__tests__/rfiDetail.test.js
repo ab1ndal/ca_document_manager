@@ -14,6 +14,7 @@ import {
   peopleRows,
   rfiDetailPath,
   sortResponses,
+  involvementText,
 } from "../rfiDetail.js";
 
 // 2026-12-01 10:00 PT
@@ -274,5 +275,19 @@ describe("detailRows with unnamed ACC fields", () => {
       { label: "Unnamed field", value: "leaked", unnamed: true, hint: "This ACC field has no name yet — an admin can name it in Project setup → Fields." },
     ]);
     for (const r of rows) for (const v of Object.values(r)) expect(String(v)).not.toMatch(UUID);
+  });
+});
+
+describe("involvementText", () => {
+  it("says why the RFI is listed, by source, with the first-sighting date; none -> null", () => {
+    expect(involvementText({ source: "current", since: "2026-03-03T17:00:00+00:00" })).toBe(
+      "Why it's here: seen with NYA since 03/03/2026"
+    );
+    expect(involvementText({ source: "history", since: "2026-03-03T17:00:00+00:00" })).toBe(
+      "Why it's here: with NYA since 03/03/2026"
+    );
+    expect(involvementText(null)).toBeNull();
+    expect(involvementText(undefined)).toBeNull();
+    expect(involvementText({ source: "current" })).toBeNull();
   });
 });

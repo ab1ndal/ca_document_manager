@@ -31,6 +31,7 @@ import {
   detailRows,
   dueState,
   historyRows,
+  involvementText,
   neighbors,
   peopleRows,
   reviewState,
@@ -522,6 +523,8 @@ export default function RFIDetailPanel({
   const activity = detail?.activity ?? null;
   const comments = detail?.comments ?? null;
   const ident = rfi.customIdentifier || "";
+  // why the views list it: NYA's first sighting (conditions mode only; none -> no line)
+  const whyHere = involvementText(detail?.involvement);
 
   return (
     <DialogPrimitive.Root open={open} onOpenChange={(next) => (next ? null : onClose())}>
@@ -569,6 +572,7 @@ export default function RFIDetailPanel({
             <DialogPrimitive.Title className="mt-2 text-lg font-semibold leading-snug tracking-tight text-balance text-slate-900">
               {rfi.title || "Untitled RFI"}
             </DialogPrimitive.Title>
+            {whyHere ? <p className="mt-1 text-xs text-slate-600">{whyHere}</p> : null}
           </header>
 
           {loading && !detail ? (

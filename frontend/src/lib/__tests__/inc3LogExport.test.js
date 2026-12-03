@@ -82,3 +82,16 @@ describe("INC 3 log export", () => {
     expect(ws.getRow(2).getCell(col("Engr")).font?.italic).toBeFalsy();
   });
 });
+
+describe("INC 3 log export names the shown group", () => {
+  it("workbook subject says 'Show: <label>'; the RFIs header row stays the master sheet's", async () => {
+    const rows = buildInc3LogRows([{ inc3Log: log() }]);
+    const wb = buildInc3LogWorkbook(ExcelJS, rows, new Date("2026-03-20T00:00:00Z"), { group: "closed" });
+    const back = new ExcelJS.Workbook();
+    await back.xlsx.load(await wb.xlsx.writeBuffer());
+    expect(back.subject).toBe("Show: Closed");
+    expect(back.getWorksheet("RFIs").getRow(1).values.slice(1)).toEqual(INC3_LOG_COLUMNS);
+    const legacy = buildInc3LogWorkbook(ExcelJS, rows, new Date("2026-03-20T00:00:00Z"));
+    expect(legacy.subject || "").toBe("");
+  });
+});

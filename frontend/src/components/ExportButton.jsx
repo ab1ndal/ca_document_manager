@@ -2,14 +2,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ChevronDown, Download } from "lucide-react";
-import { buildSheets } from "@/lib/exportSheets";
+import { buildSheets, exportFileName } from "@/lib/exportSheets";
 import { formatFileStamp } from "@/lib/dates";
 import { makeExportFormatter } from "@/lib/cellFormat";
-import { viewUrl } from "@/lib/api";
-import { INC3_LOG_FIELD, buildInc3LogRows, buildInc3LogWorkbook } from "@/lib/inc3LogExport";
-
-const safeName = (s) => String(s || "view").replace(/[^A-Za-z0-9_-]+/g, "_");
-const INC3_TIMEOUT_MS = 15000;
+import { buildInc3LogRows, buildInc3LogWorkbook, fetchInc3LogRows } from "@/lib/inc3LogExport";
 
 function download(buffer, filename) {
   const blob = new Blob([buffer], {
@@ -88,9 +84,11 @@ function viewWorkbook(ExcelJS, data, fields, lookups, meta, exportedAt) {
 /**
  * Export menu for the current view: the full Excel workbook ("Included", "Needs review",
  * "About") and the "INC 3 log" sheet (master-sheet columns, derived on the server).
- * data: the view response; meta: {view, q}.
+ * data: the view response; meta: {view, q, viewId?, byId?} (a saved view is asked by id).
+ * group: the shown group (conditions mode; null on legacy views): both exports follow it and
+ * name it (file name, and "Show" in About / the INC 3 log's subject).
  */
-const ExportButton = ({ data, fields, lookups, meta, api, onToast }) => {
+const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast }) => {
   const [busy, setBusy] = useState(null); // null | "view" | "inc3"
   const [open, setOpen] = useState(false);
   const menuRef = useRef(null);
@@ -122,8 +120,8 @@ const ExportButton = ({ data, fields, lookups, meta, api, onToast }) => {
       // Loaded on demand: keeps ExcelJS out of the initial bundle.
       const { default: ExcelJS } = await import("exceljs");
       const exportedAt = new Date();
-      const wb = viewWorkbook(ExcelJS, data, fields, lookups, meta, exportedAt);
-      download(await wb.xlsx.writeBuffer(), `RFI_Export_${safeName(meta?.view)}_${formatFileStamp(exportedAt)}.xlsx`);
+      const wb = viewWorkbook(ExcelJS, data, fields, lookups, { ...meta, group }, exportedAt);
+      download(await wb.xlsx.writeBuffer(), exportFileName("RFI_Export", meta?.view, group, formatFileStamp(exportedAt)));
     } catch (err) {
       console.error("Excel export failed:", err);
       onToast?.("Couldn't create the Excel file — please try again.", "error");
@@ -138,19 +136,19 @@ const ExportButton = ({ data, fields, lookups, meta, api, onToast }) => {
     if (!items.length || !api) return;
     setBusy("inc3");
     try {
-      const view = data?.view || meta?.view;
-      const [res, { default: ExcelJS }] = await Promise.all([
-        api.get(viewUrl(view, meta?.q || "", [INC3_LOG_FIELD]), { timeoutMs: INC3_TIMEOUT_MS }),
+      const view = meta?.byId ? meta?.view : data?.view || meta?.view;
+      const [items, { default: ExcelJS }] = await Promise.all([
+        fetchInc3LogRows(api, { view, viewId: meta?.viewId, byId: !!meta?.byId, q: meta?.q || "", group }),
         import("exceljs"),
       ]);
-      const rows = buildInc3LogRows(res?.items || []);
+      const rows = buildInc3LogRows(items);
       if (!rows.length) {
         onToast?.("Nothing to export for the INC 3 log in this view.", "info");
         return;
       }
       const exportedAt = new Date();
-      const wb = buildInc3LogWorkbook(ExcelJS, rows, exportedAt);
-      download(await wb.xlsx.writeBuffer(), `INC3_Log_${safeName(view)}_${formatFileStamp(exportedAt)}.xlsx`);
+      const wb = buildInc3LogWorkbook(ExcelJS, rows, exportedAt, { group });
+      download(await wb.xlsx.writeBuffer(), exportFileName("INC3_Log", view, group, formatFileStamp(exportedAt)));
     } catch (err) {
       console.error("INC 3 log export failed:", err);
       onToast?.("Couldn't create the INC 3 log file — please try again.", "error");

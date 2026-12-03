@@ -1,6 +1,6 @@
 // Pure helpers for the RFI detail panel (GET /api/projects/{id}/rfis/{rfiId}).
 // Names come from the same lookups as the table; ids are never returned for display.
-import { formatCalendarDate, formatDateTime } from "./dates.js";
+import { formatCalendarDate, formatDate, formatDateTime } from "./dates.js";
 import { formatLookupValue, humanize, listLabel, matchedByLabel, reasonLabel, statusLabel } from "./labels.js";
 import { NAME_MISSING_HINT, UNNAMED_FIELD, fieldLabel } from "./fieldCatalog.js";
 
@@ -244,4 +244,16 @@ export function neighbors(list, id) {
     prev: index > 0 ? rows[index - 1] : null,
     next: index < rows.length - 1 ? rows[index + 1] : null,
   };
+}
+
+/**
+ * Why a view lists the RFI: NYA's first sighting (`involvement` of GET /rfis/{id}). Seen in
+ * ACC's current data ("seen with NYA since") or read from its history ("with NYA since").
+ * Null when the RFI carries no mark (legacy projects, or not taken part in).
+ */
+export function involvementText(involvement) {
+  const since = involvement?.since ? formatDate(involvement.since) : "";
+  if (!since) return null;
+  const how = involvement.source === "history" ? "with NYA" : "seen with NYA";
+  return `Why it's here: ${how} since ${since}`;
 }
