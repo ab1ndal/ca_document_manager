@@ -14,15 +14,12 @@ option 22 = "Area 10 (old list)"); attachments: real names, every folder read, r
 response, INC 3 SSK# — backfill done (6,521 folders, 0 pending); open RFIs re-read every 10 min
 (silent assignedTo/responses changes); history panel shows names not ids; Find RFI by number
 (`?rfi=02027`); history backfill command; 14 UCSF members added from the INC 3 log initials (26 now).
-**In flight:** history + comments backfill (`python -m backend.sync --project <ucsf id>
---backfill-history`, log `../_scratch/backfill-hist.log`; batches of 200 every ~4 min, 0 failures;
-expected end ~01:55 UTC). If interrupted or exit 1: just rerun the same command (resumable).
+**Backfills done:** history + comments 5,951 + 6 RFIs, 0 failed, 0 pending, 5,354 received dates
+(2026-12-03 ~01:50 UTC); attachments 6,521 folders, 0 pending. Health alert `cadocmgr-health-failing`
+ENABLED (→ nhph@nyase.com + abindal@nyase.com).
 **Next, in order:**
-1. Backfill result = 0 pending → enable the health alert:
-   `az rest --method patch` (or portal) on metric alert `cadocmgr-health-failing` (RG projectfinder,
-   `properties.enabled=true`); action group `cadocmgr-alerts` → nhph@nyase.com + abindal@nyase.com;
-   web test `cadocmgr-health` (5 min, 4 US locations, 200 + `"stale":false`).
-2. Rerun the audit: `PYTHONPATH=. poetry run python ../_scratch/audit_rfis.py --open` (and `10`);
+1. (done) health alert on: web test `cadocmgr-health` (5 min, 4 US locations, 200 + `"stale":false`).
+2. Rerun the audit (started at the end of session 4 → `../_scratch/audit-open.txt`): `PYTHONPATH=. poetry run python ../_scratch/audit_rfis.py --open` (and `10`);
    expect attachments/ids/history categories ~0; report the rest.
 3. Design (brainstorm with the user) **closed RFIs in the views**: scope = ever received by NYA
    (open + closed) + status filter (default open); **co-reviewer counts as received** (user).
