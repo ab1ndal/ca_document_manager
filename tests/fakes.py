@@ -1849,6 +1849,15 @@ def _iso(dt: datetime) -> str:
     return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
 
 
+def enum_mismatch_body(codes) -> str:
+    """ACC's 400 body for search filter status codes it does not accept (live shape:
+    `ENUM_MISMATCH params ["answeredRev2"] path filter.status`)."""
+    return jsonlib.dumps({"code": "BAD_INPUT", "message": "Request validation failed",
+                       "details": [{"code": "ENUM_MISMATCH", "params": [c],
+                                    "message": f"No enum match for: {c}",
+                                    "path": "filter.status"} for c in codes]})
+
+
 class FakeAcc:
     """In-memory ACC RFI service implementing AccLike, with hooks to simulate change."""
 
@@ -1874,6 +1883,8 @@ class FakeAcc:
         self.comments: dict[str, Any] = {}
         # ids ACC's search never returns (e.g. void RFIs) while direct reads still work
         self.search_omits: set[str] = set()
+        # status codes ACC's search filter accepts (None: any); others -> 400 ENUM_MISMATCH
+        self.status_enum: set[str] | None = None
         self._lock = threading.Lock()
         for r in rfis:
             self.add(r)
@@ -1998,6 +2009,10 @@ class FakeAcc:
     def search_rfis(self, body: dict) -> dict:
         self._enter("search_rfis", body)
         flt = body.get("filter") or {}
+        if self.status_enum is not None:
+            bad = [c for c in (flt.get("status") or []) if c not in self.status_enum]
+            if bad:
+                raise AccError(400, enum_mismatch_body(bad))
         for fld in RANGE_FIELDS:
             if fld in flt:
                 _parse_range(flt[fld])  # AccError(400) on open/sub-second ranges

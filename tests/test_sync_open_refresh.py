@@ -296,7 +296,7 @@ def refresh_filters(acc):
     """Filters of the open-refresh passes (status lists covering every non-terminal code)."""
     return [b["filter"] for b in searches(acc)
             if set(b["filter"]) == {"status", "includeHidden"} and "fields" not in b
-            and set(b["filter"]["status"]) >= set(NON_TERMINAL_STATUSES)]
+            and set(b["filter"]["status"]) >= set(sync.REFRESH_STATUSES)]
 
 
 def test_open_refresh_covers_non_terminal_statuses(clock, monkeypatch):
@@ -314,7 +314,7 @@ def test_open_refresh_covers_non_terminal_statuses(clock, monkeypatch):
     acc.calls.clear()
     res = sync_(acc, store, "incremental", clock)
     assert res["status"] == "ok", res
-    assert refresh_filters(acc) == [{"status": sorted(NON_TERMINAL_STATUSES),
+    assert refresh_filters(acc) == [{"status": sorted(sync.REFRESH_STATUSES),
                                      "includeHidden": True}]
     assert res["counts"]["open_changed"] == 2
     assert store.get_rfi(PID, answered["id"]).data["assignedTo"][0]["id"] == OTHER2
@@ -344,3 +344,114 @@ def test_unknown_status_silent_reassign_refreshed(clock, monkeypatch):
     assert res["counts"]["open_changed"] == 1
     assert odd["id"] in detail_ids(acc)
     assert ("rfi_activities", odd["id"]) in acc.calls
+
+
+# ---------------------------------------------------------------- on-open refresh stays light
+
+BACKLOG_CALLS = ("detail_due", "nonterminal_without_detail", "stale_history_ids",
+                 "history_unread_ids")
+
+
+def spy_store(store, monkeypatch):
+    called: list[str] = []
+    for name in BACKLOG_CALLS:
+        real = getattr(store, name)
+
+        def spy(*a, _real=real, _name=name, **kw):
+            called.append(_name)
+            return _real(*a, **kw)
+        monkeypatch.setattr(store, name, spy)
+    return called
+
+
+def test_on_open_refresh_reads_no_backlogs_but_scheduled_does(clock, monkeypatch):
+    from tests.test_sync import set_scope, status_in
+    closed = [fx.make_rfi(status="closed") for _ in range(3)]
+    mine = fx.make_rfi()
+    store, acc = make_env(clock, [mine, *closed])
+    set_scope(store, {"all": [status_in(*OPEN, "closed")]}, mode="conditions")
+    sync_(acc, store, "full", clock)
+    acc.edit(mine["id"], title="changed")  # a changed row: still upserted + re-detailed
+    clock.advance(hours=1)
+    acc.calls.clear()
+    called = spy_store(store, monkeypatch)
+    res = sync_(acc, store, "incremental", clock, lookups=False)
+    assert res["status"] in ("ok", "warning"), res
+    assert called == []
+    assert "detail_due" not in res["counts"]
+    assert store.get_rfi(PID, mine["id"]).data["title"] == "changed"
+    assert mine["id"] in detail_ids(acc)
+    assert not any(rid in detail_ids(acc) for rid in (c["id"] for c in closed))
+
+    clock.advance(minutes=10)
+    res = sync_(acc, store, "incremental", clock)  # scheduled: backlogs run
+    assert "detail_due" in called and "stale_history_ids" in called
+
+
+# ---------------------------------------------------------------- ACC's search status enum
+
+def test_refresh_filter_sends_only_codes_acc_search_accepts():
+    # live: ACC's search rejects answeredRev2 (400 ENUM_MISMATCH path filter.status)
+    assert "answeredRev2" not in sync.REFRESH_STATUSES
+    assert set(sync.REFRESH_STATUSES) == set(NON_TERMINAL_STATUSES) - {"answeredRev2"}
+
+
+def test_enum_mismatch_codes_parsed_from_json_and_text_bodies():
+    from tests.fakes import enum_mismatch_body
+    sent = ["answered", "answeredRev2", "weirdNew"]
+    assert sync.enum_rejected(enum_mismatch_body(["answeredRev2"]), sent) == {"answeredRev2"}
+    assert sync.enum_rejected('ENUM_MISMATCH params ["answeredRev2"] path filter.status',
+                              sent) == {"answeredRev2"}
+    assert sync.enum_rejected('{"code": "OTHER"}', sent) == set()
+    assert sync.enum_rejected(enum_mismatch_body(["notSent"]), sent) == set()
+
+
+def test_open_refresh_drops_rejected_codes_and_retries_once(clock, monkeypatch):
+    monkeypatch.setattr(sync, "OPEN_DETAIL_SLICE", 0)
+    monkeypatch.setattr(sync, "_SEARCH_REJECTED", set())
+    odd = other(status="weirdNew")
+    theirs = other()
+    store, acc = make_env(clock, [odd, theirs])
+    sync_(acc, store, "full", clock)
+    acc.status_enum = set(sync.REFRESH_STATUSES) | set(OPEN)  # refuses the unknown code
+    acc.edit(theirs["id"], bump=False, assignedTo=[{"id": OTHER2, "type": "user"}])
+    clock.advance(hours=2)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    flts = refresh_filters(acc)
+    assert len(flts) == 2 and "weirdNew" in flts[0]["status"]
+    assert "weirdNew" not in flts[1]["status"]
+    assert not any("open RFIs not refreshed" in w for w in res["warnings"]), res
+    assert store.get_rfi(PID, theirs["id"]).data["assignedTo"][0]["id"] == OTHER2
+    assert res["counts"]["open_changed"] == 1
+    # remembered: the next run sends only accepted codes (no 400 again)
+    clock.advance(minutes=10)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    flts = refresh_filters(acc)
+    assert len(flts) == 1 and "weirdNew" not in flts[0]["status"]
+    assert not any("open RFIs not refreshed" in w for w in res["warnings"]), res
+
+
+def test_open_refresh_enum_mismatch_twice_is_one_warning(clock, monkeypatch):
+    monkeypatch.setattr(sync, "_SEARCH_REJECTED", set())
+    from tests.fakes import enum_mismatch_body
+    from tests.test_sync import WrappedAcc, is_open_refresh
+    store, acc = make_env(clock, [other()])
+    sync_(acc, store, "full", clock)
+    tried = []
+
+    class AlwaysRejects(WrappedAcc):
+        def search_rfis(self, body):
+            flt = body.get("filter") or {}
+            if set(flt) == {"status", "includeHidden"} and "fields" not in body:
+                tried.append(list(flt["status"]))
+                raise AccError(400, enum_mismatch_body([flt["status"][0]]))
+            return self.inner.search_rfis(body)
+
+    clock.advance(hours=1)
+    res = sync_(AlwaysRejects(acc), store, "incremental", clock)
+    assert res["status"] == "warning" and res["error"] is None, res
+    assert any("open RFIs not refreshed" in w for w in res["warnings"])
+    assert len(tried) == 2 and tried[0][0] not in tried[1]  # one retry, then a warning
+    assert is_open_refresh({"filter": {"status": tried[0], "includeHidden": True}})
