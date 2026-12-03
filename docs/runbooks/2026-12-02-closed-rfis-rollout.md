@@ -1,0 +1,56 @@
+# Closed RFIs in the views — rollout runbook (UCSF)
+
+Operator only: builders never run these. Every command below except step 0 reads or writes the
+live database (`.env` `PG_DB=cadocmgr`) and some read ACC. Any branch CLI run migrates the
+database it opens (`pg_store.open_store` -> `db.migrate`, migration 12), so step 2 takes the
+baseline with the deployed `v2` code from a separate worktree.
+
+Plan: `docs/superpowers/plans/2026-12-02-closed-rfis-in-views.md` (Task 14).
+Spec: `docs/superpowers/specs/2026-12-02-closed-rfis-in-views-design.md` (Revision 1, R7-R9).
+
+Run from the repo root (Git Bash). Stop at the first failing gate and roll back (step 6).
+
+```bash
+PY="C:/Users/abindal/AppData/Local/pypoetry/Cache/virtualenvs/ca-document-manager-UreN34eP-py3.11/Scripts/python.exe"
+PID="<ucsf project id>"
+# 0. full suite on branch (one Postgres suite at a time)
+export PG_TEST_DB=cadocmgr_test
+"$PY" -m pytest -q && (cd frontend && npm test && npm run lint && npm run build)
+# 1. coverage: history backfill to 0 pending (R10 re-reads old-format logs)
+"$PY" -m backend.sync --project "$PID" --backfill-history   # repeat until exit 0
+# 2. baseline BEFORE deploy with the deployed v2 code (worktree; branch code would apply migration 12)
+git worktree add ../cadoc-v2 v2
+ROOT="$PWD"; (cd ../cadoc-v2 && cp "$ROOT/.env" . && "$PY" -m backend.snapshot_cli take --project "$PID" --out "$ROOT/backups/closed-before.json"); rm ../cadoc-v2/.env
+# 3. deploy (migration 12 at startup: pins LEGACY_RECEIVED where none stored, backfills marks); after first sync:
+"$PY" -m backend.sync --project "$PID" --mode incremental
+"$PY" -m backend.conditions_cli rules --project "$PID" save --out backups/rules-$PID-before.json
+"$PY" -m backend.snapshot_cli take --project "$PID" --out backups/closed-dark.json
+"$PY" -m backend.snapshot_cli compare backups/closed-before.json backups/closed-dark.json   # expect exit 0 (one-sided new keys = note: lines)
+# 4. switch (gate inputs)
+"$PY" -m backend.conditions_cli rules --project "$PID" template --out backups/rules-$PID-nya.json
+"$PY" -m backend.conditions_cli rules --project "$PID" switch --from backups/rules-$PID-nya.json            # dry run
+"$PY" -m backend.conditions_cli rules --project "$PID" switch --from backups/rules-$PID-nya.json --confirm --backup backups/rules-$PID-prev.json
+"$PY" -m backend.conditions_cli received-check --project "$PID"
+"$PY" -m backend.sync --project "$PID" --backfill-history   # until exit 0
+"$PY" -m backend.snapshot_cli take --project "$PID" --out backups/closed-after.json
+# 5. gates (all must exit 0; prove: feature differences = note: lines, unexplained = exit 1)
+"$PY" -m backend.snapshot_cli gate backups/closed-dark.json backups/closed-after.json
+"$PY" -m backend.snapshot_cli reconcile-log --project "$PID" --xlsx "backups/nya-logs/INC 3 - RFI & Submittal Log.xlsx" --sheet RFIs
+"$PY" -m backend.snapshot_cli prove --project "$PID" --axis conditions
+# 6. rollback (any gate fails)
+"$PY" -m backend.conditions_cli rules --project "$PID" switch --from backups/rules-$PID-prev.json --confirm
+```
+
+Notes:
+- Step 3 deploy = push to `v2` (Azure). Only after steps 0-2 pass; the dark deploy keeps every
+  existing project's received rule (migration 12 pins `LEGACY_RECEIVED` where none is stored).
+- `rules switch` takes the project's sync lock (waits up to 30 min; exit 1 = lock never came free,
+  nothing written; rerun). Exit 2 = unknown project, not in conditions mode, or invalid file.
+- `gate` checks, per shared INC view, group 1 after = group 1 before + only the RFIs where NYA is a
+  co-reviewer now (listed by number); a move explained by a changed "Received by NYA" date is a
+  `note:` line. Any other difference = exit 1 = roll back.
+- `reconcile-log`: every RFI number in NYA's Excel log is in the All group or explained (not in
+  ACC / never with the NYA account); anything unexplained = exit 1 = roll back.
+- Rollback restores the previous scope and received rule (versioned, audited). NYA marks stay
+  (sticky by design); a narrower rule never removes RFIs NYA took part in.
+- When done (passed or rolled back): `git worktree remove ../cadoc-v2`.

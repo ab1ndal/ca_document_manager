@@ -26,8 +26,12 @@ ENABLED (→ nhph@nyase.com + abindal@nyase.com).
    on some RFIs (unused, low priority). Audit-script false alarms to fix: "attachment shown as internal
    id" checks ACC's side, `responseId` is a non-displayed link field, assignedTo compare must ignore
    order (05747/05780/05276 are equal sets — verified live).
-3. Design (brainstorm with the user) **closed RFIs in the views**: scope = ever received by NYA
-   (open + closed) + status filter (default open); **co-reviewer counts as received** (user).
+3. [~] **Closed RFIs in the views**: built on branch `feat/closed-rfis` (not pushed; plan
+   `docs/superpowers/plans/2026-12-02-closed-rfis-in-views.md`, Tasks 1-14 done): sticky NYA mark
+   (migration 12), four groups (With NYA now / Open, with others / Closed / All), coverage
+   notices, `conditions_cli rules`, `snapshot_cli gate` / `reconcile-log`. **(you)** run the
+   rollout: `docs/runbooks/2026-12-02-closed-rfis-rollout.md` (baseline before deploy, merge to
+   `v2` = deploy, rule switch, gates; rollback = `rules switch --from backups/rules-<id>-prev.json`).
 4. Design **internal fields + people** (see "User decisions 2026-12-02" below): Engr assignee
    (NYA person / outside person / outside company; active/inactive + left-company; inactive
    assignable by PM/Admin), workflow status (log colours), notes, INFO/NMA/ACD, export in the INC 3
