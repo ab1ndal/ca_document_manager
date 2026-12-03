@@ -3359,7 +3359,7 @@ def test_migration_11_attachment_files_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[10] == (11, db._MIGRATION_ATTACHMENT_FILES)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 15))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 16))
     sql = db._MIGRATION_ATTACHMENT_FILES
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "NOT NULL"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3387,7 +3387,7 @@ def test_migration_14_history_inaccessible_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[13] == (14, db._MIGRATION_HISTORY_INACCESSIBLE)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 15))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 16))
     sql = db._MIGRATION_HISTORY_INACCESSIBLE
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3402,7 +3402,7 @@ def test_migration_12_closed_rfis_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[11] == (12, db._MIGRATION_CLOSED_RFIS)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 15))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 16))
     sql = db._MIGRATION_CLOSED_RFIS
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
