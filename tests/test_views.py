@@ -407,7 +407,8 @@ def test_custom_attributes_flattened(svc):
 
 
 def test_multi_increment_in_both_views(memory_store):
-    both = fx.make_rfi(title="INC2/3 - shared embed plates")
+    # a question-only mention is a doubt (review) in each increment it names
+    both = fx.make_rfi(title="Shared embed plates", question="Applies to INC2/3.")
     store = seed(memory_store, [both])
     svc = ViewService(store, P)
     for view in ("INC 2", "INC 3"):
@@ -471,7 +472,8 @@ def test_flags_inactive_until_labels_learned(memory_store):
 
 
 def test_flags_on_review_and_rejected_rows(memory_store):
-    r = fx.make_rfi(title="INC 3 - review me", customAttributes=[{"id": IMPACT, "values": [REBAR]}])
+    r = fx.make_rfi(title="Review me", question="See INC 3.",  # question only: a doubt
+                    customAttributes=[{"id": IMPACT, "values": [REBAR]}])
     store = seed(memory_store, [r])
     store.merge_attribute_labels(P, {IMPACT: "14 - Impact To Ongoing Work"},
                                  {IMPACT: {REBAR: "Rebar"}})

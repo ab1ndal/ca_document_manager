@@ -2,7 +2,8 @@
 
 Decides whether an RFI belongs to increment N (1-6) from four evidence sources:
 the RFI type name, the Increment dropdown, and loose INC tags in the title and question.
-`classify` turns the evidence into a tier: "high" (auto-include) or "review".
+`classify` turns the evidence into a tier: "high" (auto-include) or "review" (a doubt: only a
+mismatch between the title / type and the Increment field, or a question-only mention).
 """
 from __future__ import annotations
 
@@ -141,23 +142,46 @@ def _incs(evidence: list[Evidence], source: str, exact_only: bool = False) -> se
     return out
 
 
+def mismatch(n: int, T: set[int], D: set[int], Tt: set[int]) -> str | None:
+    """Why INC n is a doubt, or None. The Increment field (else, when it is empty, the type) is
+    the reference; the title's tags (clean or misspelled) and the type are checked against it:
+    - a source names INC n and the reference does not ("title says INC 3, field lacks it");
+    - the reference names INC n but shares no increment with a source that names some."""
+    if D:
+        ref, ref_name, others = D, "the Increment field", (("title", Tt), ("type", T))
+    elif T:
+        ref, ref_name, others = T, "the type", (("title", Tt),)
+    else:
+        return None
+    for source, named in others:
+        if not named:
+            continue
+        if n in named and n not in ref:
+            return f"{source} names INC {n}, {ref_name} does not"
+        if n in ref and n not in named and not named & ref:
+            return f"{ref_name} and the {source} have no increment in common"
+    return None
+
+
 def classify(evidence: Iterable[Evidence], n: int) -> Classification | None:
+    """Placed when any source names INC n. A doubt ("review") only on a mismatch (`mismatch`)
+    or a question-only mention; otherwise included ("high"): e.g. title INC 3 with the
+    Increment field [INC 3, INC 4] is included in INC 3 and INC 4."""
     ev = list(evidence)
     T, D = _incs(ev, "type"), _incs(ev, "dropdown")
     Tt, Te, Q = _incs(ev, "title"), _incs(ev, "title", exact_only=True), _incs(ev, "question")
-    if n not in T | D | Tt | Q:
+    placed = T | D | Tt
+    if n not in placed | Q:
         return None
     # A clean title tag that agrees with the Increment field (or the type) governs placement:
     # an increment named only in the question is then not placed at all.
-    if n not in T | D | Tt and any(k in Te and (k in D or k in T) for k in range(1, 7)):
+    if n not in placed and any(k in Te and (k in D or k in T) for k in range(1, 7)):
         return None
 
-    def disagree(s: set[int]) -> bool:
-        return bool(s) and n not in s
-
-    by_type = n in T and not disagree(D) and not disagree(Tt)
-    by_agreement = not T and n in D and n in Te and not disagree(Tt)
-    tier = "high" if by_type or by_agreement else "review"
+    why = None if n in placed else "question only"
+    if why is None:
+        why = mismatch(n, T, D, Tt)
+    tier = "review" if why else "high"
 
     matched: list[str] = []
     for source in SOURCES:
@@ -171,21 +195,18 @@ def classify(evidence: Iterable[Evidence], n: int) -> Classification | None:
         raws = [e.raw for e in ev if e.source == source]
         if raws:
             parts.append(f"{source} = {', '.join(raws)}")
-    if tier == "high":
-        parts.append(f"type names INC {n}" if by_type else f"dropdown and title agree on INC {n}")
+    if why:
+        parts.append(why)
+    elif n in T and (not D or n in D) and (not Tt or n in Tt):
+        parts.append(f"type names INC {n}")
+    elif n in D and n in Te:
+        parts.append(f"dropdown and title agree on INC {n}")
+    elif n in D:
+        parts.append(f"Increment field lists INC {n}" + ("" if Tt or T else " (no title tag)"))
+    elif n in T:
+        parts.append(f"type names INC {n}")
     else:
-        if disagree(T):
-            parts.append("type names another increment")
-        if disagree(D):
-            parts.append("dropdown disagrees")
-        if disagree(Tt):
-            parts.append("title disagrees")
-        if n not in T | D | Tt:
-            parts.append("question only")
-        elif not T and n in D and n not in Te and not disagree(Tt):
-            parts.append("dropdown without a clean title tag")
-        elif not T and not D and n in Tt:
-            parts.append("title only" if n in Te else "typo-only title")
+        parts.append("title only" if n in Te else "typo-only title")
     return Classification(tier=tier, matched_by=", ".join(matched), reason="; ".join(parts))
 
 

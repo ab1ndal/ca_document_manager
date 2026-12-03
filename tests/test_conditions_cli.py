@@ -7,8 +7,10 @@ from datetime import datetime, timezone
 import pytest
 
 from backend import classify, conditions_cli
+from backend import conditions_legacy as L
 from backend.activity import received_at as legacy_received_at
 from backend.conditions import project as cp
+from backend.conditions.engine import compile_base
 from backend.conditions.history import DEFAULT_RECEIVED
 from backend.conditions_legacy import LEGACY_TAG_SET, legacy_received, legacy_scope
 from backend.fields import increment_options
@@ -460,3 +462,109 @@ def test_rules_switch_rollback_keeps_marks(cli, tmp_path, capsys):
     assert row.nya_first_seen_at == first  # sticky: a narrower rule never clears it
     assert row.view_group == 2  # open, no longer "with NYA" under the assignee-only rule
     assert cp.involvement_current(cli, PID) is True
+
+
+# ---------------------------------------------------------------- inc-rule
+
+def _multi_rfi(ident, title, incs):
+    """Real-shaped: title tag + the multi-select Increment field (option ids), open, NYA's."""
+    return fx.make_rfi(customIdentifier=ident, title=title,
+                       customAttributes=[fx.increment_attr(incs)],
+                       assignedTo=[{"id": ME, "type": "user"}])
+
+
+def ucsf_like(store):
+    """Conditions mode with the INC views on the rule migrate-legacy wrote before the change."""
+    store.upsert_detail_rows(PID, [
+        _multi_rfi("05461", "INC 3 - Seq 12 - Slab edge", [3, 4]),
+        _multi_rfi("05221", "INC3-Level 2 embeds", [3, 5]),
+        _multi_rfi("05999", "INC 3 - Door frames", [4, 5]),  # mismatch: stays a doubt
+        _multi_rfi("05300", "INC 3 - Curb", [3, 4]),          # decided in INC 4
+    ])
+    conditions_cli.migrate_legacy(store, PID)
+    for n in range(1, 7):
+        view = store.get_view_def(PID, f"inc-{n}")
+        store.update_view(PID, f"inc-{n}", {"base_filter": L.legacy_base_filter_v1(n)},
+                          view["version"], "migrate-legacy")
+    store.set_conditions_mode(PID, "conditions", "test")
+    cp.apply_rules(store, PID, rederive_limit=None)
+    rid = next(r.data["id"] for r in store.view_rows(PID, None)
+               if r.data["customIdentifier"] == "05300")
+    sig = compile_base(L.legacy_base_filter_v1(4), cp.context(store, PID)).signature(
+        store.get_rfi(PID, rid).data)
+    store.replace_view_decisions(PID, "inc-4", [ViewDecision(
+        rid, "inc-4", "rejected", sig, 1, T0, BY)])
+    return store
+
+
+def test_inc_rule_dry_run_lists_moves_and_writes_nothing(store):
+    ucsf_like(store)
+    before = {v["id"]: v["version"] for v in store.list_all_views(PID, "rfi")}
+    code, out = conditions_cli.inc_rule(store, PID)
+    assert code == 0 and out["changed"] is False
+    assert {v["id"]: v["version"] for v in store.list_all_views(PID, "rfi")} == before
+    assert out["views"]["INC 4"]["moves"] == {"review -> include": ["RFI 05461"]}
+    assert out["views"]["INC 4"]["decidedUnchanged"] == ["RFI 05300"]
+    assert out["views"]["INC 5"]["moves"] == {"review -> include": ["RFI 05221"]}
+    assert out["views"]["INC 3"]["moves"] == {}
+    assert out["reviewToIncluded"] == 2
+    assert all(v["rule"] == "previous" for v in out["views"].values())
+    text = json.dumps(out)
+    assert "05999" not in text  # the mismatch does not move
+    assert not any(r.data["id"] in text for r in store.view_rows(PID, None))  # numbers, never ids
+
+
+def test_inc_rule_confirm_updates_audited_idempotent_and_keeps_decisions(store):
+    ucsf_like(store)
+    decisions = store.get_view_decisions(PID, "inc-4")
+    code, out = conditions_cli.inc_rule(store, PID, confirm=True, by="op@nyase.com")
+    assert code == 0 and out["changed"] is True
+    for n in range(1, 7):
+        assert store.get_view_def(PID, f"inc-{n}")["base_filter"] == L.legacy_base_filter(n)
+    audits = [a for a in store.list_audit(PID) if a["by"] == "op@nyase.com"]
+    assert len(audits) == 6 and {a["action"] for a in audits} == {"view_updated"}
+    assert store.get_view_decisions(PID, "inc-4") == decisions
+    ctx = cp.context(store, PID)
+    rid, d = next(iter(decisions.items()))
+    new = compile_base(L.legacy_base_filter(4), ctx)
+    assert new.signature(store.get_rfi(PID, rid).data) == d.signature  # still fresh
+    n_audit = len(store.list_audit(PID, limit=10_000))
+    code, again = conditions_cli.inc_rule(store, PID, confirm=True)
+    assert code == 0 and again["changed"] is False
+    assert all(v == {"rule": "current"} for v in again["views"].values())
+    assert len(store.list_audit(PID, limit=10_000)) == n_audit
+
+
+def test_inc_rule_refuses_a_hand_edited_view(cli, capsys):
+    ucsf_like(cli)
+    view = cli.get_view_def(PID, "inc-2")
+    edited = L.legacy_base_filter_v1(2)
+    edited["review"] = None
+    cli.update_view(PID, "inc-2", {"base_filter": edited}, view["version"], "someone")
+    versions = {v["id"]: v["version"] for v in cli.list_all_views(PID, "rfi")}
+    assert conditions_cli.main(["inc-rule", "--project", PID, "--confirm"]) == 2
+    assert "INC 2" in capsys.readouterr().err
+    assert {v["id"]: v["version"] for v in cli.list_all_views(PID, "rfi")} == versions
+
+
+def test_inc_rule_stale_view_exit_1(store, monkeypatch):
+    ucsf_like(store)
+    from backend.errors import StaleView
+
+    def stale(*a, **kw):
+        raise StaleView({})
+    monkeypatch.setattr(store, "update_view", stale)
+    code, out = conditions_cli.inc_rule(store, PID, confirm=True)
+    assert code == 1 and out["error"] == "view_changed"
+
+
+def test_inc_rule_without_views(store):
+    code, out = conditions_cli.inc_rule(store, PID)
+    assert code == 0 and out["changed"] is False and out["views"] == {}
+
+
+def test_inc_rule_cli_prints_json(cli, capsys):
+    ucsf_like(cli)
+    assert conditions_cli.main(["inc-rule", "--project", PID]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["reviewToIncluded"] == 2 and out["changed"] is False

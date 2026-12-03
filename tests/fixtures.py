@@ -41,9 +41,12 @@ def iso(dt: datetime) -> str:
     return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
 
 
-def increment_attr(increment: int | None) -> dict:
-    """The Increment dropdown attribute; `None` = present but empty."""
-    return {"id": INCREMENT_ATTR, "values": [INCREMENT_OPTIONS[increment]] if increment else []}
+def increment_attr(increment) -> dict:
+    """The Increment multi-select attribute as ACC stores it (option ids): an int = one value,
+    a list/tuple = several (in that order), `None` = present but empty."""
+    values = [] if not increment else (
+        [increment] if isinstance(increment, int) else list(increment))
+    return {"id": INCREMENT_ATTR, "values": [INCREMENT_OPTIONS[v] for v in values]}
 
 
 def _real(ident: str, title: str, type_id: str, dropdown, question, n: int) -> dict:

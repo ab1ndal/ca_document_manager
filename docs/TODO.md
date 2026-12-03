@@ -273,6 +273,11 @@ to the Entra group `CADocManager-Users` (48 people) — all 11 UCSF members are 
 - [x] UCSF members loaded (4 PM, 7 Staff)
 - [x] Increment rules: RFI listed in every matching increment; title + Increment field govern over
       question mentions; "INC 2-4" = 2, 3, 4
+- [~] "A doubt only on a mismatch" (2026-12-03, branch `feat/inc-field-multi`): title INC in the
+      Increment field -> included in every increment the field lists; needs review only on a
+      title/type vs field mismatch or a question-only mention. **(you)** after deploy, UCSF
+      (conditions mode): `snapshot_cli take` -> `conditions_cli inc-rule` (dry run, check moves) ->
+      `inc-rule --confirm` -> `take` -> `snapshot_cli moves`
 - [x] RFI detail panel (full question, responses, people, dates) + Accept/Reject/Undo inside it
 - [x] Download all attachments (zip) + per-file download
 - [x] Full ACC activity history + RFI comments in the panel (backfills over the next full syncs)

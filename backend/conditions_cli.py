@@ -5,6 +5,7 @@ CLI (run from the repo root):
       [--out backups/conditions-<id>.json]
   python -m backend.conditions_cli received-check --project <id> [--live] [--sample 300]
   python -m backend.conditions_cli mode --project <id> legacy|shadow|conditions [--confirm]
+  python -m backend.conditions_cli inc-rule --project <id> [--confirm] [--by <upn>]
   python -m backend.conditions_cli rules --project <id> save --out <file>
   python -m backend.conditions_cli rules --project <id> template --out <file>
   python -m backend.conditions_cli rules --project <id> switch --from <file> [--confirm]
@@ -21,6 +22,11 @@ rerunning with `--replace`, still in legacy mode, recovers that and a partly wri
 date with the condition engine's (DB only; `--live` also reads activity logs from ACC, read-only);
 exit 0 = no differences, 1 otherwise. `mode` prints the shadow counters first and changes the mode
 (audited) only with `--confirm`. Unknown project -> exit 2.
+
+`inc-rule` (DB only): views inc-1..inc-6 still on the rule `migrate-legacy` wrote before
+2026-12-03 get the current one ("a doubt only on a mismatch"); without `--confirm` it prints per
+view the RFIs that move (review -> include) and writes nothing. Idempotent; each update is a
+versioned, audited `view_updated`; decision signatures are unchanged (same fields read).
 
 `rules` (R7, DB only): `save` writes the project's scope document and effective received
 definition (with their versions) to `--out`; `template` writes the default rules (empty scope,
@@ -52,7 +58,8 @@ from backend.conditions.fields import RECEIVED_KEY
 from backend.conditions.history import DEFAULT_RECEIVED, check_received_definition
 from backend.conditions.model import CONDITION_VERSION, CompileError
 from backend.conditions.tags import TagSet
-from backend.conditions_legacy import (LEGACY_TAG_SET, legacy_received, legacy_scope,
+from backend.conditions_legacy import (LEGACY_TAG_SET, legacy_base_filter,
+                                       legacy_base_filter_v1, legacy_received, legacy_scope,
                                        legacy_signature_fresh, legacy_view)
 from backend.history import trim_activity
 from backend.store import CONDITIONS_MODES, ViewDecision
@@ -326,6 +333,114 @@ def switch_rules(store, pid: str, doc, *, confirm: bool = False, by: str = RULES
                "counts": counts}
 
 
+# ---------------------------------------------------------------- inc-rule
+
+INC_RULE_BY = "conditions_cli inc-rule"
+
+
+class IncRuleRefused(ValueError):
+    """An INC view's stored rule is neither the previous nor the current one (exit 2)."""
+
+
+def _inc_views(store, pid: str) -> dict[int, dict]:
+    views = {v["id"]: v for v in store.list_all_views(pid, KIND)}
+    return {n: views[f"inc-{n}"] for n in INCS if f"inc-{n}" in views}
+
+
+def _rule_state(view: dict, n: int) -> str:
+    base = view.get("base_filter")
+    if base == legacy_base_filter(n):
+        return "current"
+    if base == legacy_base_filter_v1(n):
+        return "previous"
+    return "customised"
+
+
+def _inc_moves(store, pid: str, n: int, view: dict, ctx, rows) -> dict:
+    """RFIs the new INC n rule places in another base bucket than the stored one, among the
+    rows the views draw from that the view's filter keeps and no decision places (a decision
+    applies first, so a decided RFI does not move). Named by number, never by id."""
+    old = compile_base(view["base_filter"], ctx)
+    new = compile_base(legacy_base_filter(n), ctx)
+    if isinstance(old, CompileError) or isinstance(new, CompileError):
+        raise IncRuleRefused(f"INC {n}: the rule does not compile")
+    flt = view.get("filter")
+    flt = compile_condition(flt, ctx) if isinstance(flt, dict) else None
+    keep = flt.matches if flt is not None and not isinstance(flt, CompileError) else None
+    decided = {rid for rid, d in store.get_view_decisions(pid, view["id"]).items()
+               if d.decision is not None}
+    moves: dict[str, list[str]] = {}
+    held: list[str] = []
+    for row in rows:
+        data = row.data
+        if keep is not None and not keep(data):
+            continue
+        a, b = old.bucket(data), new.bucket(data)
+        if a == b:
+            continue
+        rid = data.get("id")
+        name = _name(store, pid, rid)
+        if rid in decided:
+            held.append(name)
+            continue
+        moves.setdefault(f"{a or 'not listed'} -> {b or 'not listed'}", []).append(name)
+    return {"moves": {k: sorted(v) for k, v in sorted(moves.items())},
+            "decidedUnchanged": sorted(held)}
+
+
+def inc_rule(store, pid: str, *, confirm: bool = False, by: str = INC_RULE_BY
+             ) -> tuple[int, dict]:
+    """Bring the stored INC views (`inc-1`..`inc-6`, written by `migrate-legacy`) to the
+    current increment rule ("a doubt only on a mismatch": e.g. a title INC tag that is one of
+    the Increment field's values includes the RFI in every increment the field lists).
+    Without `confirm` nothing is written: per view its rule (current / previous) and the RFIs
+    moving bucket (expected: only `review -> include`). With it, each view still on the
+    previous rule is updated (`update_view`: versioned, audited `view_updated`); a view
+    changed meanwhile (StaleView) -> exit 1, run again. Idempotent: a second run finds every
+    view current. Refused (IncRuleRefused, exit 2, nothing written): a view whose rule was
+    edited by hand (neither the previous nor the current rule). Unknown project -> KeyError."""
+    from backend.errors import StaleView
+
+    _need_project(store, pid)
+    views = _inc_views(store, pid)
+    out: dict = {"projectId": pid, "views": {}}
+    if not views:
+        return 0, {**out, "changed": False,
+                   "note": "no INC views; legacy mode already uses the rule in code"}
+    custom = [f"INC {n}" for n, v in views.items() if _rule_state(v, n) == "customised"]
+    if custom:
+        raise IncRuleRefused(f"{', '.join(custom)}: the stored rule was edited by hand; "
+                             "not changed (update it in the app or rebuild it)")
+    ctx = cp.context(store, pid)
+    rows = store.view_rows(pid, None)
+    due = [n for n, v in views.items() if _rule_state(v, n) == "previous"]
+    total = 0
+    for n, view in views.items():
+        entry: dict = {"rule": _rule_state(view, n)}
+        if n in due:
+            entry.update(_inc_moves(store, pid, n, view, ctx, rows))
+            entry["reviewToIncluded"] = len(entry["moves"].get("review -> include", []))
+            total += entry["reviewToIncluded"]
+        out["views"][f"INC {n}"] = entry
+    out["missing"] = [f"INC {n}" for n in INCS if n not in views]
+    out["reviewToIncluded"] = total
+    if not confirm:
+        note = ("nothing to change" if not due
+                else "not changed; add --confirm to update the views")
+        return 0, {**out, "changed": False, "note": note}
+    changed = False
+    for n in due:
+        try:
+            store.update_view(pid, f"inc-{n}", {"base_filter": legacy_base_filter(n)},
+                              views[n]["version"], by)
+        except StaleView:
+            return 1, {**out, "changed": changed, "error": "view_changed",
+                       "note": f"INC {n} changed meanwhile; run it again"}
+        out["views"][f"INC {n}"]["updated"] = True
+        changed = True
+    return 0, {**out, "changed": changed}
+
+
 # ---------------------------------------------------------------- CLI
 
 def _rules_cmd(store, args) -> tuple[int, dict]:
@@ -388,6 +503,16 @@ def main(argv: list[str] | None = None) -> int:
     rsw.add_argument("--by", default=RULES_BY, help="audit name (e.g. your upn)")
     rsw.add_argument("--backup", help="backup of the current rules "
                                       "(default backups/rules-<id>-<UTC stamp>.json)")
+    inc = sub.add_parser(
+        "inc-rule", help="bring the INC views to the current increment rule (DB only)",
+        description="Show (default) or, with --confirm, write the current increment rule "
+                    "(a doubt only on a mismatch) into views inc-1..inc-6 still on the previous "
+                    "rule; prints per view the RFIs that move (review -> include). Idempotent, "
+                    "audited. Exit 1: a view changed meanwhile (run again). Exit 2: unknown "
+                    "project or a view whose rule was edited by hand.")
+    inc.add_argument("--project", required=True, help="the project id")
+    inc.add_argument("--confirm", action="store_true", help="really update the views")
+    inc.add_argument("--by", default=INC_RULE_BY, help="audit name (e.g. your upn)")
     args = parser.parse_args(argv)
 
     pool = None
@@ -407,6 +532,8 @@ def main(argv: list[str] | None = None) -> int:
                 path.write_text(json.dumps(out, indent=2, ensure_ascii=False, default=str),
                                 encoding="utf-8")
                 out["out"] = str(path)
+        elif args.cmd == "inc-rule":
+            code, out = inc_rule(store, args.project, confirm=args.confirm, by=args.by)
         elif args.cmd == "rules":
             code, out = _rules_cmd(store, args)
         elif args.cmd == "received-check":
@@ -425,7 +552,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 out["changed"] = False
                 out["note"] = f"not changed; add --confirm to set {args.mode}"
-    except RulesRefused as e:
+    except (RulesRefused, IncRuleRefused) as e:
         print(f"refused: {e}", file=sys.stderr)
         return 2
     except ValueError as e:
