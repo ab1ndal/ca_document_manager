@@ -26,6 +26,21 @@ npm run lint      # eslint
 npm run preview   # preview production build
 ```
 
+## Working rules (parallel agents, branches, migrations)
+
+Learned from the closed-RFIs rollout (2026-12-03); they prevent merge conflicts and re-edits.
+
+1. **Migrations:** never edit a migration any database has run (the test DB counts). Add a new number, and update the migration-list tests (`test_store_contract.py`, `list(range(1, N))`) in the same commit.
+2. **File ownership:** parallel agents never share hot files (`backend/sync.py`, `backend/pg_store.py`, `backend/store.py`, `backend/db.py`, `tests/fakes.py`, `tests/test_store_contract.py`). Two tasks touching the same hot file run one after the other.
+3. **One integration branch:** new fix branches start from the latest integration branch, never an older one; merge one branch at a time in a planned order.
+4. **Codex worktrees** live under `CA_document_manager/.claude/worktrees/` (its sandbox writes only there). Codex can't commit, reach Postgres or spawn esbuild: the orchestrator reviews its diff, runs the Postgres and frontend tests, and commits.
+5. **Live database:** never run backend code from a branch whose migrations the live database doesn't have (`open_store` migrates). Use a worktree of the deployed `v2`, or read-only `psql` (`SET default_transaction_read_only = on`).
+6. **Commit only on a green fast suite** (`PG_TEST_DB` unset). Per task, also run the Postgres variants of touched test files; the full Postgres suite runs once before merging.
+7. **Scope changes:** update the spec first, then dispatch. Don't stop agents halfway unless their target changed.
+8. **Speed tests** use real-size stored RFI payloads, not small fakes; timing checks run on their own (they flake when the whole suite runs).
+9. **External enums** (ACC search filters): send only values ACC accepts; test against ACC's real error body.
+10. **Quality and review passes** run only on a complete branch, never on a partial one.
+
 ## Environment Variables
 
 The backend reads `.env` in the repo root (see `backend/settings.py`):
