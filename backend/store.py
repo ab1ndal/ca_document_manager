@@ -1461,11 +1461,23 @@ class Store(Protocol):
     def view_health(self, project_id: str) -> dict:
         """Coverage counters: `history_unread` = live rows with no stored activity log or one
         failing `history.log_is_current` (comments ignored; a STALE signature over stored
-        entries does not count); `gone_from_acc` = marked rows deleted in ACC;
+        entries does not count), not marked history-inaccessible; `history_inaccessible` = live
+        rows marked by `set_history_inaccessible` (ACC: no view permission); `gone_from_acc` = marked rows deleted in ACC;
         `detail_waiting` = live marked group-3 rows with `detail_stale` or never read in
         detail; `ungrouped` = live rows with no `view_group`, marked or not (written by code
         from before migration 12: missing from every group until the next upsert of the row,
         which rewrites it even when its data is unchanged)."""
+        ...
+
+    def history_unread_ids(self, project_id: str, inaccessible: bool = False) -> list[str]:
+        """Ids of the live rows `view_health` counts as `history_unread` (inaccessible=False),
+        or of the live unread rows marked history-inaccessible (True), id order (byte order).
+        The crawls read them by id when ACC's search does not return them."""
+        ...
+
+    def set_history_inaccessible(self, project_id: str, ids: Iterable[str]) -> None:
+        """Mark `ids`' history as inaccessible (ACC refused the activity log with "no view
+        permission on rfi"); keeps an earlier mark's time. `set_activity_log` clears it."""
         ...
 
     def rfi_marks(self, project_id: str) -> list[dict]:
@@ -1634,7 +1646,7 @@ class Store(Protocol):
                          results: dict[str, tuple[str, datetime | None, list[dict]]]) -> None:
         """Merge rfi_id -> (signature, received_at, entries) from an activity crawl: like
         `set_activity_results`, and the RFI's stored activity entries are replaced. Clears
-        `received_def_hash`, so `received_backlog` re-derives the date (and the history mark)
+        the history-inaccessible mark and `received_def_hash`, so `received_backlog` re-derives the date (and the history mark)
         from the new entries unless `set_received_v2` stores it first."""
         ...
 

@@ -2,7 +2,7 @@
 
 Operator only: builders never run these. Every command below except step 0 reads or writes the
 live database (`.env` `PG_DB=cadocmgr`) and some read ACC. Any branch CLI run migrates the
-database it opens (`pg_store.open_store` -> `db.migrate`, migrations 12-13), so every command
+database it opens (`pg_store.open_store` -> `db.migrate`, migrations 12-14), so every command
 before the deploy (steps 1-2) runs the deployed `v2` code from a separate worktree; branch CLIs
 run only after the deploy (step 3 on).
 
@@ -27,7 +27,7 @@ PID="<ucsf project id>"
 # 0. full suite on branch (one Postgres suite at a time)
 export PG_TEST_DB=cadocmgr_test
 "$PY" -m pytest -q && (cd frontend && npm test && npm run lint && npm run build)
-# 1. deployed v2 code in a worktree (branch code would apply migrations 12-13 to the live DB);
+# 1. deployed v2 code in a worktree (branch code would apply migrations 12-14 to the live DB);
 #    coverage: history backfill to 0 pending with the v2 code (old-format logs left over are
 #    re-read after the deploy by step 4's branch backfill)
 ROOT="$PWD"; git worktree add ../cadoc-v2 v2 && cp "$ROOT/.env" ../cadoc-v2/
@@ -64,7 +64,16 @@ Notes:
   nothing written; rerun). Exit 2 = unknown project, not in conditions mode, or invalid file.
 - `gate` checks, per shared INC view, group 1 after = group 1 before + only the RFIs where NYA is a
   co-reviewer now (listed by number); a move explained by a changed "Received by NYA" date is a
-  `note:` line. Any other difference = exit 1 = roll back.
+  `note:` line, and so is an addition NYA first had (first sighting, else received date) after
+  the before snapshot's `takenAt` ("arrived after the before-snapshot": a genuine arrival between
+  the snapshots). A before snapshot without `takenAt` (taken by older code) excuses no arrival:
+  retake `closed-dark.json` with the current code. Coverage: unread history fails;
+  RFIs NYA's ACC account can't see (ACC 403 "no view permission on rfi", marked
+  history-inaccessible by the sync/backfill, shown to PMs/Admins in the views) are a `note:`.
+  Any other difference = exit 1 = roll back.
+- `--backfill-history` also reads, by id, stored unread RFIs ACC's search omits (e.g. void
+  ones; up to 100 per run, the rest count as pending), and marks RFIs ACC refuses as not visible
+  instead of failing on them, so it reaches exit 0 with such RFIs present.
 - `reconcile-log`: every RFI number in NYA's Excel log is in the All group or explained (not in
   ACC / never with the NYA account); anything unexplained = exit 1 = roll back. "Never with the
   NYA account" needs proof: a current stored activity log where the received rule matches

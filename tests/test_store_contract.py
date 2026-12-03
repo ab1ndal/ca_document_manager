@@ -3359,7 +3359,7 @@ def test_migration_11_attachment_files_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[10] == (11, db._MIGRATION_ATTACHMENT_FILES)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 14))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 15))
     sql = db._MIGRATION_ATTACHMENT_FILES
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "NOT NULL"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3381,6 +3381,20 @@ def test_migration_13_history_unread_is_additive():
     assert "BEFORE UPDATE OF activity_entries ON rfi_derived" in sql
 
 
+def test_migration_14_history_inaccessible_is_additive():
+    import re
+
+    from backend import db
+
+    assert db.MIGRATIONS[13] == (14, db._MIGRATION_HISTORY_INACCESSIBLE)
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 15))
+    sql = db._MIGRATION_HISTORY_INACCESSIBLE
+    for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN",
+                 "NOT NULL"):
+        assert re.search(rf"{word}", sql, re.I) is None, word
+    assert "ADD COLUMN history_inaccessible_at timestamptz" in sql
+
+
 # ====================================================================== closed RFIs (migration 12)
 
 def test_migration_12_closed_rfis_is_additive():
@@ -3389,7 +3403,7 @@ def test_migration_12_closed_rfis_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[11] == (12, db._MIGRATION_CLOSED_RFIS)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 14))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 15))
     sql = db._MIGRATION_CLOSED_RFIS
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -4325,7 +4339,9 @@ def test_view_health_counts_unread_and_old_format(store, rfi_factory):
     store.set_rfi_comments(P, {comments_only["id"]: ("c1", [{"body": "hi"}])})
     h = store.view_health(P)
     assert h["history_unread"] == 3  # none + old + comments_only (comments do not count)
-    assert set(h) == {"history_unread", "gone_from_acc", "detail_waiting", "ungrouped"}
+    assert h["history_inaccessible"] == 0
+    assert set(h) == {"history_unread", "history_inaccessible", "gone_from_acc",
+                      "detail_waiting", "ungrouped"}
 
 
 def test_view_health_unread_follows_log_rewrites(store, rfi_factory):
@@ -4346,6 +4362,29 @@ def test_view_health_unread_follows_log_rewrites(store, rfi_factory):
             conn.execute("UPDATE rfi_derived SET activity_entries = '{}'::jsonb"
                          " WHERE project_id = %s AND rfi_id = %s", (P, a["id"]))
         assert store.view_health(P)["history_unread"] == 2
+
+
+def test_history_inaccessible_leaves_unread_and_clears_on_read(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    a, b, c, gone = (rfi_factory(status="open") for _ in range(4))
+    store.upsert_detail_rows(P, [a, b, c, gone])
+    entry = {"model": "rfi", "action": "x", "published": "2026-01-01T00:00:00Z"}
+    store.set_activity_log(P, {c["id"]: ("s1", None, [entry])})
+    store.mark_deleted(P, {gone["id"]})
+    assert store.history_unread_ids(P) == sorted([a["id"], b["id"]])
+    store.set_history_inaccessible(P, {a["id"], gone["id"]})
+    store.set_history_inaccessible(P, set())
+    h = store.view_health(P)
+    assert (h["history_unread"], h["history_inaccessible"]) == (1, 1)
+    assert store.history_unread_ids(P) == [b["id"]]
+    assert store.history_unread_ids(P, inaccessible=True) == [a["id"]]  # for a retry
+    store.set_history_inaccessible(P, {a["id"]})  # idempotent
+    assert store.view_health(P)["history_inaccessible"] == 1
+    store.set_activity_log(P, {a["id"]: ("s1", None, [entry])})  # a read succeeded: cleared
+    h = store.view_health(P)
+    assert (h["history_unread"], h["history_inaccessible"]) == (1, 0)
+    assert store.history_unread_ids(P) == [b["id"]]
+    assert store.history_unread_ids(P, inaccessible=True) == []
 
 
 def test_pg_view_health_never_reads_activity_logs(pg_store):
@@ -4601,8 +4640,8 @@ def test_involvement_reads_are_per_project(store, clock, rfi_factory):
     assert store.view_group_counts("iso-1") == {1: 0, 2: 0, 3: 1}
     assert store.detail_due(P, 10) == []
     assert store.detail_due("iso-1", 10) == [r["id"]]
-    assert store.view_health(P) == {"history_unread": 1, "gone_from_acc": 0,
-                                    "detail_waiting": 0, "ungrouped": 0}
+    assert store.view_health(P) == {"history_unread": 1, "history_inaccessible": 0,
+                                    "gone_from_acc": 0, "detail_waiting": 0, "ungrouped": 0}
     assert store.view_health("iso-1")["detail_waiting"] == 1
     iso_before = store.get_rfi_derived("iso-1", [r["id"]])
     clock.advance(minutes=1)

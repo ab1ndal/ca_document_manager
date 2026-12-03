@@ -122,6 +122,12 @@ FULL_ACTIVITY_MAX_RFIS = 600
 FULL_ACTIVITY_BUDGET_SECONDS = 300.0
 INCREMENTAL_ACTIVITY_MAX_RFIS = 24
 INCREMENTAL_ACTIVITY_BUDGET_SECONDS = 4.0
+# Unread stored RFIs ACC's search did not return (e.g. void ones), read by id per full sync /
+# history backfill: at most this many (readable first, then those ACC refused as not visible).
+HISTORY_BY_ID_MAX = 100
+# ACC's 403 body title for an RFI the connected account can't see: history inaccessible, not a
+# retryable failure (`Store.set_history_inaccessible`; cleared by a later successful read).
+NO_VIEW_PERMISSION = "no view permission on rfi"
 # Comments: stop asking for the rest of a run after this many refusals in a row.
 COMMENTS_BREAKER_STRIKES = 5
 
@@ -226,6 +232,7 @@ class _Run:
         self.history_options: history_names.OptionNames = {}
         self._comments_strikes = 0  # consecutive refused comment reads (breaker)
         self._comments_off = False
+        self.inaccessible: set[str] = set()  # RFIs ACC refused as not visible (this run)
         # project scope (condition builder), set by load_scope at run start. scope_fn None =
         # the stores' legacy rule. Only `scoped` runs change searches / candidate sets / order.
         self.scope_fn = None
@@ -873,6 +880,13 @@ class _Run:
         self.timed("lookups", t)
         t = time.monotonic()
         try:
+            if self.kind == "full":  # the search covered all of ACC: read the unread rest by id
+                try:
+                    rows = rows + self.unread_rows_by_id({r["id"] for r in rows})
+                except Exception as e:  # noqa: BLE001 - the next full sync retries
+                    logger.warning("sync %s %s: unread history by id not listed: %s",
+                                   self.pid, self.kind, e)
+                    self.warn("history of RFIs ACC's search omits not read")
             self.crawl_activities(rows, first=set(stale))
         except Fenced:
             raise
@@ -1008,13 +1022,32 @@ class _Run:
 
     # ------------------------------------------------------------ activity log
 
+    def unread_rows_by_id(self, seen: set[str]) -> list[dict]:
+        """Stored live rows whose history is unread (`Store.history_unread_ids`) that the
+        search pass (`seen`) did not return, e.g. void RFIs ACC's search omits: readable first,
+        then those ACC refused as not visible (a retry), at most HISTORY_BY_ID_MAX. Counts
+        `history_by_id` and `history_by_id_left` (readable ones over the cap: the next run)."""
+        readable = [i for i in self.store.history_unread_ids(self.pid) if i not in seen]
+        hidden = [i for i in self.store.history_unread_ids(self.pid, inaccessible=True)
+                  if i not in seen]
+        pick = (readable + hidden)[:HISTORY_BY_ID_MAX]
+        rows = [s.data for s in self.store.get_rfis(self.pid, pick).values()
+                if s.deleted_at is None and isinstance(s.data, dict) and s.data.get("id")]
+        self.counts["history_by_id"] = len(rows)
+        self.counts["history_by_id_left"] = max(0, len(readable) - HISTORY_BY_ID_MAX)
+        return rows
+
     def _fetch(self, call, rid: str):
-        """(kind, data): "ok" + result, "gone" (ACC 404), or "failed" + error text."""
+        """(kind, data): "ok" + result, "gone" (ACC 404), "inaccessible" (ACC 403 "no view
+        permission on rfi": the connected account can't see the RFI), or "failed" + error
+        text."""
         try:
             return "ok", call(rid)
         except AccError as e:
             if e.status == 404:
                 return "gone", None
+            if _no_view_permission(e):
+                return "inaccessible", None
             return "failed", str(e)
         except Exception as e:  # noqa: BLE001 - incl. AccAuthExpired: one warning, run goes on
             return "failed", str(e) or type(e).__name__
@@ -1049,7 +1082,7 @@ class _Run:
         row, act_sig, com_sig = job
         rid = row["id"]
         act = self._fetch(self.acc.rfi_activities, rid) if act_sig else None
-        if not com_sig:
+        if not com_sig or (act is not None and act[0] == "inaccessible"):
             com = None
         elif has_no_comments(row):
             com = ("ok", [])  # ACC says there are none: no call
@@ -1138,11 +1171,14 @@ class _Run:
             results: dict[str, tuple[str, datetime | None, list[dict]]] = {}
             comments: dict[str, tuple[str, list[dict]]] = {}
             received_v2: dict[str, tuple[datetime | None, str]] = {}
+            hidden: set[str] = set()
             for rid, act_sig, act, com_sig, com in self.executor.map(self._history, chunk):
                 tried.append(rid)
                 if act is not None:
                     kind, data = act
-                    if kind == "failed":
+                    if kind == "inaccessible":
+                        hidden.add(rid)
+                    elif kind == "failed":
                         logger.warning("sync %s: activity log of %s failed: %s", self.pid, rid,
                                        data)
                         failed += 1
@@ -1177,6 +1213,16 @@ class _Run:
                                          self.kind)
             else:
                 unsaved += len(set(results) | set(comments))
+            if hidden:
+                try:
+                    self.store.set_history_inaccessible(self.pid, hidden)
+                    self.inaccessible |= hidden
+                except Fenced:
+                    raise
+                except Exception:  # noqa: BLE001 - retried next run (still unread)
+                    logger.exception("sync %s %s: history-inaccessible marks not saved",
+                                     self.pid, self.kind)
+                    unsaved += len(hidden)
             if stop is not None and stop(tried):
                 break
         self.add("activity_rfis", done)
@@ -1186,6 +1232,8 @@ class _Run:
             self.add("received_found", found)
         if found_v2:
             self.add("received_v2_found", found_v2)
+        if self.inaccessible:
+            self.counts["history_inaccessible"] = len(self.inaccessible)
         if failed:
             self.add("activity_failed", failed)
             self.warn(f"activity log: {failed} RFI(s) could not be read (retried next run)")
@@ -1200,6 +1248,18 @@ class _Run:
             self.warn(f"activity/comments: {unsaved} RFI(s) could not be saved"
                       " (retried next run)")
         return tried
+
+
+def _no_view_permission(e: AccError) -> bool:
+    """ACC's 403 for an RFI the connected account can't see (body title NO_VIEW_PERMISSION)."""
+    if e.status != 403:
+        return False
+    try:
+        body = json.loads(e.body or "")
+    except ValueError:
+        return False
+    title = body.get("title") if isinstance(body, dict) else None
+    return isinstance(title, str) and title.strip().lower() == NO_VIEW_PERMISSION
 
 
 def history_due(store: Store, project_id: str, rows: list[dict]
@@ -1506,9 +1566,12 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
     recorded per batch, stale marks cleared by the new signatures; stale RFIs first).
 
     Signatures come from ACC search rows (one read-only paging pass, as a full sync hashes
-    them), so the next syncs find nothing due. Each batch takes the project's sync lock
-    (polling up to HISTORY_BACKFILL_LOCK_WAIT_SECONDS while a sync or another backfill holds
-    it), re-checks the platform pick like `run_sync`, is fenced like a sync and releases the
+    them), so the next syncs find nothing due; stored unread live RFIs the search omits (e.g.
+    void ones) are added by id (`_Run.unread_rows_by_id`, at most HISTORY_BY_ID_MAX per call;
+    the rest count as pending). An RFI ACC refuses with "no view permission on rfi" is marked
+    history-inaccessible (`history_inaccessible`), never pending nor failed. Each batch takes
+    the project's sync lock (polling up to HISTORY_BACKFILL_LOCK_WAIT_SECONDS while a sync or
+    another backfill holds it), re-checks the platform pick like `run_sync`, is fenced like a sync and releases the
     lock, pausing `yield_seconds` before the next. Each RFI is tried at most once per call;
     one still due after its batch failed (5xx, timeout, 401/403, refused comments, not saved)
     and is retried by the next call. When more than half of the RFIs tried in a batch so far
@@ -1521,13 +1584,22 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
     counts: dict = {"history_pending": None, "history_failed": 0}
     warnings: list[str] = []
     tried: set[str] = set()
+    hidden: set[str] = set()  # ACC: no view permission (marked inaccessible, not pending)
+    left = 0  # unread RFIs the search omits over the by-id cap (the next call reads them)
     rows: list[dict] | None = None
     verified = True
     batches = 0
 
+    def due(subset) -> int:
+        """How many of `subset` (rows) are still due, leaving out the inaccessible ones."""
+        return sum(1 for r, _, _ in history_due(store, project_id, list(subset))
+                   if r["id"] not in hidden)
+
     def result(status: str, error: str | None = None) -> dict:
+        if hidden:
+            counts["history_inaccessible"] = len(hidden)
         if rows is not None:
-            counts["history_pending"] = len(history_due(store, project_id, rows))
+            counts["history_pending"] = due(rows) + left
             if status in ("ok", "warning") and counts["history_pending"]:
                 status = "incomplete"
         if status in ("ok", "warning") and not verified:
@@ -1539,9 +1611,11 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
         """How many of `ids` (tried) are still due; 0 when too few to judge or most read."""
         if len(ids) < HISTORY_BACKFILL_ABORT_MIN:
             return 0
-        want = set(ids)
-        failed = len(history_due(store, project_id, [r for r in rows if r["id"] in want]))
-        return failed if failed * 2 > len(ids) else 0
+        want = set(ids) - hidden
+        if len(want) < HISTORY_BACKFILL_ABORT_MIN:
+            return 0
+        failed = due(r for r in rows if r["id"] in want)
+        return failed if failed * 2 > len(want) else 0
 
     while batches < BACKFILL_MAX_BATCHES:
         if batches and yield_seconds > 0:
@@ -1563,13 +1637,17 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
                 if rows is None:
                     seen, verified = run.page_verified({}, "createdAt", "backfill",
                                                           upsert=False)
-                    rows = list(seen.values())
+                    # stored unread RFIs the search omits (e.g. void): read by id, capped
+                    rows = list(seen.values()) + run.unread_rows_by_id(set(seen))
+                    counts["history_by_id"] = run.counts["history_by_id"]
+                    left = run.counts["history_by_id_left"]
                 read = run.crawl_activities(
                     [r for r in rows if r.get("id") not in tried],
                     first=store.stale_history_ids(project_id), cap=batch,
                     budget=HISTORY_BACKFILL_BATCH_BUDGET_SECONDS,
                     stop=lambda ids: failing(ids) > 0)
                 tried.update(read)
+                hidden |= run.inaccessible
                 run.record_history_names()
             except Fenced as e:
                 error = "fenced"
@@ -1586,16 +1664,17 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
             if run.counts.get(k):
                 counts[k] = counts.get(k, 0) + int(run.counts[k])
         warnings.extend(run.warnings)
-        ids = set(read)
-        failed = len(history_due(store, project_id, [r for r in rows or () if r["id"] in ids]))
+        hidden |= run.inaccessible
+        ids = set(read) - hidden
+        failed = due(r for r in rows or () if r["id"] in ids)
         counts["history_failed"] += failed
         if error:
             return result("error", error)
         logger.info("history backfill %s: batch %d read %d RFIs (%d failed)", project_id,
                     batches, len(read), failed)
-        if len(read) >= HISTORY_BACKFILL_ABORT_MIN and failed * 2 > len(read):
+        if len(ids) >= HISTORY_BACKFILL_ABORT_MIN and failed * 2 > len(ids):
             warnings.append(f"activity log / comments could not be read for {failed} of "
-                            f"{len(read)} RFIs in the last batch: stopped")
+                            f"{len(ids)} RFIs in the last batch: stopped")
             return result("error", "history_failing")
         if not read or not run.counts.get("activities_pending"):
             break
@@ -1637,6 +1716,7 @@ def _backfill_history_cli(project_id: str, opts: dict) -> int:
     print(f"history backfill {result['status']}: read {c.get('activity_rfis', 0)} "
           f"(comments {c.get('comment_rfis', 0)}), failed {c.get('history_failed', 0)}, "
           f"pending {'unknown' if pending is None else pending}, "
+          f"not visible to the ACC account {c.get('history_inaccessible', 0)}, "
           f"names learned {c.get('names_from_history', 0)}, "
           f"received dates {c.get('received_found', 0)} (v2 {c.get('received_v2_found', 0)}), "
           f"batches {result.get('batches', 0)}", flush=True)

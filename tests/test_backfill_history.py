@@ -262,6 +262,89 @@ def test_connection_change_fences(clock, monkeypatch):
     assert out["counts"]["history_pending"] >= 2
 
 
+NO_VIEW = AccError(403, '{"title":"no view permission on rfi","status":403}')
+
+
+def hide(acc, rid):
+    """ACC's search no longer returns the RFI (e.g. void), its direct reads still work."""
+    acc.search_omits.add(rid)
+
+
+def test_unread_rfis_the_search_omits_are_read_by_id(clock, monkeypatch):
+    store, acc, rfis = env(clock, monkeypatch, n=3)
+    hide(acc, rfis[1]["id"])
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert out["status"] == "ok", out
+    assert sorted(calls(acc, "rfi_activities")) == sorted(r["id"] for r in rfis)
+    assert out["counts"]["history_pending"] == 0 and out["counts"]["history_by_id"] == 1
+    assert store.get_rfi_history(PID, rfis[1]["id"])["activity"]
+    assert store.view_health(PID)["history_unread"] == 0
+
+
+def test_rfis_read_by_id_are_capped_per_run(clock, monkeypatch):
+    store, acc, rfis = env(clock, monkeypatch, n=3)
+    for r in rfis:
+        hide(acc, r["id"])
+    monkeypatch.setattr(sync, "HISTORY_BY_ID_MAX", 2)
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert out["status"] == "incomplete", out
+    assert len(calls(acc, "rfi_activities")) == 2 and out["counts"]["history_pending"] == 1
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert out["status"] == "ok", out
+    assert store.view_health(PID)["history_unread"] == 0
+
+
+def test_no_view_permission_marks_history_inaccessible(clock, monkeypatch):
+    store, acc, rfis = env(clock, monkeypatch, n=3)
+    rid = rfis[0]["id"]
+    acc.activities[rid] = NO_VIEW
+    acc.comments[rid] = NO_VIEW
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert out["status"] == "ok", out
+    c = out["counts"]
+    assert c["history_pending"] == 0 and c["history_failed"] == 0
+    assert c["history_inaccessible"] == 1
+    assert rid not in calls(acc, "rfi_comments")  # not asked: the RFI itself is not visible
+    h = store.view_health(PID)
+    assert (h["history_unread"], h["history_inaccessible"]) == (0, 1)
+    # retried (by id when the search omits it, as ACC does for an RFI the account can't see)
+    hide(acc, rid)
+    acc.calls.clear()
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert out["status"] == "ok", out
+    assert calls(acc, "rfi_activities") == [rid]
+    assert store.view_health(PID)["history_inaccessible"] == 1
+    # the permission is granted: a successful read clears the mark
+    acc.activities[rid] = []
+    acc.comments[rid] = []
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert out["status"] == "ok", out
+    h = store.view_health(PID)
+    assert (h["history_unread"], h["history_inaccessible"]) == (0, 0)
+
+
+def test_other_403_stays_a_retryable_failure(clock, monkeypatch):
+    store, acc, rfis = env(clock, monkeypatch, n=6)
+    acc.activities[rfis[0]["id"]] = AccError(403, '{"title":"forbidden"}')
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert out["status"] == "incomplete", out
+    assert out["counts"]["history_failed"] == 1
+    assert store.view_health(PID)["history_inaccessible"] == 0
+
+
+def test_full_sync_reads_unread_rfis_the_search_omits(clock, monkeypatch):
+    store, acc, rfis = env(clock, monkeypatch, n=2)
+    hide(acc, rfis[0]["id"])
+    acc.activities[rfis[1]["id"]] = NO_VIEW
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert res["status"] in ("ok", "warning"), res
+    assert sorted(calls(acc, "rfi_activities")) == sorted(r["id"] for r in rfis)
+    assert res["counts"]["history_by_id"] == 1
+    assert res["counts"]["history_inaccessible"] == 1
+    h = store.view_health(PID)
+    assert (h["history_unread"], h["history_inaccessible"]) == (0, 1)
+
+
 def test_cli_exit_code_and_summary(monkeypatch, capsys):
     results = iter([
         {"status": "incomplete", "batches": 1, "error": None, "warnings": [],

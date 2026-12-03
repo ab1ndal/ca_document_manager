@@ -71,7 +71,10 @@ scope, filter, review rules and saved query place -- computed from the stored RF
 the NYA marks or stored groups) and `readsReceived` (its filter reads "Received by NYA"); top
 level `involvement` (`{id: "assignee" | "coreviewer" | "both" | "neither"}` on current data for
 every RFI in any view's default group), `coverage` (`store.view_health`) and `numbers` (`{id:
-RFI number}` of every RFI a view names, so `gate` prints numbers). A key on one side only (an
+RFI number}` of every RFI a view names, so `gate` prints numbers) and `firstSeen` (`{id: when
+NYA first had it | None}` for the default-group RFIs; never compared). Every snapshot records
+`takenAt` (UTC; never compared): `gate` excuses an unexpected default-group addition NYA first
+had after the before snapshot's time (a note). A key on one side only (an
 older snapshot, or the legacy side) is a `note:` (`one_sided_notes`), never a difference;
 `groupIds`, `involvement` and `coverage` are compared when both sides have them;
 `expectedCoreviewer`, `readsReceived` and `numbers` never (expectations, not results).
@@ -361,7 +364,8 @@ def snapshot(views_service, user, project_id: str | None = None) -> dict:
            "fields": fields_section(views_service._catalog()),
            "scope": scope, "received": _received_section(views_service, scope_ids, spec),
            "receivedPending": _received_pending(views_service, scope_ids, spec),
-           "highlights": highlight_section}
+           "highlights": highlight_section,
+           "takenAt": _now(store).astimezone(timezone.utc).isoformat()}
     if groups is not None:
         default = set().union(*(_listed(v) for v in views.values()))
         named = set(default)
@@ -372,6 +376,13 @@ def snapshot(views_service, user, project_id: str | None = None) -> dict:
         out["involvement"] = {rid: groups.involvement(rid) for rid in sorted(default)}
         out["coverage"] = dict(store.view_health(project_id))
         out["numbers"] = {rid: groups.number(rid) for rid in sorted(named)}
+        # when NYA first had each listed RFI: `gate` excuses an addition that arrived after
+        # the before snapshot was taken
+        derived = store.get_rfi_derived(project_id, sorted(default)) if default else {}
+        out["firstSeen"] = {
+            rid: (at.isoformat() if (at := (derived.get(rid) or {}).get("nyaFirstSeenAt"))
+                  else None)
+            for rid in sorted(default)}
     return out
 
 
@@ -822,6 +833,10 @@ class MemoStore:
         self._store = store
         self._memo: dict[tuple, Any] = {}
 
+    def now(self) -> datetime:
+        """The wrapped store's clock (not memoized; writes nothing)."""
+        return _now(self._store)
+
     def __getattr__(self, name: str):
         attr = getattr(self._store, name)
         if not callable(attr):
@@ -1064,15 +1079,38 @@ def file_labels(*snaps: dict) -> Labels:
     return Labels(first="before snapshot", second="after snapshot", rfi=rfi)
 
 
+def _when(value) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+
+def _arrived_after(rid: str, before: dict, after: dict) -> bool:
+    """NYA first had `rid` (the after snapshot's `firstSeen`, else its received date) after
+    the before snapshot was taken (`takenAt`). False when either time is unknown."""
+    taken = _when(before.get("takenAt"))
+    if taken is None:
+        return False
+    arrived = (_when((after.get("firstSeen") or {}).get(rid))
+               or _when((after.get("received") or {}).get(rid)))
+    return arrived is not None and arrived > taken
+
+
 def gate(before: dict, after: dict, labels: Labels | None = None
          ) -> tuple[list[str], list[str]]:
     """(failures, notes) of the rule switch between the snapshot before it and the one after
     it (taken in conditions mode). Per INC view in both: the after default group must be the
     before list plus the after `expectedCoreviewer` -- an extra id, an expected co-reviewer not
     listed, or a before id removed fails (a removal is a note when the view's filter reads
-    "Received by NYA" and the RFI's received date moved); co-reviewer additions are notes. The
-    after coverage must show no unread history and no ungrouped RFI; a view in one snapshot
-    only fails."""
+    "Received by NYA" and the RFI's received date moved); co-reviewer additions are notes, and
+    so is an unexpected addition NYA first had (after `firstSeen`, else its received date)
+    after the before snapshot's `takenAt` (a genuine arrival in the window). The after coverage
+    must show no unread history and no ungrouped RFI (RFIs NYA's ACC account can't see are a
+    note); a view in one snapshot only fails."""
     before, after = normalize(before), normalize(after)
     labels = labels or file_labels(before, after)
     failures: list[str] = []
@@ -1087,6 +1125,10 @@ def gate(before: dict, after: dict, labels: Labels | None = None
         if int(cov.get("ungrouped") or 0) != 0:
             failures.append(f"coverage: {int(cov['ungrouped'])} RFIs in no group (written by "
                             "older code; run a full sync)")
+        if int(cov.get("history_inaccessible") or 0) != 0:
+            notes.append(f"note: coverage: {int(cov['history_inaccessible'])} RFIs NYA's ACC "
+                         "account can't see (their history cannot be read; not counted as "
+                         "unread)")
     vb, va = before.get("views") or {}, after.get("views") or {}
     rb, ra = before.get("received") or {}, after.get("received") or {}
 
@@ -1103,8 +1145,12 @@ def gate(before: dict, after: dict, labels: Labels | None = None
                             "it in conditions mode)")
             continue
         was, now, expected = _listed(b), _listed(a), set(a["expectedCoreviewer"])
-        failures += [f"{view}: + {labels.rfi(r)} (not expected)"
-                     for r in sorted(now - was - expected, key=order)]
+        for r in sorted(now - was - expected, key=order):
+            if _arrived_after(r, before, after):
+                notes.append(f"note: {view}: + {labels.rfi(r)} (arrived after the "
+                             "before-snapshot)")
+            else:
+                failures.append(f"{view}: + {labels.rfi(r)} (not expected)")
         failures += [f"{view}: - {labels.rfi(r)} (co-reviewer expected)"
                      for r in sorted(expected - now, key=order)]
         notes += [f"note: {view}: + {labels.rfi(r)} (co-reviewer)"

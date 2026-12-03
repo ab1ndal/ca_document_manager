@@ -702,7 +702,9 @@ class ViewService:
         """`group`, `groupCounts` (rows per group before classification), `coverage` (RFIs
         whose history is unread, outside "With NYA now" only; None when 0) and, for managers,
         `notices` (marked RFIs gone from ACC, closed RFIs waiting for a detail refresh, live RFIs
-        in no group: written by older code, missing from every group until re-synced)."""
+        in no group: written by older code, missing from every group until re-synced, and
+        `historyInaccessible`: RFIs NYA's ACC account can't see, whose history can't be read and
+        is not counted in `coverage`)."""
         by_key = {k: int(counts.get(g, 0)) for k, g in VIEW_GROUPS.items()}
         by_key["all"] = sum(by_key.values())
         out: dict[str, Any] = {"group": group, "groupCounts": by_key, "coverage": None}
@@ -715,7 +717,9 @@ class ViewService:
         if notices:
             out["notices"] = {"goneFromAcc": int(health.get("gone_from_acc") or 0),
                               "detailWaiting": int(health.get("detail_waiting") or 0),
-                              "ungrouped": int(health.get("ungrouped") or 0)}
+                              "ungrouped": int(health.get("ungrouped") or 0),
+                              "historyInaccessible": int(health.get("history_inaccessible")
+                                                         or 0)}
         return out
 
     def _place(self, rfi: StoredRfi, plan: _ViewPlan,

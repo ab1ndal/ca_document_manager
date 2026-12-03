@@ -7,6 +7,7 @@ import {
   searchWithGroup,
   groupCountText,
   coverageText,
+  inaccessibleText,
   goneText,
   detailWaitingText,
   ungroupedText,
@@ -61,6 +62,10 @@ describe("words", () => {
   it("coverageText", () => {
     expect(coverageText(12)).toBe("12 RFIs not checked yet — closed RFIs NYA took part in may be missing");
     expect(coverageText(1)).toBe("1 RFI not checked yet — closed RFIs NYA took part in may be missing");
+  });
+  it("inaccessibleText", () => {
+    expect(inaccessibleText(4)).toBe("4 RFIs NYA's ACC account can't see");
+    expect(inaccessibleText(1)).toBe("1 RFI NYA's ACC account can't see");
   });
   it("goneText", () => {
     expect(goneText(3)).toBe("3 RFIs NYA took part in are no longer in ACC");

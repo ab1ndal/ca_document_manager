@@ -519,6 +519,14 @@ CREATE TRIGGER rfi_derived_history_unread_upd BEFORE UPDATE OF activity_entries 
     FOR EACH ROW EXECUTE FUNCTION rfi_derived_history_unread();
 """
 
+# `rfi_derived.history_inaccessible_at`: when ACC last refused the RFI's activity log with "no
+# view permission on rfi" (the connected account can't see the RFI). Such a row is not counted
+# as unread history (`view_health.history_inaccessible` instead); a later successful read
+# (`set_activity_log`) clears it.
+_MIGRATION_HISTORY_INACCESSIBLE = """
+ALTER TABLE rfi_derived ADD COLUMN history_inaccessible_at timestamptz;
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -534,6 +542,7 @@ MIGRATIONS: list[tuple[int, str]] = [
     (11, _MIGRATION_ATTACHMENT_FILES),
     (12, _MIGRATION_CLOSED_RFIS),
     (13, _MIGRATION_HISTORY_UNREAD),
+    (14, _MIGRATION_HISTORY_INACCESSIBLE),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",

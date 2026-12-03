@@ -124,12 +124,14 @@ _LOG_OLD_FORMAT_SQL = ("(CASE WHEN jsonb_typeof({col}) = 'array'"
 # (`rfi_derived.history_unread`, migration 13, is kept by a trigger)
 _VIEW_HEALTH_SQL = (
     "SELECT"
-    "  count(*) FILTER (WHERE r.deleted_at IS NULL AND COALESCE(d.history_unread, true)),"
+    "  count(*) FILTER (WHERE r.deleted_at IS NULL AND COALESCE(d.history_unread, true)"
+    "    AND d.history_inaccessible_at IS NULL),"
     "  count(*) FILTER (WHERE r.deleted_at IS NOT NULL AND d.nya_first_seen_at IS NOT NULL),"
     "  count(*) FILTER (WHERE r.deleted_at IS NULL"
     "    AND d.nya_first_seen_at IS NOT NULL AND d.view_group = 3"
     "    AND (d.detail_stale OR NOT r.has_detail)),"
-    "  count(*) FILTER (WHERE r.deleted_at IS NULL AND d.view_group IS NULL)"
+    "  count(*) FILTER (WHERE r.deleted_at IS NULL AND d.view_group IS NULL),"
+    "  count(*) FILTER (WHERE r.deleted_at IS NULL AND d.history_inaccessible_at IS NOT NULL)"
     f" FROM {_RFI_FROM} WHERE r.project_id = %s")
 _CAT_TABLES = ("catalog_options", "catalog_fields", "catalog_versions")  # delete order (FK)
 
@@ -1368,6 +1370,7 @@ class PostgresStore:
                     "   received_at = excluded.received_at,"
                     "   activity_entries = excluded.activity_entries,"
                     "   received_def_hash = NULL,"
+                    "   history_inaccessible_at = NULL,"
                     "   activity_crawled_at = excluded.activity_crawled_at,"
                     "   row_updated_at = excluded.row_updated_at",
                     (project_id, now, now, [b[0] for b in batch], [b[1] for b in batch],
@@ -2053,8 +2056,35 @@ class PostgresStore:
     def view_health(self, project_id) -> dict:
         with self._tx() as conn:
             row = conn.execute(_VIEW_HEALTH_SQL, (project_id,)).fetchone()
-        return {"history_unread": int(row[0]), "gone_from_acc": int(row[1]),
-                "detail_waiting": int(row[2]), "ungrouped": int(row[3])}
+        return {"history_unread": int(row[0]), "history_inaccessible": int(row[4]),
+                "gone_from_acc": int(row[1]), "detail_waiting": int(row[2]),
+                "ungrouped": int(row[3])}
+
+    def history_unread_ids(self, project_id, inaccessible=False) -> list[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT r.id FROM {_RFI_FROM} WHERE r.project_id = %s AND r.deleted_at IS NULL"
+                "  AND COALESCE(d.history_unread, true)"
+                "  AND (d.history_inaccessible_at IS NOT NULL) = %s"
+                " ORDER BY r.id COLLATE \"C\"", (project_id, bool(inaccessible))).fetchall()
+        return [r[0] for r in rows]
+
+    def set_history_inaccessible(self, project_id, ids) -> None:
+        ids = sorted({str(i) for i in ids})
+        if not ids:
+            return
+        now = self.now()
+        with self._tx() as conn:
+            for i in range(0, len(ids), BATCH_SIZE):
+                conn.execute(
+                    "INSERT INTO rfi_derived AS d (project_id, rfi_id, history_inaccessible_at,"
+                    "  row_updated_at)"
+                    " SELECT %s, r, %s, %s FROM unnest(%s::text[]) AS x(r)"
+                    " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
+                    "   history_inaccessible_at = COALESCE(d.history_inaccessible_at,"
+                    "     excluded.history_inaccessible_at),"
+                    "   row_updated_at = excluded.row_updated_at",
+                    (project_id, now, now, ids[i:i + BATCH_SIZE]))
 
     def rfi_marks(self, project_id) -> list[dict]:
         with self._tx() as conn:

@@ -743,8 +743,9 @@ def test_notices_only_when_asked(store, monkeypatch):
     assert "notices" not in s.get_view_rows("inc-3", ALICE)
     assert "notices" not in s.get_view("INC 3", ALICE)
     monkeypatch.setattr(store, "view_health", lambda pid: {
-        "history_unread": 0, "gone_from_acc": 4, "detail_waiting": 7, "ungrouped": 2})
-    want = {"goneFromAcc": 4, "detailWaiting": 7, "ungrouped": 2}
+        "history_unread": 0, "history_inaccessible": 3, "gone_from_acc": 4,
+        "detail_waiting": 7, "ungrouped": 2})
+    want = {"goneFromAcc": 4, "detailWaiting": 7, "ungrouped": 2, "historyInaccessible": 3}
     assert s.get_view_rows("inc-3", ALICE, notices=True)["notices"] == want
     assert s.get_view("INC 3", ALICE, notices=True)["notices"] == want
 

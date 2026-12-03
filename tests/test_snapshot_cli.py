@@ -688,7 +688,7 @@ def test_format1_and_catalog_axis_still_work(memory_store, tmp_path, monkeypatch
     assert code == 0 and out.splitlines()[0] == "identical"
     snap = snapshot_cli.snapshot(ViewService(store, P), USER)
     assert set(snap) == {"format", "views", "values", "fields", "scope", "received",
-                         "receivedPending", "highlights"}
+                         "receivedPending", "highlights", "takenAt"}
     assert snapshot_cli.diff(as_format1(snap), {"format": 2, "views": snap["views"]}) == []
     a, b = write(tmp_path, "a.json", as_format1(snap)), write(tmp_path, "b.json", snap)
     assert snapshot_cli.main(["compare", a, b]) == 1
@@ -1105,6 +1105,59 @@ def test_gate_fails_when_rows_ungrouped():
     failures, _ = snapshot_cli.gate(before, after)
     assert failures == ["coverage: 2 RFIs in no group (written by older code; run a full "
                         "sync)"]
+
+
+BEFORE_AT = "2026-12-02T16:00:00+00:00"
+
+
+def test_gate_addition_that_arrived_after_the_before_snapshot_is_a_note():
+    before = gsnap({"INC 1": gv(["a"])})
+    before["takenAt"] = BEFORE_AT
+    after = gsnap({"INC 1": gv(["a"], review=["b"], expected=[])})
+    after["firstSeen"] = {"a": "2026-01-01T00:00:00+00:00", "b": "2026-12-02T16:59:00+00:00"}
+    failures, notes = snapshot_cli.gate(before, after)
+    assert failures == []
+    assert notes == ["note: INC 1: + RFI B (arrived after the before-snapshot)"]
+    # no first sighting stored: the received date decides
+    after["firstSeen"] = {}
+    after["received"] = {"b": "2026-12-02T16:59:00+00:00"}
+    assert snapshot_cli.gate(before, after) == (failures, notes)
+
+
+def test_gate_old_unexpected_addition_still_fails():
+    before = gsnap({"INC 1": gv(["a"])})
+    before["takenAt"] = BEFORE_AT
+    after = gsnap({"INC 1": gv(["a"], review=["b"], expected=[])},
+                  received={"b": "2026-12-02T17:30:00+00:00"})
+    after["firstSeen"] = {"b": "2026-12-01T09:00:00+00:00"}  # NYA had it before the snapshot
+    assert snapshot_cli.gate(before, after) == (["INC 1: + RFI B (not expected)"], [])
+    # a before snapshot without its time (older file): an addition cannot be excused
+    del before["takenAt"]
+    after["firstSeen"] = {"b": "2026-12-02T16:59:00+00:00"}
+    assert snapshot_cli.gate(before, after) == (["INC 1: + RFI B (not expected)"], [])
+
+
+def test_gate_inaccessible_history_is_a_note():
+    before = gsnap({"INC 1": gv(["a"])})
+    after = gsnap({"INC 1": gv(["a"], expected=[])})
+    after["coverage"]["history_inaccessible"] = 2
+    failures, notes = snapshot_cli.gate(before, after)
+    assert failures == []
+    assert notes == ["note: coverage: 2 RFIs NYA's ACC account can't see (their history "
+                     "cannot be read; not counted as unread)"]
+
+
+def test_snapshot_records_time_and_first_sightings(memory_store):
+    store, co_open, _ = group_store(memory_store)
+    switch(store)
+    snap = cond_snap(store)
+    assert snap["takenAt"] == store.now().isoformat()
+    listed_ids = set().union(*(listed(v) for v in snap["views"].values()))
+    assert set(snap["firstSeen"]) == listed_ids
+    derived = store.get_rfi_derived(P, [ID_05887])[ID_05887]
+    assert snap["firstSeen"][ID_05887] == derived["nyaFirstSeenAt"].isoformat()
+    legacy = snapshot_cli.snapshot(ViewService(store, P, conditions_mode="legacy"), USER)
+    assert "takenAt" in legacy and "firstSeen" not in legacy
 
 
 def test_prove_through_real_memostore_with_groups(memory_store, monkeypatch, capsys):

@@ -1106,7 +1106,7 @@ class InMemoryStore:
     def view_health(self, project_id) -> dict:
         with self._lock:
             d = self._derived.get(project_id, {})
-            unread = waiting = gone = ungrouped = 0
+            unread = inaccessible = waiting = gone = ungrouped = 0
             for (p, rid), r in self._rfis.items():
                 if p != project_id:
                     continue
@@ -1115,12 +1115,36 @@ class InMemoryStore:
                 if r.deleted_at is not None:
                     gone += marked
                     continue
-                unread += not e.get("log_current", False)
+                if e.get("inaccessible_at") is not None:
+                    inaccessible += 1
+                else:
+                    unread += not e.get("log_current", False)
                 waiting += (marked and e.get("view_group") == GROUP_CLOSED
                             and (bool(e.get("detail_stale")) or not r.has_detail))
                 ungrouped += e.get("view_group") is None
-            return {"history_unread": unread, "gone_from_acc": gone,
-                    "detail_waiting": waiting, "ungrouped": ungrouped}
+            return {"history_unread": unread, "history_inaccessible": inaccessible,
+                    "gone_from_acc": gone, "detail_waiting": waiting, "ungrouped": ungrouped}
+
+    def history_unread_ids(self, project_id, inaccessible=False) -> list[str]:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            out = []
+            for (p, rid), r in self._rfis.items():
+                if p != project_id or r.deleted_at is not None:
+                    continue
+                e = d.get(rid, {})
+                if (not e.get("log_current", False)
+                        and (e.get("inaccessible_at") is not None) == bool(inaccessible)):
+                    out.append(rid)
+            return sorted(out, key=lambda i: i.encode())
+
+    def set_history_inaccessible(self, project_id, ids) -> None:
+        with self._lock:
+            d = self._derived.setdefault(project_id, {})
+            for rid in {str(i) for i in ids}:
+                e = self._derived_row(d, rid)
+                if e.get("inaccessible_at") is None:
+                    e["inaccessible_at"] = self.now()
 
     def rfi_marks(self, project_id) -> list[dict]:
         with self._lock:
@@ -1483,6 +1507,7 @@ class InMemoryStore:
                 e["acts"] = jsonlib.loads(jsonlib.dumps(list(entries or [])))  # JSONB round trip
                 e["log_current"] = log_is_current(e["acts"])  # PG: history_unread (trigger)
                 e["received_def_hash"] = None  # re-derived from the new entries
+                e["inaccessible_at"] = None  # read: the account can see it
 
     def set_rfi_comments(self, project_id, results) -> None:
         with self._lock:
@@ -1836,6 +1861,8 @@ class FakeAcc:
         self.activities: dict[str, Any] = {}
         # rfi id -> comments (or an exception to raise); missing = no comments
         self.comments: dict[str, Any] = {}
+        # ids ACC's search never returns (e.g. void RFIs) while direct reads still work
+        self.search_omits: set[str] = set()
         self._lock = threading.Lock()
         for r in rfis:
             self.add(r)
@@ -1933,6 +1960,8 @@ class FakeAcc:
 
     def _matches(self, r: dict, flt: dict, text: str | None) -> bool:
         if r.get("_deleted"):
+            return False
+        if r.get("id") in self.search_omits:
             return False
         if r.get("_hidden") and not flt.get("includeHidden"):
             return False
