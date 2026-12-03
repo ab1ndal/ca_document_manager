@@ -1165,6 +1165,12 @@ class InMemoryStore:
             for rid in set(ids):
                 self._derived_row(d, rid)["history_attempted_at"] = self.now()
 
+    def history_attempted(self, project_id, ids) -> dict:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            return {rid: d[rid]["history_attempted_at"] for rid in {str(i) for i in ids}
+                    if d.get(rid, {}).get("history_attempted_at") is not None}
+
     def set_history_inaccessible(self, project_id, ids) -> None:
         with self._lock:
             d = self._derived.setdefault(project_id, {})
@@ -1946,6 +1952,8 @@ class FakeAcc:
         self.comments: dict[str, Any] = {}
         # ids ACC's search never returns (e.g. void RFIs) while direct reads still work
         self.search_omits: set[str] = set()
+        # rfi id -> exception rfi_detail raises (e.g. ACC's 403 for an RFI made private)
+        self.detail_errors: dict[str, Exception] = {}
         # status codes ACC's search filter accepts (None: any); others -> 400 ENUM_MISMATCH
         self.status_enum: set[str] | None = None
         self._lock = threading.Lock()
@@ -2034,7 +2042,11 @@ class FakeAcc:
     def rfi_detail(self, rfi_id: str) -> dict:
         self._enter("rfi_detail", rfi_id)
         with self._lock:
+            err = self.detail_errors.get(rfi_id)
             r = self.rfis.get(rfi_id)
+        if err is not None:
+            raise err
+        with self._lock:
             if r is None or r.get("_deleted"):
                 raise AccError(404, "RFI not found")
             return self._public(r)

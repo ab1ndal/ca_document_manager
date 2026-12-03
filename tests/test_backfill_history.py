@@ -486,3 +486,52 @@ def test_private_retry_without_updated_at_still_reads_history(clock, monkeypatch
     assert calls(acc, "rfi_activities") == [r["id"]]
     assert store.get_rfi(PID, r["id"]).history_inaccessible_at is None
     assert out["status"] == "ok"
+
+
+def test_detail_no_view_permission_marks_read_history_inaccessible(clock, monkeypatch):
+    """An RFI whose history was read becomes private: ACC's search drops it and its detail
+    read is refused with "no view permission on rfi". It is marked history-inaccessible
+    (ignored), not a detail failure; a later successful read clears the mark."""
+    store, acc, rfis = env(clock, monkeypatch, n=3)
+    sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    rid = rfis[0]["id"]
+    hide(acc, rid)
+    acc.detail_errors[rid] = NO_VIEW
+    acc.activities[rid] = NO_VIEW
+    acc.comments[rid] = NO_VIEW
+    acc.calls.clear()
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert res["status"] in ("ok", "warning"), res
+    assert rid in calls(acc, "rfi_detail")
+    assert not res["counts"].get("detail_failed"), res
+    assert store.get_rfi(PID, rid).history_inaccessible_at is not None
+    assert store.view_health(PID)["history_inaccessible"] == 1
+    assert res["counts"].get("history_inaccessible") == 1
+    # visible again: the next read clears the mark
+    acc.detail_errors.clear()
+    acc.activities[rid] = []
+    acc.comments[rid] = []
+    clock.advance(minutes=1)
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert store.get_rfi(PID, rid).history_inaccessible_at is None
+    assert store.view_health(PID)["history_inaccessible"] == 0
+
+
+def test_persistent_failures_do_not_starve_older_attempts(clock, monkeypatch):
+    """100 unread RFIs the search omits + 16 newer ones that always fail: the failing 16 lead
+    only until tried; later backfills read the rest (oldest attempt first)."""
+    store, acc, rfis = env(clock, monkeypatch, n=116, comments=0)
+    omitted, failing = rfis[:100], rfis[100:]
+    for r in omitted:
+        hide(acc, r["id"])
+    for r in failing:
+        acc.activities[r["id"]] = AccError(500, "boom")
+    tried: set[str] = set()
+    for _ in range(3):
+        sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+        tried |= set(calls(acc, "rfi_activities"))
+        acc.calls.clear()
+        clock.advance(minutes=1)
+    assert tried == {r["id"] for r in rfis}
+    for r in omitted:
+        assert store.get_rfi_history(PID, r["id"])["activity"]

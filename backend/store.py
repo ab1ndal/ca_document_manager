@@ -1509,6 +1509,11 @@ class Store(Protocol):
         rotate capped by-id retries; does not change history signatures or visibility."""
         ...
 
+    def history_attempted(self, project_id: str, ids: Iterable[str]) -> dict[str, datetime]:
+        """{id: last `set_history_attempted` time} of `ids` (never attempted: absent). The
+        activity crawl orders due RFIs by it (oldest attempt first)."""
+        ...
+
     def set_history_inaccessible(self, project_id: str, ids: Iterable[str]) -> None:
         """Mark `ids`' history as inaccessible (ACC refused the activity log with "no view
         permission on rfi"); keeps an earlier mark's time. `set_activity_log` clears it."""

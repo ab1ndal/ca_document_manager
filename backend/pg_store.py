@@ -2135,6 +2135,17 @@ class PostgresStore:
                     " row_updated_at = excluded.row_updated_at",
                     (project_id, now, now, ids[i:i + BATCH_SIZE]))
 
+    def history_attempted(self, project_id, ids) -> dict[str, datetime]:
+        ids = sorted({str(i) for i in ids})
+        if not ids:
+            return {}
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT rfi_id, history_attempted_at FROM rfi_derived"
+                " WHERE project_id = %s AND rfi_id = ANY(%s)"
+                " AND history_attempted_at IS NOT NULL", (project_id, ids)).fetchall()
+        return {r[0]: r[1] for r in rows}
+
     def set_history_inaccessible(self, project_id, ids) -> None:
         ids = sorted({str(i) for i in ids})
         if not ids:

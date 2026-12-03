@@ -4778,6 +4778,19 @@ def test_history_retry_order_rotates_across_readable_and_private(store, clock, r
     assert store.history_unread_ids(P, inaccessible=None) == ["c", "b", "a"]
 
 
+def test_history_attempted_reads_last_attempt_times(store, clock, rfi_factory):
+    a, b, c = [rfi_factory(id=i, status="open") for i in ("a", "b", "c")]
+    store.upsert_detail_rows(P, [a, b, c])
+    assert store.history_attempted(P, ["a", "b", "c"]) == {}
+    store.set_history_attempted(P, ["a", "b"])
+    first = clock()
+    clock.advance(minutes=1)
+    store.set_history_attempted(P, ["a"])
+    store.set_activity_log(P, {"b": ("s", None, [])})  # a read keeps the attempt time
+    assert store.history_attempted(P, ["a", "b", "c", "zz"]) == {"a": clock(), "b": first}
+    assert store.history_attempted(P, []) == {}
+
+
 def test_refresh_does_not_claim_sync_observation(store, clock, rfi_factory):
     store.create_project(P, "Project", "acc", "admin")
     r = rfi_factory(status="open")

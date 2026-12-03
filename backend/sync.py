@@ -550,13 +550,17 @@ class _Run:
         except AccError as e:
             if e.status == 404:
                 return rfi_id, "gone", None
+            if _no_view_permission(e):
+                return rfi_id, "inaccessible", None
             return rfi_id, "failed", str(e)
         except Exception as e:  # noqa: BLE001 - one bad RFI must not stop the sync
             return rfi_id, "failed", str(e) or type(e).__name__
 
     def fetch_details(self, ids) -> None:
         """Fetch details on the run's pool. Success -> upsert_detail_rows; 404 -> mark_deleted;
-        any other failure -> one warning naming the ids (the search row is kept)."""
+        403 "no view permission on rfi" -> history-inaccessible (ignored, like the activity
+        crawl's refusal; a later successful history read clears it); any other failure -> one
+        warning naming the ids (the search row is kept)."""
         ids = sorted(set(ids))
         failed: list[str] = []
         for i in range(0, len(ids), DETAIL_CHUNK):
@@ -577,6 +581,11 @@ class _Run:
                 self.add("details", len(good))
             if gone:
                 self.add("deleted", self.store.mark_deleted(self.pid, gone))
+            hidden = {rid for rid, kind, _ in outcomes if kind == "inaccessible"}
+            if hidden:
+                self.store.set_history_inaccessible(self.pid, hidden)
+                self.inaccessible |= hidden
+                self.counts["history_inaccessible"] = len(self.inaccessible)
         if failed:
             self.add("detail_failed", len(failed))
             self.warn(f"detail fetch failed for {len(failed)} RFI(s): {_ids_text(failed)}")
@@ -1211,7 +1220,10 @@ class _Run:
         time; custom field/option names are harvested (`record_history_names`; the stored,
         trimmed entries keep them too, which `catalog_cli names-from-history` reads). A failed
         part is retried next run and costs only a warning. Ids in `first` (marked stale: changed
-        without a new `updatedAt`) lead the order. `cap` / `budget` override the run kind's
+        without a new `updatedAt`) lead the order. Above all of that, the oldest
+        `history_attempted_at` goes first (never tried first; every RFI of a started chunk is
+        stamped, read or failed), so persistent failures rotate behind the rest instead of
+        filling each run. `cap` / `budget` override the run kind's
         defaults; `stop(ids tried so far)`, asked after each chunk, ends the crawl early.
         Returns the ids it tried (read, failed or unsaved)."""
         user_id = (self.store.get_acc_identity(self.pid) or {}).get("user_id")
@@ -1225,6 +1237,11 @@ class _Run:
                                 0 if self.scoped and self.scope_fn(j[0]) else 1))
         if first:
             due.sort(key=lambda j: 0 if j[0]["id"] in first else 1)  # stale history first
+        # oldest attempt first (never tried first), the order above among equal attempts:
+        # an RFI that keeps failing moves behind every RFI not tried since, so neither the
+        # cap / budget nor a failure stop (`stop`) keeps retrying the same few
+        tried_at = self.store.history_attempted(self.pid, [j[0]["id"] for j in due])
+        due.sort(key=lambda j: (1, tried_at[j[0]["id"]]) if j[0]["id"] in tried_at else (0,))
         full = self.kind == "full"
         if cap is None:
             cap = FULL_ACTIVITY_MAX_RFIS if full else INCREMENTAL_ACTIVITY_MAX_RFIS
