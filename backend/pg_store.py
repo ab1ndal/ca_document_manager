@@ -42,6 +42,7 @@ from backend.store import (
     CATALOG_OPTION_COLS,
     SETTINGS_AUDIT_ACTIONS,
     SHADOW_KEY,
+    VIEW_GENERATION_SKIP_CONFIG,
     UNSET,
     VIEW_COLS,
     Credentials,
@@ -260,6 +261,31 @@ class PgSyncLock:
             return True
         except psycopg.Error:
             return False
+
+
+# `view_generation`, per table: row count + the sum of the rows' `xmin` (the id of the
+# transaction that wrote each row version). Any committed insert / update / delete changes it
+# whatever columns the writer stamps (an update gives the row a newer xid; commit order does
+# not matter, unlike max(row_updated_at)); reads and row locks (FOR UPDATE) do not.
+_GEN_PART = ("(SELECT count(*) || ':' || COALESCE(sum(xmin::text::bigint), 0)"
+             " FROM {t} WHERE {w})")
+_VIEW_GENERATION_SQL = "SELECT concat_ws('|', " + ", ".join(
+    _GEN_PART.format(t=t, w=w) for t, w in (
+        ("rfis", "project_id = %(p)s"),
+        ("rfi_derived", "project_id = %(p)s"),
+        ("review_decisions", "project_id = %(p)s"),
+        ("view_decisions", "project_id = %(p)s"),
+        ("views", "project_id = %(p)s"),
+        ("highlight_rules", "project_id = %(p)s"),
+        ("catalog_fields", "project_id = %(p)s"),
+        ("catalog_options", "project_id = %(p)s"),
+        ("catalog_versions", "project_id = %(p)s"),
+        ("attribute_labels", "project_id = %(p)s"),
+        ("people", "project_id = %(p)s"),
+        ("app_config", "project_id = %(p)s AND key <> ALL(%(skip)s)"),
+        ("projects", "id = %(p)s"),
+        ("acc_identity", "id = %(p)s"),
+    )) + ", (SELECT count(*) FROM acc_credentials WHERE id = %(p)s))"
 
 
 class PostgresStore:
@@ -1732,6 +1758,12 @@ class PostgresStore:
                 "SELECT count(*), max(row_updated_at) FROM rfis WHERE project_id = %s",
                 (project_id,)).fetchone()
         return f"{int(count)}:{last.isoformat() if last else ''}"
+
+    def view_generation(self, project_id) -> str:
+        with self._tx() as conn:
+            (gen,) = conn.execute(_VIEW_GENERATION_SQL, {
+                "p": project_id, "skip": list(VIEW_GENERATION_SKIP_CONFIG)}).fetchone()
+        return str(gen)
 
     def list_rfis(self, project_id) -> list[dict]:
         with self._tx() as conn:

@@ -37,12 +37,11 @@ from datetime import datetime
 from typing import Any, Callable
 
 from fastapi import Body, Depends, FastAPI, Query, Request
-from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
 
 from backend.access import allowed
 from backend.acc.fields import STATUS_OPTIONS
-from backend.app import ProjectCtx, project_access, public_error
+from backend.app import ProjectCtx, json_response, project_access, public_error
 from backend.conditions import project as cproject
 from backend.conditions.engine import Compiled, compile_base
 from backend.conditions.engine import compile as compile_condition
@@ -95,7 +94,7 @@ SETTINGS_LOCK_CHECKOUT = 1.0  # the lock's own connection; not available = busy
 # ====================================================================== small helpers
 
 def _json(body: Any, status: int = 200, headers: dict | None = None) -> JSONResponse:
-    return JSONResponse(jsonable_encoder(body), status_code=status, headers=headers)
+    return json_response(body, status, headers)
 
 
 def _err(code: str, status: int, **extra) -> JSONResponse:

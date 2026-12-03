@@ -1147,6 +1147,10 @@ def rule_audit_detail(kind: str, before: dict | None, after: dict | None) -> dic
 
 # Shadow-mode counters (app_config key; each record is one atomic read-add-write).
 SHADOW_KEY = "shadow:conditions"
+# app_config keys no view reads (sync bookkeeping, shadow counters): never move
+# `view_generation`, so a sync that changed nothing keeps the view caches warm
+VIEW_GENERATION_SKIP_CONFIG = ("rfi_types_at", "locations_at", "open_detail_cursor",
+                               SHADOW_KEY)
 
 
 def empty_shadow() -> dict:
@@ -1793,6 +1797,15 @@ class Store(Protocol):
         """An opaque version of the project's RFI rows (one cheap aggregate read): it changes
         when a row is inserted, its data changes, it is deleted or comes back (each such write
         stamps `row_updated_at`), and stays the same when a sync wrote nothing."""
+        ...
+
+    def view_generation(self, project_id: str) -> str:
+        """An opaque version of everything a view result is built from (one cheap read): it
+        changes after any committed write to the project's RFIs, derived rows, decisions,
+        views, settings / config (sync bookkeeping keys aside), catalog, labels, people,
+        highlight rules, project row or ACC identity, and stays the same after reads and
+        after writes views never read (sync state, visits, tokens, audit, crawl signatures,
+        shadow counters). Process caches of view inputs and results key on it."""
         ...
 
     def rfi_folder_urns(self, project_id: str) -> set[str]:

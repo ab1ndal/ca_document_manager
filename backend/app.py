@@ -716,6 +716,17 @@ def require_admin(user: User = Depends(require_user)) -> User:
     return user
 
 
+def json_response(body: Any, status: int = 200,
+                  headers: dict | None = None) -> JSONResponse:
+    """`JSONResponse(jsonable_encoder(body))` without the encoder walk when `body` is plain
+    JSON already (a big view payload: the walk costs several times the dump); the same bytes
+    either way, any other value (datetime, set, model) goes through the encoder."""
+    try:
+        return JSONResponse(body, status_code=status, headers=headers)
+    except (TypeError, ValueError):
+        return JSONResponse(jsonable_encoder(body), status_code=status, headers=headers)
+
+
 def _bad_request(message: str) -> JSONResponse:
     return JSONResponse({"error": "bad_request", "detail": message}, status_code=400)
 
@@ -1615,7 +1626,7 @@ def _add_routes(app: FastAPI) -> None:
             data["sync"] = {**data["sync"],
                             "lastError": public_error(ctx.access, data["sync"].get("lastError"))}
         dur = float(data.pop("durationMs", 0.0) or 0.0)
-        return JSONResponse(jsonable_encoder(data), headers={"Server-Timing": f"view;dur={dur:.1f}"})
+        return json_response(data, headers={"Server-Timing": f"view;dur={dur:.1f}"})
 
     @app.post("/api/projects/{pid}/views/{view}/decisions")
     def decide(request: Request, view: str, body: DecisionBody,

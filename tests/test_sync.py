@@ -934,7 +934,7 @@ def is_open_refresh(body):
     """The background open refresh: every non-terminal status, nothing else."""
     flt = body.get("filter") or {}
     return (set(flt) == {"status", "includeHidden"} and "fields" not in body
-            and set(flt["status"]) >= set(sync.NON_TERMINAL_STATUSES))
+            and set(flt["status"]) >= set(sync.REFRESH_STATUSES))
 
 
 def test_legacy_mode_search_bodies_unchanged(clock):

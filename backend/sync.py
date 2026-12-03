@@ -33,9 +33,12 @@ Project scope and NYA involvement (`backend.conditions.project`): every upsert m
 and the NYA mark / view group with the received rule on current data (`involved=`; an unusable
 rule -> the stores' legacy rule, assigned to the identity user, + warning). ACC searches stay
 narrow whatever the scope (R4): the reconcile is always open + assigned to the identity user.
-Every run also re-reads up to `DETAIL_DUE_MAX` details from the store's queue (`detail_due`:
-status crossed terminal / non-terminal, then NYA-marked closed rows never read; count
-`detail_due`); non-legacy modes also read non-terminal in-scope rows missing a detail. Rows with
+Every background run (never the on-open refresh, which reads only the window, the reconcile
+and changed rows) also re-reads up to `DETAIL_DUE_MAX` details from the store's queue
+(`detail_due`: status crossed terminal / non-terminal, then NYA-marked closed rows never read;
+count `detail_due`); non-legacy modes also read non-terminal in-scope rows missing a detail.
+The open refresh sends only status codes ACC's search accepts (`REFRESH_STATUSES`); codes ACC
+refuses with 400 ENUM_MISMATCH are dropped and the pass retried once. Rows with
 NYA now lead the activity crawl, then in-scope rows (non-legacy modes). The crawl stores
 "received by NYA" v2 beside the legacy time; at the end the rule pipeline runs
 (`cproject.apply_rules`: received re-derivation, NYA marks / groups on a received-rule change,
@@ -48,6 +51,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import sys
 import threading
 import time
@@ -90,6 +94,16 @@ OPEN_CHANGED_MAX = 100
 # Details re-read per run from the store's detail queue (`detail_due`: rows whose status
 # crossed terminal / non-terminal, then NYA-marked closed rows never read in detail).
 DETAIL_DUE_MAX = 60
+# Status codes ACC's search filter refuses (400 ENUM_MISMATCH path filter.status; live:
+# answeredRev2). Rows with them are still covered by the updatedAt window.
+SEARCH_UNSUPPORTED_STATUSES = frozenset({"answeredRev2"})
+# The open refresh's status filter: the known non-terminal codes ACC's search accepts.
+REFRESH_STATUSES = tuple(s for s in NON_TERMINAL_STATUSES
+                         if s not in SEARCH_UNSUPPORTED_STATUSES)
+# Codes ACC's search refused at runtime (parsed from a 400 ENUM_MISMATCH): never sent again
+# by this process.
+_SEARCH_REJECTED: set[str] = set()
+_SEARCH_REJECTED_MU = threading.Lock()
 # Keys that change without the RFI changing (or differ per user): never a content change.
 VOLATILE_KEYS = frozenset({"permittedActions", "isEditable", "hash", "syncVersion",
                            "bridgeSyncOutdated"})
@@ -185,6 +199,42 @@ def _ids_text(ids) -> str:
     ids = sorted(ids)
     more = f" (+{len(ids) - MAX_IDS_IN_WARNING} more)" if len(ids) > MAX_IDS_IN_WARNING else ""
     return ", ".join(ids[:MAX_IDS_IN_WARNING]) + more
+
+
+def enum_rejected(body: str, sent) -> set[str]:
+    """The codes of `sent` an ACC 400 `ENUM_MISMATCH` body names in its `params` (JSON body:
+    any nested ENUM_MISMATCH entry; else the text after `params`). Empty when the body is
+    another error or names nothing that was sent."""
+    body = body or ""
+    if "ENUM_MISMATCH" not in body:
+        return set()
+    found: set[str] = set()
+
+    def strings(v):
+        if isinstance(v, str):
+            found.add(v)
+        elif isinstance(v, list):
+            for x in v:
+                strings(x)
+
+    def walk(node):
+        if isinstance(node, dict):
+            if "ENUM_MISMATCH" in str(node.get("code") or ""):
+                strings(node.get("params"))
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    try:
+        walk(json.loads(body))
+    except ValueError:
+        pass
+    if not found:
+        for group in re.findall(r"params\W*\[([^\]]*)\]", body):
+            found |= set(re.findall(r"[A-Za-z0-9_]+", group))
+    return found & {s for s in sent if isinstance(s, str)}
 
 
 def _result(status: str, mode: str, counts=None, warnings=None, durations=None,
@@ -622,16 +672,38 @@ class _Run:
         return reconciled
 
     def refresh_statuses(self) -> list[str]:
-        """The open refresh's status filter: every known non-terminal code plus any other
-        non-terminal code stored for a live row (an unknown ACC code: one warning naming
-        it, refreshed as not closed)."""
+        """The open refresh's status filter: every known non-terminal code ACC's search
+        accepts (`REFRESH_STATUSES`) plus any other non-terminal code stored for a live row
+        (an unknown ACC code: one warning naming it, refreshed as not closed), less the codes
+        ACC's search refused earlier in this process."""
         known = set(NON_TERMINAL_STATUSES)
         unknown = {s for s in self.store.list_live_statuses(self.pid)
                    if isinstance(s, str) and s and not is_terminal(s) and s not in known}
         if unknown:
             self.warn(f"unknown RFI status code(s) {', '.join(sorted(unknown))}: refreshed as"
                       " not closed")
-        return sorted(known | unknown)
+        with _SEARCH_REJECTED_MU:
+            refused = set(_SEARCH_REJECTED)
+        return sorted((set(REFRESH_STATUSES) | unknown) - refused)
+
+    def _open_search(self, statuses: list[str]) -> dict[str, dict]:
+        """One open-refresh pass; on ACC's 400 ENUM_MISMATCH the refused codes are dropped
+        (remembered for this process, one warning naming them) and the pass retried once.
+        Rows with such statuses are still covered by the updatedAt window."""
+        try:
+            rows, _ = self.page_all({"status": statuses}, "createdAt", on_page=self.note_changes)
+            return rows
+        except AccError as e:
+            bad = enum_rejected(e.body, statuses) if e.status == 400 else set()
+            rest = [s for s in statuses if s not in bad]
+            if not bad or not rest:
+                raise
+        with _SEARCH_REJECTED_MU:
+            _SEARCH_REJECTED.update(bad)
+        logger.warning("sync %s %s: ACC search refused status code(s) %s; open refresh retried"
+                       " without them", self.pid, self.kind, ", ".join(sorted(bad)))
+        rows, _ = self.page_all({"status": rest}, "createdAt", on_page=self.note_changes)
+        return rows
 
     def _open_refresh(self) -> None:
         """Re-read every non-terminal RFI (search rows; R4): ACC changes some fields
@@ -639,8 +711,7 @@ class _Run:
         rows too. Changed rows are upserted and noted (`note_changes`)."""
         t = time.monotonic()
         try:
-            rows, _ = self.page_all({"status": self.refresh_statuses()}, "createdAt",
-                                    on_page=self.note_changes)
+            rows = self._open_search(self.refresh_statuses())
         except (Fenced, AccAuthExpired):
             raise
         except Exception as e:  # noqa: BLE001 - best effort: the window decides the run
@@ -762,10 +833,13 @@ class _Run:
         self.counts["details_current"] = len(current)
         wanted = {rid for rid, row in window.items() if _is_open(row)} - current
         wanted |= set(self.store.open_without_detail(self.pid))
-        if self.scoped:
+        # backlogs (in-scope rows never detailed, the detail queue): background runs only, so
+        # the on-open refresh stays light (window + reconcile + changed rows)
+        if self.scoped and self.background:
             wanted |= set(self.store.nonterminal_without_detail(self.pid))
         wanted |= set(changed)  # changed without a new updatedAt: the detail may differ too
-        wanted |= self.detail_queue(wanted | reconciled)
+        if self.background:
+            wanted |= self.detail_queue(wanted | reconciled)
         wanted -= reconciled
         rotating = self._open_detail_slice(wanted | reconciled)
         self.counts["open_details"] = len(rotating)
