@@ -3,6 +3,7 @@ built lazily from the project row and rebuilt when the row changes."""
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -11,7 +12,7 @@ from backend.acc.client import AccClient
 from backend.app import RefreshCoordinator
 from backend.errors import NotFound
 from backend.store import SYNCABLE_STATUSES, is_syncable  # noqa: F401 - re-exported
-from backend.views import ViewService
+from backend.views import GroupPrewarmer, ViewService
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,9 @@ class ProjectRegistry:
         self._lock = threading.Lock()
         self._runtimes: dict[str, ProjectRuntime] = {}
         self._stale: set[str] = set()  # invalidated: rebuild on the next get()
+        # rebuilds recently requested view groups after syncs and writes (`VIEW_PREWARM=0`: off)
+        self.prewarm = (GroupPrewarmer() if os.environ.get("VIEW_PREWARM", "1") != "0"
+                        else None)
 
     def get(self, project_id: str) -> ProjectRuntime:
         project = self.store.get_project(project_id)
@@ -64,17 +68,24 @@ class ProjectRegistry:
         pid = project["id"]
         platform_id = _platform_id(project)
         client = self.client_factory(self.settings, self.sync_store, pid, platform_id)
-        views = ViewService(self.store, pid, now=self.now)
+        views = ViewService(self.store, pid, now=self.now, prewarm=self.prewarm)
         sync = old.sync if old is not None else None
         if sync is None:
             sync = RefreshCoordinator(self.sync_store, client, pid,
                                       now=self.now or getattr(self.sync_store, "now", None),
-                                      slots=self.sync_slots, platform_id=platform_id)
+                                      slots=self.sync_slots, platform_id=platform_id,
+                                      on_finished=lambda: self.kick_prewarm(pid))
         else:
             # Never two coordinators for one project. An idle one is repointed at the new
             # client; a running one keeps its old client; get() retries the swap later.
             sync.replace_client_if_idle(client, platform_id)
         return ProjectRuntime(project, client, views, sync)
+
+    def kick_prewarm(self, project_id: str) -> None:
+        """After a sync run or a write route: rebuild the project's recently requested view
+        groups in the background (never blocks, never raises)."""
+        if self.prewarm is not None:
+            self.prewarm.kick(project_id)
 
     def invalidate(self, project_id: str) -> None:
         """Rebuild the project's runtime (new client from the stored row) on the next `get`,

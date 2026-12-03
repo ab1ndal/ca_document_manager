@@ -176,8 +176,12 @@ class RefreshCoordinator:
                  debounce_seconds: float = REFRESH_DEBOUNCE_SECONDS,
                  poll_seconds: float = REFRESH_POLL_SECONDS,
                  slots: threading.Semaphore | None = None,
-                 platform_id: Any):
+                 platform_id: Any,
+                 on_finished: Callable[[], None] | None = None):
         self.store = store
+        # called (never raising) after every sync run, once its lock is released: the view
+        # pre-warm (`GroupPrewarmer.kick`) rebuilds recently requested groups in the background
+        self.on_finished = on_finished
         # Process-wide sync slots shared by every project's coordinator (None: unbounded). A
         # start - scheduled or user-triggered - that finds no free slot is skipped.
         self.slots = slots
@@ -251,6 +255,11 @@ class RefreshCoordinator:
                 with self._mu:
                     if self._job is job:
                         self._job = None
+                if self.on_finished is not None:
+                    try:
+                        self.on_finished()
+                    except Exception:  # noqa: BLE001
+                        logger.exception("sync %s: after-sync hook failed", mode)
                 job.done.set()
 
         job.thread = threading.Thread(target=work, daemon=True, name=f"sync-{mode}")
@@ -592,6 +601,46 @@ class Scheduler:
             self.thread.join(timeout)
 
 
+# ====================================================================== view pre-warm
+
+_PROJECT_WRITE = re.compile(r"^/api/projects/([^/]+)/(.+)$")
+# project POSTs that write nothing views read (or whose sync kicks the pre-warm itself)
+_NO_PREWARM = re.compile(r"^(views/refresh|sync|views/[^/]+/seen|conditions/try"
+                         r"|conditions/tags/parse)$")
+_WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+class PrewarmOnWrite:
+    """ASGI middleware: after a successful (< 400) write to `/api/projects/{pid}/...` (a
+    decision, a view or settings change, ...), `kick(pid)` - the registry's view pre-warm,
+    which rebuilds that project's recently requested groups in the background. The response
+    is never delayed or changed; a failing kick is logged."""
+
+    def __init__(self, app, kick: Callable[[str], None]):
+        self.app = app
+        self.kick = kick
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or scope.get("method") not in _WRITE_METHODS:
+            return await self.app(scope, receive, send)
+        m = _PROJECT_WRITE.match(scope.get("path") or "")
+        if m is None or _NO_PREWARM.match(m.group(2)):
+            return await self.app(scope, receive, send)
+        status: list[int] = []
+
+        async def capture(message):
+            if message.get("type") == "http.response.start":
+                status.append(int(message.get("status") or 500))
+            await send(message)
+
+        await self.app(scope, receive, capture)
+        if status and status[0] < 400:
+            try:
+                self.kick(m.group(1))
+            except Exception:  # noqa: BLE001
+                logger.exception("view pre-warm kick failed")
+
+
 # ====================================================================== database state
 
 class DbState:
@@ -861,6 +910,12 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
         allow_headers=["Authorization", "Content-Type"],
         allow_credentials=False,
     )
+    def kick_prewarm(pid: str) -> None:
+        registry = getattr(app.state, "registry", None)
+        if registry is not None:
+            registry.kick_prewarm(pid)
+
+    app.add_middleware(PrewarmOnWrite, kick=kick_prewarm)
     _add_exception_handlers(app)
     _add_routes(app)
     return app

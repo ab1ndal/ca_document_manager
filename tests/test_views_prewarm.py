@@ -1,0 +1,296 @@
+"""View pre-warm: after a sync run or a write, the recently requested groups are rebuilt in
+the background so the next request is a cache hit; bursts coalesce, failures never
+propagate, and one key is never built twice at once."""
+from __future__ import annotations
+
+import threading
+
+import pytest
+
+from backend import views as views_mod
+from backend.app import RefreshCoordinator
+from backend.errors import NotFound
+from backend.views import GroupPrewarmer, ViewService
+from tests.test_app import ADMIN_AUTH, AUTH, BASE, NO_PICK_CHECK, make
+from tests.test_app_conditions import conditions
+from tests.test_views_cache import _small_store, _stable
+from tests.test_views_conditions import ALICE, BOB, P
+
+
+@pytest.fixture(autouse=True)
+def _fresh_cache():
+    views_mod.GROUP_CACHE.clear()
+    yield
+    views_mod.GROUP_CACHE.clear()
+
+
+class BuildSpy:
+    """Counts (and optionally blocks / fails) `ViewService._build_group`."""
+
+    def __init__(self, monkeypatch):
+        self.calls: list[str | None] = []
+        self.gate: threading.Event | None = None
+        self.started = threading.Event()
+        self.fail = 0  # how many of the next builds raise
+        real = ViewService._build_group
+        spy = self
+
+        def wrapped(svc, view, user, terms, fields, ctx, cctx, **kw):
+            spy.calls.append(kw.get("group"))
+            spy.started.set()
+            if spy.gate is not None:
+                assert spy.gate.wait(10)
+            if spy.fail:
+                spy.fail -= 1
+                raise RuntimeError("boom")
+            return real(svc, view, user, terms, fields, ctx, cctx, **kw)
+        monkeypatch.setattr(ViewService, "_build_group", wrapped)
+
+
+def _write(store):
+    """A sync-like RFI write: moves the view generation."""
+    rid = next(r.data["id"] for r in store.view_rows(P, None))
+    data = store.get_rfi(P, rid).data
+    store.upsert_detail_rows(P, [{**data, "title": data["title"] + " (edited)"}])
+
+
+def _svc(store, prewarm):
+    return ViewService(store, P, conditions_mode="conditions", prewarm=prewarm)
+
+
+def test_after_a_write_recent_groups_rebuilt_and_next_request_hits(monkeypatch):
+    store = _small_store()
+    pw = GroupPrewarmer(debounce=0)
+    svc = _svc(store, pw)
+    spy = BuildSpy(monkeypatch)
+    svc.get_view_rows("inc-3", ALICE, group="closed", fields="title")
+    svc.get_view_rows("inc-3", ALICE)  # default group
+    assert len(spy.calls) == 2
+    _write(store)
+    assert pw.kick(P) is True
+    assert pw.wait_idle(P)
+    assert sorted(spy.calls[2:]) == ["closed", "with_nya"]  # rebuilt in the background
+    before = len(spy.calls)
+    hit = svc.get_view_rows("inc-3", ALICE, group="closed", fields="title")
+    svc.get_view_rows("inc-3", BOB)  # another user: same built group, own per-user state
+    assert len(spy.calls) == before  # both cache hits
+    # nothing changed since: a kick builds nothing
+    pw.kick(P)
+    assert pw.wait_idle(P)
+    assert len(spy.calls) == before
+    views_mod.GROUP_CACHE.clear()  # the pre-warmed result is what a cold build gives
+    assert _stable(svc.get_view_rows("inc-3", ALICE, group="closed", fields="title")) == \
+        _stable(hit)
+
+
+def test_no_recent_groups_no_thread():
+    pw = GroupPrewarmer(debounce=0)
+    assert pw.kick(P) is False
+    assert pw.threads_started == 0
+
+
+def test_burst_of_writes_one_prewarm(monkeypatch):
+    store = _small_store()
+    pw = GroupPrewarmer(debounce=0)
+    svc = _svc(store, pw)
+    svc.get_view_rows("inc-3", ALICE)
+    spy = BuildSpy(monkeypatch)
+    spy.gate = threading.Event()
+    _write(store)
+    pw.kick(P)
+    assert spy.started.wait(5)
+    for _ in range(5):  # more writes while the pre-warm builds
+        _write(store)
+        pw.kick(P)
+    spy.gate.set()
+    assert pw.wait_idle(P)
+    assert pw.threads_started == 1
+    assert pw.passes == 2  # the running pass + one more for the whole burst
+    assert len(spy.calls) == 2  # the stale build is superseded by one at the newest gen
+    before = len(spy.calls)
+    svc.get_view_rows("inc-3", ALICE)
+    assert len(spy.calls) == before
+
+
+def test_debounce_coalesces_kicks_before_the_pass(monkeypatch):
+    store = _small_store()
+    pw = GroupPrewarmer(debounce=0.2)
+    svc = _svc(store, pw)
+    svc.get_view_rows("inc-3", ALICE)
+    spy = BuildSpy(monkeypatch)
+    _write(store)
+    for _ in range(4):
+        pw.kick(P)
+    assert pw.wait_idle(P)
+    assert pw.threads_started == 1 and pw.passes == 1 and len(spy.calls) == 1
+
+
+def test_prewarm_failure_is_logged_not_raised(monkeypatch, caplog):
+    store = _small_store()
+    pw = GroupPrewarmer(debounce=0)
+    svc = _svc(store, pw)
+    svc.get_view_rows("inc-3", ALICE)
+    svc.get_view_rows("inc-3", ALICE, group="closed")
+    spy = BuildSpy(monkeypatch)
+    spy.fail = 2
+    _write(store)
+    assert pw.kick(P) is True
+    assert pw.wait_idle(P)
+    assert len(spy.calls) == 2  # one failing group never stops the others
+    assert "pre-warm of view inc-3" in caplog.text
+    # requests still build normally and the pre-warmer still works
+    svc.get_view_rows("inc-3", ALICE)
+    _write(store)
+    assert pw.kick(P) and pw.wait_idle(P)
+
+
+def test_deleted_view_dropped_from_recents(monkeypatch):
+    store = _small_store()
+    pw = GroupPrewarmer(debounce=0)
+    svc = _svc(store, pw)
+    svc.get_view_rows("inc-3", ALICE)
+
+    def gone(self, view_id, user):
+        raise NotFound()
+    monkeypatch.setattr(ViewService, "_own_view", gone)
+    _write(store)
+    pw.kick(P)
+    assert pw.wait_idle(P)
+    assert pw.kick(P) is False  # forgotten
+
+
+def test_request_waits_for_a_build_in_flight(monkeypatch):
+    store = _small_store()
+    svc = _svc(store, None)
+    spy = BuildSpy(monkeypatch)
+    spy.gate = threading.Event()
+    out = {}
+    first = threading.Thread(target=lambda: out.setdefault(
+        "a", svc.get_view_rows("inc-3", ALICE)))
+    first.start()
+    assert spy.started.wait(5)
+    second = threading.Thread(target=lambda: out.setdefault(
+        "b", svc.get_view_rows("inc-3", BOB)))
+    second.start()
+    second.join(0.2)
+    assert second.is_alive()  # waiting on the first build, not building its own
+    spy.gate.set()
+    first.join(5)
+    second.join(5)
+    assert len(spy.calls) == 1
+    assert out["a"]["counts"]["items"] == out["b"]["counts"]["items"]
+
+
+def test_waiter_builds_itself_when_the_build_fails(monkeypatch):
+    store = _small_store()
+    svc = _svc(store, None)
+    spy = BuildSpy(monkeypatch)
+    spy.gate = threading.Event()
+    spy.fail = 1  # only the first build fails
+    errors = []
+
+    def failing():
+        try:
+            svc.get_view_rows("inc-3", ALICE)
+        except RuntimeError as e:
+            errors.append(e)
+    first = threading.Thread(target=failing)
+    first.start()
+    assert spy.started.wait(5)
+    out = {}
+    second = threading.Thread(target=lambda: out.setdefault(
+        "b", svc.get_view_rows("inc-3", BOB)))
+    second.start()
+    second.join(0.2)
+    spy.gate.set()
+    first.join(5)
+    second.join(5)
+    assert errors and "b" in out and len(spy.calls) == 2
+
+
+def test_recents_capped_most_recent_kept():
+    store = _small_store()
+    pw = GroupPrewarmer(debounce=0, max_keys=2)
+    svc = _svc(store, pw)
+    for g in ("with_nya", "closed", "all"):
+        svc.get_view_rows("inc-3", ALICE, group=g)
+    assert [k[2] for k in pw._recent] == ["closed", "all"]
+
+
+def test_recents_expire():
+    store = _small_store()
+    t = [0.0]
+    pw = GroupPrewarmer(debounce=0, max_age=60, monotonic=lambda: t[0])
+    svc = _svc(store, pw)
+    svc.get_view_rows("inc-3", ALICE)
+    t[0] = 61
+    pw.kick(P)
+    assert pw.wait_idle(P)
+    assert pw.kick(P) is False
+
+
+def test_coordinator_calls_hook_after_the_sync(clock):
+    env = make(clock)
+    free = []
+
+    def hook():
+        with env.store.try_sync_lock(P) as lock:  # the run's lock is already released
+            free.append(lock is not None)
+    coord = RefreshCoordinator(env.store, env.acc, P, now=clock, platform_id=NO_PICK_CHECK,
+                               on_finished=hook)
+    assert coord.run("incremental") is not None
+    assert free == [True]
+    boom = RefreshCoordinator(env.store, env.acc, P, now=clock, platform_id=NO_PICK_CHECK,
+                              on_finished=lambda: 1 / 0)
+    assert boom.run("incremental") is not None  # a failing hook never breaks the sync
+
+
+@pytest.fixture
+def penv(clock, monkeypatch):
+    monkeypatch.setenv("VIEW_PREWARM", "1")
+    env = conditions(make(clock))
+    pw = env.app.state.registry.prewarm
+    pw.debounce = 0
+    return env, pw
+
+
+def test_app_sync_run_prewarms_requested_groups(penv, monkeypatch):
+    env, pw = penv
+    assert env.http.get(f"{BASE}/views/inc-3/rows", headers=AUTH).status_code == 200
+    spy = BuildSpy(monkeypatch)
+    _write(env.store)
+    env.coord.on_finished()  # as after a sync run that wrote
+    assert pw.wait_idle(P)
+    assert spy.calls == ["with_nya"]
+    assert env.http.get(f"{BASE}/views/inc-3/rows", headers=AUTH).status_code == 200
+    assert spy.calls == ["with_nya"]  # the user's request was a hit
+
+
+def test_app_write_route_kicks_prewarm(penv, monkeypatch):
+    env, pw = penv
+    body = env.http.get(f"{BASE}/views/inc-3/rows", headers=ADMIN_AUTH).json()
+    row = (body["review"] + body["items"])[0]
+    spy = BuildSpy(monkeypatch)
+    r = env.http.post(f"{BASE}/views/inc-3/decisions", headers=ADMIN_AUTH,
+                      json={"rfiId": row["id"], "decision": "rejected",
+                            "expectedVersion": row["decisionVersion"],
+                            "signature": row["signature"]})
+    assert r.status_code == 200, r.text
+    assert pw.wait_idle(P)
+    assert spy.calls == ["with_nya"]
+    got = env.http.get(f"{BASE}/views/inc-3/rows", headers=ADMIN_AUTH).json()
+    assert spy.calls == ["with_nya"]  # hit
+    assert row["id"] in {x["id"] for x in got["rejected"]}
+    # a refused write (4xx) and a read-only POST kick nothing
+    passes = pw.passes
+    r = env.http.post(f"{BASE}/views/inc-3/decisions", headers=ADMIN_AUTH,
+                      json={"rfiId": row["id"], "decision": "bogus"})
+    assert r.status_code >= 400
+    env.http.post(f"{BASE}/views/inc-3/seen", headers=ADMIN_AUTH,
+                  json={"cutoff": "2026-01-01T00:00:00Z"})
+    assert pw.wait_idle(P) and pw.passes == passes
+
+
+def test_prewarm_off_by_env(clock):
+    env = make(clock)  # conftest: VIEW_PREWARM=0
+    assert env.app.state.registry.prewarm is None

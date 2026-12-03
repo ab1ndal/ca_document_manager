@@ -195,6 +195,23 @@ class GroupResultCache:
         self.max_items = max_items
         self._mu = threading.Lock()
         self._items: OrderedDict[tuple, tuple[Any, _GroupResult]] = OrderedDict()
+        self._building: dict[tuple, threading.Event] = {}  # key -> set when its build ends
+
+    def claim(self, key: tuple) -> tuple[threading.Event, bool]:
+        """Single flight: (event, True) = the caller builds `key` and must `release` it;
+        (event, False) = another thread is building it (wait on the event, then `get`)."""
+        with self._mu:
+            ev = self._building.get(key)
+            if ev is not None:
+                return ev, False
+            ev = self._building[key] = threading.Event()
+            return ev, True
+
+    def release(self, key: tuple, ev: threading.Event) -> None:
+        with self._mu:
+            if self._building.get(key) is ev:
+                del self._building[key]
+        ev.set()
 
     def get(self, key: tuple) -> _GroupResult | None:
         with self._mu:
@@ -218,6 +235,154 @@ class GroupResultCache:
 
 GROUP_CACHE_MAX = 12  # a closed group of a big project is a few MB of rows
 GROUP_CACHE = GroupResultCache(GROUP_CACHE_MAX)  # process-wide, shared by every ViewService
+# a request whose group another thread (a pre-warm or another request) is building waits this
+# long for that build instead of building it a second time; then builds it itself
+GROUP_BUILD_WAIT_SECONDS = 15.0
+
+PREWARM_MAX_KEYS = GROUP_CACHE_MAX  # never pre-warms more than the cache holds
+PREWARM_MAX_AGE_SECONDS = 3 * 3600  # only groups someone requested this recently
+PREWARM_DEBOUNCE_SECONDS = 0.5  # a burst of writes -> one pass, after the burst
+
+
+@dataclass
+class _Recent:
+    """A recently requested group: what `ViewService.prewarm_group` needs to rebuild it.
+    `user` is only used as the build uses it (private-view owner, admin-only warnings)."""
+    service: Any  # the ViewService that served it last
+    view_id: str
+    user: Any
+    fields: Any
+    group: str
+    saved_query: bool
+    highlight_shadow: bool
+    at: float
+
+
+class GroupPrewarmer:
+    """Rebuilds, after a write, the cached groups (`GROUP_CACHE`) that were requested recently,
+    so the next request for them is warm. One per app (`ProjectRegistry.prewarm`).
+
+    `note` records a served group (the `max_keys` most recent, process-wide); `kick(pid)`
+    (after a sync run or a write route) starts one daemon thread per project, or marks the
+    running one to start over (a burst of kicks -> one more pass). A pass waits until no kick
+    came for `debounce` seconds, then rebuilds that project's recent groups, most recent
+    first; a kick during a pass restarts it (at the new generation). A group already cached
+    for the current generation costs a few reads; a build filed under an older generation is
+    simply superseded (the cache key holds the generation). Failures are logged, never
+    raised; it holds no lock but the cache's single-flight claim of the group it builds."""
+
+    def __init__(self, *, max_keys: int = PREWARM_MAX_KEYS,
+                 max_age: float = PREWARM_MAX_AGE_SECONDS,
+                 debounce: float = PREWARM_DEBOUNCE_SECONDS,
+                 monotonic: Callable[[], float] = time.monotonic):
+        self.max_keys = max_keys
+        self.max_age = max_age
+        self.debounce = debounce
+        self.monotonic = monotonic
+        self._mu = threading.Lock()
+        self._recent: OrderedDict[tuple, _Recent] = OrderedDict()
+        self._threads: dict[str, threading.Thread] = {}
+        self._kicked: dict[str, float] = {}  # project -> last kick not yet served by a pass
+        self.passes = 0  # passes started (tests / diagnostics)
+        self.threads_started = 0
+
+    def note(self, service, view_id: str, user, fields, group: str, *, saved_query: bool,
+             highlight_shadow: bool) -> None:
+        fkey = tuple(fields) if isinstance(fields, list) else fields
+        key = (service.project_id, view_id, group, fkey,
+               bool(getattr(user, "is_admin", False)), saved_query, highlight_shadow)
+        with self._mu:
+            self._recent[key] = _Recent(service, view_id, user, fields, group, saved_query,
+                                        highlight_shadow, self.monotonic())
+            self._recent.move_to_end(key)
+            while len(self._recent) > self.max_keys:
+                self._recent.popitem(last=False)
+
+    def kick(self, project_id: str) -> bool:
+        """Pre-warm the project's recent groups in the background; False when it has none.
+        Never blocks, never raises."""
+        try:
+            with self._mu:
+                if not any(k[0] == project_id for k in self._recent):
+                    return False
+                self._kicked[project_id] = self.monotonic()
+                if project_id in self._threads:
+                    return True  # the running thread starts (another) pass
+                t = threading.Thread(target=self._run, args=(project_id,), daemon=True,
+                                     name=f"view-prewarm-{project_id}")
+                self._threads[project_id] = t
+                self.threads_started += 1
+            t.start()
+            return True
+        except Exception:  # noqa: BLE001 - a pre-warm never fails the caller
+            log.exception("project %s: view pre-warm not started", project_id)
+            with self._mu:
+                self._threads.pop(project_id, None)
+            return False
+
+    def wait_idle(self, project_id: str, timeout: float = 10.0) -> bool:
+        """Tests / diagnostics: wait for the project's pre-warm thread to end."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._mu:
+                t = self._threads.get(project_id)
+            if t is None:
+                return True
+            t.join(max(0.0, deadline - time.monotonic()))
+        return False
+
+    def _run(self, pid: str) -> None:
+        try:
+            while True:
+                with self._mu:
+                    kicked = self._kicked.get(pid)
+                    if kicked is None:  # served: done (under the lock, so no kick is lost)
+                        del self._threads[pid]
+                        return
+                wait = kicked + self.debounce - self.monotonic()
+                if wait > 0:
+                    time.sleep(wait)
+                    continue
+                with self._mu:
+                    if self._kicked.get(pid) != kicked:
+                        continue  # kicked again while debouncing
+                    del self._kicked[pid]
+                    self.passes += 1
+                self._pass(pid)
+        except BaseException:  # noqa: BLE001 - never kills anything but this thread
+            log.exception("project %s: view pre-warm failed", pid)
+            with self._mu:
+                self._threads.pop(pid, None)
+                self._kicked.pop(pid, None)
+
+    def _pass(self, pid: str) -> None:
+        now = self.monotonic()
+        with self._mu:
+            for k in [k for k, r in self._recent.items()
+                      if k[0] == pid and now - r.at > self.max_age]:
+                del self._recent[k]
+            todo = [(k, r) for k, r in reversed(self._recent.items()) if k[0] == pid]
+        t0 = time.perf_counter()
+        built = 0
+        for k, r in todo:
+            with self._mu:
+                if pid in self._kicked:
+                    log.info("project %s: view pre-warm restarted by a newer write", pid)
+                    return  # the next pass (newer generation) supersedes this one
+            try:
+                built += bool(r.service.prewarm_group(
+                    r.view_id, r.user, r.fields, r.group, saved_query=r.saved_query,
+                    highlight_shadow=r.highlight_shadow))
+            except NotFound:
+                with self._mu:
+                    if self._recent.get(k) is r:
+                        del self._recent[k]  # the view is gone (or no longer theirs)
+            except Exception:  # noqa: BLE001 - one group never stops the others
+                log.exception("project %s: pre-warm of view %s (%s) failed", pid, r.view_id,
+                              r.group)
+        if todo:
+            log.info("project %s: view pre-warm built %d of %d groups in %.0f ms", pid, built,
+                     len(todo), (time.perf_counter() - t0) * 1000.0)
 
 
 @dataclass
@@ -270,8 +435,11 @@ class ViewService:
     def __init__(self, store, project_id: str, now: Callable[[], datetime] | None = None, *,
                  catalog_source: str | None = None, conditions_mode: str | None = None,
                  shadow_sample: Callable[[], bool] | None = None,
-                 highlight_source: str | None = None, highlight_shadow: bool = True):
+                 highlight_source: str | None = None, highlight_shadow: bool = True,
+                 prewarm: GroupPrewarmer | None = None):
         self.store = store
+        # records the groups this service serves and rebuilds them after writes (None: off)
+        self.prewarm = prewarm
         self.project_id = project_id
         self.now = now or getattr(store, "now", None) or (lambda: datetime.now(timezone.utc))
         # None = `FIELD_CATALOG_SOURCE`, read per request (switching needs no rebuild)
@@ -927,6 +1095,64 @@ class ViewService:
         self._ctx_cache[kind] = (key, value)
         return value
 
+    def _group_result(self, view: dict, user, terms: list[str], fields, *, saved_query: bool,
+                      highlight_shadow: bool, project: dict | None, group: str | None,
+                      gen: str | None) -> tuple[_GroupResult, bool]:
+        """The built group (`fields` parsed) and whether it was built here (False: cached).
+        Cached in `GROUP_CACHE` under `gen` for a group without `terms` (pure highlights);
+        one build per key at a time: a request finding the same key being built (by a
+        pre-warm or another request) waits for it up to `GROUP_BUILD_WAIT_SECONDS`."""
+        key = None
+        if gen is not None and group is not None:
+            key = (id(self.store), self.project_id, view["id"], group,
+                   fields if not isinstance(fields, list) else tuple(fields), saved_query,
+                   highlight_shadow, bool(getattr(user, "is_admin", False)),
+                   self._ctx_key(gen, "group"), self.conditions_mode,
+                   self.highlight_source, self.highlight_shadow)
+        built = GROUP_CACHE.get(key) if key is not None else None
+        if built is not None:
+            return built, False
+        ctx, cctx = self._cached_ctx(gen, ("conditions", highlight_shadow), lambda: (
+            self._conditions_ctx(highlight_shadow=highlight_shadow, project=project)))
+        cache = key is not None and not terms and ctx["highlights"].pure
+
+        def build() -> _GroupResult:
+            return self._build_group(view, user, [] if cache else terms, fields, ctx, cctx,
+                                     saved_query=saved_query, project=project, group=group)
+
+        if not cache:
+            return build(), True
+        ev, mine = GROUP_CACHE.claim(key)
+        if not mine:
+            ev.wait(GROUP_BUILD_WAIT_SECONDS)
+            built = GROUP_CACHE.get(key)
+            if built is not None:
+                return built, False
+            built = build()  # that build failed or is slow: never wait twice
+            GROUP_CACHE.put(key, self.store, built)
+            return built, True
+        try:
+            built = build()
+            GROUP_CACHE.put(key, self.store, built)
+            return built, True
+        finally:
+            GROUP_CACHE.release(key, ev)
+
+    def prewarm_group(self, view_id: str, user, fields, group: str, *,
+                      saved_query: bool = True, highlight_shadow: bool = True) -> bool:
+        """Build (and cache) a saved view's group as `get_view_rows` does, without any
+        per-user state, at the current view generation; True if built, False if already
+        cached or the project is not in `conditions` mode. NotFound: the view is gone."""
+        gen = self.store.view_generation(self.project_id)  # first: see get_view_rows
+        project = self.store.get_project(self.project_id) or {}
+        if cproject.effective_mode(project, self.conditions_mode) != "conditions":
+            return False
+        view = self._own_view(view_id, user)
+        _, built = self._group_result(view, user, [], fields, saved_query=saved_query,
+                                      highlight_shadow=highlight_shadow, project=project,
+                                      group=group, gen=gen)
+        return built
+
     def _view_rows(self, view: dict, user, terms: list[str], fields, *,
                    saved_query: bool = True, t0: float | None = None,
                    highlight_shadow: bool = True, project: dict | None = None,
@@ -938,22 +1164,12 @@ class ViewService:
         is unchanged; None = built from the store."""
         t0 = time.perf_counter() if t0 is None else t0
         fields = self._parse_fields(fields)
-        key = None
-        if gen is not None and group is not None:
-            key = (id(self.store), self.project_id, view["id"], group,
-                   fields if not isinstance(fields, list) else tuple(fields), saved_query,
-                   highlight_shadow, bool(getattr(user, "is_admin", False)),
-                   self._ctx_key(gen, "group"), self.conditions_mode,
-                   self.highlight_source, self.highlight_shadow)
-        built = GROUP_CACHE.get(key) if key is not None else None
-        if built is None:
-            ctx, cctx = self._cached_ctx(gen, ("conditions", highlight_shadow), lambda: (
-                self._conditions_ctx(highlight_shadow=highlight_shadow, project=project)))
-            cache = key is not None and not terms and ctx["highlights"].pure
-            built = self._build_group(view, user, [] if cache else terms, fields, ctx, cctx,
-                                      saved_query=saved_query, project=project, group=group)
-            if cache:
-                GROUP_CACHE.put(key, self.store, built)
+        built, _ = self._group_result(view, user, terms, fields, saved_query=saved_query,
+                                      highlight_shadow=highlight_shadow, project=project,
+                                      group=group, gen=gen)
+        if self.prewarm is not None and gen is not None and group is not None and not terms:
+            self.prewarm.note(self, view["id"], user, fields, group, saved_query=saved_query,
+                              highlight_shadow=highlight_shadow)
         ctx = built.ctx
         warnings = list(built.warnings)
         last = self.store.get_last_seen(self.project_id, user.oid, view["id"])
