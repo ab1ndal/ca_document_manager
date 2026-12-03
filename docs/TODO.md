@@ -275,7 +275,7 @@ to the Entra group `CADocManager-Users` (48 people) — all 11 UCSF members are 
       `python -m backend.tokens_cli reseal` after first deploy)
 - [x] v1 and v2 use separate ACC token chains (v2 connected fresh in its setup page)
 - [~] Retire v1: **Render + Vercel suspended by the user 2026-12-02** (reversible; delete after ~2026-12-16 if no complaints); Upstash (v1 Redis: per-user ACC sessions + increment config, already ported) kept 2 weeks then deleted; remove Render callback from the APS app; tell users calog.nyase.com
-- [ ] Tag release `v2.0.0`
+- [x] Tagged release `v2.0.0` = live build `c44692d` (2026-12-02)
 
 ## Goal 2 — Admins set up new projects (only UCSF today; 2nd project coming soon)
 - [x] Create project, connect ACC, pick ACC project, add people
