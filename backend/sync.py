@@ -7,15 +7,16 @@
   detail-fetching candidates that dropped out (404 = deleted). Then fetch details for open
   window rows whose stored detail is missing or older than the search row's `updatedAt`, plus
   open rows still missing a detail. The watermark advances only when the window verified.
-  ACC changes some fields (assignedTo, responses, draftResponses) without moving `updatedAt`,
-  so background incrementals also re-read every open RFI (one search pass, concurrent; skipped
-  when the reconcile search already lists every open RFI) and the details of a rotating slice
-  of `OPEN_DETAIL_SLICE` open RFIs (detail-only fields such as draftResponses). Rows any
-  non-window search finds changed (ids compared order-insensitively, volatile keys ignored)
-  are upserted (in scope / candidate re-evaluated), get a detail call and have their history
-  marked stale in the store (`mark_history_stale`), so the activity and attachment crawls
-  re-read them first and retry until read (at most `OPEN_CHANGED_MAX` per run; counts
-  `open_refreshed` / `open_changed` / `open_details` / `history_stale`).
+  ACC changes some fields (assignedTo, coReviewers, responses, draftResponses) without moving
+  `updatedAt`, so background incrementals also re-read every non-terminal RFI (every known
+  non-terminal status + unknown stored codes; one search pass, concurrent) and the details of a
+  rotating slice of `OPEN_DETAIL_SLICE` open RFIs (detail-only fields such as draftResponses).
+  Non-terminal rows any non-window search finds changed (ids compared order-insensitively,
+  volatile keys ignored) are upserted (in scope / candidate / mark / group re-evaluated), get a
+  detail call and have their history marked stale in the store (`mark_history_stale`), so the
+  activity and attachment crawls re-read them first and retry until read (at most
+  `OPEN_CHANGED_MAX` per run; counts `open_refreshed` / `open_changed` / `open_details` /
+  `history_stale`).
 - **full**: page every RFI (`createdAt ASC`) with count verification, confirm missing ids by
   detail call (404 = deleted; quarantined when too many are missing), fetch details for every
   open row, and set both watermarks.
@@ -27,12 +28,18 @@ The result's `changed` = rows whose stored data changed (search + detail upserts
 Custom fields/options seen (`backend.discovery`) are recorded once at the end of a run (a full
 sync rescans every stored RFI); a failure there is one warning `field list not updated`.
 
-Project scope (`backend.conditions.project`): every upsert materialises `in_scope` with the
-compiled scope (all modes; an unusable scope -> the legacy rule + warning). Only a non-legacy
-`conditions_mode` changes the searches: reconcile uses the scope's `search_hint` against the
-stored in-scope ids, and in-scope rows lead the activity crawl. The crawl stores "received by
-NYA" v2 beside the legacy time; at the end the project is re-scoped when its scope hash changed
-and v2 dates are re-derived (each failure one warning).
+Project scope and NYA involvement (`backend.conditions.project`): every upsert materialises
+`in_scope` with the compiled scope (all modes; an unusable scope -> the legacy rule + warning)
+and the NYA mark / view group with the received rule on current data (`involved=`; an unusable
+rule -> the stores' legacy rule, assigned to the identity user, + warning). ACC searches stay
+narrow whatever the scope (R4): the reconcile is always open + assigned to the identity user.
+Every run also re-reads up to `DETAIL_DUE_MAX` details from the store's queue (`detail_due`:
+status crossed terminal / non-terminal, then NYA-marked closed rows never read; count
+`detail_due`); non-legacy modes also read non-terminal in-scope rows missing a detail. Rows with
+NYA now lead the activity crawl, then in-scope rows (non-legacy modes). The crawl stores
+"received by NYA" v2 beside the legacy time; at the end the rule pipeline runs
+(`cproject.apply_rules`: received re-derivation, NYA marks / groups on a received-rule change,
+re-scope on a scope change; a failure is one warning).
 
 CLI: `python -m backend.sync --project <id> --mode incremental|full [--every SECONDS]`.
 """
@@ -53,7 +60,6 @@ from backend.activity import activity_signature, harvest_people, received_at
 from backend.catalog import load_catalog
 from backend.conditions import history as chistory
 from backend.conditions import project as cproject
-from backend.conditions.engine import search_hint
 from backend.conditions.model import CompileError
 from backend.discovery import ITEM_KIND, Discovery, rescan
 from backend.history import comments_signature, has_no_comments, json_safe, trim_activity
@@ -62,8 +68,9 @@ from backend.attachments import file_entries
 from backend.lookups import (crawl_signature, item_names,
                              location_paths, people_from_items)
 from backend.rfi_columns import extract_columns, parse_ts
-from backend.store import (OPEN_STATUSES, STALE_SIGNATURE, SYNC_KINDS, AccLike, Store, SyncLock, is_candidate,
-                           is_syncable, normalize_platform_project_id)
+from backend.store import (NON_TERMINAL_STATUSES, OPEN_STATUSES, STALE_SIGNATURE, SYNC_KINDS,
+                           AccLike, Store, SyncLock, is_candidate, is_syncable, is_terminal,
+                           normalize_platform_project_id)
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +86,9 @@ OPEN_DETAIL_SLICE = 40
 OPEN_DETAIL_CURSOR = "open_detail_cursor"
 # Open RFIs changed without a new updatedAt that get a detail call + history re-read per run.
 OPEN_CHANGED_MAX = 100
+# Details re-read per run from the store's detail queue (`detail_due`: rows whose status
+# crossed terminal / non-terminal, then NYA-marked closed rows never read in detail).
+DETAIL_DUE_MAX = 60
 # Keys that change without the RFI changing (or differ per user): never a content change.
 VOLATILE_KEYS = frozenset({"permittedActions", "isEditable", "hash", "syncVersion",
                            "bridgeSyncOutdated"})
@@ -163,13 +173,6 @@ def _norm(value):
     return value
 
 
-def _covers_open(flt: dict) -> bool:
-    """A search filter that lists every open RFI (no filter but a status list holding all the
-    open statuses)."""
-    return (set(flt) <= {"status"}
-            and set(flt.get("status") or OPEN_STATUSES) >= set(OPEN_STATUSES))
-
-
 def _ids_text(ids) -> str:
     ids = sorted(ids)
     more = f" (+{len(ids) - MAX_IDS_IN_WARNING} more)" if len(ids) > MAX_IDS_IN_WARNING else ""
@@ -208,7 +211,6 @@ class _Run:
         self._page_mu = threading.Lock()  # one page compared + upserted at a time (page_all)
         # (has_detail, acc_updated_at) per open RFI as stored BEFORE this run upserted it
         self.pre: dict[str, tuple[bool, datetime | None]] = {}
-        self.pre_complete = False  # pre holds every live row (no per-row lookups)
         self.rows_seen: dict[str, dict] = {}  # search rows of this run (lookups step input)
         # open rows whose stored content a non-window search changed (same updatedAt):
         # detail + activity re-read. `_checked`: ids already compared by this run.
@@ -227,7 +229,9 @@ class _Run:
         # the stores' legacy rule. Only `scoped` runs change searches / candidate sets / order.
         self.scope_fn = None
         self.scope_mode = "legacy"
-        self.scope_hint: dict = {}
+        # the received rule on current data ("NYA took part now"), passed to every upsert
+        # (mark + view group); None = the stores' legacy rule (assigned to the identity user)
+        self.involved_fn = None
         self.received = None  # (compiled received definition, its hash) or None
         self.ctx = None  # the run-start condition context (its catalog is reused at the end)
         self.ctx_value_lists = False  # its catalog has the Discipline/Category value lists
@@ -239,12 +243,14 @@ class _Run:
         return self.scope_mode != "legacy" and self.scope_fn is not None
 
     def load_scope(self) -> None:
-        """Compile the project scope (materialised on every upsert, every mode), the reconcile
-        search hint and the received-by definition, from one condition context. A scope that
-        can't be used -> legacy rule + warning; a received definition that can't be used ->
-        no v2 dates from the crawl (the sync-end re-derivation logs it). The value lists
-        (a read of every stored RFI) are built only when the scope or the definition uses
-        Discipline / Category."""
+        """Compile the project scope (materialised on every upsert, every mode), the received
+        rule on current data (`involved_fn`: the NYA mark and view group of every upsert, every
+        mode) and the received-by definition, from one condition context. A scope that can't
+        be used -> legacy rule + warning; a received rule that can't be used -> the stores'
+        legacy involvement (assigned to the identity user) + warning, and no v2 dates from the
+        crawl (the sync-end re-derivation logs it). The value lists (a read of every stored
+        RFI) are built only when the scope or the definition uses Discipline / Category."""
+        ctx = None
         try:
             project = self.store.get_project(self.pid)
             conds = self._conditions(project)
@@ -256,13 +262,22 @@ class _Run:
             if isinstance(got, CompileError):
                 raise ValueError("; ".join(got.messages))
             self.scope_fn = got[0]
-            if self.scope_mode != "legacy":
-                self.scope_hint = search_hint(cproject.scope_condition(project), ctx)
         except Exception as e:  # noqa: BLE001 - never fails the run
             logger.warning("sync %s %s: scope not evaluated: %s", self.pid, self.kind,
                            (str(e) or type(e).__name__)[:200])
             self.scope_fn = None
             self.warn("scope could not be evaluated")
+        try:
+            got = cproject.involvement_predicate(self.store, self.pid, ctx)
+            if isinstance(got, CompileError):
+                raise ValueError("; ".join(got.messages))
+            self.involved_fn = got[0]
+        except Exception as e:  # noqa: BLE001 - never fails the run
+            logger.warning("sync %s %s: received rule not evaluated: %s", self.pid, self.kind,
+                           (str(e) or type(e).__name__)[:200])
+            self.involved_fn = None
+            self.warn("received rule could not be evaluated")
+        if ctx is None:
             return
         try:
             defn = cproject.received_definition(self.store, self.pid)
@@ -292,34 +307,29 @@ class _Run:
         return cproject.context(self.store, self.pid, only_for=conds)
 
     def refresh_scope(self) -> None:
-        """Sync end (lock held): re-scope when the scope hash changed, then re-derive received
-        dates from stored history; one context for both. Fenced first; any other failure is a
-        warning and the run goes on."""
+        """Sync end (lock held): the rule pipeline (`cproject.apply_rules`, R7): received
+        dates re-derived from stored history (every one after a received-rule change, else at
+        most `rederive_limit`), then the NYA marks / view groups on a changed received rule,
+        then re-scope on a changed scope hash; one context. Fenced first; any other failure is
+        one warning and the run goes on (the next sync retries)."""
         self.guard()
         t = time.monotonic()
         try:
             ctx = self.end_context()
-        except Exception:  # noqa: BLE001 - each step below builds its own and warns
+        except Exception:  # noqa: BLE001 - apply_rules builds its own
             logger.exception("sync %s %s: condition context not built", self.pid, self.kind)
             ctx = None
         try:
-            self.counts["rescoped"] = int(cproject.ensure_scope(self.store, self.pid, ctx) or 0)
+            got = cproject.apply_rules(self.store, self.pid, ctx,
+                                       rederive_limit=self.rederive_limit)
+            for key in ("rescoped", "received_rederived", "marked", "regrouped"):
+                self.counts[key] = int(got.get(key) or 0)
         except Fenced:
             raise
         except Exception as e:  # noqa: BLE001 - next sync retries
-            logger.warning("sync %s %s: re-scope failed: %s", self.pid, self.kind,
+            logger.warning("sync %s %s: rules not applied: %s", self.pid, self.kind,
                            (str(e) or type(e).__name__)[:200])
-            self.warn("scope not refreshed")
-        try:
-            self.counts["received_rederived"] = int(
-                cproject.rederive_received(self.store, self.pid, self.rederive_limit,
-                                           ctx=ctx) or 0)
-        except Fenced:
-            raise
-        except Exception as e:  # noqa: BLE001 - next sync retries
-            logger.warning("sync %s %s: received re-derivation failed: %s", self.pid, self.kind,
-                           (str(e) or type(e).__name__)[:200])
-            self.warn("received dates not refreshed")
+            self.warn("scope, NYA marks and received dates not refreshed")
         self.timed("scope", t)
 
     # ------------------------------------------------------------ helpers
@@ -362,9 +372,6 @@ class _Run:
             with self._mu:
                 if rid in self.pre:
                     continue
-                if self.pre_complete:  # not live before this run: nothing stored to keep
-                    self.pre[rid] = (False, None)
-                    continue
             stored = self.store.get_rfi(self.pid, rid)
             state = ((stored.has_detail and stored.deleted_at is None, stored.acc_updated_at)
                      if stored is not None else (False, None))
@@ -379,12 +386,14 @@ class _Run:
 
     def note_changes(self, rows: list[dict]) -> list[dict]:
         """Before a non-window search page is upserted (under the page lock): remember the
-        pre-run detail state of its open rows (as `snapshot_pre`) and which ones differ from
-        what is stored although ACC kept `updatedAt` (assignedTo, responses...). Lists of
-        objects compare by id whatever their order, volatile keys are ignored, and a key the
-        stored row lacks is written but is no change. Returns the rows to upsert: open rows
+        pre-run detail state of its non-terminal rows (as `snapshot_pre`) and which ones
+        differ from what is stored although ACC kept `updatedAt` (assignedTo, coReviewers,
+        responses...; answered / draft / unknown codes too, not only open). Lists of objects
+        compare by id whatever their order, volatile keys are ignored, and a key the stored
+        row lacks is written but is no change. Returns the rows to upsert: non-terminal rows
         equal to what is stored are left alone (no rewrite of a mere re-ordering)."""
-        todo = [r for r in rows if _is_open(r) and r["id"] not in self._checked]
+        todo = [r for r in rows
+                if not is_terminal(r.get("status")) and r["id"] not in self._checked]
         if not todo:
             return rows
         self._checked.update(r["id"] for r in todo)
@@ -441,7 +450,8 @@ class _Run:
                     todo = on_page(results) if on_page is not None else results
                     if todo:
                         self.add("upserted", self.store.upsert_search_rows(
-                            self.pid, [strip_per_user(r) for r in todo], scope=self.scope_fn))
+                            self.pid, [strip_per_user(r) for r in todo], scope=self.scope_fn,
+                            involved=self.involved_fn))
             if upsert:
                 self.discovery.add_all(results)
             for r in results:
@@ -503,7 +513,8 @@ class _Run:
             if good:
                 self.discovery.add_all(good)
                 self.add("detail_changed", self.store.upsert_detail_rows(
-                    self.pid, [strip_per_user(d) for d in good], scope=self.scope_fn))
+                    self.pid, [strip_per_user(d) for d in good], scope=self.scope_fn,
+                    involved=self.involved_fn))
                 self.add("details", len(good))
             if gone:
                 self.add("deleted", self.store.mark_deleted(self.pid, gone))
@@ -540,7 +551,8 @@ class _Run:
                 if rows:
                     self.discovery.add_all(rows)
                     self.add("attributes_changed", self.store.upsert_search_rows(
-                        self.pid, rows, scope=self.scope_fn))
+                        self.pid, rows, scope=self.scope_fn,
+                        involved=self.involved_fn))
                 total = (page.get("pagination") or {}).get("totalResults")
                 offset += len(raw)
                 if not raw or total is None or offset >= int(total):
@@ -582,11 +594,8 @@ class _Run:
         return window, verified
 
     def _reconcile_filter(self, user_id: str | None) -> dict:
-        if self.scoped:
-            # the scope's search hint: a superset of the scope (`{}` = every RFI); the rows
-            # are upserted with the scope, so `in_scope` decides. An empty value list (leaves
-            # that contradict) is no filter for that key: ACC could list nothing for it.
-            return {k: list(v) for k, v in self.scope_hint.items() if v}
+        """Always narrow (R4): open + assigned to the connected ACC user, whatever the view
+        scope (the scope never widens an ACC search)."""
         return {"status": list(OPEN_STATUSES), "assignedTo": [user_id]}
 
     def _reconcile(self, user_id: str | None) -> set[str]:
@@ -594,24 +603,34 @@ class _Run:
         flt = self._reconcile_filter(user_id)
         current, _ = self.page_all(flt, "createdAt", snapshot=True, on_page=self.note_changes)
         self.add("candidates", len(current))
-        if _covers_open(flt):  # this pass listed every open RFI: it is the open refresh too
-            self.note_open(current)
         # stored candidates ACC no longer lists: closed, reassigned or deleted without
         # (or ahead of) an updatedAt the window could see. A detail call decides.
-        stored = (self.store.scope_ids(self.pid) if self.scoped
-                  else self.store.candidate_ids(self.pid, user_id))
+        stored = self.store.candidate_ids(self.pid, user_id)
         reconciled = stored - set(current)
         self.add("candidates_dropped", len(reconciled))
         self.fetch_details(reconciled)
         self.timed("reconcile", t)
         return reconciled
 
+    def refresh_statuses(self) -> list[str]:
+        """The open refresh's status filter: every known non-terminal code plus any other
+        non-terminal code stored for a live row (an unknown ACC code: one warning naming
+        it, refreshed as not closed)."""
+        known = set(NON_TERMINAL_STATUSES)
+        unknown = {s for s in self.store.list_live_statuses(self.pid)
+                   if isinstance(s, str) and s and not is_terminal(s) and s not in known}
+        if unknown:
+            self.warn(f"unknown RFI status code(s) {', '.join(sorted(unknown))}: refreshed as"
+                      " not closed")
+        return sorted(known | unknown)
+
     def _open_refresh(self) -> None:
-        """Re-read every open RFI (search rows): ACC changes some fields without moving
-        `updatedAt`. Changed rows are upserted and noted (`note_changes`)."""
+        """Re-read every non-terminal RFI (search rows; R4): ACC changes some fields
+        (assignedTo, coReviewers, responses) without moving `updatedAt`, on answered / draft
+        rows too. Changed rows are upserted and noted (`note_changes`)."""
         t = time.monotonic()
         try:
-            rows, _ = self.page_all({"status": list(OPEN_STATUSES)}, "createdAt",
+            rows, _ = self.page_all({"status": self.refresh_statuses()}, "createdAt",
                                     on_page=self.note_changes)
         except (Fenced, AccAuthExpired):
             raise
@@ -623,7 +642,7 @@ class _Run:
         self.timed("open_refresh", t)
 
     def note_open(self, rows: dict[str, dict]) -> None:
-        """The open RFIs an open-covering pass listed (the rotating detail slice's ids)."""
+        """The open RFIs the open refresh listed (the rotating detail slice's ids)."""
         ids = {rid for rid, r in rows.items() if _is_open(r)}
         with self._mu:
             self.open_seen |= ids
@@ -643,6 +662,18 @@ class _Run:
         pick = ordered[:OPEN_DETAIL_SLICE]
         self.store.set_config(self.pid, OPEN_DETAIL_CURSOR, pick[-1])
         return set(pick)
+
+    def detail_queue(self, skip: set[str]) -> set[str]:
+        """The store's detail queue (R6, `detail_due`): rows whose status crossed terminal /
+        non-terminal (stale detail) first, then NYA-marked closed rows never read in detail,
+        oldest first, at most `DETAIL_DUE_MAX` per run beside the ids fetched anyway (`skip`).
+        A failed fetch leaves the row queued (the next run retries)."""
+        if DETAIL_DUE_MAX <= 0:
+            return set()
+        due = [rid for rid in self.store.detail_due(self.pid, DETAIL_DUE_MAX + len(skip))
+               if rid not in skip][:DETAIL_DUE_MAX]
+        self.counts["detail_due"] = len(due)
+        return set(due)
 
     def mark_stale(self, ids) -> None:
         """Changed without a new updatedAt: their activity log (e.g. an assignment, "received
@@ -677,22 +708,17 @@ class _Run:
         ident = self.store.get_acc_identity(self.pid) or {}
         user_id = ident.get("user_id")
         reconciled: set[str] = set()
-        if user_id or self.scoped:  # a usable scope reconciles without the identity too
+        if user_id:
             # Pre-run detail state of the stored candidates in one query; the searches then
             # look up (one by one) only open rows outside this set.
-            if self.scoped:
-                # the hint may list far more than the scope (`{}` = every RFI): the stored
-                # state of every live row in one read, so the searches never look one up
-                self.pre.update(self.store.detail_states(self.pid))
-                self.pre_complete = True
-            else:
-                for rfi in self.store.open_candidates(self.pid, user_id):
-                    rid = rfi.data.get("id")
-                    if rid:
-                        self.pre[rid] = (rfi.has_detail, rfi.acc_updated_at)
+            for rfi in self.store.open_candidates(self.pid, user_id):
+                rid = rfi.data.get("id")
+                if rid:
+                    self.pre[rid] = (rfi.has_detail, rfi.acc_updated_at)
             # the window, candidate and open searches run concurrently (guard() before every
-            # page); the open pass is skipped when the reconcile search lists every open RFI
-            open_pass = self.background and not _covers_open(self._reconcile_filter(user_id))
+            # page); the reconcile is narrow (open + assigned), so it never covers the open
+            # refresh (every non-terminal RFI)
+            open_pass = self.background
             with ThreadPoolExecutor(3, thread_name_prefix="acc-search") as pool:
                 win_f = pool.submit(self._window, watermark)
                 rec_f = pool.submit(self._reconcile, user_id)
@@ -728,8 +754,9 @@ class _Run:
         wanted = {rid for rid, row in window.items() if _is_open(row)} - current
         wanted |= set(self.store.open_without_detail(self.pid))
         if self.scoped:
-            wanted |= set(self.store.scope_without_detail(self.pid))
+            wanted |= set(self.store.nonterminal_without_detail(self.pid))
         wanted |= set(changed)  # changed without a new updatedAt: the detail may differ too
+        wanted |= self.detail_queue(wanted | reconciled)
         wanted -= reconciled
         rotating = self._open_detail_slice(wanted | reconciled)
         self.counts["open_details"] = len(rotating)
@@ -765,7 +792,8 @@ class _Run:
         wanted = {rid for rid, row in seen.items() if _is_open(row)}
         wanted |= set(self.store.open_without_detail(self.pid))
         if self.scoped:
-            wanted |= set(self.store.scope_without_detail(self.pid))
+            wanted |= set(self.store.nonterminal_without_detail(self.pid))
+        wanted |= self.detail_queue(wanted | checked)
         self.fetch_details(wanted - checked)
         self.timed("details", t)
         self.rows_seen = seen
@@ -1052,13 +1080,25 @@ class _Run:
         self.history_fields = history_names.merge_latest(self.history_fields, fields)
         self.history_options = history_names.merge_latest(self.history_options, options)
 
+    def _with_nya_now(self, row: dict, user_id: str | None) -> bool:
+        """Group 1 on current data: open and NYA involved now (`involved_fn`, else the legacy
+        rule: assigned to the connected ACC user). A rule that raises counts as not."""
+        if not _is_open(row):
+            return False
+        if self.involved_fn is None:
+            return is_candidate(extract_columns(row), False, user_id)
+        try:
+            return bool(self.involved_fn(row))
+        except Exception:  # noqa: BLE001 - ordering only
+            return False
+
     def crawl_activities(self, rows: list[dict], first=(), *, cap: int | None = None,
                          budget: float | None = None,
                          stop: Callable[[list[str]], bool] | None = None) -> list[str]:
         """Read the activity logs and comments of `rows` whose `updatedAt` (comments: also
         `commentsCount`) changed since the last read, or that were never stored in full (a
-        gradual backfill): NYA candidates first, then newest first, within the per-run cap and
-        time budget. Activity entries and comments are stored per RFI (replaced when re-read);
+        gradual backfill): with NYA now (group 1) first, then in scope, then newest first,
+        within the per-run cap and time budget. Activity entries and comments are stored per RFI (replaced when re-read);
         names (and companies) are merged as source "activity"; the earliest assignment to the
         connected ACC user is stored as the RFI's "received by NYA" time; custom field/option
         names are harvested (`record_history_names`; the stored, trimmed entries keep them too,
@@ -1072,11 +1112,10 @@ class _Run:
         if not due:
             return []
         due.sort(key=lambda j: (str(j[0].get("updatedAt") or ""), j[0]["id"]), reverse=True)
-        if self.scoped:
-            due.sort(key=lambda j: 0 if self.scope_fn(j[0]) else 1)  # in scope first
-        else:
-            due.sort(key=lambda j: 0 if is_candidate(extract_columns(j[0]), False, user_id)
-                     else 1)
+        # with NYA now (group 1: open + the received rule on current data) first, then the
+        # project scope (non-legacy modes), then the rest, newest first within each
+        due.sort(key=lambda j: (0 if self._with_nya_now(j[0], user_id) else 1,
+                                0 if self.scoped and self.scope_fn(j[0]) else 1))
         if first:
             due.sort(key=lambda j: 0 if j[0]["id"] in first else 1)  # stale history first
         full = self.kind == "full"

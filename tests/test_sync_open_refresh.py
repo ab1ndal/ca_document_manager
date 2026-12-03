@@ -5,7 +5,7 @@ from __future__ import annotations
 from backend import sync
 from backend.errors import AccError
 from backend.rfi_columns import parse_ts
-from backend.store import OPEN_STATUSES
+from backend.store import NON_TERMINAL_STATUSES, OPEN_STATUSES
 from tests import fixtures as fx
 from tests.test_activity import assign, entry
 from tests.test_sync import PID, detail_ids, make_env, other, searches, sync_
@@ -15,8 +15,8 @@ OTHER2 = "OTHER-USER-2"
 
 
 def open_searches(acc):
-    return [b for b in searches(acc) if b["filter"] == {"status": OPEN, "includeHidden": True}
-            and "fields" not in b]
+    from tests.test_sync import is_open_refresh
+    return [b for b in searches(acc) if is_open_refresh(b)]
 
 
 def test_open_rfi_silent_change_corrected_by_one_incremental(clock, monkeypatch):
@@ -220,7 +220,8 @@ def test_open_pass_failure_is_a_warning(clock):
 
     class OpenFails(WrappedAcc):
         def search_rfis(self, body):
-            if body.get("filter") == {"status": OPEN, "includeHidden": True}:
+            from tests.test_sync import is_open_refresh
+            if is_open_refresh(body):
                 raise AccError(500, "open search down")
             return self.inner.search_rfis(body)
 
@@ -257,8 +258,8 @@ def test_reconcile_and_open_pass_racing_on_one_row_still_see_the_change(clock):
         ("rfi_activities", theirs["id"]) in acc.calls
 
 
-def test_scope_hint_covering_open_rows_is_not_searched_twice(clock):
-    from tests.test_sync import set_scope, status_in
+def test_conditions_mode_open_refresh_runs_beside_narrow_reconcile(clock):
+    from tests.test_sync import reconcile_searches, set_scope, status_in
     theirs = other()
     store, acc = make_env(clock, [theirs])
     set_scope(store, {"all": [status_in(*OPEN)]}, mode="conditions")
@@ -268,7 +269,7 @@ def test_scope_hint_covering_open_rows_is_not_searched_twice(clock):
     acc.calls.clear()
     res = sync_(acc, store, "incremental", clock)
     assert res["status"] == "ok", res
-    assert len(open_searches(acc)) == 1  # the reconcile pass is the open pass
+    assert len(open_searches(acc)) == 1 and len(reconcile_searches(acc)) == 1
     assert res["counts"]["open_refreshed"] == 1 and res["counts"]["open_changed"] == 1
     assert store.get_rfi(PID, theirs["id"]).data["assignedTo"][0]["id"] == OTHER2
 
@@ -287,3 +288,59 @@ def test_silent_response_change_rereads_attachment_folder(clock):
     res = sync_(acc, store, "incremental", clock)
     assert res["status"] in ("ok", "warning"), res
     assert ("rfi_attachments", rfi["id"]) in acc.calls
+
+
+# ---------------------------------------------------------------- closed RFIs in the views (Task 7)
+
+def refresh_filters(acc):
+    """Filters of the open-refresh passes (status lists covering every non-terminal code)."""
+    return [b["filter"] for b in searches(acc)
+            if set(b["filter"]) == {"status", "includeHidden"} and "fields" not in b
+            and set(b["filter"]["status"]) >= set(NON_TERMINAL_STATUSES)]
+
+
+def test_open_refresh_covers_non_terminal_statuses(clock, monkeypatch):
+    monkeypatch.setattr(sync, "OPEN_DETAIL_SLICE", 0)
+    answered = fx.make_rfi(status="answered")  # NYA left as assignee: group 2
+    draft = other(status="draft", coReviewers=[])  # ACC lists the key, empty
+    store, acc = make_env(clock, [answered, draft, fx.make_rfi(status="closed")])
+    sync_(acc, store, "full", clock)
+    assert store.get_rfi_derived(PID, [answered["id"]])[answered["id"]]["viewGroup"] == 2
+    assert store.get_rfi_derived(PID, [draft["id"]])[draft["id"]]["nyaFirstSeenAt"] is None
+
+    acc.edit(answered["id"], bump=False, assignedTo=[{"id": OTHER2, "type": "user"}])
+    acc.edit(draft["id"], bump=False, coReviewers=[{"id": fx.NYA_USER_ID, "type": "user"}])
+    clock.advance(hours=2)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    assert res["status"] == "ok", res
+    assert refresh_filters(acc) == [{"status": sorted(NON_TERMINAL_STATUSES),
+                                     "includeHidden": True}]
+    assert res["counts"]["open_changed"] == 2
+    assert store.get_rfi(PID, answered["id"]).data["assignedTo"][0]["id"] == OTHER2
+    got = store.get_rfi_derived(PID, [draft["id"]])[draft["id"]]
+    assert got["nyaFirstSeenAt"] is not None and got["viewGroup"] == 2
+    for rid in (answered["id"], draft["id"]):
+        assert rid in detail_ids(acc)  # silent change: detail re-read
+        assert ("rfi_activities", rid) in acc.calls  # history marked stale, re-read
+
+
+def test_unknown_status_silent_reassign_refreshed(clock, monkeypatch):
+    monkeypatch.setattr(sync, "OPEN_DETAIL_SLICE", 0)
+    odd = fx.make_rfi(status="weirdNew")
+    store, acc = make_env(clock, [odd])
+    sync_(acc, store, "full", clock)
+    assert store.get_rfi_derived(PID, [odd["id"]])[odd["id"]]["viewGroup"] == 2
+
+    acc.edit(odd["id"], bump=False, assignedTo=[{"id": OTHER2, "type": "user"}])
+    clock.advance(hours=2)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock, lookups=True)
+    flts = refresh_filters(acc)
+    assert len(flts) == 1 and "weirdNew" in flts[0]["status"]
+    assert any("weirdNew" in w for w in res["warnings"])
+    assert store.get_rfi(PID, odd["id"]).data["assignedTo"][0]["id"] == OTHER2
+    assert store.get_rfi_derived(PID, [odd["id"]])[odd["id"]]["viewGroup"] == 2
+    assert res["counts"]["open_changed"] == 1
+    assert odd["id"] in detail_ids(acc)
+    assert ("rfi_activities", odd["id"]) in acc.calls

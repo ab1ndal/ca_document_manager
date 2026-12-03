@@ -209,7 +209,7 @@ def test_reconcile_picks_up_assignment_without_updatedAt_change(clock):
 
 def test_details_only_for_open_and_retried_from_open_without_detail(clock):
     open1, open2 = fx.make_rfi(), fx.make_rfi()
-    closed1 = fx.make_rfi(status="closed")
+    closed1 = other(status="closed")  # never with NYA: not in the closed-detail queue
     store, acc = make_env(clock, [open1, open2, closed1])
 
     flaky = FailingDetails(acc, {open2["id"]})
@@ -927,8 +927,14 @@ def reconcile_searches(acc):
     """Incremental searches that are neither the window, the attributes pass nor the open
     refresh (every open RFI)."""
     return [b for b in searches(acc) if "updatedAt" not in (b.get("filter") or {})
-            and "fields" not in b
-            and b.get("filter") != {"status": OPEN, "includeHidden": True}]
+            and "fields" not in b and not is_open_refresh(b)]
+
+
+def is_open_refresh(body):
+    """The background open refresh: every non-terminal status, nothing else."""
+    flt = body.get("filter") or {}
+    return (set(flt) == {"status", "includeHidden"} and "fields" not in body
+            and set(flt["status"]) >= set(sync.NON_TERMINAL_STATUSES))
 
 
 def test_legacy_mode_search_bodies_unchanged(clock):
@@ -950,45 +956,23 @@ def test_legacy_mode_search_bodies_unchanged(clock):
         "filter": {"status": OPEN, "assignedTo": [fx.NYA_USER_ID], "includeHidden": True}}]
 
 
-def test_conditions_mode_reconcile_uses_hint(clock):
-    mine = other()  # open, not assigned to NYA: in this scope
-    goes = other()
-    store, acc = make_env(clock, [mine, goes, fx.make_rfi(status="closed")])
+def test_conditions_mode_reconcile_stays_narrow(clock):
+    mine = fx.make_rfi()
+    goes = fx.make_rfi()
+    store, acc = make_env(clock, [mine, goes, other(), fx.make_rfi(status="closed")])
     set_scope(store, {"all": [status_in("open")]}, mode="conditions")
     sync_(acc, store, "full", clock)
-    assert store.scope_ids(PID) == {mine["id"], goes["id"]}
+    assert len(store.scope_ids(PID)) == 3
 
     acc.edit(goes["id"], bump=False, status="closed")  # no updatedAt: only reconcile sees it
     clock.advance(hours=1)
     acc.calls.clear()
     res = sync_(acc, store, "incremental", clock)
     assert res["mode"] == "incremental" and res["status"] == "ok", res
-    recon = reconcile_searches(acc)
-    assert recon and all(b["filter"] == {"status": ["open"], "includeHidden": True}
-                         for b in recon)
+    assert [b["filter"] for b in reconcile_searches(acc)] == [
+        {"status": OPEN, "assignedTo": [fx.NYA_USER_ID], "includeHidden": True}]
     assert goes["id"] in detail_ids(acc)
-    assert store.scope_ids(PID) == {mine["id"]}
-
-
-def test_hint_empty_lists_all(clock):
-    closed = fx.make_rfi(status="closed")
-    store, acc = make_env(clock, [closed, other()])
-    set_scope(store, {"any": [status_in("closed"),
-                              {"field": "assignedTo", "op": "in",
-                               "values": [{"ref": "connection"}]}]}, mode="conditions")
-    sync_(acc, store, "full", clock)
-    assert store.scope_ids(PID) == {closed["id"]}
-
-    acc.delete(closed["id"])
-    clock.advance(hours=1)
-    acc.calls.clear()
-    res = sync_(acc, store, "incremental", clock)
-    assert res["status"] == "ok", res
-    recon = reconcile_searches(acc)
-    assert recon and all(b["filter"] == {"includeHidden": True} for b in recon)
-    assert closed["id"] in detail_ids(acc)
-    assert store.get_rfi(PID, closed["id"]).deleted_at is not None
-    assert store.scope_ids(PID) == set()
+    assert goes["id"] not in store.scope_ids(PID) and mine["id"] in store.scope_ids(PID)
 
 
 def test_in_scope_written_on_upsert(clock, monkeypatch):
@@ -1105,8 +1089,7 @@ def test_rescope_failure_is_warning(clock, monkeypatch):
     t0 = clock()
     res = sync_(acc, store, "full", clock)
     assert res["status"] == "warning" and res["error"] is None
-    assert "scope not refreshed" in res["warnings"]
-    assert "received dates not refreshed" in res["warnings"]
+    assert res["warnings"] == ["scope, NYA marks and received dates not refreshed"]
     assert store.get_sync_state(PID, "full")["watermark"] == t0
     assert store.get_sync_state(PID, "incremental")["watermark"] == t0
 
@@ -1210,41 +1193,6 @@ def test_sync_reads_every_stored_rfi_once(clock, monkeypatch):
     assert len(calls) == 0  # default scope / received: no value lists, no full read
 
 
-def test_scoped_pre_state_is_one_bulk_read(clock, monkeypatch):
-    monkeypatch.setattr(sync, "OPEN_DETAIL_SLICE", 0)  # no rotating open-detail re-reads
-    rows = [other() for _ in range(5)] + [fx.make_rfi(status="closed")]
-    store, acc = make_env(clock, rows)
-    set_scope(store, {"any": [status_in("closed")]}, mode="conditions")  # hint {}: lists all
-    sync_(acc, store, "full", clock)
-    clock.advance(minutes=10)
-    acc.add(other())  # new in ACC: never stored
-    get_rfi = count_calls(monkeypatch, store, "get_rfi")
-    bulk = count_calls(monkeypatch, store, "detail_states")
-    acc.calls.clear()
-    res = sync_(acc, store, "incremental", clock)
-    assert res["mode"] == "incremental" and res["status"] == "ok", res
-    assert [b["filter"] for b in reconcile_searches(acc)] == [{"includeHidden": True}]
-    assert len(bulk) == 1 and get_rfi == []
-    # unchanged open rows keep their current stored detail; the new one is read
-    assert set(detail_ids(acc)) == {r["id"] for r in acc.rfis.values()} - \
-        {r["id"] for r in rows}
-
-
-def test_empty_hint_value_lists_everything(clock):
-    store, acc = make_env(clock, [fx.make_rfi(), fx.make_rfi(status="closed")])
-    scope = {"all": [status_in("open"), status_in("closed")]}  # contradictory: hint status []
-    ctx = cp.context(store, PID)
-    assert sync.search_hint({"v": CONDITION_VERSION, "kind": "rfi", "root": scope},
-                            ctx) == {"status": []}
-    set_scope(store, scope, mode="conditions")
-    sync_(acc, store, "full", clock)
-    clock.advance(minutes=10)
-    acc.calls.clear()
-    res = sync_(acc, store, "incremental", clock)
-    assert res["status"] == "ok", res
-    assert [b["filter"] for b in reconcile_searches(acc)] == [{"includeHidden": True}]
-
-
 # ---------------------------------------------------------------- final review: latency
 
 def test_legacy_default_sync_reads_no_stored_rfis(clock, monkeypatch):
@@ -1298,7 +1246,8 @@ def test_received_rederive_limit_on_open_vs_background(clock, monkeypatch):
     assert res["status"] == "ok", res
     clock.advance(minutes=10)
     assert sync_(acc, store, "incremental", clock)["status"] == "ok"
-    assert limits == [sync.REDERIVE_LIMIT, sync.ON_OPEN_REDERIVE_LIMIT, sync.REDERIVE_LIMIT]
+    # the first sync sets the involvement hash: every received date re-derived (None)
+    assert limits == [None, sync.ON_OPEN_REDERIVE_LIMIT, sync.REDERIVE_LIMIT]
     assert sync.ON_OPEN_REDERIVE_LIMIT == 200 and sync.REDERIVE_LIMIT == 2000
 
 
@@ -1344,3 +1293,141 @@ def test_crawl_history_names_failure_is_warning(clock, monkeypatch):
     assert res["status"] == "warning" and res["error"] is None
     assert "field names from activity history not updated" in res["warnings"]
     assert catalog_keys(store)[NEW_ATTR]["name_sync"] is None
+
+
+# ---------------------------------------------------------------- closed RFIs in the views (Task 7)
+
+def nya_co(**kw):
+    """Open, assigned to someone else, NYA co-reviewer."""
+    return other(coReviewers=[{"id": fx.NYA_USER_ID, "type": "user"}], **kw)
+
+
+def derived(store, rid):
+    return store.get_rfi_derived(PID, [rid])[rid]
+
+
+def test_upserts_pass_involved_coreviewer_marks(clock, monkeypatch):
+    co, mine, theirs = nya_co(), fx.make_rfi(), other()
+    store, acc = make_env(clock, [co, mine, theirs])
+    seen = []
+    for name in ("upsert_search_rows", "upsert_detail_rows"):
+        real = getattr(store, name)
+        monkeypatch.setattr(store, name, lambda *a, _real=real, **kw:
+                            seen.append(kw.get("involved")) or _real(*a, **kw))
+    res = sync_(acc, store, "full", clock)
+    assert res["status"] == "ok", res
+    assert seen and all(fn is not None for fn in seen)
+    got = derived(store, co["id"])
+    assert got["nyaFirstSeenAt"] is not None and got["nyaSeenSource"] == "current"
+    assert got["viewGroup"] == 1
+    assert derived(store, mine["id"])["viewGroup"] == 1
+    assert derived(store, theirs["id"])["nyaFirstSeenAt"] is None
+    assert derived(store, theirs["id"])["viewGroup"] == 2
+
+
+def test_unusable_received_rule_falls_back_to_assignee(clock, monkeypatch):
+    monkeypatch.setattr(cp, "involvement_predicate",
+                        lambda *a, **kw: CompileError(("bad rule",)))
+    co, mine = nya_co(), fx.make_rfi()
+    store, acc = make_env(clock, [co, mine])
+    res = sync_(acc, store, "full", clock)
+    assert res["status"] == "warning" and res["error"] is None, res
+    assert "received rule could not be evaluated" in res["warnings"]
+    assert derived(store, mine["id"])["viewGroup"] == 1  # legacy: assigned to identity user
+    assert derived(store, mine["id"])["nyaFirstSeenAt"] is not None
+    assert derived(store, co["id"])["viewGroup"] == 2
+    assert derived(store, co["id"])["nyaFirstSeenAt"] is None
+
+
+def test_reconcile_search_stays_open_and_assigned_with_wide_scope(clock):
+    closed = fx.make_rfi(status="closed")
+    store, acc = make_env(clock, [fx.make_rfi(), other(), closed])
+    set_scope(store, {"all": []}, mode="conditions")  # every RFI: the hint would list all
+    assert sync_(acc, store, "full", clock)["status"] == "ok"
+    acc.delete(closed["id"])  # a closed row: the narrow reconcile never lists it
+    clock.advance(hours=1)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    assert res["mode"] == "incremental" and res["status"] == "ok", res
+    assert [b["filter"] for b in reconcile_searches(acc)] == [
+        {"status": OPEN, "assignedTo": [fx.NYA_USER_ID], "includeHidden": True}]
+    assert closed["id"] not in detail_ids(acc)
+
+
+def test_reopened_row_detail_refetched_and_retried(clock, monkeypatch):
+    monkeypatch.setattr(sync, "OPEN_DETAIL_SLICE", 0)
+    rfi = fx.make_rfi(status="closed")
+    store, acc = make_env(clock, [rfi])
+    assert sync_(acc, store, "full", clock)["status"] == "ok"
+    assert store.get_rfi(PID, rfi["id"]).has_detail  # marked group 3: detail queue
+    assert derived(store, rfi["id"])["viewGroup"] == 3
+
+    clock.advance(hours=1)
+    acc.edit(rfi["id"], status="open")
+    acc.calls.clear()
+    res = sync_(FailingDetails(acc, [rfi["id"]]), store, "incremental", clock)
+    assert rfi["id"] in detail_ids(acc) and res["counts"]["detail_failed"] == 1
+    got = derived(store, rfi["id"])
+    assert got["viewGroup"] == 1 and got["detailStale"] is True
+
+    clock.advance(hours=1)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    assert res["status"] == "ok", res
+    assert rfi["id"] in detail_ids(acc)
+    assert derived(store, rfi["id"])["detailStale"] is False
+
+
+def test_closed_rows_not_detail_fetched_beyond_cap(clock, monkeypatch):
+    monkeypatch.setattr(sync, "FULL_ACTIVITY_MAX_RFIS", 0)
+    monkeypatch.setattr(sync, "INCREMENTAL_ACTIVITY_MAX_RFIS", 0)
+    closed = [fx.make_rfi(status="closed") for _ in range(130)]
+    store, acc = make_env(clock, closed)
+    res = sync_(acc, store, "full", clock)
+    assert res["status"] == "ok", res
+    assert len(detail_ids(acc)) == sync.DETAIL_DUE_MAX == 60
+    assert res["counts"]["detail_due"] == 60
+    clock.advance(minutes=10)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    assert len(detail_ids(acc)) == 60 and res["counts"]["detail_due"] == 60
+    clock.advance(minutes=10)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    assert len(detail_ids(acc)) == 10
+    assert all(store.get_rfi(PID, r["id"]).has_detail for r in closed)
+
+
+def test_sync_end_applies_rule_change_in_order(clock, monkeypatch):
+    from backend.conditions.history import LEGACY_RECEIVED
+    co = nya_co()
+    store, acc = make_env(clock, [co, fx.make_rfi()])
+    assert sync_(acc, store, "full", clock)["status"] == "ok"
+    assert derived(store, co["id"])["viewGroup"] == 1
+
+    order = []
+    for name in ("rederive_received", "ensure_involvement", "ensure_scope"):
+        real = getattr(cp, name)
+        monkeypatch.setattr(cp, name, lambda *a, _n=name, _real=real, **kw:
+                            order.append((_n, kw.get("limit", "-"))) or _real(*a, **kw))
+    version = store.get_settings_doc(PID, "received:rfi")["version"]
+    store.put_settings_doc(PID, "received:rfi", LEGACY_RECEIVED, version, BY)
+    clock.advance(minutes=10)
+    res = sync_(acc, store, "incremental", clock)
+    assert res["status"] == "ok", res
+    assert order == [("rederive_received", None), ("ensure_involvement", "-"),
+                     ("ensure_scope", "-")]
+    assert res["counts"]["regrouped"] == 1 and res["counts"]["marked"] == 0
+    assert {"rescoped", "received_rederived"} <= set(res["counts"])
+    got = derived(store, co["id"])
+    assert got["viewGroup"] == 2 and got["nyaFirstSeenAt"] is not None  # mark is sticky
+
+
+def test_crawl_reads_group_1_rows_first(clock, monkeypatch):
+    monkeypatch.setattr(sync, "FULL_ACTIVITY_MAX_RFIS", 1)
+    co = nya_co()  # older, not a legacy candidate, but group 1 (co-reviewer)
+    newer = other()
+    store, acc = make_env(clock, [co, newer])
+    assert sync_(acc, store, "full", clock)["status"] == "ok"
+    reads = [arg for name, arg in acc.calls if name == "rfi_activities"]
+    assert reads == [co["id"]]
