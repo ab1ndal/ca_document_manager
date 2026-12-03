@@ -547,15 +547,28 @@ def test_inc_rule_refuses_a_hand_edited_view(cli, capsys):
     assert {v["id"]: v["version"] for v in cli.list_all_views(PID, "rfi")} == versions
 
 
-def test_inc_rule_stale_view_exit_1(store, monkeypatch):
+def test_inc_rule_view_edited_after_preflight_writes_nothing(store, monkeypatch):
+    """INC 2 hand-edited between the check and the write: no view is migrated (all or
+    nothing), so a rerun sees the same state and refuses the customised view."""
     ucsf_like(store)
-    from backend.errors import StaleView
+    real = store.update_views
 
-    def stale(*a, **kw):
-        raise StaleView({})
-    monkeypatch.setattr(store, "update_view", stale)
-    code, out = conditions_cli.inc_rule(store, PID, confirm=True)
-    assert code == 1 and out["error"] == "view_changed"
+    def edit_inc2_first(pid, updates, by):
+        view = store.get_view_def(PID, "inc-2")
+        edited = L.legacy_base_filter_v1(2)
+        edited["review"] = None
+        store.update_view(PID, "inc-2", {"base_filter": edited}, view["version"], "someone")
+        return real(pid, updates, by)
+    monkeypatch.setattr(store, "update_views", edit_inc2_first)
+    n_audit = len(store.list_audit(PID, limit=10_000))
+    code, out = conditions_cli.inc_rule(store, PID, confirm=True, by="op@nyase.com")
+    assert code == 1 and out["error"] == "view_changed" and out["changed"] is False
+    assert "INC 2" in out["note"]
+    for n in (1, 3, 4, 5, 6):
+        assert store.get_view_def(PID, f"inc-{n}")["base_filter"] == L.legacy_base_filter_v1(n)
+    assert not any(a["by"] == "op@nyase.com" for a in store.list_audit(PID, limit=10_000))
+    assert len(store.list_audit(PID, limit=10_000)) == n_audit + 1  # only the hand edit
+    assert not any(v.get("updated") for v in out["views"].values())
 
 
 def test_inc_rule_without_views(store):

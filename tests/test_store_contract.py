@@ -3090,6 +3090,54 @@ def test_views_crud_versions_and_409(store, clock):
     assert store.project_row_counts(VP)["views"] == 1
 
 
+def test_update_views_all_or_nothing(store, clock):
+    from backend.errors import StaleView
+
+    _vproject(store)
+    for n in (1, 2, 3):
+        store.create_view(VP, "rfi", _shared(f"INC {n}", id=f"inc-{n}", base_filter=BASE),
+                          "pm@nyase.com")
+    store.update_view(VP, "inc-2", {"query": "hand edit"}, 1, "pm@nyase.com")  # now v2
+    snap = {v["id"]: v for v in store.list_all_views(VP, "rfi")}
+    n_audit = len(store.list_audit(VP, limit=10_000))
+    new_base = {**BASE, "review": FLT}
+    plan = [(f"inc-{n}", {"base_filter": new_base}, 1) for n in (1, 2, 3)]
+
+    def unchanged():
+        assert {v["id"]: v for v in store.list_all_views(VP, "rfi")} == snap
+        assert len(store.list_audit(VP, limit=10_000)) == n_audit
+
+    with pytest.raises(StaleView) as e:  # inc-2 moved on: inc-1 is not written either
+        store.update_views(VP, plan, "op@nyase.com")
+    assert e.value.view == snap["inc-2"]
+    unchanged()
+    with pytest.raises(KeyError):
+        store.update_views(VP, [plan[0], ("nope", {"name": "X"}, 1)], "op@nyase.com")
+    unchanged()
+    with pytest.raises(ValueError):  # a bad change in the last update
+        store.update_views(VP, [plan[0], ("inc-3", {"position": 9}, 1)], "op@nyase.com")
+    unchanged()
+    with pytest.raises(ValueError):  # the same view twice
+        store.update_views(VP, [plan[0], plan[0]], "op@nyase.com")
+    unchanged()
+
+    clock.advance(minutes=1)
+    plan[1] = ("inc-2", {"base_filter": new_base}, 2)
+    rows = store.update_views(VP, plan, "op@nyase.com")
+    assert [(r["id"], r["version"], r["base_filter"], r["updated_by"], r["updated_at"])
+            for r in rows] == [("inc-1", 2, new_base, "op@nyase.com", clock()),
+                               ("inc-2", 3, new_base, "op@nyase.com", clock()),
+                               ("inc-3", 2, new_base, "op@nyase.com", clock())]
+    for r in rows:
+        assert store.get_view_def(VP, r["id"]) == r
+    audit = store.list_audit(VP, limit=10_000)
+    new = audit[:len(audit) - n_audit]
+    assert [(a["action"], a["by"], a["detail"]["id"]) for a in new] == [
+        ("view_updated", "op@nyase.com", "inc-3"), ("view_updated", "op@nyase.com", "inc-2"),
+        ("view_updated", "op@nyase.com", "inc-1")]
+    assert store.update_views(VP, [], "op@nyase.com") == []
+
+
 def test_view_names_unique_folded_shared_and_per_owner(store):
     from backend.errors import DuplicateName
 

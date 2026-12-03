@@ -1362,6 +1362,14 @@ class Store(Protocol):
         shared before or after."""
         ...
 
+    def update_views(self, project_id: str, updates: list[tuple[str, dict, int]],
+                     by: str) -> list[dict]:
+        """`update_view` for each `(view_id, changes, expected_version)` in ONE transaction,
+        all or nothing: any unknown view (KeyError), stale version (StaleView(current)), bad
+        change or repeated id (ValueError) -> nothing written, no audit. Returns the new rows
+        in `updates` order; audits as `update_view`, one row per view, in that order."""
+        ...
+
     def delete_view(self, project_id: str, view_id: str, expected_version: int,
                     by: str) -> None:
         """Unknown view -> KeyError; stale -> StaleView. Its decisions are kept. Audit

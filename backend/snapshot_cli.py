@@ -10,7 +10,8 @@ CLI:
                                       (exit 0 identical, 1 different, 2 unknown axis/project)
   python -m backend.snapshot_cli gate <before.json> <after.json>   (exit 0 passed, 1 failed)
   python -m backend.snapshot_cli moves <before.json> <after.json> [--allow FROM->TO ...]
-                                      (exit 0 only allowed moves, 1 other moves, 2 bad --allow)
+                                      (exit 0 only allowed moves, 1 other moves, 2 bad --allow
+                                       or a snapshot without per-group buckets)
 
 Format 2 (`{"format": 2, <section>: ...}`) holds one entry per section:
 - `views`: per view, the sorted RFI ids in each bucket, each row's flag keys and the stable
@@ -83,10 +84,14 @@ unexpected default-group addition after the before snapshot (a note). A key on o
 older snapshot, or the legacy side) is a `note:` (`one_sided_notes`), never a difference;
 `groupIds`, `involvement` and `coverage` are compared when both sides have them;
 `expectedCoreviewer`, `readsReceived` and `numbers` never (expectations, not results).
-`moves` (`moves()`) lists per view the RFIs whose bucket differs between two snapshots, by
-number (`INC 4: review -> items (2): RFI 05221, RFI 05461`): the before/after check of an
-increment rule change (`conditions_cli inc-rule`); a move other than the allowed ones (default
-`review->items`) fails.
+A conditions snapshot view also records `groupBuckets` (`{group: {"review": [ids], "rejected":
+[ids]}}` for each other group; items = its `groupIds` minus these; never compared by `compare`).
+`moves` (`moves()`) lists per view the RFIs whose bucket differs between two snapshots over
+every group, by number (`INC 4, Closed: review -> items (2): RFI 05221, RFI 05461`; a group
+change in the same bucket is no move): the before/after check of an increment rule change
+(`conditions_cli inc-rule`); a move other than the allowed ones (default `review->items`; an
+included RFI to review / rejected / not listed) fails; a snapshot without `groupBuckets`
+(older, or legacy mode) is not comparable (NotComparable, exit 2).
 `prove --axis conditions` explains the rule switch's intended differences as `note:` lines
 (`_explain_conditions`): conditions-only default-group ids the view expects as co-reviewers,
 the extra scope ids when the scope has no extra condition, and "Received by NYA" moves equal to
@@ -125,9 +130,10 @@ SNAPSHOT_USER = User("snapshot", "snapshot@localhost", "Snapshot", True)
 # the groups a conditions snapshot records besides the default one (the bucket keys)
 OTHER_GROUPS = ("open_other", "closed")
 GROUP_WORDS = {"open_other": "Open, with others", "closed": "Closed"}
+DEFAULT_GROUP_WORDS = "With NYA now"
 # per-view keys only a conditions snapshot carries: `groupIds` compared when both sides have
-# it, the expectations never; one side only -> a note
-_GROUP_VIEW_KEYS = ("groupIds", "expectedCoreviewer", "readsReceived")
+# it; `groupBuckets` (read by `moves`) and the expectations never; one side only -> a note
+_GROUP_VIEW_KEYS = ("groupIds", "groupBuckets", "expectedCoreviewer", "readsReceived")
 
 
 def _custom_attr_ids(data: dict | None) -> list[str]:
@@ -357,9 +363,13 @@ def snapshot(views_service, user, project_id: str | None = None) -> dict:
             if degraded:
                 entry["degraded"] = degraded
         if groups is not None:
-            entry["groupIds"] = {
-                g: _row_ids(views_service.get_view(view, user, q=q, group=g))
-                for g in OTHER_GROUPS}
+            entry["groupIds"], entry["groupBuckets"] = {}, {}
+            for g in OTHER_GROUPS:
+                gres = views_service.get_view(view, user, q=q, group=g)
+                entry["groupIds"][g] = _row_ids(gres)
+                # ids only; items = groupIds minus these (keeps the file small)
+                entry["groupBuckets"][g] = {b: sorted(r["id"] for r in gres[b])
+                                            for b in ("review", "rejected")}
             saved_view = views_service._alias(view)
             entry["expectedCoreviewer"] = groups.expected_coreviewers(saved_view)
             entry["readsReceived"] = (_reads_received(saved_view.get("filter"))
@@ -1133,30 +1143,62 @@ def parse_move(text: str) -> tuple[str, str]:
     return move
 
 
+class NotComparable(ValueError):
+    """A snapshot without per-group buckets (taken before they were recorded, or in legacy
+    mode): `moves` can't see moves outside the default group (exit 2), never a silent pass."""
+
+
+def _placements(entry: dict) -> dict[str, tuple[str, str]]:
+    """{rfi id: (group words, bucket)} over every group of a conditions snapshot view entry;
+    NotComparable without `groupIds` + `groupBuckets` for every other group."""
+    gids, gbuckets = entry.get("groupIds"), entry.get("groupBuckets")
+    if not isinstance(gids, dict) or not isinstance(gbuckets, dict) or any(
+            g not in gids or not isinstance(gbuckets.get(g), dict) for g in OTHER_GROUPS):
+        raise NotComparable("no per-group buckets")
+    out = {rid: (DEFAULT_GROUP_WORDS, b) for b in BUCKETS for rid in entry.get(b) or []}
+    for g in OTHER_GROUPS:
+        marked = {rid: b for b in ("review", "rejected") for rid in gbuckets[g].get(b) or []}
+        for rid in gids[g] or []:
+            out.setdefault(rid, (GROUP_WORDS[g], marked.get(rid, "items")))
+    return out
+
+
 def moves(before: dict, after: dict, labels: Labels | None = None,
           allowed: tuple[tuple[str, str], ...] = RULE_MOVES) -> tuple[list[str], list[str]]:
-    """(failures, lines) of the RFIs whose bucket differs between two snapshots, per view and
-    move (`INC 4: review -> items (2): RFI 05221, RFI 05461`), named by number. A move in
-    `allowed` is a line; any other move (or a view on one side only) is a failure."""
+    """(failures, lines) of the RFIs whose bucket differs between two snapshots, over every
+    group of each view (`INC 4, Closed: review -> items (2): RFI 05221, RFI 05461`; the group
+    is the after one, else the before one), named by number. A move between groups in the same
+    bucket is no move. A move in `allowed` is a line; any other move (an included RFI to
+    review / rejected / not listed, or a view on one side only) is a failure. A snapshot
+    without per-group buckets (older, or legacy mode) -> NotComparable."""
     a, b = normalize(before), normalize(after)
     labels = labels or file_labels(a, b)
     va, vb = a.get("views") or {}, b.get("views") or {}
+    for side, views in ((labels.first, va), (labels.second, vb)):
+        for view in sorted(views):
+            try:
+                _placements(views[view])
+            except NotComparable:
+                raise NotComparable(f"{view} in the {side} has no per-group buckets; take "
+                                    "both snapshots in conditions mode with this version"
+                                    ) from None
     failures: list[str] = []
     lines: list[str] = []
     for view in sorted(set(va) | set(vb)):
         if view not in va or view not in vb:
             failures.append(f"{view}: view only in {labels.side(view in va)}")
             continue
-        found: dict[tuple[str, str], list[str]] = {}
-        for rid in set().union(*(va[view].get(k, []) for k in BUCKETS),
-                               *(vb[view].get(k, []) for k in BUCKETS)):
-            move = (_bucket_of(va[view], rid) or _NOT_LISTED,
-                    _bucket_of(vb[view], rid) or _NOT_LISTED)
-            if move[0] != move[1]:
-                found.setdefault(move, []).append(labels.rfi(rid))
-        for move in sorted(found):
-            names = sorted(found[move])
-            line = f"{view}: {move[0]} -> {move[1]} ({len(names)}): {', '.join(names)}"
+        pa, pb = _placements(va[view]), _placements(vb[view])
+        found: dict[tuple[str, tuple[str, str]], list[str]] = {}
+        for rid in set(pa) | set(pb):
+            ga, ba = pa.get(rid, (None, _NOT_LISTED))
+            gb, bb = pb.get(rid, (None, _NOT_LISTED))
+            if ba != bb:
+                found.setdefault((gb or ga, (ba, bb)), []).append(labels.rfi(rid))
+        for group, move in sorted(found):
+            names = sorted(found[(group, move)])
+            line = (f"{view}, {group}: {move[0]} -> {move[1]} ({len(names)}): "
+                    f"{', '.join(names)}")
             (lines if move in allowed else failures).append(line)
     return failures, lines
 
@@ -1344,7 +1386,12 @@ def _moves(before_path: str, after_path: str, allow: list[str] | None) -> int:
     except ValueError as e:
         print(str(e), file=sys.stderr)
         return 2
-    failures, lines = moves(_load_json(before_path), _load_json(after_path), allowed=allowed)
+    try:
+        failures, lines = moves(_load_json(before_path), _load_json(after_path),
+                                allowed=allowed)
+    except NotComparable as e:
+        print(f"not comparable: {e}", file=sys.stderr)
+        return 2
     print("\n".join(lines) if lines else "no RFI changed bucket")
     if failures:
         print("unexpected:\n" + "\n".join(failures))
@@ -1433,7 +1480,7 @@ def main(argv: list[str] | None = None) -> int:
     gate_.add_argument("before")
     gate_.add_argument("after")
     mv = sub.add_parser("moves", help="list the RFIs that changed bucket between two snapshots "
-                                      "(exit 1 on a move not allowed)")
+                                      "(exit 1 on a move not allowed, 2 not comparable)")
     mv.add_argument("before")
     mv.add_argument("after")
     mv.add_argument("--allow", action="append", metavar="FROM->TO",

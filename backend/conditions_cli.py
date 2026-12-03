@@ -25,8 +25,9 @@ exit 0 = no differences, 1 otherwise. `mode` prints the shadow counters first an
 
 `inc-rule` (DB only): views inc-1..inc-6 still on the rule `migrate-legacy` wrote before
 2026-12-03 get the current one ("a doubt only on a mismatch"); without `--confirm` it prints per
-view the RFIs that move (review -> include) and writes nothing. Idempotent; each update is a
-versioned, audited `view_updated`; decision signatures are unchanged (same fields read).
+view the RFIs that move (review -> include) and writes nothing. Idempotent; all due views are
+updated in one transaction (each a versioned, audited `view_updated`; any view changed since the
+check -> exit 1, nothing written); decision signatures are unchanged (same fields read).
 
 `rules` (R7, DB only): `save` writes the project's scope document and effective received
 definition (with their versions) to `--out`; `template` writes the default rules (empty scope,
@@ -395,8 +396,9 @@ def inc_rule(store, pid: str, *, confirm: bool = False, by: str = INC_RULE_BY
     the Increment field's values includes the RFI in every increment the field lists).
     Without `confirm` nothing is written: per view its rule (current / previous) and the RFIs
     moving bucket (expected: only `review -> include`). With it, each view still on the
-    previous rule is updated (`update_view`: versioned, audited `view_updated`); a view
-    changed meanwhile (StaleView) -> exit 1, run again. Idempotent: a second run finds every
+    previous rule is updated in ONE transaction (`update_views`: versioned, audited
+    `view_updated` each); a view changed meanwhile (StaleView) -> exit 1 with nothing
+    written (no view half-migrated), run again. Idempotent: a second run finds every
     view current. Refused (IncRuleRefused, exit 2, nothing written): a view whose rule was
     edited by hand (neither the previous nor the current rule). Unknown project -> KeyError."""
     from backend.errors import StaleView
@@ -428,17 +430,19 @@ def inc_rule(store, pid: str, *, confirm: bool = False, by: str = INC_RULE_BY
         note = ("nothing to change" if not due
                 else "not changed; add --confirm to update the views")
         return 0, {**out, "changed": False, "note": note}
-    changed = False
+    if not due:
+        return 0, {**out, "changed": False}
+    try:  # one transaction: every due view or none
+        store.update_views(pid, [(f"inc-{n}", {"base_filter": legacy_base_filter(n)},
+                                  views[n]["version"]) for n in due], by)
+    except StaleView as e:
+        vid = str(e.view.get("id") or "")
+        which = f"INC {vid[4:]}" if vid.startswith("inc-") else "a view"
+        return 1, {**out, "changed": False, "error": "view_changed",
+                   "note": f"{which} changed meanwhile; nothing written; run it again"}
     for n in due:
-        try:
-            store.update_view(pid, f"inc-{n}", {"base_filter": legacy_base_filter(n)},
-                              views[n]["version"], by)
-        except StaleView:
-            return 1, {**out, "changed": changed, "error": "view_changed",
-                       "note": f"INC {n} changed meanwhile; run it again"}
         out["views"][f"INC {n}"]["updated"] = True
-        changed = True
-    return 0, {**out, "changed": changed}
+    return 0, {**out, "changed": True}
 
 
 # ---------------------------------------------------------------- CLI

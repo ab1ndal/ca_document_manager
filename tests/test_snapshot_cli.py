@@ -1380,24 +1380,32 @@ def _inc_rfi(ident, title, incs):
 def test_moves_lists_review_to_items_after_the_inc_rule_update(memory_store, tmp_path, capsys):
     from backend import conditions_legacy as L
 
+    closed_rfi = {**_inc_rfi("05470", "INC 3 - Closed slab", [3, 4]), "status": "closed"}
     store = conditions_store(memory_store, saved={}, extra_rfis=[
         _inc_rfi("05461", "INC 3 - Seq 12 - Slab edge", [3, 4]),
         _inc_rfi("05221", "INC3-Level 2 embeds", [3, 5]),
-        _inc_rfi("05999", "INC 3 - Door frames", [4, 5])])
+        _inc_rfi("05999", "INC 3 - Door frames", [4, 5]),
+        closed_rfi])
     migrate(store)
     for n in range(1, 7):  # the views as migrate-legacy wrote them before the rule change
         v = store.get_view_def(P, f"inc-{n}")
         store.update_view(P, f"inc-{n}", {"base_filter": L.legacy_base_filter_v1(n)},
                           v["version"], BY)
     store.set_conditions_mode(P, "conditions", BY)
-    cproject.apply_rules(store, P, rederive_limit=None)
+    read_all_logs(store)
+    switch(store)  # the NYA scope: closed RFIs NYA had are listed under Closed
     before = snapshot_cli.snapshot(ViewService(store, P), USER)
     assert conditions_cli.inc_rule(store, P, confirm=True)[0] == 0
     after = snapshot_cli.snapshot(ViewService(store, P), USER)
     failures, lines = snapshot_cli.moves(before, after)
     assert failures == []
-    assert lines == ["INC 4: review -> items (1): RFI 05461",
-                     "INC 5: review -> items (1): RFI 05221"]
+    rid = closed_rfi["id"]
+    assert before["views"]["INC 4"]["groupBuckets"]["closed"]["review"] == [rid]
+    assert after["views"]["INC 4"]["groupBuckets"]["closed"]["review"] == []
+    assert rid in after["views"]["INC 4"]["groupIds"]["closed"]
+    assert lines == ["INC 4, Closed: review -> items (1): RFI 05470",
+                     "INC 4, With NYA now: review -> items (1): RFI 05461",
+                     "INC 5, With NYA now: review -> items (1): RFI 05221"]
     a, b = write(tmp_path, "a.json", before), write(tmp_path, "b.json", after)
     assert snapshot_cli.main(["moves", a, b]) == 0
     assert "RFI 05461" in capsys.readouterr().out
@@ -1408,7 +1416,63 @@ def test_moves_lists_review_to_items_after_the_inc_rule_update(memory_store, tmp
     assert snapshot_cli.main(["moves", a, b, "--allow", "bogus"]) == 2
 
 
+def _gview(items=(), review=(), rejected=(), **groups):
+    """A conditions snapshot view entry: default-group buckets, then per other group
+    (`closed=(items, review, rejected)`) its ids and its review / rejected ids."""
+    entry = {"items": list(items), "review": list(review), "rejected": list(rejected),
+             "groupIds": {}, "groupBuckets": {}}
+    for g in snapshot_cli.OTHER_GROUPS:
+        gi, gr, gx = groups.get(g, ((), (), ()))
+        entry["groupIds"][g] = sorted({*gi, *gr, *gx})
+        entry["groupBuckets"][g] = {"review": sorted(gr), "rejected": sorted(gx)}
+    return entry
+
+
+def _gsnap(**views):
+    return {"format": 2, "views": views}
+
+
 def test_moves_view_on_one_side_fails():
-    a = {"format": 2, "views": {"INC 1": {"items": [], "review": [], "rejected": []}}}
-    failures, lines = snapshot_cli.moves(a, {"format": 2, "views": {}})
+    failures, lines = snapshot_cli.moves(_gsnap(**{"INC 1": _gview()}), _gsnap())
     assert failures == ["INC 1: view only in before snapshot"] and lines == []
+
+
+def test_moves_detects_a_move_in_the_closed_group():
+    before = _gsnap(**{"INC 3": _gview(closed=(["a"], [], []))})
+    after = _gsnap(**{"INC 3": _gview(closed=([], ["a"], []))})
+    failures, lines = snapshot_cli.moves(before, after)
+    assert failures == ["INC 3, Closed: items -> review (1): a"] and lines == []
+
+
+def test_moves_included_gone_from_open_other_fails():
+    before = _gsnap(**{"INC 2": _gview(open_other=(["a", "b"], [], []))})
+    after = _gsnap(**{"INC 2": _gview(open_other=(["b"], [], []))})
+    failures, _ = snapshot_cli.moves(before, after)
+    assert failures == ["INC 2, Open, with others: items -> not listed (1): a"]
+
+
+def test_moves_allowed_review_to_items_in_closed_passes(tmp_path):
+    before = _gsnap(**{"INC 4": _gview(["x"], closed=([], ["a"], ["r"]))})
+    after = _gsnap(**{"INC 4": _gview(["x"], closed=(["a"], [], ["r"]))})
+    failures, lines = snapshot_cli.moves(before, after)
+    assert failures == [] and lines == ["INC 4, Closed: review -> items (1): a"]
+    a, b = write(tmp_path, "a.json", before), write(tmp_path, "b.json", after)
+    assert snapshot_cli.main(["moves", a, b]) == 0
+
+
+def test_moves_a_group_change_in_the_same_bucket_is_no_move():
+    before = _gsnap(**{"INC 1": _gview(["a"])})
+    after = _gsnap(**{"INC 1": _gview(closed=(["a"], [], []))})
+    assert snapshot_cli.moves(before, after) == ([], [])
+
+
+def test_moves_old_snapshot_without_group_buckets_not_comparable(tmp_path, capsys):
+    old = {"format": 2, "views": {"INC 1": {"items": ["a"], "review": [], "rejected": [],
+                                            "groupIds": {"open_other": [], "closed": []}}}}
+    new = _gsnap(**{"INC 1": _gview(["a"])})
+    for a_, b_ in ((old, new), (new, old)):
+        with pytest.raises(snapshot_cli.NotComparable):
+            snapshot_cli.moves(a_, b_)
+    a, b = write(tmp_path, "a.json", old), write(tmp_path, "b.json", new)
+    assert snapshot_cli.main(["moves", a, b]) == 2
+    assert "not comparable" in capsys.readouterr().err

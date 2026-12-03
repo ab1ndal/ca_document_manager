@@ -826,6 +826,25 @@ class InMemoryStore:
             self._audit_view(project_id, by, "view_updated", view_id, cur, row)
             return copy.deepcopy(row)
 
+    def update_views(self, project_id, updates, by) -> list[dict]:
+        ids = [u[0] for u in updates]
+        if len(set(ids)) != len(ids):
+            raise ValueError("each view may be updated only once")
+        with self._lock:
+            curs = [self._view_for_write(project_id, vid, exp) for vid, _, exp in updates]
+            work = {v["id"]: v for v in self._project_views(project_id)}
+            now = self.now()
+            rows = []
+            for cur, (vid, changes, _) in zip(curs, updates):  # plan all before writing any
+                row = plan_view_update(list(work.values()), cur, copy.deepcopy(changes),
+                                       by, now)
+                work[vid] = row
+                rows.append(row)
+            for cur, row in zip(curs, rows):
+                self._views[project_id][row["id"]] = row
+                self._audit_view(project_id, by, "view_updated", row["id"], cur, row)
+            return copy.deepcopy(rows)
+
     def delete_view(self, project_id, view_id, expected_version, by) -> None:
         with self._lock:
             cur = self._view_for_write(project_id, view_id, expected_version)

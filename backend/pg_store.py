@@ -1092,6 +1092,30 @@ class PostgresStore:
             self._audit_view(conn, project_id, by, "view_updated", view_id, cur, row)
         return row
 
+    def update_views(self, project_id, updates, by) -> list[dict]:
+        ids = [u[0] for u in updates]
+        if len(set(ids)) != len(ids):
+            raise ValueError("each view may be updated only once")
+        out: list[dict] = []
+        with self._tx() as conn:  # any raise rolls the whole batch back
+            views, _ = self._locked_views(conn, project_id)
+            by_id = {v["id"]: v for v in views}
+            for view_id, _, expected in updates:
+                cur = by_id.get(view_id)
+                if cur is None:
+                    raise KeyError(view_id)
+                if cur["version"] != expected:
+                    raise StaleView(cur)
+            now = self.now()
+            for view_id, changes, _ in updates:
+                cur = by_id[view_id]
+                row = plan_view_update(list(by_id.values()), cur, changes, by, now)
+                by_id[view_id] = row
+                conn.execute(_UPSERT_VIEW, _view_params(project_id, row))
+                self._audit_view(conn, project_id, by, "view_updated", view_id, cur, row)
+                out.append(row)
+        return out
+
     def delete_view(self, project_id, view_id, expected_version, by) -> None:
         with self._tx() as conn:
             _, cur = self._locked_views(conn, project_id, view_id, expected_version)
