@@ -17,7 +17,7 @@ NYA = fx.NYA_USER_ID
 
 
 def entry(published, *, actor=("ACT1", "Ann Actor"), diffs=(), snapshot=None, **kw):
-    e = {"id": f"a-{published}", "published": published, "verb": "update",
+    e = {"id": f"a-{published}", "published": published, "verb": "update", "model": "rfi",
          "actor": {"id": actor[0], "displayName": actor[1], "name": actor[1],
                    "objectType": "user"},
          "differences": list(diffs), "rfi": snapshot or {}}

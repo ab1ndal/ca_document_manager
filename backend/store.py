@@ -1515,7 +1515,9 @@ class Store(Protocol):
     def get_history_signatures(self, project_id: str, ids: Iterable[str]
                                ) -> dict[str, tuple[str | None, str | None]]:
         """rfi_id -> (activity signature when entries are stored, comments signature when
-        comments are stored), for `ids` with either."""
+        comments are stored), for `ids` with either. A stored log in the old format (an entry
+        without `model`, see `history.log_is_current`) counts as not stored: its activity part
+        is None, so the crawl/backfill re-reads it (the comments part is unaffected)."""
         ...
 
     def mark_history_stale(self, project_id: str, ids: Iterable[str]) -> None:

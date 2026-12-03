@@ -805,7 +805,7 @@ def test_mark_history_stale(store, rfi_factory):
     when = datetime(2026, 3, 3, tzinfo=timezone.utc)
     read, never, crawled, gone = (rfi_factory(status="open") for _ in range(4))
     store.upsert_search_rows(P, [read, never, crawled, gone])
-    store.set_activity_log(P, {read["id"]: ("sig-1", when, [{"id": "e1"}])})
+    store.set_activity_log(P, {read["id"]: ("sig-1", when, [{"id": "e1", "model": "rfi"}])})
     store.set_crawl_signatures(P, {crawled["id"]: "2|t", read["id"]: "1|t"})
     assert store.stale_history_ids(P) == set()
     store.mark_history_stale(P, [read["id"], never["id"], gone["id"]])
@@ -813,7 +813,7 @@ def test_mark_history_stale(store, rfi_factory):
     assert store.stale_history_ids(P) == {read["id"], never["id"]}  # live only
     assert store.get_history_signatures(P, [read["id"]])[read["id"]][0] == STALE_SIGNATURE
     assert store.get_rfi_derived(P, [read["id"]])[read["id"]]["receivedAt"] == when  # kept
-    assert store.get_rfi_history(P, read["id"])["activity"] == [{"id": "e1"}]
+    assert store.get_rfi_history(P, read["id"])["activity"] == [{"id": "e1", "model": "rfi"}]
     crawl = store.get_crawl_signatures(P)
     assert crawl[read["id"]] == STALE_SIGNATURE and crawl[crawled["id"]] == "2|t"
     assert never["id"] not in crawl  # never crawled: nothing to mark
@@ -1129,11 +1129,22 @@ def test_attachment_files(store):
     assert store.get_rfi_derived("other-project", ["r1"]) == {}
 
 
+def test_history_signatures_treat_old_format_log_as_unread(store):
+    a, b, c = "old-a", "new-b", "old-c"
+    store.set_activity_log(P, {a: ("sig-a", None, [{"id": "1", "verb": "create"}]),
+                               c: ("sig-c", None, [{"id": "1", "model": "rfi"}, {"id": "2"}])})
+    store.set_rfi_comments(P, {a: ("c", [])})
+    store.set_activity_log(P, {b: ("sig-b", None, [{"id": "1", "model": "rfi"}])})
+    assert store.get_history_signatures(P, [a, b, c]) == {a: (None, "c"), b: ("sig-b", None)}
+    # the stored entries themselves are kept
+    assert store.get_rfi_history(P, a)["activity"] == [{"id": "1", "verb": "create"}]
+
+
 def test_activity_log_and_comments_history(store):
     t1 = parse_ts("2026-01-02T03:04:05Z")
     assert store.get_history_signatures(P, ["r1"]) == {}
     assert store.get_rfi_history(P, "r1") == {"activity": None, "comments": None}
-    acts = [{"id": "a1", "published": "2026-01-01T00:00:00Z", "verb": "create",
+    acts = [{"id": "a1", "published": "2026-01-01T00:00:00Z", "verb": "create", "model": "rfi",
              "actor": {"id": "U1", "displayName": "Ann"}, "differences": [],
              "rfi": {"title": "T é"}}]
     store.set_activity_log(P, {"r1": ("u1", t1, acts), "r2": ("u2", None, [])})
@@ -1157,7 +1168,8 @@ def test_activity_log_and_comments_history(store):
     assert store.get_rfi_history(P, "r1") == {"activity": acts, "comments": comments}
     assert store.get_rfi_history(P, "r4") == {"activity": None, "comments": []}
     # replaced when re-read
-    acts2 = acts + [{"id": "a2", "published": "2026-01-05T00:00:00Z", "verb": "update"}]
+    acts2 = acts + [{"id": "a2", "published": "2026-01-05T00:00:00Z", "verb": "update",
+                     "model": "rfi"}]
     store.set_activity_log(P, {"r1": ("u1b", None, acts2)})
     store.set_rfi_comments(P, {"r1": ("u1b|0", [])})
     assert store.get_rfi_history(P, "r1") == {"activity": acts2, "comments": []}
@@ -1170,7 +1182,7 @@ def test_activity_log_and_comments_history(store):
     assert store.get_history_signatures(P, []) == {}
     store.set_activity_log(P, {})
     store.set_rfi_comments(P, {})
-    many = {f"x{i}": (f"s{i}", None, [{"id": i}]) for i in range(1100)}
+    many = {f"x{i}": (f"s{i}", None, [{"id": i, "model": "rfi"}]) for i in range(1100)}
     store.set_activity_log(P, many)
     store.set_rfi_comments(P, {k: (v[0], []) for k, v in many.items()})
     sigs = store.get_history_signatures(P, list(many))

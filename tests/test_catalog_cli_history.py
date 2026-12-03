@@ -31,7 +31,7 @@ class Client:
 
 
 def entry(published, key, prop, *values):
-    return {"published": published,
+    return {"published": published, "model": "rfi",
             "differences": [{"customAttributeId": key, "propertyName": prop, "oldValue": [],
                              "newValue": list(values)}]}
 

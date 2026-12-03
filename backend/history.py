@@ -121,6 +121,15 @@ ACTIVITY_SNAPSHOT_KEYS = (
 )
 
 
+def log_is_current(entries) -> bool:
+    """A stored activity log is current when it is a list whose dict entries all carry `model`
+    (logs stored before `model` was kept are re-read, never guessed). Empty list = current;
+    None (never read) = not current."""
+    if not isinstance(entries, list):
+        return False
+    return all("model" in e for e in entries if isinstance(e, dict))
+
+
 def trim_activity(entries) -> list[dict]:
     """Activity entries as stored: ACTIVITY_ENTRY_KEYS plus a snapshot (`rfi`) cut down to
     ACTIVITY_SNAPSHOT_KEYS. Non-dict entries are dropped."""

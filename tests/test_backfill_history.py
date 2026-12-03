@@ -103,13 +103,32 @@ def test_names_learned_from_history(clock, monkeypatch):
     store, acc, rfis = env(clock, monkeypatch, n=2, comments=0)
     catalog_cli.discover(store, PID)
     acc.activities[rfis[0]["id"]] = [{
-        "published": "2026-01-01T00:00:00Z",
+        "published": "2026-01-01T00:00:00Z", "model": "rfi",
         "differences": [{"customAttributeId": FIELD, "propertyName": "Materiality",
                          "oldValue": [], "newValue": [{"name": "Non-Material", "id": OPT}]}]}]
     out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
     assert out["status"] == "ok", out
     assert out["counts"]["names_from_history"] == 2  # the field and its option
     assert calls(acc, "rfi_comments") == []  # commentsCount 0: no call
+
+
+def test_backfill_rereads_old_format_logs(clock, monkeypatch):
+    store, acc, rfis = env(clock, monkeypatch, n=2)
+    sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    old = rfis[0]["id"]
+    sig = store.get_history_signatures(PID, [old])[old][0]
+    assert sig is not None
+    # a log stored before `model` was kept: same updatedAt, still re-read
+    store.set_activity_log(PID, {old: (sig, None, [{"id": "x", "verb": "create"}])})
+    acc.calls.clear()
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert out["status"] == "ok", out
+    assert calls(acc, "rfi_activities") == [old]
+    assert out["counts"]["history_pending"] == 0
+    assert all("model" in e for e in store.get_rfi_history(PID, old)["activity"])
+    acc.calls.clear()
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert out["status"] == "ok" and calls(acc, "rfi_activities") == []
 
 
 def test_failures_are_retried_next_run(clock, monkeypatch):

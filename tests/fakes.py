@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from backend.errors import (AccAuthExpired, AccError, Conflict, RulesChanged, StaleCatalog,
                             StaleRule, StaleSettings, StaleView)
 from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
+from backend.history import log_is_current
 from backend.rfi_columns import extract_columns, parse_ts
 from backend.secrets_box import SecretBox, TokenCryptoError, generate_key
 from backend.store import (
@@ -1310,7 +1311,7 @@ class InMemoryStore:
                 e = d.get(i)
                 if e is None:
                     continue
-                act = e["sig"] if e.get("acts") is not None else None
+                act = e["sig"] if log_is_current(e.get("acts")) else None
                 com = e.get("csig") if e.get("comments") is not None else None
                 if act is not None or com is not None:
                     out[i] = (act, com)

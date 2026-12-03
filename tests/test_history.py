@@ -5,7 +5,8 @@ from __future__ import annotations
 from backend import sync
 from backend.errors import AccAuthExpired, AccError
 from backend.history import (ACTIVITY_ENTRY_KEYS, ACTIVITY_SNAPSHOT_KEYS, activity_timeline,
-                             comment_list, comments_signature, json_safe, trim_activity)
+                             comment_list, comments_signature, json_safe, log_is_current,
+                             trim_activity)
 from backend.sync import NO_PICK_CHECK, run_sync
 from tests import fixtures as fx
 from tests.fakes import FakeHttp, InMemoryStore
@@ -64,6 +65,13 @@ def test_client_rfi_comments_404_raises():
 
 # ====================================================================== pure helpers
 
+def test_log_is_current():
+    assert log_is_current([]) is True
+    assert log_is_current([{"id": "1", "model": "rfi"}]) is True
+    assert log_is_current([{"id": "1", "model": "rfi"}, {"id": "2"}]) is False
+    assert log_is_current(None) is False
+
+
 def test_comments_signature():
     assert comments_signature({"updatedAt": "u1", "commentsCount": 2}) == "u1|2"
     assert comments_signature({"updatedAt": "u1"}) == "u1|"
@@ -97,6 +105,7 @@ def test_trim_activity_keeps_entry_and_condition_leaves_only():
                         "assignedTo": [{"id": "U1"}], "officialResponse": "long",
                         "customAttributes": [{"id": "a", "values": ["o"]}]},
               extra="dropped")
+    del e["model"]
     (got,) = trim_activity([e, "junk"])
     assert set(got) == {"id", "published", "actor", "verb", "differences", "rfi"}  # no model sent
     assert got["rfi"] == {"status": "open", "assignedTo": [{"id": "U1"}],
@@ -237,6 +246,7 @@ def test_activity_timeline_infers_response_without_model():
     response, not the RFI."""
     acts = [entry("2026-01-02T00:00:00Z", verb="create", diffs=[
         {"propertyName": "responseAttachments", "oldValue": None, "newValue": [RESPONSE_FILE]}])]
+    del acts[0]["model"]
     (got,) = activity_timeline(acts, CTX)
     assert got["action"] == "Added a response"
     assert got["changes"][0]["to"] == "RFI-5369-NYA SSK.pdf"

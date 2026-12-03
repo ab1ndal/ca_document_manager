@@ -1357,13 +1357,17 @@ class PostgresStore:
         with self._tx() as conn:
             rows = conn.execute(
                 "SELECT rfi_id,"
-                "  CASE WHEN activity_entries IS NOT NULL THEN activity_signature END,"
+                "  CASE WHEN activity_entries IS NOT NULL AND NOT EXISTS ("
+                "    SELECT 1 FROM jsonb_array_elements(activity_entries) e"
+                "    WHERE jsonb_typeof(e) = 'object' AND NOT e ? 'model')"
+                "   THEN activity_signature END,"
                 "  CASE WHEN comments IS NOT NULL THEN comments_signature END"
                 " FROM rfi_derived WHERE project_id = %s AND rfi_id = ANY(%s)"
                 "  AND ((activity_entries IS NOT NULL AND activity_signature IS NOT NULL)"
                 "    OR (comments IS NOT NULL AND comments_signature IS NOT NULL))",
                 (project_id, ids)).fetchall()
-        return {r[0]: (r[1], r[2]) for r in rows}
+        # an old-format log (entries without `model`) counts as unread (history.log_is_current)
+        return {r[0]: (r[1], r[2]) for r in rows if r[1] is not None or r[2] is not None}
 
     def mark_history_stale(self, project_id, ids) -> None:
         ids = sorted({str(i) for i in ids})
