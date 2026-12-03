@@ -721,6 +721,24 @@ def test_rfi_detail_activity_and_comments(memory_store):
         assert raw not in text, raw
 
 
+def test_rfi_detail_mentions_named_in_text(memory_store):
+    m = '@{"type": "user", "id": "WSF2QNFAP6BDM75Y", "name": "Tommy Thompson"}'
+    rfi = fx.make_rfi(question="Q " + m, officialResponse="OR " + m,
+                      responses=[{"id": "r1", "text": "R " + m, "createdBy": "U1"}])
+    store = seed(memory_store, [rfi])
+    store.set_rfi_comments(P, {rfi["id"]: ("sig", [
+        {"id": "c1", "body": m + " note", "createdBy": "U1",
+         "createdAt": "2026-11-03T00:00:00Z"}])})
+    d = ViewService(store, P).rfi_detail(rfi["id"])
+    assert d["rfi"]["question"] == "Q @Tommy Thompson"
+    assert d["rfi"]["officialResponse"] == "OR @Tommy Thompson"
+    assert d["rfi"]["responses"][0]["text"] == "R @Tommy Thompson"
+    assert d["comments"][0]["text"] == "@Tommy Thompson note"
+    assert "WSF2QNFAP6BDM75Y" not in str(d)
+    # the stored RFI is unchanged
+    assert "WSF2QNFAP6BDM75Y" in store.get_rfi(P, rfi["id"]).data["responses"][0]["text"]
+
+
 # ====================================================================== field catalog (Task 8)
 
 NEW_INC_OPT = "99999999-0000-4000-8000-0000000000c2"  # an Increment option the field list lacks

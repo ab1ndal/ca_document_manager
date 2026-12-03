@@ -6,7 +6,7 @@ from backend import sync
 from backend.errors import AccAuthExpired, AccError
 from backend.history import (ACTIVITY_ENTRY_KEYS, ACTIVITY_SNAPSHOT_KEYS, activity_timeline,
                              comment_list, comments_signature, json_safe, log_is_current,
-                             trim_activity)
+                             replace_mentions, trim_activity)
 from backend.sync import NO_PICK_CHECK, run_sync
 from tests import fixtures as fx
 from tests.fakes import FakeHttp, InMemoryStore
@@ -133,6 +133,68 @@ def test_comment_list_names_newest_first_no_ids():
     ]
     assert comment_list(None, people) is None
     assert comment_list([], people) == []
+
+
+MENTION_ID = "WSF2QNFAP6BDM75Y"
+TOMMY = '@{"type": "user", "id": "WSF2QNFAP6BDM75Y", "name": "Tommy Thompson"}'
+
+
+def mention_comment(body):
+    return comment_list([{"id": "c1", "body": body, "createdBy": "U1",
+                          "createdAt": "2026-01-01T10:00:00Z"}], {})[0]["text"]
+
+
+def test_comment_mention_single_reads_name_never_id():
+    got = mention_comment(TOMMY + " please note that we have a target date for response of 12/4.")
+    assert got == "@Tommy Thompson please note that we have a target date for response of 12/4."
+    assert MENTION_ID not in got
+
+
+def test_comment_mention_people_map_name_wins():
+    body = 'Hi @{"type": "user", "id": "U7", "name": "Old Name"}, see above'
+    got = comment_list([{"id": "c1", "body": body, "createdAt": "2026-01-01T10:00:00Z"}],
+                       {"U7": "New Name"})[0]["text"]
+    assert got == "Hi @New Name, see above"
+    assert replace_mentions('@{"type": "user", "oxygenId": "OX1"} ok', {"OX1": "Oxy"}) == \
+        "@Oxy ok"
+
+
+def test_comment_mention_without_name_is_unknown_user():
+    got = mention_comment('@{"type": "user", "id": "ZZ9QQ"} ping')
+    assert got == "@Unknown user ping"
+    assert "ZZ9QQ" not in got
+
+
+def test_comment_two_mentions_and_non_user_types():
+    body = (TOMMY + ' and @{"type": "user", "id": "X2", "name": "Ann Arch"} - also '
+            '@{"type": "company", "id": "C1", "name": "NYA"} @{"type": "role", "id": "R1"}')
+    got = mention_comment(body)
+    assert got == "@Tommy Thompson and @Ann Arch - also @NYA @Role"
+    for raw in (MENTION_ID, "X2", "C1", "R1", '"type"'):
+        assert raw not in got, raw
+
+
+def test_comment_malformed_mention_left_unchanged():
+    for body in ('@{"type": "user", "id": "X1", "name": "Ann" oops', "email me @{not json} ok",
+                 "a @{} b", '@{"type": "user"', "@[1, 2] x"):
+        assert mention_comment(body) == body.strip()
+    # a good mention after a malformed one still reads its name
+    assert mention_comment("@{bad} then " + TOMMY) == "@{bad} then @Tommy Thompson"
+
+
+def test_comment_plain_text_unchanged():
+    for body in ("Plain text, no mentions.", "mail a@b.com {x}", "@ someone", '{"id": 1}'):
+        assert mention_comment(body) == body
+        assert replace_mentions(body, {}) == body
+
+
+def test_timeline_text_values_mentions_named():
+    acts = [entry("2026-01-02T08:00:00Z", actor=("U1", "Ann Arch"), diffs=[
+        {"propertyName": "officialResponse", "oldValue": None,
+         "newValue": "Per " + TOMMY + " use A"}])]
+    (e,) = activity_timeline(acts, CTX)
+    assert e["changes"][0]["to"] == "Per @Tommy Thompson use A"
+    assert MENTION_ID not in str(e)
 
 
 CTX = {

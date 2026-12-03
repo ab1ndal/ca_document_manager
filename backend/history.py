@@ -10,6 +10,7 @@ source: "web"|"email"}`. Activity entry shape: see `backend.activity`.
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 
@@ -200,6 +201,37 @@ def _person_name(value, people: dict) -> str:
     return ""
 
 
+_MENTION_DECODER = json.JSONDecoder()
+_MENTION_KEYS = ("type", "id", "oxygenId", "autodeskId", "name")
+
+
+def replace_mentions(text, people: dict):
+    """ACC text with inline mentions (`@{"type": "user", "id": ..., "name": ...}`) -> `@<name>`:
+    a user by the people map (id, oxygenId, autodeskId), else the mention's own name, else
+    "Unknown user"; a role/company/group by its name, else the neutral word. A mention that is
+    not a parseable JSON object is left exactly as written (text is never dropped). Non-text
+    values come back unchanged."""
+    if not isinstance(text, str) or "@{" not in text:
+        return text
+    out, pos = [], 0
+    while True:
+        at = text.find("@{", pos)
+        if at < 0:
+            break
+        try:
+            obj, end = _MENTION_DECODER.raw_decode(text, at + 1)
+        except ValueError:
+            obj, end = None, at + 2
+        if isinstance(obj, dict) and any(k in obj for k in _MENTION_KEYS):
+            out.append(text[pos:at])
+            out.append("@" + _person_name(obj, people or {}))
+        else:
+            out.append(text[pos:end])
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def _items(value) -> list:
     if value is None or value == "":
         return []
@@ -239,7 +271,8 @@ def _format(value, kind: str, ctx: dict) -> str | None:
             return None
         return str(types.get(value) or "").strip() or UNKNOWN_TYPE
     # text / list / enum / status: plain values; an object reads as its name, an id never shows
-    parts = [_plain(v) for v in (value if isinstance(value, list) else [value])]
+    parts = [replace_mentions(_plain(v), ctx.get("people") or {})
+             for v in (value if isinstance(value, list) else [value])]
     text = _clip(", ".join(p for p in parts if p))
     return text or None
 
@@ -425,7 +458,7 @@ def comment_list(comments, people: dict) -> list[dict] | None:
             continue
         updated = _when(c.get("updatedAt"))
         name = people.get(str(c.get("createdBy") or "").strip()) or None
-        out.append({"at": at, "who": name, "text": text.strip(),
+        out.append({"at": at, "who": name, "text": replace_mentions(text.strip(), people),
                     "edited": bool(updated and parse_ts(updated) > parse_ts(at)),
                     "viaEmail": str(c.get("source") or "").lower() == "email"})
     out.sort(key=lambda x: parse_ts(x["at"]), reverse=True)

@@ -35,7 +35,7 @@ from backend.conditions.history import received_value
 from backend.conditions.model import CompileError, ConditionContext
 from backend.classify import classify, collect_evidence, evidence_signature, parse_view_increment
 from backend.errors import Conflict, NotFound
-from backend.history import activity_timeline, comment_list
+from backend.history import activity_timeline, comment_list, replace_mentions
 from backend.fields import (
     ROW_META,
     custom_field_order,
@@ -185,6 +185,24 @@ def _group_key(group) -> str:
 def _owner_key(user) -> str:
     """A private view's owner: the lower-cased email (`views.owner_key`)."""
     return str(getattr(user, "upn", "") or "").strip().lower()
+
+
+_MENTION_TEXT_KEYS = ("question", "officialResponse", "suggestedAnswer")
+
+
+def _name_mentions(flat: dict, people: dict) -> None:
+    """The detail panel's free text (question, official response, suggested answer, response
+    texts) with ACC's inline `@{...}` mentions read as `@<name>` (`history.replace_mentions`),
+    never their ids. `flat` is the panel's copy; response dicts are copied, the stored RFI is
+    not touched."""
+    for key in _MENTION_TEXT_KEYS:
+        if isinstance(flat.get(key), str):
+            flat[key] = replace_mentions(flat[key], people)
+    if isinstance(flat.get("responses"), list):
+        flat["responses"] = [
+            {**r, "text": replace_mentions(r["text"], people)}
+            if isinstance(r, dict) and isinstance(r.get("text"), str) else r
+            for r in flat["responses"]]
 
 
 class ViewService:
@@ -967,6 +985,7 @@ class ViewService:
         files = display_files(extra)
         history = self.store.get_rfi_history(self.project_id, rfi_id)
         people = self.store.get_people(self.project_id)
+        _name_mentions(flat, people)
         timeline_ctx = {"people": people, "locations": self.store.get_locations(self.project_id),
                         "types": types, "attr_labels": labels, "option_map": option_map,
                         "date_keys": dates}
