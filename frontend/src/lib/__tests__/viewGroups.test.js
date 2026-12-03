@@ -67,8 +67,8 @@ describe("words", () => {
     expect(goneText(1)).toBe("1 RFI NYA took part in is no longer in ACC");
   });
   it("detailWaitingText", () => {
-    expect(detailWaitingText(2500)).toBe("2,500 closed RFIs waiting for a refresh");
-    expect(detailWaitingText(1)).toBe("1 closed RFI waiting for a refresh");
+    expect(detailWaitingText(2500)).toBe("2,500 closed RFIs waiting for a refresh — the next syncs re-read them.");
+    expect(detailWaitingText(1)).toBe("1 closed RFI waiting for a refresh — the next syncs re-read them.");
   });
   it("ungroupedText", () => {
     expect(ungroupedText(2)).toBe("2 RFIs not sorted into a group yet — missing from every group until the next full sync");

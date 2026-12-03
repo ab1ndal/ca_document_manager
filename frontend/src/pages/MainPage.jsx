@@ -864,7 +864,7 @@ export default function MainPage({
             {ungrouped > 0 ? <Banner>{ungroupedText(ungrouped)}</Banner> : null}
             {detailWaiting > 0 ? (
               <Banner tone="slate" icon={Clock}>
-                {detailWaitingText(detailWaiting)} — the next syncs re-read them.
+                {detailWaitingText(detailWaiting)}
               </Banner>
             ) : null}
 
@@ -911,7 +911,7 @@ export default function MainPage({
                         data={data}
                         fields={tableFields}
                         lookups={lookups}
-                        meta={{ view: shownView, q: filters.searchText, viewId: selectedView?.id, byId: conditions }}
+                        meta={{ view: shownView, q: filters.searchText, viewId: data?.viewId ?? selectedView?.id, byId: conditions }}
                         group={exportGroup}
                         api={api}
                         onToast={toast}

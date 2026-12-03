@@ -248,12 +248,13 @@ export function neighbors(list, id) {
 
 /**
  * Why a view lists the RFI: NYA's first sighting (`involvement` of GET /rfis/{id}). Seen in
- * ACC's current data ("seen with NYA since") or read from its history ("with NYA since").
+ * ACC's current data ("first seen <date> in ACC") or read from its history ("first seen <date> in
+ * the RFI's history"), so a wrong sighting can be judged.
  * Null when the RFI carries no mark (legacy projects, or not taken part in).
  */
 export function involvementText(involvement) {
   const since = involvement?.since ? formatDate(involvement.since) : "";
   if (!since) return null;
-  const how = involvement.source === "history" ? "with NYA" : "seen with NYA";
-  return `Why it's here: ${how} since ${since}`;
+  const where = involvement.source === "history" ? "in the RFI's history" : "in ACC";
+  return `Why it's here: NYA took part — first seen ${since} ${where}`;
 }

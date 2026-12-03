@@ -8,7 +8,7 @@ import { isOpaqueId } from "./fieldCatalog.js";
 import { can } from "./projects.js";
 import { describeSetupError } from "./setup.js";
 import { projectKey } from "./viewCache.js";
-import { setGroupParam } from "./viewGroups.js";
+import { count, rfis, viewQuery } from "./viewGroups.js";
 
 const CACHE_KIND = "views";
 const MAX_EXAMPLES = 10;
@@ -68,12 +68,7 @@ export function saveCachedViews(projectId, listing) {
  * group (the default group is left out).
  */
 export function viewRowsUrl(id, q, fields, group) {
-  const params = new URLSearchParams();
-  if (q) params.set("q", q);
-  if (fields && fields.length) params.set("fields", fields.join(","));
-  setGroupParam(params, group);
-  const qs = params.toString();
-  return `${viewPath(id)}/rows${qs ? `?${qs}` : ""}`;
+  return `${viewPath(id)}/rows${viewQuery(q, fields, group)}`;
 }
 
 /**
@@ -126,8 +121,6 @@ export function createTryIt(api, { delayMs = 400 } = {}) {
   return { run, cancel };
 }
 
-const count = (n) => Number(n ?? 0).toLocaleString("en-US");
-const rfis = (n) => (Number(n) === 1 ? "1 RFI" : `${count(n)} RFIs`);
 
 /**
  * A Try-it reply in words: {headline, split?, delta?, pending?, examples, errors}. Examples

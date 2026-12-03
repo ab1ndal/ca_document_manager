@@ -1,4 +1,4 @@
-import { setGroupParam } from "./viewGroups.js";
+import { viewQuery } from "./viewGroups.js";
 
 export const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
 
@@ -169,10 +169,5 @@ export const viewPath = (view) => `/views/${encodeURIComponent(view)}`;
 
 /** A view by name, with the search text, the columns' fields and the group (default omitted). */
 export function viewUrl(view, q, fields, group) {
-  const params = new URLSearchParams();
-  if (q) params.set("q", q);
-  if (fields && fields.length) params.set("fields", fields.join(","));
-  setGroupParam(params, group);
-  const qs = params.toString();
-  return `${viewPath(view)}${qs ? `?${qs}` : ""}`;
+  return `${viewPath(view)}${viewQuery(q, fields, group)}`;
 }

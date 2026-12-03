@@ -6,6 +6,7 @@ import { buildSheets, exportFileName } from "@/lib/exportSheets";
 import { formatFileStamp } from "@/lib/dates";
 import { makeExportFormatter } from "@/lib/cellFormat";
 import { exportInc3Log as runInc3LogExport } from "@/lib/inc3LogExport";
+import { exportGroupLabel } from "@/lib/viewGroups";
 
 function download(buffer, filename) {
   const blob = new Blob([buffer], {
@@ -137,7 +138,10 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast 
     setBusy("inc3");
     try {
       const n = await runInc3LogExport({ api, data, meta, group, loadExcel: () => import("exceljs"), save: download });
-      if (!n) onToast?.("Nothing to export for the INC 3 log in this view.", "info");
+      if (!n) {
+        const where = group ? exportGroupLabel(group) : "this view";
+        onToast?.(`Nothing to export for the INC 3 log in ${where}.`, "info");
+      }
     } catch (err) {
       console.error("INC 3 log export failed:", err);
       onToast?.("Couldn't create the INC 3 log file — please try again.", "error");

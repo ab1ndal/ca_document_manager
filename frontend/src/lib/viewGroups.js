@@ -38,9 +38,19 @@ export function setGroupParam(params, group) {
   if (isGroup(group) && group !== DEFAULT_GROUP) params.set("group", group);
 }
 
-const count = (n) => Number(n ?? 0).toLocaleString("en-US");
+/** A view request's query string ("?..." or ""): search text, columns' fields, group. */
+export function viewQuery(q, fields, group) {
+  const params = new URLSearchParams();
+  if (q) params.set("q", q);
+  if (fields && fields.length) params.set("fields", fields.join(","));
+  setGroupParam(params, group);
+  const qs = params.toString();
+  return qs ? `?${qs}` : "";
+}
+
+export const count = (n) => Number(n ?? 0).toLocaleString("en-US");
 const one = (n) => Number(n) === 1;
-const rfis = (n) => (one(n) ? "1 RFI" : `${count(n)} RFIs`);
+export const rfis = (n) => (one(n) ? "1 RFI" : `${count(n)} RFIs`);
 
 export const groupCountText = (n) => `${rfis(n)} NYA took part in`;
 
@@ -48,7 +58,8 @@ export const coverageText = (n) => `${rfis(n)} not checked yet — closed RFIs N
 
 export const goneText = (n) => `${rfis(n)} NYA took part in ${one(n) ? "is" : "are"} no longer in ACC`;
 
-export const detailWaitingText = (n) => `${count(n)} closed ${one(n) ? "RFI" : "RFIs"} waiting for a refresh`;
+export const detailWaitingText = (n) =>
+  `${count(n)} closed ${one(n) ? "RFI" : "RFIs"} waiting for a refresh — the next syncs re-read them.`;
 
 export const ungroupedText = (n) => `${rfis(n)} not sorted into a group yet — missing from every group until the next full sync`;
 

@@ -281,10 +281,10 @@ describe("detailRows with unnamed ACC fields", () => {
 describe("involvementText", () => {
   it("says why the RFI is listed, by source, with the first-sighting date; none -> null", () => {
     expect(involvementText({ source: "current", since: "2026-03-03T17:00:00+00:00" })).toBe(
-      "Why it's here: seen with NYA since 03/03/2026"
+      "Why it's here: NYA took part — first seen 03/03/2026 in ACC"
     );
     expect(involvementText({ source: "history", since: "2026-03-03T17:00:00+00:00" })).toBe(
-      "Why it's here: with NYA since 03/03/2026"
+      "Why it's here: NYA took part — first seen 03/03/2026 in the RFI's history"
     );
     expect(involvementText(null)).toBeNull();
     expect(involvementText(undefined)).toBeNull();

@@ -51,7 +51,7 @@ export default function GroupSwitch({ value, counts, onChange, disabled = false 
               }`}
             >
               <span className="text-sm font-semibold leading-5">{label}</span>
-              <span className={`text-xs leading-4 tabular-nums ${on ? "text-slate-600" : "text-slate-500"}`}>
+              <span className="text-xs leading-4 tabular-nums text-slate-600">
                 {groupCountText(counts?.[key])}
               </span>
             </button>
