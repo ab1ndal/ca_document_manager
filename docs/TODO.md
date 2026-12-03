@@ -164,7 +164,9 @@ prototype) could later suggest the responsible person. Still need 1–2 real log
   access.
 - **Archive a log (user, 2026-12-02):** e.g. an increment's log once it's finished, project continues.
   Proposal: archived view leaves the main picker ("Archived" group), read-only (no decisions /
-  internal-field edits / config changes), still exportable, PM/Admin un-archive, audited. Open:
+  internal-field edits / config changes), still exportable, PM/Admin un-archive, audited. **Its RFI
+  list is frozen: no new additions** (user); a new RFI that would have matched shows PM/Admin a notice
+  ("1 new RFI matches the archived INC 2 log") — still synced, findable, never silently lost. Open:
   freeze ACC data too, or live ACC + frozen NYA columns (proposed) with a frozen-copy export.
   Other sign-in-group people: not on UCSF (maybe future projects).
 - **Internal assignee ("Engr"/who has it) can be: NYA person, outside person (no sign-in; name,
