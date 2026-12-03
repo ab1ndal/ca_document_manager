@@ -31,6 +31,15 @@ describe("viewCache", () => {
     expect(readView("p1", "INC 3", "other")).toBeNull();
   });
 
+  it("keys by group: default and other groups never share an entry", () => {
+    saveView("p1", "inc-1", "", { items: ["with"] });
+    saveView("p1", "inc-1", "", { items: ["closed"] }, "closed");
+    expect(readView("p1", "inc-1", "")).toEqual({ items: ["with"] });
+    expect(readView("p1", "inc-1", "", "with_nya")).toEqual({ items: ["with"] });
+    expect(readView("p1", "inc-1", "", "closed")).toEqual({ items: ["closed"] });
+    expect(readView("p1", "inc-1", "", "all")).toBeNull();
+  });
+
   it("isolates projects: project A's entry is not readable as B", () => {
     saveView("A", "INC 3", "", { items: ["a"] });
     expect(readView("B", "INC 3", "")).toBeNull();

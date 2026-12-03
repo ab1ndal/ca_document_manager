@@ -39,6 +39,13 @@ describe("api", () => {
     expect(init.headers.Authorization).toBe("Bearer tok");
   });
 
+  it("viewUrl adds group only when not the default", async () => {
+    const { viewUrl } = await load();
+    expect(viewUrl("INC 3", "", [], "with_nya")).toBe("/views/INC%203");
+    expect(viewUrl("INC 3", "a", ["x"], "closed")).toBe("/views/INC%203?q=a&fields=x&group=closed");
+    expect(viewUrl("INC 3", "", undefined, "open_other")).toBe("/views/INC%203?group=open_other");
+  });
+
   it("post sends JSON", async () => {
     const { createApi } = await load();
     fetch.mockResolvedValue(resp(200, { row: {} }));

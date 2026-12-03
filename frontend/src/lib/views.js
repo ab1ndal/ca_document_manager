@@ -8,6 +8,7 @@ import { isOpaqueId } from "./fieldCatalog.js";
 import { can } from "./projects.js";
 import { describeSetupError } from "./setup.js";
 import { projectKey } from "./viewCache.js";
+import { setGroupParam } from "./viewGroups.js";
 
 const CACHE_KIND = "views";
 const MAX_EXAMPLES = 10;
@@ -62,21 +63,25 @@ export function saveCachedViews(projectId, listing) {
   }
 }
 
-/** Project-relative rows URL of a view, with the search box text and the columns' fields. */
-export function viewRowsUrl(id, q, fields) {
+/**
+ * Project-relative rows URL of a view, with the search box text, the columns' fields and the
+ * group (the default group is left out).
+ */
+export function viewRowsUrl(id, q, fields, group) {
   const params = new URLSearchParams();
   if (q) params.set("q", q);
   if (fields && fields.length) params.set("fields", fields.join(","));
+  setGroupParam(params, group);
   const qs = params.toString();
   return `${viewPath(id)}/rows${qs ? `?${qs}` : ""}`;
 }
 
 /**
- * The rows URL of a load's args {view, q, fieldKeys, byId}: a saved view's rows by id, else
- * today's increment by name. The mode travels with the args, never from the caller's state.
+ * The rows URL of a load's args {view, q, fieldKeys, byId, group}: a saved view's rows by id,
+ * else today's increment by name. The mode travels with the args, never from the caller's state.
  */
-export const rowsRequestUrl = ({ view, q, fieldKeys, byId }) =>
-  byId ? viewRowsUrl(view, q, fieldKeys) : viewUrl(view, q, fieldKeys);
+export const rowsRequestUrl = ({ view, q, fieldKeys, byId, group }) =>
+  byId ? viewRowsUrl(view, q, fieldKeys, group) : viewUrl(view, q, fieldKeys, group);
 
 /** Whether two loads' args ask in the same mode (both by id, or both by name). */
 export const sameRequestMode = (a, b) => !!a && !!b && !!a.byId === !!b.byId;

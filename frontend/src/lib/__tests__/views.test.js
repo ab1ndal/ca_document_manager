@@ -175,6 +175,12 @@ describe("viewRowsUrl", () => {
     );
     expect(viewRowsUrl("v", "", [])).toBe("/views/v/rows");
   });
+
+  it("adds group only when not the default", () => {
+    expect(viewRowsUrl("inc-1", "", [], "with_nya")).toBe("/views/inc-1/rows");
+    expect(viewRowsUrl("inc-1", "roof", ["title"], "closed")).toBe("/views/inc-1/rows?q=roof&fields=title&group=closed");
+    expect(viewRowsUrl("inc-1", "", null, "all")).toBe("/views/inc-1/rows?group=all");
+  });
 });
 
 describe("createTryIt", () => {
@@ -551,6 +557,12 @@ describe("rowsRequestUrl", () => {
     // A by-name load stays by name even if the page has since switched to saved views.
     expect(rowsRequestUrl({ view: "INC 1", q: "", fieldKeys: [], byId: false })).toBe("/views/INC%201");
     expect(rowsRequestUrl({ view: "INC 1" })).toBe("/views/INC%201");
+  });
+
+  it("carries the group in both modes", () => {
+    expect(rowsRequestUrl({ view: "inc-1", byId: true, group: "closed" })).toBe("/views/inc-1/rows?group=closed");
+    expect(rowsRequestUrl({ view: "INC 1", byId: false, group: "all" })).toBe("/views/INC%201?group=all");
+    expect(rowsRequestUrl({ view: "inc-1", byId: true, group: "with_nya" })).toBe("/views/inc-1/rows");
   });
 });
 
