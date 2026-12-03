@@ -32,6 +32,7 @@ from backend.store import (
     STALE_FULL_SECONDS,
     STALE_INCREMENTAL_SECONDS,
     SYNC_KINDS,
+    TERMINAL_STATUSES,
     CONNECTION_CHANGED,
     LEGACY_CONNECTION_ID,
     PLATFORM_CONFIG_PREFIXES,
@@ -1992,6 +1993,72 @@ class PostgresStore:
                 "SELECT id FROM rfis WHERE project_id = %s AND deleted_at IS NULL"
                 " AND in_scope AND NOT has_detail ORDER BY id COLLATE \"C\"",
                 (project_id,)).fetchall()
+        return [r[0] for r in rows]
+
+    # the view list: live AND in_scope AND marked (rfi_derived_view_group index)
+    _VIEW_WHERE = ("r.project_id = %(pid)s AND r.deleted_at IS NULL AND r.in_scope"
+                   " AND d.nya_first_seen_at IS NOT NULL AND d.view_group IS NOT NULL")
+
+    def view_rows(self, project_id, group) -> list[StoredRfi]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT {_RFI_COLS} FROM {_RFI_FROM} WHERE {self._VIEW_WHERE}"
+                " AND (%(g)s::smallint IS NULL OR d.view_group = %(g)s::smallint)"
+                " ORDER BY r.id COLLATE \"C\"",
+                {"pid": project_id, "g": group}).fetchall()
+        return [_rfi(r) for r in rows]
+
+    def view_group_counts(self, project_id) -> dict[int, int]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT d.view_group, count(*) FROM {_RFI_FROM} WHERE {self._VIEW_WHERE}"
+                " GROUP BY d.view_group", {"pid": project_id}).fetchall()
+        out = {1: 0, 2: 0, 3: 0}
+        out.update({int(g): int(n) for g, n in rows if g in out})
+        return out
+
+    def view_health(self, project_id) -> dict:
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT"
+                "  count(*) FILTER (WHERE r.deleted_at IS NULL AND ("
+                "    d.activity_entries IS NULL"
+                "    OR jsonb_typeof(d.activity_entries) <> 'array'"
+                "    OR EXISTS (SELECT 1 FROM jsonb_array_elements(d.activity_entries) e"
+                "      WHERE jsonb_typeof(e) = 'object' AND NOT e ? 'model'))),"
+                "  count(*) FILTER (WHERE r.deleted_at IS NOT NULL"
+                "    AND d.nya_first_seen_at IS NOT NULL),"
+                "  count(*) FILTER (WHERE r.deleted_at IS NULL"
+                "    AND d.nya_first_seen_at IS NOT NULL AND d.view_group = 3"
+                "    AND (d.detail_stale OR NOT r.has_detail))"
+                f" FROM {_RFI_FROM} WHERE r.project_id = %s", (project_id,)).fetchone()
+        return {"history_unread": int(row[0]), "gone_from_acc": int(row[1]),
+                "detail_waiting": int(row[2])}
+
+    def detail_due(self, project_id, limit) -> list[str]:
+        limit = max(int(limit), 0)
+        if not limit:
+            return []
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT r.id FROM {_RFI_FROM}"
+                " WHERE r.project_id = %s AND r.deleted_at IS NULL AND ("
+                "   COALESCE(d.detail_stale, false)"
+                "   OR (d.nya_first_seen_at IS NOT NULL AND d.view_group = 3"
+                "       AND NOT r.has_detail))"
+                " ORDER BY COALESCE(d.detail_stale, false) DESC,"
+                "   r.acc_updated_at ASC NULLS FIRST, r.id COLLATE \"C\""
+                " LIMIT %s", (project_id, limit)).fetchall()
+        return [r[0] for r in rows]
+
+    def nonterminal_without_detail(self, project_id) -> list[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id FROM rfis WHERE project_id = %s AND deleted_at IS NULL"
+                " AND in_scope AND NOT has_detail"
+                " AND (status IS NULL OR NOT status = ANY(%s))"
+                " ORDER BY id COLLATE \"C\"",
+                (project_id, list(TERMINAL_STATUSES))).fetchall()
         return [r[0] for r in rows]
 
     def rescope(self, project_id, scope, scope_hash) -> int:

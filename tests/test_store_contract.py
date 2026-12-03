@@ -4206,3 +4206,132 @@ def test_rescope_keeps_became_candidate_at(store, clock, rfi_factory):
     assert store.rescope(P, lambda d: d["title"].startswith("X"), "hash-1") == 1
     assert store.scope_ids(P) == {b["id"]}
     assert store.get_rfi(P, b["id"]).became_candidate_at is None  # kept, never "new"
+
+
+# ====================================================================== group reads, health, detail queue
+
+
+def _x_scope(data):
+    return str(data.get("title") or "").startswith("X")
+
+
+def _ids(rows):
+    return [r.data["id"] for r in rows]
+
+
+def _group_fixture(store, rfi_factory):
+    """a: open NYA (1); b: open other (2, unmarked); c: answered NYA (2); d: closed NYA (3);
+    e: open NYA out of scope; f: closed NYA deleted. All but e in scope."""
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    a = rfi_factory(status="open", title="X a")
+    b = rfi_factory(status="open", title="X b", assignedTo=[{"id": OTHER}])
+    c = rfi_factory(status="answered", title="X c")
+    d = rfi_factory(status="closed", title="X d")
+    e = rfi_factory(status="open", title="Y e")
+    f = rfi_factory(status="closed", title="X f")
+    store.upsert_search_rows(P, [a, b, c, d, e, f], scope=_x_scope)
+    store.mark_deleted(P, {f["id"]})
+    return a, b, c, d, e, f
+
+
+def test_view_rows_filters_scope_mark_group(store, rfi_factory):
+    a, b, c, d, e, f = _group_fixture(store, rfi_factory)
+    assert _ids(store.view_rows(P, 1)) == [a["id"]]
+    assert _ids(store.view_rows(P, 2)) == [c["id"]]
+    assert _ids(store.view_rows(P, 3)) == [d["id"]]
+    assert _ids(store.view_rows(P, None)) == sorted([a["id"], c["id"], d["id"]])
+    got = store.view_rows(P, 1)[0]
+    assert isinstance(got, StoredRfi) and got.view_group == 1
+    assert store.view_rows("other-1", None) == []
+
+
+def test_view_group_counts_match_view_rows(store, rfi_factory):
+    assert store.view_group_counts(P) == {1: 0, 2: 0, 3: 0}
+    _group_fixture(store, rfi_factory)
+    counts = store.view_group_counts(P)
+    assert counts == {1: 1, 2: 1, 3: 1}
+    for g in (1, 2, 3):
+        assert len(store.view_rows(P, g)) == counts[g]
+
+
+def test_view_health_counts_unread_and_old_format(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    none, cur, old, stale, empty, gone = (rfi_factory(status="open") for _ in range(6))
+    store.upsert_detail_rows(P, [none, cur, old, stale, empty, gone])
+    entry = {"model": "rfi", "action": "x", "published": "2026-01-01T00:00:00Z"}
+    store.set_activity_log(P, {
+        cur["id"]: ("s1", None, [entry]),
+        old["id"]: ("s1", None, [{"action": "x"}]),  # stored before `model` was kept
+        stale["id"]: ("s1", None, [entry]),
+        empty["id"]: ("s1", None, []),
+    })
+    store.mark_history_stale(P, {stale["id"]})  # entries stored: not "unread"
+    store.mark_deleted(P, {gone["id"]})
+    h = store.view_health(P)
+    assert h["history_unread"] == 2  # none + old
+    assert set(h) == {"history_unread", "gone_from_acc", "detail_waiting"}
+
+
+def test_view_health_counts_gone_marked_rows(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    mine = rfi_factory(status="open", title="X mine")
+    theirs = rfi_factory(status="open", title="X theirs", assignedTo=[{"id": OTHER}])
+    closed_search = rfi_factory(status="closed", title="X cs")
+    closed_detail = rfi_factory(status="closed", title="X cd")
+    closed_other = rfi_factory(status="closed", title="X co", assignedTo=[{"id": OTHER}])
+    store.upsert_search_rows(P, [mine, theirs, closed_search, closed_other], scope=_x_scope)
+    store.upsert_detail_rows(P, [closed_detail], scope=_x_scope)
+    store.mark_deleted(P, {mine["id"], theirs["id"]})
+    h = store.view_health(P)
+    assert h["gone_from_acc"] == 1  # marked + deleted; unmarked deleted not counted
+    assert h["detail_waiting"] == 1  # closed_search only (marked, group 3, no detail)
+    assert mine["id"] not in _ids(store.view_rows(P, None))
+
+
+def test_detail_due_oldest_first_and_limit(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t = fx.BASE_TIME
+    c1 = rfi_factory(status="closed", updatedAt=fx.iso(t + timedelta(days=3)))
+    c2 = rfi_factory(status="closed", updatedAt=fx.iso(t + timedelta(days=1)))
+    c3 = rfi_factory(status="closed", updatedAt=fx.iso(t + timedelta(days=2)))
+    s = rfi_factory(status="closed", updatedAt=fx.iso(t + timedelta(days=9)),
+                    assignedTo=[{"id": OTHER}])  # unmarked, will go stale
+    unmarked = rfi_factory(status="closed", assignedTo=[{"id": OTHER}])
+    read = rfi_factory(status="closed")
+    gone = rfi_factory(status="closed", updatedAt=fx.iso(t))
+    store.upsert_search_rows(P, [c1, c2, c3, unmarked, gone])
+    store.upsert_detail_rows(P, [s, read])
+    store.upsert_search_rows(P, [{"id": s["id"], "status": "open"}])  # detail_stale
+    store.mark_deleted(P, {gone["id"]})
+    assert store.detail_due(P, 10) == [s["id"], c2["id"], c3["id"], c1["id"]]
+    assert store.detail_due(P, 2) == [s["id"], c2["id"]]
+    assert store.detail_due(P, 0) == []
+
+
+def test_nonterminal_without_detail_skips_closed(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    op = rfi_factory(status="open", title="X op")
+    ans = rfi_factory(status="answered", title="X ans", assignedTo=[{"id": OTHER}])
+    odd = rfi_factory(status="weirdNew", title="X odd")
+    closed = rfi_factory(status="closed", title="X cl")
+    void = rfi_factory(status="void", title="X vo")
+    read = rfi_factory(status="open", title="X rd")
+    out = rfi_factory(status="open", title="Y out")
+    gone = rfi_factory(status="open", title="X gone")
+    store.upsert_search_rows(P, [op, ans, odd, closed, void, out, gone], scope=_x_scope)
+    store.upsert_detail_rows(P, [read], scope=_x_scope)
+    store.mark_deleted(P, {gone["id"]})
+    assert store.nonterminal_without_detail(P) == sorted([op["id"], ans["id"], odd["id"]])
+
+
+def test_detail_due_includes_reopened_stale_rows(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = rfi_factory(status="closed")
+    store.upsert_detail_rows(P, [r])
+    assert store.detail_due(P, 10) == []
+    store.upsert_search_rows(P, [{"id": r["id"], "status": "open"}])
+    assert store.get_rfi(P, r["id"]).has_detail is True
+    assert store.detail_due(P, 10) == [r["id"]]
+    assert store.detail_due(P, 10) == [r["id"]]  # a read never clears it
+    store.upsert_detail_rows(P, [{**r, "status": "open"}])
+    assert store.detail_due(P, 10) == []

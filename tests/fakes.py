@@ -1068,6 +1068,65 @@ class InMemoryStore:
         with self._lock:
             return [rid for rid, r in self._live(project_id) if r.in_scope and not r.has_detail]
 
+    def _marked_live(self, project_id):
+        """(rid, row, derived entry) of live, in-scope, NYA-marked rows, id order."""
+        d = self._derived.get(project_id, {})
+        return [(rid, r, d[rid]) for rid, r in self._live(project_id)
+                if r.in_scope and d.get(rid, {}).get("nya_first_seen_at") is not None]
+
+    def view_rows(self, project_id, group) -> list[StoredRfi]:
+        with self._lock:
+            return [self._frozen(project_id, rid, r)
+                    for rid, r, e in self._marked_live(project_id)
+                    if e.get("view_group") in ((1, 2, 3) if group is None else (group,))]
+
+    def view_group_counts(self, project_id) -> dict[int, int]:
+        with self._lock:
+            out = {1: 0, 2: 0, 3: 0}
+            for _, _, e in self._marked_live(project_id):
+                if e.get("view_group") in out:
+                    out[e["view_group"]] += 1
+            return out
+
+    def view_health(self, project_id) -> dict:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            unread = waiting = gone = 0
+            for (p, rid), r in self._rfis.items():
+                if p != project_id:
+                    continue
+                e = d.get(rid, {})
+                marked = e.get("nya_first_seen_at") is not None
+                if r.deleted_at is not None:
+                    gone += marked
+                    continue
+                unread += not log_is_current(e.get("acts"))
+                waiting += (marked and e.get("view_group") == 3
+                            and (bool(e.get("detail_stale")) or not r.has_detail))
+            return {"history_unread": unread, "gone_from_acc": gone,
+                    "detail_waiting": waiting}
+
+    def detail_due(self, project_id, limit) -> list[str]:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            stale, unread = [], []
+            for rid, r in self._live(project_id):
+                e = d.get(rid, {})
+                at = r.columns["acc_updated_at"]
+                key = (at is not None, at or datetime.min.replace(tzinfo=UTC), rid)
+                if e.get("detail_stale"):
+                    stale.append(key)
+                elif (e.get("nya_first_seen_at") is not None and e.get("view_group") == 3
+                      and not r.has_detail):
+                    unread.append(key)
+            return [k[2] for k in sorted(stale) + sorted(unread)][:max(int(limit), 0)]
+
+    def nonterminal_without_detail(self, project_id) -> list[str]:
+        with self._lock:
+            return [rid for rid, r in self._live(project_id)
+                    if r.in_scope and not is_terminal(r.columns["status"])
+                    and not r.has_detail]
+
     def rescope(self, project_id, scope, scope_hash) -> int:
         with self._lock:
             self._need_project(project_id)

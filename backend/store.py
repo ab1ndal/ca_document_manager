@@ -1423,6 +1423,36 @@ class Store(Protocol):
         """Ids of live in-scope rows never read in detail, ordered by id (byte order)."""
         ...
 
+    # view groups (conditions mode): the list = live AND in_scope AND marked
+    def view_rows(self, project_id: str, group: int | None) -> list[StoredRfi]:
+        """Live, in-scope, NYA-marked (`nya_first_seen_at` set) rows with `view_group =
+        group` (None = all three groups), ordered by id (byte order)."""
+        ...
+
+    def view_group_counts(self, project_id: str) -> dict[int, int]:
+        """`view_rows` sizes per group in one read: `{1: n, 2: n, 3: n}` (missing -> 0)."""
+        ...
+
+    def view_health(self, project_id: str) -> dict:
+        """Coverage counters: `history_unread` = live rows with no stored activity log or one
+        failing `history.log_is_current` (comments ignored; a STALE signature over stored
+        entries does not count); `gone_from_acc` = marked rows deleted in ACC;
+        `detail_waiting` = live marked group-3 rows with `detail_stale` or never read in
+        detail."""
+        ...
+
+    def detail_due(self, project_id: str, limit: int) -> list[str]:
+        """Ids whose detail should be (re-)read, at most `limit`: live rows with
+        `detail_stale` (any group, marked or not) first, then live marked group-3 rows never
+        read in detail; each part oldest `acc_updated_at` first (NULLs first), then id. A
+        failed fetch leaves the flag, so the next run retries."""
+        ...
+
+    def nonterminal_without_detail(self, project_id: str) -> list[str]:
+        """Ids of live in-scope rows whose status is not terminal (`is_terminal`; unknown codes
+        and None count as non-terminal) and that were never read in detail, id order."""
+        ...
+
     def rescope(self, project_id: str, scope: ScopeFn, scope_hash: str) -> int:
         """One transaction with the project row locked: recompute `in_scope` of every row
         (deleted ones too); `became_candidate_at` is never touched (a scope edit never makes
