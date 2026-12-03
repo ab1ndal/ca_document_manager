@@ -67,15 +67,17 @@ Notes:
   `note:` line, and so is an addition NYA first had (first sighting, else received date) after
   the before snapshot's `takenAt` ("arrived after the before-snapshot": a genuine arrival between
   the snapshots). A before snapshot without `takenAt` (taken by older code) excuses no arrival:
-  retake `closed-dark.json` with the current code. Coverage: unread history fails;
-  RFIs NYA's ACC account can't see (ACC 403 "no view permission on rfi", marked
-  history-inaccessible by the sync/backfill, shown to PMs/Admins in the views) are a `note:`.
+  retake `closed-dark.json` with the current code. Coverage: unread history fails. Void and
+  private RFIs (ACC 403 "no view permission on rfi", marked history-inaccessible by the
+  sync/backfill) are ignored (spec Revision 2): in no group, never counted, never a failure; a
+  before RFI that is now void or private is a `note:` ("void or private: ignored").
   Any other difference = exit 1 = roll back.
-- `--backfill-history` also reads, by id, stored unread RFIs ACC's search omits (e.g. void
+- `--backfill-history` also reads, by id, stored unread RFIs ACC's search omits (never void
   ones; up to 100 per run, the rest count as pending), and marks RFIs ACC refuses as not visible
   instead of failing on them, so it reaches exit 0 with such RFIs present.
 - `reconcile-log`: every RFI number in NYA's Excel log is in the All group or explained (not in
-  ACC / never with the NYA account); anything unexplained = exit 1 = roll back. "Never with the
+  ACC / never with the NYA account / void or private); anything unexplained = exit 1 = roll
+  back. "Never with the
   NYA account" needs proof: a current stored activity log where the received rule matches
   nothing, and the rule does not hold on current data. An unread or stale log, or an unmarked
   row the rule matches (a broken mark), is unexplained, so run step 4's backfill to exit 0

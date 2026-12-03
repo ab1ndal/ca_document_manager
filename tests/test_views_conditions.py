@@ -745,9 +745,49 @@ def test_notices_only_when_asked(store, monkeypatch):
     monkeypatch.setattr(store, "view_health", lambda pid: {
         "history_unread": 0, "history_inaccessible": 3, "gone_from_acc": 4,
         "detail_waiting": 7, "ungrouped": 2})
-    want = {"goneFromAcc": 4, "detailWaiting": 7, "ungrouped": 2, "historyInaccessible": 3}
+    want = {"goneFromAcc": 4, "detailWaiting": 7, "ungrouped": 2}  # private: not a notice
     assert s.get_view_rows("inc-3", ALICE, notices=True)["notices"] == want
     assert s.get_view("INC 3", ALICE, notices=True)["notices"] == want
+
+
+def _void_and_private(store):
+    """A void RFI and an open RFI ACC refused as not visible, both with NYA (Revision 2)."""
+    void = fx.make_rfi(status="void", title="INC 3 - Void one")
+    private = fx.make_rfi(status="open", title="INC 3 - Private one")
+    store.upsert_detail_rows(P, [void, private])
+    store.set_history_inaccessible(P, {private["id"]})
+    return void["id"], private["id"]
+
+
+def _assert_ignored(s, view_id, hidden):
+    for key in ("with_nya", "open_other", "closed", "all"):
+        res = s.get_view_rows(view_id, ALICE, group=key)
+        assert not hidden & all_ids(res), key
+    totals = {k: s.get_view_rows(view_id, ALICE, group=k)["counts"]["items"]
+              for k in ("with_nya", "open_other", "closed", "all")}
+    assert s.get_view_rows(view_id, ALICE)["groupCounts"] == totals
+
+
+def test_void_and_private_rfis_are_in_no_group(store, monkeypatch):
+    migrate(store)
+    widen(store)
+    view = everything_view(store)
+    void, private = _void_and_private(store)
+    stored = store.get_rfi(P, void)
+    assert stored.view_group == GROUP_CLOSED and stored.ignored  # stored, terminal, ignored
+    assert store.get_rfi(P, private).ignored
+    assert store.get_rfi(P, private).history_inaccessible_at is not None
+    s = svc(store)
+    _assert_ignored(s, view["id"], {void, private})
+    h = store.view_health(P)
+    assert h["ungrouped"] == 0
+    # the stale-rules path (the request's scope rows split by stored group) leaves them out too
+    real = store.get_project
+    monkeypatch.setattr(store, "get_project",
+                        lambda pid: {**real(pid), "involvement_hash": "older-rule"})
+    s = svc(store)
+    assert WARN_GROUPS_UPDATING in s.get_view_rows(view["id"], ALICE)["warnings"]
+    _assert_ignored(s, view["id"], {void, private})
 
 
 def test_invalid_group_raises(store):

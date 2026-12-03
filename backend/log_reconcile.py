@@ -1,7 +1,7 @@
 """Reconcile NYA's Excel RFI log with the app (spec Revision 1, R8.3, rollout gate step 3):
 every RFI number in the log must be in the app's All group or explained (not in ACC, never
-with the NYA account as proven by a current activity log, deleted in ACC). Reads the store
-only; the CLI is `python -m backend.snapshot_cli reconcile-log`."""
+with the NYA account as proven by a current activity log, deleted in ACC, void or private).
+Reads the store only; the CLI is `python -m backend.snapshot_cli reconcile-log`."""
 from __future__ import annotations
 
 import re
@@ -12,11 +12,12 @@ from backend.store import VIEW_GROUPS, number_key
 # header spellings (folded) of the RFI number column
 NUMBER_HEADERS = ("rfi #", "rfi no", "rfi number")
 HEADER_SCAN_ROWS = 50  # logs keep title / tally rows above the header
-CLASSES = ("in_all", "not_in_acc", "never_with_nya", "gone_from_acc", "unexplained")
+CLASSES = ("in_all", "not_in_acc", "never_with_nya", "gone_from_acc", "void_or_private",
+           "unexplained")
 # each class as the CLI prints it
 WORDS = {"in_all": "in All", "not_in_acc": "not in ACC",
          "never_with_nya": "never with NYA account", "gone_from_acc": "gone from ACC",
-         "unexplained": "unexplained"}
+         "void_or_private": "void or private", "unexplained": "unexplained"}
 
 
 def _fold(value) -> str:
@@ -119,12 +120,15 @@ def reconcile(store, project_id: str, numbers: list[str]) -> dict:
     yet); else gone_from_acc = a marked row deleted in ACC; else never_with_nya = stored,
     never marked, and every such row proven so (`_never_with_nya`: current activity log,
     the received rule matches neither the log nor the current data); an unproven unmarked
-    row is unexplained; no stored row -> not_in_acc."""
+    row is unexplained; no stored row -> not_in_acc. Ignored rows (`rfi_marks` "ignored":
+    void or history-inaccessible, Revision 2) are left out first; a number whose only stored
+    rows are ignored -> void_or_private."""
     by_number: dict[str, list[dict]] = {}
     for m in store.rfi_marks(project_id):
         by_number.setdefault(number_key(m["number"]), []).append(m)
     groups = set(VIEW_GROUPS.values())
-    rows_of = {n: by_number.get(number_key(n), []) for n in numbers}
+    stored_of = {n: by_number.get(number_key(n), []) for n in numbers}
+    rows_of = {n: [m for m in stored if not m.get("ignored")] for n, stored in stored_of.items()}
     unmarked = {m["id"] for n in numbers for m in rows_of[n]
                 if not any(x["marked"] for x in rows_of[n])}
     proven = _never_with_nya(store, project_id, unmarked)
@@ -133,7 +137,7 @@ def reconcile(store, project_id: str, numbers: list[str]) -> dict:
         rows = rows_of[n]
         marked = [m for m in rows if m["marked"]]
         if not rows:
-            cls = "not_in_acc"
+            cls = "void_or_private" if stored_of[n] else "not_in_acc"
         elif any(not m["deleted"] and m["inScope"] and m["viewGroup"] in groups
                  for m in marked):
             cls = "in_all"

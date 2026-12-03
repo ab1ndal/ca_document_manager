@@ -25,6 +25,8 @@ from backend.rfi_columns import extract_columns, parse_ts
 from backend.secrets_box import SecretBox, TokenCryptoError, generate_key
 from backend.store import (
     DECISIONS,
+    IGNORED_STATUSES,
+    is_ignored,
     FIND_LIMIT,
     OAUTH_STATE_TTL_SECONDS,
     OPEN_STATUSES,
@@ -145,6 +147,7 @@ class _Row:
             view_group=derived.get("view_group"),
             nya_first_seen_at=derived.get("nya_first_seen_at"),
             nya_seen_source=derived.get("nya_seen_source"),
+            history_inaccessible_at=derived.get("inaccessible_at"),
         )
 
 
@@ -1084,10 +1087,15 @@ class InMemoryStore:
             if e.get("nya_first_seen_at") is None or e.get("view_group") not in groups:
                 continue
             r = self._rfis.get((project_id, rid))
-            if r is not None and r.deleted_at is None and r.in_scope:
+            if (r is not None and r.deleted_at is None and r.in_scope
+                    and not self._ignored(r, e)):
                 out.append((rid, r, e))
         out.sort(key=lambda t: t[0])
         return out
+
+    @staticmethod
+    def _ignored(row: _Row, e: dict) -> bool:
+        return is_ignored(row.columns.get("status"), e.get("inaccessible_at"))
 
     def view_rows(self, project_id, group) -> list[StoredRfi]:
         with self._lock:
@@ -1112,13 +1120,14 @@ class InMemoryStore:
                     continue
                 e = d.get(rid, {})
                 marked = e.get("nya_first_seen_at") is not None
+                if r.deleted_at is None and e.get("inaccessible_at") is not None:
+                    inaccessible += 1
+                if self._ignored(r, e):
+                    continue
                 if r.deleted_at is not None:
                     gone += marked
                     continue
-                if e.get("inaccessible_at") is not None:
-                    inaccessible += 1
-                else:
-                    unread += not e.get("log_current", False)
+                unread += not e.get("log_current", False)
                 waiting += (marked and e.get("view_group") == GROUP_CLOSED
                             and (bool(e.get("detail_stale")) or not r.has_detail))
                 ungrouped += e.get("view_group") is None
@@ -1130,7 +1139,8 @@ class InMemoryStore:
             d = self._derived.get(project_id, {})
             out = []
             for (p, rid), r in self._rfis.items():
-                if p != project_id or r.deleted_at is not None:
+                if (p != project_id or r.deleted_at is not None
+                        or r.columns.get("status") in IGNORED_STATUSES):
                     continue
                 e = d.get(rid, {})
                 if (not e.get("log_current", False)
@@ -1157,7 +1167,8 @@ class InMemoryStore:
                 out.append({"id": rid, "number": str(r.data.get("customIdentifier") or ""),
                             "deleted": r.deleted_at is not None,
                             "marked": e.get("nya_first_seen_at") is not None,
-                            "inScope": bool(r.in_scope), "viewGroup": e.get("view_group")})
+                            "inScope": bool(r.in_scope), "viewGroup": e.get("view_group"),
+                            "ignored": self._ignored(r, e)})
             return out
 
     def detail_due(self, project_id, limit) -> list[str]:

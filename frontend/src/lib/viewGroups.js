@@ -56,8 +56,6 @@ export const groupCountText = (n) => `${rfis(n)} NYA took part in`;
 
 export const coverageText = (n) => `${rfis(n)} not checked yet — closed RFIs NYA took part in may be missing`;
 
-export const inaccessibleText = (n) => `${rfis(n)} NYA's ACC account can't see`;
-
 export const goneText = (n) => `${rfis(n)} NYA took part in ${one(n) ? "is" : "are"} no longer in ACC`;
 
 export const detailWaitingText = (n) =>

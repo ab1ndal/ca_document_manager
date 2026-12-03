@@ -1089,8 +1089,7 @@ def test_view_rows_route_groups_and_notices(cenv):
     assert "notices" not in body  # staff
     body = cenv.http.get(f"{BASE}/views/inc-3/rows?group=closed", headers=PM_AUTH).json()
     assert body["group"] == "closed" and rid in _ids(body)
-    assert set(body["notices"]) == {"goneFromAcc", "detailWaiting", "ungrouped",
-                                    "historyInaccessible"}
+    assert set(body["notices"]) == {"goneFromAcc", "detailWaiting", "ungrouped"}
     assert "notices" in cenv.http.get(f"{BASE}/views/inc-3/rows",
                                       headers=ADMIN_AUTH).json()
 

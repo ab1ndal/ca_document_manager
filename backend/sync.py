@@ -122,8 +122,9 @@ FULL_ACTIVITY_MAX_RFIS = 600
 FULL_ACTIVITY_BUDGET_SECONDS = 300.0
 INCREMENTAL_ACTIVITY_MAX_RFIS = 24
 INCREMENTAL_ACTIVITY_BUDGET_SECONDS = 4.0
-# Unread stored RFIs ACC's search did not return (e.g. void ones), read by id per full sync /
-# history backfill: at most this many (readable first, then those ACC refused as not visible).
+# Unread stored RFIs ACC's search did not return (never void ones: ignored), read by id per
+# full sync / history backfill: at most this many (readable first, then those ACC refused
+# as not visible).
 HISTORY_BY_ID_MAX = 100
 # ACC's 403 body title for an RFI the connected account can't see: history inaccessible, not a
 # retryable failure (`Store.set_history_inaccessible`; cleared by a later successful read).
@@ -1023,8 +1024,9 @@ class _Run:
     # ------------------------------------------------------------ activity log
 
     def unread_rows_by_id(self, seen: set[str]) -> list[dict]:
-        """Stored live rows whose history is unread (`Store.history_unread_ids`) that the
-        search pass (`seen`) did not return, e.g. void RFIs ACC's search omits: readable first,
+        """Stored live rows whose history is unread (`Store.history_unread_ids`; void rows
+        never: they are ignored, Revision 2) that the search pass (`seen`) did not return,
+        e.g. RFIs ACC's search omits: readable first,
         then those ACC refused as not visible (a retry), at most HISTORY_BY_ID_MAX. Counts
         `history_by_id` and `history_by_id_left` (readable ones over the cap: the next run)."""
         readable = [i for i in self.store.history_unread_ids(self.pid) if i not in seen]
@@ -1566,9 +1568,10 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
     recorded per batch, stale marks cleared by the new signatures; stale RFIs first).
 
     Signatures come from ACC search rows (one read-only paging pass, as a full sync hashes
-    them), so the next syncs find nothing due; stored unread live RFIs the search omits (e.g.
-    void ones) are added by id (`_Run.unread_rows_by_id`, at most HISTORY_BY_ID_MAX per call;
-    the rest count as pending). An RFI ACC refuses with "no view permission on rfi" is marked
+    them), so the next syncs find nothing due; stored unread live RFIs the search omits
+    (never void ones: ignored) are added by id (`_Run.unread_rows_by_id`, at most
+    HISTORY_BY_ID_MAX per call; the rest count as pending). An RFI ACC refuses with "no view
+    permission on rfi" is marked
     history-inaccessible (`history_inaccessible`), never pending nor failed. Each batch takes
     the project's sync lock (polling up to HISTORY_BACKFILL_LOCK_WAIT_SECONDS while a sync or
     another backfill holds it), re-checks the platform pick like `run_sync`, is fenced like a sync and releases the
@@ -1637,7 +1640,7 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
                 if rows is None:
                     seen, verified = run.page_verified({}, "createdAt", "backfill",
                                                           upsert=False)
-                    # stored unread RFIs the search omits (e.g. void): read by id, capped
+                    # stored unread RFIs the search omits (never void): read by id, capped
                     rows = list(seen.values()) + run.unread_rows_by_id(set(seen))
                     counts["history_by_id"] = run.counts["history_by_id"]
                     left = run.counts["history_by_id_left"]

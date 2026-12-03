@@ -72,7 +72,8 @@ the NYA marks or stored groups) and `readsReceived` (its filter reads "Received 
 level `involvement` (`{id: "assignee" | "coreviewer" | "both" | "neither"}` on current data for
 every RFI in any view's default group), `coverage` (`store.view_health`) and `numbers` (`{id:
 RFI number}` of every RFI a view names, so `gate` prints numbers) and `firstSeen` (`{id: when
-NYA first had it | None}` for the default-group RFIs; never compared). Every snapshot records
+NYA first had it | None}` for the default-group RFIs; never compared) and `ignored` (sorted ids
+of the live void / private RFIs, in no group; never compared). Every snapshot records
 `takenAt` (UTC; never compared): `gate` excuses an unexpected default-group addition NYA first
 had after the before snapshot's time (a note). A key on one side only (an
 older snapshot, or the legacy side) is a `note:` (`one_sided_notes`), never a difference;
@@ -254,7 +255,8 @@ class _Groups:
         out = []
         for rid in self.candidates:
             rfi = self.store.get_rfi(self.pid, rid)
-            if rfi is None or rfi.deleted_at is not None or not self.in_scope(rfi.data):
+            if (rfi is None or rfi.deleted_at is not None or rfi.ignored
+                    or not self.in_scope(rfi.data)):
                 continue
             if plan.filter is not None and not plan.filter.matches(rfi.data):
                 continue
@@ -375,6 +377,9 @@ def snapshot(views_service, user, project_id: str | None = None) -> dict:
                 named |= set(ids)
         out["involvement"] = {rid: groups.involvement(rid) for rid in sorted(default)}
         out["coverage"] = dict(store.view_health(project_id))
+        # live RFIs in no group because void or private (Revision 2): `gate` notes removals
+        out["ignored"] = sorted(m["id"] for m in store.rfi_marks(project_id)
+                                if m.get("ignored") and not m["deleted"])
         out["numbers"] = {rid: groups.number(rid) for rid in sorted(named)}
         # when NYA first had each listed RFI: `gate` excuses an addition that arrived after
         # the before snapshot was taken
@@ -806,7 +811,7 @@ def diff(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
 
 
 READ_PREFIXES = ("get_", "list_", "open_", "sync_", "all_", "candidate_", "scope_",
-                 "received_backlog", "view_", "detail_")
+                 "received_backlog", "view_", "detail_", "rfi_marks")
 
 
 def _freeze(value: Any) -> Any:
@@ -1108,9 +1113,10 @@ def gate(before: dict, after: dict, labels: Labels | None = None
     listed, or a before id removed fails (a removal is a note when the view's filter reads
     "Received by NYA" and the RFI's received date moved); co-reviewer additions are notes, and
     so is an unexpected addition NYA first had (after `firstSeen`, else its received date)
-    after the before snapshot's `takenAt` (a genuine arrival in the window). The after coverage
-    must show no unread history and no ungrouped RFI (RFIs NYA's ACC account can't see are a
-    note); a view in one snapshot only fails."""
+    after the before snapshot's `takenAt` (a genuine arrival in the window). A before id the
+    after snapshot lists as `ignored` (void or private, Revision 2) is a removal note. The
+    after coverage must show no unread history and no ungrouped RFI (both leave ignored RFIs
+    out; RFIs NYA's ACC account can't see are a note); a view in one snapshot only fails."""
     before, after = normalize(before), normalize(after)
     labels = labels or file_labels(before, after)
     failures: list[str] = []
@@ -1127,8 +1133,8 @@ def gate(before: dict, after: dict, labels: Labels | None = None
                             "older code; run a full sync)")
         if int(cov.get("history_inaccessible") or 0) != 0:
             notes.append(f"note: coverage: {int(cov['history_inaccessible'])} RFIs NYA's ACC "
-                         "account can't see (their history cannot be read; not counted as "
-                         "unread)")
+                         "account can't see (ignored)")
+    ignored = set(after.get("ignored") or ())
     vb, va = before.get("views") or {}, after.get("views") or {}
     rb, ra = before.get("received") or {}, after.get("received") or {}
 
@@ -1156,7 +1162,9 @@ def gate(before: dict, after: dict, labels: Labels | None = None
         notes += [f"note: {view}: + {labels.rfi(r)} (co-reviewer)"
                   for r in sorted((now & expected) - was, key=order)]
         for r in sorted(was - now, key=order):
-            if a.get("readsReceived") and r in rb and r in ra and rb[r] != ra[r]:
+            if r in ignored:
+                notes.append(f"note: {view}: - {labels.rfi(r)} (void or private: ignored)")
+            elif a.get("readsReceived") and r in rb and r in ra and rb[r] != ra[r]:
                 notes.append(f"note: {view}: - {labels.rfi(r)} (received date moved: "
                              f"{rb[r]} -> {ra[r]})")
             else:

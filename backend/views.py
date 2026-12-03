@@ -669,7 +669,8 @@ class ViewService:
 
     def _group_rows(self, cctx: ConditionContext, user, group: str, project: dict
                     ) -> tuple[list[StoredRfi], list[str], dict[int, int]]:
-        """The listed rows of `group` (live, in scope, NYA-marked), the warnings and the rows
+        """The listed rows of `group` (live, in scope, NYA-marked, not ignored: void or
+        history-inaccessible RFIs are in no group), the warnings and the rows
         per stored group. Scope and marks current -> the store's group read and its GROUP BY
         counts; else the request's scope rows (`_scope`) split by their stored `view_group`
         (the marks are never evaluated here) with a warning, counted from that same list."""
@@ -683,6 +684,7 @@ class ViewService:
             return (self.store.view_rows(self.project_id, want), [],
                     self.store.view_group_counts(self.project_id))
         rows, warnings = self._scope(cctx, user, scope)
+        rows = [r for r in rows if not r.ignored]  # void / private: in no group (as view_rows)
         if isinstance(inv, CompileError):
             log.warning("project %s: received rule not usable, stored groups shown: %s",
                         self.project_id, "; ".join(inv.messages))
@@ -702,9 +704,8 @@ class ViewService:
         """`group`, `groupCounts` (rows per group before classification), `coverage` (RFIs
         whose history is unread, outside "With NYA now" only; None when 0) and, for managers,
         `notices` (marked RFIs gone from ACC, closed RFIs waiting for a detail refresh, live RFIs
-        in no group: written by older code, missing from every group until re-synced, and
-        `historyInaccessible`: RFIs NYA's ACC account can't see, whose history can't be read and
-        is not counted in `coverage`)."""
+        in no group: written by older code, missing from every group until re-synced). Void
+        RFIs and RFIs NYA's ACC account can't see are ignored: in no count and no notice."""
         by_key = {k: int(counts.get(g, 0)) for k, g in VIEW_GROUPS.items()}
         by_key["all"] = sum(by_key.values())
         out: dict[str, Any] = {"group": group, "groupCounts": by_key, "coverage": None}
@@ -717,9 +718,7 @@ class ViewService:
         if notices:
             out["notices"] = {"goneFromAcc": int(health.get("gone_from_acc") or 0),
                               "detailWaiting": int(health.get("detail_waiting") or 0),
-                              "ungrouped": int(health.get("ungrouped") or 0),
-                              "historyInaccessible": int(health.get("history_inaccessible")
-                                                         or 0)}
+                              "ungrouped": int(health.get("ungrouped") or 0)}
         return out
 
     def _place(self, rfi: StoredRfi, plan: _ViewPlan,

@@ -345,6 +345,34 @@ def test_full_sync_reads_unread_rfis_the_search_omits(clock, monkeypatch):
     assert (h["history_unread"], h["history_inaccessible"]) == (0, 1)
 
 
+def void(store, acc, rfi):
+    """The stored RFI was voided; ACC's search omits it (as it does for void RFIs)."""
+    acc.rfis[rfi["id"]]["status"] = "void"
+    store.upsert_detail_rows(PID, [{**rfi, "status": "void"}])
+    hide(acc, rfi["id"])
+
+
+def test_void_rfis_are_never_read_by_id(clock, monkeypatch):
+    store, acc, rfis = env(clock, monkeypatch, n=3)
+    void(store, acc, rfis[0])
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert out["status"] == "ok", out
+    assert rfis[0]["id"] not in calls(acc, "rfi_activities")
+    assert out["counts"]["history_pending"] == 0
+    assert out["counts"].get("history_by_id", 0) == 0
+    assert store.view_health(PID)["history_unread"] == 0  # void: not counted
+
+
+def test_full_sync_never_reads_void_rfis_by_id(clock, monkeypatch):
+    store, acc, rfis = env(clock, monkeypatch, n=2)
+    void(store, acc, rfis[0])
+    acc.calls.clear()
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert res["status"] in ("ok", "warning"), res
+    assert calls(acc, "rfi_activities") == [rfis[1]["id"]]
+    assert res["counts"].get("history_by_id", 0) == 0
+
+
 def test_cli_exit_code_and_summary(monkeypatch, capsys):
     results = iter([
         {"status": "incomplete", "batches": 1, "error": None, "warnings": [],

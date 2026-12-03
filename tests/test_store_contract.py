@@ -4387,6 +4387,40 @@ def test_history_inaccessible_leaves_unread_and_clears_on_read(store, rfi_factor
     assert store.history_unread_ids(P, inaccessible=True) == []
 
 
+def test_void_and_private_rows_are_ignored(store, rfi_factory):
+    """Revision 2: void RFIs and RFIs ACC refuses as not visible stay stored (void keeps its
+    terminal group) but are listed, counted and read nowhere."""
+    a, b, c, d, e, f = _group_fixture(store, rfi_factory)
+    void = rfi_factory(status="void", title="X void")
+    private = rfi_factory(status="open", title="X private")
+    void_gone = rfi_factory(status="void", title="X void gone")
+    store.upsert_search_rows(P, [void, private, void_gone], scope=_x_scope)
+    store.mark_deleted(P, {void_gone["id"]})
+    store.set_history_inaccessible(P, {private["id"]})
+    assert store.get_rfi(P, void["id"]).view_group == 3
+    assert store.get_rfi(P, void["id"]).ignored and store.get_rfi(P, private["id"]).ignored
+    assert store.get_rfi(P, private["id"]).history_inaccessible_at is not None
+    assert not store.get_rfi(P, a["id"]).ignored
+    assert store.get_rfi(P, a["id"]).history_inaccessible_at is None
+    assert _ids(store.view_rows(P, None)) == sorted([a["id"], c["id"], d["id"]])
+    assert _ids(store.view_rows(P, 3)) == [d["id"]]
+    assert _ids(store.view_rows(P, 1)) == [a["id"]]
+    assert store.view_group_counts(P) == {1: 1, 2: 1, 3: 1}
+    h = store.view_health(P)
+    assert h["history_unread"] == 5  # a b c d e: no log stored; void/private not counted
+    assert h["history_inaccessible"] == 1
+    assert h["gone_from_acc"] == 1  # f (the deleted void row is ignored)
+    assert h["detail_waiting"] == 1  # d (the void row in group 3 is ignored)
+    assert h["ungrouped"] == 0
+    assert void["id"] not in store.history_unread_ids(P)
+    assert store.history_unread_ids(P, inaccessible=True) == [private["id"]]
+    store.set_history_inaccessible(P, {void["id"]})
+    assert store.history_unread_ids(P, inaccessible=True) == [private["id"]]  # void: never
+    marks = {m["id"]: m for m in store.rfi_marks(P)}
+    assert all(marks[i]["ignored"] for i in (void["id"], private["id"], void_gone["id"]))
+    assert not any(marks[x["id"]]["ignored"] for x in (a, b, c, d, e, f))
+
+
 def test_pg_view_health_never_reads_activity_logs(pg_store):
     from backend import pg_store as pg_store_mod
 
@@ -4428,7 +4462,8 @@ def test_rfi_marks_every_row_with_mark_scope_and_group(store, rfi_factory):
     got = {m["id"]: m for m in store.rfi_marks(P)}
     assert set(got) == {r["id"] for r in (mine, theirs, out, gone, blank)}
     assert got[mine["id"]] == {"id": mine["id"], "number": "0042", "deleted": False,
-                               "marked": True, "inScope": True, "viewGroup": 1}
+                               "marked": True, "inScope": True, "viewGroup": 1,
+                               "ignored": False}
     assert got[theirs["id"]]["marked"] is False and got[theirs["id"]]["viewGroup"] == 2
     assert got[out["id"]]["marked"] is True and got[out["id"]]["inScope"] is False
     assert got[gone["id"]]["deleted"] is True and got[gone["id"]]["marked"] is True

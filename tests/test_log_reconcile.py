@@ -76,6 +76,11 @@ def reconcile_fixture(store, rfi_factory):
                              assignedTo=[{"id": OTHER}]),
         "inlog": rfi_factory(status="open", title="X inlog", customIdentifier="108",
                              assignedTo=[{"id": OTHER}]),
+        # Revision 2: void and private RFIs are ignored (stored, in no group)
+        "void": rfi_factory(status="void", title="X void", customIdentifier="109"),
+        "private": rfi_factory(status="open", title="X private", customIdentifier="110"),
+        "void_other": rfi_factory(status="void", title="X void other", customIdentifier="111",
+                                  assignedTo=[{"id": OTHER}]),
     }
     store.upsert_search_rows(P, list(rows.values()), scope=_x_scope)
     store.mark_deleted(P, {rows["gone"]["id"]})
@@ -89,6 +94,7 @@ def reconcile_fixture(store, rfi_factory):
         store.set_activity_log(P, {r["id"]: (activity_signature(r), None,
                                              [dict(e, model="rfi") for e in entries])})
     store.mark_history_stale(P, {rows["stale"]["id"]})
+    store.set_history_inaccessible(P, {rows["private"]["id"]})
     return rows
 
 
@@ -100,11 +106,12 @@ def store(request):
 def test_reconcile_classes(store, rfi_factory):
     reconcile_fixture(store, rfi_factory)
     got = log_reconcile.reconcile(store, P, ["101", "102", "103", "104", "105", "999",
-                                             "106", "107", "108"])
+                                             "106", "107", "108", "109", "110", "111"])
     # 106 log never read, 107 log stale, 108 the received rule holds in the log but the row
     # is unmarked (a broken mark): unproven -> unexplained, never "never with NYA"
     assert got == {"in_all": ["101", "102"], "not_in_acc": ["999"],
                    "never_with_nya": ["103"], "gone_from_acc": ["104"],
+                   "void_or_private": ["109", "110", "111"],
                    "unexplained": ["105", "106", "107", "108"]}
 
 
@@ -112,9 +119,10 @@ def test_reconcile_cli_exit_codes(memory_store, rfi_factory, tmp_path, monkeypat
     memory_store.create_project(P, "UCSF", "acc", "admin@nya.com")
     rows = reconcile_fixture(memory_store, rfi_factory)
     monkeypatch.setattr(snapshot_cli, "_store_from_env", lambda: (memory_store, None))
-    ok = write_log(tmp_path / "ok.xlsx", [["RFI #"], [101], [103], [104], [999]])
+    ok = write_log(tmp_path / "ok.xlsx", [["RFI #"], [101], [103], [104], [999], [109]])
     assert snapshot_cli.main(["reconcile-log", "--project", P, "--xlsx", str(ok)]) == 0
     out = capsys.readouterr().out
+    assert "void or private: 1" in out
     assert "in All: 1" in out and "not in ACC: 1" in out and "999" in out
     assert "unexplained: 0" in out
     assert not any(r["id"] in out for r in rows.values())  # numbers only, never ids

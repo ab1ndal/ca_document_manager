@@ -68,6 +68,7 @@ from backend.store import (
     legacy_involved,
     view_group,
     VIEW_GROUPS,
+    IGNORED_STATUSES,
     detail_stale_after,
     enters_with_nya,
     normalize_emails,
@@ -108,7 +109,8 @@ _OPEN = list(OPEN_STATUSES)
 # with `r.` (`FOR UPDATE OF r`). `_RFI_NAMES`: the same columns read back from a subquery.
 _RFI_FIELDS = (("r", "data"), ("r", "first_seen_at"), ("r", "became_candidate_at"),
                ("r", "acc_updated_at"), ("r", "has_detail"), ("r", "deleted_at"),
-               ("d", "view_group"), ("d", "nya_first_seen_at"), ("d", "nya_seen_source"))
+               ("d", "view_group"), ("d", "nya_first_seen_at"), ("d", "nya_seen_source"),
+               ("d", "history_inaccessible_at"))
 _RFI_NAMES = ", ".join(col for _, col in _RFI_FIELDS)
 _RFI_COLS = ", ".join(f"{alias}.{col}" for alias, col in _RFI_FIELDS)
 _RFI_FROM = ("rfis r LEFT JOIN rfi_derived d"
@@ -120,17 +122,24 @@ _LOG_OLD_FORMAT_SQL = ("(CASE WHEN jsonb_typeof({col}) = 'array'"
                        " THEN EXISTS (SELECT 1 FROM jsonb_array_elements({col}) e"
                        " WHERE jsonb_typeof(e) = 'object' AND NOT e ? 'model')"
                        " ELSE true END)")
+# SQL form of `store.is_ignored` over `{_RFI_FROM}` (void or history-inaccessible); NULL-safe
+# (a NULL status or a missing derived row is not ignored)
+_IGNORED_SQL = ("(COALESCE(r.status IN ("
+                + ", ".join(f"'{st}'" for st in IGNORED_STATUSES)
+                + "), false) OR d.history_inaccessible_at IS NOT NULL)")
 # `view_health` (every manager view request): counts only, never reads the activity logs
 # (`rfi_derived.history_unread`, migration 13, is kept by a trigger)
 _VIEW_HEALTH_SQL = (
     "SELECT"
     "  count(*) FILTER (WHERE r.deleted_at IS NULL AND COALESCE(d.history_unread, true)"
-    "    AND d.history_inaccessible_at IS NULL),"
-    "  count(*) FILTER (WHERE r.deleted_at IS NOT NULL AND d.nya_first_seen_at IS NOT NULL),"
+    f"    AND NOT {_IGNORED_SQL}),"
+    "  count(*) FILTER (WHERE r.deleted_at IS NOT NULL AND d.nya_first_seen_at IS NOT NULL"
+    f"    AND NOT {_IGNORED_SQL}),"
     "  count(*) FILTER (WHERE r.deleted_at IS NULL"
     "    AND d.nya_first_seen_at IS NOT NULL AND d.view_group = 3"
-    "    AND (d.detail_stale OR NOT r.has_detail)),"
-    "  count(*) FILTER (WHERE r.deleted_at IS NULL AND d.view_group IS NULL),"
+    f"    AND (d.detail_stale OR NOT r.has_detail) AND NOT {_IGNORED_SQL}),"
+    f"  count(*) FILTER (WHERE r.deleted_at IS NULL AND d.view_group IS NULL"
+    f"    AND NOT {_IGNORED_SQL}),"
     "  count(*) FILTER (WHERE r.deleted_at IS NULL AND d.history_inaccessible_at IS NOT NULL)"
     f" FROM {_RFI_FROM} WHERE r.project_id = %s")
 _CAT_TABLES = ("catalog_options", "catalog_fields", "catalog_versions")  # delete order (FK)
@@ -201,10 +210,12 @@ def _like_prefix(text: str) -> str:
 
 
 def _rfi(row) -> StoredRfi:
-    data, first_seen, became, updated, has_detail, deleted, group, nya_first, nya_src = row
+    (data, first_seen, became, updated, has_detail, deleted, group, nya_first, nya_src,
+     hidden_at) = row
     return StoredRfi(data=data, first_seen_at=first_seen, became_candidate_at=became,
                      acc_updated_at=updated, has_detail=has_detail, deleted_at=deleted,
-                     view_group=group, nya_first_seen_at=nya_first, nya_seen_source=nya_src)
+                     view_group=group, nya_first_seen_at=nya_first, nya_seen_source=nya_src,
+                     history_inaccessible_at=hidden_at)
 
 
 def _creds(row, box: SecretBox) -> Credentials | None:
@@ -2031,9 +2042,11 @@ class PostgresStore:
                 (project_id,)).fetchall()
         return [r[0] for r in rows]
 
-    # the view list: live AND in_scope AND marked (rfi_derived_view_group index)
+    # the view list: live AND in_scope AND marked AND not ignored (rfi_derived_view_group
+    # index)
     _VIEW_WHERE = ("r.project_id = %(pid)s AND r.deleted_at IS NULL AND r.in_scope"
-                   " AND d.nya_first_seen_at IS NOT NULL AND d.view_group IS NOT NULL")
+                   " AND d.nya_first_seen_at IS NOT NULL AND d.view_group IS NOT NULL"
+                   f" AND NOT {_IGNORED_SQL}")
 
     def view_rows(self, project_id, group) -> list[StoredRfi]:
         with self._tx() as conn:
@@ -2066,7 +2079,9 @@ class PostgresStore:
                 f"SELECT r.id FROM {_RFI_FROM} WHERE r.project_id = %s AND r.deleted_at IS NULL"
                 "  AND COALESCE(d.history_unread, true)"
                 "  AND (d.history_inaccessible_at IS NOT NULL) = %s"
-                " ORDER BY r.id COLLATE \"C\"", (project_id, bool(inaccessible))).fetchall()
+                "  AND NOT COALESCE(r.status = ANY(%s), false)"
+                " ORDER BY r.id COLLATE \"C\"",
+                (project_id, bool(inaccessible), list(IGNORED_STATUSES))).fetchall()
         return [r[0] for r in rows]
 
     def set_history_inaccessible(self, project_id, ids) -> None:
@@ -2091,12 +2106,13 @@ class PostgresStore:
             rows = conn.execute(
                 "SELECT r.id, COALESCE(r.data->>'customIdentifier', ''),"
                 " r.deleted_at IS NOT NULL, d.nya_first_seen_at IS NOT NULL,"
-                f" COALESCE(r.in_scope, false), d.view_group FROM {_RFI_FROM}"
+                f" COALESCE(r.in_scope, false), d.view_group, {_IGNORED_SQL} FROM {_RFI_FROM}"
                 " WHERE r.project_id = %s ORDER BY r.id COLLATE \"C\"",
                 (project_id,)).fetchall()
         return [{"id": r[0], "number": r[1], "deleted": bool(r[2]), "marked": bool(r[3]),
                  "inScope": bool(r[4]),
-                 "viewGroup": None if r[5] is None else int(r[5])} for r in rows]
+                 "viewGroup": None if r[5] is None else int(r[5]),
+                 "ignored": bool(r[6])} for r in rows]
 
     def detail_due(self, project_id, limit) -> list[str]:
         limit = max(int(limit), 0)

@@ -282,3 +282,24 @@ so the crawl/backfill re-reads it instead of guessing the wording. (Live data al
 
 Ball-in-court ledger (gain/lose rows), turnaround metrics, "came back to NYA" alerts, firm-wide
 portfolio list, "N RFIs NYA never touched" browser.
+
+## Revision 2 (2026-12-03, user): ignore void + private — overrides above
+
+User decision: "We should ignore private and void RFIs". **Ignored** = status `void`
+(`store.IGNORED_STATUSES`) or private: ACC refuses the RFI to NYA's account (403 "no view
+permission on rfi", `rfi_derived.history_inaccessible_at`, migration 14). Rows stay stored;
+`TERMINAL_STATUSES` is unchanged (void is still terminal for `view_group`, `detail_stale` and the
+detail queue).
+
+- Views: ignored RFIs are in no group (`view_rows` / `view_group_counts` and the stale-rules path
+  leave them out); Closed = closed + rejected. Group counts exclude them.
+- Coverage: `view_health` counts ignored rows in none of `history_unread`, `gone_from_acc`,
+  `detail_waiting`, `ungrouped`; `history_inaccessible` stays as an ops-only count (snapshot
+  coverage, gate note). No user-facing notice (the "N RFIs NYA's ACC account can't see" banner is
+  removed).
+- Sync / `--backfill-history`: the by-id read of unread RFIs the search omits never reads void
+  rows; a 403 "no view permission on rfi" still marks the RFI private (then ignored).
+- `gate`: ignored RFIs never block (coverage leaves them out; a before id the after snapshot lists
+  under `ignored` is a removal `note:`; private RFIs are never an expected co-reviewer).
+  `reconcile-log`: a log number whose only stored rows are ignored is `void_or_private` ("void or
+  private"), an explained class.

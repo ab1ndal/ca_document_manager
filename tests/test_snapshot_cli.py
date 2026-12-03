@@ -1143,8 +1143,34 @@ def test_gate_inaccessible_history_is_a_note():
     after["coverage"]["history_inaccessible"] = 2
     failures, notes = snapshot_cli.gate(before, after)
     assert failures == []
-    assert notes == ["note: coverage: 2 RFIs NYA's ACC account can't see (their history "
-                     "cannot be read; not counted as unread)"]
+    assert notes == ["note: coverage: 2 RFIs NYA's ACC account can't see (ignored)"]
+
+
+def test_gate_removed_void_or_private_rfi_is_a_note():
+    before = gsnap({"INC 1": gv(["a", "b", "c"])})
+    after = gsnap({"INC 1": gv(["a"], expected=[])})
+    after["ignored"] = ["b"]
+    failures, notes = snapshot_cli.gate(before, after)
+    assert failures == ["INC 1: - RFI C (removed)"]
+    assert notes == ["note: INC 1: - RFI B (void or private: ignored)"]
+
+
+def test_gate_passes_when_rfis_turn_private_or_void(memory_store):
+    """Revision 2: an RFI ACC refuses as not visible, or one voided, never blocks the gate."""
+    store, co_open, _ = group_store(memory_store)
+    before = cond_snap(store)
+    private, voided = sorted(listed(before["views"]["INC 3"]))[:2]
+    store.set_history_inaccessible(P, {private, co_open})
+    store.upsert_detail_rows(P, [{**store.get_rfi(P, voided).data, "status": "void"}])
+    after = cond_snap(switch(store))
+    assert set(after["ignored"]) >= {private, voided, co_open}
+    assert co_open not in after["views"]["INC 3"]["expectedCoreviewer"]
+    assert after["coverage"]["history_unread"] == 0
+    failures, notes = snapshot_cli.gate(before, after)
+    assert failures == []
+    for rid in (private, voided):
+        number = store.get_rfi(P, rid).data["customIdentifier"]
+        assert f"note: INC 3: - RFI {number} (void or private: ignored)" in notes
 
 
 def test_snapshot_records_time_and_first_sightings(memory_store):

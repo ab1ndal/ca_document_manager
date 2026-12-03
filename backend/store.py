@@ -25,6 +25,10 @@ OPEN_STATUSES = ("open", "openRev1", "openRev2")
 TERMINAL_STATUSES = ("closed", "void", "rejected")
 NON_TERMINAL_STATUSES = ("draft", "submitted", "open", "openRev1", "openRev2", "answered",
                          "answeredManager", "answeredRev1", "answeredRev2")
+# Ignored RFIs (closed-RFIs spec, Revision 2): void ones and those ACC refuses as not visible
+# to NYA's account (`history_inaccessible_at`, private). Kept stored (void stays terminal for
+# the detail queue / sync), but listed, counted and read by id nowhere (`StoredRfi.ignored`).
+IGNORED_STATUSES = ("void",)
 # Stored `rfi_derived.view_group` per group key; "all" = groups 1 + 2 + 3.
 GROUP_WITH_NYA, GROUP_OPEN_OTHER, GROUP_CLOSED = 1, 2, 3
 VIEW_GROUPS = {"with_nya": GROUP_WITH_NYA, "open_other": GROUP_OPEN_OTHER,
@@ -225,6 +229,11 @@ def is_terminal(status) -> bool:
     return status in TERMINAL_STATUSES
 
 
+def is_ignored(status, history_inaccessible_at=None) -> bool:
+    """Void (IGNORED_STATUSES) or refused by ACC as not visible (marked inaccessible)."""
+    return status in IGNORED_STATUSES or history_inaccessible_at is not None
+
+
 def view_group(status: str | None, involved_now: bool) -> int:
     """3 = terminal; 1 = open (OPEN_STATUSES) and NYA involved now; 2 = everything else
     (answered/draft/submitted/unknown codes whatever the assignee, open rows not with NYA)."""
@@ -372,6 +381,13 @@ class StoredRfi:
     view_group: int | None = None
     nya_first_seen_at: datetime | None = None
     nya_seen_source: str | None = None
+    # when ACC refused the RFI as not visible (`set_history_inaccessible`); None = not marked
+    history_inaccessible_at: datetime | None = None
+
+    @property
+    def ignored(self) -> bool:
+        """Void or not visible to NYA's account: in no view group (`is_ignored`)."""
+        return is_ignored((self.data or {}).get("status"), self.history_inaccessible_at)
 
 
 @dataclass
@@ -1450,8 +1466,9 @@ class Store(Protocol):
 
     # view groups (conditions mode): the list = live AND in_scope AND marked
     def view_rows(self, project_id: str, group: int | None) -> list[StoredRfi]:
-        """Live, in-scope, NYA-marked (`nya_first_seen_at` set) rows with `view_group =
-        group` (None = all three groups), ordered by id (byte order)."""
+        """Live, in-scope, NYA-marked (`nya_first_seen_at` set), not ignored (`is_ignored`:
+        void or history-inaccessible) rows with `view_group = group` (None = all three
+        groups), ordered by id (byte order)."""
         ...
 
     def view_group_counts(self, project_id: str) -> dict[int, int]:
@@ -1459,20 +1476,23 @@ class Store(Protocol):
         ...
 
     def view_health(self, project_id: str) -> dict:
-        """Coverage counters: `history_unread` = live rows with no stored activity log or one
-        failing `history.log_is_current` (comments ignored; a STALE signature over stored
-        entries does not count), not marked history-inaccessible; `history_inaccessible` = live
-        rows marked by `set_history_inaccessible` (ACC: no view permission); `gone_from_acc` = marked rows deleted in ACC;
-        `detail_waiting` = live marked group-3 rows with `detail_stale` or never read in
-        detail; `ungrouped` = live rows with no `view_group`, marked or not (written by code
-        from before migration 12: missing from every group until the next upsert of the row,
-        which rewrites it even when its data is unchanged)."""
+        """Coverage counters; ignored rows (`is_ignored`: void or history-inaccessible) count
+        in none but `history_inaccessible`. `history_unread` = live rows with no stored
+        activity log or one failing `history.log_is_current` (comments ignored; a STALE
+        signature over stored entries does not count); `history_inaccessible` = live rows
+        marked by `set_history_inaccessible` (ACC: no view permission; ops only, never shown);
+        `gone_from_acc` = marked rows deleted in ACC; `detail_waiting` = live marked group-3
+        rows with `detail_stale` or never read in detail; `ungrouped` = live rows with no
+        `view_group`, marked or not (written by code from before migration 12: missing from
+        every group until the next upsert of the row, which rewrites it even when its data is
+        unchanged)."""
         ...
 
     def history_unread_ids(self, project_id: str, inaccessible: bool = False) -> list[str]:
         """Ids of the live rows `view_health` counts as `history_unread` (inaccessible=False),
-        or of the live unread rows marked history-inaccessible (True), id order (byte order).
-        The crawls read them by id when ACC's search does not return them."""
+        or of the live unread rows marked history-inaccessible (True), id order (byte order);
+        void rows never (they are never read by id). The crawls read them by id when ACC's
+        search does not return them."""
         ...
 
     def set_history_inaccessible(self, project_id: str, ids: Iterable[str]) -> None:
@@ -1483,8 +1503,9 @@ class Store(Protocol):
     def rfi_marks(self, project_id: str) -> list[dict]:
         """Every row of the project (deleted ones too), id order (byte order): `{"id",
         "number": customIdentifier or "", "deleted": bool, "marked": bool (nya_first_seen_at
-        set), "inScope": bool, "viewGroup": 1|2|3|None}` (the Excel log reconcile; one read,
-        not for request paths)."""
+        set), "inScope": bool, "viewGroup": 1|2|3|None, "ignored": bool (`is_ignored`: void
+        or history-inaccessible)}` (the Excel log reconcile; one read, not for request
+        paths)."""
         ...
 
     def detail_due(self, project_id: str, limit: int) -> list[str]:
