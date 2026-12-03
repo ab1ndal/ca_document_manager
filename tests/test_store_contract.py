@@ -3395,19 +3395,26 @@ def test_migration_12_legacy_received_literal_matches():
 
 
 def _reset_involvement(store, pid):
-    """Simulate migration 12's new columns before the backfill: nothing marked or grouped."""
+    """Simulate the state before migration 12's backfill: no derived rows at all (RFIs
+    written before any crawl), so the backfill's INSERT step is exercised."""
+    if hasattr(store, "_pool"):
+        with store._pool.connection() as conn:
+            conn.execute("DELETE FROM rfi_derived WHERE project_id = %s", (pid,))
+    else:
+        store._derived.pop(pid, None)
+
+
+def _put_received_v2(store, pid, rid, received, def_hash):
+    """A pre-migration received date: written raw (`set_received_v2` now also marks)."""
     if hasattr(store, "_pool"):
         with store._pool.connection() as conn:
             conn.execute(
-                "UPDATE rfi_derived SET nya_first_seen_at = NULL, nya_last_seen_at = NULL,"
-                " nya_seen_source = NULL, nya_seen_account = NULL, view_group = NULL,"
-                " detail_stale = false WHERE project_id = %s", (pid,))
+                "INSERT INTO rfi_derived (project_id, rfi_id, received_at_v2,"
+                " received_def_hash, row_updated_at) VALUES (%s, %s, %s, %s, now())",
+                (pid, rid, received, def_hash))
     else:
-        for e in store._derived.get(pid, {}).values():
-            for k in ("nya_first_seen_at", "nya_last_seen_at", "nya_seen_source",
-                      "nya_seen_account", "view_group"):
-                e.pop(k, None)
-            e.pop("detail_stale", None)
+        e = store._derived_row(store._derived.setdefault(pid, {}), rid)
+        e["received_v2"], e["received_def_hash"] = received, def_hash
 
 
 def _migrate_12(store):
@@ -3422,22 +3429,50 @@ def _migrate_12(store):
         store._migrate_12()
 
 
+def test_migration_12_status_literals_match_constants():
+    """Drift guard: the backfill's status arrays are TERMINAL_STATUSES / OPEN_STATUSES."""
+    from backend import db
+    from backend.store import TERMINAL_STATUSES
+
+    def arr(values):
+        return "ARRAY[" + ", ".join(f"'{v}'" for v in values) + "]"
+
+    sql = db._BACKFILL_CLOSED_RFIS
+    assert arr(TERMINAL_STATUSES) + ") THEN 3" in sql
+    assert arr(OPEN_STATUSES) + ")" in sql
+
+
 def test_migration_12_backfill_marks_and_groups(store, clock, rfi_factory):
+    store.create_project("noid-1", "No identity", "acc", "a@nyase.com")
     store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
     open_nya = rfi_factory(status="open")
     closed_v2 = rfi_factory(status="closed", assignedTo=[{"id": OTHER}])
     open_other = rfi_factory(status="openRev1", assignedTo=[{"id": OTHER}])
     answered_nya = rfi_factory(status="answered")
-    store.upsert_detail_rows(P, [open_nya, closed_v2, open_other, answered_nya])
-    received = clock() - timedelta(days=30)
-    store.set_received_v2(P, {closed_v2["id"]: (received, "h1")})
+    rejected_nya = rfi_factory(status="rejected")
+    void_other = rfi_factory(status="void", assignedTo=[{"id": OTHER}])
+    rev2_nya = rfi_factory(status="openRev2")
+    both = rfi_factory(status="closed")  # received in history AND assigned to NYA now
+    gone_nya = rfi_factory(status="open")
+    rows = [open_nya, closed_v2, open_other, answered_nya, rejected_nya, void_other, rev2_nya,
+            both, gone_nya]
+    store.upsert_detail_rows(P, rows)
+    store.mark_deleted(P, {gone_nya["id"]})
+    noid = rfi_factory(status="open")  # assigned to ME, but the project has no identity
+    store.upsert_detail_rows("noid-1", [noid])
     _reset_involvement(store, P)
+    _reset_involvement(store, "noid-1")
+    ids = [r["id"] for r in rows]
+    assert store.get_rfi_derived(P, ids) == {}
+    assert store.get_rfi_derived("noid-1", [noid["id"]]) == {}
+    received = clock() - timedelta(days=30)
+    _put_received_v2(store, P, closed_v2["id"], received, "h1")
+    _put_received_v2(store, P, both["id"], received, "h1")
     _migrate_12(store)
 
-    ids = [r["id"] for r in (open_nya, closed_v2, open_other, answered_nya)]
     d = store.get_rfi_derived(P, ids)
     assert set(d) == set(ids)  # a derived row for every stored RFI
-    a, b, c, e = (d[i] for i in ids)
+    a, b, c, e = (d[i] for i in ids[:4])
     assert (a["viewGroup"], a["nyaSeenSource"], a["nyaSeenAccount"]) == (1, "current", ME)
     assert a["nyaFirstSeenAt"] is not None and a["nyaLastSeenAt"] is not None
     assert (b["viewGroup"], b["nyaSeenSource"], b["nyaSeenAccount"]) == (3, "history", ME)
@@ -3446,6 +3481,22 @@ def test_migration_12_backfill_marks_and_groups(store, clock, rfi_factory):
     assert c["nyaSeenAccount"] is None
     assert (e["viewGroup"], e["nyaSeenSource"]) == (2, "current")
     assert all(x["detailStale"] is False for x in d.values())
+    assert (d[rejected_nya["id"]]["viewGroup"], d[rejected_nya["id"]]["nyaSeenSource"]) == (
+        3, "current")
+    assert (d[void_other["id"]]["viewGroup"], d[void_other["id"]]["nyaFirstSeenAt"]) == (3, None)
+    assert (d[rev2_nya["id"]]["viewGroup"], d[rev2_nya["id"]]["nyaSeenSource"]) == (1, "current")
+    # history step runs first: the earlier sighting keeps source 'history'
+    h = d[both["id"]]
+    assert (h["viewGroup"], h["nyaFirstSeenAt"], h["nyaSeenSource"], h["nyaSeenAccount"]) == (
+        3, received, "history", ME)
+    assert h["nyaLastSeenAt"] is not None and h["nyaLastSeenAt"] > received
+    # deleted rows are backfilled too (gone_from_acc counts them)
+    g = d[gone_nya["id"]]
+    assert (g["viewGroup"], g["nyaSeenSource"]) == (1, "current")
+    assert store.view_health(P)["gone_from_acc"] == 1
+    # a project without an ACC identity: no current mark, groups from status only
+    n = store.get_rfi_derived("noid-1", [noid["id"]])[noid["id"]]
+    assert (n["viewGroup"], n["nyaFirstSeenAt"], n["nyaSeenAccount"]) == (2, None, None)
     got = store.get_rfi(P, closed_v2["id"])
     assert (got.view_group, got.nya_first_seen_at, got.nya_seen_source) == (3, received,
                                                                              "history")
@@ -4195,19 +4246,6 @@ def test_refresh_involvement_never_touches_became_candidate_at(store, clock, rfi
     assert store.scope_ids(P) == scope_before
 
 
-def test_rescope_keeps_became_candidate_at(store, clock, rfi_factory):
-    store.create_project(P, "Proj", "acc", "a@nyase.com")
-    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
-    clock()
-    b = rfi_factory(status="closed", title="X b")
-    store.upsert_search_rows(P, [b])
-    assert store.get_rfi(P, b["id"]).became_candidate_at is None
-    clock.advance(minutes=5)
-    assert store.rescope(P, lambda d: d["title"].startswith("X"), "hash-1") == 1
-    assert store.scope_ids(P) == {b["id"]}
-    assert store.get_rfi(P, b["id"]).became_candidate_at is None  # kept, never "new"
-
-
 # ====================================================================== group reads, health, detail queue
 
 
@@ -4267,9 +4305,12 @@ def test_view_health_counts_unread_and_old_format(store, rfi_factory):
     })
     store.mark_history_stale(P, {stale["id"]})  # entries stored: not "unread"
     store.mark_deleted(P, {gone["id"]})
+    comments_only = rfi_factory(status="open")
+    store.upsert_detail_rows(P, [comments_only])
+    store.set_rfi_comments(P, {comments_only["id"]: ("c1", [{"body": "hi"}])})
     h = store.view_health(P)
-    assert h["history_unread"] == 2  # none + old
-    assert set(h) == {"history_unread", "gone_from_acc", "detail_waiting"}
+    assert h["history_unread"] == 3  # none + old + comments_only (comments do not count)
+    assert set(h) == {"history_unread", "gone_from_acc", "detail_waiting", "ungrouped"}
 
 
 def test_view_health_counts_gone_marked_rows(store, rfi_factory):
@@ -4279,12 +4320,16 @@ def test_view_health_counts_gone_marked_rows(store, rfi_factory):
     closed_search = rfi_factory(status="closed", title="X cs")
     closed_detail = rfi_factory(status="closed", title="X cd")
     closed_other = rfi_factory(status="closed", title="X co", assignedTo=[{"id": OTHER}])
+    reclosed = rfi_factory(status="open", title="X rc")
     store.upsert_search_rows(P, [mine, theirs, closed_search, closed_other], scope=_x_scope)
-    store.upsert_detail_rows(P, [closed_detail], scope=_x_scope)
+    store.upsert_detail_rows(P, [closed_detail, reclosed], scope=_x_scope)
+    store.upsert_search_rows(P, [{"id": reclosed["id"], "status": "closed"}], scope=_x_scope)
+    assert _d(store, reclosed["id"])["detailStale"] is True
     store.mark_deleted(P, {mine["id"], theirs["id"]})
     h = store.view_health(P)
     assert h["gone_from_acc"] == 1  # marked + deleted; unmarked deleted not counted
-    assert h["detail_waiting"] == 1  # closed_search only (marked, group 3, no detail)
+    # closed_search (marked, group 3, no detail) + reclosed (detail read, then closed: stale)
+    assert h["detail_waiting"] == 2
     assert mine["id"] not in _ids(store.view_rows(P, None))
 
 
@@ -4335,3 +4380,128 @@ def test_detail_due_includes_reopened_stale_rows(store, rfi_factory):
     assert store.detail_due(P, 10) == [r["id"]]  # a read never clears it
     store.upsert_detail_rows(P, [{**r, "status": "open"}])
     assert store.detail_due(P, 10) == []
+
+
+# ---------------------------------------------------------- review follow-ups
+
+
+def _ungroup(store, pid, rid):
+    """A row written by pre-12 code after the migration: marked, no view_group."""
+    if hasattr(store, "_pool"):
+        with store._pool.connection() as conn:
+            conn.execute("UPDATE rfi_derived SET view_group = NULL"
+                         " WHERE project_id = %s AND rfi_id = %s", (pid, rid))
+    else:
+        store._derived[pid][rid]["view_group"] = None
+
+
+def test_view_health_counts_marked_rows_without_group(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    a, b = rfi_factory(status="open", title="X a"), rfi_factory(status="open", title="X b")
+    theirs = rfi_factory(status="open", title="X t", assignedTo=[{"id": OTHER}])
+    store.upsert_search_rows(P, [a, b, theirs], scope=_x_scope)
+    assert store.view_health(P)["ungrouped"] == 0
+    _ungroup(store, P, a["id"])
+    _ungroup(store, P, theirs["id"])  # unmarked: not counted
+    assert store.view_health(P)["ungrouped"] == 1
+    assert _ids(store.view_rows(P, None)) == [b["id"]]  # the drop the counter shows
+    store.upsert_search_rows(P, [{**a, "title": "X a2"}], scope=_x_scope)  # rewritten: fixed
+    assert store.view_health(P)["ungrouped"] == 0
+
+
+def test_set_activity_log_resets_received_hash(store, clock, rfi_factory):
+    """A re-read log whose received date is not saved is re-derived later (and marks)."""
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = rfi_factory(status="closed", assignedTo=[{"id": OTHER}])
+    store.upsert_search_rows(P, [r])
+    entry = {"model": "rfi", "action": "x", "published": "2026-01-01T00:00:00Z"}
+    store.set_activity_log(P, {r["id"]: ("s1", None, [entry])})
+    store.set_received_v2(P, {r["id"]: (None, "h")})  # derived under h: nothing received
+    assert store.received_backlog(P, "h", 10) == {}
+    store.set_activity_log(P, {r["id"]: ("s2", None, [entry, {**entry, "action": "y"}])})
+    assert _d(store, r["id"])["receivedDefHash"] is None
+    assert list(store.received_backlog(P, "h", 10)) == [r["id"]]  # re-derived next pass
+    received = clock() - timedelta(days=3)
+    store.set_received_v2(P, {r["id"]: (received, "h")})
+    d = _d(store, r["id"])
+    assert (d["receivedAtV2"], d["nyaFirstSeenAt"], d["nyaSeenSource"]) == (
+        received, received, "history")
+    assert store.received_backlog(P, "h", 10) == {}
+
+
+def test_upsert_reconnect_keeps_old_account_and_marks_new_with_new(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = rfi_factory(status="open")
+    store.upsert_search_rows(P, [r])
+    assert _d(store, r["id"])["nyaSeenAccount"] == ME
+    store.replace_connection(P, "at2", "rt2", 3600, OTHER, "NYA 2")
+    clock.advance(minutes=1)
+    s = rfi_factory(status="open", assignedTo=[{"id": OTHER}])
+    store.upsert_search_rows(P, [{**r, "assignedTo": [{"id": OTHER}], "title": "edited"}, s])
+    d = _d(store, r["id"])
+    assert (d["nyaSeenAccount"], d["viewGroup"]) == (ME, 1)  # involved again: account kept
+    d = _d(store, s["id"])
+    assert (d["nyaSeenAccount"], d["nyaSeenSource"], d["viewGroup"]) == (OTHER, "current", 1)
+
+
+def test_closed_rfi_marked_by_history_only_is_listed(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = rfi_factory(status="closed", title="X r", assignedTo=[{"id": OTHER}])
+    store.upsert_search_rows(P, [r], scope=_x_scope)
+    assert store.view_rows(P, 3) == [] and store.view_group_counts(P)[3] == 0
+    received = clock() - timedelta(days=60)
+    store.set_received_v2(P, {r["id"]: (received, "h1")})
+    assert _ids(store.view_rows(P, 3)) == [r["id"]]
+    assert _ids(store.view_rows(P, None)) == [r["id"]]
+    assert store.view_group_counts(P) == {1: 0, 2: 0, 3: 1}
+    got = store.view_rows(P, 3)[0]
+    assert (got.view_group, got.nya_first_seen_at, got.nya_seen_source) == (3, received,
+                                                                            "history")
+
+
+def test_stored_rfi_involvement_fields_on_every_read(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    r = rfi_factory(status="open", customIdentifier="04711")
+    store.upsert_search_rows(P, [r])
+    want = (1, t0, "current")
+
+    def inv(row):
+        return (row.view_group, row.nya_first_seen_at, row.nya_seen_source)
+
+    assert inv(store.get_rfi(P, r["id"])) == want
+    assert inv(store.get_rfis(P, [r["id"]])[r["id"]]) == want
+    assert [inv(x) for _, x in store.find_rfis_by_number(P, "04711")] == [want]
+    assert [inv(x) for x in store.scope_rows(P)] == [want]
+    assert [inv(x) for x in store.open_candidates(P, ME)] == [want]
+    found = store.find_rfis_by_number(P, "04711")[0][1]
+    assert found.data == store.get_rfi(P, r["id"]).data
+    assert found.first_seen_at == t0 and found.has_detail is False
+
+
+def test_involvement_reads_are_per_project(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.create_project("iso-1", "Iso", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    store.replace_connection("iso-1", "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    r = rfi_factory(status="open", title="X r")
+    store.upsert_detail_rows(P, [r], scope=_x_scope)
+    store.upsert_search_rows("iso-1", [{**r, "status": "closed"}], scope=_x_scope)
+    assert store.view_group_counts(P) == {1: 1, 2: 0, 3: 0}
+    assert store.view_group_counts("iso-1") == {1: 0, 2: 0, 3: 1}
+    assert store.detail_due(P, 10) == []
+    assert store.detail_due("iso-1", 10) == [r["id"]]
+    assert store.view_health(P) == {"history_unread": 1, "gone_from_acc": 0,
+                                    "detail_waiting": 0, "ungrouped": 0}
+    assert store.view_health("iso-1")["detail_waiting"] == 1
+    iso_before = store.get_rfi_derived("iso-1", [r["id"]])
+    clock.advance(minutes=1)
+    assert store.refresh_involvement(P, lambda d: False, "inv-x") == {"marked": 0,
+                                                                     "regrouped": 1}
+    assert store.get_rfi_derived("iso-1", [r["id"]]) == iso_before
+    assert store.get_project("iso-1")["involvement_hash"] is None
+    rows = store.view_rows(P, None)  # one row, with P's own derived columns
+    assert [(x.view_group, x.nya_first_seen_at) for x in rows] == [(2, t0)]
+    assert [x.view_group for x in store.view_rows("iso-1", None)] == [3]

@@ -10,7 +10,7 @@ import threading
 import zlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, NamedTuple
 
 import psycopg
 from psycopg.types.json import Jsonb
@@ -66,8 +66,10 @@ from backend.store import (
     empty_shadow,
     legacy_in_scope,
     legacy_involved,
-    is_terminal,
     view_group,
+    VIEW_GROUPS,
+    detail_stale_after,
+    enters_with_nya,
     normalize_emails,
     people_source_rank,
     plan_discovered,
@@ -104,13 +106,27 @@ _OPEN = list(OPEN_STATUSES)
 # A StoredRfi read: `rfis r` with its derived row's involvement columns (migration 12), so
 # every query reading `_RFI_COLS` selects `FROM {_RFI_FROM}` and qualifies its rfis columns
 # with `r.` (`FOR UPDATE OF r`). `_RFI_NAMES`: the same columns read back from a subquery.
-_RFI_NAMES = ("data, first_seen_at, became_candidate_at, acc_updated_at, has_detail, deleted_at,"
-              " view_group, nya_first_seen_at, nya_seen_source")
-_RFI_COLS = ("r.data, r.first_seen_at, r.became_candidate_at, r.acc_updated_at, r.has_detail,"
-             " r.deleted_at, d.view_group, d.nya_first_seen_at, d.nya_seen_source")
+_RFI_FIELDS = (("r", "data"), ("r", "first_seen_at"), ("r", "became_candidate_at"),
+               ("r", "acc_updated_at"), ("r", "has_detail"), ("r", "deleted_at"),
+               ("d", "view_group"), ("d", "nya_first_seen_at"), ("d", "nya_seen_source"))
+_RFI_NAMES = ", ".join(col for _, col in _RFI_FIELDS)
+_RFI_COLS = ", ".join(f"{alias}.{col}" for alias, col in _RFI_FIELDS)
 _RFI_FROM = ("rfis r LEFT JOIN rfi_derived d"
              " ON d.project_id = r.project_id AND d.rfi_id = r.id")
+# An activity log stored before entries kept `model` (old format: counts as unread). SQL form
+# of `conditions.history.log_is_current`; `{col}` = the activity_entries column (an array).
+_LOG_OLD_FORMAT_SQL = ("EXISTS (SELECT 1 FROM jsonb_array_elements({col}) e"
+                       " WHERE jsonb_typeof(e) = 'object' AND NOT e ? 'model')")
 _CAT_TABLES = ("catalog_options", "catalog_fields", "catalog_versions")  # delete order (FK)
+
+
+class _Prev(NamedTuple):
+    """A stored rfis row as `_upsert` reads it before writing (with its derived columns)."""
+    data: dict
+    status: str | None
+    deleted: bool
+    view_group: int | None
+    detail_stale: bool
 
 
 def _catalog_upsert(table: str, cols: tuple[str, ...], key: tuple[str, ...]) -> str:
@@ -1337,6 +1353,7 @@ class PostgresStore:
                     "   activity_signature = excluded.activity_signature,"
                     "   received_at = excluded.received_at,"
                     "   activity_entries = excluded.activity_entries,"
+                    "   received_def_hash = NULL,"
                     "   activity_crawled_at = excluded.activity_crawled_at,"
                     "   row_updated_at = excluded.row_updated_at",
                     (project_id, now, now, [b[0] for b in batch], [b[1] for b in batch],
@@ -1371,9 +1388,8 @@ class PostgresStore:
         with self._tx() as conn:
             rows = conn.execute(
                 "SELECT rfi_id,"
-                "  CASE WHEN activity_entries IS NOT NULL AND NOT EXISTS ("
-                "    SELECT 1 FROM jsonb_array_elements(activity_entries) e"
-                "    WHERE jsonb_typeof(e) = 'object' AND NOT e ? 'model')"
+                "  CASE WHEN activity_entries IS NOT NULL AND NOT "
+                + _LOG_OLD_FORMAT_SQL.format(col="activity_entries") +
                 "   THEN activity_signature END,"
                 "  CASE WHEN comments IS NOT NULL THEN comments_signature END"
                 " FROM rfi_derived WHERE project_id = %s AND rfi_id = ANY(%s)"
@@ -1468,7 +1484,9 @@ class PostgresStore:
     # The history half (Store protocol): a received date marks the RFI; the earliest sighting
     # wins (time, source 'history', the identity account); last seen only moves forward; a
     # None date never clears anything.
-    _RECEIVED_V2_UPSERT = """
+    # `excluded` replaces the first sighting: a date earlier than the stored one (or none).
+    _EARLIER = "excluded.received_at_v2 < COALESCE(d.nya_first_seen_at, 'infinity')"
+    _RECEIVED_V2_UPSERT = f"""
         INSERT INTO rfi_derived AS d (project_id, rfi_id, received_at_v2, received_def_hash,
                                       row_updated_at, nya_first_seen_at, nya_last_seen_at,
                                       nya_seen_source, nya_seen_account)
@@ -1480,18 +1498,20 @@ class PostgresStore:
             received_at_v2 = excluded.received_at_v2,
             received_def_hash = excluded.received_def_hash,
             row_updated_at = excluded.row_updated_at,
-            nya_first_seen_at = CASE WHEN excluded.received_at_v2 IS NOT NULL AND
-                (d.nya_first_seen_at IS NULL OR excluded.received_at_v2 < d.nya_first_seen_at)
-                THEN excluded.received_at_v2 ELSE d.nya_first_seen_at END,
-            nya_seen_source = CASE WHEN excluded.received_at_v2 IS NOT NULL AND
-                (d.nya_first_seen_at IS NULL OR excluded.received_at_v2 < d.nya_first_seen_at)
-                THEN 'history' ELSE d.nya_seen_source END,
-            nya_seen_account = CASE WHEN excluded.received_at_v2 IS NOT NULL AND
-                (d.nya_first_seen_at IS NULL OR excluded.received_at_v2 < d.nya_first_seen_at)
+            nya_first_seen_at = LEAST(d.nya_first_seen_at, excluded.received_at_v2),
+            nya_seen_source = CASE WHEN {_EARLIER} THEN 'history' ELSE d.nya_seen_source END,
+            nya_seen_account = CASE WHEN {_EARLIER}
                 THEN excluded.nya_seen_account ELSE d.nya_seen_account END,
             nya_last_seen_at = CASE WHEN excluded.received_at_v2 IS NULL THEN d.nya_last_seen_at
                 ELSE GREATEST(d.nya_last_seen_at, excluded.received_at_v2) END
     """
+
+    @staticmethod
+    def _identity_user(conn, project_id) -> str | None:
+        """The project's connected ACC user id (None: no identity)."""
+        row = conn.execute("SELECT user_id FROM acc_identity WHERE id = %s",
+                           (project_id,)).fetchone()
+        return row[0] if row else None
 
     def set_received_v2(self, project_id, values) -> None:
         items = [(str(k), v[0], str(v[1])) for k, v in (values or {}).items()]
@@ -1499,9 +1519,7 @@ class PostgresStore:
             return
         now = self.now()
         with self._tx() as conn:
-            ident = conn.execute("SELECT user_id FROM acc_identity WHERE id = %s",
-                                 (project_id,)).fetchone()
-            user_id = ident[0] if ident else None
+            user_id = self._identity_user(conn, project_id)
             for i in range(0, len(items), BATCH_SIZE):
                 batch = items[i:i + BATCH_SIZE]
                 conn.execute(self._RECEIVED_V2_UPSERT, {
@@ -1908,7 +1926,7 @@ class PostgresStore:
         for start in range(0, len(ids), BATCH_SIZE):
             batch = ids[start:start + BATCH_SIZE]
             with self._tx() as conn:
-                old = {r[0]: r[1:] for r in conn.execute(
+                old = {r[0]: _Prev(*r[1:]) for r in conn.execute(
                     "SELECT r.id, r.data, r.status, r.deleted_at IS NOT NULL, d.view_group,"
                     "  COALESCE(d.detail_stale, false)"
                     f" FROM {_RFI_FROM} WHERE r.project_id = %s AND r.id = ANY(%s)"
@@ -1916,11 +1934,9 @@ class PostgresStore:
                 if detail:
                     merged = {rid: folded[rid] for rid in batch}
                 else:
-                    merged = {rid: {**(old[rid][0] if rid in old else {}), **folded[rid]}
+                    merged = {rid: {**(old[rid].data if rid in old else {}), **folded[rid]}
                               for rid in batch}
-                ident = conn.execute("SELECT user_id FROM acc_identity WHERE id = %s",
-                                     (project_id,)).fetchone()
-                user_id = ident[0] if ident else None
+                user_id = self._identity_user(conn, project_id)
                 if scope is None:  # today's rule with the project's identity user
                     sc = [legacy_in_scope(merged[rid], user_id) for rid in batch]
                 else:
@@ -1932,15 +1948,13 @@ class PostgresStore:
                 bn, ds = [], []
                 for rid, s, g, c in zip(batch, sc, grp, cols):
                     prev = old.get(rid)
-                    if scope is None:
-                        bn.append(s)
-                    else:
-                        bn.append(g == 1 and (prev is None or prev[3] != 1 or prev[2]))
-                    if detail or prev is None:
-                        ds.append(False)
-                    else:
-                        ds.append(True if is_terminal(prev[1]) != is_terminal(c["status"])
-                                  else prev[4])
+                    new = prev is None
+                    bn.append(s if scope is None else enters_with_nya(
+                        g, is_new=new, prev_group=None if new else prev.view_group,
+                        prev_deleted=not new and prev.deleted))
+                    ds.append(detail_stale_after(
+                        detail=detail, is_new=new, prev_status=None if new else prev.status,
+                        new_status=c["status"], prev_stale=not new and prev.detail_stale))
                 params = {
                     "pid": project_id, "now": now, "detail": detail, "sc": sc, "bn": bn,
                     "ids": batch,
@@ -2013,7 +2027,7 @@ class PostgresStore:
             rows = conn.execute(
                 f"SELECT d.view_group, count(*) FROM {_RFI_FROM} WHERE {self._VIEW_WHERE}"
                 " GROUP BY d.view_group", {"pid": project_id}).fetchall()
-        out = {1: 0, 2: 0, 3: 0}
+        out = dict.fromkeys(VIEW_GROUPS.values(), 0)
         out.update({int(g): int(n) for g, n in rows if g in out})
         return out
 
@@ -2024,16 +2038,17 @@ class PostgresStore:
                 "  count(*) FILTER (WHERE r.deleted_at IS NULL AND ("
                 "    d.activity_entries IS NULL"
                 "    OR jsonb_typeof(d.activity_entries) <> 'array'"
-                "    OR EXISTS (SELECT 1 FROM jsonb_array_elements(d.activity_entries) e"
-                "      WHERE jsonb_typeof(e) = 'object' AND NOT e ? 'model'))),"
+                "    OR " + _LOG_OLD_FORMAT_SQL.format(col="d.activity_entries") + ")),"
                 "  count(*) FILTER (WHERE r.deleted_at IS NOT NULL"
                 "    AND d.nya_first_seen_at IS NOT NULL),"
                 "  count(*) FILTER (WHERE r.deleted_at IS NULL"
                 "    AND d.nya_first_seen_at IS NOT NULL AND d.view_group = 3"
-                "    AND (d.detail_stale OR NOT r.has_detail))"
+                "    AND (d.detail_stale OR NOT r.has_detail)),"
+                "  count(*) FILTER (WHERE r.deleted_at IS NULL"
+                "    AND d.nya_first_seen_at IS NOT NULL AND d.view_group IS NULL)"
                 f" FROM {_RFI_FROM} WHERE r.project_id = %s", (project_id,)).fetchone()
         return {"history_unread": int(row[0]), "gone_from_acc": int(row[1]),
-                "detail_waiting": int(row[2])}
+                "detail_waiting": int(row[2]), "ungrouped": int(row[3])}
 
     def detail_due(self, project_id, limit) -> list[str]:
         limit = max(int(limit), 0)
@@ -2087,9 +2102,7 @@ class PostgresStore:
             if conn.execute("SELECT 1 FROM projects WHERE id = %s FOR UPDATE",
                             (project_id,)).fetchone() is None:
                 raise KeyError(project_id)
-            ident = conn.execute("SELECT user_id FROM acc_identity WHERE id = %s",
-                                 (project_id,)).fetchone()
-            user_id = ident[0] if ident else None
+            user_id = self._identity_user(conn, project_id)
             rows = conn.execute(
                 "SELECT r.id, r.data, r.status, d.view_group, d.nya_first_seen_at IS NOT NULL,"
                 "  COALESCE(d.detail_stale, false)"

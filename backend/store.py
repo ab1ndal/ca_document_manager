@@ -25,7 +25,9 @@ TERMINAL_STATUSES = ("closed", "void", "rejected")
 NON_TERMINAL_STATUSES = ("draft", "submitted", "open", "openRev1", "openRev2", "answered",
                          "answeredManager", "answeredRev1", "answeredRev2")
 # Stored `rfi_derived.view_group` per group key; "all" = groups 1 + 2 + 3.
-VIEW_GROUPS = {"with_nya": 1, "open_other": 2, "closed": 3}
+GROUP_WITH_NYA, GROUP_OPEN_OTHER, GROUP_CLOSED = 1, 2, 3
+VIEW_GROUPS = {"with_nya": GROUP_WITH_NYA, "open_other": GROUP_OPEN_OTHER,
+               "closed": GROUP_CLOSED}
 GROUP_KEYS = ("with_nya", "open_other", "closed", "all")
 # Activity / attachment-crawl signature of an RFI whose history must be re-read (it changed
 # without a new updatedAt): never equal to a real signature, so the crawls pick it up.
@@ -220,8 +222,24 @@ def view_group(status: str | None, involved_now: bool) -> int:
     """3 = terminal; 1 = open (OPEN_STATUSES) and NYA involved now; 2 = everything else
     (answered/draft/submitted/unknown codes whatever the assignee, open rows not with NYA)."""
     if is_terminal(status):
-        return 3
-    return 1 if status in OPEN_STATUSES and involved_now else 2
+        return GROUP_CLOSED
+    return GROUP_WITH_NYA if status in OPEN_STATUSES and involved_now else GROUP_OPEN_OTHER
+
+
+def enters_with_nya(group: int, *, is_new: bool, prev_group: int | None,
+                    prev_deleted: bool) -> bool:
+    """Conditions mode: stamp `became_candidate_at` now? A written row entering group 1 -
+    inserted into it, or updated into it from another group or from deleted."""
+    return group == GROUP_WITH_NYA and (is_new or prev_group != GROUP_WITH_NYA or prev_deleted)
+
+
+def detail_stale_after(*, detail: bool, is_new: bool, prev_status: str | None,
+                       new_status: str | None, prev_stale: bool) -> bool:
+    """`detail_stale` of a written row: a detail read (or a new row) clears it; a search row
+    that flips the status across terminal / non-terminal sets it; otherwise it is kept."""
+    if detail or is_new:
+        return False
+    return True if is_terminal(prev_status) != is_terminal(new_status) else bool(prev_stale)
 
 
 def legacy_involved(data: dict, user_id: str | None) -> bool:
@@ -1438,7 +1456,8 @@ class Store(Protocol):
         failing `history.log_is_current` (comments ignored; a STALE signature over stored
         entries does not count); `gone_from_acc` = marked rows deleted in ACC;
         `detail_waiting` = live marked group-3 rows with `detail_stale` or never read in
-        detail."""
+        detail; `ungrouped` = live marked rows with no `view_group` (written by code before
+        migration 12: missing from every group until rewritten)."""
         ...
 
     def detail_due(self, project_id: str, limit: int) -> list[str]:
@@ -1598,7 +1617,9 @@ class Store(Protocol):
     def set_activity_log(self, project_id: str,
                          results: dict[str, tuple[str, datetime | None, list[dict]]]) -> None:
         """Merge rfi_id -> (signature, received_at, entries) from an activity crawl: like
-        `set_activity_results`, and the RFI's stored activity entries are replaced."""
+        `set_activity_results`, and the RFI's stored activity entries are replaced. Clears
+        `received_def_hash`, so `received_backlog` re-derives the date (and the history mark)
+        from the new entries unless `set_received_v2` stores it first."""
         ...
 
     def set_rfi_comments(self, project_id: str,

@@ -62,6 +62,10 @@ from backend.store import (
     legacy_involved,
     is_terminal,
     view_group,
+    GROUP_CLOSED,
+    VIEW_GROUPS,
+    detail_stale_after,
+    enters_with_nya,
     is_platform_config_key,
     catalog_audit_detail,
     check_email,
@@ -959,7 +963,8 @@ class InMemoryStore:
             inv = bool(involved(data)) if involved is not None else legacy_involved(data, user)
             grp = view_group(cols["status"], inv)
             if old is None:
-                became = now if (sc if scope is None else grp == 1) else None
+                became = now if (sc if scope is None else enters_with_nya(
+                    grp, is_new=True, prev_group=None, prev_deleted=False)) else None
                 self._rfis[key] = _Row(data, cols, now, became, detail, None, sc, now)
                 self._write_involvement(derived, rid, inv, grp, user, now, stale=False)
                 written += 1
@@ -971,19 +976,21 @@ class InMemoryStore:
                 if detail and rid in derived:
                     derived[rid]["detail_stale"] = False
                 continue
-            old_group = (derived.get(rid) or {}).get("view_group")
+            prev = derived.get(rid) or {}
             was_deleted = old.deleted_at is not None
-            flipped = is_terminal(old.columns["status"]) != is_terminal(cols["status"])
+            stale = detail_stale_after(
+                detail=detail, is_new=False, prev_status=old.columns["status"],
+                new_status=cols["status"], prev_stale=bool(prev.get("detail_stale")))
             old.data, old.columns, old.deleted_at, old.in_scope = data, cols, None, sc
             old.has_detail = True if detail else old.has_detail
             old.row_updated_at = now
             if scope is None:
                 if sc and not was:
                     old.became_candidate_at = now
-            elif grp == 1 and (old_group != 1 or was_deleted):
+            elif enters_with_nya(grp, is_new=False, prev_group=prev.get("view_group"),
+                                 prev_deleted=was_deleted):
                 old.became_candidate_at = now
-            self._write_involvement(derived, rid, inv, grp, user, now,
-                                    stale=False if detail else (True if flipped else None))
+            self._write_involvement(derived, rid, inv, grp, user, now, stale=stale)
             written += 1
         return written
 
@@ -1042,14 +1049,12 @@ class InMemoryStore:
                     e["nya_first_seen_at"] = e["nya_last_seen_at"] = e["received_v2"]
                     e["nya_seen_source"] = "history"
                 user = self._identity_user(pid)
-                if legacy_involved(r.data, user):
-                    e["nya_first_seen_at"] = e.get("nya_first_seen_at") or now
-                    e["nya_seen_source"] = e.get("nya_seen_source") or "current"
-                    e["nya_last_seen_at"] = now
+                inv = legacy_involved(r.data, user)
+                self._write_involvement(self._derived[pid], rid, inv,
+                                        view_group(r.columns["status"], inv), user, now,
+                                        stale=None)
                 if e.get("nya_first_seen_at") is not None and e.get("nya_seen_account") is None:
                     e["nya_seen_account"] = user
-                e["view_group"] = view_group(
-                    r.columns["status"], legacy_involved(r.data, user))
 
     def _live(self, project_id):
         return [(rid, r) for (p, rid), r in sorted(self._rfis.items())
@@ -1078,11 +1083,12 @@ class InMemoryStore:
         with self._lock:
             return [self._frozen(project_id, rid, r)
                     for rid, r, e in self._marked_live(project_id)
-                    if e.get("view_group") in ((1, 2, 3) if group is None else (group,))]
+                    if e.get("view_group") in (VIEW_GROUPS.values() if group is None
+                                               else (group,))]
 
     def view_group_counts(self, project_id) -> dict[int, int]:
         with self._lock:
-            out = {1: 0, 2: 0, 3: 0}
+            out = dict.fromkeys(VIEW_GROUPS.values(), 0)
             for _, _, e in self._marked_live(project_id):
                 if e.get("view_group") in out:
                     out[e["view_group"]] += 1
@@ -1091,7 +1097,7 @@ class InMemoryStore:
     def view_health(self, project_id) -> dict:
         with self._lock:
             d = self._derived.get(project_id, {})
-            unread = waiting = gone = 0
+            unread = waiting = gone = ungrouped = 0
             for (p, rid), r in self._rfis.items():
                 if p != project_id:
                     continue
@@ -1101,10 +1107,11 @@ class InMemoryStore:
                     gone += marked
                     continue
                 unread += not log_is_current(e.get("acts"))
-                waiting += (marked and e.get("view_group") == 3
+                waiting += (marked and e.get("view_group") == GROUP_CLOSED
                             and (bool(e.get("detail_stale")) or not r.has_detail))
+                ungrouped += marked and e.get("view_group") is None
             return {"history_unread": unread, "gone_from_acc": gone,
-                    "detail_waiting": waiting}
+                    "detail_waiting": waiting, "ungrouped": ungrouped}
 
     def detail_due(self, project_id, limit) -> list[str]:
         with self._lock:
@@ -1116,8 +1123,8 @@ class InMemoryStore:
                 key = (at is not None, at or datetime.min.replace(tzinfo=UTC), rid)
                 if e.get("detail_stale"):
                     stale.append(key)
-                elif (e.get("nya_first_seen_at") is not None and e.get("view_group") == 3
-                      and not r.has_detail):
+                elif (e.get("nya_first_seen_at") is not None
+                      and e.get("view_group") == GROUP_CLOSED and not r.has_detail):
                     unread.append(key)
             return [k[2] for k in sorted(stale) + sorted(unread)][:max(int(limit), 0)]
 
@@ -1449,6 +1456,7 @@ class InMemoryStore:
                 e = self._derived_row(d, rid)
                 e["sig"], e["received"] = str(sig), received
                 e["acts"] = jsonlib.loads(jsonlib.dumps(list(entries or [])))  # JSONB round trip
+                e["received_def_hash"] = None  # re-derived from the new entries
 
     def set_rfi_comments(self, project_id, results) -> None:
         with self._lock:
