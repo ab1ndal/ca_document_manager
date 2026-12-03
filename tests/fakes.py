@@ -1121,6 +1121,20 @@ class InMemoryStore:
             return {"history_unread": unread, "gone_from_acc": gone,
                     "detail_waiting": waiting, "ungrouped": ungrouped}
 
+    def rfi_marks(self, project_id) -> list[dict]:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            out = []
+            for (p, rid), r in sorted(self._rfis.items()):
+                if p != project_id:
+                    continue
+                e = d.get(rid, {})
+                out.append({"id": rid, "number": str(r.data.get("customIdentifier") or ""),
+                            "deleted": r.deleted_at is not None,
+                            "marked": e.get("nya_first_seen_at") is not None,
+                            "inScope": bool(r.in_scope), "viewGroup": e.get("view_group")})
+            return out
+
     def detail_due(self, project_id, limit) -> list[str]:
         with self._lock:
             d = self._derived.get(project_id, {})

@@ -4333,6 +4333,26 @@ def test_view_health_counts_gone_marked_rows(store, rfi_factory):
     assert mine["id"] not in _ids(store.view_rows(P, None))
 
 
+def test_rfi_marks_every_row_with_mark_scope_and_group(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    mine = rfi_factory(status="open", title="X mine", customIdentifier="0042")
+    theirs = rfi_factory(status="open", title="X theirs", assignedTo=[{"id": OTHER}])
+    out = rfi_factory(status="open", title="Y out")  # marked, out of scope
+    gone = rfi_factory(status="closed", title="X gone")
+    blank = rfi_factory(status="open", title="X blank", customIdentifier=None)
+    store.upsert_search_rows(P, [mine, theirs, out, gone, blank], scope=_x_scope)
+    store.mark_deleted(P, {gone["id"]})
+    got = {m["id"]: m for m in store.rfi_marks(P)}
+    assert set(got) == {r["id"] for r in (mine, theirs, out, gone, blank)}
+    assert got[mine["id"]] == {"id": mine["id"], "number": "0042", "deleted": False,
+                               "marked": True, "inScope": True, "viewGroup": 1}
+    assert got[theirs["id"]]["marked"] is False and got[theirs["id"]]["viewGroup"] == 2
+    assert got[out["id"]]["marked"] is True and got[out["id"]]["inScope"] is False
+    assert got[gone["id"]]["deleted"] is True and got[gone["id"]]["marked"] is True
+    assert got[blank["id"]]["number"] == ""
+    assert store.rfi_marks("other-project") == []
+
+
 def test_detail_due_oldest_first_and_limit(store, rfi_factory):
     store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
     t = fx.BASE_TIME

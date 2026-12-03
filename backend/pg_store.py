@@ -2056,6 +2056,18 @@ class PostgresStore:
         return {"history_unread": int(row[0]), "gone_from_acc": int(row[1]),
                 "detail_waiting": int(row[2]), "ungrouped": int(row[3])}
 
+    def rfi_marks(self, project_id) -> list[dict]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT r.id, COALESCE(r.data->>'customIdentifier', ''),"
+                " r.deleted_at IS NOT NULL, d.nya_first_seen_at IS NOT NULL,"
+                f" COALESCE(r.in_scope, false), d.view_group FROM {_RFI_FROM}"
+                " WHERE r.project_id = %s ORDER BY r.id COLLATE \"C\"",
+                (project_id,)).fetchall()
+        return [{"id": r[0], "number": r[1], "deleted": bool(r[2]), "marked": bool(r[3]),
+                 "inScope": bool(r[4]),
+                 "viewGroup": None if r[5] is None else int(r[5])} for r in rows]
+
     def detail_due(self, project_id, limit) -> list[str]:
         limit = max(int(limit), 0)
         if not limit:

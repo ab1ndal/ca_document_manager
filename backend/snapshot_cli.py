@@ -1196,6 +1196,42 @@ def _prove(project_id: str, axis: str) -> int:
     return 1 if lines else 0
 
 
+RECONCILE_WORDS = {"in_all": "in All", "not_in_acc": "not in ACC",
+                   "never_with_nya": "never with NYA account", "gone_from_acc": "gone from ACC",
+                   "unexplained": "unexplained"}
+
+
+def _reconcile_log(project_id: str, xlsx: str, sheet: str) -> int:
+    from backend import log_reconcile
+
+    path = Path(xlsx)
+    if not path.is_file():
+        print(f"no file {xlsx!r}", file=sys.stderr)
+        return 2
+    try:
+        numbers = log_reconcile.read_log_numbers(path, sheet)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    pool = None
+    try:
+        store, pool = _store_from_env()
+        if store.get_project(project_id) is None:
+            print(f"project {project_id!r} not found", file=sys.stderr)
+            return 2
+        got = log_reconcile.reconcile(store, project_id, numbers)
+    finally:
+        if pool is not None:
+            pool.close()
+    print(f"log numbers: {len(numbers)}")
+    for cls in log_reconcile.CLASSES:
+        print(f"{RECONCILE_WORDS[cls]}: {len(got[cls])}")
+    for cls in log_reconcile.CLASSES:
+        if cls != "in_all" and got[cls]:
+            print(f"{RECONCILE_WORDS[cls]}: {', '.join(got[cls])}")
+    return 1 if got["unexplained"] else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m backend.snapshot_cli",
@@ -1221,7 +1257,14 @@ def main(argv: list[str] | None = None) -> int:
                                         "switch and the one after it (exit 1 on a failure)")
     gate_.add_argument("before")
     gate_.add_argument("after")
+    rec = sub.add_parser("reconcile-log", help="check every RFI number of NYA's Excel log "
+                                               "against the All group (exit 1 if unexplained)")
+    rec.add_argument("--project", required=True, help="the project id")
+    rec.add_argument("--xlsx", required=True, help="the Excel log")
+    rec.add_argument("--sheet", default="RFIs", help="the RFI sheet (default RFIs)")
     args = parser.parse_args(argv)
+    if args.cmd == "reconcile-log":
+        return _reconcile_log(args.project, args.xlsx, args.sheet)
     if args.cmd == "gate":
         return _gate(args.before, args.after)
     if args.cmd == "take":

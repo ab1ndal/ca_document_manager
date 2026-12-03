@@ -1467,6 +1467,13 @@ class Store(Protocol):
         which rewrites it even when its data is unchanged)."""
         ...
 
+    def rfi_marks(self, project_id: str) -> list[dict]:
+        """Every row of the project (deleted ones too), id order (byte order): `{"id",
+        "number": customIdentifier or "", "deleted": bool, "marked": bool (nya_first_seen_at
+        set), "inScope": bool, "viewGroup": 1|2|3|None}` (the Excel log reconcile; one read,
+        not for request paths)."""
+        ...
+
     def detail_due(self, project_id: str, limit: int) -> list[str]:
         """Ids whose detail should be (re-)read, at most `limit`: live rows with
         `detail_stale` (any group, marked or not) first, then live marked group-3 rows never
