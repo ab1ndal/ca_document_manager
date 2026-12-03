@@ -141,8 +141,9 @@ INCREMENTAL_ACTIVITY_BUDGET_SECONDS = 4.0
 # as not visible).
 HISTORY_BY_ID_MAX = 100
 # RFIs marked history-inaccessible (ACC: no view permission, maybe transient) that each
-# incremental run re-reads by id, oldest attempt first: an unchanged RFI outside the window
-# is otherwise only retried by the next full sync (hidden until then).
+# scheduled incremental run re-reads by id, oldest attempt first (never the on-open refresh:
+# no extra ACC calls there; full syncs retry them via `unread_rows_by_id`): an unchanged RFI
+# outside the window is otherwise only retried by the next full sync (hidden until then).
 INCREMENTAL_INACCESSIBLE_RETRY_MAX = 6
 # ACC's 403 body title for an RFI the connected account can't see: history inaccessible, not a
 # retryable failure (`Store.set_history_inaccessible`; cleared by a later successful read).
@@ -975,7 +976,8 @@ class _Run:
                     logger.warning("sync %s %s: unread history by id not listed: %s",
                                    self.pid, self.kind, e)
                     self.warn("history of RFIs ACC's search omits not read")
-            else:  # incremental: retry a few RFIs ACC refused as not visible (maybe transient)
+            elif self.background:  # scheduled incremental (never the on-open refresh): retry
+                # a few RFIs ACC refused as not visible (maybe transient)
                 try:
                     rows = rows + self.inaccessible_rows({r["id"] for r in rows})
                 except Exception as e:  # noqa: BLE001 - the next run retries
@@ -1241,11 +1243,13 @@ class _Run:
         time; custom field/option names are harvested (`record_history_names`; the stored,
         trimmed entries keep them too, which `catalog_cli names-from-history` reads). A failed
         part is retried next run and costs only a warning. Ids in `first` (marked stale: changed
-        without a new `updatedAt`) lead the order. Up to half the cap keeps that order for
-        stale and with-NYA-now RFIs; the rest goes oldest `history_attempted_at` first (never
-        tried first; an RFI is stamped when a read of it starts, read or failed), so
-        persistent failures rotate behind the rest instead of filling each run, and a changed
-        with-NYA RFI is not pushed out by never-tried ones. `cap` / `budget` override the run kind's
+        without a new `updatedAt`) lead the order. Incremental crawls: up to half the cap keeps
+        that order for stale and with-NYA-now RFIs (a changed with-NYA RFI is not pushed out by
+        never-tried ones); the rest goes oldest `history_attempted_at` first (never tried
+        first; an RFI is stamped when a read of it starts, read or failed). Full crawls and
+        history backfills go strictly oldest attempt first (no reserved slots: persistent
+        priority failures would fill the first chunk and trip `stop` every run), so persistent
+        failures rotate behind the rest instead of filling each run. `cap` / `budget` override the run kind's
         defaults; `stop(ids tried so far)`, asked after each chunk, ends the crawl early.
         Returns the ids it tried (read, failed or unsaved)."""
         user_id = (self.store.get_acc_identity(self.pid) or {}).get("user_id")
@@ -1263,11 +1267,13 @@ class _Run:
                                 0 if self.scoped and self.scope_fn(j[0]) else 1))
         if first:
             due.sort(key=lambda j: 0 if j[0]["id"] in first else 1)  # stale history first
-        # half the cap keeps that order for stale / with-NYA RFIs; the rest goes oldest attempt
-        # first (never tried first), the order above among equal attempts: an RFI that keeps
-        # failing moves behind every RFI not tried since, so neither the cap / budget nor a
-        # failure stop (`stop`) keeps retrying the same few
-        lead = [j for j in due if j[0]["id"] in first or j[0]["id"] in nya][:cap // 2]
+        # incremental: half the cap keeps that order for stale / with-NYA RFIs; the rest (all
+        # of it for full crawls / backfills) goes oldest attempt first (never tried first), the
+        # order above among equal attempts: an RFI that keeps failing moves behind every RFI
+        # not tried since, so neither the cap / budget nor a failure stop (`stop`) keeps
+        # retrying the same few
+        lead = [] if full else [
+            j for j in due if j[0]["id"] in first or j[0]["id"] in nya][:cap // 2]
         lead_ids = {j[0]["id"] for j in lead}
         rest = [j for j in due if j[0]["id"] not in lead_ids]
         tried_at = self.store.history_attempted(self.pid, [j[0]["id"] for j in rest])

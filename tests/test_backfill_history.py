@@ -600,3 +600,54 @@ def test_skipped_comment_reads_are_not_stamped_as_attempts(clock, monkeypatch):
     assert len(started) == sync.COMMENTS_BREAKER_STRIKES
     after = store.history_attempted(PID, ids)
     assert {rid for rid in ids if after[rid] != before[rid]} == started
+
+
+def test_scheduled_incremental_retries_inaccessible_on_open_refresh_never(clock, monkeypatch):
+    """Scheduled incremental syncs re-read up to INCREMENTAL_INACCESSIBLE_RETRY_MAX marked RFIs
+    by id, oldest attempt first; the on-open refresh (no lookups) makes no such ACC call."""
+    store, acc, rfis = env(clock, monkeypatch, n=9)
+    sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    marked = [r["id"] for r in rfis[:8]]
+    store.set_history_inaccessible(PID, marked)
+    for rid in reversed(marked):  # marked[-1] attempted longest ago
+        clock.advance(minutes=1)
+        store.set_history_attempted(PID, [rid])
+    clock.advance(minutes=10)
+    acc.calls.clear()
+    res = run_sync(acc, store, PID, "incremental", now=clock, lookups=False,
+                   allow_full_fallback=False, expect_platform=NO_PICK_CHECK)
+    assert res["status"] in ("ok", "warning"), res
+    assert calls(acc, "rfi_activities") == [] and calls(acc, "rfi_comments") == []
+    assert not set(calls(acc, "rfi_detail")) & set(marked)
+    assert all(store.get_rfi(PID, i).history_inaccessible_at is not None for i in marked)
+    res = run_sync(acc, store, PID, "incremental", now=clock, expect_platform=NO_PICK_CHECK)
+    assert res["status"] in ("ok", "warning"), res
+    assert sync.INCREMENTAL_INACCESSIBLE_RETRY_MAX == 6
+    assert set(calls(acc, "rfi_activities")) == set(marked[-6:])
+    assert all(store.get_rfi(PID, i).history_inaccessible_at is None for i in marked[-6:])
+    assert all(store.get_rfi(PID, i).history_inaccessible_at is not None for i in marked[:2])
+
+
+def test_backfill_ignores_priority_slots_for_failing_with_nya_rfis(clock, monkeypatch):
+    """16 stale with-NYA RFIs that always fail do not lead every backfill (they would fill the
+    first chunk and trip the failure stop each run): backfills go strictly oldest attempt
+    first, so within 3 runs every RFI is attempted."""
+    store, acc, rfis = env(clock, monkeypatch, n=100, comments=0)
+    store2_rfis = []
+    for _ in range(16):
+        r = acc.add(fx.make_rfi())  # open, assigned to NYA: with NYA now
+        acc.activities[r["id"]] = AccError(500, "boom")
+        store2_rfis.append(r)
+    with monkeypatch.context() as m:
+        m.setattr(sync, "FULL_ACTIVITY_MAX_RFIS", 0)  # stored, nothing read yet
+        run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    failing = [r["id"] for r in store2_rfis]
+    store.mark_history_stale(PID, failing)
+    tried: set[str] = set()
+    for _ in range(3):
+        acc.calls.clear()
+        clock.advance(minutes=1)
+        sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+        tried |= set(calls(acc, "rfi_activities"))
+    assert set(failing) <= tried
+    assert tried == {r["id"] for r in rfis} | set(failing)
