@@ -18,6 +18,15 @@ from typing import Any, Callable, ContextManager, Iterable, Protocol, runtime_ch
 from backend.rfi_columns import extract_columns
 
 OPEN_STATUSES = ("open", "openRev1", "openRev2")
+# Closed RFIs in the views: statuses that end an RFI (group 3), and the known codes that do
+# not (the seed of the sync's narrow search filter). Unknown codes count as non-terminal:
+# test with `not is_terminal(...)`, never with membership in NON_TERMINAL_STATUSES.
+TERMINAL_STATUSES = ("closed", "void", "rejected")
+NON_TERMINAL_STATUSES = ("draft", "submitted", "open", "openRev1", "openRev2", "answered",
+                         "answeredManager", "answeredRev1", "answeredRev2")
+# Stored `rfi_derived.view_group` per group key; "all" = groups 1 + 2 + 3.
+VIEW_GROUPS = {"with_nya": 1, "open_other": 2, "closed": 3}
+GROUP_KEYS = ("with_nya", "open_other", "closed", "all")
 # Activity / attachment-crawl signature of an RFI whose history must be re-read (it changed
 # without a new updatedAt): never equal to a real signature, so the crawls pick it up.
 STALE_SIGNATURE = "stale"
@@ -203,6 +212,23 @@ def is_candidate(columns: dict, deleted: bool, user_id: str | None) -> bool:
     )
 
 
+def is_terminal(status) -> bool:
+    return status in TERMINAL_STATUSES
+
+
+def view_group(status: str | None, involved_now: bool) -> int:
+    """3 = terminal; 1 = open (OPEN_STATUSES) and NYA involved now; 2 = everything else
+    (answered/draft/submitted/unknown codes whatever the assignee, open rows not with NYA)."""
+    if is_terminal(status):
+        return 3
+    return 1 if status in OPEN_STATUSES and involved_now else 2
+
+
+def legacy_involved(data: dict, user_id: str | None) -> bool:
+    """Today's received rule on current data: assigned to the connected ACC user (any status)."""
+    return user_id is not None and user_id in (extract_columns(data).get("assigned_ids") or [])
+
+
 def legacy_in_scope(data: dict, user_id: str | None) -> bool:
     """Today's scope rule on a (merged) RFI: open and assigned to the connected ACC user."""
     return is_candidate(extract_columns(data), False, user_id)
@@ -317,6 +343,10 @@ class StoredRfi:
     acc_updated_at: datetime | None
     has_detail: bool
     deleted_at: datetime | None
+    # closed RFIs in the views (rfi_derived, migration 12); None = not written yet
+    view_group: int | None = None
+    nya_first_seen_at: datetime | None = None
+    nya_seen_source: str | None = None
 
 
 @dataclass
@@ -1442,6 +1472,11 @@ class Store(Protocol):
     def all_ids(self, project_id: str) -> set[str]: ...
     def mark_deleted(self, project_id: str, ids: set[str]) -> int: ...
 
+    def list_live_statuses(self, project_id: str) -> set[str]:
+        """Distinct stored `status` of the project's non-deleted RFIs (None included when a
+        row has no status)."""
+        ...
+
     # sync state
     def get_sync_state(self, project_id: str, kind: str) -> dict | None: ...
     def start_sync(self, project_id: str, kind: str) -> None: ...
@@ -1545,7 +1580,10 @@ class Store(Protocol):
     def get_rfi_derived(self, project_id: str, ids: Iterable[str]) -> dict[str, dict]:
         """rfi_id -> {"receivedAt": datetime|None, "attachmentNames": [str],
         "attachmentFiles": [dict]|None, "receivedAtV2": datetime|None,
-        "receivedDefHash": str|None} for `ids` that have derived data."""
+        "receivedDefHash": str|None, "nyaFirstSeenAt": datetime|None,
+        "nyaLastSeenAt": datetime|None, "nyaSeenSource": "current"|"history"|None,
+        "nyaSeenAccount": str|None, "viewGroup": 1|2|3|None, "detailStale": bool} for `ids`
+        that have derived data."""
         ...
 
     # custom attribute labels learned from an ACC RFI export

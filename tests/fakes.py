@@ -59,6 +59,8 @@ from backend.store import (
     is_candidate,
     rank_number_matches,
     legacy_in_scope,
+    legacy_involved,
+    view_group,
     is_platform_config_key,
     catalog_audit_detail,
     check_email,
@@ -125,7 +127,9 @@ class _Row:
     in_scope: bool = False
     row_updated_at: datetime | None = None  # stamped on every real write, as in Postgres
 
-    def frozen(self) -> StoredRfi:
+    def frozen(self, derived: dict | None = None) -> StoredRfi:
+        """`derived`: the RFI's entry of the store's derived map (involvement fields)."""
+        derived = derived or {}
         return StoredRfi(
             data=copy.deepcopy(self.data),
             first_seen_at=self.first_seen_at,
@@ -133,6 +137,9 @@ class _Row:
             acc_updated_at=self.columns["acc_updated_at"],
             has_detail=self.has_detail,
             deleted_at=self.deleted_at,
+            view_group=derived.get("view_group"),
+            nya_first_seen_at=derived.get("nya_first_seen_at"),
+            nya_seen_source=derived.get("nya_seen_source"),
         )
 
 
@@ -726,7 +733,7 @@ class InMemoryStore:
             raise ValueError(f"invalid decision {decision!r}")
         with self._lock:  # == one transaction with the rows locked; written only at the end
             row = self._rfis.get((key[0], key[2]))
-            stored = row.frozen() if row else None
+            stored = self._frozen(key[0], key[2], row) if row else None
             sig, eligible = evaluate(stored)
             if not eligible or sig != expected_signature:
                 raise Conflict()
@@ -979,6 +986,39 @@ class InMemoryStore:
                 if legacy_in_scope(r.data, self._identity_user(pid)):
                     r.in_scope = True
 
+    def _frozen(self, project_id, rfi_id, row: _Row) -> StoredRfi:
+        return row.frozen(self._derived.get(project_id, {}).get(rfi_id))
+
+    def _migrate_12(self) -> None:
+        """Migration 12's data steps (db._PIN_LEGACY_RECEIVED, db._BACKFILL_CLOSED_RFIS):
+        pin the old received rule where none is stored, then mark and group every stored RFI
+        exactly under it (history half from `received_at_v2`, current half = assigned to the
+        project's identity user, any status)."""
+        from backend.conditions.history import LEGACY_RECEIVED
+
+        with self._lock:
+            for pid in sorted(self._projects):
+                if (pid, "received:rfi") not in self._config:
+                    self._config[(pid, "received:rfi")] = {
+                        "version": 1, "value": copy.deepcopy(LEGACY_RECEIVED)}
+                    self._audit_add(pid, "migration-12", SETTINGS_AUDIT_ACTIONS["received:rfi"],
+                                    {"before": None, "after": LEGACY_RECEIVED})
+            now = self.now()
+            for (pid, rid), r in self._rfis.items():
+                e = self._derived_row(self._derived.setdefault(pid, {}), rid)
+                if e.get("received_v2") is not None and e.get("nya_first_seen_at") is None:
+                    e["nya_first_seen_at"] = e["nya_last_seen_at"] = e["received_v2"]
+                    e["nya_seen_source"] = "history"
+                user = self._identity_user(pid)
+                if legacy_involved(r.data, user):
+                    e["nya_first_seen_at"] = e.get("nya_first_seen_at") or now
+                    e["nya_seen_source"] = e.get("nya_seen_source") or "current"
+                    e["nya_last_seen_at"] = now
+                if e.get("nya_first_seen_at") is not None and e.get("nya_seen_account") is None:
+                    e["nya_seen_account"] = user
+                e["view_group"] = view_group(
+                    r.columns["status"], legacy_involved(r.data, user))
+
     def _live(self, project_id):
         return [(rid, r) for (p, rid), r in sorted(self._rfis.items())
                 if p == project_id and r.deleted_at is None]
@@ -989,7 +1029,8 @@ class InMemoryStore:
 
     def scope_rows(self, project_id) -> list[StoredRfi]:
         with self._lock:
-            return [r.frozen() for _, r in self._live(project_id) if r.in_scope]
+            return [self._frozen(project_id, rid, r) for rid, r in self._live(project_id)
+                    if r.in_scope]
 
     def scope_without_detail(self, project_id) -> list[str]:
         with self._lock:
@@ -1073,28 +1114,32 @@ class InMemoryStore:
 
     def open_candidates(self, project_id, user_id) -> list[StoredRfi]:
         with self._lock:
-            return [r.frozen() for rid, r in self._live(project_id)
+            return [self._frozen(project_id, rid, r) for rid, r in self._live(project_id)
                     if is_candidate(r.columns, False, user_id)]
 
     def get_rfi(self, project_id, rfi_id) -> StoredRfi | None:
         with self._lock:
             r = self._rfis.get((project_id, rfi_id))
-            return r.frozen() if r else None
+            return self._frozen(project_id, rfi_id, r) if r else None
 
     def find_rfis_by_number(self, project_id, text, limit=FIND_LIMIT):
         with self._lock:
-            rows = [(r.columns["custom_identifier"], r.frozen())
-                    for _, r in self._live(project_id) if r.columns["custom_identifier"]]
+            rows = [(r.columns["custom_identifier"], self._frozen(project_id, rid, r))
+                    for rid, r in self._live(project_id) if r.columns["custom_identifier"]]
         return rank_number_matches(rows, text, limit)
 
     def get_rfis(self, project_id, ids) -> dict[str, StoredRfi]:
         with self._lock:
-            return {str(i): r.frozen() for i in set(ids)
+            return {str(i): self._frozen(project_id, str(i), r) for i in set(ids)
                     if (r := self._rfis.get((project_id, str(i)))) is not None}
 
     def all_ids(self, project_id) -> set[str]:
         with self._lock:
             return {rid for rid, _ in self._live(project_id)}
+
+    def list_live_statuses(self, project_id) -> set[str]:
+        with self._lock:
+            return {r.columns["status"] for _, r in self._live(project_id)}
 
     def mark_deleted(self, project_id, ids) -> int:
         with self._lock:
@@ -1347,7 +1392,13 @@ class InMemoryStore:
                         "attachmentNames": list(d[i]["names"] or []),
                         "attachmentFiles": copy.deepcopy(d[i].get("files")),
                         "receivedAtV2": d[i].get("received_v2"),
-                        "receivedDefHash": d[i].get("received_def_hash")}
+                        "receivedDefHash": d[i].get("received_def_hash"),
+                        "nyaFirstSeenAt": d[i].get("nya_first_seen_at"),
+                        "nyaLastSeenAt": d[i].get("nya_last_seen_at"),
+                        "nyaSeenSource": d[i].get("nya_seen_source"),
+                        "nyaSeenAccount": d[i].get("nya_seen_account"),
+                        "viewGroup": d[i].get("view_group"),
+                        "detailStale": bool(d[i].get("detail_stale"))}
                     for i in ids if i in d}
 
     def set_received_v2(self, project_id, values) -> None:

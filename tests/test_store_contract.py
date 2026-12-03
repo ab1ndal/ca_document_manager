@@ -23,6 +23,9 @@ from tests.fakes import InMemoryStore
 P = fx.PROJECT_ID
 ME = fx.NYA_USER_ID
 OTHER = fx.OTHER_USER_ID
+# get_rfi_derived's involvement keys before anything marks or groups the RFI (migration 12)
+INV0 = {"nyaFirstSeenAt": None, "nyaLastSeenAt": None, "nyaSeenSource": None,
+        "nyaSeenAccount": None, "viewGroup": None, "detailStale": False}
 
 
 @pytest.fixture(params=["memory_store", pytest.param("pg_store", marks=pytest.mark.db)])
@@ -1091,7 +1094,7 @@ def test_activity_signatures_and_derived(store):
     store.set_attachment_names(P, {"r1": ["SSK-01.pdf", "a.pdf"], "r3": ["b.pdf"]})
     store.set_activity_results(P, {"r1": ("u1b", t1)})
     got = store.get_rfi_derived(P, ["r1", "r2", "r3", "nope"])
-    v2 = {"receivedAtV2": None, "receivedDefHash": None, "attachmentFiles": None}
+    v2 = {"receivedAtV2": None, "receivedDefHash": None, "attachmentFiles": None, **INV0}
     assert got["r1"] == {"receivedAt": t1, "attachmentNames": ["SSK-01.pdf", "a.pdf"], **v2}
     assert got["r2"] == {"receivedAt": None, "attachmentNames": [], **v2}
     assert got["r3"] == {"receivedAt": None, "attachmentNames": ["b.pdf"], **v2}
@@ -1125,7 +1128,7 @@ def test_attachment_files(store):
     store.set_attachment_names(P, {"r1": ["b.pdf"]})
     assert store.get_rfi_derived(P, ["r1"])["r1"] == {
         "receivedAt": None, "attachmentNames": ["b.pdf"], "receivedAtV2": None,
-        "receivedDefHash": None, "attachmentFiles": None}
+        "receivedDefHash": None, "attachmentFiles": None, **INV0}
     assert store.get_rfi_derived("other-project", ["r1"]) == {}
 
 
@@ -2847,13 +2850,13 @@ def test_rfi_derived_new_keys(store):
     store.set_activity_results(P, {"r1": ("u1", t1)})
     assert store.get_rfi_derived(P, ["r1"])["r1"] == {
         "receivedAt": t1, "attachmentNames": [], "receivedAtV2": None,
-        "receivedDefHash": None, "attachmentFiles": None}
+        "receivedDefHash": None, "attachmentFiles": None, **INV0}
     store.set_received_v2(P, {"r1": (t2, "H"), "r2": (None, "H")})
     got = store.get_rfi_derived(P, ["r1", "r2"])
     assert got["r1"] == {"receivedAt": t1, "attachmentNames": [], "receivedAtV2": t2,
-                         "receivedDefHash": "H", "attachmentFiles": None}
+                         "receivedDefHash": "H", "attachmentFiles": None, **INV0}
     assert got["r2"] == {"receivedAt": None, "attachmentNames": [], "receivedAtV2": None,
-                         "receivedDefHash": "H", "attachmentFiles": None}
+                         "receivedDefHash": "H", "attachmentFiles": None, **INV0}
     store.set_activity_results(P, {"r1": ("u1b", None)})  # legacy writes keep v2
     assert store.get_rfi_derived(P, ["r1"])["r1"]["receivedAtV2"] == t2
 
@@ -3352,12 +3355,137 @@ def test_migration_11_attachment_files_is_additive():
 
     from backend import db
 
-    assert db.MIGRATIONS[-1] == (11, db._MIGRATION_ATTACHMENT_FILES)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 12))
+    assert db.MIGRATIONS[10] == (11, db._MIGRATION_ATTACHMENT_FILES)
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 13))
     sql = db._MIGRATION_ATTACHMENT_FILES
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "NOT NULL"):
         assert re.search(rf"{word}", sql, re.I) is None, word
     assert "ADD COLUMN attachment_files jsonb" in sql
+
+
+# ====================================================================== closed RFIs (migration 12)
+
+def test_migration_12_closed_rfis_is_additive():
+    import re
+
+    from backend import db
+
+    assert db.MIGRATIONS[11] == (12, db._MIGRATION_CLOSED_RFIS)
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 13))
+    sql = db._MIGRATION_CLOSED_RFIS
+    for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
+        assert re.search(rf"{word}", sql, re.I) is None, word
+    # columns first, then the pin and the backfill (both in the migration itself)
+    assert db._PIN_LEGACY_RECEIVED in sql and db._BACKFILL_CLOSED_RFIS in sql
+    assert sql.index("ADD COLUMN detail_stale") < sql.index(db._BACKFILL_CLOSED_RFIS)
+    assert "ADD COLUMN involvement_hash text" in sql
+
+
+def test_migration_12_legacy_received_literal_matches():
+    """Drift guard: the literal pinned by migration 12 is the old assignee-only rule."""
+    from backend import db
+    from backend.conditions.history import LEGACY_RECEIVED
+
+    assert json.loads(db._LEGACY_RECEIVED_JSON) == LEGACY_RECEIVED
+    assert LEGACY_RECEIVED["condition"] == {"all": [{"field": "assignedTo", "op": "in",
+                                                     "values": [{"ref": "connection"}]}]}
+
+
+def _reset_involvement(store, pid):
+    """Simulate migration 12's new columns before the backfill: nothing marked or grouped."""
+    if hasattr(store, "_pool"):
+        with store._pool.connection() as conn:
+            conn.execute(
+                "UPDATE rfi_derived SET nya_first_seen_at = NULL, nya_last_seen_at = NULL,"
+                " nya_seen_source = NULL, nya_seen_account = NULL, view_group = NULL,"
+                " detail_stale = false WHERE project_id = %s", (pid,))
+    else:
+        for e in store._derived.get(pid, {}).values():
+            for k in ("nya_first_seen_at", "nya_last_seen_at", "nya_seen_source",
+                      "nya_seen_account", "view_group"):
+                e.pop(k, None)
+            e.pop("detail_stale", None)
+
+
+def _migrate_12(store):
+    """Run migration 12's data steps (Postgres: the exact migration statements)."""
+    if hasattr(store, "_pool"):
+        from backend import db
+
+        with store._pool.connection() as conn:
+            conn.execute(db._PIN_LEGACY_RECEIVED)
+            conn.execute(db._BACKFILL_CLOSED_RFIS)
+    else:
+        store._migrate_12()
+
+
+def test_migration_12_backfill_marks_and_groups(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    open_nya = rfi_factory(status="open")
+    closed_v2 = rfi_factory(status="closed", assignedTo=[{"id": OTHER}])
+    open_other = rfi_factory(status="openRev1", assignedTo=[{"id": OTHER}])
+    answered_nya = rfi_factory(status="answered")
+    store.upsert_detail_rows(P, [open_nya, closed_v2, open_other, answered_nya])
+    received = clock() - timedelta(days=30)
+    store.set_received_v2(P, {closed_v2["id"]: (received, "h1")})
+    _reset_involvement(store, P)
+    _migrate_12(store)
+
+    ids = [r["id"] for r in (open_nya, closed_v2, open_other, answered_nya)]
+    d = store.get_rfi_derived(P, ids)
+    assert set(d) == set(ids)  # a derived row for every stored RFI
+    a, b, c, e = (d[i] for i in ids)
+    assert (a["viewGroup"], a["nyaSeenSource"], a["nyaSeenAccount"]) == (1, "current", ME)
+    assert a["nyaFirstSeenAt"] is not None and a["nyaLastSeenAt"] is not None
+    assert (b["viewGroup"], b["nyaSeenSource"], b["nyaSeenAccount"]) == (3, "history", ME)
+    assert b["nyaFirstSeenAt"] == received == b["nyaLastSeenAt"]
+    assert (c["viewGroup"], c["nyaFirstSeenAt"], c["nyaSeenSource"]) == (2, None, None)
+    assert c["nyaSeenAccount"] is None
+    assert (e["viewGroup"], e["nyaSeenSource"]) == (2, "current")
+    assert all(x["detailStale"] is False for x in d.values())
+    got = store.get_rfi(P, closed_v2["id"])
+    assert (got.view_group, got.nya_first_seen_at, got.nya_seen_source) == (3, received,
+                                                                             "history")
+    assert store.get_rfi(P, open_other["id"]).nya_first_seen_at is None
+
+
+def test_migration_12_pins_legacy_received(store):
+    from backend.conditions.history import LEGACY_RECEIVED
+    from backend.store import SETTINGS_AUDIT_ACTIONS
+
+    store.create_project("pin-a", "A", "acc", "admin@nya.com")
+    store.create_project("pin-b", "B", "acc", "admin@nya.com")
+    mine = {"v": 1, "kind": "rfi", "when": "first_true_in_history",
+            "condition": {"all": [{"field": "status", "op": "in", "values": ["open"]}]},
+            "fallback": []}
+    store.put_settings_doc("pin-b", "received:rfi", mine, 0, "pm@nya.com")
+    _migrate_12(store)
+    _migrate_12(store)  # idempotent
+    assert store.get_settings_doc("pin-a", "received:rfi") == {"version": 1,
+                                                               "value": LEGACY_RECEIVED}
+    assert store.get_settings_doc("pin-b", "received:rfi") == {"version": 1, "value": mine}
+    pins = [a for a in store.list_audit("pin-a") if a["by"] == "migration-12"]
+    assert [(a["action"], a["detail"]) for a in pins] == [
+        (SETTINGS_AUDIT_ACTIONS["received:rfi"], {"before": None, "after": LEGACY_RECEIVED})]
+    assert not [a for a in store.list_audit("pin-b") if a["by"] == "migration-12"]
+
+
+def test_stored_rfi_exposes_involvement_fields(store, rfi_factory):
+    r = rfi_factory()
+    store.upsert_detail_rows(P, [r])
+    got = store.get_rfi(P, r["id"])
+    assert (got.view_group, got.nya_first_seen_at, got.nya_seen_source) == (None, None, None)
+    assert StoredRfi(data={}, first_seen_at=None, became_candidate_at=None,
+                     acc_updated_at=None, has_detail=False,
+                     deleted_at=None).view_group is None
+
+
+def test_list_live_statuses(store, rfi_factory):
+    a, b, c = (rfi_factory(status=s) for s in ("open", "answered", "weirdNew"))
+    store.upsert_detail_rows(P, [a, b, c])
+    store.mark_deleted(P, [c["id"]])
+    assert store.list_live_statuses(P) == {"open", "answered"}
+    assert store.list_live_statuses("nobody") == set()
 
 
 def test_rule_checks():

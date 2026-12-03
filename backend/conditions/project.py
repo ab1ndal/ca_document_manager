@@ -9,6 +9,7 @@ nothing about a particular project lives in code.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hashlib
 import json
 import logging
@@ -219,10 +220,7 @@ def live_scope_rows(store, project_id: str, ctx: ConditionContext
         r = store.get_rfi(project_id, rid)
         if r is None or r.deleted_at is not None:
             continue
-        rows.append(StoredRfi(data=r.data, first_seen_at=r.first_seen_at,
-                              became_candidate_at=r.first_seen_at,
-                              acc_updated_at=r.acc_updated_at, has_detail=r.has_detail,
-                              deleted_at=None))
+        rows.append(dataclasses.replace(r, became_candidate_at=r.first_seen_at))
     rows.sort(key=lambda r: r.data["id"].encode("utf-8"))
     return rows, True
 

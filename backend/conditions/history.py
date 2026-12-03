@@ -16,12 +16,19 @@ from backend.conditions.model import (CONDITION_VERSION, CompileError, Condition
                                       kind_of, leaves, parse)
 from backend.rfi_columns import parse_ts
 
-__all__ = ["DEFAULT_RECEIVED", "RECEIVED_LEAF_KINDS", "check_received_definition",
+__all__ = ["DEFAULT_RECEIVED", "LEGACY_RECEIVED", "RECEIVED_LEAF_KINDS", "check_received_definition",
            "compile_received", "received_at", "received_value"]
 
 RECEIVED_LEAF_KINDS = ("status", "options", "people")
 WHEN = "first_true_in_history"
 DEFAULT_RECEIVED: dict = {
+    "v": 1, "kind": "rfi", "when": WHEN,
+    "condition": {"all": [{"field": "assignedTo", "op": "in",
+                           "values": [{"ref": "connection"}]}]},
+    "fallback": ["openedAt", "createdAt"]}
+# The assignee-only rule every project had before closed RFIs in the views; migration 12 pins
+# it (as a literal, `db._LEGACY_RECEIVED_JSON`) for existing projects without a stored rule.
+LEGACY_RECEIVED: dict = {
     "v": 1, "kind": "rfi", "when": WHEN,
     "condition": {"all": [{"field": "assignedTo", "op": "in",
                            "values": [{"ref": "connection"}]}]},

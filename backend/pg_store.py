@@ -97,7 +97,15 @@ BATCH_SIZE = 500
 SYNC_LOCK_CLASS = 1
 INITIALS_LOCK_CLASS = 3  # per-project xact lock serialising member initials changes
 _OPEN = list(OPEN_STATUSES)
-_RFI_COLS = "data, first_seen_at, became_candidate_at, acc_updated_at, has_detail, deleted_at"
+# A StoredRfi read: `rfis r` with its derived row's involvement columns (migration 12), so
+# every query reading `_RFI_COLS` selects `FROM {_RFI_FROM}` and qualifies its rfis columns
+# with `r.` (`FOR UPDATE OF r`). `_RFI_NAMES`: the same columns read back from a subquery.
+_RFI_NAMES = ("data, first_seen_at, became_candidate_at, acc_updated_at, has_detail, deleted_at,"
+              " view_group, nya_first_seen_at, nya_seen_source")
+_RFI_COLS = ("r.data, r.first_seen_at, r.became_candidate_at, r.acc_updated_at, r.has_detail,"
+             " r.deleted_at, d.view_group, d.nya_first_seen_at, d.nya_seen_source")
+_RFI_FROM = ("rfis r LEFT JOIN rfi_derived d"
+             " ON d.project_id = r.project_id AND d.rfi_id = r.id")
 _CAT_TABLES = ("catalog_options", "catalog_fields", "catalog_versions")  # delete order (FK)
 
 
@@ -157,9 +165,10 @@ def _like_prefix(text: str) -> str:
 
 
 def _rfi(row) -> StoredRfi:
-    data, first_seen, became, updated, has_detail, deleted = row
+    data, first_seen, became, updated, has_detail, deleted, group, nya_first, nya_src = row
     return StoredRfi(data=data, first_seen_at=first_seen, became_candidate_at=became,
-                     acc_updated_at=updated, has_detail=has_detail, deleted_at=deleted)
+                     acc_updated_at=updated, has_detail=has_detail, deleted_at=deleted,
+                     view_group=group, nya_first_seen_at=nya_first, nya_seen_source=nya_src)
 
 
 def _creds(row, box: SecretBox) -> Credentials | None:
@@ -1441,11 +1450,15 @@ class PostgresStore:
         with self._tx() as conn:
             rows = conn.execute(
                 "SELECT rfi_id, received_at, attachment_names, received_at_v2,"
-                "  received_def_hash, attachment_files FROM rfi_derived"
+                "  received_def_hash, attachment_files, nya_first_seen_at, nya_last_seen_at,"
+                "  nya_seen_source, nya_seen_account, view_group, detail_stale FROM rfi_derived"
                 " WHERE project_id = %s AND rfi_id = ANY(%s)", (project_id, ids)).fetchall()
         return {r[0]: {"receivedAt": r[1], "attachmentNames": list(r[2] or []),
                        "attachmentFiles": list(r[5]) if r[5] is not None else None,
-                       "receivedAtV2": r[3], "receivedDefHash": r[4]} for r in rows}
+                       "receivedAtV2": r[3], "receivedDefHash": r[4],
+                       "nyaFirstSeenAt": r[6], "nyaLastSeenAt": r[7], "nyaSeenSource": r[8],
+                       "nyaSeenAccount": r[9], "viewGroup": r[10], "detailStale": bool(r[11])}
+                for r in rows}
 
     def set_received_v2(self, project_id, values) -> None:
         items = [(str(k), v[0], str(v[1])) for k, v in (values or {}).items()]
@@ -1725,7 +1738,8 @@ class PostgresStore:
         col = _DECISION_KEY[table]
         with self._tx() as conn:
             row = conn.execute(
-                f"SELECT {_RFI_COLS} FROM rfis WHERE project_id = %s AND id = %s FOR UPDATE",
+                f"SELECT {_RFI_COLS} FROM {_RFI_FROM} WHERE r.project_id = %s AND r.id = %s"
+                " FOR UPDATE OF r",
                 (project_id, rfi_id)).fetchone()
             stored = _rfi(row) if row else None
             sig, eligible = evaluate(stored)
@@ -1881,8 +1895,9 @@ class PostgresStore:
     def scope_rows(self, project_id) -> list[StoredRfi]:
         with self._tx() as conn:
             rows = conn.execute(
-                f"SELECT {_RFI_COLS} FROM rfis WHERE project_id = %s AND deleted_at IS NULL"
-                " AND in_scope ORDER BY id COLLATE \"C\"", (project_id,)).fetchall()
+                f"SELECT {_RFI_COLS} FROM {_RFI_FROM} WHERE r.project_id = %s"
+                " AND r.deleted_at IS NULL AND r.in_scope ORDER BY r.id COLLATE \"C\"",
+                (project_id,)).fetchall()
         return [_rfi(r) for r in rows]
 
     def scope_without_detail(self, project_id) -> list[str]:
@@ -1941,16 +1956,17 @@ class PostgresStore:
     def open_candidates(self, project_id, user_id) -> list[StoredRfi]:
         with self._tx() as conn:
             rows = conn.execute(
-                f"SELECT {_RFI_COLS} FROM rfis WHERE project_id = %s AND deleted_at IS NULL"
-                " AND status = ANY(%s) AND assigned_ids @> ARRAY[%s]::text[]"
-                " ORDER BY id COLLATE \"C\"",
+                f"SELECT {_RFI_COLS} FROM {_RFI_FROM} WHERE r.project_id = %s"
+                " AND r.deleted_at IS NULL"
+                " AND r.status = ANY(%s) AND r.assigned_ids @> ARRAY[%s]::text[]"
+                " ORDER BY r.id COLLATE \"C\"",
                 (project_id, _OPEN, user_id)).fetchall()
         return [_rfi(r) for r in rows]
 
     def get_rfi(self, project_id, rfi_id) -> StoredRfi | None:
         with self._tx() as conn:
             row = conn.execute(
-                f"SELECT {_RFI_COLS} FROM rfis WHERE project_id = %s AND id = %s",
+                f"SELECT {_RFI_COLS} FROM {_RFI_FROM} WHERE r.project_id = %s AND r.id = %s",
                 (project_id, rfi_id)).fetchone()
         return _rfi(row) if row else None
 
@@ -1962,12 +1978,12 @@ class PostgresStore:
         q, key = number_text(text), number_key(text)
         with self._tx() as conn:
             rows = conn.execute(
-                f"SELECT ident, {_RFI_COLS} FROM ("
-                f" SELECT custom_identifier AS ident, id, {_RFI_COLS},"
-                r"  regexp_replace(lower(btrim(custom_identifier)), '^0+([0-9])', '\1') AS k,"
-                "   lower(btrim(custom_identifier)) AS lit"
-                "  FROM rfis WHERE project_id = %(pid)s AND deleted_at IS NULL"
-                "   AND custom_identifier IS NOT NULL) t"
+                f"SELECT ident, {_RFI_NAMES} FROM ("
+                f" SELECT r.custom_identifier AS ident, r.id, {_RFI_COLS},"
+                r"  regexp_replace(lower(btrim(r.custom_identifier)), '^0+([0-9])', '\1') AS k,"
+                "   lower(btrim(r.custom_identifier)) AS lit"
+                f"  FROM {_RFI_FROM} WHERE r.project_id = %(pid)s AND r.deleted_at IS NULL"
+                "   AND r.custom_identifier IS NOT NULL) t"
                 " WHERE k LIKE %(kp)s ESCAPE '!' OR lit LIKE %(lp)s ESCAPE '!'"
                 " ORDER BY split_part(k, '.', 1) = %(key)s DESC, length(k),"
                 "  k COLLATE \"C\", id COLLATE \"C\""
@@ -1982,7 +1998,8 @@ class PostgresStore:
             return {}
         with self._tx() as conn:
             rows = conn.execute(
-                f"SELECT id, {_RFI_COLS} FROM rfis WHERE project_id = %s AND id = ANY(%s)",
+                f"SELECT r.id, {_RFI_COLS} FROM {_RFI_FROM}"
+                " WHERE r.project_id = %s AND r.id = ANY(%s)",
                 (project_id, ids)).fetchall()
         return {r[0]: _rfi(r[1:]) for r in rows}
 
@@ -2006,6 +2023,13 @@ class PostgresStore:
                     " WHERE project_id = %s AND id = ANY(%s) AND deleted_at IS NULL",
                     (now, now, project_id, ids[start:start + BATCH_SIZE])).rowcount
         return written
+
+    def list_live_statuses(self, project_id) -> set[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT status FROM rfis WHERE project_id = %s AND deleted_at IS NULL",
+                (project_id,)).fetchall()
+        return {r[0] for r in rows}
 
     # ------------------------------------------------------------ sync state
 

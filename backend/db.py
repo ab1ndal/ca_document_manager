@@ -419,6 +419,75 @@ _MIGRATION_ATTACHMENT_FILES = """
 ALTER TABLE rfi_derived ADD COLUMN attachment_files jsonb;
 """
 
+# Closed RFIs in the views (docs/superpowers/plans/2026-12-02-closed-rfis-in-views.md): the
+# sticky per-RFI "NYA took part" mark, the stored view group (1 with NYA now, 2 open with
+# others, 3 closed) and the detail-stale flag on rfi_derived, plus the project's involvement
+# rule hash. Additive: every new column is nullable or has a default.
+# The data steps keep every existing project's list unchanged at deploy: the pin stores the
+# old assignee-only received rule (LEGACY_RECEIVED, as a literal: a migration never changes)
+# for projects without a stored one, and the backfill marks and groups rows exactly under it.
+_LEGACY_RECEIVED_JSON = (
+    '{"v": 1, "kind": "rfi", "when": "first_true_in_history",'
+    ' "condition": {"all": [{"field": "assignedTo", "op": "in",'
+    ' "values": [{"ref": "connection"}]}]}, "fallback": ["openedAt", "createdAt"]}')
+
+_PIN_LEGACY_RECEIVED = """
+WITH pinned AS (
+    INSERT INTO app_config (project_id, key, value, row_updated_at)
+    SELECT p.id, 'received:rfi', jsonb_build_object('version', 1, 'value', '"""     + _LEGACY_RECEIVED_JSON + """'::jsonb), now()
+    FROM projects p
+    WHERE NOT EXISTS (SELECT 1 FROM app_config c
+                      WHERE c.project_id = p.id AND c.key = 'received:rfi')
+    ON CONFLICT (project_id, key) DO NOTHING
+    RETURNING project_id, value)
+INSERT INTO audit_log (at, by_user, project_id, action, detail)
+SELECT now(), 'migration-12', project_id, 'received_updated',
+       jsonb_build_object('before', NULL, 'after', value -> 'value')
+FROM pinned;
+"""
+
+_BACKFILL_CLOSED_RFIS = """
+INSERT INTO rfi_derived (project_id, rfi_id, row_updated_at)
+SELECT project_id, id, now() FROM rfis
+ON CONFLICT (project_id, rfi_id) DO NOTHING;
+
+UPDATE rfi_derived d SET nya_first_seen_at = d.received_at_v2,
+    nya_last_seen_at = d.received_at_v2, nya_seen_source = 'history'
+WHERE d.received_at_v2 IS NOT NULL AND d.nya_first_seen_at IS NULL;
+
+UPDATE rfi_derived d SET nya_first_seen_at = COALESCE(d.nya_first_seen_at, now()),
+    nya_seen_source = COALESCE(d.nya_seen_source, 'current'), nya_last_seen_at = now()
+FROM rfis r JOIN acc_identity i ON i.id = r.project_id
+WHERE d.project_id = r.project_id AND d.rfi_id = r.id AND i.user_id = ANY(r.assigned_ids);
+
+UPDATE rfi_derived d SET nya_seen_account = i.user_id
+FROM acc_identity i
+WHERE i.id = d.project_id AND d.nya_first_seen_at IS NOT NULL AND d.nya_seen_account IS NULL;
+
+UPDATE rfi_derived d SET view_group = CASE
+    WHEN r.status = ANY(ARRAY['closed', 'void', 'rejected']) THEN 3
+    WHEN r.status = ANY(ARRAY['open', 'openRev1', 'openRev2'])
+         AND EXISTS (SELECT 1 FROM acc_identity i
+                     WHERE i.id = r.project_id AND i.user_id = ANY(r.assigned_ids)) THEN 1
+    ELSE 2 END
+FROM rfis r
+WHERE d.project_id = r.project_id AND d.rfi_id = r.id;
+"""
+
+_MIGRATION_CLOSED_RFIS = """
+ALTER TABLE rfi_derived ADD COLUMN nya_first_seen_at timestamptz,
+    ADD COLUMN nya_last_seen_at timestamptz,
+    ADD COLUMN nya_seen_source text CHECK (nya_seen_source IN ('current', 'history')),
+    ADD COLUMN nya_seen_account text,
+    ADD COLUMN view_group smallint CHECK (view_group IN (1, 2, 3)),
+    ADD COLUMN detail_stale boolean NOT NULL DEFAULT false;
+
+ALTER TABLE projects ADD COLUMN involvement_hash text;
+
+CREATE INDEX rfi_derived_view_group ON rfi_derived (project_id, view_group)
+    WHERE nya_first_seen_at IS NOT NULL;
+""" + _PIN_LEGACY_RECEIVED + _BACKFILL_CLOSED_RFIS
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -432,6 +501,7 @@ MIGRATIONS: list[tuple[int, str]] = [
     (9, _MIGRATION_CONDITIONS),
     (10, _MIGRATION_HIGHLIGHT_RULES),
     (11, _MIGRATION_ATTACHMENT_FILES),
+    (12, _MIGRATION_CLOSED_RFIS),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
