@@ -12,6 +12,7 @@ import pytest
 from backend import catalog_cli, conditions_cli, snapshot_cli
 from backend.auth import User
 from backend.conditions import project as cproject
+from backend.conditions.history import DEFAULT_RECEIVED
 from backend.conditions_legacy import legacy_scope
 from backend.store import ViewDecision
 from backend.views import ViewService
@@ -925,3 +926,247 @@ def test_prove_and_take_never_run_the_highlight_shadow(memory_store, tmp_path, m
                                   str(tmp_path / "s.json")]) == 0
     assert P not in highlights.SHADOW.counts()
     assert not any("highlight shadow" in m for m in caplog.messages)
+
+
+# ---------------------------------------------------------------- groups + rollout gate (R8, R9)
+
+NYA_P = [{"id": fx.NYA_USER_ID, "type": "user"}]
+OTHER_P = [{"id": fx.OTHER_USER_ID, "type": "user"}]
+T1 = datetime(2026, 1, 5, 9, 0, tzinfo=timezone.utc)
+T2 = datetime(2026, 1, 9, 9, 0, tzinfo=timezone.utc)
+
+
+def co_rfi(**kw):
+    """An RFI assigned to someone else with NYA as co-reviewer (unmarked by the legacy rule)."""
+    return fx.make_rfi(assignedTo=OTHER_P, coReviewers=NYA_P, **kw)
+
+
+def read_all_logs(store, logs=None):
+    """Every live RFI's activity log stored (empty unless given), as the backfill leaves it."""
+    logs = logs or {}
+    store.set_activity_log(P, {d["id"]: logs.get(d["id"], ("s", None, []))
+                               for d in store.list_rfis(P)})
+
+
+def switch(store):
+    """The rule switch (DB only): default received rule + no extra scope condition, applied."""
+    rv = store.get_settings_doc(P, "received:rfi")["version"]
+    store.put_settings_doc(P, "received:rfi", DEFAULT_RECEIVED, rv, BY)
+    sv = store.get_settings_doc(P, "scope")["version"]
+    store.put_settings_doc(P, "scope", {"rfi": cproject.NYA_SCOPE}, sv, BY)
+    cproject.apply_rules(store, P, rederive_limit=None)
+    return store
+
+
+def group_store(memory_store):
+    co_open = co_rfi(title="INC 3 - Co-reviewed open")
+    co_closed = co_rfi(title="INC 3 - Co-reviewed closed", status="closed")
+    store = migrate(conditions_store(memory_store, extra_rfis=[co_open, co_closed], saved={}))
+    read_all_logs(store)
+    cproject.rederive_received(store, P, limit=None)
+    return store, co_open["id"], co_closed["id"]
+
+
+def cond_snap(store):
+    return snapshot_cli.snapshot(ViewService(store, P, conditions_mode="conditions"), USER)
+
+
+def listed(v):
+    return {i for b in ("items", "review", "rejected") for i in v[b]}
+
+
+def test_snapshot_has_group_ids_and_involvement(memory_store):
+    store, co_open, co_closed = group_store(memory_store)
+    switch(store)
+    snap = cond_snap(store)
+    inc3 = snap["views"]["INC 3"]
+    assert co_open in listed(inc3) and co_closed not in listed(inc3)
+    assert co_closed in inc3["groupIds"]["closed"]
+    assert set(inc3["groupIds"]) == {"open_other", "closed"}
+    assert inc3["expectedCoreviewer"] == [co_open]
+    assert inc3["readsReceived"] is False
+    assert snap["involvement"][co_open] == "coreviewer"
+    assert snap["involvement"][ID_05887] == "assignee"
+    assert set(snap["involvement"]) == set().union(*(listed(v) for v in snap["views"].values()))
+    assert snap["coverage"] == store.view_health(P)
+    assert snap["numbers"][co_open] == store.get_rfi(P, co_open).data["customIdentifier"]
+    legacy = snapshot_cli.snapshot(ViewService(store, P, conditions_mode="legacy"), USER)
+    for key in ("involvement", "coverage", "numbers"):
+        assert key not in legacy
+    assert "groupIds" not in legacy["views"]["INC 3"]
+    assert "view_" in snapshot_cli.READ_PREFIXES and "detail_" in snapshot_cli.READ_PREFIXES
+
+
+def test_snapshot_expected_coreviewer_independent_of_marks(memory_store):
+    """Scope widened but the received rule not: the co-reviewed RFI is in scope and not
+    marked (not listed), yet expected."""
+    store, co_open, _ = group_store(memory_store)
+    sv = store.get_settings_doc(P, "scope")["version"]
+    store.put_settings_doc(P, "scope", {"rfi": cproject.NYA_SCOPE}, sv, BY)
+    cproject.ensure_scope(store, P)
+    assert co_open in store.scope_ids(P)
+    assert store.get_rfi(P, co_open).nya_first_seen_at is None
+    snap = cond_snap(store)
+    assert co_open not in listed(snap["views"]["INC 3"])
+    assert snap["views"]["INC 3"]["expectedCoreviewer"] == [co_open]
+
+
+def test_gate_allows_coreviewer_additions_only(memory_store, tmp_path, capsys):
+    store, co_open, _ = group_store(memory_store)
+    before = cond_snap(store)  # the dark snapshot: today's lists
+    after = cond_snap(switch(store))
+    number = store.get_rfi(P, co_open).data["customIdentifier"]
+    failures, notes = snapshot_cli.gate(before, after)
+    assert failures == []
+    assert notes == [f"note: INC 3: + RFI {number} (co-reviewer)"]
+    a, b = write(tmp_path, "before.json", before), write(tmp_path, "after.json", after)
+    assert snapshot_cli.main(["gate", a, b]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out == ["gate passed", *notes]
+    assert co_open not in "\n".join(out)
+
+
+def gv(items=(), review=(), expected=None, reads=False):
+    v = {"items": sorted(items), "review": sorted(review), "rejected": [], "flags": {},
+         "counts": {"items": len(items), "review": len(review), "rejected": 0}}
+    if expected is not None:
+        v["expectedCoreviewer"] = sorted(expected)
+        v["readsReceived"] = reads
+    return v
+
+
+def gsnap(views, *, received=None, unread=0, numbers=None, coverage=True):
+    snap = {"format": 2, "views": views, "received": received or {},
+            "numbers": numbers if numbers is not None else {k: k.upper() for k in "abcdef"}}
+    if coverage:
+        snap["coverage"] = {"history_unread": unread, "gone_from_acc": 0, "detail_waiting": 0,
+                            "ungrouped": 0}
+    return snap
+
+
+def test_gate_fails_when_expected_coreviewer_missing():
+    before = gsnap({"INC 1": gv(["a"])})
+    after = gsnap({"INC 1": gv(["a"], expected=["c"])})
+    failures, notes = snapshot_cli.gate(before, after)
+    assert failures == ["INC 1: - RFI C (co-reviewer expected)"] and notes == []
+
+
+def test_gate_fails_on_extra_non_coreviewer():
+    before = gsnap({"INC 1": gv(["a"])})
+    after = gsnap({"INC 1": gv(["a"], review=["b", "c"], expected=["c"])})
+    failures, notes = snapshot_cli.gate(before, after)
+    assert failures == ["INC 1: + RFI B (not expected)"]
+    assert notes == ["note: INC 1: + RFI C (co-reviewer)"]
+
+
+def test_gate_fails_on_removed_rfi():
+    before = gsnap({"INC 1": gv(["a", "b"]), "INC 2": gv(["d"])})
+    after = gsnap({"INC 1": gv(["a"], expected=[], reads=True)})
+    failures, _ = snapshot_cli.gate(before, after)
+    assert failures == ["INC 1: - RFI B (removed)", "INC 2: only in the before snapshot"]
+    # an after snapshot taken in legacy mode cannot pass
+    failures, _ = snapshot_cli.gate(before, gsnap({"INC 1": gv(["a", "b"]),
+                                                   "INC 2": gv(["d"])}, coverage=False))
+    assert failures[0].startswith("coverage: not in the after snapshot")
+    assert failures[1].startswith("INC 1: no co-reviewer expectation in the after snapshot")
+
+
+def test_gate_received_move_is_note():
+    before = gsnap({"INC 1": gv(["a", "b"])}, received={"b": "2026-01-09T09:00:00+00:00"})
+    moved = {"b": "2026-01-05T09:00:00+00:00"}
+    after = gsnap({"INC 1": gv(["a"], expected=[], reads=True)}, received=moved)
+    failures, notes = snapshot_cli.gate(before, after)
+    assert failures == []
+    assert notes == ["note: INC 1: - RFI B (received date moved: 2026-01-09T09:00:00+00:00 "
+                     "-> 2026-01-05T09:00:00+00:00)"]
+    # a view whose filter does not read the received date: a removal is a failure
+    after = gsnap({"INC 1": gv(["a"], expected=[], reads=False)}, received=moved)
+    assert snapshot_cli.gate(before, after)[0] == ["INC 1: - RFI B (removed)"]
+    # the date did not move: a failure
+    after = gsnap({"INC 1": gv(["a"], expected=[], reads=True)}, received=before["received"])
+    assert snapshot_cli.gate(before, after)[0] == ["INC 1: - RFI B (removed)"]
+
+
+def test_gate_fails_when_history_unread(tmp_path, capsys):
+    before = gsnap({"INC 1": gv(["a"])})
+    after = gsnap({"INC 1": gv(["a"], expected=[])}, unread=3)
+    failures, _ = snapshot_cli.gate(before, after)
+    assert failures == ["coverage: 3 RFIs whose activity history is unread "
+                        "(run the history backfill)"]
+    a, b = write(tmp_path, "b.json", before), write(tmp_path, "a.json", after)
+    assert snapshot_cli.main(["gate", a, b]) == 1
+    assert capsys.readouterr().out.splitlines() == failures
+
+
+def test_prove_through_real_memostore_with_groups(memory_store, monkeypatch, capsys):
+    """No stub: the conditions side reads groups through MemoStore (view_* / detail_* reads)."""
+    store, co_open, _co_closed = group_store(memory_store)
+    switch(store)
+    lines, notes = snapshot_cli.prove(store, P, "conditions")
+    number = store.get_rfi(P, co_open).data["customIdentifier"]
+    assert lines == []
+    assert f"note: INC 3: +RFI {number} (co-reviewer, expected addition)" in notes
+    assert any(n.startswith("note: scope: +") for n in notes)
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert code == 0 and out.splitlines()[0] == "identical"
+    assert not UUID_RE.search(out)
+
+
+def test_prove_conditions_expected_differences_are_notes(memory_store, monkeypatch, capsys):
+    store, _co_open, _ = group_store(memory_store)
+    entries = [
+        {"id": "e1", "published": fx.iso(T1), "model": "rfi", "verb": "update",
+         "rfi": {"status": "open", "assignedTo": OTHER_P, "coReviewers": NYA_P}},
+        {"id": "e2", "published": fx.iso(T2), "model": "rfi", "verb": "update",
+         "rfi": {"status": "open", "assignedTo": NYA_P}}]
+    read_all_logs(store, {ID_05887: ("s", T2, entries)})
+    cproject.rederive_received(store, P, limit=None)
+    assert snapshot_cli.prove(store, P, "conditions") == ([], [])  # before the switch
+    switch(store)
+    lines, notes = snapshot_cli.prove(store, P, "conditions")
+    assert lines == []
+    assert (f"note: received RFI 05887: {T2.isoformat()} -> {T1.isoformat()} (the widened "
+            "received rule, matches the stored history)") in notes
+    code, _out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert code == 0
+
+
+def test_prove_conditions_unexplained_difference_fails(memory_store, monkeypatch, capsys):
+    store, _co_open, _ = group_store(memory_store)
+    switch(store)
+    # a co-reviewed RFI written without the rule (not marked): expected, not listed
+    late = co_rfi(title="INC 3 - Late co-reviewed")
+    store.upsert_detail_rows(P, [late])
+    read_all_logs(store)
+    cproject.rederive_received(store, P, limit=None)
+    lines, _ = snapshot_cli.prove(store, P, "conditions")
+    assert (f"  INC 3: -RFI {late['customIdentifier']} (co-reviewer expected, not listed)"
+            in lines)
+    # a received date the stored history does not give
+    svc = ViewService(store, P, conditions_mode="conditions")
+    _defn, current = svc._received_spec(svc._conditions_context())
+    store.set_received_v2(P, {ID_05887: (T1, current)})
+    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="conditions")
+    assert code == 1
+    lines = out.splitlines()
+    assert lines[lines.index("received") + 1].startswith("  RFI 05887: ")
+    assert not UUID_RE.search(out)
+
+
+def test_compare_one_sided_keys_are_notes(memory_store, tmp_path, capsys):
+    store, _co_open, _ = group_store(memory_store)
+    legacy = snapshot_cli.snapshot(ViewService(store, P, conditions_mode="legacy"), USER)
+    cond = cond_snap(store)
+    assert snapshot_cli.diff(legacy, cond) == []
+    a, b = write(tmp_path, "a.json", legacy), write(tmp_path, "b.json", cond)
+    assert snapshot_cli.main(["compare", a, b]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == "identical"
+    assert all(line.startswith("note: ") for line in out[1:])
+    text = "\n".join(out[1:])
+    for key in ("groupIds", "expectedCoreviewer", "involvement", "coverage"):
+        assert key in text
+    # both sides grouped: groupIds compared
+    other = json.loads(json.dumps(cond))
+    other["views"]["INC 3"]["groupIds"]["closed"] = ["zzz"]
+    assert "INC 3" in snapshot_cli.diff(cond, other)

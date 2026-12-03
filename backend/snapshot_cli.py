@@ -8,6 +8,7 @@ CLI:
   python -m backend.snapshot_cli compare <a.json> <b.json>   (exit 0 identical, 1 different)
   python -m backend.snapshot_cli prove --project <id> --axis catalog|conditions|highlights
                                       (exit 0 identical, 1 different, 2 unknown axis/project)
+  python -m backend.snapshot_cli gate <before.json> <after.json>   (exit 0 passed, 1 failed)
 
 Format 2 (`{"format": 2, <section>: ...}`) holds one entry per section:
 - `views`: per view, the sorted RFI ids in each bucket, each row's flag keys and the stable
@@ -61,6 +62,26 @@ history stored yet) -- they fall back to the legacy value; always a difference. 
 `highlights` (piece 4; the gate before a project is switched to highlight rules): the legacy
 flags against the project's rules (`highlight_source`), the other axes as the project has them.
 A snapshot never writes: the views are built with the shadow comparison switched off.
+
+Groups (closed RFIs in the views, R8/R9). A conditions-mode snapshot's bucket keys hold the
+default group ("With NYA now"; legacy: today's list) and each view also records `groupIds`
+(`{"open_other": [ids], "closed": [ids]}`: the ids listed in those groups), `expectedCoreviewer`
+(the open RFIs where the connected ACC user is a co-reviewer and not an assignee that the view's
+scope, filter, review rules and saved query place -- computed from the stored RFIs, never from
+the NYA marks or stored groups) and `readsReceived` (its filter reads "Received by NYA"); top
+level `involvement` (`{id: "assignee" | "coreviewer" | "both" | "neither"}` on current data for
+every RFI in any view's default group), `coverage` (`store.view_health`) and `numbers` (`{id:
+RFI number}` of every RFI a view names, so `gate` prints numbers). A key on one side only (an
+older snapshot, or the legacy side) is a `note:` (`one_sided_notes`), never a difference;
+`groupIds`, `involvement` and `coverage` are compared when both sides have them;
+`expectedCoreviewer`, `readsReceived` and `numbers` never (expectations, not results).
+`prove --axis conditions` explains the rule switch's intended differences as `note:` lines
+(`_explain_conditions`): conditions-only default-group ids the view expects as co-reviewers,
+the extra scope ids when the scope has no extra condition, and "Received by NYA" moves equal to
+the widened received rule's value on the stored history. Anything else (an expected co-reviewer
+not listed, a removed id, any other bucket / flag / count / decision / received difference)
+stays a difference. `gate` (`gate()`) is the rollout check between the snapshot before the
+switch and the one after it.
 """
 from __future__ import annotations
 
@@ -74,8 +95,15 @@ from typing import Any, Callable
 
 from backend.auth import User
 from backend.conditions import project as cproject
+from backend.conditions.fields import RECEIVED_KEY
+from backend.conditions.history import (LEGACY_RECEIVED, compile_received, received_at,
+                                        received_value)
 from backend.conditions.model import CompileError
 from backend.errors import NotFound
+from backend.fields import matches_query, parse_query
+from backend.history import trim_activity
+from backend.rfi_columns import extract_columns
+from backend.store import OPEN_STATUSES
 from backend.views import WARN_BASE_SKIPPED, WARN_FILTER_SKIPPED, ViewService
 
 FORMAT = 2
@@ -83,6 +111,11 @@ VIEWS = tuple(f"INC {n}" for n in range(1, 7))
 BUCKETS = ("items", "review", "rejected")
 STABLE_COUNTS = ("items", "review", "rejected")
 SNAPSHOT_USER = User("snapshot", "snapshot@localhost", "Snapshot", True)
+# the groups a conditions snapshot records besides the default one (the bucket keys)
+OTHER_GROUPS = ("open_other", "closed")
+# per-view keys only a conditions snapshot carries: `groupIds` compared when both sides have
+# it, the expectations never; one side only -> a note
+_GROUP_VIEW_KEYS = ("groupIds", "expectedCoreviewer", "readsReceived")
 
 
 def _custom_attr_ids(data: dict | None) -> list[str]:
@@ -165,6 +198,82 @@ def _received_section(views_service, ids: set[str], spec) -> dict:
     return out
 
 
+def _people(value) -> set[str]:
+    return {p["id"] for p in value or [] if isinstance(p, dict) and p.get("id")}
+
+
+def _listed(entry: dict) -> set[str]:
+    """The ids in a snapshot view entry's buckets."""
+    return {i for b in BUCKETS for i in entry.get(b) or []}
+
+
+def _row_ids(res: dict) -> list[str]:
+    """The sorted ids of a view response's rows (every bucket)."""
+    return sorted(r["id"] for b in BUCKETS for r in res[b])
+
+
+def _reads_received(node) -> bool:
+    """A stored condition (any shape) with a leaf on "Received by NYA"."""
+    if isinstance(node, dict):
+        if node.get("field") == RECEIVED_KEY:
+            return True
+        return any(_reads_received(v) for v in node.values())
+    if isinstance(node, list):
+        return any(_reads_received(v) for v in node)
+    return False
+
+
+class _Groups:
+    """The conditions-only parts of a snapshot: the co-reviewer expectation per view (from the
+    stored RFIs and the view's own plan, never from marks / `view_rows` / `view_group`) and the
+    involvement of the listed RFIs on current data."""
+
+    def __init__(self, views_service):
+        self.svc = views_service
+        self.store, self.pid = views_service.store, views_service.project_id
+        identity = self.store.get_acc_identity(self.pid)
+        uid = identity.get("user_id") if identity else None
+        self.user_id = uid
+        self.cctx = views_service._conditions_context()
+        self.in_scope = views_service._scope_test(self.cctx)
+        self.candidates = sorted(
+            d["id"] for d in self.store.list_rfis(self.pid)
+            if d.get("status") in OPEN_STATUSES and uid in _people(d.get("coReviewers"))
+            and uid not in (extract_columns(d).get("assigned_ids") or [])) if uid else []
+
+    def expected_coreviewers(self, view: dict) -> list[str]:
+        """Open RFIs with the connected user as co-reviewer (not assignee) that `view` places:
+        scope, filter, review rules (decision-first) and saved query."""
+        plan = self.svc._plan(view, self.cctx, [])
+        decisions = (self.store.get_view_decisions(self.pid, view["id"])
+                     if plan.base is not None and self.candidates else {})
+        query = parse_query(view.get("query"))
+        out = []
+        for rid in self.candidates:
+            rfi = self.store.get_rfi(self.pid, rid)
+            if rfi is None or rfi.deleted_at is not None or not self.in_scope(rfi.data):
+                continue
+            if plan.filter is not None and not plan.filter.matches(rfi.data):
+                continue
+            bucket, _ = self.svc._place(rfi, plan, decisions)
+            if bucket is not None and matches_query(rfi.data, query):
+                out.append(rid)
+        return out
+
+    def involvement(self, rid: str) -> str:
+        stored = self.store.get_rfi(self.pid, rid)
+        data = stored.data if stored is not None else {}
+        assignee = self.user_id in (extract_columns(data).get("assigned_ids") or [])
+        co = self.user_id in _people(data.get("coReviewers"))
+        return ("both" if assignee and co else "assignee" if assignee
+                else "coreviewer" if co else "neither")
+
+    def number(self, rid: str) -> str:
+        stored = self.store.get_rfi(self.pid, rid)
+        return str((stored.data if stored is not None else {}).get("customIdentifier")
+                   or "").strip()
+
+
 def snapshot(views_service, user, project_id: str | None = None) -> dict:
     """Format-2 snapshot of every view. Legacy: each view's saved increment search term as
     `q`; conditions mode: `q=""` (the view's own saved `query` applies). A view the mode does
@@ -184,6 +293,7 @@ def snapshot(views_service, user, project_id: str | None = None) -> dict:
     views: dict[str, dict] = {}
     values: dict[str, dict] = {}
     highlight_section: dict[str, dict] = {}
+    groups = _Groups(views_service) if mode == "conditions" else None
     for view in VIEWS:
         cfg = saved.get(view) if isinstance(saved, dict) else None
         q = (cfg.get("searchTerm") or "") if isinstance(cfg, dict) else ""
@@ -232,6 +342,14 @@ def snapshot(views_service, user, project_id: str | None = None) -> dict:
                         if warn in (res.get("warnings") or [])]
             if degraded:
                 entry["degraded"] = degraded
+        if groups is not None:
+            entry["groupIds"] = {
+                g: _row_ids(views_service.get_view(view, user, q=q, group=g))
+                for g in OTHER_GROUPS}
+            saved_view = views_service._alias(view)
+            entry["expectedCoreviewer"] = groups.expected_coreviewers(saved_view)
+            entry["readsReceived"] = (_reads_received(saved_view.get("filter"))
+                                      or _reads_received(saved_view.get("base_filter")))
         views[view] = entry
         values[view] = cells
         highlight_section[view] = {
@@ -239,11 +357,22 @@ def snapshot(views_service, user, project_id: str | None = None) -> dict:
                      for d in res.get("flagDefs") or []],
             "rows": marks}
     scope, scope_ids, spec = _scope_section(views_service, mode)
-    return {"format": FORMAT, "views": views, "values": values,
-            "fields": fields_section(views_service._catalog()),
-            "scope": scope, "received": _received_section(views_service, scope_ids, spec),
-            "receivedPending": _received_pending(views_service, scope_ids, spec),
-            "highlights": highlight_section}
+    out = {"format": FORMAT, "views": views, "values": values,
+           "fields": fields_section(views_service._catalog()),
+           "scope": scope, "received": _received_section(views_service, scope_ids, spec),
+           "receivedPending": _received_pending(views_service, scope_ids, spec),
+           "highlights": highlight_section}
+    if groups is not None:
+        default = set().union(*(_listed(v) for v in views.values()))
+        named = set(default)
+        for v in views.values():
+            named |= set(v["expectedCoreviewer"])
+            for ids in v["groupIds"].values():
+                named |= set(ids)
+        out["involvement"] = {rid: groups.involvement(rid) for rid in sorted(default)}
+        out["coverage"] = dict(store.view_health(project_id))
+        out["numbers"] = {rid: groups.number(rid) for rid in sorted(named)}
+    return out
 
 
 def normalize(snap: dict) -> dict:
@@ -276,6 +405,7 @@ ID_LABELS = Labels()
 # per-view keys compared by `_decision_lines` (decisions, after the exemption) or only
 # supporting the "stale stays stale" exemption (staleAtMigration); not compared as raw values
 _DECISION_KEYS = ("decisions", "staleAtMigration")
+_NOT_RAW = _DECISION_KEYS + _GROUP_VIEW_KEYS
 
 
 def _bucket_of(v: dict, rid: str) -> str | None:
@@ -394,8 +524,16 @@ def diff_views(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
         if va.get("counts") != vb.get("counts"):
             own.append(f"  counts: {va.get('counts')} -> {vb.get('counts')}")
         own += _decision_lines(va, vb, labels)
-        compared_a = {k: v for k, v in va.items() if k not in _DECISION_KEYS}
-        compared_b = {k: v for k, v in vb.items() if k not in _DECISION_KEYS}
+        if "groupIds" in va and "groupIds" in vb:
+            ga, gb = va["groupIds"] or {}, vb["groupIds"] or {}
+            for g in sorted(set(ga) | set(gb)):
+                sa, sb = set(ga.get(g) or []), set(gb.get(g) or [])
+                for sign, ids in (("-", sa - sb), ("+", sb - sa)):
+                    if ids:
+                        named = sorted(labels.rfi(i) for i in ids)
+                        own.append(f"  group {g}: " + ", ".join(f"{sign}{n}" for n in named))
+        compared_a = {k: v for k, v in va.items() if k not in _NOT_RAW}
+        compared_b = {k: v for k, v in vb.items() if k not in _NOT_RAW}
         if own or compared_a != compared_b:
             lines += [view, *own]
     return lines
@@ -583,6 +721,45 @@ def stale_at_migration_notes(a: dict, b: dict, labels: Labels = ID_LABELS) -> li
     return notes
 
 
+def diff_involvement(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
+    """How NYA is on each default-group RFI both sides list (assignee / co-reviewer)."""
+    lines = [f"  {labels.rfi(rid)}: {a[rid]} -> {b[rid]}"
+             for rid in sorted(set(a) & set(b), key=lambda r: (labels.rfi(r), r))
+             if a[rid] != b[rid]]
+    return ["involvement", *lines] if lines else []
+
+
+def diff_coverage(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
+    return [f"coverage: {a} -> {b}"] if a != b else []
+
+
+# sections only a conditions snapshot carries: compared when both files have them (None: never
+# compared); one side only -> a note (`one_sided_notes`), never a difference
+GROUP_SECTIONS: dict[str, Callable[..., list[str]] | None] = {
+    "involvement": diff_involvement,
+    "coverage": diff_coverage,
+    "numbers": None,
+}
+
+
+def one_sided_notes(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
+    """One `note:` per group key (section or per-view key) only one snapshot has (an older
+    snapshot or a legacy one has no groups): not compared, not a failure."""
+    a, b = normalize(a), normalize(b)
+    notes = [f"note: {name} only in {labels.side(name in a)} (not compared)"
+             for name in GROUP_SECTIONS if (name in a) != (name in b)]
+    views_a, views_b = a.get("views") or {}, b.get("views") or {}
+    for key in _GROUP_VIEW_KEYS:
+        for first in (True, False):
+            mine, other = (views_a, views_b) if first else (views_b, views_a)
+            where = [v for v in sorted(set(mine) & set(other))
+                     if key in mine[v] and key not in other[v]]
+            if where:
+                notes.append(f"note: {key} only in {labels.side(first)} "
+                             f"({', '.join(where)}; not compared)")
+    return notes
+
+
 # section name -> differ of that section's content (called when both files have the section)
 SECTIONS: dict[str, Callable[..., list[str]]] = {
     "views": diff_views,
@@ -606,11 +783,14 @@ def diff(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
             lines.append(f"{name}: only in {labels.side(name in a)}")
             continue
         lines.extend(differ(a[name], b[name], labels))
+    for name, group_differ in GROUP_SECTIONS.items():
+        if group_differ is not None and name in a and name in b:
+            lines.extend(group_differ(a[name], b[name], labels))
     return lines
 
 
 READ_PREFIXES = ("get_", "list_", "open_", "sync_", "all_", "candidate_", "scope_",
-                 "received_backlog")
+                 "received_backlog", "view_", "detail_")
 
 
 def _freeze(value: Any) -> Any:
@@ -751,6 +931,99 @@ def _now(store) -> datetime:
     return clock() if callable(clock) else datetime.now(timezone.utc)
 
 
+def _strip_rows(snap: dict, view: str, rids: set[str]) -> None:
+    """Drop `rids` from one view of `snap` (buckets, flags, decisions, counts, values,
+    highlight rows), in place."""
+    if not rids:
+        return
+    v = snap["views"][view]
+    for b in BUCKETS:
+        gone = sum(1 for i in v.get(b, []) if i in rids)
+        v[b] = [i for i in v.get(b, []) if i not in rids]
+        if b in (v.get("counts") or {}):
+            v["counts"][b] -= gone
+    for key in ("flags", "decisions"):
+        if isinstance(v.get(key), dict):
+            v[key] = {k: x for k, x in v[key].items() if k not in rids}
+    if isinstance((snap.get("values") or {}).get(view), dict):
+        snap["values"][view] = {k: x for k, x in snap["values"][view].items() if k not in rids}
+    hl = (snap.get("highlights") or {}).get(view)
+    if isinstance(hl, dict) and isinstance(hl.get("rows"), dict):
+        hl["rows"] = {k: x for k, x in hl["rows"].items() if k not in rids}
+
+
+_UNREAD = object()
+
+
+def _widened_received(memo, project_id: str, svc: ViewService
+                      ) -> Callable[[str], Any] | None:
+    """`rid -> iso | None` of "Received by NYA" by the project's received rule recomputed from
+    the stored activity history (as `received-check`; `_UNREAD` without a stored log), or None
+    when the rule is today's assignee-only one (nothing to explain) or can't be used."""
+    defn = cproject.received_definition(memo, project_id)
+    if defn.get("condition") == LEGACY_RECEIVED["condition"]:
+        return None
+    compiled = compile_received(defn, svc._conditions_context())
+    if isinstance(compiled, CompileError):
+        return None
+    logs = memo.received_backlog(project_id, "", _ALL)  # "" matches no stored hash
+
+    def value(rid: str):
+        stored = memo.get_rfi(project_id, rid)
+        if stored is None or rid not in logs:
+            return _UNREAD
+        got = received_value(stored.data, received_at(trim_activity(logs[rid]), compiled),
+                             defn)
+        return got.isoformat() if got else None
+    return value
+
+
+def _explain_conditions(memo, project_id: str, legacy: dict, cond: dict, labels: Labels,
+                        svc: ViewService) -> tuple[dict, list[str], list[str]]:
+    """The rule switch's intended differences between the legacy and the conditions snapshot:
+    (a copy of the conditions snapshot with them removed, difference lines, note lines).
+    Intended: a conditions-only default-group id the view expects as co-reviewer; the extra
+    scope ids when the scope has no extra condition; a received date equal to the widened
+    rule's value on the stored history. An expected co-reviewer not listed is a difference."""
+    cond = json.loads(json.dumps(cond))
+    notes: list[str] = []
+    missing: list[str] = []
+
+    def order(rid):
+        return (labels.rfi(rid), rid)
+
+    va, vb = legacy.get("views") or {}, cond.get("views") or {}
+    for view in sorted(set(va) & set(vb)):
+        if "expectedCoreviewer" not in vb[view]:
+            continue
+        expected = set(vb[view]["expectedCoreviewer"])
+        shown = _listed(vb[view])
+        added = (shown - _listed(va[view])) & expected
+        notes += [f"note: {view}: +{labels.rfi(r)} (co-reviewer, expected addition)"
+                  for r in sorted(added, key=order)]
+        _strip_rows(cond, view, added)
+        missing += [f"  {view}: -{labels.rfi(r)} (co-reviewer expected, not listed)"
+                    for r in sorted(expected - shown, key=order)]
+    sa, sb = legacy.get("scope") or {}, cond.get("scope") or {}
+    root = cproject.scope_condition(memo.get_project(project_id) or {}).get("root")
+    if "ids" in sa and "ids" in sb and root == cproject.NYA_SCOPE["root"]:
+        extra = set(sb["ids"]) - set(sa["ids"])
+        if extra:
+            named = ", ".join(sorted((labels.rfi(i) for i in extra), reverse=True))
+            notes.append(f"note: scope: +{len(extra)} RFIs NYA took part in (the scope has no "
+                         f"extra condition): {named}")
+            sb["ids"] = [i for i in sb["ids"] if i not in extra]
+    ra, rb = legacy.get("received") or {}, cond.get("received") or {}
+    moved = sorted((r for r in set(ra) & set(rb) if ra[r] != rb[r]), key=order)
+    value = _widened_received(memo, project_id, svc) if moved else None
+    for rid in moved if value is not None else ():
+        if value(rid) == rb[rid]:
+            notes.append(f"note: received {labels.rfi(rid)}: {ra[rid]} -> {rb[rid]} (the "
+                         "widened received rule, matches the stored history)")
+            rb[rid] = ra[rid]
+    return cond, (["co-reviewers", *missing] if missing else []), notes
+
+
 def prove(store, project_id: str, axis: str) -> tuple[list[str], list[str]]:
     """(differences, notes) between the project's snapshots built for each value of `axis`,
     from ONE read of `store` (wrapped in `MemoStore`: memoized, read-only) at one fixed time.
@@ -763,10 +1036,78 @@ def prove(store, project_id: str, axis: str) -> tuple[list[str], list[str]]:
     a, b = build_for_axis(base, axis, first), build_for_axis(base, axis, second)
     labels = prove_labels(memo, project_id, [a, b], first, second)
     snap_a, snap_b = snapshot(a, SNAPSHOT_USER), snapshot(b, SNAPSHOT_USER)
-    lines = diff(snap_a, snap_b, labels)
+    extra: list[str] = []
+    explained: list[str] = []
+    if axis == "conditions":
+        snap_b, extra, explained = _explain_conditions(memo, project_id, snap_a, snap_b,
+                                                       labels, b)
+    lines = diff(snap_a, snap_b, labels) + extra
     notes = NOTES[axis](a, b, labels) if axis in NOTES else []
     notes += stale_at_migration_notes(snap_a, snap_b, labels)
-    return lines, notes
+    return lines, notes + explained
+
+
+# ---------------------------------------------------------------- rollout gate (R8)
+
+def file_labels(*snaps: dict) -> Labels:
+    """Labels naming RFIs by the snapshots' `numbers` (a later snapshot wins), else the id."""
+    numbers: dict[str, str] = {}
+    for snap in snaps:
+        numbers.update({k: v for k, v in (snap.get("numbers") or {}).items() if v})
+
+    def rfi(rid: str) -> str:
+        return f"RFI {numbers[rid]}" if numbers.get(rid) else rid
+    return Labels(first="before snapshot", second="after snapshot", rfi=rfi)
+
+
+def gate(before: dict, after: dict, labels: Labels | None = None
+         ) -> tuple[list[str], list[str]]:
+    """(failures, notes) of the rule switch between the snapshot before it and the one after
+    it (taken in conditions mode). Per INC view in both: the after default group must be the
+    before list plus the after `expectedCoreviewer` -- an extra id, an expected co-reviewer not
+    listed, or a before id removed fails (a removal is a note when the view's filter reads
+    "Received by NYA" and the RFI's received date moved); co-reviewer additions are notes. The
+    after coverage must show no unread history; a view in one snapshot only fails."""
+    before, after = normalize(before), normalize(after)
+    labels = labels or file_labels(before, after)
+    failures: list[str] = []
+    notes: list[str] = []
+    cov = after.get("coverage")
+    if not isinstance(cov, dict):
+        failures.append("coverage: not in the after snapshot (take it in conditions mode)")
+    elif int(cov.get("history_unread") or 0) != 0:
+        failures.append(f"coverage: {int(cov['history_unread'])} RFIs whose activity history "
+                        "is unread (run the history backfill)")
+    vb, va = before.get("views") or {}, after.get("views") or {}
+    rb, ra = before.get("received") or {}, after.get("received") or {}
+
+    def order(rid):
+        return (labels.rfi(rid), rid)
+
+    for view in sorted(set(vb) | set(va)):
+        if view not in vb or view not in va:
+            failures.append(f"{view}: only in the {labels.side(view in vb)}")
+            continue
+        b, a = vb[view], va[view]
+        failures += [f"{view}: {what} could not be applied" for what in a.get("degraded") or []]
+        if "expectedCoreviewer" not in a:
+            failures.append(f"{view}: no co-reviewer expectation in the after snapshot (take "
+                            "it in conditions mode)")
+            continue
+        was, now, expected = _listed(b), _listed(a), set(a["expectedCoreviewer"])
+        failures += [f"{view}: + {labels.rfi(r)} (not expected)"
+                     for r in sorted(now - was - expected, key=order)]
+        failures += [f"{view}: - {labels.rfi(r)} (co-reviewer expected)"
+                     for r in sorted(expected - now, key=order)]
+        notes += [f"note: {view}: + {labels.rfi(r)} (co-reviewer)"
+                  for r in sorted((now & expected) - was, key=order)]
+        for r in sorted(was - now, key=order):
+            if a.get("readsReceived") and r in rb and r in ra and rb[r] != ra[r]:
+                notes.append(f"note: {view}: - {labels.rfi(r)} (received date moved: "
+                             f"{rb[r]} -> {ra[r]})")
+            else:
+                failures.append(f"{view}: - {labels.rfi(r)} (removed)")
+    return failures, notes
 
 
 # ---------------------------------------------------------------- CLI
@@ -813,11 +1154,21 @@ def _compare(a_path: str, b_path: str) -> int:
     a = json.loads(Path(a_path).read_text(encoding="utf-8"))
     b = json.loads(Path(b_path).read_text(encoding="utf-8"))
     lines = diff(a, b)
-    notes = stale_at_migration_notes(a, b)
+    notes = stale_at_migration_notes(a, b) + one_sided_notes(a, b)
     print("\n".join(lines) if lines else "identical")
     if notes:
         print("\n".join(notes))
     return 1 if lines else 0
+
+
+def _gate(before_path: str, after_path: str) -> int:
+    before = json.loads(Path(before_path).read_text(encoding="utf-8"))
+    after = json.loads(Path(after_path).read_text(encoding="utf-8"))
+    failures, notes = gate(before, after)
+    print("\n".join(failures) if failures else "gate passed")
+    if notes:
+        print("\n".join(notes))
+    return 1 if failures else 0
 
 
 def _prove(project_id: str, axis: str) -> int:
@@ -866,7 +1217,13 @@ def main(argv: list[str] | None = None) -> int:
                                           "read of the store and diff them (exit 1 if different)")
     prove_.add_argument("--project", required=True, help="the project id")
     prove_.add_argument("--axis", required=True, help=f"one of: {', '.join(sorted(AXES))}")
+    gate_ = sub.add_parser("gate", help="rollout gate between the snapshot before the rule "
+                                        "switch and the one after it (exit 1 on a failure)")
+    gate_.add_argument("before")
+    gate_.add_argument("after")
     args = parser.parse_args(argv)
+    if args.cmd == "gate":
+        return _gate(args.before, args.after)
     if args.cmd == "take":
         return _take(args.out, args.project, args.catalog_source, args.conditions_mode,
                      args.highlight_source)
