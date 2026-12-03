@@ -15,6 +15,14 @@ def _legacy_field_source(monkeypatch):
     monkeypatch.setenv("FIELD_CATALOG_SOURCE", "legacy")
 
 
+@pytest.fixture(autouse=True)
+def _no_view_prewarm(monkeypatch):
+    """The app's view pre-warm rebuilds groups on background threads after writes; off in
+    tests (stray threads would touch other tests' stores and spies) unless a test turns it
+    on (tests/test_views_prewarm.py)."""
+    monkeypatch.setenv("VIEW_PREWARM", "0")
+
+
 def pytest_configure(config):
     """Postgres variants share one test database (`PG_TEST_DB`, wiped per test): never run
     them on several xdist workers at once. The fast suite (`PG_TEST_DB` unset) may use -n."""
