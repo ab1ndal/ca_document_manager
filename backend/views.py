@@ -551,9 +551,9 @@ class ViewService:
     def try_scope(self, cctx: ConditionContext, user) -> tuple[list[StoredRfi], bool]:
         """The rows in scope as a view request sees them, and whether that list is not the
         stored one (being updated for a new scope, or the scope can't be applied)."""
-        rows, warnings = self._scope(cctx, user)
-        return rows, bool(warnings) or isinstance(
-            cproject.scope_predicate(self.store, self.project_id, cctx), CompileError)
+        scope = cproject.scope_predicate(self.store, self.project_id, cctx)
+        rows, warnings = self._scope(cctx, user, scope)
+        return rows, bool(warnings) or isinstance(scope, CompileError)
 
     def try_view_rows(self, view: dict, user, cctx: ConditionContext
                       ) -> tuple[list[dict], Compiled | None]:
@@ -643,18 +643,20 @@ class ViewService:
             flt = None
         return _ViewPlan(view, base, flt)
 
-    def _scope(self, cctx: ConditionContext, user) -> tuple[list[StoredRfi], list[str]]:
+    def _scope(self, cctx: ConditionContext, user, scope=None
+               ) -> tuple[list[StoredRfi], list[str]]:
         """The NYA-marked rows in scope for a request and the warning to show: the stored
         rows, or the in-process scope while the stored list is being updated; the last stored
-        list when the scope can't be applied (only admins, who can fix it, are told)."""
-        got = cproject.scope_predicate(self.store, self.project_id, cctx)
+        list when the scope can't be applied (only admins, who can fix it, are told).
+        `scope`: the `scope_predicate` result the caller already has (else compiled here)."""
+        got = scope if scope is not None else cproject.scope_predicate(
+            self.store, self.project_id, cctx)
         if isinstance(got, CompileError):
             log.warning("project %s: scope not applied: %s", self.project_id,
                         "; ".join(got.messages))
             broken = [WARN_SCOPE_BROKEN] if getattr(user, "is_admin", False) else []
-            return [r for r in self.store.scope_rows(self.project_id)
-                    if r.nya_first_seen_at is not None], broken
-        rows, stale = cproject.live_scope_rows(self.store, self.project_id, cctx)
+            return cproject.stored_marked_scope_rows(self.store, self.project_id), broken
+        rows, stale = cproject.live_scope_rows(self.store, self.project_id, cctx, scope=got)
         return rows, [WARN_SCOPE_UPDATING] if stale else []
 
     def _scope_test(self, cctx: ConditionContext) -> Callable[[dict], bool]:
@@ -680,7 +682,7 @@ class ViewService:
         if scope_ok and inv_ok:
             return (self.store.view_rows(self.project_id, want), [],
                     self.store.view_group_counts(self.project_id))
-        rows, warnings = self._scope(cctx, user)
+        rows, warnings = self._scope(cctx, user, scope)
         if isinstance(inv, CompileError):
             log.warning("project %s: received rule not usable, stored groups shown: %s",
                         self.project_id, "; ".join(inv.messages))
@@ -699,7 +701,8 @@ class ViewService:
     def _group_payload(self, group: str, counts: dict[int, int], notices: bool) -> dict:
         """`group`, `groupCounts` (rows per group before classification), `coverage` (RFIs
         whose history is unread, outside "With NYA now" only; None when 0) and, for managers,
-        `notices` (marked RFIs gone from ACC, closed RFIs waiting for a detail refresh)."""
+        `notices` (marked RFIs gone from ACC, closed RFIs waiting for a detail refresh, live RFIs
+        in no group: written by older code, missing from every group until re-synced)."""
         by_key = {k: int(counts.get(g, 0)) for k, g in VIEW_GROUPS.items()}
         by_key["all"] = sum(by_key.values())
         out: dict[str, Any] = {"group": group, "groupCounts": by_key, "coverage": None}
@@ -711,7 +714,8 @@ class ViewService:
             out["coverage"] = {"historyUnread": unread}
         if notices:
             out["notices"] = {"goneFromAcc": int(health.get("gone_from_acc") or 0),
-                              "detailWaiting": int(health.get("detail_waiting") or 0)}
+                              "detailWaiting": int(health.get("detail_waiting") or 0),
+                              "ungrouped": int(health.get("ungrouped") or 0)}
         return out
 
     def _place(self, rfi: StoredRfi, plan: _ViewPlan,

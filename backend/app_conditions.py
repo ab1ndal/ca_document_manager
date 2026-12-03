@@ -20,8 +20,8 @@ All routes are under `/api/projects/{pid}` and checked server-side with `project
   sync.
 
 Error codes: 400 `bad_request` (malformed body), 403, 404, 409 (`stale_view`,
-`stale_settings`, `sync_running`, `duplicate_name`, `tag_set_in_use`, `conditions_not_enabled` and the
-decision codes `no_review_pile` / `review_rules_unusable`: state conflicts, not bad input),
+`stale_settings`, `sync_running`, `duplicate_name`, `tag_set_in_use`, `conditions_not_enabled`
+and the decision codes `no_review_pile` / `review_rules_unusable`: state conflicts, not bad input),
 410 `moved_to_views`, 422 (`invalid_condition` with plain-language `messages`, `invalid_name`,
 `invalid_order`, `invalid_tag_set`, `too_many_tag_sets`, `too_many_private_views`). Texts
 never contain ids; ids travel in JSON only.
@@ -57,7 +57,7 @@ from backend.conditions.tags import TagSet, find
 from backend.conditions_legacy import legacy_columns
 from backend.errors import DuplicateName, Forbidden, NotFound, StaleSettings, StaleView
 from backend.store import TOO_MANY_PRIVATE_VIEWS, check_catalog_name, view_columns_ok
-from backend.sync import acquire_sync_lock
+from backend.sync import waiting_sync_lock
 from backend.views import ViewService, _owner_key
 
 __all__ = ["TRY_TARGETS", "TryRequest", "add_condition_routes", "stored_view",
@@ -862,13 +862,12 @@ def _add_settings_routes(app: FastAPI, name: str) -> None:
             return error
         # R7: under the project's sync lock, write -> re-derive -> regroup -> rescope, so a
         # save never interleaves with a sync (each of these settings feeds the rule hashes)
-        cm, held = acquire_sync_lock(store, ctx.pid, lambda s: time.sleep(s),
-                                     SETTINGS_LOCK_WAIT, SETTINGS_LOCK_RETRY,
-                                     checkout_timeout=SETTINGS_LOCK_CHECKOUT)
-        if held is None:
-            return _err("sync_running", 409)
         warning = None
-        try:
+        with waiting_sync_lock(store, ctx.pid, time.sleep, SETTINGS_LOCK_WAIT,
+                               SETTINGS_LOCK_RETRY,
+                               checkout_timeout=SETTINGS_LOCK_CHECKOUT) as held:
+            if held is None:
+                return _err("sync_running", 409)
             try:
                 version = store.put_settings_doc(ctx.pid, key, value, body["version"],
                                                  ctx.user.upn)
@@ -883,8 +882,6 @@ def _add_settings_routes(app: FastAPI, name: str) -> None:
                 logger.warning("project %s: rules not applied after %s save", ctx.pid, name,
                                exc_info=True)
                 warning = "rules_not_applied"
-        finally:
-            cm.__exit__(None, None, None)
         if warning is not None:
             try:
                 ctx.runtime.sync.start_soon("incremental")

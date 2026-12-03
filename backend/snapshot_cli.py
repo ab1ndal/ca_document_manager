@@ -102,8 +102,7 @@ from backend.conditions.model import CompileError
 from backend.errors import NotFound
 from backend.fields import matches_query, parse_query
 from backend.history import trim_activity
-from backend.rfi_columns import extract_columns
-from backend.store import OPEN_STATUSES
+from backend.store import OPEN_STATUSES, legacy_involved
 from backend.views import WARN_BASE_SKIPPED, WARN_FILTER_SKIPPED, ViewService
 
 FORMAT = 2
@@ -153,9 +152,10 @@ def _scope_section(views_service, mode: str
         return {"ids": sorted(ids)}, ids, None
     cctx = views_service._conditions_context()
     spec = views_service._received_spec(cctx)
-    if isinstance(cproject.scope_predicate(store, pid, cctx), CompileError):
+    scope = cproject.scope_predicate(store, pid, cctx)
+    if isinstance(scope, CompileError):
         return {"broken": True}, set(store.scope_ids(pid)), spec
-    rows, stale = cproject.live_scope_rows(store, pid, cctx)
+    rows, stale = cproject.live_scope_rows(store, pid, cctx, scope=scope)
     ids = {r.data["id"] for r in rows}
     # stale: the views use the in-process scope; `received` covers it too
     return ({"stale": True} if stale else {"ids": sorted(ids)}), ids, spec
@@ -239,7 +239,7 @@ class _Groups:
         self.candidates = sorted(
             d["id"] for d in self.store.list_rfis(self.pid)
             if d.get("status") in OPEN_STATUSES and uid in _people(d.get("coReviewers"))
-            and uid not in (extract_columns(d).get("assigned_ids") or [])) if uid else []
+            and not legacy_involved(d, uid)) if uid else []
 
     def expected_coreviewers(self, view: dict) -> list[str]:
         """Open RFIs with the connected user as co-reviewer (not assignee) that `view` places:
@@ -263,7 +263,7 @@ class _Groups:
     def involvement(self, rid: str) -> str:
         stored = self.store.get_rfi(self.pid, rid)
         data = stored.data if stored is not None else {}
-        assignee = self.user_id in (extract_columns(data).get("assigned_ids") or [])
+        assignee = legacy_involved(data, self.user_id)
         co = self.user_id in _people(data.get("coReviewers"))
         return ("both" if assignee and co else "assignee" if assignee
                 else "coreviewer" if co else "neither")
@@ -402,6 +402,11 @@ class Labels:
 ID_LABELS = Labels()
 
 
+def _rfi_order(labels: Labels) -> Callable[[str], tuple[str, str]]:
+    """Sort key for RFI ids: by shown label, then id."""
+    return lambda rid: (labels.rfi(rid), rid)
+
+
 # per-view keys compared by `_decision_lines` (decisions, after the exemption) or only
 # supporting the "stale stays stale" exemption (staleAtMigration); not compared as raw values
 _DECISION_KEYS = ("decisions", "staleAtMigration")
@@ -479,7 +484,7 @@ def _decision_lines(va: dict, vb: dict, labels: Labels) -> list[str]:
     in one side shows even when the row's bucket is the same)."""
     da, db = va.get("decisions") or {}, vb.get("decisions") or {}
     lines = []
-    for rid in sorted(set(da) | set(db), key=lambda r: (labels.rfi(r), r)):
+    for rid in sorted(set(da) | set(db), key=_rfi_order(labels)):
         a, b = da.get(rid), db.get(rid)
         if (list(a) if a else None) != (list(b) if b else None):
             lines.append(f"  decision {labels.rfi(rid)}: {_decision_text(a)} -> "
@@ -518,7 +523,7 @@ def diff_views(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
                     named = sorted(labels.rfi(i) for i in ids)
                     own.append(f"  {bucket}: " + ", ".join(f"{sign}{n}" for n in named))
         fa, fb = va.get("flags", {}), vb.get("flags", {})
-        for rid in sorted(set(fa) | set(fb), key=lambda r: (labels.rfi(r), r)):
+        for rid in sorted(set(fa) | set(fb), key=_rfi_order(labels)):
             if rid in fa and rid in fb and fa[rid] != fb[rid]:
                 own.append(f"  flags {labels.rfi(rid)}: {fa[rid]} -> {fb[rid]}")
         if va.get("counts") != vb.get("counts"):
@@ -549,7 +554,7 @@ def diff_values(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
         if va is None or vb is None:
             lines.append(f"  {view}: view only in {labels.side(vb is None)}")
             continue
-        for rid in sorted(set(va) | set(vb), key=lambda r: (labels.rfi(r), r)):
+        for rid in sorted(set(va) | set(vb), key=_rfi_order(labels)):
             ra, rb = va.get(rid), vb.get(rid)
             if ra == rb:
                 continue
@@ -621,7 +626,7 @@ def diff_received(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
     """"Received by NYA" per RFI both sides cover (an RFI in one scope only is the `scope`
     section's difference)."""
     lines = [f"  {labels.rfi(rid)}: {a[rid]} -> {b[rid]}"
-             for rid in sorted(set(a) & set(b), key=lambda r: (labels.rfi(r), r))
+             for rid in sorted(set(a) & set(b), key=_rfi_order(labels))
              if a[rid] != b[rid]]
     return ["received", *lines] if lines else []
 
@@ -687,7 +692,7 @@ def diff_highlights(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
                     own.append(f"  rule {(ea[1] or 'unnamed rule')!r} {what}: "
                                f"{ea[i]!r} -> {eb[i]!r}")
         ra, rb = va.get("rows") or {}, vb.get("rows") or {}
-        for rid in sorted(set(ra) | set(rb), key=lambda r: (labels.rfi(r), r)):
+        for rid in sorted(set(ra) | set(rb), key=_rfi_order(labels)):
             ka, kb = ra.get(rid), rb.get(rid)
             if ka == kb:
                 continue
@@ -714,7 +719,7 @@ def stale_at_migration_notes(a: dict, b: dict, labels: Labels = ID_LABELS) -> li
         for fresh, stale, fresh_side, stale_side in ((va, vb, True, False),
                                                      (vb, va, False, True)):
             for rid in sorted(_stale_at_migration(fresh, stale),
-                              key=lambda r: (labels.rfi(r), r)):
+                              key=_rfi_order(labels)):
                 notes.append(f"note: {view} {labels.rfi(rid)} decision stale at migration and "
                              f"the RFI changed since: current in {labels.side(fresh_side)}, "
                              f"stale in {labels.side(stale_side)} (intended, not a failure)")
@@ -724,7 +729,7 @@ def stale_at_migration_notes(a: dict, b: dict, labels: Labels = ID_LABELS) -> li
 def diff_involvement(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
     """How NYA is on each default-group RFI both sides list (assignee / co-reviewer)."""
     lines = [f"  {labels.rfi(rid)}: {a[rid]} -> {b[rid]}"
-             for rid in sorted(set(a) & set(b), key=lambda r: (labels.rfi(r), r))
+             for rid in sorted(set(a) & set(b), key=_rfi_order(labels))
              if a[rid] != b[rid]]
     return ["involvement", *lines] if lines else []
 
@@ -989,8 +994,7 @@ def _explain_conditions(memo, project_id: str, legacy: dict, cond: dict, labels:
     notes: list[str] = []
     missing: list[str] = []
 
-    def order(rid):
-        return (labels.rfi(rid), rid)
+    order = _rfi_order(labels)
 
     va, vb = legacy.get("views") or {}, cond.get("views") or {}
     for view in sorted(set(va) & set(vb)):
@@ -1067,7 +1071,8 @@ def gate(before: dict, after: dict, labels: Labels | None = None
     before list plus the after `expectedCoreviewer` -- an extra id, an expected co-reviewer not
     listed, or a before id removed fails (a removal is a note when the view's filter reads
     "Received by NYA" and the RFI's received date moved); co-reviewer additions are notes. The
-    after coverage must show no unread history; a view in one snapshot only fails."""
+    after coverage must show no unread history and no ungrouped RFI; a view in one snapshot
+    only fails."""
     before, after = normalize(before), normalize(after)
     labels = labels or file_labels(before, after)
     failures: list[str] = []
@@ -1075,14 +1080,17 @@ def gate(before: dict, after: dict, labels: Labels | None = None
     cov = after.get("coverage")
     if not isinstance(cov, dict):
         failures.append("coverage: not in the after snapshot (take it in conditions mode)")
-    elif int(cov.get("history_unread") or 0) != 0:
-        failures.append(f"coverage: {int(cov['history_unread'])} RFIs whose activity history "
-                        "is unread (run the history backfill)")
+    else:
+        if int(cov.get("history_unread") or 0) != 0:
+            failures.append(f"coverage: {int(cov['history_unread'])} RFIs whose activity "
+                            "history is unread (run the history backfill)")
+        if int(cov.get("ungrouped") or 0) != 0:
+            failures.append(f"coverage: {int(cov['ungrouped'])} RFIs in no group (written by "
+                            "older code; run a full sync)")
     vb, va = before.get("views") or {}, after.get("views") or {}
     rb, ra = before.get("received") or {}, after.get("received") or {}
 
-    def order(rid):
-        return (labels.rfi(rid), rid)
+    order = _rfi_order(labels)
 
     for view in sorted(set(vb) | set(va)):
         if view not in vb or view not in va:
@@ -1150,9 +1158,12 @@ def _take(out_path: str, project_id: str, catalog_source: str | None = None,
     return 0
 
 
+def _load_json(path: str):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
 def _compare(a_path: str, b_path: str) -> int:
-    a = json.loads(Path(a_path).read_text(encoding="utf-8"))
-    b = json.loads(Path(b_path).read_text(encoding="utf-8"))
+    a, b = _load_json(a_path), _load_json(b_path)
     lines = diff(a, b)
     notes = stale_at_migration_notes(a, b) + one_sided_notes(a, b)
     print("\n".join(lines) if lines else "identical")
@@ -1162,8 +1173,7 @@ def _compare(a_path: str, b_path: str) -> int:
 
 
 def _gate(before_path: str, after_path: str) -> int:
-    before = json.loads(Path(before_path).read_text(encoding="utf-8"))
-    after = json.loads(Path(after_path).read_text(encoding="utf-8"))
+    before, after = _load_json(before_path), _load_json(after_path)
     failures, notes = gate(before, after)
     print("\n".join(failures) if failures else "gate passed")
     if notes:
@@ -1196,11 +1206,6 @@ def _prove(project_id: str, axis: str) -> int:
     return 1 if lines else 0
 
 
-RECONCILE_WORDS = {"in_all": "in All", "not_in_acc": "not in ACC",
-                   "never_with_nya": "never with NYA account", "gone_from_acc": "gone from ACC",
-                   "unexplained": "unexplained"}
-
-
 def _reconcile_log(project_id: str, xlsx: str, sheet: str) -> int:
     from backend import log_reconcile
 
@@ -1225,10 +1230,10 @@ def _reconcile_log(project_id: str, xlsx: str, sheet: str) -> int:
             pool.close()
     print(f"log numbers: {len(numbers)}")
     for cls in log_reconcile.CLASSES:
-        print(f"{RECONCILE_WORDS[cls]}: {len(got[cls])}")
+        print(f"{log_reconcile.WORDS[cls]}: {len(got[cls])}")
     for cls in log_reconcile.CLASSES:
         if cls != "in_all" and got[cls]:
-            print(f"{RECONCILE_WORDS[cls]}: {', '.join(got[cls])}")
+            print(f"{log_reconcile.WORDS[cls]}: {', '.join(got[cls])}")
     return 1 if got["unexplained"] else 0
 
 

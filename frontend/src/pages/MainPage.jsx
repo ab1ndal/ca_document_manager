@@ -30,7 +30,7 @@ import { REVIEW_HEADING_ID } from "@/lib/focus";
 import { DEFAULT_INCREMENT, toIncrement } from "@/lib/increments";
 import { clientErrors, emptyCondition } from "@/lib/conditions";
 import { describeSetupError } from "@/lib/setup";
-import { coverageText, detailWaitingText, goneText, groupFromUrl, searchWithGroup } from "@/lib/viewGroups";
+import { coverageText, detailWaitingText, exportGroupOf, goneText, groupFromUrl, searchWithGroup, ungroupedText } from "@/lib/viewGroups";
 import {
   columnKeys,
   isConditionsMode,
@@ -628,10 +628,11 @@ export default function MainPage({
   const responseGroupCounts = conditions ? data?.groupCounts ?? null : null;
   if ((data || !conditions) && responseGroupCounts !== shownGroupCounts) setShownGroupCounts(responseGroupCounts);
   // Exports follow (and name) the group the rows came from; legacy rows have none.
-  const exportGroup = responseGroupCounts ? data?.group || group : null;
+  const exportGroup = exportGroupOf(responseGroupCounts, data, group);
   const historyUnread = Number(data?.coverage?.historyUnread ?? 0);
   const goneFromAcc = Number(data?.notices?.goneFromAcc ?? 0);
   const detailWaiting = Number(data?.notices?.detailWaiting ?? 0);
+  const ungrouped = Number(data?.notices?.ungrouped ?? 0);
   const offline = v.fromCache && !!v.error;
   const canDecide = isInc && !!data && !v.fromCache;
   const newCount = (counts.new ?? 0) + (counts.updated ?? 0);
@@ -860,6 +861,7 @@ export default function MainPage({
             ) : null}
             {historyUnread > 0 ? <Banner>{coverageText(historyUnread)}</Banner> : null}
             {goneFromAcc > 0 ? <Banner>{goneText(goneFromAcc)}</Banner> : null}
+            {ungrouped > 0 ? <Banner>{ungroupedText(ungrouped)}</Banner> : null}
             {detailWaiting > 0 ? (
               <Banner tone="slate" icon={Clock}>
                 {detailWaitingText(detailWaiting)} — the next syncs re-read them.

@@ -52,6 +52,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
@@ -1098,12 +1099,12 @@ class _Run:
         """Read the activity logs and comments of `rows` whose `updatedAt` (comments: also
         `commentsCount`) changed since the last read, or that were never stored in full (a
         gradual backfill): with NYA now (group 1) first, then in scope, then newest first,
-        within the per-run cap and time budget. Activity entries and comments are stored per RFI (replaced when re-read);
-        names (and companies) are merged as source "activity"; the earliest assignment to the
-        connected ACC user is stored as the RFI's "received by NYA" time; custom field/option
-        names are harvested (`record_history_names`; the stored, trimmed entries keep them too,
-        which `catalog_cli names-from-history` reads). A failed part is
-        retried next run and costs only a warning. Ids in `first` (marked stale: changed
+        within the per-run cap and time budget. Activity entries and comments are stored per
+        RFI (replaced when re-read); names (and companies) are merged as source "activity"; the
+        earliest assignment to the connected ACC user is stored as the RFI's "received by NYA"
+        time; custom field/option names are harvested (`record_history_names`; the stored,
+        trimmed entries keep them too, which `catalog_cli names-from-history` reads). A failed
+        part is retried next run and costs only a warning. Ids in `first` (marked stale: changed
         without a new `updatedAt`) lead the order. `cap` / `budget` override the run kind's
         defaults; `stop(ids tried so far)`, asked after each chunk, ends the crawl early.
         Returns the ids it tried (read, failed or unsaved)."""
@@ -1378,7 +1379,20 @@ def acquire_sync_lock(store: Store, project_id: str, sleep: Callable[[float], No
         waited += retry
 
 
-_acquire_lock = acquire_sync_lock  # the backfills' name
+@contextmanager
+def waiting_sync_lock(store: Store, project_id: str, sleep: Callable[[float], None],
+                      wait: float, retry: float, *, checkout_timeout: float | None = None):
+    """`acquire_sync_lock` as a `with` block: yields the held lock, or None if it never came
+    free; released on exit."""
+    cm, held = acquire_sync_lock(store, project_id, sleep, wait, retry,
+                                 checkout_timeout=checkout_timeout)
+    if held is None:
+        yield None
+        return
+    try:
+        yield held
+    finally:
+        cm.__exit__(None, None, None)
 
 
 def backfill_attachments(acc: AccLike, store: Store, project_id: str, *, expect_platform,
@@ -1420,32 +1434,32 @@ def backfill_attachments(acc: AccLike, store: Store, project_id: str, *, expect_
     while batches < BACKFILL_MAX_BATCHES:
         if batches and yield_seconds > 0:
             sleep(yield_seconds)
-        cm, held = _acquire_lock(store, project_id, sleep, BACKFILL_LOCK_WAIT_SECONDS,
-                                 BACKFILL_LOCK_RETRY_SECONDS)
-        if held is None:
-            return result("incomplete", "locked")
-        executor = ThreadPoolExecutor(DETAIL_WORKERS, thread_name_prefix="acc-backfill")
-        run = _Run(acc, store, project_id, "full", held, 3, executor, clock)
-        error = None
-        try:
-            if expect_platform is not NO_PICK_CHECK and not _pick_still_valid(
-                    store, project_id, expect_platform):
-                return result("skipped", PLATFORM_PICK_CHANGED)
-            run.gen = acc.credentials_version()
-            if rows is None:
-                seen, verified = run.page_verified({}, "createdAt", "backfill", upsert=False)
-                rows = list(seen.values())
-            tried.update(run.crawl_attachments(
-                [r for r in rows if r.get("id") not in tried], cap=batch,
-                budget=BACKFILL_BATCH_BUDGET_SECONDS))
-        except Fenced as e:
-            error = "fenced"
-            logger.error("backfill %s fenced: %s", project_id, e)
-        except AccAuthExpired:
-            error = "acc_disconnected"
-        finally:
-            executor.shutdown(wait=True, cancel_futures=True)
-            cm.__exit__(None, None, None)
+        with waiting_sync_lock(store, project_id, sleep, BACKFILL_LOCK_WAIT_SECONDS,
+                               BACKFILL_LOCK_RETRY_SECONDS) as held:
+            if held is None:
+                return result("incomplete", "locked")
+            executor = ThreadPoolExecutor(DETAIL_WORKERS, thread_name_prefix="acc-backfill")
+            run = _Run(acc, store, project_id, "full", held, 3, executor, clock)
+            error = None
+            try:
+                if expect_platform is not NO_PICK_CHECK and not _pick_still_valid(
+                        store, project_id, expect_platform):
+                    return result("skipped", PLATFORM_PICK_CHANGED)
+                run.gen = acc.credentials_version()
+                if rows is None:
+                    seen, verified = run.page_verified({}, "createdAt", "backfill",
+                                                          upsert=False)
+                    rows = list(seen.values())
+                tried.update(run.crawl_attachments(
+                    [r for r in rows if r.get("id") not in tried], cap=batch,
+                    budget=BACKFILL_BATCH_BUDGET_SECONDS))
+            except Fenced as e:
+                error = "fenced"
+                logger.error("backfill %s fenced: %s", project_id, e)
+            except AccAuthExpired:
+                error = "acc_disconnected"
+            finally:
+                executor.shutdown(wait=True, cancel_futures=True)
         batches += 1
         for k, v in run.counts.items():
             if (k.startswith("attachment") and k != "attachments_pending") \
@@ -1532,41 +1546,41 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
     while batches < BACKFILL_MAX_BATCHES:
         if batches and yield_seconds > 0:
             sleep(yield_seconds)
-        cm, held = _acquire_lock(store, project_id, sleep, HISTORY_BACKFILL_LOCK_WAIT_SECONDS,
-                                 HISTORY_BACKFILL_LOCK_RETRY_SECONDS)
-        if held is None:
-            return result("incomplete", "locked")
-        executor = ThreadPoolExecutor(DETAIL_WORKERS, thread_name_prefix="acc-history")
-        run = _Run(acc, store, project_id, "full", held, 3, executor, clock)
-        error = None
-        read: list[str] = []
-        try:
-            if expect_platform is not NO_PICK_CHECK and not _pick_still_valid(
-                    store, project_id, expect_platform):
-                return result("skipped", PLATFORM_PICK_CHANGED)
-            run.gen = acc.credentials_version()
-            run.load_scope()  # DB only: crawl order + the received-by definition (v2 dates)
-            if rows is None:
-                seen, verified = run.page_verified({}, "createdAt", "backfill", upsert=False)
-                rows = list(seen.values())
-            read = run.crawl_activities(
-                [r for r in rows if r.get("id") not in tried],
-                first=store.stale_history_ids(project_id), cap=batch,
-                budget=HISTORY_BACKFILL_BATCH_BUDGET_SECONDS,
-                stop=lambda ids: failing(ids) > 0)
-            tried.update(read)
-            run.record_history_names()
-        except Fenced as e:
-            error = "fenced"
-            logger.error("history backfill %s fenced: %s", project_id, e)
-        except AccAuthExpired:
-            error = "acc_disconnected"
-        except Exception as e:  # noqa: BLE001 - reported with the counts so far
-            logger.exception("history backfill %s failed", project_id)
-            error = (str(e) or type(e).__name__)[:MAX_ERROR_LEN]
-        finally:
-            executor.shutdown(wait=True, cancel_futures=True)
-            cm.__exit__(None, None, None)
+        with waiting_sync_lock(store, project_id, sleep, HISTORY_BACKFILL_LOCK_WAIT_SECONDS,
+                               HISTORY_BACKFILL_LOCK_RETRY_SECONDS) as held:
+            if held is None:
+                return result("incomplete", "locked")
+            executor = ThreadPoolExecutor(DETAIL_WORKERS, thread_name_prefix="acc-history")
+            run = _Run(acc, store, project_id, "full", held, 3, executor, clock)
+            error = None
+            read: list[str] = []
+            try:
+                if expect_platform is not NO_PICK_CHECK and not _pick_still_valid(
+                        store, project_id, expect_platform):
+                    return result("skipped", PLATFORM_PICK_CHANGED)
+                run.gen = acc.credentials_version()
+                run.load_scope()  # DB only: crawl order + the received-by definition (v2 dates)
+                if rows is None:
+                    seen, verified = run.page_verified({}, "createdAt", "backfill",
+                                                          upsert=False)
+                    rows = list(seen.values())
+                read = run.crawl_activities(
+                    [r for r in rows if r.get("id") not in tried],
+                    first=store.stale_history_ids(project_id), cap=batch,
+                    budget=HISTORY_BACKFILL_BATCH_BUDGET_SECONDS,
+                    stop=lambda ids: failing(ids) > 0)
+                tried.update(read)
+                run.record_history_names()
+            except Fenced as e:
+                error = "fenced"
+                logger.error("history backfill %s fenced: %s", project_id, e)
+            except AccAuthExpired:
+                error = "acc_disconnected"
+            except Exception as e:  # noqa: BLE001 - reported with the counts so far
+                logger.exception("history backfill %s failed", project_id)
+                error = (str(e) or type(e).__name__)[:MAX_ERROR_LEN]
+            finally:
+                executor.shutdown(wait=True, cancel_futures=True)
         batches += 1
         for k in _HISTORY_COUNTS:
             if run.counts.get(k):

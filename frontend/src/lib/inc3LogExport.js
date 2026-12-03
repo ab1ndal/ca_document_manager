@@ -2,6 +2,8 @@
 // The server derives each row (`inc3Log` field of GET /api/views/{view}?fields=inc3Log); this
 // module only orders columns and turns "YYYY-MM-DD" dates into real dates for Excel.
 
+import { formatFileStamp } from "./dates.js";
+import { exportFileName } from "./exportSheets.js";
 import { exportGroupLabel } from "./viewGroups.js";
 import { rowsRequestUrl } from "./views.js";
 
@@ -113,4 +115,23 @@ export async function fetchInc3LogRows(api, { view, viewId, byId = false, q = ""
   const url = rowsRequestUrl({ view: byId ? viewId || view : view, q, fieldKeys: [INC3_LOG_FIELD], byId, group });
   const res = await api.get(url, { timeoutMs: INC3_TIMEOUT_MS });
   return res?.items || [];
+}
+
+/**
+ * The INC 3 log export of the shown view and group: fresh rows from the server (by id for a
+ * saved view), the workbook, then `save(buffer, fileName)`. Returns the rows exported (0 =
+ * nothing to export, nothing saved). `loadExcel`: resolves to the ExcelJS module.
+ */
+export async function exportInc3Log({ api, data, meta, group = null, loadExcel, save, now = () => new Date() }) {
+  const view = meta?.byId ? meta?.view : data?.view || meta?.view;
+  const [items, { default: ExcelJS }] = await Promise.all([
+    fetchInc3LogRows(api, { view, viewId: meta?.viewId, byId: !!meta?.byId, q: meta?.q || "", group }),
+    loadExcel(),
+  ]);
+  const rows = buildInc3LogRows(items);
+  if (!rows.length) return 0;
+  const exportedAt = now();
+  const wb = buildInc3LogWorkbook(ExcelJS, rows, exportedAt, { group });
+  save(await wb.xlsx.writeBuffer(), exportFileName("INC3_Log", view, group, formatFileStamp(exportedAt)));
+  return rows.length;
 }

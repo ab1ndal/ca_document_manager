@@ -120,6 +120,17 @@ _LOG_OLD_FORMAT_SQL = ("(CASE WHEN jsonb_typeof({col}) = 'array'"
                        " THEN EXISTS (SELECT 1 FROM jsonb_array_elements({col}) e"
                        " WHERE jsonb_typeof(e) = 'object' AND NOT e ? 'model')"
                        " ELSE true END)")
+# `view_health` (every manager view request): counts only, never reads the activity logs
+# (`rfi_derived.history_unread`, migration 13, is kept by a trigger)
+_VIEW_HEALTH_SQL = (
+    "SELECT"
+    "  count(*) FILTER (WHERE r.deleted_at IS NULL AND COALESCE(d.history_unread, true)),"
+    "  count(*) FILTER (WHERE r.deleted_at IS NOT NULL AND d.nya_first_seen_at IS NOT NULL),"
+    "  count(*) FILTER (WHERE r.deleted_at IS NULL"
+    "    AND d.nya_first_seen_at IS NOT NULL AND d.view_group = 3"
+    "    AND (d.detail_stale OR NOT r.has_detail)),"
+    "  count(*) FILTER (WHERE r.deleted_at IS NULL AND d.view_group IS NULL)"
+    f" FROM {_RFI_FROM} WHERE r.project_id = %s")
 _CAT_TABLES = ("catalog_options", "catalog_fields", "catalog_versions")  # delete order (FK)
 
 
@@ -2041,18 +2052,7 @@ class PostgresStore:
 
     def view_health(self, project_id) -> dict:
         with self._tx() as conn:
-            row = conn.execute(
-                "SELECT"
-                "  count(*) FILTER (WHERE r.deleted_at IS NULL AND ("
-                "    d.activity_entries IS NULL"
-                "    OR " + _LOG_OLD_FORMAT_SQL.format(col="d.activity_entries") + ")),"
-                "  count(*) FILTER (WHERE r.deleted_at IS NOT NULL"
-                "    AND d.nya_first_seen_at IS NOT NULL),"
-                "  count(*) FILTER (WHERE r.deleted_at IS NULL"
-                "    AND d.nya_first_seen_at IS NOT NULL AND d.view_group = 3"
-                "    AND (d.detail_stale OR NOT r.has_detail)),"
-                "  count(*) FILTER (WHERE r.deleted_at IS NULL AND d.view_group IS NULL)"
-                f" FROM {_RFI_FROM} WHERE r.project_id = %s", (project_id,)).fetchone()
+            row = conn.execute(_VIEW_HEALTH_SQL, (project_id,)).fetchone()
         return {"history_unread": int(row[0]), "gone_from_acc": int(row[1]),
                 "detail_waiting": int(row[2]), "ungrouped": int(row[3])}
 
@@ -2087,10 +2087,11 @@ class PostgresStore:
     def nonterminal_without_detail(self, project_id) -> list[str]:
         with self._tx() as conn:
             rows = conn.execute(
-                "SELECT id FROM rfis WHERE project_id = %s AND deleted_at IS NULL"
-                " AND in_scope AND NOT has_detail"
-                " AND (status IS NULL OR NOT status = ANY(%s))"
-                " ORDER BY id COLLATE \"C\"",
+                f"SELECT r.id FROM {_RFI_FROM}"
+                " WHERE r.project_id = %s AND r.deleted_at IS NULL"
+                " AND r.in_scope AND NOT r.has_detail AND d.nya_first_seen_at IS NOT NULL"
+                " AND (r.status IS NULL OR NOT r.status = ANY(%s))"
+                " ORDER BY r.id COLLATE \"C\"",
                 (project_id, list(TERMINAL_STATUSES))).fetchall()
         return [r[0] for r in rows]
 

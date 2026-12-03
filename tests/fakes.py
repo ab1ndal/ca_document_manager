@@ -151,6 +151,7 @@ class _Row:
 class InMemoryLock:
     def __init__(self):
         self.lost = False  # tests may flip this to simulate a dropped lock connection
+        self.owner = threading.get_ident()  # the thread that took it
 
     def alive(self) -> bool:
         return not self.lost
@@ -1114,7 +1115,7 @@ class InMemoryStore:
                 if r.deleted_at is not None:
                     gone += marked
                     continue
-                unread += not log_is_current(e.get("acts"))
+                unread += not e.get("log_current", False)
                 waiting += (marked and e.get("view_group") == GROUP_CLOSED
                             and (bool(e.get("detail_stale")) or not r.has_detail))
                 ungrouped += e.get("view_group") is None
@@ -1152,9 +1153,11 @@ class InMemoryStore:
 
     def nonterminal_without_detail(self, project_id) -> list[str]:
         with self._lock:
+            d = self._derived.get(project_id, {})
             return [rid for rid, r in self._live(project_id)
                     if r.in_scope and not is_terminal(r.columns["status"])
-                    and not r.has_detail]
+                    and not r.has_detail
+                    and d.get(rid, {}).get("nya_first_seen_at") is not None]
 
     def rescope(self, project_id, scope, scope_hash) -> int:
         with self._lock:
@@ -1478,6 +1481,7 @@ class InMemoryStore:
                 e = self._derived_row(d, rid)
                 e["sig"], e["received"] = str(sig), received
                 e["acts"] = jsonlib.loads(jsonlib.dumps(list(entries or [])))  # JSONB round trip
+                e["log_current"] = log_is_current(e["acts"])  # PG: history_unread (trigger)
                 e["received_def_hash"] = None  # re-derived from the new entries
 
     def set_rfi_comments(self, project_id, results) -> None:

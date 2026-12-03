@@ -929,18 +929,21 @@ def test_put_received_applies_rules_under_lock(cenv, monkeypatch):
     rid = _co_reviewer_rfi(cenv.store)
     assert cenv.store.get_rfi(P, rid).nya_first_seen_at is None  # legacy rule: assignee only
     seen_locked = []
-    real = cenv.store.refresh_involvement
 
-    def spy(*a, **kw):
-        seen_locked.append(P in cenv.store.sync_locks_held)
-        return real(*a, **kw)
-    monkeypatch.setattr(cenv.store, "refresh_involvement", spy)
+    def held_here() -> bool:
+        held = cenv.store.sync_locks_held.get(P)
+        return held is not None and held.owner == threading.get_ident()
+    for name in ("put_settings_doc", "refresh_involvement"):
+        def spy(*a, _r=getattr(cenv.store, name), _n=name, **kw):
+            seen_locked.append((_n, held_here()))
+            return _r(*a, **kw)
+        monkeypatch.setattr(cenv.store, name, spy)
     rec = cenv.http.get(f"{BASE}/settings/received", headers=PM_AUTH).json()
     r = cenv.http.put(f"{BASE}/settings/received", headers=PM_AUTH,
                       json={"version": rec["version"], "value": DEFAULT_RECEIVED})
     assert r.status_code == 200, r.text
     assert "warning" not in r.json()
-    assert seen_locked == [True]
+    assert seen_locked == [("put_settings_doc", True), ("refresh_involvement", True)]
     assert P not in cenv.store.sync_locks_held  # released
     assert started == []  # applied in the request; no follow-up sync
     row = cenv.store.get_rfi(P, rid)
@@ -1029,7 +1032,9 @@ def test_put_settings_and_sync_never_interleave(cenv, monkeypatch):
         real = getattr(store, name)
 
         def spy(*a, _r=real, _t=tag, **kw):
-            events.append((_t, threading.current_thread().name, P in store.sync_locks_held))
+            held = store.sync_locks_held.get(P)  # held by this very thread, not the other one
+            mine = held is not None and held.owner == threading.get_ident()
+            events.append((_t, threading.current_thread().name, mine))
             return _r(*a, **kw)
         monkeypatch.setattr(store, name, spy)
     results = {}
@@ -1084,7 +1089,7 @@ def test_view_rows_route_groups_and_notices(cenv):
     assert "notices" not in body  # staff
     body = cenv.http.get(f"{BASE}/views/inc-3/rows?group=closed", headers=PM_AUTH).json()
     assert body["group"] == "closed" and rid in _ids(body)
-    assert set(body["notices"]) == {"goneFromAcc", "detailWaiting"}
+    assert set(body["notices"]) == {"goneFromAcc", "detailWaiting", "ungrouped"}
     assert "notices" in cenv.http.get(f"{BASE}/views/inc-3/rows",
                                       headers=ADMIN_AUTH).json()
 

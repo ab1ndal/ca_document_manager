@@ -298,7 +298,7 @@ def switch_rules(store, pid: str, doc, *, confirm: bool = False, by: str = RULES
     under the project's sync lock (waiting up to RULES_LOCK_WAIT; never free -> exit 1,
     nothing written): back up the current rules, write scope then received (audited, `by`),
     `apply_rules` uncapped, release. RulesRefused: mode not `conditions`, invalid file."""
-    from backend.sync import acquire_sync_lock
+    from backend.sync import waiting_sync_lock
 
     _need_project(store, pid)
     mode = store.get_project(pid).get("conditions_mode") or "legacy"
@@ -310,11 +310,10 @@ def switch_rules(store, pid: str, doc, *, confirm: bool = False, by: str = RULES
     out = {"projectId": pid, "diff": _diff(current, new)}
     if not confirm:
         return 0, {**out, "changed": False, "note": "not changed; add --confirm to switch"}
-    cm, held = acquire_sync_lock(store, pid, sleep, RULES_LOCK_WAIT, RULES_LOCK_RETRY)
-    if held is None:
-        return 1, {**out, "changed": False, "error": "sync_running",
-                   "note": "a sync held the lock the whole time; run it again"}
-    try:
+    with waiting_sync_lock(store, pid, sleep, RULES_LOCK_WAIT, RULES_LOCK_RETRY) as held:
+        if held is None:
+            return 1, {**out, "changed": False, "error": "sync_running",
+                       "note": "a sync held the lock the whole time; run it again"}
         current = rules_doc(store, pid)  # re-read under the lock
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         path = Path(backup or f"backups/rules-{pid}-{stamp}.json")
@@ -323,8 +322,6 @@ def switch_rules(store, pid: str, doc, *, confirm: bool = False, by: str = RULES
             store.put_settings_doc(pid, key, new[key],
                                    store.get_settings_doc(pid, key)["version"], by)
         counts = cp.apply_rules(store, pid, rederive_limit=None)
-    finally:
-        cm.__exit__(None, None, None)
     return 0, {**out, "diff": _diff(current, new), "changed": True, "backup": str(path),
                "counts": counts}
 

@@ -22,14 +22,14 @@ from backend.conditions.history import DEFAULT_RECEIVED, compile_received, recei
 from backend.conditions.model import (CONDITION_VERSION, CompileError, ConditionContext,
                                       referenced_fields, referenced_tag_sets)
 from backend.conditions.tags import TagSet
-from backend.store import (_NYA_SCOPE, OPEN_STATUSES, ScopeFn, StoredRfi,
+from backend.store import (NYA_SCOPE, OPEN_STATUSES, ScopeFn, StoredRfi,
                            check_conditions_mode)
 
 __all__ = ["NYA_SCOPE", "apply_rules", "context", "effective_mode", "ensure_involvement",
            "ensure_scope", "involvement_current", "involvement_predicate", "live_scope_rows",
            "load_tag_sets", "needs_value_lists", "received_definition", "received_hash",
            "rederive_received", "scope_condition", "scope_hash", "scope_predicate",
-           "tag_sets_in_use"]
+           "stored_marked_scope_rows", "tag_sets_in_use"]
 
 logger = logging.getLogger(__name__)
 
@@ -39,9 +39,6 @@ HASH_VERSION = 1
 
 SCOPE_NOT_TIMED = "The scope can't depend on today's date (dates or days open)"
 SCOPE_NO_RECEIVED = "The scope can't use Received by NYA"
-# A new project's scope (`store.default_scope()`): no extra condition, the view list is the
-# NYA mark (R3). An empty `all` matches every row.
-NYA_SCOPE = _NYA_SCOPE
 REDERIVE_BATCH = 2000
 
 
@@ -202,7 +199,17 @@ def ensure_scope(store, project_id: str, ctx: ConditionContext | None = None) ->
     return store.rescope(project_id, fn, h)
 
 
-def live_scope_rows(store, project_id: str, ctx: ConditionContext
+def _marked(rows: list[StoredRfi]) -> list[StoredRfi]:
+    return [r for r in rows if r.nya_first_seen_at is not None]
+
+
+def stored_marked_scope_rows(store, project_id: str) -> list[StoredRfi]:
+    """The stored in-scope rows that are NYA-marked (`nya_first_seen_at` set), as stored."""
+    return _marked(store.scope_rows(project_id))
+
+
+def live_scope_rows(store, project_id: str, ctx: ConditionContext, *,
+                    scope: tuple[ScopeFn, str] | CompileError | None = None
                     ) -> tuple[list[StoredRfi], bool]:
     """The rows in scope for a view request, never writing: the stored rows when their hash is
     current -> `(rows, False)`; else the scope evaluated in-process over every live row ->
@@ -210,15 +217,17 @@ def live_scope_rows(store, project_id: str, ctx: ConditionContext
     scope keep their `became_candidate_at`, as `rescope` does. A scope that can't be used keeps
     the stored rows (stale too). Only NYA-marked rows (`nya_first_seen_at` set) are returned,
     each with its stored `view_group`; the mark is never evaluated here (`ensure_involvement`
-    writes it under the sync lock)."""
-    rows, stale = _scope_rows(store, project_id, ctx)
-    return [r for r in rows if r.nya_first_seen_at is not None], stale
+    writes it under the sync lock). `scope`: the `scope_predicate` result the caller already
+    has (else it is compiled here)."""
+    rows, stale = _scope_rows(store, project_id, ctx, scope)
+    return _marked(rows), stale
 
 
-def _scope_rows(store, project_id: str, ctx: ConditionContext
+def _scope_rows(store, project_id: str, ctx: ConditionContext, got
                 ) -> tuple[list[StoredRfi], bool]:
     project = _project(store, project_id)
-    got = scope_predicate(store, project_id, ctx)
+    if got is None:
+        got = scope_predicate(store, project_id, ctx)
     if isinstance(got, CompileError):
         logger.warning("project %s: scope not usable, stored rows shown: %s", project_id,
                        "; ".join(got.messages))
@@ -241,23 +250,33 @@ def _scope_rows(store, project_id: str, ctx: ConditionContext
 
 # ---------------------------------------------------------------- received re-derivation
 
+def _received_rule(store, project_id: str, ctx: ConditionContext):
+    """The compiled received definition and its hash, or a `CompileError` (returned)."""
+    defn = received_definition(store, project_id)
+    compiled = compile_received(defn, ctx)
+    if isinstance(compiled, CompileError):
+        return compiled
+    return compiled, received_hash(defn, ctx.tag_sets, ctx.catalog.version,
+                                   ctx.connection_user_id)
+
+
 def rederive_received(store, project_id: str, limit: int | None = REDERIVE_BATCH,
                       ctx: ConditionContext | None = None) -> int:
     """Re-derive "Received by NYA" (v2) from stored activity entries (DB only, never ACC) for
     at most `limit` RFIs (None: every one, in batches of REDERIVE_BATCH until none is left)
     whose `received_def_hash` differs from the current definition's, in scope first. Stores
-    the history time (None when no entry matches; the definition's fallback applies when read, `history.received_value`) with the hash. Returns the RFIs
-    written; an unusable definition writes nothing (0, warning). The legacy `receivedAt` is
-    never touched. `ctx`: a context the caller already built (else one is built)."""
+    the history time (None when no entry matches; the definition's fallback applies when
+    read, `history.received_value`) with the hash. Returns the RFIs written; an unusable
+    definition writes nothing (0, warning). The legacy `receivedAt` is never touched. `ctx`:
+    a context the caller already built (else one is built)."""
     if ctx is None:
         ctx = context(store, project_id)
-    defn = received_definition(store, project_id)
-    compiled = compile_received(defn, ctx)
-    if isinstance(compiled, CompileError):
+    rule = _received_rule(store, project_id, ctx)
+    if isinstance(rule, CompileError):
         logger.warning("project %s: received definition not applied: %s", project_id,
-                       "; ".join(compiled.messages))
+                       "; ".join(rule.messages))
         return 0
-    h = received_hash(defn, ctx.tag_sets, ctx.catalog.version, ctx.connection_user_id)
+    compiled, h = rule
     done = 0
     while True:
         batch = REDERIVE_BATCH if limit is None else limit - done
@@ -280,12 +299,10 @@ def involvement_predicate(store, project_id: str, ctx: ConditionContext | None =
     `CompileError` (returned) when the rule can't be used."""
     if ctx is None:
         ctx = context(store, project_id)
-    defn = received_definition(store, project_id)
-    compiled = compile_received(defn, ctx)
-    if isinstance(compiled, CompileError):
-        return compiled
-    return compiled.matches, received_hash(defn, ctx.tag_sets, ctx.catalog.version,
-                                           ctx.connection_user_id)
+    rule = _received_rule(store, project_id, ctx)
+    if isinstance(rule, CompileError):
+        return rule
+    return rule[0].matches, rule[1]
 
 
 def involvement_current(store, project_id: str, ctx: ConditionContext | None = None) -> bool:
@@ -298,14 +315,16 @@ def involvement_current(store, project_id: str, ctx: ConditionContext | None = N
     return not isinstance(got, CompileError) and got[1] == project.get("involvement_hash")
 
 
-def ensure_involvement(store, project_id: str, ctx: ConditionContext | None = None
-                       ) -> dict | None:
+def ensure_involvement(store, project_id: str, ctx: ConditionContext | None = None, *,
+                       got: tuple[ScopeFn, str] | CompileError | None = None) -> dict | None:
     """The rule-change pass (`store.refresh_involvement`) when the received rule's hash differs
     from `projects.involvement_hash`. **The caller holds the project's sync lock.** Returns
     `{"marked", "regrouped"}`, or None when current or the rule can't be used (stored marks
-    kept, a warning). Unknown project -> KeyError."""
+    kept, a warning). Unknown project -> KeyError. `got`: the `involvement_predicate` result
+    the caller already has (else it is compiled here)."""
     project = _project(store, project_id)
-    got = involvement_predicate(store, project_id, ctx)
+    if got is None:
+        got = involvement_predicate(store, project_id, ctx)
     if isinstance(got, CompileError):
         logger.warning("project %s: received rule not applied to the NYA marks, stored rows "
                        "kept: %s", project_id, "; ".join(got.messages))
@@ -325,9 +344,11 @@ def apply_rules(store, project_id: str, ctx: ConditionContext | None = None, *,
     Returns `{"received_rederived", "marked", "regrouped", "rescoped"}`."""
     if ctx is None:
         ctx = context(store, project_id)
-    stale = not involvement_current(store, project_id, ctx)
+    got = involvement_predicate(store, project_id, ctx)
+    stale = (isinstance(got, CompileError)
+             or got[1] != _project(store, project_id).get("involvement_hash"))
     n = rederive_received(store, project_id, limit=None if stale else rederive_limit, ctx=ctx)
-    inv = ensure_involvement(store, project_id, ctx) or {}
+    inv = ensure_involvement(store, project_id, ctx, got=got) or {}
     rescoped = ensure_scope(store, project_id, ctx)
     return {"received_rederived": int(n or 0), "marked": int(inv.get("marked", 0)),
             "regrouped": int(inv.get("regrouped", 0)), "rescoped": int(rescoped or 0)}

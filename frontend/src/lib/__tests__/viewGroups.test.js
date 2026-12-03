@@ -9,6 +9,7 @@ import {
   coverageText,
   goneText,
   detailWaitingText,
+  ungroupedText,
   exportGroupLabel,
   exportGroupSlug,
 } from "../viewGroups.js";
@@ -68,6 +69,10 @@ describe("words", () => {
   it("detailWaitingText", () => {
     expect(detailWaitingText(2500)).toBe("2,500 closed RFIs waiting for a refresh");
     expect(detailWaitingText(1)).toBe("1 closed RFI waiting for a refresh");
+  });
+  it("ungroupedText", () => {
+    expect(ungroupedText(2)).toBe("2 RFIs not sorted into a group yet — missing from every group until the next full sync");
+    expect(ungroupedText(1)).toMatch(/^1 RFI not sorted/);
   });
 });
 

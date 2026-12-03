@@ -5,7 +5,7 @@ import { ChevronDown, Download } from "lucide-react";
 import { buildSheets, exportFileName } from "@/lib/exportSheets";
 import { formatFileStamp } from "@/lib/dates";
 import { makeExportFormatter } from "@/lib/cellFormat";
-import { buildInc3LogRows, buildInc3LogWorkbook, fetchInc3LogRows } from "@/lib/inc3LogExport";
+import { exportInc3Log as runInc3LogExport } from "@/lib/inc3LogExport";
 
 function download(buffer, filename) {
   const blob = new Blob([buffer], {
@@ -136,19 +136,8 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast 
     if (!items.length || !api) return;
     setBusy("inc3");
     try {
-      const view = meta?.byId ? meta?.view : data?.view || meta?.view;
-      const [items, { default: ExcelJS }] = await Promise.all([
-        fetchInc3LogRows(api, { view, viewId: meta?.viewId, byId: !!meta?.byId, q: meta?.q || "", group }),
-        import("exceljs"),
-      ]);
-      const rows = buildInc3LogRows(items);
-      if (!rows.length) {
-        onToast?.("Nothing to export for the INC 3 log in this view.", "info");
-        return;
-      }
-      const exportedAt = new Date();
-      const wb = buildInc3LogWorkbook(ExcelJS, rows, exportedAt, { group });
-      download(await wb.xlsx.writeBuffer(), exportFileName("INC3_Log", view, group, formatFileStamp(exportedAt)));
+      const n = await runInc3LogExport({ api, data, meta, group, loadExcel: () => import("exceljs"), save: download });
+      if (!n) onToast?.("Nothing to export for the INC 3 log in this view.", "info");
     } catch (err) {
       console.error("INC 3 log export failed:", err);
       onToast?.("Couldn't create the INC 3 log file — please try again.", "error");

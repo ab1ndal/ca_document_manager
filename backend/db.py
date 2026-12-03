@@ -488,6 +488,37 @@ CREATE INDEX rfi_derived_view_group ON rfi_derived (project_id, view_group)
     WHERE nya_first_seen_at IS NOT NULL;
 """ + _PIN_LEGACY_RECEIVED + _BACKFILL_CLOSED_RFIS
 
+# `rfi_derived.history_unread`: the activity log is not current (never read, old format: an
+# object entry without `model`, or not a JSON array; `history.log_is_current`), kept by a
+# trigger whenever `activity_entries` is written (old code included), so the coverage count
+# (`view_health`, on every manager view request) never detoasts the logs.
+_MIGRATION_HISTORY_UNREAD = """
+CREATE FUNCTION rfi_log_unread(entries jsonb) RETURNS boolean
+    LANGUAGE sql IMMUTABLE AS $fn$
+    SELECT entries IS NULL OR (CASE WHEN jsonb_typeof(entries) = 'array'
+        THEN EXISTS (SELECT 1 FROM jsonb_array_elements(entries) e
+                     WHERE jsonb_typeof(e) = 'object' AND NOT e ? 'model')
+        ELSE true END)
+$fn$;
+
+CREATE FUNCTION rfi_derived_history_unread() RETURNS trigger
+    LANGUAGE plpgsql AS $fn$
+BEGIN
+    NEW.history_unread := rfi_log_unread(NEW.activity_entries);
+    RETURN NEW;
+END
+$fn$;
+
+ALTER TABLE rfi_derived ADD COLUMN history_unread boolean NOT NULL DEFAULT true;
+
+UPDATE rfi_derived SET history_unread = rfi_log_unread(activity_entries);
+
+CREATE TRIGGER rfi_derived_history_unread_ins BEFORE INSERT ON rfi_derived
+    FOR EACH ROW EXECUTE FUNCTION rfi_derived_history_unread();
+CREATE TRIGGER rfi_derived_history_unread_upd BEFORE UPDATE OF activity_entries ON rfi_derived
+    FOR EACH ROW EXECUTE FUNCTION rfi_derived_history_unread();
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -502,6 +533,7 @@ MIGRATIONS: list[tuple[int, str]] = [
     (10, _MIGRATION_HIGHLIGHT_RULES),
     (11, _MIGRATION_ATTACHMENT_FILES),
     (12, _MIGRATION_CLOSED_RFIS),
+    (13, _MIGRATION_HISTORY_UNREAD),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",

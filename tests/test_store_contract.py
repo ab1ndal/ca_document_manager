@@ -3359,11 +3359,26 @@ def test_migration_11_attachment_files_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[10] == (11, db._MIGRATION_ATTACHMENT_FILES)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 13))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 14))
     sql = db._MIGRATION_ATTACHMENT_FILES
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "NOT NULL"):
         assert re.search(rf"{word}", sql, re.I) is None, word
     assert "ADD COLUMN attachment_files jsonb" in sql
+
+
+def test_migration_13_history_unread_is_additive():
+    import re
+
+    from backend import db
+
+    assert db.MIGRATIONS[12] == (13, db._MIGRATION_HISTORY_UNREAD)
+    sql = db._MIGRATION_HISTORY_UNREAD
+    for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
+        assert re.search(rf"{word}", sql, re.I) is None, word
+    # old code (no idea of the column) still inserts: it has a default, the trigger sets it
+    assert "ADD COLUMN history_unread boolean NOT NULL DEFAULT true" in sql
+    assert "BEFORE INSERT ON rfi_derived" in sql
+    assert "BEFORE UPDATE OF activity_entries ON rfi_derived" in sql
 
 
 # ====================================================================== closed RFIs (migration 12)
@@ -3374,7 +3389,7 @@ def test_migration_12_closed_rfis_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[11] == (12, db._MIGRATION_CLOSED_RFIS)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 13))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 14))
     sql = db._MIGRATION_CLOSED_RFIS
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -4313,6 +4328,35 @@ def test_view_health_counts_unread_and_old_format(store, rfi_factory):
     assert set(h) == {"history_unread", "gone_from_acc", "detail_waiting", "ungrouped"}
 
 
+def test_view_health_unread_follows_log_rewrites(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    a, b = rfi_factory(status="open"), rfi_factory(status="open")
+    store.upsert_detail_rows(P, [a, b])
+    entry = {"model": "rfi", "action": "x", "published": "2026-01-01T00:00:00Z"}
+    store.set_activity_log(P, {a["id"]: ("s1", None, [{"action": "x"}]),
+                               b["id"]: ("s1", None, [entry])})
+    assert store.view_health(P)["history_unread"] == 1
+    store.set_activity_log(P, {a["id"]: ("s2", None, [entry])})  # re-read: current
+    store.mark_history_stale(P, {b["id"]})
+    assert store.view_health(P)["history_unread"] == 0
+    if hasattr(store, "_pool"):  # a write by code that does not know the counter column
+        with store._pool.connection() as conn:
+            conn.execute("UPDATE rfi_derived SET activity_entries = '[{\"action\": \"x\"}]'"
+                         " WHERE project_id = %s AND rfi_id = %s", (P, b["id"]))
+            conn.execute("UPDATE rfi_derived SET activity_entries = '{}'::jsonb"
+                         " WHERE project_id = %s AND rfi_id = %s", (P, a["id"]))
+        assert store.view_health(P)["history_unread"] == 2
+
+
+def test_pg_view_health_never_reads_activity_logs(pg_store):
+    from backend import pg_store as pg_store_mod
+
+    with pg_store._pool.connection() as conn:
+        plan = "\n".join(r[0] for r in conn.execute(
+            "EXPLAIN (VERBOSE) " + pg_store_mod._VIEW_HEALTH_SQL, ("ucsf-1",)).fetchall())
+    assert "history_unread" in plan and "activity_entries" not in plan
+
+
 def test_view_health_counts_gone_marked_rows(store, rfi_factory):
     store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
     mine = rfi_factory(status="open", title="X mine")
@@ -4376,16 +4420,18 @@ def test_detail_due_oldest_first_and_limit(store, rfi_factory):
 def test_nonterminal_without_detail_skips_closed(store, rfi_factory):
     store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
     op = rfi_factory(status="open", title="X op")
-    ans = rfi_factory(status="answered", title="X ans", assignedTo=[{"id": OTHER}])
+    ans = rfi_factory(status="answered", title="X ans")
     odd = rfi_factory(status="weirdNew", title="X odd")
+    other = rfi_factory(status="open", title="X other", assignedTo=[{"id": OTHER}])  # unmarked
     closed = rfi_factory(status="closed", title="X cl")
     void = rfi_factory(status="void", title="X vo")
     read = rfi_factory(status="open", title="X rd")
     out = rfi_factory(status="open", title="Y out")
     gone = rfi_factory(status="open", title="X gone")
-    store.upsert_search_rows(P, [op, ans, odd, closed, void, out, gone], scope=_x_scope)
+    store.upsert_search_rows(P, [op, ans, odd, other, closed, void, out, gone], scope=_x_scope)
     store.upsert_detail_rows(P, [read], scope=_x_scope)
     store.mark_deleted(P, {gone["id"]})
+    assert store.get_rfi(P, other["id"]).nya_first_seen_at is None
     assert store.nonterminal_without_detail(P) == sorted([op["id"], ans["id"], odd["id"]])
 
 

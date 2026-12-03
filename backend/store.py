@@ -56,13 +56,14 @@ PROJECT_DATA_TABLES = ("app_config", "review_decisions", "rfis", "sync_state", "
 LEGACY_CONNECTION_ID = "global"
 
 
-# The scope of a new project: no extra condition (the view list is the NYA mark, R3);
+# The scope of a new project: no extra condition (the view list is the NYA mark, R3); an
+# empty `all` matches every row. Re-exported as
 # `conditions.project.NYA_SCOPE`. Stored scopes are never rewritten.
-_NYA_SCOPE = {"v": 1, "kind": "rfi", "root": {"all": []}}
+NYA_SCOPE = {"v": 1, "kind": "rfi", "root": {"all": []}}
 
 
 def default_scope() -> dict:
-    return {"rfi": copy.deepcopy(_NYA_SCOPE)}
+    return {"rfi": copy.deepcopy(NYA_SCOPE)}
 
 
 # Condition builder: which path serves a project's views (`projects.conditions_mode`), and
@@ -1482,8 +1483,9 @@ class Store(Protocol):
         ...
 
     def nonterminal_without_detail(self, project_id: str) -> list[str]:
-        """Ids of live in-scope rows whose status is not terminal (`is_terminal`; unknown codes
-        and None count as non-terminal) and that were never read in detail, id order."""
+        """Ids of live in-scope NYA-marked (`nya_first_seen_at` set) rows whose status is not
+        terminal (`is_terminal`; unknown codes and None count as non-terminal) and that were
+        never read in detail, id order. Unmarked rows are never listed, so never read here."""
         ...
 
     def rescope(self, project_id: str, scope: ScopeFn, scope_hash: str) -> int:

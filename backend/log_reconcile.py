@@ -13,6 +13,10 @@ from backend.store import VIEW_GROUPS, number_key
 NUMBER_HEADERS = ("rfi #", "rfi no", "rfi number")
 HEADER_SCAN_ROWS = 50  # logs keep title / tally rows above the header
 CLASSES = ("in_all", "not_in_acc", "never_with_nya", "gone_from_acc", "unexplained")
+# each class as the CLI prints it
+WORDS = {"in_all": "in All", "not_in_acc": "not in ACC",
+         "never_with_nya": "never with NYA account", "gone_from_acc": "gone from ACC",
+         "unexplained": "unexplained"}
 
 
 def _fold(value) -> str:

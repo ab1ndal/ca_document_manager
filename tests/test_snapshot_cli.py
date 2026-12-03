@@ -1098,6 +1098,15 @@ def test_gate_fails_when_history_unread(tmp_path, capsys):
     assert capsys.readouterr().out.splitlines() == failures
 
 
+def test_gate_fails_when_rows_ungrouped():
+    before = gsnap({"INC 1": gv(["a"])})
+    after = gsnap({"INC 1": gv(["a"], expected=[])})
+    after["coverage"]["ungrouped"] = 2
+    failures, _ = snapshot_cli.gate(before, after)
+    assert failures == ["coverage: 2 RFIs in no group (written by older code; run a full "
+                        "sync)"]
+
+
 def test_prove_through_real_memostore_with_groups(memory_store, monkeypatch, capsys):
     """No stub: the conditions side reads groups through MemoStore (view_* / detail_* reads)."""
     store, co_open, _co_closed = group_store(memory_store)

@@ -50,6 +50,14 @@ export const goneText = (n) => `${rfis(n)} NYA took part in ${one(n) ? "is" : "a
 
 export const detailWaitingText = (n) => `${count(n)} closed ${one(n) ? "RFI" : "RFIs"} waiting for a refresh`;
 
+export const ungroupedText = (n) => `${rfis(n)} not sorted into a group yet — missing from every group until the next full sync`;
+
+/**
+ * The group an export follows and names: the group the shown rows came from (the response's,
+ * else the asked one) when the response has groups (conditions mode); legacy rows have none.
+ */
+export const exportGroupOf = (groupCounts, data, asked) => (groupCounts ? data?.group || asked || null : null);
+
 const groupOf = (key) => byKey.get(key) ?? byKey.get(DEFAULT_GROUP);
 
 /** The group's name for an export's header row. */

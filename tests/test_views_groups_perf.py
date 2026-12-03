@@ -2,6 +2,7 @@
 narrow-scope view on 6.5k rows, and only the requested group's rows are classified / built."""
 from __future__ import annotations
 
+import gc
 import time
 
 import pytest
@@ -16,7 +17,8 @@ from tests.fakes import FakeClock, InMemoryStore
 from tests.test_views_conditions import ALICE, BY, P
 
 N_TOTAL, N_WITH_NYA, N_OPEN_OTHER = 6500, 150, 150
-RUNS = 20
+RUNS = 40
+LOG_ENTRIES = 25  # per RFI: the coverage counter must not scan the stored logs
 
 
 def _rows() -> list[dict]:
@@ -44,6 +46,10 @@ def _store(rows: list[dict], *, widened: bool) -> InMemoryStore:
     store.put_settings_doc(P, "received:rfi",
                            DEFAULT_RECEIVED if widened else L.legacy_received(), 0, BY)
     store.create_view(P, "rfi", L.legacy_view(3, None), BY)
+    entries = [{"model": "rfi", "action": "update", "published": f"2026-01-01T00:{i:02d}:00Z",
+                "user": {"id": fx.OTHER_USER_ID}, "rfi": {"status": "open", "title": "x" * 80}}
+               for i in range(LOG_ENTRIES)]
+    store.set_activity_log(P, {r["id"]: ("s1", None, entries) for r in rows})
     cp.apply_rules(store, P, rederive_limit=None)
     return store
 
@@ -61,30 +67,42 @@ def stores():
     return _store(rows, widened=True), _store(rows, widened=False)
 
 
-def test_with_nya_p95_within_budget_of_todays_view(stores):
+@pytest.mark.parametrize("manager", [False, True], ids=["staff", "manager"])
+def test_with_nya_p95_within_budget_of_todays_view(stores, manager):
+    """Staff and managers (PM / Admin: `notices`, the coverage counters on every request)."""
     grouped_store, today_store = stores
     grouped = ViewService(grouped_store, P, conditions_mode="conditions")
     # today's path: a non-conditions mode serves the saved view over the stored scope rows
     # (`_scope`), exactly as before groups existed
     today = ViewService(today_store, P, conditions_mode="shadow")
-    a = grouped.get_view_rows("inc-3", ALICE)
+    a = grouped.get_view_rows("inc-3", ALICE, notices=manager)
     b = today.get_view_rows("inc-3", ALICE)
     assert a["groupCounts"]["with_nya"] == N_WITH_NYA and "groupCounts" not in b
+    assert ("notices" in a) is manager
     for res in (a, b):  # both stored lists current: no in-process fallback
         assert not {WARN_GROUPS_UPDATING, WARN_SCOPE_UPDATING} & set(res["warnings"])
     assert {r["id"] for r in a["items"]} == {r["id"] for r in b["items"]}
     for _ in range(3):  # warm-up (catalog / live rows caches)
-        grouped.get_view_rows("inc-3", ALICE)
+        grouped.get_view_rows("inc-3", ALICE, notices=manager)
         today.get_view_rows("inc-3", ALICE)
     ta, tb = [], []
+    gc.collect()
+    gc.disable()  # a full collection over the stored logs is noise, not request cost
+    try:
+        _time(grouped, today, manager, ta, tb)
+    finally:
+        gc.enable()
+    assert _p95(ta) <= 1.2 * _p95(tb), (_p95(ta), _p95(tb))
+
+
+def _time(grouped, today, manager, ta, tb):
     for _ in range(RUNS):  # interleaved, so machine noise hits both alike
         t = time.perf_counter()
-        grouped.get_view_rows("inc-3", ALICE)
+        grouped.get_view_rows("inc-3", ALICE, notices=manager)
         ta.append(time.perf_counter() - t)
         t = time.perf_counter()
         today.get_view_rows("inc-3", ALICE)
         tb.append(time.perf_counter() - t)
-    assert _p95(ta) <= 1.2 * _p95(tb), (_p95(ta), _p95(tb))
 
 
 def test_with_nya_classifies_only_group_1_rows(stores, monkeypatch):
@@ -108,3 +126,18 @@ def test_with_nya_classifies_only_group_1_rows(stores, monkeypatch):
     assert placed and set(placed) <= group1 and set(built) <= group1
     assert len(placed) == N_WITH_NYA and res["groupCounts"]["closed"] == (
         N_TOTAL - N_WITH_NYA - N_OPEN_OTHER)
+
+
+def test_closed_group_for_a_manager_reads_counters_once(stores, monkeypatch):
+    """Group 3 with notices: one coverage read per request, all its rows, counts consistent."""
+    grouped_store, _ = stores
+    calls = []
+    real = grouped_store.view_health
+    monkeypatch.setattr(grouped_store, "view_health",
+                        lambda pid: calls.append(pid) or real(pid))
+    res = ViewService(grouped_store, P, conditions_mode="conditions").get_view_rows(
+        "inc-3", ALICE, group="closed", notices=True)
+    assert calls == [P]
+    assert res["group"] == "closed" and res["coverage"] is None  # every log stored, current
+    assert res["notices"]["ungrouped"] == 0
+    assert res["groupCounts"]["closed"] == N_TOTAL - N_WITH_NYA - N_OPEN_OTHER
