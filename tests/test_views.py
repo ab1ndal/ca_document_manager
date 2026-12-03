@@ -721,6 +721,94 @@ def test_rfi_detail_activity_and_comments(memory_store):
         assert raw not in text, raw
 
 
+@pytest.mark.parametrize("fields", ["*", "question,officialResponse,suggestedAnswer,responses"])
+def test_view_rows_mentions_named_without_changing_stored_data(memory_store, fields, monkeypatch):
+    from copy import deepcopy
+    from unittest.mock import Mock
+
+    mention = '@{"type":"user","id":"mention-user-id","name":"Old Name"}'
+    rfi = fx.make_rfi(
+        rfiTypeId=fx.TYPE_INC3,
+        question="Q " + mention, officialResponse="OR " + mention,
+        suggestedAnswer='Ask @{"type":"user","id":"missing-user"}',
+        responses=[{"id": "r1", "text": "R " + mention},
+                   {"text": '@{"type":"user","name":"Embedded Name"}'},
+                   {"text": "Plain text"}, {"text": None}],
+    )
+    store = seed(memory_store, [rfi, {**rfi, "id": "second-rfi"}])
+    store.merge_people(P, {"mention-user-id": "Current Name"}, "export")
+    original = deepcopy(store.get_rfi(P, rfi["id"]).data)
+    get_people = Mock(wraps=store.get_people)
+    monkeypatch.setattr(store, "get_people", get_people)
+
+    result = ViewService(store, P).get_view("INC 3", ALICE, fields=fields)
+
+    assert len(result["items"]) == 2
+    for row in result["items"]:
+        assert row["question"] == "Q @Current Name"
+        assert row["officialResponse"] == "OR @Current Name"
+        assert row["suggestedAnswer"] == "Ask @Unknown user"
+        assert [r["text"] for r in row["responses"]] == [
+            "R @Current Name", "@Embedded Name", "Plain text", None]
+        assert "mention-user-id" not in str(row)
+        assert "missing-user" not in str(row)
+    get_people.assert_called_once_with(P)
+    assert store.get_rfi(P, rfi["id"]).data == original
+
+
+@pytest.mark.parametrize("use_response", [False, True])
+def test_view_inc3_log_mentions_named(memory_store, use_response):
+    mention = '@{"type":"user","id":"mention-user-id","name":"Tommy Thompson"}'
+    rfi = fx.make_rfi(rfiTypeId=fx.TYPE_INC3, officialResponse="OR " + mention, responses=[{
+        "text": "R " + mention, "createdBy": fx.NYA_USER_ID,
+        "createdAt": "2026-11-03T00:00:00Z",
+    }] if use_response else [])
+    store = seed(memory_store, [rfi])
+
+    result = ViewService(store, P).get_view("INC 3", ALICE, fields="inc3Log")
+
+    row, = result["items"]
+    assert row["inc3Log"]["Response"] == (
+        "R @Tommy Thompson" if use_response else "OR @Tommy Thompson")
+    assert "mention-user-id" not in str(row)
+
+
+def test_view_rows_without_mentions_do_not_load_people(memory_store, monkeypatch):
+    from unittest.mock import Mock
+
+    rfi = fx.make_rfi(rfiTypeId=fx.TYPE_INC3, question="Plain question", officialResponse=None,
+                      suggestedAnswer="Email a@b.com", responses=[{"text": "Plain response"}])
+    store = seed(memory_store, [rfi])
+    get_people = Mock(wraps=store.get_people)
+    monkeypatch.setattr(store, "get_people", get_people)
+
+    row, = ViewService(store, P).get_view("INC 3", ALICE, fields="*")["items"]
+
+    assert row["question"] == rfi["question"]
+    assert row["officialResponse"] is None
+    assert row["suggestedAnswer"] == rfi["suggestedAnswer"]
+    assert row["responses"] == rfi["responses"]
+    get_people.assert_not_called()
+
+
+def test_rfi_detail_mentions_named_in_text(memory_store):
+    m = '@{"type": "user", "id": "WSF2QNFAP6BDM75Y", "name": "Tommy Thompson"}'
+    rfi = fx.make_rfi(question="Q " + m, officialResponse="OR " + m,
+                      responses=[{"id": "r1", "text": "R " + m, "createdBy": "U1"}])
+    store = seed(memory_store, [rfi])
+    store.set_rfi_comments(P, {rfi["id"]: ("sig", [
+        {"id": "c1", "body": m + " note", "createdBy": "U1",
+         "createdAt": "2026-11-03T00:00:00Z"}])})
+    d = ViewService(store, P).rfi_detail(rfi["id"])
+    assert d["rfi"]["question"] == "Q @Tommy Thompson"
+    assert d["rfi"]["officialResponse"] == "OR @Tommy Thompson"
+    assert d["rfi"]["responses"][0]["text"] == "R @Tommy Thompson"
+    assert d["comments"][0]["text"] == "@Tommy Thompson note"
+    assert "WSF2QNFAP6BDM75Y" not in str(d)
+    # the stored RFI is unchanged
+    assert "WSF2QNFAP6BDM75Y" in store.get_rfi(P, rfi["id"]).data["responses"][0]["text"]
+
+
 # ====================================================================== field catalog (Task 8)
 
 NEW_INC_OPT = "99999999-0000-4000-8000-0000000000c2"  # an Increment option the field list lacks
