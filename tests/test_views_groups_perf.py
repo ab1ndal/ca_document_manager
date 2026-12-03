@@ -68,6 +68,7 @@ def stores():
 
 
 @pytest.mark.parametrize("manager", [False, True], ids=["staff", "manager"])
+@pytest.mark.timing
 def test_with_nya_p95_within_budget_of_todays_view(stores, manager):
     """Staff and managers (PM / Admin: `notices`, the coverage counters on every request)."""
     grouped_store, today_store = stores
