@@ -140,6 +140,10 @@ INCREMENTAL_ACTIVITY_BUDGET_SECONDS = 4.0
 # full sync / history backfill: at most this many (readable first, then those ACC refused
 # as not visible).
 HISTORY_BY_ID_MAX = 100
+# RFIs marked history-inaccessible (ACC: no view permission, maybe transient) that each
+# incremental run re-reads by id, oldest attempt first: an unchanged RFI outside the window
+# is otherwise only retried by the next full sync (hidden until then).
+INCREMENTAL_INACCESSIBLE_RETRY_MAX = 6
 # ACC's 403 body title for an RFI the connected account can't see: history inaccessible, not a
 # retryable failure (`Store.set_history_inaccessible`; cleared by a later successful read).
 NO_VIEW_PERMISSION = "no view permission on rfi"
@@ -971,6 +975,13 @@ class _Run:
                     logger.warning("sync %s %s: unread history by id not listed: %s",
                                    self.pid, self.kind, e)
                     self.warn("history of RFIs ACC's search omits not read")
+            else:  # incremental: retry a few RFIs ACC refused as not visible (maybe transient)
+                try:
+                    rows = rows + self.inaccessible_rows({r["id"] for r in rows})
+                except Exception as e:  # noqa: BLE001 - the next run retries
+                    logger.warning("sync %s %s: inaccessible history not listed: %s",
+                                   self.pid, self.kind, e)
+                    self.warn("history of RFIs ACC refused as not visible not re-read")
             self.crawl_activities(rows, first=set(stale))
         except Fenced:
             raise
@@ -1119,6 +1130,16 @@ class _Run:
         self.counts["history_by_id_left"] = len((set(candidates) - set(pick)) & readable)
         return rows
 
+    def inaccessible_rows(self, seen: set[str]) -> list[dict]:
+        """Stored live rows marked history-inaccessible and not in `seen`, oldest attempt
+        first, at most INCREMENTAL_INACCESSIBLE_RETRY_MAX (incremental crawl input)."""
+        ids = [i for i in self.store.history_unread_ids(self.pid, inaccessible=True)
+               if i not in seen][:INCREMENTAL_INACCESSIBLE_RETRY_MAX]
+        if not ids:
+            return []
+        return [s.data for s in self.store.get_rfis(self.pid, ids).values()
+                if s.deleted_at is None and isinstance(s.data, dict) and s.data.get("id")]
+
     def _fetch(self, call, rid: str):
         """(kind, data): "ok" + result, "gone" (ACC 404), "inaccessible" (ACC 403 "no view
         permission on rfi": the connected account can't see the RFI), or "failed" + error
@@ -1220,31 +1241,38 @@ class _Run:
         time; custom field/option names are harvested (`record_history_names`; the stored,
         trimmed entries keep them too, which `catalog_cli names-from-history` reads). A failed
         part is retried next run and costs only a warning. Ids in `first` (marked stale: changed
-        without a new `updatedAt`) lead the order. Above all of that, the oldest
-        `history_attempted_at` goes first (never tried first; every RFI of a started chunk is
-        stamped, read or failed), so persistent failures rotate behind the rest instead of
-        filling each run. `cap` / `budget` override the run kind's
+        without a new `updatedAt`) lead the order. Up to half the cap keeps that order for
+        stale and with-NYA-now RFIs; the rest goes oldest `history_attempted_at` first (never
+        tried first; an RFI is stamped when a read of it starts, read or failed), so
+        persistent failures rotate behind the rest instead of filling each run, and a changed
+        with-NYA RFI is not pushed out by never-tried ones. `cap` / `budget` override the run kind's
         defaults; `stop(ids tried so far)`, asked after each chunk, ends the crawl early.
         Returns the ids it tried (read, failed or unsaved)."""
         user_id = (self.store.get_acc_identity(self.pid) or {}).get("user_id")
         due = history_due(self.store, self.pid, rows)
         if not due:
             return []
-        due.sort(key=lambda j: (str(j[0].get("updatedAt") or ""), j[0]["id"]), reverse=True)
-        # with NYA now (group 1: open + the received rule on current data) first, then the
-        # project scope (non-legacy modes), then the rest, newest first within each
-        due.sort(key=lambda j: (0 if self._with_nya_now(j[0], user_id) else 1,
-                                0 if self.scoped and self.scope_fn(j[0]) else 1))
-        if first:
-            due.sort(key=lambda j: 0 if j[0]["id"] in first else 1)  # stale history first
-        # oldest attempt first (never tried first), the order above among equal attempts:
-        # an RFI that keeps failing moves behind every RFI not tried since, so neither the
-        # cap / budget nor a failure stop (`stop`) keeps retrying the same few
-        tried_at = self.store.history_attempted(self.pid, [j[0]["id"] for j in due])
-        due.sort(key=lambda j: (1, tried_at[j[0]["id"]]) if j[0]["id"] in tried_at else (0,))
         full = self.kind == "full"
         if cap is None:
             cap = FULL_ACTIVITY_MAX_RFIS if full else INCREMENTAL_ACTIVITY_MAX_RFIS
+        due.sort(key=lambda j: (str(j[0].get("updatedAt") or ""), j[0]["id"]), reverse=True)
+        # with NYA now (group 1: open + the received rule on current data) first, then the
+        # project scope (non-legacy modes), then the rest, newest first within each
+        nya = {j[0]["id"] for j in due if self._with_nya_now(j[0], user_id)}
+        due.sort(key=lambda j: (0 if j[0]["id"] in nya else 1,
+                                0 if self.scoped and self.scope_fn(j[0]) else 1))
+        if first:
+            due.sort(key=lambda j: 0 if j[0]["id"] in first else 1)  # stale history first
+        # half the cap keeps that order for stale / with-NYA RFIs; the rest goes oldest attempt
+        # first (never tried first), the order above among equal attempts: an RFI that keeps
+        # failing moves behind every RFI not tried since, so neither the cap / budget nor a
+        # failure stop (`stop`) keeps retrying the same few
+        lead = [j for j in due if j[0]["id"] in first or j[0]["id"] in nya][:cap // 2]
+        lead_ids = {j[0]["id"] for j in lead}
+        rest = [j for j in due if j[0]["id"] not in lead_ids]
+        tried_at = self.store.history_attempted(self.pid, [j[0]["id"] for j in rest])
+        rest.sort(key=lambda j: (1, tried_at[j[0]["id"]]) if j[0]["id"] in tried_at else (0,))
+        due = lead + rest
         if budget is None:
             budget = FULL_ACTIVITY_BUDGET_SECONDS if full else INCREMENTAL_ACTIVITY_BUDGET_SECONDS
         deadline = time.monotonic() + budget
@@ -1262,8 +1290,13 @@ class _Run:
             comments: dict[str, tuple[str, list[dict]]] = {}
             received_v2: dict[str, tuple[datetime | None, str]] = {}
             hidden: set[str] = set()
-            self.store.set_history_attempted(self.pid, [r["id"] for r, _, _ in chunk])
-            for rid, act_sig, act, com_sig, com in self.executor.map(self._history, chunk):
+            outcomes = list(self.executor.map(self._history, chunk))
+            # an attempt = a read that started (not a comments part the breaker skipped)
+            started = [rid for rid, _, act, _, com in outcomes
+                       if act is not None or (com is not None and com[0] != "skipped")]
+            if started:
+                self.store.set_history_attempted(self.pid, started)
+            for rid, act_sig, act, com_sig, com in outcomes:
                 tried.append(rid)
                 if act is not None:
                     kind, data = act

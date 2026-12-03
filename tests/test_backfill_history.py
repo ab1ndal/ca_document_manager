@@ -535,3 +535,68 @@ def test_persistent_failures_do_not_starve_older_attempts(clock, monkeypatch):
     assert tried == {r["id"] for r in rfis}
     for r in omitted:
         assert store.get_rfi_history(PID, r["id"])["activity"]
+
+
+def test_inaccessible_marks_are_retried_by_incremental_runs(clock, monkeypatch):
+    """A transient "no view permission" (e.g. a detail read of an unchanged RFI outside the
+    incremental window) is retried by the next incremental runs, a few per run, oldest attempt
+    first, and a successful read clears the mark."""
+    store, acc, rfis = env(clock, monkeypatch, n=5)
+    sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    ids = {r["id"] for r in rfis[:3]}
+    store.set_history_inaccessible(PID, ids)  # as `fetch_details` marks a detail 403
+    monkeypatch.setattr(sync, "INCREMENTAL_INACCESSIBLE_RETRY_MAX", 2)
+    read: list[str] = []
+    for _ in range(2):
+        acc.calls.clear()
+        clock.advance(minutes=10)
+        res = run_sync(acc, store, PID, "incremental", now=clock, expect_platform=NO_PICK_CHECK)
+        assert res["status"] in ("ok", "warning"), res
+        got = calls(acc, "rfi_activities")
+        assert len(got) <= 2
+        read += got
+    assert set(read) == ids
+    assert all(store.get_rfi(PID, i).history_inaccessible_at is None for i in ids)
+    assert store.view_health(PID)["history_inaccessible"] == 0
+
+
+def test_changed_with_nya_rfi_keeps_an_incremental_slot(clock):
+    """Many never-tried RFIs do not push a changed, previously read "with NYA now" RFI out of
+    the incremental crawl: part of the cap keeps the stale / with-NYA priority order."""
+    nya = fx.make_rfi()  # open, assigned to NYA
+    store, acc = make_env(clock, [nya])
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert store.history_attempted(PID, [nya["id"]])
+    clock.advance(hours=1)
+    for _ in range(sync.INCREMENTAL_ACTIVITY_MAX_RFIS + 6):
+        r = acc.add(fx.make_rfi(status="closed"))
+        acc.edit(r["id"], title="new")
+    acc.edit(nya["id"], title="changed")
+    acc.calls.clear()
+    res = run_sync(acc, store, PID, "incremental", now=clock, expect_platform=NO_PICK_CHECK)
+    assert res["status"] in ("ok", "warning"), res
+    got = calls(acc, "rfi_activities")
+    assert len(got) == sync.INCREMENTAL_ACTIVITY_MAX_RFIS
+    assert nya["id"] in got
+
+
+def test_skipped_comment_reads_are_not_stamped_as_attempts(clock, monkeypatch):
+    """Comments-only jobs the comments breaker skips never started a read: no attempt stamp,
+    so they keep their place in the rotation."""
+    monkeypatch.setattr(sync, "CRAWL_CHUNK", 1)  # one RFI at a time: deterministic order
+    store, acc, rfis = env(clock, monkeypatch, n=12)
+    sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    ids = [r["id"] for r in rfis]
+    before = store.history_attempted(PID, ids)
+    assert set(before) == set(ids)
+    clock.advance(minutes=5)
+    for rid in ids:  # comments due, activity current: comments-only jobs
+        acc.edit(rid, bump=False, commentsCount=2)
+        acc.comments[rid] = AccError(403, "forbidden")
+    acc.calls.clear()
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert calls(acc, "rfi_activities") == []
+    started = set(calls(acc, "rfi_comments"))
+    assert len(started) == sync.COMMENTS_BREAKER_STRIKES
+    after = store.history_attempted(PID, ids)
+    assert {rid for rid in ids if after[rid] != before[rid]} == started
