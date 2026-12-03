@@ -162,6 +162,10 @@ prototype) could later suggest the responsible person. Still need 1–2 real log
   changes; initials stay reserved. Inactive people CAN be assigned (any row, typically old/imported
   ones) via "Show inactive / former" in the picker — PM/Admin only, audited; assigning never grants
   access.
+- **Archive a log (user, 2026-12-02):** e.g. an increment's log once it's finished, project continues.
+  Proposal: archived view leaves the main picker ("Archived" group), read-only (no decisions /
+  internal-field edits / config changes), still exportable, PM/Admin un-archive, audited. Open:
+  freeze ACC data too, or live ACC + frozen NYA columns (proposed) with a frozen-copy export.
   Other sign-in-group people: not on UCSF (maybe future projects).
 - **Internal assignee ("Engr"/who has it) can be: NYA person, outside person (no sign-in; name,
   company, optional email) or outside company/group (label + initials).** All three active/inactive
