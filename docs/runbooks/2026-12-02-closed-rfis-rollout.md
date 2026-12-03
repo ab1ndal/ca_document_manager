@@ -2,8 +2,19 @@
 
 Operator only: builders never run these. Every command below except step 0 reads or writes the
 live database (`.env` `PG_DB=cadocmgr`) and some read ACC. Any branch CLI run migrates the
-database it opens (`pg_store.open_store` -> `db.migrate`, migration 12), so step 2 takes the
-baseline with the deployed `v2` code from a separate worktree.
+database it opens (`pg_store.open_store` -> `db.migrate`, migrations 12-13), so every command
+before the deploy (steps 1-2) runs the deployed `v2` code from a separate worktree; branch CLIs
+run only after the deploy (step 3 on).
+
+Schedule steps 4-5 off-hours: the switch re-derives every received date and re-marks/re-scopes
+every RFI under the sync lock; views stay up (stale-scope warning) but are slower until it ends.
+
+**Code rollback rule:** once step 4's `switch --confirm` has run, never redeploy pre-branch `v2`
+code while the switched rules are stored. The old code has no NYA mark, so it reads the stored
+scope `{all: []}` as "every RFI": every INC view lists the whole project and every sync pages all
+of ACC and fetches details for thousands of closed RFIs. To roll back code: first step 6 (restore
+the previous rules with the branch code still deployed), check `received-check` and a view, then
+redeploy.
 
 Plan: `docs/superpowers/plans/2026-12-02-closed-rfis-in-views.md` (Task 14).
 Spec: `docs/superpowers/specs/2026-12-02-closed-rfis-in-views-design.md` (Revision 1, R7-R9).
@@ -16,11 +27,13 @@ PID="<ucsf project id>"
 # 0. full suite on branch (one Postgres suite at a time)
 export PG_TEST_DB=cadocmgr_test
 "$PY" -m pytest -q && (cd frontend && npm test && npm run lint && npm run build)
-# 1. coverage: history backfill to 0 pending (R10 re-reads old-format logs)
-"$PY" -m backend.sync --project "$PID" --backfill-history   # repeat until exit 0
-# 2. baseline BEFORE deploy with the deployed v2 code (worktree; branch code would apply migration 12)
-git worktree add ../cadoc-v2 v2
-ROOT="$PWD"; (cd ../cadoc-v2 && cp "$ROOT/.env" . && "$PY" -m backend.snapshot_cli take --project "$PID" --out "$ROOT/backups/closed-before.json"); rm ../cadoc-v2/.env
+# 1. deployed v2 code in a worktree (branch code would apply migrations 12-13 to the live DB);
+#    coverage: history backfill to 0 pending with the v2 code (old-format logs left over are
+#    re-read after the deploy by step 4's branch backfill)
+ROOT="$PWD"; git worktree add ../cadoc-v2 v2 && cp "$ROOT/.env" ../cadoc-v2/
+(cd ../cadoc-v2 && "$PY" -m backend.sync --project "$PID" --backfill-history)   # repeat until exit 0
+# 2. baseline BEFORE deploy, same worktree
+(cd ../cadoc-v2 && "$PY" -m backend.snapshot_cli take --project "$PID" --out "$ROOT/backups/closed-before.json"); rm ../cadoc-v2/.env
 # 3. deploy (migration 12 at startup: pins LEGACY_RECEIVED where none stored, backfills marks); after first sync:
 "$PY" -m backend.sync --project "$PID" --mode incremental
 "$PY" -m backend.conditions_cli rules --project "$PID" save --out backups/rules-$PID-before.json
@@ -37,20 +50,28 @@ ROOT="$PWD"; (cd ../cadoc-v2 && cp "$ROOT/.env" . && "$PY" -m backend.snapshot_c
 "$PY" -m backend.snapshot_cli gate backups/closed-dark.json backups/closed-after.json
 "$PY" -m backend.snapshot_cli reconcile-log --project "$PID" --xlsx "backups/nya-logs/INC 3 - RFI & Submittal Log.xlsx" --sheet RFIs
 "$PY" -m backend.snapshot_cli prove --project "$PID" --axis conditions
-# 6. rollback (any gate fails)
+# 6. rollback (any gate fails; ALWAYS before any redeploy of pre-branch code, see above)
 "$PY" -m backend.conditions_cli rules --project "$PID" switch --from backups/rules-$PID-prev.json --confirm
+"$PY" -m backend.conditions_cli received-check --project "$PID"
 ```
 
 Notes:
 - Step 3 deploy = push to `v2` (Azure). Only after steps 0-2 pass; the dark deploy keeps every
   existing project's received rule (migration 12 pins `LEGACY_RECEIVED` where none is stored).
+  Steps 1-2 run from the `../cadoc-v2` worktree so the live DB is not migrated before the
+  deploy (the baseline is the unmigrated DB; old v2 keeps writing rows it understands).
 - `rules switch` takes the project's sync lock (waits up to 30 min; exit 1 = lock never came free,
   nothing written; rerun). Exit 2 = unknown project, not in conditions mode, or invalid file.
 - `gate` checks, per shared INC view, group 1 after = group 1 before + only the RFIs where NYA is a
   co-reviewer now (listed by number); a move explained by a changed "Received by NYA" date is a
   `note:` line. Any other difference = exit 1 = roll back.
 - `reconcile-log`: every RFI number in NYA's Excel log is in the All group or explained (not in
-  ACC / never with the NYA account); anything unexplained = exit 1 = roll back.
-- Rollback restores the previous scope and received rule (versioned, audited). NYA marks stay
+  ACC / never with the NYA account); anything unexplained = exit 1 = roll back. "Never with the
+  NYA account" needs proof: a current stored activity log where the received rule matches
+  nothing, and the rule does not hold on current data. An unread or stale log, or an unmarked
+  row the rule matches (a broken mark), is unexplained, so run step 4's backfill to exit 0
+  first.
+- Rollback restores the previous scope and received rule (versioned, audited). Code rollback:
+  rules first (step 6), then redeploy; never the other way round. NYA marks stay
   (sticky by design); a narrower rule never removes RFIs NYA took part in.
 - When done (passed or rolled back): `git worktree remove ../cadoc-v2`.

@@ -239,9 +239,10 @@ def _scope_rows(store, project_id: str, ctx: ConditionContext, got
     matched = {d["id"] for d in store.list_rfis(project_id) if fn(d)}
     rows = [r for r in stored if r.data["id"] in matched]
     have = {r.data["id"] for r in rows}
-    for rid in sorted(matched - have):
-        r = store.get_rfi(project_id, rid)
-        if r is None or r.deleted_at is not None:
+    # one batched read for the rows newly in scope (a widening save or rule switch can add
+    # thousands before `rescope` runs; one query each would stall every view request)
+    for r in store.get_rfis(project_id, matched - have).values():
+        if r.deleted_at is not None:
             continue
         rows.append(r)
     rows.sort(key=lambda r: r.data["id"].encode("utf-8"))

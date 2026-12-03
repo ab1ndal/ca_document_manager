@@ -6,6 +6,7 @@ import openpyxl
 import pytest
 
 from backend import log_reconcile, snapshot_cli
+from backend.activity import activity_signature
 from tests import fixtures as fx
 
 P = fx.PROJECT_ID
@@ -69,9 +70,25 @@ def reconcile_fixture(store, rfi_factory):
                              assignedTo=[{"id": OTHER}]),
         "gone": rfi_factory(status="open", title="X gone", customIdentifier="104"),
         "out": rfi_factory(status="open", title="Y out", customIdentifier="105"),
+        "unread": rfi_factory(status="open", title="X unread", customIdentifier="106",
+                              assignedTo=[{"id": OTHER}]),
+        "stale": rfi_factory(status="open", title="X stale", customIdentifier="107",
+                             assignedTo=[{"id": OTHER}]),
+        "inlog": rfi_factory(status="open", title="X inlog", customIdentifier="108",
+                             assignedTo=[{"id": OTHER}]),
     }
     store.upsert_search_rows(P, list(rows.values()), scope=_x_scope)
     store.mark_deleted(P, {rows["gone"]["id"]})
+    other = {"id": "e1", "published": "2026-01-01T00:00:00Z",
+             "differences": [{"propertyName": "assignedTo", "newValue": OTHER}]}
+    mine = {"id": "e2", "published": "2026-01-02T00:00:00Z",
+            "differences": [{"propertyName": "assignedTo", "newValue": ME}]}
+    for key, entries in (("never", [other]), ("stale", [other]), ("inlog", [other, mine])):
+        r = rows[key]
+        # `model` = the current log format (history.log_is_current)
+        store.set_activity_log(P, {r["id"]: (activity_signature(r), None,
+                                             [dict(e, model="rfi") for e in entries])})
+    store.mark_history_stale(P, {rows["stale"]["id"]})
     return rows
 
 
@@ -82,10 +99,13 @@ def store(request):
 
 def test_reconcile_classes(store, rfi_factory):
     reconcile_fixture(store, rfi_factory)
-    got = log_reconcile.reconcile(store, P, ["101", "102", "103", "104", "105", "999"])
+    got = log_reconcile.reconcile(store, P, ["101", "102", "103", "104", "105", "999",
+                                             "106", "107", "108"])
+    # 106 log never read, 107 log stale, 108 the received rule holds in the log but the row
+    # is unmarked (a broken mark): unproven -> unexplained, never "never with NYA"
     assert got == {"in_all": ["101", "102"], "not_in_acc": ["999"],
                    "never_with_nya": ["103"], "gone_from_acc": ["104"],
-                   "unexplained": ["105"]}
+                   "unexplained": ["105", "106", "107", "108"]}
 
 
 def test_reconcile_cli_exit_codes(memory_store, rfi_factory, tmp_path, monkeypatch, capsys):
@@ -100,6 +120,9 @@ def test_reconcile_cli_exit_codes(memory_store, rfi_factory, tmp_path, monkeypat
     assert not any(r["id"] in out for r in rows.values())  # numbers only, never ids
     bad = write_log(tmp_path / "bad.xlsx", [["RFI #"], [101], [105]])
     assert snapshot_cli.main(["reconcile-log", "--project", P, "--xlsx", str(bad)]) == 1
+    assert "unexplained: 1" in capsys.readouterr().out
+    unread = write_log(tmp_path / "unread.xlsx", [["RFI #"], [106]])
+    assert snapshot_cli.main(["reconcile-log", "--project", P, "--xlsx", str(unread)]) == 1
     assert "unexplained: 1" in capsys.readouterr().out
     assert snapshot_cli.main(["reconcile-log", "--project", "nope", "--xlsx", str(ok)]) == 2
     assert snapshot_cli.main(["reconcile-log", "--project", P,
