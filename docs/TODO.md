@@ -154,7 +154,10 @@ prototype) could later suggest the responsible person. Still need 1–2 real log
   Initials mapped by the user (2026-12-02): CB Corey Barber, YH Yue Hua, JB Jonathan Buckalew, SJ Shahab
   Jaberansari, MP Mathew Picardal, RO Ramsey Othman, AC Annie Chin, JK Jasper Kwan, JCK Julie Katsuyama,
   CT Charlene Tu, MJ Milad Jalala, YC Yeh Chang — active; NR Noel Raine, JP Jung-Koo Park — inactive;
-  SP = Side Plate (outside party). Open: DK (Dae Hwan Kim?), other additions.
+  SP = Side Plate (outside party); XX = Xulai Xu (active). Added to UCSF as staff with these initials
+  (2026-12-02): CB YH JB SJ MP RO AC JK JCK CT MJ YC XX → 25 members. Inactive, to add once
+  active/inactive exists: NR Noel Raine, JP Jung-Koo Park, DK (assumed Dae Hwan Kim — confirm).
+  Other sign-in-group people: not on UCSF (maybe future projects).
 - **Internal assignee ("Engr"/who has it) can be: NYA person, outside person (no sign-in; name,
   company, optional email) or outside company/group (label + initials).** All three active/inactive
   per project, shown by initials, kept in history. Separate from ACC's ball in court (synced as is).
