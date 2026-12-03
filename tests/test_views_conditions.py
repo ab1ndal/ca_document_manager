@@ -750,9 +750,9 @@ def test_notices_only_when_asked(store, monkeypatch):
     assert s.get_view("INC 3", ALICE, notices=True)["notices"] == want
 
 
-def _void_and_private(store):
+def _void_and_private(store, status="void"):
     """A void RFI and an open RFI ACC refused as not visible, both with NYA (Revision 2)."""
-    void = fx.make_rfi(status="void", title="INC 3 - Void one")
+    void = fx.make_rfi(status=status, title="INC 3 - Ignored one")
     private = fx.make_rfi(status="open", title="INC 3 - Private one")
     store.upsert_detail_rows(P, [void, private])
     store.set_history_inaccessible(P, {private["id"]})
@@ -768,17 +768,23 @@ def _assert_ignored(s, view_id, hidden):
     assert s.get_view_rows(view_id, ALICE)["groupCounts"] == totals
 
 
-def test_void_and_private_rfis_are_in_no_group(store, monkeypatch):
+@pytest.mark.parametrize("status", ["void", "draft"])
+def test_void_and_private_rfis_are_in_no_group(store, monkeypatch, status):
     migrate(store)
     widen(store)
     view = everything_view(store)
-    void, private = _void_and_private(store)
+    before = svc(store).get_view_rows(view["id"], ALICE, group="all", notices=True)
+    void, private = _void_and_private(store, status)
     stored = store.get_rfi(P, void)
-    assert stored.view_group == GROUP_CLOSED and stored.ignored  # stored, terminal, ignored
+    assert stored.view_group == (GROUP_CLOSED if status == "void" else 2)
+    assert stored.ignored
     assert store.get_rfi(P, private).ignored
     assert store.get_rfi(P, private).history_inaccessible_at is not None
     s = svc(store)
     _assert_ignored(s, view["id"], {void, private})
+    after = s.get_view_rows(view["id"], ALICE, group="all", notices=True)
+    assert after["coverage"] == before["coverage"]
+    assert after["notices"] == before["notices"]
     h = store.view_health(P)
     assert h["ungrouped"] == 0
     # the stale-rules path (the request's scope rows split by stored group) leaves them out too

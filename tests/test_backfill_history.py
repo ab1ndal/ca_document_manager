@@ -419,3 +419,70 @@ def test_cli_batch_and_yield_seconds(monkeypatch):
                       "--yield-seconds", "30"]) == 0
     assert sync.main(["--project", PID, "--backfill-attachments", "--yield-seconds", "0"]) == 0
     assert seen == [(200, 90.0), (50, 30.0), (200, 0.0)]
+
+
+@pytest.mark.parametrize("status", ["void", "draft"])
+@pytest.mark.parametrize("mode", ["full", "backfill"])
+@pytest.mark.parametrize("omitted", [False, True])
+def test_ignored_history_jobs_never_read(clock, monkeypatch, status, mode, omitted):
+    store, acc, rfis = env(clock, monkeypatch, n=1)
+    r = rfis[0]
+    acc.rfis[r["id"]]["status"] = status
+    store.upsert_detail_rows(PID, [{**r, "status": status}])
+    if omitted:
+        hide(acc, r["id"])
+    if mode == "full":
+        out = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    else:
+        out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert calls(acc, "rfi_activities") == []
+    assert calls(acc, "rfi_comments") == []
+    assert out["counts"].get("history_pending", 0) == 0
+
+
+@pytest.mark.parametrize("omitted", [True, False])
+def test_private_after_successful_history_forces_retry(clock, monkeypatch, omitted):
+    store, acc, rfis = env(clock, monkeypatch, n=1)
+    rid = rfis[0]["id"]
+    sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    store.set_history_inaccessible(PID, [rid])
+    if omitted:
+        hide(acc, rid)
+    acc.calls.clear()
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert calls(acc, "rfi_activities") == [rid]
+    assert store.get_rfi(PID, rid).history_inaccessible_at is None
+    assert out["status"] == "ok"
+
+
+def test_failed_by_id_reads_rotate_past_one_hundred_failures(clock, monkeypatch):
+    store, acc, rfis = env(clock, monkeypatch, n=103)
+    ordered = sorted(rfis, key=lambda r: r["id"])
+    for r in ordered:
+        hide(acc, r["id"])
+    for r in ordered[:100]:
+        acc.activities[r["id"]] = AccError(500, "failure")
+    monkeypatch.setattr(sync, "HISTORY_BY_ID_MAX", 100)
+    # Complete the selected slice despite failures, as a full sync does.
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert len(calls(acc, "rfi_activities")) == 100
+    clock.advance(minutes=1)
+    acc.calls.clear()
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert len(calls(acc, "rfi_activities")) <= 100
+    for r in ordered[100:]:
+        assert store.get_rfi_history(PID, r["id"])["activity"]
+
+
+def test_private_retry_without_updated_at_still_reads_history(clock, monkeypatch):
+    store, acc, rfis = env(clock, monkeypatch, n=1)
+    r = dict(rfis[0])
+    del r["updatedAt"]
+    store.upsert_detail_rows(PID, [r])
+    store.set_activity_log(PID, {r["id"]: ("old", None, [])})
+    store.set_history_inaccessible(PID, [r["id"]])
+    hide(acc, r["id"])
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert calls(acc, "rfi_activities") == [r["id"]]
+    assert store.get_rfi(PID, r["id"]).history_inaccessible_at is None
+    assert out["status"] == "ok"

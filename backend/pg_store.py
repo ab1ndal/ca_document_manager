@@ -110,7 +110,7 @@ _OPEN = list(OPEN_STATUSES)
 _RFI_FIELDS = (("r", "data"), ("r", "first_seen_at"), ("r", "became_candidate_at"),
                ("r", "acc_updated_at"), ("r", "has_detail"), ("r", "deleted_at"),
                ("d", "view_group"), ("d", "nya_first_seen_at"), ("d", "nya_seen_source"),
-               ("d", "history_inaccessible_at"))
+               ("d", "history_inaccessible_at"), ("d", "nya_observed_at"))
 _RFI_NAMES = ", ".join(col for _, col in _RFI_FIELDS)
 _RFI_COLS = ", ".join(f"{alias}.{col}" for alias, col in _RFI_FIELDS)
 _RFI_FROM = ("rfis r LEFT JOIN rfi_derived d"
@@ -122,7 +122,7 @@ _LOG_OLD_FORMAT_SQL = ("(CASE WHEN jsonb_typeof({col}) = 'array'"
                        " THEN EXISTS (SELECT 1 FROM jsonb_array_elements({col}) e"
                        " WHERE jsonb_typeof(e) = 'object' AND NOT e ? 'model')"
                        " ELSE true END)")
-# SQL form of `store.is_ignored` over `{_RFI_FROM}` (void or history-inaccessible); NULL-safe
+# SQL form of `store.is_ignored` over `{_RFI_FROM}` (draft/void or history-inaccessible); NULL-safe
 # (a NULL status or a missing derived row is not ignored)
 _IGNORED_SQL = ("(COALESCE(r.status IN ("
                 + ", ".join(f"'{st}'" for st in IGNORED_STATUSES)
@@ -211,11 +211,11 @@ def _like_prefix(text: str) -> str:
 
 def _rfi(row) -> StoredRfi:
     (data, first_seen, became, updated, has_detail, deleted, group, nya_first, nya_src,
-     hidden_at) = row
+     hidden_at, observed_at) = row
     return StoredRfi(data=data, first_seen_at=first_seen, became_candidate_at=became,
                      acc_updated_at=updated, has_detail=has_detail, deleted_at=deleted,
                      view_group=group, nya_first_seen_at=nya_first, nya_seen_source=nya_src,
-                     history_inaccessible_at=hidden_at)
+                     history_inaccessible_at=hidden_at, nya_observed_at=observed_at)
 
 
 def _creds(row, box: SecretBox) -> Credentials | None:
@@ -1877,16 +1877,18 @@ class PostgresStore:
     _DERIVED_UPSERT = """
         INSERT INTO rfi_derived AS d (project_id, rfi_id, row_updated_at, view_group,
                                       nya_first_seen_at, nya_last_seen_at, nya_seen_source,
-                                      nya_seen_account, detail_stale)
+                                      nya_seen_account, detail_stale, nya_observed_at)
         SELECT %(pid)s, x.id, %(now)s, x.g,
                CASE WHEN x.inv THEN %(now)s::timestamptz END,
                CASE WHEN x.inv THEN %(now)s::timestamptz END,
                CASE WHEN x.inv THEN 'current' END,
-               CASE WHEN x.inv THEN %(user)s::text END, x.ds
+               CASE WHEN x.inv THEN %(user)s::text END, x.ds,
+               CASE WHEN x.inv AND %(observed)s THEN %(now)s::timestamptz END
         FROM unnest(%(ids)s::text[], %(g)s::smallint[], %(inv)s::boolean[], %(ds)s::boolean[])
              AS x(id, g, inv, ds)
         ON CONFLICT (project_id, rfi_id) DO UPDATE SET
             view_group = excluded.view_group,
+            nya_observed_at = COALESCE(d.nya_observed_at, excluded.nya_observed_at),
             nya_first_seen_at = COALESCE(d.nya_first_seen_at, excluded.nya_first_seen_at),
             nya_last_seen_at = COALESCE(excluded.nya_last_seen_at, d.nya_last_seen_at),
             nya_seen_source = COALESCE(d.nya_seen_source, excluded.nya_seen_source),
@@ -2004,7 +2006,7 @@ class PostgresStore:
                 at = [k for k, rid in enumerate(batch) if rid in done]
                 if at:
                     conn.execute(self._DERIVED_UPSERT, {
-                        "pid": project_id, "now": now, "user": user_id,
+                        "pid": project_id, "now": now, "user": user_id, "observed": True,
                         "ids": [batch[k] for k in at], "g": [grp[k] for k in at],
                         "inv": [inv[k] for k in at], "ds": [ds[k] for k in at]})
                 if detail:  # a detail read clears the flag, identical payloads included
@@ -2074,15 +2076,32 @@ class PostgresStore:
                 "ungrouped": int(row[3])}
 
     def history_unread_ids(self, project_id, inaccessible=False) -> list[str]:
+        if inaccessible is None:
+            selected = "(COALESCE(d.history_unread, true) OR d.history_inaccessible_at IS NOT NULL)"
+        elif inaccessible:
+            selected = "d.history_inaccessible_at IS NOT NULL"
+        else:
+            selected = "COALESCE(d.history_unread, true) AND d.history_inaccessible_at IS NULL"
         with self._tx() as conn:
             rows = conn.execute(
                 f"SELECT r.id FROM {_RFI_FROM} WHERE r.project_id = %s AND r.deleted_at IS NULL"
-                "  AND COALESCE(d.history_unread, true)"
-                "  AND (d.history_inaccessible_at IS NOT NULL) = %s"
-                "  AND NOT COALESCE(r.status = ANY(%s), false)"
-                " ORDER BY r.id COLLATE \"C\"",
-                (project_id, bool(inaccessible), list(IGNORED_STATUSES))).fetchall()
+                f" AND {selected} AND NOT COALESCE(r.status = ANY(%s), false)"
+                ' ORDER BY d.history_attempted_at NULLS FIRST, r.id COLLATE "C"',
+                (project_id, list(IGNORED_STATUSES))).fetchall()
         return [r[0] for r in rows]
+
+    def set_history_attempted(self, project_id, ids) -> None:
+        ids = sorted({str(i) for i in ids})
+        now = self.now()
+        with self._tx() as conn:
+            for i in range(0, len(ids), BATCH_SIZE):
+                conn.execute(
+                    "INSERT INTO rfi_derived (project_id, rfi_id, history_attempted_at, row_updated_at)"
+                    " SELECT %s, r, %s, %s FROM unnest(%s::text[]) AS x(r)"
+                    " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
+                    " history_attempted_at = excluded.history_attempted_at,"
+                    " row_updated_at = excluded.row_updated_at",
+                    (project_id, now, now, ids[i:i + BATCH_SIZE]))
 
     def set_history_inaccessible(self, project_id, ids) -> None:
         ids = sorted({str(i) for i in ids})
@@ -2185,7 +2204,7 @@ class PostgresStore:
             for i in range(0, len(todo), BATCH_SIZE):
                 batch = todo[i:i + BATCH_SIZE]
                 conn.execute(self._DERIVED_UPSERT, {  # detail_stale written back unchanged
-                    "pid": project_id, "now": now, "user": user_id,
+                    "pid": project_id, "now": now, "user": user_id, "observed": False,
                     "ids": [b[0] for b in batch], "g": [b[1] for b in batch],
                     "inv": [b[2] for b in batch], "ds": [b[3] for b in batch]})
             conn.execute("UPDATE projects SET involvement_hash = %s WHERE id = %s",

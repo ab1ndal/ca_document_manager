@@ -148,6 +148,7 @@ class _Row:
             nya_first_seen_at=derived.get("nya_first_seen_at"),
             nya_seen_source=derived.get("nya_seen_source"),
             history_inaccessible_at=derived.get("inaccessible_at"),
+            nya_observed_at=derived.get("nya_observed_at"),
         )
 
 
@@ -999,11 +1000,14 @@ class InMemoryStore:
             written += 1
         return written
 
-    def _write_involvement(self, derived, rid, inv, grp, user, now, *, stale) -> None:
+    def _write_involvement(self, derived, rid, inv, grp, user, now, *, stale,
+                           observed=True) -> None:
         """The current-data half of a written row (sticky mark, group, detail_stale;
         `stale` None = unchanged)."""
         e = self._derived_row(derived, rid)
         if inv:
+            if observed:
+                e["nya_observed_at"] = e.get("nya_observed_at") or now
             e["nya_first_seen_at"] = e.get("nya_first_seen_at") or now
             e["nya_seen_source"] = e.get("nya_seen_source") or "current"
             e["nya_seen_account"] = e.get("nya_seen_account") or user
@@ -1057,7 +1061,7 @@ class InMemoryStore:
                 inv = legacy_involved(r.data, user)
                 self._write_involvement(self._derived[pid], rid, inv,
                                         view_group(r.columns["status"], inv), user, now,
-                                        stale=None)
+                                        stale=None, observed=False)
                 if e.get("nya_first_seen_at") is not None and e.get("nya_seen_account") is None:
                     e["nya_seen_account"] = user
 
@@ -1143,10 +1147,21 @@ class InMemoryStore:
                         or r.columns.get("status") in IGNORED_STATUSES):
                     continue
                 e = d.get(rid, {})
-                if (not e.get("log_current", False)
-                        and (e.get("inaccessible_at") is not None) == bool(inaccessible)):
+                hidden = e.get("inaccessible_at") is not None
+                unread = not e.get("log_current", False)
+                if ((inaccessible is None and (hidden or unread))
+                        or (inaccessible is True and hidden)
+                        or (inaccessible is False and unread and not hidden)):
                     out.append(rid)
-            return sorted(out, key=lambda i: i.encode())
+            return sorted(out, key=lambda i: (
+                d.get(i, {}).get("history_attempted_at") is not None,
+                d.get(i, {}).get("history_attempted_at"), i.encode()))
+
+    def set_history_attempted(self, project_id, ids) -> None:
+        with self._lock:
+            d = self._derived.setdefault(project_id, {})
+            for rid in set(ids):
+                self._derived_row(d, rid)["history_attempted_at"] = self.now()
 
     def set_history_inaccessible(self, project_id, ids) -> None:
         with self._lock:
@@ -1225,7 +1240,8 @@ class InMemoryStore:
                     marked += 1
                 if e.get("view_group") != grp:
                     regrouped += 1
-                self._write_involvement(derived, rid, inv, grp, user, now, stale=None)
+                self._write_involvement(derived, rid, inv, grp, user, now, stale=None,
+                                        observed=False)
             self._projects[project_id]["involvement_hash"] = involvement_hash
             return {"marked": marked, "regrouped": regrouped}
 

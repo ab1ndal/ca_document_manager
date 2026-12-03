@@ -1115,13 +1115,15 @@ def test_gate_addition_that_arrived_after_the_before_snapshot_is_a_note():
     before["takenAt"] = BEFORE_AT
     after = gsnap({"INC 1": gv(["a"], review=["b"], expected=[])})
     after["firstSeen"] = {"a": "2026-01-01T00:00:00+00:00", "b": "2026-12-02T16:59:00+00:00"}
+    after["arrivalEvidence"] = {"b": {"historyAt": "2026-12-02T16:59:00+00:00"}}
     failures, notes = snapshot_cli.gate(before, after)
     assert failures == []
     assert notes == ["note: INC 1: + RFI B (arrived after the before-snapshot)"]
-    # no first sighting stored: the received date decides
+    # Older snapshots expose a displayed received date, which can be a fallback: no proof.
     after["firstSeen"] = {}
+    after.pop("arrivalEvidence")
     after["received"] = {"b": "2026-12-02T16:59:00+00:00"}
-    assert snapshot_cli.gate(before, after) == (failures, notes)
+    assert snapshot_cli.gate(before, after) == (["INC 1: + RFI B (not expected)"], [])
 
 
 def test_gate_old_unexpected_addition_still_fails():
@@ -1152,16 +1154,17 @@ def test_gate_removed_void_or_private_rfi_is_a_note():
     after["ignored"] = ["b"]
     failures, notes = snapshot_cli.gate(before, after)
     assert failures == ["INC 1: - RFI C (removed)"]
-    assert notes == ["note: INC 1: - RFI B (void or private: ignored)"]
+    assert notes == ["note: INC 1: - RFI B (draft, void or private: ignored)"]
 
 
-def test_gate_passes_when_rfis_turn_private_or_void(memory_store):
+@pytest.mark.parametrize("status", ["void", "draft"])
+def test_gate_passes_when_rfis_turn_private_or_void(memory_store, status):
     """Revision 2: an RFI ACC refuses as not visible, or one voided, never blocks the gate."""
     store, co_open, _ = group_store(memory_store)
     before = cond_snap(store)
     private, voided = sorted(listed(before["views"]["INC 3"]))[:2]
     store.set_history_inaccessible(P, {private, co_open})
-    store.upsert_detail_rows(P, [{**store.get_rfi(P, voided).data, "status": "void"}])
+    store.upsert_detail_rows(P, [{**store.get_rfi(P, voided).data, "status": status}])
     after = cond_snap(switch(store))
     assert set(after["ignored"]) >= {private, voided, co_open}
     assert co_open not in after["views"]["INC 3"]["expectedCoreviewer"]
@@ -1170,7 +1173,7 @@ def test_gate_passes_when_rfis_turn_private_or_void(memory_store):
     assert failures == []
     for rid in (private, voided):
         number = store.get_rfi(P, rid).data["customIdentifier"]
-        assert f"note: INC 3: - RFI {number} (void or private: ignored)" in notes
+        assert f"note: INC 3: - RFI {number} (draft, void or private: ignored)" in notes
 
 
 def test_snapshot_records_time_and_first_sightings(memory_store):
@@ -1258,3 +1261,61 @@ def test_compare_one_sided_keys_are_notes(memory_store, tmp_path, capsys):
     other = json.loads(json.dumps(cond))
     other["views"]["INC 3"]["groupIds"]["closed"] = ["zzz"]
     assert "INC 3" in snapshot_cli.diff(cond, other)
+
+
+def test_rule_refresh_stamp_does_not_excuse_old_unexpected_addition(memory_store, clock):
+    store, _, _ = group_store(memory_store)
+    switch(store)
+    r = fx.make_rfi(title="INC 3 - Old RFI", status="open", assignedTo=OTHER_P, coReviewers=[])
+    store.upsert_detail_rows(P, [r], scope=lambda _: True, involved=lambda _: False)
+    read_all_logs(store)
+    before = cond_snap(store)
+    clock.advance(hours=1)
+    store.refresh_involvement(P, lambda _: True, "broadened")
+    after = cond_snap(store)
+    assert r["id"] in listed(after["views"]["INC 3"])
+    assert after["firstSeen"][r["id"]] == clock().isoformat()
+    failures, _ = snapshot_cli.gate(before, after)
+    assert f"INC 3: + RFI {r['customIdentifier']} (not expected)" in failures
+
+
+def test_unproven_first_seen_stamp_does_not_excuse_addition():
+    before = gsnap({"INC 1": gv(["a"])})
+    before["takenAt"] = BEFORE_AT
+    after = gsnap({"INC 1": gv(["a", "b"], expected=[])})
+    after["firstSeen"] = {"b": "2026-12-02T16:59:00+00:00"}
+    assert snapshot_cli.gate(before, after)[0] == ["INC 1: + RFI B (not expected)"]
+
+
+def test_displayed_received_fallback_is_not_arrival_evidence():
+    before = gsnap({"INC 1": gv(["a"])})
+    before["takenAt"] = BEFORE_AT
+    after = gsnap({"INC 1": gv(["a", "b"], expected=[])},
+                  received={"b": "2026-12-02T16:59:00+00:00"})
+    assert snapshot_cli.gate(before, after)[0] == ["INC 1: + RFI B (not expected)"]
+
+
+@pytest.mark.parametrize("source,expected", [("new_sync", True), ("old_sync", False),
+                                             ("history", True), ("new_refresh", False)])
+def test_snapshot_gate_uses_proven_arrival_times(memory_store, clock, source, expected):
+    store, _, _ = group_store(memory_store)
+    switch(store)
+    r = fx.make_rfi(title="INC 3 - Arrival", status="open", coReviewers=[])
+    if source in ("old_sync", "history"):
+        store.upsert_detail_rows(P, [r], scope=lambda _: True, involved=lambda _: False)
+        read_all_logs(store)
+    before = cond_snap(store)
+    clock.advance(hours=1)
+    store.upsert_detail_rows(P, [{**r, "title": "INC 3 - Arrived"}], scope=lambda _: True,
+                             involved=lambda _: source != "new_refresh")
+    read_all_logs(store)
+    if source == "history":
+        store.set_received_v2(P, {r["id"]: (clock(), "history-definition")})
+    if source == "new_refresh":
+        store.refresh_involvement(P, lambda _: True, "broadened")
+    after = cond_snap(store)
+    failures, notes = snapshot_cli.gate(before, after)
+    failure = f"INC 3: + RFI {r['customIdentifier']} (not expected)"
+    note = f"note: INC 3: + RFI {r['customIdentifier']} (arrived after the before-snapshot)"
+    assert (failure not in failures) is expected
+    assert (note in notes) is expected

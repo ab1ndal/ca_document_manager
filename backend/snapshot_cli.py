@@ -73,9 +73,10 @@ level `involvement` (`{id: "assignee" | "coreviewer" | "both" | "neither"}` on c
 every RFI in any view's default group), `coverage` (`store.view_health`) and `numbers` (`{id:
 RFI number}` of every RFI a view names, so `gate` prints numbers) and `firstSeen` (`{id: when
 NYA first had it | None}` for the default-group RFIs; never compared) and `ignored` (sorted ids
-of the live void / private RFIs, in no group; never compared). Every snapshot records
-`takenAt` (UTC; never compared): `gate` excuses an unexpected default-group addition NYA first
-had after the before snapshot's time (a note). A key on one side only (an
+of the live draft / void / private RFIs, in no group; never compared). Every snapshot records
+`takenAt` (UTC; never compared). `arrivalEvidence` records history-derived arrival, first
+sync observation and first storage times; `gate` uses only these proven times to excuse an
+unexpected default-group addition after the before snapshot (a note). A key on one side only (an
 older snapshot, or the legacy side) is a `note:` (`one_sided_notes`), never a difference;
 `groupIds`, `involvement` and `coverage` are compared when both sides have them;
 `expectedCoreviewer`, `readsReceived` and `numbers` never (expectations, not results).
@@ -377,7 +378,7 @@ def snapshot(views_service, user, project_id: str | None = None) -> dict:
                 named |= set(ids)
         out["involvement"] = {rid: groups.involvement(rid) for rid in sorted(default)}
         out["coverage"] = dict(store.view_health(project_id))
-        # live RFIs in no group because void or private (Revision 2): `gate` notes removals
+        # live RFIs in no group because draft, void or private (Revision 2): `gate` notes removals
         out["ignored"] = sorted(m["id"] for m in store.rfi_marks(project_id)
                                 if m.get("ignored") and not m["deleted"])
         out["numbers"] = {rid: groups.number(rid) for rid in sorted(named)}
@@ -388,6 +389,20 @@ def snapshot(views_service, user, project_id: str | None = None) -> dict:
             rid: (at.isoformat() if (at := (derived.get(rid) or {}).get("nyaFirstSeenAt"))
                   else None)
             for rid in sorted(default)}
+        stored = store.get_rfis(project_id, sorted(default)) if default else {}
+        # Raw firstSeen stamps may come from a rule refresh. Only history or an actual
+        # sync observation on a newly stored row proves an arrival inside the window.
+        out["arrivalEvidence"] = {}
+        for rid in sorted(default):
+            d = derived.get(rid) or {}
+            r = stored.get(rid)
+            history_at = (d.get("nyaFirstSeenAt") if d.get("nyaSeenSource") == "history"
+                          else d.get("receivedAtV2"))
+            evidence = {"historyAt": history_at,
+                        "observedAt": r.nya_observed_at if r else None,
+                        "firstStoredAt": r.first_seen_at if r else None}
+            out["arrivalEvidence"][rid] = {
+                key: at.isoformat() if at else None for key, at in evidence.items()}
     return out
 
 
@@ -1095,14 +1110,21 @@ def _when(value) -> datetime | None:
 
 
 def _arrived_after(rid: str, before: dict, after: dict) -> bool:
-    """NYA first had `rid` (the after snapshot's `firstSeen`, else its received date) after
-    the before snapshot was taken (`takenAt`). False when either time is unknown."""
+    """Proven history arrival, or sync observation on a row first stored in the window.
+    A rule-refresh stamp alone (including in older snapshots) proves nothing."""
     taken = _when(before.get("takenAt"))
     if taken is None:
         return False
-    arrived = (_when((after.get("firstSeen") or {}).get(rid))
-               or _when((after.get("received") or {}).get(rid)))
-    return arrived is not None and arrived > taken
+    first = _when((after.get("firstSeen") or {}).get(rid))
+    if first is not None and first <= taken:
+        return False
+    evidence = (after.get("arrivalEvidence") or {}).get(rid) or {}
+    history_at = _when(evidence.get("historyAt"))
+    if history_at is not None:
+        return history_at > taken
+    observed = _when(evidence.get("observedAt"))
+    stored = _when(evidence.get("firstStoredAt"))
+    return observed is not None and stored is not None and observed > taken and stored > taken
 
 
 def gate(before: dict, after: dict, labels: Labels | None = None
@@ -1112,9 +1134,9 @@ def gate(before: dict, after: dict, labels: Labels | None = None
     before list plus the after `expectedCoreviewer` -- an extra id, an expected co-reviewer not
     listed, or a before id removed fails (a removal is a note when the view's filter reads
     "Received by NYA" and the RFI's received date moved); co-reviewer additions are notes, and
-    so is an unexpected addition NYA first had (after `firstSeen`, else its received date)
-    after the before snapshot's `takenAt` (a genuine arrival in the window). A before id the
-    after snapshot lists as `ignored` (void or private, Revision 2) is a removal note. The
+    so is an unexpected addition with proven arrival evidence after the before snapshot's
+    `takenAt` (history, or sync observing a newly stored row). A before id the
+    after snapshot lists as `ignored` (draft, void or private, Revision 2) is a removal note. The
     after coverage must show no unread history and no ungrouped RFI (both leave ignored RFIs
     out; RFIs NYA's ACC account can't see are a note); a view in one snapshot only fails."""
     before, after = normalize(before), normalize(after)
@@ -1163,7 +1185,7 @@ def gate(before: dict, after: dict, labels: Labels | None = None
                   for r in sorted((now & expected) - was, key=order)]
         for r in sorted(was - now, key=order):
             if r in ignored:
-                notes.append(f"note: {view}: - {labels.rfi(r)} (void or private: ignored)")
+                notes.append(f"note: {view}: - {labels.rfi(r)} (draft, void or private: ignored)")
             elif a.get("readsReceived") and r in rb and r in ra and rb[r] != ra[r]:
                 notes.append(f"note: {view}: - {labels.rfi(r)} (received date moved: "
                              f"{rb[r]} -> {ra[r]})")

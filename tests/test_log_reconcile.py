@@ -103,15 +103,17 @@ def store(request):
     return request.getfixturevalue(request.param)
 
 
-def test_reconcile_classes(store, rfi_factory):
-    reconcile_fixture(store, rfi_factory)
+@pytest.mark.parametrize("status", ["void", "draft"])
+def test_reconcile_classes(store, rfi_factory, status):
+    rows = reconcile_fixture(store, rfi_factory)
+    store.upsert_search_rows(P, [{**rows["void"], "status": status}], scope=_x_scope)
     got = log_reconcile.reconcile(store, P, ["101", "102", "103", "104", "105", "999",
                                              "106", "107", "108", "109", "110", "111"])
     # 106 log never read, 107 log stale, 108 the received rule holds in the log but the row
     # is unmarked (a broken mark): unproven -> unexplained, never "never with NYA"
     assert got == {"in_all": ["101", "102"], "not_in_acc": ["999"],
                    "never_with_nya": ["103"], "gone_from_acc": ["104"],
-                   "void_or_private": ["109", "110", "111"],
+                   "draft_void_or_private": ["109", "110", "111"],
                    "unexplained": ["105", "106", "107", "108"]}
 
 
@@ -122,7 +124,7 @@ def test_reconcile_cli_exit_codes(memory_store, rfi_factory, tmp_path, monkeypat
     ok = write_log(tmp_path / "ok.xlsx", [["RFI #"], [101], [103], [104], [999], [109]])
     assert snapshot_cli.main(["reconcile-log", "--project", P, "--xlsx", str(ok)]) == 0
     out = capsys.readouterr().out
-    assert "void or private: 1" in out
+    assert "draft, void or private: 1" in out
     assert "in All: 1" in out and "not in ACC: 1" in out and "999" in out
     assert "unexplained: 0" in out
     assert not any(r["id"] in out for r in rows.values())  # numbers only, never ids

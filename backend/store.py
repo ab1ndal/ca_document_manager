@@ -25,10 +25,11 @@ OPEN_STATUSES = ("open", "openRev1", "openRev2")
 TERMINAL_STATUSES = ("closed", "void", "rejected")
 NON_TERMINAL_STATUSES = ("draft", "submitted", "open", "openRev1", "openRev2", "answered",
                          "answeredManager", "answeredRev1", "answeredRev2")
-# Ignored RFIs (closed-RFIs spec, Revision 2): void ones and those ACC refuses as not visible
+# Ignored RFIs (closed-RFIs spec, Revision 2): draft/void ones and those ACC refuses as not visible
 # to NYA's account (`history_inaccessible_at`, private). Kept stored (void stays terminal for
-# the detail queue / sync), but listed, counted and read by id nowhere (`StoredRfi.ignored`).
-IGNORED_STATUSES = ("void",)
+# the detail queue / sync), but excluded from views and coverage (`StoredRfi.ignored`).
+# Private rows are still retried by id.
+IGNORED_STATUSES = ("void", "draft")
 # Stored `rfi_derived.view_group` per group key; "all" = groups 1 + 2 + 3.
 GROUP_WITH_NYA, GROUP_OPEN_OTHER, GROUP_CLOSED = 1, 2, 3
 VIEW_GROUPS = {"with_nya": GROUP_WITH_NYA, "open_other": GROUP_OPEN_OTHER,
@@ -230,7 +231,7 @@ def is_terminal(status) -> bool:
 
 
 def is_ignored(status, history_inaccessible_at=None) -> bool:
-    """Void (IGNORED_STATUSES) or refused by ACC as not visible (marked inaccessible)."""
+    """Void/draft (IGNORED_STATUSES) or refused by ACC as not visible (marked inaccessible)."""
     return status in IGNORED_STATUSES or history_inaccessible_at is not None
 
 
@@ -383,10 +384,12 @@ class StoredRfi:
     nya_seen_source: str | None = None
     # when ACC refused the RFI as not visible (`set_history_inaccessible`); None = not marked
     history_inaccessible_at: datetime | None = None
+    # First current involvement actually observed on an upsert, never a rule refresh.
+    nya_observed_at: datetime | None = None
 
     @property
     def ignored(self) -> bool:
-        """Void or not visible to NYA's account: in no view group (`is_ignored`)."""
+        """Void/draft or not visible to NYA's account: in no view group (`is_ignored`)."""
         return is_ignored((self.data or {}).get("status"), self.history_inaccessible_at)
 
 
@@ -1437,6 +1440,8 @@ class Store(Protocol):
     #    sticky mark: nya_first_seen_at / nya_seen_source ('current') / nya_seen_account
     #    (identity user) kept when set, else now; nya_last_seen_at = now. Not inv -> mark
     #    columns unchanged (nothing ever clears a mark).
+    #  - involved upserts set `nya_observed_at` once, to now (sync evidence); rule refresh
+    #    never sets it. Existing pre-migration marks are not observation evidence.
     #  - `view_group = view_group(status, inv)`.
     #  - `detail_stale` -> true when the stored and the new status differ in TERMINAL_STATUSES
     #    membership (search rows; else unchanged). `upsert_detail_rows` clears it for every
@@ -1467,7 +1472,7 @@ class Store(Protocol):
     # view groups (conditions mode): the list = live AND in_scope AND marked
     def view_rows(self, project_id: str, group: int | None) -> list[StoredRfi]:
         """Live, in-scope, NYA-marked (`nya_first_seen_at` set), not ignored (`is_ignored`:
-        void or history-inaccessible) rows with `view_group = group` (None = all three
+        draft/void or history-inaccessible) rows with `view_group = group` (None = all three
         groups), ordered by id (byte order)."""
         ...
 
@@ -1476,7 +1481,7 @@ class Store(Protocol):
         ...
 
     def view_health(self, project_id: str) -> dict:
-        """Coverage counters; ignored rows (`is_ignored`: void or history-inaccessible) count
+        """Coverage counters; ignored rows (`is_ignored`: draft/void or history-inaccessible) count
         in none but `history_inaccessible`. `history_unread` = live rows with no stored
         activity log or one failing `history.log_is_current` (comments ignored; a STALE
         signature over stored entries does not count); `history_inaccessible` = live rows
@@ -1488,11 +1493,16 @@ class Store(Protocol):
         unchanged)."""
         ...
 
-    def history_unread_ids(self, project_id: str, inaccessible: bool = False) -> list[str]:
-        """Ids of the live rows `view_health` counts as `history_unread` (inaccessible=False),
-        or of the live unread rows marked history-inaccessible (True), id order (byte order);
-        void rows never (they are never read by id). The crawls read them by id when ACC's
-        search does not return them."""
+    def history_unread_ids(self, project_id: str, inaccessible: bool | None = False) -> list[str]:
+        """Live non-void/non-draft history retry ids, oldest attempt first (never attempted
+        first), then id byte order. False selects unread accessible logs; True selects all
+        inaccessible rows, even with a readable stored log; None combines both queues.
+        The crawls read these by id when ACC's search omits them."""
+        ...
+
+    def set_history_attempted(self, project_id: str, ids: Iterable[str]) -> None:
+        """Record the start of an activity attempt, including attempts that fail. Used to
+        rotate capped by-id retries; does not change history signatures or visibility."""
         ...
 
     def set_history_inaccessible(self, project_id: str, ids: Iterable[str]) -> None:

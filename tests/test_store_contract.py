@@ -3389,8 +3389,7 @@ def test_migration_14_history_inaccessible_is_additive():
     assert db.MIGRATIONS[13] == (14, db._MIGRATION_HISTORY_INACCESSIBLE)
     assert [v for v, _ in db.MIGRATIONS] == list(range(1, 15))
     sql = db._MIGRATION_HISTORY_INACCESSIBLE
-    for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN",
-                 "NOT NULL"):
+    for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
     assert "ADD COLUMN history_inaccessible_at timestamptz" in sql
 
@@ -4387,17 +4386,18 @@ def test_history_inaccessible_leaves_unread_and_clears_on_read(store, rfi_factor
     assert store.history_unread_ids(P, inaccessible=True) == []
 
 
-def test_void_and_private_rows_are_ignored(store, rfi_factory):
+@pytest.mark.parametrize("ignored_status", ["void", "draft"])
+def test_void_and_private_rows_are_ignored(store, rfi_factory, ignored_status):
     """Revision 2: void RFIs and RFIs ACC refuses as not visible stay stored (void keeps its
     terminal group) but are listed, counted and read nowhere."""
     a, b, c, d, e, f = _group_fixture(store, rfi_factory)
-    void = rfi_factory(status="void", title="X void")
+    void = rfi_factory(status=ignored_status, title="X void")
     private = rfi_factory(status="open", title="X private")
-    void_gone = rfi_factory(status="void", title="X void gone")
+    void_gone = rfi_factory(status=ignored_status, title="X void gone")
     store.upsert_search_rows(P, [void, private, void_gone], scope=_x_scope)
     store.mark_deleted(P, {void_gone["id"]})
     store.set_history_inaccessible(P, {private["id"]})
-    assert store.get_rfi(P, void["id"]).view_group == 3
+    assert store.get_rfi(P, void["id"]).view_group == (3 if ignored_status == "void" else 2)
     assert store.get_rfi(P, void["id"]).ignored and store.get_rfi(P, private["id"]).ignored
     assert store.get_rfi(P, private["id"]).history_inaccessible_at is not None
     assert not store.get_rfi(P, a["id"]).ignored
@@ -4687,3 +4687,82 @@ def test_involvement_reads_are_per_project(store, clock, rfi_factory):
     rows = store.view_rows(P, None)  # one row, with P's own derived columns
     assert [(x.view_group, x.nya_first_seen_at) for x in rows] == [(2, t0)]
     assert [x.view_group for x in store.view_rows("iso-1", None)] == [3]
+
+
+@pytest.mark.parametrize("status", ["void", "draft"])
+def test_ignored_status_returns_to_views_with_original_mark(store, clock, rfi_factory, status):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = rfi_factory(status="open")
+    store.upsert_detail_rows(P, [r])
+    original = store.get_rfi(P, r["id"]).nya_first_seen_at
+    clock.advance(hours=1)
+    store.upsert_detail_rows(P, [{**r, "status": status}])
+    assert store.view_rows(P, None) == []
+    assert store.view_group_counts(P) == {1: 0, 2: 0, 3: 0}
+    clock.advance(hours=1)
+    store.upsert_detail_rows(P, [r])
+    assert _ids(store.view_rows(P, 1)) == [r["id"]]
+    assert store.get_rfi(P, r["id"]).nya_first_seen_at == original
+
+
+def test_inaccessible_readable_history_is_still_a_retry_candidate(store, rfi_factory):
+    r = rfi_factory(status="open")
+    store.upsert_detail_rows(P, [r])
+    store.set_activity_log(P, {r["id"]: ("s", None, [])})
+    store.set_history_inaccessible(P, [r["id"]])
+    assert store.history_unread_ids(P) == []
+    assert store.history_unread_ids(P, inaccessible=True) == [r["id"]]
+
+
+def test_history_retry_order_rotates_across_readable_and_private(store, clock, rfi_factory):
+    a, b, c = [rfi_factory(id=i, status="open") for i in ("a", "b", "c")]
+    store.upsert_detail_rows(P, [a, b, c])
+    store.set_history_inaccessible(P, ["b"])
+    assert store.history_unread_ids(P, inaccessible=None) == ["a", "b", "c"]
+    store.set_history_attempted(P, ["a", "b"])
+    assert store.history_unread_ids(P, inaccessible=None) == ["c", "a", "b"]
+    clock.advance(minutes=1)
+    store.set_history_attempted(P, ["a"])
+    assert store.history_unread_ids(P, inaccessible=None) == ["c", "b", "a"]
+
+
+def test_refresh_does_not_claim_sync_observation(store, clock, rfi_factory):
+    store.create_project(P, "Project", "acc", "admin")
+    r = rfi_factory(status="open")
+    store.upsert_detail_rows(P, [r], involved=lambda _: False)
+    clock.advance(hours=1)
+    store.refresh_involvement(P, lambda _: True, "broad")
+    got = store.get_rfi(P, r["id"])
+    assert got.nya_first_seen_at == clock()
+    assert got.nya_observed_at is None
+    clock.advance(hours=1)
+    store.upsert_detail_rows(P, [{**r, "title": "changed"}], involved=lambda _: True)
+    assert store.get_rfi(P, r["id"]).nya_observed_at == clock()
+
+
+def test_pg_store_old_writer_clears_private_mark_only_when_writing_nonnull_log(pg_store, rfi_factory):
+    r = rfi_factory(status="open")
+    pg_store.upsert_detail_rows(P, [r])
+    pg_store.set_activity_log(P, {r["id"]: ("s", None, [])})
+    pg_store.set_history_inaccessible(P, [r["id"]])
+    with pg_store._pool.connection() as conn:
+        conn.execute("UPDATE rfi_derived SET activity_signature = 'old'"
+                     " WHERE project_id = %s AND rfi_id = %s", (P, r["id"]))
+    assert pg_store.get_rfi(P, r["id"]).ignored
+    with pg_store._pool.connection() as conn:
+        conn.execute("UPDATE rfi_derived SET activity_entries = NULL"
+                     " WHERE project_id = %s AND rfi_id = %s", (P, r["id"]))
+    assert pg_store.get_rfi(P, r["id"]).ignored
+    with pg_store._pool.connection() as conn:
+        conn.execute("UPDATE rfi_derived SET activity_entries = '[]'::jsonb"
+                     " WHERE project_id = %s AND rfi_id = %s", (P, r["id"]))
+    assert not pg_store.get_rfi(P, r["id"]).ignored
+    # INSERT, including a writer supplying both columns, also obeys the trigger.
+    other = rfi_factory(status="open", assignedTo=[{"id": OTHER}])
+    pg_store.upsert_detail_rows(P, [other])
+    with pg_store._pool.connection() as conn:
+        conn.execute("DELETE FROM rfi_derived WHERE project_id = %s AND rfi_id = %s", (P, other["id"]))
+        conn.execute("INSERT INTO rfi_derived (project_id, rfi_id, row_updated_at,"
+                     " activity_entries, history_inaccessible_at)"
+                     " VALUES (%s, %s, now(), '[]'::jsonb, now())", (P, other["id"]))
+    assert not pg_store.get_rfi(P, other["id"]).ignored

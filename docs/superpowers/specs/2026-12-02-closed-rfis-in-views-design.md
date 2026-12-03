@@ -303,3 +303,5 @@ detail queue).
   under `ignored` is a removal `note:`; private RFIs are never an expected co-reviewer).
   `reconcile-log`: a log number whose only stored rows are ignored is `void_or_private` ("void or
   private"), an explained class.
+
+drafts ignored (user 2026-12-03).

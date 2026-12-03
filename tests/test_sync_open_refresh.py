@@ -322,7 +322,9 @@ def test_open_refresh_covers_non_terminal_statuses(clock, monkeypatch):
     assert got["nyaFirstSeenAt"] is not None and got["viewGroup"] == 2
     for rid in (answered["id"], draft["id"]):
         assert rid in detail_ids(acc)  # silent change: detail re-read
-        assert ("rfi_activities", rid) in acc.calls  # history marked stale, re-read
+    assert ("rfi_activities", answered["id"]) in acc.calls  # stale history re-read
+    assert ("rfi_activities", draft["id"]) not in acc.calls  # ignored even when stale
+    assert ("rfi_comments", draft["id"]) not in acc.calls
 
 
 def test_unknown_status_silent_reassign_refreshed(clock, monkeypatch):

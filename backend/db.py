@@ -522,9 +522,33 @@ CREATE TRIGGER rfi_derived_history_unread_upd BEFORE UPDATE OF activity_entries 
 # `rfi_derived.history_inaccessible_at`: when ACC last refused the RFI's activity log with "no
 # view permission on rfi" (the connected account can't see the RFI). Such a row is not counted
 # as unread history (`view_health.history_inaccessible` instead); a later successful read
-# (`set_activity_log`) clears it.
+# clears it, including old writers (the activity_entries trigger). Attempt times rotate
+# capped by-id retries; observation times distinguish actual sync arrivals from rule refresh.
 _MIGRATION_HISTORY_INACCESSIBLE = """
 ALTER TABLE rfi_derived ADD COLUMN history_inaccessible_at timestamptz;
+"""
+
+# Migration 15: capped by-id retries rotate by `history_attempted_at`; `nya_observed_at` = when a
+# sync first observed NYA on the RFI (proven arrival, never a rule-refresh stamp); any write of an
+# activity log clears `history_inaccessible_at` (also from older code: trigger).
+_MIGRATION_HISTORY_RETRY = """
+ALTER TABLE rfi_derived ADD COLUMN history_attempted_at timestamptz,
+    ADD COLUMN nya_observed_at timestamptz;
+
+CREATE FUNCTION rfi_derived_history_accessible() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.activity_entries IS NOT NULL THEN
+        NEW.history_inaccessible_at := NULL;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER rfi_derived_history_accessible_ins BEFORE INSERT ON rfi_derived
+    FOR EACH ROW EXECUTE FUNCTION rfi_derived_history_accessible();
+CREATE TRIGGER rfi_derived_history_accessible_upd BEFORE UPDATE OF activity_entries ON rfi_derived
+    FOR EACH ROW EXECUTE FUNCTION rfi_derived_history_accessible();
 """
 
 # (version, sql). Append only; never edit an applied migration.
@@ -543,6 +567,7 @@ MIGRATIONS: list[tuple[int, str]] = [
     (12, _MIGRATION_CLOSED_RFIS),
     (13, _MIGRATION_HISTORY_UNREAD),
     (14, _MIGRATION_HISTORY_INACCESSIBLE),
+    (15, _MIGRATION_HISTORY_RETRY),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",

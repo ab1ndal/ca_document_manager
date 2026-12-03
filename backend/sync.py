@@ -69,7 +69,7 @@ from backend.attachments import file_entries
 from backend.lookups import (crawl_signature, item_names,
                              location_paths, people_from_items)
 from backend.rfi_columns import extract_columns, parse_ts
-from backend.store import (NON_TERMINAL_STATUSES, OPEN_STATUSES, STALE_SIGNATURE, SYNC_KINDS,
+from backend.store import (IGNORED_STATUSES, NON_TERMINAL_STATUSES, OPEN_STATUSES, STALE_SIGNATURE, SYNC_KINDS,
                            AccLike, Store, SyncLock, is_candidate, is_syncable, is_terminal,
                            normalize_platform_project_id)
 
@@ -122,7 +122,7 @@ FULL_ACTIVITY_MAX_RFIS = 600
 FULL_ACTIVITY_BUDGET_SECONDS = 300.0
 INCREMENTAL_ACTIVITY_MAX_RFIS = 24
 INCREMENTAL_ACTIVITY_BUDGET_SECONDS = 4.0
-# Unread stored RFIs ACC's search did not return (never void ones: ignored), read by id per
+# Unread stored RFIs ACC's search did not return (never draft/void ones: ignored), read by id per
 # full sync / history backfill: at most this many (readable first, then those ACC refused
 # as not visible).
 HISTORY_BY_ID_MAX = 100
@@ -1024,19 +1024,16 @@ class _Run:
     # ------------------------------------------------------------ activity log
 
     def unread_rows_by_id(self, seen: set[str]) -> list[dict]:
-        """Stored live rows whose history is unread (`Store.history_unread_ids`; void rows
-        never: they are ignored, Revision 2) that the search pass (`seen`) did not return,
-        e.g. RFIs ACC's search omits: readable first,
-        then those ACC refused as not visible (a retry), at most HISTORY_BY_ID_MAX. Counts
-        `history_by_id` and `history_by_id_left` (readable ones over the cap: the next run)."""
-        readable = [i for i in self.store.history_unread_ids(self.pid) if i not in seen]
-        hidden = [i for i in self.store.history_unread_ids(self.pid, inaccessible=True)
-                  if i not in seen]
-        pick = (readable + hidden)[:HISTORY_BY_ID_MAX]
+        """Stored live non-void/non-draft rows missing from search, with unread or
+        inaccessible history. Oldest attempts lead the combined queue, capped per run."""
+        candidates = [i for i in self.store.history_unread_ids(self.pid, inaccessible=None)
+                      if i not in seen]
+        pick = candidates[:HISTORY_BY_ID_MAX]
+        readable = set(self.store.history_unread_ids(self.pid))
         rows = [s.data for s in self.store.get_rfis(self.pid, pick).values()
                 if s.deleted_at is None and isinstance(s.data, dict) and s.data.get("id")]
         self.counts["history_by_id"] = len(rows)
-        self.counts["history_by_id_left"] = max(0, len(readable) - HISTORY_BY_ID_MAX)
+        self.counts["history_by_id_left"] = len((set(candidates) - set(pick)) & readable)
         return rows
 
     def _fetch(self, call, rid: str):
@@ -1174,6 +1171,7 @@ class _Run:
             comments: dict[str, tuple[str, list[dict]]] = {}
             received_v2: dict[str, tuple[datetime | None, str]] = {}
             hidden: set[str] = set()
+            self.store.set_history_attempted(self.pid, [r["id"] for r, _, _ in chunk])
             for rid, act_sig, act, com_sig, com in self.executor.map(self._history, chunk):
                 tried.append(rid)
                 if act is not None:
@@ -1268,18 +1266,23 @@ def history_due(store: Store, project_id: str, rows: list[dict]
                 ) -> list[tuple[dict, str | None, str | None]]:
     """(row, activity signature or None, comments signature or None) of the `rows` whose
     activity log and/or comments are due: never stored in full, or stored under another
-    signature (incl. STALE_SIGNATURE). None = that part is current (or has no signature)."""
+    signature (incl. STALE_SIGNATURE). Inaccessible history is always retried; draft/void
+    rows are excluded. None = that part is current (or has no signature)."""
     wanted: dict[str, tuple[dict, str | None, str | None]] = {}
     for r in rows:
-        if r.get("id"):
+        if r.get("id") and r.get("status") not in IGNORED_STATUSES:
             wanted[r["id"]] = (r, activity_signature(r), comments_signature(r))
     if not wanted:
         return []
     stored = store.get_history_signatures(project_id, list(wanted))
+    hidden = set(store.history_unread_ids(project_id, inaccessible=True))
     due = []
     for rid, (r, act_sig, com_sig) in wanted.items():
         have_act, have_com = stored.get(rid, (None, None))
-        job = (r, act_sig if act_sig and act_sig != have_act else None,
+        # Even a stored row without updatedAt must retry an explicit permission refusal.
+        activity = (act_sig or STALE_SIGNATURE) if rid in hidden else (
+            act_sig if act_sig and act_sig != have_act else None)
+        job = (r, activity,
                com_sig if com_sig and com_sig != have_com else None)
         if job[1] or job[2]:
             due.append(job)
@@ -1569,7 +1572,7 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
 
     Signatures come from ACC search rows (one read-only paging pass, as a full sync hashes
     them), so the next syncs find nothing due; stored unread live RFIs the search omits
-    (never void ones: ignored) are added by id (`_Run.unread_rows_by_id`, at most
+    (never draft/void ones: ignored) are added by id (`_Run.unread_rows_by_id`, at most
     HISTORY_BY_ID_MAX per call; the rest count as pending). An RFI ACC refuses with "no view
     permission on rfi" is marked
     history-inaccessible (`history_inaccessible`), never pending nor failed. Each batch takes
@@ -1640,7 +1643,7 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
                 if rows is None:
                     seen, verified = run.page_verified({}, "createdAt", "backfill",
                                                           upsert=False)
-                    # stored unread RFIs the search omits (never void): read by id, capped
+                    # stored unread RFIs the search omits (never draft/void): read by id, capped
                     rows = list(seen.values()) + run.unread_rows_by_id(set(seen))
                     counts["history_by_id"] = run.counts["history_by_id"]
                     left = run.counts["history_by_id_left"]
