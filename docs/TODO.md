@@ -5,15 +5,42 @@ Detail and history: `docs/superpowers/plans/remaining-tasks.md`. Branch: `v2` (v
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
-## Current status (2026-12-02, session 4) — start here
-- **In flight (2026-12-02 evening):** attachment real names + every folder read + open-RFI refresh
-  every 10 min + history names without ids — deployed `+b8010e5e4b84` (migration 11; backup
-  `backups/cadocmgr-pre-attachments-20261202.dump`); attachment backfill running
-  (`python -m backend.sync --project <ucsf id> --backfill-attachments`, ~70 min, read-only ACC).
-  Building: Find RFI by number (`feat/find-rfi`; closed RFIs can't be opened today), history +
-  comments backfill (`feat/backfill-history`). After the history backfill: design for closed RFIs
-  in the views (scope = ever received by NYA). Audits: `../_scratch/audit_rfis.py` (random N or
-  `--open`) — rerun after backfills.
+## RESUME HERE (end of session 4, 2026-12-03 ~00:30 UTC)
+**Live:** `v2.0.0` tag = build `c44692d` on Azure (calog.nyase.com). v1 Render + Vercel suspended by
+the user. Only branches: `v2`, `main`, `wt/task4` (other session). UCSF project id
+`b473ef72-b524-429c-bb7e-a657af7433ea`.
+**Done this session:** Piece 3 + Piece 4 ON for UCSF; field names from ACC history (all named;
+option 22 = "Area 10 (old list)"); attachments: real names, every folder read, response files per
+response, INC 3 SSK# — backfill done (6,521 folders, 0 pending); open RFIs re-read every 10 min
+(silent assignedTo/responses changes); history panel shows names not ids; Find RFI by number
+(`?rfi=02027`); history backfill command; 14 UCSF members added from the INC 3 log initials (26 now).
+**In flight:** history + comments backfill (`python -m backend.sync --project <ucsf id>
+--backfill-history`, log `../_scratch/backfill-hist.log`; batches of 200 every ~4 min, 0 failures;
+expected end ~01:55 UTC). If interrupted or exit 1: just rerun the same command (resumable).
+**Next, in order:**
+1. Backfill result = 0 pending → enable the health alert:
+   `az rest --method patch` (or portal) on metric alert `cadocmgr-health-failing` (RG projectfinder,
+   `properties.enabled=true`); action group `cadocmgr-alerts` → nhph@nyase.com + abindal@nyase.com;
+   web test `cadocmgr-health` (5 min, 4 US locations, 200 + `"stale":false`).
+2. Rerun the audit: `PYTHONPATH=. poetry run python ../_scratch/audit_rfis.py --open` (and `10`);
+   expect attachments/ids/history categories ~0; report the rest.
+3. Design (brainstorm with the user) **closed RFIs in the views**: scope = ever received by NYA
+   (open + closed) + status filter (default open); **co-reviewer counts as received** (user).
+4. Design **internal fields + people** (see "User decisions 2026-12-02" below): Engr assignee
+   (NYA person / outside person / outside company; active/inactive + left-company; inactive
+   assignable by PM/Admin), workflow status (log colours), notes, INFO/NMA/ACD, export in the INC 3
+   log layout (`backups/nya-logs/`), Excel import by RFI number, archive a log (frozen list, notice).
+5. Submittals (Goal 3): same increment views/filters; ACC Submittals API readable (2,968 items).
+**(you):** check export + config updates on calog; answer archive question (freeze ACC data or
+live — proposed live); rotate the shared ACC password that sits in plain text in the log's Read Me
+sheet; ~2026-12-16 delete Render/Vercel/Upstash if no complaints.
+**Gotchas:** worktree poetry envs lack deps → main venv
+`…/virtualenvs/ca-document-manager-UreN34eP-py3.11/Scripts/python -m pytest`; export `PG_TEST_DB=
+cadocmgr_test`; one Postgres suite at a time; a backfill holds the sync lock per batch (use
+`--yield-seconds`); `test_migrate_concurrent_idempotent` fails while the test DB holds a newer
+branch's migration (expected). Scratch scripts in `../_scratch/` (audit, compare_rfi, harvest_names).
+
+## Current status (2026-12-02, session 4)
 - **Piece 3 ON for UCSF** (`conditions_mode = conditions`, 2026-12-02 ~02:40 UTC). Gates: DB backup
   `backups/cadocmgr-pre-conditions-20261202.dump`; full sync (6514 RFIs; 1 private RFI 403 = no view
   permission, logged); `migrate-legacy` (6 views, 3 fresh decisions, 1 visit); incremental sync;
