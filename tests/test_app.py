@@ -1396,7 +1396,9 @@ def test_rfi_attachments_empty_listing_is_not_stored(env):
     env.acc.files = []
     r = env.http.get(f"{BASE}/rfis/{rfi['id']}/attachments", headers=AUTH)
     assert r.status_code == 200 and r.json() == {"files": []}
-    assert env.store.get_rfi_derived(P, [rfi["id"]]) == {}  # still "not synced", not "no files"
+    # still "not synced", not "no files" (the upsert keeps a derived row: involvement)
+    from backend.attachments import display_files
+    assert display_files(env.store.get_rfi_derived(P, [rfi["id"]]).get(rfi["id"])) is None
 
 
 UUID_PDF = "5c84c8fa-0392-4b0b-a175-59178229cd8c.pdf"

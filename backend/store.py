@@ -1390,13 +1390,27 @@ class Store(Protocol):
 
     # rfis
     # Upserts set `in_scope = scope(merged data)` (None: `legacy_in_scope` with the project's
-    # identity user, today's rule). `became_candidate_at`: an insert -> now when in scope; an
-    # update -> now only when newly in scope (the stored row was deleted or out of scope),
-    # else unchanged. Rows whose data did not change are not written.
+    # identity user, today's rule). Rows whose data did not change are not written.
+    # Per written row, same transaction (rfi_derived, closed RFIs in the views):
+    #  - `inv = involved(merged)` (None: `legacy_involved` with the identity user). inv ->
+    #    sticky mark: nya_first_seen_at / nya_seen_source ('current') / nya_seen_account
+    #    (identity user) kept when set, else now; nya_last_seen_at = now. Not inv -> mark
+    #    columns unchanged (nothing ever clears a mark).
+    #  - `view_group = view_group(status, inv)`.
+    #  - `detail_stale` -> true when the stored and the new status differ in TERMINAL_STATUSES
+    #    membership (search rows; else unchanged). `upsert_detail_rows` clears it for every
+    #    id it gets, payload-identical (unwritten) rows included.
+    #  - `became_candidate_at`: scope None (legacy/shadow) -> an insert: now when in scope; an
+    #    update: now only when newly in scope (stored row deleted or out of scope). scope
+    #    given (conditions) -> tracks group 1 entry, not `in_scope`: an insert: now when
+    #    group 1; an update: now when the new group is 1 and the stored group was not 1 or
+    #    the row was deleted. Else unchanged.
     def upsert_search_rows(self, project_id: str, rows: Iterable[dict], *,
-                           scope: ScopeFn | None = None) -> int: ...
+                           scope: ScopeFn | None = None,
+                           involved: ScopeFn | None = None) -> int: ...
     def upsert_detail_rows(self, project_id: str, rows: Iterable[dict], *,
-                           scope: ScopeFn | None = None) -> int: ...
+                           scope: ScopeFn | None = None,
+                           involved: ScopeFn | None = None) -> int: ...
     def scope_ids(self, project_id: str) -> set[str]:
         """Ids of the live in-scope rows."""
         ...

@@ -289,7 +289,7 @@ def test_rederive_received_db_only(memory_store):
     assert got[a["id"]]["receivedDefHash"] == h
     # no history match: stored as None (the fallback applies when read), hash recorded
     assert got[b["id"]]["receivedAtV2"] is None and got[b["id"]]["receivedDefHash"] == h
-    assert c["id"] not in got
+    assert got[c["id"]]["receivedDefHash"] is None  # not re-derived (row: upsert involvement)
     assert got[a["id"]]["receivedAt"] is None  # legacy column never touched
     assert cp.rederive_received(store, P) == 0  # current: nothing left
     # a definition change re-derives, bounded by `limit`

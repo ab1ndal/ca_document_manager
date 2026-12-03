@@ -2633,12 +2633,13 @@ def test_upsert_in_scope_custom_predicate(store, clock, rfi_factory):
     scope = lambda data: data["title"].startswith("X")  # noqa: E731
     store.upsert_search_rows(P, [x, y], scope=scope)
     assert store.scope_ids(P) == {x["id"]}
-    assert store.get_rfi(P, x["id"]).became_candidate_at == t0
-    assert store.get_rfi(P, y["id"]).became_candidate_at is None
-    t1 = clock.advance(minutes=1)
+    # a scope fn given: became_candidate_at tracks group 1 entry, not in_scope
+    assert store.get_rfi(P, x["id"]).became_candidate_at is None  # closed: group 3
+    assert store.get_rfi(P, y["id"]).became_candidate_at == t0  # open + NYA: group 1
+    clock.advance(minutes=1)
     store.upsert_detail_rows(P, [{**y, "title": "X now"}], scope=scope)
     assert store.scope_ids(P) == {x["id"], y["id"]}
-    assert store.get_rfi(P, y["id"]).became_candidate_at == t1
+    assert store.get_rfi(P, y["id"]).became_candidate_at == t0  # stayed group 1
     # the predicate sees the merged row (search rows keep the stored fields)
     store.upsert_search_rows(P, [{"id": y["id"], "status": "closed"}],
                              scope=lambda d: d["title"] == "X now" and d["status"] == "closed")
@@ -3474,7 +3475,8 @@ def test_stored_rfi_exposes_involvement_fields(store, rfi_factory):
     r = rfi_factory()
     store.upsert_detail_rows(P, [r])
     got = store.get_rfi(P, r["id"])
-    assert (got.view_group, got.nya_first_seen_at, got.nya_seen_source) == (None, None, None)
+    # the upsert groups it (no identity: not involved, unmarked)
+    assert (got.view_group, got.nya_first_seen_at, got.nya_seen_source) == (2, None, None)
     assert StoredRfi(data={}, first_seen_at=None, became_candidate_at=None,
                      acc_updated_at=None, has_detail=False,
                      deleted_at=None).view_group is None
@@ -3905,3 +3907,155 @@ def test_check_rfi_number():
     for bad in (None, "", "  ", "#", ".1", "20%", "2027;", "x" * (RFI_NUMBER_MAX + 1)):
         with pytest.raises(ValueError):
             check_rfi_number(bad)
+
+
+# ====================================================================== involvement on upsert
+
+
+def _d(store, rid):
+    return store.get_rfi_derived(P, [rid])[rid]
+
+
+def _widened(data):
+    ids = [x.get("id") for x in (data.get("assignedTo") or []) + (data.get("coReviewers") or [])
+           if isinstance(x, dict)]
+    return ME in ids
+
+
+def test_upsert_marks_current_involvement_and_group(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    mine, theirs = rfi_factory(status="open"), rfi_factory(assignedTo=[{"id": OTHER}])
+    store.upsert_search_rows(P, [mine, theirs])
+    d = _d(store, mine["id"])
+    assert (d["viewGroup"], d["nyaFirstSeenAt"], d["nyaLastSeenAt"], d["nyaSeenSource"],
+            d["nyaSeenAccount"]) == (1, t0, t0, "current", ME)
+    got = store.get_rfi(P, mine["id"])
+    assert (got.view_group, got.nya_first_seen_at, got.nya_seen_source) == (1, t0, "current")
+    d = _d(store, theirs["id"])
+    assert d["viewGroup"] == 2 and d["nyaFirstSeenAt"] is None and d["nyaSeenSource"] is None
+    assert d["detailStale"] is False
+
+
+def test_upsert_mark_is_sticky_and_advances_last_seen(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    r = rfi_factory(status="open")
+    store.upsert_search_rows(P, [r])
+    clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**r, "assignedTo": [{"id": OTHER}]}])
+    d = _d(store, r["id"])
+    assert (d["nyaFirstSeenAt"], d["nyaLastSeenAt"], d["viewGroup"]) == (t0, t0, 2)
+    t2 = clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**r, "assignedTo": [{"id": ME}]}])
+    d = _d(store, r["id"])
+    assert (d["nyaFirstSeenAt"], d["nyaLastSeenAt"], d["viewGroup"]) == (t0, t2, 1)
+    assert d["nyaSeenSource"] == "current"
+
+
+def test_upsert_involved_predicate_counts_coreviewer(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    r = rfi_factory(status="open", assignedTo=[{"id": OTHER}], coReviewers=[{"id": ME}])
+    store.upsert_detail_rows(P, [r], involved=_widened)
+    d = _d(store, r["id"])
+    assert (d["viewGroup"], d["nyaFirstSeenAt"]) == (1, t0)
+    other = rfi_factory(status="open", assignedTo=[{"id": OTHER}], coReviewers=[{"id": ME}])
+    store.upsert_detail_rows(P, [other])  # no predicate: assignee only
+    assert _d(store, other["id"])["viewGroup"] == 2
+    assert _d(store, other["id"])["nyaFirstSeenAt"] is None
+
+
+def test_view_group_answered_with_nya_is_group_2(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    r = rfi_factory(status="answered")
+    store.upsert_search_rows(P, [r])
+    d = _d(store, r["id"])
+    assert (d["viewGroup"], d["nyaFirstSeenAt"]) == (2, t0)  # marked, but not group 1
+
+
+def test_upsert_reopened_terminal_regroups_and_flags_detail(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = rfi_factory(status="closed")
+    store.upsert_detail_rows(P, [r])
+    d = _d(store, r["id"])
+    assert (d["viewGroup"], d["detailStale"]) == (3, False)
+    store.upsert_search_rows(P, [{"id": r["id"], "status": "open"}])
+    d = _d(store, r["id"])
+    assert (d["viewGroup"], d["detailStale"]) == (1, True)
+    store.upsert_search_rows(P, [{"id": r["id"], "title": "edited"}])  # still open: kept
+    assert _d(store, r["id"])["detailStale"] is True
+    store.upsert_detail_rows(P, [{**r, "status": "open", "title": "edited"}])
+    d = _d(store, r["id"])
+    assert (d["viewGroup"], d["detailStale"]) == (1, False)
+
+
+def test_upsert_open_to_closed_flags_detail_stale(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r, s = rfi_factory(status="open"), rfi_factory(status="answered")
+    store.upsert_detail_rows(P, [r, s])
+    store.upsert_search_rows(P, [{**r, "status": "closed"}, {**s, "status": "openRev1"}])
+    assert (_d(store, r["id"])["viewGroup"], _d(store, r["id"])["detailStale"]) == (3, True)
+    assert (_d(store, s["id"])["viewGroup"], _d(store, s["id"])["detailStale"]) == (1, False)
+    # a detail read that also flips the status leaves it cleared
+    store.upsert_detail_rows(P, [{**r, "status": "open"}])
+    assert (_d(store, r["id"])["viewGroup"], _d(store, r["id"])["detailStale"]) == (1, False)
+
+
+def test_became_candidate_at_tracks_group_1_entry(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    every = lambda d: True  # noqa: E731
+    closed, mine = rfi_factory(status="closed"), rfi_factory(status="open")
+    theirs = rfi_factory(status="open", assignedTo=[{"id": OTHER}])
+    store.upsert_search_rows(P, [closed, mine, theirs], scope=every)
+    assert store.get_rfi(P, closed["id"]).became_candidate_at is None
+    got = store.get_rfi(P, mine["id"])
+    assert got.became_candidate_at == t0 == got.first_seen_at  # not "new"
+    assert store.get_rfi(P, theirs["id"]).became_candidate_at is None
+    t1 = clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**theirs, "assignedTo": [{"id": ME}]}], scope=every)
+    assert store.get_rfi(P, theirs["id"]).became_candidate_at == t1
+    clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**mine, "title": "edited"}], scope=every)  # stays group 1
+    assert store.get_rfi(P, mine["id"]).became_candidate_at == t0
+    # scope is not what drives it
+    nothing = lambda d: False  # noqa: E731
+    store.upsert_search_rows(P, [{**mine, "title": "edited again"}], scope=nothing)
+    assert store.get_rfi(P, mine["id"]).became_candidate_at == t0
+    assert mine["id"] not in store.scope_ids(P)
+    # deleted -> back in group 1 is an entry
+    store.mark_deleted(P, {mine["id"]})
+    t3 = clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**mine, "title": "edited again"}], scope=every)
+    assert store.get_rfi(P, mine["id"]).became_candidate_at == t3
+    # leaving group 1 and coming back is an entry
+    store.upsert_search_rows(P, [{"id": closed["id"], "status": "answered"}], scope=every)
+    assert store.get_rfi(P, closed["id"]).became_candidate_at is None
+    t4 = clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{"id": closed["id"], "status": "open"}], scope=every)
+    assert store.get_rfi(P, closed["id"]).became_candidate_at == t4
+
+
+def test_identical_detail_clears_detail_stale(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = rfi_factory(status="closed")
+    store.upsert_detail_rows(P, [r])
+    store.upsert_search_rows(P, [{"id": r["id"], "status": "open"}])
+    assert _d(store, r["id"])["detailStale"] is True
+    opened = store.get_rfi(P, r["id"]).data
+    assert store.upsert_detail_rows(P, [opened]) == 0  # payload identical: no rfis write
+    assert _d(store, r["id"])["detailStale"] is False
+
+
+def test_legacy_coreviewer_then_assignee_gets_candidate_at(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    clock()
+    r = rfi_factory(status="open", assignedTo=[{"id": OTHER}], coReviewers=[{"id": ME}])
+    store.upsert_search_rows(P, [r], involved=_widened)
+    assert store.get_rfi(P, r["id"]).became_candidate_at is None
+    assert _d(store, r["id"])["viewGroup"] == 1
+    t1 = clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**r, "assignedTo": [{"id": ME}]}], involved=_widened)
+    assert store.get_rfi(P, r["id"]).became_candidate_at == t1

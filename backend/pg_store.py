@@ -64,6 +64,9 @@ from backend.store import (
     default_scope,
     empty_shadow,
     legacy_in_scope,
+    legacy_involved,
+    is_terminal,
+    view_group,
     normalize_emails,
     people_source_rank,
     plan_discovered,
@@ -1797,7 +1800,32 @@ class PostgresStore:
 
     # ------------------------------------------------------------ rfis
 
-    def _upsert(self, project_id, rows: Iterable[dict], detail: bool, scope) -> int:
+    # The current-data half of every written row (Store protocol: sticky mark, group,
+    # detail_stale). Not-involved rows send NULL mark values, so COALESCE keeps the stored ones.
+    _DERIVED_UPSERT = """
+        INSERT INTO rfi_derived AS d (project_id, rfi_id, row_updated_at, view_group,
+                                      nya_first_seen_at, nya_last_seen_at, nya_seen_source,
+                                      nya_seen_account, detail_stale)
+        SELECT %(pid)s, x.id, %(now)s, x.g,
+               CASE WHEN x.inv THEN %(now)s::timestamptz END,
+               CASE WHEN x.inv THEN %(now)s::timestamptz END,
+               CASE WHEN x.inv THEN 'current' END,
+               CASE WHEN x.inv THEN %(user)s::text END, x.ds
+        FROM unnest(%(ids)s::text[], %(g)s::smallint[], %(inv)s::boolean[], %(ds)s::boolean[])
+             AS x(id, g, inv, ds)
+        ON CONFLICT (project_id, rfi_id) DO UPDATE SET
+            view_group = excluded.view_group,
+            nya_first_seen_at = COALESCE(d.nya_first_seen_at, excluded.nya_first_seen_at),
+            nya_last_seen_at = COALESCE(excluded.nya_last_seen_at, d.nya_last_seen_at),
+            nya_seen_source = COALESCE(d.nya_seen_source, excluded.nya_seen_source),
+            nya_seen_account = CASE WHEN excluded.nya_last_seen_at IS NOT NULL
+                THEN COALESCE(d.nya_seen_account, excluded.nya_seen_account)
+                ELSE d.nya_seen_account END,
+            detail_stale = excluded.detail_stale,
+            row_updated_at = excluded.row_updated_at
+    """
+
+    def _upsert(self, project_id, rows: Iterable[dict], detail: bool, scope, involved) -> int:
         # Fold duplicate ids (one statement cannot touch a row twice), keeping input semantics.
         folded: dict[str, dict] = {}
         for rfi in rows:
@@ -1810,22 +1838,28 @@ class PostgresStore:
                    " OR NOT rfis.has_detail" if detail else
                    "rfis.data IS DISTINCT FROM (rfis.data || excluded.data)"
                    " OR rfis.deleted_at IS NOT NULL")
+        # became_candidate_at: `u.bn` = stamp now. Legacy (no scope): an insert in scope, an
+        # update newly in scope (SQL below). Conditions: computed per row (group 1 entry).
+        became = ("CASE WHEN excluded.in_scope AND NOT (rfis.deleted_at IS NULL AND rfis.in_scope)"
+                  " THEN excluded.became_candidate_at ELSE rfis.became_candidate_at END"
+                  if scope is None else
+                  "COALESCE(excluded.became_candidate_at, rfis.became_candidate_at)")
         sql = f"""
             INSERT INTO rfis (project_id, id, custom_identifier, status, assigned_ids,
                               rfi_type_id, created_at, acc_updated_at, first_seen_at,
                               became_candidate_at, last_synced_at, row_updated_at, deleted_at,
                               has_detail, data, in_scope)
             SELECT %(pid)s, u.id, u.ci, u.st, u.ai, u.rt, u.ca, u.ua, %(now)s,
-                   CASE WHEN u.sc THEN %(now)s::timestamptz END,
+                   CASE WHEN u.bn THEN %(now)s::timestamptz END,
                    %(now)s, %(now)s, NULL, %(detail)s, u.data, u.sc
             FROM (
                 SELECT x.id, x.ci, x.st,
                        ARRAY(SELECT jsonb_array_elements_text(x.ai))::text[] AS ai,
-                       x.rt, x.ca, x.ua, x.data, x.sc
+                       x.rt, x.ca, x.ua, x.data, x.sc, x.bn
                 FROM unnest(%(ids)s::text[], %(ci)s::text[], %(st)s::text[], %(ai)s::jsonb[],
                             %(rt)s::text[], %(ca)s::timestamptz[], %(ua)s::timestamptz[],
-                            %(data)s::jsonb[], %(sc)s::boolean[])
-                     AS x(id, ci, st, ai, rt, ca, ua, data, sc)
+                            %(data)s::jsonb[], %(sc)s::boolean[], %(bn)s::boolean[])
+                     AS x(id, ci, st, ai, rt, ca, ua, data, sc, bn)
             ) u
             ON CONFLICT (project_id, id) DO UPDATE SET
                 data = {new_data},
@@ -1835,38 +1869,54 @@ class PostgresStore:
                 rfi_type_id = excluded.rfi_type_id,
                 created_at = excluded.created_at,
                 acc_updated_at = excluded.acc_updated_at,
-                became_candidate_at = CASE
-                    WHEN excluded.in_scope AND NOT (rfis.deleted_at IS NULL AND rfis.in_scope)
-                    THEN excluded.became_candidate_at
-                    ELSE rfis.became_candidate_at END,
+                became_candidate_at = {became},
                 in_scope = excluded.in_scope,
                 last_synced_at = excluded.last_synced_at,
                 row_updated_at = excluded.row_updated_at,
                 deleted_at = NULL,
                 has_detail = rfis.has_detail OR excluded.has_detail
             WHERE {changed}
+            RETURNING id
         """
         written = 0
         for start in range(0, len(ids), BATCH_SIZE):
             batch = ids[start:start + BATCH_SIZE]
             with self._tx() as conn:
+                old = {r[0]: r[1:] for r in conn.execute(
+                    "SELECT r.id, r.data, r.status, r.deleted_at IS NOT NULL, d.view_group,"
+                    "  COALESCE(d.detail_stale, false)"
+                    f" FROM {_RFI_FROM} WHERE r.project_id = %s AND r.id = ANY(%s)"
+                    " ORDER BY r.id FOR UPDATE OF r", (project_id, batch)).fetchall()}
                 if detail:
                     merged = {rid: folded[rid] for rid in batch}
                 else:
-                    old = dict(conn.execute(
-                        "SELECT id, data FROM rfis WHERE project_id = %s AND id = ANY(%s)"
-                        " ORDER BY id FOR UPDATE", (project_id, batch)).fetchall())
-                    merged = {rid: {**old.get(rid, {}), **folded[rid]} for rid in batch}
+                    merged = {rid: {**(old[rid][0] if rid in old else {}), **folded[rid]}
+                              for rid in batch}
+                ident = conn.execute("SELECT user_id FROM acc_identity WHERE id = %s",
+                                     (project_id,)).fetchone()
+                user_id = ident[0] if ident else None
                 if scope is None:  # today's rule with the project's identity user
-                    ident = conn.execute("SELECT user_id FROM acc_identity WHERE id = %s",
-                                         (project_id,)).fetchone()
-                    user_id = ident[0] if ident else None
                     sc = [legacy_in_scope(merged[rid], user_id) for rid in batch]
                 else:
                     sc = [bool(scope(merged[rid])) for rid in batch]
+                inv = [bool(involved(merged[rid])) if involved is not None
+                       else legacy_involved(merged[rid], user_id) for rid in batch]
                 cols = [extract_columns(merged[rid]) for rid in batch]
+                grp = [view_group(c["status"], i) for c, i in zip(cols, inv)]
+                bn, ds = [], []
+                for rid, s, g, c in zip(batch, sc, grp, cols):
+                    prev = old.get(rid)
+                    if scope is None:
+                        bn.append(s)
+                    else:
+                        bn.append(g == 1 and (prev is None or prev[3] != 1 or prev[2]))
+                    if detail or prev is None:
+                        ds.append(False)
+                    else:
+                        ds.append(True if is_terminal(prev[1]) != is_terminal(c["status"])
+                                  else prev[4])
                 params = {
-                    "pid": project_id, "now": now, "detail": detail, "sc": sc,
+                    "pid": project_id, "now": now, "detail": detail, "sc": sc, "bn": bn,
                     "ids": batch,
                     "ci": [c["custom_identifier"] for c in cols],
                     "st": [c["status"] for c in cols],
@@ -1876,14 +1926,25 @@ class PostgresStore:
                     "ua": [c["acc_updated_at"] for c in cols],
                     "data": [Jsonb(merged[rid]) for rid in batch],
                 }
-                written += conn.execute(sql, params).rowcount
+                done = {r[0] for r in conn.execute(sql, params).fetchall()}
+                written += len(done)
+                at = [k for k, rid in enumerate(batch) if rid in done]
+                if at:
+                    conn.execute(self._DERIVED_UPSERT, {
+                        "pid": project_id, "now": now, "user": user_id,
+                        "ids": [batch[k] for k in at], "g": [grp[k] for k in at],
+                        "inv": [inv[k] for k in at], "ds": [ds[k] for k in at]})
+                if detail:  # a detail read clears the flag, identical payloads included
+                    conn.execute(
+                        "UPDATE rfi_derived SET detail_stale = false WHERE project_id = %s"
+                        " AND rfi_id = ANY(%s) AND detail_stale", (project_id, batch))
         return written
 
-    def upsert_search_rows(self, project_id, rows, *, scope=None) -> int:
-        return self._upsert(project_id, rows, detail=False, scope=scope)
+    def upsert_search_rows(self, project_id, rows, *, scope=None, involved=None) -> int:
+        return self._upsert(project_id, rows, detail=False, scope=scope, involved=involved)
 
-    def upsert_detail_rows(self, project_id, rows, *, scope=None) -> int:
-        return self._upsert(project_id, rows, detail=True, scope=scope)
+    def upsert_detail_rows(self, project_id, rows, *, scope=None, involved=None) -> int:
+        return self._upsert(project_id, rows, detail=True, scope=scope, involved=involved)
 
     def scope_ids(self, project_id) -> set[str]:
         with self._tx() as conn:

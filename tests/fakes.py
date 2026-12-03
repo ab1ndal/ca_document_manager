@@ -60,6 +60,7 @@ from backend.store import (
     rank_number_matches,
     legacy_in_scope,
     legacy_involved,
+    is_terminal,
     view_group,
     is_platform_config_key,
     catalog_audit_detail,
@@ -939,12 +940,14 @@ class InMemoryStore:
 
     # ------------------------------------------------------------ rfis
 
-    def _upsert(self, project_id, rows: Iterable[dict], detail: bool, scope) -> int:
+    def _upsert(self, project_id, rows: Iterable[dict], detail: bool, scope, involved) -> int:
         user = self._candidate_user(project_id)
         now = self.now()
+        derived = self._derived.setdefault(project_id, {})
         written = 0
         for rfi in rows:
-            key = (project_id, rfi["id"])
+            rid = rfi["id"]
+            key = (project_id, rid)
             old = self._rfis.get(key)
             if detail:
                 data = copy.deepcopy(rfi)
@@ -952,31 +955,59 @@ class InMemoryStore:
                 data = {**(copy.deepcopy(old.data) if old else {}), **copy.deepcopy(rfi)}
             cols = extract_columns(data)
             sc = bool(scope(data)) if scope is not None else legacy_in_scope(data, user)
+            inv = bool(involved(data)) if involved is not None else legacy_involved(data, user)
+            grp = view_group(cols["status"], inv)
             if old is None:
-                self._rfis[key] = _Row(data, cols, now, now if sc else None, detail, None, sc,
-                                       now)
+                became = now if (sc if scope is None else grp == 1) else None
+                self._rfis[key] = _Row(data, cols, now, became, detail, None, sc, now)
+                self._write_involvement(derived, rid, inv, grp, user, now, stale=False)
                 written += 1
                 continue
             was = old.deleted_at is None and old.in_scope
             changed = (old.data != data or old.deleted_at is not None
                        or (detail and not old.has_detail))
             if not changed:
+                if detail and rid in derived:
+                    derived[rid]["detail_stale"] = False
                 continue
+            old_group = (derived.get(rid) or {}).get("view_group")
+            was_deleted = old.deleted_at is not None
+            flipped = is_terminal(old.columns["status"]) != is_terminal(cols["status"])
             old.data, old.columns, old.deleted_at, old.in_scope = data, cols, None, sc
             old.has_detail = True if detail else old.has_detail
             old.row_updated_at = now
-            if sc and not was:
+            if scope is None:
+                if sc and not was:
+                    old.became_candidate_at = now
+            elif grp == 1 and (old_group != 1 or was_deleted):
                 old.became_candidate_at = now
+            self._write_involvement(derived, rid, inv, grp, user, now,
+                                    stale=False if detail else (True if flipped else None))
             written += 1
         return written
 
-    def upsert_search_rows(self, project_id, rows, *, scope=None) -> int:
-        with self._lock:
-            return self._upsert(project_id, rows, detail=False, scope=scope)
+    def _write_involvement(self, derived, rid, inv, grp, user, now, *, stale) -> None:
+        """The current-data half of a written row (sticky mark, group, detail_stale;
+        `stale` None = unchanged)."""
+        e = self._derived_row(derived, rid)
+        if inv:
+            e["nya_first_seen_at"] = e.get("nya_first_seen_at") or now
+            e["nya_seen_source"] = e.get("nya_seen_source") or "current"
+            e["nya_seen_account"] = e.get("nya_seen_account") or user
+            e["nya_last_seen_at"] = now
+        e["view_group"] = grp
+        if stale is not None:
+            e["detail_stale"] = stale
+        else:
+            e.setdefault("detail_stale", False)
 
-    def upsert_detail_rows(self, project_id, rows, *, scope=None) -> int:
+    def upsert_search_rows(self, project_id, rows, *, scope=None, involved=None) -> int:
         with self._lock:
-            return self._upsert(project_id, rows, detail=True, scope=scope)
+            return self._upsert(project_id, rows, detail=False, scope=scope, involved=involved)
+
+    def upsert_detail_rows(self, project_id, rows, *, scope=None, involved=None) -> int:
+        with self._lock:
+            return self._upsert(project_id, rows, detail=True, scope=scope, involved=involved)
 
     def _backfill_in_scope(self) -> None:
         """Migration 9's backfill `UPDATE` (db._BACKFILL_IN_SCOPE): rows open and assigned to
