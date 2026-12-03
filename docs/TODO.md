@@ -159,7 +159,9 @@ prototype) could later suggest the responsible person. Still need 1–2 real log
   (2026-12-02): CB YH JB SJ MP RO AC JK JCK CT MJ YC XX DK (Dae Hwan Kim) → 26 members. NR and JP get
   added once inactive people exist. Two inactive statuses needed: firm-level (left the company: no
   sign-in or assignment anywhere) and per-project (still at NYA, off this project). History never
-  changes; initials stay reserved.
+  changes; initials stay reserved. Inactive people CAN be assigned (any row, typically old/imported
+  ones) via "Show inactive / former" in the picker — PM/Admin only, audited; assigning never grants
+  access.
   Other sign-in-group people: not on UCSF (maybe future projects).
 - **Internal assignee ("Engr"/who has it) can be: NYA person, outside person (no sign-in; name,
   company, optional email) or outside company/group (label + initials).** All three active/inactive
