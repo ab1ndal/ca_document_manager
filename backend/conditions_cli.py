@@ -5,6 +5,10 @@ CLI (run from the repo root):
       [--out backups/conditions-<id>.json]
   python -m backend.conditions_cli received-check --project <id> [--live] [--sample 300]
   python -m backend.conditions_cli mode --project <id> legacy|shadow|conditions [--confirm]
+  python -m backend.conditions_cli rules --project <id> save --out <file>
+  python -m backend.conditions_cli rules --project <id> template --out <file>
+  python -m backend.conditions_cli rules --project <id> switch --from <file> [--confirm]
+      [--by <upn>] [--backup backups/rules-<id>-<UTC stamp>.json]
 
 `migrate-legacy` writes the `inc` tag set, the scope, the received definition, the views
 `inc-1`..`inc-6` (from the saved INC configs), their decisions (tombstones too; a decision keeps
@@ -17,21 +21,36 @@ rerunning with `--replace`, still in legacy mode, recovers that and a partly wri
 date with the condition engine's (DB only; `--live` also reads activity logs from ACC, read-only);
 exit 0 = no differences, 1 otherwise. `mode` prints the shadow counters first and changes the mode
 (audited) only with `--confirm`. Unknown project -> exit 2.
+
+`rules` (R7, DB only): `save` writes the project's scope document and effective received
+definition (with their versions) to `--out`; `template` writes the default rules (empty scope,
+assignee-or-co-reviewer received rule). `switch --from <file>` prints the difference and writes
+nothing unless `--confirm`; with it, it takes the project's sync lock (waits up to 30 min; never
+free -> exit 1, nothing written), saves the current rules to `--backup`, writes the scope then
+the received definition (audited, `--by`), applies them (re-derive every received date,
+regroup, rescope) and prints the counts. Rollback = `switch --from <backup> --confirm` (NYA
+marks stay). Refused (exit 2): unknown project, mode not `conditions`, invalid file.
 """
 from __future__ import annotations
 
 import argparse
+import copy
 import dataclasses
 import json
 import random
 import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from backend import activity
 from backend.conditions import history
 from backend.conditions import project as cp
+from backend.conditions.engine import compile as compile_condition
 from backend.conditions.engine import compile_base
-from backend.conditions.model import CompileError
+from backend.conditions.fields import RECEIVED_KEY
+from backend.conditions.history import DEFAULT_RECEIVED, check_received_definition
+from backend.conditions.model import CONDITION_VERSION, CompileError
 from backend.conditions.tags import TagSet
 from backend.conditions_legacy import (LEGACY_TAG_SET, legacy_received, legacy_scope,
                                        legacy_signature_fresh, legacy_view)
@@ -41,6 +60,10 @@ from backend.store import CONDITIONS_MODES, ViewDecision
 INCS = range(1, 7)
 BY = "migrate-legacy"
 KIND = "rfi"
+RULES_BY = "conditions_cli"
+RULES_KEYS = ("scope", "received:rfi")
+RULES_LOCK_WAIT = 1800.0  # a rule switch waits up to 30 min for a running sync / backfill
+RULES_LOCK_RETRY = 10.0
 
 
 def _store_from_env():
@@ -201,7 +224,129 @@ def received_check(store, pid: str, *, live_client=None, sample: int = 300,
     return lines
 
 
+# ---------------------------------------------------------------- rules (R7)
+
+class RulesRefused(ValueError):
+    """A rules file or project state the switch refuses (exit 2)."""
+
+
+def rules_doc(store, pid: str) -> dict:
+    """The project's current rules: the stored scope document (the effective one when none is
+    stored), the effective received definition, and both documents' versions."""
+    _need_project(store, pid)
+    scope = store.get_settings_doc(pid, "scope")
+    received = store.get_settings_doc(pid, "received:rfi")
+    value = scope["value"]
+    if not (isinstance(value, dict) and isinstance(value.get(KIND), dict)):
+        value = {KIND: cp.scope_condition(store.get_project(pid))}
+    return {"scope": value, "received:rfi": cp.received_definition(store, pid),
+            "versions": {"scope": scope["version"], "received:rfi": received["version"]}}
+
+
+def rules_template() -> dict:
+    """The default rules: no extra scope condition, received = NYA assignee or co-reviewer."""
+    return {"scope": {KIND: copy.deepcopy(cp.NYA_SCOPE)},
+            "received:rfi": copy.deepcopy(DEFAULT_RECEIVED)}
+
+
+def _full(cond):
+    if isinstance(cond, dict) and ("root" in cond or "v" in cond or "kind" in cond):
+        return cond
+    return {"v": CONDITION_VERSION, "kind": KIND, "root": cond}
+
+
+def check_rules(store, pid: str, doc) -> dict:
+    """The rules file's `{"scope", "received:rfi"}` normalised as the settings API stores
+    them; RulesRefused (plain-language reason) when either is missing or does not compile."""
+    if not isinstance(doc, dict) or not all(k in doc for k in RULES_KEYS):
+        raise RulesRefused('the rules file needs both "scope" and "received:rfi"')
+    ctx = cp.context(store, pid)
+    scope = doc["scope"]
+    cond = scope.get(KIND) if isinstance(scope, dict) and KIND in scope else scope
+    if not isinstance(cond, dict):
+        raise RulesRefused("the scope must be a condition")
+    cond = _full(cond)
+    compiled = compile_condition(cond, ctx)
+    if isinstance(compiled, CompileError):
+        raise RulesRefused("scope: " + "; ".join(compiled.messages))
+    if RECEIVED_KEY in compiled.reads:
+        raise RulesRefused("scope: " + cp.SCOPE_NO_RECEIVED)
+    if compiled.time_dependent:
+        raise RulesRefused("scope: " + cp.SCOPE_NOT_TIMED)
+    received = copy.deepcopy(doc["received:rfi"])
+    messages = check_received_definition(received, ctx)
+    if messages:
+        raise RulesRefused("received:rfi: " + "; ".join(messages))
+    return {"scope": {KIND: cond},
+            "received:rfi": {**received, "condition": _full(received["condition"])}}
+
+
+def _diff(current: dict, new: dict) -> dict:
+    return {k: {"changed": current[k] != new[k], "from": current[k], "to": new[k]}
+            for k in RULES_KEYS}
+
+
+def _write_json(path: Path, value) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2, ensure_ascii=False, default=str),
+                    encoding="utf-8")
+
+
+def switch_rules(store, pid: str, doc, *, confirm: bool = False, by: str = RULES_BY,
+                 backup: str | None = None, sleep=time.sleep) -> tuple[int, dict]:
+    """(exit code, output). Without `confirm`: the difference only, nothing written. With it,
+    under the project's sync lock (waiting up to RULES_LOCK_WAIT; never free -> exit 1,
+    nothing written): back up the current rules, write scope then received (audited, `by`),
+    `apply_rules` uncapped, release. RulesRefused: mode not `conditions`, invalid file."""
+    from backend.sync import acquire_sync_lock
+
+    _need_project(store, pid)
+    mode = store.get_project(pid).get("conditions_mode") or "legacy"
+    if mode != "conditions":
+        raise RulesRefused(f"the project is in {mode} mode; a rules switch needs conditions "
+                           "mode")
+    new = check_rules(store, pid, doc)
+    current = rules_doc(store, pid)
+    out = {"projectId": pid, "diff": _diff(current, new)}
+    if not confirm:
+        return 0, {**out, "changed": False, "note": "not changed; add --confirm to switch"}
+    cm, held = acquire_sync_lock(store, pid, sleep, RULES_LOCK_WAIT, RULES_LOCK_RETRY)
+    if held is None:
+        return 1, {**out, "changed": False, "error": "sync_running",
+                   "note": "a sync held the lock the whole time; run it again"}
+    try:
+        current = rules_doc(store, pid)  # re-read under the lock
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        path = Path(backup or f"backups/rules-{pid}-{stamp}.json")
+        _write_json(path, current)
+        for key in RULES_KEYS:
+            store.put_settings_doc(pid, key, new[key],
+                                   store.get_settings_doc(pid, key)["version"], by)
+        counts = cp.apply_rules(store, pid, rederive_limit=None)
+    finally:
+        cm.__exit__(None, None, None)
+    return 0, {**out, "diff": _diff(current, new), "changed": True, "backup": str(path),
+               "counts": counts}
+
+
 # ---------------------------------------------------------------- CLI
+
+def _rules_cmd(store, args) -> tuple[int, dict]:
+    if args.action == "save":
+        path = Path(args.out)
+        _write_json(path, rules_doc(store, args.project))
+        return 0, {"projectId": args.project, "out": str(path)}
+    if args.action == "template":
+        path = Path(args.out)
+        _write_json(path, rules_template())
+        return 0, {"projectId": args.project, "out": str(path)}
+    try:
+        doc = json.loads(Path(args.source).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise RulesRefused(f"the rules file could not be read: {e}") from None
+    return switch_rules(store, args.project, doc, confirm=args.confirm, by=args.by,
+                        backup=args.backup)
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
@@ -228,6 +373,24 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--project", required=True, help="the project id")
     mode.add_argument("mode", choices=CONDITIONS_MODES)
     mode.add_argument("--confirm", action="store_true", help="really change the mode")
+    rules = sub.add_parser(
+        "rules", help="save / template / switch the scope and received rule (DB only)",
+        description="Save the current scope and received rule, write the default template, or "
+                    "switch to a rules file under the sync lock (dry run without --confirm). "
+                    "Exit 1: the sync lock never came free. Exit 2: unknown project, not in "
+                    "conditions mode, or invalid file.")
+    rules.add_argument("--project", required=True, help="the project id")
+    racts = rules.add_subparsers(dest="action", required=True)
+    rsave = racts.add_parser("save", help="write the current rules to a file")
+    rsave.add_argument("--out", required=True, help="output JSON file")
+    rtpl = racts.add_parser("template", help="write the default rules to a file")
+    rtpl.add_argument("--out", required=True, help="output JSON file")
+    rsw = racts.add_parser("switch", help="switch to the rules in a file")
+    rsw.add_argument("--from", dest="source", required=True, help="rules JSON file")
+    rsw.add_argument("--confirm", action="store_true", help="really switch")
+    rsw.add_argument("--by", default=RULES_BY, help="audit name (e.g. your upn)")
+    rsw.add_argument("--backup", help="backup of the current rules "
+                                      "(default backups/rules-<id>-<UTC stamp>.json)")
     args = parser.parse_args(argv)
 
     pool = None
@@ -247,6 +410,8 @@ def main(argv: list[str] | None = None) -> int:
                 path.write_text(json.dumps(out, indent=2, ensure_ascii=False, default=str),
                                 encoding="utf-8")
                 out["out"] = str(path)
+        elif args.cmd == "rules":
+            code, out = _rules_cmd(store, args)
         elif args.cmd == "received-check":
             client = _client_for(store, args.project) if args.live else None
             lines = received_check(store, args.project, live_client=client, sample=args.sample)
@@ -263,6 +428,9 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 out["changed"] = False
                 out["note"] = f"not changed; add --confirm to set {args.mode}"
+    except RulesRefused as e:
+        print(f"refused: {e}", file=sys.stderr)
+        return 2
     except ValueError as e:
         msg = {"mode_not_legacy": "--replace only works while the project is in legacy mode "
                                   "(switch it back with the mode command first)",

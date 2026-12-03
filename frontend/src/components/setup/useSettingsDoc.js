@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { settingsErrorText, staleOutcome } from "@/lib/conditionsSetup";
 
 const TIMEOUT_MS = 8000;
+// a save waits up to 20 s for a running sync, then applies the rules in the request
+const SAVE_TIMEOUT_MS = 60000;
 
 /**
  * Loads one project settings document (GET /settings/<kind>) and saves it (PUT with the version
@@ -45,7 +47,7 @@ export default function useSettingsDoc(api, kind) {
   const save = useCallback(
     async (value) => {
       try {
-        const next = await api.put(`/settings/${kind}`, { version: doc?.version, value }, { timeoutMs: TIMEOUT_MS });
+        const next = await api.put(`/settings/${kind}`, { version: doc?.version, value }, { timeoutMs: SAVE_TIMEOUT_MS });
         if (alive.current) setDoc({ version: next?.version ?? doc?.version, value: next?.value ?? value });
         return null;
       } catch (err) {

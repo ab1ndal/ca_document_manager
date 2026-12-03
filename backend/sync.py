@@ -1357,23 +1357,28 @@ def _due_count(store: Store, project_id: str, rows: list[dict]) -> int:
     return sum(1 for rid, sig in sigs.items() if stored.get(rid) != sig)
 
 
-def _acquire_lock(store: Store, project_id: str, sleep: Callable[[float], None],
-                  wait: float, retry: float):
+def acquire_sync_lock(store: Store, project_id: str, sleep: Callable[[float], None],
+                      wait: float, retry: float, *, checkout_timeout: float | None = None):
     """(context manager, held lock) of the project's sync lock, polling every `retry` seconds
-    for up to `wait` seconds while another sync / backfill holds it; (None, None) if it never
-    came free. The caller exits the context manager to release it."""
+    for up to `wait` seconds while another sync / backfill / rule save holds it; (None, None)
+    if it never came free. `checkout_timeout`: passed to `try_sync_lock` (a lock connection
+    not available in time counts as busy). The caller exits the context manager to release
+    it."""
     waited = 0.0
     while True:
-        cm = store.try_sync_lock(project_id)
+        cm = store.try_sync_lock(project_id, timeout=checkout_timeout)
         held = cm.__enter__()
         if held is not None:
             return cm, held
         cm.__exit__(None, None, None)
         if waited >= wait:
             return None, None
-        logger.info("backfill %s: a sync holds the lock; waiting", project_id)
+        logger.info("project %s: another session holds the sync lock; waiting", project_id)
         sleep(retry)
         waited += retry
+
+
+_acquire_lock = acquire_sync_lock  # the backfills' name
 
 
 def backfill_attachments(acc: AccLike, store: Store, project_id: str, *, expect_platform,

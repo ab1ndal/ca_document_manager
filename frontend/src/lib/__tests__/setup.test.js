@@ -167,6 +167,11 @@ describe("describeSetupError", () => {
     expect(taken).not.toMatch(/initials_taken/);
   });
 
+  it("says a rule save waited on a running sync, without the code", () => {
+    const busy = describeSetupError(new ConflictError(null, { error: "sync_running" }));
+    expect(busy).toBe("A sync is running — try again in a minute.");
+  });
+
   it("covers access, network, timeout and unknown errors with neutral text", () => {
     expect(describeSetupError(new ForbiddenError(null))).toMatch(/permission|access/i);
     expect(describeSetupError(new ApiError(0, null))).toMatch(/reach the server/i);

@@ -8,6 +8,8 @@ import pytest
 
 from backend import classify, conditions_cli
 from backend.activity import received_at as legacy_received_at
+from backend.conditions import project as cp
+from backend.conditions.history import DEFAULT_RECEIVED
 from backend.conditions_legacy import LEGACY_TAG_SET, legacy_received, legacy_scope
 from backend.fields import increment_options
 from backend.store import Decision, ViewDecision
@@ -282,3 +284,179 @@ def test_cli_other_key_errors_are_not_unknown_project(cli, monkeypatch, capsys):
     with pytest.raises(KeyError):
         conditions_cli.main(["migrate-legacy", "--project", PID])
     assert "unknown project" not in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- rules (R7)
+
+def conditions_store(store):
+    conditions_cli.migrate_legacy(store, PID)
+    store.set_conditions_mode(PID, "conditions", "test")
+    return store
+
+
+def co_reviewer_rfi(store, status="closed"):
+    rfi = fx.make_rfi(status=status, assignedTo=[{"id": "OTHERUSER0001", "type": "user"}],
+                      coReviewers=[{"id": ME, "type": "user"}])
+    store.upsert_detail_rows(PID, [rfi])
+    return rfi["id"]
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value), encoding="utf-8")
+    return str(path)
+
+
+def full(defn):
+    """A received definition as stored by a save (the condition in full form)."""
+    return {**defn, "condition": {"v": 1, "kind": "rfi", "root": defn["condition"]}}
+
+
+def run_cli(*argv):
+    return conditions_cli.main(["rules", "--project", PID, *argv])
+
+
+def test_rules_save_and_template(cli, tmp_path, capsys):
+    conditions_store(cli)
+    out = tmp_path / "saved.json"
+    assert run_cli("save", "--out", str(out)) == 0
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert saved["scope"] == {"rfi": legacy_scope()}
+    assert saved["received:rfi"] == legacy_received()
+    assert saved["versions"] == {"scope": cli.get_settings_doc(PID, "scope")["version"],
+                                 "received:rfi": 1}
+    tpl = tmp_path / "tpl.json"
+    assert run_cli("template", "--out", str(tpl)) == 0
+    assert json.loads(tpl.read_text(encoding="utf-8")) == {
+        "scope": {"rfi": cp.NYA_SCOPE}, "received:rfi": DEFAULT_RECEIVED}
+
+
+def test_rules_switch_dry_run_writes_nothing(cli, tmp_path, capsys):
+    conditions_store(cli)
+    before = {k: cli.get_settings_doc(PID, k) for k in ("scope", "received:rfi")}
+    audit = len(cli.list_audit(PID))
+    tpl = tmp_path / "tpl.json"
+    run_cli("template", "--out", str(tpl))
+    capsys.readouterr()
+    backup = tmp_path / "backup.json"
+    assert run_cli("switch", "--from", str(tpl), "--backup", str(backup)) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["changed"] is False and out["diff"]["received:rfi"]["changed"] is True
+    assert out["diff"]["received:rfi"]["to"] == full(DEFAULT_RECEIVED)
+    assert {k: cli.get_settings_doc(PID, k) for k in ("scope", "received:rfi")} == before
+    assert len(cli.list_audit(PID)) == audit
+    assert not backup.exists()
+
+
+def test_rules_switch_confirm_order_and_backup(cli, tmp_path, capsys, monkeypatch):
+    conditions_store(cli)
+    rid = co_reviewer_rfi(cli)
+    cli.set_activity_log(PID, {rid: ("s", None, [{
+        "published": "2026-03-02T10:00:00Z", "model": "rfi", "rfi": {"status": "closed"},
+        "differences": [{"propertyName": "coReviewers", "oldValue": [],
+                         "newValue": [{"id": ME, "type": "user"}]}]}])})
+    cp.apply_rules(cli, PID, rederive_limit=None)
+    assert cli.get_rfi(PID, rid).nya_first_seen_at is None
+    versions = {k: cli.get_settings_doc(PID, k)["version"] for k in ("scope", "received:rfi")}
+    tpl = tmp_path / "tpl.json"
+    run_cli("template", "--out", str(tpl))
+    calls = []
+    real_put, real_apply = cli.put_settings_doc, cp.apply_rules
+
+    def put(pid, key, *a, **kw):
+        calls.append(("put", key, PID in cli.sync_locks_held))
+        return real_put(pid, key, *a, **kw)
+
+    def apply(*a, **kw):
+        calls.append(("apply", kw.get("rederive_limit", "-"), PID in cli.sync_locks_held))
+        return real_apply(*a, **kw)
+    monkeypatch.setattr(cli, "put_settings_doc", put)
+    monkeypatch.setattr(cp, "apply_rules", apply)
+    capsys.readouterr()
+    backup = tmp_path / "backup.json"
+    assert run_cli("switch", "--from", str(tpl), "--confirm", "--by", "op@nyase.com",
+                   "--backup", str(backup)) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert calls == [("put", "scope", True), ("put", "received:rfi", True),
+                     ("apply", None, True)]
+    assert out["changed"] is True and out["backup"] == str(backup)
+    assert set(out["counts"]) == {"received_rederived", "marked", "regrouped", "rescoped"}
+    assert {k: cli.get_settings_doc(PID, k)["version"] for k in versions} == {
+        k: v + 1 for k, v in versions.items()}
+    assert cli.get_settings_doc(PID, "received:rfi")["value"] == full(DEFAULT_RECEIVED)
+    saved = json.loads(backup.read_text(encoding="utf-8"))
+    assert saved["received:rfi"] == legacy_received() and saved["scope"] == {
+        "rfi": legacy_scope()}
+    row = cli.get_rfi(PID, rid)
+    assert row.nya_first_seen_at is not None and row.view_group == 3
+    p = cli.get_project(PID)
+    ctx = cp.context(cli, PID)
+    assert p["scope_hash"] == cp.scope_predicate(cli, PID, ctx)[1]
+    assert cp.involvement_current(cli, PID) is True
+    by = [a for a in cli.list_audit(PID) if a["by"] == "op@nyase.com"]
+    assert len(by) == 2
+    assert PID not in cli.sync_locks_held
+
+
+def test_rules_switch_default_backup_path(cli, tmp_path, capsys, monkeypatch):
+    conditions_store(cli)
+    monkeypatch.chdir(tmp_path)
+    tpl = tmp_path / "tpl.json"
+    run_cli("template", "--out", str(tpl))
+    capsys.readouterr()
+    assert run_cli("switch", "--from", str(tpl), "--confirm") == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["backup"].replace("\\", "/").startswith(f"backups/rules-{PID}-")
+    assert (tmp_path / out["backup"]).exists()
+
+
+def test_rules_switch_lock_busy_exit_1(cli, tmp_path, capsys, monkeypatch):
+    conditions_store(cli)
+    monkeypatch.setattr(conditions_cli, "RULES_LOCK_WAIT", 0)
+    tpl = tmp_path / "tpl.json"
+    run_cli("template", "--out", str(tpl))
+    before = cli.get_settings_doc(PID, "received:rfi")
+    backup = tmp_path / "backup.json"
+    with cli.try_sync_lock(PID) as held:
+        assert held is not None
+        assert run_cli("switch", "--from", str(tpl), "--confirm",
+                       "--backup", str(backup)) == 1
+    assert cli.get_settings_doc(PID, "received:rfi") == before
+    assert not backup.exists()
+
+
+def test_rules_switch_refusals_exit_2(cli, tmp_path, capsys):
+    tpl = tmp_path / "tpl.json"
+    run_cli("template", "--out", str(tpl))
+    conditions_cli.migrate_legacy(cli, PID)  # still legacy mode
+    assert run_cli("switch", "--from", str(tpl), "--confirm") == 2
+    cli.set_conditions_mode(PID, "conditions", "test")
+    bad = write_json(tmp_path / "bad.json", {"scope": {"rfi": legacy_scope()}})
+    assert run_cli("switch", "--from", bad, "--confirm") == 2
+    broken = write_json(tmp_path / "broken.json", {
+        "scope": {"rfi": legacy_scope()},
+        "received:rfi": {**DEFAULT_RECEIVED,
+                         "condition": {"all": [{"field": "dueDate", "op": "overdue"}]}}})
+    assert run_cli("switch", "--from", broken, "--confirm") == 2
+    assert run_cli("switch", "--from", str(tmp_path / "missing.json"), "--confirm") == 2
+    assert cli.get_settings_doc(PID, "received:rfi")["value"] == legacy_received()
+    assert conditions_cli.main(["rules", "--project", "nope", "switch", "--from",
+                                str(tpl)]) == 2
+
+
+def test_rules_switch_rollback_keeps_marks(cli, tmp_path, capsys):
+    conditions_store(cli)
+    rid = co_reviewer_rfi(cli, status="open")
+    tpl = tmp_path / "tpl.json"
+    run_cli("template", "--out", str(tpl))
+    backup = tmp_path / "backup.json"
+    assert run_cli("switch", "--from", str(tpl), "--confirm", "--backup", str(backup)) == 0
+    first = cli.get_rfi(PID, rid).nya_first_seen_at
+    assert first is not None
+    capsys.readouterr()
+    assert run_cli("switch", "--from", str(backup), "--confirm",
+                   "--backup", str(tmp_path / "b2.json")) == 0
+    assert cli.get_settings_doc(PID, "received:rfi")["value"] == full(legacy_received())
+    row = cli.get_rfi(PID, rid)
+    assert row.nya_first_seen_at == first  # sticky: a narrower rule never clears it
+    assert row.view_group == 2  # open, no longer "with NYA" under the assignee-only rule
+    assert cp.involvement_current(cli, PID) is True

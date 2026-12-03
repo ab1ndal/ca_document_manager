@@ -703,7 +703,7 @@ def test_settings_put_requires_conditions_mode_and_versions(env):
                      json={"version": cur["version"], "value": narrower})
     assert r.status_code == 200, r.text
     assert r.json() == {"version": cur["version"] + 1, "value": narrower}
-    assert started == ["incremental"]
+    assert started == []  # applied in the request under the sync lock
     assert env.store.get_project(P)["scope"] == narrower
     assert env.store.list_audit(P)[0]["action"] == "scope_updated"
     stale = env.http.put(f"{BASE}/settings/scope", headers=PM_AUTH,
@@ -757,7 +757,7 @@ def test_settings_put_requires_conditions_mode_and_versions(env):
     r = env.http.put(f"{BASE}/settings/tags", headers=PM_AUTH,
                      json={"version": tags["version"], "value": tags["value"] + [phase]})
     assert r.status_code == 200 and r.json()["value"][-1] == phase
-    assert started == ["incremental"]
+    assert started == []
     r = env.http.put(f"{BASE}/settings/tags", headers=PM_AUTH,
                      json={"version": tags["version"], "value": tags["value"]})
     assert r.status_code == 409 and r.json()["error"] == "stale_settings"
@@ -850,26 +850,6 @@ def test_admin_health_shadow(env):
     assert env.http.get("/api/admin/health", headers=PM_AUTH).status_code == 403
 
 
-def test_scope_save_during_a_running_sync_queues_a_follow_up(cenv):
-    """A scope saved while a sync holds the lock is re-materialised by a follow-up run."""
-    calls, done = [], threading.Event()
-    outcomes = iter([None, None, object()])  # busy, busy, then started
-
-    def start(mode, **kw):
-        calls.append(mode)
-        got = next(outcomes)
-        if got is not None:
-            done.set()
-        return got
-
-    cenv.coord.start = start
-    cenv.coord.sleep = lambda seconds: None
-    cur = cenv.http.get(f"{BASE}/settings/scope", headers=PM_AUTH).json()
-    r = cenv.http.put(f"{BASE}/settings/scope", headers=PM_AUTH, json=cur)
-    assert r.status_code == 200, r.text
-    assert done.wait(5) and calls == ["incremental"] * 3
-
-
 def test_received_stored_normalized_and_unchanged_save_keeps_hash(cenv):
     cenv.coord.start_soon = lambda mode, **kw: None
     ctx = cp.context(cenv.store, P)
@@ -912,24 +892,167 @@ def test_legacy_views_list_without_views_reads_no_rfis(env, monkeypatch):
     assert listed(env)["views"] and calls
 
 
-def test_saves_during_a_running_sync_share_one_retry(cenv):
-    """Each scope / tags save while a sync holds the lock reuses the waiting follow-up."""
-    release, started = threading.Event(), []
-    cenv.coord.start = lambda mode, **kw: started.append(mode) or None  # always busy
-    cenv.coord.sleep = lambda seconds: release.wait(5)
+# ====================================================================== rule saves under the sync lock (R7)
 
-    def retries():
-        return [t for t in threading.enumerate() if t.name == "sync-incremental-retry"]
+def _co_reviewer_rfi(store, status="open"):
+    other = [{"id": "OTHERUSER0001", "type": "user"}]
+    rfi = fx.make_rfi(status=status, assignedTo=other,
+                      coReviewers=[{"id": fx.NYA_USER_ID, "type": "user"}])
+    store.upsert_detail_rows(P, [rfi])
+    return rfi["id"]
 
+
+def _rule_hashes(store):
+    ctx = cp.context(store, P)
+    rh = cp.received_hash(cp.received_definition(store, P), ctx.tag_sets, ctx.catalog.version,
+                          ctx.connection_user_id)
+    return rh, cp.scope_predicate(store, P, ctx)[1]
+
+
+def _hold_lock(store, release: threading.Event):
+    held = threading.Event()
+
+    def run():
+        with store.try_sync_lock(P) as lock:
+            assert lock is not None
+            held.set()
+            release.wait(10)
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    assert held.wait(5)
+    return t
+
+
+def test_put_received_applies_rules_under_lock(cenv, monkeypatch):
+    started = []
+    cenv.coord.start_soon = lambda mode, **kw: started.append(mode)
+    rid = _co_reviewer_rfi(cenv.store)
+    assert cenv.store.get_rfi(P, rid).nya_first_seen_at is None  # legacy rule: assignee only
+    seen_locked = []
+    real = cenv.store.refresh_involvement
+
+    def spy(*a, **kw):
+        seen_locked.append(P in cenv.store.sync_locks_held)
+        return real(*a, **kw)
+    monkeypatch.setattr(cenv.store, "refresh_involvement", spy)
+    rec = cenv.http.get(f"{BASE}/settings/received", headers=PM_AUTH).json()
+    r = cenv.http.put(f"{BASE}/settings/received", headers=PM_AUTH,
+                      json={"version": rec["version"], "value": DEFAULT_RECEIVED})
+    assert r.status_code == 200, r.text
+    assert "warning" not in r.json()
+    assert seen_locked == [True]
+    assert P not in cenv.store.sync_locks_held  # released
+    assert started == []  # applied in the request; no follow-up sync
+    row = cenv.store.get_rfi(P, rid)
+    assert row.nya_first_seen_at is not None and row.view_group == 1
+    rh, sh = _rule_hashes(cenv.store)
+    p = cenv.store.get_project(P)
+    assert (p["involvement_hash"], p["scope_hash"]) == (rh, sh)
+    assert cp.involvement_current(cenv.store, P) is True
+
+
+def test_put_scope_applies_scope_in_request(cenv):
+    started = []
+    cenv.coord.start_soon = lambda mode, **kw: started.append(mode)
+    cur = cenv.http.get(f"{BASE}/settings/scope", headers=PM_AUTH).json()
+    narrower = {"rfi": cond({"field": "status", "op": "in", "values": ["open"]})}
+    r = cenv.http.put(f"{BASE}/settings/scope", headers=PM_AUTH,
+                      json={"version": cur["version"], "value": narrower})
+    assert r.status_code == 200, r.text
+    assert started == []
+    assert cenv.store.get_project(P)["scope_hash"] == _rule_hashes(cenv.store)[1]
+    assert {x.data["status"] for x in cenv.store.scope_rows(P)} <= {"open"}
+
+
+def test_put_settings_waits_for_running_sync(cenv, monkeypatch):
+    import backend.app_conditions as ac
+    monkeypatch.setattr(ac, "SETTINGS_LOCK_RETRY", 0.02)
+    monkeypatch.setattr(ac, "SETTINGS_LOCK_WAIT", 5.0)
+    cenv.coord.start_soon = lambda mode, **kw: None
+    release = threading.Event()
+    t = _hold_lock(cenv.store, release)
+    threading.Timer(0.2, release.set).start()
+    rec = cenv.http.get(f"{BASE}/settings/received", headers=PM_AUTH).json()
+    r = cenv.http.put(f"{BASE}/settings/received", headers=PM_AUTH,
+                      json={"version": rec["version"], "value": DEFAULT_RECEIVED})
+    t.join(5)
+    assert r.status_code == 200, r.text  # waited for the sync, then saved
+    assert r.json()["version"] == rec["version"] + 1
+
+    # held longer than the wait: 409 sync_running, nothing written
+    monkeypatch.setattr(ac, "SETTINGS_LOCK_WAIT", 0.1)
+    release = threading.Event()
+    t = _hold_lock(cenv.store, release)
     try:
-        for name in ("scope", "tags", "scope"):
-            cur = cenv.http.get(f"{BASE}/settings/{name}", headers=PM_AUTH).json()
-            r = cenv.http.put(f"{BASE}/settings/{name}", headers=PM_AUTH, json=cur)
-            assert r.status_code == 200, r.text
-        assert len(retries()) == 1
+        for name in ("received", "scope", "tags"):
+            doc = cenv.http.get(f"{BASE}/settings/{name}", headers=PM_AUTH).json()
+            r = cenv.http.put(f"{BASE}/settings/{name}", headers=PM_AUTH, json=doc)
+            assert r.status_code == 409 and r.json() == {"error": "sync_running"}, name
+            assert cenv.http.get(f"{BASE}/settings/{name}",
+                                 headers=PM_AUTH).json()["version"] == doc["version"]
     finally:
-        cenv.coord.start = lambda mode, **kw: object()  # the retry now starts and exits
         release.set()
-    for t in retries():
         t.join(5)
-    assert retries() == [] and cenv.coord._retrying == set()
+
+
+def test_put_settings_apply_error_warns_and_queues_sync(cenv, monkeypatch):
+    started = []
+    cenv.coord.start_soon = lambda mode, **kw: started.append(mode)
+
+    def boom(*a, **kw):
+        raise RuntimeError("db hiccup")
+    monkeypatch.setattr(cp, "apply_rules", boom)
+    rec = cenv.http.get(f"{BASE}/settings/received", headers=PM_AUTH).json()
+    r = cenv.http.put(f"{BASE}/settings/received", headers=PM_AUTH,
+                      json={"version": rec["version"], "value": DEFAULT_RECEIVED})
+    assert r.status_code == 200, r.text
+    assert r.json()["version"] == rec["version"] + 1  # the save stands
+    assert r.json()["warning"] == "rules_not_applied"
+    assert "db hiccup" not in r.text
+    assert started == ["incremental"]
+    assert P not in cenv.store.sync_locks_held
+
+
+def test_put_settings_and_sync_never_interleave(cenv, monkeypatch):
+    """A save racing a real sync: every rule write happens with the lock held, the save's in
+    order write -> rederive -> regroup -> rescope; at the end every hash is current."""
+    import backend.app_conditions as ac
+    from backend.sync import NO_PICK_CHECK, run_sync
+    monkeypatch.setattr(ac, "SETTINGS_LOCK_RETRY", 0.01)
+    cenv.coord.start_soon = lambda mode, **kw: None
+    rid = _co_reviewer_rfi(cenv.store)
+    store = cenv.store
+    store.set_activity_log(P, {rid: ("s", None, [])})
+    events = []
+    for name, tag in (("put_settings_doc", "write"), ("set_received_v2", "rederive"),
+                      ("refresh_involvement", "regroup"), ("rescope", "rescope")):
+        real = getattr(store, name)
+
+        def spy(*a, _r=real, _t=tag, **kw):
+            events.append((_t, threading.current_thread().name, P in store.sync_locks_held))
+            return _r(*a, **kw)
+        monkeypatch.setattr(store, name, spy)
+    results = {}
+
+    def sync():
+        results["sync"] = run_sync(cenv.acc, store, P, "incremental",
+                                   expect_platform=NO_PICK_CHECK)
+    th = threading.Thread(target=sync, name="sync-thread")
+    th.start()
+    rec = cenv.http.get(f"{BASE}/settings/received", headers=PM_AUTH).json()
+    r = cenv.http.put(f"{BASE}/settings/received", headers=PM_AUTH,
+                      json={"version": rec["version"], "value": DEFAULT_RECEIVED})
+    th.join(30)
+    assert r.status_code == 200, r.text
+    assert results["sync"]["status"] in ("ok", "warning", "skipped"), results
+    assert all(locked for _, _, locked in events), events
+    save = [t for t, who, _ in events if who != "sync-thread"]
+    assert save.count("write") == 1 and save[0] == "write"
+    assert "rederive" in save and "regroup" in save
+    order = ["write", "rederive", "regroup", "rescope"]
+    firsts = [save.index(t) for t in order if t in save]
+    assert firsts == sorted(firsts)
+    rh, sh = _rule_hashes(store)
+    p = store.get_project(P)
+    assert (p["involvement_hash"], p["scope_hash"]) == (rh, sh)
+    assert store.get_rfi(P, rid).view_group == 1

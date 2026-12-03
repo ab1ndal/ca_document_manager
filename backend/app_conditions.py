@@ -13,10 +13,14 @@ All routes are under `/api/projects/{pid}` and checked server-side with `project
   `ViewService`). Targets dispatch through `TRY_TARGETS` (piece 4 adds nothing of its own;
   `highlight` needs `edit_rules`).
 - Settings PUTs need `edit_settings` and the project in `conditions` mode
-  (`projects.conditions_mode`; never inferred from views existing).
+  (`projects.conditions_mode`; never inferred from views existing). Each takes the project's
+  sync lock (waiting up to `SETTINGS_LOCK_WAIT`; busy -> 409 `sync_running`, nothing written),
+  then writes and applies the rules (`conditions.project.apply_rules`, DB only) in the request
+  (R7); an apply error after the write -> 200 with `warning: rules_not_applied` and a follow-up
+  sync.
 
 Error codes: 400 `bad_request` (malformed body), 403, 404, 409 (`stale_view`,
-`stale_settings`, `duplicate_name`, `tag_set_in_use`, `conditions_not_enabled` and the
+`stale_settings`, `sync_running`, `duplicate_name`, `tag_set_in_use`, `conditions_not_enabled` and the
 decision codes `no_review_pile` / `review_rules_unusable`: state conflicts, not bad input),
 410 `moved_to_views`, 422 (`invalid_condition` with plain-language `messages`, `invalid_name`,
 `invalid_order`, `invalid_tag_set`, `too_many_tag_sets`, `too_many_private_views`). Texts
@@ -53,6 +57,7 @@ from backend.conditions.tags import TagSet, find
 from backend.conditions_legacy import legacy_columns
 from backend.errors import DuplicateName, Forbidden, NotFound, StaleSettings, StaleView
 from backend.store import TOO_MANY_PRIVATE_VIEWS, check_catalog_name, view_columns_ok
+from backend.sync import acquire_sync_lock
 from backend.views import ViewService, _owner_key
 
 __all__ = ["TRY_TARGETS", "TryRequest", "add_condition_routes", "stored_view",
@@ -81,6 +86,10 @@ STATUS_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
 # settings route name -> (store document key, audit/sync behaviour handled below)
 SETTINGS_ROUTES = {"scope": "scope", "received": "received:rfi", "tags": "tag_sets:rfi"}
 _SLUG = re.compile(r"[^a-z0-9]+")
+# a settings save waits this long for a running sync to release the project's sync lock
+SETTINGS_LOCK_WAIT = 20.0
+SETTINGS_LOCK_RETRY = 0.5
+SETTINGS_LOCK_CHECKOUT = 1.0  # the lock's own connection; not available = busy
 
 
 # ====================================================================== small helpers
@@ -842,23 +851,42 @@ def _add_settings_routes(app: FastAPI, name: str) -> None:
         value, error = _check_settings(name, copy.deepcopy(body["value"]), store, ctx.pid, cctx)
         if error is not None:
             return error
+        # R7: under the project's sync lock, write -> re-derive -> regroup -> rescope, so a
+        # save never interleaves with a sync (each of these settings feeds the rule hashes)
+        cm, held = acquire_sync_lock(store, ctx.pid, lambda s: time.sleep(s),
+                                     SETTINGS_LOCK_WAIT, SETTINGS_LOCK_RETRY,
+                                     checkout_timeout=SETTINGS_LOCK_CHECKOUT)
+        if held is None:
+            return _err("sync_running", 409)
+        warning = None
         try:
-            version = store.put_settings_doc(ctx.pid, key, value, body["version"], ctx.user.upn)
-        except StaleSettings as e:
-            return _err("stale_settings", 409, version=e.version,
-                        value=_settings_value(name, store, ctx.pid, e.value, stored=True))
-        except KeyError:
-            raise NotFound() from None
-        if name in ("scope", "tags"):
-            # re-materialise `in_scope` under the sync lock (a tag set can change the scope);
-            # when a sync is already running, a follow-up is queued (`start_soon` retries)
+            try:
+                version = store.put_settings_doc(ctx.pid, key, value, body["version"],
+                                                 ctx.user.upn)
+            except StaleSettings as e:
+                return _err("stale_settings", 409, version=e.version,
+                            value=_settings_value(name, store, ctx.pid, e.value, stored=True))
+            except KeyError:
+                raise NotFound() from None
+            try:
+                cproject.apply_rules(store, ctx.pid, rederive_limit=None)
+            except Exception:  # noqa: BLE001 - the save stands; views show stale, sync retries
+                logger.warning("project %s: rules not applied after %s save", ctx.pid, name,
+                               exc_info=True)
+                warning = "rules_not_applied"
+        finally:
+            cm.__exit__(None, None, None)
+        if warning is not None:
             try:
                 ctx.runtime.sync.start_soon("incremental")
-            except Exception:  # noqa: BLE001 - the save stands; the next sync re-scopes
+            except Exception:  # noqa: BLE001 - the next scheduled sync applies them
                 logger.warning("project %s: sync after %s save not started", ctx.pid, name,
                                exc_info=True)
-        return _json({"version": version,
-                      "value": _settings_value(name, store, ctx.pid, value, stored=True)})
+        out = {"version": version,
+               "value": _settings_value(name, store, ctx.pid, value, stored=True)}
+        if warning is not None:
+            out["warning"] = warning
+        return _json(out)
 
     get_settings.__name__ = f"get_settings_{name}"
     put_settings.__name__ = f"put_settings_{name}"
