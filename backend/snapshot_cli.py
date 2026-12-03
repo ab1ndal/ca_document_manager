@@ -72,8 +72,9 @@ the NYA marks or stored groups) and `readsReceived` (its filter reads "Received 
 level `involvement` (`{id: "assignee" | "coreviewer" | "both" | "neither"}` on current data for
 every RFI in any view's default group), `coverage` (`store.view_health`) and `numbers` (`{id:
 RFI number}` of every RFI a view names, so `gate` prints numbers) and `firstSeen` (`{id: when
-NYA first had it | None}` for the default-group RFIs; never compared) and `ignored` (sorted ids
-of the live draft / void / private RFIs, in no group; never compared). Every snapshot records
+NYA first had it | None}` for the default-group RFIs; never compared), `accUpdated` (`{id: ACC
+update time | None}` of every RFI in a view's other groups; never compared) and `ignored`
+(sorted ids of the live draft / void / private RFIs, in no group; never compared). Every snapshot records
 `takenAt` (UTC; never compared). `arrivalEvidence` records history-derived arrival, first
 sync observation and first storage times; `gate` uses only these proven times to excuse an
 unexpected default-group addition after the before snapshot (a note). A key on one side only (an
@@ -117,6 +118,7 @@ STABLE_COUNTS = ("items", "review", "rejected")
 SNAPSHOT_USER = User("snapshot", "snapshot@localhost", "Snapshot", True)
 # the groups a conditions snapshot records besides the default one (the bucket keys)
 OTHER_GROUPS = ("open_other", "closed")
+GROUP_WORDS = {"open_other": "Open, with others", "closed": "Closed"}
 # per-view keys only a conditions snapshot carries: `groupIds` compared when both sides have
 # it, the expectations never; one side only -> a note
 _GROUP_VIEW_KEYS = ("groupIds", "expectedCoreviewer", "readsReceived")
@@ -382,6 +384,15 @@ def snapshot(views_service, user, project_id: str | None = None) -> dict:
         out["ignored"] = sorted(m["id"] for m in store.rfi_marks(project_id)
                                 if m.get("ignored") and not m["deleted"])
         out["numbers"] = {rid: groups.number(rid) for rid in sorted(named)}
+        # ACC update time of every RFI listed in another group: `gate` excuses a group-1
+        # removal the RFI moved to another group for after an ACC change past `takenAt`
+        grouped = sorted(set().union(*(set(ids) for v in views.values()
+                                       for ids in v["groupIds"].values())))
+        rows = store.get_rfis(project_id, grouped) if grouped else {}
+        out["accUpdated"] = {
+            rid: (at.isoformat() if (r := rows.get(rid)) is not None
+                  and (at := r.acc_updated_at) else None)
+            for rid in grouped}
         # when NYA first had each listed RFI: `gate` excuses an addition that arrived after
         # the before snapshot was taken
         derived = store.get_rfi_derived(project_id, sorted(default)) if default else {}
@@ -1127,6 +1138,20 @@ def _arrived_after(rid: str, before: dict, after: dict) -> bool:
     return observed is not None and stored is not None and observed > taken and stored > taken
 
 
+def _moved_after_change(rid: str, view_after: dict, before: dict, after: dict) -> str | None:
+    """The words of the other group the after snapshot lists `rid` in (same view), when its
+    ACC update time (`accUpdated`) is later than the before snapshot's `takenAt`; else None
+    (no time on either side: not excused)."""
+    taken = _when(before.get("takenAt"))
+    changed = _when((after.get("accUpdated") or {}).get(rid))
+    if taken is None or changed is None or changed <= taken:
+        return None
+    for group in OTHER_GROUPS:
+        if rid in ((view_after.get("groupIds") or {}).get(group) or ()):
+            return GROUP_WORDS[group]
+    return None
+
+
 def gate(before: dict, after: dict, labels: Labels | None = None
          ) -> tuple[list[str], list[str]]:
     """(failures, notes) of the rule switch between the snapshot before it and the one after
@@ -1135,7 +1160,9 @@ def gate(before: dict, after: dict, labels: Labels | None = None
     listed, or a before id removed fails (a removal is a note when the view's filter reads
     "Received by NYA" and the RFI's received date moved); co-reviewer additions are notes, and
     so is an unexpected addition with proven arrival evidence after the before snapshot's
-    `takenAt` (history, or sync observing a newly stored row). A before id the
+    `takenAt` (history, or sync observing a newly stored row). A removal is also a note when
+    the after snapshot lists the RFI in another group of the view and its ACC update time
+    (`accUpdated`) is after `takenAt` (changed in ACC between the snapshots). A before id the
     after snapshot lists as `ignored` (draft, void or private, Revision 2) is a removal note. The
     after coverage must show no unread history and no ungrouped RFI (both leave ignored RFIs
     out; RFIs NYA's ACC account can't see are a note); a view in one snapshot only fails."""
@@ -1189,6 +1216,9 @@ def gate(before: dict, after: dict, labels: Labels | None = None
             elif a.get("readsReceived") and r in rb and r in ra and rb[r] != ra[r]:
                 notes.append(f"note: {view}: - {labels.rfi(r)} (received date moved: "
                              f"{rb[r]} -> {ra[r]})")
+            elif (moved := _moved_after_change(r, a, before, after)) is not None:
+                notes.append(f"note: {view}: - {labels.rfi(r)} (changed in ACC after the "
+                             f"before-snapshot; now {moved})")
             else:
                 failures.append(f"{view}: - {labels.rfi(r)} (removed)")
     return failures, notes

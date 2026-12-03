@@ -1157,6 +1157,48 @@ def test_gate_removed_void_or_private_rfi_is_a_note():
     assert notes == ["note: INC 1: - RFI B (draft, void or private: ignored)"]
 
 
+def moved_snaps():
+    """RFI B in group 1 before; after, listed in another group of the same view."""
+    before = gsnap({"INC 1": gv(["a", "b"])})
+    before["takenAt"] = BEFORE_AT
+    after = gsnap({"INC 1": {**gv(["a"], expected=[]),
+                             "groupIds": {"open_other": ["b"], "closed": []}}})
+    after["accUpdated"] = {"b": "2026-12-02T19:03:00+00:00"}
+    return before, after
+
+
+def test_gate_removal_changed_in_acc_after_the_before_snapshot_is_a_note():
+    before, after = moved_snaps()
+    failures, notes = snapshot_cli.gate(before, after)
+    assert failures == []
+    assert notes == ["note: INC 1: - RFI B (changed in ACC after the before-snapshot; now "
+                     "Open, with others)"]
+    after["views"]["INC 1"]["groupIds"] = {"open_other": [], "closed": ["b"]}
+    assert snapshot_cli.gate(before, after)[1] == [
+        "note: INC 1: - RFI B (changed in ACC after the before-snapshot; now Closed)"]
+
+
+def test_gate_removal_not_in_another_group_still_fails():
+    before, after = moved_snaps()
+    after["views"]["INC 1"]["groupIds"] = {"open_other": [], "closed": []}
+    assert snapshot_cli.gate(before, after) == (["INC 1: - RFI B (removed)"], [])
+
+
+def test_gate_removal_changed_before_the_before_snapshot_still_fails():
+    before, after = moved_snaps()
+    after["accUpdated"] = {"b": "2026-12-02T15:59:00+00:00"}
+    assert snapshot_cli.gate(before, after) == (["INC 1: - RFI B (removed)"], [])
+    # an older after snapshot without ACC update times: no silent pass
+    del after["accUpdated"]
+    assert snapshot_cli.gate(before, after) == (["INC 1: - RFI B (removed)"], [])
+
+
+def test_gate_removal_without_before_time_still_fails():
+    before, after = moved_snaps()
+    del before["takenAt"]
+    assert snapshot_cli.gate(before, after) == (["INC 1: - RFI B (removed)"], [])
+
+
 @pytest.mark.parametrize("status", ["void", "draft"])
 def test_gate_passes_when_rfis_turn_private_or_void(memory_store, status):
     """Revision 2: an RFI ACC refuses as not visible, or one voided, never blocks the gate."""
@@ -1185,8 +1227,14 @@ def test_snapshot_records_time_and_first_sightings(memory_store):
     assert set(snap["firstSeen"]) == listed_ids
     derived = store.get_rfi_derived(P, [ID_05887])[ID_05887]
     assert snap["firstSeen"][ID_05887] == derived["nyaFirstSeenAt"].isoformat()
+    grouped = set().union(*(set(ids) for v in snap["views"].values()
+                            for ids in v["groupIds"].values()))
+    assert grouped and set(snap["accUpdated"]) == grouped
+    for rid in grouped:
+        at = store.get_rfi(P, rid).acc_updated_at
+        assert snap["accUpdated"][rid] == (at.isoformat() if at else None)
     legacy = snapshot_cli.snapshot(ViewService(store, P, conditions_mode="legacy"), USER)
-    assert "takenAt" in legacy and "firstSeen" not in legacy
+    assert "takenAt" in legacy and "firstSeen" not in legacy and "accUpdated" not in legacy
 
 
 def test_prove_through_real_memostore_with_groups(memory_store, monkeypatch, capsys):

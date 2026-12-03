@@ -66,7 +66,10 @@ Notes:
   co-reviewer now (listed by number); a move explained by a changed "Received by NYA" date is a
   `note:` line, and so is an addition NYA first had (first sighting, else received date) after
   the before snapshot's `takenAt` ("arrived after the before-snapshot": a genuine arrival between
-  the snapshots). A before snapshot without `takenAt` (taken by older code) excuses no arrival:
+  the snapshots). A removal is a `note:` too when the after snapshot lists the RFI in another
+  group of that view and ACC updated it after `takenAt` ("changed in ACC after the
+  before-snapshot; now Open, with others / Closed", e.g. NYA answered it in between); an after
+  snapshot without `accUpdated` (older code) excuses none. A before snapshot without `takenAt` (taken by older code) excuses no arrival:
   retake `closed-dark.json` with the current code. Coverage: unread history fails. Void and
   private RFIs (ACC 403 "no view permission on rfi", marked history-inaccessible by the
   sync/backfill) are ignored (spec Revision 2): in no group, never counted, never a failure; a
