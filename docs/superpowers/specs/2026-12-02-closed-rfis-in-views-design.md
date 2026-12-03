@@ -1,6 +1,7 @@
 # Closed RFIs in the views — design
 
-Date: 2026-12-02 · Status: draft for user approval · Branch: feature branch off `v2`
+Date: 2026-12-02 · Status: approved; **revised after Codex review + council (see "Revision 1" at
+the end — it overrides earlier sections where they differ)** · Branch: `feat/closed-rfis` off `v2`
 
 ## Intent
 
@@ -181,3 +182,103 @@ activity crawl keeps it current (changed RFIs; open RFIs re-read every 10 min).
 - Exact leaf/field name for the mark in the condition model and editor wording.
 - Store protocol additions + in-memory fake + contract tests; snapshot/prove support for groups.
 - Frontend component shape (follow impeccable + taste skills).
+
+## Revision 1 (2026-12-02, after Codex adversarial review + 5-advisor council) — overrides above
+
+Live facts (UCSF, read-only checks 2026-12-02): "NYA" = one shared ACC account ("NYA Team");
+NYA staff are never assigned individually. NYA assignee now: open 17, openRev2 39, draft 1,
+answered*/submitted 0. NYA co-reviewer only now: open 3, closed 27.
+
+### R1. Groups (replaces §4 group rules and the group names)
+
+| Group | Name (UI) | Contents |
+|---|---|---|
+| 1 (default) | **With NYA now** | status in `OPEN_STATUSES` (open, openRev1, openRev2) AND received rule holds on current data (NYA assignee or co-reviewer now) |
+| 2 | **Open, with others** | every other non-terminal status (draft, submitted, answered, answeredManager, answeredRev1/2, any unknown non-terminal code) whatever the assignee, plus `OPEN_STATUSES` rows not with NYA |
+| 3 | **Closed** | `TERMINAL_STATUSES = ("closed", "void", "rejected")` |
+| 4 | **All** | 1 + 2 + 3 |
+
+Reason: ACC can leave NYA as assignee after NYA answered; answered/draft must not raise "with NYA"
+alarms, and group 1 must equal today's rule widened only by co-reviewers. Every row shows its plain
+ACC status word (already in the table). `TERMINAL_STATUSES` lives next to `OPEN_STATUSES` in
+`store.py`; `conditions/fields.CLOSED_STATUSES` (closed, void — used by "overdue"/"days open") is
+unchanged. If an RFI leaves a terminal status (e.g. rejected reopened) it simply regroups and gets
+the detail-stale flag (R5).
+
+### R2. Involvement = sticky observations (replaces §2 "Derived, not sticky")
+
+Stored per RFI (columns on `rfi_derived`, new migration 12): `nya_first_seen_at`,
+`nya_last_seen_at` (timestamptz), `nya_seen_source` (`current` | `history`; source of the first
+sighting), `nya_seen_account` (ACC user id). Mark = `nya_first_seen_at IS NOT NULL`. Writers only
+set (COALESCE) / advance last-seen; **nothing ever clears it**, including rule changes, rollback or
+reconnect (a narrower rule never removes RFIs; accepted trade-off: a wrong sighting stays — its
+source/date are shown in the detail panel as "Why it's here: NYA co-reviewer since 3 Mar").
+Writers: sync upsert (current data, received rule on current RFI) and the activity crawl / history
+backfill / rule-change re-derivation (history: `received_at_v2` from history, never the fallback).
+A reconnect to a different ACC account: existing marks stay (account id recorded); new sightings
+use the new account.
+
+### R3. View list (replaces §3)
+
+List = `nya_first_seen_at IS NOT NULL AND deleted_at IS NULL AND <editable scope>`. The mark is an
+invariant outside the editable scope; the scope can only narrow (default scope = no extra
+condition). Scope no longer carries status. RFIs NYA took part in that ACC no longer returns
+(`deleted_at` set) are not listed but counted: notice "N RFIs NYA took part in are no longer in
+ACC" (PM/Admin), never silently dropped.
+
+### R4. Sync search stays narrow (fixes Codex e)
+
+The view scope never feeds ACC search narrowing. Incremental reconcile keeps "open + NYA assignee
+now" plus the existing background `_open_refresh`, widened from `OPEN_STATUSES` to **every
+non-terminal status** (UCSF ~290 rows) so silent reassignments, co-reviewer changes and group-2
+rows refresh every 10 min. Closed rows: updatedAt window + daily full sync.
+
+### R5. Group stored per RFI; counts = GROUP BY (replaces §4 counts strategy, Codex d)
+
+`rfi_derived.view_group` (smallint 1/2/3) written whenever the sync, the crawl or a rule switch
+writes the RFI or its mark. A view request reads only the requested group's rows (+ classification
+on those rows) and the four counts from one `GROUP BY view_group` over the listed rows. Chip counts
+= RFIs in the group (before increment classification) — label "N RFIs NYA took part in" — not
+per-bucket counts; the table under the chip keeps today's included / needs review / rejected
+split. Budget (test on 6.5k fake rows): view rows endpoint p95 ≤ today's + 20 %.
+
+### R6. Detail freshness for closed RFIs (replaces "re-read once", Codex f)
+
+`rfi_derived.detail_stale` (bool) set when the stored status changes into or out of
+`TERMINAL_STATUSES`; cleared only by a successful detail read. Sync re-reads stale details (cap
+per run, oldest first). Count shown to PM/Admin ("N closed RFIs waiting for a refresh").
+
+### R7. Rule switch / rollback under the sync lock (Codex b)
+
+Saving `received:rfi` or `scope` and the CLI rule switch take the project's sync lock, then in
+order: write settings → re-derive history marks (DB only, uncapped for the switch) → recompute
+`view_group` → rescope → release. Rollback = same path with the previous settings version; marks
+stay (R2).
+
+### R8. Coverage + rollout gate (replaces §7 and rollout step 1/3, Codex c)
+
+Coverage = non-deleted RFIs with **no stored activity log** or a log in the pre-`model` format
+(entries without `model`) — comments excluded; shown in groups 2–4 until 0. Rollout gate, all
+must pass: (1) coverage = 0; (2) `snapshot_cli compare` before/after: group 1 of each shared INC
+view = today's list + only the co-reviewer additions (listed by number); (3) reconcile against
+NYA's Excel log (`backups/nya-logs/INC 3 - RFI & Submittal Log.xlsx`, RFIs sheet): every RFI
+number in the log is in the app's All group or explained (not in ACC / never with NYA account);
+unexplained = stop.
+
+### R9. Increments, decisions, export (council blind spot)
+
+Closed RFIs run through the same INC 1–6 classification; existing Accept/Reject decisions apply
+unchanged (signature staleness rules unchanged). `prove --axis conditions` and snapshots gain the
+group dimension. INC 3 log export and normal export follow the shown group (file name/header names
+the group). No new decisions are created by the rollout.
+
+### R10. Old-format history (the "Created the RFI" bug)
+
+A stored activity log whose entries lack `model` counts as not current (history signature check),
+so the crawl/backfill re-reads it instead of guessing the wording. (Live data already fixed
+2026-12-02 by marking 565 such logs stale + backfill.)
+
+### Out of scope (council ideas, later)
+
+Ball-in-court ledger (gain/lose rows), turnaround metrics, "came back to NYA" alerts, firm-wide
+portfolio list, "N RFIs NYA never touched" browser.
