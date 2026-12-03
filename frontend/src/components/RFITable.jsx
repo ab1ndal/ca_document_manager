@@ -336,7 +336,7 @@ const RFITable = ({
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex shrink-0 flex-wrap items-center gap-x-5 gap-y-1 border-b border-slate-100 px-4 pb-2 text-xs text-slate-600">
+      <div className="flex shrink-0 flex-wrap items-center gap-x-5 gap-y-1 border-b border-slate-100 px-4 pb-1.5 text-xs text-slate-600">
         {onOpenRfi ? <span className="text-slate-500">Click a row (or press Enter) to read the full RFI.</span> : null}
         <span className="font-semibold text-slate-700">Row colour</span>
         {LEGEND.map((l) => (

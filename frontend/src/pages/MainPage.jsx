@@ -1,7 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader, CardContent } from "@/components/ui/card";
-import { AlertTriangle, ChevronLeft, ChevronRight, Clock, CloudOff, Eye, RefreshCw, Settings, Wrench } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight, CloudOff, Eye, RefreshCw, Settings, Wrench } from "lucide-react";
 import FiltersPanel from "@/components/filters/FiltersPanel";
 import RFITable from "@/components/RFITable";
 import ExportButton from "@/components/ExportButton";
@@ -30,7 +30,10 @@ import { REVIEW_HEADING_ID } from "@/lib/focus";
 import { DEFAULT_INCREMENT, toIncrement } from "@/lib/increments";
 import { clientErrors, emptyCondition } from "@/lib/conditions";
 import { describeSetupError } from "@/lib/setup";
-import { coverageText, detailWaitingText, exportGroupOf, goneText, groupFromUrl, searchWithGroup, ungroupedText } from "@/lib/viewGroups";
+import { exportGroupOf, groupFromUrl, searchWithGroup } from "@/lib/viewGroups";
+import { buildNotices, isDisconnectedWarning } from "@/lib/notices";
+import { readUiFlag, writeUiFlag } from "@/lib/uiPrefs";
+import NoticeLine from "@/components/NoticeLine";
 import {
   columnKeys,
   isConditionsMode,
@@ -275,6 +278,15 @@ export default function MainPage({
   // another project (App keys this page by project) does not inherit the link
   useEffect(() => () => writeRfiParam(""), []);
   const resultsHeadingRef = useRef(null);
+  // Needs review starts collapsed (the log gets the height); each person's choice is remembered.
+  const [reviewOpen, setReviewOpen] = useState(() => readUiFlag(me?.oid, "reviewOpen", false));
+  const changeReviewOpen = useCallback(
+    (next) => {
+      setReviewOpen(next);
+      writeUiFlag(me?.oid, "reviewOpen", next);
+    },
+    [me?.oid]
+  );
   // On close, when the opener is gone (its review row moved after a decision, or the grid
   // re-rendered the cell): the grid's focused cell, else the review list, else the results.
   const detailFocusFallbacks = useCallback(
@@ -621,7 +633,7 @@ export default function MainPage({
     return all.find((r) => r?.id === openRfi.id) || null;
   }, [openRfi, data]);
   const counts = data?.counts || {};
-  const warnings = data?.warnings || [];
+  const warnings = useMemo(() => data?.warnings || [], [data]);
   // The group switch shows when the server answers with groups (conditions mode); while another
   // group loads (no rows yet) it keeps the last counts so the control does not jump away.
   const [shownGroupCounts, setShownGroupCounts] = useState(null);
@@ -643,7 +655,7 @@ export default function MainPage({
     : !isInc
       ? "No RFIs match this search. Try fewer words, or OR between alternatives."
       : reviewCount
-        ? "No RFIs included yet. Check Needs review below."
+        ? "No RFIs included yet. Check Needs review above."
         : "No RFIs in this increment yet.";
   const errorText = conditions ? viewLoadError(v.error, shownView) : describeLoadError(v.error, v.view || filters.increment);
   const loadingName = conditions ? shownView || "this view" : v.view || filters.increment;
@@ -658,8 +670,13 @@ export default function MainPage({
   const tableRows = useMemo(() => filterByFlags(data?.items || [], shownFlags), [data, shownFlags]);
   // Loud, not silent: people who can name fields hear about ACC fields that have none.
   const unnamedWarning = allowSettings ? unnamedFieldsWarning(fieldSource?.catalog) : "";
-  const showAccBanner =
-    project.connection?.connected === false && !warnings.some((w) => /disconnected/i.test(w));
+  // ACC disconnected: one red banner with what to do (the server's warning says the same).
+  const showAccBanner = project.connection?.connected === false || warnings.some(isDisconnectedWarning);
+  // Every other notice on one quiet line, duplicates dropped.
+  const notices = useMemo(
+    () => buildNotices({ warnings, historyUnread, goneFromAcc, ungrouped, detailWaiting }),
+    [warnings, historyUnread, goneFromAcc, ungrouped, detailWaiting]
+  );
 
   const header = (
     <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 rounded-2xl border border-slate-200 bg-white/80 px-6 py-4 shadow-sm backdrop-blur">
@@ -827,7 +844,7 @@ export default function MainPage({
           </aside>
 
           {/* RESULTS */}
-          <main className="flex min-w-0 flex-1 flex-col gap-3">
+          <main className="flex min-w-0 flex-1 flex-col gap-2">
             {offline ? (
               <Banner
                 tone="slate"
@@ -852,21 +869,7 @@ export default function MainPage({
                 {unnamedWarning}
               </Banner>
             ) : null}
-            {warnings.length > 0 ? (
-              <Banner>
-                {warnings.map((w) => (
-                  <p key={w}>{w}</p>
-                ))}
-              </Banner>
-            ) : null}
-            {historyUnread > 0 ? <Banner>{coverageText(historyUnread)}</Banner> : null}
-            {goneFromAcc > 0 ? <Banner>{goneText(goneFromAcc)}</Banner> : null}
-            {ungrouped > 0 ? <Banner>{ungroupedText(ungrouped)}</Banner> : null}
-            {detailWaiting > 0 ? (
-              <Banner tone="slate" icon={Clock}>
-                {detailWaitingText(detailWaiting)}
-              </Banner>
-            ) : null}
+            <NoticeLine notices={notices} />
 
             <Card className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
               {/* Thin progress bar: later loads keep the rows visible. */}
@@ -874,7 +877,7 @@ export default function MainPage({
                 <div className="absolute inset-x-0 top-0 z-10 h-0.5 animate-pulse bg-sky-500" role="progressbar" aria-label="Loading" />
               ) : null}
 
-              <CardHeader className="flex flex-col gap-2 pb-3">
+              <CardHeader className="flex flex-col gap-2 space-y-0 px-4 pb-2 pt-3">
                 <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                     <h2 ref={resultsHeadingRef} tabIndex={-1} className="text-xl font-semibold leading-none tracking-tight rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600">{shownView}</h2>
@@ -896,6 +899,7 @@ export default function MainPage({
                   <div className="flex flex-wrap items-center gap-2">
                     <Button
                       variant="outline"
+                      size="sm"
                       className="shadow-sm"
                       onClick={v.markSeen}
                       disabled={!newCount || v.fromCache}
@@ -903,7 +907,7 @@ export default function MainPage({
                     >
                       <Eye className="h-4 w-4" aria-hidden="true" /> Mark all seen
                     </Button>
-                    <Button variant="outline" onClick={handleSearch} className="shadow-sm" title="Reload this view">
+                    <Button variant="outline" size="sm" onClick={handleSearch} className="shadow-sm" title="Reload this view">
                       <RefreshCw className={`h-4 w-4 ${v.loading ? "animate-spin motion-reduce:animate-none" : ""}`} aria-hidden="true" /> Refresh
                     </Button>
                     {allowExport ? (
@@ -919,6 +923,8 @@ export default function MainPage({
                     ) : null}
                   </div>
                 </div>
+                {/* One row on wide screens: which RFIs, highlights, then sync state on the right. */}
+                <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
                 {shownGroupCounts ? (
                   <GroupSwitch value={group} counts={shownGroupCounts} onChange={handleGroupChange} />
                 ) : null}
@@ -972,17 +978,22 @@ export default function MainPage({
                     ) : null}
                   </div>
                 ) : null}
-                <SyncStatus
-                  sync={data?.sync}
-                  refreshInfo={v.refreshInfo}
-                  onSyncNow={v.syncNow}
-                  canFullSync={allowFullSync}
-                />
+                <div className="min-w-0 sm:ml-auto">
+                  <SyncStatus
+                    sync={data?.sync}
+                    refreshInfo={v.refreshInfo}
+                    onSyncNow={v.syncNow}
+                    canFullSync={allowFullSync}
+                  />
+                </div>
+                </div>
               </CardHeader>
 
               {isInc && data && (data.review?.length || acceptedRows.length || data.rejected?.length) ? (
-                <div className="max-h-[40%] min-h-0 shrink-0 px-4 pb-3">
+                <div className="max-h-[40%] min-h-0 shrink-0 px-4 pb-2">
                   <ReviewPanel
+                    open={reviewOpen}
+                    onOpenChange={changeReviewOpen}
                     review={data.review}
                     accepted={acceptedRows}
                     rejected={data.rejected}

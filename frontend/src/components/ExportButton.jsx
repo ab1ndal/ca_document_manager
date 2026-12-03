@@ -157,6 +157,7 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast 
     <div className="relative" ref={menuRef}>
       <Button
         variant="secondary"
+        size="sm"
         className="shadow-sm gap-2"
         onClick={() => setOpen((o) => !o)}
         disabled={!enabled || !!busy}
