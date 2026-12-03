@@ -971,7 +971,8 @@ class InMemoryStore:
                 continue
             was = old.deleted_at is None and old.in_scope
             changed = (old.data != data or old.deleted_at is not None
-                       or (detail and not old.has_detail))
+                       or (detail and not old.has_detail)
+                       or (derived.get(rid) or {}).get("view_group") is None)
             if not changed:
                 if detail and rid in derived:
                     derived[rid]["detail_stale"] = False
@@ -1109,7 +1110,7 @@ class InMemoryStore:
                 unread += not log_is_current(e.get("acts"))
                 waiting += (marked and e.get("view_group") == GROUP_CLOSED
                             and (bool(e.get("detail_stale")) or not r.has_detail))
-                ungrouped += marked and e.get("view_group") is None
+                ungrouped += e.get("view_group") is None
             return {"history_unread": unread, "gone_from_acc": gone,
                     "detail_waiting": waiting, "ungrouped": ungrouped}
 

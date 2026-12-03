@@ -1456,8 +1456,9 @@ class Store(Protocol):
         failing `history.log_is_current` (comments ignored; a STALE signature over stored
         entries does not count); `gone_from_acc` = marked rows deleted in ACC;
         `detail_waiting` = live marked group-3 rows with `detail_stale` or never read in
-        detail; `ungrouped` = live marked rows with no `view_group` (written by code before
-        migration 12: missing from every group until rewritten)."""
+        detail; `ungrouped` = live rows with no `view_group`, marked or not (written by code
+        from before migration 12: missing from every group until the next upsert of the row,
+        which rewrites it even when its data is unchanged)."""
         ...
 
     def detail_due(self, project_id: str, limit: int) -> list[str]:

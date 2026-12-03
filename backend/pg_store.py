@@ -113,10 +113,13 @@ _RFI_NAMES = ", ".join(col for _, col in _RFI_FIELDS)
 _RFI_COLS = ", ".join(f"{alias}.{col}" for alias, col in _RFI_FIELDS)
 _RFI_FROM = ("rfis r LEFT JOIN rfi_derived d"
              " ON d.project_id = r.project_id AND d.rfi_id = r.id")
-# An activity log stored before entries kept `model` (old format: counts as unread). SQL form
-# of `conditions.history.log_is_current`; `{col}` = the activity_entries column (an array).
-_LOG_OLD_FORMAT_SQL = ("EXISTS (SELECT 1 FROM jsonb_array_elements({col}) e"
-                       " WHERE jsonb_typeof(e) = 'object' AND NOT e ? 'model')")
+# An activity log stored before entries kept `model`, or not a JSON array (old format: counts
+# as unread). SQL form of `not conditions.history.log_is_current` for a non-NULL `{col}` (the
+# activity_entries column); CASE keeps jsonb_array_elements off non-arrays.
+_LOG_OLD_FORMAT_SQL = ("(CASE WHEN jsonb_typeof({col}) = 'array'"
+                       " THEN EXISTS (SELECT 1 FROM jsonb_array_elements({col}) e"
+                       " WHERE jsonb_typeof(e) = 'object' AND NOT e ? 'model')"
+                       " ELSE true END)")
 _CAT_TABLES = ("catalog_options", "catalog_fields", "catalog_versions")  # delete order (FK)
 
 
@@ -1878,10 +1881,15 @@ class PostgresStore:
         ids = sorted(folded)  # stable lock order
         now = self.now()
         new_data = ("excluded.data" if detail else "rfis.data || excluded.data")
-        changed = ("rfis.data IS DISTINCT FROM excluded.data OR rfis.deleted_at IS NOT NULL"
+        # A row with no view_group (written by code from before migration 12, e.g. an old
+        # instance sharing the database) is rewritten even when its data is unchanged.
+        changed = ("(rfis.data IS DISTINCT FROM excluded.data OR rfis.deleted_at IS NOT NULL"
                    " OR NOT rfis.has_detail" if detail else
-                   "rfis.data IS DISTINCT FROM (rfis.data || excluded.data)"
-                   " OR rfis.deleted_at IS NOT NULL")
+                   "(rfis.data IS DISTINCT FROM (rfis.data || excluded.data)"
+                   " OR rfis.deleted_at IS NOT NULL") + (
+                   " OR NOT EXISTS (SELECT 1 FROM rfi_derived g"
+                   " WHERE g.project_id = rfis.project_id AND g.rfi_id = rfis.id"
+                   " AND g.view_group IS NOT NULL))")
         # became_candidate_at: `u.bn` = stamp now. Legacy (no scope): an insert in scope, an
         # update newly in scope (SQL below). Conditions: computed per row (group 1 entry).
         became = ("CASE WHEN excluded.in_scope AND NOT (rfis.deleted_at IS NULL AND rfis.in_scope)"
@@ -2037,15 +2045,13 @@ class PostgresStore:
                 "SELECT"
                 "  count(*) FILTER (WHERE r.deleted_at IS NULL AND ("
                 "    d.activity_entries IS NULL"
-                "    OR jsonb_typeof(d.activity_entries) <> 'array'"
                 "    OR " + _LOG_OLD_FORMAT_SQL.format(col="d.activity_entries") + ")),"
                 "  count(*) FILTER (WHERE r.deleted_at IS NOT NULL"
                 "    AND d.nya_first_seen_at IS NOT NULL),"
                 "  count(*) FILTER (WHERE r.deleted_at IS NULL"
                 "    AND d.nya_first_seen_at IS NOT NULL AND d.view_group = 3"
                 "    AND (d.detail_stale OR NOT r.has_detail)),"
-                "  count(*) FILTER (WHERE r.deleted_at IS NULL"
-                "    AND d.nya_first_seen_at IS NOT NULL AND d.view_group IS NULL)"
+                "  count(*) FILTER (WHERE r.deleted_at IS NULL AND d.view_group IS NULL)"
                 f" FROM {_RFI_FROM} WHERE r.project_id = %s", (project_id,)).fetchone()
         return {"history_unread": int(row[0]), "gone_from_acc": int(row[1]),
                 "detail_waiting": int(row[2]), "ungrouped": int(row[3])}

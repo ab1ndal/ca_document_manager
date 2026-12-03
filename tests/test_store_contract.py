@@ -4402,11 +4402,53 @@ def test_view_health_counts_marked_rows_without_group(store, rfi_factory):
     store.upsert_search_rows(P, [a, b, theirs], scope=_x_scope)
     assert store.view_health(P)["ungrouped"] == 0
     _ungroup(store, P, a["id"])
-    _ungroup(store, P, theirs["id"])  # unmarked: not counted
-    assert store.view_health(P)["ungrouped"] == 1
+    _ungroup(store, P, theirs["id"])  # unmarked rows count too
+    assert store.view_health(P)["ungrouped"] == 2
     assert _ids(store.view_rows(P, None)) == [b["id"]]  # the drop the counter shows
     store.upsert_search_rows(P, [{**a, "title": "X a2"}], scope=_x_scope)  # rewritten: fixed
+    assert store.view_health(P)["ungrouped"] == 1
+    store.upsert_search_rows(P, [theirs], scope=_x_scope)  # same data: still rewritten
     assert store.view_health(P)["ungrouped"] == 0
+
+
+def _drop_derived(store, pid, rid):
+    """A row inserted by pre-12 code after the migration: no derived row at all."""
+    if hasattr(store, "_pool"):
+        with store._pool.connection() as conn:
+            conn.execute("DELETE FROM rfi_derived WHERE project_id = %s AND rfi_id = %s",
+                         (pid, rid))
+    else:
+        store._derived[pid].pop(rid)
+
+
+def test_unchanged_row_without_group_is_regrouped_and_marked(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    a = rfi_factory(status="open", title="X a")
+    store.upsert_search_rows(P, [a], scope=_x_scope)
+    _drop_derived(store, P, a["id"])
+    assert store.view_rows(P, None) == []
+    assert store.view_health(P)["ungrouped"] == 1
+    store.upsert_search_rows(P, [a], scope=_x_scope)  # identical search row
+    assert _ids(store.view_rows(P, 1)) == [a["id"]]
+    assert store.view_health(P)["ungrouped"] == 0
+    assert store.upsert_search_rows(P, [a], scope=_x_scope) == 0  # grouped: no rewrite
+
+
+def _set_raw_activity(store, pid, rid, value):
+    if hasattr(store, "_pool"):
+        from psycopg.types.json import Jsonb
+        with store._pool.connection() as conn:
+            conn.execute("UPDATE rfi_derived SET activity_entries = %s"
+                         " WHERE project_id = %s AND rfi_id = %s", (Jsonb(value), pid, rid))
+    else:
+        store._derived[pid][rid]["acts"] = value
+
+
+def test_history_signatures_non_array_log_counts_as_unread(store):
+    store.set_activity_log(P, {"bad": ("sig-b", None, [{"id": "1", "model": "rfi"}]),
+                               "ok": ("sig-o", None, [{"id": "1", "model": "rfi"}])})
+    _set_raw_activity(store, P, "bad", {"not": "a list"})
+    assert store.get_history_signatures(P, ["bad", "ok"]) == {"ok": ("sig-o", None)}
 
 
 def test_set_activity_log_resets_received_hash(store, clock, rfi_factory):
