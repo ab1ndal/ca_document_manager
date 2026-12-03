@@ -19,8 +19,13 @@ response, INC 3 SSK# — backfill done (6,521 folders, 0 pending); open RFIs re-
 ENABLED (→ nhph@nyase.com + abindal@nyase.com).
 **Next, in order:**
 1. (done) health alert on: web test `cadocmgr-health` (5 min, 4 US locations, 200 + `"stale":false`).
-2. Rerun the audit (started at the end of session 4 → `../_scratch/audit-open.txt`): `PYTHONPATH=. poetry run python ../_scratch/audit_rfis.py --open` (and `10`);
-   expect attachments/ids/history categories ~0; report the rest.
+2. Audit after backfills (243 open RFIs, `../_scratch/audit-open.txt`): attachments missing, history/
+   comments unread, ids in history → 0. **Left: 37 RFIs show a response create as "Created the RFI"**
+   (new wording misses some response entries — investigate `backend/history.py` model detection for
+   backfilled entries); detail-only fields (previousStatus, draftResponses, workflowType) missing/stale
+   on some RFIs (unused, low priority). Audit-script false alarms to fix: "attachment shown as internal
+   id" checks ACC's side, `responseId` is a non-displayed link field, assignedTo compare must ignore
+   order (05747/05780/05276 are equal sets — verified live).
 3. Design (brainstorm with the user) **closed RFIs in the views**: scope = ever received by NYA
    (open + closed) + status filter (default open); **co-reviewer counts as received** (user).
 4. Design **internal fields + people** (see "User decisions 2026-12-02" below): Engr assignee
