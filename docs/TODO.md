@@ -5,7 +5,42 @@ Detail and history: `docs/superpowers/plans/remaining-tasks.md`. Branch: `v2` (v
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
-## RESUME HERE (end of session 4, 2026-12-03 ~00:30 UTC)
+## RESUME HERE (end of session 5, 2026-12-03 ~23:00 UTC)
+**Live:** `v2` = `d4341c0` on Azure (calog.nyase.com), migrations 1-16. UCSF project id
+`b473ef72-b524-429c-bb7e-a657af7433ea`. Local branches: `v2`, `main`, `wt/task4` (other session),
+`release/closed-rfis-4` + `feat/inc-field-multi` (release 4, in progress).
+**Done this session (all live):**
+- [x] **Closed RFIs in the views** (spec `docs/superpowers/specs/2026-12-02-closed-rfis-in-views-design.md`,
+  Revisions 1-2): sticky "NYA took part" mark (assignee OR co-reviewer, from history + current data), four
+  groups (With NYA now / Open, with others / Closed / All), counts, coverage. Rules switched for UCSF;
+  **all 3 gates pass** (snapshot gate, Excel INC 3 log reconcile 3,999/4,039, prove). Backups:
+  `backups/cadocmgr-pre-closed-rfis-20261203.dump`, `rules-<id>-prev.json`.
+- [x] Void, draft and private (ACC 403) RFIs ignored everywhere (rows kept).
+- [x] ACC @mentions shown as names (comments, history, detail, table, exports).
+- [x] Layout: grid gets the screen; one notice line; Needs review collapsed.
+- [x] Latency: request/ctx + group caches keyed by `view_generation`; light on-open refresh; background
+  pre-warm after syncs/writes (yields to requests, own pool); idle syncs keep caches (migration 16);
+  ACC `answeredRev2` enum fix; 3,993 closed-RFI details drained.
+- [x] "Created the RFI" wording fixed (565 pre-`model` histories re-read; code re-reads old format).
+- [x] Process: CLAUDE.md "Working rules" 1-11; fast suite `pytest -n auto` (~30 s); review tiers.
+**In flight:** release 4 = increment rule ("doubt only on mismatch": title INC n not in the Increment
+field / type; title INC 3 + field [3,4] -> included in both). Fix round (all-or-nothing `inc-rule`,
+`moves` across all groups) + full PG suite running. Then: push (approved by user), `conditions_cli
+inc-rule --project <id>` dry run (~267 RFIs review->included expected), `--confirm`, `snapshot_cli
+take` before/after + `moves`.
+**Next:**
+1. Measure real INC 3 latency on Azure once users open views (server log "view inc-N: ... ms").
+2. Internal fields + people design (item from session 4, unchanged).
+3. Submittals (Goal 3).
+**(you):** 40 INC 3 log numbers not in ACC + ~57 older closed RFIs in the app but not in the log
+(`../_scratch/reverse.txt`); save the live SharePoint log to `backups/nya-logs/` (Graph download blocked
+for the CLI sign-in); add `C:\Users\abindal\NodeJS` to PATH for the Codex setup check; rotate the shared
+ACC password from the log's Read Me sheet; ~2026-12-16 delete Render/Vercel/Upstash.
+**Gotchas:** never run branch code with migrations the live DB lacks (rule 5); Postgres tests never with
+`-n`; 3 locked leftover folders in `.claude/worktrees/` (release, release3, agent-a599...) - delete when
+free.
+
+## Resume point (end of session 4, 2026-12-03 ~00:30 UTC) - superseded by session 5 above
 **Live:** `v2.0.0` tag = build `c44692d` on Azure (calog.nyase.com). v1 Render + Vercel suspended by
 the user. Only branches: `v2`, `main`, `wt/task4` (other session). UCSF project id
 `b473ef72-b524-429c-bb7e-a657af7433ea`.
