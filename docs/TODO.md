@@ -151,8 +151,13 @@ prototype) could later suggest the responsible person. Still need 1–2 real log
   initials text); inactive people can't sign in / aren't assignable / not in counts, but keep showing
   by name+initials in history, logs, exports. "Remove" → "Mark inactive" (reversible); hard delete
   admin-only and only if unused. Companies (HDR, HBW, OTIS, CDC, PNA) + XX = labels, not people.
-  **(you)** map initials CB, YH, JB, SJ, MP, NR, RO, AC, JK, CT, SP, MJ, JP, JCK, YC → name, email,
-  active on UCSF (app has AG, AM, AZ, DT, EE, ES, JR, MEH, MG, MR, SN, VK).
+  Initials mapped by the user (2026-12-02): CB Corey Barber, YH Yue Hua, JB Jonathan Buckalew, SJ Shahab
+  Jaberansari, MP Mathew Picardal, RO Ramsey Othman, AC Annie Chin, JK Jasper Kwan, JCK Julie Katsuyama,
+  CT Charlene Tu, MJ Milad Jalala, YC Yeh Chang — active; NR Noel Raine, JP Jung-Koo Park — inactive;
+  SP = Side Plate (outside party). Open: DK (Dae Hwan Kim?), other additions.
+- **Internal assignee ("Engr"/who has it) can be: NYA person, outside person (no sign-in; name,
+  company, optional email) or outside company/group (label + initials).** All three active/inactive
+  per project, shown by initials, kept in history. Separate from ACC's ball in court (synced as is).
 - **Security (you):** the log's "Read Me - RFIs" sheet holds the shared ACC account password in plain
   text — rotate it and move it to a vault.
 
