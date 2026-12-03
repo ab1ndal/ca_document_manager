@@ -1074,18 +1074,25 @@ class InMemoryStore:
         with self._lock:
             return [rid for rid, r in self._live(project_id) if r.in_scope and not r.has_detail]
 
-    def _marked_live(self, project_id):
-        """(rid, row, derived entry) of live, in-scope, NYA-marked rows, id order."""
-        d = self._derived.get(project_id, {})
-        return [(rid, r, d[rid]) for rid, r in self._live(project_id)
-                if r.in_scope and d.get(rid, {}).get("nya_first_seen_at") is not None]
+    def _marked_live(self, project_id, groups=tuple(VIEW_GROUPS.values())):
+        """(rid, row, derived entry) of live, in-scope, NYA-marked rows whose `view_group` is
+        in `groups`, id order. Walks the derived entries (the group / mark test first), so a
+        group read costs like the store's indexed query, not a scan of every row."""
+        out = []
+        for rid, e in self._derived.get(project_id, {}).items():
+            if e.get("nya_first_seen_at") is None or e.get("view_group") not in groups:
+                continue
+            r = self._rfis.get((project_id, rid))
+            if r is not None and r.deleted_at is None and r.in_scope:
+                out.append((rid, r, e))
+        out.sort(key=lambda t: t[0])
+        return out
 
     def view_rows(self, project_id, group) -> list[StoredRfi]:
         with self._lock:
+            groups = tuple(VIEW_GROUPS.values()) if group is None else (group,)
             return [self._frozen(project_id, rid, r)
-                    for rid, r, e in self._marked_live(project_id)
-                    if e.get("view_group") in (VIEW_GROUPS.values() if group is None
-                                               else (group,))]
+                    for rid, r, _ in self._marked_live(project_id, groups)]
 
     def view_group_counts(self, project_id) -> dict[int, int]:
         with self._lock:

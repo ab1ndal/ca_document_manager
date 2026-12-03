@@ -3,6 +3,7 @@ bucketing with view decisions, the by-name alias, the shadow comparison and the 
 date (in-memory store only; the legacy fixtures migrated with the Task 6 converter)."""
 from __future__ import annotations
 
+import copy
 import re
 from datetime import timedelta
 
@@ -13,13 +14,14 @@ from backend import views as views_mod
 from backend.auth import User
 from backend.classify import collect_evidence, evidence_signature
 from backend.conditions import project as cp
+from backend.conditions.history import DEFAULT_RECEIVED
 from backend.conditions.engine import CompiledBase, compile_base
 from backend.errors import Conflict, NotFound
 from backend.fields import increment_options
 from backend.rfi_columns import parse_ts
-from backend.store import ViewDecision
-from backend.views import (WARN_BASE_SKIPPED, WARN_FILTER_SKIPPED, WARN_SCOPE_BROKEN,
-                           WARN_SCOPE_UPDATING, ViewService)
+from backend.store import GROUP_CLOSED, GROUP_WITH_NYA, VIEW_GROUPS, ViewDecision
+from backend.views import (WARN_BASE_SKIPPED, WARN_FILTER_SKIPPED, WARN_GROUPS_UPDATING,
+                           WARN_SCOPE_BROKEN, WARN_SCOPE_UPDATING, ViewService)
 from tests import fixtures as fx
 
 P = fx.PROJECT_ID
@@ -87,7 +89,7 @@ def migrate(store, configs: dict | None = None):
                                      version=d.version, decided_at=d.decided_at,
                                      decided_by=d.decided_by))
         store.replace_view_decisions(P, f"inc-{n}", rows)
-    cp.ensure_scope(store, P)
+    cp.apply_rules(store, P, rederive_limit=None)  # as a sync end: scope, marks, groups current
     return store
 
 
@@ -264,13 +266,13 @@ def test_stale_scope_hash_uses_in_process_rows_with_warning(store):
     v = store.get_settings_doc(P, "scope")["version"]
     store.put_settings_doc(P, "scope", {"rfi": cond(
         {"field": "status", "op": "in", "values": ["closed"]})}, v, BY)
-    res = svc(store).get_view_rows(everything["id"], ALICE)
+    res = svc(store).get_view_rows(everything["id"], ALICE, group="all")
     assert WARN_SCOPE_UPDATING in res["warnings"]
     titles = {r["title"] for r in res["items"]}
     assert "INC 3 - Closed one" in titles and "INC 1 - Footing" not in titles
     # never listed: not NYA-marked (someone else's RFI), whatever the scope says
     store.put_settings_doc(P, "scope", {"rfi": cond({"all": []})}, v + 1, BY)
-    titles = {r["title"] for r in svc(store).get_view_rows(everything["id"], ALICE)["items"]}
+    titles = {r["title"] for r in svc(store).get_view_rows(everything["id"], ALICE, group="all")["items"]}
     assert "INC 3 - Someone else's" not in titles and "INC 3 - Closed one" in titles
     v += 1
     # a scope that can't be applied: the last saved list; only admins are told why
@@ -621,3 +623,219 @@ def test_live_rows_cache_failed_load_leaves_no_loading_entry():
         cache.get("s", "p", "v1", boom)
     assert cache._loading == {}
     assert cache.get("s", "p", "v1", lambda: [{"id": "a"}]) == [{"id": "a"}]
+
+
+# ====================================================================== groups (closed RFIs in the views)
+
+NYA = [{"id": fx.NYA_USER_ID, "type": "user"}]
+OTHER = [{"id": fx.OTHER_USER_ID, "type": "user"}]
+
+
+def everything_view(store):
+    return store.create_view(P, "rfi", {"name": "Everything", "visibility": "shared",
+                                        "filter": cond({"all": []})}, BY)
+
+
+def co_reviewed(store, **kw):
+    """An RFI assigned to someone else with NYA as co-reviewer (not marked by the legacy rule)."""
+    rfi = fx.make_rfi(assignedTo=OTHER, coReviewers=NYA, **kw)
+    store.upsert_detail_rows(P, [rfi])
+    return rfi["id"]
+
+
+def widen(store):
+    """The rule switch: default received rule (assignee or co-reviewer) and no extra scope
+    condition, applied as the switch does (DB only)."""
+    rv = store.get_settings_doc(P, "received:rfi")["version"]
+    store.put_settings_doc(P, "received:rfi", copy.deepcopy(DEFAULT_RECEIVED), rv, BY)
+    sv = store.get_settings_doc(P, "scope")["version"]
+    store.put_settings_doc(P, "scope", {"rfi": cp.NYA_SCOPE}, sv, BY)
+    cp.apply_rules(store, P, rederive_limit=None)
+    return store
+
+
+def all_ids(res):
+    return {r["id"] for b in ("items", "review", "rejected") for r in res[b]}
+
+
+def titled(store, title):
+    return next(r for r in store.list_rfis(P) if r["title"] == title)
+
+
+def test_view_rows_default_group_equals_old_list_plus_coreviewers(store):
+    migrate(store)
+    view = everything_view(store)
+    co_open = co_reviewed(store, title="INC 3 - Co-reviewed open")
+    co_closed = co_reviewed(store, title="INC 3 - Co-reviewed closed", status="closed")
+    old = all_ids(svc(store).get_view_rows(view["id"], ALICE))
+    assert old == store.scope_ids(P) and co_open not in old
+    widen(store)
+    res = svc(store).get_view_rows(view["id"], ALICE)
+    assert res["group"] == "with_nya"
+    assert all_ids(res) == old | {co_open}
+    assert co_closed in all_ids(svc(store).get_view_rows(view["id"], ALICE, group="closed"))
+    # the INC views: group 1 = today's buckets plus the co-reviewed RFI
+    inc3 = svc(store).get_view_rows("inc-3", ALICE)
+    assert co_open in all_ids(inc3) and co_closed not in all_ids(inc3)
+
+
+def test_view_rows_closed_group_classified_and_decided(store):
+    migrate(store)
+    widen(store)
+    closed = titled(store, "INC 3 - Closed one")
+    s = svc(store)
+    assert closed["id"] not in all_ids(s.get_view_rows("inc-3", ALICE))
+    res = s.get_view_rows("inc-3", ALICE, group="closed")
+    assert res["group"] == "closed"
+    bucket, row = row_of(res, closed["id"])
+    assert bucket in ("items", "review") and "Title" in row["matchedBy"]
+    out = s.decide_view("inc-3", closed["id"], "rejected", None, row["signature"], ALICE)
+    assert out["bucket"] == "rejected" and out["row"]["decision"] == "rejected"
+    bucket, row = row_of(s.get_view_rows("inc-3", ALICE, group="closed"), closed["id"])
+    assert bucket == "rejected" and row["decisionStale"] is False
+    assert row_of(s.get_view_rows("inc-3", ALICE, group="all"), closed["id"])[0] == "rejected"
+
+
+def test_group_counts_equal_group_row_totals_before_classification(store):
+    migrate(store)
+    co_reviewed(store, title="Co-reviewed open")
+    co_reviewed(store, status="answered", title="Co-reviewed answered")
+    store.upsert_detail_rows(P, [fx.make_rfi(status="answered", title="Answered, still NYA")])
+    widen(store)
+    view = everything_view(store)
+    s = svc(store)
+    totals = {}
+    for key in ("with_nya", "open_other", "closed", "all"):
+        res = s.get_view_rows(view["id"], ALICE, group=key)
+        totals[key] = res["counts"]["items"]
+        assert res["groupCounts"]["all"] == sum(
+            res["groupCounts"][k] for k in ("with_nya", "open_other", "closed"))
+    assert res["groupCounts"] == totals
+    assert all(totals[k] > 0 for k in totals)
+    for key, g in VIEW_GROUPS.items():
+        assert totals[key] == len(store.view_rows(P, g))
+    # counts are before classification: the INC 3 view shows the same chips
+    assert s.get_view_rows("inc-3", ALICE)["groupCounts"] == totals
+    # NYA left as assignee on an answered RFI: group 2, never group 1
+    titles = {r["title"] for r in s.get_view_rows(view["id"], ALICE)["items"]}
+    assert "Answered, still NYA" not in titles and "Co-reviewed answered" not in titles
+    titles = {r["title"] for r in s.get_view_rows(view["id"], ALICE, group="open_other")["items"]}
+    assert {"Answered, still NYA", "Co-reviewed answered"} <= titles
+
+
+def test_coverage_only_outside_with_nya(store, monkeypatch):
+    migrate(store)
+    s = svc(store)
+    unread = store.view_health(P)["history_unread"]
+    assert unread > 0  # no activity log stored yet
+    assert s.get_view_rows("inc-3", ALICE)["coverage"] is None
+    for key in ("open_other", "closed", "all"):
+        assert s.get_view_rows("inc-3", ALICE, group=key)["coverage"] == {
+            "historyUnread": unread}
+    monkeypatch.setattr(store, "view_health", lambda pid: {
+        "history_unread": 0, "gone_from_acc": 0, "detail_waiting": 0, "ungrouped": 0})
+    assert s.get_view_rows("inc-3", ALICE, group="closed")["coverage"] is None
+
+
+def test_notices_only_when_asked(store, monkeypatch):
+    migrate(store)
+    s = svc(store)
+    assert "notices" not in s.get_view_rows("inc-3", ALICE)
+    assert "notices" not in s.get_view("INC 3", ALICE)
+    monkeypatch.setattr(store, "view_health", lambda pid: {
+        "history_unread": 0, "gone_from_acc": 4, "detail_waiting": 7, "ungrouped": 0})
+    want = {"goneFromAcc": 4, "detailWaiting": 7}
+    assert s.get_view_rows("inc-3", ALICE, notices=True)["notices"] == want
+    assert s.get_view("INC 3", ALICE, notices=True)["notices"] == want
+
+
+def test_invalid_group_raises(store):
+    migrate(store)
+    for mode in ("conditions", "legacy"):
+        with pytest.raises(ValueError, match="invalid_group"):
+            svc(store, mode).get_view_rows("inc-3", ALICE, group="open")
+        with pytest.raises(ValueError, match="invalid_group"):
+            svc(store, mode).get_view("INC 3", ALICE, group="nope")
+
+
+def test_rule_switch_marks_no_rows_new(store, clock):
+    migrate(store)
+    rid = co_reviewed(store, title="INC 3 - Co-reviewed open")
+    before = store.get_rfi(P, rid)
+    assert before.nya_first_seen_at is None and before.view_group != GROUP_WITH_NYA
+    clock.advance(days=3)
+    widen(store)
+    after = store.get_rfi(P, rid)
+    assert after.view_group == GROUP_WITH_NYA and after.nya_first_seen_at is not None
+    assert after.became_candidate_at == before.became_candidate_at
+    res = svc(store).get_view_rows(everything_view(store)["id"], ALICE)
+    assert rid in all_ids(res)
+    assert res["counts"]["new"] == 0
+    assert all(r["newState"] is None for r in res["items"])
+
+
+def test_legacy_mode_ignores_group(store):
+    migrate(store)
+    old = svc(store, "legacy")
+    a = old.get_view_rows("inc-3", ALICE)
+    b = old.get_view_rows("inc-3", ALICE, group="closed", notices=True)
+    for res in (a, b):
+        assert "groupCounts" not in res and "group" not in res and "notices" not in res
+    assert buckets(a) == buckets(b)
+    c = old.get_view("INC 3", ALICE, group="closed", notices=True)
+    assert buckets(old.get_view("INC 3", ALICE)) == buckets(c)
+    assert "groupCounts" not in c and "notices" not in c
+
+
+def test_rfi_detail_involvement_source_and_since(store, clock):
+    migrate(store)
+    s = svc(store)
+    got = s.rfi_detail(ID_05891)["involvement"]
+    first = store.get_rfi(P, ID_05891).nya_first_seen_at
+    assert got == {"source": "current", "since": first.isoformat()}
+    other = titled(store, "INC 3 - Someone else's")
+    assert s.rfi_detail(other["id"])["involvement"] is None
+    at = clock() - timedelta(days=40)
+    store.set_received_v2(P, {other["id"]: (at, "h")})
+    got = s.rfi_detail(other["id"])["involvement"]
+    assert got == {"source": "history", "since": at.isoformat()}
+    assert not UUID_RE.search(str(got))
+
+
+def test_decide_unmarked_rfi_refused(store):
+    migrate(store)
+    widen(store)  # no extra scope condition: the RFI is in scope, only the mark is missing
+    other = titled(store, "INC 3 - Someone else's")
+    assert store.get_rfi(P, other["id"]).nya_first_seen_at is None
+    assert other["id"] in store.scope_ids(P)
+    s = svc(store)
+    sig = compile_base(store.get_view_def(P, "inc-3")["base_filter"],
+                       cp.context(store, P)).signature(other)
+    with pytest.raises(Conflict) as e:
+        s.decide_view("inc-3", other["id"], "accepted", None, sig, ALICE)
+    assert (e.value.row, e.value.bucket) == (None, None)
+    with pytest.raises(Conflict):
+        s.decide("INC 3", other["id"], "accepted", None, sig, ALICE)  # the by-name alias
+    assert other["id"] not in store.get_view_decisions(P, "inc-3")
+    for key in ("with_nya", "open_other", "closed", "all"):
+        assert other["id"] not in all_ids(s.get_view_rows("inc-3", ALICE, group=key))
+
+
+def test_received_only_change_view_stale(store):
+    migrate(store)
+    rid = co_reviewed(store, title="INC 3 - Co-reviewed open")
+    view = everything_view(store)
+    assert WARN_GROUPS_UPDATING not in svc(store).get_view_rows(view["id"], ALICE)["warnings"]
+    rv = store.get_settings_doc(P, "received:rfi")["version"]
+    store.put_settings_doc(P, "received:rfi", copy.deepcopy(DEFAULT_RECEIVED), rv, BY)
+    assert cp.involvement_current(store, P) is False
+    s = svc(store)
+    res = s.get_view_rows(view["id"], ALICE)
+    assert WARN_GROUPS_UPDATING in res["warnings"]
+    assert rid not in all_ids(res)  # stored marks and groups until the rule is applied
+    assert all_ids(res) == {r.data["id"] for r in store.view_rows(P, GROUP_WITH_NYA)}
+    closed = s.get_view_rows(view["id"], ALICE, group="closed")
+    assert all_ids(closed) == {r.data["id"] for r in store.view_rows(P, GROUP_CLOSED)}
+    # chips count what the stale list shows
+    assert closed["groupCounts"]["closed"] == len(all_ids(closed))
+    assert closed["groupCounts"]["with_nya"] == len(all_ids(res))

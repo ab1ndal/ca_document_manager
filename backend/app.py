@@ -1601,9 +1601,16 @@ def _add_routes(app: FastAPI) -> None:
         return out
 
     @app.get("/api/projects/{pid}/views/{view}")
-    def get_view(view: str, q: str = "", fields: str | None = None,
+    def get_view(view: str, q: str = "", fields: str | None = None, group: str = "with_nya",
                  ctx: ProjectCtx = Depends(project_access("view"))):
-        data = ctx.runtime.views.get_view(view, ctx.user, q=q, fields=fields)
+        """`group` as the saved-view rows route (conditions mode alias; else ignored)."""
+        try:
+            data = ctx.runtime.views.get_view(view, ctx.user, q=q, fields=fields, group=group,
+                                              notices=allowed(ctx.access, "manage_members"))
+        except ValueError as e:
+            if str(e) == "invalid_group":
+                return _error("invalid_group", 400)
+            raise
         if isinstance(data.get("sync"), dict):
             data["sync"] = {**data["sync"],
                             "lastError": public_error(ctx.access, data["sync"].get("lastError"))}

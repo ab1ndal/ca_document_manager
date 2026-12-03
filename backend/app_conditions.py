@@ -724,9 +724,18 @@ def add_condition_routes(app: FastAPI) -> None:
         return Response(status_code=204)
 
     @app.get("/api/projects/{pid}/views/{view}/rows")
-    def view_rows(view: str, q: str = "", fields: str | None = None,
+    def view_rows(view: str, q: str = "", fields: str | None = None, group: str = "with_nya",
                   ctx: ProjectCtx = Depends(project_access("view"))):
-        data = ctx.runtime.views.get_view_rows(view, ctx.user, q=q, fields=fields)
+        """`group`: with_nya | open_other | closed | all (conditions mode; else ignored);
+        unknown -> 400 invalid_group. Coverage notices only for those managing the project."""
+        try:
+            data = ctx.runtime.views.get_view_rows(
+                view, ctx.user, q=q, fields=fields, group=group,
+                notices=allowed(ctx.access, "manage_members"))
+        except ValueError as e:
+            if str(e) == "invalid_group":
+                return _err("invalid_group", 400)
+            raise
         if isinstance(data.get("sync"), dict):
             data["sync"] = {**data["sync"],
                             "lastError": public_error(ctx.access, data["sync"].get("lastError"))}

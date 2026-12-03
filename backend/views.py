@@ -48,8 +48,8 @@ from backend.fields import (
 )
 from backend.rfi_columns import extract_columns, parse_ts
 from backend.acc.fields import STATUS_OPTIONS
-from backend.store import (STALE_INCREMENTAL_SECONDS, Decision, StoredRfi,
-                           ViewDecision, check_rfi_number, fold_name, is_candidate)
+from backend.store import (GROUP_KEYS, STALE_INCREMENTAL_SECONDS, VIEW_GROUPS, Decision,
+                           StoredRfi, ViewDecision, check_rfi_number, fold_name, is_candidate)
 
 log = logging.getLogger(__name__)
 
@@ -74,6 +74,10 @@ WARN_FILTER_SKIPPED = "This view's filter could not be applied — showing all R
 WARN_BASE_SKIPPED = "This view's review rules could not be applied — showing all RFIs in scope"
 WARN_SCOPE_UPDATING = "RFI list is being updated for a new scope"
 WARN_SCOPE_BROKEN = "The project scope could not be applied — showing the last saved list"
+WARN_GROUPS_UPDATING = "RFI groups are being updated for a new received rule"
+WARN_GROUPS_BROKEN = ("The received rule could not be applied — showing the last saved "
+                      "groups")
+DEFAULT_GROUP = "with_nya"
 
 SHADOW_RATE = 0.2       # share of legacy view requests compared in `shadow` mode
 SHADOW_MAX_LINES = 20   # differences kept in the shadow record's `last.lines`
@@ -167,6 +171,15 @@ class _ViewPlan:
 
 def _default_sample() -> bool:
     return random.random() < SHADOW_RATE
+
+
+def _group_key(group) -> str:
+    """A view group key (`GROUP_KEYS`; None = the default); else ValueError("invalid_group")."""
+    if group is None:
+        return DEFAULT_GROUP
+    if group not in GROUP_KEYS:
+        raise ValueError("invalid_group")
+    return group
 
 
 def _owner_key(user) -> str:
@@ -403,12 +416,15 @@ class ViewService:
 
     # ------------------------------------------------------------------ views
 
-    def get_view(self, view, user, q: str = "", fields=None) -> dict:
+    def get_view(self, view, user, q: str = "", fields=None, group: str | None = DEFAULT_GROUP,
+                 notices: bool = False) -> dict:
         """The by-name view route. `conditions` mode: the shared view whose id or name is
-        `view` (an INC-named view drops `q`'s terms for its own increment, as today);
-        otherwise today's INC 1-6 view, compared (sampled) with the conditions result in
-        `shadow` mode."""
+        `view` (an INC-named view drops `q`'s terms for its own increment, as today) with the
+        group `group` (as `get_view_rows`); otherwise today's INC 1-6 view (`group` and
+        `notices` ignored), compared (sampled) with the conditions result in `shadow` mode.
+        Unknown group -> ValueError("invalid_group")."""
         t0 = time.perf_counter()
+        group = _group_key(group)
         project = self.store.get_project(self.project_id) or {}  # read once per request
         mode = cproject.effective_mode(project, self.conditions_mode)
         if mode == "conditions":
@@ -417,7 +433,8 @@ class ViewService:
             n = parse_view_increment(saved["name"])
             if n is not None:
                 terms = strip_increment_terms(terms, n)
-            return self._view_rows(saved, user, terms, fields, t0=t0, project=project)
+            return self._view_rows(saved, user, terms, fields, t0=t0, project=project,
+                                   group=group, notices=notices)
         name, n = self._resolve(view)
         result = self._legacy_view(name, n, user, q, fields, t0, project=project)
         if mode == "shadow" and self._sampled():
@@ -627,15 +644,16 @@ class ViewService:
         return _ViewPlan(view, base, flt)
 
     def _scope(self, cctx: ConditionContext, user) -> tuple[list[StoredRfi], list[str]]:
-        """The rows in scope for a request and the warning to show: the stored rows, or the
-        in-process scope while the stored list is being updated; the last stored list when the
-        scope can't be applied (only admins, who can fix it, are told)."""
+        """The NYA-marked rows in scope for a request and the warning to show: the stored
+        rows, or the in-process scope while the stored list is being updated; the last stored
+        list when the scope can't be applied (only admins, who can fix it, are told)."""
         got = cproject.scope_predicate(self.store, self.project_id, cctx)
         if isinstance(got, CompileError):
             log.warning("project %s: scope not applied: %s", self.project_id,
                         "; ".join(got.messages))
             broken = [WARN_SCOPE_BROKEN] if getattr(user, "is_admin", False) else []
-            return self.store.scope_rows(self.project_id), broken
+            return [r for r in self.store.scope_rows(self.project_id)
+                    if r.nya_first_seen_at is not None], broken
         rows, stale = cproject.live_scope_rows(self.store, self.project_id, cctx)
         return rows, [WARN_SCOPE_UPDATING] if stale else []
 
@@ -646,6 +664,55 @@ class ViewService:
             ids = self.store.scope_ids(self.project_id)
             return lambda data: data.get("id") in ids
         return got[0]
+
+    def _group_rows(self, cctx: ConditionContext, user, group: str, project: dict
+                    ) -> tuple[list[StoredRfi], list[str], dict[int, int]]:
+        """The listed rows of `group` (live, in scope, NYA-marked), the warnings and the rows
+        per stored group. Scope and marks current -> the store's group read and its GROUP BY
+        counts; else the request's scope rows (`_scope`) split by their stored `view_group`
+        (the marks are never evaluated here) with a warning, counted from that same list."""
+        want = VIEW_GROUPS.get(group)  # None = all three groups
+        scope = cproject.scope_predicate(self.store, self.project_id, cctx)
+        scope_ok = (not isinstance(scope, CompileError)
+                    and scope[1] == project.get("scope_hash"))
+        inv = cproject.involvement_predicate(self.store, self.project_id, cctx)
+        inv_ok = not isinstance(inv, CompileError) and inv[1] == project.get("involvement_hash")
+        if scope_ok and inv_ok:
+            return (self.store.view_rows(self.project_id, want), [],
+                    self.store.view_group_counts(self.project_id))
+        rows, warnings = self._scope(cctx, user)
+        if isinstance(inv, CompileError):
+            log.warning("project %s: received rule not usable, stored groups shown: %s",
+                        self.project_id, "; ".join(inv.messages))
+            if getattr(user, "is_admin", False):
+                warnings.append(WARN_GROUPS_BROKEN)
+        elif not inv_ok:
+            warnings.append(WARN_GROUPS_UPDATING)
+        counts = dict.fromkeys(VIEW_GROUPS.values(), 0)
+        for r in rows:
+            if r.view_group in counts:
+                counts[r.view_group] += 1
+        listed = [r for r in rows
+                  if (r.view_group in counts if want is None else r.view_group == want)]
+        return listed, warnings, counts
+
+    def _group_payload(self, group: str, counts: dict[int, int], notices: bool) -> dict:
+        """`group`, `groupCounts` (rows per group before classification), `coverage` (RFIs
+        whose history is unread, outside "With NYA now" only; None when 0) and, for managers,
+        `notices` (marked RFIs gone from ACC, closed RFIs waiting for a detail refresh)."""
+        by_key = {k: int(counts.get(g, 0)) for k, g in VIEW_GROUPS.items()}
+        by_key["all"] = sum(by_key.values())
+        out: dict[str, Any] = {"group": group, "groupCounts": by_key, "coverage": None}
+        if group == DEFAULT_GROUP and not notices:
+            return out
+        health = self.store.view_health(self.project_id)
+        unread = int(health.get("history_unread") or 0)
+        if group != DEFAULT_GROUP and unread > 0:
+            out["coverage"] = {"historyUnread": unread}
+        if notices:
+            out["notices"] = {"goneFromAcc": int(health.get("gone_from_acc") or 0),
+                              "detailWaiting": int(health.get("detail_waiting") or 0)}
+        return out
 
     def _place(self, rfi: StoredRfi, plan: _ViewPlan,
                decisions: dict[str, ViewDecision]) -> tuple[str | None, dict]:
@@ -673,23 +740,39 @@ class ViewService:
             return None, meta
         return ("items" if where == "include" else "review"), meta
 
-    def get_view_rows(self, view_id, user, q: str = "", fields=None) -> dict:
+    def get_view_rows(self, view_id, user, q: str = "", fields=None,
+                      group: str | None = DEFAULT_GROUP, notices: bool = False) -> dict:
         """A saved view's rows (any mode): today's view payload plus `viewId`, `hasReview` and
         `increment` (N for a view named "INC N", else None). `q` is applied as typed. Others'
-        private views and unknown ids -> NotFound."""
+        private views and unknown ids -> NotFound; unknown group -> ValueError("invalid_group").
+        `conditions` mode: only the rows of `group` (GROUP_KEYS, default "With NYA now"),
+        plus `group`, `groupCounts`, `coverage` and (when `notices`) `notices`
+        (`_group_payload`); other modes ignore `group` and `notices`."""
         t0 = time.perf_counter()
-        return self._view_rows(self._own_view(view_id, user), user, parse_query(q), fields,
-                               t0=t0)
+        group = _group_key(group)
+        project = self.store.get_project(self.project_id) or {}  # read once per request
+        view = self._own_view(view_id, user)
+        grouped = cproject.effective_mode(project, self.conditions_mode) == "conditions"
+        return self._view_rows(view, user, parse_query(q), fields, t0=t0, project=project,
+                               group=group if grouped else None, notices=notices)
 
     def _view_rows(self, view: dict, user, terms: list[str], fields, *,
                    saved_query: bool = True, t0: float | None = None,
-                   highlight_shadow: bool = True, project: dict | None = None) -> dict:
+                   highlight_shadow: bool = True, project: dict | None = None,
+                   group: str | None = None, notices: bool = False) -> dict:
+        """`group` None: every scope row (the shadow comparison, non-conditions modes)."""
         t0 = time.perf_counter() if t0 is None else t0
         fields = self._parse_fields(fields)
         ctx, cctx = self._conditions_ctx(highlight_shadow=highlight_shadow, project=project)
         warnings = self._base_warnings(ctx)
         plan = self._plan(view, cctx, warnings)
-        rfis, scope_warnings = self._scope(cctx, user)
+        counts_by_group = None
+        if group is None:
+            rfis, scope_warnings = self._scope(cctx, user)
+        else:
+            if project is None:
+                project = self.store.get_project(self.project_id) or {}
+            rfis, scope_warnings, counts_by_group = self._group_rows(cctx, user, group, project)
         warnings += scope_warnings
         decisions = (self.store.get_view_decisions(self.project_id, view["id"])
                      if plan.base is not None else {})
@@ -722,6 +805,8 @@ class ViewService:
         base = view.get("base_filter")
         duration_ms = (time.perf_counter() - t0) * 1000.0
         log.info("view %s: %d in scope, %.1f ms", view["id"], len(rfis), duration_ms)
+        extra = ({} if counts_by_group is None
+                 else self._group_payload(group, counts_by_group, notices))
         return {
             "view": view["name"],
             "viewId": view["id"],
@@ -734,6 +819,7 @@ class ViewService:
             "counts": {"items": len(out["items"]), "review": len(out["review"]),
                        "rejected": len(out["rejected"]), "new": new, "updated": updated},
             "flagDefs": ctx["highlights"].defs,
+            **extra,
             "durationMs": duration_ms,  # for Server-Timing; not part of the view contract
         }
 
@@ -902,7 +988,21 @@ class ViewService:
                               "addedAt": f["createdAt"]} for f in files]
                             if files is not None else None),
             "hasDetail": rfi.has_detail,
+            # why the RFI is in the views: NYA's first sighting (current data or history)
+            "involvement": self._involvement(extra),
         }
+
+    @staticmethod
+    def _involvement(extra: dict) -> dict | None:
+        """`{"source": "current" | "history", "since": iso}` of a NYA-marked RFI, else None."""
+        since = extra.get("nyaFirstSeenAt")
+        if isinstance(since, str):
+            since = parse_ts(since)
+        if since is None:
+            return None
+        source = extra.get("nyaSeenSource")
+        return {"source": source if source in ("current", "history") else "current",
+                "since": since.isoformat()}
 
     # ------------------------------------------------------------------ mutations
 
@@ -981,7 +1081,8 @@ class ViewService:
             if rfi is None:
                 return None, decision is None
             data = rfi.data
-            listed = (rfi.deleted_at is None and in_scope(data)
+            listed = (rfi.deleted_at is None and rfi.nya_first_seen_at is not None
+                      and in_scope(data)
                       and (plan.filter is None or plan.filter.matches(data))
                       and base.bucket(data) is not None)
             return base.signature(data), listed or decision is None
@@ -1009,9 +1110,11 @@ class ViewService:
 
     def _current_view(self, plan: _ViewPlan, rfi_id: str, user, ctx: dict,
                       in_scope: Callable[[dict], bool]) -> tuple[dict | None, str | None]:
-        """The current full row and bucket of one RFI in a saved view, or (None, None)."""
+        """The current full row and bucket of one RFI in a saved view, or (None, None) (also
+        for an RFI NYA never took part in: not listed in any group)."""
         rfi = self.store.get_rfi(self.project_id, rfi_id)
-        if rfi is None or rfi.deleted_at is not None or not in_scope(rfi.data):
+        if (rfi is None or rfi.deleted_at is not None or rfi.nya_first_seen_at is None
+                or not in_scope(rfi.data)):
             return None, None
         if plan.filter is not None and not plan.filter.matches(rfi.data):
             return None, None

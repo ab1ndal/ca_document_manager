@@ -1056,3 +1056,59 @@ def test_put_settings_and_sync_never_interleave(cenv, monkeypatch):
     p = store.get_project(P)
     assert (p["involvement_hash"], p["scope_hash"]) == (rh, sh)
     assert store.get_rfi(P, rid).view_group == 1
+
+
+# ====================================================================== view groups (closed RFIs in the views)
+
+def _closed_rfi(store):
+    """A closed NYA RFI, listed once the scope carries no status (the rule switch)."""
+    v = store.get_settings_doc(P, "scope")["version"]
+    store.put_settings_doc(P, "scope", {"rfi": cp.NYA_SCOPE}, v, BY)
+    rfi = fx.make_rfi(status="closed", title="INC 3 - Closed thing")
+    store.upsert_detail_rows(P, [rfi])
+    cp.apply_rules(store, P, rederive_limit=None)
+    return rfi["id"]
+
+
+def _ids(body):
+    return {r["id"] for b in ("items", "review", "rejected") for r in body[b]}
+
+
+def test_view_rows_route_groups_and_notices(cenv):
+    rid = _closed_rfi(cenv.store)
+    r = cenv.http.get(f"{BASE}/views/inc-3/rows", headers=AUTH)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["group"] == "with_nya" and rid not in _ids(body)
+    assert set(body["groupCounts"]) == {"with_nya", "open_other", "closed", "all"}
+    assert "notices" not in body  # staff
+    body = cenv.http.get(f"{BASE}/views/inc-3/rows?group=closed", headers=PM_AUTH).json()
+    assert body["group"] == "closed" and rid in _ids(body)
+    assert set(body["notices"]) == {"goneFromAcc", "detailWaiting"}
+    assert "notices" in cenv.http.get(f"{BASE}/views/inc-3/rows",
+                                      headers=ADMIN_AUTH).json()
+
+
+def test_invalid_group_400(cenv):
+    for url in (f"{BASE}/views/inc-3/rows?group=bogus", f"{BASE}/views/INC%203?group=bogus"):
+        r = cenv.http.get(url, headers=AUTH)
+        assert r.status_code == 400 and r.json()["error"] == "invalid_group", url
+
+
+def test_by_name_route_passes_group(cenv):
+    rid = _closed_rfi(cenv.store)
+    group3 = {r.data["id"] for r in cenv.store.view_rows(P, 3)}
+    r = cenv.http.get(f"{BASE}/views/INC%203?group=closed", headers=PM_AUTH)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["group"] == "closed" and rid in _ids(body) and _ids(body) <= group3
+    assert "notices" in body
+    plain = cenv.http.get(f"{BASE}/views/INC%203", headers=AUTH).json()
+    assert plain["group"] == "with_nya" and rid not in _ids(plain) and "notices" not in plain
+
+
+def test_legacy_routes_ignore_group(env):
+    conditions(env, "legacy")
+    a = env.http.get(f"{BASE}/views/INC%203", headers=AUTH).json()
+    b = env.http.get(f"{BASE}/views/INC%203?group=closed", headers=AUTH).json()
+    assert _ids(a) == _ids(b) and "groupCounts" not in b
