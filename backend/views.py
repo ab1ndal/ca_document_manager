@@ -11,6 +11,7 @@ same-named view's conditions result (counted per project, never raising).
 """
 from __future__ import annotations
 
+import gc
 import logging
 import random
 import re
@@ -289,6 +290,35 @@ class _ForegroundBuilds:
         with self._cv:
             return self._cv.wait_for(lambda: self.active == 0, timeout)
 
+
+class _GcPause:
+    """Cyclic GC off while any group build runs (process-wide, nesting/thread safe), back
+    on (if it was on) when the last ends. A build decodes thousands of stored RFI payloads
+    that live only for the build: with the collector on they survive young collections,
+    count toward a full collection and set one off over the whole heap (~0.1 s on a big
+    project, every second build or so). Paused, they are freed by reference counting; the
+    few cyclic leftovers wait for the next collection after the build."""
+
+    def __init__(self):
+        self._mu = threading.Lock()
+        self._depth = 0
+        self._resume = False
+
+    def __enter__(self):
+        with self._mu:
+            if self._depth == 0:
+                self._resume = gc.isenabled()
+                gc.disable()
+            self._depth += 1
+
+    def __exit__(self, *exc):
+        with self._mu:
+            self._depth -= 1
+            if self._depth == 0 and self._resume:
+                gc.enable()
+
+
+GC_PAUSE = _GcPause()
 
 GROUP_CACHE_MAX = 12  # a closed group of a big project is a few MB of rows
 GROUP_CACHE = GroupResultCache(GROUP_CACHE_MAX)  # process-wide, shared by every ViewService
@@ -1233,9 +1263,11 @@ class ViewService:
 
         def build() -> _GroupResult:
             if not foreground:
-                return self._build_group(view, user, [], fields, ctx, cctx,
-                                         saved_query=saved_query, project=project, group=group)
-            with FOREGROUND_BUILDS:
+                with GC_PAUSE:
+                    return self._build_group(view, user, [], fields, ctx, cctx,
+                                             saved_query=saved_query, project=project,
+                                             group=group)
+            with FOREGROUND_BUILDS, GC_PAUSE:
                 return self._build_group(view, user, [] if cache else terms, fields, ctx,
                                          cctx, saved_query=saved_query, project=project,
                                          group=group)

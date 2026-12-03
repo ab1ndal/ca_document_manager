@@ -19,6 +19,7 @@ from tests.test_views_groups_perf import N_OPEN_OTHER, N_TOTAL, N_WITH_NYA, _row
 # visit, sync health, coverage counters (non-default group / managers)
 WARM_CALLS_MAX = 6
 CLOSED_WARM_BUDGET_S = 0.300
+COLD_RUNS = 6  # timed cold / uncached builds each (medians), after one warm-up
 
 
 class Counting:
@@ -148,17 +149,27 @@ def test_closed_group_warm_within_budget_cold_not_slower():
         res = fn()
         return time.perf_counter() - t, res
 
-    colds, uncached = [], []
-    for _ in range(3):  # interleaved: machine noise hits both alike
+    def cold_run():
         views_mod.GROUP_CACHE.clear()
         svc._ctx_cache.clear()
-        dt, cold = timed(lambda: svc.get_view_rows("inc-3", ALICE, group="closed",
-                                                   notices=True))
-        colds.append(dt)
-        dt, _ = timed(lambda: ViewService(store, P, conditions_mode="conditions")._view_rows(
+        return timed(lambda: svc.get_view_rows("inc-3", ALICE, group="closed", notices=True))
+
+    def uncached_run():  # gen None: built from the store (today's path)
+        return timed(lambda: ViewService(store, P, conditions_mode="conditions")._view_rows(
             store.get_view_def(P, "inc-3"), ALICE, [], None, project=store.get_project(P),
-            group="closed", notices=True))  # gen None: built from the store (today's path)
-        uncached.append(dt)
+            group="closed", notices=True))
+
+    cold_run(), uncached_run()  # warm-up (first-use lazy setup), not measured
+    colds, uncached = [], []
+    for i in range(COLD_RUNS):  # interleaved, order alternating: machine noise hits both alike
+        first, second = (cold_run, uncached_run) if i % 2 == 0 else (uncached_run, cold_run)
+        for run in (first, second):
+            dt, got = run()
+            if run is cold_run:
+                colds.append(dt)
+                cold = got
+            else:
+                uncached.append(dt)
     warm = []
     for _ in range(5):
         dt, res = timed(lambda: svc.get_view_rows("inc-3", ALICE, group="closed",
@@ -168,6 +179,25 @@ def test_closed_group_warm_within_budget_cold_not_slower():
     assert _stable(res) == _stable(cold)
     assert statistics.median(warm) <= CLOSED_WARM_BUDGET_S, warm
     assert statistics.median(colds) <= 1.25 * statistics.median(uncached), (colds, uncached)
+
+
+def test_gc_pause_nests_and_restores():
+    import gc
+    pause = views_mod._GcPause()
+    was = gc.isenabled()
+    try:
+        gc.enable()
+        with pause:
+            with pause:
+                assert not gc.isenabled()
+            assert not gc.isenabled()  # an outer build still runs
+        assert gc.isenabled()
+        gc.disable()  # off before: stays off
+        with pause:
+            pass
+        assert not gc.isenabled()
+    finally:
+        (gc.enable if was else gc.disable)()
 
 
 def test_json_response_same_bytes_as_the_encoder():
