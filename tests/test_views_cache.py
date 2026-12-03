@@ -216,3 +216,34 @@ def test_json_response_same_bytes_as_the_encoder():
         want = JSONResponse(jsonable_encoder(body), status_code=201, headers={"X-A": "1"})
         assert (got.body, got.status_code, got.headers["x-a"]) == \
             (want.body, want.status_code, "1")
+
+
+def test_gc_pause_bounded_under_overlapping_builds():
+    """Back-to-back overlapping builds never keep cyclic garbage past max_pause: a young
+    collection runs, and the collector is back on when the last build ends."""
+    import gc as _gc
+    from backend.views import _GcPause
+    now = [0.0]
+    calls = []
+    pause = _GcPause(max_pause=5.0, clock=lambda: now[0], collect=lambda g: calls.append(g))
+    was = _gc.isenabled()
+    _gc.enable()
+    try:
+        pause.__enter__()                 # build A starts (t=0)
+        now[0] = 3.0
+        pause.__enter__()                 # build B overlaps
+        assert calls == []                # within max_pause: nothing
+        now[0] = 6.0
+        pause.__exit__(None, None, None)  # A ends while B runs: paused 6 s > 5 s
+        assert calls == [1]               # young generation only
+        assert not _gc.isenabled()
+        now[0] = 9.0
+        pause.__enter__()                 # C overlaps B (3 s since last collect)
+        assert calls == [1]
+        now[0] = 12.0
+        pause.__exit__(None, None, None)  # B ends: 6 s since last collect
+        assert calls == [1, 1]
+        pause.__exit__(None, None, None)  # C ends: last build -> collector back on
+        assert _gc.isenabled()
+    finally:
+        _gc.enable() if was else _gc.disable()

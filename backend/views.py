@@ -299,23 +299,40 @@ class _GcPause:
     project, every second build or so). Paused, they are freed by reference counting; the
     few cyclic leftovers wait for the next collection after the build."""
 
-    def __init__(self):
+    def __init__(self, max_pause: float = 5.0, clock=time.monotonic, collect=gc.collect):
         self._mu = threading.Lock()
         self._depth = 0
         self._resume = False
+        self._since = 0.0
+        self.max_pause = max_pause  # overlapping builds never keep cyclic garbage longer
+        self._clock = clock
+        self._collect = collect
+
+    def _bound(self) -> None:
+        """Builds that overlap back to back would keep the collector off indefinitely
+        (sync threads make real cycles meanwhile): once paused longer than `max_pause`,
+        run a young-generation collection (cheap: it skips the long-lived heap that makes a
+        full collection slow) and restart the clock. Caller holds `_mu`."""
+        if self._resume and self._depth > 0 and self._clock() - self._since > self.max_pause:
+            self._collect(1)
+            self._since = self._clock()
 
     def __enter__(self):
         with self._mu:
             if self._depth == 0:
                 self._resume = gc.isenabled()
                 gc.disable()
+                self._since = self._clock()
             self._depth += 1
+            self._bound()
 
     def __exit__(self, *exc):
         with self._mu:
             self._depth -= 1
             if self._depth == 0 and self._resume:
                 gc.enable()
+            else:
+                self._bound()
 
 
 GC_PAUSE = _GcPause()
