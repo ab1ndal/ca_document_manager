@@ -489,3 +489,18 @@ editor; its UCSF proof uses the same `snapshot_cli prove`.
 ## Open questions
 
 None. All items above are delegated decisions; the user may overturn any of them.
+
+## Amendment 2026-12-03: a doubt only on a mismatch
+
+User rule: "Only have a doubt when there is a mismatch or an exclusion." Needs review per
+increment n only when (a) the title (any INC tag) or the RFI type names INC n and the Increment
+field (else, when it is empty, the type) does not, or the field (type) names INC n but shares no
+increment with a title / type that names some; or (b) n is named only in the question (unchanged,
+including "not placed when a clean title tag agrees with the field"). No explicit exclusion signal
+exists; exclusion is a shared Reject (decisions still apply first). Everything else is included:
+e.g. title INC 3 + field [INC 3, INC 4] is included in INC 3 and INC 4. `legacy_base_filter(n)`
+(include half: 45 leaves, depth 4) and `classify.classify` implement it and are proven equal on the
+grids; the previous base filter is frozen as `legacy_base_filter_v1` and stored views on it are
+updated by `conditions_cli inc-rule` (dry run by default, audited, idempotent). Signatures are
+unchanged (same fields and tag set read), so no decision turns stale or fresh.
+

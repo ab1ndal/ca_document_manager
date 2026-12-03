@@ -223,6 +223,7 @@ def test_second_401_after_refresh_is_auth_expired():
 
 # ---------------------------------------------------------------- semaphore
 
+@pytest.mark.timing
 def test_semaphore_caps_at_8():
     state = {"cur": 0, "max": 0}
     lock = threading.Lock()

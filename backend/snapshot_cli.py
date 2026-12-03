@@ -9,6 +9,8 @@ CLI:
   python -m backend.snapshot_cli prove --project <id> --axis catalog|conditions|highlights
                                       (exit 0 identical, 1 different, 2 unknown axis/project)
   python -m backend.snapshot_cli gate <before.json> <after.json>   (exit 0 passed, 1 failed)
+  python -m backend.snapshot_cli moves <before.json> <after.json> [--allow FROM->TO ...]
+                                      (exit 0 only allowed moves, 1 other moves, 2 bad --allow)
 
 Format 2 (`{"format": 2, <section>: ...}`) holds one entry per section:
 - `views`: per view, the sorted RFI ids in each bucket, each row's flag keys and the stable
@@ -81,6 +83,10 @@ unexpected default-group addition after the before snapshot (a note). A key on o
 older snapshot, or the legacy side) is a `note:` (`one_sided_notes`), never a difference;
 `groupIds`, `involvement` and `coverage` are compared when both sides have them;
 `expectedCoreviewer`, `readsReceived` and `numbers` never (expectations, not results).
+`moves` (`moves()`) lists per view the RFIs whose bucket differs between two snapshots, by
+number (`INC 4: review -> items (2): RFI 05221, RFI 05461`): the before/after check of an
+increment rule change (`conditions_cli inc-rule`); a move other than the allowed ones (default
+`review->items`) fails.
 `prove --axis conditions` explains the rule switch's intended differences as `note:` lines
 (`_explain_conditions`): conditions-only default-group ids the view expects as co-reviewers,
 the extra scope ids when the scope has no extra condition, and "Received by NYA" moves equal to
@@ -1110,6 +1116,51 @@ def file_labels(*snaps: dict) -> Labels:
     return Labels(first="before snapshot", second="after snapshot", rfi=rfi)
 
 
+# ---------------------------------------------------------------- bucket moves (INC rule)
+
+# the moves the "doubt only on a mismatch" increment rule makes (Needs review -> Included)
+RULE_MOVES: tuple[tuple[str, str], ...] = (("review", "items"),)
+_NOT_LISTED = "not listed"
+
+
+def parse_move(text: str) -> tuple[str, str]:
+    """'review->items' -> ("review", "items"); buckets: items, review, rejected, not listed."""
+    a, sep, b = str(text).partition("->")
+    move = (a.strip(), b.strip())
+    known = (*BUCKETS, _NOT_LISTED)
+    if not sep or move[0] not in known or move[1] not in known or move[0] == move[1]:
+        raise ValueError(f"a move is FROM->TO with FROM/TO one of {', '.join(known)}")
+    return move
+
+
+def moves(before: dict, after: dict, labels: Labels | None = None,
+          allowed: tuple[tuple[str, str], ...] = RULE_MOVES) -> tuple[list[str], list[str]]:
+    """(failures, lines) of the RFIs whose bucket differs between two snapshots, per view and
+    move (`INC 4: review -> items (2): RFI 05221, RFI 05461`), named by number. A move in
+    `allowed` is a line; any other move (or a view on one side only) is a failure."""
+    a, b = normalize(before), normalize(after)
+    labels = labels or file_labels(a, b)
+    va, vb = a.get("views") or {}, b.get("views") or {}
+    failures: list[str] = []
+    lines: list[str] = []
+    for view in sorted(set(va) | set(vb)):
+        if view not in va or view not in vb:
+            failures.append(f"{view}: view only in {labels.side(view in va)}")
+            continue
+        found: dict[tuple[str, str], list[str]] = {}
+        for rid in set().union(*(va[view].get(k, []) for k in BUCKETS),
+                               *(vb[view].get(k, []) for k in BUCKETS)):
+            move = (_bucket_of(va[view], rid) or _NOT_LISTED,
+                    _bucket_of(vb[view], rid) or _NOT_LISTED)
+            if move[0] != move[1]:
+                found.setdefault(move, []).append(labels.rfi(rid))
+        for move in sorted(found):
+            names = sorted(found[move])
+            line = f"{view}: {move[0]} -> {move[1]} ({len(names)}): {', '.join(names)}"
+            (lines if move in allowed else failures).append(line)
+    return failures, lines
+
+
 def _when(value) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
@@ -1287,6 +1338,19 @@ def _gate(before_path: str, after_path: str) -> int:
     return 1 if failures else 0
 
 
+def _moves(before_path: str, after_path: str, allow: list[str] | None) -> int:
+    try:
+        allowed = tuple(parse_move(m) for m in allow) if allow else RULE_MOVES
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    failures, lines = moves(_load_json(before_path), _load_json(after_path), allowed=allowed)
+    print("\n".join(lines) if lines else "no RFI changed bucket")
+    if failures:
+        print("unexpected:\n" + "\n".join(failures))
+    return 1 if failures else 0
+
+
 def _prove(project_id: str, axis: str) -> int:
     if axis not in AXES:
         print(f"unknown axis {axis!r} (known: {', '.join(sorted(AXES))})", file=sys.stderr)
@@ -1368,6 +1432,12 @@ def main(argv: list[str] | None = None) -> int:
                                         "switch and the one after it (exit 1 on a failure)")
     gate_.add_argument("before")
     gate_.add_argument("after")
+    mv = sub.add_parser("moves", help="list the RFIs that changed bucket between two snapshots "
+                                      "(exit 1 on a move not allowed)")
+    mv.add_argument("before")
+    mv.add_argument("after")
+    mv.add_argument("--allow", action="append", metavar="FROM->TO",
+                    help="an expected move (repeatable; default review->items)")
     rec = sub.add_parser("reconcile-log", help="check every RFI number of NYA's Excel log "
                                                "against the All group (exit 1 if unexplained)")
     rec.add_argument("--project", required=True, help="the project id")
@@ -1378,6 +1448,8 @@ def main(argv: list[str] | None = None) -> int:
         return _reconcile_log(args.project, args.xlsx, args.sheet)
     if args.cmd == "gate":
         return _gate(args.before, args.after)
+    if args.cmd == "moves":
+        return _moves(args.before, args.after, args.allow)
     if args.cmd == "take":
         return _take(args.out, args.project, args.catalog_source, args.conditions_mode,
                      args.highlight_source)

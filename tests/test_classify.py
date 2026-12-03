@@ -249,9 +249,11 @@ def test_question_only_is_review():
 
 
 def test_question_cannot_promote():
-    # dropdown + question agree but there is no clean title tag: still review
+    # the Increment field alone places the RFI (no mismatch); the question adds nothing
     rfi = fx.make_rfi(question="INC 3", customAttributes=[fx.increment_attr(3)])
-    assert _cls(rfi, 3).tier == "review"
+    assert _cls(rfi, 3).tier == "high"
+    q_only = fx.make_rfi(question="INC 3")
+    assert _cls(q_only, 3).tier == "review"
     # a disagreeing question does not demote a typed RFI either
     typed = fx.make_rfi(rfiTypeId=fx.TYPE_INC3, question="Coordinate with INC4.")
     assert _cls(typed, 3).tier == "high"
@@ -279,10 +281,11 @@ def test_title_dropdown_disagree_question_unchanged():
 
 
 def test_typo_title_agreement_does_not_suppress_question():
-    # the rule needs a CLEAN title tag; a typo-only title + dropdown does not govern
+    # the question rule needs a CLEAN title tag; a typo-only title + dropdown does not govern
     rfi = fx.make_rfi(title="NC3 - Slab", question="See INC 5.", customAttributes=[fx.increment_attr(3)])
     c = _cls(rfi, 5)
     assert c is not None and c.tier == "review"
+    assert _cls(rfi, 3).tier == "high"  # typo title agrees with the field: no mismatch
 
 
 def test_multi_increment_title_agreement_still_lists_each():
@@ -293,13 +296,83 @@ def test_multi_increment_title_agreement_still_lists_each():
     assert c3 is not None and c3.tier == "review"
 
 
-def test_typo_only_title_review():
+def test_typo_only_title_included():
+    # no mismatch and no exclusion -> included (weak evidence no longer means a doubt)
     rfi = fx.make_rfi(title="NC3 - Embed plate")
     c = _cls(rfi, 3)
-    assert c.tier == "review"
+    assert c.tier == "high"
     assert c.matched_by == "title~NC3"
+    assert "typo-only title" in c.reason
     with_dropdown = fx.make_rfi(title="NC3 - Embed plate", customAttributes=[fx.increment_attr(3)])
-    assert _cls(with_dropdown, 3).tier == "review"
+    assert _cls(with_dropdown, 3).tier == "high"
+    other = fx.make_rfi(title="NC3 - Embed plate", customAttributes=[fx.increment_attr(4)])
+    assert _cls(other, 3).tier == "review" and _cls(other, 4).tier == "review"
+
+
+# ---- "Only a doubt on a mismatch": the title's INC tag is one of the Increment field's values ->
+# included in every increment the field lists (real-shaped: option ids in customAttributes).
+
+def _multi(title, incs, **kw):
+    return fx.make_rfi(title=title, rfiTypeId=kw.pop("rfiTypeId", fx.TYPE_DEFAULT),
+                       customAttributes=[fx.increment_attr(incs)], **kw)
+
+
+def test_title_in_field_includes_every_field_increment():
+    rfi = _multi("INC 3 - Seq 34 - Slab edge", [3, 4])  # like 05461
+    for n in (3, 4):
+        c = _cls(rfi, n)
+        assert c.tier == "high", n
+    assert "Increment field lists INC 4" in _cls(rfi, 4).reason
+    assert _cls(rfi, 5) is None
+    rfi = _multi("INC3-Level 2 embeds", [3, 5])  # like 05221
+    assert [_cls(rfi, n).tier for n in (3, 5)] == ["high", "high"]
+    assert _cls(rfi, 4) is None
+
+
+def test_title_not_in_field_stays_a_doubt():
+    rfi = _multi("INC 3 - Slab", [4, 5])
+    assert [_cls(rfi, n).tier for n in (3, 4, 5)] == ["review"] * 3
+    assert "title names INC 3, the Increment field does not" in _cls(rfi, 3).reason
+    assert "no increment in common" in _cls(rfi, 4).reason
+
+
+def test_title_names_one_the_field_lacks():
+    rfi = _multi("INC 2/3 - Shared plates", [2, 4])
+    assert _cls(rfi, 2).tier == "high"
+    assert _cls(rfi, 4).tier == "high"   # title and field share INC 2
+    assert _cls(rfi, 3).tier == "review"  # the title says INC 3, the field lacks it
+
+
+def test_dash_range_title_in_field():
+    rfi = _multi("INC 2-4 - Shared plates", [3, 5])
+    assert _cls(rfi, 3).tier == "high" and _cls(rfi, 5).tier == "high"
+    assert _cls(rfi, 2).tier == "review" and _cls(rfi, 4).tier == "review"
+
+
+def test_question_only_still_not_placed_when_title_agrees_with_field():
+    rfi = _multi("INC 3 - Slab", [3, 4], question="Coordinate with INC 6 work.")
+    assert _cls(rfi, 6) is None
+    assert _cls(rfi, 4).tier == "high"
+
+
+def test_field_only_and_title_only_included():
+    assert _cls(_multi("Boundary bars", [3, 4]), 4).tier == "high"
+    assert _cls(fx.make_rfi(title="INC 5 - Door"), 5).tier == "high"
+
+
+def test_type_counts_as_the_field_when_the_field_is_empty():
+    typed = fx.make_rfi(rfiTypeId=fx.TYPE_INC3, title="INC 4 - Slab")
+    assert _cls(typed, 3).tier == "review" and _cls(typed, 4).tier == "review"
+    # a field present: the type is checked against it like the title
+    rfi = _multi("INC 3 - Slab", [3, 4], rfiTypeId=fx.TYPE_INC3)
+    assert _cls(rfi, 3).tier == "high" and _cls(rfi, 4).tier == "high"
+    rfi = _multi("INC 3 - Slab", [3, 4], rfiTypeId=fx.TYPE_INC2)  # type shares nothing
+    assert [_cls(rfi, n).tier for n in (2, 3, 4)] == ["review"] * 3
+
+
+def test_evidence_signature_unchanged_by_the_rule():
+    # decisions stay fresh: the rule change does not touch the evidence signature
+    assert C.CLASSIFIER_VERSION == 2
 
 
 def test_not_shown():

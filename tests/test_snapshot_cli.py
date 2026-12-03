@@ -1367,3 +1367,48 @@ def test_snapshot_gate_uses_proven_arrival_times(memory_store, clock, source, ex
     note = f"note: INC 3: + RFI {r['customIdentifier']} (arrived after the before-snapshot)"
     assert (failure not in failures) is expected
     assert (note in notes) is expected
+
+
+# ---------------------------------------------------------------- moves (increment rule change)
+
+def _inc_rfi(ident, title, incs):
+    return fx.make_rfi(customIdentifier=ident, title=title,
+                       customAttributes=[fx.increment_attr(incs)],
+                       assignedTo=[{"id": fx.NYA_USER_ID, "type": "user"}])
+
+
+def test_moves_lists_review_to_items_after_the_inc_rule_update(memory_store, tmp_path, capsys):
+    from backend import conditions_legacy as L
+
+    store = conditions_store(memory_store, saved={}, extra_rfis=[
+        _inc_rfi("05461", "INC 3 - Seq 12 - Slab edge", [3, 4]),
+        _inc_rfi("05221", "INC3-Level 2 embeds", [3, 5]),
+        _inc_rfi("05999", "INC 3 - Door frames", [4, 5])])
+    migrate(store)
+    for n in range(1, 7):  # the views as migrate-legacy wrote them before the rule change
+        v = store.get_view_def(P, f"inc-{n}")
+        store.update_view(P, f"inc-{n}", {"base_filter": L.legacy_base_filter_v1(n)},
+                          v["version"], BY)
+    store.set_conditions_mode(P, "conditions", BY)
+    cproject.apply_rules(store, P, rederive_limit=None)
+    before = snapshot_cli.snapshot(ViewService(store, P), USER)
+    assert conditions_cli.inc_rule(store, P, confirm=True)[0] == 0
+    after = snapshot_cli.snapshot(ViewService(store, P), USER)
+    failures, lines = snapshot_cli.moves(before, after)
+    assert failures == []
+    assert lines == ["INC 4: review -> items (1): RFI 05461",
+                     "INC 5: review -> items (1): RFI 05221"]
+    a, b = write(tmp_path, "a.json", before), write(tmp_path, "b.json", after)
+    assert snapshot_cli.main(["moves", a, b]) == 0
+    assert "RFI 05461" in capsys.readouterr().out
+    # only the listed moves are allowed: the same pair read backwards fails
+    assert snapshot_cli.main(["moves", b, a]) == 1
+    assert "unexpected:" in capsys.readouterr().out
+    assert snapshot_cli.main(["moves", b, a, "--allow", "items->review"]) == 0
+    assert snapshot_cli.main(["moves", a, b, "--allow", "bogus"]) == 2
+
+
+def test_moves_view_on_one_side_fails():
+    a = {"format": 2, "views": {"INC 1": {"items": [], "review": [], "rejected": []}}}
+    failures, lines = snapshot_cli.moves(a, {"format": 2, "views": {}})
+    assert failures == ["INC 1: view only in before snapshot"] and lines == []

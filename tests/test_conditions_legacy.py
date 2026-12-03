@@ -3,7 +3,9 @@ classifier: same tier / bucket for INC 1-6 and the same decision freshness."""
 from __future__ import annotations
 
 import copy
+import hashlib
 import itertools
+import json
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -15,7 +17,7 @@ from backend.catalog import build_catalog
 from backend.conditions import ConditionContext
 from backend.conditions import history
 from backend.conditions.engine import CompiledBase, compile_base
-from backend.conditions.model import MAX_DEPTH, _depth, leaves, parse, validate
+from backend.conditions.model import MAX_DEPTH, MAX_LEAVES, _depth, leaves, parse, validate
 from backend.conditions.tags import TagSet
 from backend.fields import increment_options, parse_query, strip_increment_terms
 from backend.store import OPEN_STATUSES
@@ -73,6 +75,8 @@ def rfi(type_id=None, dropdown=None, title="Boundary Vertical Bars", question=No
 
 GRID_TYPES = [None, fx.TYPE_DEFAULT, TYPE_PLAIN, TYPE_MISSPELLED, *TYPE_BY_INC.values()]
 GRID_DROPDOWNS = [None, *INCS]
+# Several Increment values (multi-select): pairs, a triple and a run the dash-range titles meet.
+MULTI_DROPDOWNS = [[3, 4], [3, 5], [4, 5], [2, 4], [1, 6], [2, 3, 4], [5, 3]]
 GRID_TITLES = ["Boundary Vertical Bars",
                *(f"INC {m} - Seq 34 - North Penthouse" for m in INCS),
                *(f"NC{m} - ALL - MC13x31.8 Increase" for m in INCS),
@@ -87,9 +91,20 @@ MULTI_QUESTIONS = [f"Affects INC {a} and INC {b}." for a, b in itertools.combina
                    if b - a in (1, 5)]
 
 
+RANGE_TITLES = ["INC 2-4 - Shared plates", "INC 3-5 - Shared plates", "NC2-4 - Typo range"]
+
+
 def _grid() -> list[dict]:
     return [rfi(t, d, ti, q) for t, d, ti, q in itertools.product(
         GRID_TYPES, GRID_DROPDOWNS, GRID_TITLES, GRID_QUESTIONS)]
+
+
+def _multi_grid() -> list[dict]:
+    """Multi-value Increment fields against every title shape (incl. ranges), the INC types and
+    a question naming another increment."""
+    types = [None, TYPE_BY_INC[2], TYPE_BY_INC[3], TYPE_BY_INC[4]]
+    return [rfi(t, d, ti, q) for t, d, ti, q in itertools.product(
+        types, MULTI_DROPDOWNS, [*GRID_TITLES, *RANGE_TITLES], [None, GRID_QUESTIONS[6]])]
 
 
 def _hard_grid() -> list[dict]:
@@ -104,7 +119,7 @@ def _hard_grid() -> list[dict]:
 # --------------------------------------------------------------------------- equivalence
 
 def test_equivalence_legacy_classify_vs_engine():
-    rows = fx.real_rfis() + _grid() + _hard_grid()
+    rows = fx.real_rfis() + _grid() + _hard_grid() + _multi_grid()
     mismatches = []
     for data in rows:
         for n in INCS:
@@ -126,14 +141,26 @@ NAMED_CASES = {
         rfi(T3, None, "INC 3 - Seq 34", "See INC 4 slab."), {3: "include"}),
     "title and Increment name several; question names a third": (
         rfi(None, 3, "INC 2/3 - Shared plates", "Also INC5."), {2: "review", 3: "include"}),
-    "no agreement: question still reaches the review pile": (
-        rfi(None, None, "INC 3 - Seq 34", "See INC 4 slab."), {3: "review", 4: "review"}),
-    "misspelled title does not settle": (
-        rfi(None, 3, "NC3 - Seq 34", "See INC 4 slab."), {3: "review", 4: "review"}),
+    "no field: title alone includes; question still reaches the review pile": (
+        rfi(None, None, "INC 3 - Seq 34", "See INC 4 slab."), {3: "include", 4: "review"}),
+    "misspelled title does not settle the question": (
+        rfi(None, 3, "NC3 - Seq 34", "See INC 4 slab."), {3: "include", 4: "review"}),
     "type disagrees with dropdown": (
         rfi(T3, 4, "Boundary Vertical Bars"), {3: "review", 4: "review"}),
     "type alone": (rfi(T3, None, "Boundary Vertical Bars"), {3: "include"}),
-    "dropdown without a clean title tag": (rfi(None, 3, "Boundary"), {3: "review"}),
+    "dropdown without a title tag": (rfi(None, 3, "Boundary"), {3: "include"}),
+    "title INC 3 is one of the field's values (05461)": (
+        rfi(None, [3, 4], "INC 3 - Seq 12 - Slab edge"), {3: "include", 4: "include"}),
+    "title INC 3 is one of the field's values (05221)": (
+        rfi(T3, [3, 5], "INC3-Level 2 embeds", "Coordinate with INC 6."),
+        {3: "include", 5: "include"}),
+    "title INC 3 is not in the field: a doubt": (
+        rfi(None, [4, 5], "INC 3 - Slab"), {3: "review", 4: "review", 5: "review"}),
+    "title names one the field lacks": (
+        rfi(None, [2, 4], "INC 2/3 - Shared plates"), {2: "include", 3: "review", 4: "include"}),
+    "dash range title meets the field": (
+        rfi(None, [3, 5], "INC 2-4 - Shared plates"),
+        {2: "review", 3: "include", 4: "review", 5: "include"}),
     "question only": (rfi(None, None, "Boundary", "INC 6 work"), {6: "review"}),
 }
 
@@ -228,6 +255,54 @@ def test_base_filter_limits(n):
     labels = {lf.label for half in base.values() for lf in leaves(parse(half)[1])}
     assert {f"Type names INC {n}", f"Increment field says INC {n}", f"Title tag INC {n}",
             f"Question mentions INC {n}"} <= labels
+
+
+@pytest.mark.parametrize("n", INCS)
+def test_include_half_within_limits(n):
+    root = parse(L.legacy_base_filter(n)["include"])[1]
+    assert sum(1 for _ in leaves(root)) <= MAX_LEAVES
+    assert _depth(root) <= MAX_DEPTH
+
+
+# sha1 of the canonical JSON `migrate-legacy` stored before the "doubt only on a mismatch" rule
+V1_DIGESTS = {1: "400296395dbe58737897d2b974c70a7786081ad6",
+              2: "ecd8d43f00e62eab9ad915e7c9c9a1b0ded129dd",
+              3: "52e1e2baf929cbfdaabe975e46dc7cdd3cba01d4",
+              4: "79d6010ba5397877c65b04f707747f55b168172d",
+              5: "33a459888cf9fadf039aee9d81e8b632d96545fd",
+              6: "17a8e122be2d77c5aa3ff670643f23913a8a90da"}
+
+
+def _digest(value) -> str:
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+@pytest.mark.parametrize("n", INCS)
+def test_v1_base_filter_is_frozen(n):
+    assert _digest(L.legacy_base_filter_v1(n)) == V1_DIGESTS[n]
+    assert L.legacy_base_filter_v1(n) != L.legacy_base_filter(n)
+    assert L.legacy_base_filter_v1(n)["review"] == L.legacy_base_filter(n)["review"]
+
+
+def test_rule_change_keeps_decision_signatures():
+    """The new base filter reads the same fields and tag set: every RFI's view-decision
+    signature is unchanged, so no decision turns stale (or fresh) by the rule change."""
+    v1 = {n: compile_base(L.legacy_base_filter_v1(n), CTX) for n in INCS}
+    for data in fx.real_rfis() + _grid()[::7] + _multi_grid()[::5]:
+        for n in INCS:
+            assert v1[n].signature(data) == BASES[n].signature(data)
+
+
+def test_rule_change_only_moves_review_to_include():
+    v1 = {n: compile_base(L.legacy_base_filter_v1(n), CTX) for n in INCS}
+    moves = set()
+    for data in fx.real_rfis() + _grid()[::3] + _hard_grid()[::5] + _multi_grid():
+        for n in INCS:
+            a, b = v1[n].bucket(data), BASES[n].bucket(data)
+            if a != b:
+                moves.add((a, b))
+    assert moves == {("review", "include")}
 
 
 def test_base_filter_is_fresh_data_each_call():

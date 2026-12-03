@@ -18,7 +18,8 @@ from backend.fields import (_UUID, UNNAMED_FIELD, increment_options, parse_query
                             strip_increment_terms)
 from backend.store import OPEN_STATUSES, normalize_view_columns
 
-__all__ = ["DEFAULT_FIELDS", "LEGACY_TAG_SET", "column_keys", "legacy_base_filter", "legacy_columns",
+__all__ = ["DEFAULT_FIELDS", "LEGACY_TAG_SET", "column_keys", "legacy_base_filter",
+           "legacy_base_filter_v1", "legacy_columns",
            "legacy_received", "legacy_scope", "legacy_signature_fresh", "legacy_view",
            "legacy_view_query", "mirror_config"]
 
@@ -67,20 +68,47 @@ def _not_disagree(field: str, n: int) -> dict:
     return {"any": [_tag(field, "none"), _tag(field, "any", n)]}
 
 
-def legacy_base_filter(n: int) -> dict:
-    """`classify.classify(ev, n)` as a base filter: include = by type or by title/dropdown
-    agreement; review = any mention of INC n, except a question-only mention when the title's
-    clean tag and the Increment field (dropdown or type) agree on some increment."""
+def _review(n: int) -> dict:
+    """Any mention of INC n, except a question-only mention when the title's clean tag and the
+    Increment field (dropdown or type) agree on some increment (unchanged since v1)."""
     T, D, Ti, Q = _TYPE, _DROPDOWN, _TITLE, _QUESTION
+    settled = [{"all": [_tag(Ti, "clean", m), _tag(field, "any", m)]}
+               for m in _INCS for field in (T, D)]
+    return {"any": [_tag(T, "any", n), _tag(D, "any", n), _tag(Ti, "any", n),
+                    {"all": [_tag(Q, "any", n), {"none": settled}]}]}
+
+
+def legacy_base_filter_v1(n: int) -> dict:
+    """The rule `migrate-legacy` wrote before 2026-12-03 (include = by type or by a clean title
+    tag naming INC n that the Increment field also names). Frozen: `conditions_cli inc-rule`
+    recognises stored views by it; never change it."""
+    T, D, Ti = _TYPE, _DROPDOWN, _TITLE
     include = {"any": [
         {"all": [_tag(T, "any", n), _not_disagree(D, n), _not_disagree(Ti, n)]},
         {"all": [_tag(T, "none"), _tag(D, "any", n), _tag(Ti, "clean", n),
                  _not_disagree(Ti, n)]}]}
-    settled = [{"all": [_tag(Ti, "clean", m), _tag(field, "any", m)]}
-               for m in _INCS for field in (T, D)]
-    review = {"any": [_tag(T, "any", n), _tag(D, "any", n), _tag(Ti, "any", n),
-                      {"all": [_tag(Q, "any", n), {"none": settled}]}]}
-    return {"include": _cond(include), "review": _cond(review)}
+    return {"include": _cond(include), "review": _cond(_review(n))}
+
+
+def _shares(a: str, b: str) -> list[dict]:
+    """`a` and `b` name a common increment (one `all` per increment)."""
+    return [{"all": [_tag(a, "any", m), _tag(b, "any", m)]} for m in _INCS]
+
+
+def legacy_base_filter(n: int) -> dict:
+    """`classify.classify(ev, n)` as a base filter: include unless a mismatch (`classify.
+    mismatch`): the Increment field names INC n and shares an increment with the title and
+    with the type (each when it names any); or the field is empty and the type names INC n and
+    shares one with the title; or neither names any and the title names INC n. Review = any
+    mention of INC n (question-only rule as `_review`)."""
+    T, D, Ti = _TYPE, _DROPDOWN, _TITLE
+    include = {"any": [
+        {"all": [_tag(D, "any", n), {"any": [_tag(Ti, "none"), *_shares(Ti, D)]},
+                 {"any": [_tag(T, "none"), *_shares(T, D)]}]},
+        {"all": [_tag(D, "none"), _tag(T, "any", n),
+                 {"any": [_tag(Ti, "none"), *_shares(Ti, T)]}]},
+        {"all": [_tag(D, "none"), _tag(T, "none"), _tag(Ti, "any", n)]}]}
+    return {"include": _cond(include), "review": _cond(_review(n))}
 
 
 # ---------------------------------------------------------------- views
