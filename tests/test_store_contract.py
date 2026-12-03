@@ -1311,6 +1311,64 @@ def test_view_generation_moves_on_view_input_writes_only(store, clock):
     assert store.view_generation(P) == store.view_generation(P)
 
 
+def test_history_bookkeeping_keeps_view_generation(store, clock):
+    """Attempt stamps live outside the view inputs; re-marking an already inaccessible RFI
+    writes nothing. Only a change of the mark (set from none, cleared) moves the generation."""
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = fx.make_rfi()
+    store.upsert_detail_rows(P, [r])
+    g = store.view_generation(P)
+    store.set_history_attempted(P, [r["id"]])
+    assert store.history_attempted(P, [r["id"]]) == {r["id"]: clock()}
+    clock.advance(minutes=10)
+    store.set_history_attempted(P, [r["id"], "never-stored"])
+    assert store.history_attempted(P, [r["id"]]) == {r["id"]: clock()}
+    assert store.view_generation(P) == g
+    store.set_history_inaccessible(P, [r["id"]])  # a new mark is a view input change
+    marked = store.get_rfi(P, r["id"]).history_inaccessible_at
+    assert marked == clock()
+    assert store.view_generation(P) != g
+    g = store.view_generation(P)
+    clock.advance(minutes=10)
+    store.set_history_inaccessible(P, [r["id"]])  # already marked: no write
+    assert store.view_generation(P) == g
+    assert store.get_rfi(P, r["id"]).history_inaccessible_at == marked
+    store.set_activity_log(P, {r["id"]: ("s1", None, [])})  # a read clears the mark
+    assert store.get_rfi(P, r["id"]).history_inaccessible_at is None
+    assert store.view_generation(P) != g
+
+
+def test_background_incremental_with_only_inaccessible_rfis_keeps_view_generation(
+        store, clock):
+    """A scheduled incremental that re-reads only RFIs ACC still refuses (and finds nothing
+    changed in ACC) leaves the view generation alone: no view cache is emptied."""
+    from backend.errors import AccError
+    from backend.sync import NO_PICK_CHECK, run_sync
+    from tests.fakes import FakeAcc
+
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    rfis = [fx.make_rfi(status="closed", commentsCount=0) for _ in range(3)]
+    acc = FakeAcc(rfis, types=fx.RFI_TYPES, now=clock)
+    no_view = AccError(403, '{"title":"no view permission on rfi","status":403}')
+    for r in rfis:
+        acc.activities[r["id"]] = no_view
+    assert run_sync(acc, store, P, "full", now=clock,
+                    expect_platform=NO_PICK_CHECK)["status"] in ("ok", "warning")
+    assert store.view_health(P)["history_inaccessible"] == 3
+    clock.advance(minutes=10)
+    run_sync(acc, store, P, "incremental", now=clock, expect_platform=NO_PICK_CHECK)
+    g = store.view_generation(P)
+    acc.calls.clear()
+    clock.advance(minutes=10)
+    res = run_sync(acc, store, P, "incremental", now=clock, expect_platform=NO_PICK_CHECK)
+    assert res["status"] in ("ok", "warning"), res
+    assert sorted(a for n, a in acc.calls if n == "rfi_activities") == sorted(
+        r["id"] for r in rfis)
+    assert store.view_generation(P) == g
+
+
 def test_rfi_folder_urns_per_project_live_only(store):
     a = fx.make_rfi(virtualFolderUrn="urn:folder:a")
     gone = fx.make_rfi(virtualFolderUrn="urn:folder:gone")
@@ -3411,7 +3469,7 @@ def test_migration_11_attachment_files_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[10] == (11, db._MIGRATION_ATTACHMENT_FILES)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 16))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 17))
     sql = db._MIGRATION_ATTACHMENT_FILES
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "NOT NULL"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3439,11 +3497,30 @@ def test_migration_14_history_inaccessible_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[13] == (14, db._MIGRATION_HISTORY_INACCESSIBLE)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 16))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 17))
     sql = db._MIGRATION_HISTORY_INACCESSIBLE
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
     assert "ADD COLUMN history_inaccessible_at timestamptz" in sql
+
+
+def test_migration_16_history_attempts_is_additive():
+    import re
+
+    from backend import db
+
+    assert db.MIGRATIONS[15] == (16, db._MIGRATION_HISTORY_ATTEMPTS)
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 17))
+    sql = db._MIGRATION_HISTORY_ATTEMPTS
+    # older code still running during a deploy keeps writing rfi_derived.history_attempted_at
+    for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER"):
+        assert re.search(rf"{word}", sql, re.I) is None, word
+    assert "CREATE TABLE history_attempts" in sql
+    assert "FROM rfi_derived" in sql and "history_attempted_at IS NOT NULL" in sql
+    assert "history_attempts" in db.DATA_TABLES
+    # bookkeeping, never a view input
+    from backend.pg_store import _VIEW_GENERATION_SQL
+    assert "history_attempts" not in _VIEW_GENERATION_SQL
 
 
 # ====================================================================== closed RFIs (migration 12)
@@ -3454,7 +3531,7 @@ def test_migration_12_closed_rfis_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[11] == (12, db._MIGRATION_CLOSED_RFIS)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 16))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 17))
     sql = db._MIGRATION_CLOSED_RFIS
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word

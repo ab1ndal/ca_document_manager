@@ -186,6 +186,7 @@ class InMemoryStore:
         self._crawl: dict[str, dict[str, str]] = {}
         self._companies: dict[str, dict[str, str]] = {}
         self._derived: dict[str, dict[str, dict]] = {}  # pid -> rfi -> {sig, received, names}
+        self._attempts: dict[str, dict[str, Any]] = {}  # pid -> rfi -> history attempted at
         self._attr_names: dict[str, dict[str, str]] = {}
         self._attr_options: dict[str, dict[str, dict[str, str]]] = {}
         self.sync_locks_held: dict[str, InMemoryLock] = {}
@@ -559,7 +560,8 @@ class InMemoryStore:
                             if k[0] == project_id and is_platform_config_key(k[1])]:
                     del self._config[key]
                 for table in (self._locations, self._people, self._companies, self._crawl,
-                              self._derived, self._attr_names, self._attr_options):
+                              self._derived, self._attempts, self._attr_names,
+                              self._attr_options):
                     table.pop(project_id, None)
                 for k in [k for k in self._catalogs if k[0] == project_id]:
                     del self._catalogs[k]
@@ -1155,21 +1157,19 @@ class InMemoryStore:
                         or (inaccessible is True and hidden)
                         or (inaccessible is False and unread and not hidden)):
                     out.append(rid)
-            return sorted(out, key=lambda i: (
-                d.get(i, {}).get("history_attempted_at") is not None,
-                d.get(i, {}).get("history_attempted_at"), i.encode()))
+            tried = self._attempts.get(project_id, {})
+            return sorted(out, key=lambda i: (i in tried, tried.get(i), i.encode()))
 
     def set_history_attempted(self, project_id, ids) -> None:
         with self._lock:
-            d = self._derived.setdefault(project_id, {})
-            for rid in set(ids):
-                self._derived_row(d, rid)["history_attempted_at"] = self.now()
+            tried = self._attempts.setdefault(project_id, {})
+            for rid in {str(i) for i in ids}:
+                tried[rid] = self.now()
 
     def history_attempted(self, project_id, ids) -> dict:
         with self._lock:
-            d = self._derived.get(project_id, {})
-            return {rid: d[rid]["history_attempted_at"] for rid in {str(i) for i in ids}
-                    if d.get(rid, {}).get("history_attempted_at") is not None}
+            tried = self._attempts.get(project_id, {})
+            return {rid: tried[rid] for rid in {str(i) for i in ids} if rid in tried}
 
     def set_history_inaccessible(self, project_id, ids) -> None:
         with self._lock:
@@ -1178,6 +1178,7 @@ class InMemoryStore:
                 e = self._derived_row(d, rid)
                 if e.get("inaccessible_at") is None:
                     e["inaccessible_at"] = self.now()
+                    self._generation += 1  # only a new mark is a view input change
 
     def rfi_marks(self, project_id) -> list[dict]:
         with self._lock:
@@ -1814,12 +1815,21 @@ _GENERATION_NEUTRAL = frozenset({
     "set_raw_tokens", "reseal_tokens", "create_oauth_state", "consume_oauth_state",
     "add_audit", "start_sync", "heartbeat", "finish_sync", "set_last_seen", "copy_visits",
     "set_crawl_signatures", "record_shadow",
+    # bookkeeping views never read (`history_attempts`); a mark moves it only when it changes
+    "history_attempted", "set_history_attempted", "set_history_inaccessible",
 })
+# Writes that write nothing (and so never move it) when their data argument (index after
+# `self`) is empty, as the Postgres store does.
+_GENERATION_EMPTY_NOOP = {"set_activity_log": 1, "set_rfi_comments": 1, "record_discovered": 2}
 
 
 def _bumps_generation(fn):
+    empty_at = _GENERATION_EMPTY_NOOP.get(fn.__name__)
+
     @functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
+        if empty_at is not None and len(args) > empty_at and not args[empty_at]:
+            return fn(self, *args, **kwargs)
         try:
             return fn(self, *args, **kwargs)
         finally:

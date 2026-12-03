@@ -250,7 +250,7 @@ def penv(clock, monkeypatch):
     monkeypatch.setenv("VIEW_PREWARM", "1")
     env = conditions(make(clock))
     pw = env.app.state.registry.prewarm
-    pw.debounce = 0
+    pw.debounce = pw.write_debounce = 0
     return env, pw
 
 
@@ -294,3 +294,155 @@ def test_app_write_route_kicks_prewarm(penv, monkeypatch):
 def test_prewarm_off_by_env(clock):
     env = make(clock)  # conftest: VIEW_PREWARM=0
     assert env.app.state.registry.prewarm is None
+
+
+# ====================================================================== review fixes (latency)
+
+class GatedFirst:
+    """`_build_group` spy whose FIRST build blocks until `gate` is set; later ones run."""
+
+    def __init__(self, monkeypatch):
+        self.calls: list[str | None] = []
+        self.gate = threading.Event()
+        self.started = threading.Event()
+        self.mu = threading.Lock()
+        real = ViewService._build_group
+        spy = self
+
+        def wrapped(svc, view, user, terms, fields, ctx, cctx, **kw):
+            with spy.mu:
+                spy.calls.append(kw.get("group"))
+                first = len(spy.calls) == 1
+            if first:
+                spy.started.set()
+                assert spy.gate.wait(10)
+            return real(svc, view, user, terms, fields, ctx, cctx, **kw)
+        monkeypatch.setattr(ViewService, "_build_group", wrapped)
+
+
+def test_slow_build_one_fallback_waiters_do_not_stampede(monkeypatch):
+    """Waiters wait a short request budget for a build in flight; then exactly one of them
+    builds it too and the others take that result (no duplicate builds)."""
+    monkeypatch.setattr(views_mod, "GROUP_BUILD_WAIT_SECONDS", 0.2)
+    store = _small_store()
+    svc = _svc(store, None)
+    spy = GatedFirst(monkeypatch)
+    out = {}
+    first = threading.Thread(target=lambda: out.setdefault(
+        "a", svc.get_view_rows("inc-3", ALICE)), daemon=True)
+    first.start()
+    assert spy.started.wait(5)
+    waiters = [threading.Thread(target=lambda i=i: out.setdefault(
+        i, svc.get_view_rows("inc-3", BOB)), daemon=True) for i in range(4)]
+    for t in waiters:
+        t.start()
+    for t in waiters:
+        t.join(5)
+    assert not any(t.is_alive() for t in waiters)  # served while the first still hangs
+    assert len(spy.calls) == 2  # the hung build + one fallback, never one per waiter
+    assert all(out[i]["counts"]["items"] == out[0]["counts"]["items"] for i in range(4))
+    spy.gate.set()
+    first.join(5)
+    assert len(spy.calls) == 2
+
+
+def _impure(monkeypatch):
+    import dataclasses
+
+    from backend import highlights
+    real = highlights.for_view
+    monkeypatch.setattr(highlights, "for_view", lambda *a, **kw: dataclasses.replace(
+        real(*a, **kw), pure=False))
+
+
+def test_uncacheable_groups_are_never_noted_or_prewarmed(monkeypatch):
+    store = _small_store()
+    pw = GroupPrewarmer(debounce=0)
+    svc = _svc(store, pw)
+    _impure(monkeypatch)  # e.g. legacy highlights compared with the rules (side effects)
+    svc.get_view_rows("inc-3", ALICE)
+    assert pw.kick(P) is False and pw.threads_started == 0
+
+
+def test_group_turned_uncacheable_is_dropped_by_the_prewarm(monkeypatch):
+    store = _small_store()
+    pw = GroupPrewarmer(debounce=0)
+    svc = _svc(store, pw)
+    svc.get_view_rows("inc-3", ALICE)
+    spy = BuildSpy(monkeypatch)
+    _impure(monkeypatch)
+    _write(store)
+    assert pw.kick(P) is True and pw.wait_idle(P)
+    assert spy.calls == []  # built nothing it could not cache
+    assert pw.kick(P) is False  # forgotten
+
+
+def test_prewarm_waits_for_request_builds(monkeypatch):
+    """A pre-warm never starts a group build while a request build is in progress."""
+    store = _small_store()
+    pw = GroupPrewarmer(debounce=0)
+    svc = _svc(store, pw)
+    svc.get_view_rows("inc-3", ALICE)  # noted: with_nya
+    _write(store)
+    spy = GatedFirst(monkeypatch)
+    req = threading.Thread(target=lambda: svc.get_view_rows("inc-3", ALICE, group="closed"),
+                           daemon=True)
+    req.start()
+    assert spy.started.wait(5)
+    assert views_mod.FOREGROUND_BUILDS.active == 1
+    assert pw.kick(P)
+    assert not pw.wait_idle(P, timeout=0.4)  # held back by the request build
+    assert spy.calls == ["closed"]
+    spy.gate.set()
+    req.join(5)
+    assert pw.wait_idle(P)
+    assert spy.calls == ["closed", "with_nya"]
+    assert views_mod.FOREGROUND_BUILDS.active == 0
+
+
+def test_one_prewarm_build_at_a_time_process_wide(monkeypatch):
+    store = _small_store()
+    pw = GroupPrewarmer(debounce=0)
+    svc = _svc(store, pw)
+    svc.get_view_rows("inc-3", ALICE)
+    spy = BuildSpy(monkeypatch)
+    _write(store)
+    with views_mod.PREWARM_BUILD_SLOT:  # another project's pre-warm is building
+        assert pw.kick(P)
+        assert not pw.wait_idle(P, timeout=0.3)
+        assert spy.calls == []
+    assert pw.wait_idle(P)
+    assert spy.calls == ["with_nya"]
+
+
+def test_prewarm_reads_through_its_own_store_request_store_untouched(monkeypatch):
+    from tests.test_views_cache import Counting
+
+    inner = _small_store()
+    req_store, warm_store = Counting(inner), Counting(inner)
+    pw = GroupPrewarmer(debounce=0)
+    svc = ViewService(req_store, P, conditions_mode="conditions", prewarm=pw,
+                      prewarm_store=warm_store)
+    svc.get_view_rows("inc-3", ALICE)
+    spy = BuildSpy(monkeypatch)
+    _write(inner)
+    req_store.calls.clear()
+    assert pw.kick(P) and pw.wait_idle(P)
+    assert spy.calls == ["with_nya"]
+    assert sum(req_store.calls.values()) == 0 and sum(warm_store.calls.values()) > 0
+    svc.get_view_rows("inc-3", ALICE)
+    assert spy.calls == ["with_nya"]  # the request hit what the pre-warm cached
+
+
+def test_write_kicks_debounce_longer_than_sync_kicks(monkeypatch):
+    store = _small_store()
+    pw = GroupPrewarmer(debounce=0, write_debounce=0.5)
+    svc = _svc(store, pw)
+    svc.get_view_rows("inc-3", ALICE)
+    _write(store)
+    assert pw.kick(P, write=True)
+    assert not pw.wait_idle(P, timeout=0.25) and pw.passes == 0
+    assert pw.wait_idle(P) and pw.passes == 1
+    _write(store)
+    assert pw.kick(P)  # a sync kick: no extra wait
+    assert pw.wait_idle(P, timeout=0.4) and pw.passes == 2

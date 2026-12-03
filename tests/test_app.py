@@ -1669,15 +1669,19 @@ def test_lifespan_uses_separate_sync_pool(monkeypatch, clock):
     monkeypatch.setattr(app_mod, "PostgresStore", make_store)
     app = create_app(settings=SETTINGS, validator=FakeValidator(), sync_every=0)
     with TestClient(app):
-        assert len(pools) == 2 and all(p.opened for p, _ in pools)
-        (req_pool, req_kw), (sync_pool, sync_kw) = pools
+        assert len(pools) == 3 and all(p.opened for p, _ in pools)
+        (req_pool, req_kw), (sync_pool, sync_kw), (warm_pool, warm_kw) = pools
         assert "max_size" not in req_kw  # requests keep the existing pool (default size)
         assert sync_kw["max_size"] == 2 * app_mod.MAX_CONCURRENT_SYNCS + 1 == 5
+        # the view pre-warm never takes a request connection: its own small pool
+        assert warm_kw["max_size"] == app_mod.PREWARM_POOL_SIZE == 2
         by_pool = {id(p): kw for p, kw in stores}
         assert by_pool[id(req_pool)] == {"checkout_timeout": 3.0, "statement_timeout_ms": 5000}
         assert by_pool[id(sync_pool)] == {}  # the sync store is on the sync pool
-        assert len(boxes) == 2 and boxes[0] is boxes[1] and boxes[0].encrypting
-    assert req_pool.closed and sync_pool.closed
+        assert by_pool[id(warm_pool)] == {}
+        assert len(boxes) == 3 and boxes[0] is boxes[1] is boxes[2] and boxes[0].encrypting
+        assert app.state.registry.prewarm_store is not app.state.store
+    assert req_pool.closed and sync_pool.closed and warm_pool.closed
 
 
 def test_create_app_refuses_prod_without_token_keys():

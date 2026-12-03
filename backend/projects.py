@@ -31,8 +31,11 @@ class ProjectRuntime:
 
 class ProjectRegistry:
     def __init__(self, settings, store, sync_store, *, now: Callable | None = None,
-                 client_factory: Callable | None = None, sync_slots=None):
+                 client_factory: Callable | None = None, sync_slots=None,
+                 prewarm_store=None):
         self.settings = settings
+        # view pre-warm builds read through this store (own small pool; None = `store`)
+        self.prewarm_store = prewarm_store
         self.sync_slots = sync_slots  # shared by every coordinator (cap on concurrent syncs)
         self.store = store
         self.sync_store = sync_store
@@ -68,7 +71,8 @@ class ProjectRegistry:
         pid = project["id"]
         platform_id = _platform_id(project)
         client = self.client_factory(self.settings, self.sync_store, pid, platform_id)
-        views = ViewService(self.store, pid, now=self.now, prewarm=self.prewarm)
+        views = ViewService(self.store, pid, now=self.now, prewarm=self.prewarm,
+                            prewarm_store=self.prewarm_store)
         sync = old.sync if old is not None else None
         if sync is None:
             sync = RefreshCoordinator(self.sync_store, client, pid,
@@ -81,11 +85,12 @@ class ProjectRegistry:
             sync.replace_client_if_idle(client, platform_id)
         return ProjectRuntime(project, client, views, sync)
 
-    def kick_prewarm(self, project_id: str) -> None:
-        """After a sync run or a write route: rebuild the project's recently requested view
-        groups in the background (never blocks, never raises)."""
+    def kick_prewarm(self, project_id: str, *, write: bool = False) -> None:
+        """After a sync run or a write route (`write`: debounced longer): rebuild the
+        project's recently requested view groups in the background (never blocks, never
+        raises)."""
         if self.prewarm is not None:
-            self.prewarm.kick(project_id)
+            self.prewarm.kick(project_id, write=write)
 
     def invalidate(self, project_id: str) -> None:
         """Rebuild the project's runtime (new client from the stored row) on the next `get`,

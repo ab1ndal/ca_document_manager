@@ -737,8 +737,8 @@ class PostgresStore:
                                            for _ in PLATFORM_CONFIG_PREFIXES)
                              + ")", (project_id, *PLATFORM_CONFIG_PREFIXES))
                 # table names are constants, never input
-                for table in ("people", "attachment_crawl", "rfi_derived", "attribute_labels",
-                              *_CAT_TABLES):
+                for table in ("people", "attachment_crawl", "rfi_derived", "history_attempts",
+                              "attribute_labels", *_CAT_TABLES):
                     conn.execute(f"DELETE FROM {table} WHERE project_id = %s", (project_id,))
             out = conn.execute(
                 "UPDATE projects SET connector_settings = %s, updated_at = %s, updated_by = %s"
@@ -2116,24 +2116,26 @@ class PostgresStore:
             selected = "COALESCE(d.history_unread, true) AND d.history_inaccessible_at IS NULL"
         with self._tx() as conn:
             rows = conn.execute(
-                f"SELECT r.id FROM {_RFI_FROM} WHERE r.project_id = %s AND r.deleted_at IS NULL"
+                f"SELECT r.id FROM {_RFI_FROM} LEFT JOIN history_attempts a"
+                " ON a.project_id = r.project_id AND a.rfi_id = r.id"
+                " WHERE r.project_id = %s AND r.deleted_at IS NULL"
                 f" AND {selected} AND NOT COALESCE(r.status = ANY(%s), false)"
-                ' ORDER BY d.history_attempted_at NULLS FIRST, r.id COLLATE "C"',
+                ' ORDER BY a.attempted_at NULLS FIRST, r.id COLLATE "C"',
                 (project_id, list(IGNORED_STATUSES))).fetchall()
         return [r[0] for r in rows]
 
     def set_history_attempted(self, project_id, ids) -> None:
+        # its own table: never a view input (`view_generation` does not read it)
         ids = sorted({str(i) for i in ids})
         now = self.now()
         with self._tx() as conn:
             for i in range(0, len(ids), BATCH_SIZE):
                 conn.execute(
-                    "INSERT INTO rfi_derived (project_id, rfi_id, history_attempted_at, row_updated_at)"
-                    " SELECT %s, r, %s, %s FROM unnest(%s::text[]) AS x(r)"
+                    "INSERT INTO history_attempts (project_id, rfi_id, attempted_at)"
+                    " SELECT %s, r, %s FROM unnest(%s::text[]) AS x(r)"
                     " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
-                    " history_attempted_at = excluded.history_attempted_at,"
-                    " row_updated_at = excluded.row_updated_at",
-                    (project_id, now, now, ids[i:i + BATCH_SIZE]))
+                    " attempted_at = excluded.attempted_at",
+                    (project_id, now, ids[i:i + BATCH_SIZE]))
 
     def history_attempted(self, project_id, ids) -> dict[str, datetime]:
         ids = sorted({str(i) for i in ids})
@@ -2141,12 +2143,12 @@ class PostgresStore:
             return {}
         with self._tx() as conn:
             rows = conn.execute(
-                "SELECT rfi_id, history_attempted_at FROM rfi_derived"
-                " WHERE project_id = %s AND rfi_id = ANY(%s)"
-                " AND history_attempted_at IS NOT NULL", (project_id, ids)).fetchall()
+                "SELECT rfi_id, attempted_at FROM history_attempts"
+                " WHERE project_id = %s AND rfi_id = ANY(%s)", (project_id, ids)).fetchall()
         return {r[0]: r[1] for r in rows}
 
     def set_history_inaccessible(self, project_id, ids) -> None:
+        # a row already marked is not written (a new row version would move view_generation)
         ids = sorted({str(i) for i in ids})
         if not ids:
             return
@@ -2158,9 +2160,9 @@ class PostgresStore:
                     "  row_updated_at)"
                     " SELECT %s, r, %s, %s FROM unnest(%s::text[]) AS x(r)"
                     " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
-                    "   history_inaccessible_at = COALESCE(d.history_inaccessible_at,"
-                    "     excluded.history_inaccessible_at),"
-                    "   row_updated_at = excluded.row_updated_at",
+                    "   history_inaccessible_at = excluded.history_inaccessible_at,"
+                    "   row_updated_at = excluded.row_updated_at"
+                    " WHERE d.history_inaccessible_at IS NULL",
                     (project_id, now, now, ids[i:i + BATCH_SIZE]))
 
     def rfi_marks(self, project_id) -> list[dict]:

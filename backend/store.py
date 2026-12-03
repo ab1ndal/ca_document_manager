@@ -1506,7 +1506,8 @@ class Store(Protocol):
 
     def set_history_attempted(self, project_id: str, ids: Iterable[str]) -> None:
         """Record the start of an activity attempt, including attempts that fail. Used to
-        rotate capped by-id retries; does not change history signatures or visibility."""
+        rotate capped by-id retries; does not change history signatures or visibility, and
+        is no view input (never moves `view_generation`)."""
         ...
 
     def history_attempted(self, project_id: str, ids: Iterable[str]) -> dict[str, datetime]:
@@ -1516,7 +1517,9 @@ class Store(Protocol):
 
     def set_history_inaccessible(self, project_id: str, ids: Iterable[str]) -> None:
         """Mark `ids`' history as inaccessible (ACC refused the activity log with "no view
-        permission on rfi"); keeps an earlier mark's time. `set_activity_log` clears it."""
+        permission on rfi"); keeps an earlier mark's time: an already marked RFI is not
+        written at all, so only a new mark moves `view_generation`. `set_activity_log`
+        clears it."""
         ...
 
     def rfi_marks(self, project_id: str) -> list[dict]:

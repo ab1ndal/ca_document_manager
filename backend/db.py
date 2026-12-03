@@ -551,6 +551,23 @@ CREATE TRIGGER rfi_derived_history_accessible_upd BEFORE UPDATE OF activity_entr
     FOR EACH ROW EXECUTE FUNCTION rfi_derived_history_accessible();
 """
 
+# Migration 16: activity-log attempt times move to their own table, outside the view inputs
+# (`view_generation` sums rfi_derived's xmin: stamping attempts there emptied every view cache
+# on each scheduled sync). Existing stamps are copied; `rfi_derived.history_attempted_at` stays
+# (unused from here on; older code still running during a deploy may keep writing it).
+_MIGRATION_HISTORY_ATTEMPTS = """
+CREATE TABLE history_attempts (
+    project_id   text NOT NULL,
+    rfi_id       text NOT NULL,
+    attempted_at timestamptz NOT NULL,
+    PRIMARY KEY (project_id, rfi_id)
+);
+
+INSERT INTO history_attempts (project_id, rfi_id, attempted_at)
+SELECT project_id, rfi_id, history_attempted_at FROM rfi_derived
+WHERE history_attempted_at IS NOT NULL;
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -568,13 +585,14 @@ MIGRATIONS: list[tuple[int, str]] = [
     (13, _MIGRATION_HISTORY_UNREAD),
     (14, _MIGRATION_HISTORY_INACCESSIBLE),
     (15, _MIGRATION_HISTORY_RETRY),
+    (16, _MIGRATION_HISTORY_ATTEMPTS),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
                "review_decisions", "rfis", "sync_state", "user_visits", "people",
                "attachment_crawl", "rfi_derived", "attribute_labels", "highlight_rules", "projects",
                "project_members", "audit_log", "catalog_options", "catalog_fields",
-               "catalog_versions", "views", "view_decisions")
+               "catalog_versions", "views", "view_decisions", "history_attempts")
 
 
 def migrate(pool: ConnectionPool) -> list[int]:

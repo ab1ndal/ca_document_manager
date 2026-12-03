@@ -108,6 +108,8 @@ NONCE_COOKIE = "acc_oauth_nonce"
 NONCE_MAX_AGE = 600
 
 REQUEST_CHECKOUT_TIMEOUT = 3.0  # seconds; request-path pool checkout
+# the view pre-warm's own pool: one build at a time process-wide (`views.PREWARM_BUILD_SLOT`)
+PREWARM_POOL_SIZE = 2
 REQUEST_STATEMENT_TIMEOUT_MS = 5000  # request-path SET LOCAL statement_timeout
 MIGRATE_ATTEMPTS = 3
 MIGRATE_DELAYS = (2, 4, 8)  # sleep after failed attempt i (the last one is not slept)
@@ -817,7 +819,7 @@ def _connect_failure(e: Exception) -> dict:
     return {"reason": "acc_error", "status": getattr(e, "status", None)}
 
 
-def _wire(app: FastAPI, store, sync_store, client_factory, now) -> None:
+def _wire(app: FastAPI, store, sync_store, client_factory, now, prewarm_store=None) -> None:
     from backend.projects import ProjectRegistry  # backend.projects imports this module
 
     app.state.store = store
@@ -827,7 +829,8 @@ def _wire(app: FastAPI, store, sync_store, client_factory, now) -> None:
     app.state.sync_slots = threading.BoundedSemaphore(MAX_CONCURRENT_SYNCS)
     app.state.registry = ProjectRegistry(app.state.settings, store, sync_store, now=now,
                                          client_factory=client_factory,
-                                         sync_slots=app.state.sync_slots)
+                                         sync_slots=app.state.sync_slots,
+                                         prewarm_store=prewarm_store)
 
 
 def create_app(settings: Settings | None = None, store=None, client_factory=None,
@@ -859,7 +862,7 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
         access = logging.getLogger("uvicorn.access")
         if not any(isinstance(f, RedactOAuthQuery) for f in access.filters):
             access.addFilter(RedactOAuthQuery())
-        pool = sync_pool = None
+        pool = sync_pool = prewarm_pool = None
         if app.state.store is None:
             # 3 warm connections: opening one from cold (Entra token + TLS) can exceed the 3 s request
             # checkout timeout during a sync, which would show users a needless 503.
@@ -868,14 +871,19 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
             # connections (its sync lock + work), plus one spare.
             sync_pool = db.make_pool(settings, max_size=db.sync_pool_size(MAX_CONCURRENT_SYNCS),
                                      min_size=1)
+            # The view pre-warm (one build at a time, process-wide) gets its own pool too, so
+            # it never takes one of the request connections.
+            prewarm_pool = db.make_pool(settings, max_size=PREWARM_POOL_SIZE, min_size=1)
             pool.open()  # wait=False: an unreachable DB does not block startup here
             sync_pool.open()
+            prewarm_pool.open()
             app.state.db = DbState(pool, sleep=sleep, retry_seconds=migrate_retry_seconds)
             app.state.db.migrate_at_startup()
             request_store = PostgresStore(pool, checkout_timeout=REQUEST_CHECKOUT_TIMEOUT,
                                           statement_timeout_ms=REQUEST_STATEMENT_TIMEOUT_MS,
                                           box=box)
-            _wire(app, request_store, PostgresStore(sync_pool, box=box), client_factory, now)
+            _wire(app, request_store, PostgresStore(sync_pool, box=box), client_factory, now,
+                  prewarm_store=PostgresStore(prewarm_pool, box=box))
         scheduler = None
         if every > 0:
             scheduler = Scheduler(app.state.registry.syncable, app.state.sync_store,
@@ -890,7 +898,7 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
         finally:
             if scheduler is not None:
                 scheduler.stop()
-            for p in (sync_pool, pool):
+            for p in (prewarm_pool, sync_pool, pool):
                 if p is not None:
                     p.close()
 
@@ -913,7 +921,7 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
     def kick_prewarm(pid: str) -> None:
         registry = getattr(app.state, "registry", None)
         if registry is not None:
-            registry.kick_prewarm(pid)
+            registry.kick_prewarm(pid, write=True)
 
     app.add_middleware(PrewarmOnWrite, kick=kick_prewarm)
     _add_exception_handlers(app)
