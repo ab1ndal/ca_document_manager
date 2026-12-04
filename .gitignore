@@ -141,7 +141,8 @@ celerybeat.pid
 
 # Environments
 .env
-# .env.prod (live settings) and any other env file; only the example is tracked
+# .env.local (local database), .env.production (live settings) and any other env file;
+# only the example is tracked
 .env.*
 !.env.example
 .envrc

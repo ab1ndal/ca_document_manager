@@ -46,7 +46,9 @@ are installed (ports 5432 / 5433, password auth; binaries under `C:\Program File
    `PG_TEST_DB=cadocmgr_test`, `APP_ENV=dev`, `TOKEN_ENC_ALLOW_PLAINTEXT=1`, `SYNC_EVERY_SECONDS=0` are
    replaced in place or added; any `PG_ALLOW_REMOTE` line is removed from `.env.local`. `.env.production`
    never gets `PG_PASSWORD` / `PG_TEST_DB` from setup (it is a verbatim copy of `.env`; the test guard
-   refuses remote hosts anyway). `--dry-run` prints the plan. After setup the old `.env` can be deleted.
+   refuses remote hosts anyway). A `.env.prod` from the first layout is not moved: setup tells the user
+   to rename it to `.env.production`. `--dry-run` prints the plan. After setup the old `.env` can be
+   deleted.
 2. `local_db_refresh.py [--yes]`: copies live -> local `cadocmgr_dev`. Reads live connection settings
    from `.env.production` (Entra token via `azure.identity`, read-only session:
    `PGOPTIONS=-c default_transaction_read_only=on`), runs `pg_dump -Fc` (newest local `pg_dump`) to a

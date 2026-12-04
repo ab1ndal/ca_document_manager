@@ -1,11 +1,21 @@
 # Local database (tests and local sessions)
 
 Tests and local sessions run on a local PostgreSQL, never on the live Azure database. The live
-database is used only on purpose, through `.env.prod`.
+database is used only on purpose, through `.env.production`.
 
-- Local: `.env` -> `localhost`, role `cadocmgr_app` (password), databases `cadocmgr_dev` (the app)
-  and `cadocmgr_test` (wiped by the Postgres tests).
-- Live: `.env.prod` -> the Azure server, your Entra user, database `cadocmgr`.
+Two env files at the repo root, both gitignored:
+
+- `.env.local` -> `localhost`, role `cadocmgr_app` (password), databases `cadocmgr_dev` (the app)
+  and `cadocmgr_test` (wiped by the Postgres tests). Local runs and the tests read it.
+- `.env.production` -> the Azure server, your Entra user, database `cadocmgr`. Read only when you
+  name it: `ENV_FILE=.env.production`.
+
+**`.env` is retired**: the backend never reads it (it prints a warning when it finds only a `.env`).
+The backend loads `ENV_FILE` if set, else `.env.local` if it exists, else no file (environment
+only, as on Azure); values already in the environment win.
+
+These root files are for the backend only. The frontend's Vite files (`frontend/.env.local`,
+`frontend/.env.production`) are separate and unchanged.
 
 Run everything from the repo root.
 
@@ -27,20 +37,32 @@ Run everything from the repo root.
    ```
 
    It creates the role `cadocmgr_app` with a new random password and the two databases (safe to
-   run again: the role gets a new password, the databases stay). If `.env` still points at Azure
-   and there is no `.env.prod`, it copies `.env` to `.env.prod` first. Then it sets in `.env`:
-   `PG_HOST`, `PG_PORT`, `PG_USER`, `PG_PASSWORD`, `PG_DB=cadocmgr_dev`,
-   `PG_TEST_DB=cadocmgr_test`, `APP_ENV=dev`, `TOKEN_ENC_ALLOW_PLAINTEXT=1`,
-   `SYNC_EVERY_SECONDS=0`. Every other line of `.env` stays as it was.
+   run again: the role gets a new password, the databases stay). It never modifies `.env`:
 
-3. Copy the live data in (next section). Until then the app starts on an empty database.
+   - If there is no `.env.production` and `.env` points at Azure, it copies `.env` verbatim to
+     `.env.production` (your live settings, kept for deliberate use).
+   - If you have a `.env.prod` from the first version of this setup, it tells you to rename it to
+     `.env.production` (do that before running it for real).
+   - `.env.local`: when it does not exist it is created from a copy of `.env.production` (else
+     `.env`), so the APS, Entra, `FIRM_*`, `TOKEN_ENC_KEYS`, `FRONTEND_URL` ... keys carry over.
+     Then it sets `PG_HOST`, `PG_PORT`, `PG_USER`, `PG_PASSWORD`, `PG_DB=cadocmgr_dev`,
+     `PG_TEST_DB=cadocmgr_test`, `APP_ENV=dev`, `TOKEN_ENC_ALLOW_PLAINTEXT=1`,
+     `SYNC_EVERY_SECONDS=0` and removes any `PG_ALLOW_REMOTE`. When `.env.local` exists only these
+     keys change.
+
+3. Check `.env.local` and `.env.production`, then **delete `.env`** (it is no longer read).
+
+4. Copy the live data in (next section). Until then the app starts on an empty database.
 
 ## Refresh (copy live -> local)
 
 ```bash
-az login            # once; the dump uses your Entra user from .env.prod
+az login            # once; the dump uses your Entra user from .env.production
 poetry run python scripts/local_db_refresh.py
 ```
+
+Target: `.env.local` (must be a local host with a password). Source: `.env.production` (must be a
+remote host, Entra user, no `PG_PASSWORD`). Otherwise it refuses and changes nothing.
 
 It asks before replacing `cadocmgr_dev` (`--yes` skips the question). Steps: read-only
 `pg_dump` of the live database, drop and recreate `cadocmgr_dev`, `pg_restore` into it, then
@@ -55,26 +77,28 @@ delete the copied ACC tokens (`acc_credentials`) and OAuth states, and print row
 
 ## Tests
 
-- Fast suite: `poetry run pytest -n auto` (the `.env` `PG_TEST_DB` is ignored under `-n`).
+- Fast suite: `poetry run pytest -n auto` (the `.env.local` `PG_TEST_DB` is ignored under `-n`).
 - Postgres variants: `poetry run pytest tests/test_store_contract.py` (no `-n`). They use
-  `PG_TEST_DB` from `.env` and refuse to run unless `PG_HOST` is local and `PG_TEST_DB` differs
-  from `PG_DB`.
+  `PG_TEST_DB` from the environment, else from the file Settings would load (`ENV_FILE`, else the
+  repo's `.env.local`; never `.env`), and refuse to run unless `PG_HOST` is local and
+  `PG_TEST_DB` differs from `PG_DB`.
 
 ## Live database on purpose
 
-Only with the user's OK. Use the saved live settings and allow the remote host for this one
-command:
+Only with the user's OK. Name the live settings and allow the remote host for this one command:
 
 ```bash
-ENV_FILE=.env.prod PG_ALLOW_REMOTE=1 poetry run python -m backend.sync --project <id> --mode incremental
+ENV_FILE=.env.production PG_ALLOW_REMOTE=1 poetry run python -m backend.sync --project <id> --mode incremental
 ```
 
 Without `PG_ALLOW_REMOTE=1`, `APP_ENV=dev` refuses a non-local `PG_HOST`. Never run code from a
 branch whose migrations the live database does not have (repo rule 5). Prefer read-only `psql`
 for looking.
 
-## Back to live for good (undo)
+## Undo
 
-Copy `.env.prod` back over `.env` (add `PG_ALLOW_REMOTE=1` if it has `APP_ENV=dev`). The local role and databases can stay; drop them with
+Delete `.env.local`. The backend then reads no env file by default; the live settings are used
+only through `ENV_FILE=.env.production` (add `PG_ALLOW_REMOTE=1` if it has `APP_ENV=dev`). The
+local role and databases can stay; drop them with
 `DROP DATABASE cadocmgr_dev; DROP DATABASE cadocmgr_test; DROP ROLE cadocmgr_app;` as
 `postgres` if you no longer want them.

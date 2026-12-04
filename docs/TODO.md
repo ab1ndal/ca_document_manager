@@ -26,7 +26,7 @@ own view columns; column edits from the grid header; "Last error: None"; sentenc
    `cadocmgr_test`); `db.py` password auth for local hosts (Entra stays for Azure); test guard refusing
    any non-local PG_TEST_DB; `scripts/local-db-refresh` = pg_dump of live (read-only) -> restore local
    with `acc_credentials` removed (a local token refresh would disconnect the live project), sync
-   off, `TOKEN_ENC_ALLOW_PLAINTEXT=1`; live access only on purpose via a separate `.env.prod`;
+   off, `TOKEN_ENC_ALLOW_PLAINTEXT=1`; live access only on purpose via `.env.production` (`.env.local` = local; `.env` retired);
    agents never query live without the user's OK. Update CLAUDE.md (rules 5, 6, env section), runbooks.
 2. [x] Deployed `perf/prewarm-restart` then `work/tags` (2026-12-04, v2 5e1dc7a).
    `perf/prewarm-restart` = 7b6d87f on 810f56e: fast 2364, vitest 569, lint/build green; Codex's 3
