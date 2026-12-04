@@ -1,5 +1,5 @@
 // src/components/ExportButton.jsx
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ChevronDown, Download } from "lucide-react";
 import { buildSheets, exportFileName } from "@/lib/exportSheets";
@@ -88,11 +88,16 @@ function viewWorkbook(ExcelJS, data, fields, lookups, meta, exportedAt) {
  * data: the view response; meta: {view, q, viewId?, byId?} (a saved view is asked by id).
  * group: the shown group (conditions mode; null on legacy views): both exports follow it and
  * name it (file name, and "Show" in About / the INC 3 log's subject).
+ * A disclosure (button + list of buttons, Tab moves through them), not an ARIA menu: Escape and
+ * choosing an export return focus to the Export button. While an export runs the button stays
+ * focusable (aria-disabled), so focus is never dropped to the page.
  */
 const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast }) => {
   const [busy, setBusy] = useState(null); // null | "view" | "inc3"
   const [open, setOpen] = useState(false);
   const menuRef = useRef(null);
+  const triggerRef = useRef(null);
+  const listId = useId();
   const items = data?.items || [];
   const review = data?.review || [];
   const enabled = items.length > 0 || review.length > 0;
@@ -103,7 +108,10 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast 
       if (menuRef.current && !menuRef.current.contains(e.target)) setOpen(false);
     };
     const onKey = (e) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key !== "Escape") return;
+      const inside = menuRef.current?.contains(document.activeElement);
+      setOpen(false);
+      if (inside) triggerRef.current?.focus();
     };
     document.addEventListener("mousedown", onDoc);
     document.addEventListener("keydown", onKey);
@@ -113,8 +121,14 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast 
     };
   }, [open]);
 
-  const exportView = async () => {
+  // Close the list and put focus back on the Export button (the chosen item is about to go).
+  const closeToTrigger = () => {
     setOpen(false);
+    triggerRef.current?.focus();
+  };
+
+  const exportView = async () => {
+    closeToTrigger();
     if (!enabled) return;
     setBusy("view");
     try {
@@ -133,7 +147,7 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast 
 
   // Rows come from a fresh view request with the server-derived `inc3Log` field (bounded wait).
   const exportInc3Log = async () => {
-    setOpen(false);
+    closeToTrigger();
     if (!items.length || !api) return;
     setBusy("inc3");
     try {
@@ -156,13 +170,17 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast 
   return (
     <div className="relative" ref={menuRef}>
       <Button
+        ref={triggerRef}
         variant="secondary"
         size="sm"
-        className="shadow-sm gap-2"
-        onClick={() => setOpen((o) => !o)}
-        disabled={!enabled || !!busy}
-        aria-haspopup="menu"
+        className="shadow-sm gap-2 aria-disabled:cursor-wait aria-disabled:opacity-50"
+        onClick={() => {
+          if (!busy) setOpen((o) => !o);
+        }}
+        disabled={!enabled}
+        aria-disabled={busy ? true : undefined}
         aria-expanded={open}
+        aria-controls={open ? listId : undefined}
         title={enabled ? "Download this view as Excel" : "Nothing to export in this view"}
       >
         <Download className="h-4 w-4" aria-hidden="true" />
@@ -170,14 +188,13 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast 
         <ChevronDown className="h-4 w-4" aria-hidden="true" />
       </Button>
       {open ? (
-        <div role="menu" className="absolute right-0 z-20 mt-1 w-64 rounded-xl border border-slate-200 bg-white p-1 shadow-lg">
-          <button type="button" role="menuitem" className={itemClass} onClick={exportView}>
+        <div id={listId} className="absolute right-0 z-20 mt-1 w-64 rounded-xl border border-slate-200 bg-white p-1 shadow-lg">
+          <button type="button" className={itemClass} onClick={exportView}>
             Export Excel
             <span className="block text-xs text-slate-500">This view, with Needs review and About</span>
           </button>
           <button
             type="button"
-            role="menuitem"
             className={itemClass}
             onClick={exportInc3Log}
             disabled={!items.length || !api}

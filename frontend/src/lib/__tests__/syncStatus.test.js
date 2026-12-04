@@ -1,8 +1,8 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { describeRefresh, describeSynced } from "../syncStatus.js";
 
 describe("syncStatus", () => {
-  it("maps known refresh errors and passes short ACC text through", () => {
+  it("maps known refresh errors; an unknown code shows generic text, never the code", () => {
     expect(describeRefresh({ done: true, changed: 0, error: "full_sync_required" })).toMatch(/full sync/);
     expect(describeRefresh({ done: true, changed: 0, error: "acc_disconnected" })).toMatch(/disconnected/);
     expect(describeRefresh({ done: true, changed: 0, error: "db_unavailable" })).toMatch(/Database/);
@@ -10,7 +10,10 @@ describe("syncStatus", () => {
     expect(describeRefresh({ done: true, changed: 0, error: "platform_project_changed" })).toBe(
       "ACC project changed \u2014 refresh again shortly" // escaped: catches a mis-encoded dash
     );
-    expect(describeRefresh({ done: true, changed: 0, error: "429 Too Many" })).toBe("ACC check failed: 429 Too Many");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(describeRefresh({ done: true, changed: 0, error: "429 Too Many" })).toBe("ACC check failed — it will try again");
+    expect(warn).toHaveBeenCalledWith(expect.any(String), "429 Too Many");
+    warn.mockRestore();
     const failed = describeRefresh({ done: true, changed: 0, error: "sync_failed" });
     expect(failed).toMatch(/didn't finish/);
     expect(failed).not.toMatch(/sync_failed/);

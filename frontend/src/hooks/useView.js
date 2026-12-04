@@ -35,7 +35,9 @@ const optimisticBucket = (decision) =>
  *   on success caches the response and fires a background refresh.
  * - refresh(): POST views/refresh; changed > 0 -> silent reload. Failures only update
  *   `refreshInfo` (shown in SyncStatus), never the main error state.
- * - decide(row, decision): optimistic, settled by the server's {row, bucket}.
+ * - decide(row, decision): optimistic, settled by the server's {row, bucket}. A saved Accept /
+ *   Reject is confirmed by a toast with Undo (= decide(row, null), as the Accepted / Rejected
+ *   lists do).
  *
  * `api` is the project-scoped api (`api.forProject(id)`); `projectId` keys the cached copies.
  * `byId`: `view` is a saved view's id (conditions mode): rows come from /views/{id}/rows;
@@ -55,7 +57,8 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
   useEffect(() => {
     toastRef.current = onToast;
   }, [onToast]);
-  const toast = useCallback((msg, kind) => toastRef.current?.(msg, kind), []);
+  // `opts.action` = {label, onClick, ariaLabel?}: a button on the toast (e.g. Undo).
+  const toast = useCallback((msg, kind, opts) => toastRef.current?.(msg, kind, opts), []);
 
   const reqIdRef = useRef(0);
   const loadCtrlRef = useRef(null);
@@ -214,6 +217,25 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
 
   // ------------------------------------------------------------------ decisions
 
+  const decideRef = useRef(null);
+
+  // Undo from the confirmation toast: the row as it is now (a reload may have replaced it, with
+  // a newer decisionVersion), in the view it was decided in.
+  const undoDecision = useCallback(
+    (view, settled) => {
+      const s = stateRef.current;
+      if (s.view !== view) {
+        toast("Go back to that view to undo — its Accepted / Rejected list has Undo.", "info");
+        return;
+      }
+      const current = ["items", "review", "rejected"]
+        .flatMap((b) => s.data?.[b] || [])
+        .find((r) => r.id === settled.id);
+      decideRef.current?.(current || settled, null);
+    },
+    [toast]
+  );
+
   const decide = useCallback(
     async (row, decision) => {
       const s = stateRef.current;
@@ -238,7 +260,23 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
           { timeoutMs: DECISION_TIMEOUT_MS }
         );
         dispatch({ type: "decide/settled", rfiId: row.id, row: res?.row ?? null, bucket: res?.row ? res.bucket : null, viewGen });
-        if (!res?.row) toast("This RFI no longer belongs in this view — removed from the list.", "info");
+        if (!res?.row) {
+          toast("This RFI no longer belongs in this view — removed from the list.", "info");
+          return;
+        }
+        const ident = row.customIdentifier ? `RFI ${row.customIdentifier}` : "The RFI";
+        if (decision) {
+          const said = decision === "accepted" ? `${ident} accepted.` : `${ident} rejected for everyone.`;
+          toast(said, "success", {
+            action: {
+              label: "Undo",
+              ariaLabel: `Undo: ${said}`,
+              onClick: () => undoDecision(view, res.row),
+            },
+          });
+        } else {
+          toast(`Decision undone for ${ident}.`, "info");
+        }
       } catch (e) {
         if (e instanceof ConflictError) {
           // The 409 carries the current row and its bucket: settle it directly. Older servers
@@ -261,8 +299,11 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
         );
       }
     },
-    [api, fetchView, toast]
+    [api, fetchView, toast, undoDecision]
   );
+  useEffect(() => {
+    decideRef.current = decide;
+  }, [decide]);
 
   // ------------------------------------------------------------------ seen / sync
 

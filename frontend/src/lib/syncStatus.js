@@ -12,12 +12,23 @@ const REFRESH_ERRORS = {
   unavailable: "ACC check unavailable",
 };
 
-/** Short text for the last views/refresh result (null when there is nothing to say). */
+const UNKNOWN_REFRESH_ERROR = "ACC check failed — it will try again";
+const warnedCodes = new Set();
+
+/** Short text for the last views/refresh result (null when there is nothing to say). An unknown
+ * error code is never shown (raw codes mean nothing to users): generic text, the code goes to the
+ * console once. */
 export function describeRefresh(result) {
   if (!result) return null;
   if (result.error) {
     const known = REFRESH_ERRORS[result.error];
-    return known ?? `ACC check failed: ${String(result.error).slice(0, 120)}`;
+    if (known) return known;
+    const code = String(result.error).slice(0, 120);
+    if (!warnedCodes.has(code)) {
+      warnedCodes.add(code);
+      console.warn("Unknown ACC refresh error code:", code);
+    }
+    return UNKNOWN_REFRESH_ERROR;
   }
   if (result.done === false) return "ACC check still running — showing current data";
   return null;

@@ -12,10 +12,12 @@ const KIND = {
 /**
  * Bottom-right stack of short, self-dismissing messages (state lives in MainPage).
  * `inline`: rendered in flow inside a modal sheet instead (outside it, a modal hides the
- * messages from screen readers); the live region stays mounted so new messages are announced.
+ * messages from screen readers). The live region stays mounted while empty: screen readers only
+ * announce changes to a region that already exists, so the first message would be lost.
+ * A toast with `action` ({label, onClick, ariaLabel?}) shows it as a button (e.g. Undo); using
+ * it also dismisses the toast.
  */
 export default function Toaster({ toasts, onDismiss, inline = false }) {
-  if (!toasts.length && !inline) return null;
   return (
     <div
       className={cn(
@@ -33,6 +35,19 @@ export default function Toaster({ toasts, onDismiss, inline = false }) {
           className={cn("pointer-events-auto flex items-start gap-3 rounded-xl border px-4 py-3 text-sm", inline ? "shadow-sm" : "shadow-lg", KIND[t.kind] || KIND.info)}
         >
           <p className="flex-1">{t.message}</p>
+          {t.action ? (
+            <button
+              type="button"
+              className="-my-0.5 shrink-0 rounded-sm px-1 py-0.5 font-semibold underline decoration-current/40 underline-offset-2 hover:decoration-current focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600"
+              onClick={() => {
+                onDismiss(t.id);
+                t.action.onClick();
+              }}
+              aria-label={t.action.ariaLabel || undefined}
+            >
+              {t.action.label}
+            </button>
+          ) : null}
           <button type="button" className="rounded-sm text-slate-500 hover:text-slate-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600" onClick={() => onDismiss(t.id)} aria-label="Dismiss message">
             <X className="h-4 w-4" aria-hidden="true" />
           </button>

@@ -1,5 +1,8 @@
-// Browser caches are keyed by project: `cadm:{projectId}:<kind>`. Everything under `cadm:` is
-// this app's and is cleared on sign-out.
+// Browser caches are keyed by signed-in user and project: `cadm:@{user}:{projectId}:<kind>`
+// once `setCacheUser` named the user (the Entra object id), so on a shared PC one person never
+// reads another's cached RFIs; setting the user purges every other user's (and pre-user) project
+// entries. Before that the key is `cadm:{projectId}:<kind>`. Everything under `cadm:` is this
+// app's and is cleared on sign-out.
 //
 // Small caches (lookups, settings) live in localStorage under `projectKey`. Whole view payloads
 // live in IndexedDB (localStorage's ~5 MB quota silently dropped large views): one store holds
@@ -20,8 +23,11 @@ const PAYLOADS = "payloads";
 const META = "meta";
 const CLEAR_WAIT_MS = 1500;
 
+let cacheUser = null; // the signed-in user's key segment ("@<oid>"), null = not set
+
 /** The localStorage key for a project's cache of `kind` (e.g. "lookups", "increments"). */
-export const projectKey = (projectId, kind) => `${PREFIX}${projectId}:${kind}`;
+export const projectKey = (projectId, kind) =>
+  cacheUser ? `${PREFIX}${cacheUser}:${projectId}:${kind}` : `${PREFIX}${projectId}:${kind}`;
 
 // The default group keeps the plain key; another group adds "@group" after the view, so groups
 // never share an entry.
@@ -204,6 +210,43 @@ export function purgeLegacyViewEntries() {
     }
     names.forEach((name) => ls.removeItem(name));
   } catch { /* storage unavailable: nothing to purge */ }
+}
+
+// ------------------------------------------------------------------ signed-in user
+
+// A per-project entry (`cadm:<something>:<kind>`) as opposed to an app-wide one such as
+// `cadm:lastProject` (no second colon), which is kept.
+const isProjectEntry = (name) => !!name && name.startsWith(PREFIX) && name.indexOf(":", PREFIX.length) > -1;
+
+/**
+ * Key every cache by the signed-in user (`oid` = Entra object id, e.g. MSAL
+ * `account.localAccountId`) and purge the project entries of anyone else (localStorage and
+ * cached views; also entries written before users were keyed). Call on sign-in, before any
+ * project cache is read. Same user again: nothing to do. `null` forgets the user (no purge).
+ * Resolves when the purge is done; never rejects.
+ */
+export async function setCacheUser(oid) {
+  const next = oid ? `@${encodeURIComponent(String(oid))}` : null;
+  if (next === cacheUser) return;
+  cacheUser = next;
+  if (!next) return;
+  const mine = `${PREFIX}${next}:`;
+  const foreign = (name) => isProjectEntry(name) && !name.startsWith(mine);
+  try {
+    const ls = window.localStorage;
+    const names = [];
+    for (let i = 0; i < ls.length; i++) {
+      const name = ls.key(i);
+      if (foreign(name)) names.push(name);
+    }
+    names.forEach((name) => ls.removeItem(name));
+  } catch { /* storage unavailable: nothing to purge */ }
+  const s = viewStore();
+  if (!s) return;
+  try {
+    const meta = await s.listMeta();
+    await s.remove((meta || []).map((m) => m?.key).filter(foreign));
+  } catch { /* best-effort: a later purge (next sign-in) catches up */ }
 }
 
 // ------------------------------------------------------------------ view payloads

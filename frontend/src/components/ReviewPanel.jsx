@@ -43,7 +43,7 @@ function DecidedList({ title, rows, verb, onDecide, canDecide, allowDecide, pend
     <Collapsible open={open} onOpenChange={setOpen} className="border-t border-slate-100">
       <CollapsibleTrigger asChild>
         <button type="button" className="flex w-full items-center gap-1.5 px-4 py-2 text-left text-sm font-medium text-slate-600 hover:bg-slate-50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-sky-600">
-          {open ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+          {open ? <ChevronDown className="h-4 w-4" aria-hidden="true" /> : <ChevronRight className="h-4 w-4" aria-hidden="true" />}
           {title} ({rows.length})
         </button>
       </CollapsibleTrigger>
@@ -57,7 +57,7 @@ function DecidedList({ title, rows, verb, onDecide, canDecide, allowDecide, pend
                 <RowSummary row={row} onOpen={onOpen && ((r) => onOpen(r, rows))} />
                 {allowDecide ? (
                   <Button size="sm" variant="outline" disabled={!canDecide || !!pending[row.id]} onClick={() => onDecide(row, null)} aria-label={`Undo ${verb} for RFI ${row.customIdentifier || "this RFI"}`}>
-                    <Undo2 className="h-3.5 w-3.5" /> Undo
+                    <Undo2 className="h-3.5 w-3.5" aria-hidden="true" /> Undo
                   </Button>
                 ) : null}
               </li>
@@ -136,10 +136,10 @@ export default function ReviewPanel({ review = [], accepted = [], rejected = [],
                   {allowDecide ? (
                     <div className="flex shrink-0 gap-2">
                       <Button size="sm" variant="outline" className="border-emerald-200 text-emerald-700 hover:bg-emerald-50 hover:text-emerald-800" disabled={!canDecide || busy} onClick={() => onDecide(row, "accepted")} aria-label={`Accept RFI ${rfi} into this increment`}>
-                        <Check className="h-3.5 w-3.5" /> Accept
+                        <Check className="h-3.5 w-3.5" aria-hidden="true" /> Accept
                       </Button>
                       <Button size="sm" variant="outline" className="border-rose-200 text-rose-700 hover:bg-rose-50 hover:text-rose-800" disabled={!canDecide || busy} onClick={() => onDecide(row, "rejected")} aria-label={`Reject RFI ${rfi} from this increment`}>
-                        <X className="h-3.5 w-3.5" /> Reject
+                        <X className="h-3.5 w-3.5" aria-hidden="true" /> Reject
                       </Button>
                     </div>
                   ) : null}
