@@ -113,3 +113,13 @@ def test_gc_during_metrics_lock_does_not_deadlock():
         assert done.wait(5), "gc callback deadlocked on the metrics lock"
     finally:
         gc.callbacks.remove(obs._gc_callback)
+
+
+def test_unknown_methods_counted_as_other(caplog):
+    with caplog.at_level(logging.INFO, logger="backend.request"):
+        for i in range(5):
+            obs._finish(f"MADEUP{i}", "unmatched", 405, 1.0, "rid-0001")
+        obs._finish("PATCH", "unmatched", 405, 1.0, "rid-0002")
+    keys = {(r["method"], r["route"]) for r in obs.metrics()["routes"]}
+    assert keys == {("OTHER", "unmatched"), ("PATCH", "unmatched")}
+    assert [line["method"] for line in lines(caplog)] == ["OTHER"] * 5 + ["PATCH"]

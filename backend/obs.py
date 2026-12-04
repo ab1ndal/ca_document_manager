@@ -28,6 +28,9 @@ _RID_RE = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
 SKIP_LOG_ROUTES = frozenset({"/api/health"})  # polled by the availability test; still counted
 # Streamed file downloads are timed to the last byte: long by nature, never "slow".
 SLOW_EXEMPT_MARK = "/attachments"
+# Methods counted under their own name; any other token (the server accepts any) counts as
+# "OTHER", so made-up methods can't grow the per-route counters without bound.
+KNOWN_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
 
 request_id: contextvars.ContextVar[str | None] = contextvars.ContextVar("request_id",
                                                                        default=None)
@@ -84,6 +87,8 @@ class RequestLogMiddleware:
 
 
 def _finish(method: str, route: str, status: int, ms: float, rid: str) -> None:
+    if method not in KNOWN_METHODS:
+        method = "OTHER"
     slow = ms >= SLOW_REQUEST_MS and SLOW_EXEMPT_MARK not in route
     with _lock:
         r = _routes[(method, route)]
