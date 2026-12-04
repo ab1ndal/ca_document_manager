@@ -22,6 +22,7 @@ from urllib.parse import quote, urlencode, urlsplit
 
 import requests
 
+from backend.acc import stats
 from backend.errors import AccAuthExpired, AccError
 from backend.settings import Settings
 from backend.store import Store
@@ -168,7 +169,9 @@ class AccClient:
             resp = None
             try:
                 if use_semaphore:
+                    waited = time.perf_counter()
                     with ACC_SEMAPHORE:
+                        stats.record_semaphore_wait((time.perf_counter() - waited) * 1000)
                         resp = self.http.request(method, url, headers=headers, params=params,
                                                  json=json, timeout=TIMEOUT, stream=stream)
                 else:
@@ -176,6 +179,8 @@ class AccClient:
                                              json=json, timeout=TIMEOUT, stream=stream)
             except _TRANSIENT_EXC as e:
                 last_exc = e
+            stats.record_call(self.project_id, method, url,
+                              resp.status_code if resp is not None else type(last_exc).__name__)
             if resp is not None and resp.status_code not in RETRY_STATUSES:
                 return resp
             if attempt == MAX_ATTEMPTS - 1:
@@ -183,11 +188,16 @@ class AccClient:
             if stream and resp is not None:
                 resp.close()  # a streamed body is not read; free its connection before retrying
             delay = _backoff(attempt, resp.headers if resp is not None else None)
+            stats.record_retry(self.project_id, method, url, delay)
             # Never log the raw URL or exception text: a pre-signed URL is a credential.
             logger.warning("ACC %s %s: %s; retry in %.1fs", method, redact_url(url),
                            resp.status_code if resp is not None else type(last_exc).__name__,
                            delay)
             self.sleep(delay)
+        stats.record_gave_up()
+        logger.warning("ACC %s %s: gave up after %d attempts (%s)", method, stats.template(url),
+                       MAX_ATTEMPTS, resp.status_code if resp is not None
+                       else type(last_exc).__name__)
         if resp is not None:
             return resp
         raise AccError(NO_RESPONSE, f"{method} {redact_url(url)}: {type(last_exc).__name__}")
