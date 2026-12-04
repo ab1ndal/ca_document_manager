@@ -1835,9 +1835,24 @@ def test_refresh_joins_running_sync(clock):
     t1 = threading.Thread(target=call, args=(0,))
     t1.start()
     assert env.acc.entered.wait(5)
+    # Signal (instead of a fixed sleep) once t2 has read the running job under the
+    # coordinator's lock: only t2 takes it while the sync is blocked, and once it holds the
+    # job it is served that job's result even if the job finishes before it waits.
+    t2_joined = threading.Event()
+    inner = env.coord._mu
+
+    class _SignalingLock:
+        def __enter__(self):
+            return inner.__enter__()
+
+        def __exit__(self, *exc):
+            inner.__exit__(*exc)
+            t2_joined.set()
+
+    env.coord._mu = _SignalingLock()
     t2 = threading.Thread(target=call, args=(1,))
     t2.start()
-    time.sleep(0.2)  # t2 is now waiting on the running job
+    assert t2_joined.wait(10)
     env.acc.release.set()
     t1.join(10)
     t2.join(10)
