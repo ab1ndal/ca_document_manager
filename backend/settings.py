@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Literal
 from urllib.parse import urlparse
@@ -25,6 +26,23 @@ log = logging.getLogger(__name__)
 def is_local_host(host: str | None) -> bool:
     """A database on this machine (password auth); anything else is Azure (Entra token)."""
     return bool(host) and host.strip().lower() in LOOPBACK_HOSTS
+
+
+def loopback_hostaddr(host: str) -> str:
+    """The loopback address a local connection pins as `hostaddr` (localhost / 127.0.0.1 ->
+    127.0.0.1, ::1 -> ::1): an inherited PGHOSTADDR then never redirects it."""
+    if not is_local_host(host):
+        raise ValueError("not a local host")
+    return "::1" if host.strip() == "::1" else "127.0.0.1"
+
+
+_PLAIN_DB_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
+
+
+def is_plain_db_name(name: str | None) -> bool:
+    """A bare identifier: never a URI or `key=value` connection string (pg_restore / pg_dump
+    `-d` would read those as connection parameters)."""
+    return bool(name) and _PLAIN_DB_NAME.fullmatch(name) is not None
 
 
 def env_file_path(environ, base) -> str | None:

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict
 
 from backend import local_db as ldb
 from backend.settings import DEFAULT_PG_HOST
@@ -251,8 +252,9 @@ def test_setup_creates_role_and_dbs_copies_prod_and_writes_local(tmp_path):
     rc, out, connect, asked = _setup(tmp_path, ["--port", "5433"])
     assert rc == 0 and len(asked) == 1
     (call,) = connect.calls
-    assert call == {"host": "localhost", "port": 5433, "user": "postgres",
-                    "password": "super-secret", "dbname": "postgres", "autocommit": True}
+    assert call == {"host": "localhost", "hostaddr": "127.0.0.1", "port": 5433,
+                    "user": "postgres", "password": "super-secret", "dbname": "postgres",
+                    "sslmode": "prefer", "options": "", "autocommit": True}
     statements = [q for _, q in connect.log]
     assert 'CREATE ROLE "cadocmgr_app" WITH LOGIN CREATEDB PASSWORD \'fixed-pw_123\'' in statements
     assert 'CREATE DATABASE "cadocmgr_dev" OWNER "cadocmgr_app"' in statements
@@ -377,12 +379,18 @@ def test_refresh_plan_refusals(local, live, match):
         ldb.refresh_plan(ldb.parse_env_text(local), ldb.parse_env_text(live))
 
 
+# inherited libpq variables that could redirect a connection (any case: Windows ignores it)
+PG_INHERITED = {"PGHOSTADDR": "10.0.0.9", "PGHOST": "evil", "PGPORT": "1", "PGDATABASE": "x",
+                "PGUSER": "x", "PGSERVICE": "s", "PGSERVICEFILE": "f", "PGPASSFILE": "f",
+                "PGSSLROOTCERT": "c", "PgTarget_Session_Attrs": "any"}
+
+
 def test_dump_is_read_only_with_the_token():
     live = {"host": "h.example", "port": 5432, "user": "me@x.com", "db": "cadocmgr"}
     cmd = ldb.dump_command("pg_dump.exe", live, "out.dump")
     assert cmd[:3] == ["pg_dump.exe", "-Fc", "-w"]
     assert cmd[cmd.index("-h") + 1] == "h.example" and cmd[cmd.index("-f") + 1] == "out.dump"
-    env = ldb.dump_env({"PATH": "p", "PGPASSWORD": "stale"}, "tok")
+    env = ldb.dump_env({"PATH": "p", "PGPASSWORD": "stale", **PG_INHERITED}, "tok")
     assert env == {"PATH": "p", "PGPASSWORD": "tok", "PGSSLMODE": "require",
                    "PGOPTIONS": "-c default_transaction_read_only=on"}
 
@@ -393,10 +401,21 @@ def test_restore_command_and_env():
     cmd = ldb.restore_command("pg_restore.exe", local, "x.dump")
     assert "--no-owner" in cmd and "--no-privileges" in cmd
     assert cmd[cmd.index("--role") + 1] == "cadocmgr_app"
-    assert cmd[cmd.index("-d") + 1] == "cadocmgr_dev" and cmd[-1] == "x.dump"
-    assert "lpw" not in cmd  # the password rides in the environment
-    env = ldb.restore_env({"PATH": "p", "PGOPTIONS": "-c x=1", "PGSSLMODE": "require"}, "lpw")
-    assert env == {"PATH": "p", "PGPASSWORD": "lpw", "PGSSLMODE": "prefer"}
+    assert cmd[-1] == "x.dump"
+    # every connection param on the command line, hostaddr pinned to loopback
+    assert conninfo_to_dict(cmd[cmd.index("-d") + 1]) == {
+        "host": "localhost", "hostaddr": "127.0.0.1", "port": "5433", "user": "cadocmgr_app",
+        "dbname": "cadocmgr_dev", "sslmode": "prefer"}
+    assert "lpw" not in " ".join(cmd)  # the password rides in the environment
+    env = ldb.restore_env({"PATH": "p", "PGOPTIONS": "-c x=1", "PGSSLMODE": "require",
+                           **PG_INHERITED}, "lpw")
+    assert env == {"PATH": "p", "PGPASSWORD": "lpw"}
+
+
+def test_restore_command_pins_ipv6_loopback():
+    local = {"host": "::1", "port": 5432, "user": "u", "password": "p", "db": "d"}
+    cmd = ldb.restore_command("pg_restore.exe", local, "x.dump")
+    assert conninfo_to_dict(cmd[cmd.index("-d") + 1])["hostaddr"] == "::1"
 
 
 # ---------------------------------------------------------------------- refresh flow
@@ -445,8 +464,12 @@ def test_refresh_copies_then_scrubs_tokens(tmp_path):
     assert dump_cmd[0] == "/pg/pg_dump" and dump_env["PGPASSWORD"] == "entra-tok"
     assert dump_env["PGOPTIONS"] == "-c default_transaction_read_only=on"
     assert restore_cmd[0] == "/pg/pg_restore" and restore_env["PGPASSWORD"] == "lpw"
-    # only the local server is ever connected to
+    # only the local server is ever connected to, every param named (no env fill-in)
     assert {c["host"] for c in connect.calls} == {"localhost"}
+    assert {c["hostaddr"] for c in connect.calls} == {"127.0.0.1"}
+    assert {c["options"] for c in connect.calls} == {""}
+    assert all(c["port"] == 5433 and c["user"] == "cadocmgr_app" and c["password"] == "lpw"
+               and c["sslmode"] == "prefer" for c in connect.calls)
     assert [c["dbname"] for c in connect.calls] == ["postgres", "cadocmgr_dev"]
     statements = [q for _, q in connect.log]
     assert statements[:2] == ['DROP DATABASE IF EXISTS "cadocmgr_dev" WITH (FORCE)',

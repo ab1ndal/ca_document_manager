@@ -10,7 +10,7 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg_pool import ConnectionPool
 
-from backend.settings import DEFAULT_PG_PORT, is_local_host
+from backend.settings import DEFAULT_PG_PORT, is_local_host, loopback_hostaddr
 
 PG_SCOPE = "https://ossrdbms-aad.database.windows.net/.default"
 MIGRATION_LOCK_KEY = 2
@@ -87,9 +87,12 @@ def _conninfo_and_auth(settings, options: str):
     if is_local_host(host):
         if not password:
             raise RuntimeError(f"PG_PASSWORD is required for the local database {host!r}")
+        # every param named (hostaddr pinned to loopback): libpq fills only missing ones
+        # from PGHOSTADDR / PGPORT / PGDATABASE / PGUSER / PGOPTIONS / a PGSERVICE entry
         conninfo = make_conninfo(
-            host=host, port=port, dbname=settings.pg_db, user=settings.pg_user,
-            sslmode="prefer", application_name="ca-document-manager", options=options)
+            host=host, hostaddr=loopback_hostaddr(host), port=port, dbname=settings.pg_db,
+            user=settings.pg_user, sslmode="prefer", application_name="ca-document-manager",
+            options=options)
         return conninfo, {"password": password}
     if password:
         raise RuntimeError(f"PG_PASSWORD is set but {host!r} is not local: the Azure database"

@@ -28,6 +28,7 @@ from pathlib import Path
 
 from dotenv import dotenv_values
 from psycopg import sql
+from psycopg.conninfo import make_conninfo
 
 from backend.settings import (
     DEFAULT_PG_HOST,
@@ -36,6 +37,7 @@ from backend.settings import (
     PROD_ENV_FILE,
     RETIRED_ENV_FILE,
     is_local_host,
+    loopback_hostaddr,
 )
 
 APP_ROLE = "cadocmgr_app"
@@ -196,6 +198,21 @@ def _write_text(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+def local_conn_params(host: str, port: int, user: str, password: str, dbname: str) -> dict:
+    """Every connection param of a local connection named: libpq (and psycopg) fill a missing
+    one from PGHOSTADDR / PGHOST / PGPORT / PGUSER / PGDATABASE / PGOPTIONS or a PGSERVICE
+    entry, which could point "localhost" at another server. `hostaddr` pins the loopback
+    address; an explicit empty `options` overrides PGOPTIONS (libpq fills only unset params)."""
+    return {"host": host, "hostaddr": loopback_hostaddr(host), "port": port, "user": user,
+            "password": password, "dbname": dbname, "sslmode": "prefer", "options": ""}
+
+
+def without_pg_env(base: Mapping[str, str]) -> dict[str, str]:
+    """`base` without any `PG*` variable (any case): the PostgreSQL tools read PGHOSTADDR,
+    PGSERVICE, PGPASSFILE... from the environment; only what we add may reach them."""
+    return {k: v for k, v in base.items() if not k.upper().startswith("PG")}
+
+
 def _default_connect(**kwargs):
     import psycopg
 
@@ -258,8 +275,8 @@ def setup_main(argv: list[str] | None = None, *, root: Path | None = None,
     superuser_pw = getpass(f"Password of the local '{SUPERUSER}' user on port {args.port}: ")
     password = password_factory()
     try:
-        conn = connect(host=LOCAL_HOST, port=args.port, user=SUPERUSER,
-                       password=superuser_pw, dbname="postgres", autocommit=True)
+        conn = connect(**local_conn_params(LOCAL_HOST, args.port, SUPERUSER, superuser_pw,
+                                           "postgres"), autocommit=True)
     except Exception as e:  # shown to the user; nothing changed yet
         print(f"Could not connect to the local server: {e}", file=out)
         return 1
@@ -334,7 +351,7 @@ def dump_command(pg_dump: str, live: Mapping, path: str) -> list[str]:
 
 
 def dump_env(base: Mapping[str, str], token: str) -> dict[str, str]:
-    env = dict(base)
+    env = without_pg_env(base)
     env.update({"PGPASSWORD": token, "PGSSLMODE": "require",
                 "PGOPTIONS": "-c default_transaction_read_only=on"})
     return env
@@ -342,15 +359,24 @@ def dump_env(base: Mapping[str, str], token: str) -> dict[str, str]:
 
 def restore_command(pg_restore: str, local: Mapping, path: str) -> list[str]:
     # --no-privileges: the live grants name Azure roles that do not exist locally.
+    # -d: a connection string naming every param (hostaddr pinned to loopback); the password
+    # rides in the environment.
+    conninfo = make_conninfo(host=local["host"], hostaddr=loopback_hostaddr(local["host"]),
+                             port=local["port"], user=local["user"], dbname=local["db"],
+                             sslmode="prefer")
     return [pg_restore, "--no-owner", "--no-privileges", "--role", local["user"], "-w",
-            "-h", local["host"], "-p", str(local["port"]), "-U", local["user"],
-            "-d", local["db"], path]
+            "-d", conninfo, path]
 
 
 def restore_env(base: Mapping[str, str], password: str) -> dict[str, str]:
-    env = {k: v for k, v in base.items() if k not in ("PGOPTIONS", "PGSSLMODE")}
-    env.update({"PGPASSWORD": password, "PGSSLMODE": "prefer"})
+    env = without_pg_env(base)
+    env["PGPASSWORD"] = password
     return env
+
+
+def _local_params(local: Mapping, dbname: str) -> dict:
+    return local_conn_params(local["host"], local["port"], local["user"], local["password"],
+                             dbname)
 
 
 def _default_token() -> str:
@@ -417,8 +443,7 @@ def refresh_main(argv: list[str] | None = None, *, root: Path | None = None,
                   f"\n{done.stderr}", file=out)
             return 1
 
-        admin = connect(host=local["host"], port=local["port"], user=local["user"],
-                        password=local["password"], dbname="postgres", autocommit=True)
+        admin = connect(**_local_params(local, "postgres"), autocommit=True)
         try:
             admin.execute(drop_db_sql(local["db"]))
             admin.execute(create_db_sql(local["db"], local["user"]))
@@ -439,8 +464,7 @@ def refresh_main(argv: list[str] | None = None, *, root: Path | None = None,
             print(f"Could not delete the copied ACC tokens ({e}); dropping {local['db']} so"
                   " no local run can use them. Fix the problem and run the refresh again.",
                   file=out)
-            admin = connect(host=local["host"], port=local["port"], user=local["user"],
-                            password=local["password"], dbname="postgres", autocommit=True)
+            admin = connect(**_local_params(local, "postgres"), autocommit=True)
             try:
                 admin.execute(drop_db_sql(local["db"]))
             finally:
@@ -455,8 +479,7 @@ def refresh_main(argv: list[str] | None = None, *, root: Path | None = None,
 
 
 def _scrub_and_count(connect: Callable, local: Mapping) -> list[tuple[str, int]]:
-    conn = connect(host=local["host"], port=local["port"], user=local["user"],
-                   password=local["password"], dbname=local["db"])
+    conn = connect(**_local_params(local, local["db"]))
     try:
         def exists(table):
             return conn.execute("SELECT to_regclass(%s::text)", (table,)).fetchone()[0] is not None

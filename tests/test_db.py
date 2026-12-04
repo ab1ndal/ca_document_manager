@@ -224,3 +224,23 @@ def test_make_pool_remote_host_with_password_refused():
 def test_connect_kwargs_remote_asks_for_a_token(monkeypatch):
     monkeypatch.setattr(db, "_access_token", lambda: "tok")
     assert db._connect_kwargs() == {"password": "tok"}
+
+
+@pytest.mark.parametrize("host,addr", [("localhost", "127.0.0.1"), ("127.0.0.1", "127.0.0.1"),
+                                       ("LocalHost ", "127.0.0.1"), ("::1", "::1")])
+def test_make_pool_local_pins_every_param_so_pg_env_cannot_redirect(monkeypatch, host, addr):
+    """An inherited PGHOSTADDR / PGPORT / PGDATABASE / PGUSER / PGOPTIONS / PGSERVICE fills
+    only the params a conninfo leaves out: a local one names them all (hostaddr pinned to the
+    loopback address), so the environment can never point it at another server."""
+    from types import SimpleNamespace
+
+    from psycopg.conninfo import conninfo_to_dict
+    _no_azure(monkeypatch)
+    s = SimpleNamespace(pg_host=host, pg_port=5433, pg_db="cadocmgr_dev",
+                        pg_user="cadocmgr_app", pg_password="pw-local")
+    params = conninfo_to_dict(db.make_pool(s).conninfo)
+    assert params["hostaddr"] == addr
+    assert params["port"] == "5433" and params["dbname"] == "cadocmgr_dev"
+    assert params["user"] == "cadocmgr_app" and params["sslmode"] == "prefer"
+    assert params["options"] == "-c TimeZone=UTC"
+    assert "service" not in params
