@@ -93,7 +93,9 @@ function useRfiDetail(api, rfiId, openSeq, cache) {
   const fresh = session && res.session === session ? res.detail : null;
   const error = res.key === key ? res.error : null;
   return {
-    detail: fresh ?? (session ? cache.get(rfiId) : null),
+    // a held (prefetched) copy only while the fresh read is pending: after an error the panel
+    // shows the error alone, never an older copy that looks current
+    detail: fresh ?? (session && !error ? cache.get(rfiId) : null),
     error,
     loading,
     // the current request's own detail is in: neighbours may be read ahead

@@ -183,6 +183,42 @@ describe("useView", () => {
     expect(onToast.mock.calls.at(-1)[0]).toBe("Decision undone for RFI 0123.");
   });
 
+  it("Undo leaves a newer decision (made since the toast) alone", async () => {
+    const decided = { id: "INC 3-1", customIdentifier: "0123", decisionVersion: 4 };
+    const api = stubApi({
+      post: async (url, body) =>
+        url === "/views/refresh"
+          ? { done: true, changed: 0 }
+          : { row: { ...decided, decision: body.decision }, bucket: "items" },
+    });
+    const onToast = vi.fn();
+    const { result } = renderHook(() => useView(api, { projectId: "p1", onToast }));
+    await act(async () => {
+      await result.current.load("INC 3");
+    });
+    await flush();
+    await act(async () => {
+      await result.current.decide(result.current.data.items[0], "accepted");
+    });
+    const [, , opts] = onToast.mock.calls.at(-1);
+    // a reload brings someone else's newer decision on the same RFI
+    api.get.mockImplementation(() =>
+      Promise.resolve({ items: [], review: [], generatedAt: "t2",
+        rejected: [{ ...decided, decision: "rejected", decisionVersion: 9 }] })
+    );
+    await act(async () => {
+      await result.current.load("INC 3");
+    });
+    await flush();
+    const posts = api.post.mock.calls.length;
+    await act(async () => {
+      opts.action.onClick();
+    });
+    await flush();
+    expect(api.post.mock.calls.length).toBe(posts); // nothing sent
+    expect(onToast.mock.calls.at(-1)[0]).toBe("This RFI's decision changed since; nothing was undone.");
+  });
+
   it("says 'rejected for everyone' for a Reject", async () => {
     const api = stubApi({
       post: async (url, body) =>

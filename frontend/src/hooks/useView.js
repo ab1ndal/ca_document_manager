@@ -219,8 +219,8 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
 
   const decideRef = useRef(null);
 
-  // Undo from the confirmation toast: the row as it is now (a reload may have replaced it, with
-  // a newer decisionVersion), in the view it was decided in.
+  // Undo from the confirmation toast: only the decision the toast acknowledged (same
+  // decisionVersion), in the view it was decided in.
   const undoDecision = useCallback(
     (view, settled) => {
       const s = stateRef.current;
@@ -231,6 +231,12 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
       const current = ["items", "review", "rejected"]
         .flatMap((b) => s.data?.[b] || [])
         .find((r) => r.id === settled.id);
+      // Undo only the decision this toast acknowledged: if someone decided again since (a reload
+      // brought a newer version), leave their decision alone and say so.
+      if (current && (current.decisionVersion ?? null) !== (settled.decisionVersion ?? null)) {
+        toast("This RFI's decision changed since; nothing was undone.", "info");
+        return;
+      }
       decideRef.current?.(current || settled, null);
     },
     [toast]

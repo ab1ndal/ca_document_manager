@@ -468,13 +468,19 @@ function App() {
 
 /** Keys every browser cache by the signed-in user before anything reads one, so a shared PC
  * never shows the previous user's cached views (other users' entries are purged). */
+const CACHE_USER_MAX_WAIT_MS = 1500;
+
 function CacheUserGate({ instance, children }) {
   const [ready, setReady] = useState(false);
   useEffect(() => {
     let live = true;
     const account = instance.getActiveAccount() ?? instance.getAllAccounts()[0];
     const oid = account?.idTokenClaims?.oid || account?.localAccountId || null;
-    setCacheUser(oid).finally(() => { if (live) setReady(true); });
+    // The purge waits on IndexedDB, which can hang (Safari, locked-down profiles): never let it
+    // keep the app blank. The user key is set before the first await, so reads after the cap
+    // already use this user's entries; the purge just finishes in the background.
+    const cap = new Promise((resolve) => setTimeout(resolve, CACHE_USER_MAX_WAIT_MS));
+    Promise.race([setCacheUser(oid), cap]).finally(() => { if (live) setReady(true); });
     return () => { live = false; };
   }, [instance]);
   return ready ? children : null;
