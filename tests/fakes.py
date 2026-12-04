@@ -2099,6 +2099,9 @@ class FakeAcc:
         self.detail_errors: dict[str, Exception] = {}
         # status codes ACC's search filter accepts (None: any); others -> 400 ENUM_MISMATCH
         self.status_enum: set[str] | None = None
+        # rfi id -> keys the default search row shows differently from the detail (live: open
+        # RFIs with draft responses, whose search row never equals the stored detail)
+        self.search_shape: dict[str, dict] = {}
         self._lock = threading.Lock()
         for r in rfis:
             self.add(r)
@@ -2270,6 +2273,7 @@ class FakeAcc:
                 else:
                     for k in DETAIL_ONLY_KEYS:
                         pub.pop(k, None)
+                    pub.update(copy.deepcopy(self.search_shape.get(r["id"], {})))
                 out.append(pub)
             return {"results": out,
                     "pagination": {"limit": limit, "offset": offset, "totalResults": len(rows)}}
