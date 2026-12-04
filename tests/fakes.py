@@ -38,7 +38,6 @@ from backend.store import (
     STALE_SIGNATURE,
     RUNNING_HEARTBEAT_SECONDS,
     STALE_FULL_SECONDS,
-    STALE_INCREMENTAL_SECONDS,
     incremental_stale,
     SYNC_KINDS,
     CONNECTION_CHANGED,
