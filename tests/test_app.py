@@ -3574,3 +3574,30 @@ def test_zip_audit_lists_only_the_files_included(env, monkeypatch):
     entry = env.store.list_audit(P, 1)[0]
     assert entry["detail"] == {"rfiId": rfi["id"], "kind": "zip", "files": 2,
                                "names": ["Sheet.pdf", "Sheet.pdf"], "failed": 1}
+
+
+def test_zip_deadline_counts_the_folder_listing(env, monkeypatch):
+    """The zip's time limit starts before the folder listing (an ACC call that can sit out a
+    429 pause), so a slow listing leaves less time for the files, not more."""
+    from backend import attachments
+    rfi = _files_env(env)
+    listed_at = []
+    real_list, real_zip = env.acc.folder_files, attachments.build_zip
+
+    def slow_listing(urn):
+        listed_at.append(time.monotonic())
+        time.sleep(0.05)
+        return real_list(urn)
+    seen = {}
+
+    def spy(*args, **kwargs):
+        seen["deadline"] = kwargs.get("deadline")
+        seen["at"] = time.monotonic()
+        return real_zip(*args, **kwargs)
+    monkeypatch.setattr(env.acc, "folder_files", slow_listing)
+    monkeypatch.setattr(attachments, "build_zip", spy)
+    assert env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/zip",
+                         headers=AUTH).status_code == 200
+    assert seen["deadline"] is not None
+    assert seen["deadline"] <= listed_at[0] + attachments.DEADLINE_SECONDS
+    assert seen["deadline"] < seen["at"] + attachments.DEADLINE_SECONDS

@@ -351,15 +351,20 @@ def download_one(client, file: dict, *, max_bytes: int | None = None):
 def build_zip(client, files: list[dict], folder: str, *, max_files: int | None = None,
               max_bytes: int | None = None, concurrency: int | None = None,
               deadline_seconds: float | None = None,
-              clock: Callable[[], float] = time.monotonic, report: dict | None = None):
+              clock: Callable[[], float] = time.monotonic, report: dict | None = None,
+              deadline: float | None = None):
     """Zip `files` (from `client.folder_files`) as `<folder>/<unique name>`. Returns a rewound
     binary file object (the caller closes it) and its size. Limits and the deadline default to
     the module values at call time. `report`, when given, receives the indexes (into `files`,
-    ascending) of the files zipped ("included") and of those not ("failed", "late")."""
+    ascending) of the files zipped ("included") and of those not ("failed", "late").
+    `deadline` (a `clock()` time) overrides `deadline_seconds`: a route that started its clock
+    before the folder listing (an ACC call that can sit out a 429 pause) passes it."""
     max_files = MAX_FILES if max_files is None else max_files
     max_bytes = MAX_BYTES if max_bytes is None else max_bytes
     concurrency = max(1, CONCURRENCY if concurrency is None else concurrency)
-    deadline = clock() + (DEADLINE_SECONDS if deadline_seconds is None else deadline_seconds)
+    if deadline is None:
+        deadline = clock() + (DEADLINE_SECONDS if deadline_seconds is None
+                              else deadline_seconds)
     if not files:
         raise NotFound()
     check_limits(files, max_files=max_files, max_bytes=max_bytes)

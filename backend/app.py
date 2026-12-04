@@ -1158,11 +1158,14 @@ def _add_routes(app: FastAPI) -> None:
         client = ctx.runtime.client
         # full, or ACC paused: 503 busy at once; held until the body is sent
         release = attachments.take_download_slot()
+        # the zip's time limit counts from here: the listing can sit out a 429 pause too
+        deadline = time.monotonic() + attachments.DEADLINE_SECONDS
         try:
             files = _shown_files(request.app.state.store, ctx.pid, rfi_id,
                                  client.folder_files(urn))
             report: dict = {}
-            out, _ = attachments.build_zip(client, files, folder, report=report)
+            out, _ = attachments.build_zip(client, files, folder, report=report,
+                                           deadline=deadline)
             _audit_download(request.app.state.store, ctx.pid, ctx.user.upn, rfi_id, "zip",
                             [files[i]["name"] for i in report["included"]],
                             failed=len(report["failed"]) + len(report["late"]))
