@@ -131,6 +131,47 @@ def test_dash_ranges_are_inclusive(text, expected, kind):
     assert kinds(text) == {kind}
 
 
+# Written-out forms (user decision 2026-12-04: all count). 'INCs' is a clean tag like 'INC';
+# the spelled-out 'Increment(s)' stays a misspelling (as in the stored `inc` tag set).
+WRITTEN_FORMS = [
+    ("INCs 3 and 4", {3, 4}, "exact"),
+    ("INCs 3, 4 and 5", {3, 4, 5}, "exact"),
+    ("INCs 3, 4, and 5", {3, 4, 5}, "exact"),
+    ("Increments 3 & 4", {3, 4}, "typo"),
+    ("Increment 3", {3}, "typo"),
+    ("INC 1 - 3", {1, 2, 3}, "exact"),
+    ("INC 1 -3", {1, 2, 3}, "exact"),
+    ("INC2-INC4", {2, 3, 4}, "exact"),
+    ("INC 2 - INC 4", {2, 3, 4}, "exact"),
+    ("INC 2 thru 4", {2, 3, 4}, "exact"),
+    ("INC 2 through 4", {2, 3, 4}, "exact"),
+    ("INC 2 through INC 4", {2, 3, 4}, "exact"),
+    ("INC 4 thru 2", {2, 3, 4}, "exact"),
+    ("INC2-NC4", {2, 3, 4}, "typo"),
+    ("Increments 2 thru 4 - Beam", {2, 3, 4}, "typo"),
+    ("INC 3 - 4th floor", {3}, "exact"),          # a letter after a spaced range value: no range
+    ("INC 2 thru 4th", {2}, "exact"),
+    ("INC 1 - 3/4/2026 minutes", {1}, "exact"),   # a date after a spaced dash is not a value
+    ("INC 1 - 3.5 sheet", {1}, "exact"),
+    ("INC2 - WP 17-20", {2}, "exact"),
+]
+
+
+@pytest.mark.parametrize("text,expected,kind", WRITTEN_FORMS)
+def test_written_out_tag_forms(text, expected, kind):
+    assert incs(text) == expected
+    assert kinds(text) == {kind}
+
+
+@pytest.mark.parametrize("text", [
+    "Acme Inc. 3-inch sleeve", "Acme Inc. 3 - 4 inch", "include 3 and 4", "income 2 thru 4",
+    "incomplete 2-4", "incs. 3", "zincs 3", "per 3/4/2026", "Refer to sheet S-NC3.1",
+    "INC 7 thru 9", "through 3",
+])
+def test_written_out_negatives(text):
+    assert C.text_evidence(text, "title") == []
+
+
 def test_non_range_evidence_signature_unchanged():
     # Literal pre-change values (computed before the edit); no ranges -> identical evidence.
     rfi = fx.make_rfi(rfiTypeId=fx.TYPE_INC3, title="INC 3/4 - Beam", question="see INC2 and NC5, 3/4/2026")

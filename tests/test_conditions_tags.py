@@ -44,6 +44,8 @@ CLASSIFY_TEXTS = sorted(set(
     + _param_texts(TC.test_inc_dot_and_underscore_are_typo)
     + _param_texts(TC.test_dash_ranges_are_inclusive)
     + _param_texts(TC.test_negatives)
+    + _param_texts(TC.test_written_out_tag_forms)
+    + _param_texts(TC.test_written_out_negatives)
     + ["Acme Inc. 3-inch sleeve", "INC. 3", "vendor_INC3_revA.pdf", "INC.3.1",  # company suffix / filename
        "INC 3, 4th floor", "INC2-5",                                           # pinned list behaviour
        "INC2 - WP 17-20 - #7 TOW", "Coordinate with INC3 slab edge.",          # evidence fields
@@ -104,6 +106,21 @@ def test_spec_examples(text, values, kind):
 ])
 def test_spec_negatives(text):
     assert T.find(text, INC) == []
+
+
+_KIND_OF = {"exact": "clean", "typo": "misspelled"}
+
+
+@pytest.mark.parametrize("text,values,kind", TC.WRITTEN_FORMS)
+def test_written_out_forms(text, values, kind):
+    assert _values(text) == values
+    assert _kinds(text) == {_KIND_OF[kind]}
+
+
+def test_written_out_forms_other_word():
+    assert _values("WPs 12 thru 14", WP) == {12, 13, 14}
+    assert _values("WP 9 - WP 11", WP) == {9, 10, 11}
+    assert _values("WP 2 - 20", WP) == set(range(2, 21))
 
 
 def test_finding_fields():

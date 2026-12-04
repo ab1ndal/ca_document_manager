@@ -47,20 +47,29 @@ class Classification:
 # --------------------------------------------------------------------------- token grammar
 
 # Not preceded by a word character (letters, digits, '_') nor by '/', '\' or '.' (URLs, filenames).
-_LEFT = r"(?<![\w/\\.])"
-# 'INC' is exact. 'INC.' + whitespace is a company suffix ('Acme Inc. 3-inch') and gives nothing;
-# 'INC.3' and 'INC_3' are accepted as typos (review only). Everything else is a known typo.
-_TYPO_WORDS = r"Increment|INC_|INC(?=\.\d)|I NC|[L1|]NC|INK|IMC|ICN|NC"
-_PREFIX_EXACT = r"(?P<exact>INC)(?![._])"
+_LEFT = r"(?<![\w/\.])"
+# 'INC' / 'INCs' are exact. 'INC.' + whitespace is a company suffix ('Acme Inc. 3-inch') and gives
+# nothing; 'INC.3' and 'INC_3' are accepted as typos (review only). Everything else is a known
+# typo, plural ('Increments 3 & 4', 'NCs 3') included: the spelled-out 'Increment' stays a
+# misspelling, as in the stored `inc` tag set (`conditions_legacy.LEGACY_TAG_SET`).
+_TYPO_WORDS = r"(?:Increment|I NC|[L1|]NC|INK|IMC|ICN|NC)s?|INC_|INC(?=\.\d)"
+_EXACT_WORD = r"INCs?(?![._])"
+_PREFIX_EXACT = rf"(?P<exact>{_EXACT_WORD})"
 _PREFIX_TYPO = rf"(?P<typo>{_TYPO_WORDS})"
 _PREFIX = rf"(?:{_PREFIX_EXACT}|{_PREFIX_TYPO})"
-# Same prefixes, unnamed, for repeats inside a digit list ('INC2/NC3', 'INC2/INC #3').
-_PREFIX_ANY = rf"(?:INC(?![._])|{_TYPO_WORDS})"
+# Same prefixes, unnamed, for repeats inside a digit list ('INC2/NC3', 'INC2/INC #3', 'INC2-INC4').
+_PREFIX_ANY = rf"(?:{_EXACT_WORD}|{_TYPO_WORDS})"
 _SEP = r"[\s#:.\-]*"
 _DIGIT = r"[1-6](?!\d)"
-_JOINER = rf"\s*(?:/|&|,|\band\b)\s*(?:{_PREFIX_ANY}{_SEP})?"
+# A value after a spaced range word is not followed by a letter, a date or a sheet tail either
+# ('INC 3 - 4th floor' = 3, 'INC 1 - 3/4/2026' = 1, 'INC 1 - 3.5' = 1).
+_DIGIT_SPACED = r"[1-6](?![\dA-Za-z])(?!/\d{1,2}/\d)(?!\.\d)"
+_JOINER = rf"\s*(?:/|&|,\s*and\b|,|\band\b)\s*(?:{_PREFIX_ANY}{_SEP})?"
+# Inclusive ranges: '2-4', '2-INC4', 'INC 2 - INC 4', '1 - 3', '2 thru 4', '2 through INC 4'.
+_RANGE = (rf"(?:-{_DIGIT}|\s*-\s*{_PREFIX_ANY}{_SEP}{_DIGIT}|\s*-\s*{_DIGIT_SPACED}"
+          rf"|\s+(?:thru|through)\s+(?:{_PREFIX_ANY}{_SEP})?{_DIGIT_SPACED})")
 # Atomic, so a date/sheet tail cannot be dodged by backtracking to a shorter list.
-_LIST = rf"(?P<list>(?>{_DIGIT}(?:{_JOINER}{_DIGIT}|-{_DIGIT})*))"
+_LIST = rf"(?P<list>(?>{_DIGIT}(?:{_JOINER}{_DIGIT}|{_RANGE})*))"
 # '3/4/2026' is a date, 'NC3.1' is a sheet number.
 _TAIL = r"(?!/\d{2,4})(?!\.\d)"
 
@@ -68,21 +77,35 @@ TAG_RE = re.compile(_LEFT + _PREFIX + _SEP + _LIST + _TAIL, re.IGNORECASE)
 TYPE_RE = re.compile(r"(?<![A-Za-z0-9])INC\s*([1-6])(?!\d)", re.IGNORECASE)
 VIEW_RE = re.compile(r"^\s*INC\s*([1-6])\s*$", re.IGNORECASE)
 _LIST_DIGIT = re.compile(r"[1-6]")
-# A dash directly between two digits is an inclusive range ('2-4' = 2, 3, 4; '4-2' the same set).
-_LIST_RANGE = re.compile(r"([1-6])(?=-([1-6]))")
-# Prefix tokens repeated inside a matched list; any non-plain 'INC' makes the evidence a typo.
-_LIST_PREFIX = re.compile(r"(?P<p>Increment|INC_|INC|I NC|[L1|]NC|INK|IMC|ICN|NC)(?P<dot>\.)?", re.IGNORECASE)
+# Inside a matched list: range words, repeated prefix tokens (any non-plain 'INC' makes the
+# evidence a typo) and values.
+_LIST_TOKEN = re.compile(
+    r"(?P<range>thru|through)|(?P<p>Increment|INC_|INC|I NC|[L1|]NC|INK|IMC|ICN|NC)s?(?P<dot>\.)?"
+    r"|(?P<v>[1-6])", re.IGNORECASE)
+# The text between two values of a range: a dash or 'thru'/'through', maybe a repeated prefix.
+_RANGE_GAP = re.compile(rf"\s*(?:-|thru|through)\s*(?:{_PREFIX_ANY}{_SEP})?", re.IGNORECASE)
 
 
 def _list_has_typo(list_text: str) -> bool:
-    return any(m.group("p").upper() != "INC" or m.group("dot") for m in _LIST_PREFIX.finditer(list_text))
+    return any(m.group("p") is not None and (m.group("p").upper() != "INC" or m.group("dot"))
+               for m in _LIST_TOKEN.finditer(list_text))
 
 
 def _list_incs(list_text: str) -> frozenset[int]:
+    """Values named by a matched list; a dash or 'thru'/'through' between two values is an
+    inclusive range ('2-4', 'INC 2 - INC 4', '2 thru 4' = 2, 3, 4; '4-2' the same set). Every
+    digit counts, also one inside a repeated misspelling ('INC2/1NC3' = 1, 2, 3; unchanged)."""
     out = {int(d) for d in _LIST_DIGIT.findall(list_text)}
-    for m in _LIST_RANGE.finditer(list_text):
-        a, b = int(m.group(1)), int(m.group(2))
-        out.update(range(min(a, b), max(a, b) + 1))
+    prev: re.Match | None = None
+    for m in _LIST_TOKEN.finditer(list_text):
+        if m.group("v") is None:
+            continue
+        v = int(m.group("v"))
+        out.add(v)
+        if prev is not None and _RANGE_GAP.fullmatch(list_text, prev.end(), m.start()):
+            a = int(prev.group("v"))
+            out.update(range(min(a, v), max(a, v) + 1))
+        prev = m
     return frozenset(out)
 
 
