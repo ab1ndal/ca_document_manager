@@ -11,14 +11,18 @@ source: "web"|"email"}`. Activity entry shape: see `backend.activity`.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 
+from backend.acc import stats
 from backend.attachments import shown_names
 from backend.acc.fields import STATUS_OPTIONS
 from backend.fields import (UNLABELLED_OPTION, _option_text, attr_values, date_value_text,
                             is_uuid)
 from backend.rfi_columns import parse_ts
+
+logger = logging.getLogger(__name__)
 
 MAX_VALUE_CHARS = 200
 _MAX_DEPTH = 32
@@ -144,6 +148,40 @@ def trim_activity(entries) -> list[dict]:
             kept["rfi"] = {k: snap[k] for k in ACTIVITY_SNAPSHOT_KEYS if k in snap}
         out.append(kept)
     return out
+
+
+def activity_entry_ok(entry) -> bool:
+    """The shape we rely on (`rfis/{id}/activities` is undocumented): a dict with a parseable
+    `published` time and, when present, a list of `differences`. Entries failing it are kept
+    as stored today but drop out of the timeline and the received date."""
+    if not isinstance(entry, dict) or _when(entry.get("published")) is None:
+        return False
+    diffs = entry.get("differences")
+    return diffs is None or isinstance(diffs, list)
+
+
+def count_unparseable(entries) -> int:
+    """Activity entries of one RFI that fail `activity_entry_ok`; a payload that is not a list
+    at all (None = never read is fine) counts as one."""
+    if entries is None:
+        return 0
+    if not isinstance(entries, (list, tuple)):
+        return 1
+    return sum(1 for e in entries if not activity_entry_ok(e))
+
+
+def trim_activity_checked(entries, *, where: str = "an RFI") -> tuple[list[dict], int]:
+    """`trim_activity(entries)` (the same list) plus the number of entries we cannot parse.
+    Counted in `stats` totals `activity_unparseable`; a batch where nothing parses (ACC changed
+    the shape?) is logged as a warning. `where` names the RFI for the log (no ACC ids)."""
+    bad = count_unparseable(entries)
+    if bad:
+        stats.record_unparseable_activity(bad)
+        total = len(entries) if isinstance(entries, (list, tuple)) else 1
+        if bad >= total:
+            logger.warning("ACC activity log of %s: none of %d entries could be read (unexpected "
+                           "shape); its history is missing", where, total)
+    return trim_activity(entries), bad
 
 
 def _clean_text(text: str) -> str:

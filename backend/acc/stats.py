@@ -84,6 +84,12 @@ def record_truncated(project: str, url: str) -> None:
         _totals["truncated"] += 1
 
 
+def record_unparseable_activity(n: int) -> None:
+    """Activity-log entries whose shape we could not read (`backend.history`)."""
+    with _lock:
+        _totals["activity_unparseable"] += n
+
+
 def record_gave_up() -> None:
     with _lock:
         _totals["gave_up"] += 1
