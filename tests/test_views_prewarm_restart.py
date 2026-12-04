@@ -3,6 +3,8 @@ config (never a view input), so the first pass of a new process rebuilds what pe
 before it, not only the entry point."""
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 from backend import views as views_mod
@@ -118,7 +120,7 @@ def test_unchanged_list_writes_the_same_value():
     assert pw.wait_saved(P)
     first = store.get_config(P, PREWARM_RECENT_KEY)
     wall.t += 20  # same minute as stored (times in whole minutes)
-    assert pw.kick(P) and pw.wait_idle(P)
+    assert pw.kick(P) and pw.wait_idle(P) and pw.wait_saved(P)
     assert store.get_config(P, PREWARM_RECENT_KEY) == first
 
 
@@ -165,3 +167,74 @@ def test_persist_off_writes_nothing():
     assert pw.wait_saved(P)
     assert pw.kick(P) and pw.wait_idle(P)
     assert store.get_config(P, PREWARM_RECENT_KEY) is None
+
+
+def test_overflowing_stored_time_skips_only_that_record(monkeypatch):
+    store = _small_store()
+    wall = Wall()
+    store.set_config(P, PREWARM_RECENT_KEY, {"v": 1, "groups": [
+        {"view": "inc-3", "group": "all", "fields": None, "at": 10 ** 400},
+        {"view": "inc-3", "group": "closed", "fields": None, "at": wall.t - 60}]})
+    pw, _ = _restart(store, wall=wall)
+    spy = BuildSpy(monkeypatch)
+    assert pw.kick(P) and pw.wait_idle(P)
+    assert spy.calls == ["with_nya", "closed"]
+
+
+def test_a_pass_during_a_slow_restore_waits_for_its_merge(monkeypatch):
+    """A save thread restoring (slow read) while the startup pass starts: the pass must see
+    the stored groups, never an empty half-restored state."""
+    store = _small_store()
+    wall = Wall()
+    store.set_config(P, PREWARM_RECENT_KEY, {"v": 1, "groups": [
+        {"view": "inc-3", "group": "closed", "fields": None, "at": wall.t - 60}]})
+    pw, svc = _restart(store, wall=wall)
+    real = store.get_config
+    gate, reading = threading.Event(), threading.Event()
+
+    def slow(pid, key):
+        if key == PREWARM_RECENT_KEY:
+            reading.set()
+            assert gate.wait(10)
+        return real(pid, key)
+    monkeypatch.setattr(store, "get_config", slow)
+    saver = threading.Thread(target=pw._restore, args=(P, svc))
+    saver.start()
+    assert reading.wait(5)
+    out = {}
+    passer = threading.Thread(target=lambda: out.setdefault("todo", pw._todo(P)))
+    passer.start()
+    passer.join(0.2)
+    assert passer.is_alive()  # waits for the restore in flight
+    gate.set()
+    saver.join(5)
+    passer.join(5)
+    assert "closed" in [k[2] for k, _, _ in out["todo"]]
+
+
+def test_writes_are_serialised_no_group_lost(monkeypatch):
+    """A write in flight while another group is requested: the newer list is written after
+    it (one writer per project), so the stored list ends with both groups."""
+    store = _small_store()
+    wall = Wall()
+    pw = GroupPrewarmer(debounce=0, wall=wall)
+    svc = _svc(store, pw)
+    real = store.set_config
+    gate, writing = threading.Event(), threading.Event()
+    first = [True]
+
+    def slow(pid, key, value):
+        if key == PREWARM_RECENT_KEY and first[0]:
+            first[0] = False
+            writing.set()
+            assert gate.wait(10)
+        return real(pid, key, value)
+    monkeypatch.setattr(store, "set_config", slow)
+    svc.get_view_rows("inc-3", ALICE, group="closed")
+    assert writing.wait(5)
+    svc.get_view_rows("inc-3", ALICE, group="all")  # while the first write is blocked
+    assert pw.kick(P) and pw.wait_idle(P)  # a pass ends meanwhile: goes through the writer
+    gate.set()
+    assert pw.wait_saved(P)
+    groups = [g["group"] for g in store.get_config(P, PREWARM_RECENT_KEY)["groups"]]
+    assert sorted(groups) == ["all", "closed"]

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import math
 import random
 import re
 import threading
@@ -725,9 +726,15 @@ def _parse_record(rec) -> tuple | None:
         return None
     if not isinstance(at, (int, float)) or isinstance(at, bool):
         return None
+    try:
+        at = float(at)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(at):
+        return None
     user = _PrewarmUser(upn=str(rec.get("upn") or ""), is_admin=bool(rec.get("admin")))
     return (view, group, fields, user, bool(rec.get("savedQuery", True)),
-            bool(rec.get("shadow", True)), float(at), bool(rec.get("landing")))
+            bool(rec.get("shadow", True)), at, bool(rec.get("landing")))
 
 
 def _recent_key(project_id: str, view_id: str, group: str, fields, user, saved_query: bool,
@@ -909,7 +916,7 @@ class GroupPrewarmer:
         not remembered in memory yet. Never raises."""
         if not self.persist or service is None:
             return
-        with self._restore_mu:
+        with self._restore_mu:  # held to the end: a concurrent restore waits for the merge
             if pid in self._restored:
                 return
             try:
@@ -917,10 +924,17 @@ class GroupPrewarmer:
             except Exception:  # noqa: BLE001 - retried before the next pass / write
                 log.exception("project %s: view pre-warm recents not read", pid)
                 return
-            self._restored.add(pid)
+            restored = self._merge_stored(pid, service, value)
+            self._restored.add(pid)  # only now: a pass or write after it sees the merge
+        if restored:
+            log.info("project %s: view pre-warm restored %d recent groups", pid, restored)
+
+    def _merge_stored(self, pid: str, service, value) -> int:
+        """Add the stored records not remembered in memory; the number added. A record that
+        is not one is skipped, never raised."""
         records = value.get("groups") if isinstance(value, dict) else None
         if not isinstance(records, list):
-            return
+            return 0
         now_m, now_w = self.monotonic(), self.wall()
         # newest first: by stored time, then by stored position (the list is oldest first)
         parsed = [p for _, p in sorted(
@@ -941,8 +955,7 @@ class GroupPrewarmer:
                     restored += 1
             while len(self._recent) > self.max_keys:
                 self._recent.popitem(last=False)
-        if restored:
-            log.info("project %s: view pre-warm restored %d recent groups", pid, restored)
+        return restored
 
     def _snapshot(self, pid: str) -> dict:
         """The project's recents (oldest first) and landing group, as stored."""
@@ -1086,7 +1099,7 @@ class GroupPrewarmer:
         if todo:
             log.info("project %s: view pre-warm built %d of %d groups in %.0f ms", pid, built,
                      len(todo), (time.perf_counter() - t0) * 1000.0)
-            self._persist_now(pid, todo[0][1].service)
+            self._persist_soon(pid, todo[0][1].service)  # the one writer per project
 
 
 @dataclass
