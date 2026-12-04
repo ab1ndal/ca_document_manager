@@ -97,7 +97,8 @@ def test_migrate_legacy_takes_the_saved_field_objects(store):
         ("question", "Question", False), ("dueDate", "Due (per ACC)", True)]
     # no saved fields: the defaults the legacy table shows
     assert [c["key"] for c in store.get_view_def(PID, "inc-1")["columns"]] == [
-        "customIdentifier", "title", "question", "receivedByNyaAt", "dueDate", "status"]
+        "customIdentifier", "title", "question", "receivedByNyaAt", "respondedByNyaAt", "dueDate",
+        "status"]
 
 def test_migrate_refuses_when_views_exist_and_replace_works(store):
     conditions_cli.migrate_legacy(store, PID)
