@@ -189,3 +189,18 @@ def test_norm_attr_name():
     assert n("02 – CCD Status") == "ccd status"
     assert n("CCD #, NMA/ACD #") == "ccd #, nma/acd #"
     assert n(None) == ""
+
+
+def test_field_list_copies_never_touch_the_cache():
+    """Callers get their own copy: changing it never leaks into later reads."""
+    fl = fields.load_field_list()
+    fl["groups"][0]["label"] = "changed"
+    fl["custom_groups"].clear()
+    cat = fields.field_catalog(None)
+    cat[0]["label"] = "changed too"
+    cat.append({"key": "extra"})
+    fresh = fields.load_field_list()
+    assert fresh["groups"][0]["label"] != "changed"
+    assert fresh["custom_groups"]
+    assert fields.field_catalog(None) == fresh["groups"]
+    assert fields.increment_options()
