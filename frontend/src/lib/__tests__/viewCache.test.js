@@ -5,7 +5,9 @@ import {
   memoryViewStore,
   purgeLegacyViewEntries,
   readView,
+  projectKey,
   saveView,
+  setCacheUser,
   setViewStore,
 } from "../viewCache.js";
 
@@ -163,5 +165,52 @@ describe("viewCache", () => {
     ls.setItem("msal.token", "keep");
     purgeLegacyViewEntries();
     expect([...ls._m.keys()].sort()).toEqual(["cadm:p:lookups", "msal.token"]);
+  });
+});
+
+describe("viewCache per user", () => {
+  let ls;
+  let store;
+  beforeEach(() => {
+    ls = fakeStorage();
+    vi.stubGlobal("window", { localStorage: ls });
+    store = memoryViewStore();
+    setViewStore(store);
+  });
+  afterEach(async () => {
+    await setCacheUser(null);
+    setViewStore(undefined);
+    vi.unstubAllGlobals();
+  });
+
+  it("keys project caches and views by the signed-in user", async () => {
+    await setCacheUser("oid-a");
+    expect(projectKey("p1", "lookups")).toBe("cadm:@oid-a:p1:lookups");
+    await saveView("p1", "INC 3", "", { items: ["a"] });
+    expect(store._payloads.has("cadm:@oid-a:p1:view:INC 3:")).toBe(true);
+    await setCacheUser("oid-b");
+    expect(await readView("p1", "INC 3", "")).toBeNull();
+  });
+
+  it("setting the user purges other users' and pre-user entries, keeps app-wide keys", async () => {
+    ls.setItem("cadm:p1:lookups", "{}");
+    ls.setItem("cadm:@oid-b:p1:lookups", "{}");
+    ls.setItem("cadm:@oid-a:p1:lookups", "{}");
+    ls.setItem("cadm:lastProject", "p1");
+    ls.setItem("ui:pref", "1");
+    await store.put("cadm:p1:view:INC 3:", { items: ["old"] }, 1);
+    await store.put("cadm:@oid-b:p1:view:INC 3:", { items: ["b"] }, 2);
+    await store.put("cadm:@oid-a:p1:view:INC 3:", { items: ["a"] }, 3);
+    await setCacheUser("oid-a");
+    expect([...ls._m.keys()].sort()).toEqual(["cadm:@oid-a:p1:lookups", "cadm:lastProject", "ui:pref"]);
+    expect([...store._payloads.keys()]).toEqual(["cadm:@oid-a:p1:view:INC 3:"]);
+    expect(await readView("p1", "INC 3", "")).toEqual({ items: ["a"] });
+  });
+
+  it("the same user again purges nothing", async () => {
+    await setCacheUser("oid-a");
+    ls.setItem("cadm:p9:lookups", "{}");
+    await setCacheUser("oid-a");
+    expect(ls._m.has("cadm:p9:lookups")).toBe(true);
   });
 });
