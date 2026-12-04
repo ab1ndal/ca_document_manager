@@ -90,6 +90,12 @@ def record_unparseable_activity(n: int) -> None:
         _totals["activity_unparseable"] += n
 
 
+def record_token_refresh_lost() -> None:
+    """A token refresh may have reached ACC but its answer never came back."""
+    with _lock:
+        _totals["token_refresh_lost"] += 1
+
+
 def record_gave_up() -> None:
     with _lock:
         _totals["gave_up"] += 1

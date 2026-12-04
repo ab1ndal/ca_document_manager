@@ -257,7 +257,7 @@ def test_refresh_uses_form_body_and_no_semaphore():
     assert tc["json"] is None
     assert tc["data"]["client_id"] == "cid" and tc["data"]["client_secret"] == "secret"
     assert "Authorization" not in tc["headers"]
-    assert tc["timeout"] == (10, 60)
+    assert tc["timeout"] == (10, 20)  # token endpoint only: shorter read timeout
 
 
 def test_invalid_grant_acc_auth_expired():
@@ -987,3 +987,42 @@ def test_reads_that_end_on_their_own_are_not_flagged():
     assert len(client.list_projects("b.h")) == 50
     assert client.truncated_total() == 0
     assert stats.snapshot()["totals"].get("truncated", 0) == 0
+
+
+# ---------------------------------------------------------------- lost refresh answer (C5)
+
+@pytest.mark.parametrize("exc,lost", [
+    (requests.ReadTimeout("slow"), True),
+    (requests.ConnectionError("reset"), True),
+    (requests.ConnectTimeout("never connected"), False),
+])
+def test_lost_refresh_answer_is_logged_without_tokens(exc, lost, caplog):
+    stats.reset()
+    store = connected_store("old-access", "r1-secret")
+    http = FakeHttp()
+    http.route("GET", "/rfis/x", lambda *_: (401, None))
+    http.route("POST", "authentication/v2/token", sequence(exc))
+    client = make_client(http, store=store)
+    with caplog.at_level("WARNING"):
+        with pytest.raises(AccError) as ei:
+            client.rfi_detail("x")
+    assert ei.value.status == 0
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("refresh response lost" in m and "may be stale" in m for m in msgs) is lost
+    assert (client.refresh_response_lost_at is not None) is lost
+    assert stats.snapshot()["totals"].get("token_refresh_lost", 0) == (1 if lost else 0)
+    assert not any("r1-secret" in m or "old-access" in m for m in msgs)
+    assert token_calls(http)[0]["timeout"] == (10, 20)
+    assert store.get_credentials(PID).refresh_token == "r1-secret"  # refresh_locked unchanged
+    stats.reset()
+
+
+def test_lost_code_exchange_is_not_a_lost_refresh(caplog):
+    http = FakeHttp().route("POST", "authentication/v2/token",
+                            sequence(requests.ReadTimeout("slow")))
+    client = AccClient(make_settings(), InMemoryStore(), PID, None, http=http, sleep=Sleeps())
+    with caplog.at_level("WARNING"):
+        with pytest.raises(AccError):
+            client.exchange_code("code")
+    assert client.refresh_response_lost_at is None
+    assert not any("refresh response lost" in r.getMessage() for r in caplog.records)

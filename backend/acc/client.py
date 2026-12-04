@@ -15,6 +15,10 @@
   template, no ids) and count it: `client.truncations` (path template -> n, cumulative per
   client) and `stats` (`truncated`). What they return is unchanged.
 - A 401 triggers one serialized refresh through `store.refresh_locked`, then one retry.
+- Token endpoint calls use TOKEN_TIMEOUT (10, 20). A refresh whose answer is lost after the
+  request may have reached ACC (read timeout, dropped connection) is logged as such - ACC may
+  have rotated the refresh token, so the stored one may be stale - and recorded in
+  `client.refresh_response_lost_at` and `stats` (`token_refresh_lost`).
 - A token within REFRESH_AHEAD_SECONDS of `expires_at` is refreshed before the call (same
   serialized path), so the hourly expiry does not waste a 401 on every in-flight call. A failed
   early refresh (other than a dead refresh token) is logged and the call goes on with the old token.
@@ -44,6 +48,9 @@ TOKEN_URL = f"{BASE_URL}/authentication/v2/token"
 AUTHORIZE_URL = f"{BASE_URL}/authentication/v2/authorize"
 SCOPES = "data:read account:read offline_access"
 TIMEOUT = (10, 60)
+# The token endpoint answers fast; a long read wait there only widens the window in which a
+# refresh is accepted (the refresh token rotates) but its answer is lost.
+TOKEN_TIMEOUT = (10, 20)
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 MAX_ATTEMPTS = 3
 MAX_DELAY = 8.0
@@ -192,6 +199,8 @@ class AccClient:
         self.monotonic = monotonic
         self.now = now
         self._early_refresh_failed_at: datetime | None = None
+        # last time a refresh request may have reached ACC but its answer was lost
+        self.refresh_response_lost_at: datetime | None = None
         self._storage_urns: dict[str, str] = {}
         # path template -> reads cut short at the page cap (cumulative; diff around a run)
         self.truncations: Counter[str] = Counter()
@@ -547,9 +556,16 @@ class AccClient:
     def _token_post(self, form: dict):
         """Direct token endpoint POST: form body, no semaphore, no retries."""
         try:
-            return self.http.request("POST", TOKEN_URL, data=form, timeout=TIMEOUT,
+            return self.http.request("POST", TOKEN_URL, data=form, timeout=TOKEN_TIMEOUT,
                                      headers={"Content-Type": "application/x-www-form-urlencoded"})
         except _TRANSIENT_EXC as e:
+            # a connect timeout never sent the request; anything else may have reached ACC
+            if form.get("grant_type") == "refresh_token" and not isinstance(
+                    e, requests.ConnectTimeout):
+                self.refresh_response_lost_at = self.now()
+                stats.record_token_refresh_lost()
+                logger.error("ACC token refresh response lost (%s); the stored refresh token "
+                             "may be stale", type(e).__name__)
             raise AccError(NO_RESPONSE, f"token endpoint: {type(e).__name__}") from None
 
     @staticmethod
