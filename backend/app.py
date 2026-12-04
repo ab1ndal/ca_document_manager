@@ -46,6 +46,7 @@ import psycopg_pool
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 from fastapi.responses import (
     HTMLResponse,
     JSONResponse,
@@ -648,6 +649,25 @@ class PrewarmOnWrite:
                 logger.exception("view pre-warm kick failed")
 
 
+_FILE_DOWNLOAD = re.compile(r"^/api/projects/[^/]+/rfis/[^/]+/attachments/(?:zip|file)$")
+
+
+class CompressResponses:
+    """ASGI middleware: gzip responses of at least `minimum_size` bytes for clients that
+    accept it (the JSON views shrink several-fold), except the attachment downloads: a zip
+    or an arbitrary file is streamed as is, keeping its Content-Length and costing no CPU.
+    Headers such as Server-Timing pass through unchanged."""
+
+    def __init__(self, app, minimum_size: int = 1024):
+        self.app = app
+        self.gzip = GZipMiddleware(app, minimum_size=minimum_size)
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or _FILE_DOWNLOAD.match(scope.get("path") or ""):
+            return await self.app(scope, receive, send)
+        return await self.gzip(scope, receive, send)
+
+
 # ====================================================================== database state
 
 class DbState:
@@ -922,7 +942,10 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
         allow_credentials=False,
+        max_age=7200,  # browsers cache a preflight for 2 h (Chrome caps it there)
     )
+    app.add_middleware(CompressResponses, minimum_size=1024)
+
     def kick_prewarm(pid: str) -> None:
         registry = getattr(app.state, "registry", None)
         if registry is not None:

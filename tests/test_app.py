@@ -1256,6 +1256,30 @@ def test_server_timing_header(env):
     assert "durationMs" not in r.json()
 
 
+def test_large_json_is_gzipped_and_keeps_server_timing(env):
+    env.store.upsert_detail_rows(P, [fx.make_rfi(title=f"INC 3 - item {i}") for i in range(40)])
+    r = env.http.get(f"{BASE}/views/INC%203", headers={**AUTH, "Accept-Encoding": "gzip"})
+    assert r.status_code == 200 and r.headers["content-encoding"] == "gzip"
+    assert "accept-encoding" in r.headers["vary"].lower()
+    assert re.fullmatch(r"view;dur=\d+(\.\d+)?", r.headers["server-timing"])
+    assert len(r.json()["items"]) >= 40  # decoded by the client
+    small = env.http.get("/api/health", headers={"Accept-Encoding": "gzip"})
+    assert "content-encoding" not in small.headers  # under 1 KB: sent as is
+
+
+def test_attachment_downloads_are_never_gzipped(env):
+    rfi = _files_env(env)
+    env.acc.files = [("Big.txt", b"a" * 50_000)]
+    gz = {**AUTH, "Accept-Encoding": "gzip"}
+    r = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/zip", headers=gz)
+    assert r.status_code == 200 and "content-encoding" not in r.headers
+    assert r.headers["content-length"] == str(len(r.content))
+    ref = env.http.get(f"{BASE}/rfis/{rfi['id']}/attachments", headers=AUTH).json()["files"][0]["ref"]
+    got = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/file", headers=gz, json={"ref": ref})
+    assert got.status_code == 200 and "content-encoding" not in got.headers
+    assert got.headers["content-length"] == "50000" and got.content == b"a" * 50_000
+
+
 def test_decision_conflict_409_with_row(env):
     view = env.http.get(f"{BASE}/views/INC%203", headers=AUTH).json()
     row = next(r for r in view["items"] if r["id"] == fx.RFI_05887["id"])
@@ -1507,6 +1531,7 @@ def test_cors_preflight_post_allowed_and_foreign_origin_blocked(env):
     assert "POST" in r.headers["access-control-allow-methods"]
     assert "authorization" in r.headers["access-control-allow-headers"].lower()
     assert "access-control-allow-credentials" not in r.headers
+    assert r.headers["access-control-max-age"] == "7200"  # preflight cached by the browser
 
     r = env.http.options(f"{BASE}/views/INC%203/decisions",
                          headers={"Origin": "https://evil.example", **pre})
