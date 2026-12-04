@@ -7,12 +7,21 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 import requests
 
-from backend.acc.client import SCOPES, AccClient, authorize_url
+from backend.acc import stats
+from backend.acc.client import RATE_PAUSE, SCOPES, AccClient, authorize_url
 from backend.errors import AccAuthExpired, AccError
 from backend.settings import Settings
 from tests.fakes import FakeHttp, InMemoryStore
 
 PID = "proj-1"
+
+
+@pytest.fixture(autouse=True)
+def _no_rate_pause():
+    """The 429 pause is process-wide: never let one test's pause reach another test."""
+    RATE_PAUSE.reset()
+    yield
+    RATE_PAUSE.reset()
 
 
 def make_settings() -> Settings:
@@ -82,6 +91,76 @@ def test_retry_backoff_without_retry_after_and_cap():
     sleeps = Sleeps()
     make_client(http, sleeps=sleeps).rfi_detail("x")
     assert sleeps == [0.5, 8]
+
+
+def test_429_retry_after_honored_up_to_60s_5xx_still_capped():
+    http = FakeHttp().route("GET", "/rfis/x", sequence(
+        (429, None, {"Retry-After": "45"}), (429, None, {"Retry-After": "600"}),
+        (200, {"id": "x"})))
+    sleeps = Sleeps()
+    clock = [1000.0]
+    client = AccClient(make_settings(), connected_store(), PID, PID, http=http, sleep=sleeps,
+                       monotonic=lambda: clock[0])
+    assert client.rfi_detail("x") == {"id": "x"}
+    assert sleeps == [45, 60]  # each honored once (no double wait for its own pause)
+
+    http2 = FakeHttp().route("GET", "/rfis/x", sequence(
+        (503, None, {"Retry-After": "45"}), (200, {"id": "x"})))
+    sleeps2 = Sleeps()
+    RATE_PAUSE.reset()
+    make_client(http2, sleeps=sleeps2).rfi_detail("x")
+    assert sleeps2 == [8]  # 5xx backoff unchanged
+
+
+def test_429_pauses_every_client_in_the_process():
+    clock = [1000.0]
+    stats.reset()
+
+    def client_for(http, sleeps):
+        return AccClient(make_settings(), connected_store(), PID, PID, http=http,
+                         sleep=sleeps, monotonic=lambda: clock[0])
+
+    a_sleeps, b_sleeps = Sleeps(), Sleeps()
+    a = client_for(FakeHttp().route("GET", "/rfis/x", sequence(
+        (429, None, {"Retry-After": "30"}), (200, {"id": "x"}))), a_sleeps)
+    assert a.rfi_detail("x") == {"id": "x"}
+    assert a_sleeps == [30]
+
+    clock[0] += 10  # a fake sleep does not move the clock: 20 s of the pause remain
+    b_http = FakeHttp().route("GET", "/rfis/y", lambda *_: (200, {"id": "y"}))
+    b = client_for(b_http, b_sleeps)
+    assert b.rfi_detail("y") == {"id": "y"}
+    assert b_sleeps == [20]
+    totals = stats.snapshot()["totals"]
+    assert totals["rate_limited"] == 1
+    assert totals["rate_limit_waits"] == 1 and totals["rate_limit_wait_s"] == 20
+
+    clock[0] += 25  # pause over: no wait
+    b_sleeps.clear()
+    b.rfi_detail("y")
+    assert b_sleeps == []
+    stats.reset()
+
+
+def test_rate_pause_wait_is_bounded_and_429_on_last_attempt_still_pauses():
+    clock = [50.0]
+    http = FakeHttp().route("GET", "/rfis/x", lambda *_: (429, None, {"Retry-After": "5"}))
+    sleeps = Sleeps()
+    client = AccClient(make_settings(), connected_store(), PID, PID, http=http, sleep=sleeps,
+                       monotonic=lambda: clock[0])
+    with pytest.raises(AccError) as ei:
+        client.rfi_detail("x")
+    assert ei.value.status == 429
+    assert sleeps == [5, 5]
+    assert RATE_PAUSE.until() == 55.0  # the last 429 (no retry after it) still sets the pause
+
+    RATE_PAUSE.extend(clock[0] + 500)
+    later = Sleeps()
+    other = AccClient(make_settings(), connected_store(), PID, PID, sleep=later,
+                      http=FakeHttp().route("GET", "/rfis/y", lambda *_: (200, {})),
+                      monotonic=lambda: clock[0])
+    other.rfi_detail("y")
+    assert later == [60]  # never more than RATE_LIMIT_MAX_DELAY
 
 
 def test_retries_connection_errors():

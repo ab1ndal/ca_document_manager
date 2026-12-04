@@ -21,7 +21,8 @@ _VERSION_SEG = re.compile(r"^v\d+$")
 _lock = threading.Lock()
 _calls: dict[tuple, int] = defaultdict(int)      # (project, method, template, status) -> n
 _retries: dict[tuple, int] = defaultdict(int)    # (project, method, template) -> n
-_totals: dict[str, float] = defaultdict(float)   # retry_after_s, semaphore_wait_ms, gave_up
+_totals: dict[str, float] = defaultdict(float)   # retry_sleep_s, semaphore_wait_ms, gave_up,
+#                                                    rate_limited, rate_limit_wait_s, ...
 
 
 def template(url: str) -> str:
@@ -60,6 +61,19 @@ def record_semaphore_wait(ms: float) -> None:
         _totals["semaphore_acquires"] += 1
         if ms > _totals["semaphore_wait_max_ms"]:
             _totals["semaphore_wait_max_ms"] = ms
+
+
+def record_rate_limited() -> None:
+    """One 429 answer from ACC (or another host)."""
+    with _lock:
+        _totals["rate_limited"] += 1
+
+
+def record_rate_limit_wait(seconds: float) -> None:
+    """A call waited out the process-wide 429 pause."""
+    with _lock:
+        _totals["rate_limit_wait_s"] += seconds
+        _totals["rate_limit_waits"] += 1
 
 
 def record_gave_up() -> None:
