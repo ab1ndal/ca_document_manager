@@ -87,7 +87,7 @@ export default function ProjectDetails({ api, project, canEdit, onSaved, onToast
           </div>
           <div className="flex flex-col gap-1.5">
             <Label htmlFor={statusId}>Status</Label>
-            <Select value={status} onValueChange={setStatus}>
+            <Select value={status ?? ""} onValueChange={setStatus}>
               <SelectTrigger id={statusId} className="bg-white">
                 <SelectValue />
               </SelectTrigger>

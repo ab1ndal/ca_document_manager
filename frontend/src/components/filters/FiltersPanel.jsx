@@ -125,7 +125,7 @@ function ViewPicker({ groups, viewId, onChange }) {
       <Label htmlFor="filter-view" className="text-xs font-semibold text-slate-600">
         View
       </Label>
-      <Select value={known ? viewId : undefined} onValueChange={onChange} disabled={!groups.length}>
+      <Select value={known ? viewId : ""} onValueChange={onChange} disabled={!groups.length}>
         <SelectTrigger id="filter-view" className="bg-white/90">
           <SelectValue placeholder={groups.length ? "Pick a view" : "No views yet"} />
         </SelectTrigger>

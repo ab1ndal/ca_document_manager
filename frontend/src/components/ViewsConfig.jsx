@@ -347,7 +347,7 @@ export default function ViewsConfig({ api, initialListing, fieldSource, onReload
                     </div>
                     <div className="space-y-1.5">
                       <Label htmlFor="view-visibility">Who sees it</Label>
-                      <Select value={draft.visibility} onValueChange={(v) => set({ visibility: v })}>
+                      <Select value={draft.visibility ?? ""} onValueChange={(v) => set({ visibility: v })}>
                         <SelectTrigger id="view-visibility" className="bg-white">
                           <SelectValue />
                         </SelectTrigger>
