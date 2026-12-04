@@ -125,6 +125,9 @@ def authorize_url(settings: Settings, state: str) -> str:
 
 
 REFRESH_AHEAD_SECONDS = 120
+# After a failed early refresh, skip early refreshes for this long: during an OAuth outage every
+# caller would otherwise wait out the token endpoint's retries while its token still works.
+EARLY_REFRESH_COOLDOWN_SECONDS = 60
 
 
 class AccClient:
@@ -139,6 +142,7 @@ class AccClient:
                  now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
         self.settings = settings
         self.now = now
+        self._early_refresh_failed_at: datetime | None = None
         self.store = store
         self.project_id = project_id
         self.platform_project_id = platform_project_id
@@ -216,14 +220,20 @@ class AccClient:
             return creds
         if expires_at.tzinfo is None:
             expires_at = expires_at.replace(tzinfo=timezone.utc)
-        if expires_at - self.now() > timedelta(seconds=REFRESH_AHEAD_SECONDS):
+        now = self.now()
+        if expires_at - now > timedelta(seconds=REFRESH_AHEAD_SECONDS):
             return creds
+        failed_at = self._early_refresh_failed_at
+        if failed_at is not None and now - failed_at < timedelta(
+                seconds=EARLY_REFRESH_COOLDOWN_SECONDS):
+            return creds  # cooling down; a 401 still refreshes through the normal path
         try:
             # serialized: a no-op returning the new creds if another caller already refreshed
             return self.store.refresh_locked(self.project_id, creds.version, self._refresh)
         except AccAuthExpired:
             raise  # refresh token dead: the store disconnected; a 401 path would end the same
         except Exception as e:  # noqa: BLE001 - the old token may still work; 401 path retries
+            self._early_refresh_failed_at = now
             logger.warning("ACC early token refresh failed (%s); using the current token",
                            type(e).__name__)
             return creds

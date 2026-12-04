@@ -767,3 +767,22 @@ def test_dead_refresh_token_on_early_refresh_is_auth_expired():
                        now=lambda: now)
     with pytest.raises(AccAuthExpired):
         client.rfi_detail("x")
+
+
+def test_failed_early_refresh_cools_down():
+    store = connected_store()
+    t = [store.get_credentials(PID).expires_at - timedelta(seconds=90)]
+    http = FakeHttp()
+    http.route("GET", "/rfis/x", lambda *_: (200, {"ok": 1}))
+    http.route("POST", "authentication/v2/token", lambda *_: (503, None))
+    client = AccClient(make_settings(), store, PID, PID, http=http, sleep=Sleeps(),
+                       now=lambda: t[0])
+    client.rfi_detail("x")
+    first = len(token_calls(http))
+    assert first >= 1
+    t[0] += timedelta(seconds=30)
+    client.rfi_detail("x")
+    assert len(token_calls(http)) == first  # within the cooldown: no new attempt
+    t[0] += timedelta(seconds=31)
+    client.rfi_detail("x")
+    assert len(token_calls(http)) > first  # cooldown over: tries again
