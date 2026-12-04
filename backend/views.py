@@ -213,20 +213,29 @@ class RowSnapshotCache:
     rows part of `view_generation`, or the RFI data version) not seen since the last change;
     concurrent refreshes of one project wait for one (per-project lock). Keyed by the
     caller's cache store (its id; kept alive while cached), read through any store of the
-    same database (e.g. the pre-warm store)."""
+    same database (e.g. the pre-warm store). A snapshot keeps only the latest
+    `TOKENS_PER_NAMESPACE` tokens per namespace (a tuple token's first item, e.g. "gen" /
+    "data"): tokens move with every write, so older ones never come back (bounded)."""
+
+    TOKENS_PER_NAMESPACE = 2
 
     def __init__(self, max_projects: int = 2, full_share: float = 0.5, full_min: int = 500):
         self.max_projects = max_projects
         self.full_share = full_share
         self.full_min = full_min
         self._mu = threading.Lock()
-        self._items: OrderedDict[tuple, tuple[_Snapshot, set, Any]] = OrderedDict()
+        # key -> (snapshot, {namespace: latest tokens}, store kept alive)
+        self._items: OrderedDict[tuple, tuple[_Snapshot, dict, Any]] = OrderedDict()
         self._locks: dict[tuple, threading.Lock] = {}
         self.reads = Counter()  # "full" / "partial" / "none" refreshes (tests, diagnostics)
 
+    @staticmethod
+    def _namespace(token):
+        return token[0] if isinstance(token, tuple) and token else None
+
     def _hit(self, key: tuple, token) -> _Snapshot | None:
         got = self._items.get(key)
-        if got is None or token not in got[1]:
+        if got is None or token not in got[1].get(self._namespace(token), ()):
             return None
         self._items.move_to_end(key)
         return got[0]
@@ -247,8 +256,10 @@ class RowSnapshotCache:
             old = got[0] if got is not None else None
             snap = self._refresh(store, project_id, old)
             with self._mu:
-                tokens = (got[1] if got is not None and snap is old else set())
-                tokens.add(token)
+                tokens = dict(got[1]) if got is not None and snap is old else {}
+                ns = self._namespace(token)
+                kept = [t for t in tokens.get(ns, ()) if t != token]
+                tokens[ns] = (*kept[len(kept) - self.TOKENS_PER_NAMESPACE + 1:], token)
                 self._items[key] = (snap, tokens, key_store)
                 self._items.move_to_end(key)
                 while len(self._items) > self.max_projects:

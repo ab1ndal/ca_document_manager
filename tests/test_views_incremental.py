@@ -407,3 +407,21 @@ def test_row_memo_is_filed_under_the_date_its_results_used(memory_store):
     old.put("r1", ("v",), "computed on Dec 3")
     new = svc._row_memo(view, None, True, True, gen, ctx, cctx)
     assert new.get("r1", ("v",)) is views_mod._MISS
+
+
+def test_snapshot_tokens_stay_bounded(memory_store):
+    """Every view-decision write gives the unchanged snapshot a new token: only the latest
+    few per namespace are kept, and the latest still hits without a row read."""
+    store = memory_store
+    _setup(store, random.Random(2))
+    cache = views_mod.RowSnapshotCache(max_projects=2)
+    first = cache.get(store, store, P, ("gen", "0"))
+    for i in range(1, 200):
+        assert cache.get(store, store, P, ("gen", str(i))) is first
+        assert cache.get(store, store, P, ("data", str(i))) is first
+    tokens = cache._items[(id(store), P)][1]
+    assert len(tokens) <= 4
+    reads = dict(cache.reads)
+    assert cache.get(store, store, P, ("gen", "199")) is first
+    assert cache.get(store, store, P, ("data", "199")) is first
+    assert dict(cache.reads) == reads  # latest of each namespace: a hit, no refresh
