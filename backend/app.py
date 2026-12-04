@@ -50,7 +50,6 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from pydantic import BaseModel, Field
-from starlette.background import BackgroundTask
 
 from backend import attachments, db, highlights
 from backend.access import allowed, permissions, resolve_access
@@ -495,17 +494,38 @@ def _shown_files(store, pid: str, rfi_id: str, files: list[dict]) -> list[dict]:
     return [{**f, "file": f.get("name"), "name": n} for f, n in zip(files, shown)]
 
 
-def _file_response(fileobj, media_type: str, filename: str) -> StreamingResponse:
+class _SlotStreamingResponse(StreamingResponse):
+    """A streamed download that gives back its download slot and closes its temporary file
+    once the response is over: body sent, client gone (Starlette then skips the background
+    task) or failed."""
+
+    def __init__(self, *args, fileobj, release: Callable[[], None], **kwargs):
+        super().__init__(*args, **kwargs)
+        self._fileobj = fileobj
+        self._release = release
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                self._fileobj.close()
+            finally:
+                self._release()
+
+
+def _file_response(fileobj, media_type: str, filename: str,
+                   release: Callable[[], None]) -> StreamingResponse:
     """Stream a temporary file (rewound) to the client; it is closed (and its disk spill
-    deleted) when the body ends, and again by a background task if the client went away."""
+    deleted) and the download slot released (`release`) when the response is over."""
     fileobj.seek(0, os.SEEK_END)
     size = fileobj.tell()
     fileobj.seek(0)
-    return StreamingResponse(
+    return _SlotStreamingResponse(
         attachments.iter_file(fileobj), media_type=media_type,
         headers={"Content-Disposition": _content_disposition(filename),
                  "Content-Length": str(size)},
-        background=BackgroundTask(fileobj.close))
+        fileobj=fileobj, release=release)
 
 
 def _audit_download(store, pid: str, by: str, rfi_id: str, kind: str,
@@ -1132,13 +1152,18 @@ def _add_routes(app: FastAPI) -> None:
         ident = str(data.get("customIdentifier") or "").strip()
         folder = safe_filename(ident) if ident else "rfi"
         client = ctx.runtime.client
-        with attachments.download_slot():  # full, or ACC paused: 503 busy at once
+        # full, or ACC paused: 503 busy at once; held until the body is sent
+        release = attachments.take_download_slot()
+        try:
             files = _shown_files(request.app.state.store, ctx.pid, rfi_id,
                                  client.folder_files(urn))
             out, _ = attachments.build_zip(client, files, folder)
-        _audit_download(request.app.state.store, ctx.pid, ctx.user.upn, rfi_id, "zip",
-                        [f["name"] for f in files])
-        return _file_response(out, "application/zip", f"{folder}.zip")
+            _audit_download(request.app.state.store, ctx.pid, ctx.user.upn, rfi_id, "zip",
+                            [f["name"] for f in files])
+            return _file_response(out, "application/zip", f"{folder}.zip", release)
+        except BaseException:
+            release()
+            raise
 
     @app.post("/api/projects/{pid}/rfis/{rfi_id}/attachments/file")
     def rfi_attachment_file(request: Request, rfi_id: str, body: FileBody,
@@ -1148,12 +1173,17 @@ def _add_routes(app: FastAPI) -> None:
         store = request.app.state.store
         _, urn = _rfi_folder(store, ctx.pid, rfi_id)
         client = ctx.runtime.client
-        with attachments.download_slot():  # full, or ACC paused: 503 busy at once
+        # full, or ACC paused: 503 busy at once; held until the body is sent
+        release = attachments.take_download_slot()
+        try:
             files = client.folder_files(urn)
             file = attachments.find_file(files, body.ref.strip())
             if file is None:
                 raise NotFound()
             shown = _shown_files(store, ctx.pid, rfi_id, files)[files.index(file)]["name"]
             out = attachments.download_one(client, file)
-        _audit_download(store, ctx.pid, ctx.user.upn, rfi_id, "file", [shown])
-        return _file_response(out, "application/octet-stream", shown)
+            _audit_download(store, ctx.pid, ctx.user.upn, rfi_id, "file", [shown])
+            return _file_response(out, "application/octet-stream", shown, release)
+        except BaseException:
+            release()
+            raise

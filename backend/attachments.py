@@ -68,20 +68,37 @@ def rate_pause_left(monotonic: Callable[[], float] = time.monotonic) -> float:
     return max(0.0, RATE_PAUSE.until() - monotonic())
 
 
-@contextmanager
-def download_slot(*, pause_left: Callable[[], float] = rate_pause_left):
-    """Hold one of the DOWNLOAD_SLOTS for a download, or raise Busy at once: during an ACC
-    429 pause longer than RATE_PAUSE_BUSY_SECONDS (Retry-After = the pause left), or when
-    every slot is taken (Retry-After = BUSY_RETRY_SECONDS)."""
+def take_download_slot(*, pause_left: Callable[[], float] = rate_pause_left
+                       ) -> Callable[[], None]:
+    """Take one of the DOWNLOAD_SLOTS, or raise Busy at once: during an ACC 429 pause longer
+    than RATE_PAUSE_BUSY_SECONDS (Retry-After = the pause left), or when every slot is taken
+    (Retry-After = BUSY_RETRY_SECONDS). Returns the release (idempotent): a download route
+    keeps the slot until its streamed body has been sent."""
     left = pause_left()
     if left > RATE_PAUSE_BUSY_SECONDS:
         raise Busy(math.ceil(left))
     if not _SLOTS.acquire(blocking=False):
         raise Busy(BUSY_RETRY_SECONDS)
+    lock = threading.Lock()
+    held = [True]
+
+    def release() -> None:
+        with lock:
+            if not held[0]:
+                return
+            held[0] = False
+        _SLOTS.release()
+    return release
+
+
+@contextmanager
+def download_slot(*, pause_left: Callable[[], float] = rate_pause_left):
+    """`take_download_slot` held for a block."""
+    release = take_download_slot(pause_left=pause_left)
     try:
         yield
     finally:
-        _SLOTS.release()
+        release()
 
 
 # ---------------------------------------------------------------- names and references

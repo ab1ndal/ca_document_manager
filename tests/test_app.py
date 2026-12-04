@@ -3491,3 +3491,65 @@ def test_export_audit_route(env):
         assert env.http.post(f"{BASE}/audit/export", headers=AUTH, json=bad).status_code == 422
     assert env.http.post(f"{BASE}/audit/export", headers=OUTSIDER_AUTH,
                          json=body).status_code in (403, 404)
+
+
+def test_download_slot_is_held_until_the_body_is_sent(env, monkeypatch):
+    """The 2-slot download permit covers the streamed body, not just the build: it is still
+    held when the response starts sending, and given back once it is over."""
+    from backend import attachments
+    rfi = _files_env(env)
+    held_while_sending = []
+    real = app_mod._file_response
+
+    def spy(*args, **kwargs):
+        resp = real(*args, **kwargs)
+        base = type(resp)
+
+        class Spy(base):
+            async def __call__(self, scope, receive, send):
+                held_while_sending.append(attachments._SLOTS._value)
+                await base.__call__(self, scope, receive, send)
+        resp.__class__ = Spy
+        return resp
+
+    monkeypatch.setattr(app_mod, "_file_response", spy)
+    ref = env.http.get(f"{BASE}/rfis/{rfi['id']}/attachments", headers=AUTH).json()["files"][0]["ref"]
+    assert env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/zip",
+                         headers=AUTH).status_code == 200
+    assert env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/file", headers=AUTH,
+                         json={"ref": ref}).status_code == 200
+    free = attachments.DOWNLOAD_SLOTS - 1
+    assert held_while_sending == [free, free]
+    assert attachments._SLOTS._value == attachments.DOWNLOAD_SLOTS  # given back after
+
+
+def test_download_slot_released_on_client_disconnect_and_on_failure(env, monkeypatch):
+    import asyncio
+    import io
+
+    from backend import attachments
+    released = []
+    fileobj = io.BytesIO(b"x" * 10)
+    resp = app_mod._file_response(fileobj, "application/zip", "a.zip",
+                                  lambda: released.append(1))
+    assert released == []
+
+    async def gone(message):
+        raise OSError("client went away")
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    scope = {"type": "http", "asgi": {"spec_version": "2.4"}}
+    with pytest.raises(Exception):
+        asyncio.run(resp(scope, receive, gone))
+    assert released == [1] and fileobj.closed  # background task skipped, slot still freed
+
+    rfi = _files_env(env)
+
+    def boom(*a, **k):
+        raise RuntimeError("zip failed")
+    monkeypatch.setattr(attachments, "build_zip", boom)
+    with pytest.raises(RuntimeError):
+        env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/zip", headers=AUTH)
+    assert attachments._SLOTS._value == attachments.DOWNLOAD_SLOTS
