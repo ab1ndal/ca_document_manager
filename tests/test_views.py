@@ -508,6 +508,28 @@ def test_received_by_nya_field(memory_store):
     assert "receivedByNyaAt" not in svc.get_view("INC 3", ALICE)["items"][0]
 
 
+def test_responded_by_nya_field(memory_store):
+    """NYA's first response at/after Received by NYA; blank without one (another person's
+    response, or only NYA responses from before receipt); computed only when requested."""
+    nya = lambda at: {"createdBy": fx.NYA_USER_ID, "createdAt": at, "text": "x"}  # noqa: E731
+    other = {"createdBy": "U1", "createdAt": "2026-11-03T18:00:00.000Z", "text": "theirs"}
+    a = fx.make_rfi(title="INC 3 - a", rfiTypeId=fx.TYPE_INC3,
+                    responses=[other, nya("2026-11-12T18:00:00.000Z"),
+                               nya("2026-11-05T18:00:00.000Z")])
+    b = fx.make_rfi(title="INC 3 - b", rfiTypeId=fx.TYPE_INC3, responses=[other])
+    c = fx.make_rfi(title="INC 3 - c", rfiTypeId=fx.TYPE_INC3,
+                    responses=[nya("2026-10-20T18:00:00.000Z")])
+    store = seed(memory_store, [a, b, c])
+    store.set_activity_results(P, {x["id"]: (x["updatedAt"], fx.BASE_TIME) for x in (a, b, c)})
+    svc = ViewService(store, P)
+    rows = {r["id"]: r for r in
+            svc.get_view("INC 3", ALICE, fields=["respondedByNyaAt"])["items"]}
+    assert rows[a["id"]]["respondedByNyaAt"] == "2026-11-05T18:00:00+00:00"
+    assert rows[b["id"]]["respondedByNyaAt"] is None
+    assert rows[c["id"]]["respondedByNyaAt"] is None  # before Received by NYA
+    assert "respondedByNyaAt" not in svc.get_view("INC 3", ALICE)["items"][0]
+
+
 def test_inc3_log_field_on_request(memory_store):
     r = fx.make_rfi(customIdentifier="00316", title="INC 3 - Seq 15 - Beam",
                     rfiTypeId=fx.TYPE_INC3,

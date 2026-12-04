@@ -108,6 +108,11 @@ def test_returned_and_response():
     assert L.returned_at(data, parse_ts("2026-04-01T00:00:00Z"), NYA) == parse_ts(
         "2026-03-20T18:00:00Z")  # no NYA response after receipt -> answeredAt
     assert L.returned_at({"responses": []}, received, NYA) is None
+    # the table's "Responded by NYA": the same first response, never answeredAt
+    assert L.first_response_at(data, received, NYA) == parse_ts("2026-03-10T18:00:00Z")
+    assert L.first_response_at(data, parse_ts("2026-04-01T00:00:00Z"), NYA) is None
+    assert L.first_response_at(data, None, NYA) == parse_ts("2026-03-01T18:00:00Z")
+    assert L.first_response_at(data, received, None) is None
     assert L.response_text(data, NYA) == "[ES] latest"
     assert L.response_text(data, "NOBODY") == "Official"
     assert L.response_text({}, NYA) == ""

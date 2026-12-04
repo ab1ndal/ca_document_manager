@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from backend.acc.fields import BUILTIN_RFI_FIELDS
+from backend.acc.fields import BUILTIN_RFI_FIELDS, VIEW_ONLY_KEYS
 from backend.conditions import engine
 from backend.conditions.engine import Compiled
 from backend.conditions.model import (CONDITION_VERSION, CompileError, ConditionContext, Group,
@@ -42,7 +42,7 @@ _UNUSABLE = "The received-by rule could not be read"
 _NO_ABSENCE = ("Received-by rules can't use \"is empty\" or \"None of\": an activity entry "
                "only lists what changed, so almost every entry would match")
 _FALLBACK_KEYS = frozenset(f["key"] for f in BUILTIN_RFI_FIELDS
-                           if f["type"] in ("datetime", "date")) - {"receivedByNyaAt"}
+                           if f["type"] in ("datetime", "date")) - {"receivedByNyaAt"} - VIEW_ONLY_KEYS
 
 
 def _as_condition(condition) -> dict:

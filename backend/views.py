@@ -97,6 +97,9 @@ NEW_WINDOW = timedelta(hours=24)
 # Derived fields computed only when requested (`fields`); they need per-RFI derived data.
 RECEIVED_FIELD = "receivedByNyaAt"
 INC3_LOG_FIELD = "inc3Log"
+# NYA's first response at/after "Received by NYA" (`inc3_log.first_response_at`); a table
+# column only, never a condition field (`acc.fields.VIEW_ONLY_KEYS`)
+RESPONDED_FIELD = "respondedByNyaAt"
 
 
 class LiveRowsCache:
@@ -1316,7 +1319,7 @@ class ViewService:
 
     def _derived(self, rfis: list[StoredRfi], fields) -> dict[str, dict] | None:
         """Per-RFI derived data (one query), only when a derived field is requested."""
-        if not (self._wants(fields, RECEIVED_FIELD)
+        if not (self._wants(fields, RECEIVED_FIELD) or self._wants(fields, RESPONDED_FIELD)
                 or self._wants(fields, INC3_LOG_FIELD, star=False)):
             return None
         ids = [r.data.get("id") for r in rfis if r.data.get("id")]
@@ -1404,6 +1407,9 @@ class ViewService:
             received = self._received(rfi.data, extra, ctx.get("received"))
             if self._wants(fields, RECEIVED_FIELD):
                 row[RECEIVED_FIELD] = received.isoformat() if received else None
+            if self._wants(fields, RESPONDED_FIELD):
+                responded = inc3_log.first_response_at(rfi.data, received, ctx["user_id"])
+                row[RESPONDED_FIELD] = responded.isoformat() if responded else None
             if self._wants(fields, INC3_LOG_FIELD, star=False):
                 row[INC3_LOG_FIELD] = inc3_log.log_row(
                     row, user_id=ctx["user_id"], received=received,

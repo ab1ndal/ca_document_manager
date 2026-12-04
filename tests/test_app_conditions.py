@@ -634,6 +634,7 @@ def test_schema_names_and_ids(cenv):
                                   "valueKind": "number", "operators": ["more_than", "at_most"]}
     assert by_key["anyText"]["name"].startswith("Any text")
     assert by_key["receivedByNyaAt"]["valueKind"] == "date"
+    assert "respondedByNyaAt" not in by_key  # a table column only
     assert by_key["assignedTo"]["valueKind"] == "people"
     for f in s["fields"]:
         assert f["name"] and not UUID_RE.search(f["name"]) and f["operators"]
