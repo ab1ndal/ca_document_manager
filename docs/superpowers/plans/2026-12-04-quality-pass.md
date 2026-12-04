@@ -189,7 +189,13 @@ Rules:
     queries; fixed in sync.py (the detail read decides; equal = no write, remembered).
   - Cold first view after a quiet night (7.2 s vs 8 s timeout): each project's default entry group
     and its last requested with_nya group stay in the pre-warm set; one pre-warm at startup.
-- [ ] Next pass (found, not fixed): the daily full sync reports changed=6292 (most rows rewritten every
-  full sync -> needless writes + cache invalidation); an older race where the reconcile stores a new
-  detail before the open refresh compares rows (no history re-read; fails at HEAD too).
+- [x] Full sync rewrote ~6,300 rows nightly: ACC changes the volatile `hash` key daily and the full sync
+  wrote every search row (guard compared raw jsonb). Fixed: one write rule for incremental and full
+  sync (write only on a real change, volatile keys and member order ignored; detail read decides
+  open rows; stale marks for reassignments, responses, attachment counts; retried on failure). Two
+  Codex rounds, 6 findings fixed with failing-first tests. Expected next full sync: changed ~0-20.
+- [x] Startup pre-warm lists projects through the pre-warm pool (Codex).
+- [x] Final gate: full Postgres suite green after all fixes; fast 2349; vitest 589; ruff/lint/build.
+- [ ] Next pass: older race where the reconcile stores a new detail before the open refresh compares
+  rows (no history re-read; fails at HEAD too).
 - [ ] **(you)** deploy: merge quality/pass-1 into v2.  - [ ] Wave 3  - [ ] Release gate
