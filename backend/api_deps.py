@@ -65,7 +65,12 @@ def json_response(body: Any, status: int = 200,
     """`JSONResponse(jsonable_encoder(body))`, the same JSON, rendered by orjson (the stdlib
     dump of a 7 MB view payload costs ~120 ms per request) and without the encoder walk.
     Anything orjson refuses (a set, a model, an int past 64 bits) takes the previous path:
-    the stdlib dump, else the encoder first."""
+    the stdlib dump, else the encoder first.
+
+    Known difference: orjson writes a NaN/Infinity float as `null` (no option makes it
+    raise), where the stdlib dump (allow_nan=False) raised -> 500. Detecting one means a walk
+    of the whole payload, the cost this path removes; payloads come from Postgres JSON (which
+    cannot hold NaN) and integer counts, so it is accepted rather than scanned for."""
     try:
         return _OrjsonResponse(body, status_code=status, headers=headers)
     except TypeError:
