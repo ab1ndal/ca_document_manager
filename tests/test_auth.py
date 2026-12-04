@@ -5,7 +5,7 @@ import pytest
 from jwt import PyJWKClientConnectionError, PyJWKClientError
 
 from backend.auth import TokenValidator, User, admin_user, current_user, is_guest, user_emails
-from backend.errors import AuthRequired, Forbidden, ServiceUnavailable
+from backend.errors import AuthRequired, AuthUnavailable, Forbidden
 from tests.fakes import TEST_KID, jwks, make_jwt, new_signing_key
 
 TENANT = "96a11eb7-8237-408d-9d24-8414b5b510c7"
@@ -143,7 +143,7 @@ def test_jwks_error_auth_required():
 
 def test_jwks_unreachable_is_service_unavailable_not_signed_out():
     v = TokenValidator(TENANT, GUID, jwks_client=FakeJwksClient(unreachable=True))
-    with pytest.raises(ServiceUnavailable):
+    with pytest.raises(AuthUnavailable):
         v.validate(make_jwt(claims()))
 
 

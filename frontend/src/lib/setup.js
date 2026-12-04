@@ -142,6 +142,7 @@ const CODE_MESSAGES = {
   acc_disconnected: "The ACC connection has expired — reconnect, then try again.",
   connection_changed: "The ACC settings changed while this was being checked — reload the page and try again.",
   db_unavailable: "The database is unavailable right now.",
+  auth_unavailable: "Sign-in can't be checked right now — please try again in a minute.",
   sync_running: "A sync is running — try again in a minute.",
 };
 

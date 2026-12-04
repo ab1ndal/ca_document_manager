@@ -13,7 +13,7 @@ const ProjectSetupPage = React.lazy(() => import("./pages/ProjectSetupPage"));
 import NewProjectDialog from "./components/setup/NewProjectDialog";
 import { Button } from "./components/ui/button";
 import { apiScopes } from "./lib/authConfig";
-import { AuthError, TimeoutError, createApi } from "./lib/api";
+import { AuthError, TimeoutError, createApi, unavailableText } from "./lib/api";
 import { clearAllCaches, setCacheUser } from "./lib/viewCache";
 import { afterRecheck, startNotice, startProjectId, takeFreshSignIn } from "./lib/projectPicker";
 import { writeRfiParam } from "./lib/findRfi";
@@ -52,7 +52,7 @@ function describeProjectsError(err) {
   if (err instanceof AuthError) return "Your sign-in has expired — please sign in again.";
   if (err instanceof TimeoutError) return "The server is taking too long to answer.";
   if (err?.status === 0) return "Can't reach the server.";
-  if (err?.status === 503) return "The database is unavailable right now.";
+  if (err?.status === 503) return unavailableText(err);
   return "Couldn't load your projects.";
 }
 

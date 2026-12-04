@@ -40,6 +40,16 @@ export class TimeoutError extends ApiError {
   }
 }
 
+/**
+ * Words for a 503: sign-in can't be checked (Entra's keys unreachable, `auth_unavailable`),
+ * else the database is down.
+ */
+export function unavailableText(err) {
+  return err?.body?.error === "auth_unavailable"
+    ? "Sign-in can't be checked right now — please try again in a minute."
+    : "The database is unavailable right now.";
+}
+
 /** Every request has a timeout; callers pass a shorter one where the UI waits on it. */
 export const DEFAULT_TIMEOUT_MS = 30000;
 

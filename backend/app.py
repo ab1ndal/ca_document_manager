@@ -70,6 +70,7 @@ from backend.errors import (
     AccAuthExpired,
     AccError,
     AuthRequired,
+    AuthUnavailable,
     Busy,
     Conflict,
     DownloadTooLarge,
@@ -1091,6 +1092,13 @@ def _add_exception_handlers(app: FastAPI) -> None:
     for exc_type in _DB_ERRORS:
         app.add_exception_handler(exc_type, db_down)
 
+    def auth_down(request: Request, exc: Exception) -> JSONResponse:
+        logger.warning("sign-in keys unavailable on %s %s", request.method, request.url.path)
+        return JSONResponse({"error": "auth_unavailable"}, status_code=503,
+                            headers={"Retry-After": "30"})
+
+    app.add_exception_handler(AuthUnavailable, auth_down)
+
 
 def _rfi_folder(store, pid: str, rfi_id: str) -> tuple[dict, str]:
     """(RFI data, attachment folder urn) of a stored, non-deleted RFI of `pid` (the store reads
@@ -1295,7 +1303,12 @@ from starlette.concurrency import run_in_threadpool  # noqa: E402
 from backend.acc.fields import BUILTIN_RFI_FIELDS  # noqa: E402
 from backend.catalog import catalog_json, catalog_usage, load_catalog  # noqa: E402
 from backend.errors import DuplicateName, StaleCatalog  # noqa: E402
-from backend.import_acc_export import import_export  # noqa: E402
+from backend.import_acc_export import (  # noqa: E402
+    MAX_CELLS as IMPORT_MAX_CELLS,
+    MAX_ROWS as IMPORT_MAX_ROWS,
+    ExportTooLarge,
+    import_export,
+)
 
 IMPORT_SUFFIXES = (".xlsx", ".xlsm", ".csv")
 IMPORT_MAX_MB = 10
@@ -1477,6 +1490,10 @@ def _add_field_routes(app: FastAPI) -> None:
         try:
             summary = await run_in_threadpool(import_export, path, store, ctx.pid,
                                               dry_run, ctx.user.upn)
+        except ExportTooLarge:  # a valid file, just too big to read: its own code
+            logger.warning("fields import: export over the row/cell limits")
+            return _coded("export_too_large", 413, maxRows=IMPORT_MAX_ROWS,
+                          maxCells=IMPORT_MAX_CELLS)
         except _UNREADABLE as e:
             logger.warning("fields import: unreadable file: %s: %s", type(e).__name__, e)
             return _coded("unreadable_file", 400)

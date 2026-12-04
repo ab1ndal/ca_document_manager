@@ -20,7 +20,7 @@ import { loadFieldSource, readCachedFieldSource, sourceColumns, unnamedFieldsWar
 import { EMPTY_LOOKUPS, normalizeLookups, readCachedLookups, saveCachedLookups } from "@/lib/lookups";
 import { formatDateTime } from "@/lib/dates";
 import { activeFlagDefs, filterByFlags, flagChip, flagCounts, toggleFlag } from "@/lib/flags";
-import { AuthError, ForbiddenError, NotFoundError, TimeoutError, viewPath } from "@/lib/api";
+import { AuthError, ForbiddenError, NotFoundError, TimeoutError, unavailableText, viewPath } from "@/lib/api";
 import { projectKey } from "@/lib/viewCache";
 import { can, isProjectGoneError } from "@/lib/projects";
 import { useView } from "@/hooks/useView";
@@ -120,7 +120,7 @@ function describeLoadError(err, view) {
   // project itself is gone (archived, removed, or no longer visible to this user).
   if (err instanceof NotFoundError) return "This project is no longer available.";
   if (err.status === 0) return "Can't reach the server.";
-  if (err.status === 503) return "The database is unavailable right now.";
+  if (err.status === 503) return unavailableText(err);
   return `Couldn't load ${view}.`;
 }
 

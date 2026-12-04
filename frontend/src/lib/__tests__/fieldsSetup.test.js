@@ -256,6 +256,9 @@ describe("errorText", () => {
 
   it("words upload and name errors, else falls back to setup wording", () => {
     expect(errorText(new ApiError(413, { error: "file_too_large", maxMb: 10 }))).toBe("That file is larger than 10 MB.");
+    expect(errorText(new ApiError(413, { error: "export_too_large", maxRows: 50000 }))).toBe(
+      "That export has too many rows to read (at most 50,000). Export only the RFI log from ACC.");
+    expect(errorText(new ApiError(413, { error: "export_too_large" }))).toMatch(/^That export has too many rows to read. /);
     expect(errorText(new ApiError(400, { error: "unreadable_file" }))).toMatch(/Couldn't read that file/);
     expect(errorText(new ApiError(400, { error: "invalid_name" }))).toMatch(/120 characters/);
     expect(errorText(new ForbiddenError({}))).toBe("You don't have permission to do that.");

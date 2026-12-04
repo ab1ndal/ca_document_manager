@@ -2,7 +2,7 @@
 // cached listing for first paint, the rows URL and the debounced Try-it runner. The view picker
 // replaces the Increment select only when the project's mode is "conditions".
 
-import { AuthError, ForbiddenError, NotFoundError, TimeoutError, isAbortError, viewPath, viewUrl } from "./api.js";
+import { AuthError, ForbiddenError, NotFoundError, TimeoutError, isAbortError, unavailableText, viewPath, viewUrl } from "./api.js";
 import { conditionLines, emptyCondition, nodeGroup } from "./conditions.js";
 import { isOpaqueId } from "./fieldCatalog.js";
 import { can } from "./projects.js";
@@ -348,6 +348,6 @@ export function viewLoadError(err, name) {
   if (err instanceof ForbiddenError) return "You don't have access to this project — ask an Admin or your PM.";
   if (err instanceof NotFoundError) return "This view is no longer available.";
   if (err.status === 0) return "Can't reach the server.";
-  if (err.status === 503) return "The database is unavailable right now.";
+  if (err.status === 503) return unavailableText(err);
   return name ? `Couldn't load ${name}.` : "Couldn't load this view.";
 }

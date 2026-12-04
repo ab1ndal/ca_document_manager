@@ -40,6 +40,11 @@ class ServiceUnavailable(Exception):
     """503 {"error": "db_unavailable"}."""
 
 
+class AuthUnavailable(Exception):
+    """503 {"error": "auth_unavailable"}: Entra's signing keys can't be fetched, so no token
+    can be checked (our outage, not a bad token; not the database either)."""
+
+
 class Busy(Exception):
     """503 {"error": "busy"} + Retry-After: a download cannot start now (every download slot is
     taken, or ACC asked the whole process to pause); try again after `retry_after` seconds."""

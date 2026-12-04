@@ -248,3 +248,12 @@ describe("api", () => {
     expect(e.status).toBe(413);
   });
 });
+
+describe("unavailableText", () => {
+  it("words a sign-in key outage apart from a database outage", async () => {
+    const { ApiError, unavailableText } = await load();
+    expect(unavailableText(new ApiError(503, { error: "auth_unavailable" }))).toMatch(/^Sign-in can't be checked right now/);
+    expect(unavailableText(new ApiError(503, { error: "db_unavailable" }))).toBe("The database is unavailable right now.");
+    expect(unavailableText(new ApiError(503, null))).toBe("The database is unavailable right now.");
+  });
+});

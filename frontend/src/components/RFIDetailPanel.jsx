@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Badge, NewStateBadge } from "@/components/Badges";
 import Toaster from "@/components/Toaster";
 import { useReturnFocus } from "@/hooks/useReturnFocus";
-import { AccDisconnectedError, NotFoundError, TimeoutError, isAbortError } from "@/lib/api";
+import { AccDisconnectedError, NotFoundError, TimeoutError, isAbortError, unavailableText } from "@/lib/api";
 import {
   attachmentList,
   downloadErrorText,
@@ -51,7 +51,7 @@ function loadErrorText(e) {
   if (e instanceof NotFoundError) return "This RFI is no longer in this project — it may have been deleted in ACC.";
   if (e instanceof TimeoutError) return "The full RFI is taking too long to load.";
   if (e?.status === 0) return "Can't reach the server.";
-  if (e?.status === 503) return "The database is unavailable right now.";
+  if (e?.status === 503) return unavailableText(e);
   return "Couldn't load the full RFI.";
 }
 

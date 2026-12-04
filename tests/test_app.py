@@ -2678,6 +2678,20 @@ def test_import_rejects_extension_and_size(clock, monkeypatch):
     assert not [a for a in env.store.list_audit(P) if a["action"] == "fields_imported"]
 
 
+def test_import_export_too_large_has_its_own_code(clock, monkeypatch):
+    """R2: a readable export over the row/cell caps is 413 export_too_large (with the caps),
+    not 400 unreadable_file; nothing is learned."""
+    from backend import import_acc_export
+    env = _import_env(clock)
+    v0 = env.store.get_catalog(P, "rfi")["version"]
+    monkeypatch.setattr(import_acc_export, "MAX_CELLS", 10)
+    r = _upload(env, "log.csv", EXPORT_CSV.read_bytes(), dry="0")
+    assert r.status_code == 413
+    assert r.json() == {"error": "export_too_large", "code": "export_too_large",
+                        "maxRows": import_acc_export.MAX_ROWS, "maxCells": app_mod.IMPORT_MAX_CELLS}
+    assert env.store.get_catalog(P, "rfi")["version"] == v0
+
+
 def test_rfi_attributes_alias_shape_unchanged(env):
     from backend.fields import field_catalog
     env.store.merge_attribute_labels(P, {IMPACT: "14 - Impact To Ongoing Work"},
@@ -3382,3 +3396,20 @@ def test_sync_now_debounced_without_connect(clock, headers):
     clock.advance(seconds=app_mod.REFRESH_DEBOUNCE_SECONDS + 1)
     assert env.http.post(f"{BASE}/sync", headers=headers).json() == {"started": True}
     assert env.coord.last_job.done.wait(5)
+
+
+def test_auth_keys_outage_is_auth_unavailable_not_db(env, caplog):
+    """R5: Entra's keys unreachable -> 503 auth_unavailable (Retry-After), logged as such,
+    never "db_unavailable" or "database"."""
+    from backend.errors import AuthUnavailable
+
+    class Down:
+        def validate(self, raw):
+            raise AuthUnavailable()
+    env.app.state.validator = Down()
+    with caplog.at_level("WARNING", logger="backend.app"):
+        r = env.http.get(f"{BASE}/lookups", headers=AUTH)
+    assert r.status_code == 503 and r.json() == {"error": "auth_unavailable"}
+    assert r.headers["retry-after"] == "30"
+    text = caplog.text.lower()
+    assert "sign-in keys unavailable" in text and "database" not in text

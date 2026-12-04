@@ -7,7 +7,7 @@ import jwt
 from fastapi import Depends, Request
 from jwt import PyJWKClient, PyJWKClientConnectionError, PyJWKClientError
 
-from backend.errors import AuthRequired, Forbidden, ServiceUnavailable
+from backend.errors import AuthRequired, AuthUnavailable, Forbidden
 
 REQUIRED_SCOPE = "access_as_user"
 # Seconds to wait for Entra's signing keys (fetched under the client's lock: keep it short).
@@ -66,7 +66,7 @@ class TokenValidator:
         except PyJWKClientConnectionError:
             # Entra's keys can't be fetched: our outage, not a bad token (a 401 would look
             # like the user was signed out)
-            raise ServiceUnavailable() from None
+            raise AuthUnavailable() from None
         except (jwt.PyJWTError, PyJWKClientError):
             raise AuthRequired() from None
         if claims.get("tid") != self.tenant_id:

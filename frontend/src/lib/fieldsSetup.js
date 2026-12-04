@@ -236,6 +236,10 @@ export function errorText(err, fallback = "Couldn't save that change — please 
     return name ? `Another ${what} is already called "${name}"` : `Another ${what} already has that name.`;
   }
   if (code === "file_too_large") return `That file is larger than ${count(body.maxMb) || MAX_IMPORT_MB} MB.`;
+  if (code === "export_too_large") {
+    const rows = count(body.maxRows);
+    return `That export has too many rows to read${rows ? ` (at most ${rows.toLocaleString("en-US")})` : ""}. Export only the RFI log from ACC.`;
+  }
   if (code && ERROR_TEXT[code]) return ERROR_TEXT[code];
   if (err instanceof NotFoundError) return "That field is no longer in the list — reload to see the latest.";
   return describeSetupError(err, fallback);
