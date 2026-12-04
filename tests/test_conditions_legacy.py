@@ -3,6 +3,7 @@ classifier: same tier / bucket for INC 1-6 and the same decision freshness."""
 from __future__ import annotations
 
 import copy
+import functools
 import hashlib
 import itertools
 import json
@@ -118,15 +119,21 @@ def _hard_grid() -> list[dict]:
 
 # --------------------------------------------------------------------------- equivalence
 
-def test_equivalence_legacy_classify_vs_engine():
-    rows = fx.real_rfis() + _grid() + _hard_grid() + _multi_grid()
+@functools.cache
+def _equivalence_rows() -> tuple[dict, ...]:
+    """Built once per worker; the tests only read the rows."""
+    return tuple(fx.real_rfis() + _grid() + _hard_grid() + _multi_grid())
+
+
+@pytest.mark.parametrize("n", INCS, ids=[f"INC{n}" for n in INCS])
+def test_equivalence_legacy_classify_vs_engine(n):
+    """One test per increment, so xdist spreads the ~20 s grid over the workers."""
     mismatches = []
-    for data in rows:
-        for n in INCS:
-            want, got = legacy_bucket(data, n), BASES[n].bucket(data)
-            if want != got:
-                mismatches.append((n, data.get("rfiTypeId"), data["customAttributes"],
-                                   data["title"], data["question"], want, got))
+    for data in _equivalence_rows():
+        want, got = legacy_bucket(data, n), BASES[n].bucket(data)
+        if want != got:
+            mismatches.append((n, data.get("rfiTypeId"), data["customAttributes"],
+                               data["title"], data["question"], want, got))
     assert mismatches == [], f"{len(mismatches)} differences, first: {mismatches[:5]}"
 
 
