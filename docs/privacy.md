@@ -53,8 +53,8 @@ user exported; they are then the user's responsibility.
 - Sign-in tokens (MSAL) live in `sessionStorage` (gone when the tab closes).
 - Cached views (IndexedDB), names, settings and the last project (localStorage) make pages show at
   once. **Sign out** clears the cached views, names and settings of every project. Closing the
-  browser without signing out leaves them on that machine (check: P7, caches are keyed by project,
-  not user; on shared PCs, sign out).
+  browser without signing out leaves them on that machine. Caches are keyed by the signed-in user:
+  at sign-in, other users' cached entries on that browser are deleted. On shared PCs, sign out.
 
 ## Backups and dumps
 

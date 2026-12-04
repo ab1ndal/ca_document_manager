@@ -171,4 +171,8 @@ Rules:
 | deferred | D2, D4, D6, H5, H6, H8, L3, L4, L5 (refactors/infra with no current bug) |
 
 ## 4. Status
-- [ ] Wave 1a  - [ ] Wave 1b  - [ ] Wave 2  - [ ] Wave 3  - [ ] Release gate
+- [x] Wave 1a (FE-1, FE-2, BE-1, BE-2 merged; wiring for P7/U4 by CoS)
+- [x] Wave 1b (TOOL, DOCS merged; fast suite 2058 passed in ~28 s; vitest 575; lint, build green;
+  quality worktree has its own node_modules now)
+- Remaining ruff F findings for wave 2: pg_store.py:34, tests/fakes.py:40 unused import; test_app.py:1224 F541.
+- [ ] Wave 2  - [ ] Wave 3  - [ ] Release gate
