@@ -131,11 +131,15 @@ def _leaf_test(leaf: Leaf, kind: str | None, ctx: ConditionContext,
                 found = tags(d)
                 return bool(found) and not any(f.values & wanted for f in found)
             return other
-        return lambda d: not tags(d)
+        if match == "none":
+            return lambda d: not tags(d)
+        raise AssertionError(f"has_tag match {match!r}")  # validate rejects it
 
     if kind == "people":
         if op == "is_empty":
             return lambda d: not F.person_ids(F.raw_values(d, key))
+        if op != "in":
+            raise AssertionError(op)  # validate rejects it
         ids = set()
         for v in leaf.values:
             if v == {"ref": "connection"}:
@@ -164,7 +168,9 @@ def _leaf_test(leaf: Leaf, kind: str | None, ctx: ConditionContext,
                         if isinstance(v, (int, float)) and not isinstance(v, bool)]
         if op == "more_than":
             return lambda d: any(x > n for x in numbers(d))
-        return lambda d: any(x <= n for x in numbers(d))
+        if op == "at_most":
+            return lambda d: any(x <= n for x in numbers(d))
+        raise AssertionError(op)  # validate rejects it
 
     if op == "has_value":
         return lambda d: bool(F.raw_values(d, key))
@@ -175,16 +181,18 @@ def _leaf_test(leaf: Leaf, kind: str | None, ctx: ConditionContext,
         phrases = tuple(normalize(p).casefold() for p in leaf.values)
         return lambda d: any(p in t.casefold() for t in F.text_values(d, key) for p in phrases)
 
-    # op == "in"
-    if kind == "status":
-        wanted_status = frozenset(leaf.values)
-        return lambda d: any(v in wanted_status for v in F.raw_values(d, key))
-    field = catalog.field(key)
-    if field is None:
-        return _false
-    ids = tuple(leaf.values)
-    return lambda d: any(field.matches_option(oid, _option_value(v))
-                         for v in F.raw_values(d, key) for oid in ids)
+    if op == "in":
+        if kind == "status":
+            wanted_status = frozenset(leaf.values)
+            return lambda d: any(v in wanted_status for v in F.raw_values(d, key))
+        field = catalog.field(key)
+        if field is None:
+            return _false
+        ids = tuple(leaf.values)
+        return lambda d: any(field.matches_option(oid, _option_value(v))
+                             for v in F.raw_values(d, key) for oid in ids)
+
+    raise AssertionError(op)  # validate rejects every other op
 
 
 def _date_test(leaf: Leaf, ctx: ConditionContext) -> Predicate:
@@ -204,15 +212,16 @@ def _date_test(leaf: Leaf, ctx: ConditionContext) -> Predicate:
         if op == "before":
             return lambda d: any(x < day for x in dates(d))
         return lambda d: any(x > day for x in dates(d))
-    n = timedelta(days=leaf.value)
     if op == "within_next_days":
-        lo, hi = today, today + n
-    elif op == "within_last_days":
-        lo, hi = today - n, today
-    else:  # more_than_days_ago
-        limit = today - n
+        lo, hi = today, today + timedelta(days=leaf.value)
+        return lambda d: any(lo <= x <= hi for x in dates(d))
+    if op == "within_last_days":
+        lo, hi = today - timedelta(days=leaf.value), today
+        return lambda d: any(lo <= x <= hi for x in dates(d))
+    if op == "more_than_days_ago":
+        limit = today - timedelta(days=leaf.value)
         return lambda d: any(x < limit for x in dates(d))
-    return lambda d: any(lo <= x <= hi for x in dates(d))
+    raise AssertionError(op)  # validate rejects every other op
 
 
 def _remember_last(test: Predicate) -> Predicate:
