@@ -455,8 +455,8 @@ def test_types_snapshot_saved(clock):
     sync_(acc, store, "full", clock)
     assert store.get_config(PID, "rfi_types") == fx.RFI_TYPES
     acc.types["new-type"] = "INC 6 - Structural RFI"
-    clock.advance(minutes=61)  # Task 8b: the types snapshot refreshes at most hourly
-    sync_(acc, store, "incremental", clock)
+    clock.advance(minutes=1)  # a full sync re-reads the types whatever their age
+    sync_(acc, store, "full", clock)
     assert store.get_config(PID, "rfi_types")["new-type"] == "INC 6 - Structural RFI"
 
 
@@ -614,7 +614,8 @@ def test_overlap_does_not_refetch_unchanged_detail(clock, monkeypatch):
     assert store.get_rfi(PID, nodetail["id"]).has_detail is True
 
 
-def test_types_snapshot_hourly(clock):
+def test_types_snapshot_daily_and_on_full_syncs(clock):
+    assert sync.TYPES_MAX_AGE == timedelta(hours=24)
     store, acc = make_env(clock, [fx.make_rfi()])
     sync_(acc, store, "full", clock)
     assert store.get_config(PID, "rfi_types") == fx.RFI_TYPES
@@ -626,15 +627,21 @@ def test_types_snapshot_hourly(clock):
     acc.calls.clear()
     clock.advance(minutes=10)
     sync_(acc, store, "incremental", clock)
-    clock.advance(minutes=40)
+    clock.advance(hours=23, minutes=40)
     sync_(acc, store, "incremental", clock)
-    assert type_calls() == []  # within the hour: not refreshed
+    assert type_calls() == []  # within the day: not refreshed
 
-    clock.advance(minutes=11)  # 61 min since the snapshot
+    clock.advance(minutes=11)  # 24 h 1 min since the snapshot
     sync_(acc, store, "incremental", clock)
     assert len(type_calls()) == 1
 
-    # missing snapshot -> always taken, even within the hour
+    # a full sync always re-reads them, even right after
+    acc.calls.clear()
+    clock.advance(minutes=1)
+    sync_(acc, store, "full", clock)
+    assert len(type_calls()) == 1
+
+    # missing snapshot -> always taken, even within the day
     acc.calls.clear()
     store.set_config(PID, "rfi_types", {})
     clock.advance(minutes=1)

@@ -24,7 +24,8 @@
 
 Every batch first heartbeats and checks fencing: the lock connection must be alive and the ACC
 connection generation (`acc.credentials_version()`) unchanged. Credentials are never modified.
-The RFI type map is re-read at most hourly (config `"rfi_types_at"`), always when missing.
+The RFI type map is re-read by every full sync, otherwise at most once per `TYPES_MAX_AGE` (24 h,
+config `"rfi_types_at"`); always when missing.
 The result's `changed` = rows whose stored data changed (search + detail upserts) + deletions.
 Custom fields/options seen (`backend.discovery`) are recorded once at the end of a run (a full
 sync rescans every stored RFI); a failure there is one warning `field list not updated`.
@@ -118,7 +119,9 @@ QUARANTINE_MIN = 20
 QUARANTINE_FRACTION = 0.02
 MAX_ERROR_LEN = 500
 MAX_IDS_IN_WARNING = 50
-TYPES_MAX_AGE = timedelta(hours=1)
+# Incremental runs re-read the RFI type map at most this often (full syncs always do): types
+# rarely change, and an hourly re-read was one ACC call per project per hour for nothing.
+TYPES_MAX_AGE = timedelta(hours=24)
 FULL_SYNC_REQUIRED = "full_sync_required"
 PLATFORM_PICK_CHANGED = "platform_project_changed"
 # received-by (v2) re-derivations per sync end: background syncs / the on-open refresh
@@ -661,10 +664,12 @@ class _Run:
     # ------------------------------------------------------------ steps
 
     def snapshot_types(self) -> None:
-        """Re-read the RFI type map at most once per TYPES_MAX_AGE; always when missing."""
+        """Re-read the RFI type map on every full sync; otherwise at most once per
+        TYPES_MAX_AGE, always when missing."""
         taken = parse_ts(self.store.get_config(self.pid, "rfi_types_at"))
         have = self.store.get_config(self.pid, "rfi_types")
-        if have and taken is not None and self.now() - taken < TYPES_MAX_AGE:
+        if (self.kind != "full" and have and taken is not None
+                and self.now() - taken < TYPES_MAX_AGE):
             return
         self.guard()
         try:
