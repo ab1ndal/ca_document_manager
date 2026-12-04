@@ -257,3 +257,14 @@ describe("unavailableText", () => {
     expect(unavailableText(new ApiError(503, null))).toBe("The database is unavailable right now.");
   });
 });
+
+describe("auditExport", () => {
+  it("posts a trimmed body and swallows failures", async () => {
+    const { auditExport } = await load();
+    const api = { post: vi.fn(() => Promise.reject(new Error("offline"))) };
+    expect(auditExport(api, { kind: "inc3_log", view: "v".repeat(250), rows: -2 })).toBeUndefined();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(api.post).toHaveBeenCalledWith("/audit/export", { kind: "inc3_log", view: "v".repeat(200), group: null, rows: 0 }, { timeoutMs: 10000 });
+    expect(() => auditExport(null, { kind: "excel" })).not.toThrow();
+  });
+});

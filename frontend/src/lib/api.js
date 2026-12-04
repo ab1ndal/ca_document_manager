@@ -50,6 +50,18 @@ export function unavailableText(err) {
     : "The database is unavailable right now.";
 }
 
+/**
+ * Report a browser-built export (kind "excel" | "inc3_log") for the project's audit log.
+ * Fire and forget: never throws, never delays or blocks the export.
+ */
+export function auditExport(api, { kind, view, group = null, rows = 0 }) {
+  if (typeof api?.post !== "function") return;
+  const body = { kind, view: String(view ?? "").slice(0, 200), group: group || null, rows: Math.max(0, Number(rows) || 0) };
+  Promise.resolve()
+    .then(() => api.post("/audit/export", body, { timeoutMs: 10000 }))
+    .catch(() => {});
+}
+
 /** Every request has a timeout; callers pass a shorter one where the UI waits on it. */
 export const DEFAULT_TIMEOUT_MS = 30000;
 

@@ -222,6 +222,7 @@ PROTECTED = [
     ("DELETE", f"{BASE}/members/user%40nya.com", None),
     ("PATCH", f"{BASE}/members/user%40nya.com", {"initials": "UU"}),
     ("GET", f"{BASE}/audit", None),
+    ("POST", f"{BASE}/audit/export", {"kind": "excel", "view": "INC 3", "rows": 1}),
     ("GET", f"{BASE}/fields", None),
     ("PATCH", f"{BASE}/fields/status", {"hidden": True, "version": 0}),
     ("PATCH", f"{BASE}/fields/status/options/open", {"hidden": True, "version": 0}),
@@ -3413,3 +3414,42 @@ def test_auth_keys_outage_is_auth_unavailable_not_db(env, caplog):
     assert r.headers["retry-after"] == "30"
     text = caplog.text.lower()
     assert "sign-in keys unavailable" in text and "database" not in text
+
+
+def test_attachment_downloads_are_audited(env):
+    """P4: each zip / single-file download is audited server-side: RFI id, kind, file count
+    and shown names; no URL, folder urn or version id."""
+    rfi = _files_env(env)
+    assert env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/zip",
+                         headers=PRINCIPAL_AUTH).status_code == 200
+    entry = env.store.list_audit(P, 1)[0]
+    assert (entry["action"], entry["by"]) == ("attachments_downloaded", PRINCIPAL.upn)
+    assert entry["detail"] == {"rfiId": rfi["id"], "kind": "zip", "files": 3,
+                               "names": ["Sheet.pdf", "Photo.jpg", "Sheet.pdf"]}
+    ref = env.http.get(f"{BASE}/rfis/{rfi['id']}/attachments", headers=AUTH).json()["files"][1]["ref"]
+    assert env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/file", headers=AUTH,
+                         json={"ref": ref}).status_code == 200
+    entry = env.store.list_audit(P, 1)[0]
+    assert (entry["action"], entry["by"]) == ("attachments_downloaded", USER.upn)
+    assert entry["detail"] == {"rfiId": rfi["id"], "kind": "file", "files": 1,
+                               "names": ["Photo.jpg"]}
+    assert "urn:" not in str(env.store.list_audit(P)) and "http" not in str(env.store.list_audit(P))
+
+
+def test_export_audit_route(env):
+    """P4: the browser reports a client-side export; audited `rfis_exported`; `export` only."""
+    body = {"kind": "excel", "view": "INC 3", "group": "with_nya", "rows": 42}
+    r = env.http.post(f"{BASE}/audit/export", headers=AUTH, json=body)
+    assert r.status_code == 200 and r.json() == {"ok": True}
+    entry = env.store.list_audit(P, 1)[0]
+    assert (entry["action"], entry["by"], entry["detail"]) == ("rfis_exported", USER.upn, body)
+    r = env.http.post(f"{BASE}/audit/export", headers=AUTH,
+                      json={"kind": "inc3_log", "view": "INC 3", "rows": 7})
+    assert r.status_code == 200
+    assert env.store.list_audit(P, 1)[0]["detail"] == {"kind": "inc3_log", "view": "INC 3",
+                                                       "group": None, "rows": 7}
+    for bad in ({"kind": "pdf", "view": "x", "rows": 1}, {"kind": "excel", "rows": -1},
+                {"kind": "excel", "view": "v" * 201, "rows": 1}):
+        assert env.http.post(f"{BASE}/audit/export", headers=AUTH, json=bad).status_code == 422
+    assert env.http.post(f"{BASE}/audit/export", headers=OUTSIDER_AUTH,
+                         json=body).status_code in (403, 404)

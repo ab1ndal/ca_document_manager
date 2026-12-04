@@ -7,6 +7,7 @@ import { formatFileStamp } from "@/lib/dates";
 import { makeExportFormatter } from "@/lib/cellFormat";
 import { exportInc3Log as runInc3LogExport } from "@/lib/inc3LogExport";
 import { exportGroupLabel } from "@/lib/viewGroups";
+import { auditExport } from "@/lib/api";
 
 function download(buffer, filename) {
   const blob = new Blob([buffer], {
@@ -137,6 +138,7 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast 
       const exportedAt = new Date();
       const wb = viewWorkbook(ExcelJS, data, fields, lookups, { ...meta, group }, exportedAt);
       download(await wb.xlsx.writeBuffer(), exportFileName("RFI_Export", meta?.view, group, formatFileStamp(exportedAt)));
+      auditExport(api, { kind: "excel", view: meta?.view, group, rows: items.length + review.length });
     } catch (err) {
       console.error("Excel export failed:", err);
       onToast?.("Couldn't create the Excel file — please try again.", "error");
@@ -152,6 +154,7 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast 
     setBusy("inc3");
     try {
       const n = await runInc3LogExport({ api, data, meta, group, loadExcel: () => import("exceljs"), save: download });
+      if (n) auditExport(api, { kind: "inc3_log", view: meta?.view, group, rows: n });
       if (!n) {
         const where = group ? exportGroupLabel(group) : "this view";
         onToast?.(`Nothing to export for the INC 3 log in ${where}.`, "info");

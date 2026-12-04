@@ -57,7 +57,7 @@ from fastapi.responses import (
     RedirectResponse,
     StreamingResponse,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from backend import attachments, db, highlights
@@ -670,7 +670,7 @@ class Scheduler:
 _PROJECT_WRITE = re.compile(r"^/api/projects/([^/]+)/(.+)$")
 # project POSTs that write nothing views read (or whose sync kicks the pre-warm itself)
 _NO_PREWARM = re.compile(r"^(views/refresh|sync|views/[^/]+/seen|conditions/try"
-                         r"|conditions/tags/parse)$")
+                         r"|conditions/tags/parse|audit/export)$")
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
@@ -805,6 +805,14 @@ class IncrementsBody(BaseModel):
 
 class FileBody(BaseModel):
     ref: str
+
+
+class ExportAuditBody(BaseModel):
+    """A client-side export (built in the browser from a view) reported for the audit log."""
+    kind: Literal["excel", "inc3_log"]
+    view: str = Field("", max_length=200)
+    group: str | None = Field(None, max_length=40)
+    rows: int = Field(0, ge=0, le=1_000_000)
 
 
 class SyncBody(BaseModel):
@@ -1141,6 +1149,17 @@ def _file_response(fileobj, media_type: str, filename: str) -> StreamingResponse
         headers={"Content-Disposition": _content_disposition(filename),
                  "Content-Length": str(size)},
         background=BackgroundTask(fileobj.close))
+
+
+def _audit_download(store, pid: str, by: str, rfi_id: str, kind: str,
+                    names: list[str]) -> None:
+    """Audit `attachments_downloaded` (RFI id, zip/file, file count and shown names; never a
+    URL or storage id). Best effort: the file is already built, a DB error is only logged."""
+    try:
+        store.add_audit(pid, by, "attachments_downloaded",
+                        {"rfiId": rfi_id, "kind": kind, "files": len(names), "names": names})
+    except _DB_ERRORS as e:
+        logger.warning("attachments: download of %s not audited: %s", rfi_id, e)
 
 
 def _content_disposition(name: str) -> str:
@@ -1818,6 +1837,15 @@ def _add_routes(app: FastAPI) -> None:
               ctx: ProjectCtx = Depends(project_access("manage_members"))):
         return {"entries": request.app.state.store.list_audit(ctx.pid, limit)}
 
+    @app.post("/api/projects/{pid}/audit/export")
+    def audit_export(request: Request, body: ExportAuditBody,
+                     ctx: ProjectCtx = Depends(project_access("export"))):
+        """The browser built an export from a view (Excel workbook or INC 3 log): audited
+        `rfis_exported` (kind, view, group, row count). Nothing else is written."""
+        request.app.state.store.add_audit(ctx.pid, ctx.user.upn, "rfis_exported",
+                                          body.model_dump())
+        return {"ok": True}
+
     # ------------------------------------------------------------ views
 
     @app.post("/api/projects/{pid}/views/refresh")
@@ -2041,6 +2069,8 @@ def _add_routes(app: FastAPI) -> None:
             files = _shown_files(request.app.state.store, ctx.pid, rfi_id,
                                  client.folder_files(urn))
             out, _ = attachments.build_zip(client, files, folder)
+        _audit_download(request.app.state.store, ctx.pid, ctx.user.upn, rfi_id, "zip",
+                        [f["name"] for f in files])
         return _file_response(out, "application/zip", f"{folder}.zip")
 
     @app.post("/api/projects/{pid}/rfis/{rfi_id}/attachments/file")
@@ -2058,4 +2088,5 @@ def _add_routes(app: FastAPI) -> None:
                 raise NotFound()
             shown = _shown_files(store, ctx.pid, rfi_id, files)[files.index(file)]["name"]
             out = attachments.download_one(client, file)
+        _audit_download(store, ctx.pid, ctx.user.upn, rfi_id, "file", [shown])
         return _file_response(out, "application/octet-stream", shown)
