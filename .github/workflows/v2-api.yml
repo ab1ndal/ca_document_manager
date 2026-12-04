@@ -7,7 +7,7 @@ name: v2 API
 
 on:
   push:
-    branches: [v2]
+    branches: [main]
     paths:
       - "backend/**"
       - "pyproject.toml"

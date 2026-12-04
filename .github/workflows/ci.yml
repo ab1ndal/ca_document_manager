@@ -1,11 +1,11 @@
 # Checks for pull requests and feature branches. Never deploys and uses no secrets: pushes
-# to v2 are tested (and deployed) by v2-api.yml / v2-frontend.yml.
+# to main are tested (and deployed) by v2-api.yml / v2-frontend.yml.
 name: CI
 
 on:
   pull_request:
   push:
-    branches-ignore: [v2]
+    branches-ignore: [main]
 
 permissions:
   contents: read
