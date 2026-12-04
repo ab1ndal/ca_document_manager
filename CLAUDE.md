@@ -33,8 +33,9 @@ Learned from the closed-RFIs rollout (2026-12-03); they prevent merge conflicts 
 1. **Migrations:** never edit a migration any database has run (the test DB counts). Add a new number, and update the migration-list tests (`test_store_contract.py`, `list(range(1, N))`) in the same commit.
 2. **File ownership:** parallel agents never share hot files (`backend/sync.py`, `backend/pg_store.py`, `backend/store.py`, `backend/db.py`, `tests/fakes.py`, `tests/test_store_contract.py`). Two tasks touching the same hot file run one after the other.
 3. **One integration branch:** new fix branches start from the latest integration branch, never an older one; merge one branch at a time in a planned order.
+   **Deploys:** `main` is the deploy branch (since 2026-12-04; `v2` is history). Changes land through a PR to `main`; merging it deploys (API on `backend/**` changes, frontend on `frontend/**`).
 4. **Codex worktrees** live under `CA_document_manager/.claude/worktrees/` (its sandbox writes only there). Codex can't commit, reach Postgres or spawn esbuild: the orchestrator reviews its diff, runs the Postgres and frontend tests, and commits.
-5. **Live database:** never run backend code from a branch whose migrations the live database doesn't have (`open_store` migrates). Use a worktree of the deployed `v2`, or read-only `psql` (`SET default_transaction_read_only = on`).
+5. **Live database:** never run backend code from a branch whose migrations the live database doesn't have (`open_store` migrates). Use a worktree of the deployed `main`, or read-only `psql` (`SET default_transaction_read_only = on`).
 6. **Commit only on a green fast suite** (`pytest -n auto`, `PG_TEST_DB` unset). Per change run only the Postgres variants of touched test files; the full Postgres suite (~15 min) runs once per release, in the background while the review runs, never as a mid-flow wait.
 7. **Scope changes:** update the spec first, then dispatch. Don't stop agents halfway unless their target changed.
 8. **Speed tests** use real-size stored RFI payloads, not small fakes; timing checks run on their own (they flake when the whole suite runs).

@@ -1,12 +1,13 @@
 # Deploying v2 to Azure
 
-v2 deploys from the `v2` branch of `ab1ndal/ca_document_manager` with GitHub Actions. `main`
-(v1) is frozen and never deploys here.
+v2 deploys from the `main` branch of `ab1ndal/ca_document_manager` with GitHub Actions (since
+2026-12-04; before that from `v2`, now kept only as history). Work lands on `main` through pull
+requests: merging a PR is the deploy. v1 is kept at tag `v1-final`.
 
 | Piece | Azure resource | Workflow | Runs when |
 |---|---|---|---|
-| API (FastAPI) | App Service, Linux, Python 3.12, B1, Always On, system-assigned managed identity | `.github/workflows/v2-api.yml` | push to `v2` touching `backend/**`, `pyproject.toml`, `poetry.lock` or the workflow; or a manual run |
-| Frontend (React/Vite) | Static Web App, Free | `.github/workflows/v2-frontend.yml` | push to `v2` touching `frontend/**` or the workflow; or a manual run |
+| API (FastAPI) | App Service, Linux, Python 3.12, B1, Always On, system-assigned managed identity | `.github/workflows/v2-api.yml` | push to `main` touching `backend/**`, `pyproject.toml`, `poetry.lock` or the workflow; or a manual run |
+| Frontend (React/Vite) | Static Web App, Free | `.github/workflows/v2-frontend.yml` | push to `main` touching `frontend/**` or the workflow; or a manual run |
 | Database | existing `cadocmgr` on `nya-codesearch-cus` (Azure Database for PostgreSQL) | none | |
 
 GitHub signs in to Azure with OIDC (a federated credential on an Entra app registration).
@@ -74,7 +75,7 @@ All are **variables**, not secrets; none of them is sensitive.
 | `VITE_ENTRA_API_SCOPE` | `api://<api-app-id>/access_as_user` (same as local `.env.local`) | frontend build |
 
 Also create the GitHub **environment** `production` (Settings > Environments), optionally with
-required reviewers and a "Deployment branches: `v2` only" rule. Both deploy jobs use it, which
+required reviewers and a "Deployment branches: `main` only" rule. Both deploy jobs use it, which
 is what the federated credential below trusts.
 
 ## App Service app settings
@@ -236,14 +237,14 @@ az account set --subscription "$SUB"
     --scope "$(az staticwebapp show -g "$RG" -n "$SWA" --query id -o tsv)"
   ```
   `AZURE_CLIENT_ID` = `$GH_APP`. The subject trusts only jobs in the `production` environment
-  (both deploy jobs); lock that environment to the `v2` branch.
+  (both deploy jobs); lock that environment to the `main` branch.
 - [ ] **Entra: SPA redirect URI** on the frontend app registration (`VITE_ENTRA_CLIENT_ID`):
   add `https://<swa default hostname>/redirect.html` as a **Single-page application** redirect
   URI (`msalConfig.redirectUri` is `<origin>/redirect.html`).
 - [ ] **APS app** (aps.autodesk.com > your app): add callback URL
   `https://<webapp>.azurewebsites.net/callback` (keep the localhost one for dev).
 - [ ] **GitHub**: create the `production` environment and the repository variables above.
-- [ ] **First deploy**: push to `v2` or run both workflows manually (Actions > Run workflow).
+- [ ] **First deploy**: push to `main` or run both workflows manually (Actions > Run workflow).
   Watch App Service > Log stream for `Settings`/migration errors; `/api/health` should say
   `"db": true`.
 - [ ] **Health alert**: an availability test or Azure Monitor alert on `/api/health`
@@ -266,7 +267,7 @@ running throughout. Never paste key values into tickets, chat or docs.
    shows "Resolved" (Environment variables blade).
 4. Local dev: put the same `<new key>,<old key>` in your local `.env` (dev and prod share the
    `cadocmgr` database, so both must open every row). Restart any local API.
-5. Re-encrypt every stored token with the new key (from the repo root, deployed `v2` code, `.env`
+5. Re-encrypt every stored token with the new key (from the repo root, deployed `main` code, `.env`
    with the new list):
    ```bash
    python -m backend.tokens_cli reseal --dry-run   # counts only

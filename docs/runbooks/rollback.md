@@ -35,12 +35,12 @@ Find the last good commit: `git log --oneline origin/v2`, or the GitHub Actions 
 
 Pick one way (fastest first):
 
-### A. Revert on `v2` (preferred: history stays honest, CI tests it)
+### A. Revert on `main` (preferred: history stays honest, CI tests it)
 
 ```bash
-git switch v2 && git pull
+git switch -c revert-<bad sha> origin/main
 git revert --no-edit <bad sha>        # or <bad sha>^..<last bad sha> for a range
-git push origin v2                    # triggers the v2 API workflow (test + deploy)
+git push -u origin HEAD && gh pr create --base main --fill   # merging it = test + deploy
 ```
 
 About as slow as a normal deploy (tests + package + health wait).
@@ -48,14 +48,14 @@ About as slow as a normal deploy (tests + package + health wait).
 ### B. Re-run an older workflow run
 
 GitHub > Actions > "v2 API" > the run of the last good commit > **Re-run all jobs**. A re-run
-builds and tests that run's commit again and deploys it. Then the next push to `v2` deploys the
+builds and tests that run's commit again and deploys it. Then the next merge to `main` deploys the
 newest code again, so push the fix (or a revert) before anything else lands.
 (check: whether the `production` environment's branch rule allows re-running an old run.)
 
 ### C. Deploy the old package by hand (artifact kept 7 days)
 
 ```bash
-gh run list --workflow "v2 API" --branch v2 --limit 20      # find the good run id
+gh run list --workflow "v2 API" --branch main --limit 20      # find the good run id
 gh run download <run id> -n api-package -D <empty folder>
 az webapp deploy -g projectfinder -n nya-cadocmgr-api \
   --src-path <empty folder>/api.zip --type zip --clean true
@@ -75,7 +75,7 @@ Needs an `az login` with deploy rights on the web app. Older than 7 days: use A 
 The Free tier keeps no deployment history to switch back to (check: SWA portal "Deployment
 history" / "Environments"). Ways back:
 
-1. **Revert** the frontend commit on `v2` and push (the "v2 frontend" workflow builds and deploys).
+1. **Revert** the frontend commit on `main` (PR, merge) (the "v2 frontend" workflow builds and deploys).
 2. **Re-run** the last good "v2 frontend" run (Actions > run > Re-run all jobs).
 
 Users get the old build on their next page load (`index.html` is `no-cache`). If the API changed
