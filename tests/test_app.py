@@ -1258,7 +1258,7 @@ def test_set_member_initials_route(env):
     r = env.http.patch(f"{BASE}/members/nobody%40nya.com", headers=PM_AUTH,
                        json={"initials": "NB"})
     assert r.status_code == 404
-    r = env.http.patch(f"/api/projects/nope-1/members/yh%40nya.com", headers=ADMIN_AUTH,
+    r = env.http.patch("/api/projects/nope-1/members/yh%40nya.com", headers=ADMIN_AUTH,
                        json={"initials": "NB"})
     assert r.status_code == 404
     assert {m["email"]: m["initials"] for m in env.store.list_members(P)}["yh@nya.com"] == "YHU"
