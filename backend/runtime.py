@@ -435,9 +435,14 @@ class DbState:
                 self.ready = True
                 return
             except Exception as e:  # noqa: BLE001 - start anyway; /api/health reports db:false
-                logger.error("migrate attempt %d/%d failed: %s", attempt + 1, MIGRATE_ATTEMPTS, e)
+                # A cold start often misses its first connection (Entra token + first connect
+                # during the deploy overlap): a retried attempt is a WARNING, only the last an ERROR.
                 if attempt < MIGRATE_ATTEMPTS - 1:
+                    logger.warning("migrate attempt %d/%d failed (retrying in %s s): %s",
+                                   attempt + 1, MIGRATE_ATTEMPTS, MIGRATE_DELAYS[attempt], e)
                     self.sleep(MIGRATE_DELAYS[attempt])
+                else:
+                    logger.error("migrate attempt %d/%d failed: %s", attempt + 1, MIGRATE_ATTEMPTS, e)
         self._last_try = time.monotonic()
         logger.error("starting without migrations; will retry in the background")
 
