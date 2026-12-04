@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, GripVertical, Plus, Save } from "lucide-react";
+import { Save } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -8,27 +8,23 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import ConditionEditor from "@/components/conditions/ConditionEditor";
 import TryItPanel from "@/components/conditions/TryItPanel";
-import { sourceColumns, sourcePickerFields } from "@/lib/fieldCatalog";
+import { ColumnsEditor } from "@/components/columns/ColumnList";
+import { lockedKeys } from "@/lib/columnsPanel";
 import { normalizeViews } from "@/lib/views";
 import { describeSetupError } from "@/lib/setup";
 import {
   NO_EDITABLE_VIEWS,
-  addColumn,
   draftFromView,
   editableViews,
   hasBaseFilter,
   isDraftDirty,
-  moveColumn,
-  nudgeColumn,
   pickView,
   reconcileListing,
   putBody,
-  removeColumn,
   replaceView,
   saveBarText,
   saveBlockers,
   saveOutcome,
-  toggleColumn,
   tryBaseBody,
   tryBody,
   viewListItem,
@@ -67,117 +63,20 @@ function ConditionWithTry({ api, label, value, onChange, schema, requireLeaf, em
   );
 }
 
-function ColumnList({ columns, onChange, fieldSource }) {
-  const [dragged, setDragged] = useState(null);
-  const shown = useMemo(() => sourceColumns(columns, fieldSource), [columns, fieldSource]);
-  const available = useMemo(() => {
-    const have = new Set(columns.map((c) => c.key));
-    return sourcePickerFields(fieldSource).filter((f) => !have.has(f.key));
-  }, [columns, fieldSource]);
-
-  return (
-    <div className="space-y-2">
-      {shown.length === 0 ? <p className="text-sm text-slate-500">No columns yet. Add one below.</p> : null}
-      <ul className="space-y-1.5">
-        {shown.map((col, index) => (
-          <li
-            key={col.key}
-            draggable
-            onDragStart={() => setDragged(col.key)}
-            onDragOver={(e) => {
-              e.preventDefault();
-              if (dragged && dragged !== col.key) onChange(moveColumn(columns, dragged, col.key));
-            }}
-            onDragEnd={() => setDragged(null)}
-            className={cn(
-              "group flex items-center gap-3 rounded-lg border border-slate-200 bg-white px-3 py-1.5 hover:border-sky-300",
-              dragged === col.key && "opacity-50"
-            )}
-          >
-            <GripVertical className="h-4 w-4 shrink-0 cursor-grab text-slate-400" aria-hidden="true" />
-            <Checkbox
-              id={`view-col-${index}`}
-              checked={col.enabled}
-              onCheckedChange={() => onChange(toggleColumn(columns, col.key))}
-            />
-            <label
-              htmlFor={`view-col-${index}`}
-              className={cn("min-w-0 flex-1 truncate text-sm", col.enabled ? "text-slate-800" : "text-slate-500")}
-              title={col.label}
-            >
-              {col.label}
-            </label>
-            <div className="flex items-center gap-1 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className="h-7 w-7"
-                disabled={index === 0}
-                onClick={() => onChange(nudgeColumn(columns, shown, index, -1))}
-                aria-label={`Move ${col.label} up`}
-              >
-                <ArrowUp aria-hidden="true" />
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className="h-7 w-7"
-                disabled={index === shown.length - 1}
-                onClick={() => onChange(nudgeColumn(columns, shown, index, 1))}
-                aria-label={`Move ${col.label} down`}
-              >
-                <ArrowDown aria-hidden="true" />
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="h-7 text-rose-700 hover:bg-rose-50 hover:text-rose-800"
-                onClick={() => onChange(removeColumn(columns, col.key))}
-                aria-label={`Remove ${col.label}`}
-              >
-                Remove
-              </Button>
-            </div>
-          </li>
-        ))}
-      </ul>
-      {available.length ? (
-        <div className="flex items-center gap-2 pt-1">
-          <Plus className="h-4 w-4 text-slate-500" aria-hidden="true" />
-          <Select value="" onValueChange={(key) => {
-            const f = available.find((a) => a.key === key);
-            if (f) onChange(addColumn(columns, f));
-          }}>
-            <SelectTrigger aria-label="Add a column" className="h-8 w-64 bg-white text-sm">
-              <SelectValue placeholder="Add a column…" />
-            </SelectTrigger>
-            <SelectContent>
-              {available.map((f) => (
-                <SelectItem key={f.key} value={f.key}>{f.label}</SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
 /**
- * ConfigTab's Views tab (conditions mode). Lists the views the user may edit; each has a name,
- * who sees it, its columns, its filter and saved search text, and (with edit_settings) its base
- * filter: "Include" and an optional "Send to review". Saves with `PUT /views/{id}` + version;
+ * Edit views (conditions mode; ConfigTab's page behind the Columns panel's "More view
+ * settings"). Lists the views the user may edit, opening on `initialViewId` (the view shown in
+ * the table) when it is one of them; each has a name, who sees it, its columns, its filter and
+ * saved search text, and (with edit_settings) its base filter: "Include" and an optional "Send
+ * to review". The save bar says who the save reaches. Saves with `PUT /views/{id}` + version;
  * if someone else saved first the returned view replaces the draft and the edit is dropped.
  * `api` is project-scoped. Words come from lib/viewsConfig.js.
  */
-export default function ViewsConfig({ api, initialListing, fieldSource, onReloadFields, onCancel, onSaved }) {
+export default function ViewsConfig({ api, initialListing, initialViewId = null, fieldSource, onReloadFields, onCancel, onSaved, onOpenSetupFields }) {
   const [listing, setListing] = useState(() => initialListing || null);
   const [loadError, setLoadError] = useState("");
   const [schema, setSchema] = useState(null);
-  const [selectedId, setSelectedId] = useState(null);
+  const [selectedId, setSelectedId] = useState(initialViewId);
   const [draft, setDraft] = useState(null);
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState([]);
@@ -244,6 +143,9 @@ export default function ViewsConfig({ api, initialListing, fieldSource, onReload
   }, [stamp]);
 
   const set = (patch) => setDraft((d) => ({ ...d, ...patch }));
+  // Locks follow the saved copy: a required column saved as hidden keeps its switch.
+  const savedColumns = view?.columns;
+  const locked = useMemo(() => lockedKeys(savedColumns), [savedColumns]);
   const blockers = view && draft ? saveBlockers(draft, view, schema, opts) : [];
 
   const select = (id) => {
@@ -283,7 +185,7 @@ export default function ViewsConfig({ api, initialListing, fieldSource, onReload
   if (!listing) {
     return (
       <div className="flex h-full flex-col gap-4 rounded-2xl border border-slate-200 bg-slate-50 p-6">
-        <Header onCancel={cancel} />
+        <Header onCancel={cancel} showBack />
         {loadError ? (
           <div role="alert" className="flex items-center gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-900">
             <p className="flex-1">{loadError}</p>
@@ -298,7 +200,7 @@ export default function ViewsConfig({ api, initialListing, fieldSource, onReload
 
   return (
     <div className="flex h-full flex-col gap-5 rounded-2xl border border-slate-200 bg-slate-50 p-6">
-      <Header onCancel={cancel} />
+      <Header onCancel={cancel} showBack={!dirty} />
 
       {loadError ? (
         <div role="alert" className="flex items-center gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-900">
@@ -433,15 +335,22 @@ export default function ViewsConfig({ api, initialListing, fieldSource, onReload
                   </Section>
                 ) : null}
 
-                <Section title={`Columns (${draft.columns.length})`} hint="Drag or use the arrows to reorder. Untick to hide a column.">
-                  <ColumnList columns={draft.columns} onChange={(columns) => set({ columns })} fieldSource={fieldSource} />
+                <Section title={`Columns (${draft.columns.length})`} hint="Drag or use the arrows to reorder. Switch a column off to hide it.">
+                  <ColumnsEditor
+                    columns={draft.columns}
+                    onChange={(columns) => set({ columns })}
+                    fieldSource={fieldSource}
+                    locked={locked}
+                    onOpenSetupFields={onOpenSetupFields}
+                    idPrefix="view-col"
+                  />
                 </Section>
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4">
                 <div className="min-w-0 text-sm text-slate-600" aria-live="polite">
                   <span className={cn(dirty && !blockers.length && "text-amber-700", blockers.length && "text-rose-700")}>
-                    {saveBarText({ dirty, saving, blockers })}
+                    {saveBarText({ dirty, saving, blockers, scope: { name: draft.name.trim() || view.name, visibility: draft.visibility } })}
                   </span>
                   {notice ? <span role="alert" className="ml-2 text-rose-700">{notice}</span> : null}
                   {problem.map((line) => (
@@ -449,7 +358,7 @@ export default function ViewsConfig({ api, initialListing, fieldSource, onReload
                   ))}
                 </div>
                 <div className="flex gap-3">
-                  <Button variant="outline" onClick={cancel}>Cancel</Button>
+                  {dirty ? <Button variant="outline" onClick={cancel}>Cancel</Button> : null}
                   <Button onClick={save} disabled={saving || !dirty || blockers.length > 0}>
                     <Save className="h-4 w-4" aria-hidden="true" />
                     {saving ? "Saving…" : "Save view"}
@@ -464,14 +373,15 @@ export default function ViewsConfig({ api, initialListing, fieldSource, onReload
   );
 }
 
-function Header({ onCancel }) {
+// "Back to RFIs" only while nothing is unsaved; otherwise the save bar's Cancel / Save.
+function Header({ onCancel, showBack }) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-4">
       <div>
-        <h2 className="text-2xl font-semibold tracking-tight text-slate-900">Views</h2>
-        <p className="mt-1 text-sm text-slate-500">Name, filter, search text and columns of each view you can edit.</p>
+        <h2 className="text-2xl font-semibold tracking-tight text-slate-900">Edit views</h2>
+        <p className="mt-1 text-sm text-slate-500">Name, who sees it, filter, search text and columns of each view you can edit.</p>
       </div>
-      <Button variant="outline" onClick={onCancel}>Back to RFIs</Button>
+      {showBack ? <Button variant="outline" onClick={onCancel}>Back to RFIs</Button> : null}
     </div>
   );
 }
