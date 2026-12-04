@@ -1,0 +1,92 @@
+// @vitest-environment jsdom
+// Setup → Fields: each field and option has a "Show" switch (on = shown), and the section
+// reports how many fields still need a name (the setup checklist's optional step).
+import React from "react";
+import { describe, it, expect, afterEach, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import FieldsSection from "../FieldsSection.jsx";
+
+afterEach(cleanup);
+
+const LOC = "6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f";
+const OPT = "11111111-2222-4333-8444-555555555555";
+
+const catalog = (over = {}) => ({
+  projectId: "p1",
+  version: 7,
+  fields: [
+    { key: "status", origin: "builtin", name: "Status", hidden: false },
+    { key: "dueDate", origin: "builtin", name: "Due date", hidden: true },
+    {
+      key: "area",
+      origin: "custom",
+      name: "Area",
+      nameSource: "manual",
+      valueKind: "options",
+      hidden: false,
+      usage: { rfis: 3, examples: ["0100"] },
+      options: [{ id: OPT, name: "North", hidden: true, usage: { rfis: 1, examples: ["0100"] } }],
+    },
+    { key: LOC, origin: "custom", name: null, valueKind: "text", hidden: false, usage: { rfis: 5, examples: ["0123"] }, options: [] },
+  ],
+  ...over,
+});
+
+function stubApi(cat = catalog()) {
+  return {
+    get: vi.fn().mockResolvedValue(cat),
+    patch: vi.fn().mockImplementation(async (_path, change) => ({
+      ...cat,
+      version: cat.version + 1,
+      fields: cat.fields.map((f) => (f.key === "area" ? { ...f, hidden: change.hidden } : f)),
+    })),
+  };
+}
+
+describe("FieldsSection Show switch", () => {
+  it("shows a switch that is on for a shown field and off for a hidden one", async () => {
+    render(<FieldsSection api={stubApi()} canEdit onToast={() => {}} />);
+    const area = await screen.findByRole("switch", { name: "Show Area" });
+    expect(area.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: /1 option/ }));
+    const north = screen.getByRole("switch", { name: "Show North in Area" });
+    expect(north.getAttribute("aria-checked")).toBe("false");
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(screen.queryByText("Hide")).toBeNull();
+  });
+
+  it("turning a field off sends hidden: true, turning it on sends hidden: false", async () => {
+    const api = stubApi();
+    render(<FieldsSection api={api} canEdit onToast={() => {}} />);
+    fireEvent.click(await screen.findByRole("switch", { name: "Show Area" }));
+    await waitFor(() => expect(api.patch).toHaveBeenCalledTimes(1));
+    expect(api.patch.mock.calls[0][1]).toEqual({ hidden: true, version: 7 });
+
+    const api2 = stubApi();
+    cleanup();
+    render(<FieldsSection api={api2} canEdit onToast={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: /built-in fields/i }));
+    fireEvent.click(screen.getByRole("switch", { name: "Show Due date" }));
+    await waitFor(() => expect(api2.patch).toHaveBeenCalledTimes(1));
+    expect(api2.patch.mock.calls[0][1]).toEqual({ hidden: false, version: 7 });
+  });
+
+  it("has the Fields anchor and says where showing applies", async () => {
+    const { container } = render(<FieldsSection api={stubApi()} canEdit onToast={() => {}} />);
+    await screen.findByRole("switch", { name: "Show Area" });
+    expect(container.querySelector("section#fields")).not.toBeNull();
+    expect(container.textContent).toMatch(/every table, the RFI panel and exports for this project/);
+  });
+
+  it("reports the number of fields missing names, and null when the fields fail to load", async () => {
+    const onMissingNames = vi.fn();
+    render(<FieldsSection api={stubApi()} canEdit onToast={() => {}} onMissingNames={onMissingNames} />);
+    await waitFor(() => expect(onMissingNames).toHaveBeenLastCalledWith(1));
+
+    cleanup();
+    const failing = vi.fn();
+    const api = { get: vi.fn().mockRejectedValue(new Error("down")), patch: vi.fn() };
+    render(<FieldsSection api={api} canEdit onToast={() => {}} onMissingNames={failing} />);
+    await waitFor(() => expect(failing).toHaveBeenLastCalledWith(null));
+  });
+});

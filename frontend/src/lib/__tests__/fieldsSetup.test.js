@@ -221,8 +221,8 @@ describe("itemLabel / savedText", () => {
   it("words saved changes", () => {
     expect(savedText({ name: "Area" }, "Unnamed field")).toBe("Saved the name “Area”.");
     expect(savedText({ name: null }, "Area")).toBe("Cleared the name you gave “Area”.");
-    expect(savedText({ hidden: true }, "Area")).toBe("“Area” is hidden from tables and exports.");
-    expect(savedText({ hidden: false }, "Area")).toBe("“Area” shows in tables and exports again.");
+    expect(savedText({ hidden: true }, "Area")).toBe("“Area” is hidden from tables, the RFI panel and exports.");
+    expect(savedText({ hidden: false }, "Area")).toBe("“Area” shows in tables, the RFI panel and exports again.");
   });
 });
 
@@ -354,7 +354,8 @@ describe("fields missing names", () => {
     expect(kindText("date")).toBe("Date");
     expect(kindText("number")).toBe("Number");
     expect(kindText(undefined)).toBe("Unknown type");
-    expect(FIELDS_DESCRIPTION).toMatch(/only hidden fields are left out/);
+    expect(FIELDS_DESCRIPTION).toMatch(/every table, the RFI panel and exports for this project/);
+    expect(FIELDS_DESCRIPTION).toMatch(/Switch a field off/);
   });
 
   it("no missing-names string is an id", () => {
