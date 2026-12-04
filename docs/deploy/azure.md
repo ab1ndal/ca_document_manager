@@ -250,6 +250,47 @@ az account set --subscription "$SUB"
   (App Service health check already restarts an unhealthy instance).
 - [ ] **Local dev**: set `SYNC_EVERY_SECONDS=0` in your local `.env` once Azure is syncing.
 
+## Rotating TOKEN_ENC_KEYS
+
+`TOKEN_ENC_KEYS` (Key Vault secret `token-enc-keys`) is a comma-separated list of Fernet keys. The
+first key encrypts; any key decrypts. Rotate when a key may have leaked, or yearly. The API keeps
+running throughout. Never paste key values into tickets, chat or docs.
+
+1. New key (prints it once): `python -m backend.tokens_cli genkey`.
+2. Key Vault: set a new version of `token-enc-keys` = `<new key>,<old key>` (new first).
+   ```bash
+   az keyvault secret set --vault-name <vault> -n token-enc-keys --value "<new key>,<old key>"
+   ```
+3. Restart the API: `az webapp restart -g <rg> -n <webapp>`. Key Vault references without a
+   version refresh only every 24 h; a restart picks the new value up now. Check the reference
+   shows "Resolved" (Environment variables blade).
+4. Local dev: put the same `<new key>,<old key>` in your local `.env` (dev and prod share the
+   `cadocmgr` database, so both must open every row). Restart any local API.
+5. Re-encrypt every stored token with the new key (from the repo root, deployed `v2` code, `.env`
+   with the new list):
+   ```bash
+   python -m backend.tokens_cli reseal --dry-run   # counts only
+   python -m backend.tokens_cli reseal
+   ```
+   Exit 0 with `unreadable: 0`. Exit 1 = some row opens with none of the keys: stop, do not
+   drop any key, find which key sealed it.
+6. Verify: `reseal --dry-run` again shows `would reseal: 0`; a project's sync runs (setup page or
+   SyncStatus shows a fresh sync, no ACC 401 errors in the log stream).
+7. Drop the old key: Key Vault value = `<new key>` only; same in the local `.env`.
+8. Restart the API again (step 3) and the local API.
+
+Keep the retired key offline for as long as backups sealed with it are kept (a restored dump needs
+it; see `docs/runbooks/restore.md`). Key Vault purge protection is off (check:
+`az keyvault show -n <vault> --query properties.enablePurgeProtection`): a deleted secret can be
+purged for good, so an offline copy of the current keys matters.
+
+## APS developer hub (check yearly)
+
+- [ ] The APS app (`APS_CLIENT_ID`) sits in an Autodesk developer hub with access to the ACC APIs
+  under Autodesk's 2025-26 APS business model (check: aps.autodesk.com > Developer hubs; app
+  still active, no usage cap or payment needed for our call volume).
+- [ ] Each owner's ACC account still lists the client id under Custom Integrations.
+
 ## Notes and follow-ups
 
 - Runtime dependencies are only what the backend imports (33 packages incl. transitive, was
