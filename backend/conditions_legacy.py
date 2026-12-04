@@ -140,7 +140,7 @@ DEFAULT_FIELDS: tuple[dict, ...] = (
     {"key": "customIdentifier", "label": "RFI#", "order": 1, "enabled": True, "type": "string"},
     {"key": "title", "label": "Title", "order": 2, "enabled": True, "type": "string"},
     {"key": "question", "label": "Question", "order": 3, "enabled": True, "type": "string"},
-    {"key": "createdAt", "label": "Created At", "order": 4, "enabled": True,
+    {"key": "receivedByNyaAt", "label": "Received by NYA", "order": 4, "enabled": True,
      "type": "datetime"},
     {"key": "dueDate", "label": "Due (per ACC)", "order": 5, "enabled": True, "type": "date"},
     {"key": "status", "label": "Status", "order": 6, "enabled": True, "type": "string"},
