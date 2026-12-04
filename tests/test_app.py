@@ -1583,10 +1583,11 @@ def test_sync_endpoint_lock_handoff(clock):
     with env.store.try_sync_lock(P) as lock:
         assert lock is not None
 
-    # another process holds the lock -> not started
+    # another process holds the lock -> not started (an Admin: Staff would get the
+    # debounced answer, see test_sync_now_debounced_without_connect)
     env.acc.block = False
     with env.store.try_sync_lock(P):
-        assert env.http.post(f"{BASE}/sync", headers=AUTH).json() == {"started": False}
+        assert env.http.post(f"{BASE}/sync", headers=ADMIN_AUTH).json() == {"started": False}
     # full mode is admin-only
     assert env.http.post(f"{BASE}/sync", headers=AUTH, json={"mode": "full"}).status_code == 403
     r = env.http.post(f"{BASE}/sync", headers=ADMIN_AUTH, json={"mode": "full"})
@@ -3359,3 +3360,25 @@ def test_downloads_busy_when_slots_full_or_acc_paused(env, monkeypatch):
         RATE_PAUSE.reset()
     assert env.http.post(zip_path, headers=AUTH).status_code == 200
     assert env.http.post(file_req[0], headers=AUTH, json=file_req[1]).status_code == 200
+
+
+@pytest.mark.parametrize("headers", [AUTH, PM_AUTH, PRINCIPAL_AUTH])
+def test_sync_now_debounced_without_connect(clock, headers):
+    """R6: a caller without `connect` cannot start incremental syncs back to back: within the
+    refresh debounce of the last start nothing new runs ({"recent": true}); after it one
+    does. An Admin (connect) still starts one at once."""
+    env = make(clock)
+    full_sync(env, clock)  # else the first incremental falls back to a full one
+    r = env.http.post(f"{BASE}/sync", headers=headers)
+    assert r.json() == {"started": True}
+    first = env.coord.last_job
+    assert first.done.wait(5)
+    clock.advance(seconds=app_mod.REFRESH_DEBOUNCE_SECONDS - 5)
+    assert env.http.post(f"{BASE}/sync", headers=headers).json() == {"started": False,
+                                                                     "recent": True}
+    assert env.coord.last_job is first  # nothing launched
+    assert env.http.post(f"{BASE}/sync", headers=ADMIN_AUTH).json() == {"started": True}
+    assert env.coord.last_job.done.wait(5)
+    clock.advance(seconds=app_mod.REFRESH_DEBOUNCE_SECONDS + 1)
+    assert env.http.post(f"{BASE}/sync", headers=headers).json() == {"started": True}
+    assert env.coord.last_job.done.wait(5)

@@ -300,6 +300,17 @@ class RefreshCoordinator:
                 return None
             return self._launch(mode, allow_full_fallback)
 
+    def start_unless_recent(self) -> tuple[SyncJob | None, bool]:
+        """An incremental start, debounced like `refresh`: `(None, True)` when one started
+        within the debounce window (nothing launched; its result stands), else
+        `(start(...), False)`."""
+        with self._mu:
+            if self._job is not None:
+                return None, False
+            if self._debounced() is not None:
+                return None, True
+            return self._launch("incremental", True), False
+
     def run(self, mode: str, *, allow_full_fallback: bool = True) -> dict | None:
         """Start a sync and wait for it. None when skipped because one is already running."""
         job = self.start(mode, allow_full_fallback=allow_full_fallback)
@@ -1857,10 +1868,16 @@ def _add_routes(app: FastAPI) -> None:
     @app.post("/api/projects/{pid}/sync")
     def sync_now(body: SyncBody | None = None,
                  ctx: ProjectCtx = Depends(project_access("view"))):
+        """Admins (`connect`) start any sync now. Everyone else may start an incremental one,
+        debounced like views/refresh: within REFRESH_DEBOUNCE_SECONDS of the last start nothing
+        new runs (`{"started": false, "recent": true}`) and views/refresh serves that result."""
         mode = body.mode if body is not None else "incremental"
-        if mode == "full" and not allowed(ctx.access, "connect"):
+        if allowed(ctx.access, "connect"):
+            return {"started": ctx.runtime.sync.start(mode) is not None}
+        if mode == "full":
             raise Forbidden()
-        return {"started": ctx.runtime.sync.start(mode) is not None}
+        job, recent = ctx.runtime.sync.start_unless_recent()
+        return {"started": job is not None, **({"recent": True} if recent else {})}
 
     def _syncable_health(store) -> list[tuple[dict, dict | None, bool]]:
         """(project, identity, syncable) for every project."""
