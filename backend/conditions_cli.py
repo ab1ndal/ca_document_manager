@@ -184,10 +184,16 @@ def _number(store, pid: str, rid: str) -> str:
     return str((row.data.get("customIdentifier") if row else None) or "").strip()
 
 
+def _data_name(data: dict | None) -> str:
+    """"RFI <number>" of a stored RFI's data, or neutral text without a number (never its id)."""
+    number = str((data or {}).get("customIdentifier") or "").strip()
+    return f"RFI {number}" if number else "RFI (no number)"
+
+
 def _name(store, pid: str, rid: str) -> str:
     """"RFI <number>", or neutral text when the RFI has no number (never its id)."""
-    number = _number(store, pid, rid)
-    return f"RFI {number}" if number else "RFI (no number)"
+    row = store.get_rfi(pid, rid)
+    return _data_name(row.data if row else None)
 
 
 def received_check(store, pid: str, *, live_client=None, sample: int = 300,
@@ -380,7 +386,7 @@ def _inc_moves(store, pid: str, n: int, view: dict, ctx, rows) -> dict:
         if a == b:
             continue
         rid = data.get("id")
-        name = _name(store, pid, rid)
+        name = _data_name(data)  # from the row already read: no round trip per RFI
         if rid in decided:
             held.append(name)
             continue
