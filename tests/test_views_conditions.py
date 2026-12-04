@@ -587,7 +587,6 @@ def test_live_rows_cache_concurrent_misses_load_once():
 def test_live_rows_cache_eviction_keeps_a_load_in_progress():
     """Evicting a project whose next load is running must not let a second load start."""
     import threading
-    import time
 
     cache = views_mod.LiveRowsCache(max_projects=2)
     started, go, loads = threading.Event(), threading.Event(), []
@@ -605,9 +604,23 @@ def test_live_rows_cache_eviction_keeps_a_load_in_progress():
     assert started.wait(5)
     cache.get("s", "p1", "v1", lambda: [])
     cache.get("s", "p2", "v1", lambda: [])  # evicts p0 while its v2 load runs
+    # b's miss check under the cache lock is the only one while a's load blocks: once it
+    # has run, b holds p0's in-progress load lock and must wait for a's load, not start one
+    b_checked = threading.Event()
+    inner = cache._mu
+
+    class _SignalingLock:
+        def __enter__(self):
+            return inner.__enter__()
+
+        def __exit__(self, *exc):
+            inner.__exit__(*exc)
+            b_checked.set()
+
+    cache._mu = _SignalingLock()
     b = threading.Thread(target=lambda: out.setdefault("b", cache.get("s", "p0", "v2", slow_load)))
     b.start()
-    time.sleep(0.1)  # b is waiting for a's load
+    assert b_checked.wait(5)
     go.set()
     a.join(5)
     b.join(5)
@@ -622,8 +635,9 @@ def test_live_rows_cache_failed_load_leaves_no_loading_entry():
 
     with pytest.raises(RuntimeError):
         cache.get("s", "p", "v1", boom)
-    assert cache._loading == {}
+    # the next request loads again (nothing cached, nothing left blocking) and is cached
     assert cache.get("s", "p", "v1", lambda: [{"id": "a"}]) == [{"id": "a"}]
+    assert cache.get("s", "p", "v1", boom) == [{"id": "a"}]
 
 
 # ====================================================================== groups (closed RFIs in the views)
