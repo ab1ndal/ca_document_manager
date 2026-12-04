@@ -1339,6 +1339,87 @@ def test_history_bookkeeping_keeps_view_generation(store, clock):
     assert store.view_generation(P) != g
 
 
+def test_identical_repeat_writes_keep_view_generation(store, clock):
+    """Every sync re-writes the same lookups (config, people, catalog, derived history): a
+    write whose content is already stored is no write at all, so the views stay warm."""
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = fx.make_rfi()
+    rid = r["id"]
+    store.upsert_detail_rows(P, [r])
+    at = clock()
+    entries = [{"model": "rfi", "action": "update", "published": "2026-01-01T00:00:00Z",
+                "user": {"id": "u1"}}]
+    files = {rid: [{"name": "a.pdf", "folderName": "a.pdf"}]}
+    found = {ATTR: _df({"options"}, {OPT1})}
+
+    def writes(stamp: str) -> None:
+        store.set_config(P, "rfi_types", {"t1": "Type 1"})
+        store.set_config(P, "rfi_types_at", stamp)  # bookkeeping: never a view input
+        store.set_locations(P, {"loc-1": "Level 1"})
+        store.merge_people(P, {"u1": "Una", "u2": "Udo"}, "activity",
+                           companies={"u1": "Acme"})
+        store.merge_people(P, {"u1": "Una", "u2": "Udo"}, "attachment")  # same rank
+        store.record_discovered(P, "rfi", found, clock())
+        store.set_catalog_names(P, "rfi", "sync", {}, {}, "sync")
+        store.set_activity_log(P, {rid: ("s1", at, entries)})
+        store.set_rfi_comments(P, {rid: ("c1", [{"body": "hi"}])})
+        store.set_attachment_names(P, {rid: ["a.pdf"]}, files=files)
+        store.set_activity_results(P, {rid: ("s1", at)})
+        store.set_received_v2(P, {rid: (at, "h1")})
+
+    writes("first")
+    g = store.view_generation(P)
+    clock.advance(minutes=10)
+    writes("second")
+    assert store.view_generation(P) == g
+    store.mark_history_stale(P, [rid])
+    assert store.view_generation(P) != g
+    g = store.view_generation(P)
+    store.mark_history_stale(P, [rid])  # already stale
+    assert store.view_generation(P) == g
+    assert store.get_config(P, "rfi_types_at") == "second"
+    assert store.get_companies(P) == {"u1": "Acme"}
+    # a real change still moves it
+    store.merge_people(P, {"u1": "Una"}, "activity", companies={"u1": "Other Co"})
+    assert store.view_generation(P) != g
+    assert store.get_companies(P) == {"u1": "Other Co"}
+
+
+def test_syncs_that_find_nothing_new_keep_view_generation(store, clock):
+    """Repeated syncs over an unchanged ACC project (people with companies in the activity
+    logs, custom fields and options, RFI types, locations) leave the view generation alone."""
+    from backend.sync import NO_PICK_CHECK, run_sync
+    from tests.fakes import FakeAcc
+
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    attr = "9a1b2c3d-0000-4000-8000-0000000000aa"
+    rfis = [fx.make_rfi(customAttributes=[fx.increment_attr(3),
+                                          {"id": attr, "values": ["opt-x"]}],
+                        commentsCount=0)
+            for _ in range(3)]
+    rfis.append(fx.make_rfi(status="closed", commentsCount=0))
+    acc = FakeAcc(rfis, types=fx.RFI_TYPES, now=clock)
+    for r in rfis:
+        acc.activities[r["id"]] = [{
+            "id": f"a-{r['id']}", "published": "2026-03-01T08:00:00Z", "verb": "update",
+            "actor": {"id": "ACT1", "displayName": "Ann", "objectType": "user",
+                      "companyName": "Acme"},
+            "differences": [{"propertyName": "assignedTo", "oldValue": [],
+                             "newValue": [{"id": ME, "type": "user"}]}], "rfi": {}}]
+    for mode in ("full", "incremental", "incremental"):
+        assert run_sync(acc, store, P, mode, now=clock, expect_platform=NO_PICK_CHECK)[
+            "status"] in ("ok", "warning")
+        clock.advance(minutes=10)
+    g = store.view_generation(P)
+    for mode in ("incremental", "incremental"):
+        clock.advance(minutes=70)  # past the RFI types' re-read age
+        res = run_sync(acc, store, P, mode, now=clock, expect_platform=NO_PICK_CHECK)
+        assert res["status"] in ("ok", "warning"), res
+        assert store.view_generation(P) == g, (mode, res["counts"])
+
+
 def test_background_incremental_with_only_inaccessible_rfis_keeps_view_generation(
         store, clock):
     """A scheduled incremental that re-reads only RFIs ACC still refuses (and finds nothing
@@ -2231,7 +2312,14 @@ def test_record_discovered_inserts_and_refreshes(store, clock):
                  "name_manual": None, "hidden": False, "first_seen_at": t0, "last_seen_at": t0,
                  "updated_at": t0, "updated_by": "sync"}
 
-    t1 = clock.advance(minutes=10)
+    # a sighting within CATALOG_SEEN_RESOLUTION writes nothing (every sync sees the fields)
+    gen = store.view_generation(CP)
+    t_soon = clock.advance(minutes=10)
+    assert store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, t_soon) == 0
+    assert _fields(store)[ATTR]["last_seen_at"] == t0
+    assert store.view_generation(CP) == gen
+
+    t1 = clock.advance(days=1)
     assert store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, t1) == 0
     assert _version(store) == 1
     assert _fields(store)[ATTR]["last_seen_at"] == t1

@@ -13,7 +13,7 @@ import re
 import secrets
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, ContextManager, Iterable, Protocol, runtime_checkable
 
 from backend.rfi_columns import extract_columns
@@ -503,14 +503,22 @@ def _new_option(key: str, option_id: str, now: datetime, by: str) -> dict:
             "updated_at": now, "updated_by": by}
 
 
+# A catalog row's `last_seen_at` moves forward only once it is this much older than the new
+# sighting: every sync sees the same fields, and rewriting each row on each sync (only the
+# seen time differing) moved `view_generation` and so dropped every built view.
+CATALOG_SEEN_RESOLUTION = timedelta(days=1)
+
+
 def _seen(row: dict, seen_at: datetime) -> tuple[dict, bool]:
     """`row` with its seen times moved to `seen_at`; True when that filled a never-seen row
-    (counts as a change; a later `last_seen_at` alone does not)."""
+    (counts as a change; a later `last_seen_at` alone does not). `last_seen_at` moves only
+    when `seen_at` is at least `CATALOG_SEEN_RESOLUTION` later (else the row is unchanged)."""
     new = dict(row)
     filled = new["first_seen_at"] is None
     if filled:
         new["first_seen_at"] = seen_at
-    if new["last_seen_at"] is None or seen_at > new["last_seen_at"]:
+    last = new["last_seen_at"]
+    if last is None or seen_at - last >= CATALOG_SEEN_RESOLUTION:
         new["last_seen_at"] = seen_at
     return new, filled
 
@@ -1149,6 +1157,17 @@ def rule_audit_detail(kind: str, before: dict | None, after: dict | None) -> dic
 SHADOW_KEY = "shadow:conditions"
 # app_config keys no view reads (sync bookkeeping, shadow counters): never move
 # `view_generation`, so a sync that changed nothing keeps the view caches warm
+# `Store.view_generation` = rows part + GENERATION_SEP + context part
+GENERATION_SEP = "#"
+
+
+def split_generation(gen: str) -> tuple[str, str]:
+    """`(rows part, context part)` of a `view_generation` value; a value without the
+    separator is all context (any change of it then counts as a context change)."""
+    rows, sep, context = str(gen).partition(GENERATION_SEP)
+    return (rows, context) if sep else ("", rows)
+
+
 VIEW_GENERATION_SKIP_CONFIG = ("rfi_types_at", "locations_at", "open_detail_cursor",
                                SHADOW_KEY)
 
@@ -1821,7 +1840,21 @@ class Store(Protocol):
         views, settings / config (sync bookkeeping keys aside), catalog, labels, people,
         highlight rules, project row or ACC identity, and stays the same after reads and
         after writes views never read (sync state, visits, tokens, audit, crawl signatures,
-        shadow counters). Process caches of view inputs and results key on it."""
+        shadow counters). Process caches of view inputs and results key on it.
+        Format: `<rows part>#<context part>` (`split_generation`): the rows part moves with
+        writes to RFI rows, derived rows and view decisions only, the context part with
+        every other view input."""
+        ...
+
+    def rfi_versions(self, project_id: str) -> dict[str, str]:
+        """Live (non-deleted) RFI id -> an opaque version of its row and derived row (one
+        cheap read, no payloads): it changes with any write to either row. Incremental view
+        builds re-read only the rows whose version moved (`rfi_rows_versioned`)."""
+        ...
+
+    def rfi_rows_versioned(self, project_id: str, ids) -> dict[str, tuple[str, StoredRfi, bool]]:
+        """Live rows of `ids` (None = every live row) -> `(version, row, in_scope)`, each
+        version read with its row (as `rfi_versions` would list it)."""
         ...
 
     def rfi_folder_urns(self, project_id: str) -> set[str]:

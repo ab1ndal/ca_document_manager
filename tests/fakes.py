@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import dataclasses
 import functools
 import hmac
@@ -25,6 +26,8 @@ from backend.history import log_is_current
 from backend.rfi_columns import extract_columns, parse_ts
 from backend.secrets_box import SecretBox, TokenCryptoError, generate_key
 from backend.store import (
+    GENERATION_SEP,
+    VIEW_GENERATION_SKIP_CONFIG,
     DECISIONS,
     IGNORED_STATUSES,
     is_ignored,
@@ -124,6 +127,10 @@ class FakeClock:
 
 # ====================================================================== store
 
+# derived columns `set_received_v2` writes (a change of any moves the generation)
+_RECEIVED_V2_KEYS = ("received_v2", "received_def_hash", "nya_first_seen_at",
+                     "nya_last_seen_at", "nya_seen_source", "nya_seen_account")
+
 @dataclass
 class _Row:
     data: dict
@@ -199,7 +206,8 @@ class InMemoryStore:
         self._views: dict[str, dict[str, dict]] = {}  # pid -> view id -> row (VIEW_COLS)
         self._view_decisions: dict[tuple[str, str, str], ViewDecision] = {}
         self._rules: dict[tuple[str, str], dict[str, dict]] = {}  # (pid, kind) -> id -> rule
-        self._generation = 0  # view_generation: moved by every write method
+        self._generation = 0  # view_generation's context part: moved by write methods
+        self._row_generation = 0  # its rows part (RFI rows, derived rows, view decisions)
 
     # ------------------------------------------------------------ credentials
 
@@ -492,7 +500,21 @@ class InMemoryStore:
 
     def set_config(self, project_id, key, value) -> None:
         with self._lock:
-            self._config[(project_id, key)] = copy.deepcopy(value)
+            k = (project_id, key)
+            if k in self._config and self._config[k] == value:
+                return  # unchanged: nothing written (Postgres: IS DISTINCT FROM)
+            self._config[k] = copy.deepcopy(value)
+            if key not in VIEW_GENERATION_SKIP_CONFIG:
+                self._moved()
+
+    def _moved(self, rows: bool = False) -> None:
+        """A write that changed a view input (self-managed methods, `_GENERATION_SELF`):
+        `rows` = RFI rows / derived rows / view decisions only (the rows part); any other
+        write moves both parts (conservative: e.g. a re-scope also rewrites RFI rows)."""
+        with self._lock:
+            self._row_generation += 1
+            if not rows:
+                self._generation += 1
 
     # ------------------------------------------------------------ projects, members, audit
 
@@ -1002,8 +1024,9 @@ class InMemoryStore:
                        or (detail and not old.has_detail)
                        or (derived.get(rid) or {}).get("view_group") is None)
             if not changed:
-                if detail and rid in derived:
+                if detail and rid in derived and derived[rid].get("detail_stale"):
                     derived[rid]["detail_stale"] = False
+                    self._moved(rows=True)
                 continue
             prev = derived.get(rid) or {}
             was_deleted = old.deleted_at is not None
@@ -1021,6 +1044,8 @@ class InMemoryStore:
                 old.became_candidate_at = now
             self._write_involvement(derived, rid, inv, grp, user, now, stale=stale)
             written += 1
+        if written:
+            self._moved(rows=True)  # unchanged rows write nothing (Postgres: IS DISTINCT FROM)
         return written
 
     def _write_involvement(self, derived, rid, inv, grp, user, now, *, stale,
@@ -1197,7 +1222,7 @@ class InMemoryStore:
                 e = self._derived_row(d, rid)
                 if e.get("inaccessible_at") is None:
                     e["inaccessible_at"] = self.now()
-                    self._generation += 1  # only a new mark is a view input change
+                    self._row_generation += 1  # only a new mark is a view input change
 
     def rfi_marks(self, project_id) -> list[dict]:
         with self._lock:
@@ -1481,17 +1506,24 @@ class InMemoryStore:
         with self._lock:
             stored = self._people.setdefault(project_id, {})
             comp = self._companies.setdefault(project_id, {})
+            moved = False
             for uid, name in people.items():
                 old = stored.get(uid)
                 if old is not None and old[1] > rank:
                     if uid in companies and uid not in comp:
                         comp[uid] = companies[uid]
+                        moved = True
                     continue
                 if old is None or old[0] != name:
                     changed += 1
+                if old != (name, rank) or (uid in companies
+                                           and comp.get(uid) != companies[uid]):
+                    moved = True
                 stored[uid] = (name, rank)
                 if uid in companies:
                     comp[uid] = companies[uid]
+            if moved:
+                self._moved()
         return changed
 
     def get_companies(self, project_id) -> dict[str, str]:
@@ -1504,7 +1536,10 @@ class InMemoryStore:
 
     def set_locations(self, project_id, locations) -> None:
         with self._lock:
-            self._locations[project_id] = {str(k): str(v) for k, v in (locations or {}).items()}
+            new = {str(k): str(v) for k, v in (locations or {}).items()}
+            if self._locations.get(project_id) != new:
+                self._locations[project_id] = new
+                self._moved()
 
     def get_locations(self, project_id) -> dict[str, str]:
         with self._lock:
@@ -1537,7 +1572,9 @@ class InMemoryStore:
             d = self._derived.setdefault(project_id, {})
             for rid, (sig, received) in (results or {}).items():
                 e = d.setdefault(str(rid), {"sig": None, "received": None, "names": None})
-                e["sig"], e["received"] = str(sig), received
+                if (e["sig"], e["received"]) != (str(sig), received):
+                    e["sig"], e["received"] = str(sig), received
+                    self._moved(rows=True)
 
     def set_attachment_names(self, project_id, names, *, files=None) -> None:
         files = files or {}
@@ -1545,9 +1582,12 @@ class InMemoryStore:
             d = self._derived.setdefault(project_id, {})
             for rid, lst in (names or {}).items():
                 e = d.setdefault(str(rid), {"sig": None, "received": None, "names": None})
-                e["names"] = [str(x) for x in lst or []]
                 f = files.get(rid)
-                e["files"] = jsonlib.loads(jsonlib.dumps(list(f))) if f is not None else None
+                new = ([str(x) for x in lst or []],
+                       jsonlib.loads(jsonlib.dumps(list(f))) if f is not None else None)
+                if (e["names"], e.get("files")) != new:
+                    e["names"], e["files"] = new
+                    self._moved(rows=True)
 
     @staticmethod
     def _derived_row(d: dict, rid: str) -> dict:
@@ -1558,8 +1598,13 @@ class InMemoryStore:
             d = self._derived.setdefault(project_id, {})
             for rid, (sig, received, entries) in (results or {}).items():
                 e = self._derived_row(d, rid)
+                acts = jsonlib.loads(jsonlib.dumps(list(entries or [])))  # JSONB round trip
+                if ((e["sig"], e["received"], e.get("acts")) == (str(sig), received, acts)
+                        and e.get("inaccessible_at") is None):
+                    continue  # the same log again: nothing written (Postgres too)
+                self._moved(rows=True)
                 e["sig"], e["received"] = str(sig), received
-                e["acts"] = jsonlib.loads(jsonlib.dumps(list(entries or [])))  # JSONB round trip
+                e["acts"] = acts
                 e["log_current"] = log_is_current(e["acts"])  # PG: history_unread (trigger)
                 e["received_def_hash"] = None  # re-derived from the new entries
                 e["inaccessible_at"] = None  # read: the account can see it
@@ -1569,8 +1614,10 @@ class InMemoryStore:
             d = self._derived.setdefault(project_id, {})
             for rid, (sig, comments) in (results or {}).items():
                 e = self._derived_row(d, rid)
-                e["csig"] = str(sig)
-                e["comments"] = jsonlib.loads(jsonlib.dumps(list(comments or [])))
+                new = (str(sig), jsonlib.loads(jsonlib.dumps(list(comments or []))))
+                if (e.get("csig"), e.get("comments")) != new:
+                    e["csig"], e["comments"] = new
+                    self._moved(rows=True)
 
     def get_history_signatures(self, project_id, ids) -> dict[str, tuple[str | None, str | None]]:
         with self._lock:
@@ -1591,7 +1638,10 @@ class InMemoryStore:
             d = self._derived.setdefault(project_id, {})
             crawl = self._crawl.get(project_id, {})
             for rid in {str(i) for i in ids}:
-                self._derived_row(d, rid)["sig"] = STALE_SIGNATURE
+                e = self._derived_row(d, rid)
+                if e["sig"] != STALE_SIGNATURE:
+                    e["sig"] = STALE_SIGNATURE
+                    self._moved(rows=True)
                 if rid in crawl:
                     crawl[rid] = STALE_SIGNATURE
 
@@ -1631,15 +1681,17 @@ class InMemoryStore:
             user = self._identity_user(project_id)
             for rid, (received, def_hash) in (values or {}).items():
                 e = self._derived_row(d, rid)
+                before = [e.get(k) for k in _RECEIVED_V2_KEYS]
                 e["received_v2"], e["received_def_hash"] = received, str(def_hash)
-                if received is None:
-                    continue  # never clears a mark
-                first = e.get("nya_first_seen_at")
-                if first is None or received < first:  # first sighting wins
-                    e["nya_first_seen_at"], e["nya_seen_source"] = received, "history"
-                    e["nya_seen_account"] = user
-                last = e.get("nya_last_seen_at")
-                e["nya_last_seen_at"] = received if last is None else max(last, received)
+                if received is not None:  # a None date never clears a mark
+                    first = e.get("nya_first_seen_at")
+                    if first is None or received < first:  # first sighting wins
+                        e["nya_first_seen_at"], e["nya_seen_source"] = received, "history"
+                        e["nya_seen_account"] = user
+                    last = e.get("nya_last_seen_at")
+                    e["nya_last_seen_at"] = received if last is None else max(last, received)
+                if [e.get(k) for k in _RECEIVED_V2_KEYS] != before:
+                    self._moved(rows=True)  # the same values again write nothing (Postgres too)
 
     def received_backlog(self, project_id, def_hash, limit) -> dict[str, list[dict]]:
         with self._lock:
@@ -1721,6 +1773,8 @@ class InMemoryStore:
             fields, options, n = plan_discovered(cat["fields"], cat["options"], discovered,
                                                  seen_at, self.now())
             self._catalog_write(cat, fields, options, n > 0)
+            if fields or options or n > 0:
+                self._moved()
             return n
 
     def set_catalog_names(self, project_id, kind, source, fields, options, by, *,
@@ -1731,6 +1785,8 @@ class InMemoryStore:
             new_fields, new_options, counts = plan_names(
                 cat["fields"], cat["options"], source, fields, options, by, self.now(), clear)
             self._catalog_write(cat, new_fields, new_options, any(counts.values()))
+            if new_fields or new_options or any(counts.values()):
+                self._moved()
             return counts
 
     def update_catalog_field(self, project_id, kind, key, *, name=UNSET, hidden=UNSET,
@@ -1817,7 +1873,29 @@ class InMemoryStore:
         patched = sorted((k, id(v)) for k, v in vars(self).items()
                          if callable(v) and hasattr(type(self), k))
         with self._lock:
-            return f"{self._generation}:{patched}" if patched else str(self._generation)
+            gen = f"{self._row_generation}{GENERATION_SEP}{self._generation}"
+            return f"{gen}:{patched}" if patched else gen
+
+    def _row_version(self, project_id, rid: str, row: _Row) -> str:
+        """A content hash of the RFI's row and derived row (Postgres: their xmin): any change
+        of either changes it."""
+        e = self._derived.get(project_id, {}).get(rid) or {}
+        raw = repr((row.data, row.columns, row.first_seen_at, row.became_candidate_at,
+                    row.has_detail, row.deleted_at, row.in_scope,
+                    sorted((k, repr(v)) for k, v in e.items())))
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+    def rfi_versions(self, project_id) -> dict[str, str]:
+        with self._lock:
+            return {rid: self._row_version(project_id, rid, r)
+                    for rid, r in self._live(project_id)}
+
+    def rfi_rows_versioned(self, project_id, ids) -> dict:
+        with self._lock:
+            want = None if ids is None else {str(i) for i in ids}
+            return {rid: (self._row_version(project_id, rid, r),
+                          self._frozen(project_id, rid, r), r.in_scope)
+                    for rid, r in self._live(project_id) if want is None or rid in want}
 
 
 # Methods that never move `view_generation`: reads (also every get_* / list_*) and writes
@@ -1829,7 +1907,8 @@ _GENERATION_NEUTRAL = frozenset({
     "detail_due", "nonterminal_without_detail", "detail_states", "open_without_detail",
     "candidate_ids", "open_candidates", "find_rfis_by_number", "all_ids",
     "list_live_statuses", "sync_health", "received_backlog", "stale_history_ids",
-    "rfi_folder_urns", "try_sync_lock", "view_generation",
+    "rfi_folder_urns", "try_sync_lock", "view_generation", "rfi_versions",
+    "rfi_rows_versioned",
     # writes no view reads
     "set_raw_tokens", "reseal_tokens", "create_oauth_state", "consume_oauth_state",
     "add_audit", "start_sync", "heartbeat", "finish_sync", "set_last_seen", "copy_visits",
@@ -1837,6 +1916,17 @@ _GENERATION_NEUTRAL = frozenset({
     # bookkeeping views never read (`history_attempts`); a mark moves it only when it changes
     "history_attempted", "set_history_attempted", "set_history_inaccessible",
 })
+# Writes that move it themselves (`_moved`), only when they changed something: a repeated
+# identical write leaves it unchanged, as in Postgres (no new row version).
+_GENERATION_SELF = frozenset({
+    "set_config", "merge_people", "set_locations", "set_activity_results",
+    "set_attachment_names", "set_activity_log", "set_rfi_comments", "mark_history_stale",
+    "set_received_v2", "record_discovered", "set_catalog_names", "upsert_search_rows",
+    "upsert_detail_rows",
+})
+# Writes of RFI rows / view decisions only: they move the rows part, not the context part.
+_GENERATION_ROWS_ONLY = frozenset({"mark_deleted", "decide_view_atomic",
+                                   "replace_view_decisions"})
 # Writes that write nothing (and so never move it) when their data argument (index after
 # `self`) is empty, as the Postgres store does.
 _GENERATION_EMPTY_NOOP = {"set_activity_log": 1, "set_rfi_comments": 1, "record_discovered": 2}
@@ -1844,6 +1934,7 @@ _GENERATION_EMPTY_NOOP = {"set_activity_log": 1, "set_rfi_comments": 1, "record_
 
 def _bumps_generation(fn):
     empty_at = _GENERATION_EMPTY_NOOP.get(fn.__name__)
+    rows_only = fn.__name__ in _GENERATION_ROWS_ONLY
 
     @functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
@@ -1852,14 +1943,13 @@ def _bumps_generation(fn):
         try:
             return fn(self, *args, **kwargs)
         finally:
-            with self._lock:
-                self._generation += 1
+            self._moved(rows=rows_only)
     return wrapper
 
 
 for _name, _fn in list(vars(InMemoryStore).items()):
     if (callable(_fn) and not _name.startswith("_") and not _name.startswith(("get_", "list_"))
-            and _name not in _GENERATION_NEUTRAL):
+            and _name not in _GENERATION_NEUTRAL and _name not in _GENERATION_SELF):
         setattr(InMemoryStore, _name, _bumps_generation(_fn))
 
 

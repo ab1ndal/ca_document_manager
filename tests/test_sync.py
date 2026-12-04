@@ -887,7 +887,7 @@ def test_full_sync_rescans_stored_rfis(clock):
                 raise AccError(500, "attributes unavailable")
             return self.inner.search_rfis(body)
 
-    clock.advance(hours=1)
+    clock.advance(days=1)  # last_seen_at moves at most daily (CATALOG_SEEN_RESOLUTION)
     res = sync_(NoAttributes(acc), store, "full", clock)
     assert res["status"] == "warning"
     assert not any("field list" in w for w in res["warnings"])

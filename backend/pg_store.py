@@ -43,6 +43,7 @@ from backend.store import (
     SETTINGS_AUDIT_ACTIONS,
     SHADOW_KEY,
     VIEW_GENERATION_SKIP_CONFIG,
+    GENERATION_SEP,
     UNSET,
     VIEW_COLS,
     Credentials,
@@ -269,23 +270,28 @@ class PgSyncLock:
 # not matter, unlike max(row_updated_at)); reads and row locks (FOR UPDATE) do not.
 _GEN_PART = ("(SELECT count(*) || ':' || COALESCE(sum(xmin::text::bigint), 0)"
              " FROM {t} WHERE {w})")
-_VIEW_GENERATION_SQL = "SELECT concat_ws('|', " + ", ".join(
-    _GEN_PART.format(t=t, w=w) for t, w in (
-        ("rfis", "project_id = %(p)s"),
-        ("rfi_derived", "project_id = %(p)s"),
-        ("review_decisions", "project_id = %(p)s"),
-        ("view_decisions", "project_id = %(p)s"),
-        ("views", "project_id = %(p)s"),
-        ("highlight_rules", "project_id = %(p)s"),
-        ("catalog_fields", "project_id = %(p)s"),
-        ("catalog_options", "project_id = %(p)s"),
-        ("catalog_versions", "project_id = %(p)s"),
-        ("attribute_labels", "project_id = %(p)s"),
-        ("people", "project_id = %(p)s"),
-        ("app_config", "project_id = %(p)s AND key <> ALL(%(skip)s)"),
-        ("projects", "id = %(p)s"),
-        ("acc_identity", "id = %(p)s"),
-    )) + ", (SELECT count(*) FROM acc_credentials WHERE id = %(p)s))"
+_GEN_ROWS = (("rfis", "project_id = %(p)s"),
+             ("rfi_derived", "project_id = %(p)s"),
+             ("view_decisions", "project_id = %(p)s"))
+_GEN_CONTEXT = (("review_decisions", "project_id = %(p)s"),
+                ("views", "project_id = %(p)s"),
+                ("highlight_rules", "project_id = %(p)s"),
+                ("catalog_fields", "project_id = %(p)s"),
+                ("catalog_options", "project_id = %(p)s"),
+                ("catalog_versions", "project_id = %(p)s"),
+                ("attribute_labels", "project_id = %(p)s"),
+                ("people", "project_id = %(p)s"),
+                ("app_config", "project_id = %(p)s AND key <> ALL(%(skip)s)"),
+                ("projects", "id = %(p)s"),
+                ("acc_identity", "id = %(p)s"))
+# rows part (RFI rows, derived rows, view decisions) GENERATION_SEP context part
+_VIEW_GENERATION_SQL = (
+    "SELECT concat_ws('|', " + ", ".join(_GEN_PART.format(t=t, w=w) for t, w in _GEN_ROWS)
+    + f") || '{GENERATION_SEP}' || concat_ws('|', "
+    + ", ".join(_GEN_PART.format(t=t, w=w) for t, w in _GEN_CONTEXT)
+    + ", (SELECT count(*) FROM acc_credentials WHERE id = %(p)s))")
+# `rfi_versions`: the row versions of the rfis row and its derived row
+_ROW_VERSION_SQL = "r.xmin::text || '.' || COALESCE(d.xmin::text, '-')"
 
 
 class PostgresStore:
@@ -955,7 +961,10 @@ class PostgresStore:
             "INSERT INTO app_config (project_id, key, value, row_updated_at)"
             " VALUES (%s, %s, %s, %s)"
             " ON CONFLICT (project_id, key) DO UPDATE SET value = excluded.value,"
-            "   row_updated_at = excluded.row_updated_at",
+            "   row_updated_at = excluded.row_updated_at"
+            # an unchanged value writes nothing (no new row version: `view_generation` and
+            # `row_updated_at` stay put)
+            " WHERE app_config.value IS DISTINCT FROM excluded.value",
             (project_id, key, Jsonb(value), self.now()))
 
     # ------------------------------------------------------------ condition-builder settings
@@ -1292,15 +1301,19 @@ class PostgresStore:
             return 0
         companies = {k: v for k, v in clean_people(companies).items() if k in people}
         now = self.now()
-        stored = {r[0]: (r[1], r[2]) for r in conn.execute(
-            "SELECT user_id, name, source_rank FROM people"
+        stored = {r[0]: (r[1], r[2], r[3]) for r in conn.execute(
+            "SELECT user_id, name, source_rank, company FROM people"
             " WHERE project_id = %s AND user_id = ANY(%s) FOR UPDATE",
             (project_id, list(people))).fetchall()}
         writes, changed = [], 0
         for uid, name in people.items():
             old = stored.get(uid)
-            if old is not None and (old[1] > rank or (old == (name, rank)
-                                                      and uid not in companies)):
+            # nothing to write: a higher-ranked name, or the same name and rank without a new
+            # company (every sync re-reads the same people; sources of one rank, attachment
+            # and activity, never flip the row back and forth)
+            if old is not None and (old[1] > rank or (
+                    old[:2] == (name, rank)
+                    and (uid not in companies or companies[uid] == old[2]))):
                 continue
             if old is None or old[0] != name:
                 changed += 1
@@ -1316,7 +1329,10 @@ class PostgresStore:
                 "   source = excluded.source, source_rank = excluded.source_rank,"
                 "   row_updated_at = excluded.row_updated_at,"
                 "   company = COALESCE(excluded.company, people.company)"
-                " WHERE people.source_rank <= excluded.source_rank",
+                " WHERE people.source_rank <= excluded.source_rank"
+                "   AND (people.name, people.source_rank, people.company) IS DISTINCT FROM"
+                "     (excluded.name, excluded.source_rank,"
+                "      COALESCE(excluded.company, people.company))",
                 (project_id, source, rank, now, [w[0] for w in writes],
                  [w[1] for w in writes], [companies.get(w[0]) for w in writes]))
         if companies:
@@ -1407,7 +1423,9 @@ class PostgresStore:
                     "   activity_signature = excluded.activity_signature,"
                     "   received_at = excluded.received_at,"
                     "   activity_crawled_at = excluded.activity_crawled_at,"
-                    "   row_updated_at = excluded.row_updated_at",
+                    "   row_updated_at = excluded.row_updated_at"
+                    " WHERE (rfi_derived.activity_signature, rfi_derived.received_at)"
+                    "   IS DISTINCT FROM (excluded.activity_signature, excluded.received_at)",
                     (project_id, now, now, [b[0] for b in batch], [b[1] for b in batch],
                      [b[2] for b in batch]))
 
@@ -1433,7 +1451,14 @@ class PostgresStore:
                     "   received_def_hash = NULL,"
                     "   history_inaccessible_at = NULL,"
                     "   activity_crawled_at = excluded.activity_crawled_at,"
-                    "   row_updated_at = excluded.row_updated_at",
+                    "   row_updated_at = excluded.row_updated_at"
+                    # the same log again writes nothing (its received date, derived from
+                    # these entries, stays current); a read still clears the inaccessible mark
+                    " WHERE (rfi_derived.activity_signature, rfi_derived.received_at,"
+                    "        rfi_derived.activity_entries) IS DISTINCT FROM"
+                    "   (excluded.activity_signature, excluded.received_at,"
+                    "    excluded.activity_entries)"
+                    "   OR rfi_derived.history_inaccessible_at IS NOT NULL",
                     (project_id, now, now, [b[0] for b in batch], [b[1] for b in batch],
                      [b[2] for b in batch], [b[3] for b in batch]))
 
@@ -1455,7 +1480,9 @@ class PostgresStore:
                     "   comments_signature = excluded.comments_signature,"
                     "   comments = excluded.comments,"
                     "   comments_crawled_at = excluded.comments_crawled_at,"
-                    "   row_updated_at = excluded.row_updated_at",
+                    "   row_updated_at = excluded.row_updated_at"
+                    " WHERE (rfi_derived.comments_signature, rfi_derived.comments)"
+                    "   IS DISTINCT FROM (excluded.comments_signature, excluded.comments)",
                     (project_id, now, now, [b[0] for b in batch], [b[1] for b in batch],
                      [b[2] for b in batch]))
 
@@ -1491,7 +1518,9 @@ class PostgresStore:
                     " SELECT %s, r, %s, %s FROM unnest(%s::text[]) AS x(r)"
                     " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
                     "   activity_signature = excluded.activity_signature,"
-                    "   row_updated_at = excluded.row_updated_at",
+                    "   row_updated_at = excluded.row_updated_at"
+                    " WHERE rfi_derived.activity_signature IS DISTINCT FROM"
+                    "   excluded.activity_signature",
                     (project_id, STALE_SIGNATURE, now, batch))
                 conn.execute(
                     "UPDATE attachment_crawl SET signature = %s"
@@ -1538,7 +1567,10 @@ class PostgresStore:
                     " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
                     "   attachment_names = excluded.attachment_names,"
                     "   attachment_files = excluded.attachment_files,"
-                    "   row_updated_at = excluded.row_updated_at",
+                    "   row_updated_at = excluded.row_updated_at"
+                    " WHERE (rfi_derived.attachment_names, rfi_derived.attachment_files)"
+                    "   IS DISTINCT FROM (excluded.attachment_names,"
+                    "                     excluded.attachment_files)",
                     (project_id, now, [b[0] for b in batch], [b[1] for b in batch],
                      [b[2] for b in batch]))
 
@@ -1582,6 +1614,15 @@ class PostgresStore:
                 THEN excluded.nya_seen_account ELSE d.nya_seen_account END,
             nya_last_seen_at = CASE WHEN excluded.received_at_v2 IS NULL THEN d.nya_last_seen_at
                 ELSE GREATEST(d.nya_last_seen_at, excluded.received_at_v2) END
+        -- the same values again write nothing (source / account move only with the first
+        -- sighting, which is compared)
+        WHERE (d.received_at_v2, d.received_def_hash, d.nya_first_seen_at, d.nya_last_seen_at)
+            IS DISTINCT FROM (excluded.received_at_v2, excluded.received_def_hash,
+                              LEAST(d.nya_first_seen_at, excluded.received_at_v2),
+                              CASE WHEN excluded.received_at_v2 IS NULL
+                                  THEN d.nya_last_seen_at
+                                  ELSE GREATEST(d.nya_last_seen_at, excluded.received_at_v2)
+                              END)
     """
 
     @staticmethod
@@ -1788,6 +1829,27 @@ class PostgresStore:
             (gen,) = conn.execute(_VIEW_GENERATION_SQL, {
                 "p": project_id, "skip": list(VIEW_GENERATION_SKIP_CONFIG)}).fetchone()
         return str(gen)
+
+    def rfi_versions(self, project_id) -> dict[str, str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT r.id, {_ROW_VERSION_SQL} FROM {_RFI_FROM}"
+                " WHERE r.project_id = %s AND r.deleted_at IS NULL", (project_id,)).fetchall()
+        return {r[0]: r[1] for r in rows}
+
+    def rfi_rows_versioned(self, project_id, ids) -> dict[str, tuple[str, StoredRfi, bool]]:
+        sql = (f"SELECT r.id, {_ROW_VERSION_SQL}, r.in_scope, {_RFI_COLS} FROM {_RFI_FROM}"
+               " WHERE r.project_id = %s AND r.deleted_at IS NULL")
+        params: tuple = (project_id,)
+        if ids is not None:
+            ids = sorted({str(i) for i in ids})
+            if not ids:
+                return {}
+            sql += " AND r.id = ANY(%s)"
+            params = (project_id, ids)
+        with self._tx() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return {r[0]: (r[1], _rfi(r[3:]), bool(r[2])) for r in rows}
 
     def list_rfis(self, project_id) -> list[dict]:
         with self._tx() as conn:
