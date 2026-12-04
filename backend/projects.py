@@ -107,7 +107,8 @@ class ProjectRegistry:
         if self.prewarm is None:
             return 0
         kicked = 0
-        for rt in self.syncable():
+        # list through the pre-warm pool: startup must not take request connections
+        for rt in self.syncable(store=self.prewarm_store or self.store):
             kicked += bool(self.prewarm.kick(rt.project["id"]))
         return kicked
 
@@ -118,15 +119,18 @@ class ProjectRegistry:
             if project_id in self._runtimes:
                 self._stale.add(project_id)
 
-    def syncable(self) -> list[ProjectRuntime]:
+    def syncable(self, *, store=None) -> list[ProjectRuntime]:
+        """Runtimes of every syncable project. `store`: the store to list through (default the
+        registry's); the listed row is handed to `get`, so no second project read."""
+        store = store or self.store
         out = []
-        for p in self.store.list_projects():
+        for p in store.list_projects():
             try:
                 if p.get("status") not in SYNCABLE_STATUSES:
                     continue  # skip the identity read for archived projects
-                if not is_syncable(p, self.store.get_acc_identity(p["id"])):
+                if not is_syncable(p, store.get_acc_identity(p["id"])):
                     continue
-                out.append(self.get(p["id"]))
+                out.append(self.get(p["id"], project=p))
             except NotFound:
                 continue
             except Exception:  # noqa: BLE001 - one project must not block the others

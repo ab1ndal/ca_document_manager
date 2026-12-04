@@ -148,3 +148,36 @@ def test_concurrent_get_builds_once():
     [t.start() for t in ts]
     [t.join() for t in ts]
     assert len(n) == 1 and all(o is out[0] for o in out)
+
+
+def test_startup_prewarm_lists_projects_through_the_prewarm_store():
+    """Startup must not take request connections: list and identity reads go through the
+    pre-warm store, and the listed row is handed to get() (no second project read)."""
+    from backend.views import GroupPrewarmer
+
+    store = InMemoryStore(FakeClock())
+    add(store, "good")
+    calls = []
+
+    class Spy:
+        def __getattr__(self, name):
+            attr = getattr(store, name)
+            if callable(attr):
+                def wrapped(*a, **kw):
+                    calls.append(name)
+                    return attr(*a, **kw)
+                return wrapped
+            return attr
+
+    pre = Spy()
+    reg = ProjectRegistry(object(), store, InMemoryStore(), prewarm_store=pre,
+                          client_factory=lambda *a: FakeClient(*a))
+    reg.prewarm = GroupPrewarmer(debounce=0)
+    request_reads = []
+    real_get_project = store.get_project
+    store.get_project = lambda pid: request_reads.append(pid) or real_get_project(pid)
+    reg.prewarm_all()
+    assert "list_projects" in calls and "get_acc_identity" in calls
+    # every project read went through the pre-warm store (the spy delegates to the same data),
+    # none straight to the request store: the listed row was reused by get()
+    assert len(request_reads) == calls.count("get_project")
