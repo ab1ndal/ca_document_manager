@@ -38,10 +38,23 @@ class _Tags:
     def __init__(self, key: str, kind: str, tagset, ctx: ConditionContext, memo: dict):
         self.key, self.tagset, self.ctx, self.memo = key, tagset, ctx, memo
         self.dropdown = kind != "text"
+        # the findings of the RFI data evaluated last: one RFI's include / review tests,
+        # explanation and signature all ask for them (held with the data object, so an
+        # identity match is that very object; swapped as one tuple: thread safe)
+        self._last: tuple = (None, None)
 
     def __call__(self, data: dict) -> list[Finding]:
+        last = self._last
+        if last[0] is data:
+            return last[1]
+        found = self._findings(data)
+        self._last = (data, found)
+        return found
+
+    def _findings(self, data: dict) -> list[Finding]:
         if self.dropdown:
-            labels = F.option_labels_for(data, self.key, self.ctx.catalog)
+            labels = F.option_labels_for(data, self.key, self.ctx.catalog,
+                                         memo=self.memo.setdefault(("labels", self.key), {}))
             return [f for label in labels for f in self._find(label, clean_only=True)]
         # Keyed by the stored text (`find` normalises on a miss), so a hit costs no
         # normalisation; same result as `find` over `F.text_values`.
@@ -189,14 +202,36 @@ def _date_test(leaf: Leaf, ctx: ConditionContext) -> Predicate:
     return lambda d: any(lo <= x <= hi for x in dates(d))
 
 
+def _remember_last(test: Predicate) -> Predicate:
+    """`test`, remembering its answer for the data object it saw last: an RFI's bucket,
+    explanation and signature evaluate the same leaves on the same data one after another.
+    (The data object is held with its answer, so an identity match is that very object;
+    the pair is swapped as one tuple, so concurrent callers never mix answers.)"""
+    last: list[tuple] = [(None, False)]
+
+    def remembered(d: dict) -> bool:
+        hit = last[0]
+        if hit[0] is d:
+            return hit[1]
+        got = test(d)
+        last[0] = (d, got)
+        return got
+    return remembered
+
+
 def _compile_leaf(leaf: Leaf, ctx: ConditionContext, memo: dict,
                   people_match: str = "ids") -> _LeafEval:
     kind = kind_of(leaf.field, ctx.catalog)
     tags = None
     if leaf.op == "has_tag" and kind is not None:
-        tags = _Tags(leaf.field, kind, ctx.tag_sets[leaf.tag], ctx, memo)
+        # one per (field, tag set) per compile: every leaf on it shares its findings
+        tk = ("tags", leaf.field, kind, leaf.tag)
+        tags = memo.get(tk)
+        if tags is None:
+            tags = memo[tk] = _Tags(leaf.field, kind, ctx.tag_sets[leaf.tag], ctx, memo)
     wanted = frozenset(leaf.values) if leaf.op == "has_tag" else frozenset()
-    return _LeafEval(leaf=leaf, kind=kind, test=_leaf_test(leaf, kind, ctx, tags, people_match),
+    return _LeafEval(leaf=leaf, kind=kind,
+                     test=_remember_last(_leaf_test(leaf, kind, ctx, tags, people_match)),
                      text=_describe_leaf(leaf, ctx), name=_field_name(leaf.field, ctx.catalog),
                      tags=tags, wanted=wanted)
 
@@ -226,7 +261,7 @@ def _build(node: Node, ctx: ConditionContext, memo: dict, people_match: str = "i
     else:
         def test(d):
             return not any(f(d) for f in fns)
-    return _GroupEval(node.op, kids, test)
+    return _GroupEval(node.op, kids, _remember_last(test))
 
 
 def _true_leaves(node, data: dict, out: list[_LeafEval]) -> None:

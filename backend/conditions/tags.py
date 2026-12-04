@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import functools
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -24,9 +25,18 @@ def normalize(text) -> str:
     """NFKC, unicode dashes -> '-', whitespace runs -> one space (same as `classify.normalize`)."""
     if not text:
         return ""
-    s = unicodedata.normalize("NFKC", str(text))
+    if isinstance(text, str):
+        return _normalize_text(text)  # remembered per text (the same titles come back)
+    return _normalize(str(text))
+
+
+def _normalize(text: str) -> str:
+    s = unicodedata.normalize("NFKC", text)
     s = _DASHES.sub("-", s)
     return _WS.sub(" ", s)
+
+
+_normalize_text = functools.lru_cache(maxsize=16384)(_normalize)
 
 
 # --------------------------------------------------------------------------- tag sets

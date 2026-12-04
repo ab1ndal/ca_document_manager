@@ -1880,10 +1880,26 @@ class InMemoryStore:
         """A content hash of the RFI's row and derived row (Postgres: their xmin): any change
         of either changes it."""
         e = self._derived.get(project_id, {}).get(rid) or {}
-        raw = repr((row.data, row.columns, row.first_seen_at, row.became_candidate_at,
-                    row.has_detail, row.deleted_at, row.in_scope,
-                    sorted((k, repr(v)) for k, v in e.items())))
+        raw = repr((self._digest(row.data), self._digest(row.columns), row.first_seen_at,
+                    row.became_candidate_at, row.has_detail, row.deleted_at, row.in_scope,
+                    sorted((k, self._digest(v)) for k, v in e.items())))
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+    def _digest(self, value) -> str:
+        """A digest of `repr(value)`, remembered for a list / dict object: the store replaces
+        such values on every write (never changes them in place), so an object's digest never
+        changes (the cache holds the object, so its id is never reused meanwhile)."""
+        if not isinstance(value, (list, dict)):
+            return repr(value)
+        cache = self.__dict__.setdefault("_digest_cache", {})
+        hit = cache.get(id(value))
+        if hit is not None and hit[0] is value:
+            return hit[1]
+        if len(cache) > 100_000:
+            cache.clear()
+        digest = hashlib.sha1(repr(value).encode("utf-8")).hexdigest()
+        cache[id(value)] = (value, digest)
+        return digest
 
     def rfi_versions(self, project_id) -> dict[str, str]:
         with self._lock:

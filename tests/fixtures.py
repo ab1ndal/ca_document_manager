@@ -111,3 +111,35 @@ def make_rfi(**overrides) -> dict:
     }
     rfi.update(overrides)
     return rfi
+
+
+_LOREM = ("Please confirm the embed plate size and weld at gridline {g}; the shop drawings show "
+          "a conflict with the slab edge and the curtain wall anchor. Coordinate with INC3 "
+          "deck layout and advise whether the detail on S-501 governs. ")
+
+
+def make_real_size_rfi(**overrides) -> dict:
+    """`make_rfi` with an ACC-sized payload (~6 KB of JSON: long question and answers,
+    responses, co-reviewers, distribution list, location, a dozen custom attributes), for
+    speed tests (repo rule 8)."""
+    n = next(_seq)
+    rfi = make_rfi(**{"question": (_LOREM * 4).format(g=n % 40),
+                      "suggestedAnswer": (_LOREM * 2).format(g=n % 17),
+                      "officialResponse": (_LOREM * 2).format(g=n % 23),
+                      "coReviewers": [{"id": f"USER{n % 50:08d}", "type": "user"},
+                                      {"id": OTHER_USER_ID, "type": "user"}],
+                      "distributionList": [{"id": f"USER{(n + k) % 90:08d}", "type": "user"}
+                                           for k in range(6)],
+                      "location": {"id": f"loc-{n % 30}", "name": f"Level {n % 30}"},
+                      "responses": [{"id": f"resp-{n}-{k}", "text": (_LOREM * 2).format(g=k),
+                                     "createdBy": OTHER_USER_ID,
+                                     "createdAt": iso(BASE_TIME + timedelta(hours=k)),
+                                     "state": "answered"} for k in range(2)],
+                      "customAttributes": [increment_attr(3)] + [
+                          {"id": f"00000000-0000-4000-8000-{k:012d}",
+                           "values": [f"value {n % 7} for attribute {k}"]}
+                          for k in range(11)],
+                      "attachmentsCount": n % 4, "commentsCount": n % 3,
+                      "virtualFolderUrn": f"urn:adsk.wipprod:fs.folder:co.{n:08d}"})
+    rfi.update(overrides)
+    return rfi

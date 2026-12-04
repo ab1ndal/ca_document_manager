@@ -168,18 +168,31 @@ def _option_for(f: CatalogField, value) -> CatalogOption | None:
     return next((o for o in f.options if f.matches_option(o.id, value)), None)
 
 
-def option_labels_for(data: dict, key: str, catalog: Catalog) -> list[str]:
+def option_labels_for(data: dict, key: str, catalog: Catalog,
+                      memo: dict | None = None) -> list[str]:
     """The catalog name of the option each stored value matches (`matches_option`: id exactly
-    first, then folded name). Unknown or unnamed options contribute nothing."""
+    first, then folded name). Unknown or unnamed options contribute nothing. `memo`: a dict
+    kept for one `catalog` and `key` (stored value -> name or None), so each distinct value
+    is looked up once (a compiled condition keeps one per field)."""
     f = catalog.field(key)
     if f is None:
         return []
     out = []
     for v in raw_values(data, key):
-        opt = _option_for(f, v)
-        if opt is not None and opt.name:
-            out.append(opt.name)
+        if memo is not None and isinstance(v, str):
+            name = memo.get(v, _MISSING)
+            if name is _MISSING:
+                opt = _option_for(f, v)
+                name = memo[v] = opt.name if opt is not None and opt.name else None
+        else:
+            opt = _option_for(f, v)
+            name = opt.name if opt is not None and opt.name else None
+        if name:
+            out.append(name)
     return out
+
+
+_MISSING = object()
 
 
 def value_list_options(rfis: Iterable[dict], key: str) -> tuple[CatalogOption, ...]:
