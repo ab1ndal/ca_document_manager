@@ -3260,3 +3260,48 @@ def test_acc_error_on_a_route_is_logged_without_body(env, caplog):
     assert r.status_code == 502
     assert "SECRET-BODY" not in caplog.text
     assert "/attachments/zip -> 502: AccError (ACC 503)" in caplog.text
+
+
+def _view_like_payload(rows: int = 300) -> dict:
+    """A view-shaped body: rows of strings, None, floats, ints, unicode, nested lists and
+    datetimes (aware, naive, with and without microseconds), plus int keys."""
+    from datetime import date, datetime, timezone
+    at = datetime(2026, 11, 30, 17, 4, 5, 123456, tzinfo=timezone.utc)
+    out = []
+    for i in range(rows):
+        out.append({
+            "id": f"rfi-{i}", "customIdentifier": f"{i:05d}", "title": f"INC 3 – façade 東 {i} ✓",
+            "question": "line one\nline two \u2028 \"quoted\" back\\slash\t", "answer": None,
+            "score": i / 7, "tiny": 1e-05, "big": 1.5e20, "neg": -0.0, "n": i, "ok": i % 2 == 0,
+            "assignedTo": [{"id": "u1", "name": "Ana Núñez"}, {"id": "u2", "name": None}],
+            "updatedAt": at, "naive": datetime(2026, 1, 2, 3, 4, 5), "day": date(2026, 2, 3),
+            "custom": {"ca1": ["INC 3", "INC 4"], "ca2": 12.5}})
+    return {"rows": out, "counts": {1: 3, 2: 0, "all": rows}, "sync": {"lastError": None},
+            "generatedAt": at.replace(microsecond=0), "emoji": "🏗️"}
+
+
+def test_json_response_orjson_parses_as_the_encoder_path():
+    """L1: json_response renders with orjson; the parsed JSON equals the previous path's
+    (`JSONResponse(jsonable_encoder(body))`), headers and status kept."""
+    import json as _json
+
+    from fastapi.encoders import jsonable_encoder
+    from fastapi.responses import JSONResponse
+    body = _view_like_payload()
+    got = app_mod.json_response(body, 201, {"X-A": "1"})
+    want = JSONResponse(jsonable_encoder(body), status_code=201, headers={"X-A": "1"})
+    assert isinstance(got, app_mod._OrjsonResponse)
+    assert _json.loads(got.body) == _json.loads(want.body)
+    assert (got.status_code, got.headers["x-a"], got.media_type) == (201, "1", want.media_type)
+    assert int(got.headers["content-length"]) == len(got.body)
+
+
+def test_json_response_falls_back_on_values_orjson_refuses():
+    """A set, a pydantic model or an int past 64 bits: the encoder path, same JSON as before."""
+    import json as _json
+
+    from fastapi.encoders import jsonable_encoder
+    body = {"s": {1}, "m": app_mod.MemberBody(email="a@b.c"), "huge": 2 ** 70, "t": (1, "x")}
+    got = app_mod.json_response(body)
+    assert not isinstance(got, app_mod._OrjsonResponse)
+    assert _json.loads(got.body) == jsonable_encoder(body)

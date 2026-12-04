@@ -44,6 +44,7 @@ from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
 import anyio.to_thread
+import orjson
 import psycopg
 import psycopg_pool
 from fastapi import Depends, FastAPI, Query, Request
@@ -839,11 +840,35 @@ def require_admin(user: User = Depends(require_user)) -> User:
     return user
 
 
+_ORJSON_OPTIONS = (orjson.OPT_NON_STR_KEYS | orjson.OPT_PASSTHROUGH_DATETIME
+                   | orjson.OPT_PASSTHROUGH_DATACLASS)
+
+
+def _orjson_default(value: Any) -> Any:
+    """Dates as `jsonable_encoder` writes them (`isoformat()`); anything else is not plain
+    JSON -> TypeError, and `json_response` takes the encoder path."""
+    if hasattr(value, "isoformat") and not isinstance(value, type):
+        return value.isoformat()
+    raise TypeError
+
+
+class _OrjsonResponse(JSONResponse):
+    """JSONResponse rendered by orjson (several times faster on a multi-MB view payload)."""
+
+    def render(self, content: Any) -> bytes:
+        return orjson.dumps(content, default=_orjson_default, option=_ORJSON_OPTIONS)
+
+
 def json_response(body: Any, status: int = 200,
                   headers: dict | None = None) -> JSONResponse:
-    """`JSONResponse(jsonable_encoder(body))` without the encoder walk when `body` is plain
-    JSON already (a big view payload: the walk costs several times the dump); the same bytes
-    either way, any other value (datetime, set, model) goes through the encoder."""
+    """`JSONResponse(jsonable_encoder(body))`, the same JSON, rendered by orjson (the stdlib
+    dump of a 7 MB view payload costs ~120 ms per request) and without the encoder walk.
+    Anything orjson refuses (a set, a model, an int past 64 bits) takes the previous path:
+    the stdlib dump, else the encoder first."""
+    try:
+        return _OrjsonResponse(body, status_code=status, headers=headers)
+    except TypeError:
+        pass
     try:
         return JSONResponse(body, status_code=status, headers=headers)
     except (TypeError, ValueError):
