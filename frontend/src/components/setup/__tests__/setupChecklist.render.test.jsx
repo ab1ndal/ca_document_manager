@@ -101,13 +101,51 @@ describe("Status at the bottom", () => {
     expect(screen.queryByRole("combobox")).toBeNull();
   });
 
+  // Radix Select in jsdom: open with the keyboard, pick with Enter.
+  function pickStatus(region, label) {
+    window.HTMLElement.prototype.scrollIntoView ??= () => {};
+    window.HTMLElement.prototype.hasPointerCapture ??= () => false;
+    window.HTMLElement.prototype.releasePointerCapture ??= () => {};
+    const trigger = within(region).getByRole("combobox");
+    trigger.focus();
+    fireEvent.keyDown(trigger, { key: "ArrowDown" });
+    const option = screen.getByRole("option", { name: label });
+    option.focus();
+    fireEvent.keyDown(option, { key: "Enter" });
+  }
+
   it("Project status holds the status select and saves with the same PATCH", async () => {
     const api = { patch: vi.fn().mockResolvedValue({}) };
     const onSaved = vi.fn().mockResolvedValue(undefined);
-    render(<ProjectStatusSection api={api} project={project()} canEdit onSaved={onSaved} onToast={vi.fn()} />);
+    const onToast = vi.fn();
+    render(<ProjectStatusSection api={api} project={project()} canEdit onSaved={onSaved} onToast={onToast} />);
     const region = screen.getByRole("region", { name: "Project status" });
-    expect(within(region).getByRole("combobox")).toBeTruthy();
     expect(within(region).getByRole("button", { name: "Save status" }).disabled).toBe(true);
+
+    pickStatus(region, "Active");
+    const save = within(region).getByRole("button", { name: "Save status" });
+    expect(save.disabled).toBe(false);
+    fireEvent.click(save);
+    await waitFor(() => expect(onSaved).toHaveBeenCalled());
+    expect(api.patch).toHaveBeenCalledWith("", { status: "active" }, expect.objectContaining({ timeoutMs: expect.any(Number) }));
+    expect(onToast).toHaveBeenCalledWith("Project status set to Active.", "success");
+  });
+
+  it("archiving asks first and only PATCHes once confirmed", async () => {
+    const api = { patch: vi.fn().mockResolvedValue({}) };
+    const onSaved = vi.fn().mockResolvedValue(undefined);
+    render(<ProjectStatusSection api={api} project={project({ status: "active" })} canEdit onSaved={onSaved} onToast={vi.fn()} />);
+    const region = screen.getByRole("region", { name: "Project status" });
+
+    pickStatus(region, "Archived");
+    fireEvent.click(within(region).getByRole("button", { name: "Archive project" }));
+    const dialog = await screen.findByRole("alertdialog").catch(() => screen.findByRole("dialog"));
+    expect(dialog.textContent).toMatch(/Archive this project\?/);
+    expect(api.patch).not.toHaveBeenCalled();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Archive project" }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalled());
+    expect(api.patch).toHaveBeenCalledWith("", { status: "archived" }, expect.objectContaining({ timeoutMs: expect.any(Number) }));
   });
 
   it("readers see the status without a control", () => {

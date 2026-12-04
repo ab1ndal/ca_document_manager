@@ -88,11 +88,19 @@ describe("ColumnsPanel (conditions)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open Fields" }));
     expect(props.onOpenSetupFields).toHaveBeenCalled();
 
+    // reorder and toggle the other columns around it
+    fireEvent.click(screen.getByRole("button", { name: "Move Status up" }));
     fireEvent.click(showSwitch("Status"));
     await act(async () => fireEvent.click(saveButton()));
     const [path, body] = api.put.mock.calls[0];
     expect(path).toBe("/views/v1");
-    expect(body.columns.map((c) => c.key)).toContain(UUID);
+    expect(body.columns.map((c) => [c.key, c.enabled, c.order])).toEqual([
+      ["customIdentifier", true, 1],
+      ["status", false, 2],
+      ["title", true, 3],
+      [UUID, true, 4],
+    ]);
+    expect(body.columns[3]).toMatchObject({ label: "Discipline" });
   });
 
   it("saves only the columns, with the version it opened on, then toasts the scope", async () => {
