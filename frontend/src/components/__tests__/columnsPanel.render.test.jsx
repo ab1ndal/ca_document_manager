@@ -389,3 +389,50 @@ describe("ColumnsPanel (legacy) loading", () => {
     expect(screen.getByText("INC 3 · everyone on the project sees these columns")).toBeTruthy();
   });
 });
+
+describe("ColumnsPanel columns ACC no longer lists", () => {
+  it("lists them greyed with a hint, by saved label, and keeps them on save", async () => {
+    const GONE = "7c5a2c1e-1111-2222-3333-444455556666";
+    const view = { ...VIEW, columns: [...COLUMNS, col(GONE, "Old trade")] };
+    const { api } = renderView({ view });
+    const group = screen.getByRole("list", { name: "Hidden for this project" });
+    const row = within(group).getByText("Old trade").closest("li");
+    expect(row.textContent).toMatch(/No longer in ACC's field list/);
+    expect(document.body.textContent).not.toContain(GONE);
+    fireEvent.click(showSwitch("Status"));
+    await act(async () => fireEvent.click(saveButton()));
+    const saved = api.put.mock.calls[0][1].columns;
+    expect(saved.at(-1)).toMatchObject({ key: GONE, label: "Old trade", enabled: true });
+  });
+});
+
+describe("ColumnsPanel keyboard reorder", () => {
+  it("moving a column to the top keeps focus on the row and says where it went", () => {
+    renderView();
+    const up = screen.getByRole("button", { name: "Move Title up" });
+    up.focus();
+    fireEvent.click(up);
+    const rows = within(screen.getByRole("list", { name: "Columns, in table order" })).getAllByRole("listitem");
+    expect(rows[0].textContent).toContain("Title");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Move Title down" }));
+    expect(screen.getByText("Title moved to position 1 of 3")).toBeTruthy();
+  });
+
+  it("moving a column to the bottom keeps focus on the row", () => {
+    renderView();
+    const down = screen.getByRole("button", { name: "Move Title down" });
+    down.focus();
+    fireEvent.click(down);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Move Title up" }));
+    expect(screen.getByText("Title moved to position 3 of 3")).toBeTruthy();
+  });
+
+  it("a move in the middle keeps focus on the same arrow", () => {
+    renderView({ view: { ...VIEW, columns: [col("customIdentifier", "RFI#"), col("title", "Title"), col("status", "Status"), col("dueDate", "Due")] } });
+    const down = screen.getByRole("button", { name: "Move Title down" });
+    down.focus();
+    fireEvent.click(down);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Move Title down" }));
+    expect(screen.getByText("Title moved to position 3 of 4")).toBeTruthy();
+  });
+});

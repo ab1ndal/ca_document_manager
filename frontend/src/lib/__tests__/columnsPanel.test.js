@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   REQUIRED_COLUMN_KEYS, CATEGORY_LABELS, audienceOf, scopeText, panelSubtitle, saveScopeText, savedToastText,
-  lockedKeys, columnRows, availableByCategory, columnsDirty, incrementConfigsToSave, incrementSaveError,
+  lockedKeys, columnRows, availableByCategory, columnsDirty, incrementConfigsToSave, incrementSaveError, GONE_HINT,
 } from "../columnsPanel.js";
 import { TimeoutError } from "../api.js";
 
@@ -57,9 +57,24 @@ describe("rows", () => {
   });
 
   it("has no hidden group without a catalog", () => {
-    const { listed, hidden } = columnRows([col("title")], null, new Set());
+    const { listed, hidden, gone } = columnRows([col("title")], null, new Set());
     expect(listed).toHaveLength(1);
     expect(hidden).toEqual([]);
+    expect(gone).toEqual([]);
+  });
+
+  it("lists saved columns the catalog no longer has, by their saved label, never an id", () => {
+    const source = catalog([{ key: "title", name: "Title", origin: "builtin" }]);
+    const cols = [col("title"), col(UUID, { label: "Old discipline" }), col(UUID2, { label: "" }), col("legacyKey", { label: UUID })];
+    const { listed, hidden, gone } = columnRows(cols, source, new Set());
+    expect(listed.map((r) => r.key)).toEqual(["title"]);
+    expect(hidden).toEqual([]);
+    expect(gone).toEqual([
+      { key: UUID, label: "Old discipline" },
+      { key: UUID2, label: "Unnamed field" },
+      { key: "legacyKey", label: "Unnamed field" },
+    ]);
+    expect(GONE_HINT).toBe("No longer in ACC's field list");
   });
 
   it("offers fields not yet listed, by category, in sentence case", () => {

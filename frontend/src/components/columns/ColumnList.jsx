@@ -1,11 +1,11 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, EyeOff, GripVertical, Lock, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Badge } from "@/components/Badges";
 import { NAME_MISSING, NAME_MISSING_HINT } from "@/lib/fieldCatalog";
-import { ALWAYS_SHOWN, HIDDEN_GROUP, HIDDEN_HINT, availableByCategory, columnRows } from "@/lib/columnsPanel";
+import { ALWAYS_SHOWN, GONE_HINT, HIDDEN_GROUP, HIDDEN_HINT, availableByCategory, columnRows } from "@/lib/columnsPanel";
 import { addColumn, moveColumn, nudgeColumn, toggleColumn } from "@/lib/viewsConfig";
 import { cn } from "@/lib/utils";
 
@@ -21,15 +21,42 @@ function NameMissing() {
  * A view's columns as one ordered list: Show switch (on = shown), drag handle and always-visible
  * up/down buttons per row; required columns (`locked`) show a lock and "Always shown" instead of
  * the switch. Columns Project setup hides are listed greyed at the end under "Hidden for this
- * project" (kept in `columns`, never dropped). `onOpenSetupFields`: link to setup → Fields
- * (only for people who may open setup).
+ * project" (kept in `columns`, never dropped), and so are saved columns ACC's field list no
+ * longer has (marked "No longer in ACC's field list"). `onOpenSetupFields`: link to setup →
+ * Fields (only for people who may open setup). A move with the arrows keeps focus on the row
+ * (the other arrow once it reaches the top or bottom) and is announced politely.
  */
 export function ColumnRows({ columns, onChange, fieldSource, locked, onOpenSetupFields, disabled = false, idPrefix = "col" }) {
   const [dragged, setDragged] = useState(null);
-  const { listed, hidden } = useMemo(() => columnRows(columns, fieldSource, locked), [columns, fieldSource, locked]);
+  const { listed, hidden: setupHidden, gone } = useMemo(() => columnRows(columns, fieldSource, locked), [columns, fieldSource, locked]);
+  const hidden = [...setupHidden, ...gone.map((row) => ({ ...row, gone: true }))];
+  const arrows = useRef(new Map()); // `${key}:up|down` -> button
+  const focusAfterMove = useRef(null); // `${key}:up|down`, focused once the move renders
+  const [announcement, setAnnouncement] = useState("");
+
+  useEffect(() => {
+    if (!focusAfterMove.current) return;
+    arrows.current.get(focusAfterMove.current)?.focus();
+    focusAfterMove.current = null;
+  }, [listed]);
+
+  const nudge = (row, index, delta) => {
+    const to = index + delta;
+    if (to < 0 || to >= listed.length) return;
+    onChange(nudgeColumn(columns, listed, index, delta));
+    // At the top / bottom this arrow turns off: keep focus on the row's other arrow.
+    const dir = delta < 0 ? (to === 0 ? "down" : "up") : to === listed.length - 1 ? "up" : "down";
+    focusAfterMove.current = `${row.key}:${dir}`;
+    setAnnouncement(`${row.label} moved to position ${to + 1} of ${listed.length}`);
+  };
+  const arrowRef = (key, dir) => (el) => {
+    if (el) arrows.current.set(`${key}:${dir}`, el);
+    else arrows.current.delete(`${key}:${dir}`);
+  };
 
   return (
     <div className="space-y-5">
+      <p className="sr-only" aria-live="polite" role="status">{announcement}</p>
       {listed.length === 0 ? (
         <p className="rounded-lg border border-dashed border-slate-200 px-4 py-6 text-center text-sm text-slate-500">
           No columns yet. Add one below.
@@ -76,8 +103,9 @@ export function ColumnRows({ columns, onChange, fieldSource, locked, onOpenSetup
                     variant="ghost"
                     size="icon"
                     className="h-7 w-7 text-slate-600"
+                    ref={arrowRef(row.key, "up")}
                     disabled={disabled || index === 0}
-                    onClick={() => onChange(nudgeColumn(columns, listed, index, -1))}
+                    onClick={() => nudge(row, index, -1)}
                     aria-label={`Move ${row.label} up`}
                   >
                     <ArrowUp aria-hidden="true" />
@@ -87,8 +115,9 @@ export function ColumnRows({ columns, onChange, fieldSource, locked, onOpenSetup
                     variant="ghost"
                     size="icon"
                     className="h-7 w-7 text-slate-600"
+                    ref={arrowRef(row.key, "down")}
                     disabled={disabled || index === listed.length - 1}
-                    onClick={() => onChange(nudgeColumn(columns, listed, index, 1))}
+                    onClick={() => nudge(row, index, 1)}
                     aria-label={`Move ${row.label} down`}
                   >
                     <ArrowDown aria-hidden="true" />
@@ -123,18 +152,20 @@ export function ColumnRows({ columns, onChange, fieldSource, locked, onOpenSetup
             <h3 id={`${idPrefix}-hidden-heading`} className="text-sm font-semibold text-slate-700">
               {HIDDEN_GROUP} ({hidden.length})
             </h3>
-            <p className="text-xs text-slate-500">
-              {HIDDEN_HINT}{" "}
-              {onOpenSetupFields ? (
-                <button
-                  type="button"
-                  onClick={onOpenSetupFields}
-                  className="font-semibold text-sky-800 underline decoration-sky-800/30 underline-offset-2 hover:decoration-sky-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600"
-                >
-                  Open Fields
-                </button>
-              ) : null}
-            </p>
+            {setupHidden.length ? (
+              <p className="text-xs text-slate-500">
+                {HIDDEN_HINT}{" "}
+                {onOpenSetupFields ? (
+                  <button
+                    type="button"
+                    onClick={onOpenSetupFields}
+                    className="font-semibold text-sky-800 underline decoration-sky-800/30 underline-offset-2 hover:decoration-sky-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600"
+                  >
+                    Open Fields
+                  </button>
+                ) : null}
+              </p>
+            ) : null}
           </div>
           <ul className="space-y-1.5" aria-label={HIDDEN_GROUP}>
             {hidden.map((row) => (
@@ -144,6 +175,7 @@ export function ColumnRows({ columns, onChange, fieldSource, locked, onOpenSetup
               >
                 <EyeOff className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span className="truncate" title={row.label}>{row.label}</span>
+                {row.gone ? <span className="ml-auto shrink-0 text-xs text-slate-500">{GONE_HINT}</span> : null}
               </li>
             ))}
           </ul>

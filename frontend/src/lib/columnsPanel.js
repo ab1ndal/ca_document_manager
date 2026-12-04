@@ -3,7 +3,7 @@
 // reaches, and the legacy increment save. Every word the panel shows comes from here.
 
 import { TimeoutError } from "./api.js";
-import { fieldLabel, fillFieldTypes, sourceColumns, sourcePickerFields } from "./fieldCatalog.js";
+import { UNNAMED_FIELD, fieldLabel, fillFieldTypes, isOpaqueId, sourceColumns, sourcePickerFields } from "./fieldCatalog.js";
 import { getDefaultIncrementConfig } from "./fieldDefaults.js";
 
 /** Columns every table keeps: shown with a lock ("Always shown") instead of a Show switch. */
@@ -12,6 +12,8 @@ export const REQUIRED_COLUMN_KEYS = new Set(["customIdentifier", "title", "quest
 export const ALWAYS_SHOWN = "Always shown";
 export const HIDDEN_GROUP = "Hidden for this project";
 export const HIDDEN_HINT = "Hidden in Project setup → Fields. Show them there to list them here again.";
+/** A saved column whose field the catalog no longer lists (removed from the ACC template). */
+export const GONE_HINT = "No longer in ACC's field list";
 
 /** Picker categories, in the order they are offered. */
 export const CATEGORY_LABELS = {
@@ -57,10 +59,15 @@ export function lockedKeys(savedColumns) {
   );
 }
 
+const savedLabel = (label) =>
+  typeof label === "string" && label.trim() && !isOpaqueId(label.trim()) ? label.trim() : UNNAMED_FIELD;
+
 /**
  * The panel's rows: `listed` = the columns as the table would list them (in order, catalog
  * names, `unnamed` marked, `locked` from `locked`), `hidden` = saved columns whose field
- * Project setup hides ({key, label}; never dropped silently, kept on save).
+ * Project setup hides ({key, label}), `gone` = saved columns whose field the catalog no longer
+ * lists ({key, label}: the saved label, else the neutral "Unnamed field", never an id). Neither
+ * is ever dropped silently: both stay in `columns` and are kept on save.
  */
 export function columnRows(columns, source, locked) {
   const cols = Array.isArray(columns) ? columns : [];
@@ -72,14 +79,17 @@ export function columnRows(columns, source, locked) {
     locked: locked.has(c.key),
   }));
   const hidden = [];
+  const gone = [];
   if (source?.catalog) {
     const byKey = new Map(source.catalog.fields.map((f) => [f.key, f]));
     for (const c of cols) {
-      const field = byKey.get(c?.key);
+      if (!c || typeof c !== "object") continue;
+      const field = byKey.get(c.key);
       if (field?.hidden) hidden.push({ key: c.key, label: fieldLabel(field) });
+      else if (!field) gone.push({ key: c.key, label: savedLabel(c.label) });
     }
   }
-  return { listed, hidden };
+  return { listed, hidden, gone };
 }
 
 /** Fields that can still be added, grouped: [{category, label, fields}] in CATEGORY_LABELS order. */
