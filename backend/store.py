@@ -980,6 +980,23 @@ def view_audit_detail(view_id: str, before: dict | None, after: dict | None) -> 
     return {"id": view_id, "before": part(before), "after": part(after)}
 
 
+DECISION_AUDIT_ACTION = "decision_set"
+
+
+def decision_audit_detail(table: str, key, rfi_id: str, before: str | None, after: str | None,
+                          mirrored_to=None) -> dict:
+    """The audit_log detail of one shared decision write (P3: the decision tables keep only
+    the last decided_by/at; the audit row keeps every change, written in the same
+    transaction). `table` review_decisions (key = increment) or view_decisions (key = view id);
+    `before`/`after` accepted|rejected|None (None = no decision / cleared); `mirrored_to` the
+    other table's key the same decision was mirrored to, if any."""
+    detail: dict = ({"increment": key} if table == "review_decisions" else {"view": key})
+    detail.update({"rfi": rfi_id, "from": before, "to": after})
+    if mirrored_to is not None:
+        detail["mirrored_to"] = mirrored_to
+    return detail
+
+
 def check_view_decisions(view_id: str, rows: list["ViewDecision"]) -> None:
     """Rows for `replace_view_decisions`: all of `view_id`, valid decisions, one per RFI."""
     if any(r.view_id != view_id or r.decision not in DECISIONS for r in rows):

@@ -23,6 +23,7 @@ from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.rfi_columns import extract_columns
 from backend.secrets_box import SecretBox, TokenCryptoError
 from backend.store import (
+    DECISION_AUDIT_ACTION,
     DECISIONS,
     FIND_CANDIDATES,
     FIND_LIMIT,
@@ -65,6 +66,7 @@ from backend.store import (
     check_role,
     check_settings_key,
     check_view_decisions,
+    decision_audit_detail,
     clean_people,
     default_scope,
     empty_shadow,
@@ -1951,7 +1953,7 @@ class PostgresStore:
             if not eligible or sig != expected_signature:
                 raise Conflict()
             cur = conn.execute(
-                f"SELECT version FROM {table}"
+                f"SELECT version, decision FROM {table}"
                 f" WHERE project_id = %s AND {col} = %s AND rfi_id = %s FOR UPDATE",
                 (project_id, key, rfi_id)).fetchone()
             current_version = cur[0] if cur else None
@@ -1984,6 +1986,9 @@ class PostgresStore:
                         " decided_at = excluded.decided_at, decided_by = excluded.decided_by"),
                     (project_id, mirror_key, rfi_id, decision, mirror_signature, 1, now,
                      decided_by))
+            self._audit(conn, project_id, decided_by, DECISION_AUDIT_ACTION, decision_audit_detail(
+                table, key, rfi_id, cur[1] if cur else None, decision,
+                target[0] if target is not None else None))
         return version, now
 
     def replace_view_decisions(self, project_id, view_id, rows) -> int:

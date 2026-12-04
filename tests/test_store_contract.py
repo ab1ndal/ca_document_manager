@@ -629,6 +629,38 @@ def test_decide_atomic_rejects_signature_or_ineligible(store, rfi_factory):
     assert d.version == 1
 
 
+def test_every_decision_write_is_audited_same_tx(store, clock, rfi_factory):
+    """P3: the decision tables keep only the last decided_by/at; every accept / reject / clear
+    (legacy increment or view, mirrored or not) also writes one audit_log row (old -> new) in
+    the same transaction; a refused write (Conflict) writes none."""
+    r = rfi_factory(status="open")
+    store.upsert_detail_rows(P, [r])
+    rid = r["id"]
+
+    def decisions_audit():
+        return [(a["by"], a["detail"]) for a in reversed(store.list_audit(P))
+                if a["action"] == "decision_set"]
+
+    store.decide_atomic(P, 3, rid, "accepted", None, "sig", ok(), "a|a")
+    store.decide_atomic(P, 3, rid, "rejected", 1, "sig", ok(), "b|b")
+    store.decide_atomic(P, 3, rid, None, 2, "sig", ok(), "a|a")
+    store.decide_view_atomic(P, "inc-4", rid, "accepted", None, "v", ok("v"), "c|c",
+                             mirror=lambda row: (4, "legacy-sig"))
+    with pytest.raises(Conflict):  # stale version: nothing written, nothing audited
+        store.decide_view_atomic(P, "inc-4", rid, "rejected", None, "v", ok("v"), "c|c")
+    with pytest.raises(Conflict):  # refused evaluate: nothing audited either
+        store.decide_atomic(P, 3, rid, "accepted", 3, "sig", ok("other"), "a|a")
+
+    assert decisions_audit() == [
+        ("a|a", {"increment": 3, "rfi": rid, "from": None, "to": "accepted"}),
+        ("b|b", {"increment": 3, "rfi": rid, "from": "accepted", "to": "rejected"}),
+        ("a|a", {"increment": 3, "rfi": rid, "from": "rejected", "to": None}),
+        ("c|c", {"view": "inc-4", "rfi": rid, "from": None, "to": "accepted",
+                 "mirrored_to": 4}),
+    ]
+    assert all(a["action"] != "decision_set" for a in store.list_audit("other-project"))
+
+
 # ====================================================================== rfis
 
 def test_search_upsert_preserves_detail_fields(store, rfi_factory):
@@ -2034,7 +2066,7 @@ def test_register_existing_relabels_connection_keeps_tokens(store, clock, rfi_fa
     p = store.get_project(LEGACY)
     assert (p["name"], p["status"], p["connector"]) == ("Hospital", "active", "acc")
     assert p["connector_settings"] == {"project_id": LEGACY}
-    (audit,) = store.list_audit(LEGACY)
+    (audit,) = [a for a in store.list_audit(LEGACY) if a["action"] != "decision_set"]
     assert (audit["action"], audit["by"]) == ("project_registered", "admin@nya.com")
 
     # the relabeled connection keeps refreshing and fencing as before

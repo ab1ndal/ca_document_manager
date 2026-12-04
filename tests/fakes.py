@@ -28,6 +28,7 @@ from backend.secrets_box import SecretBox, TokenCryptoError, generate_key
 from backend.store import (
     GENERATION_SEP,
     VIEW_GENERATION_SKIP_CONFIG,
+    DECISION_AUDIT_ACTION,
     DECISIONS,
     IGNORED_STATUSES,
     is_ignored,
@@ -52,6 +53,7 @@ from backend.store import (
     StoredRfi,
     ViewDecision,
     check_view_decisions,
+    decision_audit_detail,
     empty_shadow,
     plan_new_view,
     plan_reorder,
@@ -776,6 +778,7 @@ class InMemoryStore:
             sig, eligible = evaluate(stored)
             if not eligible or sig != expected_signature:
                 raise Conflict()
+            old = table.get(key)
             new = self._next_decision(table, key, decision, expected_signature, decided_by,
                                       expected_version)
             writes = [(table, key, new)]
@@ -786,6 +789,10 @@ class InMemoryStore:
                     mirror_table, mkey, decision, target[1], decided_by)))
             for t, k, v in writes:
                 t[k] = v
+            self._audit_add(key[0], decided_by, DECISION_AUDIT_ACTION, decision_audit_detail(
+                "review_decisions" if table is self._decisions else "view_decisions", key[1],
+                key[2], old.decision if old else None, decision,
+                target[0] if target is not None else None))
             return new
 
     def replace_view_decisions(self, project_id, view_id, rows) -> int:
