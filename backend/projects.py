@@ -88,15 +88,28 @@ class ProjectRegistry:
             # Never two coordinators for one project. An idle one is repointed at the new
             # client; a running one keeps its old client; get() retries the swap later.
             sync.replace_client_if_idle(client, platform_id)
+        if self.prewarm is not None:
+            self.prewarm.register(views)  # its entry point is warmed even with no recents
         return ProjectRuntime(project, client, views, sync)
 
     def kick_prewarm(self, project_id: str, *, write: bool = False) -> None:
         """After a sync run or a write route (`write`: debounced longer): rebuild the
-        project's recently requested view groups in the background (never blocks, never
-        raises). This process wrote: its next view request reads the generation again."""
+        project's entry point and recently requested view groups in the background (never
+        blocks, never raises). This process wrote: its next view request reads the
+        generation again."""
         forget_generation(project_id)
         if self.prewarm is not None:
             self.prewarm.kick(project_id, write=write)
+
+    def prewarm_all(self) -> int:
+        """At startup: pre-warm every syncable project's entry point (in the background, one
+        build at a time); the number of projects kicked. Nothing when `VIEW_PREWARM=0`."""
+        if self.prewarm is None:
+            return 0
+        kicked = 0
+        for rt in self.syncable():
+            kicked += bool(self.prewarm.kick(rt.project["id"]))
+        return kicked
 
     def invalidate(self, project_id: str) -> None:
         """Rebuild the project's runtime (new client from the stored row) on the next `get`,

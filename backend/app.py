@@ -295,6 +295,27 @@ def _connect_failure(e: Exception) -> dict:
     return {"reason": "acc_error", "status": getattr(e, "status", None)}
 
 
+def _prewarm_at_startup(app: FastAPI) -> threading.Thread | None:
+    """Once migrations ran: pre-warm every syncable project's entry point on a daemon thread
+    (never blocks startup or requests; `VIEW_PREWARM=0` or a database not migrated: nothing,
+    the first sync after it kicks the pre-warm anyway). The thread, for tests."""
+    registry = getattr(app.state, "registry", None)
+    if registry is None or registry.prewarm is None or not app.state.db.ready:
+        return None
+
+    def run() -> None:
+        try:
+            n = registry.prewarm_all()
+            logger.info("view pre-warm at startup: %d projects", n)
+        except Exception:  # noqa: BLE001 - a pre-warm never fails anything else
+            logger.exception("view pre-warm at startup failed")
+
+    t = threading.Thread(target=run, daemon=True, name="view-prewarm-startup")
+    t.start()
+    app.state.startup_prewarm = t
+    return t
+
+
 def _wire(app: FastAPI, store, sync_store, client_factory, now, prewarm_store=None) -> None:
     app.state.store = store
     app.state.sync_store = sync_store
@@ -372,6 +393,7 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
                                   max_concurrent=MAX_CONCURRENT_SYNCS)
             scheduler.start()
         app.state.scheduler = scheduler
+        _prewarm_at_startup(app)
         try:
             yield
         finally:
