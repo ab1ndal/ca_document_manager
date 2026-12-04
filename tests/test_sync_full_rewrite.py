@@ -78,3 +78,31 @@ def test_full_detail_failure_stores_the_changed_search_row(clock, monkeypatch):
     assert res["counts"]["detail_failed"] == 1
     assert store.get_rfi(PID, rfi["id"]).data["assignedTo"] == [
         {"id": "OTHER-USER-2", "type": "user"}]
+
+
+def test_full_search_only_reassignment_with_unchanged_detail_rereads_history(clock, monkeypatch):
+    """Codex review: a deferred open row whose detail re-read is unchanged while the search
+    row shows a reassignment still gets its history re-read (as the incremental path)."""
+    monkeypatch.setattr(sync, "DETAIL_DUE_MAX", 0)
+    rfi = other()
+    store, acc = make_env(clock, [rfi])
+    sync_(acc, store, "full", clock)
+    acc.search_shape[rfi["id"]] = {"assignedTo": [{"id": "OTHER-USER-2", "type": "user"}]}
+    clock.advance(hours=24)
+    acc.calls.clear()
+    res = sync_(acc, store, "full", clock)
+    assert res["status"] == "ok", res
+    assert ("rfi_activities", rfi["id"]) in acc.calls
+
+
+def test_full_detail_failure_marks_the_searched_change_stale(clock, monkeypatch):
+    monkeypatch.setattr(sync, "DETAIL_DUE_MAX", 0)
+    rfi = other()
+    store, acc = make_env(clock, [rfi])
+    sync_(acc, store, "full", clock)
+    acc.edit(rfi["id"], bump=False, assignedTo=[{"id": "OTHER-USER-2", "type": "user"}])
+    acc.detail_errors[rfi["id"]] = AccError(500, "boom")
+    clock.advance(hours=24)
+    acc.calls.clear()
+    sync_(acc, store, "full", clock)
+    assert ("rfi_activities", rfi["id"]) in acc.calls
