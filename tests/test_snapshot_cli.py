@@ -1388,7 +1388,7 @@ def test_moves_lists_review_to_items_after_the_inc_rule_update(memory_store, tmp
     migrate(store)
     for n in range(1, 7):  # the views as migrate-legacy wrote them before the rule change
         v = store.get_view_def(P, f"inc-{n}")
-        store.update_view(P, f"inc-{n}", {"base_filter": L.legacy_base_filter_v1(n)},
+        store.update_view(P, f"inc-{n}", {"base_filter": L.legacy_base_filter_v1(n, fx.INCREMENT_ATTR)},
                           v["version"], BY)
     store.set_conditions_mode(P, "conditions", BY)
     read_all_logs(store)

@@ -1390,7 +1390,7 @@ def test_view_generation_moves_on_view_input_writes_only(store, clock):
     v = store.get_settings_doc(P, "tag_sets:rfi")["version"]
     store.put_settings_doc(P, "tag_sets:rfi", [L.LEGACY_TAG_SET], v, BY)
     moved("settings doc")
-    view = store.create_view(P, "rfi", L.legacy_view(3, None), BY)
+    view = store.create_view(P, "rfi", L.legacy_view(3, None, increment_key=fx.INCREMENT_ATTR), BY)
     moved("view")
     store.decide_view_atomic(P, view["id"], r["id"], "accepted", None, "sig",
                              lambda _rfi: ("sig", True), BY)

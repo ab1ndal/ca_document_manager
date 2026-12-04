@@ -52,7 +52,7 @@ def rfi_id(ident):
 def legacy_sig(store, rid):
     data = store.get_rfi(PID, rid).data
     return classify.evidence_signature(
-        classify.collect_evidence(data, fx.RFI_TYPES, increment_options()))
+        classify.collect_evidence(data, fx.RFI_TYPES, increment_options(fx.INCREMENT_ATTR), fx.INCREMENT_ATTR))
 
 
 def put_decision(store, rid, n, decision, signature, version=2):
@@ -484,13 +484,13 @@ def ucsf_like(store):
     conditions_cli.migrate_legacy(store, PID)
     for n in range(1, 7):
         view = store.get_view_def(PID, f"inc-{n}")
-        store.update_view(PID, f"inc-{n}", {"base_filter": L.legacy_base_filter_v1(n)},
+        store.update_view(PID, f"inc-{n}", {"base_filter": L.legacy_base_filter_v1(n, fx.INCREMENT_ATTR)},
                           view["version"], "migrate-legacy")
     store.set_conditions_mode(PID, "conditions", "test")
     cp.apply_rules(store, PID, rederive_limit=None)
     rid = next(r.data["id"] for r in store.view_rows(PID, None)
                if r.data["customIdentifier"] == "05300")
-    sig = compile_base(L.legacy_base_filter_v1(4), cp.context(store, PID)).signature(
+    sig = compile_base(L.legacy_base_filter_v1(4, fx.INCREMENT_ATTR), cp.context(store, PID)).signature(
         store.get_rfi(PID, rid).data)
     store.replace_view_decisions(PID, "inc-4", [ViewDecision(
         rid, "inc-4", "rejected", sig, 1, T0, BY)])
@@ -520,13 +520,13 @@ def test_inc_rule_confirm_updates_audited_idempotent_and_keeps_decisions(store):
     code, out = conditions_cli.inc_rule(store, PID, confirm=True, by="op@nyase.com")
     assert code == 0 and out["changed"] is True
     for n in range(1, 7):
-        assert store.get_view_def(PID, f"inc-{n}")["base_filter"] == L.legacy_base_filter(n)
+        assert store.get_view_def(PID, f"inc-{n}")["base_filter"] == L.legacy_base_filter(n, fx.INCREMENT_ATTR)
     audits = [a for a in store.list_audit(PID) if a["by"] == "op@nyase.com"]
     assert len(audits) == 6 and {a["action"] for a in audits} == {"view_updated"}
     assert store.get_view_decisions(PID, "inc-4") == decisions
     ctx = cp.context(store, PID)
     rid, d = next(iter(decisions.items()))
-    new = compile_base(L.legacy_base_filter(4), ctx)
+    new = compile_base(L.legacy_base_filter(4, fx.INCREMENT_ATTR), ctx)
     assert new.signature(store.get_rfi(PID, rid).data) == d.signature  # still fresh
     n_audit = len(store.list_audit(PID, limit=10_000))
     code, again = conditions_cli.inc_rule(store, PID, confirm=True)
@@ -538,7 +538,7 @@ def test_inc_rule_confirm_updates_audited_idempotent_and_keeps_decisions(store):
 def test_inc_rule_refuses_a_hand_edited_view(cli, capsys):
     ucsf_like(cli)
     view = cli.get_view_def(PID, "inc-2")
-    edited = L.legacy_base_filter_v1(2)
+    edited = L.legacy_base_filter_v1(2, fx.INCREMENT_ATTR)
     edited["review"] = None
     cli.update_view(PID, "inc-2", {"base_filter": edited}, view["version"], "someone")
     versions = {v["id"]: v["version"] for v in cli.list_all_views(PID, "rfi")}
@@ -555,7 +555,7 @@ def test_inc_rule_view_edited_after_preflight_writes_nothing(store, monkeypatch)
 
     def edit_inc2_first(pid, updates, by):
         view = store.get_view_def(PID, "inc-2")
-        edited = L.legacy_base_filter_v1(2)
+        edited = L.legacy_base_filter_v1(2, fx.INCREMENT_ATTR)
         edited["review"] = None
         store.update_view(PID, "inc-2", {"base_filter": edited}, view["version"], "someone")
         return real(pid, updates, by)
@@ -565,7 +565,7 @@ def test_inc_rule_view_edited_after_preflight_writes_nothing(store, monkeypatch)
     assert code == 1 and out["error"] == "view_changed" and out["changed"] is False
     assert "INC 2" in out["note"]
     for n in (1, 3, 4, 5, 6):
-        assert store.get_view_def(PID, f"inc-{n}")["base_filter"] == L.legacy_base_filter_v1(n)
+        assert store.get_view_def(PID, f"inc-{n}")["base_filter"] == L.legacy_base_filter_v1(n, fx.INCREMENT_ATTR)
     assert not any(a["by"] == "op@nyase.com" for a in store.list_audit(PID, limit=10_000))
     assert len(store.list_audit(PID, limit=10_000)) == n_audit + 1  # only the hand edit
     assert not any(v.get("updated") for v in out["views"].values())
@@ -600,3 +600,18 @@ def test_inc_rule_preview_reads_each_store_method_once(store, monkeypatch):
     assert code == 0 and out["reviewToIncluded"] == 2
     assert not [c for c in calls if c[0] == "get_rfi"]
     assert len(calls) == len(set(calls)), sorted(c for c in calls if calls.count(c) > 1)
+
+
+def test_migrate_and_inc_rule_refuse_without_an_increment_field(cli, monkeypatch, capsys):
+    """The INC rules need the Increment field's key, found by name in the project's catalog:
+    no field named "Increment" (here: the catalog source with an unnamed catalog) -> refused
+    (exit 2), nothing written."""
+    ucsf_like(cli)
+    versions = {v["id"]: v["version"] for v in cli.list_all_views(PID, "rfi")}
+    monkeypatch.setenv("FIELD_CATALOG_SOURCE", "catalog")
+    assert conditions_cli.main(["inc-rule", "--project", PID, "--confirm"]) == 2
+    assert 'no field named "Increment"' in capsys.readouterr().err
+    cli.set_conditions_mode(PID, "legacy", "test")
+    assert conditions_cli.main(["migrate-legacy", "--project", PID, "--replace"]) == 2
+    assert 'no field named "Increment"' in capsys.readouterr().err
+    assert {v["id"]: v["version"] for v in cli.list_all_views(PID, "rfi")} == versions

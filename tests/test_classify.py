@@ -175,7 +175,7 @@ def test_written_out_negatives(text):
 def test_non_range_evidence_signature_unchanged():
     # Literal pre-change values (computed before the edit); no ranges -> identical evidence.
     rfi = fx.make_rfi(rfiTypeId=fx.TYPE_INC3, title="INC 3/4 - Beam", question="see INC2 and NC5, 3/4/2026")
-    ev = C.collect_evidence(rfi, fx.RFI_TYPES, OPTIONS)
+    ev = C.collect_evidence(rfi, fx.RFI_TYPES, OPTIONS, fx.INCREMENT_ATTR)
     assert C.evidence_signature(ev) == "92731d709e98866c"
 
 
@@ -213,22 +213,22 @@ def test_dropdown_multiple_values_and_unknown_id_ignored():
         {"id": fx.INCREMENT_ATTR,
          "values": [fx.INCREMENT_OPTIONS[2], fx.INCREMENT_OPTIONS[3], "not-a-known-option-id"]},
     ]
-    ev = C.dropdown_evidence(attrs, OPTIONS)
+    ev = C.dropdown_evidence(attrs, OPTIONS, fx.INCREMENT_ATTR)
     assert all(e.source == "dropdown" and e.kind == "exact" for e in ev)
     assert set().union(*(e.incs for e in ev)) == {2, 3}
     assert len(ev) == 2
 
 
 def test_dropdown_empty_or_absent():
-    assert C.dropdown_evidence([fx.increment_attr(None)], OPTIONS) == []
-    assert C.dropdown_evidence([], OPTIONS) == []
-    assert C.dropdown_evidence(None, OPTIONS) == []
+    assert C.dropdown_evidence([fx.increment_attr(None)], OPTIONS, fx.INCREMENT_ATTR) == []
+    assert C.dropdown_evidence([], OPTIONS, fx.INCREMENT_ATTR) == []
+    assert C.dropdown_evidence(None, OPTIONS, fx.INCREMENT_ATTR) == []
 
 
 # --------------------------------------------------------------------------- tiers on real RFIs
 
 def _cls(rfi, n):
-    return C.classify(C.collect_evidence(rfi, fx.RFI_TYPES, OPTIONS), n)
+    return C.classify(C.collect_evidence(rfi, fx.RFI_TYPES, OPTIONS, fx.INCREMENT_ATTR), n)
 
 
 def test_05887_high():
@@ -432,32 +432,32 @@ def test_reason_is_semicolon_joined():
 
 def test_signature_defined_when_unclassified():
     rfi = fx.make_rfi(title="Nothing here")
-    ev = C.collect_evidence(rfi, fx.RFI_TYPES, OPTIONS)
+    ev = C.collect_evidence(rfi, fx.RFI_TYPES, OPTIONS, fx.INCREMENT_ATTR)
     assert C.classify(ev, 3) is None
     sig = C.evidence_signature(ev)
     assert isinstance(sig, str) and len(sig) == 16
     int(sig, 16)
     # also when there is evidence for another increment only
-    ev2 = C.collect_evidence(fx.RFI_05891, fx.RFI_TYPES, OPTIONS)
+    ev2 = C.collect_evidence(fx.RFI_05891, fx.RFI_TYPES, OPTIONS, fx.INCREMENT_ATTR)
     assert C.classify(ev2, 5) is None
     assert len(C.evidence_signature(ev2)) == 16
 
 
 def test_signature_changes_with_evidence_and_version(monkeypatch):
     base = fx.make_rfi(rfiTypeId=fx.TYPE_INC3, title="INC 3 - Beam")
-    ev = C.collect_evidence(base, fx.RFI_TYPES, OPTIONS)
+    ev = C.collect_evidence(base, fx.RFI_TYPES, OPTIONS, fx.INCREMENT_ATTR)
     sig = C.evidence_signature(ev)
     # deterministic and order-independent
     assert C.evidence_signature(list(reversed(ev))) == sig
     # unrelated text change keeps the signature
     same = dict(base, title="INC 3 - Column")
-    assert C.evidence_signature(C.collect_evidence(same, fx.RFI_TYPES, OPTIONS)) == sig
+    assert C.evidence_signature(C.collect_evidence(same, fx.RFI_TYPES, OPTIONS, fx.INCREMENT_ATTR)) == sig
     # other-increment evidence changes it
     more = dict(base, question="see INC4")
-    assert C.evidence_signature(C.collect_evidence(more, fx.RFI_TYPES, OPTIONS)) != sig
+    assert C.evidence_signature(C.collect_evidence(more, fx.RFI_TYPES, OPTIONS, fx.INCREMENT_ATTR)) != sig
     # dropdown change changes it
     dd = dict(base, customAttributes=[fx.increment_attr(3)])
-    assert C.evidence_signature(C.collect_evidence(dd, fx.RFI_TYPES, OPTIONS)) != sig
+    assert C.evidence_signature(C.collect_evidence(dd, fx.RFI_TYPES, OPTIONS, fx.INCREMENT_ATTR)) != sig
     # matches the documented formula
     payload = json.dumps([C.CLASSIFIER_VERSION,
                           sorted((e.source, e.raw, sorted(e.incs)) for e in ev)])
@@ -482,3 +482,10 @@ def test_parse_view_increment():
     assert C.parse_view_increment("Custom Search") is None
     assert C.parse_view_increment("") is None
     assert C.parse_view_increment(None) is None
+
+
+def test_dropdown_reads_only_the_given_increment_field():
+    attrs = [fx.increment_attr(3)]
+    assert C.dropdown_evidence(attrs, OPTIONS, None) == []          # project without the field
+    assert C.dropdown_evidence(attrs, OPTIONS, "another-field") == []
+    assert C.dropdown_evidence(attrs, OPTIONS, fx.INCREMENT_ATTR)[0].incs == frozenset({3})

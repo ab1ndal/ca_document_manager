@@ -477,7 +477,7 @@ def test_try_targets_no_writes_no_acc(clock):
         {"target": "scope", "condition": L.legacy_scope()},
         {"target": "scope", "condition": cond({"field": "status", "op": "in",
                                                "values": ["open"]})},
-        {"target": "base", "baseFilter": L.legacy_base_filter(3)},
+        {"target": "base", "baseFilter": L.legacy_base_filter(3, fx.INCREMENT_ATTR)},
         {"target": "filter", "condition": title_has("item"), "viewId": "inc-3"},
         {"target": "filter", "condition": title_has("item")},
         {"target": "highlight", "condition": title_has("item"), "viewId": "inc-3"},
@@ -509,7 +509,7 @@ def test_try_results(cenv):
     timed = tryit(target="scope", condition=cond({"field": "dueDate", "op": "overdue"}))
     assert timed["count"] == 0 and timed["errors"]
 
-    base = tryit(target="base", baseFilter=L.legacy_base_filter(3))
+    base = tryit(target="base", baseFilter=L.legacy_base_filter(3, fx.INCREMENT_ATTR))
     rows = cenv.http.get(f"{BASE}/views/inc-3/rows", headers=AUTH).json()
     assert base["counts"] == {"items": rows["counts"]["items"],
                               "review": rows["counts"]["review"]}
@@ -522,7 +522,7 @@ def test_try_results(cenv):
     # the draft replaces the saved filter and query (not stacked on them)
     narrow = new_view(cenv, PM_AUTH, name="Narrow", visibility="shared",
                       filter=title_has("penthouse"), query="seq",
-                      baseFilter=L.legacy_base_filter(3)).json()
+                      baseFilter=L.legacy_base_filter(3, fx.INCREMENT_ATTR)).json()
     assert cenv.http.get(f"{BASE}/views/{narrow['id']}/rows",
                          headers=AUTH).json()["counts"]["items"] == 1
     broad = tryit(target="filter", condition=title_has("inc", "nc"), viewId=narrow["id"])
@@ -568,7 +568,7 @@ def test_try_examples_max_10_and_why_has_no_ids(clock):
                      {"field": "assignedTo", "op": "in", "values": [CONNECTION]},
                      {"field": "rfiTypeId", "op": "in", "values": [fx.TYPE_DEFAULT]},
                      inc_tag(3, "any")]})},
-                 {"target": "base", "baseFilter": L.legacy_base_filter(3)}):
+                 {"target": "base", "baseFilter": L.legacy_base_filter(3, fx.INCREMENT_ATTR)}):
         out = env.http.post(f"{BASE}/conditions/try", headers=PM_AUTH,
                             json={"kind": "rfi", **body}).json()
         assert out["count"] > 10 and len(out["examples"]) == 10, (body, out)

@@ -9,7 +9,6 @@ from functools import lru_cache
 from pathlib import Path
 
 _FIELD_LIST_PATH = Path(__file__).parent / "userInput" / "fieldList.json"
-_INCREMENT_ATTR = "ba7a05f1-6973-45f6-afbd-62d30cf79979"
 
 ROW_META = (
     "id", "customIdentifier", "title", "status", "matchedBy", "reason",
@@ -35,8 +34,10 @@ def load_field_list() -> dict:
     return copy.deepcopy(_field_list())
 
 
-def increment_options() -> dict[str, str]:
-    group = _field_list().get("custom_groups", {}).get(_INCREMENT_ATTR, {})
+def increment_options(key: str | None) -> dict[str, str]:
+    """The field list's options (id -> label) of the custom field `key` (the project's
+    Increment field, found by name: `named_fields.increment_field`); {} when it has none."""
+    group = _field_list().get("custom_groups", {}).get(key, {}) if key else {}
     return dict(group.get("options", {}))
 
 

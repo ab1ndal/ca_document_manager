@@ -14,8 +14,8 @@ import re
 from backend import classify
 from backend.conditions import history
 from backend.acc.fields import BUILTIN_RFI_FIELDS
-from backend.fields import (_UUID, UNNAMED_FIELD, increment_options, parse_query,
-                            strip_increment_terms)
+from backend.fields import _UUID, UNNAMED_FIELD, parse_query, strip_increment_terms
+from backend.named_fields import IncrementField
 from backend.store import OPEN_STATUSES, normalize_view_columns
 
 __all__ = ["DEFAULT_FIELDS", "LEGACY_TAG_SET", "column_keys", "legacy_base_filter",
@@ -29,11 +29,13 @@ LEGACY_TAG_SET: dict = {
 
 _INCS = range(1, 7)
 _TYPE = "rfiTypeId"
-_DROPDOWN = classify.INCREMENT_ATTR
 _TITLE = "title"
 _QUESTION = "question"
-_LABELS = {_TYPE: "Type names INC {}", _DROPDOWN: "Increment field says INC {}",
-           _TITLE: "Title tag INC {}", _QUESTION: "Question mentions INC {}"}
+# Leaf labels by field; any other field is the project's Increment field (its key is found by
+# name, `named_fields.increment_field`, and passed in: never a hard-coded id).
+_LABELS = {_TYPE: "Type names INC {}", _TITLE: "Title tag INC {}",
+           _QUESTION: "Question mentions INC {}"}
+_DROPDOWN_LABEL = "Increment field says INC {}"
 _INC_VIEW = re.compile(r"^inc-([1-6])$")
 
 
@@ -59,7 +61,7 @@ def _tag(field: str, match: str, m: int | None = None) -> dict:
     leaf = {"field": field, "op": "has_tag", "tag": LEGACY_TAG_SET["id"], "match": match}
     if m is not None:
         leaf["values"] = [m]
-        leaf["label"] = _LABELS[field].format(m)
+        leaf["label"] = _LABELS.get(field, _DROPDOWN_LABEL).format(m)
     return leaf
 
 
@@ -68,26 +70,26 @@ def _not_disagree(field: str, n: int) -> dict:
     return {"any": [_tag(field, "none"), _tag(field, "any", n)]}
 
 
-def _review(n: int) -> dict:
+def _review(n: int, D: str) -> dict:
     """Any mention of INC n, except a question-only mention when the title's clean tag and the
-    Increment field (dropdown or type) agree on some increment (unchanged since v1)."""
-    T, D, Ti, Q = _TYPE, _DROPDOWN, _TITLE, _QUESTION
+    Increment field `D` (dropdown or type) agree on some increment (unchanged since v1)."""
+    T, Ti, Q = _TYPE, _TITLE, _QUESTION
     settled = [{"all": [_tag(Ti, "clean", m), _tag(field, "any", m)]}
                for m in _INCS for field in (T, D)]
     return {"any": [_tag(T, "any", n), _tag(D, "any", n), _tag(Ti, "any", n),
                     {"all": [_tag(Q, "any", n), {"none": settled}]}]}
 
 
-def legacy_base_filter_v1(n: int) -> dict:
+def legacy_base_filter_v1(n: int, increment_key: str) -> dict:
     """The rule `migrate-legacy` wrote before 2026-12-03 (include = by type or by a clean title
-    tag naming INC n that the Increment field also names). Frozen: `conditions_cli inc-rule`
-    recognises stored views by it; never change it."""
-    T, D, Ti = _TYPE, _DROPDOWN, _TITLE
+    tag naming INC n that the Increment field `increment_key` also names). Frozen:
+    `conditions_cli inc-rule` recognises stored views by it; never change it."""
+    T, D, Ti = _TYPE, increment_key, _TITLE
     include = {"any": [
         {"all": [_tag(T, "any", n), _not_disagree(D, n), _not_disagree(Ti, n)]},
         {"all": [_tag(T, "none"), _tag(D, "any", n), _tag(Ti, "clean", n),
                  _not_disagree(Ti, n)]}]}
-    return {"include": _cond(include), "review": _cond(_review(n))}
+    return {"include": _cond(include), "review": _cond(_review(n, D))}
 
 
 def _shares(a: str, b: str) -> list[dict]:
@@ -95,20 +97,20 @@ def _shares(a: str, b: str) -> list[dict]:
     return [{"all": [_tag(a, "any", m), _tag(b, "any", m)]} for m in _INCS]
 
 
-def legacy_base_filter(n: int) -> dict:
+def legacy_base_filter(n: int, increment_key: str) -> dict:
     """`classify.classify(ev, n)` as a base filter: include unless a mismatch (`classify.
-    mismatch`): the Increment field names INC n and shares an increment with the title and
+    mismatch`): the Increment field (`increment_key`) names INC n and shares an increment with the title and
     with the type (each when it names any); or the field is empty and the type names INC n and
     shares one with the title; or neither names any and the title names INC n. Review = any
     mention of INC n (question-only rule as `_review`)."""
-    T, D, Ti = _TYPE, _DROPDOWN, _TITLE
+    T, D, Ti = _TYPE, increment_key, _TITLE
     include = {"any": [
         {"all": [_tag(D, "any", n), {"any": [_tag(Ti, "none"), *_shares(Ti, D)]},
                  {"any": [_tag(T, "none"), *_shares(T, D)]}]},
         {"all": [_tag(D, "none"), _tag(T, "any", n),
                  {"any": [_tag(Ti, "none"), *_shares(Ti, T)]}]},
         {"all": [_tag(D, "none"), _tag(T, "none"), _tag(Ti, "any", n)]}]}
-    return {"include": _cond(include), "review": _cond(_review(n))}
+    return {"include": _cond(include), "review": _cond(_review(n, D))}
 
 
 # ---------------------------------------------------------------- views
@@ -186,12 +188,13 @@ def column_keys(columns: object) -> list[str]:
     return [c["key"] for c in legacy_columns(columns) if c["enabled"]]
 
 
-def legacy_view(n: int, saved_cfg: dict | None, catalog=None) -> dict:
+def legacy_view(n: int, saved_cfg: dict | None, catalog=None, *, increment_key: str) -> dict:
     """View `inc-n` from today's saved INC n config (`{"searchTerm", "fields"}`); its columns
-    are the config's field objects (`legacy_columns`)."""
+    are the config's field objects (`legacy_columns`); `increment_key`: the project's
+    Increment field."""
     cfg = saved_cfg if isinstance(saved_cfg, dict) else {}
     return {"id": f"inc-{n}", "name": f"INC {n}", "visibility": "shared", "owner_key": None,
-            "filter": _cond({"all": []}), "base_filter": legacy_base_filter(n),
+            "filter": _cond({"all": []}), "base_filter": legacy_base_filter(n, increment_key),
             "query": legacy_view_query(cfg.get("searchTerm") or "", n),
             "columns": legacy_columns(_saved_fields(cfg), catalog), "position": n}
 
@@ -220,7 +223,7 @@ def mirror_config(view: dict, saved_cfg: dict | None = None,
 # ---------------------------------------------------------------- decisions
 
 def legacy_signature_fresh(data: dict, decision_signature: str | None,
-                           types: dict[str, str]) -> bool:
+                           types: dict[str, str], increment: IncrementField) -> bool:
     """Is a legacy decision (by its classifier signature) still fresh for `data`?"""
-    evidence = classify.collect_evidence(data, types, increment_options())
+    evidence = classify.collect_evidence(data, types, increment.options, increment.key)
     return classify.evidence_signature(evidence) == decision_signature

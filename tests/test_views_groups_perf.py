@@ -49,7 +49,7 @@ def _store(rows: list[dict], *, widened: bool) -> InMemoryStore:
                            v, BY)
     store.put_settings_doc(P, "received:rfi",
                            DEFAULT_RECEIVED if widened else L.legacy_received(), 0, BY)
-    store.create_view(P, "rfi", L.legacy_view(3, None), BY)
+    store.create_view(P, "rfi", L.legacy_view(3, None, increment_key=fx.INCREMENT_ATTR), BY)
     entries = [{"model": "rfi", "action": "update", "published": f"2026-01-01T00:{i:02d}:00Z",
                 "user": {"id": fx.OTHER_USER_ID}, "rfi": {"status": "open", "title": "x" * 80}}
                for i in range(LOG_ENTRIES)]

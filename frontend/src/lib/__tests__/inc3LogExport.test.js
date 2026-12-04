@@ -1,6 +1,13 @@
 import { describe, it, expect } from "vitest";
 import ExcelJS from "exceljs";
-import { INC3_LOG_COLUMNS, buildInc3LogRows, buildInc3LogWorkbook, toExcelDate } from "../inc3LogExport.js";
+import {
+  INC3_LOG_COLUMNS,
+  blankColumnsMessage,
+  blankInc3LogColumns,
+  buildInc3LogRows,
+  buildInc3LogWorkbook,
+  toExcelDate,
+} from "../inc3LogExport.js";
 
 const log = (over = {}) => ({
   "Hot RFIs": "",
@@ -93,5 +100,35 @@ describe("INC 3 log export names the shown group", () => {
     expect(back.getWorksheet("RFIs").getRow(1).values.slice(1)).toEqual(INC3_LOG_COLUMNS);
     const legacy = buildInc3LogWorkbook(ExcelJS, rows, new Date("2026-03-20T00:00:00Z"));
     expect(legacy.subject || "").toBe("");
+  });
+});
+
+describe("INC 3 log columns left blank (a field the log reads is missing)", () => {
+  const MISSING = 'no field named "Trade Partner" in this project';
+  const SEVERAL = 'several fields are named "CCD #, NMA/ACD #" in this project';
+  const blankRow = { inc3Log: { ...log(), _blank: { "NMA/ACD #": SEVERAL, "Trade Partner": MISSING, "CCD #": SEVERAL } } };
+
+  it("collects the columns in sheet order and words one warning grouped by reason", () => {
+    const blank = blankInc3LogColumns([{ inc3Log: log() }, blankRow]);
+    expect([...blank.keys()]).toEqual(["Trade Partner", "CCD #", "NMA/ACD #"]);
+    expect(blankColumnsMessage(blank)).toBe(
+      `Left blank in the INC 3 log: Trade Partner (${MISSING}); CCD #, NMA/ACD # (${SEVERAL}).`
+    );
+    expect(blankInc3LogColumns([{ inc3Log: { ...log(), _blank: {} } }]).size).toBe(0);
+    expect(blankColumnsMessage(new Map())).toBe("");
+  });
+
+  it("the header of a blank column carries a note; header text unchanged", async () => {
+    const rows = buildInc3LogRows([blankRow]);
+    const blank = blankInc3LogColumns([blankRow]);
+    const wb = buildInc3LogWorkbook(ExcelJS, rows, new Date("2026-03-20T00:00:00Z"), { blank });
+    const back = new ExcelJS.Workbook();
+    await back.xlsx.load(await wb.xlsx.writeBuffer());
+    const ws = back.getWorksheet("RFIs");
+    expect(ws.getRow(1).values.slice(1)).toEqual(INC3_LOG_COLUMNS);
+    const note = (c) => ws.getRow(1).getCell(INC3_LOG_COLUMNS.indexOf(c) + 1).note;
+    const text = (n) => (typeof n === "string" ? n : (n?.texts || []).map((t) => t.text).join(""));
+    expect(text(note("Trade Partner"))).toBe(`Left blank: ${MISSING}.`);
+    expect(note("RFI Number")).toBeFalsy();
   });
 });

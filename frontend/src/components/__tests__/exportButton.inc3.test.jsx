@@ -92,3 +92,18 @@ describe("exportGroupOf (MainPage: the group exports follow)", () => {
     expect(exportGroupOf(null, { group: "closed" }, "closed")).toBeNull();
   });
 });
+
+describe("INC 3 log export warns about blank columns", () => {
+  it("rows with _blank: warn is called once with the columns; none: not called", async () => {
+    const why = 'no field named "Trade Partner" in this project';
+    const api = { get: vi.fn(async () => ({ items: [{ id: "a", inc3Log: { "RFI Number": "1", _blank: { "Trade Partner": why } } }] })) };
+    const warn = vi.fn();
+    const loadExcel = () => import("exceljs");
+    expect(await exportInc3Log({ api, data: { view: "INC 3" }, meta: { view: "INC 3" }, loadExcel, save: vi.fn(), warn })).toBe(1);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toBe(`Left blank in the INC 3 log: Trade Partner (${why}).`);
+    const quiet = vi.fn();
+    await exportInc3Log({ api: mockApi(), data: { view: "INC 3" }, meta: { view: "INC 3" }, loadExcel, save: vi.fn(), warn: quiet });
+    expect(quiet).not.toHaveBeenCalled();
+  });
+});

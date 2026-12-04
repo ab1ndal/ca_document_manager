@@ -62,6 +62,7 @@ from backend.conditions.tags import TagSet
 from backend.conditions_legacy import (LEGACY_TAG_SET, legacy_base_filter,
                                        legacy_base_filter_v1, legacy_received, legacy_scope,
                                        legacy_signature_fresh, legacy_view)
+from backend.named_fields import INCREMENT, IncrementField, NamedField, increment_field
 from backend.history import trim_activity
 from backend.store import CONDITIONS_MODES, ViewDecision
 
@@ -97,14 +98,24 @@ def _need_project(store, project_id: str) -> None:
 
 # ---------------------------------------------------------------- migrate-legacy
 
+def _increment(catalog) -> IncrementField:
+    """The project's Increment field, found by name; none or several -> ValueError (refused,
+    nothing written: the INC rules need it)."""
+    inc = increment_field(catalog)
+    if inc.key is None:
+        raise ValueError(NamedField(INCREMENT, None, inc.problem).describe())
+    return inc
+
+
 def _plan(store, pid: str) -> dict:
     """Everything `migrate_legacy` would write; compiled and checked before any write."""
     ctx = cp.context(store, pid)
+    inc = _increment(ctx.catalog)
     ctx = dataclasses.replace(ctx, tag_sets={LEGACY_TAG_SET["id"]: TagSet.from_json(LEGACY_TAG_SET)})
     saved = store.get_config(pid, "increments") or {}
     views, bases = [], {}
     for n in INCS:
-        view = legacy_view(n, saved.get(f"INC {n}"), ctx.catalog)
+        view = legacy_view(n, saved.get(f"INC {n}"), ctx.catalog, increment_key=inc.key)
         base = compile_base(view["base_filter"], ctx)
         if isinstance(base, CompileError):
             raise ValueError(f"legacy view inc-{n} does not compile: {'; '.join(base.messages)}")
@@ -118,7 +129,7 @@ def _plan(store, pid: str) -> dict:
         for rid, d in store.get_decisions(pid, n).items():
             stored = store.get_rfi(pid, rid)
             is_fresh = stored is not None and legacy_signature_fresh(
-                stored.data, d.signature, types)
+                stored.data, d.signature, types, inc)
             sig = bases[n].signature(stored.data) if is_fresh else None
             fresh, stale = fresh + is_fresh, stale + (not is_fresh)
             rows.append(ViewDecision(rid, f"inc-{n}", d.decision, sig, d.version, d.decided_at,
@@ -138,7 +149,8 @@ def migrate_legacy(store, pid: str, *, dry_run: bool = False, replace: bool = Fa
                    by: str = BY) -> dict:
     """Write UCSF's legacy rules as condition data (never the mode). Unknown project ->
     KeyError; any view present and not `replace` -> ValueError("views_exist"); `replace`
-    outside legacy mode -> ValueError("mode_not_legacy").
+    outside legacy mode -> ValueError("mode_not_legacy"); no single field named "Increment"
+    in the project's catalog -> ValueError (the rules need its key, found by name).
 
     Run it while no one is deciding: the decisions are read into the plan first and written
     after, so a decision made in between is not copied (prove reports it). A run that stopped
@@ -354,21 +366,21 @@ def _inc_views(store, pid: str) -> dict[int, dict]:
     return {n: views[f"inc-{n}"] for n in INCS if f"inc-{n}" in views}
 
 
-def _rule_state(view: dict, n: int) -> str:
+def _rule_state(view: dict, n: int, inc_key: str) -> str:
     base = view.get("base_filter")
-    if base == legacy_base_filter(n):
+    if base == legacy_base_filter(n, inc_key):
         return "current"
-    if base == legacy_base_filter_v1(n):
+    if base == legacy_base_filter_v1(n, inc_key):
         return "previous"
     return "customised"
 
 
-def _inc_moves(store, pid: str, n: int, view: dict, ctx, rows) -> dict:
+def _inc_moves(store, pid: str, n: int, view: dict, ctx, rows, inc_key: str) -> dict:
     """RFIs the new INC n rule places in another base bucket than the stored one, among the
     rows the views draw from that the view's filter keeps and no decision places (a decision
     applies first, so a decided RFI does not move). Named by number, never by id."""
     old = compile_base(view["base_filter"], ctx)
-    new = compile_base(legacy_base_filter(n), ctx)
+    new = compile_base(legacy_base_filter(n, inc_key), ctx)
     if isinstance(old, CompileError) or isinstance(new, CompileError):
         raise IncRuleRefused(f"INC {n}: the rule does not compile")
     flt = view.get("filter")
@@ -406,7 +418,9 @@ def inc_rule(store, pid: str, *, confirm: bool = False, by: str = INC_RULE_BY
     `view_updated` each); a view changed meanwhile (StaleView) -> exit 1 with nothing
     written (no view half-migrated), run again. Idempotent: a second run finds every
     view current. Refused (IncRuleRefused, exit 2, nothing written): a view whose rule was
-    edited by hand (neither the previous nor the current rule). Unknown project -> KeyError."""
+    edited by hand (neither the previous nor the current rule), or no single field named
+    "Increment" in the project's catalog (its key is found by name). Unknown project ->
+    KeyError."""
     from backend.errors import StaleView
 
     _need_project(store, pid)
@@ -415,18 +429,22 @@ def inc_rule(store, pid: str, *, confirm: bool = False, by: str = INC_RULE_BY
     if not views:
         return 0, {**out, "changed": False,
                    "note": "no INC views; legacy mode already uses the rule in code"}
-    custom = [f"INC {n}" for n, v in views.items() if _rule_state(v, n) == "customised"]
+    ctx = cp.context(store, pid)
+    inc = increment_field(ctx.catalog)
+    if inc.key is None:
+        raise IncRuleRefused(NamedField(INCREMENT, None, inc.problem).describe())
+    custom = [f"INC {n}" for n, v in views.items()
+              if _rule_state(v, n, inc.key) == "customised"]
     if custom:
         raise IncRuleRefused(f"{', '.join(custom)}: the stored rule was edited by hand; "
                              "not changed (update it in the app or rebuild it)")
-    ctx = cp.context(store, pid)
     rows = store.view_rows(pid, None)
-    due = [n for n, v in views.items() if _rule_state(v, n) == "previous"]
+    due = [n for n, v in views.items() if _rule_state(v, n, inc.key) == "previous"]
     total = 0
     for n, view in views.items():
-        entry: dict = {"rule": _rule_state(view, n)}
+        entry: dict = {"rule": _rule_state(view, n, inc.key)}
         if n in due:
-            entry.update(_inc_moves(store, pid, n, view, ctx, rows))
+            entry.update(_inc_moves(store, pid, n, view, ctx, rows, inc.key))
             entry["reviewToIncluded"] = len(entry["moves"].get("review -> include", []))
             total += entry["reviewToIncluded"]
         out["views"][f"INC {n}"] = entry
@@ -439,7 +457,7 @@ def inc_rule(store, pid: str, *, confirm: bool = False, by: str = INC_RULE_BY
     if not due:
         return 0, {**out, "changed": False}
     try:  # one transaction: every due view or none
-        store.update_views(pid, [(f"inc-{n}", {"base_filter": legacy_base_filter(n)},
+        store.update_views(pid, [(f"inc-{n}", {"base_filter": legacy_base_filter(n, inc.key)},
                                   views[n]["version"]) for n in due], by)
     except StaleView as e:
         vid = str(e.view.get("id") or "")

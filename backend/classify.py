@@ -16,7 +16,6 @@ from typing import Iterable, Literal
 from backend.conditions.tags import normalize
 
 CLASSIFIER_VERSION = 2
-INCREMENT_ATTR = "ba7a05f1-6973-45f6-afbd-62d30cf79979"
 
 Source = Literal["type", "dropdown", "title", "question"]
 SOURCES: tuple[str, ...] = ("type", "dropdown", "title", "question")
@@ -123,11 +122,16 @@ def type_evidence(name) -> list[Evidence]:
             for m in TYPE_RE.finditer(normalize(name))]
 
 
-def dropdown_evidence(custom_attributes, options: dict[str, str]) -> list[Evidence]:
-    """Evidence from the Increment dropdown; option ids missing from `options` are ignored."""
+def dropdown_evidence(custom_attributes, options: dict[str, str],
+                      increment_key: str | None) -> list[Evidence]:
+    """Evidence from the Increment dropdown (the project's field `increment_key`, found by name:
+    `named_fields.increment_field`; None = the project has none); option ids missing from
+    `options` are ignored."""
     out: list[Evidence] = []
+    if not increment_key:
+        return out
     for attr in custom_attributes or []:
-        if not isinstance(attr, dict) or attr.get("id") != INCREMENT_ATTR:
+        if not isinstance(attr, dict) or attr.get("id") != increment_key:
             continue
         for value in attr.get("values") or []:
             option_id = value.get("id") if isinstance(value, dict) else value
@@ -140,10 +144,11 @@ def dropdown_evidence(custom_attributes, options: dict[str, str]) -> list[Eviden
     return out
 
 
-def collect_evidence(rfi: dict, type_names: dict[str, str], options: dict[str, str]) -> list[Evidence]:
+def collect_evidence(rfi: dict, type_names: dict[str, str], options: dict[str, str],
+                     increment_key: str | None) -> list[Evidence]:
     return [
         *type_evidence((type_names or {}).get(rfi.get("rfiTypeId"))),
-        *dropdown_evidence(rfi.get("customAttributes"), options),
+        *dropdown_evidence(rfi.get("customAttributes"), options, increment_key),
         *text_evidence(rfi.get("title"), "title"),
         *text_evidence(rfi.get("question"), "question"),
     ]

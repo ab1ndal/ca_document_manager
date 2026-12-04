@@ -75,11 +75,36 @@ export function buildInc3LogRows(rows) {
 const SUGGESTED_NOTE = "Suggested from the response text — please check.";
 
 /**
+ * Columns the server left blank because the project has no single custom field with the name
+ * the log reads (row `_blank`: column -> why), in sheet order: Map(column -> why).
+ */
+export function blankInc3LogColumns(rows) {
+  const found = new Map();
+  for (const r of rows || []) {
+    const blank = r?.[INC3_LOG_FIELD]?._blank;
+    if (!blank || typeof blank !== "object") continue;
+    for (const [col, why] of Object.entries(blank)) {
+      if (!found.has(col)) found.set(col, String(why));
+    }
+  }
+  return new Map(INC3_LOG_COLUMNS.filter((c) => found.has(c)).map((c) => [c, found.get(c)]));
+}
+
+/** The warning for blank columns ("" when none): columns grouped by reason. */
+export function blankColumnsMessage(blank) {
+  if (!blank || !blank.size) return "";
+  const byWhy = new Map();
+  for (const [col, why] of blank) byWhy.set(why, [...(byWhy.get(why) || []), col]);
+  const parts = [...byWhy].map(([why, cols]) => `${cols.join(", ")} (${why})`);
+  return `Left blank in the INC 3 log: ${parts.join("; ")}.`;
+}
+
+/**
  * The team's master-sheet layout: exact headers/order, real dates, suggested cells italic.
  * `group` (conditions mode) is named in the workbook's subject ("Show: Closed"); the RFIs
  * sheet's header row stays the master sheet's so the rows paste as they are.
  */
-export function buildInc3LogWorkbook(ExcelJS, rows, exportedAt, { group } = {}) {
+export function buildInc3LogWorkbook(ExcelJS, rows, exportedAt, { group, blank } = {}) {
   const wb = new ExcelJS.Workbook();
   wb.creator = "CA Document Manager";
   wb.created = exportedAt;
@@ -91,6 +116,10 @@ export function buildInc3LogWorkbook(ExcelJS, rows, exportedAt, { group } = {}) 
     width: header === "Response" || header === "Description" ? 60 : INC3_LOG_DATE_COLUMNS.has(header) ? 13 : 16,
   }));
   ws.getRow(1).font = { bold: true };
+  // a column left blank says why on its header (the header text stays the master sheet's)
+  INC3_LOG_COLUMNS.forEach((col, i) => {
+    if (blank?.has(col)) ws.getRow(1).getCell(i + 1).note = `Left blank: ${blank.get(col)}.`;
+  });
   for (const r of rows) {
     const row = ws.addRow(r.values);
     INC3_LOG_COLUMNS.forEach((col, i) => {
@@ -120,9 +149,10 @@ export async function fetchInc3LogRows(api, { view, viewId, byId = false, q = ""
 /**
  * The INC 3 log export of the shown view and group: fresh rows from the server (by id for a
  * saved view), the workbook, then `save(buffer, fileName)`. Returns the rows exported (0 =
- * nothing to export, nothing saved). `loadExcel`: resolves to the ExcelJS module.
+ * nothing to export, nothing saved). `loadExcel`: resolves to the ExcelJS module. `warn`:
+ * called with the message when columns were left blank (a field the log reads is missing).
  */
-export async function exportInc3Log({ api, data, meta, group = null, loadExcel, save, now = () => new Date() }) {
+export async function exportInc3Log({ api, data, meta, group = null, loadExcel, save, now = () => new Date(), warn }) {
   const view = meta?.byId ? meta?.view : data?.view || meta?.view;
   const [items, { default: ExcelJS }] = await Promise.all([
     fetchInc3LogRows(api, { view, viewId: meta?.viewId, byId: !!meta?.byId, q: meta?.q || "", group }),
@@ -131,7 +161,9 @@ export async function exportInc3Log({ api, data, meta, group = null, loadExcel, 
   const rows = buildInc3LogRows(items);
   if (!rows.length) return 0;
   const exportedAt = now();
-  const wb = buildInc3LogWorkbook(ExcelJS, rows, exportedAt, { group });
+  const blank = blankInc3LogColumns(items);
+  const wb = buildInc3LogWorkbook(ExcelJS, rows, exportedAt, { group, blank });
   save(await wb.xlsx.writeBuffer(), exportFileName("INC3_Log", view, group, formatFileStamp(exportedAt)));
+  if (blank.size) warn?.(blankColumnsMessage(blank));
   return rows.length;
 }

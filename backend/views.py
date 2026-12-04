@@ -39,11 +39,11 @@ from backend.classify import classify, collect_evidence, evidence_signature, par
 from backend.conditions_legacy import column_keys
 from backend.errors import Conflict, NotFound
 from backend.history import activity_timeline, comment_list, replace_mentions
+from backend.named_fields import increment_field
 from backend.fields import (
     ROW_META,
     custom_field_order,
     flatten_custom_attributes,
-    increment_options,
     matches_query,
     parse_query,
     pick_fields,
@@ -1289,13 +1289,19 @@ class ViewService:
         catalog = self._catalog()
         # cell text: every option's label ("Unnamed option N" when unnamed, never an id)
         option_map = catalog.option_display_labels()
+        increment = increment_field(catalog)
+        if increment.key is None:
+            log.warning("project %s: %s", self.project_id, increment.warning())
         return {
             "identity": identity,
             "user_id": identity.get("user_id") if identity else None,
             "types": types,
-            # user decision: Increment options stay field-list-only until piece 3, so a catalog
-            # name can never move an RFI between INC buckets
-            "options": increment_options(),
+            # The Increment field is found by name (`named_fields`); user decision: its options
+            # stay field-list-only for a field the field list knows (UCSF), so a catalog name
+            # can never move an RFI between INC buckets
+            "options": increment.options,
+            "increment_key": increment.key,
+            "increment_warning": increment.warning(),
             "locations": self.store.get_locations(self.project_id),
             "option_map": option_map,
             "date_keys": catalog.date_keys(),
@@ -1343,7 +1349,7 @@ class ViewService:
                 decisions: dict[str, Decision]) -> tuple[str | None, dict]:
         """Decision-first bucketing. Returns (bucket or None = not shown, meta)."""
         data = rfi.data
-        ev = collect_evidence(data, ctx["types"], ctx["options"])
+        ev = collect_evidence(data, ctx["types"], ctx["options"], ctx["increment_key"])
         sig = evidence_signature(ev)
         meta = {"signature": sig, "decision": None, "decisionVersion": None,
                 "decisionStale": False}
@@ -1401,7 +1407,8 @@ class ViewService:
             if self._wants(fields, INC3_LOG_FIELD, star=False):
                 row[INC3_LOG_FIELD] = inc3_log.log_row(
                     row, user_id=ctx["user_id"], received=received,
-                    attachment_names=[f["name"] for f in display_files(extra) or []])
+                    attachment_names=[f["name"] for f in display_files(extra) or []],
+                    fields=self._log_fields(ctx))
         if fields is None:
             return pick_fields(row, None)
         if fields == "*":
@@ -1410,6 +1417,17 @@ class ViewService:
                 out.setdefault(k, None)
             return out
         return pick_fields(row, fields)
+
+    def _log_fields(self, ctx: dict) -> inc3_log.LogFields:
+        """The INC 3 log's custom fields (by name), found once per context; a missing or
+        ambiguous one is logged (the export names it too)."""
+        found = ctx.get("inc3_fields")
+        if found is None:
+            found = ctx["inc3_fields"] = inc3_log.log_fields(ctx["catalog"])
+            for column, why in found.blank().items():
+                log.warning("project %s: INC 3 log column %s left blank: %s",
+                            self.project_id, column, why)
+        return found
 
     @staticmethod
     def _received(data: dict, extra: dict, spec: tuple[dict, str] | None) -> datetime | None:
@@ -1465,6 +1483,8 @@ class ViewService:
         fields = self._parse_fields(fields)
         ctx = self._cached_ctx(gen, "legacy", lambda: self._context(project))
         warnings = self._base_warnings(ctx)
+        if ctx["increment_warning"]:
+            warnings.append(ctx["increment_warning"])
 
         rfis = (self.store.open_candidates(self.project_id, ctx["user_id"])
                 if ctx["user_id"] else [])
@@ -2319,7 +2339,8 @@ class ViewService:
         def evaluate(rfi: StoredRfi | None) -> tuple[str | None, bool]:
             if rfi is None:
                 return None, decision is None
-            ev = collect_evidence(rfi.data, ctx["types"], ctx["options"])
+            ev = collect_evidence(rfi.data, ctx["types"], ctx["options"],
+                                  ctx["increment_key"])
             candidate = is_candidate(extract_columns(rfi.data), rfi.deleted_at is not None,
                                      ctx["user_id"])
             eligible = (candidate and classify(ev, n) is not None) or decision is None
@@ -2397,7 +2418,8 @@ class ViewService:
             def mirror(rfi: StoredRfi | None) -> tuple[int, str] | None:
                 if rfi is None:
                     return None
-                ev = collect_evidence(rfi.data, ctx["types"], ctx["options"])
+                ev = collect_evidence(rfi.data, ctx["types"], ctx["options"],
+                                  ctx["increment_key"])
                 return n, evidence_signature(ev)
 
         try:

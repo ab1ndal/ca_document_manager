@@ -56,7 +56,7 @@ def row_of(result, rfi_id):
 
 
 def sig_of(rfi):
-    return evidence_signature(collect_evidence(rfi, fx.RFI_TYPES, increment_options()))
+    return evidence_signature(collect_evidence(rfi, fx.RFI_TYPES, increment_options(fx.INCREMENT_ATTR), fx.INCREMENT_ATTR))
 
 
 # ====================================================================== bucketing
@@ -851,8 +851,46 @@ def test_increment_options_stay_field_list_only(memory_store):
         assert not any(res5[b] for b in ("items", "review", "rejected")), source
 
 
+OTHER_INC_ATTR = "99999999-0000-4000-8000-0000000000d1"  # another project's Increment field
+OTHER_INC3_OPT = "99999999-0000-4000-8000-0000000000d3"
+
+
+def test_increment_field_found_by_name(memory_store):
+    """The Increment field is the catalog's field named "Increment" (folded), whatever its id:
+    another project's id with its catalog option names places the RFI; with no field of that
+    name (or several) the dropdown gives no evidence and the view says so."""
+    from backend.store import DiscoveredField
+    from backend.views import ViewService as VS
+    other = fx.make_rfi(customAttributes=[{"id": OTHER_INC_ATTR, "values": [OTHER_INC3_OPT]}])
+    ucsf = fx.make_rfi(customAttributes=[fx.increment_attr(3)])
+    store = seed(memory_store, [other, ucsf])
+    store.create_project(P, "Views", "acc", "x@nyase.com")
+    store.record_discovered(P, "rfi", {
+        OTHER_INC_ATTR: DiscoveredField({"options"}, {OTHER_INC3_OPT}),
+        fx.INCREMENT_ATTR: DiscoveredField({"options"}, {fx.INCREMENT_OPTIONS[3]})},
+        fx.BASE_TIME)
+
+    def shown(names):
+        name_catalog(store, names, {OTHER_INC_ATTR: {OTHER_INC3_OPT: "INC 3"}})
+        res = VS(store, P, catalog_source="catalog").get_view("INC 3", ALICE)
+        return {r["id"] for b in ("items", "review") for r in res[b]}, res["warnings"]
+
+    ids, warnings = shown({OTHER_INC_ATTR: "  increment ", fx.INCREMENT_ATTR: "Old increment"})
+    assert ids == {other["id"]} and not any("Increment field" in w for w in warnings)
+    ids, warnings = shown({OTHER_INC_ATTR: "Phase", fx.INCREMENT_ATTR: "Increment"})
+    assert ids == {ucsf["id"]}  # the field list's own options for UCSF's key
+    ids, warnings = shown({OTHER_INC_ATTR: "Phase", fx.INCREMENT_ATTR: "Stage"})
+    assert ids == set()
+    assert ("The Increment field isn't used to place RFIs: no field named \"Increment\" in "
+            "this project") in warnings
+    ids, warnings = shown({OTHER_INC_ATTR: "Increment", fx.INCREMENT_ATTR: "01 - Increment"})
+    assert ids == set()
+    assert any("several fields are named \"Increment\"" in w for w in warnings)
+
+
 def test_view_catalog_source_catalog_uses_db_names(memory_store):
-    rfi = fx.make_rfi(customAttributes=[fx.increment_attr(3),
+    # placed by its type: the Increment field is not named in this catalog
+    rfi = fx.make_rfi(rfiTypeId=fx.TYPE_INC3, customAttributes=[fx.increment_attr(3),
                                         {"id": VENDOR_ATTR, "values": ["V-7"]},
                                         {"id": LEARNED_ATTR, "values": ["opt-yes"]}])
     store = seed(memory_store, [rfi])
@@ -924,7 +962,7 @@ def test_legacy_context_equals_field_helpers(memory_store):
     ctx = ViewService(store, P)._context()
     assert ctx["option_map"] == option_labels(learned)
     assert ctx["catalog"].attribute_names() == attribute_labels(learned)
-    assert ctx["options"] == increment_options()
+    assert ctx["options"] == increment_options(fx.INCREMENT_ATTR)
 
 
 def test_catalog_built_once_per_request(memory_store, monkeypatch):

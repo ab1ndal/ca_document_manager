@@ -1,4 +1,5 @@
 from backend import fields
+from tests import fixtures as fx
 from backend.fields import (ROW_META, flatten_custom_attributes, increment_options,
                             matches_query, parse_query, pick_fields, strip_increment_terms)
 
@@ -27,7 +28,7 @@ def test_flatten_multi_unknown_nomutation():
 
 
 def test_increment_options():
-    opts = increment_options()
+    opts = increment_options(fx.INCREMENT_ATTR)
     assert opts[INC3] == "INC 3"
     assert len(opts) == 6
 
@@ -203,4 +204,4 @@ def test_field_list_copies_never_touch_the_cache():
     assert fresh["groups"][0]["label"] != "changed"
     assert fresh["custom_groups"]
     assert fields.field_catalog(None) == fresh["groups"]
-    assert fields.increment_options()
+    assert fields.increment_options(fx.INCREMENT_ATTR)

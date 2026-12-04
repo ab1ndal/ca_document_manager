@@ -7,6 +7,7 @@ import re
 import pytest
 
 from backend import fields
+from tests import fixtures as fx
 from backend.catalog import load_catalog
 from backend.catalog_legacy import legacy_catalog, legacy_rows
 
@@ -90,8 +91,8 @@ def test_legacy_visible_types_and_categories_equal_field_catalog():
 def test_legacy_increment_options_superset_of_field_list():
     catalog = legacy_catalog_from(LEARNED)
     inc = {o.id: o.name for o in catalog.field(INCREMENT).options}
-    assert inc.items() >= fields.increment_options().items()
-    assert inc[INC10] == "INC 10"  # learned, but views still read fields.increment_options()
+    assert inc.items() >= fields.increment_options(fx.INCREMENT_ATTR).items()
+    assert inc[INC10] == "INC 10"  # learned, but views still read fields.increment_options
 
 
 def test_legacy_rows_shape_and_value_kind():

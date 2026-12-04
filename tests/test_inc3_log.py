@@ -1,12 +1,37 @@
 """INC 3 log export: pure derivations of the master-sheet columns."""
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import date
 
+import pytest
+
 from backend import inc3_log as L
+from backend.catalog import build_catalog
 from backend.rfi_columns import parse_ts
 
 NYA = "NYAUSER00001"
+# The ids the log read before fields were found by name (UCSF).
+UCSF_TRADE_PARTNER = "20860698-83f4-4cd7-9268-12a26b829820"
+UCSF_CCD = "eb5a579a-543a-4241-ac84-c12be28a7d67"
+
+
+def _catalog(names: dict[str, str | None]):
+    """A catalog with custom fields key -> name (None = unnamed)."""
+    return build_catalog("p1", "rfi", {"version": 1, "fields": [
+        {"field_key": k, "origin": "custom", "name_manual": n, "value_kind": "text",
+         "hidden": False} for k, n in names.items()], "options": []}, {})
+
+
+# UCSF's custom field names as its catalog holds them (backups/catalog-seed-*.json).
+UCSF_CATALOG = _catalog({
+    UCSF_TRADE_PARTNER: "Trade Partner", UCSF_CCD: "CCD #, NMA/ACD #",
+    "ba7a05f1-6973-45f6-afbd-62d30cf79979": "Increment",
+    "187a59c9-0c02-4722-a779-14e01fce52b0": "CCD Status",
+    "11111111-0000-4000-8000-000000000013": "13 - Trade Partner Input Required",
+    "11111111-0000-4000-8000-000000000099": None})
+UCSF_FIELDS = L.log_fields(UCSF_CATALOG)
 
 
 def test_columns_exact_order():
@@ -101,7 +126,7 @@ def test_log_row_full():
     }
     # received late on 03/02 PT (03/03 UTC)
     out = L.log_row(row, user_id=NYA, received=parse_ts("2026-03-03T05:00:00Z"),
-                    attachment_names=["SSK-316-01.pdf"])
+                    attachment_names=["SSK-316-01.pdf"], fields=UCSF_FIELDS)
     assert list(out)[:len(L.COLUMNS)] == list(L.COLUMNS)
     assert out["RFI Number"] == "316.1"
     assert out["Description"] == "INC 3 - Seq 15 - Beam"
@@ -121,9 +146,69 @@ def test_log_row_full():
         assert out[blank] == ""
 
 
+def _full_row() -> dict:
+    return {
+        "customIdentifier": "00316.1", "title": "INC 3 - Seq 15 - Beam",
+        "locations": ["Level 2 › SEQ 32"], UCSF_TRADE_PARTNER: "Schuff",
+        UCSF_CCD: "CCD 45, NMA 12", "dueDate": "2026-03-13T00:00:00.000Z",
+        "responses": [{"createdBy": NYA, "createdAt": "2026-03-10T23:30:00.000Z",
+                       "text": "[JB w/ DPOR SN, 03/10/2026] ACD required."}]}
+
+
+def test_ucsf_fields_resolve_to_the_former_ids_and_output_is_unchanged():
+    assert UCSF_FIELDS.trade_partner.key == UCSF_TRADE_PARTNER
+    assert UCSF_FIELDS.ccd_numbers.key == UCSF_CCD
+    assert UCSF_FIELDS.blank() == {}
+    out = L.log_row(_full_row(), user_id=NYA, received=parse_ts("2026-03-03T05:00:00Z"),
+                    attachment_names=["SSK-316-01.pdf"], fields=UCSF_FIELDS)
+    assert out.pop("_blank") == {}
+    # sha256 of the row the hard-coded ids gave (computed from e75a8ba's inc3_log)
+    text = json.dumps(out, ensure_ascii=False)
+    assert hashlib.sha256(text.encode()).hexdigest() == (
+        "55f3af37358d54071457a478720a20930af5ff3e1d61afcb0edaab929fb0510c")
+
+
+@pytest.mark.parametrize("name", ["trade partner", "  TRADE   partner ", "07 - Trade Partner"])
+def test_field_name_match_is_folded(name):
+    fields = L.log_fields(_catalog({"tp-key": name, "ccd-key": "ccd #, nma/acd #"}))
+    assert fields.trade_partner.key == "tp-key" and fields.ccd_numbers.key == "ccd-key"
+
+
+def test_missing_field_blanks_its_columns_and_says_why():
+    fields = L.log_fields(_catalog({"other": "Trade Partner Input Required",
+                                    "x": "CCD Status"}))
+    assert fields.trade_partner.key is None and fields.trade_partner.problem == "missing"
+    out = L.log_row(_full_row(), user_id=NYA, received=None, attachment_names=None,
+                    fields=fields)
+    assert out["Trade Partner"] == "" and out["CCD #"] == "" and out["NMA/ACD #"] == ""
+    assert out["_blank"] == {
+        "Trade Partner": 'no field named "Trade Partner" in this project',
+        "CCD #": 'no field named "CCD #, NMA/ACD #" in this project',
+        "NMA/ACD #": 'no field named "CCD #, NMA/ACD #" in this project'}
+
+
+def test_ambiguous_field_is_not_guessed():
+    fields = L.log_fields(_catalog({"a": "Trade Partner", "b": "01 - trade partner",
+                                    UCSF_CCD: "CCD #, NMA/ACD #"}))
+    assert fields.trade_partner.key is None and fields.trade_partner.problem == "ambiguous"
+    out = L.log_row({**_full_row(), "a": "Schuff", "b": "BEI"}, user_id=NYA, received=None,
+                    attachment_names=None, fields=fields)
+    assert out["Trade Partner"] == ""
+    assert out["_blank"] == {
+        "Trade Partner": 'several fields are named "Trade Partner" in this project'}
+    assert out["CCD #"] == "CCD 45"
+
+
+def test_other_project_ids_found_by_name():
+    fields = L.log_fields(_catalog({"tp-2": "Trade Partner", "ccd-2": "CCD #, NMA/ACD #"}))
+    row = {"customIdentifier": "1", "tp-2": "Acme", "ccd-2": "CCD 9"}
+    out = L.log_row(row, user_id=None, received=None, attachment_names=None, fields=fields)
+    assert out["Trade Partner"] == "Acme" and out["CCD #"] == "CCD 9" and out["_blank"] == {}
+
+
 def test_log_row_sparse():
     out = L.log_row({"customIdentifier": "07", "title": None}, user_id=None, received=None,
-                    attachment_names=None)
+                    attachment_names=None, fields=UCSF_FIELDS)
     assert out["RFI Number"] == "7"
     assert out["RFI Rec'd"] is None and out["Returned"] is None and out["Days Held"] is None
     assert out["_suggested"] == [] and out["Trade Partner"] == ""

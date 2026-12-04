@@ -22,7 +22,10 @@ from backend.conditions.model import MAX_DEPTH, MAX_LEAVES, _depth, leaves, pars
 from backend.conditions.tags import TagSet
 from backend.fields import increment_options, parse_query, strip_increment_terms
 from backend.store import OPEN_STATUSES
+from backend.named_fields import IncrementField
 from tests import fixtures as fx
+
+INC_FIELD = IncrementField(fx.INCREMENT_ATTR, increment_options(fx.INCREMENT_ATTR))
 
 PT = ZoneInfo("America/Los_Angeles")
 INCS = range(1, 7)
@@ -37,10 +40,10 @@ TYPES = {**fx.RFI_TYPES, **{tid: f"INC {m} - Structural RFI" for m, tid in TYPE_
 # The field-list Increment options, named in the catalog (both sides read the same names).
 CATALOG = build_catalog("p1", "rfi", {
     "version": 1,
-    "fields": [{"field_key": classify.INCREMENT_ATTR, "origin": "custom",
+    "fields": [{"field_key": fx.INCREMENT_ATTR, "origin": "custom",
                 "name_manual": "Increment", "value_kind": "options", "hidden": False}],
-    "options": [{"field_key": classify.INCREMENT_ATTR, "option_id": oid, "name_manual": label,
-                 "hidden": False} for oid, label in increment_options().items()],
+    "options": [{"field_key": fx.INCREMENT_ATTR, "option_id": oid, "name_manual": label,
+                 "hidden": False} for oid, label in increment_options(fx.INCREMENT_ATTR).items()],
 }, TYPES)
 
 CTX = ConditionContext(catalog=CATALOG, tag_sets={"inc": TagSet.from_json(L.LEGACY_TAG_SET)},
@@ -51,7 +54,7 @@ TIER_TO_BUCKET = {"high": "include", "review": "review"}
 
 
 def _base(n: int) -> CompiledBase:
-    out = compile_base(L.legacy_base_filter(n), CTX)
+    out = compile_base(L.legacy_base_filter(n, fx.INCREMENT_ATTR), CTX)
     assert isinstance(out, CompiledBase), out
     return out
 
@@ -60,7 +63,7 @@ BASES = {n: _base(n) for n in INCS}
 
 
 def legacy_bucket(data: dict, n: int) -> str | None:
-    ev = classify.collect_evidence(data, TYPES, increment_options())
+    ev = classify.collect_evidence(data, TYPES, increment_options(fx.INCREMENT_ATTR), fx.INCREMENT_ATTR)
     c = classify.classify(ev, n)
     return TIER_TO_BUCKET[c.tier] if c else None
 
@@ -156,7 +159,7 @@ NO_INC_CTX = ConditionContext(catalog=NO_INC_CATALOG,
 ], ids=["title", "type"])
 def test_catalog_without_increment_field_includes_as_legacy(data):
     for n in INCS:
-        base = compile_base(L.legacy_base_filter(n), NO_INC_CTX)
+        base = compile_base(L.legacy_base_filter(n, fx.INCREMENT_ATTR), NO_INC_CTX)
         assert isinstance(base, CompiledBase), base
         want = "include" if n == 3 else None
         assert legacy_bucket(data, n) == want, n
@@ -212,8 +215,8 @@ def _migrate(decided: dict, now: dict, n: int) -> tuple[str, str | None]:
     """A decision taken on `decided`, migrated while the RFI reads `now`: the legacy signature,
     and `signature_v2` only when the legacy one is still fresh (stale stays stale)."""
     legacy_sig = classify.evidence_signature(
-        classify.collect_evidence(decided, TYPES, increment_options()))
-    fresh = L.legacy_signature_fresh(now, legacy_sig, TYPES)
+        classify.collect_evidence(decided, TYPES, increment_options(fx.INCREMENT_ATTR), fx.INCREMENT_ATTR))
+    fresh = L.legacy_signature_fresh(now, legacy_sig, TYPES, INC_FIELD)
     return legacy_sig, (BASES[n].signature(now) if fresh else None)
 
 
@@ -250,7 +253,7 @@ def test_freshness_equivalence(edit):
             legacy_sig, sig_v2 = _migrate(decided, decided, n)
             assert sig_v2 is not None  # fresh at migration
             edited = change(copy.deepcopy(decided))
-            assert L.legacy_signature_fresh(edited, legacy_sig, TYPES) is expected, (edit, n)
+            assert L.legacy_signature_fresh(edited, legacy_sig, TYPES, INC_FIELD) is expected, (edit, n)
             assert _v2_fresh(sig_v2, edited, n) is expected, (edit, n)
 
 
@@ -259,7 +262,7 @@ def test_freshness_stale_before_migration_stays_stale():
     moved = {**decided, "title": "INC 4 - Seq 34"}
     for n in INCS:
         legacy_sig, sig_v2 = _migrate(decided, moved, n)
-        assert not L.legacy_signature_fresh(moved, legacy_sig, TYPES)
+        assert not L.legacy_signature_fresh(moved, legacy_sig, TYPES, INC_FIELD)
         assert sig_v2 is None and not _v2_fresh(sig_v2, moved, n)
 
 
@@ -270,7 +273,7 @@ def test_freshness_equivalence_over_grid():
         edited = change(copy.deepcopy(decided))
         for n in (1, 3):
             legacy_sig, sig_v2 = _migrate(decided, decided, n)
-            assert (L.legacy_signature_fresh(edited, legacy_sig, TYPES)
+            assert (L.legacy_signature_fresh(edited, legacy_sig, TYPES, INC_FIELD)
                     == _v2_fresh(sig_v2, edited, n)), (edit, n, decided)
 
 
@@ -278,7 +281,7 @@ def test_freshness_equivalence_over_grid():
 
 @pytest.mark.parametrize("n", INCS)
 def test_base_filter_limits(n):
-    base = L.legacy_base_filter(n)
+    base = L.legacy_base_filter(n, fx.INCREMENT_ATTR)
     assert set(base) == {"include", "review"}
     review_root = parse(base["review"])[1]
     assert sum(1 for _ in leaves(review_root)) == 28
@@ -292,7 +295,7 @@ def test_base_filter_limits(n):
 
 @pytest.mark.parametrize("n", INCS)
 def test_include_half_within_limits(n):
-    root = parse(L.legacy_base_filter(n)["include"])[1]
+    root = parse(L.legacy_base_filter(n, fx.INCREMENT_ATTR)["include"])[1]
     assert sum(1 for _ in leaves(root)) <= MAX_LEAVES
     assert _depth(root) <= MAX_DEPTH
 
@@ -313,22 +316,22 @@ def _digest(value) -> str:
 
 @pytest.mark.parametrize("n", INCS)
 def test_v1_base_filter_is_frozen(n):
-    assert _digest(L.legacy_base_filter_v1(n)) == V1_DIGESTS[n]
-    assert L.legacy_base_filter_v1(n) != L.legacy_base_filter(n)
-    assert L.legacy_base_filter_v1(n)["review"] == L.legacy_base_filter(n)["review"]
+    assert _digest(L.legacy_base_filter_v1(n, fx.INCREMENT_ATTR)) == V1_DIGESTS[n]
+    assert L.legacy_base_filter_v1(n, fx.INCREMENT_ATTR) != L.legacy_base_filter(n, fx.INCREMENT_ATTR)
+    assert L.legacy_base_filter_v1(n, fx.INCREMENT_ATTR)["review"] == L.legacy_base_filter(n, fx.INCREMENT_ATTR)["review"]
 
 
 def test_rule_change_keeps_decision_signatures():
     """The new base filter reads the same fields and tag set: every RFI's view-decision
     signature is unchanged, so no decision turns stale (or fresh) by the rule change."""
-    v1 = {n: compile_base(L.legacy_base_filter_v1(n), CTX) for n in INCS}
+    v1 = {n: compile_base(L.legacy_base_filter_v1(n, fx.INCREMENT_ATTR), CTX) for n in INCS}
     for data in fx.real_rfis() + _grid()[::7] + _multi_grid()[::5]:
         for n in INCS:
             assert v1[n].signature(data) == BASES[n].signature(data)
 
 
 def test_rule_change_only_moves_review_to_include():
-    v1 = {n: compile_base(L.legacy_base_filter_v1(n), CTX) for n in INCS}
+    v1 = {n: compile_base(L.legacy_base_filter_v1(n, fx.INCREMENT_ATTR), CTX) for n in INCS}
     moves = set()
     for data in fx.real_rfis() + _grid()[::3] + _hard_grid()[::5] + _multi_grid():
         for n in INCS:
@@ -339,9 +342,9 @@ def test_rule_change_only_moves_review_to_include():
 
 
 def test_base_filter_is_fresh_data_each_call():
-    a = L.legacy_base_filter(3)
+    a = L.legacy_base_filter(3, fx.INCREMENT_ATTR)
     a["review"]["root"]["any"].clear()
-    assert L.legacy_base_filter(3)["review"]["root"]["any"]
+    assert L.legacy_base_filter(3, fx.INCREMENT_ATTR)["review"]["root"]["any"]
 
 
 def test_legacy_tag_set_scope_and_received():
@@ -419,23 +422,23 @@ FIELD_CATALOG = build_catalog("p1", "rfi", {
 
 def test_legacy_view():
     cfg = {"searchTerm": "INC 4 OR door", "fields": ["title", "status"]}
-    view = L.legacy_view(4, cfg)
+    view = L.legacy_view(4, cfg, increment_key=fx.INCREMENT_ATTR)
     assert view == {
         "id": "inc-4", "name": "INC 4", "visibility": "shared", "owner_key": None,
         "filter": {"v": 1, "kind": "rfi", "root": {"all": []}},
-        "base_filter": L.legacy_base_filter(4), "query": "door",
+        "base_filter": L.legacy_base_filter(4, fx.INCREMENT_ATTR), "query": "door",
         "columns": [
             {"key": "title", "type": "string", "label": "Title", "order": 1, "enabled": True},
             {"key": "status", "type": "string", "label": "Status", "order": 2,
              "enabled": True}],
         "position": 4}
-    bare = L.legacy_view(2, None)
+    bare = L.legacy_view(2, None, increment_key=fx.INCREMENT_ATTR)
     assert bare["query"] == "" and L.column_keys(bare["columns"]) == [
         f["key"] for f in L.DEFAULT_FIELDS]
 
 
 def test_legacy_view_columns_from_the_saved_object_shape():
-    view = L.legacy_view(2, {"searchTerm": "", "fields": copy.deepcopy(INC2_FIELDS)})
+    view = L.legacy_view(2, {"searchTerm": "", "fields": copy.deepcopy(INC2_FIELDS)}, increment_key=fx.INCREMENT_ATTR)
     cols = view["columns"]
     assert all(isinstance(c, dict) and isinstance(c["key"], str) for c in cols)
     assert L.column_keys(cols) == INC2_ENABLED
@@ -469,7 +472,7 @@ def test_legacy_columns_ignore_junk():
 
 def test_mirror_config_only_inc_views():
     saved = {"searchTerm": "door", "fields": ["title"]}
-    view = L.legacy_view(3, saved)
+    view = L.legacy_view(3, saved, increment_key=fx.INCREMENT_ATTR)
     assert L.mirror_config(view, saved) == ("INC 3", {"searchTerm": "door", "fields": [
         {"key": "title", "type": "string", "label": "Title", "order": 1, "enabled": True}]})
     for vid in ("custom-search", "inc-7", "inc-0", "my-view", "inc-3x"):
@@ -478,7 +481,7 @@ def test_mirror_config_only_inc_views():
 
 def test_legacy_config_round_trip():
     cfg = {"searchTerm": "slab", "fields": copy.deepcopy(INC2_FIELDS)}
-    key, out = L.mirror_config(L.legacy_view(2, cfg), cfg, FIELD_CATALOG)
+    key, out = L.mirror_config(L.legacy_view(2, cfg, increment_key=fx.INCREMENT_ATTR), cfg, FIELD_CATALOG)
     assert key == "INC 2" and out["searchTerm"] == "slab"
     assert all(isinstance(f, dict) for f in out["fields"])
     enabled = [f for f in out["fields"] if f["enabled"]]
@@ -488,7 +491,7 @@ def test_legacy_config_round_trip():
     assert by_key["customIdentifier"]["label"] == "RFI#"
     assert by_key["status"]["enabled"] is False
     # and back again: the same view
-    assert L.legacy_view(2, out)["columns"] == L.legacy_view(2, cfg)["columns"]
+    assert L.legacy_view(2, out, increment_key=fx.INCREMENT_ATTR)["columns"] == L.legacy_view(2, cfg, increment_key=fx.INCREMENT_ATTR)["columns"]
 
 
 def test_mirror_config_merges_with_the_saved_fields():
@@ -541,7 +544,7 @@ def test_legacy_view_without_saved_fields_uses_the_defaults():
     want = [{"key": f["key"], "type": f["type"], "label": f["label"], "order": f["order"],
              "enabled": True} for f in L.DEFAULT_FIELDS]
     for cfg in (None, {}, {"searchTerm": "x"}, {"searchTerm": "", "fields": []}):
-        assert L.legacy_view(1, cfg)["columns"] == want, cfg
+        assert L.legacy_view(1, cfg, increment_key=fx.INCREMENT_ATTR)["columns"] == want, cfg
     key, out = L.mirror_config({"id": "inc-1", "query": "", "columns": ["status", "title"]})
     assert key == "INC 1"
     assert [(f["key"], f["enabled"]) for f in out["fields"]] == [

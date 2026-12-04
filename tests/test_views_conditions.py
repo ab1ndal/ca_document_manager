@@ -22,7 +22,10 @@ from backend.rfi_columns import parse_ts
 from backend.store import GROUP_CLOSED, GROUP_WITH_NYA, VIEW_GROUPS, ViewDecision
 from backend.views import (WARN_BASE_SKIPPED, WARN_FILTER_SKIPPED, WARN_GROUPS_UPDATING,
                            WARN_SCOPE_BROKEN, WARN_SCOPE_UPDATING, ViewService)
+from backend.named_fields import IncrementField
 from tests import fixtures as fx
+
+INC_FIELD = IncrementField(fx.INCREMENT_ATTR, increment_options(fx.INCREMENT_ATTR))
 
 P = fx.PROJECT_ID
 ALICE = User(oid="oid-alice", upn="alice@nya.com", name="Alice", is_admin=False)
@@ -77,13 +80,13 @@ def migrate(store, configs: dict | None = None):
     ctx = cp.context(store, P)
     types = store.get_config(P, "rfi_types") or {}
     for n in range(1, 7):
-        view = store.create_view(P, "rfi", L.legacy_view(n, (configs or {}).get(n)), BY)
+        view = store.create_view(P, "rfi", L.legacy_view(n, (configs or {}).get(n), increment_key=fx.INCREMENT_ATTR), BY)
         base = compile_base(view["base_filter"], ctx)
         assert isinstance(base, CompiledBase), base
         rows = []
         for rid, d in store.get_decisions(P, n).items():
             rfi = store.get_rfi(P, rid)
-            fresh = rfi is not None and L.legacy_signature_fresh(rfi.data, d.signature, types)
+            fresh = rfi is not None and L.legacy_signature_fresh(rfi.data, d.signature, types, INC_FIELD)
             rows.append(ViewDecision(rfi_id=rid, view_id=f"inc-{n}", decision=d.decision,
                                      signature=base.signature(rfi.data) if fresh else None,
                                      version=d.version, decided_at=d.decided_at,
@@ -94,7 +97,7 @@ def migrate(store, configs: dict | None = None):
 
 
 def legacy_sig(rfi):
-    return evidence_signature(collect_evidence(rfi, fx.RFI_TYPES, increment_options()))
+    return evidence_signature(collect_evidence(rfi, fx.RFI_TYPES, increment_options(fx.INCREMENT_ATTR), fx.INCREMENT_ATTR))
 
 
 @pytest.fixture

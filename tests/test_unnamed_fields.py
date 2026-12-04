@@ -15,7 +15,7 @@ from backend.conditions import fields as cfields
 from backend.discovery import rescan
 from backend.fields import date_value_text, epoch_ms_date, flatten_custom_attributes
 from backend.history import activity_timeline
-from backend.inc3_log import TRADE_PARTNER_ATTR, log_row
+from backend.inc3_log import log_row
 from backend.store import DiscoveredField
 from backend.views import ViewService
 from tests import fixtures as fx
@@ -175,7 +175,8 @@ def test_detail_panel_shows_unnamed_fields_marked_and_dates(memory_store):
 
 
 def test_table_rows_carry_unnamed_values_and_dates(memory_store):
-    rfi = rfi_with_everything()
+    # placed by its type: the Increment field is not named in this catalog
+    rfi = {**rfi_with_everything(), "rfiTypeId": fx.TYPE_INC3}
     s = discovered_store(memory_store, [rfi])
     svc = ViewService(s, P, catalog_source="catalog")
     res = svc.get_view("INC 3", ALICE, fields=[TEXT_ATTR, OPTION_ATTR, DATE_ATTR])
@@ -225,8 +226,9 @@ def test_condition_schema_lists_unnamed_fields_and_options(memory_store):
 
 
 def test_inc3_trade_partner_unnamed_option_is_shown_not_blanked():
-    row = {"customIdentifier": "07", TRADE_PARTNER_ATTR: "Unnamed option 2"}
-    out = log_row(row, user_id=None, received=None, attachment_names=None)
+    from tests.test_inc3_log import UCSF_FIELDS, UCSF_TRADE_PARTNER
+    row = {"customIdentifier": "07", UCSF_TRADE_PARTNER: "Unnamed option 2"}
+    out = log_row(row, user_id=None, received=None, attachment_names=None, fields=UCSF_FIELDS)
     assert out["Trade Partner"] == "Unnamed option 2"
 
 

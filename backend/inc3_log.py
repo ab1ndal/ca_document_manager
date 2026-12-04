@@ -2,19 +2,22 @@
 
 The master sheet's RFIs tab columns, in order, are `COLUMNS`. Dates are Pacific calendar dates
 ("YYYY-MM-DD"; the frontend writes real Excel dates). Columns left to team judgement are blank.
+The Trade Partner and CCD custom fields are found per project by name (`log_fields`); a column
+whose field is missing or ambiguous is blank and named in the row's `_blank` (column -> why),
+which the export shows as a warning (never a silent blank).
 """
 from __future__ import annotations
 
 import html
 import re
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from backend.named_fields import CCD_NUMBERS, TRADE_PARTNER, NamedField, find_field
 from backend.rfi_columns import parse_ts
 
 PT = ZoneInfo("America/Los_Angeles")
-TRADE_PARTNER_ATTR = "20860698-83f4-4cd7-9268-12a26b829820"
-CCD_NUMBER_ATTR = "eb5a579a-543a-4241-ac84-c12be28a7d67"
 DUE_OFFSET = timedelta(days=7)
 
 COLUMNS = (
@@ -152,20 +155,44 @@ def split_ccd(value) -> tuple[str, str]:
     return text, ""
 
 
+@dataclass(frozen=True)
+class LogFields:
+    """The custom fields the log reads, found by name in the project's catalog."""
+    trade_partner: NamedField
+    ccd_numbers: NamedField
+
+    def blank(self) -> dict[str, str]:
+        """Column -> why it is blank, for every column whose field was not found."""
+        out: dict[str, str] = {}
+        for found, columns in ((self.trade_partner, ("Trade Partner",)),
+                               (self.ccd_numbers, ("CCD #", "NMA/ACD #"))):
+            why = found.describe()
+            if why:
+                out.update(dict.fromkeys(columns, why))
+        return out
+
+
+def log_fields(catalog) -> LogFields:
+    """The project's Trade Partner and "CCD #, NMA/ACD #" fields (by name, `named_fields`)."""
+    return LogFields(find_field(catalog, TRADE_PARTNER), find_field(catalog, CCD_NUMBERS))
+
+
 def _iso(d: date | None) -> str | None:
     return d.isoformat() if d else None
 
 
 def log_row(row: dict, *, user_id: str | None, received: datetime | None,
-            attachment_names) -> dict:
+            attachment_names, fields: LogFields) -> dict:
     """One sheet row. `row` is the flattened view row with the raw RFI fields (responses,
     answeredAt, officialResponse, dueDate, locations as names, custom attributes as labels);
-    `received` is the "received by NYA" time (activity log, else openedAt/createdAt)."""
+    `received` is the "received by NYA" time (activity log, else openedAt/createdAt);
+    `fields`: the project's custom fields the log reads (`log_fields`)."""
     rec = pt_date(received)
     returned = pt_date(returned_at(row, received, user_id))
     text = response_text(row, user_id)
-    ccd, nma = split_ccd(row.get(CCD_NUMBER_ATTR))
-    trade = row.get(TRADE_PARTNER_ATTR)
+    ccd_key, trade_key = fields.ccd_numbers.key, fields.trade_partner.key
+    ccd, nma = split_ccd(row.get(ccd_key)) if ccd_key else ("", "")
+    trade = row.get(trade_key) if trade_key else None
     out = {c: "" for c in COLUMNS}
     out.update({
         "RFI Number": rfi_number(row.get("customIdentifier")),
@@ -186,4 +213,5 @@ def log_row(row: dict, *, user_id: str | None, received: datetime | None,
         "NMA/ACD #": nma,
     })
     out["_suggested"] = [SUGGESTED_COLUMN] if out[SUGGESTED_COLUMN] else []
+    out["_blank"] = fields.blank()
     return out

@@ -153,7 +153,11 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast 
     if (!items.length || !api) return;
     setBusy("inc3");
     try {
-      const n = await runInc3LogExport({ api, data, meta, group, loadExcel: () => import("exceljs"), save: download });
+      const n = await runInc3LogExport({
+        api, data, meta, group, loadExcel: () => import("exceljs"), save: download,
+        // a field the log reads is missing in this project: say which columns are blank
+        warn: (message) => onToast?.(message, "warning"),
+      });
       if (n) auditExport(api, { kind: "inc3_log", view: meta?.view, group, rows: n });
       if (!n) {
         const where = group ? exportGroupLabel(group) : "this view";

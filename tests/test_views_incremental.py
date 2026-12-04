@@ -80,7 +80,7 @@ def _setup(store, rng: random.Random) -> list[dict]:
     store.put_settings_doc(P, "scope", {"rfi": cp.NYA_SCOPE}, v, BY)
     store.put_settings_doc(P, "received:rfi", DEFAULT_RECEIVED, 0, BY)
     for n in (3, 4):
-        store.create_view(P, "rfi", L.legacy_view(n, None), BY)
+        store.create_view(P, "rfi", L.legacy_view(n, None, increment_key=fx.INCREMENT_ATTR), BY)
     store.merge_people(P, {OTHER: "Olga Other", NYA: "NYA"}, "activity")
     cp.apply_rules(store, P, rederive_limit=None)
     return rows
