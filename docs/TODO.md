@@ -5,17 +5,20 @@ Detail and history: `docs/superpowers/plans/remaining-tasks.md`. Branch: `v2` (v
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
-## RESUME HERE (end of session 6, 2026-12-04 ~19:30 UTC)
-**Live:** `v2` = `810f56e` (quality pass 1 `e75a8ba` + dependency upgrades phase 1), health ok. Other
-session (`ca-document-manager-bc`) watches prod logs; it owns branch `perf/prewarm-restart` (recent
-view groups survive restarts + quiet retry on slow first load; touches views/app/runtime/projects,
-store.py VIEW_GENERATION_SKIP_CONFIG, useView.js) - merge after it reports green.
-**Ready, not deployed (needs user OK):** branch `work/tags` (worktree `.claude/worktrees/w-tags`):
-increment tag forms (user approved: "INCs 3 and 4", "Increments 3 & 4", "INC 1 - 3", "INC2-INC4",
-"INC 2 thru 4"; feet/inch dimensions after a dash are not ranges) + custom fields found by NAME
-("Increment", "Trade Partner", "CCD #, NMA/ACD #"); live moves gate: no RFI changes bucket
-(`backups/snap-*-tagforms*-20261204.json`). Also carries `docs/ops/2026-12-04-azure-costs.md`.
-Needs a rebase/merge onto v2 810f56e before deploy.
+## RESUME HERE (session 7, 2026-12-04 ~20:30 UTC)
+**Live:** `v2` = `5e1dc7a` (`perf/prewarm-restart` 7b6d87f + `work/tags`: increment tag forms, custom
+fields by name), health ok; restart at 19:32Z restored pre-warm recents. Other session has no branches.
+**Ready, not deployed (needs user OK):** branch `work/ux-pass` (worktree `.claude/worktrees/w-ux`), spec
+`docs/superpowers/specs/2026-12-04-ux-pass-columns-setup-design.md` (critique 21/40): "Table columns"
+opens a side panel for the open view/increment (scope sentence, Show switches, required locked,
+setup-hidden and ACC-dropped columns listed greyed); full pages renamed "Increment settings" / "Edit
+views"; Setup checklist + "Make project active" (Admins), status at the bottom, Fields "Show" switch.
+Codex + Claude review, one fix round (13 findings fixed). vitest 682, lint/build green. Not yet seen in
+a browser.
+**New small item:** startup "migrate attempt 1/3 failed: couldn't get a connection after 10.00 sec"
+logs ERROR on cold starts (retry succeeds): log attempt 1 as WARNING or longer first timeout.
+**Later (UX, P2/P3 of the critique):** ACC client id with Copy + merged connection panel; Staff edit
+own view columns; column edits from the grid header; "Last error: None"; sentence case elsewhere.
 
 **Next session, in order:**
 1. [ ] **Local DB only (user decision 2026-12-04):** tests and local sessions off the live
@@ -27,7 +30,7 @@ Needs a rebase/merge onto v2 810f56e before deploy.
    with `acc_credentials` removed (a local token refresh would disconnect the live project), sync
    off, `TOKEN_ENC_ALLOW_PLAINTEXT=1`; live access only on purpose via a separate `.env.prod`;
    agents never query live without the user's OK. Update CLAUDE.md (rules 5, 6, env section), runbooks.
-2. [ ] Deploy `work/tags` (user OK), then `perf/prewarm-restart` (other session), one at a time.
+2. [x] Deployed `perf/prewarm-restart` then `work/tags` (2026-12-04, v2 5e1dc7a).
    `perf/prewarm-restart` = 7b6d87f on 810f56e: fast 2364, vitest 569, lint/build green; Codex's 3
    findings fixed (one recents writer per project, restore marked done only after the merge,
    non-finite stored times skipped); its Postgres contract run was in progress at handoff - re-run
