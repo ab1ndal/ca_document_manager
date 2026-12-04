@@ -318,3 +318,52 @@ def test_conflict_text_names_the_catalog(store):
     vendor = [c for c in summary["conflicts"] if VENDOR_HEADER in c]
     assert vendor and all("the catalog calls" in c for c in vendor)
     assert not any("field list" in c for c in summary["conflicts"])
+
+
+def test_read_rows_caps_rows(tmp_path, monkeypatch):
+    monkeypatch.setattr(imp, "MAX_ROWS", 40)
+    path = tmp_path / "big.csv"
+    path.write_text("ID,Title,Status\n" + "".join(f"{i},t,open\n" for i in range(40)),
+                    encoding="utf-8")
+    with pytest.raises(imp.ExportTooLarge):
+        imp.read_rows(path)
+    path.write_text("ID,Title,Status\n" + "".join(f"{i},t,open\n" for i in range(39)),
+                    encoding="utf-8")
+    assert len(imp.read_rows(path)) == 40
+
+
+def test_read_rows_caps_cells(tmp_path, monkeypatch):
+    monkeypatch.setattr(imp, "MAX_CELLS", 100)
+    path = tmp_path / "wide.csv"
+    path.write_text("ID,Title,Status\n" + "".join(f"{i},t,open\n" for i in range(40)),
+                    encoding="utf-8")
+    with pytest.raises(imp.ExportTooLarge) as e:
+        imp.read_rows(path)
+    assert isinstance(e.value, ValueError)  # the route and CLI treat it as unreadable
+    # trailing blank cells are dropped, not counted
+    path.write_text("ID,Title,Status" + "," * 500 + "\n1,t,open" + "," * 500 + "\n",
+                    encoding="utf-8")
+    assert imp.read_rows(path) == [["ID", "Title", "Status"], ["1", "t", "open"]]
+
+
+def test_sheet_without_header_is_read_only_as_far_as_the_scan():
+    def endless():
+        while True:
+            yield ("note", None, None)
+    rows = imp._read_capped(endless(), scan_only=True)
+    assert len(rows) == imp.HEADER_SCAN_ROWS
+
+
+def test_xlsx_over_the_row_cap_is_refused(tmp_path, monkeypatch):
+    from openpyxl import Workbook
+
+    monkeypatch.setattr(imp, "MAX_ROWS", 50)
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["ID", "Title", "Status"])
+    for i in range(60):
+        ws.append([i, "t", "open"])
+    path = tmp_path / "big.xlsx"
+    wb.save(path)
+    with pytest.raises(imp.ExportTooLarge):
+        imp.read_rows(path)
