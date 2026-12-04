@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { ApiError, ConflictError, ForbiddenError, NotFoundError, TimeoutError } from "../api.js";
 import {
   addMemberIntent,
@@ -8,6 +8,7 @@ import {
   isTransientError,
   isPlatformLocked,
   normalizeInitials,
+  patchProjectStatus,
   roleChangeWarnings,
   suggestProjectId,
   validateEmail,
@@ -250,5 +251,13 @@ describe("condition settings on the setup page", () => {
     const { setupLaterItems } = await import("../setup.js");
     expect(setupLaterItems(false).map((i) => i.title)).toEqual(["Scope & base filters"]);
     expect(setupLaterItems(true)).toEqual([]); // highlight rules have their own page
+  });
+});
+
+describe("patchProjectStatus", () => {
+  it("sends only the status with the project PATCH (the server audits it)", async () => {
+    const api = { patch: vi.fn().mockResolvedValue({ status: "active" }) };
+    await patchProjectStatus(api, "active");
+    expect(api.patch).toHaveBeenCalledWith("", { status: "active" }, { timeoutMs: 8000 });
   });
 });

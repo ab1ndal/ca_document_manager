@@ -32,7 +32,7 @@ const KIND_WORDS = {
   complex: "List",
 };
 export const FIELDS_DESCRIPTION =
-  "Name the custom fields ACC sends and hide the ones nobody needs. A field without a name still shows in tables and exports, as “Unnamed field 1” and so on, until you name it; only hidden fields are left out.";
+  "Name the custom fields ACC sends and choose which fields show. Switch a field off to leave it out of every table, the RFI panel and exports for this project. A field without a name still shows, as “Unnamed field 1” and so on, until you name it.";
 export const MISSING_NAMES_TITLE = "Fields missing names";
 // Any UUID inside a longer string (the catalog check, isOpaqueId, is whole-string only).
 const HAS_UUID = new RegExp(UUID_SOURCE, "i");
@@ -265,7 +265,9 @@ export function itemLabel(row, field = null) {
 /** The toast after a saved change: `change` is {name} or {hidden}; `title` the row's title before it. */
 export function savedText(change, title) {
   if ("hidden" in change) {
-    return change.hidden ? `“${title}” is hidden from tables and exports.` : `“${title}” shows in tables and exports again.`;
+    return change.hidden
+      ? `“${title}” is hidden from tables, the RFI panel and exports.`
+      : `“${title}” shows in tables, the RFI panel and exports again.`;
   }
   return change.name ? `Saved the name “${change.name}”.` : `Cleared the name you gave “${title}”.`;
 }

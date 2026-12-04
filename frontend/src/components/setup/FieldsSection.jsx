@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { AlertTriangle, ChevronRight, FileUp } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
+import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Badge } from "@/components/Badges";
@@ -121,21 +121,18 @@ function NameInput({ value, label, placeholder, disabled, onSave }) {
   );
 }
 
-function HideToggle({ checked, disabled, label, onChange }) {
+/**
+ * "Show" switch: on = the field or option shows in tables, the RFI panel and exports. `hidden`
+ * is the catalog flag; `onHide(hidden)` gets the new flag (switching off hides).
+ */
+function ShowToggle({ hidden, disabled, label, onHide }) {
   const id = useId();
   return (
     <div className="flex shrink-0 items-center gap-2">
-      <Checkbox
-        id={id}
-        checked={checked}
-        disabled={disabled}
-        onCheckedChange={(next) => onChange(next === true)}
-        aria-label={label}
-        className="border-slate-400"
-      />
       <label htmlFor={id} className="cursor-pointer select-none text-sm text-slate-600" aria-hidden="true">
-        Hide
+        Show
       </label>
+      <Switch id={id} checked={!hidden} disabled={disabled} onCheckedChange={(on) => onHide(!on)} aria-label={label} />
     </div>
   );
 }
@@ -181,7 +178,7 @@ function CustomFieldRow({ row, canEdit, pending, onRename, onHide }) {
           onRename={(name) => onRename(row, null, name)}
         />
         {canEdit ? (
-          <HideToggle checked={row.hidden} disabled={busy} label={`Hide ${who}`} onChange={(h) => onHide(row, null, h)} />
+          <ShowToggle hidden={row.hidden} disabled={busy} label={`Show ${who}`} onHide={(h) => onHide(row, null, h)} />
         ) : null}
       </div>
       {row.options.length ? (
@@ -215,7 +212,7 @@ function CustomFieldRow({ row, canEdit, pending, onRename, onHide }) {
                       onRename={(name) => onRename(row, o, name)}
                     />
                     {canEdit ? (
-                      <HideToggle checked={o.hidden} disabled={optBusy} label={`Hide ${optWho}`} onChange={(h) => onHide(row, o, h)} />
+                      <ShowToggle hidden={o.hidden} disabled={optBusy} label={`Show ${optWho}`} onHide={(h) => onHide(row, o, h)} />
                     ) : null}
                   </li>
                 );
@@ -270,11 +267,13 @@ function ImportPreview({ fileName, preview, busy, onApply, onCancel }) {
 }
 
 /**
- * The project's RFI fields: name custom fields and their options, hide fields, and import names
- * from an ACC export. Editable with `edit_settings`; others with setup access read the visible
- * list. Before the fields API is on the server (404) it shows a neutral note.
+ * The project's RFI fields: name custom fields and their options, choose which show, and import
+ * names from an ACC export. Editable with `edit_settings`; others with setup access read the
+ * visible list. Before the fields API is on the server (404) it shows a neutral note.
+ * `onMissingNames(n)` reports how many fields hold values but have no name (the "Fields missing
+ * names" list; the setup checklist), or null when the fields can't be read.
  */
-export default function FieldsSection({ api, canEdit, onToast }) {
+export default function FieldsSection({ api, canEdit, onToast, onMissingNames }) {
   const fileRef = useRef(null);
   const [catalog, setCatalog] = useState(null);
   const [loadState, setLoadState] = useState("loading"); // loading | ready | error | unavailable
@@ -381,10 +380,15 @@ export default function FieldsSection({ api, canEdit, onToast }) {
   };
 
   const description = FIELDS_DESCRIPTION;
+  const missingCount = catalog ? splitCustomRows(catalog).missing.length : undefined;
+  const reportedMissing = loadState === "ready" ? missingCount : loadState === "loading" ? undefined : null;
+  useEffect(() => {
+    onMissingNames?.(reportedMissing);
+  }, [onMissingNames, reportedMissing]);
 
   if (loadState === "unavailable") {
     return (
-      <Section title="Fields" description={description}>
+      <Section id="fields" title="Fields" description={description}>
         <p className="text-sm text-slate-500">{NOT_AVAILABLE}</p>
       </Section>
     );
@@ -395,6 +399,7 @@ export default function FieldsSection({ api, canEdit, onToast }) {
 
   return (
     <Section
+      id="fields"
       title="Fields"
       description={description}
       actions={
@@ -509,7 +514,7 @@ export default function FieldsSection({ api, canEdit, onToast }) {
                         {b.title}
                       </span>
                       {canEdit ? (
-                        <HideToggle checked={b.hidden} disabled={busy} label={`Hide ${b.title}`} onChange={(h) => hide(b, null, h)} />
+                        <ShowToggle hidden={b.hidden} disabled={busy} label={`Show ${b.title}`} onHide={(h) => hide(b, null, h)} />
                       ) : b.hidden ? (
                         <Badge className="border-slate-200 bg-slate-100 text-slate-600">Hidden</Badge>
                       ) : null}

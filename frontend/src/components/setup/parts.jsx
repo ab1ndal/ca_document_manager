@@ -12,13 +12,19 @@ import {
 import { cn } from "@/lib/utils";
 import { useReturnFocus } from "@/hooks/useReturnFocus";
 
-/** One setup section: a titled panel with optional actions on the right of its heading. */
-export function Section({ title, description, actions, children, className }) {
+/**
+ * One setup section: a titled panel with optional actions on the right of its heading. `id`
+ * makes it a link target (`?page=setup#fields`, the setup checklist); it can take focus when a
+ * link moves there, so keyboard users continue from it.
+ */
+export function Section({ id, title, description, actions, children, className }) {
   const headingId = useId();
   return (
     <section
+      id={id}
+      tabIndex={id ? -1 : undefined}
       aria-labelledby={headingId}
-      className={cn("rounded-2xl border border-slate-200 bg-white px-6 py-5 shadow-sm", className)}
+      className={cn("scroll-mt-4 rounded-2xl border border-slate-200 bg-white px-6 py-5 shadow-sm focus:outline-none", className)}
     >
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-6">
         <div className="min-w-0 flex-1">
