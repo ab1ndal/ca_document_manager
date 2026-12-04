@@ -646,3 +646,42 @@ def test_rfi_in_reconcile_and_open_refresh_is_suppressed_in_both(clock, monkeypa
         reads += detail_ids(acc).count(mine["id"])
     assert reads <= 1
     assert store.get_rfi(PID, mine["id"]).data == stored
+
+
+def test_search_only_reassignment_and_responses_change_recrawls_attachments(clock, monkeypatch):
+    """Codex review: `responses` is a known shape difference, but beside another real
+    search-only change it still decides the attachment re-read."""
+    monkeypatch.setattr(sync, "OPEN_DETAIL_SLICE", 0)
+    rfi = other(virtualFolderUrn="urn:folder:1")
+    store, acc = make_env(clock, [rfi])
+    sync_(acc, store, "full", clock)
+    acc.search_shape[rfi["id"]] = {"assignedTo": [{"id": OTHER2, "type": "user"}],
+                                   "responses": [{"id": "r9"}]}
+    clock.advance(minutes=10)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    assert ("rfi_activities", rfi["id"]) in acc.calls
+    assert res["counts"].get("attachment_folders") == 1, res["counts"]
+
+
+def test_failed_stale_mark_is_retried_next_run(clock, monkeypatch):
+    """Codex review: the proven (search, detail) pair is remembered only once its stale mark
+    is stored; a failed mark is retried by the next run."""
+    monkeypatch.setattr(sync, "OPEN_DETAIL_SLICE", 0)
+    rfi = other(attachmentsCount=0, virtualFolderUrn="urn:folder:1")
+    store, acc = make_env(clock, [rfi])
+    sync_(acc, store, "full", clock)
+    acc.search_shape[rfi["id"]] = {"attachmentsCount": 1}
+    real = store.mark_history_stale
+
+    def boom(*a, **k):
+        raise RuntimeError("db blip")
+    monkeypatch.setattr(store, "mark_history_stale", boom)
+    clock.advance(minutes=10)
+    sync_(acc, store, "incremental", clock)
+    monkeypatch.setattr(store, "mark_history_stale", real)
+    clock.advance(minutes=10)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    assert ("rfi_activities", rfi["id"]) in acc.calls
+    assert res["counts"].get("attachment_folders") == 1, res["counts"]

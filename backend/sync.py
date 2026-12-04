@@ -338,9 +338,6 @@ class _Run:
         self.detail_ok: set[str] = set()  # ids whose detail this run read and stored
         # ... of which the detail differed from the stored data (before the write)
         self.detail_moved: set[str] = set()
-        # full sync: open rows with a stored detail whose search row differs from it; not
-        # rewritten with the search shape, their detail re-read this run decides (`full`)
-        self.full_deferred: dict[str, dict] = {}
         self._checked: set[str] = set()
         # stored acc_updated_at before this run's first search upsert of the row (None = new)
         self.pre_updated: dict[str, datetime | None] = {}
@@ -620,8 +617,13 @@ class _Run:
                    for k, v in r.items() if k not in VOLATILE_KEYS):
                 continue
             if stored.has_detail and _is_open(r):
-                with self._mu:
-                    self.full_deferred[r["id"]] = r
+                row = {k: v for k, v in r.items() if k not in VOLATILE_KEYS}
+                with self._mu:  # settled after the detail reads, as the incremental's
+                    self.silent_changes[r["id"]] = r
+                    self.silent_deferred[r["id"]] = (old, row)
+                    if any(k in row and k in old and _norm(old[k]) != _norm(row[k])
+                           for k in ATTACHMENT_KEYS):
+                        self.silent_attachment_changes.add(r["id"])
                 continue
             todo.append(r)
         return todo
@@ -964,7 +966,7 @@ class _Run:
         self.counts["detail_due"] = len(due)
         return set(due)
 
-    def mark_stale(self, ids) -> None:
+    def mark_stale(self, ids) -> bool:
         """Changed without a new updatedAt: their activity log (e.g. an assignment, "received
         by NYA") is re-read by the next background crawls, retried until read (a durable
         mark, also from the on-open refresh); their attachment folder too, but only when
@@ -977,7 +979,7 @@ class _Run:
             self._staled.update({i: True for i in attach})
             self._staled.update({i: False for i in other})
         if not attach and not other:
-            return
+            return True
         self.guard()
         try:
             if attach:
@@ -987,6 +989,11 @@ class _Run:
         except Exception as e:  # noqa: BLE001 - the rows themselves are stored
             logger.warning("sync %s %s: history not marked stale: %s", self.pid, self.kind, e)
             self.warn("history of changed RFIs not marked for a re-read")
+            with self._mu:
+                for i in attach + other:
+                    self._staled.pop(i, None)
+            return False
+        return True
 
     def stale_rows(self) -> list[dict]:
         """Stored live rows whose history is marked stale (lookups input). Stale attachment
@@ -1074,19 +1081,6 @@ class _Run:
         self.rows_seen = window
         return verified
 
-    def store_full_deferred(self) -> None:
-        ids = [rid for rid in self.full_deferred
-               if rid not in self.detail_ok and rid not in self.inaccessible]
-        if not ids:
-            return
-        stored = self.store.get_rfis(self.pid, ids)
-        rows = [self.full_deferred[rid] for rid in ids
-                if rid in stored and stored[rid].deleted_at is None]
-        if rows:
-            self.add("upserted", self.store.upsert_search_rows(
-                self.pid, [strip_per_user(r) for r in rows], scope=self.scope_fn,
-                involved=self.involved_fn))
-
     def store_searched(self, ids) -> None:
         """Deferred silent changes not settled by a detail read this run: stored as searched
         (search-upsert merge, as rows without a detail), marked stale by the caller."""
@@ -1110,6 +1104,7 @@ class _Run:
         stored = self.store.get_rfis(self.pid, list(ids))
         changed: list[str] = []
         fallback: list[str] = []
+        proven: dict[str, tuple[str, str]] = {}
         same = 0
         for rid in ids:
             old, row = self.silent_deferred[rid]
@@ -1121,35 +1116,47 @@ class _Run:
             if now is None:
                 continue
             if rid not in self.detail_moved and _norm(now.data) == _norm(old):
-                # remembered either way: the next runs leave this search row alone
-                with _SAME_SHAPE_MU:
-                    if len(_SAME_SHAPE) >= SAME_SHAPE_MAX:
-                        _SAME_SHAPE.clear()
-                    _SAME_SHAPE[(self.pid, rid)] = (_fingerprint(row), _fingerprint(now.data))
-                seen = {k for k, v in row.items()
-                        if k in old and _norm(old[k]) != _norm(v)} - SEARCH_SHAPE_KEYS
-                if seen:
+                # the next runs leave this search row alone (`_SAME_SHAPE`), remembered only
+                # once any stale mark it needs is stored
+                pair = (_fingerprint(row), _fingerprint(now.data))
+                diff = {k for k, v in row.items() if k in old and _norm(old[k]) != _norm(v)}
+                if diff - SEARCH_SHAPE_KEYS - HISTORY_NEUTRAL_KEYS:
                     # the search shows a change the detail does not (yet): the stored detail
                     # stays, but the crawls re-read history (attachments when a count or
-                    # response changed) once for this search row
+                    # response differs, `responses` included) once for this search row
                     with self._mu:
-                        if seen & set(ATTACHMENT_KEYS):
+                        if diff & set(ATTACHMENT_KEYS):
                             self.silent_attachment_changes.add(rid)
                         else:
                             self.silent_attachment_changes.discard(rid)
                     changed.append(rid)
+                    proven[rid] = pair
                     continue
                 with self._mu:
                     self.silent_attachment_changes.discard(rid)
+                self._remember_shape(rid, pair)
                 same += 1
                 continue
+            moved_keys = {k for k in (set(old) | set(now.data) | set(row)) - VOLATILE_KEYS
+                          if _norm(old.get(k)) != _norm(now.data.get(k))
+                          or (k in row and k in old and _norm(old[k]) != _norm(row[k]))}
+            if moved_keys <= HISTORY_NEUTRAL_KEYS:
+                continue  # new comments only: re-read by the comments signature
             if any(_norm(old.get(k)) != _norm(now.data.get(k)) for k in ATTACHMENT_KEYS):
                 with self._mu:  # kept when only the search row showed it (another pass read)
                     self.silent_attachment_changes.add(rid)
             changed.append(rid)
         self.counts["open_same_shape"] = same
         self.store_searched(fallback)
-        self.mark_stale(changed + fallback)
+        if self.mark_stale(changed + fallback):
+            for rid, pair in proven.items():
+                self._remember_shape(rid, pair)
+
+    def _remember_shape(self, rid: str, pair: tuple[str, str]) -> None:
+        with _SAME_SHAPE_MU:
+            if len(_SAME_SHAPE) >= SAME_SHAPE_MAX:
+                _SAME_SHAPE.clear()
+            _SAME_SHAPE[(self.pid, rid)] = pair
 
     def full(self) -> bool:
         t = time.monotonic()
@@ -1181,8 +1188,9 @@ class _Run:
             wanted |= set(self.store.nonterminal_without_detail(self.pid))
         wanted |= self.detail_queue(wanted | checked)
         self.fetch_details(wanted - checked)
-        # deferred open rows whose detail was not read (failed): stored as searched, as before
-        self.store_full_deferred()
+        # deferred open rows (`full_changes`): the detail read decides, as in the incremental
+        # (unchanged: search-only changes marked stale; failed: stored as searched + stale)
+        self.settle_silent_changes(sorted(self.silent_deferred))
         self.timed("details", t)
         self.rows_seen = seen
         return verified
