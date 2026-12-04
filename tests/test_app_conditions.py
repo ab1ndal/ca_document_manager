@@ -1121,3 +1121,27 @@ def test_legacy_routes_ignore_group(env):
     a = env.http.get(f"{BASE}/views/INC%203", headers=AUTH).json()
     b = env.http.get(f"{BASE}/views/INC%203?group=closed", headers=AUTH).json()
     assert _ids(a) == _ids(b) and "groupCounts" not in b
+
+
+def test_saved_view_decision_and_seen_read_the_view_once(clock):
+    class Spy(InMemoryStore):
+        view_reads = 0
+
+        def get_view_def(self, project_id, view_id):
+            self.view_reads += 1
+            return super().get_view_def(project_id, view_id)
+
+    env = conditions(make(clock, store=Spy(now=clock)))
+    view = env.http.get(f"{BASE}/views/inc-3/rows", headers=AUTH).json()
+    row = next(x for x in view["items"] + view["review"] if x["id"] == fx.RFI_05887["id"])
+    env.store.view_reads = 0
+    r = env.http.post(f"{BASE}/views/inc-3/decisions", headers=AUTH, json={
+        "rfiId": row["id"], "decision": "rejected",
+        "expectedVersion": row["decisionVersion"], "signature": row["signature"]})
+    assert r.status_code == 200 and r.json()["row"]["decision"] == "rejected"
+    assert env.store.view_reads == 1  # stored_view's read is handed to decide_view
+    env.store.view_reads = 0
+    r = env.http.post(f"{BASE}/views/inc-3/seen", headers=AUTH,
+                      json={"cutoff": "2026-11-25T12:00:00+00:00"})
+    assert r.json() == {"ok": True} and env.store.get_last_seen(P, "oid-user", "inc-3")
+    assert env.store.view_reads == 1

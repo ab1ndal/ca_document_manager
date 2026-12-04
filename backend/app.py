@@ -1752,8 +1752,10 @@ def _add_routes(app: FastAPI) -> None:
         views = ctx.runtime.views
         args = (body.rfiId, body.decision, body.expectedVersion, body.signature, ctx.user)
         try:
-            if stored_view(request.app.state.store, ctx.pid, view, ctx.user) is not None:
-                return jsonable_encoder(views.decide_view(view, *args, project=ctx.project))
+            saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user)
+            if saved is not None:  # read and checked once: handed on
+                return jsonable_encoder(views.decide_view(view, *args, project=ctx.project,
+                                                          view=saved))
             return jsonable_encoder(views.decide(view, *args, project=ctx.project))
         except ValueError as e:
             if str(e) in VIEW_DECISION_ERRORS:
@@ -1766,8 +1768,9 @@ def _add_routes(app: FastAPI) -> None:
         """A saved view's id first (any mode, keyed by the id); else by name as today."""
         views = ctx.runtime.views
         try:
-            if stored_view(request.app.state.store, ctx.pid, view, ctx.user) is not None:
-                views.mark_seen_view(view, ctx.user, body.cutoff)
+            saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user)
+            if saved is not None:  # read and checked once: handed on
+                views.mark_seen_view(view, ctx.user, body.cutoff, view=saved)
             else:
                 views.mark_seen(view, ctx.user, body.cutoff, project=ctx.project)
         except ValueError as e:

@@ -2066,14 +2066,16 @@ class ViewService:
 
     def decide_view(self, view_id, rfi_id: str, decision: str | None,
                     expected_version: int | None, signature: str, user, *,
-                    project: dict | None = None) -> dict:
+                    project: dict | None = None, view: dict | None = None) -> dict:
         """Accept / Reject (None = clear) on a saved view with a review pile, `conditions` mode
         only (else ValueError("conditions_not_enabled")); `inc-N` views also write the legacy
-        decision (both signatures until phase F). Conflict(current row, bucket) as `decide`."""
+        decision (both signatures until phase F). Conflict(current row, bucket) as `decide`.
+        `view`: the definition the route already read and checked (`stored_view`)."""
         if self.effective_mode(project) != "conditions":
             raise ValueError("conditions_not_enabled")
-        return self._decide_view(self._own_view(view_id, user), rfi_id, decision,
-                                 expected_version, signature, user)
+        if view is None:
+            view = self._own_view(view_id, user)
+        return self._decide_view(view, rfi_id, decision, expected_version, signature, user)
 
     def _decide_view(self, view: dict, rfi_id: str, decision: str | None,
                      expected_version: int | None, signature: str, user) -> dict:
@@ -2145,9 +2147,12 @@ class ViewService:
         name, _ = self._resolve(view)
         self._set_seen(name, user, cutoff)
 
-    def mark_seen_view(self, view_id, user, cutoff: Any) -> None:
-        """A saved view's "mark all seen", keyed by its id (others' private views NotFound)."""
-        self._set_seen(self._own_view(view_id, user)["id"], user, cutoff)
+    def mark_seen_view(self, view_id, user, cutoff: Any, *, view: dict | None = None) -> None:
+        """A saved view's "mark all seen", keyed by its id (others' private views NotFound).
+        `view`: the definition the route already read and checked (`stored_view`)."""
+        if view is None:
+            view = self._own_view(view_id, user)
+        self._set_seen(view["id"], user, cutoff)
 
     def _set_seen(self, key: str, user, cutoff: Any) -> None:
         cutoff = parse_ts(cutoff)
