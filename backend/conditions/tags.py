@@ -25,9 +25,9 @@ def normalize(text) -> str:
     """NFKC, unicode dashes -> '-', whitespace runs -> one space (same as `classify.normalize`)."""
     if not text:
         return ""
-    if isinstance(text, str):
+    if isinstance(text, str) and len(text) <= NORMALIZE_CACHE_MAX_LEN:
         return _normalize_text(text)  # remembered per text (the same titles come back)
-    return _normalize(str(text))
+    return _normalize(str(text))  # long texts (questions) are not held: per-RFI memos cover them
 
 
 def _normalize(text: str) -> str:
@@ -36,6 +36,7 @@ def _normalize(text: str) -> str:
     return _WS.sub(" ", s)
 
 
+NORMALIZE_CACHE_MAX_LEN = 256
 _normalize_text = functools.lru_cache(maxsize=16384)(_normalize)
 
 

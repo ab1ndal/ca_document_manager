@@ -195,3 +195,16 @@ def test_digest_changes_with_misspellings():
 
 def test_classify_shares_normalize():
     assert C.normalize is T.normalize  # one copy (classify is deleted after the switch)
+
+def test_normalize_remembers_only_short_texts():
+    """Titles repeat across builds and are remembered; long question texts (megabytes over
+    a project) are normalised without being held by the cache."""
+    from backend.conditions import tags as T
+
+    T._normalize_text.cache_clear()
+    long_text = "Coordinate the slab edge \u2013 INC 3. " * 40
+    assert T.normalize(long_text) == T._normalize(long_text)
+    assert T._normalize_text.cache_info().currsize == 0
+    assert T.normalize("INC\u20133  item") == "INC-3 item"
+    assert T._normalize_text.cache_info().currsize == 1
+    assert T._normalize_text.cache_info().maxsize <= 16384
