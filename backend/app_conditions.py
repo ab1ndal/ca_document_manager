@@ -113,9 +113,12 @@ def _is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _mode(store, pid: str) -> str:
-    """The project's `conditions_mode` column (never inferred from views existing)."""
-    return cproject.effective_mode(store.get_project(pid) or {})
+def _mode(store, pid: str, project: dict | None = None) -> str:
+    """The project's `conditions_mode` column (never inferred from views existing).
+    `project`: the row the request already read (`ProjectCtx.project`)."""
+    if project is None:
+        project = store.get_project(pid)
+    return cproject.effective_mode(project or {})
 
 
 def _full(cond):
@@ -593,7 +596,7 @@ def add_condition_routes(app: FastAPI) -> None:
         store = store_of(request)
         # the condition context (a read of every stored RFI on a miss) only when a view's
         # summary needs it: a legacy project without views reads no RFI here
-        return {"mode": _mode(store, ctx.pid),
+        return {"mode": _mode(store, ctx.pid, ctx.project),
                 "canCreateShared": allowed(ctx.access, "edit_rules"),
                 "views": _views_json(store, ctx, None)}
 
@@ -851,7 +854,7 @@ def _add_settings_routes(app: FastAPI, name: str) -> None:
         if not isinstance(body, dict) or not _is_int(body.get("version")) or "value" not in body:
             return _bad("version and value are required")
         store = request.app.state.store
-        if _mode(store, ctx.pid) != "conditions":
+        if _mode(store, ctx.pid, ctx.project) != "conditions":
             return _err("conditions_not_enabled", 409)
         if too_deep(body["value"]):
             return _invalid([TOO_DEEP])

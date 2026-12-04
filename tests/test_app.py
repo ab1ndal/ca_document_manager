@@ -3117,3 +3117,47 @@ def test_app_scheduler_defaults_to_working_hours():
     assert app_mod.DEFAULT_INCREMENTAL_SYNC_HOURS == (6, 20)
     sch = Scheduler(lambda: [], InMemoryStore(), every=600, full_every=86400)
     assert sch.incremental_hours == (6, 20)
+
+
+# ====================================================================== round trips
+
+class CountingStore(InMemoryStore):
+    """Counts reads of the project row."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.project_reads = 0
+
+    def get_project(self, project_id):
+        self.project_reads += 1
+        return super().get_project(project_id)
+
+
+def test_project_row_read_once_per_project_request(clock):
+    env = make(clock, store=CountingStore(now=clock))
+    rfi = fx.make_rfi()
+    env.store.upsert_detail_rows(P, [rfi])
+    env.http.get(f"{BASE}/rfis/{rfi['id']}", headers=AUTH)  # runtime built (first get)
+
+    def reads(method, path, body=None):
+        env.store.project_reads = 0
+        r = env.http.request(method, path, headers=AUTH, json=body)
+        assert r.status_code < 500, r.text
+        return env.store.project_reads
+
+    # project_access reads the row once and hands it to the registry and the route
+    assert reads("GET", f"{BASE}/rfis/{rfi['id']}") == 1
+    assert reads("GET", f"{BASE}/views") == 1
+    assert reads("POST", f"{BASE}/views/INC%203/seen",
+                 {"cutoff": "2026-11-25T12:00:00+00:00"}) == 1
+    # the view build reads it again after the view generation (cache ordering), by design
+    assert reads("GET", f"{BASE}/views/INC%203") == 2
+
+
+def test_registry_rebuilds_from_a_passed_changed_row(env):
+    reg = env.app.state.registry
+    rt = reg.get(P)
+    row = env.store.get_project(P)
+    assert reg.get(P, project=row) is rt  # unchanged row: same runtime
+    changed = {**row, "updated_at": "later"}
+    assert reg.get(P, project=changed) is not rt  # a changed row still rebuilds

@@ -922,10 +922,12 @@ class ViewService:
         # request contexts per kind: (key with the view generation, context) - `_cached_ctx`
         self._ctx_cache: dict[Any, tuple] = {}
 
-    def effective_mode(self) -> str:
-        """`legacy` | `shadow` | `conditions`: the override, else the project's column."""
-        return cproject.effective_mode(self.store.get_project(self.project_id) or {},
-                                       self.conditions_mode)
+    def effective_mode(self, project: dict | None = None) -> str:
+        """`legacy` | `shadow` | `conditions`: the override, else the project's column.
+        `project`: the row the request already read (None = read it)."""
+        if project is None:
+            project = self.store.get_project(self.project_id)
+        return cproject.effective_mode(project or {}, self.conditions_mode)
 
     # ------------------------------------------------------------------ helpers
 
@@ -1911,7 +1913,7 @@ class ViewService:
                  "match": kind}
                 for kind, row in self.store.find_rfis_by_number(self.project_id, number)]
 
-    def rfi_detail(self, rfi_id: str) -> dict:
+    def rfi_detail(self, rfi_id: str, *, project: dict | None = None) -> dict:
         """One stored RFI of this project for the detail panel; the store only (never ACC).
         Any non-deleted RFI of the project (the table scope is a filter, not a permission);
         unknown, other-project or deleted -> NotFound. Custom attributes come back only as
@@ -1938,7 +1940,7 @@ class ViewService:
         type_name = str(types.get(data.get("rfiTypeId")) or "").strip() or None
         extra = self.store.get_rfi_derived(self.project_id, [rfi_id]).get(rfi_id) or {}
         spec = (self._received_spec(self._conditions_context(catalog))
-                if self.effective_mode() == "conditions" else None)
+                if self.effective_mode(project) == "conditions" else None)
         received = self._received(data, extra, spec)
         files = display_files(extra)
         history = self.store.get_rfi_history(self.project_id, rfi_id)
@@ -1988,11 +1990,12 @@ class ViewService:
     # ------------------------------------------------------------------ mutations
 
     def decide(self, view, rfi_id: str, decision: str | None, expected_version: int | None,
-               signature: str, user) -> dict:
+               signature: str, user, *, project: dict | None = None) -> dict:
         """The by-name decision route. `conditions` mode aliases to the view (`decide_view`);
         otherwise today's decision, mirrored into the `inc-N` view's decisions (with its v2
-        signature) when the project has that view with a base filter."""
-        if self.effective_mode() == "conditions":
+        signature) when the project has that view with a base filter. `project`: the row the
+        request already read (None = read it)."""
+        if self.effective_mode(project) == "conditions":
             return self._decide_view(self._alias(view), rfi_id, decision, expected_version,
                                      signature, user)
         name, n = self._resolve(view)
@@ -2037,11 +2040,12 @@ class ViewService:
         return lambda rfi: None if rfi is None else (view_id, base.signature(rfi.data))
 
     def decide_view(self, view_id, rfi_id: str, decision: str | None,
-                    expected_version: int | None, signature: str, user) -> dict:
+                    expected_version: int | None, signature: str, user, *,
+                    project: dict | None = None) -> dict:
         """Accept / Reject (None = clear) on a saved view with a review pile, `conditions` mode
         only (else ValueError("conditions_not_enabled")); `inc-N` views also write the legacy
         decision (both signatures until phase F). Conflict(current row, bucket) as `decide`."""
-        if self.effective_mode() != "conditions":
+        if self.effective_mode(project) != "conditions":
             raise ValueError("conditions_not_enabled")
         return self._decide_view(self._own_view(view_id, user), rfi_id, decision,
                                  expected_version, signature, user)
@@ -2108,9 +2112,9 @@ class ViewService:
         derived = self._derived([rfi], "*")
         return self._row(rfi, meta, self._new_state(rfi, last), "*", ctx, derived), bucket
 
-    def mark_seen(self, view, user, cutoff: Any) -> None:
+    def mark_seen(self, view, user, cutoff: Any, *, project: dict | None = None) -> None:
         """By name; in `conditions` mode visits are keyed by the aliased view's id."""
-        if self.effective_mode() == "conditions":
+        if self.effective_mode(project) == "conditions":
             self._set_seen(self._alias(view)["id"], user, cutoff)
             return
         name, _ = self._resolve(view)

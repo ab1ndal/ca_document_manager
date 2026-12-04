@@ -49,8 +49,11 @@ class ProjectRegistry:
         self.prewarm = (GroupPrewarmer() if os.environ.get("VIEW_PREWARM", "1") != "0"
                         else None)
 
-    def get(self, project_id: str) -> ProjectRuntime:
-        project = self.store.get_project(project_id)
+    def get(self, project_id: str, *, project: dict | None = None) -> ProjectRuntime:
+        """The project's runtime, rebuilt when its row changed. `project`: the row the caller
+        just read (`project_access`), saving a second read; None = read it here."""
+        if project is None:
+            project = self.store.get_project(project_id)
         if project is None:
             with self._lock:
                 self._runtimes.pop(project_id, None)

@@ -1066,6 +1066,8 @@ class ProjectCtx:
     runtime: Any  # backend.projects.ProjectRuntime
     access: Access
     user: User
+    # the project row read by `project_access` for this request (reuse it: no second read)
+    project: dict | None = None
 
     @property
     def pid(self) -> str:
@@ -1089,7 +1091,7 @@ def project_access(action: str) -> Callable[..., ProjectCtx]:
             raise NotFound()
         if not allowed(access, action):
             raise Forbidden()
-        return ProjectCtx(st.registry.get(pid), access, user)
+        return ProjectCtx(st.registry.get(pid, project=project), access, user, project)
 
     return dependency
 
@@ -1751,8 +1753,8 @@ def _add_routes(app: FastAPI) -> None:
         args = (body.rfiId, body.decision, body.expectedVersion, body.signature, ctx.user)
         try:
             if stored_view(request.app.state.store, ctx.pid, view, ctx.user) is not None:
-                return jsonable_encoder(views.decide_view(view, *args))
-            return jsonable_encoder(views.decide(view, *args))
+                return jsonable_encoder(views.decide_view(view, *args, project=ctx.project))
+            return jsonable_encoder(views.decide(view, *args, project=ctx.project))
         except ValueError as e:
             if str(e) in VIEW_DECISION_ERRORS:
                 return _error(str(e), 409)
@@ -1767,7 +1769,7 @@ def _add_routes(app: FastAPI) -> None:
             if stored_view(request.app.state.store, ctx.pid, view, ctx.user) is not None:
                 views.mark_seen_view(view, ctx.user, body.cutoff)
             else:
-                views.mark_seen(view, ctx.user, body.cutoff)
+                views.mark_seen(view, ctx.user, body.cutoff, project=ctx.project)
         except ValueError as e:
             return _bad_request(str(e))
         return {"ok": True}
@@ -1844,7 +1846,7 @@ def _add_routes(app: FastAPI) -> None:
     def rfi_detail(rfi_id: str, ctx: ProjectCtx = Depends(project_access("view"))):
         """One stored RFI of this project for the detail panel (database only, never ACC);
         unknown, other-project or deleted RFIs -> 404."""
-        return jsonable_encoder(ctx.runtime.views.rfi_detail(rfi_id))
+        return jsonable_encoder(ctx.runtime.views.rfi_detail(rfi_id, project=ctx.project))
 
     @app.get("/api/projects/{pid}/lookups")
     def lookups(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
@@ -1862,7 +1864,7 @@ def _add_routes(app: FastAPI) -> None:
         same search and columns also go into the `inc-N` views that exist (so a later switch
         to `conditions` shows what was saved last)."""
         store = request.app.state.store
-        if (store.get_project(ctx.pid) or {}).get("conditions_mode") == "conditions":
+        if (ctx.project or {}).get("conditions_mode") == "conditions":
             return _error("moved_to_views", 410)
         store.set_config(ctx.pid, "increments", body.configs)
         _mirror_into_views(store, ctx.pid, body.configs, ctx.user.upn)
