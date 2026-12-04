@@ -6,9 +6,8 @@ Detail and history: `docs/superpowers/plans/remaining-tasks.md`. Branch: `v2` (v
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
 ## RESUME HERE (end of session 5, 2026-12-03 ~23:00 UTC)
-**Live:** `v2` = `d4341c0` on Azure (calog.nyase.com), migrations 1-16. UCSF project id
-`b473ef72-b524-429c-bb7e-a657af7433ea`. Local branches: `v2`, `main`, `wt/task4` (other session),
-`release/closed-rfis-4` + `feat/inc-field-multi` (release 4, in progress).
+**Live:** `v2` = `cdc278a` (+ snapshot speed-up once pushed) on Azure (calog.nyase.com), migrations 1-16. UCSF project id
+`b473ef72-b524-429c-bb7e-a657af7433ea`. Local branches: `v2`, `main`, `wt/task4` (other session).
 **Done this session (all live):**
 - [x] **Closed RFIs in the views** (spec `docs/superpowers/specs/2026-12-02-closed-rfis-in-views-design.md`,
   Revisions 1-2): sticky "NYA took part" mark (assignee OR co-reviewer, from history + current data), four
@@ -23,11 +22,13 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
   ACC `answeredRev2` enum fix; 3,993 closed-RFI details drained.
 - [x] "Created the RFI" wording fixed (565 pre-`model` histories re-read; code re-reads old format).
 - [x] Process: CLAUDE.md "Working rules" 1-11; fast suite `pytest -n auto` (~30 s); review tiers.
-**In flight:** release 4 = increment rule ("doubt only on mismatch": title INC n not in the Increment
-field / type; title INC 3 + field [3,4] -> included in both). Fix round (all-or-nothing `inc-rule`,
-`moves` across all groups) + full PG suite running. Then: push (approved by user), `conditions_cli
-inc-rule --project <id>` dry run (~267 RFIs review->included expected), `--confirm`, `snapshot_cli
-take` before/after + `moves`.
+- [x] **Release 4 live** (`cdc278a`): increment rule "doubt only on a mismatch" (title INC n not in the
+  Increment field / type; title INC 3 + field [3,4] -> included in both); applied to UCSF 2026-12-03 with
+  `conditions_cli inc-rule --confirm`: **299 RFIs doubt -> included** (INC 2: 37, 3: 11, 4: 120, 5: 127, 6: 4),
+  `moves` exit 0 across all groups; list `backups/inc-rule-moves-20261203.txt`. GC paused during view builds
+  (bounded, builds ~20-25% faster).
+- [x] Snapshot `take` reads once via MemoStore: ~24 s from a laptop (was > 40 min); branch
+  `perf/snapshot-one-read`.
 **Next:**
 1. Measure real INC 3 latency on Azure once users open views (server log "view inc-N: ... ms").
 2. Internal fields + people design (item from session 4, unchanged).
