@@ -3161,3 +3161,38 @@ def test_registry_rebuilds_from_a_passed_changed_row(env):
     assert reg.get(P, project=row) is rt  # unchanged row: same runtime
     changed = {**row, "updated_at": "later"}
     assert reg.get(P, project=changed) is not rt  # a changed row still rebuilds
+
+
+class ReadSpy(InMemoryStore):
+    """Records every public store call (name, args) while `calls` is a list."""
+
+    calls = None
+
+    def __getattribute__(self, name):
+        attr = super().__getattribute__(name)
+        calls = super().__getattribute__("calls")
+        if calls is None or name.startswith("_") or name == "now" or not callable(attr):
+            return attr
+
+        def spy(*a, **kw):
+            calls.append(repr((name, a, sorted(kw.items()))))
+            return attr(*a, **kw)
+        return spy
+
+
+@pytest.mark.parametrize("mode", ["legacy", "conditions"])
+def test_rfi_detail_reads_each_thing_once(clock, mode):
+    env = make(clock, store=ReadSpy(now=clock))
+    if mode == "conditions":
+        env.store.set_conditions_mode(P, "conditions", by="admin@nya.com")
+    rfi = fx.make_rfi()
+    env.store.upsert_detail_rows(P, [rfi])
+    path = f"{BASE}/rfis/{rfi['id']}"
+    first = env.http.get(path, headers=AUTH).json()
+    env.store.calls = []
+    r = env.http.get(path, headers=AUTH)
+    calls, env.store.calls = env.store.calls, None
+    assert r.status_code == 200 and r.json() == first
+    names = [c.split("'")[1] for c in calls]
+    assert len(calls) == len(set(calls)), names  # no read repeated with the same arguments
+    assert names.count("get_project") == 1 and names.count("get_people") == 1

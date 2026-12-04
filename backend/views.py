@@ -870,6 +870,26 @@ def _owner_key(user) -> str:
 _MENTION_TEXT_KEYS = ("question", "officialResponse", "suggestedAnswer")
 
 
+class _ReadOnce:
+    """One request's reads of `store`: each `get_*` call is read once (by name and
+    arguments); the same object is returned on repeat. Read-only use only."""
+
+    def __init__(self, store):
+        self._store = store
+        self._memo: dict[tuple, Any] = {}
+
+    def __getattr__(self, name: str):
+        if not name.startswith("get_"):
+            return getattr(self._store, name)
+
+        def read(*args):
+            key = (name, *args)
+            if key not in self._memo:
+                self._memo[key] = getattr(self._store, name)(*args)
+            return self._memo[key]
+        return read
+
+
 def _name_mentions(flat: dict, people: dict) -> None:
     """View rows' and the detail panel's free text (question, official response, suggested
     answer, response texts) with inline `@{...}` mentions read as `@<name>`
@@ -940,10 +960,11 @@ class ViewService:
             raise NotFound()
         return f"INC {n}", n
 
-    def _catalog(self) -> Catalog:
+    def _catalog(self, store=None) -> Catalog:
         """The project's field catalog; built once per request (`_context` / `rfi_detail`),
-        never per RFI."""
-        return load_catalog(self.store, self.project_id, source=self.catalog_source)
+        never per RFI. `store`: read through it instead (`rfi_detail`'s read-once store)."""
+        return load_catalog(store if store is not None else self.store, self.project_id,
+                            source=self.catalog_source)
 
     @staticmethod
     def _detail_order(catalog: Catalog) -> list[str]:
@@ -1926,27 +1947,31 @@ class ViewService:
         if rfi is None or rfi.deleted_at is not None:
             raise NotFound()
         data = rfi.data
-        catalog = self._catalog()
+        reads = _ReadOnce(self.store)  # the catalog and this method share the rfi_types read
+        catalog = self._catalog(reads)
         option_map = catalog.option_display_labels()
         dates = catalog.date_keys()
-        flat = flatten_custom_attributes(data, self.store.get_locations(self.project_id),
-                                         options=option_map, dates=dates)
+        locations = reads.get_locations(self.project_id)
+        flat = flatten_custom_attributes(data, locations, options=option_map, dates=dates)
         attr_ids = [a.get("id") for a in data.get("customAttributes") or []
                     if isinstance(a, dict) and a.get("id")]
         values = {aid: flat.pop(aid) for aid in attr_ids if aid in flat}
         labels = catalog.attribute_labels()
         shown = [key for key in self._detail_order(catalog) if key in values]
-        types = self.store.get_config(self.project_id, "rfi_types") or {}
+        types = reads.get_config(self.project_id, "rfi_types") or {}
         type_name = str(types.get(data.get("rfiTypeId")) or "").strip() or None
         extra = self.store.get_rfi_derived(self.project_id, [rfi_id]).get(rfi_id) or {}
-        spec = (self._received_spec(self._conditions_context(catalog))
+        cctx = (self._conditions_context(catalog)
                 if self.effective_mode(project) == "conditions" else None)
+        spec = self._received_spec(cctx) if cctx is not None else None
         received = self._received(data, extra, spec)
         files = display_files(extra)
         history = self.store.get_rfi_history(self.project_id, rfi_id)
-        people = self.store.get_people(self.project_id)
+        # the condition context read the people already (`store.get_people`)
+        people = (cctx.people_names if cctx is not None
+                  else self.store.get_people(self.project_id))
         _name_mentions(flat, people)
-        timeline_ctx = {"people": people, "locations": self.store.get_locations(self.project_id),
+        timeline_ctx = {"people": people, "locations": locations,
                         "types": types, "attr_labels": labels, "option_map": option_map,
                         "date_keys": dates}
         return {
