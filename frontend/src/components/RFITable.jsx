@@ -6,6 +6,7 @@ import { NewStateBadge } from "@/components/Badges";
 import { formatDate, formatDateTime } from "@/lib/dates";
 import { statusLabel, userName } from "@/lib/labels";
 import { formatCell } from "@/lib/cellFormat";
+import { makeFieldComparator, makeTextComparator } from "@/lib/sortCompare";
 import { NAME_MISSING, NAME_MISSING_HINT, columnHeader } from "@/lib/fieldCatalog";
 import { activeFlagDefs, flagChip, rowFlagDefs, topFlagDef } from "@/lib/flags";
 import { paletteEntry } from "@/lib/highlightPalette";
@@ -157,6 +158,8 @@ const ResponsesCell = (props) => {
 // Stable row identity: background reloads update rows in place (scroll/selection kept).
 const getRowId = (p) => String(p.data.id);
 
+const newStateText = (v) => (v === "new" ? "New" : v === "updated" ? "Updated" : "");
+
 // A click opens the detail panel unless it was meant for a control inside the cell (Download,
 // "Show all") or ended a text selection (cells allow copying text).
 const isControlClick = (event) => !!event?.target?.closest?.("button, a, input, select, textarea, [role='button']");
@@ -210,6 +213,8 @@ function fieldColumn(field, lookups) {
     minWidth: 140,
     valueFormatter: (p) => display(p.value),
     filterValueGetter: (p) => display(p.data?.[key]),
+    // Sort by what the cell shows (names, not ids; dates by time; responses by latest time).
+    comparator: makeFieldComparator(field, lookups),
     cellRenderer: TextCell,
   };
   if (field.unnamed) {
@@ -278,8 +283,9 @@ const RFITable = ({
       field: "newState",
       headerName: "New?",
       cellRenderer: NewStateCell,
-      valueFormatter: (p) => (p.value === "new" ? "New" : p.value === "updated" ? "Updated" : ""),
-      filterValueGetter: (p) => (p.data?.newState === "new" ? "New" : p.data?.newState === "updated" ? "Updated" : ""),
+      valueFormatter: (p) => newStateText(p.value),
+      filterValueGetter: (p) => newStateText(p.data?.newState),
+      comparator: makeTextComparator(newStateText),
       width: 100,
       flex: 0,
       pinned: "left",
@@ -296,6 +302,7 @@ const RFITable = ({
         colId: "__flags",
         headerName: "Highlights",
         valueGetter: (p) => rowFlagDefs(p.data, flagDefs).map((d) => flagChip(d).name).join(", "),
+        comparator: makeTextComparator(),
         cellRenderer: FlagsCell,
         width: 190,
         flex: 0,
@@ -311,9 +318,12 @@ const RFITable = ({
     [lookups, api, onToast, canDownload, flagDefs]
   );
 
-  // Names arrive in the background: redraw cells (incl. response authors) when they change.
+  // Names arrive in the background: redraw cells (incl. response authors) when they change, and
+  // re-sort, since columns sort by the shown names.
   useEffect(() => {
-    if (gridApi && !gridApi.isDestroyed()) gridApi.refreshCells({ force: true });
+    if (!gridApi || gridApi.isDestroyed()) return;
+    gridApi.refreshCells({ force: true });
+    gridApi.onSortChanged();
   }, [gridApi, lookups]);
 
   // Row click or Enter on a focused cell opens the RFI; Previous / Next follow the shown order.
