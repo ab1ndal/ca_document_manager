@@ -47,3 +47,43 @@ Where: `Scheduler` in `backend/app.py` (~529-593). Tests: scheduler hour gate (f
 ## Gates
 Fast suite green per commit; Postgres variants of touched test files; `snapshot_cli take` before/
 after + `compare` (views byte-identical); one Codex + one Claude review for the release.
+
+## Instrumentation (audit 2026-12-03)
+Stack: structured stdout logs + admin-only `/api/admin/metrics`; App Service console logs to Log
+Analytics via diagnostic settings (config only, no process memory). No OpenTelemetry distro while
+memory sits at 90-96% (revisit after measuring its RSS).
+- [x] ACC call counters (`backend/acc/stats.py`): project, method, path template, status; retries,
+  retry sleep, semaphore wait, gave-up (also logged now).
+- After the merge:
+  1. Request middleware in new `backend/obs.py` (one JSON line: request id echoed as
+     `X-Request-Id`, route template not raw path, status, ms, user hash); one `add_middleware` line
+     in `app.py`.
+  2. `/api/admin/metrics`: `stats.snapshot()`, psycopg_pool `get_stats()` of the 3 pools, RSS,
+     GC pause ms per generation (`gc.callbacks`), anyio limiter borrowed threads, group cache hits/
+     misses/waits/fallbacks.
+  3. "sync done" line: `run.durations` (today computed then dropped) + counts + `stats.diff` of
+     the project's ACC calls (`app.py` `work()` ~242).
+  4. Group build log/`Server-Timing`: hit/miss, group, `gen` ms, build ms (`views.py:1394`).
+  5. On-open refresh outcome (debounced / launched / joined / timed out) with a user hash.
+  6. Frontend: on `TimeoutError`, `sendBeacon` to `/api/ops/client-event` (route, timeoutMs, request
+     id); server logs any request > 8 s (`VIEW_TIMEOUT_MS`).
+- Silent failures to fix (loud failures rule): `app.py:401` `_synced_at` swallows errors;
+  `app.py:351` refresh timeout not logged; `app.py:941` AccError -> 502 / AccAuthExpired -> 409
+  handlers log nothing; `sync.py:1231` `involved_fn` exception becomes False silently. Never log
+  `str(AccError)` (it embeds ACC's response body).
+
+## Refactoring (audit 2026-12-03; behavior byte-identical, one at a time)
+1. `hooks/useToasts` for the toast code copied in MainPage / HighlightsPage / ProjectSetupPage (S,
+   after `perf/view-efficiency-fe`).
+2. Drop unused Store methods: `detail_states` (unless item 8 above uses it), `scope_without_detail`,
+   `rfi_folder_urns`, public `clear_connection_user` (S, hot files).
+3. One `_STATUS_WORDS` (dup in `views.py:58`, `history.py:31`); the two status-group lists
+   (`app_conditions.py:79`, `conditions/fields.py:38`) differ: merging changes the editor schema,
+   needs a user decision.
+4. `acc/client.py` paging helper for the 5 loops (keep per-endpoint differences: first-page offset,
+   dict filtering). Low payoff; only with the next client change.
+5. Move `RefreshCoordinator`/`Scheduler` out of `app.py` (M; do with the sync-hours change, test
+   patch targets move). Split `snapshot_cli.py` by subcommand, `sync._Run` crawls, `store.py`
+   planners: only when next touched.
+Untracked `backend/test_assignment.py` / `tests_assignment.py`: the user's skills-matching
+prototype (optional `prototype` deps); leave or move to `prototypes/` with the user's OK.
