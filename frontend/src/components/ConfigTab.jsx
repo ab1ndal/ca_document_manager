@@ -290,7 +290,7 @@ function IncrementConfigTab({
       {/* Header Section */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-2xl font-semibold tracking-tight text-slate-900">Table Configuration</h2>
+          <h2 className="text-2xl font-semibold tracking-tight text-slate-900">Table columns</h2>
           <p className="mt-1 text-sm text-slate-500">
             Search term and columns for each increment. Saved settings apply for everyone.
           </p>

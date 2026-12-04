@@ -1,7 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader, CardContent } from "@/components/ui/card";
-import { AlertTriangle, ChevronLeft, ChevronRight, CloudOff, Eye, RefreshCw, Settings, Wrench } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight, CloudOff, Columns3, Eye, RefreshCw, Wrench } from "lucide-react";
 import FiltersPanel from "@/components/filters/FiltersPanel";
 import RFITable from "@/components/RFITable";
 import ExportButton from "@/components/ExportButton";
@@ -60,6 +60,7 @@ const FiltersSheet = lazy(() => import("@/components/filters/FiltersSheet"));
 const SaveViewDialog = lazy(() => import("@/components/SaveViewDialog"));
 
 const CONFIG_TIMEOUT_MS = 8000;
+const PAGE_CANVAS_COLOR = "#f7f9fc"; // document background behind the page (overscroll areas)
 const TOAST_MS = 6000;
 const ERROR_TOAST_MS = 12000; // errors stay long enough to read and act on
 
@@ -257,7 +258,7 @@ export default function MainPage({
   // Opened by its number (Find RFI or the ?rfi= link): any stored RFI, in this view or not;
   // the number stays in the URL while it is open, so the link can be shared.
   // The link is searched once: cleared when that search answers (no re-search when the box
-  // remounts after Configure Table); a link that opened nothing leaves the URL.
+  // remounts after Table columns); a link that opened nothing leaves the URL.
   const [initialRfi, setInitialRfi] = useState(() => readRfiParam(window.location.search));
   const initialRfiDone = useCallback((opened) => {
     setInitialRfi("");
@@ -346,7 +347,10 @@ export default function MainPage({
       .then((res) => {
         if (cancelled || !res) return;
         const next = normalizeLookups(res);
-        setLookups(next);
+        // Unchanged names (the usual case): keep the same object, so the table's columns and
+        // cells are not rebuilt and force-refreshed on every open.
+        const nextText = JSON.stringify(next);
+        setLookups((prev) => (JSON.stringify(prev) === nextText ? prev : next));
         saveCachedLookups(projectId, next);
       })
       .catch(() => {}); // cached names (or "Unknown user") still show
@@ -367,17 +371,23 @@ export default function MainPage({
     [load]
   );
 
-  // First paint: light background, start the view at once (cached configs if any), then
-  // fetch the saved configs and reload only if they differ from what we used.
+  // The page is light only: drop a leftover dark class and tint the canvas behind the page
+  // (overscroll) while it is shown.
+  useEffect(() => {
+    const html = document.documentElement;
+    html.classList.remove("dark");
+    html.style.backgroundColor = PAGE_CANVAS_COLOR;
+    return () => {
+      html.style.backgroundColor = "";
+    };
+  }, []);
+
+  // First paint: start the view at once (cached configs if any), then fetch the saved configs
+  // and reload only if they differ from what we used.
   // A project still in setup has no views yet: nothing to load.
   useEffect(() => {
-    document.documentElement.classList.remove("dark");
-    document.documentElement.style.backgroundColor = "#f7f9fc";
-    const restoreBackground = () => {
-      document.documentElement.style.backgroundColor = "";
-    };
     // Conditions mode loads saved views instead (below); nothing of the INC flow runs.
-    if (isSetup || conditions) return restoreBackground;
+    if (isSetup || conditions) return undefined;
     loadedKeyRef.current = ""; // back from conditions mode: the next view load is a fresh one
 
     // Filters were initialised from the same cache (useState initialiser); setting them again
@@ -404,7 +414,6 @@ export default function MainPage({
 
     return () => {
       cancelled = true;
-      restoreBackground();
     };
   }, [api, projectId, isSetup, conditions, openIncrement]);
 
@@ -706,8 +715,8 @@ export default function MainPage({
         ) : null}
         {allowSettings && !isSetup && !showConfig ? (
           <Button variant="outline" onClick={() => setShowConfig(true)}>
-            <Settings className="h-4 w-4" aria-hidden="true" />
-            Configure Table
+            <Columns3 className="h-4 w-4" aria-hidden="true" />
+            Table columns
           </Button>
         ) : null}
         {me?.name ? <span className="hidden text-sm text-slate-500 md:inline">{me.name}</span> : null}

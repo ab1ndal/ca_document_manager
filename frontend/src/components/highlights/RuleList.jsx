@@ -108,7 +108,7 @@ export default function RuleList({ rows, busyId = null, moving = false, editingI
           >
             <div className="flex shrink-0 items-center gap-1 sm:pt-0.5">
               <span
-                className="w-6 text-right text-sm font-semibold text-slate-400 tabular-nums"
+                className="w-6 text-right text-sm font-semibold text-slate-500 tabular-nums"
                 aria-label={`Priority ${i + 1} of ${count}`}
               >
                 {i + 1}

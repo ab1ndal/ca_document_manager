@@ -1,12 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { InteractionRequiredAuthError, InteractionStatus } from "@azure/msal-browser";
 import { useIsAuthenticated, useMsal } from "@azure/msal-react";
-import MainPage from "./pages/MainPage";
 import LoginPage from "./pages/LoginPage";
 import ProjectPickerPage from "./pages/ProjectPickerPage";
-import ProjectSetupPage from "./pages/ProjectSetupPage";
 // Loaded on demand: the RFI page never needs the highlights editor.
 const HighlightsPage = React.lazy(() => import("./pages/HighlightsPage"));
+// The project pages (and AG Grid with them) load as their own chunks. The main page's chunk starts
+// downloading as soon as the workspace mounts, alongside /api/me, so opening a project rarely waits.
+const loadMainPage = () => import("./pages/MainPage");
+const MainPage = React.lazy(loadMainPage);
+const ProjectSetupPage = React.lazy(() => import("./pages/ProjectSetupPage"));
 import NewProjectDialog from "./components/setup/NewProjectDialog";
 import { Button } from "./components/ui/button";
 import { apiScopes } from "./lib/authConfig";
@@ -70,6 +73,16 @@ function Spinner({ label }) {
   );
 }
 
+// Fallback while a page's code chunk downloads (usually well under a second): the page ground and
+// a quiet line, no spinner.
+function PageLoading() {
+  return (
+    <CenteredStatus>
+      <p className="text-sm text-slate-600" role="status">Opening the project…</p>
+    </CenteredStatus>
+  );
+}
+
 /**
  * Signed in: loads /api/me and the visible projects once, keeps the selected project in the URL
  * (`?project=`) and localStorage, and renders that project's page. With no project selected -
@@ -80,6 +93,10 @@ function Spinner({ label }) {
  * removed, access revoked) reloads the list and moves to another project.
  */
 function Workspace({ api, onLogout }) {
+  useEffect(() => {
+    // Warm-up only: a failed download surfaces when the page renders (error boundary, Reload).
+    loadMainPage().catch(() => {});
+  }, []);
   const [me, setMe] = useState(null);
   const [projects, setProjects] = useState(null); // null = loading
   const [loadError, setLoadError] = useState(null);
@@ -321,23 +338,25 @@ function Workspace({ api, onLogout }) {
   if (onSetupPage) {
     return (
       <>
-        <ProjectSetupPage
-          key={project.id}
-          api={api.forProject(project.id)}
-          me={me}
-          project={project}
-          projects={projects}
-          onSelectProject={selectProject}
-          onShowProjects={showProjects}
-          onBack={() => showPage(null)}
-          onOpenHighlights={() => showPage(HIGHLIGHTS_PAGE)}
-          onNewProject={openNewProject}
-          onProjectChanged={refreshProject}
-          detailState={detailState}
-          onRetryDetail={retryDetail}
-          onLogout={onLogout}
-          initialNotice={notice}
-        />
+        <React.Suspense fallback={<PageLoading />}>
+          <ProjectSetupPage
+            key={project.id}
+            api={api.forProject(project.id)}
+            me={me}
+            project={project}
+            projects={projects}
+            onSelectProject={selectProject}
+            onShowProjects={showProjects}
+            onBack={() => showPage(null)}
+            onOpenHighlights={() => showPage(HIGHLIGHTS_PAGE)}
+            onNewProject={openNewProject}
+            onProjectChanged={refreshProject}
+            detailState={detailState}
+            onRetryDetail={retryDetail}
+            onLogout={onLogout}
+            initialNotice={notice}
+          />
+        </React.Suspense>
         {newProjectDialog}
       </>
     );
@@ -368,21 +387,23 @@ function Workspace({ api, onLogout }) {
 
   return (
     <>
-      <MainPage
-        key={project.id}
-        api={api.forProject(project.id)}
-        me={me}
-        project={project}
-        projects={projects}
-        onSelectProject={selectProject}
-        onShowProjects={showProjects}
-        onOpenSetup={() => showPage(SETUP_PAGE)}
-        onOpenHighlights={() => showPage(HIGHLIGHTS_PAGE)}
-        onNewProject={openNewProject}
-        onProjectGone={recheckProjects}
-        onLogout={onLogout}
-        initialNotice={notice}
-      />
+      <React.Suspense fallback={<PageLoading />}>
+        <MainPage
+          key={project.id}
+          api={api.forProject(project.id)}
+          me={me}
+          project={project}
+          projects={projects}
+          onSelectProject={selectProject}
+          onShowProjects={showProjects}
+          onOpenSetup={() => showPage(SETUP_PAGE)}
+          onOpenHighlights={() => showPage(HIGHLIGHTS_PAGE)}
+          onNewProject={openNewProject}
+          onProjectGone={recheckProjects}
+          onLogout={onLogout}
+          initialNotice={notice}
+        />
+      </React.Suspense>
       {newProjectDialog}
     </>
   );

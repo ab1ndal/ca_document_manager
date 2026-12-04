@@ -4,6 +4,7 @@ import { EventType, PublicClientApplication } from '@azure/msal-browser'
 import { MsalProvider } from '@azure/msal-react'
 import './index.css'
 import App from './App.jsx'
+import ErrorBoundary from './components/ErrorBoundary.jsx'
 import './App.css'
 import { msalConfig } from './lib/authConfig'
 import { markFreshSignIn } from './lib/projectPicker'
@@ -42,9 +43,11 @@ pca
   .finally(() => {
     root.render(
       <StrictMode>
-        <MsalProvider instance={pca}>
-          <App />
-        </MsalProvider>
+        <ErrorBoundary>
+          <MsalProvider instance={pca}>
+            <App />
+          </MsalProvider>
+        </ErrorBoundary>
       </StrictMode>,
     );
   });

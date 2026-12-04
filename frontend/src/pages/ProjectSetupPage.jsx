@@ -247,7 +247,7 @@ export default function ProjectSetupPage({
                       <p className="text-sm font-medium text-slate-800">{item.title}</p>
                       <p className="text-xs text-slate-500">{item.text}</p>
                     </div>
-                    <span className="text-sm text-slate-400">{NOT_SET_UP}</span>
+                    <span className="text-sm text-slate-500">{NOT_SET_UP}</span>
                   </li>
                 ))}
               </ul>
