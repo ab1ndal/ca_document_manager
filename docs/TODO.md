@@ -1,25 +1,33 @@
 # CA Document Manager v2 — TODO
 
 Status board for the launch goals. Updated as work lands (newest status first in each section).
-Detail and history: `docs/superpowers/plans/remaining-tasks.md`. Branch: `v2` (v1 frozen on `main`, tag `v1-final`).
+Detail and history: `docs/superpowers/plans/remaining-tasks.md`. Deploy branch: `main` (PR -> merge = deploy, since 2026-12-04); `v2` is history; v1 only at tag `v1-final`.
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
-## RESUME HERE (session 7, 2026-12-04 ~23:00 UTC)
+## RESUME HERE (session 7, 2026-12-04 ~23:30 UTC)
 **Deploys now come from `main`** (user decision 2026-12-04): work branch -> PR to `main` -> merge =
 deploy (API on `backend/**`, frontend on `frontend/**`); `production` environment allows only `main`;
 `v2` is history; v1 only at tag `v1-final` (Render/Vercel deleted). Runbooks + CLAUDE.md updated.
 **Live:** `main` = `92e1954` (API + frontend), health ok. Includes the UX pass (`d278c34`: Table columns
 side panel, setup checklist, Show switches; not yet checked in a browser by the user).
-**Open PR batch (user: one PR for the pending updates):** branch `release/next` (worktree
-`.claude/worktrees/w-next`): sync pool trim (other session, `MAX_CONCURRENT_SYNCS` 1, pool 5 -> 3,
-user-approved), startup migrate retry logs WARNING (only the last attempt ERROR), local DB (item 1,
-`work/local-db`, spec `docs/superpowers/specs/2026-12-04-local-db-design.md`), TODO.
+**Open PR #3 `release/next` -> `main` (one batch PR, user decision; CI green, mergeable; merge = deploy,
+**(you)** OK to merge):** worktree `.claude/worktrees/w-next`. Contents: sync pool trim
+(`MAX_CONCURRENT_SYNCS` 1, sync pool 5 -> 3); "Received by NYA" replaces "Created At" as a required
+default column; new required "Responded by NYA" column (`respondedByNyaAt`, NYA's first response at or
+after received) + `conditions_cli add-columns`; local DB (item 1); env files `.env.local` /
+`.env.production` (`.env` retired, warning only); startup migrate retry logs WARNING. Checks: fast 2586,
+full Postgres on the local DB 2844 passed / 6 skipped, vitest 682, lint clean; Codex review of the
+responded branch (2 findings fixed).
+**After the merge (needs the user's OK):** from a deployed-`main` checkout with
+`ENV_FILE=.env.production PG_ALLOW_REMOTE=1`: `python -m backend.conditions_cli add-columns --project <id>`
+(dry run first, then `--confirm`) so every saved view lists both NYA date columns. Then check the
+UX pass + new columns in a browser. Ff-only the main checkout's local `main` after the merge.
 **Later (UX, P2/P3 of the critique):** ACC client id with Copy + merged connection panel; Staff edit
 own view columns; column edits from the grid header; "Last error: None"; sentence case elsewhere.
 
 **Next session, in order:**
-1. [~] **Local DB only (user decision 2026-12-04; building on `work/local-db`):** tests and local sessions off the live
+1. [x] **Local DB only (user decision 2026-12-04; built, in PR #3; `.env.local` set up here):** tests and local sessions off the live
    Azure DB. Local PostgreSQL 16 + 18 are installed and running here (ports 5432/5433, password auth).
    Plan: one-time setup script the user runs (asks for the local `postgres` password; creates an app
    login with a random password kept only in the gitignored local config; DBs `cadocmgr_dev`,
@@ -83,9 +91,9 @@ suite (2219 passed) and Codex + Claude reviews done (one fix round).
   detail and saved-view decide/seen read each thing once. Request threads 40 -> 16.
 - [x] Observability: request log (request id, route template, ms), `/api/admin/metrics` (Admin), "sync
   done" line with step timings + ACC calls; silent failures in app.py now logged.
-- [ ] **(you)** OK to push to `v2` (= deploy). Then: App Service logs -> Log Analytics (diagnostic setting).
-- [ ] **(you)** Decide: merge the two status-group lists (changes the condition editor options);
-  move `backend/test_assignment.py` / `tests_assignment.py` to `prototypes/`?
+- [x] Deployed (in `main`); App Service logs -> Log Analytics done 2026-12-04.
+- [x] Decided 2026-12-04: status-group lists merged as recommended (RESUME item 4); the assignment
+  prototype stays in `backend/` (works; delete only if not functional).
 - [ ] Later: refactors in the plan (toast hook, unused Store methods, ACC paging helper, splits when touched).
   Pre-existing: `full_due` start time drifts later each day (can slip past 05 PT, then runs at 48 h).
 
