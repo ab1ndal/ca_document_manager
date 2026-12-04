@@ -5,10 +5,62 @@ Detail and history: `docs/superpowers/plans/remaining-tasks.md`. Branch: `v2` (v
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
-## Quality pass 1 (branch `quality/pass-1`, 2026-12-04, not pushed)
-Plan + reasoning: `docs/superpowers/plans/2026-12-04-quality-pass.md` (11 assessment angles; findings log
-`2026-12-04-quality-findings.md`). All auto-safe items done; release gate green (Postgres 2579, fast 2328,
-vitest 589). **(you)** deploy OK, then the decisions table in section 3 of the plan.
+## RESUME HERE (end of session 6, 2026-12-04 ~19:30 UTC)
+**Live:** `v2` = `810f56e` (quality pass 1 `e75a8ba` + dependency upgrades phase 1), health ok. Other
+session (`ca-document-manager-bc`) watches prod logs; it owns branch `perf/prewarm-restart` (recent
+view groups survive restarts + quiet retry on slow first load; touches views/app/runtime/projects,
+store.py VIEW_GENERATION_SKIP_CONFIG, useView.js) - merge after it reports green.
+**Ready, not deployed (needs user OK):** branch `work/tags` (worktree `.claude/worktrees/w-tags`):
+increment tag forms (user approved: "INCs 3 and 4", "Increments 3 & 4", "INC 1 - 3", "INC2-INC4",
+"INC 2 thru 4"; feet/inch dimensions after a dash are not ranges) + custom fields found by NAME
+("Increment", "Trade Partner", "CCD #, NMA/ACD #"); live moves gate: no RFI changes bucket
+(`backups/snap-*-tagforms*-20261204.json`). Also carries `docs/ops/2026-12-04-azure-costs.md`.
+Needs a rebase/merge onto v2 810f56e before deploy.
+
+**Next session, in order:**
+1. [ ] **Local DB only (user decision 2026-12-04):** tests and local sessions off the live
+   Azure DB. Local PostgreSQL 16 + 18 are installed and running here (ports 5432/5433, password auth).
+   Plan: one-time setup script the user runs (asks for the local `postgres` password; creates an app
+   login with a random password kept only in the gitignored local config; DBs `cadocmgr_dev`,
+   `cadocmgr_test`); `db.py` password auth for local hosts (Entra stays for Azure); test guard refusing
+   any non-local PG_TEST_DB; `scripts/local-db-refresh` = pg_dump of live (read-only) -> restore local
+   with `acc_credentials` removed (a local token refresh would disconnect the live project), sync
+   off, `TOKEN_ENC_ALLOW_PLAINTEXT=1`; live access only on purpose via a separate `.env.prod`;
+   agents never query live without the user's OK. Update CLAUDE.md (rules 5, 6, env section), runbooks.
+2. [ ] Deploy `work/tags` (user OK), then `perf/prewarm-restart` (other session), one at a time.
+3. [ ] **B2 upgrade (approved):** `az appservice plan update -g projectfinder -n cadocmgr-plan --sku B2`
+   outside working hours (after 20:00 PT); check health before/after; revert `--sku B1`.
+4. [ ] Status lists (approved, as recommended): one status-group list for the condition editor
+   (Open, Answered, Closed, Void + Draft, Submitted, Rejected); `app_conditions.py:79` vs
+   `conditions/fields.py:38`.
+5. [ ] Audit log protection (approved): new migration 17 with a trigger refusing UPDATE/DELETE on
+   `audit_log` (check no code path updates/deletes audit rows first); migration-list tests.
+6. [ ] Retire the legacy increment mode (approved): spec first - new projects start in conditions mode
+   (setup page offers view creation), then retire legacy axes one at a time (catalog first).
+7. [ ] Verify the nightly full sync rewrite fix: other session runs rowdiff across 01:05 PT (expect
+   changed ~0-20, was 6,292).
+
+**Later (logged, user decision 2026-12-04):**
+- Dependency upgrades phase 2: fastapi 0.128 -> a version allowing starlette >= 1.3.1 (clears the last
+  10 Python advisories); full Postgres suite. Phase 3: exceljs (last 2 npm advisories via uuid),
+  ag-grid 34->36, vite 7->8, eslint 10, lucide 1.x.
+- Log Analytics daily cap on the shared `projectfinder-logs` workspace (no cap today; suggest
+  0.1-0.2 GB/day; agree with projectfinder's owner).
+- UI items for a new session: header layout when it wraps (U3), "Mark all seen" Undo (U11), stronger row
+  tints (U12), label on the collapsed filter bar (U13), Excel export vs the highlight filter (U8b),
+  busy-download message (503 busy shows the generic error).
+- Small backend items: older race where the reconcile stores a new detail before the open refresh
+  compares rows; single-file downloads have no deadline; bulk view-decision copies not audited; env
+  reads not in Settings; refactors when touched (D2 backfill loops, D4 view caches, D6/H8 MainPage).
+- Prototype `backend/test_assignment.py` works (55/56 tests); one bug: RFI numbers lose leading zeros
+  when read from Excel ("001" -> "1"). Kept (user: delete only if not functional).
+
+**Done 2026-12-04 (all live):** quality pass 1 (11-angle assessment -> plan
+`docs/superpowers/plans/2026-12-04-quality-pass.md`, 93 commits, two Codex + one Claude review rounds);
+health no longer stale at night; nightly full sync no longer rewrites ~6,300 rows (ACC `hash` churn);
+5 draft-response RFIs no longer rewritten every 10 min; default view groups warm after restarts;
+Azure: availability test 2 locations / 10 min (-$13/mo), alerts memory > 90 % and Http5xx, logs to
+Log Analytics (30 days); dependency upgrades phase 1 (Python advisories 30 -> 10, npm 5 -> 2).
 
 ## Calls efficiency + observability (branch `perf/acc-token-prerefresh`, 2026-12-03, not pushed)
 Plan `docs/superpowers/plans/2026-12-03-calls-efficiency.md`. On `v2` 4416bf2; fast suite, full Postgres
