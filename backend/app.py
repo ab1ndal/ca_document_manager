@@ -119,7 +119,7 @@ MIGRATE_DELAYS = (2, 4, 8)  # sleep after failed attempt i (the last one is not 
 MIGRATE_RETRY_SECONDS = 30.0  # later background re-attempts while the schema is not ready
 
 REFRESH_MAX_WAIT = 12.0
-REFRESH_DEBOUNCE_SECONDS = 20.0
+REFRESH_DEBOUNCE_SECONDS = 90.0  # on-open refreshes this close to the last start reuse its result
 REFRESH_POLL_SECONDS = 0.5
 DEFAULT_SYNC_EVERY = 600
 DEFAULT_FULL_SYNC_EVERY = 86400

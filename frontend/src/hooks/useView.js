@@ -16,6 +16,9 @@ export const DECISION_TIMEOUT_MS = 8000;
 export const REFRESH_TIMEOUT_MS = 15000;
 // Refresh again on window focus / tab visible when the last one is older than this.
 export const FOCUS_REFRESH_AFTER_MS = 30000;
+// A view load (group / view / search switch) refreshes only when the last refresh is older than
+// this: the server would answer from its debounce anyway, so the request would be wasted.
+export const LOAD_REFRESH_AFTER_MS = 90000;
 // Show "what is happening" text for anything slower than this.
 export const SLOW_AFTER_MS = 1000;
 
@@ -176,10 +179,16 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
     return p;
   }, [api, fetchView]);
 
+  const refreshIfStale = useCallback(() => {
+    if (refreshPromiseRef.current) return refreshPromiseRef.current;
+    if (Date.now() - lastRefreshAtRef.current < LOAD_REFRESH_AFTER_MS) return undefined;
+    return refresh();
+  }, [refresh]);
+
   const load = useCallback(
     (view, q = "", fieldKeys = [], group = null) =>
-      fetchView({ view, q, fieldKeys, byId, group }, { afterLoad: refresh }),
-    [fetchView, refresh, byId]
+      fetchView({ view, q, fieldKeys, byId, group }, { afterLoad: refreshIfStale }),
+    [fetchView, refreshIfStale, byId]
   );
 
   const retry = useCallback(() => {

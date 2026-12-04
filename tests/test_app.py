@@ -1804,10 +1804,10 @@ def test_refresh_debounced(env, clock):
     env.acc.edit(fx.RFI_05887["id"], title="NC3 - ALL - MC13x31.8 edited")
     calls = len(env.acc.calls)
     again = env.http.post(f"{BASE}/views/refresh", headers=ADMIN_AUTH).json()
-    assert again == first  # within 20 s of the last start: no ACC calls
+    assert again == first  # within the debounce of the last start: no ACC calls
     assert len(env.acc.calls) == calls
 
-    clock.advance(seconds=20)
+    clock.advance(seconds=app_mod.REFRESH_DEBOUNCE_SECONDS)
     third = env.http.post(f"{BASE}/views/refresh", headers=AUTH).json()
     assert len(window_passes(env.acc)) == 2
     assert third["done"] is True and third["changed"] >= 1
@@ -1885,12 +1885,12 @@ def test_refresh_never_raises(env, clock):
     body = env.http.post(f"{BASE}/views/refresh", headers=ADMIN_AUTH).json()  # debounced
     assert "acc down" in body["error"]
 
-    clock.advance(minutes=1)
+    clock.advance(seconds=app_mod.REFRESH_DEBOUNCE_SECONDS)
     env.acc.fail_with = AccAuthExpired()
     body = env.http.post(f"{BASE}/views/refresh", headers=AUTH).json()
     assert body["done"] is True and body["error"] == "acc_disconnected"
 
-    clock.advance(minutes=1)
+    clock.advance(seconds=app_mod.REFRESH_DEBOUNCE_SECONDS)
     broken = FlakyStore(now=clock)
     coord = RefreshCoordinator(broken, env.acc, P, now=clock, platform_id=NO_PICK_CHECK)
     broken.get_sync_state = lambda *a: (_ for _ in ()).throw(psycopg.OperationalError("x"))
