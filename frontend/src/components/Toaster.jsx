@@ -12,10 +12,10 @@ const KIND = {
 /**
  * Bottom-right stack of short, self-dismissing messages (state lives in MainPage).
  * `inline`: rendered in flow inside a modal sheet instead (outside it, a modal hides the
- * messages from screen readers); the live region stays mounted so new messages are announced.
+ * messages from screen readers). The live region stays mounted while empty: screen readers only
+ * announce changes to a region that already exists, so the first message would be lost.
  */
 export default function Toaster({ toasts, onDismiss, inline = false }) {
-  if (!toasts.length && !inline) return null;
   return (
     <div
       className={cn(
