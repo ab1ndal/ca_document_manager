@@ -1,0 +1,7 @@
+# Optional: `pre-commit install` to lint staged Python with the repo's ruff config.
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.14.14
+    hooks:
+      - id: ruff
+        files: ^(backend|tests)/

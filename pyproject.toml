@@ -38,6 +38,7 @@ httpx = "^0.28.1"
 pytest = "^9.2.0"
 pytest-xdist = "^3.8.0"
 pytest-timeout = "^2.4.0"
+ruff = "^0.14"
 
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]
@@ -54,3 +55,22 @@ markers = [
 # "thread" works on Windows and under xdist.
 timeout = 60
 timeout_method = "thread"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+extend-exclude = ["frontend", "backups", "outputs", "graphify-out"]
+
+[tool.ruff.lint]
+# Real bugs first (F pyflakes, E9 syntax, B bugbear); I (import order) and UP (pyupgrade)
+# are selected so the one later formatting commit can apply them with `--fix`.
+select = ["F", "E9", "B", "I", "UP"]
+ignore = [
+    "B008",   # FastAPI `Depends(...)` / `Query(...)` in defaults is the framework's idiom
+    "B905",   # zip() without strict=: style; the call sites zip equal-length lists
+    # deferred to the single formatting commit (rewrites only, no behaviour):
+    "I001", "UP007", "UP017", "UP031", "UP035", "UP037",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["B017"]  # pytest.raises(Exception) where any failure is the expected outcome

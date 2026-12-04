@@ -8,7 +8,7 @@ from backend.errors import AccError, Conflict
 from backend.rfi_columns import extract_columns
 from backend.settings import Settings
 from tests import fixtures
-from tests.fakes import FakeAcc, FakeHttp, InMemoryStore, jwks, make_jwt
+from tests.fakes import FakeHttp, jwks, make_jwt
 
 UTC = timezone.utc
 
