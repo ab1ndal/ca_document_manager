@@ -28,6 +28,11 @@ Needs a rebase/merge onto v2 810f56e before deploy.
    off, `TOKEN_ENC_ALLOW_PLAINTEXT=1`; live access only on purpose via a separate `.env.prod`;
    agents never query live without the user's OK. Update CLAUDE.md (rules 5, 6, env section), runbooks.
 2. [ ] Deploy `work/tags` (user OK), then `perf/prewarm-restart` (other session), one at a time.
+   `perf/prewarm-restart` = 7b6d87f on 810f56e: fast 2364, vitest 569, lint/build green; Codex's 3
+   findings fixed (one recents writer per project, restore marked done only after the merge,
+   non-finite stored times skipped); its Postgres contract run was in progress at handoff - re-run
+   locally once item 1 exists. It adds `PREWARM_RECENT_KEY` to store.py + one contract test: rebase
+   migration 17 (item 5) after it.
 3. [ ] **B2 upgrade (approved):** `az appservice plan update -g projectfinder -n cadocmgr-plan --sku B2`
    outside working hours (after 20:00 PT); check health before/after; revert `--sku B1`.
 4. [ ] Status lists (approved, as recommended): one status-group list for the condition editor
@@ -37,8 +42,12 @@ Needs a rebase/merge onto v2 810f56e before deploy.
    `audit_log` (check no code path updates/deletes audit rows first); migration-list tests.
 6. [ ] Retire the legacy increment mode (approved): spec first - new projects start in conditions mode
    (setup page offers view creation), then retire legacy axes one at a time (catalog first).
-7. [ ] Verify the nightly full sync rewrite fix: other session runs rowdiff across 01:05 PT (expect
-   changed ~0-20, was 6,292).
+7. [ ] Verify the nightly full sync rewrite fix from the app logs (no live DB queries): the
+   "sync done" mode=full line around 09:25Z should show changed ~0-20 (was 6,292).
+   Already seen after e75a8ba: a quiet incremental at 19:03Z had changed=0, acc_calls=3 (the 5
+   draft-response RFIs are fixed); memory 83-88 % at 18:45-19:00Z.
+8. [ ] Investigate API restarts at 18:50Z (likely the phase-1 deploy) and 19:00:52Z (cause unknown:
+   check platform logs / memory for an OOM restart).
 
 **Later (logged, user decision 2026-12-04):**
 - Dependency upgrades phase 2: fastapi 0.128 -> a version allowing starlette >= 1.3.1 (clears the last
