@@ -313,9 +313,17 @@ def test_nested_groups_and_lone_leaf_root():
     assert m(cond(leaf("status", "in", values=["open"])), {"status": "open"})
 
 
-def test_unknown_field_false():
+def test_unknown_field_holds_no_data():
+    # a field the catalog doesn't know has no data: only "is empty" and "has no tag" hold
     assert not m(one("nope", "in", values=["x"]), {"nope": "x"})
-    assert not m(one("nope", "is_empty"), {})
+    assert not m(one("nope", "has_value"), {"nope": "x"})
+    assert not m(one("nope", "contains", values=["x"]), {"nope": "x"})
+    assert not m(one("nope", "has_tag", tag="inc", match="any", values=[3]), {"nope": "INC 3"})
+    assert not m(one("nope", "has_tag", tag="inc", match="other", values=[3]), {"nope": "INC 4"})
+    assert m(one("nope", "is_empty"), {})
+    assert m(one("nope", "is_empty"), {"nope": "x"})
+    assert m(one("nope", "has_tag", tag="inc", match="none"), {})
+    assert m(one("nope", "has_tag", tag="inc", match="none"), {"nope": "INC 3"})
 
 
 def test_compile_errors_returned_not_raised():

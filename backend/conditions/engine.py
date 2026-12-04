@@ -104,10 +104,19 @@ def _option_value(value) -> str | None:
     return value
 
 
+def _true(_data: dict) -> bool:
+    return True
+
+
 def _leaf_test(leaf: Leaf, kind: str | None, ctx: ConditionContext,
                tags: _Tags | None, people_match: str = "ids") -> Predicate:
     key, op, catalog = leaf.field, leaf.op, ctx.catalog
     if kind is None:
+        # A field the catalog doesn't know holds no data: "has no tag" and "is empty" hold,
+        # every other test fails (else a project without, say, the Increment field would
+        # send every INC mention to Needs review).
+        if (op == "has_tag" and leaf.match == "none") or op == "is_empty":
+            return _true
         return _false
 
     if op == "has_tag":

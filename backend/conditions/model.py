@@ -219,7 +219,8 @@ def referenced_fields(cond: dict) -> set[str]:
 # ---------------------------------------------------------------- kinds and names
 
 def kind_of(field_key: str, catalog: Catalog) -> str | None:
-    """The operator kind of a field; None when the key is unknown (evaluates false)."""
+    """The operator kind of a field; None when the key is unknown (no data: only
+    `is_empty` and `has_tag` with match "none" hold)."""
     if field_key == "status":
         return "status"
     if field_key in PSEUDO_FIELDS:
@@ -327,7 +328,7 @@ def _leaf_message(leaf: Leaf, ctx: ConditionContext) -> str | None:
 
 def validate(cond: dict, ctx: ConditionContext, *, require_leaf: bool = False) -> list[str]:
     """Plain-language messages (each once, in tree order); empty = the condition is valid.
-    Unknown field keys are not an error (they evaluate false)."""
+    Unknown field keys are not an error (no data: only `is_empty` and a "none" `has_tag` hold)."""
     parsed = parse(cond)
     if isinstance(parsed, CompileError):
         return list(parsed.messages)
