@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from backend.acc.client import AccClient
-from backend.app import RefreshCoordinator
+from backend.runtime import RefreshCoordinator
 from backend.errors import NotFound
 from backend.store import SYNCABLE_STATUSES, is_syncable  # noqa: F401 - re-exported
 from backend.views import (GENERATION_TTL_SECONDS, GroupPrewarmer, ViewService,

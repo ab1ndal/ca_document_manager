@@ -2232,7 +2232,8 @@ class SlowLockStore(InMemoryStore):
 
 
 def test_lock_checkout_timeout_does_not_delay_other_projects(clock, monkeypatch):
-    monkeypatch.setattr(app_mod, "SYNC_LOCK_CHECKOUT_TIMEOUT", 0.3)
+    from backend import runtime
+    monkeypatch.setattr(runtime, "SYNC_LOCK_CHECKOUT_TIMEOUT", 0.3)
     store = SlowLockStore(now=clock)
     coord_a = RefreshCoordinator(store, FakeAcc(types=fx.RFI_TYPES, now=clock), "A", now=clock,
                                  platform_id=NO_PICK_CHECK)
@@ -3293,7 +3294,7 @@ def test_sync_done_line_has_durations_and_acc_calls(env, clock, caplog):
     import logging as _logging
     full_sync(env, clock)
     clock.advance(minutes=5)
-    with caplog.at_level(_logging.INFO, logger="backend.app"):
+    with caplog.at_level(_logging.INFO, logger="backend.runtime"):
         env.http.post(f"{BASE}/views/refresh", headers=AUTH)
     lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("sync done ")]
     assert lines

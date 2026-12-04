@@ -61,7 +61,7 @@ def test_get_caches_runtime():
 def blocked_sync(monkeypatch):
     """Make coordinator jobs block until released, so a job is genuinely running."""
     gate = threading.Event()
-    monkeypatch.setattr("backend.app.run_sync", lambda *a, **k: gate.wait(5) and {"status": "ok"})
+    monkeypatch.setattr("backend.runtime.run_sync", lambda *a, **k: gate.wait(5) and {"status": "ok"})
     yield gate
     gate.set()
 
