@@ -20,7 +20,11 @@
   `history_stale`).
 - **full**: page every RFI (`createdAt ASC`) with count verification, confirm missing ids by
   detail call (404 = deleted; quarantined when too many are missing), fetch details for every
-  open row, and set both watermarks.
+  open row, and set both watermarks. Rows equal to what is stored (volatile keys such as the
+  daily-moving `hash` and member order ignored) are not rewritten; open rows with a stored
+  detail are decided by their detail re-read. Any detail read that finds a stored detail
+  changed under the same `updatedAt` marks its history stale (attachments when ATTACHMENT_KEYS
+  changed).
 
 Every batch first heartbeats and checks fencing: the lock connection must be alive and the ACC
 connection generation (`acc.credentials_version()`) unchanged. Credentials are never modified.
@@ -138,6 +142,14 @@ VOLATILE_KEYS = frozenset({"permittedActions", "isEditable", "hash", "syncVersio
 # one of these marks the attachment crawl stale. Others (assignedTo, coReviewers...) re-read
 # the activity log only: a folder re-read is a few ACC calls per RFI for nothing.
 ATTACHMENT_KEYS = ("responses", "attachmentsCount")
+# Keys ACC's default search shows differently from the detail of an unchanged RFI (live:
+# `responses` of RFIs with draft responses). A search row differing from an unchanged
+# detail only in these is the same RFI; any other differing key is a real change seen first
+# by the search, whose history (and attachments, ATTACHMENT_KEYS) is marked stale.
+SEARCH_SHAPE_KEYS = frozenset({"responses"})
+# Keys whose change alone does not mark a detail-read silent change's history stale: new
+# comments are re-read by their own signature (`comments_signature`), not the activity log.
+HISTORY_NEUTRAL_KEYS = frozenset({"commentsCount"})
 QUARANTINE_MIN = 20
 QUARANTINE_FRACTION = 0.02
 MAX_ERROR_LEN = 500
@@ -326,7 +338,18 @@ class _Run:
         self.detail_ok: set[str] = set()  # ids whose detail this run read and stored
         # ... of which the detail differed from the stored data (before the write)
         self.detail_moved: set[str] = set()
+        # full sync: open rows with a stored detail whose search row differs from it; not
+        # rewritten with the search shape, their detail re-read this run decides (`full`)
+        self.full_deferred: dict[str, dict] = {}
         self._checked: set[str] = set()
+        # stored acc_updated_at before this run's first search upsert of the row (None = new)
+        self.pre_updated: dict[str, datetime | None] = {}
+        # ... of which the first comparison left the row alone: a later pass of this run
+        # (reconcile and open refresh both list NYA's open RFIs) keeps that decision
+        self._suppressed: set[str] = set()
+        # ids marked stale by this run (mark_stale) -> with attachments, so a second path does
+        # not mark them again
+        self._staled: dict[str, bool] = {}
         # background run (not the on-open refresh): open refresh + rotating detail slice
         self.background = background
         self.open_seen: set[str] = set()  # open RFIs listed by this run's open refresh
@@ -531,11 +554,13 @@ class _Run:
         equal to what is stored are left alone (no rewrite of a mere re-ordering), and so are
         changed rows with a stored detail (their detail re-read decides, `silent_deferred`)
         and rows whose search row was proven to show the stored detail (`_SAME_SHAPE`)."""
-        todo = [r for r in rows
-                if not is_terminal(r.get("status")) and r["id"] not in self._checked]
+        with self._mu:
+            todo = [r for r in rows
+                    if not is_terminal(r.get("status")) and r["id"] not in self._checked]
+            self._checked.update(r["id"] for r in todo)
+            suppressed = set(self._suppressed)
         if not todo:
-            return rows
-        self._checked.update(r["id"] for r in todo)
+            return [r for r in rows if r["id"] not in suppressed]
         stored_rows = self.store.get_rfis(self.pid, [r["id"] for r in todo])
         same: set[str] = set()
         for r in todo:
@@ -570,7 +595,50 @@ class _Run:
                     same.add(rid)  # not rewritten with the search shape: see settle_silent_changes
             elif all(k in old for k in row):
                 same.add(rid)
-        return [r for r in rows if r["id"] not in same]
+        with self._mu:
+            self._suppressed |= same
+            suppressed = set(self._suppressed)
+        return [r for r in rows if r["id"] not in suppressed]
+
+    def full_changes(self, rows: list[dict]) -> list[dict]:
+        """A full sync search page (under the page lock): the rows to upsert. A row whose
+        every key equals the stored row (volatile keys ignored, member lists in any order) is
+        left alone: ACC moves `hash` of every RFI without any change (live: all 6,300 rows
+        rewritten by each daily full sync). An open row with a stored detail that differs is
+        not rewritten with the search shape either (live: draft responses): its detail is
+        re-read this run (`full`), which decides; a failed read stores the search row then."""
+        stored_rows = self.store.get_rfis(self.pid, [r["id"] for r in rows])
+        todo = []
+        for r in rows:
+            stored = stored_rows.get(r["id"])
+            if (stored is None or stored.deleted_at is not None or stored.view_group is None
+                    or not isinstance(stored.data, dict)):
+                todo.append(r)  # new, revived, or a row from before migration 12 (no group)
+                continue
+            old = stored.data
+            if all(k in old and _norm(old[k]) == _norm(v)
+                   for k, v in r.items() if k not in VOLATILE_KEYS):
+                continue
+            if stored.has_detail and _is_open(r):
+                with self._mu:
+                    self.full_deferred[r["id"]] = r
+                continue
+            todo.append(r)
+        return todo
+
+    def note_written(self, rows: list[dict]) -> None:
+        """Before a search upsert: the stored `updatedAt` of rows this run had not written
+        yet, so a later detail read compares with the pre-run value (`fetch_details`: a
+        detail that differs under an unchanged updatedAt is a silent change)."""
+        with self._mu:
+            ids = [r["id"] for r in rows if r["id"] not in self.pre_updated]
+        if not ids:
+            return
+        stored = self.store.get_rfis(self.pid, ids)
+        with self._mu:
+            for rid in ids:
+                s = stored.get(rid)
+                self.pre_updated.setdefault(rid, s.acc_updated_at if s is not None else None)
 
     # ------------------------------------------------------------ search
 
@@ -604,6 +672,7 @@ class _Run:
                         self.snapshot_pre(results)
                     todo = on_page(results) if on_page is not None else results
                     if todo:
+                        self.note_written(todo)
                         self.add("upserted", self.store.upsert_search_rows(
                             self.pid, [strip_per_user(r) for r in todo], scope=self.scope_fn,
                             involved=self.involved_fn))
@@ -619,12 +688,14 @@ class _Run:
         return rows, verified
 
     def page_verified(self, flt: dict, sort_field: str, label: str, snapshot: bool = False,
-                      upsert: bool = True) -> tuple[dict[str, dict], bool]:
+                      upsert: bool = True,
+                      on_page: Callable[[list[dict]], list[dict]] | None = None
+                      ) -> tuple[dict[str, dict], bool]:
         """Page with count verification, retrying up to `max_attempts` passes. Returns the union
         of rows seen in every pass and whether any pass verified."""
         seen: dict[str, dict] = {}
         for attempt in range(1, self.max_attempts + 1):
-            rows, verified = self.page_all(flt, sort_field, snapshot, upsert)
+            rows, verified = self.page_all(flt, sort_field, snapshot, upsert, on_page)
             seen.update(rows)
             with self._mu:
                 self.counts[f"{label}_attempts"] = attempt
@@ -674,13 +745,38 @@ class _Run:
                 before = self.store.get_rfis(self.pid, [d["id"] for d in good])
                 moved = {d["id"] for d in good if d["id"] not in before
                          or _norm(before[d["id"]].data) != _norm(d)}
+                # an unchanged detail (volatile keys / member order aside: ACC moves `hash`
+                # daily) is written as stored, so the store's no-change guard skips the row
+                # (its detail_stale flag is still cleared)
+                good = [before[d["id"]].data if d["id"] not in moved
+                        and before[d["id"]].has_detail and before[d["id"]].deleted_at is None
+                        else d for d in good]
+                # a stored detail that changed while ACC kept updatedAt (any detail read:
+                # open refresh, rotating slice, reconcile, full sync): history re-read, and
+                # attachments when ATTACHMENT_KEYS changed
+                with self._mu:
+                    pre = {d["id"]: self.pre_updated.get(d["id"], before[d["id"]].acc_updated_at)
+                           for d in good if d["id"] in before}
+                silent = [d["id"] for d in good if d["id"] in moved and d["id"] in before
+                          and before[d["id"]].has_detail and before[d["id"]].deleted_at is None
+                          and pre[d["id"]] is not None
+                          and pre[d["id"]] == parse_ts(d.get("updatedAt"))
+                          and _norm({k: v for k, v in before[d["id"]].data.items()
+                                     if k not in HISTORY_NEUTRAL_KEYS})
+                          != _norm({k: v for k, v in d.items() if k not in HISTORY_NEUTRAL_KEYS})]
+                news = {d["id"]: d for d in good}
                 with self._mu:
                     self.detail_ok.update(d["id"] for d in good)
                     self.detail_moved |= moved
+                    self.silent_attachment_changes.update(
+                        rid for rid in silent if any(
+                            _norm(before[rid].data.get(k)) != _norm(news[rid].get(k))
+                            for k in ATTACHMENT_KEYS))
                 self.discovery.add_all(good)
                 self.add("detail_changed", self.store.upsert_detail_rows(
                     self.pid, good, scope=self.scope_fn, involved=self.involved_fn))
                 self.add("details", len(good))
+                self.mark_stale(silent)
             if gone:
                 self.add("deleted", self.store.mark_deleted(self.pid, gone))
             hidden = {rid for rid, kind, _ in outcomes if kind == "inaccessible"}
@@ -873,11 +969,16 @@ class _Run:
         by NYA") is re-read by the next background crawls, retried until read (a durable
         mark, also from the on-open refresh); their attachment folder too, but only when
         responses or attachmentsCount changed (`silent_attachment_changes`)."""
-        if not ids:
+        with self._mu:  # each id once per run (once more when attachments are added)
+            attach = [i for i in dict.fromkeys(ids) if i in self.silent_attachment_changes
+                      and self._staled.get(i) is not True]
+            other = [i for i in dict.fromkeys(ids) if i not in self.silent_attachment_changes
+                     and i not in self._staled]
+            self._staled.update({i: True for i in attach})
+            self._staled.update({i: False for i in other})
+        if not attach and not other:
             return
         self.guard()
-        attach = [i for i in ids if i in self.silent_attachment_changes]
-        other = [i for i in ids if i not in self.silent_attachment_changes]
         try:
             if attach:
                 self.store.mark_history_stale(self.pid, attach)
@@ -973,6 +1074,19 @@ class _Run:
         self.rows_seen = window
         return verified
 
+    def store_full_deferred(self) -> None:
+        ids = [rid for rid in self.full_deferred
+               if rid not in self.detail_ok and rid not in self.inaccessible]
+        if not ids:
+            return
+        stored = self.store.get_rfis(self.pid, ids)
+        rows = [self.full_deferred[rid] for rid in ids
+                if rid in stored and stored[rid].deleted_at is None]
+        if rows:
+            self.add("upserted", self.store.upsert_search_rows(
+                self.pid, [strip_per_user(r) for r in rows], scope=self.scope_fn,
+                involved=self.involved_fn))
+
     def store_searched(self, ids) -> None:
         """Deferred silent changes not settled by a detail read this run: stored as searched
         (search-upsert merge, as rows without a detail), marked stale by the caller."""
@@ -1007,10 +1121,24 @@ class _Run:
             if now is None:
                 continue
             if rid not in self.detail_moved and _norm(now.data) == _norm(old):
+                # remembered either way: the next runs leave this search row alone
                 with _SAME_SHAPE_MU:
                     if len(_SAME_SHAPE) >= SAME_SHAPE_MAX:
                         _SAME_SHAPE.clear()
                     _SAME_SHAPE[(self.pid, rid)] = (_fingerprint(row), _fingerprint(now.data))
+                seen = {k for k, v in row.items()
+                        if k in old and _norm(old[k]) != _norm(v)} - SEARCH_SHAPE_KEYS
+                if seen:
+                    # the search shows a change the detail does not (yet): the stored detail
+                    # stays, but the crawls re-read history (attachments when a count or
+                    # response changed) once for this search row
+                    with self._mu:
+                        if seen & set(ATTACHMENT_KEYS):
+                            self.silent_attachment_changes.add(rid)
+                        else:
+                            self.silent_attachment_changes.discard(rid)
+                    changed.append(rid)
+                    continue
                 with self._mu:
                     self.silent_attachment_changes.discard(rid)
                 same += 1
@@ -1026,7 +1154,7 @@ class _Run:
     def full(self) -> bool:
         t = time.monotonic()
         before = self.store.all_ids(self.pid)
-        seen, verified = self.page_verified({}, "createdAt", "full")
+        seen, verified = self.page_verified({}, "createdAt", "full", on_page=self.full_changes)
         self.counts["total"] = len(seen)
         self.timed("paging", t)
         self.custom_attributes({}, "createdAt", seen)
@@ -1053,6 +1181,8 @@ class _Run:
             wanted |= set(self.store.nonterminal_without_detail(self.pid))
         wanted |= self.detail_queue(wanted | checked)
         self.fetch_details(wanted - checked)
+        # deferred open rows whose detail was not read (failed): stored as searched, as before
+        self.store_full_deferred()
         self.timed("details", t)
         self.rows_seen = seen
         return verified
