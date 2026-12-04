@@ -36,7 +36,9 @@ A file without `"format"` is format 1 (just the `views` mapping); `compare` read
 A later piece adds a section by adding its differ to `SECTIONS`.
 
 `take --catalog-source` / `--conditions-mode` / `--highlight-source` build the views from that catalog source /
-conditions mode for this run only (never written to the DB or the environment).
+conditions mode for this run only (never written to the DB or the environment). `take` reads
+the store through `MemoStore` too (each read once, the stored RFIs in one bulk read; output
+identical to building on the store directly) and prints its elapsed time.
 `prove --axis catalog|conditions` reads the store once (through `MemoStore`: memoized,
 read-only), builds the snapshot for each value of the axis (`AXES`) side
 by side at one fixed time and diffs every section; its output names RFIs by number and fields
@@ -105,6 +107,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -875,15 +878,45 @@ def _freeze(value: Any) -> Any:
 class MemoStore:
     """A read-once, read-only wrapper of a store. Calls whose name starts with READ_PREFIXES are
     memoized by (name, args, sorted kwargs) and return the same object on repeat; every other
-    method raises RuntimeError, so nothing built on it can write."""
+    method raises RuntimeError, so nothing built on it can write. Stored RFIs (`get_rfi` /
+    `get_rfis`) come from ONE bulk read of the project's live RFIs (`all_ids` + `get_rfis`),
+    not a round trip per RFI; an id outside it (a deleted RFI) is read on its own, once."""
 
     def __init__(self, store):
         self._store = store
         self._memo: dict[tuple, Any] = {}
+        self._rfis: dict[str, dict] = {}  # project id -> {rfi id: StoredRfi} (live RFIs)
 
     def now(self) -> datetime:
         """The wrapped store's clock (not memoized; writes nothing)."""
         return _now(self._store)
+
+    def _read(self, name: str, *args, **kwargs):
+        key = (name, _freeze(args), _freeze(sorted(kwargs.items())))
+        if key not in self._memo:
+            self._memo[key] = getattr(self._store, name)(*args, **kwargs)
+        return self._memo[key]
+
+    def _live_rfis(self, project_id: str) -> dict:
+        if project_id not in self._rfis:
+            ids = self._read("all_ids", project_id)
+            self._rfis[project_id] = self._store.get_rfis(project_id, ids) if ids else {}
+        return self._rfis[project_id]
+
+    def get_rfi(self, project_id: str, rfi_id: str):
+        rows = self._live_rfis(project_id)
+        if rfi_id in rows:
+            return rows[rfi_id]
+        return self._read("get_rfi", project_id, rfi_id)
+
+    def get_rfis(self, project_id: str, ids) -> dict:
+        rows = self._live_rfis(project_id)
+        wanted = sorted({str(i) for i in ids})
+        out = {i: rows[i] for i in wanted if i in rows}
+        missing = [i for i in wanted if i not in rows]
+        if missing:
+            out.update(self._read("get_rfis", project_id, missing))
+        return out
 
     def __getattr__(self, name: str):
         attr = getattr(self._store, name)
@@ -895,10 +928,7 @@ class MemoStore:
             return refused
 
         def read(*args, **kwargs):
-            key = (name, _freeze(args), _freeze(sorted(kwargs.items())))
-            if key not in self._memo:
-                self._memo[key] = attr(*args, **kwargs)
-            return self._memo[key]
+            return self._read(name, *args, **kwargs)
         return read
 
 
@@ -910,14 +940,16 @@ AXES: dict[str, tuple[str, str]] = {"catalog": ("legacy", "catalog"),
                                     "highlights": ("legacy", "rules")}
 
 
-def _rebuild(views_service, **changes) -> ViewService:
+def _rebuild(views_service, store=None, **changes) -> ViewService:
     """The same project's views with `catalog_source` / `conditions_mode` / `highlight_source`
-    replaced; both shadow comparisons are always off (the conditions one would write, the
-    highlight one would count and log every differing row; a snapshot does neither)."""
+    (and, given, the store it reads) replaced; both shadow comparisons are always off (the
+    conditions one would write, the highlight one would count and log every differing row; a
+    snapshot does neither)."""
     kw = {"catalog_source": views_service.catalog_source,
           "conditions_mode": views_service.conditions_mode,
           "highlight_source": views_service.highlight_source, **changes}
-    return ViewService(views_service.store, views_service.project_id, now=views_service.now,
+    return ViewService(views_service.store if store is None else store,
+                       views_service.project_id, now=views_service.now,
                        shadow_sample=_never, highlight_shadow=False, **kw)
 
 
@@ -1331,8 +1363,13 @@ def _take(out_path: str, project_id: str, catalog_source: str | None = None,
     from backend.projects import ProjectRegistry
 
     pool = None
+    started = time.monotonic()
     try:
         store, pool = _store_from_env()
+        # every view x group reads the store through one MemoStore: each read runs once (the
+        # stored RFIs in one bulk read), so a remote database costs a few dozen round trips,
+        # not thousands; read-only, so a snapshot can't write
+        store = MemoStore(store)
         # the project's views exactly as the API builds them; a snapshot never calls ACC
         registry = ProjectRegistry(None, store, store, client_factory=lambda *a: None)
         try:
@@ -1355,6 +1392,7 @@ def _take(out_path: str, project_id: str, catalog_source: str | None = None,
     for view, v in snap["views"].items():
         print(f"{view}: {v['counts']}")
     print(f"wrote {path}")
+    print(f"took {time.monotonic() - started:.1f} s")
     return 0
 
 

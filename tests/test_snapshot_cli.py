@@ -1476,3 +1476,71 @@ def test_moves_old_snapshot_without_group_buckets_not_comparable(tmp_path, capsy
     a, b = write(tmp_path, "a.json", old), write(tmp_path, "b.json", new)
     assert snapshot_cli.main(["moves", a, b]) == 2
     assert "not comparable" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- take reads the store once
+
+class CallLog:
+    """Records every call made on the wrapped store as (method, frozen args, frozen kwargs)."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.calls: list[tuple] = []
+
+    def __getattr__(self, name):
+        attr = getattr(self._inner, name)
+        if name == "now" or not callable(attr):
+            return attr
+
+        def call(*args, **kwargs):
+            self.calls.append((name, snapshot_cli._freeze(args),
+                               snapshot_cli._freeze(sorted(kwargs.items()))))
+            return attr(*args, **kwargs)
+        return call
+
+
+def _take_text(store, monkeypatch, tmp_path, *extra) -> str:
+    monkeypatch.setattr(snapshot_cli, "_store_from_env", lambda: (store, None))
+    out = tmp_path / f"take{len(extra)}.json"
+    assert snapshot_cli.main(["take", "--project", P, "--out", str(out), *extra]) == 0
+    return out.read_text(encoding="utf-8")
+
+
+def _unwrapped_take_text(store, **changes) -> str:
+    """Today's `take` before the memo: every view built straight on the store."""
+    views = ViewService(store, P)
+    snap = snapshot_cli.snapshot(snapshot_cli._rebuild(views, **changes), USER)
+    return json.dumps(snap, indent=2, sort_keys=True)
+
+
+def _take_fixture(memory_store, mode):
+    if mode == "legacy":
+        store = migrate(conditions_store(memory_store))
+        return store, {"conditions_mode": "legacy"}, ["--conditions-mode", "legacy"]
+    store, _co_open, _co_closed = group_store(memory_store)
+    switch(store)
+    return store, {"conditions_mode": "conditions"}, ["--conditions-mode", "conditions"]
+
+
+@pytest.mark.parametrize("mode", ["legacy", "conditions"])
+def test_take_through_memo_is_byte_identical_to_unwrapped(memory_store, monkeypatch, tmp_path,
+                                                          mode):
+    store, changes, extra = _take_fixture(memory_store, mode)
+    assert _take_text(store, monkeypatch, tmp_path, *extra) == _unwrapped_take_text(store,
+                                                                                    **changes)
+
+
+@pytest.mark.parametrize("mode", ["legacy", "conditions"])
+def test_take_reads_each_store_method_once(memory_store, monkeypatch, tmp_path, capsys, mode):
+    store, changes, extra = _take_fixture(memory_store, mode)
+    before = CallLog(store)
+    _unwrapped_take_text(before, **changes)
+    log = CallLog(store)
+    _take_text(log, monkeypatch, tmp_path, *extra)
+    repeated = {c for c in log.calls if log.calls.count(c) > 1}
+    assert repeated == set()
+    assert all(c[0].startswith(snapshot_cli.READ_PREFIXES) for c in log.calls)  # never writes
+    # the stored RFIs are read in bulk, not one round trip per RFI
+    assert sum(1 for c in log.calls if c[0] == "get_rfi") == 0
+    assert len(log.calls) < len(before.calls)
+    assert re.search(r"took \d+\.\d s", capsys.readouterr().out)

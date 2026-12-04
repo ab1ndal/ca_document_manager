@@ -581,3 +581,22 @@ def test_inc_rule_cli_prints_json(cli, capsys):
     assert conditions_cli.main(["inc-rule", "--project", PID]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["reviewToIncluded"] == 2 and out["changed"] is False
+
+
+def test_inc_rule_preview_reads_each_store_method_once(store, monkeypatch):
+    """The preview names moving RFIs from the rows it already read (no read per RFI); every
+    read runs once. `--confirm` still writes through the real store with the read versions."""
+    ucsf_like(store)
+    calls: list[tuple] = []
+    for name in ("get_project", "list_all_views", "view_rows", "get_view_decisions",
+                 "get_rfi", "get_rfis", "get_config", "get_settings_doc", "list_rfis"):
+        real = getattr(store, name)
+
+        def counted(*a, _name=name, _real=real, **kw):
+            calls.append((_name, repr(a), repr(sorted(kw.items()))))
+            return _real(*a, **kw)
+        monkeypatch.setattr(store, name, counted)
+    code, out = conditions_cli.inc_rule(store, PID)
+    assert code == 0 and out["reviewToIncluded"] == 2
+    assert not [c for c in calls if c[0] == "get_rfi"]
+    assert len(calls) == len(set(calls)), sorted(c for c in calls if calls.count(c) > 1)
