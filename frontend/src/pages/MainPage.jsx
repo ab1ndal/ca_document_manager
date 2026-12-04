@@ -63,6 +63,7 @@ const CONFIG_TIMEOUT_MS = 8000;
 const PAGE_CANVAS_COLOR = "#f7f9fc"; // document background behind the page (overscroll areas)
 const TOAST_MS = 6000;
 const ERROR_TOAST_MS = 12000; // errors stay long enough to read and act on
+const ACTION_TOAST_MS = 10000; // a toast with an action (Undo) stays long enough to use it
 
 const isIncrementView = (name) => /^INC \d+$/.test(name || "");
 
@@ -190,10 +191,16 @@ export default function MainPage({
   const toastIdRef = useRef(1);
   const dismissToast = useCallback((id) => setToasts((t) => t.filter((x) => x.id !== id)), []);
   const toast = useCallback(
-    (message, kind = "info") => {
+    (message, kind = "info", opts) => {
       const id = ++toastIdRef.current;
-      setToasts((t) => [...t.filter((x) => x.message !== message), { id, message, kind }].slice(-4));
-      setTimeout(() => dismissToast(id), kind === "error" ? ERROR_TOAST_MS : TOAST_MS);
+      const action = opts?.action;
+      setToasts((t) =>
+        [...t.filter((x) => x.message !== message), { id, message, kind, action }].slice(-4)
+      );
+      setTimeout(
+        () => dismissToast(id),
+        kind === "error" ? ERROR_TOAST_MS : action ? ACTION_TOAST_MS : TOAST_MS
+      );
     },
     [dismissToast]
   );

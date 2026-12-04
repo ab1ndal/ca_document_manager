@@ -8,7 +8,7 @@
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test": "vitest run --passWithNoTests"
+    "test": "vitest run"
   },
   "dependencies": {
     "@azure/msal-browser": "^5.30.0",
@@ -49,5 +49,13 @@
     "tailwindcss": "^4.1.17",
     "vite": "^7.2.4",
     "vitest": "^5.1.2"
-  }
+  },
+  "engines": {
+    "node": ">=20.19"
+  },
+  "browserslist": [
+    "last 2 Edge versions",
+    "last 2 Chrome versions",
+    "Safari >= 16.4"
+  ]
 }

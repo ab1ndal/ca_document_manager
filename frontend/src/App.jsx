@@ -14,7 +14,7 @@ import NewProjectDialog from "./components/setup/NewProjectDialog";
 import { Button } from "./components/ui/button";
 import { apiScopes } from "./lib/authConfig";
 import { AuthError, TimeoutError, createApi } from "./lib/api";
-import { clearAllCaches } from "./lib/viewCache";
+import { clearAllCaches, setCacheUser } from "./lib/viewCache";
 import { afterRecheck, startNotice, startProjectId, takeFreshSignIn } from "./lib/projectPicker";
 import { writeRfiParam } from "./lib/findRfi";
 import {
@@ -461,7 +461,23 @@ function App() {
     );
   }
 
-  return <Workspace api={api} onLogout={handleLogout} />;
+  return <CacheUserGate instance={instance}>
+    <Workspace api={api} onLogout={handleLogout} />
+  </CacheUserGate>;
+}
+
+/** Keys every browser cache by the signed-in user before anything reads one, so a shared PC
+ * never shows the previous user's cached views (other users' entries are purged). */
+function CacheUserGate({ instance, children }) {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    let live = true;
+    const account = instance.getActiveAccount() ?? instance.getAllAccounts()[0];
+    const oid = account?.idTokenClaims?.oid || account?.localAccountId || null;
+    setCacheUser(oid).finally(() => { if (live) setReady(true); });
+    return () => { live = false; };
+  }, [instance]);
+  return ready ? children : null;
 }
 
 export default App;
