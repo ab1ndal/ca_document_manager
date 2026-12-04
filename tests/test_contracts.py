@@ -273,7 +273,7 @@ def test_settings_dev_refuses_remote_host_unless_allowed(env):
     env(**{**BASE_ENV, "APP_ENV": "dev"})
     with pytest.raises(RuntimeError, match="PG_ALLOW_REMOTE") as e:
         Settings.from_env()
-    assert ".env.prod" in str(e.value)
+    assert "ENV_FILE=.env.production" in str(e.value)
     with pytest.raises(RuntimeError, match="PG_ALLOW_REMOTE"):
         Settings.from_env(require_entra=False)  # the CLIs too
     env(PG_HOST=None)  # the Azure default counts as remote
@@ -295,34 +295,71 @@ def test_settings_prod_remote_host_unchanged(env):
     assert Settings.from_env().pg_host == "pg.example.com"
 
 
-def test_settings_env_file_default_and_override(env, monkeypatch, tmp_path):
+def test_settings_env_file_load_order(env, monkeypatch, tmp_path, caplog):
+    """ENV_FILE wins; else `.env.local` in the current directory; else no file (`.env` is
+    retired: never loaded, only a warning when it is the only file there)."""
     calls = []
     monkeypatch.setattr(settings_mod, "load_dotenv", lambda *a, **k: calls.append(a) or False)
     env(**BASE_ENV)
-    Settings.from_env()
-    assert calls == [()]  # default: python-dotenv finds `.env` as before
-    prod = tmp_path / ".env.prod"
+    # nothing there: environment only (as on Azure), no warning
+    with caplog.at_level("WARNING", logger="backend.settings"):
+        Settings.from_env()
+    assert calls == [] and ".env" not in caplog.text
+    # an old `.env` alone is never read, only warned about
+    (tmp_path / ".env").write_text("PG_HOST=old.example.com\n", encoding="utf-8")
+    with caplog.at_level("WARNING", logger="backend.settings"):
+        Settings.from_env()
+    assert calls == []
+    assert ".env is no longer read" in caplog.text and "local_db_setup" in caplog.text
+    assert "ENV_FILE=.env.production" in caplog.text
+    # `.env.local` in the current directory
+    caplog.clear()
+    (tmp_path / ".env.local").write_text("PG_HOST=localhost\n", encoding="utf-8")
+    with caplog.at_level("WARNING", logger="backend.settings"):
+        Settings.from_env()
+    assert calls == [(str(tmp_path / ".env.local"),)] and "no longer read" not in caplog.text
+    # ENV_FILE beats `.env.local`
+    prod = tmp_path / ".env.production"
     prod.write_text("PG_HOST=pg.example.com\n", encoding="utf-8")
     env(ENV_FILE=str(prod))
     calls.clear()
     Settings.from_env()
-    assert calls == [(str(prod),)]  # that file instead of `.env`
+    assert calls == [(str(prod),)]
     env(ENV_FILE=str(tmp_path / "missing.env"))
     with pytest.raises(RuntimeError, match="ENV_FILE"):
         Settings.from_env()
 
 
+def test_env_file_path_helper(tmp_path):
+    assert settings_mod.env_file_path({}, tmp_path) is None
+    (tmp_path / ".env").write_text("X=1\n", encoding="utf-8")
+    assert settings_mod.env_file_path({}, tmp_path) is None  # `.env` is retired
+    (tmp_path / ".env.local").write_text("X=1\n", encoding="utf-8")
+    assert settings_mod.env_file_path({}, tmp_path) == str(tmp_path / ".env.local")
+    assert settings_mod.env_file_path({"ENV_FILE": " .env.production "}, tmp_path) == (
+        ".env.production")
+    assert (settings_mod.LOCAL_ENV_FILE, settings_mod.PROD_ENV_FILE) == (
+        ".env.local", ".env.production")
+
+
 def test_settings_env_file_values_are_loaded(env, monkeypatch, tmp_path):
-    """The real python-dotenv: ENV_FILE's values land in the environment, not `.env`'s."""
+    """The real python-dotenv: ENV_FILE's values land in the environment, not `.env.local`'s;
+    without ENV_FILE `.env.local`'s do, never `.env`'s."""
     from dotenv import load_dotenv
     monkeypatch.setattr(settings_mod, "load_dotenv", load_dotenv)
-    (tmp_path / ".env").write_text("PG_HOST=localhost\nPG_PASSWORD=x\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("PG_HOST=retired.example.com\nPG_DB=retired\n",
+                                   encoding="utf-8")
+    (tmp_path / ".env.local").write_text(
+        "PG_HOST=localhost\nPG_PASSWORD=x\nPG_DB=from_local\n", encoding="utf-8")
     other = tmp_path / ".env.other"
     other.write_text("PG_HOST=other.example.com\nPG_DB=from_other\n", encoding="utf-8")
     env(**{**BASE_ENV, "PG_HOST": None, "PG_DB": None, "ENV_FILE": str(other)})
-    monkeypatch.delenv("PG_HOST", raising=False)
     s = Settings.from_env()
     assert s.pg_host == "other.example.com" and s.pg_db == "from_other"
+    for k in ("PG_HOST", "PG_DB", "PG_PASSWORD", "ENV_FILE"):
+        monkeypatch.delenv(k, raising=False)
+    s = Settings.from_env()
+    assert s.pg_host == "localhost" and s.pg_db == "from_local"
 
 
 # ---------------------------------------------------------------- InMemoryStore

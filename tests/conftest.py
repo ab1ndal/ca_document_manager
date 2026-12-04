@@ -47,19 +47,18 @@ def _fresh_same_shape():
 
 
 # The Postgres variants' database, decided once at configure time (tests/pg_guard.py): a later
-# `.env` load by some test must never switch them on mid-run.
+# env-file load by some test must never switch them on mid-run.
 _PG_TEST_DB: str | None = None
 
 
 def _env_file_values() -> dict:
-    """The env file Settings loads (`ENV_FILE`, else the repo's `.env`), read without
-    touching the environment; {} when there is none."""
+    """The env file Settings loads (`ENV_FILE`, else the repo's `.env.local`; never `.env`),
+    read without touching the environment; {} when there is none."""
     from pathlib import Path
 
-    from dotenv import dotenv_values
+    from tests.pg_guard import env_file_values
 
-    path = os.environ.get("ENV_FILE") or str(Path(__file__).resolve().parents[1] / ".env")
-    return dict(dotenv_values(path)) if os.path.isfile(path) else {}
+    return env_file_values(os.environ, Path(__file__).resolve().parents[1])
 
 
 def pytest_configure(config):

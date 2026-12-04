@@ -55,3 +55,20 @@ def test_test_db_equal_to_app_db_refused():
         pg_test_db({"PG_TEST_DB": "cadocmgr_dev", **LOCAL}, {}, False)
     with pytest.raises(PgTestRefused, match="PG_DB"):  # the default app database
         pg_test_db({"PG_TEST_DB": "cadocmgr", "PG_HOST": "localhost"}, {}, False)
+
+
+def test_env_file_values_reads_what_settings_would(tmp_path):
+    """ENV_FILE, else the repo root's `.env.local`; never the retired `.env`."""
+    from tests.pg_guard import env_file_values
+
+    assert env_file_values({}, tmp_path) == {}
+    (tmp_path / ".env").write_text("PG_TEST_DB=from_env\n", encoding="utf-8")
+    assert env_file_values({}, tmp_path) == {}
+    (tmp_path / ".env.local").write_text("PG_TEST_DB=cadocmgr_test\nPG_HOST=localhost\n",
+                                         encoding="utf-8")
+    assert env_file_values({}, tmp_path) == {"PG_TEST_DB": "cadocmgr_test",
+                                             "PG_HOST": "localhost"}
+    other = tmp_path / ".env.production"
+    other.write_text("PG_HOST=nya.example.com\n", encoding="utf-8")
+    assert env_file_values({"ENV_FILE": str(other)}, tmp_path) == {"PG_HOST": "nya.example.com"}
+    assert env_file_values({"ENV_FILE": str(tmp_path / "missing")}, tmp_path) == {}

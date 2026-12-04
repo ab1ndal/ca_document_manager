@@ -2,18 +2,28 @@
 
 The variants wipe their database, so they run only against a local host and never against the
 app's own database (`PG_DB`). `PG_TEST_DB` comes from the environment, else from the env file
-(`ENV_FILE`, else `.env`; the environment wins, as python-dotenv loads it). With -n (xdist)
+(`ENV_FILE`, else the repo root's `.env.local`, never the retired `.env`; the environment wins, as python-dotenv loads it). With -n (xdist)
 the fast suite runs: an env-file `PG_TEST_DB` is then ignored, one set in the environment is a
 usage error (the variants share one database and must run in one process)."""
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 
-from backend.settings import DEFAULT_PG_HOST, is_local_host
+from dotenv import dotenv_values
+
+from backend.settings import DEFAULT_PG_HOST, env_file_path, is_local_host
 
 
 class PgTestRefused(Exception):
     """The configuration would run the wiping test variants somewhere they must not run."""
+
+
+def env_file_values(environ: Mapping, repo_root) -> dict:
+    """The env file Settings would load (`ENV_FILE`, else `<repo_root>/.env.local`; never
+    `.env`), read without touching the environment; {} when there is none."""
+    path = env_file_path(environ, repo_root)
+    return dict(dotenv_values(path)) if path and os.path.isfile(path) else {}
 
 
 def _value(name: str, environ: Mapping, file_values: Mapping) -> str | None:

@@ -1,6 +1,8 @@
-"""Process settings read from the environment (and `.env` via python-dotenv)."""
+"""Process settings read from the environment (and an env file via python-dotenv: `ENV_FILE`,
+else `.env.local`; `.env` is retired)."""
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from typing import Literal
@@ -13,6 +15,11 @@ from backend.secrets_box import ENV_ALLOW_PLAINTEXT, ENV_KEYS, parse_keys
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_PG_HOST = "nya-codesearch-cus.postgres.database.azure.com"
 DEFAULT_PG_PORT = 5432
+LOCAL_ENV_FILE = ".env.local"  # the local database and test values (scripts/local_db_setup.py)
+PROD_ENV_FILE = ".env.production"  # the live (Azure) settings, only via ENV_FILE on purpose
+RETIRED_ENV_FILE = ".env"  # no longer read
+
+log = logging.getLogger(__name__)
 
 
 def is_local_host(host: str | None) -> bool:
@@ -20,16 +27,33 @@ def is_local_host(host: str | None) -> bool:
     return bool(host) and host.strip().lower() in LOOPBACK_HOSTS
 
 
+def env_file_path(environ, base) -> str | None:
+    """The env file to load: `ENV_FILE` (as given), else `<base>/.env.local` when it exists,
+    else None (environment only, as on Azure). The retired `.env` is never chosen."""
+    explicit = (environ.get("ENV_FILE") or "").strip()
+    if explicit:
+        return explicit
+    local = os.path.join(str(base), LOCAL_ENV_FILE)
+    return local if os.path.isfile(local) else None
+
+
 def _load_env_file() -> None:
-    """`.env` (python-dotenv's lookup, as before), or the file `ENV_FILE` names instead (e.g.
-    `.env.prod` for deliberate live access). Values already in the environment win."""
-    path = _get("ENV_FILE")
-    if path is None:
-        load_dotenv()
+    """`ENV_FILE` (missing = error), else `.env.local` in the current directory, else nothing;
+    a lone `.env` is only warned about. Values already in the environment win."""
+    cwd = os.getcwd()
+    path = env_file_path(os.environ, cwd)
+    if _get("ENV_FILE") is not None:
+        if not os.path.isfile(path):
+            raise RuntimeError(f"ENV_FILE names a file that does not exist: {path!r}")
+        load_dotenv(path)
         return
-    if not os.path.isfile(path):
-        raise RuntimeError(f"ENV_FILE names a file that does not exist: {path!r}")
-    load_dotenv(path)
+    if path is not None:
+        load_dotenv(path)
+        return
+    if os.path.isfile(os.path.join(cwd, RETIRED_ENV_FILE)):
+        # logging's last-resort handler prints this to stderr when logging is not set up yet
+        log.warning(".env is no longer read: run scripts/local_db_setup.py (creates"
+                    " .env.local) or use ENV_FILE=.env.production")
 
 
 def _port(raw: str | None) -> int:
@@ -161,7 +185,7 @@ class Settings:
                 raise RuntimeError(
                     f"APP_ENV=dev refused the remote database {pg_host!r}: use the local"
                     " database (PG_HOST=localhost, scripts/local_db_setup.py), or for live"
-                    " access on purpose ENV_FILE=.env.prod with PG_ALLOW_REMOTE=1")
+                    " access on purpose ENV_FILE=.env.production with PG_ALLOW_REMOTE=1")
 
         return cls(
             app_env=app_env,
