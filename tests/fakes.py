@@ -1,0 +1,2311 @@
+"""Test doubles: InMemoryStore (full Store protocol), FakeHttp, FakeAcc, JWT helpers, FakeClock."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import dataclasses
+import functools
+import hmac
+import json as jsonlib
+import re
+import secrets
+import threading
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Iterable
+
+import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+from backend.errors import (AccAuthExpired, AccError, Conflict, RulesChanged, StaleCatalog,
+                            StaleRule, StaleSettings, StaleView)
+from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
+from backend.history import log_is_current
+from backend.rfi_columns import extract_columns, parse_ts
+from backend.secrets_box import SecretBox, TokenCryptoError, generate_key
+from backend.store import (
+    GENERATION_SEP,
+    VIEW_GENERATION_SKIP_CONFIG,
+    DECISION_AUDIT_ACTION,
+    DECISIONS,
+    IGNORED_STATUSES,
+    is_ignored,
+    FIND_LIMIT,
+    OAUTH_STATE_TTL_SECONDS,
+    OPEN_STATUSES,
+    STALE_SIGNATURE,
+    RUNNING_HEARTBEAT_SECONDS,
+    STALE_FULL_SECONDS,
+    incremental_stale,
+    SYNC_KINDS,
+    CONNECTION_CHANGED,
+    LEGACY_CONNECTION_ID,
+    PLATFORM_PROJECT_LOCKED,
+    PROJECT_DATA_TABLES,
+    SETTINGS_AUDIT_ACTIONS,
+    SHADOW_KEY,
+    UNSET,
+    Credentials,
+    Decision,
+    StoredRfi,
+    ViewDecision,
+    check_view_decisions,
+    decision_audit_detail,
+    empty_shadow,
+    plan_new_view,
+    plan_reorder,
+    plan_shadow,
+    plan_view_update,
+    sort_views,
+    view_audit_detail,
+    view_audited,
+    check_conditions_mode,
+    check_settings_key,
+    clean_people,
+    is_candidate,
+    rank_number_matches,
+    legacy_in_scope,
+    legacy_involved,
+    is_terminal,
+    view_group,
+    GROUP_CLOSED,
+    VIEW_GROUPS,
+    detail_stale_after,
+    enters_with_nya,
+    is_platform_config_key,
+    catalog_audit_detail,
+    check_email,
+    check_item_kind,
+    check_new_project,
+    check_platform_project,
+    normalize_platform_project_id,
+    check_project_changes,
+    check_project_name,
+    check_member_name,
+    check_role,
+    default_scope,
+    normalize_emails,
+    people_source_rank,
+    plan_discovered,
+    plan_field_update,
+    plan_names,
+    plan_option_update,
+    check_highlight_source,
+    check_rule_changes,
+    plan_new_rule,
+    plan_replace_rules,
+    plan_rule_update,
+    plan_rules_reorder,
+    rule_audit,
+    rule_audit_detail,
+    sort_rules,
+)
+
+UTC = timezone.utc
+
+
+# ====================================================================== clock
+
+class FakeClock:
+    """Callable clock: `clock()` / `clock.now()` return the current fake time."""
+
+    def __init__(self, start: datetime | None = None):
+        self._t = start or datetime(2026, 11, 25, 12, 0, 0, tzinfo=UTC)
+
+    def now(self) -> datetime:
+        return self._t
+
+    __call__ = now
+
+    def advance(self, **kwargs) -> datetime:
+        self._t += timedelta(**kwargs)
+        return self._t
+
+    def set(self, t: datetime) -> None:
+        self._t = t
+
+
+# ====================================================================== store
+
+# derived columns `set_received_v2` writes (a change of any moves the generation)
+_RECEIVED_V2_KEYS = ("received_v2", "received_def_hash", "nya_first_seen_at",
+                     "nya_last_seen_at", "nya_seen_source", "nya_seen_account")
+
+@dataclass
+class _Row:
+    data: dict
+    columns: dict
+    first_seen_at: datetime
+    became_candidate_at: datetime | None
+    has_detail: bool
+    deleted_at: datetime | None
+    in_scope: bool = False
+    row_updated_at: datetime | None = None  # stamped on every real write, as in Postgres
+
+    def frozen(self, derived: dict | None = None) -> StoredRfi:
+        """`derived`: the RFI's entry of the store's derived map (involvement fields)."""
+        derived = derived or {}
+        return StoredRfi(
+            data=copy.deepcopy(self.data),
+            first_seen_at=self.first_seen_at,
+            became_candidate_at=self.became_candidate_at,
+            acc_updated_at=self.columns["acc_updated_at"],
+            has_detail=self.has_detail,
+            deleted_at=self.deleted_at,
+            view_group=derived.get("view_group"),
+            nya_first_seen_at=derived.get("nya_first_seen_at"),
+            nya_seen_source=derived.get("nya_seen_source"),
+            history_inaccessible_at=derived.get("inaccessible_at"),
+            nya_observed_at=derived.get("nya_observed_at"),
+        )
+
+
+class InMemoryLock:
+    def __init__(self):
+        self.lost = False  # tests may flip this to simulate a dropped lock connection
+        self.owner = threading.get_ident()  # the thread that took it
+
+    def alive(self) -> bool:
+        return not self.lost
+
+
+class InMemoryStore:
+    """Full Store protocol in memory. One `threading.Lock` stands in for DB transactions."""
+
+    def __init__(self, now: Callable[[], datetime] | None = None, box: SecretBox | None = None):
+        self.now = now or (lambda: datetime.now(UTC))
+        # tokens are kept sealed, as PostgresStore keeps them (default: a fresh random key)
+        self._box = box if box is not None else SecretBox([generate_key()])
+        self._lock = threading.RLock()
+        # connection id (project id; 'global' before registration) -> {"creds", "identity",
+        # "cred_version" (bumps on every credential write), "generation" (replace/clear/user)}
+        self._conns: dict[str, dict] = {}
+        # state -> (nonce, project_id, oid, upn, expires, emails)
+        self._oauth: dict[str, tuple] = {}
+        self._config: dict[tuple[str, str], Any] = {}
+        self._decisions: dict[tuple[str, int, str], Decision] = {}
+        self._rfis: dict[tuple[str, str], _Row] = {}
+        self._sync: dict[tuple[str, str], dict] = {}
+        self._visits: dict[tuple[str, str, str], datetime] = {}
+        self._sync_locks: dict[str, threading.Lock] = {}
+        self._people: dict[str, dict[str, tuple[str, int]]] = {}  # pid -> id -> (name, rank)
+        self._locations: dict[str, dict[str, str]] = {}
+        self._crawl: dict[str, dict[str, str]] = {}
+        self._companies: dict[str, dict[str, str]] = {}
+        self._derived: dict[str, dict[str, dict]] = {}  # pid -> rfi -> {sig, received, names}
+        self._attempts: dict[str, dict[str, Any]] = {}  # pid -> rfi -> history attempted at
+        self._attr_names: dict[str, dict[str, str]] = {}
+        self._attr_options: dict[str, dict[str, dict[str, str]]] = {}
+        self.sync_locks_held: dict[str, InMemoryLock] = {}
+        self._projects: dict[str, dict] = {}
+        self._members: dict[tuple[str, str], dict] = {}  # (pid, user_key) -> row
+        self._audit: list[dict] = []
+        # (pid, kind) -> {"version": int, "fields": {key: row},
+        #                 "options": {(key, option id): row}}
+        self._catalogs: dict[tuple[str, str], dict] = {}
+        self._views: dict[str, dict[str, dict]] = {}  # pid -> view id -> row (VIEW_COLS)
+        self._view_decisions: dict[tuple[str, str, str], ViewDecision] = {}
+        self._rules: dict[tuple[str, str], dict[str, dict]] = {}  # (pid, kind) -> id -> rule
+        self._generation = 0  # view_generation's context part: moved by write methods
+        self._row_generation = 0  # its rows part (RFI rows, derived rows, view decisions)
+
+    # ------------------------------------------------------------ credentials
+
+    def _conn(self, project_id) -> dict:
+        return self._conns.setdefault(project_id, {"creds": None, "identity": None,
+                                                   "cred_version": 0, "generation": 0})
+
+    def _drop_states(self, project_id) -> None:
+        for state in [k for k, v in self._oauth.items() if v[1] == project_id]:
+            del self._oauth[state]
+
+    def get_credentials(self, project_id) -> Credentials | None:
+        with self._lock:
+            c = self._conns.get(project_id)
+            return self._open(c["creds"]) if c else None
+
+    def _open(self, sealed: Credentials | None) -> Credentials | None:
+        if sealed is None:
+            return None
+        return Credentials(self._box.open(sealed.access_token),
+                           self._box.open(sealed.refresh_token), sealed.expires_at,
+                           sealed.version)
+
+    def _sealed(self, access_token, refresh_token, expires_at, version) -> Credentials:
+        return Credentials(self._box.seal(access_token), self._box.seal(refresh_token),
+                           expires_at, version)
+
+    def raw_tokens(self, project_id) -> tuple[str, str] | None:
+        """Test helper: the stored (access, refresh) values as kept at rest."""
+        with self._lock:
+            c = self._conns.get(project_id)
+            creds = c["creds"] if c else None
+            return (creds.access_token, creds.refresh_token) if creds else None
+
+    def set_raw_tokens(self, project_id, access: str, refresh: str) -> None:
+        """Test helper: overwrite the stored values as-is (e.g. a legacy plaintext row)."""
+        with self._lock:
+            c = self._conns[project_id]
+            c["creds"] = dataclasses.replace(c["creds"], access_token=access,
+                                             refresh_token=refresh)
+
+    def reseal_tokens(self, *, dry_run: bool = False) -> dict:
+        box = self._box
+        if not dry_run:
+            box.require_sealable()
+        counts = {"rows": 0, "resealed": 0, "unreadable": 0}
+        with self._lock:
+            for c in self._conns.values():
+                creds = c["creds"]
+                if creds is None:
+                    continue
+                counts["rows"] += 1
+                try:
+                    stale = [box.needs_reseal(v)
+                             for v in (creds.access_token, creds.refresh_token)]
+                except TokenCryptoError:
+                    counts["unreadable"] += 1
+                    continue
+                if not any(stale):
+                    continue
+                counts["resealed"] += 1
+                if not dry_run:
+                    c["creds"] = dataclasses.replace(
+                        creds, access_token=box.reseal(creds.access_token),
+                        refresh_token=box.reseal(creds.refresh_token))
+        return counts
+
+    def _check_expected(self, project_id, expect_platform, expect_generation):
+        """Caller holds _lock. The compare-and-set of replace_connection/set_connection_user."""
+        if expect_platform is not None:
+            p = self._projects.get(project_id)
+            stored = normalize_platform_project_id(
+                ((p or {}).get("connector_settings") or {}).get("project_id"))
+            if p is None or stored != normalize_platform_project_id(expect_platform):
+                raise ValueError(CONNECTION_CHANGED)
+        if expect_generation is not None:
+            c = self._conns.get(project_id)
+            if (c["generation"] if c else 0) != int(expect_generation):
+                raise ValueError(CONNECTION_CHANGED)
+
+    def connection_generation(self, project_id) -> int:
+        with self._lock:
+            c = self._conns.get(project_id)
+            return c["generation"] if c else 0
+
+    def replace_connection(self, project_id, access_token, refresh_token, expires_in, user_id,
+                           name, *, email="", by="system", expect_platform=None,
+                           expect_generation=None) -> int:
+        sealed = (self._box.seal(access_token), self._box.seal(refresh_token))
+        with self._lock:
+            self._check_expected(project_id, expect_platform, expect_generation)
+            c = self._conn(project_id)
+            c["generation"] += 1
+            c["cred_version"] += 1
+            c["creds"] = Credentials(*sealed,
+                                     self.now() + timedelta(seconds=int(expires_in)),
+                                     c["cred_version"])
+            c["identity"] = {"user_id": user_id, "name": name, "email": email or "",
+                             "connected_at": self.now(), "connected_by": by}
+            self._drop_states(project_id)
+            self._audit_add(project_id, by, "connected", {"name": name, "email": email or ""})
+            return c["generation"]
+
+    def clear_connection(self, project_id, *, by="system") -> int:
+        with self._lock:
+            c = self._conn(project_id)
+            c["generation"] += 1
+            c["creds"] = None
+            self._drop_states(project_id)
+            self._audit_add(project_id, by, "disconnected", {})
+            return c["generation"]
+
+    def refresh_locked(self, project_id, stale_version: int,
+                       do_refresh: Callable[[str], dict]) -> Credentials:
+        with self._lock:
+            c = self._conns.get(project_id)
+            creds = self._open(c["creds"] if c else None)
+            if creds is None:
+                raise AccAuthExpired()
+            if creds.version != stale_version:
+                return creds  # someone else refreshed (or reconnected) already
+            self._box.require_sealable()  # never refresh what could not be stored
+            try:
+                tok = do_refresh(creds.refresh_token)
+            except AccAuthExpired:
+                c["creds"] = None  # refresh token is dead: disconnect, keep identity
+                self._audit_add(project_id, "system", "disconnected",
+                                {"reason": "refresh_failed"})
+                self._moved()  # "connected" is a view input (a plain refresh is not)
+                raise
+            c["cred_version"] += 1  # credential version only; the generation is unchanged
+            c["creds"] = self._sealed(tok["access_token"],
+                                      tok.get("refresh_token") or creds.refresh_token,
+                                      self.now() + timedelta(seconds=int(tok["expires_in"])),
+                                      c["cred_version"])
+            return self._open(c["creds"])
+
+    def get_acc_identity(self, project_id) -> dict | None:
+        with self._lock:
+            c = self._conns.get(project_id)
+            ident = c["identity"] if c else None
+            if ident is None or ident["user_id"] is None:
+                return None
+            at = ident["connected_at"]
+            return {"user_id": ident["user_id"], "name": ident["name"],
+                    "email": ident["email"], "connected": c["creds"] is not None,
+                    "version": c["generation"],
+                    "connected_at": at.isoformat() if at else None,
+                    "connected_by": ident["connected_by"]}
+
+    def set_connection_user(self, project_id, user_id, name, email, by, *,
+                            expect_platform=None, expect_generation=None) -> int:
+        with self._lock:
+            c = self._conns.get(project_id)
+            if c is None or c["identity"] is None:
+                raise KeyError(project_id)
+            self._check_expected(project_id, expect_platform, expect_generation)
+            c["identity"].update(user_id=user_id, name=name, email=email or "")
+            c["generation"] += 1
+            self._audit_add(project_id, by, "connection_user_set",
+                            {"name": name, "email": email or ""})
+            return c["generation"]
+
+    def clear_connection_user(self, project_id, by) -> bool:
+        with self._lock:
+            return self._clear_connection_user(project_id, by)
+
+    def _clear_connection_user(self, project_id, by) -> bool:  # caller holds _lock
+        c = self._conns.get(project_id)
+        ident = c["identity"] if c else None
+        if ident is None or ident["user_id"] is None:
+            return False
+        ident.update(user_id=None, name="", email="")
+        c["generation"] += 1
+        self._audit_add(project_id, by, "connection_user_cleared", {})
+        return True
+
+    def _identity_user(self, connection_id) -> str | None:
+        c = self._conns.get(connection_id)
+        ident = c["identity"] if c else None
+        return ident["user_id"] if ident else None
+
+    def _candidate_user(self, project_id) -> str | None:
+        """The connected user of the row's own project."""
+        return self._identity_user(project_id)
+
+    # ------------------------------------------------------------ oauth state
+
+    def create_oauth_state(self, project_id, admin_oid, admin_upn,
+                           admin_emails=()) -> tuple[str, str]:
+        with self._lock:
+            state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+            self._oauth[state] = (nonce, project_id, admin_oid, admin_upn,
+                                  self.now() + timedelta(seconds=OAUTH_STATE_TTL_SECONDS),
+                                  tuple(normalize_emails(admin_emails)))
+            return state, nonce
+
+    def consume_oauth_state(self, state, browser_nonce):
+        with self._lock:
+            entry = self._oauth.pop(state, None)  # single use, even on mismatch
+            if entry is None:
+                return None
+            nonce, project_id, oid, upn, expires, emails = entry
+            if (project_id is None or self.now() > expires
+                    or not hmac.compare_digest(nonce, browser_nonce or "")):
+                return None
+            return project_id, oid, upn, emails
+
+    # ------------------------------------------------------------ register existing
+
+    def project_row_counts(self, project_id) -> dict[str, int]:
+        with self._lock:
+            config = sum(1 for (p, _) in self._config if p == project_id)
+            config += 1 if project_id in self._locations else 0  # pg keeps it in app_config
+            derived = self._derived.get(project_id, {})
+            labels = sum(len(v) for v in self._attr_options.get(project_id, {}).values())
+            cat = self._catalogs.get((project_id, "rfi"))
+            counts = {
+                "app_config": config,
+                "review_decisions": sum(1 for k in self._decisions if k[0] == project_id),
+                "rfis": sum(1 for k in self._rfis if k[0] == project_id),
+                "sync_state": sum(1 for k in self._sync if k[0] == project_id),
+                "user_visits": sum(1 for k in self._visits if k[0] == project_id),
+                "people": len(self._people.get(project_id, {})),
+                "attachment_crawl": len(self._crawl.get(project_id, {})),
+                "rfi_derived": len(derived),
+                "attribute_labels": len(self._attr_names.get(project_id, {})) + labels,
+                "catalog_fields": len(cat["fields"]) if cat else 0,
+                "catalog_options": len(cat["options"]) if cat else 0,
+                "catalog_versions": 1 if cat else 0,
+                "views": len(self._views.get(project_id, {})),
+                "view_decisions": sum(1 for k in self._view_decisions if k[0] == project_id),
+                "highlight_rules": sum(len(v) for k, v in self._rules.items()
+                                       if k[0] == project_id),
+            }
+            assert tuple(counts) == PROJECT_DATA_TABLES
+            return counts
+
+    def register_existing(self, project_id, name, by, seed_people) -> dict:
+        check_new_project(project_id, "acc")
+        name = check_project_name(name)
+        with self._lock:
+            if project_id in self._projects:
+                raise ValueError(f"project {project_id!r} already exists")
+            legacy = self._conns.get(LEGACY_CONNECTION_ID)
+            counts = self.project_row_counts(project_id)
+            if legacy is None and not any(counts.values()):
+                raise ValueError(f"nothing to register under {project_id!r}")
+            if legacy is not None and project_id in self._conns:
+                raise ValueError(f"project {project_id!r} already has a connection")
+            self.create_project(project_id, name, "acc", by)
+            p = self._projects[project_id]
+            p["status"], p["connector_settings"] = "active", {"project_id": project_id}
+            p["highlight_source"] = "legacy"  # today's flags until switched
+            self._audit.pop()  # registered, not created: one audit entry
+            if legacy is not None:
+                self._conns[project_id] = self._conns.pop(LEGACY_CONNECTION_ID)
+            seeded = self.merge_people(project_id, seed_people or {}, "seed")
+            result = {"connectionRelabeled": legacy is not None, "seedPeople": seeded,
+                      "rowsUnderProject": counts}
+            self._audit_add(project_id, by, "project_registered",
+                            {"name": name, "connectionRelabeled": legacy is not None,
+                             "seedPeople": seeded})
+            return result
+
+    def unregister_existing(self, project_id, by) -> None:
+        with self._lock:
+            self._need_project(project_id)
+            if any(pid == project_id for (pid, _) in self._members):
+                raise ValueError(f"project {project_id!r} has members")
+            if set(self._projects) != {project_id}:
+                raise ValueError("another project exists")
+            if project_id in self._conns:
+                if LEGACY_CONNECTION_ID in self._conns:
+                    raise ValueError("a legacy connection already exists")
+                self._conns[LEGACY_CONNECTION_ID] = self._conns.pop(project_id)
+            self._drop_states(project_id)
+            for k in [k for k in self._catalogs if k[0] == project_id]:
+                del self._catalogs[k]
+            self._views.pop(project_id, None)  # rows referencing the project; decisions stay
+            for k in [k for k in self._rules if k[0] == project_id]:
+                del self._rules[k]
+            del self._projects[project_id]
+            self._audit_add(project_id, by, "project_unregistered", {})
+
+    # ------------------------------------------------------------ config
+
+    def get_config(self, project_id, key):
+        with self._lock:
+            return copy.deepcopy(self._config.get((project_id, key)))
+
+    def set_config(self, project_id, key, value) -> None:
+        with self._lock:
+            k = (project_id, key)
+            if k in self._config and self._config[k] == value:
+                return  # unchanged: nothing written (Postgres: IS DISTINCT FROM)
+            self._config[k] = copy.deepcopy(value)
+            if key not in VIEW_GENERATION_SKIP_CONFIG:
+                self._moved()
+
+    def _moved(self, rows: bool = False) -> None:
+        """A write that changed a view input (self-managed methods, `_GENERATION_SELF`):
+        `rows` = RFI rows / derived rows / view decisions only (the rows part); any other
+        write moves both parts (conservative: e.g. a re-scope also rewrites RFI rows)."""
+        with self._lock:
+            self._row_generation += 1
+            if not rows:
+                self._generation += 1
+
+    # ------------------------------------------------------------ projects, members, audit
+
+    def _need_project(self, project_id):
+        if project_id not in self._projects:
+            raise KeyError(project_id)
+
+    def _audit_add(self, project_id, by, action, detail):
+        self._audit.append({"at": self.now(), "by": by, "project_id": project_id,
+                            "action": action, "detail": copy.deepcopy(detail)})
+
+    def create_project(self, project_id, name, connector, by) -> dict:
+        check_new_project(project_id, connector)
+        with self._lock:
+            if project_id in self._projects:
+                raise ValueError(f"project {project_id!r} already exists")
+            now = self.now()
+            self._projects[project_id] = {
+                "id": project_id, "name": name, "connector": connector,
+                "connector_settings": {}, "item_kinds": ["rfi"], "scope": default_scope(),
+                "status": "setup", "created_at": now, "created_by": by,
+                "updated_at": now, "updated_by": by,
+                "scope_version": 0, "scope_hash": None, "involvement_hash": None,
+                "conditions_mode": "legacy",
+                "highlight_source": "rules"}
+            self._audit_add(project_id, by, "project_created",
+                            {"name": name, "connector": connector})
+            return copy.deepcopy(self._projects[project_id])
+
+    def get_project(self, project_id) -> dict | None:
+        with self._lock:
+            return copy.deepcopy(self._projects.get(project_id))
+
+    def list_projects(self) -> list[dict]:
+        with self._lock:
+            return sorted((copy.deepcopy(p) for p in self._projects.values()),
+                          key=lambda p: (p["name"], p["id"]))
+
+    def update_project(self, project_id, changes, by) -> dict:
+        check_project_changes(changes)
+        with self._lock:
+            self._need_project(project_id)
+            p = self._projects[project_id]
+            p.update(copy.deepcopy(changes))
+            p["updated_at"], p["updated_by"] = self.now(), by
+            self._audit_add(project_id, by, "project_updated", {"changes": changes})
+            return copy.deepcopy(p)
+
+    def set_platform_project(self, project_id, hub_id, platform_project_id, name, region,
+                             by) -> dict:
+        settings = check_platform_project(hub_id, platform_project_id, name, region)
+        with self._lock:
+            self._need_project(project_id)
+            p = self._projects[project_id]
+            old = normalize_platform_project_id(
+                (p.get("connector_settings") or {}).get("project_id"))
+            changed = old != settings["project_id"]
+            if changed:
+                mutex = self._sync_locks.get(project_id)
+                if (any(k[0] == project_id for k in self._rfis)
+                        or any(k[0] == project_id for k in self._sync)
+                        or (mutex is not None and mutex.locked())):
+                    raise ValueError(PLATFORM_PROJECT_LOCKED)
+                for key in [k for k in self._config
+                            if k[0] == project_id and is_platform_config_key(k[1])]:
+                    del self._config[key]
+                for table in (self._locations, self._people, self._companies, self._crawl,
+                              self._derived, self._attempts, self._attr_names,
+                              self._attr_options):
+                    table.pop(project_id, None)
+                for k in [k for k in self._catalogs if k[0] == project_id]:
+                    del self._catalogs[k]
+            p["connector_settings"] = settings
+            p["updated_at"], p["updated_by"] = self.now(), by
+            self._audit_add(project_id, by, "platform_project_set",
+                            {"name": settings["name"], "region": settings["region"],
+                             "changed": changed})
+            if changed:
+                self._clear_connection_user(project_id, by)
+            return copy.deepcopy(p)
+
+    @staticmethod
+    def _member_view(m) -> dict:
+        return {"email": m["user_key"], "name": m["display_name"] or "",
+                "initials": m["initials"] or "", "role": m["role"],
+                "status": "Active" if m["entra_oid"] else "Invited",
+                "addedAt": m["added_at"].isoformat(), "addedBy": m["added_by"]}
+
+    def list_members(self, project_id) -> list[dict]:
+        with self._lock:
+            rows = [m for (pid, _), m in self._members.items() if pid == project_id]
+            return [self._member_view(m) for m in sorted(rows, key=lambda m: m["user_key"])]
+
+    def _taken_initials(self, project_id, except_key) -> list[str]:
+        return [m["initials"] for (pid, k), m in self._members.items()
+                if pid == project_id and k != except_key and m["initials"]]
+
+    def _derive_initials(self, project_id, m) -> str:
+        """Give `m` initials from its stored name when it has none; the new value or ""."""
+        if m["initials"] or not m["display_name"]:
+            return ""
+        value = unique_initials(m["display_name"],
+                                self._taken_initials(project_id, m["user_key"]))
+        m["initials"] = value or None
+        return value
+
+    def _fill_name(self, project_id, m, name, by) -> dict:
+        name_set = bool(name) and not m["display_name"]
+        if name_set:
+            m["display_name"] = name
+        initials = self._derive_initials(project_id, m)
+        out = {"email": m["user_key"], "nameSet": name_set, "initials": initials}
+        if name_set or initials:
+            self._audit_add(project_id, by, "member_name_filled", out)
+        return out
+
+    def upsert_member(self, project_id, email, role, by, name="") -> dict:
+        check_role(role)
+        key = check_email(email)
+        name = check_member_name(name)
+        with self._lock:
+            self._need_project(project_id)
+            m = self._members.get((project_id, key))
+            if m is None:
+                m = {"user_key": key, "entra_oid": None, "display_name": name or None,
+                     "initials": None, "role": role, "added_at": self.now(), "added_by": by}
+                initials = self._derive_initials(project_id, m)
+                self._members[(project_id, key)] = m
+                detail = {"email": key, "role": role}
+                if initials:
+                    detail["initials"] = initials
+                self._audit_add(project_id, by, "member_added", detail)
+            else:
+                if m["role"] != role:
+                    self._audit_add(project_id, by, "role_changed",
+                                    {"email": key, "from": m["role"], "to": role})
+                    m["role"] = role
+                if name:
+                    self._fill_name(project_id, m, name, by)
+            return self._member_view(m)
+
+    def set_member_initials(self, project_id, email, initials, by) -> dict:
+        value = check_initials(initials)
+        key = (email or "").strip().lower()
+        with self._lock:
+            self._need_project(project_id)
+            m = self._members.get((project_id, key))
+            if m is None:
+                raise KeyError(key)
+            if value in {t.upper() for t in self._taken_initials(project_id, key)}:
+                raise ValueError(INITIALS_TAKEN)
+            if m["initials"] != value:
+                self._audit_add(project_id, by, "member_initials_set",
+                                {"email": key, "from": m["initials"] or "", "to": value})
+                m["initials"] = value
+            return self._member_view(m)
+
+    def fill_member_name(self, project_id, email, name, by) -> dict:
+        name = check_member_name(name)
+        key = (email or "").strip().lower()
+        with self._lock:
+            m = self._members.get((project_id, key))
+            if m is None:
+                raise KeyError(key)
+            return self._fill_name(project_id, m, name, by)
+
+    def remove_member(self, project_id, email, by) -> bool:
+        key = (email or "").strip().lower()
+        with self._lock:
+            m = self._members.pop((project_id, key), None)
+            if m is None:
+                return False
+            self._audit_add(project_id, by, "member_removed", {"email": key, "role": m["role"]})
+            return True
+
+    def member_role(self, project_id, oid, emails, display_name="") -> str | None:
+        keys = set(normalize_emails(emails))
+        with self._lock:
+            rows = [m for (pid, _), m in self._members.items() if pid == project_id]
+            hit = next((m for m in rows if oid and m["entra_oid"] == oid), None)
+            if hit is not None:
+                return hit["role"]
+            # An email only counts while the row is unlinked (or linked to this same oid).
+            hit = next((m for m in sorted(rows, key=lambda m: m["user_key"])
+                        if m["user_key"] in keys and m["entra_oid"] in (None, oid)), None)
+            if hit is None:
+                return None
+            if oid and hit["entra_oid"] is None:
+                hit["entra_oid"] = oid
+            if display_name and not hit["display_name"]:
+                hit["display_name"] = display_name
+                self._derive_initials(project_id, hit)
+            return hit["role"]
+
+    def memberships(self, oid, emails) -> dict[str, str]:
+        keys = set(normalize_emails(emails))
+        with self._lock:
+            return {pid: m["role"] for (pid, _), m in self._members.items()
+                    if (oid and m["entra_oid"] == oid)
+                    or (m["user_key"] in keys and m["entra_oid"] in (None, oid))}
+
+    def add_audit(self, project_id, by, action, detail) -> None:
+        with self._lock:
+            self._audit_add(project_id, by, action, detail)
+
+    def list_audit(self, project_id, limit=100) -> list[dict]:
+        with self._lock:
+            rows = [a for a in self._audit if a["project_id"] == project_id]
+            return [{"at": a["at"].isoformat(), "by": a["by"], "action": a["action"],
+                     "detail": copy.deepcopy(a["detail"])} for a in reversed(rows)][:limit]
+
+    # ------------------------------------------------------------ decisions
+
+    def get_decisions(self, project_id, increment) -> dict[str, Decision]:
+        with self._lock:
+            return {rid: d for (p, inc, rid), d in self._decisions.items()
+                    if p == project_id and inc == increment}
+
+    def decide_atomic(self, project_id, increment, rfi_id, decision, expected_version,
+                      expected_signature, evaluate, decided_by, *, mirror=None) -> Decision:
+        return self._decide(self._decisions, (project_id, increment, rfi_id), decision,
+                            expected_version, expected_signature, evaluate, decided_by,
+                            mirror, self._view_decisions)
+
+    def get_view_decisions(self, project_id, view_id) -> dict[str, ViewDecision]:
+        with self._lock:
+            return {rid: d for (p, v, rid), d in self._view_decisions.items()
+                    if p == project_id and v == view_id}
+
+    def decide_view_atomic(self, project_id, view_id, rfi_id, decision, expected_version,
+                           expected_signature, evaluate, decided_by, *,
+                           mirror=None) -> ViewDecision:
+        return self._decide(self._view_decisions, (project_id, view_id, rfi_id), decision,
+                            expected_version, expected_signature, evaluate, decided_by,
+                            mirror, self._decisions)
+
+    def _next_decision(self, table, key, decision, signature, by, expected_version=UNSET):
+        """The row replacing `table[key]` (version + 1); with `expected_version` (a CAS, not a
+        mirror) a different stored version -> Conflict."""
+        cur = table.get(key)
+        current = cur.version if cur else None
+        if expected_version is not UNSET and expected_version != current:
+            raise Conflict()
+        fields = dict(rfi_id=key[2], decision=decision, signature=signature,
+                      version=(current or 0) + 1, decided_at=self.now(), decided_by=by)
+        if table is self._decisions:
+            return Decision(increment=key[1], **fields)
+        return ViewDecision(view_id=key[1], **fields)
+
+    def _decide(self, table, key, decision, expected_version, expected_signature, evaluate,
+                decided_by, mirror, mirror_table):
+        if decision not in DECISIONS:
+            raise ValueError(f"invalid decision {decision!r}")
+        with self._lock:  # == one transaction with the rows locked; written only at the end
+            row = self._rfis.get((key[0], key[2]))
+            stored = self._frozen(key[0], key[2], row) if row else None
+            sig, eligible = evaluate(stored)
+            if not eligible or sig != expected_signature:
+                raise Conflict()
+            old = table.get(key)
+            new = self._next_decision(table, key, decision, expected_signature, decided_by,
+                                      expected_version)
+            writes = [(table, key, new)]
+            target = mirror(stored) if mirror is not None else None
+            if target is not None:
+                mkey = (key[0], target[0], key[2])
+                writes.append((mirror_table, mkey, self._next_decision(
+                    mirror_table, mkey, decision, target[1], decided_by)))
+            for t, k, v in writes:
+                t[k] = v
+            self._audit_add(key[0], decided_by, DECISION_AUDIT_ACTION, decision_audit_detail(
+                "review_decisions" if table is self._decisions else "view_decisions", key[1],
+                key[2], old.decision if old else None, decision,
+                target[0] if target is not None else None))
+            return new
+
+    def replace_view_decisions(self, project_id, view_id, rows) -> int:
+        rows = list(rows)
+        check_view_decisions(view_id, rows)
+        with self._lock:
+            for k in [k for k in self._view_decisions if k[:2] == (project_id, view_id)]:
+                del self._view_decisions[k]
+            for r in rows:
+                self._view_decisions[(project_id, view_id, r.rfi_id)] = r
+            return len(rows)
+
+    # ------------------------------------------------------------ saved views
+
+    def _project_views(self, project_id) -> list[dict]:
+        return list(self._views.get(project_id, {}).values())
+
+    def list_views(self, project_id, kind, owner_key) -> list[dict]:
+        check_item_kind(kind)
+        with self._lock:
+            return copy.deepcopy(sort_views(self._project_views(project_id), kind, owner_key))
+
+    def list_all_views(self, project_id, kind) -> list[dict]:
+        check_item_kind(kind)
+        with self._lock:
+            return copy.deepcopy(sorted(
+                (v for v in self._project_views(project_id) if v["item_kind"] == kind),
+                key=lambda v: v["id"].encode("utf-8")))
+
+    def get_view_def(self, project_id, view_id) -> dict | None:
+        with self._lock:
+            return copy.deepcopy(self._views.get(project_id, {}).get(view_id))
+
+    def _view_for_write(self, project_id, view_id, expected_version) -> dict:
+        self._need_project(project_id)
+        cur = self._views.get(project_id, {}).get(view_id)
+        if cur is None:
+            raise KeyError(view_id)
+        if cur["version"] != expected_version:
+            raise StaleView(copy.deepcopy(cur))
+        return cur
+
+    def _audit_view(self, project_id, by, action, view_id, before, after) -> None:
+        if view_audited(before, after):
+            self._audit_add(project_id, by, action, view_audit_detail(view_id, before, after))
+
+    def create_view(self, project_id, kind, view, by) -> dict:
+        with self._lock:
+            self._need_project(project_id)
+            row = plan_new_view(self._project_views(project_id), kind, copy.deepcopy(view),
+                                by, self.now())
+            self._views.setdefault(project_id, {})[row["id"]] = row
+            self._audit_view(project_id, by, "view_created", row["id"], None, row)
+            return copy.deepcopy(row)
+
+    def update_view(self, project_id, view_id, changes, expected_version, by) -> dict:
+        with self._lock:
+            cur = self._view_for_write(project_id, view_id, expected_version)
+            row = plan_view_update(self._project_views(project_id), cur,
+                                   copy.deepcopy(changes), by, self.now())
+            self._views[project_id][view_id] = row
+            self._audit_view(project_id, by, "view_updated", view_id, cur, row)
+            return copy.deepcopy(row)
+
+    def update_views(self, project_id, updates, by) -> list[dict]:
+        ids = [u[0] for u in updates]
+        if len(set(ids)) != len(ids):
+            raise ValueError("each view may be updated only once")
+        with self._lock:
+            curs = [self._view_for_write(project_id, vid, exp) for vid, _, exp in updates]
+            work = {v["id"]: v for v in self._project_views(project_id)}
+            now = self.now()
+            rows = []
+            for cur, (vid, changes, _) in zip(curs, updates):  # plan all before writing any
+                row = plan_view_update(list(work.values()), cur, copy.deepcopy(changes),
+                                       by, now)
+                work[vid] = row
+                rows.append(row)
+            for cur, row in zip(curs, rows):
+                self._views[project_id][row["id"]] = row
+                self._audit_view(project_id, by, "view_updated", row["id"], cur, row)
+            return copy.deepcopy(rows)
+
+    def delete_view(self, project_id, view_id, expected_version, by) -> None:
+        with self._lock:
+            cur = self._view_for_write(project_id, view_id, expected_version)
+            del self._views[project_id][view_id]
+            self._audit_view(project_id, by, "view_deleted", view_id, cur, None)
+
+    def reorder_views(self, project_id, kind, ids, by) -> None:
+        with self._lock:
+            self._need_project(project_id)
+            before = plan_reorder(self._project_views(project_id), kind, ids)
+            for position, view_id in enumerate(ids):
+                self._views[project_id][view_id]["position"] = position
+            self._audit_add(project_id, by, "views_reordered",
+                            {"before": before, "after": list(ids)})
+
+    # ------------------------------------------------------------ highlight rules
+
+    def _kind_rules(self, project_id, kind) -> dict[str, dict]:
+        """Caller holds _lock. The rules of (project, kind), id -> row; checks both."""
+        check_item_kind(kind)
+        self._need_project(project_id)
+        return self._rules.setdefault((project_id, kind), {})
+
+    def _current_rule(self, rules, rule_id, expected_version) -> dict:
+        cur = rules.get(rule_id)
+        if cur is None:
+            raise KeyError(rule_id)
+        if cur["version"] != expected_version:
+            raise StaleRule(copy.deepcopy(cur))
+        return cur
+
+    def list_highlight_rules(self, project_id, kind) -> list[dict]:
+        with self._lock:
+            return copy.deepcopy(sort_rules(list(self._kind_rules(project_id, kind).values())))
+
+    def create_highlight_rule(self, project_id, kind, *, name, color, condition,
+                              enabled=True, by, rule_id=None) -> dict:
+        with self._lock:
+            rules = self._kind_rules(project_id, kind)
+            row = plan_new_rule(list(rules.values()), kind, name=name, color=color,
+                                condition=copy.deepcopy(condition), enabled=enabled, by=by,
+                                now=self.now(), rule_id=rule_id)
+            rules[row["id"]] = row
+            self._audit_add(project_id, by, "highlight_rule_created",
+                            rule_audit_detail(kind, None, row))
+            return copy.deepcopy(row)
+
+    def update_highlight_rule(self, project_id, kind, rule_id, *, expected_version, by,
+                              name=UNSET, color=UNSET, condition=UNSET,
+                              enabled=UNSET) -> dict:
+        changes = {k: v for k, v in (("name", name), ("color", color),
+                                     ("condition", condition), ("enabled", enabled))
+                   if v is not UNSET}
+        with self._lock:
+            rules = self._kind_rules(project_id, kind)
+            check_rule_changes(changes)
+            cur = self._current_rule(rules, rule_id, expected_version)
+            row, action = plan_rule_update(list(rules.values()), cur,
+                                           copy.deepcopy(changes), by, self.now())
+            if action is None:  # nothing changed
+                return copy.deepcopy(cur)
+            rules[rule_id] = row
+            self._audit_add(project_id, by, action, rule_audit_detail(kind, cur, row))
+            return copy.deepcopy(row)
+
+    def delete_highlight_rule(self, project_id, kind, rule_id, *, expected_version,
+                              by) -> None:
+        with self._lock:
+            rules = self._kind_rules(project_id, kind)
+            cur = self._current_rule(rules, rule_id, expected_version)
+            del rules[rule_id]
+            for position, r in enumerate(sort_rules(list(rules.values()))):
+                r["position"] = position
+            self._audit_add(project_id, by, "highlight_rule_deleted",
+                            rule_audit_detail(kind, cur, None))
+
+    def reorder_highlight_rules(self, project_id, kind, ids, *, by) -> list[dict]:
+        with self._lock:
+            rules = self._kind_rules(project_id, kind)
+            before = plan_rules_reorder(copy.deepcopy(list(rules.values())), ids)
+            if before == list(ids):  # same order: nothing written
+                return copy.deepcopy(sort_rules(list(rules.values())))
+            for position, rule_id in enumerate(ids):
+                rules[rule_id]["position"] = position
+            self._audit_add(project_id, by, "highlight_rule_reordered",
+                            {"kind": kind, "before": before, "after": list(ids)})
+            return copy.deepcopy(sort_rules(list(rules.values())))
+
+    def replace_highlight_rules(self, project_id, kind, rules, *, by, expect_empty=False) -> int:
+        with self._lock:
+            stored = self._kind_rules(project_id, kind)
+            rows = plan_replace_rules(kind, copy.deepcopy(rules), by, self.now())
+            before = sort_rules(list(stored.values()))
+            if expect_empty and before:
+                raise RulesChanged(copy.deepcopy(before))
+            self._rules[(project_id, kind)] = {r["id"]: r for r in rows}
+            self._audit_add(project_id, by, "highlight_rules_migrated",
+                            {"kind": kind, "before": [rule_audit(r) for r in before],
+                             "after": [rule_audit(r) for r in rows]})
+            return len(rows)
+
+    def set_highlight_source(self, project_id, source, *, by) -> dict:
+        check_highlight_source(source)
+        with self._lock:
+            self._need_project(project_id)
+            p = self._projects[project_id]
+            before = p["highlight_source"]
+            p["highlight_source"], p["updated_at"], p["updated_by"] = source, self.now(), by
+            if before != source:
+                self._audit_add(project_id, by, "highlight_source_set",
+                                {"from": before, "to": source})
+            return copy.deepcopy(p)
+
+    # ------------------------------------------------------------ shadow mode
+
+    def record_shadow(self, project_id, checks, mismatches, last) -> None:
+        with self._lock:
+            self._need_project(project_id)
+            key = (project_id, SHADOW_KEY)
+            self._config[key] = plan_shadow(self._config.get(key), checks, mismatches,
+                                            copy.deepcopy(last), self.now())
+
+    def get_shadow(self, project_id) -> dict:
+        with self._lock:
+            return copy.deepcopy(self._config.get((project_id, SHADOW_KEY)) or empty_shadow())
+
+    # ------------------------------------------------------------ rfis
+
+    def _upsert(self, project_id, rows: Iterable[dict], detail: bool, scope, involved) -> int:
+        user = self._candidate_user(project_id)
+        now = self.now()
+        derived = self._derived.setdefault(project_id, {})
+        written = 0
+        for rfi in rows:
+            rid = rfi["id"]
+            key = (project_id, rid)
+            old = self._rfis.get(key)
+            if detail:
+                data = copy.deepcopy(rfi)
+            else:
+                data = {**(copy.deepcopy(old.data) if old else {}), **copy.deepcopy(rfi)}
+            cols = extract_columns(data)
+            sc = bool(scope(data)) if scope is not None else legacy_in_scope(data, user)
+            inv = bool(involved(data)) if involved is not None else legacy_involved(data, user)
+            grp = view_group(cols["status"], inv)
+            if old is None:
+                became = now if (sc if scope is None else enters_with_nya(
+                    grp, is_new=True, prev_group=None, prev_deleted=False)) else None
+                self._rfis[key] = _Row(data, cols, now, became, detail, None, sc, now)
+                self._write_involvement(derived, rid, inv, grp, user, now, stale=False)
+                written += 1
+                continue
+            was = old.deleted_at is None and old.in_scope
+            changed = (old.data != data or old.deleted_at is not None
+                       or (detail and not old.has_detail)
+                       or (derived.get(rid) or {}).get("view_group") is None)
+            if not changed:
+                if detail and rid in derived and derived[rid].get("detail_stale"):
+                    derived[rid]["detail_stale"] = False
+                    self._moved(rows=True)
+                continue
+            prev = derived.get(rid) or {}
+            was_deleted = old.deleted_at is not None
+            stale = detail_stale_after(
+                detail=detail, is_new=False, prev_status=old.columns["status"],
+                new_status=cols["status"], prev_stale=bool(prev.get("detail_stale")))
+            old.data, old.columns, old.deleted_at, old.in_scope = data, cols, None, sc
+            old.has_detail = True if detail else old.has_detail
+            old.row_updated_at = now
+            if scope is None:
+                if sc and not was:
+                    old.became_candidate_at = now
+            elif enters_with_nya(grp, is_new=False, prev_group=prev.get("view_group"),
+                                 prev_deleted=was_deleted):
+                old.became_candidate_at = now
+            self._write_involvement(derived, rid, inv, grp, user, now, stale=stale)
+            written += 1
+        if written:
+            self._moved(rows=True)  # unchanged rows write nothing (Postgres: IS DISTINCT FROM)
+        return written
+
+    def _write_involvement(self, derived, rid, inv, grp, user, now, *, stale,
+                           observed=True) -> None:
+        """The current-data half of a written row (sticky mark, group, detail_stale;
+        `stale` None = unchanged)."""
+        e = self._derived_row(derived, rid)
+        if inv:
+            if observed:
+                e["nya_observed_at"] = e.get("nya_observed_at") or now
+            e["nya_first_seen_at"] = e.get("nya_first_seen_at") or now
+            e["nya_seen_source"] = e.get("nya_seen_source") or "current"
+            e["nya_seen_account"] = e.get("nya_seen_account") or user
+            e["nya_last_seen_at"] = now
+        e["view_group"] = grp
+        if stale is not None:
+            e["detail_stale"] = stale
+        else:
+            e.setdefault("detail_stale", False)
+
+    def upsert_search_rows(self, project_id, rows, *, scope=None, involved=None) -> int:
+        with self._lock:
+            return self._upsert(project_id, rows, detail=False, scope=scope, involved=involved)
+
+    def upsert_detail_rows(self, project_id, rows, *, scope=None, involved=None) -> int:
+        with self._lock:
+            return self._upsert(project_id, rows, detail=True, scope=scope, involved=involved)
+
+    def _backfill_in_scope(self) -> None:
+        """Migration 9's backfill `UPDATE` (db._BACKFILL_IN_SCOPE): rows open and assigned to
+        their project's identity user become in scope (nothing is set out of scope)."""
+        with self._lock:
+            for (pid, _), r in self._rfis.items():
+                if legacy_in_scope(r.data, self._identity_user(pid)):
+                    r.in_scope = True
+
+    def _frozen(self, project_id, rfi_id, row: _Row) -> StoredRfi:
+        return row.frozen(self._derived.get(project_id, {}).get(rfi_id))
+
+    def _migrate_12(self) -> None:
+        """Migration 12's data steps (db._PIN_LEGACY_RECEIVED, db._BACKFILL_CLOSED_RFIS):
+        pin the old received rule where none is stored, then mark and group every stored RFI
+        exactly under it (history half from `received_at_v2`, current half = assigned to the
+        project's identity user, any status)."""
+        from backend.conditions.history import LEGACY_RECEIVED
+
+        with self._lock:
+            for pid in sorted(self._projects):
+                if (pid, "received:rfi") not in self._config:
+                    self._config[(pid, "received:rfi")] = {
+                        "version": 1, "value": copy.deepcopy(LEGACY_RECEIVED)}
+                    self._audit_add(pid, "migration-12", SETTINGS_AUDIT_ACTIONS["received:rfi"],
+                                    {"before": None, "after": LEGACY_RECEIVED})
+            now = self.now()
+            for (pid, rid), r in self._rfis.items():
+                e = self._derived_row(self._derived.setdefault(pid, {}), rid)
+                if e.get("received_v2") is not None and e.get("nya_first_seen_at") is None:
+                    e["nya_first_seen_at"] = e["nya_last_seen_at"] = e["received_v2"]
+                    e["nya_seen_source"] = "history"
+                user = self._identity_user(pid)
+                inv = legacy_involved(r.data, user)
+                self._write_involvement(self._derived[pid], rid, inv,
+                                        view_group(r.columns["status"], inv), user, now,
+                                        stale=None, observed=False)
+                if e.get("nya_first_seen_at") is not None and e.get("nya_seen_account") is None:
+                    e["nya_seen_account"] = user
+
+    def _live(self, project_id):
+        return [(rid, r) for (p, rid), r in sorted(self._rfis.items())
+                if p == project_id and r.deleted_at is None]
+
+    def scope_ids(self, project_id) -> set[str]:
+        with self._lock:
+            return {rid for rid, r in self._live(project_id) if r.in_scope}
+
+    def scope_rows(self, project_id) -> list[StoredRfi]:
+        with self._lock:
+            return [self._frozen(project_id, rid, r) for rid, r in self._live(project_id)
+                    if r.in_scope]
+
+    def scope_without_detail(self, project_id) -> list[str]:
+        with self._lock:
+            return [rid for rid, r in self._live(project_id) if r.in_scope and not r.has_detail]
+
+    def _marked_live(self, project_id, groups=tuple(VIEW_GROUPS.values())):
+        """(rid, row, derived entry) of live, in-scope, NYA-marked rows whose `view_group` is
+        in `groups`, id order. Walks the derived entries (the group / mark test first), so a
+        group read costs like the store's indexed query, not a scan of every row."""
+        out = []
+        for rid, e in self._derived.get(project_id, {}).items():
+            if e.get("nya_first_seen_at") is None or e.get("view_group") not in groups:
+                continue
+            r = self._rfis.get((project_id, rid))
+            if (r is not None and r.deleted_at is None and r.in_scope
+                    and not self._ignored(r, e)):
+                out.append((rid, r, e))
+        out.sort(key=lambda t: t[0])
+        return out
+
+    @staticmethod
+    def _ignored(row: _Row, e: dict) -> bool:
+        return is_ignored(row.columns.get("status"), e.get("inaccessible_at"))
+
+    def view_rows(self, project_id, group) -> list[StoredRfi]:
+        with self._lock:
+            groups = tuple(VIEW_GROUPS.values()) if group is None else (group,)
+            return [self._frozen(project_id, rid, r)
+                    for rid, r, _ in self._marked_live(project_id, groups)]
+
+    def view_group_counts(self, project_id) -> dict[int, int]:
+        with self._lock:
+            out = dict.fromkeys(VIEW_GROUPS.values(), 0)
+            for _, _, e in self._marked_live(project_id):
+                if e.get("view_group") in out:
+                    out[e["view_group"]] += 1
+            return out
+
+    def view_health(self, project_id) -> dict:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            unread = inaccessible = waiting = gone = ungrouped = 0
+            for (p, rid), r in self._rfis.items():
+                if p != project_id:
+                    continue
+                e = d.get(rid, {})
+                marked = e.get("nya_first_seen_at") is not None
+                if r.deleted_at is None and e.get("inaccessible_at") is not None:
+                    inaccessible += 1
+                if self._ignored(r, e):
+                    continue
+                if r.deleted_at is not None:
+                    gone += marked
+                    continue
+                unread += not e.get("log_current", False)
+                waiting += (marked and e.get("view_group") == GROUP_CLOSED
+                            and (bool(e.get("detail_stale")) or not r.has_detail))
+                ungrouped += e.get("view_group") is None
+            return {"history_unread": unread, "history_inaccessible": inaccessible,
+                    "gone_from_acc": gone, "detail_waiting": waiting, "ungrouped": ungrouped}
+
+    def history_unread_ids(self, project_id, inaccessible=False) -> list[str]:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            out = []
+            for (p, rid), r in self._rfis.items():
+                if (p != project_id or r.deleted_at is not None
+                        or r.columns.get("status") in IGNORED_STATUSES):
+                    continue
+                e = d.get(rid, {})
+                hidden = e.get("inaccessible_at") is not None
+                unread = not e.get("log_current", False)
+                if ((inaccessible is None and (hidden or unread))
+                        or (inaccessible is True and hidden)
+                        or (inaccessible is False and unread and not hidden)):
+                    out.append(rid)
+            tried = self._attempts.get(project_id, {})
+            return sorted(out, key=lambda i: (i in tried, tried.get(i), i.encode()))
+
+    def set_history_attempted(self, project_id, ids) -> None:
+        with self._lock:
+            tried = self._attempts.setdefault(project_id, {})
+            for rid in {str(i) for i in ids}:
+                tried[rid] = self.now()
+
+    def history_attempted(self, project_id, ids) -> dict:
+        with self._lock:
+            tried = self._attempts.get(project_id, {})
+            return {rid: tried[rid] for rid in {str(i) for i in ids} if rid in tried}
+
+    def set_history_inaccessible(self, project_id, ids) -> None:
+        with self._lock:
+            d = self._derived.setdefault(project_id, {})
+            for rid in {str(i) for i in ids}:
+                e = self._derived_row(d, rid)
+                if e.get("inaccessible_at") is None:
+                    e["inaccessible_at"] = self.now()
+                    self._row_generation += 1  # only a new mark is a view input change
+
+    def rfi_marks(self, project_id) -> list[dict]:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            out = []
+            for (p, rid), r in sorted(self._rfis.items()):
+                if p != project_id:
+                    continue
+                e = d.get(rid, {})
+                out.append({"id": rid, "number": str(r.data.get("customIdentifier") or ""),
+                            "deleted": r.deleted_at is not None,
+                            "marked": e.get("nya_first_seen_at") is not None,
+                            "inScope": bool(r.in_scope), "viewGroup": e.get("view_group"),
+                            "ignored": self._ignored(r, e)})
+            return out
+
+    def detail_due(self, project_id, limit) -> list[str]:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            stale, unread = [], []
+            for rid, r in self._live(project_id):
+                e = d.get(rid, {})
+                at = r.columns["acc_updated_at"]
+                key = (at is not None, at or datetime.min.replace(tzinfo=UTC), rid)
+                if e.get("detail_stale"):
+                    stale.append(key)
+                elif (e.get("nya_first_seen_at") is not None
+                      and e.get("view_group") == GROUP_CLOSED and not r.has_detail):
+                    unread.append(key)
+            return [k[2] for k in sorted(stale) + sorted(unread)][:max(int(limit), 0)]
+
+    def nonterminal_without_detail(self, project_id) -> list[str]:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            return [rid for rid, r in self._live(project_id)
+                    if r.in_scope and not is_terminal(r.columns["status"])
+                    and not r.has_detail
+                    and d.get(rid, {}).get("nya_first_seen_at") is not None]
+
+    def rescope(self, project_id, scope, scope_hash) -> int:
+        with self._lock:
+            self._need_project(project_id)
+            changed = 0
+            for (p, _), r in self._rfis.items():
+                if p != project_id:
+                    continue
+                sc = bool(scope(copy.deepcopy(r.data)))
+                if sc != r.in_scope:
+                    r.in_scope = sc  # became_candidate_at kept: a scope edit is never "new"
+                    changed += 1
+            self._projects[project_id]["scope_hash"] = scope_hash
+            return changed
+
+    def refresh_involvement(self, project_id, involved, involvement_hash) -> dict:
+        with self._lock:
+            self._need_project(project_id)
+            user = self._identity_user(project_id)
+            now = self.now()
+            derived = self._derived.setdefault(project_id, {})
+            marked = regrouped = 0
+            for (p, rid), r in sorted(self._rfis.items()):
+                if p != project_id:
+                    continue
+                inv = bool(involved(copy.deepcopy(r.data)))
+                grp = view_group(r.columns["status"], inv)
+                e = self._derived_row(derived, rid)
+                if inv and e.get("nya_first_seen_at") is None:
+                    marked += 1
+                if e.get("view_group") != grp:
+                    regrouped += 1
+                self._write_involvement(derived, rid, inv, grp, user, now, stale=None,
+                                        observed=False)
+            self._projects[project_id]["involvement_hash"] = involvement_hash
+            return {"marked": marked, "regrouped": regrouped}
+
+    # ------------------------------------------------------------ condition-builder settings
+
+    def set_conditions_mode(self, project_id, mode, by) -> dict:
+        check_conditions_mode(mode)
+        with self._lock:
+            self._need_project(project_id)
+            p = self._projects[project_id]
+            before, p["conditions_mode"] = p["conditions_mode"], mode
+            self._audit_add(project_id, by, "conditions_mode_set",
+                            {"before": before, "after": mode})
+            return copy.deepcopy(p)
+
+    def _settings_doc(self, project_id, key) -> dict:
+        if key == "scope":
+            self._need_project(project_id)
+            p = self._projects[project_id]
+            return {"version": p["scope_version"], "value": copy.deepcopy(p["scope"])}
+        stored = self._config.get((project_id, key))
+        return copy.deepcopy(stored) if stored else {"version": 0, "value": None}
+
+    def get_settings_doc(self, project_id, key) -> dict:
+        check_settings_key(key)
+        with self._lock:
+            return self._settings_doc(project_id, key)
+
+    def put_settings_doc(self, project_id, key, value, expected_version, by) -> int:
+        check_settings_key(key)
+        if key == "scope" and value is None:
+            raise ValueError("scope cannot be empty")
+        with self._lock:
+            self._need_project(project_id)
+            cur = self._settings_doc(project_id, key)
+            if cur["version"] != expected_version:
+                raise StaleSettings(cur["version"], cur["value"])
+            version = cur["version"] + 1
+            if key == "scope":
+                p = self._projects[project_id]
+                p["scope"], p["scope_version"] = copy.deepcopy(value), version
+            else:
+                self._config[(project_id, key)] = {"version": version,
+                                                   "value": copy.deepcopy(value)}
+            self._audit_add(project_id, by, SETTINGS_AUDIT_ACTIONS[key],
+                            {"before": cur["value"], "after": value})
+            return version
+
+    def detail_states(self, project_id) -> dict:
+        with self._lock:
+            return {rid: (bool(r.has_detail), r.columns["acc_updated_at"])
+                    for rid, r in self._live(project_id)}
+
+    def open_without_detail(self, project_id) -> list[str]:
+        with self._lock:
+            return [rid for rid, r in self._live(project_id)
+                    if r.columns["status"] in OPEN_STATUSES and not r.has_detail]
+
+    def candidate_ids(self, project_id, user_id) -> set[str]:
+        with self._lock:
+            return {rid for rid, r in self._live(project_id)
+                    if is_candidate(r.columns, False, user_id)}
+
+    def open_candidates(self, project_id, user_id) -> list[StoredRfi]:
+        with self._lock:
+            return [self._frozen(project_id, rid, r) for rid, r in self._live(project_id)
+                    if is_candidate(r.columns, False, user_id)]
+
+    def get_rfi(self, project_id, rfi_id) -> StoredRfi | None:
+        with self._lock:
+            r = self._rfis.get((project_id, rfi_id))
+            return self._frozen(project_id, rfi_id, r) if r else None
+
+    def find_rfis_by_number(self, project_id, text, limit=FIND_LIMIT):
+        with self._lock:
+            rows = [(r.columns["custom_identifier"], self._frozen(project_id, rid, r))
+                    for rid, r in self._live(project_id) if r.columns["custom_identifier"]]
+        return rank_number_matches(rows, text, limit)
+
+    def get_rfis(self, project_id, ids) -> dict[str, StoredRfi]:
+        with self._lock:
+            return {str(i): self._frozen(project_id, str(i), r) for i in set(ids)
+                    if (r := self._rfis.get((project_id, str(i)))) is not None}
+
+    def all_ids(self, project_id) -> set[str]:
+        with self._lock:
+            return {rid for rid, _ in self._live(project_id)}
+
+    def list_live_statuses(self, project_id) -> set[str]:
+        with self._lock:
+            return {r.columns["status"] for _, r in self._live(project_id)}
+
+    def mark_deleted(self, project_id, ids) -> int:
+        with self._lock:
+            n = 0
+            for rid in ids:
+                r = self._rfis.get((project_id, rid))
+                if r and r.deleted_at is None:
+                    r.deleted_at = r.row_updated_at = self.now()
+                    n += 1
+            return n
+
+    # ------------------------------------------------------------ sync state
+
+    @staticmethod
+    def _check_kind(kind):
+        if kind not in SYNC_KINDS:
+            raise ValueError(f"invalid sync kind {kind!r}")
+
+    def get_sync_state(self, project_id, kind) -> dict | None:
+        self._check_kind(kind)
+        with self._lock:
+            st = self._sync.get((project_id, kind))
+            return copy.deepcopy(st) if st else None
+
+    def start_sync(self, project_id, kind) -> None:
+        self._check_kind(kind)
+        with self._lock:
+            now = self.now()
+            st = self._sync.get((project_id, kind))
+            if st is None:
+                st = {"last_started_at": None, "last_finished_at": None, "last_success_at": None,
+                      "heartbeat_at": None, "watermark": None, "status": None, "counts": {},
+                      "warnings": [], "error": None}
+                self._sync[(project_id, kind)] = st
+            elif st["status"] == "running":
+                # previous run never finished: record it, and keep the error visible
+                st.update(status="error", error="interrupted", last_finished_at=now)
+            st.update(last_started_at=now, heartbeat_at=now, status="running",
+                      counts={}, warnings=[])
+
+    def heartbeat(self, project_id, kind) -> None:
+        self._check_kind(kind)
+        with self._lock:
+            st = self._sync.get((project_id, kind))
+            if st is not None:
+                st["heartbeat_at"] = self.now()
+
+    def finish_sync(self, project_id, kind, status, counts, warnings, error, watermark) -> None:
+        self._check_kind(kind)
+        with self._lock:
+            now = self.now()
+            st = self._sync.setdefault((project_id, kind), {
+                "last_started_at": None, "last_success_at": None, "heartbeat_at": None,
+                "watermark": None})
+            st.update(last_finished_at=now, status=status, counts=copy.deepcopy(counts or {}),
+                      warnings=list(warnings or []), error=error)
+            if watermark is not None:
+                st["watermark"] = watermark
+            if status in ("ok", "warning"):
+                st["last_success_at"] = now
+
+    def sync_health(self, project_id) -> dict:
+        with self._lock:
+            now = self.now()
+            inc = self._sync.get((project_id, "incremental")) or {}
+            full = self._sync.get((project_id, "full")) or {}
+            running = any(
+                st.get("status") == "running" and st.get("heartbeat_at")
+                and now - st["heartbeat_at"] <= timedelta(seconds=RUNNING_HEARTBEAT_SECONDS)
+                for st in (inc, full))
+            inc_ok, full_ok = inc.get("last_success_at"), full.get("last_success_at")
+            stale = (incremental_stale(now, inc_ok)
+                     or full_ok is None or now - full_ok > timedelta(seconds=STALE_FULL_SECONDS))
+            errs = [st for st in (inc, full) if st.get("error")]
+            errs.sort(key=lambda st: st.get("last_finished_at") or st.get("last_started_at")
+                      or datetime.min.replace(tzinfo=UTC))
+            return {
+                "running": bool(running),
+                "lastIncrementalSuccessAt": inc_ok.isoformat() if inc_ok else None,
+                "lastFullSuccessAt": full_ok.isoformat() if full_ok else None,
+                "lastError": errs[-1]["error"] if errs else None,
+                "stale": bool(stale),
+            }
+
+    # ------------------------------------------------------------ visits
+
+    def get_last_seen(self, project_id, user_oid, view) -> datetime | None:
+        with self._lock:
+            return self._visits.get((project_id, user_oid, view))
+
+    def set_last_seen(self, project_id, user_oid, view, cutoff) -> None:
+        with self._lock:
+            key = (project_id, user_oid, view)
+            cur = self._visits.get(key)
+            if cur is None or cutoff > cur:
+                self._visits[key] = cutoff
+
+    def copy_visits(self, project_id, mapping) -> int:
+        with self._lock:
+            n = 0
+            for (pid, oid, view), seen in list(self._visits.items()):
+                new = mapping.get(view) if pid == project_id else None
+                if new is None or new == view:
+                    continue
+                cur = self._visits.get((pid, oid, new))
+                if cur is None or seen > cur:
+                    self._visits[(pid, oid, new)] = seen
+                    n += 1
+            return n
+
+    # ------------------------------------------------------------ lookups
+
+    def merge_people(self, project_id, people, source, companies=None) -> int:
+        rank = people_source_rank(source)
+        changed = 0
+        people = clean_people(people)
+        companies = {k: v for k, v in clean_people(companies).items() if k in people}
+        with self._lock:
+            stored = self._people.setdefault(project_id, {})
+            comp = self._companies.setdefault(project_id, {})
+            moved = False
+            for uid, name in people.items():
+                old = stored.get(uid)
+                if old is not None and old[1] > rank:
+                    if uid in companies and uid not in comp:
+                        comp[uid] = companies[uid]
+                        moved = True
+                    continue
+                if old is None or old[0] != name:
+                    changed += 1
+                if old != (name, rank) or (uid in companies
+                                           and comp.get(uid) != companies[uid]):
+                    moved = True
+                stored[uid] = (name, rank)
+                if uid in companies:
+                    comp[uid] = companies[uid]
+            if moved:
+                self._moved()
+        return changed
+
+    def get_companies(self, project_id) -> dict[str, str]:
+        with self._lock:
+            return dict(self._companies.get(project_id, {}))
+
+    def get_people(self, project_id) -> dict[str, str]:
+        with self._lock:
+            return {k: v[0] for k, v in self._people.get(project_id, {}).items()}
+
+    def set_locations(self, project_id, locations) -> None:
+        with self._lock:
+            new = {str(k): str(v) for k, v in (locations or {}).items()}
+            if self._locations.get(project_id) != new:
+                self._locations[project_id] = new
+                self._moved()
+
+    def get_locations(self, project_id) -> dict[str, str]:
+        with self._lock:
+            return dict(self._locations.get(project_id, {}))
+
+    def get_crawl_signatures(self, project_id, ids=None) -> dict[str, str]:
+        with self._lock:
+            sigs = self._crawl.get(project_id, {})
+            if ids is None:
+                return dict(sigs)
+            return {i: sigs[i] for i in ids if i in sigs}
+
+    def set_crawl_signatures(self, project_id, signatures) -> None:
+        with self._lock:
+            self._crawl.setdefault(project_id, {}).update(
+                {str(k): str(v) for k, v in (signatures or {}).items()})
+
+    # ------------------------------------------------------------ derived
+
+    def get_activity_signatures(self, project_id, ids=None) -> dict[str, str]:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            sigs = {k: v["sig"] for k, v in d.items() if v.get("sig") is not None}
+            if ids is None:
+                return sigs
+            return {i: sigs[i] for i in ids if i in sigs}
+
+    def set_activity_results(self, project_id, results) -> None:
+        with self._lock:
+            d = self._derived.setdefault(project_id, {})
+            for rid, (sig, received) in (results or {}).items():
+                e = d.setdefault(str(rid), {"sig": None, "received": None, "names": None})
+                if (e["sig"], e["received"]) != (str(sig), received):
+                    e["sig"], e["received"] = str(sig), received
+                    self._moved(rows=True)
+
+    def set_attachment_names(self, project_id, names, *, files=None) -> None:
+        files = files or {}
+        with self._lock:
+            d = self._derived.setdefault(project_id, {})
+            for rid, lst in (names or {}).items():
+                e = d.setdefault(str(rid), {"sig": None, "received": None, "names": None})
+                f = files.get(rid)
+                new = ([str(x) for x in lst or []],
+                       jsonlib.loads(jsonlib.dumps(list(f))) if f is not None else None)
+                if (e["names"], e.get("files")) != new:
+                    e["names"], e["files"] = new
+                    self._moved(rows=True)
+
+    @staticmethod
+    def _derived_row(d: dict, rid: str) -> dict:
+        return d.setdefault(str(rid), {"sig": None, "received": None, "names": None})
+
+    def set_activity_log(self, project_id, results) -> None:
+        with self._lock:
+            d = self._derived.setdefault(project_id, {})
+            for rid, (sig, received, entries) in (results or {}).items():
+                e = self._derived_row(d, rid)
+                acts = jsonlib.loads(jsonlib.dumps(list(entries or [])))  # JSONB round trip
+                if ((e["sig"], e["received"], e.get("acts")) == (str(sig), received, acts)
+                        and e.get("inaccessible_at") is None):
+                    continue  # the same log again: nothing written (Postgres too)
+                self._moved(rows=True)
+                e["sig"], e["received"] = str(sig), received
+                e["acts"] = acts
+                e["log_current"] = log_is_current(e["acts"])  # PG: history_unread (trigger)
+                e["received_def_hash"] = None  # re-derived from the new entries
+                e["inaccessible_at"] = None  # read: the account can see it
+
+    def set_rfi_comments(self, project_id, results) -> None:
+        with self._lock:
+            d = self._derived.setdefault(project_id, {})
+            for rid, (sig, comments) in (results or {}).items():
+                e = self._derived_row(d, rid)
+                new = (str(sig), jsonlib.loads(jsonlib.dumps(list(comments or []))))
+                if (e.get("csig"), e.get("comments")) != new:
+                    e["csig"], e["comments"] = new
+                    self._moved(rows=True)
+
+    def get_history_signatures(self, project_id, ids) -> dict[str, tuple[str | None, str | None]]:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            out = {}
+            for i in ids:
+                e = d.get(i)
+                if e is None:
+                    continue
+                act = e["sig"] if log_is_current(e.get("acts")) else None
+                com = e.get("csig") if e.get("comments") is not None else None
+                if act is not None or com is not None:
+                    out[i] = (act, com)
+            return out
+
+    def mark_history_stale(self, project_id, ids, attachments=True) -> None:
+        with self._lock:
+            d = self._derived.setdefault(project_id, {})
+            crawl = self._crawl.get(project_id, {})
+            for rid in {str(i) for i in ids}:
+                e = self._derived_row(d, rid)
+                if e["sig"] != STALE_SIGNATURE:
+                    e["sig"] = STALE_SIGNATURE
+                    self._moved(rows=True)
+                if attachments and rid in crawl:
+                    crawl[rid] = STALE_SIGNATURE
+
+    def stale_history_ids(self, project_id) -> set[str]:
+        with self._lock:
+            live = {rid for rid, _ in self._live(project_id)}
+            d = self._derived.get(project_id, {})
+            crawl = self._crawl.get(project_id, {})
+            return ({rid for rid, e in d.items() if e.get("sig") == STALE_SIGNATURE}
+                    | {rid for rid, s in crawl.items() if s == STALE_SIGNATURE}) & live
+
+    def get_rfi_history(self, project_id, rfi_id) -> dict:
+        with self._lock:
+            e = self._derived.get(project_id, {}).get(rfi_id) or {}
+            return {"activity": copy.deepcopy(e.get("acts")),
+                    "comments": copy.deepcopy(e.get("comments"))}
+
+    def get_rfi_derived(self, project_id, ids) -> dict[str, dict]:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            return {i: {"receivedAt": d[i]["received"],
+                        "attachmentNames": list(d[i]["names"] or []),
+                        "attachmentFiles": copy.deepcopy(d[i].get("files")),
+                        "receivedAtV2": d[i].get("received_v2"),
+                        "receivedDefHash": d[i].get("received_def_hash"),
+                        "nyaFirstSeenAt": d[i].get("nya_first_seen_at"),
+                        "nyaLastSeenAt": d[i].get("nya_last_seen_at"),
+                        "nyaSeenSource": d[i].get("nya_seen_source"),
+                        "nyaSeenAccount": d[i].get("nya_seen_account"),
+                        "viewGroup": d[i].get("view_group"),
+                        "detailStale": bool(d[i].get("detail_stale"))}
+                    for i in ids if i in d}
+
+    def set_received_v2(self, project_id, values) -> None:
+        with self._lock:
+            d = self._derived.setdefault(project_id, {})
+            user = self._identity_user(project_id)
+            for rid, (received, def_hash) in (values or {}).items():
+                e = self._derived_row(d, rid)
+                before = [e.get(k) for k in _RECEIVED_V2_KEYS]
+                e["received_v2"], e["received_def_hash"] = received, str(def_hash)
+                if received is not None:  # a None date never clears a mark
+                    first = e.get("nya_first_seen_at")
+                    if first is None or received < first:  # first sighting wins
+                        e["nya_first_seen_at"], e["nya_seen_source"] = received, "history"
+                        e["nya_seen_account"] = user
+                    last = e.get("nya_last_seen_at")
+                    e["nya_last_seen_at"] = received if last is None else max(last, received)
+                if [e.get(k) for k in _RECEIVED_V2_KEYS] != before:
+                    self._moved(rows=True)  # the same values again write nothing (Postgres too)
+
+    def received_backlog(self, project_id, def_hash, limit) -> dict[str, list[dict]]:
+        with self._lock:
+            def order(rid):
+                r = self._rfis.get((project_id, rid))
+                live_in = bool(r and r.deleted_at is None and r.in_scope)
+                updated = r.columns["acc_updated_at"] if r else None
+                # in scope first, newest update first (missing last), then id
+                return (not live_in, updated is None,
+                        -(updated.timestamp()) if updated else 0, rid)
+
+            due = [rid for rid, e in self._derived.get(project_id, {}).items()
+                   if e.get("acts") is not None and e.get("received_def_hash") != def_hash]
+            return {rid: copy.deepcopy(self._derived[project_id][rid]["acts"])
+                    for rid in sorted(due, key=order)[:limit]}
+
+    def merge_attribute_labels(self, project_id, attributes, options) -> dict[str, int]:
+        n_attr = n_opt = 0
+        with self._lock:
+            names = self._attr_names.setdefault(project_id, {})
+            for aid, name in clean_people(attributes).items():
+                if names.get(aid) != name:
+                    names[aid] = name
+                    n_attr += 1
+            opts = self._attr_options.setdefault(project_id, {})
+            for aid, labels in (options or {}).items():
+                aid = str(aid or "").strip()
+                if not aid:
+                    continue
+                for oid, label in clean_people(labels).items():
+                    cur = opts.setdefault(aid, {})
+                    if cur.get(oid) != label:
+                        cur[oid] = label
+                        n_opt += 1
+        return {"attributes": n_attr, "options": n_opt}
+
+    def get_attribute_labels(self, project_id) -> dict:
+        with self._lock:
+            return {"attributes": dict(self._attr_names.get(project_id, {})),
+                    "options": {k: dict(v) for k, v in
+                                self._attr_options.get(project_id, {}).items() if v}}
+
+    # ------------------------------------------------------------ field catalog
+
+    def get_catalog(self, project_id, kind) -> dict:
+        check_item_kind(kind)
+        with self._lock:
+            cat = self._catalogs.get((project_id, kind))
+            if cat is None:
+                return {"version": 0, "fields": [], "options": []}
+            return {"version": cat["version"],
+                    "fields": [dict(cat["fields"][k]) for k in sorted(cat["fields"])],
+                    "options": [dict(cat["options"][k]) for k in sorted(cat["options"])]}
+
+    def _catalog(self, project_id, kind) -> dict:
+        """The project's catalog for a write (caller holds _lock); a new one (version 0) is
+        kept only once a write succeeds (`_catalog_write`), as the Postgres lock row is."""
+        check_item_kind(kind)
+        self._need_project(project_id)
+        return self._catalogs.get((project_id, kind)) or {
+            "project_id": project_id, "kind": kind, "version": 0, "fields": {},
+            "options": {}}
+
+    def _catalog_write(self, cat, fields=(), options=(), changed=False) -> None:
+        self._catalogs[(cat["project_id"], cat["kind"])] = cat
+        for row in fields:
+            cat["fields"][row["field_key"]] = dict(row)
+        for row in options:
+            cat["options"][(row["field_key"], row["option_id"])] = dict(row)
+        if changed:
+            cat["version"] += 1
+
+    def record_discovered(self, project_id, kind, discovered, seen_at) -> int:
+        check_item_kind(kind)
+        if not discovered:
+            return 0
+        with self._lock:
+            cat = self._catalog(project_id, kind)
+            fields, options, n = plan_discovered(cat["fields"], cat["options"], discovered,
+                                                 seen_at, self.now())
+            self._catalog_write(cat, fields, options, n > 0)
+            if fields or options or n > 0:
+                self._moved()
+            return n
+
+    def set_catalog_names(self, project_id, kind, source, fields, options, by, *,
+                          clear=None) -> dict:
+        check_item_kind(kind)
+        with self._lock:
+            cat = self._catalog(project_id, kind)
+            new_fields, new_options, counts = plan_names(
+                cat["fields"], cat["options"], source, fields, options, by, self.now(), clear)
+            self._catalog_write(cat, new_fields, new_options, any(counts.values()))
+            if new_fields or new_options or any(counts.values()):
+                self._moved()
+            return counts
+
+    def update_catalog_field(self, project_id, kind, key, *, name=UNSET, hidden=UNSET,
+                             expected_version, by) -> int:
+        check_item_kind(kind)
+        with self._lock:
+            cat = self._catalog(project_id, kind)
+            if cat["version"] != expected_version:
+                raise StaleCatalog(cat["version"])
+            row, before, after = plan_field_update(cat["fields"], key, name, hidden, by,
+                                                   self.now())
+            if row is None:
+                self._catalog_write(cat)
+                return cat["version"]
+            self._catalog_write(cat, [row], [], True)
+            self._audit_add(project_id, by, "field_updated",
+                            catalog_audit_detail(key, None, before, after))
+            return cat["version"]
+
+    def update_catalog_option(self, project_id, kind, key, option_id, *, name=UNSET,
+                              hidden=UNSET, expected_version, by) -> int:
+        check_item_kind(kind)
+        with self._lock:
+            cat = self._catalog(project_id, kind)
+            if cat["version"] != expected_version:
+                raise StaleCatalog(cat["version"])
+            row, before, after = plan_option_update(cat["fields"], cat["options"], key,
+                                                    option_id, name, hidden, by, self.now())
+            if row is None:
+                self._catalog_write(cat)
+                return cat["version"]
+            self._catalog_write(cat, [], [row], True)
+            self._audit_add(project_id, by, "option_updated",
+                            catalog_audit_detail(key, option_id, before, after))
+            return cat["version"]
+
+    def rfi_folder_urns(self, project_id) -> set[str]:
+        with self._lock:
+            return {r.data["virtualFolderUrn"] for _, r in self._live(project_id)
+                    if r.data.get("virtualFolderUrn")}
+
+    def get_rfi_data_version(self, project_id) -> str:
+        with self._lock:
+            rows = [r for (p, _), r in self._rfis.items() if p == project_id]
+            last = max((r.row_updated_at for r in rows if r.row_updated_at), default=None)
+            return f"{len(rows)}:{last.isoformat() if last else ''}"
+
+    def list_rfis(self, project_id) -> list[dict]:
+        with self._lock:
+            return [copy.deepcopy(r.data) for _, r in self._live(project_id)]
+
+    def list_custom_attributes(self, project_id) -> list[tuple[str, list]]:
+        with self._lock:
+            out = []
+            for _, r in self._live(project_id):
+                attrs = r.data.get("customAttributes")
+                out.append((str(r.data.get("customIdentifier") or ""),
+                            copy.deepcopy(attrs) if isinstance(attrs, list) else []))
+            return out
+
+    # ------------------------------------------------------------ locks
+
+    @contextmanager
+    def try_sync_lock(self, project_id, *, timeout=None):
+        with self._lock:
+            mutex = self._sync_locks.setdefault(project_id, threading.Lock())
+        if not mutex.acquire(blocking=False):
+            yield None
+            return
+        lock = InMemoryLock()
+        self.sync_locks_held[project_id] = lock
+        try:
+            yield lock
+        finally:
+            self.sync_locks_held.pop(project_id, None)
+            mutex.release()
+
+    # ------------------------------------------------------------ view generation
+
+    def view_generation(self, project_id) -> str:
+        # conservative: one counter for the whole store, moved after every write method
+        # (`_bumps_generation`), so a missed write can only cost a cache miss. A method a
+        # test patched on the instance (monkeypatch) makes it another store: part of the key.
+        patched = sorted((k, id(v)) for k, v in vars(self).items()
+                         if callable(v) and hasattr(type(self), k))
+        with self._lock:
+            gen = f"{self._row_generation}{GENERATION_SEP}{self._generation}"
+            return f"{gen}:{patched}" if patched else gen
+
+    def _row_version(self, project_id, rid: str, row: _Row) -> str:
+        """A content hash of the RFI's row and derived row (Postgres: their xmin): any change
+        of either changes it."""
+        e = self._derived.get(project_id, {}).get(rid) or {}
+        raw = repr((self._digest(row.data), self._digest(row.columns), row.first_seen_at,
+                    row.became_candidate_at, row.has_detail, row.deleted_at, row.in_scope,
+                    sorted((k, self._digest(v)) for k, v in e.items())))
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+    def _digest(self, value) -> str:
+        """A digest of `repr(value)`, remembered for a list / dict object: the store replaces
+        such values on every write (never changes them in place), so an object's digest never
+        changes (the cache holds the object, so its id is never reused meanwhile)."""
+        if not isinstance(value, (list, dict)):
+            return repr(value)
+        cache = self.__dict__.setdefault("_digest_cache", {})
+        hit = cache.get(id(value))
+        if hit is not None and hit[0] is value:
+            return hit[1]
+        if len(cache) > 100_000:
+            cache.clear()
+        digest = hashlib.sha1(repr(value).encode("utf-8")).hexdigest()
+        cache[id(value)] = (value, digest)
+        return digest
+
+    def rfi_versions(self, project_id) -> dict[str, str]:
+        with self._lock:
+            return {rid: self._row_version(project_id, rid, r)
+                    for rid, r in self._live(project_id)}
+
+    def rfi_rows_versioned(self, project_id, ids) -> dict:
+        with self._lock:
+            want = None if ids is None else {str(i) for i in ids}
+            return {rid: (self._row_version(project_id, rid, r),
+                          self._frozen(project_id, rid, r), r.in_scope)
+                    for rid, r in self._live(project_id) if want is None or rid in want}
+
+
+# Methods that never move `view_generation`: reads (also every get_* / list_*) and writes
+# views never read. Every other public method moves it after it ran (raised too).
+_GENERATION_NEUTRAL = frozenset({
+    "raw_tokens", "connection_generation", "refresh_locked", "project_row_counts",
+    "member_role", "memberships", "scope_ids", "scope_rows", "scope_without_detail",
+    "view_rows", "view_group_counts", "view_health", "history_unread_ids", "rfi_marks",
+    "detail_due", "nonterminal_without_detail", "detail_states", "open_without_detail",
+    "candidate_ids", "open_candidates", "find_rfis_by_number", "all_ids",
+    "list_live_statuses", "sync_health", "received_backlog", "stale_history_ids",
+    "rfi_folder_urns", "try_sync_lock", "view_generation", "rfi_versions",
+    "rfi_rows_versioned",
+    # writes no view reads
+    "set_raw_tokens", "reseal_tokens", "create_oauth_state", "consume_oauth_state",
+    "add_audit", "start_sync", "heartbeat", "finish_sync", "set_last_seen", "copy_visits",
+    "set_crawl_signatures", "record_shadow",
+    # bookkeeping views never read (`history_attempts`); a mark moves it only when it changes
+    "history_attempted", "set_history_attempted", "set_history_inaccessible",
+})
+# Writes that move it themselves (`_moved`), only when they changed something: a repeated
+# identical write leaves it unchanged, as in Postgres (no new row version).
+_GENERATION_SELF = frozenset({
+    "set_config", "merge_people", "set_locations", "set_activity_results",
+    "set_attachment_names", "set_activity_log", "set_rfi_comments", "mark_history_stale",
+    "set_received_v2", "record_discovered", "set_catalog_names", "upsert_search_rows",
+    "upsert_detail_rows",
+})
+# Writes of RFI rows / view decisions only: they move the rows part, not the context part.
+_GENERATION_ROWS_ONLY = frozenset({"mark_deleted", "decide_view_atomic",
+                                   "replace_view_decisions"})
+# Writes that write nothing (and so never move it) when their data argument (index after
+# `self`) is empty, as the Postgres store does.
+_GENERATION_EMPTY_NOOP = {"set_activity_log": 1, "set_rfi_comments": 1, "record_discovered": 2}
+
+
+def _bumps_generation(fn):
+    empty_at = _GENERATION_EMPTY_NOOP.get(fn.__name__)
+    rows_only = fn.__name__ in _GENERATION_ROWS_ONLY
+
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        if empty_at is not None and len(args) > empty_at and not args[empty_at]:
+            return fn(self, *args, **kwargs)
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            self._moved(rows=rows_only)
+    return wrapper
+
+
+for _name, _fn in list(vars(InMemoryStore).items()):
+    if (callable(_fn) and not _name.startswith("_") and not _name.startswith(("get_", "list_"))
+            and _name not in _GENERATION_NEUTRAL and _name not in _GENERATION_SELF):
+        setattr(InMemoryStore, _name, _bumps_generation(_fn))
+
+
+# ====================================================================== http
+
+class FakeResponse:
+    def __init__(self, status_code: int, body=None, headers: dict | None = None):
+        self.status_code = status_code
+        self.headers = dict(headers or {})
+        if body is None:
+            self.content = b""
+        elif isinstance(body, (bytes, bytearray)):
+            self.content = bytes(body)
+        elif isinstance(body, str):
+            self.content = body.encode()
+        else:
+            self.content = jsonlib.dumps(body).encode()
+            self.headers.setdefault("Content-Type", "application/json")
+        self.ok = 200 <= status_code < 400
+
+    @property
+    def text(self) -> str:
+        return self.content.decode("utf-8", errors="replace")
+
+    def json(self):
+        return jsonlib.loads(self.content or b"null")
+
+    def iter_content(self, chunk_size: int = 8192):
+        for i in range(0, len(self.content), chunk_size):
+            yield self.content[i:i + chunk_size]
+
+    def close(self):
+        pass
+
+
+class FakeHttp:
+    """Route-table HTTP session. Handler(method, url, headers, params, json, data) ->
+    (status, body: dict | bytes | None, headers). Handlers may raise (e.g. ConnectionError)."""
+
+    def __init__(self):
+        self._routes: list[tuple[str, str, Callable]] = []
+        self._lock = threading.Lock()
+        self.calls: list[dict] = []
+
+    def route(self, method: str, path_substr: str, handler: Callable) -> "FakeHttp":
+        with self._lock:
+            self._routes.append((method.upper(), path_substr, handler))
+        return self
+
+    def request(self, method, url, *, headers=None, params=None, json=None, data=None,
+                timeout=None, stream=False) -> FakeResponse:
+        method = method.upper()
+        with self._lock:
+            self.calls.append({"method": method, "url": url, "headers": dict(headers or {}),
+                               "params": params, "json": copy.deepcopy(json), "data": data,
+                               "timeout": timeout, "stream": stream})
+            handler = next((h for m, sub, h in self._routes if m == method and sub in url), None)
+        if handler is None:
+            raise AssertionError(f"FakeHttp: no route for {method} {url}")
+        result = handler(method, url, headers or {}, params, json, data)
+        if isinstance(result, FakeResponse):
+            return result
+        status, body, *rest = result
+        return FakeResponse(status, body, rest[0] if rest else None)
+
+
+# ====================================================================== ACC
+
+DETAIL_ONLY_KEYS = ("customAttributes", "draftResponses", "previousStatus", "openedAt")
+MAX_LIMIT = 200
+RANGE_FIELDS = ("updatedAt", "createdAt")
+_WHOLE_SECOND_TS = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+
+def _parse_range(value) -> tuple[datetime, datetime]:
+    """ACC date filters must be closed ranges 'YYYY-MM-DDTHH:MM:SSZ..YYYY-MM-DDTHH:MM:SSZ'
+    (whole seconds). Anything else is rejected like ACC does, with a 400."""
+    parts = value.split("..") if isinstance(value, str) else []
+    if len(parts) != 2 or not all(_WHOLE_SECOND_TS.match(p) for p in parts):
+        raise AccError(400, "PATTERN")
+    return parse_ts(parts[0]), parse_ts(parts[1])
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
+def enum_mismatch_body(codes) -> str:
+    """ACC's 400 body for search filter status codes it does not accept (live shape:
+    `ENUM_MISMATCH params ["answeredRev2"] path filter.status`)."""
+    return jsonlib.dumps({"code": "BAD_INPUT", "message": "Request validation failed",
+                       "details": [{"code": "ENUM_MISMATCH", "params": [c],
+                                    "message": f"No enum match for: {c}",
+                                    "path": "filter.status"} for c in codes]})
+
+
+class FakeAcc:
+    """In-memory ACC RFI service implementing AccLike, with hooks to simulate change."""
+
+    def __init__(self, rfis: Iterable[dict] = (), types: dict[str, str] | None = None,
+                 now: Callable[[], datetime] | None = None):
+        self.rfis: dict[str, dict] = {}
+        self.types = dict(types or {})
+        self.now = now or (lambda: datetime.now(UTC))
+        self.cred_version = 1  # connection generation (see AccLike.credentials_version)
+        self.fail_with: Exception | None = None  # raise this on every call when set
+        self.calls: list[tuple[str, Any]] = []
+        self.shift_events: list[tuple[str, str]] = []  # (deleted_id, added_id)
+        self._shift_pages: set[int] = set()
+        # read-only lookup sources: folder urn -> items (or an exception to raise)
+        self.folders: dict[str, Any] = {}
+        # rfi id -> attachment records (or an exception to raise); missing = none
+        self.attachment_records: dict[str, Any] = {}
+        self.locations: list[dict] = []
+        self.location_error: Exception | None = None
+        # rfi id -> activity entries (or an exception to raise); missing = no activity
+        self.activities: dict[str, Any] = {}
+        # rfi id -> comments (or an exception to raise); missing = no comments
+        self.comments: dict[str, Any] = {}
+        # ids ACC's search never returns (e.g. void RFIs) while direct reads still work
+        self.search_omits: set[str] = set()
+        # rfi id -> exception rfi_detail raises (e.g. ACC's 403 for an RFI made private)
+        self.detail_errors: dict[str, Exception] = {}
+        # status codes ACC's search filter accepts (None: any); others -> 400 ENUM_MISMATCH
+        self.status_enum: set[str] | None = None
+        # rfi id -> keys the default search row shows differently from the detail (live: open
+        # RFIs with draft responses, whose search row never equals the stored detail)
+        self.search_shape: dict[str, dict] = {}
+        self._lock = threading.Lock()
+        for r in rfis:
+            self.add(r)
+
+    # ---- hooks
+    def add(self, rfi: dict) -> dict:
+        with self._lock:
+            self.rfis[rfi["id"]] = copy.deepcopy(rfi)
+        return rfi
+
+    def edit(self, rfi_id: str, bump: bool = True, **changes) -> dict:
+        with self._lock:
+            r = self.rfis[rfi_id]
+            r.update(copy.deepcopy(changes))
+            if bump and "updatedAt" not in changes:
+                prev = parse_ts(r.get("updatedAt"))
+                t = self.now()
+                if prev is not None and t <= prev:
+                    t = prev + timedelta(milliseconds=1)
+                r["updatedAt"] = _iso(t)
+            return copy.deepcopy(r)
+
+    def delete(self, rfi_id: str) -> None:
+        with self._lock:
+            self.rfis[rfi_id]["_deleted"] = True
+
+    def shift_on_page(self, n: int) -> None:
+        """When page index `n` (offset // limit) is next requested, first delete the first
+        matching row and add a brand-new one, so totals match but offset paging skips a row."""
+        self._shift_pages.add(n)
+
+    # ---- AccLike
+    def _enter(self, name: str, arg=None):
+        self.calls.append((name, copy.deepcopy(arg)))
+        if self.fail_with is not None:
+            raise self.fail_with
+
+    def credentials_version(self) -> int:
+        self._enter("credentials_version")
+        return self.cred_version
+
+    def rfi_types(self) -> dict[str, str]:
+        self._enter("rfi_types")
+        return dict(self.types)
+
+    def folder_contents(self, folder_urn: str) -> list[dict]:
+        self._enter("folder_contents", folder_urn)
+        with self._lock:
+            items = self.folders.get(folder_urn, [])
+        if isinstance(items, BaseException):
+            raise items
+        return copy.deepcopy(items)
+
+    def rfi_activities(self, rfi_id: str) -> list[dict]:
+        self._enter("rfi_activities", rfi_id)
+        with self._lock:
+            acts = self.activities.get(rfi_id, [])
+        if isinstance(acts, BaseException):
+            raise acts
+        return copy.deepcopy(acts)
+
+    def rfi_comments(self, rfi_id: str) -> list[dict]:
+        self._enter("rfi_comments", rfi_id)
+        with self._lock:
+            items = self.comments.get(rfi_id, [])
+        if isinstance(items, BaseException):
+            raise items
+        return copy.deepcopy(items)
+
+    def rfi_attachments(self, rfi_id: str) -> list[dict]:
+        self._enter("rfi_attachments", rfi_id)
+        with self._lock:
+            items = self.attachment_records.get(rfi_id, [])
+        if isinstance(items, BaseException):
+            raise items
+        return copy.deepcopy(items)
+
+    def location_nodes(self) -> list[dict]:
+        self._enter("location_nodes")
+        if self.location_error is not None:
+            raise self.location_error
+        return copy.deepcopy(self.locations)
+
+    def rfi_detail(self, rfi_id: str) -> dict:
+        self._enter("rfi_detail", rfi_id)
+        with self._lock:
+            err = self.detail_errors.get(rfi_id)
+            r = self.rfis.get(rfi_id)
+        if err is not None:
+            raise err
+        with self._lock:
+            if r is None or r.get("_deleted"):
+                raise AccError(404, "RFI not found")
+            return self._public(r)
+
+    @staticmethod
+    def _public(r: dict) -> dict:
+        return {k: copy.deepcopy(v) for k, v in r.items() if not k.startswith("_")}
+
+    def _matches(self, r: dict, flt: dict, text: str | None) -> bool:
+        if r.get("_deleted"):
+            return False
+        if r.get("id") in self.search_omits:
+            return False
+        if r.get("_hidden") and not flt.get("includeHidden"):
+            return False
+        if "status" in flt and r.get("status") not in flt["status"]:
+            return False
+        if "assignedTo" in flt:
+            ids = {a.get("id") for a in r.get("assignedTo") or []}
+            if not ids & set(flt["assignedTo"]):
+                return False
+        for fld in RANGE_FIELDS:
+            if fld in flt:
+                lo, hi = _parse_range(flt[fld])
+                v = parse_ts(r.get(fld))
+                if v is None or v < lo or v > hi:
+                    return False
+        if text:
+            hay = " ".join(str(r.get(k) or "") for k in
+                           ("customIdentifier", "title", "question")).lower()
+            if not all(w in hay for w in text.lower().split()):
+                return False
+        return True
+
+    def search_rfis(self, body: dict) -> dict:
+        self._enter("search_rfis", body)
+        flt = body.get("filter") or {}
+        if self.status_enum is not None:
+            bad = [c for c in (flt.get("status") or []) if c not in self.status_enum]
+            if bad:
+                raise AccError(400, enum_mismatch_body(bad))
+        for fld in RANGE_FIELDS:
+            if fld in flt:
+                _parse_range(flt[fld])  # AccError(400) on open/sub-second ranges
+        limit = int(body.get("limit", 10))
+        offset = int(body.get("offset", 0))
+        if limit > MAX_LIMIT or limit < 1:
+            raise AccError(400, f"limit must be 1..{MAX_LIMIT}")
+        sort = (body.get("sort") or [{"field": "createdAt", "order": "ASC"}])[0]
+        key, desc = sort["field"], str(sort.get("order", "ASC")).upper() == "DESC"
+        with self._lock:
+            def ordered():
+                rows = [r for r in self.rfis.values() if self._matches(r, flt, body.get("search"))]
+                rows.sort(key=lambda r: (str(r.get(key) or ""), r["id"]), reverse=desc)
+                return rows
+
+            page = offset // limit
+            if page in self._shift_pages:
+                self._shift_pages.discard(page)
+                rows = ordered()
+                if rows:
+                    victim = rows[0]
+                    victim["_deleted"] = True
+                    t = self.now()
+                    newer = max([t] + [parse_ts(r.get("createdAt")) for r in self.rfis.values()
+                                       if r.get("createdAt")]) + timedelta(seconds=1)
+                    added = {**self._public(victim), "id": str(uuid.uuid4()),
+                             "customIdentifier": f"S{len(self.shift_events) + 1:04d}",
+                             "createdAt": _iso(newer), "updatedAt": _iso(newer)}
+                    self.rfis[added["id"]] = added
+                    self.shift_events.append((victim["id"], added["id"]))
+            rows = ordered()
+            out = []
+            for r in rows[offset:offset + limit]:
+                pub = self._public(r)
+                if body.get("fields"):
+                    pub = {k: v for k, v in pub.items() if k in set(body["fields"]) | {"id"}}
+                else:
+                    for k in DETAIL_ONLY_KEYS:
+                        pub.pop(k, None)
+                    pub.update(copy.deepcopy(self.search_shape.get(r["id"], {})))
+                out.append(pub)
+            return {"results": out,
+                    "pagination": {"limit": limit, "offset": offset, "totalResults": len(rows)}}
+
+
+# ====================================================================== JWT
+
+TEST_KID = "test-kid-1"
+_TEST_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_KEYS: dict[str, Any] = {TEST_KID: _TEST_KEY}
+
+
+def new_signing_key(kid: str):
+    """Generate and register another key (it is included in jwks())."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    _KEYS[kid] = key
+    return key
+
+
+def make_jwt(claims: dict, key=None, kid: str | None = None) -> str:
+    """RS256 token. Defaults to the module test key/kid, which jwks() publishes."""
+    kid = kid or TEST_KID
+    key = key or _KEYS.get(kid) or _TEST_KEY
+    return jwt.encode(claims, key, algorithm="RS256", headers={"kid": kid})
+
+
+def jwks(kids: Iterable[str] | None = None) -> dict:
+    keys = []
+    for kid, key in _KEYS.items():
+        if kids is not None and kid not in kids:
+            continue
+        jwk = jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key(), as_dict=True)
+        jwk.update(kid=kid, use="sig", alg="RS256")
+        keys.append(jwk)
+    return {"keys": keys}

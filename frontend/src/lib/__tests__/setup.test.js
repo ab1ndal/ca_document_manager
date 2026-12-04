@@ -1,0 +1,263 @@
+import { describe, it, expect, vi } from "vitest";
+import { ApiError, ConflictError, ForbiddenError, NotFoundError, TimeoutError } from "../api.js";
+import {
+  addMemberIntent,
+  describeSetupError,
+  describeSyncError,
+  isLastPm,
+  isTransientError,
+  isPlatformLocked,
+  normalizeInitials,
+  patchProjectStatus,
+  roleChangeWarnings,
+  suggestProjectId,
+  validateEmail,
+  validateInitials,
+  validateProjectId,
+} from "../setup.js";
+
+describe("validateProjectId", () => {
+  it("accepts lowercase letters, digits and hyphens", () => {
+    expect(validateProjectId("ucsf-hdh")).toBeNull();
+    expect(validateProjectId("p1")).toBeNull();
+    expect(validateProjectId("a".repeat(40))).toBeNull();
+  });
+
+  it("rejects uppercase, too short, a leading hyphen and other characters", () => {
+    expect(validateProjectId("UCSF")).toEqual(expect.any(String));
+    expect(validateProjectId("a")).toEqual(expect.any(String));
+    expect(validateProjectId("-x")).toEqual(expect.any(String));
+    expect(validateProjectId("a b")).toEqual(expect.any(String));
+    expect(validateProjectId("a_b")).toEqual(expect.any(String));
+    expect(validateProjectId("a".repeat(41))).toEqual(expect.any(String));
+  });
+
+  it("asks for an id when blank", () => {
+    expect(validateProjectId("")).toMatch(/required|enter/i);
+    expect(validateProjectId(null)).toMatch(/required|enter/i);
+    expect(validateProjectId("   ")).toMatch(/required|enter/i);
+  });
+
+  it("reserves 'global'", () => {
+    expect(validateProjectId("global")).toEqual(expect.any(String));
+  });
+});
+
+describe("validateEmail", () => {
+  it("accepts a plain address, trimmed and any case", () => {
+    expect(validateEmail("pat@example.com")).toBeNull();
+    expect(validateEmail("  Pat.Lee@Example.co.uk ")).toBeNull();
+  });
+
+  it("asks for an email when blank", () => {
+    expect(validateEmail("")).toMatch(/required|enter/i);
+    expect(validateEmail(undefined)).toMatch(/required|enter/i);
+  });
+
+  it("rejects malformed addresses", () => {
+    for (const bad of ["pat", "pat@", "@example.com", "pat@example", "pat @example.com", "pat@example.", "a@b@c.com"]) {
+      expect(validateEmail(bad)).toEqual(expect.any(String));
+    }
+  });
+
+  it("rejects over-long addresses", () => {
+    expect(validateEmail(`${"a".repeat(250)}@x.com`)).toEqual(expect.any(String));
+  });
+});
+
+describe("suggestProjectId", () => {
+  it("slugs a name into a valid id", () => {
+    expect(suggestProjectId("Main Hospital — Phase 2")).toBe("main-hospital-phase-2");
+    expect(validateProjectId(suggestProjectId("Main Hospital — Phase 2"))).toBeNull();
+  });
+
+  it("trims to 40 characters without a trailing hyphen", () => {
+    const id = suggestProjectId(`${"word ".repeat(20)}`);
+    expect(id.length).toBeLessThanOrEqual(40);
+    expect(id.endsWith("-")).toBe(false);
+  });
+
+  it("is empty when nothing usable remains", () => {
+    expect(suggestProjectId("!!!")).toBe("");
+    expect(suggestProjectId("")).toBe("");
+  });
+});
+
+describe("isLastPm", () => {
+  const members = [
+    { email: "a@x.com", role: "pm" },
+    { email: "b@x.com", role: "staff" },
+  ];
+
+  it("is true for the only PM", () => {
+    expect(isLastPm(members, "a@x.com")).toBe(true);
+    expect(isLastPm(members, "A@X.com")).toBe(true);
+  });
+
+  it("is false for staff or when another PM exists", () => {
+    expect(isLastPm(members, "b@x.com")).toBe(false);
+    expect(isLastPm([...members, { email: "c@x.com", role: "pm" }], "a@x.com")).toBe(false);
+    expect(isLastPm([], "a@x.com")).toBe(false);
+  });
+});
+
+describe("isPlatformLocked", () => {
+  it("follows the server's flag", () => {
+    expect(isPlatformLocked({ platformProject: { name: "Tower" }, platformProjectLocked: true })).toBe(true);
+    expect(isPlatformLocked({ platformProject: null, platformProjectLocked: true })).toBe(true);
+    expect(isPlatformLocked({ platformProject: { name: "Tower" }, platformProjectLocked: false })).toBe(false);
+  });
+
+  it("does not guess from sync health when the flag is absent", () => {
+    expect(isPlatformLocked({ platformProject: { name: "Tower" }, sync: { lastFullSuccessAt: "x", running: true } })).toBe(false);
+    expect(isPlatformLocked(null)).toBe(false);
+  });
+});
+
+describe("roleChangeWarnings", () => {
+  const members = [
+    { email: "pm1@x.com", role: "pm" },
+    { email: "pm2@x.com", role: "pm" },
+    { email: "st@x.com", role: "staff" },
+  ];
+  const me = { upn: "PM1@x.com", isAdmin: false };
+
+  it("warns a non-Admin PM who demotes themselves even when other PMs exist", () => {
+    expect(roleChangeWarnings(members, members[0], "staff", me)).toEqual({ lastPm: false, self: true });
+  });
+
+  it("warns when the last PM is demoted", () => {
+    const one = [members[0], members[2]];
+    expect(roleChangeWarnings(one, members[0], "staff", { upn: "admin@x.com", isAdmin: true })).toEqual({ lastPm: true, self: false });
+  });
+
+  it("needs no confirmation otherwise", () => {
+    expect(roleChangeWarnings(members, members[1], "staff", me)).toBeNull();
+    expect(roleChangeWarnings(members, members[2], "pm", me)).toBeNull();
+    expect(roleChangeWarnings(members, members[0], "staff", { ...me, isAdmin: true })).toBeNull();
+    expect(roleChangeWarnings(members, members[0], "pm", me)).toBeNull();
+  });
+});
+
+describe("describeSyncError", () => {
+  it("is null without an error", () => {
+    expect(describeSyncError(null)).toBeNull();
+    expect(describeSyncError("")).toBeNull();
+  });
+
+  it("words known codes and never echoes raw text", () => {
+    expect(describeSyncError("acc_disconnected")).toMatch(/reconnect/i);
+    const raw = describeSyncError("GET https://developer.api.autodesk.com/x/b.123 failed: 500");
+    expect(raw).not.toMatch(/autodesk|b\.123|500/);
+    expect(raw).toMatch(/didn't finish/);
+  });
+});
+
+describe("describeSetupError", () => {
+  it("names known server codes without exposing them", () => {
+    const exists = describeSetupError(new ConflictError(null, { error: "project_exists" }));
+    expect(exists).toMatch(/already/i);
+    expect(exists).not.toMatch(/project_exists/);
+    expect(describeSetupError(new ConflictError(null, { error: "platform_project_locked" }))).toMatch(/Locked/);
+    expect(describeSetupError(new ConflictError(null, { error: "integration_required" }))).toMatch(/Custom Integrations/);
+    const changed = describeSetupError(new ConflictError(null, { error: "connection_changed" }));
+    expect(changed).toMatch(/changed while/i);
+    expect(changed).not.toMatch(/connection_changed/);
+    const taken = describeSetupError(new ConflictError(null, { error: "initials_taken" }));
+    expect(taken).toMatch(/already uses those initials/);
+    expect(taken).not.toMatch(/initials_taken/);
+  });
+
+  it("says a rule save waited on a running sync, without the code", () => {
+    const busy = describeSetupError(new ConflictError(null, { error: "sync_running" }));
+    expect(busy).toBe("A sync is running — try again in a minute.");
+  });
+
+  it("covers access, network, timeout and unknown errors with neutral text", () => {
+    expect(describeSetupError(new ForbiddenError(null))).toMatch(/permission|access/i);
+    expect(describeSetupError(new ApiError(0, null))).toMatch(/reach the server/i);
+    expect(describeSetupError(new TimeoutError(8000))).toMatch(/too long/i);
+    const unknown = describeSetupError(new ApiError(502, { error: "acc_error", status: 500 }), "Couldn't save.");
+    expect(unknown).toMatch(/ACC|Couldn't save/);
+    expect(unknown).not.toMatch(/acc_error/);
+    expect(describeSetupError(new ApiError(500, null), "Couldn't save.")).toBe("Couldn't save.");
+  });
+});
+
+describe("validateInitials", () => {
+  it("accepts 1 to 4 letters in any case, trimmed", () => {
+    for (const ok of ["a", "es", " Esi ", "ABCD"]) expect(validateInitials(ok)).toBeNull();
+    expect(normalizeInitials(" esi ")).toBe("ESI");
+  });
+
+  it("rejects blanks, digits, punctuation, accents and more than 4 letters", () => {
+    expect(validateInitials("  ")).toMatch(/Enter initials/);
+    for (const bad of ["ABCDE", "E2", "E.S", "É", "E S"]) {
+      expect(validateInitials(bad)).toMatch(/1 to 4 letters/);
+    }
+  });
+});
+
+describe("addMemberIntent", () => {
+  const unnamed = { email: "a@x.com", role: "staff", name: "" };
+  const named = { email: "b@x.com", role: "staff", name: "Ann Bee" };
+
+  it("adds a new person", () => {
+    expect(addMemberIntent(undefined, "staff", "")).toBe("add");
+  });
+
+  it("fills a missing name for an existing member, even with the same role", () => {
+    expect(addMemberIntent(unnamed, "staff", " Ann Bee ")).toBe("name");
+    expect(addMemberIntent(unnamed, "pm", "Ann Bee")).toBe("role+name");
+  });
+
+  it("never refills a name that is already set", () => {
+    expect(addMemberIntent(named, "staff", "Other")).toBe("duplicate");
+    expect(addMemberIntent(named, "pm", "Other")).toBe("role");
+    expect(addMemberIntent(unnamed, "staff", "  ")).toBe("duplicate");
+  });
+});
+
+describe("isTransientError", () => {
+  it("retries offline, timeouts, rate limits and server errors", () => {
+    expect(isTransientError(new ApiError(0, null))).toBe(true);
+    expect(isTransientError(new TimeoutError(8000))).toBe(true);
+    expect(isTransientError(new ApiError(429, null))).toBe(true);
+    expect(isTransientError(new ApiError(500, null))).toBe(true);
+    expect(isTransientError(new ApiError(503, { error: "db_unavailable" }))).toBe(true);
+    expect(isTransientError(new Error("token"))).toBe(true);
+  });
+
+  it("keeps validation, conflict and permission answers until the input changes", () => {
+    expect(isTransientError(new ApiError(400, { error: "invalid_initials" }))).toBe(false);
+    expect(isTransientError(new ApiError(422, null))).toBe(false);
+    expect(isTransientError(new ConflictError(null, { error: "initials_taken" }))).toBe(false);
+    expect(isTransientError(new ForbiddenError(null))).toBe(false);
+    expect(isTransientError(new NotFoundError(null))).toBe(false);
+  });
+});
+
+describe("condition settings on the setup page", () => {
+  it("shows them only in conditions mode, to member managers", async () => {
+    const { showConditionSettings } = await import("../setup.js");
+    expect(showConditionSettings({ mode: "conditions", views: [] }, true)).toBe(true);
+    expect(showConditionSettings({ mode: "conditions" }, false)).toBe(false);
+    for (const listing of [null, undefined, {}, { mode: "legacy" }, { mode: "shadow" }]) {
+      expect(showConditionSettings(listing, true)).toBe(false);
+    }
+  });
+
+  it("keeps the scope placeholder until the scope section is shown", async () => {
+    const { setupLaterItems } = await import("../setup.js");
+    expect(setupLaterItems(false).map((i) => i.title)).toEqual(["Scope & base filters"]);
+    expect(setupLaterItems(true)).toEqual([]); // highlight rules have their own page
+  });
+});
+
+describe("patchProjectStatus", () => {
+  it("sends only the status with the project PATCH (the server audits it)", async () => {
+    const api = { patch: vi.fn().mockResolvedValue({ status: "active" }) };
+    await patchProjectStatus(api, "active");
+    expect(api.patch).toHaveBeenCalledWith("", { status: "active" }, { timeoutMs: 8000 });
+  });
+});

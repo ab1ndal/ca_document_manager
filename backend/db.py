@@ -1,0 +1,676 @@
+"""Postgres connection pool (Entra-token auth) and versioned schema migrations."""
+from __future__ import annotations
+
+import threading
+import time
+import weakref
+
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
+from psycopg_pool import ConnectionPool
+
+PG_SCOPE = "https://ossrdbms-aad.database.windows.net/.default"
+MIGRATION_LOCK_KEY = 2
+TOKEN_REFRESH_MARGIN_SECONDS = 300
+
+# One process-wide credential (created lazily so importing this module never touches Azure).
+_credential = None
+_token = None
+_token_lock = threading.Lock()
+
+
+def _get_credential():
+    global _credential
+    if _credential is None:
+        from azure.identity import DefaultAzureCredential
+
+        _credential = DefaultAzureCredential()
+    return _credential
+
+
+def _access_token() -> str:
+    """An Entra access token for Azure Database for PostgreSQL, cached until close to expiry."""
+    global _token
+    with _token_lock:
+        if _token is None or _token.expires_on - TOKEN_REFRESH_MARGIN_SECONDS <= time.time():
+            _token = _get_credential().get_token(PG_SCOPE)
+        return _token.token
+
+
+def _connect_kwargs() -> dict:
+    # Called by the pool for every new connection (psycopg-pool >= 3.3 accepts a callable).
+    return {"password": _access_token()}
+
+
+# Connections that took (or tried) a session advisory lock: only these need the reset's unlock
+# round trips. Marked BEFORE the lock call, so a lock the server granted is always covered.
+_session_locked: weakref.WeakSet = weakref.WeakSet()
+_session_locked_mu = threading.Lock()
+
+
+def mark_session_lock(conn) -> None:
+    """Call before taking a session advisory lock on a pooled connection: the pool reset then
+    runs `pg_advisory_unlock_all` before the connection is handed out again."""
+    with _session_locked_mu:
+        _session_locked.add(conn)
+
+
+def _reset(conn) -> None:
+    """Pool reset hook: never hand out a connection that still holds a session advisory lock.
+    Only marked connections (`mark_session_lock`) can hold one; the others skip the two round
+    trips. A failed unlock raises, and the pool then discards the connection (closing the
+    session releases its locks)."""
+    with _session_locked_mu:
+        if conn not in _session_locked:
+            return
+        _session_locked.discard(conn)
+    conn.execute("SELECT pg_advisory_unlock_all()")
+    conn.commit()
+
+
+def sync_pool_size(max_concurrent: int) -> int:
+    """Sync pool size: each running sync holds 2 connections (its session advisory lock and
+    its work), plus one spare."""
+    return 2 * max_concurrent + 1
+
+
+def make_pool(settings, max_size: int = 5, min_size: int = 1,
+              statement_timeout_ms: int | None = None) -> ConnectionPool:
+    """`statement_timeout_ms`: the session default of every connection (set once at connect,
+    not a `SET LOCAL` round trip per transaction); None = the server's (no timeout)."""
+    options = "-c TimeZone=UTC"
+    if statement_timeout_ms is not None:
+        options += f" -c statement_timeout={int(statement_timeout_ms)}"
+    conninfo = make_conninfo(
+        host=settings.pg_host,
+        dbname=settings.pg_db,
+        user=settings.pg_user,
+        sslmode="require",
+        application_name="ca-document-manager",
+        options=options,
+    )
+    return ConnectionPool(
+        conninfo,
+        open=False,
+        min_size=min(min_size, max_size),
+        max_size=max_size,
+        timeout=10,
+        max_lifetime=2700,
+        kwargs=_connect_kwargs,
+        reset=_reset,
+        name=f"cadocmgr-{settings.pg_db}",
+    )
+
+
+# ---------------------------------------------------------------------- migrations
+
+_MIGRATION_1 = """
+CREATE TABLE acc_credentials (
+    id            text PRIMARY KEY DEFAULT 'global' CHECK (id = 'global'),
+    access_token  text NOT NULL,
+    refresh_token text NOT NULL,
+    expires_at    timestamptz NOT NULL,
+    version       bigint NOT NULL
+);
+
+-- version = connection generation (bumps on replace/clear only).
+-- credentials_version = last credential version handed out; kept here (not on the
+-- credentials row, which is deleted on disconnect) so a version is never reused.
+CREATE TABLE acc_identity (
+    id                  text PRIMARY KEY DEFAULT 'global' CHECK (id = 'global'),
+    user_id             text,
+    name                text,
+    connected           boolean NOT NULL DEFAULT false,
+    version             bigint NOT NULL,
+    credentials_version bigint NOT NULL DEFAULT 0
+);
+
+CREATE TABLE oauth_states (
+    state         text PRIMARY KEY,
+    browser_nonce text NOT NULL,
+    admin_oid     text NOT NULL,
+    expires_at    timestamptz NOT NULL
+);
+
+CREATE TABLE app_config (
+    project_id     text NOT NULL,
+    key            text NOT NULL,
+    value          jsonb NOT NULL,
+    row_updated_at timestamptz NOT NULL,
+    PRIMARY KEY (project_id, key)
+);
+
+CREATE TABLE review_decisions (
+    project_id text NOT NULL,
+    increment  int NOT NULL CHECK (increment BETWEEN 1 AND 6),
+    rfi_id     text NOT NULL,
+    decision   text NULL CHECK (decision IN ('accepted', 'rejected')),
+    signature  text,
+    version    int NOT NULL,
+    decided_at timestamptz NOT NULL,
+    decided_by text NOT NULL,
+    PRIMARY KEY (project_id, increment, rfi_id)
+);
+
+CREATE TABLE rfis (
+    project_id          text NOT NULL,
+    id                  text NOT NULL,
+    custom_identifier   text,
+    status              text,
+    assigned_ids        text[] NOT NULL DEFAULT '{}',
+    rfi_type_id         text,
+    created_at          timestamptz,
+    acc_updated_at      timestamptz,
+    first_seen_at       timestamptz NOT NULL,
+    became_candidate_at timestamptz,
+    last_synced_at      timestamptz NOT NULL,
+    row_updated_at      timestamptz NOT NULL,
+    deleted_at          timestamptz,
+    has_detail          boolean NOT NULL DEFAULT false,
+    data                jsonb NOT NULL,
+    PRIMARY KEY (project_id, id)
+);
+CREATE INDEX rfis_project_status_live ON rfis (project_id, status) WHERE deleted_at IS NULL;
+CREATE INDEX rfis_assigned_ids_gin ON rfis USING gin (assigned_ids);
+
+CREATE TABLE sync_state (
+    project_id       text NOT NULL,
+    kind             text NOT NULL CHECK (kind IN ('incremental', 'full')),
+    last_started_at  timestamptz,
+    last_finished_at timestamptz,
+    last_success_at  timestamptz,
+    heartbeat_at     timestamptz,
+    watermark        timestamptz,
+    status           text,
+    counts           jsonb NOT NULL DEFAULT '{}',
+    warnings         jsonb NOT NULL DEFAULT '[]',
+    error            text,
+    PRIMARY KEY (project_id, kind)
+);
+
+CREATE TABLE user_visits (
+    project_id   text NOT NULL,
+    user_oid     text NOT NULL,
+    view         text NOT NULL,
+    last_seen_at timestamptz NOT NULL,
+    PRIMARY KEY (project_id, user_oid, view)
+);
+"""
+
+# Lookups. People are per-id rows (a ranked upsert per id; no read-modify-write of one big
+# blob); the attachment-crawl signature is one small row per RFI. The location map is a single
+# replace-only value and lives in app_config (key "locations").
+_MIGRATION_2 = """
+CREATE TABLE people (
+    project_id     text NOT NULL,
+    user_id        text NOT NULL,
+    name           text NOT NULL,
+    source         text NOT NULL,
+    source_rank    int NOT NULL,
+    row_updated_at timestamptz NOT NULL,
+    PRIMARY KEY (project_id, user_id)
+);
+
+CREATE TABLE attachment_crawl (
+    project_id text NOT NULL,
+    rfi_id     text NOT NULL,
+    signature  text NOT NULL,
+    crawled_at timestamptz NOT NULL,
+    PRIMARY KEY (project_id, rfi_id)
+);
+"""
+
+# Activity log, attachment names, people companies, learned custom-attribute labels.
+# rfi_derived: one row per RFI (activity signature + "received by NYA" time, attachment display
+# names; since migration 6 also the trimmed activity entries and the comments, so not small).
+# attribute_labels: option_id '' is the attribute's own name.
+_MIGRATION_3 = """
+ALTER TABLE people ADD COLUMN company text;
+
+CREATE TABLE rfi_derived (
+    project_id          text NOT NULL,
+    rfi_id              text NOT NULL,
+    activity_signature  text,
+    received_at         timestamptz,
+    activity_crawled_at timestamptz,
+    attachment_names    jsonb,
+    row_updated_at      timestamptz NOT NULL,
+    PRIMARY KEY (project_id, rfi_id)
+);
+
+CREATE TABLE attribute_labels (
+    project_id     text NOT NULL,
+    attr_id        text NOT NULL,
+    option_id      text NOT NULL DEFAULT '',
+    label          text NOT NULL,
+    row_updated_at timestamptz NOT NULL,
+    PRIMARY KEY (project_id, attr_id, option_id)
+);
+"""
+
+# Projects, members, audit log; the connection tables are ported in place (one row per project;
+# the existing 'global' row is kept as-is until register-existing relabels it).
+_MIGRATION_4 = """
+CREATE TABLE projects (
+    id text PRIMARY KEY CHECK (id ~ '^[a-z0-9][a-z0-9-]{1,39}$'),
+    name text NOT NULL,
+    connector text NOT NULL CHECK (connector IN ('acc')),
+    connector_settings jsonb NOT NULL DEFAULT '{}',
+    item_kinds jsonb NOT NULL DEFAULT '["rfi"]',
+    scope jsonb NOT NULL DEFAULT '{"kind": "assigned_to_connection", "statuses": ["open", "openRev1", "openRev2"]}',
+    status text NOT NULL CHECK (status IN ('setup', 'active', 'archived')),
+    created_at timestamptz NOT NULL, created_by text NOT NULL,
+    updated_at timestamptz NOT NULL, updated_by text NOT NULL
+);
+CREATE TABLE project_members (
+    project_id text NOT NULL REFERENCES projects(id),
+    user_key text NOT NULL, entra_oid text, display_name text,
+    role text NOT NULL CHECK (role IN ('pm', 'staff')),
+    added_at timestamptz NOT NULL, added_by text NOT NULL,
+    PRIMARY KEY (project_id, user_key)
+);
+CREATE INDEX project_members_oid ON project_members (entra_oid);
+CREATE TABLE audit_log (
+    id bigserial PRIMARY KEY, at timestamptz NOT NULL, by_user text NOT NULL,
+    project_id text, action text NOT NULL, detail jsonb NOT NULL DEFAULT '{}'
+);
+CREATE INDEX audit_log_project_at ON audit_log (project_id, at DESC);
+ALTER TABLE acc_credentials DROP CONSTRAINT acc_credentials_id_check;
+ALTER TABLE acc_credentials ALTER COLUMN id DROP DEFAULT;
+ALTER TABLE acc_identity DROP CONSTRAINT acc_identity_id_check;
+ALTER TABLE acc_identity ALTER COLUMN id DROP DEFAULT;
+ALTER TABLE acc_identity ADD COLUMN email text, ADD COLUMN connected_at timestamptz,
+    ADD COLUMN connected_by text, ADD COLUMN last_error text;
+ALTER TABLE oauth_states ADD COLUMN project_id text, ADD COLUMN admin_upn text;
+DELETE FROM oauth_states;
+"""
+
+# The initiating admin's verified identity claims (preferred_username and upn) kept with an
+# OAuth state, so the callback re-checks admin by either. Additive: existing (short-lived) rows
+# keep NULL and are re-checked by admin_upn alone.
+_MIGRATION_5 = """
+ALTER TABLE oauth_states ADD COLUMN admin_emails text[];
+"""
+
+# RFI activity log entries (trimmed: entry + condition-builder leaves of the snapshot, see
+# backend.history.trim_activity) and RFI comments, kept with their signatures. Additive:
+# existing rows keep NULL (= not read yet) and are back-filled by the capped sync crawl.
+_MIGRATION_6 = """
+ALTER TABLE rfi_derived ADD COLUMN activity_entries jsonb,
+    ADD COLUMN comments_signature text,
+    ADD COLUMN comments jsonb,
+    ADD COLUMN comments_crawled_at timestamptz;
+"""
+
+# Project member initials (backend/initials.py). Additive: existing members keep NULL until
+# named (or backfilled). Unique per project, case-insensitively; NULLs never conflict.
+# Self-contained (no dependency on any other migration), so its number can move at merge time.
+_MIGRATION_MEMBER_INITIALS = """
+ALTER TABLE project_members ADD COLUMN initials text;
+CREATE UNIQUE INDEX project_members_initials ON project_members (project_id, upper(initials))
+    WHERE initials IS NOT NULL;
+"""
+
+# Per-project field catalog (backend/catalog.py): fields and dropdown options discovered by
+# sync, named by an ACC export import (name_import), by sync (name_sync) or by hand
+# (name_manual), hideable; never deleted. Built-in field rows exist only once hidden. One
+# version per project and item kind, bumped with every change (cache key, edit conflicts).
+# Additive and self-contained (depends only on `projects` from migration 4), so its number
+# can move at merge time.
+_MIGRATION_FIELD_CATALOG = """
+CREATE TABLE catalog_fields (
+    project_id  text NOT NULL REFERENCES projects(id),
+    item_kind   text NOT NULL DEFAULT 'rfi' CHECK (item_kind IN ('rfi')),
+    field_key   text NOT NULL,
+    origin      text NOT NULL CHECK (origin IN ('builtin', 'custom')),
+    name_sync text, name_import text, name_manual text,
+    value_kind  text NOT NULL DEFAULT 'unknown',
+    hidden      boolean NOT NULL DEFAULT false,
+    first_seen_at timestamptz, last_seen_at timestamptz,
+    updated_at  timestamptz NOT NULL, updated_by text NOT NULL,
+    PRIMARY KEY (project_id, item_kind, field_key)
+);
+CREATE TABLE catalog_options (
+    project_id text NOT NULL, item_kind text NOT NULL, field_key text NOT NULL,
+    option_id  text NOT NULL,
+    name_sync text, name_import text, name_manual text,
+    hidden     boolean NOT NULL DEFAULT false,
+    first_seen_at timestamptz, last_seen_at timestamptz,
+    updated_at timestamptz NOT NULL, updated_by text NOT NULL,
+    PRIMARY KEY (project_id, item_kind, field_key, option_id),
+    FOREIGN KEY (project_id, item_kind, field_key) REFERENCES catalog_fields
+);
+CREATE TABLE catalog_versions (
+    project_id text NOT NULL REFERENCES projects(id), item_kind text NOT NULL,
+    version bigint NOT NULL, PRIMARY KEY (project_id, item_kind)
+);
+"""
+
+# Today's scope rule ("open and assigned to the project's connected ACC user", the old upsert
+# SQL), so `rfis.in_scope` starts out as the legacy candidate set and the first upsert after
+# the migration does not stamp every in-scope row as newly joined.
+_BACKFILL_IN_SCOPE = """
+UPDATE rfis r SET in_scope = true
+WHERE r.status = ANY(ARRAY['open', 'openRev1', 'openRev2'])
+  AND EXISTS (SELECT 1 FROM acc_identity i
+              WHERE i.id = r.project_id AND i.user_id = ANY(r.assigned_ids));
+"""
+
+# Condition builder (docs/superpowers/plans/2026-12-01-condition-builder.md): materialised
+# scope, settings document versions, the per-project mode switch, received-by v2, views and
+# their decisions (a separate table, so `review_decisions` keeps its key while the old
+# container still writes it). Additive only: every new column has a default or is nullable.
+# Self-contained (depends only on tables of migrations 1-4), so its number can move at merge.
+_MIGRATION_CONDITIONS = """
+ALTER TABLE rfis ADD COLUMN in_scope boolean NOT NULL DEFAULT false;
+""" + _BACKFILL_IN_SCOPE + """
+CREATE INDEX rfis_in_scope ON rfis (project_id) WHERE in_scope AND deleted_at IS NULL;
+
+ALTER TABLE projects ADD COLUMN scope_version int NOT NULL DEFAULT 0,
+    ADD COLUMN scope_hash text,
+    ADD COLUMN conditions_mode text NOT NULL DEFAULT 'legacy'
+        CHECK (conditions_mode IN ('legacy', 'shadow', 'conditions'));
+
+ALTER TABLE rfi_derived ADD COLUMN received_at_v2 timestamptz,
+    ADD COLUMN received_def_hash text;
+
+CREATE TABLE views (
+    project_id  text NOT NULL REFERENCES projects(id),
+    id          text NOT NULL CHECK (id ~ '^[a-z0-9][a-z0-9-]{0,62}$'),
+    item_kind   text NOT NULL DEFAULT 'rfi' CHECK (item_kind IN ('rfi')),
+    name        text NOT NULL,
+    visibility  text NOT NULL CHECK (visibility IN ('private', 'shared')),
+    owner_key   text,
+    filter      jsonb NOT NULL,
+    base_filter jsonb,
+    query       text NOT NULL DEFAULT '',
+    columns     jsonb NOT NULL DEFAULT '[]',
+    position    int NOT NULL DEFAULT 0,
+    version     int NOT NULL DEFAULT 1,
+    created_at  timestamptz NOT NULL, created_by text NOT NULL,
+    updated_at  timestamptz NOT NULL, updated_by text NOT NULL,
+    PRIMARY KEY (project_id, id),
+    CHECK (visibility = 'shared' OR (owner_key IS NOT NULL AND base_filter IS NULL))
+);
+CREATE UNIQUE INDEX views_shared_name ON views (project_id, item_kind, lower(name))
+    WHERE visibility = 'shared';
+CREATE UNIQUE INDEX views_private_name ON views (project_id, item_kind, owner_key, lower(name))
+    WHERE visibility = 'private';
+
+-- No foreign key to views: decisions outlive a deleted view.
+CREATE TABLE view_decisions (
+    project_id text NOT NULL,
+    view_id    text NOT NULL,
+    rfi_id     text NOT NULL,
+    decision   text NULL CHECK (decision IN ('accepted', 'rejected')),
+    signature  text,
+    version    int NOT NULL,
+    decided_at timestamptz NOT NULL,
+    decided_by text NOT NULL,
+    PRIMARY KEY (project_id, view_id, rfi_id)
+);
+"""
+
+# Highlight rules (docs/superpowers/specs/2026-12-01-highlight-rules-design.md): one row per
+# rule, per project and item kind, in priority order (position 0 = highest), plus the
+# per-project switch between the legacy flags.json path and the rules. The column is added
+# with default 'legacy' so every existing project keeps today's highlights, then the default
+# becomes 'rules' for projects created afterwards. Additive and self-contained (depends only
+# on `projects` from migration 4).
+_MIGRATION_HIGHLIGHT_RULES = """
+ALTER TABLE projects ADD COLUMN highlight_source text NOT NULL DEFAULT 'legacy'
+    CHECK (highlight_source IN ('legacy', 'rules'));
+ALTER TABLE projects ALTER COLUMN highlight_source SET DEFAULT 'rules';
+
+CREATE TABLE highlight_rules (
+    project_id text NOT NULL REFERENCES projects(id),
+    item_kind  text NOT NULL DEFAULT 'rfi' CHECK (item_kind IN ('rfi')),
+    id         text NOT NULL,
+    name       text NOT NULL,
+    color      text NOT NULL,
+    condition  jsonb NOT NULL,
+    position   int NOT NULL,
+    enabled    boolean NOT NULL DEFAULT true,
+    version    int NOT NULL DEFAULT 1,
+    created_at timestamptz NOT NULL, created_by text NOT NULL,
+    updated_at timestamptz NOT NULL, updated_by text NOT NULL,
+    PRIMARY KEY (project_id, item_kind, id)
+);
+CREATE UNIQUE INDEX highlight_rules_name ON highlight_rules (project_id, item_kind, lower(name));
+"""
+
+# Attachment records (ACC's per-file records: the real name of a file stored under an internal
+# name, its kind and the response it belongs to), one list per RFI in folder order next to the
+# folder names. Nullable and additive: NULL = only the folder names are known.
+_MIGRATION_ATTACHMENT_FILES = """
+ALTER TABLE rfi_derived ADD COLUMN attachment_files jsonb;
+"""
+
+# Closed RFIs in the views (docs/superpowers/plans/2026-12-02-closed-rfis-in-views.md): the
+# sticky per-RFI "NYA took part" mark, the stored view group (1 with NYA now, 2 open with
+# others, 3 closed) and the detail-stale flag on rfi_derived, plus the project's involvement
+# rule hash. Additive: every new column is nullable or has a default.
+# The data steps keep every existing project's list unchanged at deploy: the pin stores the
+# old assignee-only received rule (LEGACY_RECEIVED, as a literal: a migration never changes)
+# for projects without a stored one, and the backfill marks and groups rows exactly under it.
+_LEGACY_RECEIVED_JSON = (
+    '{"v": 1, "kind": "rfi", "when": "first_true_in_history",'
+    ' "condition": {"all": [{"field": "assignedTo", "op": "in",'
+    ' "values": [{"ref": "connection"}]}]}, "fallback": ["openedAt", "createdAt"]}')
+
+_PIN_LEGACY_RECEIVED = """
+WITH pinned AS (
+    INSERT INTO app_config (project_id, key, value, row_updated_at)
+    SELECT p.id, 'received:rfi', jsonb_build_object('version', 1, 'value', '"""     + _LEGACY_RECEIVED_JSON + """'::jsonb), now()
+    FROM projects p
+    WHERE NOT EXISTS (SELECT 1 FROM app_config c
+                      WHERE c.project_id = p.id AND c.key = 'received:rfi')
+    ON CONFLICT (project_id, key) DO NOTHING
+    RETURNING project_id, value)
+INSERT INTO audit_log (at, by_user, project_id, action, detail)
+SELECT now(), 'migration-12', project_id, 'received_updated',
+       jsonb_build_object('before', NULL, 'after', value -> 'value')
+FROM pinned;
+"""
+
+_BACKFILL_CLOSED_RFIS = """
+INSERT INTO rfi_derived (project_id, rfi_id, row_updated_at)
+SELECT project_id, id, now() FROM rfis
+ON CONFLICT (project_id, rfi_id) DO NOTHING;
+
+UPDATE rfi_derived d SET nya_first_seen_at = d.received_at_v2,
+    nya_last_seen_at = d.received_at_v2, nya_seen_source = 'history'
+WHERE d.received_at_v2 IS NOT NULL AND d.nya_first_seen_at IS NULL;
+
+UPDATE rfi_derived d SET nya_first_seen_at = COALESCE(d.nya_first_seen_at, now()),
+    nya_seen_source = COALESCE(d.nya_seen_source, 'current'), nya_last_seen_at = now()
+FROM rfis r JOIN acc_identity i ON i.id = r.project_id
+WHERE d.project_id = r.project_id AND d.rfi_id = r.id AND i.user_id = ANY(r.assigned_ids);
+
+UPDATE rfi_derived d SET nya_seen_account = i.user_id
+FROM acc_identity i
+WHERE i.id = d.project_id AND d.nya_first_seen_at IS NOT NULL AND d.nya_seen_account IS NULL;
+
+UPDATE rfi_derived d SET view_group = CASE
+    WHEN r.status = ANY(ARRAY['closed', 'void', 'rejected']) THEN 3
+    WHEN r.status = ANY(ARRAY['open', 'openRev1', 'openRev2'])
+         AND EXISTS (SELECT 1 FROM acc_identity i
+                     WHERE i.id = r.project_id AND i.user_id = ANY(r.assigned_ids)) THEN 1
+    ELSE 2 END
+FROM rfis r
+WHERE d.project_id = r.project_id AND d.rfi_id = r.id;
+"""
+
+_MIGRATION_CLOSED_RFIS = """
+ALTER TABLE rfi_derived ADD COLUMN nya_first_seen_at timestamptz,
+    ADD COLUMN nya_last_seen_at timestamptz,
+    ADD COLUMN nya_seen_source text CHECK (nya_seen_source IN ('current', 'history')),
+    ADD COLUMN nya_seen_account text,
+    ADD COLUMN view_group smallint CHECK (view_group IN (1, 2, 3)),
+    ADD COLUMN detail_stale boolean NOT NULL DEFAULT false;
+
+ALTER TABLE projects ADD COLUMN involvement_hash text;
+
+CREATE INDEX rfi_derived_view_group ON rfi_derived (project_id, view_group)
+    WHERE nya_first_seen_at IS NOT NULL;
+""" + _PIN_LEGACY_RECEIVED + _BACKFILL_CLOSED_RFIS
+
+# `rfi_derived.history_unread`: the activity log is not current (never read, old format: an
+# object entry without `model`, or not a JSON array; `history.log_is_current`), kept by a
+# trigger whenever `activity_entries` is written (old code included), so the coverage count
+# (`view_health`, on every manager view request) never detoasts the logs.
+_MIGRATION_HISTORY_UNREAD = """
+CREATE FUNCTION rfi_log_unread(entries jsonb) RETURNS boolean
+    LANGUAGE sql IMMUTABLE AS $fn$
+    SELECT entries IS NULL OR (CASE WHEN jsonb_typeof(entries) = 'array'
+        THEN EXISTS (SELECT 1 FROM jsonb_array_elements(entries) e
+                     WHERE jsonb_typeof(e) = 'object' AND NOT e ? 'model')
+        ELSE true END)
+$fn$;
+
+CREATE FUNCTION rfi_derived_history_unread() RETURNS trigger
+    LANGUAGE plpgsql AS $fn$
+BEGIN
+    NEW.history_unread := rfi_log_unread(NEW.activity_entries);
+    RETURN NEW;
+END
+$fn$;
+
+ALTER TABLE rfi_derived ADD COLUMN history_unread boolean NOT NULL DEFAULT true;
+
+UPDATE rfi_derived SET history_unread = rfi_log_unread(activity_entries);
+
+CREATE TRIGGER rfi_derived_history_unread_ins BEFORE INSERT ON rfi_derived
+    FOR EACH ROW EXECUTE FUNCTION rfi_derived_history_unread();
+CREATE TRIGGER rfi_derived_history_unread_upd BEFORE UPDATE OF activity_entries ON rfi_derived
+    FOR EACH ROW EXECUTE FUNCTION rfi_derived_history_unread();
+"""
+
+# `rfi_derived.history_inaccessible_at`: when ACC last refused the RFI's activity log with "no
+# view permission on rfi" (the connected account can't see the RFI). Such a row is not counted
+# as unread history (`view_health.history_inaccessible` instead); a later successful read
+# clears it, including old writers (the activity_entries trigger). Attempt times rotate
+# capped by-id retries; observation times distinguish actual sync arrivals from rule refresh.
+_MIGRATION_HISTORY_INACCESSIBLE = """
+ALTER TABLE rfi_derived ADD COLUMN history_inaccessible_at timestamptz;
+"""
+
+# Migration 15: capped by-id retries rotate by `history_attempted_at`; `nya_observed_at` = when a
+# sync first observed NYA on the RFI (proven arrival, never a rule-refresh stamp); any write of an
+# activity log clears `history_inaccessible_at` (also from older code: trigger).
+_MIGRATION_HISTORY_RETRY = """
+ALTER TABLE rfi_derived ADD COLUMN history_attempted_at timestamptz,
+    ADD COLUMN nya_observed_at timestamptz;
+
+CREATE FUNCTION rfi_derived_history_accessible() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.activity_entries IS NOT NULL THEN
+        NEW.history_inaccessible_at := NULL;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER rfi_derived_history_accessible_ins BEFORE INSERT ON rfi_derived
+    FOR EACH ROW EXECUTE FUNCTION rfi_derived_history_accessible();
+CREATE TRIGGER rfi_derived_history_accessible_upd BEFORE UPDATE OF activity_entries ON rfi_derived
+    FOR EACH ROW EXECUTE FUNCTION rfi_derived_history_accessible();
+"""
+
+# Migration 16: activity-log attempt times move to their own table, outside the view inputs
+# (`view_generation` sums rfi_derived's xmin: stamping attempts there emptied every view cache
+# on each scheduled sync). Existing stamps are copied; `rfi_derived.history_attempted_at` stays
+# (unused from here on; older code still running during a deploy may keep writing it).
+_MIGRATION_HISTORY_ATTEMPTS = """
+CREATE TABLE history_attempts (
+    project_id   text NOT NULL,
+    rfi_id       text NOT NULL,
+    attempted_at timestamptz NOT NULL,
+    PRIMARY KEY (project_id, rfi_id)
+);
+
+INSERT INTO history_attempts (project_id, rfi_id, attempted_at)
+SELECT project_id, rfi_id, history_attempted_at FROM rfi_derived
+WHERE history_attempted_at IS NOT NULL;
+"""
+
+# (version, sql). Append only; never edit an applied migration.
+MIGRATIONS: list[tuple[int, str]] = [
+    (1, _MIGRATION_1),
+    (2, _MIGRATION_2),
+    (3, _MIGRATION_3),
+    (4, _MIGRATION_4),
+    (5, _MIGRATION_5),
+    (6, _MIGRATION_6),
+    (7, _MIGRATION_MEMBER_INITIALS),
+    (8, _MIGRATION_FIELD_CATALOG),
+    (9, _MIGRATION_CONDITIONS),
+    (10, _MIGRATION_HIGHLIGHT_RULES),
+    (11, _MIGRATION_ATTACHMENT_FILES),
+    (12, _MIGRATION_CLOSED_RFIS),
+    (13, _MIGRATION_HISTORY_UNREAD),
+    (14, _MIGRATION_HISTORY_INACCESSIBLE),
+    (15, _MIGRATION_HISTORY_RETRY),
+    (16, _MIGRATION_HISTORY_ATTEMPTS),
+]
+
+DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
+               "review_decisions", "rfis", "sync_state", "user_visits", "people",
+               "attachment_crawl", "rfi_derived", "attribute_labels", "highlight_rules", "projects",
+               "project_members", "audit_log", "catalog_options", "catalog_fields",
+               "catalog_versions", "views", "view_decisions", "history_attempts")
+
+
+def migrate(pool: ConnectionPool) -> list[int]:
+    """Apply pending migrations under advisory lock 2 (safe to run concurrently from the API
+    and the sync CLI). Each migration runs in its own transaction. Returns the versions applied.
+    No statement timeout while migrating (the request pool sets one per connection): waiting
+    for the lock and long DDL must not be cancelled; the connection's default is restored."""
+    applied_now: list[int] = []
+    with pool.connection() as conn:
+        conn.autocommit = True
+        try:
+            conn.execute("SET statement_timeout = 0")
+            mark_session_lock(conn)
+            conn.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
+            try:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS schema_migrations ("
+                    " version int PRIMARY KEY,"
+                    " applied_at timestamptz NOT NULL DEFAULT now())")
+                done = {r[0] for r in conn.execute("SELECT version FROM schema_migrations")}
+                for version, ddl in MIGRATIONS:
+                    if version in done:
+                        continue
+                    with conn.transaction():
+                        conn.execute(ddl)
+                        conn.execute("INSERT INTO schema_migrations (version) VALUES (%s)",
+                                     (version,))
+                    applied_now.append(version)
+            finally:
+                conn.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_KEY,))
+        finally:
+            if not conn.closed:
+                try:
+                    conn.execute("RESET statement_timeout")  # back to the connection default
+                except Exception:  # noqa: BLE001 - the pool then drops it
+                    conn.close()  # never hand out a connection without its timeout
+                else:
+                    conn.autocommit = False
+    return applied_now
+
+
+def truncate_all(pool: ConnectionPool) -> None:
+    """Empty every data table (tests only). Keeps schema_migrations.
+
+    Every table in the current schema, not just DATA_TABLES: a test database can carry tables
+    from a newer branch's migration (with foreign keys to ours), and TRUNCATE refuses to empty
+    a referenced table unless its referrers are in the same statement."""
+    with pool.connection() as conn:
+        tables = [r[0] for r in conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+            " AND tablename <> %s ORDER BY tablename", ("schema_migrations",)).fetchall()]
+        if tables:
+            conn.execute(sql.SQL("TRUNCATE {}").format(
+                sql.SQL(", ").join(sql.Identifier(t) for t in tables)))

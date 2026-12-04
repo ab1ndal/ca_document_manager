@@ -1,0 +1,125 @@
+// @vitest-environment jsdom
+// The setup page: the checklist shows while setting up (for those who manage the project) and
+// ticks "Add a PM" / "Name the fields" from what the People and Fields sections load; the
+// status sits at the bottom; `#fields` in the URL scrolls to the Fields section.
+import React from "react";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import ProjectSetupPage from "../ProjectSetupPage.jsx";
+
+const ADMIN = ["view", "export", "decide", "edit_rules", "manage_members", "edit_settings", "connect", "manage_project"];
+const PM = ["view", "export", "decide", "edit_rules", "manage_members", "edit_settings"];
+
+const project = (over = {}) => ({
+  id: "p1",
+  name: "Main Hospital",
+  status: "setup",
+  permissions: ADMIN,
+  connection: { connected: true, accountName: "Jo Doe", accountEmail: "jo@example.com" },
+  platformProject: { name: "Main Hospital ACC" },
+  sync: { lastIncrementalSuccessAt: "2026-12-03T18:00:00+00:00", lastFullSuccessAt: null },
+  ...over,
+});
+
+const catalog = {
+  projectId: "p1",
+  version: 1,
+  fields: [
+    { key: "6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f", origin: "custom", name: null, valueKind: "text", hidden: false, usage: { rfis: 4, examples: ["0101"] }, options: [] },
+  ],
+};
+
+function stubApi({ members = [{ email: "pm@example.com", role: "pm" }] } = {}) {
+  return {
+    get: vi.fn(async (path) => {
+      if (path.startsWith("/views")) throw new Error("no views");
+      if (path === "/connection") return { connected: true, accountName: "Jo Doe", lastSyncAt: null };
+      if (path === "/members") return { members };
+      if (path.startsWith("/fields")) return catalog;
+      throw new Error(`unexpected ${path}`);
+    }),
+    patch: vi.fn(),
+    post: vi.fn(),
+  };
+}
+
+function renderPage(props = {}) {
+  const p = props.project || project();
+  return render(
+    <ProjectSetupPage
+      api={props.api || stubApi()}
+      me={{ name: "Jo", upn: "jo@example.com", isAdmin: true }}
+      project={p}
+      projects={[p]}
+      onSelectProject={() => {}}
+      onShowProjects={() => {}}
+      onBack={() => {}}
+      onProjectChanged={vi.fn().mockResolvedValue(p)}
+      onLogout={() => {}}
+      {...props}
+    />
+  );
+}
+
+let scrolled;
+beforeEach(() => {
+  scrolled = [];
+  Element.prototype.scrollIntoView = function scrollIntoView() {
+    scrolled.push(this.id);
+  };
+});
+afterEach(() => {
+  cleanup();
+  window.history.replaceState({}, "", "/");
+});
+
+describe("ProjectSetupPage checklist", () => {
+  it("ticks steps from the page's data and enables Make project active", async () => {
+    renderPage();
+    const region = screen.getByRole("region", { name: "Set up this project" });
+    await waitFor(() => expect(region.textContent).toMatch(/1 PM on the project/));
+    await waitFor(() => expect(region.textContent).toMatch(/1 field holds values but has no name/));
+    expect(region.textContent).toMatch(/4 of 4 done/);
+    expect(within(region).getByRole("button", { name: "Make project active" }).disabled).toBe(false);
+  });
+
+  it("keeps it disabled without a PM", async () => {
+    renderPage({ api: stubApi({ members: [{ email: "s@example.com", role: "staff" }] }) });
+    const region = screen.getByRole("region", { name: "Set up this project" });
+    await waitFor(() => expect(region.textContent).toMatch(/Add at least one person with the PM role/));
+    expect(within(region).getByRole("button", { name: "Make project active" }).disabled).toBe(true);
+  });
+
+  it("is not shown for an active project, nor to a PM who can't manage the project", () => {
+    renderPage({ project: project({ status: "active" }) });
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+    cleanup();
+    renderPage({ project: project({ permissions: PM }) });
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+  });
+
+  it("puts the checklist first and the project status last", () => {
+    const { container } = renderPage();
+    const sections = [...container.querySelectorAll("main > section")];
+    expect(sections[0].id).toBe("setup-checklist");
+    expect(sections.at(-1).id).toBe("project-status");
+  });
+});
+
+describe("ProjectSetupPage hash", () => {
+  it("scrolls to the Fields section when opened with #fields", async () => {
+    window.history.replaceState({}, "", "/?page=setup#fields");
+    renderPage();
+    await waitFor(() => expect(scrolled).toContain("fields"));
+    expect(document.activeElement?.id).toBe("fields");
+  });
+
+  it("clears the hash once used, so a later visit to setup doesn't jump to Fields", async () => {
+    window.history.replaceState({ keep: 1 }, "", "/?project=p1&page=setup#fields");
+    renderPage();
+    await waitFor(() => expect(scrolled).toContain("fields"));
+    expect(window.location.hash).toBe("");
+    expect(window.location.search).toBe("?project=p1&page=setup");
+    expect(window.history.state).toEqual({ keep: 1 });
+  });
+});

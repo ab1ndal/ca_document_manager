@@ -1,0 +1,344 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowLeft, ArrowRight } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import ProjectSwitcher from "@/components/ProjectSwitcher";
+import { AppTitle } from "@/components/BrandMark";
+import Toaster from "@/components/Toaster";
+import ProjectDetails from "@/components/setup/ProjectDetails";
+import ConnectionSection from "@/components/setup/ConnectionSection";
+import PlatformProjectSection from "@/components/setup/PlatformProjectSection";
+import PeopleSection from "@/components/setup/PeopleSection";
+import FieldsSection from "@/components/setup/FieldsSection";
+import ProjectStatusSection from "@/components/setup/ProjectStatusSection";
+import SetupChecklist from "@/components/setup/SetupChecklist";
+// Loaded on demand: keeps the condition editor out of the first-paint bundle.
+const ConditionSettings = React.lazy(() => import("@/components/setup/ConditionSettings"));
+import { Note, Section } from "@/components/setup/parts";
+import { can } from "@/lib/projects";
+import { goToSection } from "@/lib/focus";
+import { showChecklist } from "@/lib/setupChecklist";
+import { NOT_SET_UP, PROJECT_STATUSES, setupLaterItems, showConditionSettings } from "@/lib/setup";
+
+const TOAST_MS = 6000;
+const VIEWS_TIMEOUT_MS = 8000;
+
+/** Connection + ACC project while the project's detail loads, or after it failed to. */
+function DetailPending({ state, onRetry }) {
+  if (state === "error") {
+    return (
+      <Section title="ACC connection and project">
+        <Note tone="error">
+          Couldn't load this project's ACC connection and project.{" "}
+          {onRetry ? (
+            <button type="button" className="font-medium underline underline-offset-2" onClick={onRetry}>
+              Try again
+            </button>
+          ) : null}
+        </Note>
+      </Section>
+    );
+  }
+  return (
+    <>
+      {["ACC connection", "ACC project"].map((title) => (
+        <Section key={title} title={title}>
+          <div className="flex flex-col gap-2.5" aria-busy="true" aria-label={`Loading the ${title}`}>
+            {[0, 1, 2].map((i) => (
+              <div key={i} className="h-4 w-2/3 animate-pulse rounded bg-slate-100 motion-reduce:animate-none" />
+            ))}
+          </div>
+        </Section>
+      ))}
+    </>
+  );
+}
+
+/**
+ * Opened with a hash (`?page=setup#fields`): scroll to that section (the hash is then cleared
+ * from the URL), again whenever `settled`
+ * changes (sections above it finish loading and move it), until the user scrolls, clicks or
+ * types themselves.
+ */
+function useScrollToHash(settled) {
+  const [target] = useState(() => {
+    try {
+      return decodeURIComponent(window.location.hash.slice(1));
+    } catch {
+      return "";
+    }
+  });
+  const userMoved = useRef(false);
+  // Used once: drop the hash from the URL (state and query kept), so a later visit to setup
+  // (or a reload) doesn't jump to the section again.
+  useEffect(() => {
+    if (!target || !window.location.hash) return;
+    const { pathname, search } = window.location;
+    window.history.replaceState(window.history.state, "", `${pathname}${search}`);
+  }, [target]);
+  useEffect(() => {
+    if (!target) return undefined;
+    const stop = () => {
+      userMoved.current = true;
+    };
+    const events = ["wheel", "touchstart", "keydown", "pointerdown"];
+    for (const e of events) window.addEventListener(e, stop, { passive: true });
+    return () => {
+      for (const e of events) window.removeEventListener(e, stop);
+    };
+  }, [target]);
+  useEffect(() => {
+    if (!target || userMoved.current) return undefined;
+    const frame = requestAnimationFrame(() => goToSection(target, { smooth: false }));
+    return () => cancelAnimationFrame(frame);
+  }, [target, settled]);
+}
+
+const STATUS_TONE = {
+  setup: "border-amber-200 bg-amber-50 text-amber-800",
+  active: "border-emerald-200 bg-emerald-50 text-emerald-700",
+  archived: "border-slate-200 bg-slate-100 text-slate-600",
+};
+
+/**
+ * Project setup: details, ACC connection, ACC project, people, and placeholders for what comes
+ * next. Opened with `?page=setup` by anyone with `manage_members`; Admin-only parts (details,
+ * connection actions, ACC project) follow `manage_project` / `connect`. `onProjectChanged`
+ * re-reads the project (list + detail) and resolves to the fresh detail. The connection and
+ * ACC project sections need the detail (`detailState` "loading" | "ready" | "error").
+ */
+export default function ProjectSetupPage({
+  api,
+  me,
+  project,
+  projects,
+  onSelectProject,
+  onShowProjects,
+  onBack,
+  onOpenHighlights,
+  onNewProject,
+  onProjectChanged,
+  onLogout,
+  initialNotice,
+  detailState = "ready",
+  onRetryDetail,
+}) {
+  const [notice, setNotice] = useState(initialNotice || null);
+  const [toasts, setToasts] = useState([]);
+  const [connectionKey, setConnectionKey] = useState(0);
+  const toastIdRef = useRef(0);
+  // The project's filter mode (GET /views): the condition settings exist only in conditions mode.
+  const [viewsListing, setViewsListing] = useState(null); // { projectId, listing }
+  const canManageMembers = can(project, "manage_members");
+  // What the checklist needs from the People and Fields sections, per project (a switch to
+  // another project never shows the previous one's answer).
+  const [membersFor, setMembersFor] = useState(null); // {projectId, members: array | false}
+  const [missingFor, setMissingFor] = useState(null); // {projectId, n: number | null | undefined}
+  const projectId = project.id;
+  const reportMembers = useCallback((members) => setMembersFor({ projectId, members }), [projectId]);
+  const reportMissing = useCallback((n) => setMissingFor({ projectId, n }), [projectId]);
+  const members = membersFor?.projectId === projectId ? membersFor.members : null;
+  const missingNames = missingFor?.projectId === projectId ? missingFor.n : undefined;
+  useScrollToHash(`${detailState}|${members ? "m" : ""}|${missingNames ?? ""}`);
+
+  useEffect(() => {
+    if (!canManageMembers) return undefined;
+    let alive = true;
+    const projectId = project.id;
+    api.get("/views?kind=rfi", { timeoutMs: VIEWS_TIMEOUT_MS }).then(
+      (listing) => {
+        if (alive) setViewsListing({ projectId, listing });
+      },
+      () => {} // unknown mode: the page stays as in legacy mode
+    );
+    return () => {
+      alive = false;
+    };
+  }, [api, project.id, canManageMembers]);
+  const conditionSettings = showConditionSettings(
+    viewsListing?.projectId === project.id ? viewsListing.listing : null,
+    canManageMembers
+  );
+
+  const dismissToast = useCallback((id) => setToasts((t) => t.filter((x) => x.id !== id)), []);
+  const toast = useCallback(
+    (message, kind = "info") => {
+      const id = ++toastIdRef.current;
+      setToasts((t) => [...t.filter((x) => x.message !== message), { id, message, kind }].slice(-4));
+      setTimeout(() => dismissToast(id), TOAST_MS);
+    },
+    [dismissToast]
+  );
+
+  // A platform-project save can clear (or confirm) the ACC account: re-read the connection too.
+  const refreshAll = useCallback(async () => {
+    const fresh = await onProjectChanged();
+    setConnectionKey((k) => k + 1);
+    return fresh;
+  }, [onProjectChanged]);
+
+  useEffect(() => {
+    const previous = document.title;
+    document.title = `Project setup · ${project.name || "Project"}`;
+    return () => {
+      document.title = previous;
+    };
+  }, [project.name]);
+
+  const canConnect = can(project, "connect");
+  const status = PROJECT_STATUSES.find((s) => s.value === project.status);
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
+      <div className="flex w-full flex-col gap-4 px-4 py-4 lg:px-6">
+        <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 rounded-2xl border border-slate-200 bg-white/80 px-6 py-4 shadow-sm backdrop-blur">
+          <div className="flex min-w-0 items-center gap-3">
+            <AppTitle />
+            <span className="h-6 w-px shrink-0 bg-slate-200" aria-hidden="true" />
+            <ProjectSwitcher
+              projects={projects}
+              projectId={project.id}
+              onChange={onSelectProject}
+              onShowAll={onShowProjects}
+              onNewProject={onNewProject}
+              isAdmin={!!me?.isAdmin}
+            />
+          </div>
+          <div className="flex flex-wrap items-center justify-end gap-3">
+            <Button variant="outline" onClick={onBack}>
+              <ArrowLeft aria-hidden="true" />
+              Back to RFIs
+            </Button>
+            {me?.name ? <span className="hidden text-sm text-slate-500 md:inline">{me.name}</span> : null}
+            <Button variant="outline" onClick={onLogout} className="shadow-sm">
+              Sign out
+            </Button>
+          </div>
+        </header>
+
+        <main className="mx-auto flex w-full max-w-4xl flex-col gap-4 pb-10 pt-2">
+          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-1">
+            <h2 className="text-2xl font-semibold tracking-tight text-balance">Project setup</h2>
+            <span className="min-w-0 truncate text-base text-slate-500">{project.name || "Untitled project"}</span>
+            {status ? (
+              <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold leading-4 ${STATUS_TONE[status.value]}`}>
+                {status.label}
+              </span>
+            ) : null}
+          </div>
+
+          {notice ? (
+            <Note tone={notice.kind === "success" ? "success" : notice.kind === "error" ? "error" : "warning"} onDismiss={() => setNotice(null)}>
+              {notice.message}
+            </Note>
+          ) : null}
+
+          {showChecklist(project) ? (
+            <SetupChecklist
+              api={api}
+              project={project}
+              detailReady={detailState === "ready"}
+              members={members}
+              missingNames={missingNames}
+              onActivated={onProjectChanged}
+              onToast={toast}
+            />
+          ) : null}
+          <ProjectDetails
+            // re-seed the form whenever the server's name changes
+            key={JSON.stringify([project.id, project.name])}
+            api={api}
+            project={project}
+            canEdit={can(project, "manage_project")}
+            onSaved={onProjectChanged}
+            onToast={toast}
+          />
+          {detailState === "ready" ? (
+            <>
+              <ConnectionSection
+                api={api}
+                project={project}
+                canConnect={canConnect}
+                refreshKey={connectionKey}
+                onChanged={onProjectChanged}
+                onToast={toast}
+              />
+              <PlatformProjectSection
+                api={api}
+                project={project}
+                canEdit={canConnect}
+                connected={!!project.connection?.connected}
+                onSaved={refreshAll}
+                onToast={toast}
+              />
+            </>
+          ) : (
+            <DetailPending state={detailState} onRetry={onRetryDetail} />
+          )}
+          <PeopleSection
+            key={`people-${project.id}`}
+            api={api}
+            me={me}
+            canManage={can(project, "manage_members")}
+            onChanged={onProjectChanged}
+            onToast={toast}
+            onMembers={reportMembers}
+          />
+          {can(project, "manage_members") ? (
+            <FieldsSection
+              key={`fields-${project.id}`}
+              api={api}
+              canEdit={can(project, "edit_settings")}
+              onToast={toast}
+              onMissingNames={reportMissing}
+            />
+          ) : null}
+          {conditionSettings ? (
+            <React.Suspense fallback={null}>
+              <ConditionSettings key={`conditions-${project.id}`} api={api} canEdit={can(project, "edit_settings")} onToast={toast} />
+            </React.Suspense>
+          ) : null}
+
+          {onOpenHighlights ? (
+            <Section
+              title="Highlight rules"
+              description="Which RFIs get marked for attention, with a named color, in the table and the export."
+              actions={
+                <Button variant="outline" onClick={onOpenHighlights}>
+                  Manage highlights
+                  <ArrowRight aria-hidden="true" />
+                </Button>
+              }
+            />
+          ) : null}
+
+          {setupLaterItems(conditionSettings).length ? (
+            <Section title="Coming later" description="These are set up for each project in a later release.">
+              <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+                {setupLaterItems(conditionSettings).map((item) => (
+                  <li key={item.title} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-3">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-slate-800">{item.title}</p>
+                      <p className="text-xs text-slate-500">{item.text}</p>
+                    </div>
+                    <span className="text-sm text-slate-500">{NOT_SET_UP}</span>
+                  </li>
+                ))}
+              </ul>
+            </Section>
+          ) : null}
+
+          <ProjectStatusSection
+            // re-seed the select whenever the server's status changes
+            key={JSON.stringify([project.id, project.status])}
+            api={api}
+            project={project}
+            canEdit={can(project, "manage_project")}
+            onSaved={onProjectChanged}
+            onToast={toast}
+          />
+        </main>
+      </div>
+      <Toaster toasts={toasts} onDismiss={dismissToast} />
+    </div>
+  );
+}

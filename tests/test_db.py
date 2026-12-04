@@ -1,0 +1,163 @@
+"""`db.truncate_all` statement shape, with a fake pool (no Postgres needed)."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+
+from psycopg import sql
+
+from backend import db
+
+
+class _Rows:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def fetchall(self):
+        return self._rows
+
+
+class _Conn:
+    def __init__(self, tables):
+        self.tables = tables
+        self.executed = []
+
+    def execute(self, query, params=None):
+        self.executed.append((query, params))
+        if len(self.executed) == 1:
+            return _Rows([(t,) for t in self.tables])
+        return _Rows([])
+
+
+class _Pool:
+    def __init__(self, conn):
+        self.conn = conn
+
+    @contextmanager
+    def connection(self):
+        yield self.conn
+
+
+def _text(query) -> str:
+    return query.as_string(None) if isinstance(query, sql.Composable) else query
+
+
+def test_truncate_all_empties_every_table_in_the_schema_but_migrations():
+    # a newer branch's table (FK -> projects) must be truncated too, in the same statement
+    conn = _Conn(["projects", "rfis", "highlight_rules", 'odd"name'])
+    db.truncate_all(_Pool(conn))
+    (lookup, lookup_params), (truncate, truncate_params) = conn.executed
+    lookup = _text(lookup)
+    assert "pg_tables" in lookup and "current_schema()" in lookup
+    assert "schema_migrations" in lookup or "schema_migrations" in (lookup_params or ())
+    assert truncate_params is None
+    assert _text(truncate) == 'TRUNCATE "projects", "rfis", "highlight_rules", "odd""name"'
+
+
+def test_truncate_all_with_no_data_tables_runs_nothing():
+    conn = _Conn([])
+    db.truncate_all(_Pool(conn))
+    assert len(conn.executed) == 1
+
+
+# ---------------------------------------------------------------------- statement timeout
+
+def _settings():
+    from types import SimpleNamespace
+    return SimpleNamespace(pg_host="db.example", pg_db="cadocmgr_x", pg_user="u")
+
+
+def test_make_pool_sets_statement_timeout_per_connection():
+    """The request pool's timeout rides in the connect options (no SET LOCAL per tx)."""
+    pool = db.make_pool(_settings(), statement_timeout_ms=5000)
+    assert "-c TimeZone=UTC -c statement_timeout=5000" in pool.conninfo
+    plain = db.make_pool(_settings())
+    assert "statement_timeout" not in plain.conninfo and "TimeZone=UTC" in plain.conninfo
+
+
+class _MigrateConn:
+    def __init__(self):
+        self.executed: list[str] = []
+        self.autocommit = False
+        self.closed = False
+
+    def execute(self, query, params=None):
+        self.executed.append(_text(query))
+        if "SELECT version FROM schema_migrations" in self.executed[-1]:
+            return [(v,) for v, _ in db.MIGRATIONS]  # nothing pending
+        return _Rows([])
+
+    @contextmanager
+    def transaction(self):
+        yield
+
+
+def test_migrate_lifts_the_statement_timeout_and_restores_it():
+    conn = _MigrateConn()
+    assert db.migrate(_Pool(conn)) == []
+    assert conn.executed[0] == "SET statement_timeout = 0"  # before the blocking lock wait
+    assert "pg_advisory_lock" in conn.executed[1]
+    assert conn.executed[-1] == "RESET statement_timeout"  # the connection default again
+    assert conn.autocommit is False
+
+
+# ---------------------------------------------------------------------- pool reset
+
+class _ResetConn:
+    def __init__(self, got_lock=True):
+        self.executed: list[str] = []
+        self.commits = 0
+        self.autocommit = False
+        self.closed = False
+        self.got_lock = got_lock
+
+    def execute(self, query, params=None):
+        self.executed.append(_text(query))
+        conn = self
+
+        class _R:
+            def fetchone(self):
+                return (conn.got_lock,)
+        return _R()
+
+    def commit(self):
+        self.commits += 1
+
+
+def test_reset_skips_connections_that_took_no_session_lock():
+    conn = _ResetConn()
+    db._reset(conn)
+    assert conn.executed == [] and conn.commits == 0  # no round trips
+
+
+def test_reset_unlocks_a_marked_connection_once():
+    conn = _ResetConn()
+    db.mark_session_lock(conn)
+    db._reset(conn)
+    assert conn.executed == ["SELECT pg_advisory_unlock_all()"] and conn.commits == 1
+    db._reset(conn)  # reused without a new lock: nothing to release
+    assert len(conn.executed) == 1
+
+
+class _LockPool:
+    """getconn / putconn as psycopg_pool: putconn runs the reset hook."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def getconn(self, timeout=None):
+        return self.conn
+
+    def putconn(self, conn):
+        db._reset(conn)
+
+
+def test_sync_lock_connection_is_always_unlocked_by_the_reset():
+    from backend.pg_store import PostgresStore
+
+    for got in (True, False):  # held and released, or refused: both reset
+        conn = _ResetConn(got_lock=got)
+        store = PostgresStore(_LockPool(conn))
+        with store.try_sync_lock("p1") as lock:
+            assert (lock is not None) is got
+        assert conn.executed[-1] == "SELECT pg_advisory_unlock_all()", got
+        assert conn.commits == 1

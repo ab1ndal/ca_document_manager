@@ -1,0 +1,5210 @@
+"""Store contract tests, run against InMemoryStore and PostgresStore (PG_TEST_DB).
+
+Postgres variants are marked `db` and skip when PG_TEST_DB is unset.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import threading
+import time
+from datetime import timedelta
+
+import pytest
+
+from backend.rfi_columns import parse_ts
+from backend.errors import AccAuthExpired, AccError, Conflict
+from backend.secrets_box import PREFIX, SecretBox, TokenCryptoError, generate_key
+from backend.store import OPEN_STATUSES, STALE_SIGNATURE, Decision, StoredRfi
+from tests import fixtures as fx
+from tests.fakes import InMemoryStore
+
+P = fx.PROJECT_ID
+ME = fx.NYA_USER_ID
+OTHER = fx.OTHER_USER_ID
+# get_rfi_derived's involvement keys before anything marks or groups the RFI (migration 12)
+INV0 = {"nyaFirstSeenAt": None, "nyaLastSeenAt": None, "nyaSeenSource": None,
+        "nyaSeenAccount": None, "viewGroup": None, "detailStale": False}
+
+
+@pytest.fixture(params=["memory_store", pytest.param("pg_store", marks=pytest.mark.db)])
+def store(request):
+    return request.getfixturevalue(request.param)
+
+
+def ok(sig="sig"):
+    return lambda row: (sig, True)
+
+
+# ====================================================================== credentials
+
+def test_replace_connection_atomic_and_clears_states(store, clock):
+    assert store.get_credentials(P) is None
+    assert store.get_acc_identity(P) is None
+    state, nonce = store.create_oauth_state(P, "admin-oid", "admin@nya.com")
+    t0 = clock()
+
+    v1 = store.replace_connection(P, "at", "rt", 3600, ME, "NYA", email="nya@acc.com",
+                                  by="admin@nya.com")
+    creds = store.get_credentials(P)
+    assert (creds.access_token, creds.refresh_token, creds.expires_at) == (
+        "at", "rt", clock() + timedelta(seconds=3600))
+    assert isinstance(creds.version, int)
+    assert store.get_acc_identity(P) == {
+        "user_id": ME, "name": "NYA", "email": "nya@acc.com", "connected": True,
+        "version": v1, "connected_at": t0.isoformat(), "connected_by": "admin@nya.com"}
+    assert store.consume_oauth_state(state, nonce) is None  # pending states were deleted
+
+    clock.advance(minutes=1)
+    v2 = store.replace_connection(P, "at2", "rt2", 60, OTHER, "Other")
+    assert v2 > v1
+    assert store.get_credentials(P).version > creds.version
+    ident = store.get_acc_identity(P)
+    assert (ident["user_id"], ident["email"], ident["connected_by"]) == (OTHER, "", "system")
+    assert ident["connected_at"] == clock().isoformat()
+
+    state, nonce = store.create_oauth_state(P, "admin-oid", "admin@nya.com")
+    v3 = store.clear_connection(P, by="admin@nya.com")
+    assert v3 > v2
+    assert store.get_credentials(P) is None
+    assert store.get_acc_identity(P) == {
+        "user_id": OTHER, "name": "Other", "email": "", "connected": False, "version": v3,
+        "connected_at": clock().isoformat(), "connected_by": "system"}
+    assert store.consume_oauth_state(state, nonce) is None
+    actions = [(a["action"], a["by"]) for a in store.list_audit(P)]
+    assert actions == [("disconnected", "admin@nya.com"), ("connected", "system"),
+                       ("connected", "admin@nya.com")]
+
+
+def test_replace_connection_without_user_then_identified(store, clock):
+    """Connect-before-identify: tokens stored with no platform user; never a candidate user."""
+    v1 = store.replace_connection(P, "at", "rt", 3600, None, "", by="admin@nya.com")
+    assert store.get_credentials(P).access_token == "at"
+    assert store.get_acc_identity(P) is None  # no connected user yet
+    assert store.list_audit(P)[0]["action"] == "connected"
+    v2 = store.set_connection_user(P, ME, "NYA", "nya@acc.com", "admin@nya.com")
+    assert v2 > v1
+    ident = store.get_acc_identity(P)
+    assert (ident["user_id"], ident["name"], ident["connected"]) == (ME, "NYA", True)
+
+
+def test_connection_generation_without_identified_user(store, clock):
+    """The generation is readable before anyone is identified (0 without any connection)."""
+    assert store.connection_generation(P) == 0
+    g1 = store.replace_connection(P, "at", "rt", 3600, None, "", by="admin@nya.com")
+    assert store.get_acc_identity(P) is None
+    assert store.connection_generation(P) == g1
+    g2 = store.set_connection_user(P, ME, "NYA", "", "admin@nya.com")
+    assert store.connection_generation(P) == g2 == store.get_acc_identity(P)["version"]
+
+
+def _picked(store, pid=P, platform="plat-a"):
+    store.create_project(pid, "Picked", "acc", "admin@nya.com")
+    store.set_platform_project(pid, "b.hub", platform, "Plat", "US", "admin@nya.com")
+    return pid
+
+
+def test_set_connection_user_compare_and_set(store, clock):
+    """F1: an identity proven before the pick/connection changed is never published."""
+    pid = _picked(store, "cas-1")
+    store.replace_connection(pid, "at", "rt", 3600, None, "", by="admin@nya.com")
+    gen = store.connection_generation(pid)
+    audit0 = store.list_audit(pid)
+    # the pick changed while identifying -> rejected, nothing written, no audit
+    store.set_platform_project(pid, "b.hub", "plat-b", "Plat B", "US", "admin@nya.com")
+    audit1 = store.list_audit(pid)
+    assert len(audit1) == len(audit0) + 1
+    with pytest.raises(ValueError, match="connection_changed"):
+        store.set_connection_user(pid, ME, "NYA", "", "admin@nya.com",
+                                  expect_platform="plat-a", expect_generation=gen)
+    assert store.get_acc_identity(pid) is None
+    assert store.list_audit(pid) == audit1
+    # the generation moved (another connect/identify) -> rejected
+    gen = store.connection_generation(pid)
+    store.replace_connection(pid, "at2", "rt2", 3600, None, "", by="admin@nya.com")
+    with pytest.raises(ValueError, match="connection_changed"):
+        store.set_connection_user(pid, ME, "NYA", "", "admin@nya.com",
+                                  expect_platform="plat-b", expect_generation=gen)
+    assert store.get_acc_identity(pid) is None
+    # unchanged (the "b." prefix is normalized) -> published
+    gen = store.connection_generation(pid)
+    g = store.set_connection_user(pid, ME, "NYA", "n@acc.com", "admin@nya.com",
+                                  expect_platform="b.plat-b", expect_generation=gen)
+    assert g > gen and store.get_acc_identity(pid)["user_id"] == ME
+    assert store.list_audit(pid)[0]["action"] == "connection_user_set"
+
+
+def test_replace_connection_compare_and_set(store, clock):
+    """F1/F2: a verified (re)connect is stored only when nothing changed while verifying."""
+    pid = _picked(store, "cas-2")
+    store.replace_connection(pid, "at", "rt", 3600, None, "", by="admin@nya.com")
+    store.set_connection_user(pid, ME, "NYA", "", "admin@nya.com")
+    gen = store.connection_generation(pid)
+    creds, ident = store.get_credentials(pid), store.get_acc_identity(pid)
+    state, nonce = store.create_oauth_state(pid, "oid", "admin@nya.com")
+    audit0 = store.list_audit(pid)
+    for kw in ({"expect_platform": "plat-x", "expect_generation": gen},
+               {"expect_platform": "plat-a", "expect_generation": gen - 1}):
+        with pytest.raises(ValueError, match="connection_changed"):
+            store.replace_connection(pid, "at-b", "rt-b", 3600, OTHER, "Other",
+                                     by="admin@nya.com", **kw)
+        assert store.get_credentials(pid) == creds
+        assert store.get_acc_identity(pid) == ident
+        assert store.connection_generation(pid) == gen
+        assert store.list_audit(pid) == audit0
+    assert store.consume_oauth_state(state, nonce) is not None  # pending states kept
+    g = store.replace_connection(pid, "at-b", "rt-b", 3600, OTHER, "Other",
+                                 by="admin@nya.com", expect_platform="b.plat-a",
+                                 expect_generation=gen)
+    assert g > gen and store.get_acc_identity(pid)["user_id"] == OTHER
+    assert store.get_credentials(pid).access_token == "at-b"
+    # a first connect (no connection row yet) expects generation 0
+    pid2 = _picked(store, "cas-3")
+    with pytest.raises(ValueError, match="connection_changed"):
+        store.replace_connection(pid2, "at", "rt", 3600, ME, "NYA",
+                                 expect_platform="plat-a", expect_generation=1)
+    assert store.get_credentials(pid2) is None and store.connection_generation(pid2) == 0
+    store.replace_connection(pid2, "at", "rt", 3600, ME, "NYA",
+                             expect_platform="plat-a", expect_generation=0)
+    assert store.get_acc_identity(pid2)["user_id"] == ME
+
+
+def test_pg_refresh_lock_is_per_project():
+    """F6: the in-process refresh lock (held across the token HTTP call) is per project, so
+    one hung refresh never stalls the other projects (no database needed)."""
+    from backend.pg_store import PostgresStore
+    pg = PostgresStore(None)
+    a, b = pg._refresh_lock_for("proj-a"), pg._refresh_lock_for("proj-b")
+    assert a is pg._refresh_lock_for("proj-a") and a is not b
+    held, release = threading.Event(), threading.Event()
+
+    def hung_refresh():
+        with a:
+            held.set()
+            release.wait(5)
+    t = threading.Thread(target=hung_refresh)
+    t.start()
+    assert held.wait(5)
+    try:
+        assert b.acquire(timeout=1)  # project B's refresh is not blocked by A's
+        b.release()
+        assert not a.acquire(blocking=False)  # A itself stays serialized
+    finally:
+        release.set()
+        t.join(5)
+
+
+def test_refresh_locked_newer_version_no_call(store, clock):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    v = store.get_credentials(P).version
+    calls = []
+
+    def do_refresh(rt):
+        calls.append(rt)
+        return {"access_token": "at2", "expires_in": 60}
+
+    # caller holds an older version: someone already refreshed, no call
+    assert store.refresh_locked(P, v - 1, do_refresh) == store.get_credentials(P)
+    assert calls == []
+
+    clock.advance(seconds=10)
+    new = store.refresh_locked(P, v, do_refresh)
+    assert calls == ["rt"]
+    assert new.version > v
+    assert (new.access_token, new.refresh_token) == ("at2", "rt")  # refresh token kept
+    assert new.expires_at == clock() + timedelta(seconds=60)
+    assert store.get_credentials(P) == new
+
+    # a second caller with the same stale version gets the refreshed credentials
+    assert store.refresh_locked(P, v, do_refresh) == new
+    assert calls == ["rt"]
+
+    rotated = store.refresh_locked(P, new.version, lambda rt: {
+        "access_token": "at3", "refresh_token": "rt3", "expires_in": 60})
+    assert (rotated.access_token, rotated.refresh_token) == ("at3", "rt3")
+
+    store.clear_connection(P)
+    with pytest.raises(AccAuthExpired):
+        store.refresh_locked(P, rotated.version, do_refresh)
+
+
+def test_refresh_invalid_grant_clears_committed(store, request):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    v = store.get_credentials(P).version
+
+    def do_refresh(rt):
+        raise AccAuthExpired()
+
+    with pytest.raises(AccAuthExpired):
+        store.refresh_locked(P, v, do_refresh)
+    assert store.get_credentials(P) is None  # read on a fresh connection: committed
+    ident = store.get_acc_identity(P)
+    assert ident["connected"] is False and ident["user_id"] == ME
+
+
+def test_transient_refresh_error_keeps_credentials(store):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    before = store.get_credentials(P)
+    v = before.version
+
+    def do_refresh(rt):
+        raise AccError(503, "unavailable")
+
+    with pytest.raises(AccError):
+        store.refresh_locked(P, v, do_refresh)
+    assert store.get_credentials(P) == before
+    assert store.get_acc_identity(P)["connected"] is True
+
+
+def test_refresh_does_not_bump_generation(store, request):
+    """Credentials.version bumps on every credential write; the connection generation
+    (identity version) only on replace_connection / clear_connection."""
+    gen1 = store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    assert store.get_acc_identity(P)["version"] == gen1
+    c1 = store.get_credentials(P)
+
+    c2 = store.refresh_locked(P, c1.version, lambda rt: {"access_token": "a2", "expires_in": 60})
+    c3 = store.refresh_locked(P, c2.version, lambda rt: {"access_token": "a3", "expires_in": 60})
+    assert c1.version < c2.version < c3.version
+    assert store.get_acc_identity(P)["version"] == gen1  # refresh never fences a sync
+
+    gen2 = store.replace_connection(P, "b", "rb", 3600, ME, "NYA")
+    assert gen2 > gen1
+    c4 = store.get_credentials(P)
+    assert c4.version > c3.version  # a reconnect never reuses a credentials version
+    assert store.refresh_locked(P, c3.version, lambda rt: pytest.fail("stale")) == c4
+
+    gen3 = store.clear_connection(P)
+    assert gen3 > gen2 and store.get_acc_identity(P)["version"] == gen3
+    store.replace_connection(P, "c", "rc", 3600, ME, "NYA")
+    assert store.get_credentials(P).version > c4.version
+
+
+# ====================================================================== tokens at rest
+
+def _raw_tokens(store, pid):
+    """The stored (access, refresh) values exactly as kept at rest."""
+    if isinstance(store, InMemoryStore):
+        return store.raw_tokens(pid)
+    with store._pool.connection() as conn:
+        row = conn.execute("SELECT access_token, refresh_token FROM acc_credentials"
+                           " WHERE id = %s", (pid,)).fetchone()
+    return tuple(row) if row else None
+
+
+def _set_raw_tokens(store, pid, access, refresh):
+    """Overwrite the stored values as-is (e.g. a legacy plaintext row)."""
+    if isinstance(store, InMemoryStore):
+        return store.set_raw_tokens(pid, access, refresh)
+    with store._pool.connection() as conn:
+        conn.execute("UPDATE acc_credentials SET access_token = %s, refresh_token = %s"
+                     " WHERE id = %s", (access, refresh, pid))
+
+
+def _use_box(store, box):
+    """Point the store at other keys (as a restart with a changed TOKEN_ENC_KEYS would)."""
+    store._box = box
+
+
+def _connection_snapshot(store, pid):
+    return (store.get_credentials(pid), store.connection_generation(pid),
+            [a["action"] for a in store.list_audit(pid)])
+
+
+def test_tokens_are_encrypted_at_rest(store):
+    store.replace_connection(P, "at-secret", "rt-secret", 3600, ME, "NYA")
+    raw = _raw_tokens(store, P)
+    assert all(v.startswith(PREFIX) for v in raw)
+    assert not any("secret" in v for v in raw)
+    assert raw[0] != raw[1]
+    creds = store.get_credentials(P)
+    assert (creds.access_token, creds.refresh_token) == ("at-secret", "rt-secret")
+
+    new = store.refresh_locked(P, creds.version, lambda rt: {
+        "access_token": "at-2", "refresh_token": "rt-2", "expires_in": 3600})
+    assert (new.access_token, new.refresh_token) == ("at-2", "rt-2")
+    raw2 = _raw_tokens(store, P)
+    assert all(v.startswith(PREFIX) for v in raw2) and raw2 != raw
+    assert store.get_credentials(P) == new
+
+
+def test_legacy_plaintext_tokens_read_and_are_sealed_on_next_write(store):
+    store.replace_connection(P, "x", "y", 3600, ME, "NYA")
+    _set_raw_tokens(store, P, "at-plain", "rt-plain")  # a row written before encryption
+    creds = store.get_credentials(P)
+    assert (creds.access_token, creds.refresh_token) == ("at-plain", "rt-plain")
+    calls = []
+
+    def do_refresh(rt):
+        calls.append(rt)
+        return {"access_token": "at-new", "expires_in": 3600}  # refresh token kept
+
+    new = store.refresh_locked(P, creds.version, do_refresh)
+    assert calls == ["rt-plain"]
+    assert (new.access_token, new.refresh_token) == ("at-new", "rt-plain")
+    assert all(v.startswith(PREFIX) for v in _raw_tokens(store, P))
+    assert store.get_credentials(P) == new
+
+
+def test_reseal_tokens_seals_legacy_rows_idempotently(store):
+    store.replace_connection(P, "x", "y", 3600, ME, "NYA")
+    store.replace_connection("proj-2", "at2", "rt2", 3600, ME, "NYA")
+    _set_raw_tokens(store, P, "at-plain", "rt-plain")
+    before = _connection_snapshot(store, P)
+    other_raw = _raw_tokens(store, "proj-2")
+
+    assert store.reseal_tokens(dry_run=True) == {"rows": 2, "resealed": 1, "unreadable": 0}
+    assert _raw_tokens(store, P) == ("at-plain", "rt-plain")  # dry run writes nothing
+
+    assert store.reseal_tokens() == {"rows": 2, "resealed": 1, "unreadable": 0}
+    assert all(v.startswith(PREFIX) for v in _raw_tokens(store, P))
+    assert _raw_tokens(store, "proj-2") == other_raw  # already current: untouched
+    # same tokens, same credential version and generation, nothing audited
+    assert _connection_snapshot(store, P) == before
+    assert store.reseal_tokens() == {"rows": 2, "resealed": 0, "unreadable": 0}
+
+
+def test_key_rotation_and_unknown_key(store):
+    old, new, stranger = generate_key(), generate_key(), generate_key()
+    _use_box(store, SecretBox([old]))
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    before = _connection_snapshot(store, P)
+
+    _use_box(store, SecretBox([new, old]))  # new key first, old still decrypts
+    assert _connection_snapshot(store, P) == before
+    assert store.reseal_tokens(dry_run=True)["resealed"] == 1
+    assert store.reseal_tokens()["resealed"] == 1
+    assert store.reseal_tokens()["resealed"] == 0
+
+    _use_box(store, SecretBox([new]))  # the old key can now be dropped
+    assert _connection_snapshot(store, P) == before
+
+    _use_box(store, SecretBox([stranger]))
+    with pytest.raises(TokenCryptoError) as e:
+        store.get_credentials(P)
+    sealed = _raw_tokens(store, P)[0]
+    assert sealed[len(PREFIX):] not in str(e.value) and new not in str(e.value)
+    assert store.reseal_tokens() == {"rows": 1, "resealed": 0, "unreadable": 1}
+    with pytest.raises(TokenCryptoError):
+        store.refresh_locked(P, before[0].version, lambda rt: pytest.fail("refreshed"))
+    _use_box(store, SecretBox([new]))
+    assert _connection_snapshot(store, P) == before  # nothing was changed meanwhile
+
+
+def test_store_without_key_reads_plaintext_but_never_writes(store):
+    store.replace_connection(P, "x", "y", 3600, ME, "NYA")
+    _set_raw_tokens(store, P, "at-plain", "rt-plain")
+    before = _connection_snapshot(store, P)
+    _use_box(store, SecretBox())
+    assert store.get_credentials(P).access_token == "at-plain"
+    with pytest.raises(TokenCryptoError):
+        store.replace_connection(P, "at2", "rt2", 3600, ME, "NYA")
+    with pytest.raises(TokenCryptoError):  # before calling ACC: its new token would be lost
+        store.refresh_locked(P, before[0].version, lambda rt: pytest.fail("refreshed"))
+    with pytest.raises(TokenCryptoError):
+        store.reseal_tokens()
+    assert store.reseal_tokens(dry_run=True)["resealed"] == 0
+    assert _connection_snapshot(store, P) == before
+    assert _raw_tokens(store, P) == ("at-plain", "rt-plain")
+
+
+# ====================================================================== oauth state
+
+def test_oauth_state_single_use_expiry_and_nonce(store, clock):
+    s, n = store.create_oauth_state(P, "oid-1", "one@nya.com")
+    assert isinstance(s, str) and isinstance(n, str) and s != n
+    assert store.consume_oauth_state(s, "wrong") is None
+    assert store.consume_oauth_state(s, n) is None  # consumed by the mismatching attempt
+
+    s, n = store.create_oauth_state(P, "oid-1", "one@nya.com")
+    assert store.consume_oauth_state(s, n) == (P, "oid-1", "one@nya.com", ())
+    assert store.consume_oauth_state(s, n) is None
+
+    s, n = store.create_oauth_state(P, "oid-2", "two@nya.com")
+    clock.advance(seconds=600)
+    assert store.consume_oauth_state(s, n) == (P, "oid-2", "two@nya.com", ())  # at expiry: valid
+
+    s, n = store.create_oauth_state(P, "oid-3", "three@nya.com")
+    clock.advance(seconds=601)
+    assert store.consume_oauth_state(s, n) is None
+
+    s, n = store.create_oauth_state(P, "oid-4", "four@nya.com")
+    assert store.consume_oauth_state(s, "") is None
+    assert store.consume_oauth_state("unknown", "x") is None
+
+
+def test_oauth_state_keeps_both_verified_claims(store):
+    """F5: the initiating admin's verified claims (preferred_username and upn) are kept with
+    the state, lower-cased and de-duplicated, for the callback's admin re-check."""
+    s, n = store.create_oauth_state(P, "oid-1", "Alias@nya.com",
+                                    ["Alias@nya.com", " Admin@NYA.com ", "alias@nya.com"])
+    assert store.consume_oauth_state(s, n) == (P, "oid-1", "Alias@nya.com",
+                                               ("admin@nya.com", "alias@nya.com"))
+
+
+def test_oauth_state_per_project(store):
+    """Connecting (or disconnecting) project A keeps B's pending state; a state without a
+    project is never valid."""
+    a, b = "proj-a", "proj-b"
+    sa, na = store.create_oauth_state(a, "oid-a", "a@nya.com")
+    sb, nb = store.create_oauth_state(b, "oid-b", "b@nya.com")
+    store.replace_connection(a, "at", "rt", 3600, ME, "NYA")
+    assert store.consume_oauth_state(sa, na) is None  # A's pending states were deleted
+    sa, na = store.create_oauth_state(a, "oid-a", "a@nya.com")
+    store.clear_connection(a)
+    assert store.consume_oauth_state(sa, na) is None
+    assert store.consume_oauth_state(sb, nb) == (b, "oid-b", "b@nya.com", ())
+
+    s, n = store.create_oauth_state(None, "oid-x", "x@nya.com")
+    assert store.consume_oauth_state(s, n) is None
+
+
+def test_connections_isolated_per_project(store, clock):
+    a, b = "proj-a", "proj-b"
+    ga = store.replace_connection(a, "at-a", "rt-a", 3600, ME, "NYA", email="nya@acc.com")
+    assert store.get_credentials(b) is None and store.get_acc_identity(b) is None
+    gb = store.replace_connection(b, "at-b", "rt-b", 3600, OTHER, "Other")
+    assert store.get_credentials(a).access_token == "at-a"
+    assert store.get_credentials(b).access_token == "at-b"
+    assert store.get_acc_identity(a)["user_id"] == ME
+    assert store.get_acc_identity(b)["user_id"] == OTHER
+
+    # refreshing A leaves B's credentials and both generations alone
+    cb = store.get_credentials(b)
+    ca = store.refresh_locked(a, store.get_credentials(a).version,
+                              lambda rt: {"access_token": "at-a2", "expires_in": 60})
+    assert ca.access_token == "at-a2" and store.get_credentials(b) == cb
+    assert store.get_acc_identity(a)["version"] == ga
+    assert store.get_acc_identity(b)["version"] == gb
+
+    # disconnecting A keeps B connected
+    store.clear_connection(a)
+    assert store.get_credentials(a) is None and store.get_credentials(b) == cb
+    assert store.get_acc_identity(a)["connected"] is False
+    assert store.get_acc_identity(b)["connected"] is True
+    with pytest.raises(AccAuthExpired):
+        store.refresh_locked(a, ca.version, lambda rt: pytest.fail("no credentials"))
+
+    # an expired refresh token on B disconnects only B (audited as the system)
+    def dead(rt):
+        raise AccAuthExpired()
+
+    with pytest.raises(AccAuthExpired):
+        store.refresh_locked(b, cb.version, dead)
+    assert store.get_credentials(b) is None
+    assert store.get_acc_identity(b)["connected"] is False
+    assert store.list_audit(b)[0]["action"] == "disconnected"
+    assert store.list_audit(b)[0]["by"] == "system"
+
+
+def test_set_connection_user_bumps_generation(store, clock):
+    g1 = store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    creds = store.get_credentials(P)
+    g2 = store.set_connection_user(P, OTHER, "Other", "other@acc.com", "admin@nya.com")
+    assert g2 > g1
+    ident = store.get_acc_identity(P)
+    assert (ident["user_id"], ident["name"], ident["email"], ident["version"]) == (
+        OTHER, "Other", "other@acc.com", g2)
+    assert ident["connected"] is True
+    assert store.get_credentials(P) == creds  # tokens untouched
+    assert store.list_audit(P)[0]["action"] == "connection_user_set"
+    with pytest.raises(KeyError):
+        store.set_connection_user("nobody", OTHER, "Other", "", "admin@nya.com")
+
+
+def test_candidate_stamp_uses_row_project_identity(store, clock, rfi_factory):
+    a, b = "proj-a", "proj-b"
+    store.replace_connection(a, "at", "rt", 3600, ME, "NYA")
+    store.replace_connection(b, "at", "rt", 3600, OTHER, "Other")
+    mine = rfi_factory(status="open", assignedTo=[{"id": ME}])
+    theirs = rfi_factory(status="open", assignedTo=[{"id": OTHER}])
+    t0 = clock()
+    for pid in (a, b):
+        store.upsert_search_rows(pid, [mine])
+        store.upsert_detail_rows(pid, [theirs])
+    assert store.get_rfi(a, mine["id"]).became_candidate_at == t0
+    assert store.get_rfi(a, theirs["id"]).became_candidate_at is None
+    assert store.get_rfi(b, mine["id"]).became_candidate_at is None
+    assert store.get_rfi(b, theirs["id"]).became_candidate_at == t0
+
+    t1 = clock.advance(minutes=1)  # reassigned to B's user: a transition in B only
+    store.upsert_search_rows(b, [{**mine, "assignedTo": [{"id": OTHER}]}])
+    store.upsert_search_rows(a, [{**mine, "assignedTo": [{"id": OTHER}]}])
+    assert store.get_rfi(b, mine["id"]).became_candidate_at == t1
+    assert store.get_rfi(a, mine["id"]).became_candidate_at == t0
+
+
+# ====================================================================== config
+
+def test_config_scoped(store):
+    assert store.get_config(P, "increments") is None
+    value = {"INC 3": {"searchTerm": "INC3", "fields": ["title", "status"]}, "n": [1, 2.5, None]}
+    store.set_config(P, "increments", value)
+    got = store.get_config(P, "increments")
+    assert got == value
+    got["INC 3"]["fields"].append("x")  # callers get a copy
+    assert store.get_config(P, "increments") == value
+    assert store.get_config("other-project", "increments") is None
+    assert store.get_config(P, "rfi_types") is None
+
+    store.set_config(P, "increments", {"replaced": True})
+    assert store.get_config(P, "increments") == {"replaced": True}
+    store.set_config("other-project", "increments", [1])
+    assert store.get_config("other-project", "increments") == [1]
+    assert store.get_config(P, "increments") == {"replaced": True}
+
+
+# ====================================================================== decisions
+
+def test_decision_cas_create_update_clear(store, clock):
+    d1 = store.decide_atomic(P, 3, "r1", "accepted", None, "sig", ok(), "oid|upn")
+    assert d1 == Decision("r1", 3, "accepted", "sig", 1, clock(), "oid|upn")
+    with pytest.raises(Conflict):  # "never existed" is no longer true
+        store.decide_atomic(P, 3, "r1", "rejected", None, "sig", ok(), "oid|upn")
+
+    clock.advance(minutes=1)
+    d2 = store.decide_atomic(P, 3, "r1", "rejected", 1, "sig", ok(), "oid2|upn2")
+    assert (d2.decision, d2.version, d2.decided_at, d2.decided_by) == (
+        "rejected", 2, clock(), "oid2|upn2")
+
+    d3 = store.decide_atomic(P, 3, "r1", None, 2, "sig", ok(), "oid|upn")
+    assert (d3.decision, d3.version) == (None, 3)
+    assert store.get_decisions(P, 3) == {"r1": d3}  # tombstone kept
+    assert store.get_decisions(P, 4) == {}
+    assert store.get_decisions("other-project", 3) == {}
+
+    d4 = store.decide_atomic(P, 4, "r1", "accepted", None, "sig", ok(), "oid|upn")
+    assert d4.version == 1
+    assert store.get_decisions(P, 3) == {"r1": d3}
+    assert store.get_decisions(P, 4) == {"r1": d4}
+
+    with pytest.raises(ValueError):
+        store.decide_atomic(P, 3, "r1", "maybe", 3, "sig", ok(), "oid|upn")
+
+
+def test_decision_aba_after_clear(store):
+    store.decide_atomic(P, 3, "r1", "accepted", None, "sig", ok(), "a|a")  # v1
+    store.decide_atomic(P, 3, "r1", None, 1, "sig", ok(), "a|a")  # clear -> v2
+    d3 = store.decide_atomic(P, 3, "r1", "accepted", 2, "sig", ok(), "a|a")  # recreate -> v3
+    assert d3.version == 3
+    with pytest.raises(Conflict):  # a writer still expecting v1
+        store.decide_atomic(P, 3, "r1", "rejected", 1, "sig", ok(), "b|b")
+    with pytest.raises(Conflict):  # nor "no row ever"
+        store.decide_atomic(P, 3, "r1", "rejected", None, "sig", ok(), "b|b")
+    assert store.get_decisions(P, 3)["r1"] == d3
+
+
+def test_decide_atomic_rejects_signature_or_ineligible(store, rfi_factory):
+    r = rfi_factory(status="open")
+    store.upsert_detail_rows(P, [r])
+    seen = []
+
+    def evaluate(result):
+        def ev(row):
+            seen.append(row)
+            return result
+        return ev
+
+    with pytest.raises(Conflict):
+        store.decide_atomic(P, 3, r["id"], "accepted", None, "expected", evaluate(("other", True)),
+                            "a|a")
+    assert isinstance(seen[-1], StoredRfi) and seen[-1].data["id"] == r["id"]
+    with pytest.raises(Conflict):
+        store.decide_atomic(P, 3, r["id"], "accepted", None, "expected",
+                            evaluate(("expected", False)), "a|a")
+    with pytest.raises(Conflict):
+        store.decide_atomic(P, 3, "missing", "accepted", None, "expected",
+                            evaluate((None, False)), "a|a")
+    assert seen[-1] is None
+    n = len(seen)
+    with pytest.raises(ValueError):
+        store.decide_atomic(P, 3, r["id"], "bogus", None, "expected",
+                            evaluate(("expected", True)), "a|a")
+    assert len(seen) == n  # rejected before evaluating
+    assert store.get_decisions(P, 3) == {}
+
+    d = store.decide_atomic(P, 3, r["id"], "accepted", None, "expected",
+                            evaluate(("expected", True)), "a|a")
+    assert d.version == 1
+
+
+def test_every_decision_write_is_audited_same_tx(store, clock, rfi_factory):
+    """P3: the decision tables keep only the last decided_by/at; every accept / reject / clear
+    (legacy increment or view, mirrored or not) also writes one audit_log row (old -> new) in
+    the same transaction; a refused write (Conflict) writes none."""
+    r = rfi_factory(status="open")
+    store.upsert_detail_rows(P, [r])
+    rid = r["id"]
+
+    def decisions_audit():
+        return [(a["by"], a["detail"]) for a in reversed(store.list_audit(P))
+                if a["action"] == "decision_set"]
+
+    store.decide_atomic(P, 3, rid, "accepted", None, "sig", ok(), "a|a")
+    store.decide_atomic(P, 3, rid, "rejected", 1, "sig", ok(), "b|b")
+    store.decide_atomic(P, 3, rid, None, 2, "sig", ok(), "a|a")
+    store.decide_view_atomic(P, "inc-4", rid, "accepted", None, "v", ok("v"), "c|c",
+                             mirror=lambda row: (4, "legacy-sig"))
+    with pytest.raises(Conflict):  # stale version: nothing written, nothing audited
+        store.decide_view_atomic(P, "inc-4", rid, "rejected", None, "v", ok("v"), "c|c")
+    with pytest.raises(Conflict):  # refused evaluate: nothing audited either
+        store.decide_atomic(P, 3, rid, "accepted", 3, "sig", ok("other"), "a|a")
+
+    assert decisions_audit() == [
+        ("a|a", {"increment": 3, "rfi": rid, "from": None, "to": "accepted"}),
+        ("b|b", {"increment": 3, "rfi": rid, "from": "accepted", "to": "rejected"}),
+        ("a|a", {"increment": 3, "rfi": rid, "from": "rejected", "to": None}),
+        ("c|c", {"view": "inc-4", "rfi": rid, "from": None, "to": "accepted",
+                 "mirrored_to": 4}),
+    ]
+    assert all(a["action"] != "decision_set" for a in store.list_audit("other-project"))
+
+
+# ====================================================================== rfis
+
+def test_rfi_versions_move_with_row_and_derived_writes(store, clock, rfi_factory):
+    """T8: `rfi_versions` / `rfi_rows_versioned` (incremental view builds re-read only rows
+    whose version moved). Not asserted: whether an identical-content write keeps the version
+    (the stores differ there; only "a change moves it" is the contract)."""
+    a, b, c = (rfi_factory(status="open") for _ in range(3))
+    store.upsert_detail_rows(P, [a, b, c])
+    v0 = store.rfi_versions(P)
+    assert set(v0) == {a["id"], b["id"], c["id"]}
+    assert all(isinstance(v, str) and v for v in v0.values())
+    assert store.rfi_versions(P) == v0  # stable across reads
+    assert store.rfi_versions("other-project") == {}
+
+    # rows read with their version: as rfi_versions lists them; ids filter; ids=[] -> {}
+    rows = store.rfi_rows_versioned(P, None)
+    assert {rid: v for rid, (v, _, _) in rows.items()} == v0
+    assert all(isinstance(row, StoredRfi) and row.data["id"] == rid
+               and isinstance(in_scope, bool) for rid, (_, row, in_scope) in rows.items())
+    some = store.rfi_rows_versioned(P, [a["id"], "missing"])
+    assert set(some) == {a["id"]} and some[a["id"]][0] == v0[a["id"]]
+    assert store.rfi_rows_versioned(P, []) == {}
+
+    # a changed row moves its version only
+    clock.advance(minutes=1)
+    store.upsert_detail_rows(P, [dict(a, title="changed", updatedAt=fx.iso(clock()))])
+    v1 = store.rfi_versions(P)
+    assert v1[a["id"]] != v0[a["id"]]
+    assert (v1[b["id"]], v1[c["id"]]) == (v0[b["id"]], v0[c["id"]])
+    assert store.rfi_rows_versioned(P, [a["id"]])[a["id"]][0] == v1[a["id"]]
+
+    # a derived-row write (history-inaccessible mark) moves that RFI's version
+    clock.advance(minutes=1)
+    store.set_history_inaccessible(P, [b["id"]])
+    v2 = store.rfi_versions(P)
+    assert v2[b["id"]] != v1[b["id"]]
+    assert (v2[a["id"]], v2[c["id"]]) == (v1[a["id"]], v1[c["id"]])
+
+    # deleted rows are omitted by both reads
+    store.mark_deleted(P, {c["id"]})
+    assert set(store.rfi_versions(P)) == {a["id"], b["id"]}
+    assert set(store.rfi_rows_versioned(P, None)) == {a["id"], b["id"]}
+    assert store.rfi_rows_versioned(P, [c["id"]]) == {}
+
+
+def test_search_upsert_preserves_detail_fields(store, rfi_factory):
+    r = rfi_factory(customAttributes=[fx.increment_attr(3)], draftResponses=[{"id": "d1"}],
+                    previousStatus="draft")
+    assert store.upsert_detail_rows(P, [r]) == 1
+    assert store.upsert_detail_rows(P, [r]) == 0  # unchanged
+    assert store.open_without_detail(P) == []
+
+    search_row = {k: v for k, v in r.items()
+                  if k not in ("customAttributes", "draftResponses", "previousStatus")}
+    search_row["title"] = "Renamed"
+    assert store.upsert_search_rows(P, [search_row]) == 1
+    stored = store.get_rfi(P, r["id"])
+    assert stored.data["title"] == "Renamed"
+    assert stored.data["customAttributes"] == r["customAttributes"]
+    assert stored.data["draftResponses"] == [{"id": "d1"}]
+    assert stored.data["previousStatus"] == "draft"
+    assert stored.has_detail is True
+    assert store.upsert_search_rows(P, [search_row]) == 0  # merged data unchanged
+
+    # a detail upsert replaces data wholesale
+    detail = {**r, "title": "Detail title"}
+    del detail["previousStatus"]
+    assert store.upsert_detail_rows(P, [detail]) == 1
+    assert store.get_rfi(P, r["id"]).data == detail
+
+    fresh = {k: v for k, v in rfi_factory().items() if k != "customAttributes"}
+    assert store.upsert_search_rows(P, [fresh]) == 1
+    got = store.get_rfi(P, fresh["id"])
+    assert got.has_detail is False and got.data == fresh
+    assert got.acc_updated_at == parse_ts(fresh["updatedAt"])
+    assert got.first_seen_at is not None and got.deleted_at is None
+    assert store.open_without_detail(P) == [fresh["id"]]
+    assert store.get_rfi(P, "nope") is None
+
+
+def test_upsert_batches_and_counts(store, rfi_factory):
+    rows = [rfi_factory() for _ in range(620)]  # spans more than one 500-row batch
+    assert store.upsert_search_rows(P, rows) == 620
+    assert store.upsert_search_rows(P, rows) == 0
+    changed = [{**rows[0], "title": "x"}, {**rows[555], "title": "y"}]
+    assert store.upsert_search_rows(P, changed) == 2
+    assert store.all_ids(P) == {r["id"] for r in rows}
+    assert store.upsert_search_rows(P, []) == 0
+
+
+def test_became_candidate_at_on_transition_only(store, clock, rfi_factory):
+    t0 = clock()
+    early = rfi_factory(status="open")
+    store.upsert_search_rows("early", [early])  # no connected identity yet: not a candidate
+    assert store.get_rfi("early", early["id"]).became_candidate_at is None
+
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = rfi_factory(status="closed")
+    store.upsert_search_rows(P, [r])
+    stored = store.get_rfi(P, r["id"])
+    assert stored.became_candidate_at is None and stored.first_seen_at == t0
+    assert store.candidate_ids(P, ME) == set()
+
+    t1 = clock.advance(minutes=5)
+    store.upsert_search_rows(P, [{**r, "status": "open"}])
+    assert store.get_rfi(P, r["id"]).became_candidate_at == t1
+    assert store.candidate_ids(P, ME) == {r["id"]}
+
+    clock.advance(minutes=5)
+    store.upsert_detail_rows(P, [{**r, "status": "openRev1", "title": "x"}])  # still candidate
+    stored = store.get_rfi(P, r["id"])
+    assert stored.became_candidate_at == t1 and stored.first_seen_at == t0
+    assert [c.data["id"] for c in store.open_candidates(P, ME)] == [r["id"]]
+
+    clock.advance(minutes=5)
+    store.upsert_search_rows(P, [{**r, "status": "open", "assignedTo": [{"id": OTHER}]}])
+    assert store.get_rfi(P, r["id"]).became_candidate_at == t1  # not cleared
+    assert store.candidate_ids(P, ME) == set()
+    assert store.candidate_ids(P, OTHER) == {r["id"]}
+
+    t4 = clock.advance(minutes=5)
+    store.upsert_search_rows(P, [{**r, "status": "openRev2", "assignedTo": [{"id": ME}]}])
+    assert store.get_rfi(P, r["id"]).became_candidate_at == t4
+
+    # brand-new candidate rows get first_seen_at == became_candidate_at == now
+    t5 = clock.advance(minutes=1)
+    n = rfi_factory(status="open")
+    store.upsert_search_rows(P, [n])
+    got = store.get_rfi(P, n["id"])
+    assert got.first_seen_at == t5 and got.became_candidate_at == t5
+    assert store.candidate_ids(P, ME) == {r["id"], n["id"]}
+    # candidacy is computed from current columns; became_candidate_at only on a write
+    assert store.candidate_ids("early", ME) == {early["id"]}
+    assert store.get_rfi("early", early["id"]).became_candidate_at is None
+
+
+def test_open_without_detail(store, rfi_factory):
+    a, b = rfi_factory(status="open"), rfi_factory(status="openRev1")
+    closed = rfi_factory(status="closed")
+    detailed = rfi_factory(status="open")
+    gone = rfi_factory(status="open")
+    store.upsert_search_rows(P, [b, a, closed, gone])
+    store.upsert_detail_rows(P, [detailed])
+    store.mark_deleted(P, {gone["id"]})
+    assert store.open_without_detail(P) == sorted([a["id"], b["id"]])
+    assert store.open_without_detail("other-project") == []
+
+
+def test_detail_states(store, rfi_factory):
+    searched, closed = rfi_factory(status="open"), rfi_factory(status="closed")
+    detailed, gone = rfi_factory(status="open"), rfi_factory(status="open")
+    store.upsert_search_rows(P, [searched, closed, gone])
+    store.upsert_detail_rows(P, [detailed])
+    store.mark_deleted(P, {gone["id"]})
+    states = store.detail_states(P)
+    assert states == {r["id"]: (r is detailed, store.get_rfi(P, r["id"]).acc_updated_at)
+                      for r in (searched, closed, detailed)}
+    assert states[detailed["id"]][1] is not None
+    assert store.detail_states("other-project") == {}
+
+
+def test_get_rfis_bulk(store, rfi_factory):
+    a, b, gone = rfi_factory(status="open"), rfi_factory(status="closed"), rfi_factory()
+    store.upsert_search_rows(P, [a, b, gone])
+    store.upsert_detail_rows(P, [a])
+    store.mark_deleted(P, {gone["id"]})
+    got = store.get_rfis(P, [a["id"], b["id"], gone["id"], "missing"])
+    assert got == {r["id"]: store.get_rfi(P, r["id"]) for r in (a, b, gone)}
+    assert got[gone["id"]].deleted_at is not None and got[a["id"]].has_detail
+    assert store.get_rfis(P, []) == {} and store.get_rfis("other-project", [a["id"]]) == {}
+
+
+def _found(store, number, project=P, **kw):
+    return [(kind, row.data["customIdentifier"]) for kind, row in
+            store.find_rfis_by_number(project, number, **kw)]
+
+
+def test_find_rfis_by_number(store):
+    idents = ["02027", "02027.1", "02020", "02021", "02029", "2027A", "00202", "1"]
+    rows = {i: fx.make_rfi(customIdentifier=i, status="closed") for i in idents}
+    store.upsert_search_rows(P, list(rows.values()))
+    # exact first (leading zeros optional), then the same number with a suffix
+    assert _found(store, "02027") == [("exact", "02027"), ("suffix", "02027.1")]
+    assert _found(store, "2027") == [("exact", "02027"), ("suffix", "02027.1")]
+    assert _found(store, " 002027.1 ") == [("exact", "02027.1")]
+    assert _found(store, "202") == [("exact", "00202")]  # 00202 is RFI 202
+    assert _found(store, "2027a") == [("exact", "2027A")]  # case-insensitive
+    # a zero-led text shorter than the stored number is the start of a number, not RFI 202:
+    # prefix matches, shortest first, then byte order
+    assert _found(store, "0202") == [("prefix", "00202"), ("prefix", "02020"),
+                                     ("prefix", "02021"), ("prefix", "02027"),
+                                     ("prefix", "02029"), ("prefix", "2027A"),
+                                     ("prefix", "02027.1")]
+    assert _found(store, "9") == []
+    # LIKE wildcards in the text are literal
+    assert _found(store, "202_") == [] and _found(store, "20%") == []
+    row = store.find_rfis_by_number(P, "02027")[0][1]
+    assert row == store.get_rfi(P, rows["02027"]["id"])
+
+
+def test_find_rfis_by_number_limit_deleted_and_other_project(store):
+    many = [fx.make_rfi(customIdentifier=f"3{n:03d}") for n in range(15)]
+    store.upsert_search_rows(P, many)
+    found = _found(store, "3")
+    assert len(found) == 10 and found[:2] == [("prefix", "3000"), ("prefix", "3001")]
+    assert len(_found(store, "3", limit=3)) == 3
+    gone, theirs = fx.make_rfi(customIdentifier="04444"), fx.make_rfi(customIdentifier="04444")
+    store.upsert_search_rows(P, [gone])
+    store.mark_deleted(P, {gone["id"]})
+    store.upsert_search_rows("other-project", [theirs])
+    assert _found(store, "4444") == []
+    assert _found(store, "4444", project="other-project") == [("exact", "04444")]
+    blank = fx.make_rfi(customIdentifier=None)
+    store.upsert_search_rows(P, [blank])
+    assert blank["id"] not in [r.data["id"] for _, r in store.find_rfis_by_number(P, "3")]
+
+
+def test_mark_history_stale(store, rfi_factory):
+    from datetime import datetime, timezone
+    when = datetime(2026, 3, 3, tzinfo=timezone.utc)
+    read, never, crawled, gone = (rfi_factory(status="open") for _ in range(4))
+    store.upsert_search_rows(P, [read, never, crawled, gone])
+    store.set_activity_log(P, {read["id"]: ("sig-1", when, [{"id": "e1", "model": "rfi"}])})
+    store.set_crawl_signatures(P, {crawled["id"]: "2|t", read["id"]: "1|t"})
+    assert store.stale_history_ids(P) == set()
+    store.mark_history_stale(P, [read["id"], never["id"], gone["id"]])
+    store.mark_deleted(P, {gone["id"]})
+    assert store.stale_history_ids(P) == {read["id"], never["id"]}  # live only
+    assert store.get_history_signatures(P, [read["id"]])[read["id"]][0] == STALE_SIGNATURE
+    assert store.get_rfi_derived(P, [read["id"]])[read["id"]]["receivedAt"] == when  # kept
+    assert store.get_rfi_history(P, read["id"])["activity"] == [{"id": "e1", "model": "rfi"}]
+    crawl = store.get_crawl_signatures(P)
+    assert crawl[read["id"]] == STALE_SIGNATURE and crawl[crawled["id"]] == "2|t"
+    assert never["id"] not in crawl  # never crawled: nothing to mark
+    store.mark_history_stale(P, [])
+    # a successful read clears it
+    store.set_activity_log(P, {read["id"]: ("sig-2", when, [])})
+    store.set_activity_log(P, {never["id"]: ("sig-3", None, [])})
+    store.set_crawl_signatures(P, {read["id"]: "1|t"})
+    assert store.stale_history_ids(P) == set()
+    assert store.stale_history_ids("other-project") == set()
+
+
+def test_mark_history_stale_without_attachments(store, rfi_factory):
+    """`attachments=False` marks the activity log stale only: the attachment crawl signature
+    is kept (a change such as assignedTo cannot touch the folder)."""
+    a = rfi_factory(status="open")
+    store.upsert_search_rows(P, [a])
+    store.set_activity_log(P, {a["id"]: ("sig-1", None, [])})
+    store.set_crawl_signatures(P, {a["id"]: "2|t"})
+    assert store.stale_history_ids(P) == set()
+    store.mark_history_stale(P, [a["id"]], attachments=False)
+    assert store.get_history_signatures(P, [a["id"]])[a["id"]][0] == STALE_SIGNATURE
+    assert store.get_crawl_signatures(P)[a["id"]] == "2|t"
+    assert store.stale_history_ids(P) == {a["id"]}
+    store.mark_history_stale(P, [a["id"]])  # default: the crawl too
+    assert store.get_crawl_signatures(P)[a["id"]] == STALE_SIGNATURE
+
+
+def test_mark_deleted_and_undelete(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    r1, r2 = rfi_factory(status="open"), rfi_factory(status="open")
+    store.upsert_search_rows(P, [r1, r2])
+    t1 = clock.advance(minutes=1)
+    assert store.mark_deleted(P, {r1["id"], "missing"}) == 1
+    assert store.mark_deleted(P, {r1["id"]}) == 0
+    assert store.mark_deleted(P, set()) == 0
+    assert store.all_ids(P) == {r2["id"]}
+    assert store.candidate_ids(P, ME) == {r2["id"]}
+    assert [c.data["id"] for c in store.open_candidates(P, ME)] == [r2["id"]]
+    deleted = store.get_rfi(P, r1["id"])
+    assert deleted.deleted_at == t1
+
+    t2 = clock.advance(minutes=1)
+    assert store.upsert_search_rows(P, [r1]) == 1  # same data, but deleted -> undeleted
+    back = store.get_rfi(P, r1["id"])
+    assert back.deleted_at is None
+    assert back.first_seen_at == t0
+    assert back.became_candidate_at == t2  # deleted -> live candidate is a transition
+    assert store.all_ids(P) == {r1["id"], r2["id"]}
+    assert store.all_ids("other-project") == set()
+
+
+# ====================================================================== sync state
+
+KEYS = {"last_started_at", "last_finished_at", "last_success_at", "heartbeat_at", "watermark",
+        "status", "counts", "warnings", "error"}
+
+
+def test_sync_state_success_vs_error_and_interrupted(store, clock):
+    assert store.get_sync_state(P, "incremental") is None
+    with pytest.raises(ValueError):
+        store.get_sync_state(P, "weekly")
+    with pytest.raises(ValueError):
+        store.start_sync(P, "weekly")
+
+    t0 = clock()
+    store.start_sync(P, "incremental")
+    st = store.get_sync_state(P, "incremental")
+    assert set(st) == KEYS
+    assert st == {"last_started_at": t0, "last_finished_at": None, "last_success_at": None,
+                  "heartbeat_at": t0, "watermark": None, "status": "running", "counts": {},
+                  "warnings": [], "error": None}
+
+    t1 = clock.advance(seconds=30)
+    store.heartbeat(P, "incremental")
+    assert store.get_sync_state(P, "incremental")["heartbeat_at"] == t1
+
+    w1 = t0 - timedelta(minutes=2)
+    t2 = clock.advance(seconds=30)
+    store.finish_sync(P, "incremental", "ok", {"upserted": 3}, [], None, w1)
+    st = store.get_sync_state(P, "incremental")
+    assert (st["status"], st["last_finished_at"], st["last_success_at"], st["watermark"],
+            st["counts"], st["error"]) == ("ok", t2, t2, w1, {"upserted": 3}, None)
+
+    t3 = clock.advance(minutes=5)
+    store.start_sync(P, "incremental")
+    clock.advance(seconds=5)
+    store.finish_sync(P, "incremental", "error", {"upserted": 0}, ["w"], "boom", None)
+    st = store.get_sync_state(P, "incremental")
+    assert st["status"] == "error" and st["error"] == "boom"
+    assert st["last_success_at"] == t2 and st["watermark"] == w1  # unchanged
+    assert st["warnings"] == ["w"] and st["last_started_at"] == t3
+
+    clock.advance(minutes=5)
+    store.start_sync(P, "incremental")  # previous run finished: no interruption
+    st = store.get_sync_state(P, "incremental")
+    assert st["status"] == "running" and st["counts"] == {} and st["warnings"] == []
+    assert st["error"] == "boom"  # last error stays visible until the run finishes
+
+    t5 = clock.advance(minutes=5)
+    store.start_sync(P, "incremental")  # previous run never finished
+    st = store.get_sync_state(P, "incremental")
+    assert st["status"] == "running" and st["error"] == "interrupted"
+    assert st["last_finished_at"] == t5 and st["last_started_at"] == t5
+
+    t6 = clock.advance(minutes=1)
+    w2 = t5 - timedelta(minutes=1)
+    store.finish_sync(P, "incremental", "warning", {}, ["quarantined"], None, w2)
+    st = store.get_sync_state(P, "incremental")
+    assert (st["status"], st["error"], st["last_success_at"], st["watermark"],
+            st["warnings"]) == ("warning", None, t6, w2, ["quarantined"])
+
+    # finish without a start creates the row; kinds and projects are separate
+    store.finish_sync(P, "full", "ok", {}, [], None, None)
+    full = store.get_sync_state(P, "full")
+    assert set(full) == KEYS and full["last_success_at"] == t6 and full["watermark"] is None
+    assert store.get_sync_state("other-project", "full") is None
+
+
+def test_sync_health_stale_and_running(store, clock):
+    from datetime import datetime as _dt, timezone as _tz
+    clock.set(_dt(2026, 11, 25, 20, 0, tzinfo=_tz.utc))  # 12:00 PT: inside the sync hours
+    assert store.sync_health(P) == {"running": False, "lastIncrementalSuccessAt": None,
+                                    "lastFullSuccessAt": None, "lastError": None, "stale": True}
+    store.start_sync(P, "incremental")
+    assert store.sync_health(P)["running"] is True
+    clock.advance(seconds=121)
+    assert store.sync_health(P)["running"] is False  # heartbeat too old
+    store.heartbeat(P, "incremental")
+    assert store.sync_health(P)["running"] is True
+    t_inc = clock.advance(seconds=10)
+    store.finish_sync(P, "incremental", "ok", {}, [], None, None)
+    h = store.sync_health(P)
+    assert h["running"] is False and h["stale"] is True  # no full success yet
+    assert h["lastIncrementalSuccessAt"] == t_inc.isoformat()
+
+    store.start_sync(P, "full")
+    t_full = clock.advance(seconds=10)
+    store.finish_sync(P, "full", "ok", {}, [], None, None)
+    h = store.sync_health(P)
+    assert h == {"running": False, "lastIncrementalSuccessAt": t_inc.isoformat(),
+                 "lastFullSuccessAt": t_full.isoformat(), "lastError": None, "stale": False}
+
+    clock.advance(minutes=31)
+    assert store.sync_health(P)["stale"] is True
+    store.finish_sync(P, "incremental", "ok", {}, [], None, None)
+    assert store.sync_health(P)["stale"] is False
+    clock.advance(hours=36, seconds=1)
+    store.finish_sync(P, "incremental", "ok", {}, [], None, None)
+    assert store.sync_health(P)["stale"] is True  # full success older than 36 h
+
+    clock.advance(minutes=1)
+    store.finish_sync(P, "incremental", "error", {}, [], "inc failed", None)
+    clock.advance(minutes=1)
+    store.finish_sync(P, "full", "error", {}, [], "full failed", None)
+    assert store.sync_health(P)["lastError"] == "full failed"
+    clock.advance(minutes=1)
+    store.finish_sync(P, "incremental", "error", {}, [], "inc again", None)
+    assert store.sync_health(P)["lastError"] == "inc again"
+    assert store.sync_health("other-project")["lastError"] is None
+
+
+# ====================================================================== visits
+
+def test_visits_monotonic(store, clock):
+    t0 = clock()
+    assert store.get_last_seen(P, "oid", "INC 3") is None
+    store.set_last_seen(P, "oid", "INC 3", t0)
+    assert store.get_last_seen(P, "oid", "INC 3") == t0
+    store.set_last_seen(P, "oid", "INC 3", t0 - timedelta(hours=1))
+    assert store.get_last_seen(P, "oid", "INC 3") == t0
+    t1 = t0 + timedelta(minutes=5)
+    store.set_last_seen(P, "oid", "INC 3", t1)
+    assert store.get_last_seen(P, "oid", "INC 3") == t1
+    assert store.get_last_seen(P, "oid", "INC 4") is None
+    assert store.get_last_seen(P, "oid2", "INC 3") is None
+    assert store.get_last_seen("other-project", "oid", "INC 3") is None
+
+
+# ====================================================================== locks (both)
+
+def test_sync_lock_basic(store):
+    with store.try_sync_lock(P) as lock:
+        assert lock is not None and lock.alive()
+        with store.try_sync_lock(P) as again:
+            assert again is None
+    with store.try_sync_lock(P) as lock:
+        assert lock is not None
+    with store.try_sync_lock(P, timeout=0.5) as lock:  # an explicit checkout timeout is accepted
+        assert lock is not None
+
+
+# ====================================================================== lookups
+
+def test_protocol_methods_implemented(store):
+    from backend.store import Store
+    members = [m for m in dir(Store) if not m.startswith("_")]
+    missing = [m for m in members if not callable(getattr(store, m, None))]
+    assert missing == []
+
+
+def test_merge_people_ranked_sources(store):
+    assert store.get_people(P) == {}
+    assert store.merge_people(P, {"A1": "Ann (seed)", "B1": "Bob"}, "seed") == 2
+    assert store.get_people(P) == {"A1": "Ann (seed)", "B1": "Bob"}
+    # same rank overwrites; unchanged values are not counted
+    assert store.merge_people(P, {"A1": "Ann Seed", "B1": "Bob"}, "seed") == 1
+    # higher rank overwrites
+    assert store.merge_people(P, {"A1": "Ann Attach", "C1": "Cy"}, "attachment") == 2
+    assert store.get_people(P) == {"A1": "Ann Attach", "B1": "Bob", "C1": "Cy"}
+    # lower rank never overwrites a higher one, but fills gaps
+    assert store.merge_people(P, {"A1": "Ann Seed again", "D1": "Di"}, "seed") == 1
+    assert store.get_people(P)["A1"] == "Ann Attach"
+    assert store.merge_people(P, {"A1": "Ann Export"}, "export") == 1
+    assert store.merge_people(P, {"A1": "Ann Attach 2"}, "attachment") == 0
+    assert store.get_people(P)["A1"] == "Ann Export"
+    # equal-rank change counts; re-sending identical values does not
+    assert store.merge_people(P, {"C1": "Cy Two"}, "attachment") == 1
+    assert store.merge_people(P, {"C1": "Cy Two"}, "attachment") == 0
+    # blank ids/names are ignored; names are trimmed
+    assert store.merge_people(P, {"": "x", "E1": "  ", "F1": " Fay "}, "attachment") == 1
+    assert store.get_people(P)["F1"] == "Fay"
+    assert "E1" not in store.get_people(P)
+    # project scoped
+    assert store.get_people("other-project") == {}
+    assert store.merge_people(P, {}, "seed") == 0
+    with pytest.raises(ValueError):
+        store.merge_people(P, {"Z": "z"}, "guess")
+
+
+def test_merge_people_large_batch(store):
+    people = {f"U{i:05d}": f"User {i}" for i in range(1200)}
+    assert store.merge_people(P, people, "attachment") == 1200
+    assert store.get_people(P) == people
+
+
+def test_locations_map(store):
+    assert store.get_locations(P) == {}
+    store.set_locations(P, {"n1": "Level 1", "n2": "Level 1 › Area A"})
+    got = store.get_locations(P)
+    assert got == {"n1": "Level 1", "n2": "Level 1 › Area A"}
+    got["n3"] = "x"  # callers get a copy
+    assert "n3" not in store.get_locations(P)
+    store.set_locations(P, {"n1": "Level 1"})  # replaced, not merged
+    assert store.get_locations(P) == {"n1": "Level 1"}
+    assert store.get_locations("other-project") == {}
+
+
+def test_attachment_crawl_signatures(store):
+    assert store.get_crawl_signatures(P) == {}
+    store.set_crawl_signatures(P, {"r1": "2|t1", "r2": "1|t2"})
+    store.set_crawl_signatures(P, {"r1": "3|t3"})  # merged, newest wins
+    assert store.get_crawl_signatures(P) == {"r1": "3|t3", "r2": "1|t2"}
+    assert store.get_crawl_signatures(P, ids=["r2", "nope"]) == {"r2": "1|t2"}
+    assert store.get_crawl_signatures(P, ids=[]) == {}
+    store.set_crawl_signatures(P, {})
+    assert store.get_crawl_signatures("other-project") == {}
+    many = {f"x{i}": f"{i}|t" for i in range(1100)}
+    store.set_crawl_signatures(P, many)
+    assert len(store.get_crawl_signatures(P)) == 1102
+
+
+def test_people_activity_source_and_companies(store):
+    assert store.get_companies(P) == {}
+    assert store.merge_people(P, {"A1": "Ann"}, "activity", companies={"A1": "Acme"}) == 1
+    assert store.get_people(P) == {"A1": "Ann"}
+    assert store.get_companies(P) == {"A1": "Acme"}
+    # activity ranks with attachment: equal rank overwrites
+    assert store.merge_people(P, {"A1": "Ann Lee"}, "attachment") == 1
+    assert store.get_companies(P) == {"A1": "Acme"}  # no company given: kept
+    assert store.merge_people(P, {"A1": "Ann Export"}, "export") == 1
+    # a lower rank never overwrites the name, but fills a missing company
+    assert store.merge_people(P, {"B1": "Bo"}, "export") == 1
+    assert store.merge_people(P, {"A1": "Ann act", "B1": "Bo act"}, "activity",
+                              companies={"A1": "Other Co", "B1": "Bo Co", "Z9": "nobody"}) == 0
+    assert store.get_people(P) == {"A1": "Ann Export", "B1": "Bo"}
+    assert store.get_companies(P) == {"A1": "Acme", "B1": "Bo Co"}
+    # blank companies ignored; project scoped
+    store.merge_people(P, {"C1": "Cy"}, "activity", companies={"C1": "  "})
+    assert "C1" not in store.get_companies(P)
+    assert store.get_companies("other-project") == {}
+
+
+def test_activity_signatures_and_derived(store):
+    t1 = parse_ts("2026-01-02T03:04:05Z")
+    assert store.get_activity_signatures(P) == {}
+    assert store.get_rfi_derived(P, ["r1"]) == {}
+    store.set_activity_results(P, {"r1": ("u1", t1), "r2": ("u2", None)})
+    assert store.get_activity_signatures(P) == {"r1": "u1", "r2": "u2"}
+    assert store.get_activity_signatures(P, ids=["r2", "x"]) == {"r2": "u2"}
+    assert store.get_activity_signatures(P, ids=[]) == {}
+    store.set_attachment_names(P, {"r1": ["SSK-01.pdf", "a.pdf"], "r3": ["b.pdf"]})
+    store.set_activity_results(P, {"r1": ("u1b", t1)})
+    got = store.get_rfi_derived(P, ["r1", "r2", "r3", "nope"])
+    v2 = {"receivedAtV2": None, "receivedDefHash": None, "attachmentFiles": None, **INV0}
+    assert got["r1"] == {"receivedAt": t1, "attachmentNames": ["SSK-01.pdf", "a.pdf"], **v2}
+    assert got["r2"] == {"receivedAt": None, "attachmentNames": [], **v2}
+    assert got["r3"] == {"receivedAt": None, "attachmentNames": ["b.pdf"], **v2}
+    assert "nope" not in got
+    assert store.get_activity_signatures(P, ids=["r1", "r3"]) == {"r1": "u1b"}
+    store.set_attachment_names(P, {"r1": []})
+    assert store.get_rfi_derived(P, ["r1"])["r1"]["attachmentNames"] == []
+    assert store.get_rfi_derived(P, []) == {}
+    assert store.get_rfi_derived("other-project", ["r1"]) == {}
+    many = {f"x{i}": (f"s{i}", None) for i in range(1100)}
+    store.set_activity_results(P, many)
+    assert len(store.get_activity_signatures(P)) == 1102  # r1, r2 + 1100
+
+
+def test_attachment_files(store):
+    """Per-file records (real name, response tie) are stored next to the folder names; a
+    names-only write clears them (they described another listing)."""
+    files = [{"file": "5c84c8fa-0392-4b0b-a175-59178229cd8c.pdf", "name": "RFI-5369-NYA SSK.pdf",
+              "kind": "response", "responseId": "resp-1", "createdBy": "U1",
+              "createdAt": None},
+             {"file": "L2 HSS support.pdf", "name": None, "kind": None, "responseId": None,
+              "createdBy": None, "createdAt": None}]
+    store.set_attachment_names(P, {"r1": [f["file"] for f in files], "r2": ["a.pdf"]},
+                               files={"r1": files})
+    got = store.get_rfi_derived(P, ["r1", "r2"])
+    assert got["r1"]["attachmentNames"] == [f["file"] for f in files]
+    assert got["r1"]["attachmentFiles"] == files
+    assert got["r2"]["attachmentFiles"] is None
+    store.set_activity_results(P, {"r1": ("u1", None)})  # other writes keep them
+    assert store.get_rfi_derived(P, ["r1"])["r1"]["attachmentFiles"] == files
+    store.set_attachment_names(P, {"r1": ["b.pdf"]})
+    assert store.get_rfi_derived(P, ["r1"])["r1"] == {
+        "receivedAt": None, "attachmentNames": ["b.pdf"], "receivedAtV2": None,
+        "receivedDefHash": None, "attachmentFiles": None, **INV0}
+    assert store.get_rfi_derived("other-project", ["r1"]) == {}
+
+
+def test_history_signatures_treat_old_format_log_as_unread(store):
+    a, b, c = "old-a", "new-b", "old-c"
+    store.set_activity_log(P, {a: ("sig-a", None, [{"id": "1", "verb": "create"}]),
+                               c: ("sig-c", None, [{"id": "1", "model": "rfi"}, {"id": "2"}])})
+    store.set_rfi_comments(P, {a: ("c", [])})
+    store.set_activity_log(P, {b: ("sig-b", None, [{"id": "1", "model": "rfi"}])})
+    assert store.get_history_signatures(P, [a, b, c]) == {a: (None, "c"), b: ("sig-b", None)}
+    # the stored entries themselves are kept
+    assert store.get_rfi_history(P, a)["activity"] == [{"id": "1", "verb": "create"}]
+
+
+def test_activity_log_and_comments_history(store):
+    t1 = parse_ts("2026-01-02T03:04:05Z")
+    assert store.get_history_signatures(P, ["r1"]) == {}
+    assert store.get_rfi_history(P, "r1") == {"activity": None, "comments": None}
+    acts = [{"id": "a1", "published": "2026-01-01T00:00:00Z", "verb": "create", "model": "rfi",
+             "actor": {"id": "U1", "displayName": "Ann"}, "differences": [],
+             "rfi": {"title": "T é"}}]
+    store.set_activity_log(P, {"r1": ("u1", t1, acts), "r2": ("u2", None, [])})
+    assert store.get_activity_signatures(P, ids=["r1", "r2"]) == {"r1": "u1", "r2": "u2"}
+    assert store.get_rfi_derived(P, ["r1"])["r1"]["receivedAt"] == t1
+    assert store.get_rfi_history(P, "r1") == {"activity": acts, "comments": None}
+    assert store.get_rfi_history(P, "r2") == {"activity": [], "comments": None}
+    assert store.get_history_signatures(P, ["r1", "r2", "x"]) == {
+        "r1": ("u1", None), "r2": ("u2", None)}
+    # a signature written without entries (legacy path) is not a stored log
+    store.set_activity_results(P, {"r3": ("u3", None)})
+    assert store.get_history_signatures(P, ["r3"]) == {}
+    # set_activity_results keeps stored entries
+    store.set_activity_results(P, {"r1": ("u1", t1)})
+    assert store.get_rfi_history(P, "r1")["activity"] == acts
+    comments = [{"id": "c1", "body": "Looks fine", "createdBy": "U2",
+                 "createdAt": "2026-01-03T00:00:00Z", "source": "web"}]
+    store.set_rfi_comments(P, {"r1": ("u1|1", comments), "r4": ("u4|0", [])})
+    assert store.get_history_signatures(P, ["r1", "r4"]) == {
+        "r1": ("u1", "u1|1"), "r4": (None, "u4|0")}
+    assert store.get_rfi_history(P, "r1") == {"activity": acts, "comments": comments}
+    assert store.get_rfi_history(P, "r4") == {"activity": None, "comments": []}
+    # replaced when re-read
+    acts2 = acts + [{"id": "a2", "published": "2026-01-05T00:00:00Z", "verb": "update",
+                     "model": "rfi"}]
+    store.set_activity_log(P, {"r1": ("u1b", None, acts2)})
+    store.set_rfi_comments(P, {"r1": ("u1b|0", [])})
+    assert store.get_rfi_history(P, "r1") == {"activity": acts2, "comments": []}
+    assert store.get_rfi_derived(P, ["r1"])["r1"]["receivedAt"] is None
+    # attachment names and other projects untouched
+    store.set_attachment_names(P, {"r1": ["a.pdf"]})
+    assert store.get_rfi_history(P, "r1")["activity"] == acts2
+    assert store.get_rfi_history("other-project", "r1") == {"activity": None, "comments": None}
+    assert store.get_history_signatures("other-project", ["r1"]) == {}
+    assert store.get_history_signatures(P, []) == {}
+    store.set_activity_log(P, {})
+    store.set_rfi_comments(P, {})
+    many = {f"x{i}": (f"s{i}", None, [{"id": i, "model": "rfi"}]) for i in range(1100)}
+    store.set_activity_log(P, many)
+    store.set_rfi_comments(P, {k: (v[0], []) for k, v in many.items()})
+    sigs = store.get_history_signatures(P, list(many))
+    assert len(sigs) == 1100 and sigs["x7"] == ("s7", "s7")
+
+
+def test_attribute_labels_merge_never_delete(store):
+    assert store.get_attribute_labels(P) == {"attributes": {}, "options": {}}
+    n = store.merge_attribute_labels(P, {"a1": "14 - Impact"}, {"a1": {"o1": "Rebar", "o2": "Stairs"}})
+    assert n == {"attributes": 1, "options": 2}
+    n = store.merge_attribute_labels(P, {"a2": "Other"}, {"a1": {"o2": "Stairs", "o3": "Misc"}})
+    assert n == {"attributes": 1, "options": 1}
+    n = store.merge_attribute_labels(P, {"a1": "14 - Impact To Ongoing Work"}, {"a1": {"o1": "Rebar!"}})
+    assert n == {"attributes": 1, "options": 1}
+    assert store.get_attribute_labels(P) == {
+        "attributes": {"a1": "14 - Impact To Ongoing Work", "a2": "Other"},
+        "options": {"a1": {"o1": "Rebar!", "o2": "Stairs", "o3": "Misc"}}}
+    assert store.merge_attribute_labels(P, {"": "x", "a3": " "}, {"a1": {"": "y"}}) == {
+        "attributes": 0, "options": 0}
+    assert store.get_attribute_labels("other-project") == {"attributes": {}, "options": {}}
+
+
+def test_list_rfis_live_only(store):
+    r1, r2 = fx.make_rfi(), fx.make_rfi(status="closed")
+    store.upsert_detail_rows(P, [r1, r2])
+    store.mark_deleted(P, {r1["id"]})
+    got = store.list_rfis(P)
+    assert [r["id"] for r in got] == [r2["id"]]
+    assert got[0]["status"] == "closed"
+    assert store.list_rfis("other-project") == []
+
+
+def test_list_custom_attributes_live_only(store):
+    attrs = [{"id": "a1", "values": ["x"]}]
+    r1 = fx.make_rfi(customIdentifier="001", customAttributes=attrs)
+    r2 = fx.make_rfi(customIdentifier="002", customAttributes=attrs)
+    r3 = fx.make_rfi(customIdentifier="003")
+    r3.pop("customAttributes", None)
+    store.upsert_detail_rows(P, [r1, r2, r3])
+    store.mark_deleted(P, {r1["id"]})
+    got = sorted(store.list_custom_attributes(P))
+    assert got == [("002", attrs), ("003", [])]
+    assert store.list_custom_attributes("other-project") == []
+
+
+def test_rfi_data_version_moves_only_on_row_writes(store, clock):
+    v0 = store.get_rfi_data_version(P)
+    r1, r2 = fx.make_rfi(), fx.make_rfi()
+    clock.advance(seconds=1)
+    store.upsert_detail_rows(P, [r1, r2])
+    v1 = store.get_rfi_data_version(P)
+    assert v1 != v0
+    clock.advance(seconds=1)
+    assert store.upsert_detail_rows(P, [r1, r2]) == 0  # unchanged data: nothing written
+    assert store.upsert_search_rows(P, [{"id": r1["id"], "title": r1["title"]}]) == 0
+    assert store.get_rfi_data_version(P) == v1
+    clock.advance(seconds=1)
+    store.upsert_detail_rows(P, [{**r1, "title": "changed"}])
+    v2 = store.get_rfi_data_version(P)
+    assert v2 != v1
+    clock.advance(seconds=1)
+    store.mark_deleted(P, {r2["id"]})
+    v3 = store.get_rfi_data_version(P)
+    assert v3 != v2
+    clock.advance(seconds=1)
+    store.mark_deleted(P, {r2["id"]})  # already deleted: no write
+    assert store.get_rfi_data_version(P) == v3
+    clock.advance(seconds=1)
+    store.upsert_detail_rows(P, [r2])  # comes back
+    assert store.get_rfi_data_version(P) != v3
+    assert store.get_rfi_data_version("other-project") == store.get_rfi_data_version("none")
+
+
+def test_view_generation_moves_on_view_input_writes_only(store, clock):
+    from tests.test_views_conditions import BY
+    import backend.conditions_legacy as L
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = fx.make_rfi()
+    store.upsert_detail_rows(P, [r])
+    seen = {store.view_generation(P)}
+
+    def moved(label):
+        g = store.view_generation(P)
+        assert g not in seen, label
+        seen.add(g)
+
+    # reads never move it
+    g = store.view_generation(P)
+    store.get_rfi(P, r["id"]), store.get_project(P), store.list_views(P, "rfi", None)
+    store.get_rfi_derived(P, [r["id"]]), store.view_rows(P, None), store.sync_health(P)
+    assert store.view_generation(P) == g
+    # writes views never read never move it
+    store.set_last_seen(P, "oid-1", "inc-3", clock())
+    store.start_sync(P, "incremental")
+    store.heartbeat(P, "incremental")
+    store.finish_sync(P, "incremental", "ok", {}, [], None, clock())
+    store.add_audit(P, BY, "x", {})
+    store.set_crawl_signatures(P, {r["id"]: "sig"})
+    assert store.view_generation(P) == g
+    # every view input moves it
+    clock.advance(seconds=1)
+    store.upsert_detail_rows(P, [{**r, "title": "changed"}])
+    moved("rfi data")
+    store.set_activity_log(P, {r["id"]: ("s1", None, [])})
+    moved("derived row")
+    store.set_config(P, "rfi_types", {"t": "Type"})
+    moved("config")
+    v = store.get_settings_doc(P, "tag_sets:rfi")["version"]
+    store.put_settings_doc(P, "tag_sets:rfi", [L.LEGACY_TAG_SET], v, BY)
+    moved("settings doc")
+    view = store.create_view(P, "rfi", L.legacy_view(3, None, increment_key=fx.INCREMENT_ATTR), BY)
+    moved("view")
+    store.decide_view_atomic(P, view["id"], r["id"], "accepted", None, "sig",
+                             lambda _rfi: ("sig", True), BY)
+    moved("view decision")
+    store.set_conditions_mode(P, "conditions", BY)
+    moved("project row")
+    store.merge_people(P, {"u1": "Una"}, "activity")
+    moved("people")
+    store.mark_deleted(P, {r["id"]})
+    moved("deleted")
+    assert store.view_generation(P) == store.view_generation(P)
+
+
+def test_history_bookkeeping_keeps_view_generation(store, clock):
+    """Attempt stamps live outside the view inputs; re-marking an already inaccessible RFI
+    writes nothing. Only a change of the mark (set from none, cleared) moves the generation."""
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = fx.make_rfi()
+    store.upsert_detail_rows(P, [r])
+    g = store.view_generation(P)
+    store.set_history_attempted(P, [r["id"]])
+    assert store.history_attempted(P, [r["id"]]) == {r["id"]: clock()}
+    clock.advance(minutes=10)
+    store.set_history_attempted(P, [r["id"], "never-stored"])
+    assert store.history_attempted(P, [r["id"]]) == {r["id"]: clock()}
+    assert store.view_generation(P) == g
+    store.set_history_inaccessible(P, [r["id"]])  # a new mark is a view input change
+    marked = store.get_rfi(P, r["id"]).history_inaccessible_at
+    assert marked == clock()
+    assert store.view_generation(P) != g
+    g = store.view_generation(P)
+    clock.advance(minutes=10)
+    store.set_history_inaccessible(P, [r["id"]])  # already marked: no write
+    assert store.view_generation(P) == g
+    assert store.get_rfi(P, r["id"]).history_inaccessible_at == marked
+    store.set_activity_log(P, {r["id"]: ("s1", None, [])})  # a read clears the mark
+    assert store.get_rfi(P, r["id"]).history_inaccessible_at is None
+    assert store.view_generation(P) != g
+
+
+def test_prewarm_recents_config_keeps_view_generation(store, clock):
+    """The view pre-warm's stored recents are no view input: writing them (changed or not)
+    leaves view_generation unchanged; an ordinary config key still moves it."""
+    from backend.store import PREWARM_RECENT_KEY, VIEW_GENERATION_SKIP_CONFIG
+
+    assert PREWARM_RECENT_KEY in VIEW_GENERATION_SKIP_CONFIG
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    g = store.view_generation(P)
+    value = {"v": 1, "groups": [{"view": "inc-3", "group": "closed", "fields": None,
+                                 "at": 1800000000}]}
+    store.set_config(P, PREWARM_RECENT_KEY, value)
+    store.set_config(P, PREWARM_RECENT_KEY, value)
+    store.set_config(P, PREWARM_RECENT_KEY, {**value, "groups": []})
+    assert store.view_generation(P) == g
+    assert store.get_config(P, PREWARM_RECENT_KEY) == {**value, "groups": []}
+    store.set_config(P, "locations", {"a": "b"})
+    assert store.view_generation(P) != g
+
+
+def test_token_refresh_keeps_view_generation(store, clock):
+    """The hourly ACC token refresh is no view input (the views read the identity, not the
+    tokens): it leaves view_generation unchanged, so built views and memos stay warm. A
+    reconnect, a disconnect and a refresh that finds the token dead (disconnects) move it."""
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    g = store.view_generation(P)
+    v = store.get_credentials(P).version
+    clock.advance(seconds=10)
+    new = store.refresh_locked(P, v, lambda rt: {"access_token": "at2", "refresh_token": "rt2",
+                                                 "expires_in": 3600})
+    store.refresh_locked(P, new.version, lambda rt: {"access_token": "at3", "expires_in": 60})
+    assert store.view_generation(P) == g
+    store.replace_connection(P, "at4", "rt4", 3600, ME, "NYA")  # reconnect
+    assert store.view_generation(P) != g
+    g = store.view_generation(P)
+    store.clear_connection(P)
+    assert store.view_generation(P) != g
+    store.replace_connection(P, "at5", "rt5", 3600, ME, "NYA")
+    g = store.view_generation(P)
+
+    def dead(rt):
+        raise AccAuthExpired()
+
+    with pytest.raises(AccAuthExpired):
+        store.refresh_locked(P, store.get_credentials(P).version, dead)
+    assert store.get_acc_identity(P)["connected"] is False
+    assert store.view_generation(P) != g
+
+
+def test_identical_repeat_writes_keep_view_generation(store, clock):
+    """Every sync re-writes the same lookups (config, people, catalog, derived history): a
+    write whose content is already stored is no write at all, so the views stay warm."""
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = fx.make_rfi()
+    rid = r["id"]
+    store.upsert_detail_rows(P, [r])
+    at = clock()
+    entries = [{"model": "rfi", "action": "update", "published": "2026-01-01T00:00:00Z",
+                "user": {"id": "u1"}}]
+    files = {rid: [{"name": "a.pdf", "folderName": "a.pdf"}]}
+    found = {ATTR: _df({"options"}, {OPT1})}
+
+    def writes(stamp: str) -> None:
+        store.set_config(P, "rfi_types", {"t1": "Type 1"})
+        store.set_config(P, "rfi_types_at", stamp)  # bookkeeping: never a view input
+        store.set_locations(P, {"loc-1": "Level 1"})
+        store.merge_people(P, {"u1": "Una", "u2": "Udo"}, "activity",
+                           companies={"u1": "Acme"})
+        store.merge_people(P, {"u1": "Una", "u2": "Udo"}, "attachment")  # same rank
+        store.record_discovered(P, "rfi", found, clock())
+        store.set_catalog_names(P, "rfi", "sync", {}, {}, "sync")
+        store.set_activity_log(P, {rid: ("s1", at, entries)})
+        store.set_rfi_comments(P, {rid: ("c1", [{"body": "hi"}])})
+        store.set_attachment_names(P, {rid: ["a.pdf"]}, files=files)
+        store.set_activity_results(P, {rid: ("s1", at)})
+        store.set_received_v2(P, {rid: (at, "h1")})
+
+    writes("first")
+    g = store.view_generation(P)
+    clock.advance(minutes=10)
+    writes("second")
+    assert store.view_generation(P) == g
+    store.mark_history_stale(P, [rid])
+    assert store.view_generation(P) != g
+    g = store.view_generation(P)
+    store.mark_history_stale(P, [rid])  # already stale
+    assert store.view_generation(P) == g
+    assert store.get_config(P, "rfi_types_at") == "second"
+    assert store.get_companies(P) == {"u1": "Acme"}
+    # a real change still moves it
+    store.merge_people(P, {"u1": "Una"}, "activity", companies={"u1": "Other Co"})
+    assert store.view_generation(P) != g
+    assert store.get_companies(P) == {"u1": "Other Co"}
+
+
+def test_syncs_that_find_nothing_new_keep_view_generation(store, clock):
+    """Repeated syncs over an unchanged ACC project (people with companies in the activity
+    logs, custom fields and options, RFI types, locations) leave the view generation alone."""
+    from backend.sync import NO_PICK_CHECK, run_sync
+    from tests.fakes import FakeAcc
+
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    attr = "9a1b2c3d-0000-4000-8000-0000000000aa"
+    rfis = [fx.make_rfi(customAttributes=[fx.increment_attr(3),
+                                          {"id": attr, "values": ["opt-x"]}],
+                        commentsCount=0)
+            for _ in range(3)]
+    rfis.append(fx.make_rfi(status="closed", commentsCount=0))
+    acc = FakeAcc(rfis, types=fx.RFI_TYPES, now=clock)
+    for r in rfis:
+        acc.activities[r["id"]] = [{
+            "id": f"a-{r['id']}", "published": "2026-03-01T08:00:00Z", "verb": "update",
+            "actor": {"id": "ACT1", "displayName": "Ann", "objectType": "user",
+                      "companyName": "Acme"},
+            "differences": [{"propertyName": "assignedTo", "oldValue": [],
+                             "newValue": [{"id": ME, "type": "user"}]}], "rfi": {}}]
+    for mode in ("full", "incremental", "incremental"):
+        assert run_sync(acc, store, P, mode, now=clock, expect_platform=NO_PICK_CHECK)[
+            "status"] in ("ok", "warning")
+        clock.advance(minutes=10)
+    g = store.view_generation(P)
+    for mode in ("incremental", "incremental"):
+        clock.advance(minutes=70)  # past the RFI types' re-read age
+        res = run_sync(acc, store, P, mode, now=clock, expect_platform=NO_PICK_CHECK)
+        assert res["status"] in ("ok", "warning"), res
+        assert store.view_generation(P) == g, (mode, res["counts"])
+
+
+def test_background_incremental_with_only_inaccessible_rfis_keeps_view_generation(
+        store, clock):
+    """A scheduled incremental that re-reads only RFIs ACC still refuses (and finds nothing
+    changed in ACC) leaves the view generation alone: no view cache is emptied."""
+    from backend.errors import AccError
+    from backend.sync import NO_PICK_CHECK, run_sync
+    from tests.fakes import FakeAcc
+
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    rfis = [fx.make_rfi(status="closed", commentsCount=0) for _ in range(3)]
+    acc = FakeAcc(rfis, types=fx.RFI_TYPES, now=clock)
+    no_view = AccError(403, '{"title":"no view permission on rfi","status":403}')
+    for r in rfis:
+        acc.activities[r["id"]] = no_view
+    assert run_sync(acc, store, P, "full", now=clock,
+                    expect_platform=NO_PICK_CHECK)["status"] in ("ok", "warning")
+    assert store.view_health(P)["history_inaccessible"] == 3
+    clock.advance(minutes=10)
+    run_sync(acc, store, P, "incremental", now=clock, expect_platform=NO_PICK_CHECK)
+    g = store.view_generation(P)
+    acc.calls.clear()
+    clock.advance(hours=24)  # past the per-RFI retry back-off
+    res = run_sync(acc, store, P, "incremental", now=clock, expect_platform=NO_PICK_CHECK)
+    assert res["status"] in ("ok", "warning"), res
+    assert sorted(a for n, a in acc.calls if n == "rfi_activities") == sorted(
+        r["id"] for r in rfis)
+    assert store.view_generation(P) == g
+
+
+def test_rfi_folder_urns_per_project_live_only(store):
+    a = fx.make_rfi(virtualFolderUrn="urn:folder:a")
+    gone = fx.make_rfi(virtualFolderUrn="urn:folder:gone")
+    bare = fx.make_rfi()
+    store.upsert_detail_rows(P, [a, gone, bare])
+    store.upsert_detail_rows("other-project", [fx.make_rfi(virtualFolderUrn="urn:folder:b")])
+    store.mark_deleted(P, {gone["id"]})
+    assert store.rfi_folder_urns(P) == {"urn:folder:a"}
+    assert store.rfi_folder_urns("other-project") == {"urn:folder:b"}
+    assert store.rfi_folder_urns("nobody") == set()
+
+
+def test_candidate_stamp_uses_only_the_projects_own_connection(store, clock):
+    """No legacy fallback: a 'global' connection never stamps another project's candidates."""
+    store.replace_connection("global", "at", "rt", 3600, ME, "NYA")
+    r = fx.make_rfi(status="open")
+    store.upsert_search_rows(P, [r])
+    assert store.get_rfi(P, r["id"]).became_candidate_at is None
+
+
+# ====================================================================== Postgres only
+
+@pytest.fixture
+def second_pg_store(pg_store, clock):
+    """Another PostgresStore on its own pool (max 2 connections) against PG_TEST_DB."""
+    from backend import db
+    from backend.pg_store import PostgresStore
+    from backend.secrets_box import SecretBox
+    from backend.settings import Settings
+
+    settings = dataclasses.replace(Settings.from_env(require_entra=False),
+                                   pg_db=os.environ["PG_TEST_DB"])
+    pool = db.make_pool(settings, max_size=2)
+    pool.open()
+    try:
+        yield PostgresStore(pool, now=clock, box=SecretBox.from_settings(settings))
+    finally:
+        pool.close()
+
+
+def test_refresh_serialised_across_two_store_instances(pg_store, second_pg_store):
+    v = pg_store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    calls = []
+    calls_lock = threading.Lock()
+    barrier = threading.Barrier(8)
+    results, errors = [], []
+
+    def do_refresh(rt):
+        with calls_lock:
+            calls.append(rt)
+        time.sleep(0.5)
+        return {"access_token": "fresh", "expires_in": 3600}
+
+    def worker(i):
+        s = pg_store if i % 2 == 0 else second_pg_store
+        try:
+            barrier.wait()
+            results.append(s.refresh_locked(P, v, do_refresh))
+        except Exception as e:  # pragma: no cover - reported below
+            errors.append(e)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert errors == []
+    assert len(calls) == 1
+    assert len(results) == 8
+    assert len({r.version for r in results}) == 1
+    assert results[0].version > v and results[0].access_token == "fresh"
+    assert second_pg_store.get_credentials(P) == results[0]
+
+
+def test_sync_lock_exclusive_released_on_exception_and_reusable(pg_store, second_pg_store):
+    with pg_store.try_sync_lock(P) as lock:
+        assert lock is not None and lock.alive()
+        with second_pg_store.try_sync_lock(P) as other:
+            assert other is None  # held by another session
+        with second_pg_store.try_sync_lock("other-project") as other:
+            assert other is not None  # keyed per project
+
+    with pytest.raises(RuntimeError):
+        with pg_store.try_sync_lock(P) as lock:
+            assert lock is not None
+            raise RuntimeError("sync crashed")
+
+    with second_pg_store.try_sync_lock(P) as lock:  # released despite the exception
+        assert lock is not None and lock.alive()
+    with pg_store.try_sync_lock(P) as lock:
+        assert lock is not None
+
+
+def test_sync_lock_checkout_timeout_yields_none(second_pg_store):
+    """An exhausted pool makes a lock attempt with `timeout` give up quickly (None), not raise."""
+    pool = second_pg_store._pool
+    held = [pool.getconn() for _ in range(pool.max_size)]
+    try:
+        t0 = time.monotonic()
+        with second_pg_store.try_sync_lock(P, timeout=0.2) as lock:
+            assert lock is None
+        assert time.monotonic() - t0 < 2.0
+    finally:
+        for c in held:
+            pool.putconn(c)
+    with second_pg_store.try_sync_lock(P, timeout=0.2) as lock:
+        assert lock is not None
+
+
+def test_sync_lock_dead_connection_not_alive(pg_store):
+    with pg_store.try_sync_lock(P) as lock:
+        assert lock.alive()
+        lock._conn.close()  # simulate the lock connection dropping
+        assert lock.alive() is False
+    with pg_store.try_sync_lock(P) as lock:  # the closed connection was discarded
+        assert lock is not None and lock.alive()
+
+
+
+# ====================================================================== projects, members, audit
+
+def test_create_and_get_project(store, clock):
+    p = store.create_project("ucsf-1", "UCSF", "acc", "a@nyase.com")
+    assert p["id"] == "ucsf-1" and p["name"] == "UCSF" and p["connector"] == "acc"
+    assert p["status"] == "setup" and p["connector_settings"] == {}
+    assert p["item_kinds"] == ["rfi"]
+    assert p["scope"] == {"rfi": {"v": 1, "kind": "rfi", "root": {"all": []}}}  # NYA_SCOPE (closed RFIs)
+    assert store.get_project("ucsf-1") == p
+    assert store.get_project("nope-1") is None
+    store.create_project("abc-2", "Alpha", "acc", "a@nyase.com")
+    assert [x["name"] for x in store.list_projects()] == ["Alpha", "UCSF"]
+    assert [a["action"] for a in store.list_audit("ucsf-1")] == ["project_created"]
+
+
+@pytest.mark.parametrize("bad", ["UCSF", "a", "-x"])
+def test_create_project_rejects_bad_id(store, bad):
+    with pytest.raises(ValueError):
+        store.create_project(bad, "X", "acc", "a@nyase.com")
+
+
+def test_create_project_rejects_reserved_global_id(store):
+    with pytest.raises(ValueError, match="reserved"):
+        store.create_project("global", "Global", "acc", "a@nyase.com")
+    assert store.get_project("global") is None
+
+
+def test_clear_connection_user(store, clock):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    assert store.clear_connection_user("ucsf-1", "y@nyase.com") is False  # nothing to clear
+    store.replace_connection("ucsf-1", "at", "rt", 3600, ME, "NYA", email="n@acc.com",
+                             by="x@nyase.com")
+    assert store.clear_connection_user("ucsf-1", "y@nyase.com") is True
+    assert store.get_acc_identity("ucsf-1") is None  # unidentified: never syncable
+    assert store.get_credentials("ucsf-1").access_token == "at"  # tokens kept
+    entry = store.list_audit("ucsf-1")[0]
+    assert (entry["action"], entry["by"]) == ("connection_user_cleared", "y@nyase.com")
+    assert store.clear_connection_user("ucsf-1", "y@nyase.com") is False
+    store.set_connection_user("ucsf-1", OTHER, "Other", "", "y@nyase.com")  # identify again
+    assert store.get_acc_identity("ucsf-1")["user_id"] == OTHER
+
+
+def test_changed_platform_pick_clears_identity_atomically(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.replace_connection("ucsf-1", "at", "rt", 3600, ME, "NYA", email="n@acc.com",
+                             by="x@nyase.com")
+    store.set_platform_project("ucsf-1", HUB, PLAT_A, "Project A", "US", "y@nyase.com")
+    assert store.get_acc_identity("ucsf-1") is None  # cleared by the pick, before any identify
+    store.set_connection_user("ucsf-1", ME, "NYA", "n@acc.com", "y@nyase.com")
+    gen = store.get_acc_identity("ucsf-1")
+    # the same pick (also with "b.") keeps the identity and audits no clear
+    store.set_platform_project("ucsf-1", HUB, f"b.{PLAT_A}", "Project A2", "US",
+                               "y@nyase.com")
+    assert store.get_acc_identity("ucsf-1") == gen
+    assert store.list_audit("ucsf-1")[0]["action"] == "platform_project_set"
+    assert store.get_credentials("ucsf-1").access_token == "at"  # tokens kept throughout
+    # a changed pick: clear audited right after platform_project_set
+    store.set_platform_project("ucsf-1", HUB, PLAT_B, "Project B", "US", "y@nyase.com")
+    assert store.get_acc_identity("ucsf-1") is None
+    log = [(a["action"], a["by"]) for a in store.list_audit("ucsf-1")[:2]]
+    assert log == [("connection_user_cleared", "y@nyase.com"),
+                   ("platform_project_set", "y@nyase.com")]
+    # nobody identified: a changed pick audits no clear
+    store.set_platform_project("ucsf-1", HUB, PLAT_A, "Project A", "US", "y@nyase.com")
+    assert store.list_audit("ucsf-1")[0]["action"] == "platform_project_set"
+
+def _set_raw_settings(store, pid, settings):
+    if hasattr(store, "_pool"):
+        from psycopg.types.json import Jsonb
+        with store._pool.connection() as conn:
+            conn.execute("UPDATE projects SET connector_settings = %s WHERE id = %s",
+                         (Jsonb(settings), pid))
+    else:
+        store._projects[pid]["connector_settings"] = settings
+
+
+def test_set_platform_project_legacy_b_prefixed_stored_id_is_same(store, rfi_factory):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    _set_raw_settings(store, "ucsf-1", {"project_id": f"b.{PLAT_A}"})  # legacy shape
+    store.upsert_detail_rows("ucsf-1", [rfi_factory(status="closed")])  # locked
+    p = store.set_platform_project("ucsf-1", HUB, PLAT_A, "Project A", "US", "y@nyase.com")
+    assert p["connector_settings"]["project_id"] == PLAT_A
+    assert store.list_audit("ucsf-1")[0]["detail"]["changed"] is False
+
+
+def test_create_project_bad_connector_and_duplicate(store):
+    with pytest.raises(ValueError):
+        store.create_project("ucsf-1", "X", "nope", "a@nyase.com")
+    store.create_project("ucsf-1", "X", "acc", "a@nyase.com")
+    with pytest.raises(ValueError):
+        store.create_project("ucsf-1", "Y", "acc", "a@nyase.com")
+
+
+def test_update_project_allowed_keys(store, clock):
+    store.create_project("ucsf-1", "UCSF", "acc", "a@nyase.com")
+    clock.advance(minutes=1)
+    scope = {"kind": "assigned_to_connection", "statuses": ["open"]}
+    p = store.update_project("ucsf-1", {"name": "New", "status": "active", "scope": scope},
+                             "b@nyase.com")
+    assert (p["name"], p["status"], p["scope"]) == ("New", "active", scope)
+    assert store.get_project("ucsf-1") == p
+    for bad in ({"connector": "acc"}, {"connector_settings": {}}, {"status": "weird"}, {}):
+        with pytest.raises(ValueError):
+            store.update_project("ucsf-1", bad, "b@nyase.com")
+    assert store.list_audit("ucsf-1")[0]["action"] == "project_updated"
+
+
+def test_unknown_project_raises_keyerror(store):
+    with pytest.raises(KeyError):
+        store.upsert_member("nope-1", "a@nyase.com", "pm", "x@nyase.com")
+    with pytest.raises(KeyError):
+        store.update_project("nope-1", {"name": "N"}, "x@nyase.com")
+
+
+def test_upsert_member_add_then_role_change_audited(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    m = store.upsert_member("ucsf-1", "A.B@nyase.com", "staff", "x@nyase.com")
+    assert m["email"] == "a.b@nyase.com" and m["role"] == "staff"
+    m = store.upsert_member("ucsf-1", "a.b@nyase.com", "pm", "y@nyase.com")
+    assert m["role"] == "pm"
+    assert len(store.list_members("ucsf-1")) == 1
+    audit = store.list_audit("ucsf-1")
+    assert [a["action"] for a in audit] == ["role_changed", "member_added", "project_created"]
+    with pytest.raises(ValueError):
+        store.upsert_member("ucsf-1", "a@nyase.com", "admin", "x@nyase.com")
+
+
+@pytest.mark.parametrize("bad", ["", "  ", "no-at-sign", "a@b", "a b@nyase.com", "@nyase.com",
+                                 "a@@nyase.com", "x" * 250 + "@nyase.com"])
+def test_upsert_member_rejects_bad_email(store, bad):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    with pytest.raises(ValueError) as e:
+        store.upsert_member("ucsf-1", bad, "staff", "x@nyase.com")
+    assert "email" in str(e.value)
+    assert store.list_members("ucsf-1") == []
+
+
+def test_member_role_matches_alias_and_links_oid(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "A.B@nyase.com", "pm", "x@nyase.com")
+    assert store.member_role("ucsf-1", "oid-1", {"a.b@nyase.com", "ab@nyase.com"},
+                             "Ann B") == "pm"
+    assert store.member_role("ucsf-1", "oid-1", set()) == "pm"
+    assert store.member_role("ucsf-1", "oid-2", {"zz@nyase.com"}) is None
+    assert store.member_role("nope-1", "oid-1", set()) is None
+    (m,) = store.list_members("ucsf-1")
+    assert m["status"] == "Active" and m["name"] == "Ann B"
+
+
+def test_member_email_match_ignored_when_linked_to_other_oid(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "pm", "x@nyase.com")
+    assert store.member_role("ucsf-1", "o1", {"a@nyase.com"}) == "pm"  # links o1
+    assert store.member_role("ucsf-1", "o2", {"a@nyase.com"}) is None
+    assert store.memberships("o2", {"a@nyase.com"}) == {}
+    assert store.memberships("o1", {"a@nyase.com"}) == {"ucsf-1": "pm"}
+    assert store.member_role("ucsf-1", "o1", set()) == "pm"
+
+
+def test_member_lookup_skips_blank_emails(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com")
+    emails = [None, "", "  ", "A@nyase.com"]
+    assert store.member_role("ucsf-1", "o1", emails) == "staff"
+    assert store.memberships("o1", emails) == {"ucsf-1": "staff"}
+    assert store.memberships("o9", [None, ""]) == {}
+
+
+def test_list_members_shape_has_no_ids(store, clock):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com")
+    (m,) = store.list_members("ucsf-1")
+    assert set(m) == {"email", "name", "initials", "role", "status", "addedAt", "addedBy"}
+    assert m["status"] == "Invited" and m["addedBy"] == "x@nyase.com"
+    assert store.list_members("nope-1") == []
+
+
+def test_memberships(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.create_project("abc-2", "ABC", "acc", "x@nyase.com")
+    store.create_project("zzz-3", "ZZZ", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "pm", "x@nyase.com")
+    store.upsert_member("abc-2", "a@nyase.com", "staff", "x@nyase.com")
+    store.upsert_member("zzz-3", "other@nyase.com", "pm", "x@nyase.com")
+    assert store.memberships("oid-1", {"a@nyase.com"}) == {"ucsf-1": "pm", "abc-2": "staff"}
+    assert store.memberships("oid-9", {"nobody@nyase.com"}) == {}
+
+
+def test_remove_member(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "pm", "x@nyase.com")
+    assert store.remove_member("ucsf-1", "A@nyase.com", "y@nyase.com") is True
+    assert store.remove_member("ucsf-1", "a@nyase.com", "y@nyase.com") is False
+    assert store.list_members("ucsf-1") == []
+    assert store.list_audit("ucsf-1")[0]["action"] == "member_removed"
+
+
+def test_list_audit_newest_first(store, clock):
+    store.add_audit(None, "x@nyase.com", "global_thing", {"k": 1})
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    for i in range(3):
+        clock.advance(seconds=1)
+        store.add_audit("ucsf-1", "x@nyase.com", f"a{i}", {"i": i})
+    log = store.list_audit("ucsf-1", limit=2)
+    assert [a["action"] for a in log] == ["a2", "a1"]
+    assert log[0]["by"] == "x@nyase.com" and log[0]["detail"] == {"i": 2} and "at" in log[0]
+    assert all(a["action"] != "global_thing" for a in store.list_audit("ucsf-1"))
+
+
+def test_refresh_invalid_grant_disconnect_audited_by_system(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.replace_connection("ucsf-1", "at", "rt", 3600, ME, "NYA", by="x@nyase.com")
+    version = store.get_credentials("ucsf-1").version
+
+    def dead(refresh_token):
+        raise AccAuthExpired()
+
+    with pytest.raises(AccAuthExpired):
+        store.refresh_locked("ucsf-1", version, dead)
+    entry = store.list_audit("ucsf-1")[0]
+    assert (entry["action"], entry["by"]) == ("disconnected", "system")
+
+
+# ====================================================================== platform project
+
+HUB = "b.0a1b2c3d-hub"
+PLAT_A = "11111111-2222-3333-4444-555555555555"
+PLAT_B = "66666666-7777-8888-9999-000000000000"
+
+
+def _lookups(store, pid, clock, rfi_id="rfi-1"):
+    """Platform-project lookups plus the project's own increments config."""
+    store.set_config(pid, "increments", {"INC 1": {"searchTerm": "x"}})
+    store.set_config(pid, "rfi_types", fx.RFI_TYPES)
+    store.set_config(pid, "rfi_types_at", clock().isoformat())
+    store.set_locations(pid, {"loc-1": "Level 1"})
+    store.set_config(pid, "locations_at", clock().isoformat())
+    store.merge_people(pid, {OTHER: "Other Person"}, "export", {OTHER: "Other Co"})
+    store.set_crawl_signatures(pid, {rfi_id: "crawl-sig"})
+    store.set_activity_results(pid, {rfi_id: ("act-sig", clock())})
+    store.set_activity_log(pid, {rfi_id: ("act-sig", clock(), [{"id": "a1"}])})
+    store.set_rfi_comments(pid, {rfi_id: ("com-sig", [{"id": "c1"}])})
+    store.set_attachment_names(pid, {rfi_id: ["Sheet.pdf"]})
+    store.merge_attribute_labels(pid, {"attr-1": "Increment"}, {"attr-1": {"o1": "INC 3"}})
+
+
+def _has_lookups(store, pid) -> dict:
+    return {
+        "rfi_types": store.get_config(pid, "rfi_types") is not None,
+        "rfi_types_at": store.get_config(pid, "rfi_types_at") is not None,
+        "locations": bool(store.get_locations(pid)),
+        "locations_at": store.get_config(pid, "locations_at") is not None,
+        "people": bool(store.get_people(pid)),
+        "crawl": bool(store.get_crawl_signatures(pid)),
+        "derived": bool(store.get_rfi_derived(pid, ["rfi-1"])),
+        "history": bool(store.get_history_signatures(pid, ["rfi-1"])),
+        "labels": bool(store.get_attribute_labels(pid)["attributes"]),
+    }
+
+
+def test_set_platform_project_saves_settings_and_audits(store, clock):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    clock.advance(minutes=1)
+    p = store.set_platform_project("ucsf-1", HUB, f"b.{PLAT_A}", " Project A ", "US",
+                                   "y@nyase.com")
+    assert p["connector_settings"] == {"hub_id": HUB, "project_id": PLAT_A,  # "b." stripped
+                                       "name": "Project A", "region": "US"}
+    assert p["updated_by"] == "y@nyase.com" and p["updated_at"] == clock()
+    assert store.get_project("ucsf-1") == p
+    entry = store.list_audit("ucsf-1")[0]
+    assert (entry["action"], entry["by"]) == ("platform_project_set", "y@nyase.com")
+    assert PLAT_A not in str(entry["detail"]) and HUB not in str(entry["detail"])  # no raw ids
+    assert entry["detail"]["name"] == "Project A"
+
+
+@pytest.mark.parametrize("hub, pid, name, region", [
+    ("", PLAT_A, "A", "US"), (HUB, "", "A", "US"), (HUB, "b.", "A", "US"),
+    (HUB, PLAT_A, " ", "US"), (HUB, PLAT_A, "A", ""), (HUB, PLAT_A, None, None)])
+def test_set_platform_project_requires_every_field(store, hub, pid, name, region):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    with pytest.raises(ValueError) as e:
+        store.set_platform_project("ucsf-1", hub, pid, name, region, "y@nyase.com")
+    assert str(e.value) != "platform_project_locked"
+    assert store.get_project("ucsf-1")["connector_settings"] == {}
+    with pytest.raises(KeyError):
+        store.set_platform_project("nope-1", HUB, PLAT_A, "A", "US", "y@nyase.com")
+
+
+@pytest.mark.parametrize("data", ["rfis", "sync_state"])
+def test_set_platform_project_locked_once_data_exists(store, clock, rfi_factory, data):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.set_platform_project("ucsf-1", HUB, PLAT_A, "Project A", "US", "y@nyase.com")
+    if data == "rfis":
+        store.upsert_detail_rows("ucsf-1", [rfi_factory(status="closed")])
+    else:
+        store.start_sync("ucsf-1", "incremental")
+    _lookups(store, "ucsf-1", clock)
+    before = store.get_project("ucsf-1")
+    for new in (PLAT_B, f"b.{PLAT_B}"):
+        with pytest.raises(ValueError, match="^platform_project_locked$"):
+            store.set_platform_project("ucsf-1", HUB, new, "Project B", "US", "z@nyase.com")
+    assert store.get_project("ucsf-1") == before
+    assert all(_has_lookups(store, "ucsf-1").values())
+    # the same platform project (with or without "b.") may still be renamed
+    p = store.set_platform_project("ucsf-1", HUB, f"b.{PLAT_A}", "Project A2", "US",
+                                   "z@nyase.com")
+    assert p["connector_settings"]["name"] == "Project A2"
+    assert all(_has_lookups(store, "ucsf-1").values())  # same project: lookups kept
+
+
+def test_set_platform_project_change_clears_lookups_when_unlocked(store, clock):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.create_project("abc-2", "ABC", "acc", "x@nyase.com")
+    store.set_platform_project("ucsf-1", HUB, PLAT_A, "Project A", "US", "y@nyase.com")
+    _lookups(store, "ucsf-1", clock)
+    _lookups(store, "abc-2", clock)
+    p = store.set_platform_project("ucsf-1", HUB, PLAT_B, "Project B", "EMEA", "y@nyase.com")
+    assert p["connector_settings"]["project_id"] == PLAT_B
+    assert not any(_has_lookups(store, "ucsf-1").values())
+    assert store.get_config("ucsf-1", "increments") == {"INC 1": {"searchTerm": "x"}}
+    assert all(_has_lookups(store, "abc-2").values())  # other projects untouched
+    assert store.project_row_counts("ucsf-1") == {
+        "app_config": 1, "review_decisions": 0, "rfis": 0, "sync_state": 0, "user_visits": 0,
+        "people": 0, "attachment_crawl": 0, "rfi_derived": 0, "attribute_labels": 0,
+        "catalog_fields": 0, "catalog_options": 0, "catalog_versions": 0, "views": 0,
+        "view_decisions": 0, "highlight_rules": 0}
+
+
+def test_set_platform_project_locked_while_sync_lock_held(store):
+    """A sync holding the lock is about to write rows: the platform project cannot change."""
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.set_platform_project("ucsf-1", HUB, PLAT_A, "Project A", "US", "y@nyase.com")
+    with store.try_sync_lock("ucsf-1") as lock:
+        assert lock is not None
+        with pytest.raises(ValueError, match="^platform_project_locked$"):
+            store.set_platform_project("ucsf-1", HUB, PLAT_B, "Project B", "US", "y@nyase.com")
+    store.set_platform_project("ucsf-1", HUB, PLAT_B, "Project B", "US", "y@nyase.com")
+
+
+# ====================================================================== register existing
+
+LEGACY = "0e3f6c8a-1b2d-4c5e-9f70-1a2b3c4d5e6f"  # shaped like an ACC project id
+SEED = {"SEEDUSER0001": "Seed One", "SEEDUSER0002": "Seed Two", OTHER: "Seed Other"}
+
+
+def _legacy(store, clock, rfi_factory):
+    """Today's single-project state: the 'global' connection and data rows under LEGACY."""
+    store.replace_connection("global", "at-g", "rt-g", 3600, ME, "NYA")
+    cv = store.get_credentials("global").version
+    store.refresh_locked("global", cv, lambda rt: {"access_token": "at-g2", "expires_in": 600})
+    store.set_config(LEGACY, "increments", {"INC 3": {"searchTerm": "INC3"}})
+    store.set_config(LEGACY, "rfi_types", fx.RFI_TYPES)
+    a, b = rfi_factory(status="open"), rfi_factory(status="closed")
+    store.upsert_detail_rows(LEGACY, [a, b])
+    store.decide_atomic(LEGACY, 3, a["id"], "accepted", None, "sig", ok(), "oid|u@nya.com")
+    store.start_sync(LEGACY, "full")
+    store.finish_sync(LEGACY, "full", "ok", {"changed": 2}, [], None, clock())
+    store.set_last_seen(LEGACY, "oid-u", "INC 3", clock())
+    store.merge_people(LEGACY, SEED, "seed")
+    store.merge_people(LEGACY, {OTHER: "Real Other"}, "export", {OTHER: "Other Co"})
+    store.set_crawl_signatures(LEGACY, {a["id"]: "crawl-sig"})
+    store.set_activity_results(LEGACY, {a["id"]: ("act-sig", clock())})
+    store.set_activity_log(LEGACY, {a["id"]: ("act-sig", clock(), [{"id": "a1"}])})
+    store.set_rfi_comments(LEGACY, {a["id"]: ("com-sig", [{"id": "c1", "body": "x"}])})
+    store.set_attachment_names(LEGACY, {a["id"]: ["Sheet A-101.pdf"]})
+    store.merge_attribute_labels(LEGACY, {"attr-1": "Increment"}, {"attr-1": {"o1": "INC 3"}})
+    store.set_locations(LEGACY, {"loc-1": "Level 1"})
+    clock.advance(minutes=5)
+    return a, b
+
+
+def _dump(store, pid):
+    ids = sorted(store.all_ids(pid))
+    return {
+        "config": {k: store.get_config(pid, k) for k in ("increments", "rfi_types")},
+        "rfis": {i: store.get_rfi(pid, i) for i in ids},
+        "decisions": {n: store.get_decisions(pid, n) for n in range(1, 7)},
+        "sync": {k: store.get_sync_state(pid, k) for k in ("incremental", "full")},
+        "visit": store.get_last_seen(pid, "oid-u", "INC 3"),
+        "people": store.get_people(pid),
+        "companies": store.get_companies(pid),
+        "locations": store.get_locations(pid),
+        "crawl": store.get_crawl_signatures(pid),
+        "activity": store.get_activity_signatures(pid),
+        "derived": store.get_rfi_derived(pid, ids),
+        "history": {i: store.get_rfi_history(pid, i) for i in ids},
+        "labels": store.get_attribute_labels(pid),
+    }
+
+
+def _raw(store, pid):
+    """Postgres only: every column of every row under `pid` in the 9 data tables."""
+    from backend.store import PROJECT_DATA_TABLES
+
+    if not hasattr(store, "_pool"):
+        return None
+    out = {}
+    with store._pool.connection() as conn:
+        for table in PROJECT_DATA_TABLES:
+            rows = conn.execute(f"SELECT * FROM {table} WHERE project_id = %s", (pid,)).fetchall()
+            out[table] = sorted(repr(r) for r in rows)
+    return out
+
+
+def test_register_existing_relabels_connection_keeps_tokens(store, clock, rfi_factory):
+    _legacy(store, clock, rfi_factory)
+    creds, ident = store.get_credentials("global"), store.get_acc_identity("global")
+    res = store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    assert res["connectionRelabeled"] is True
+    assert store.get_credentials(LEGACY) == creds  # same tokens, expiry and version
+    assert store.get_acc_identity(LEGACY) == ident  # same user and generation
+    assert store.get_credentials("global") is None
+    assert store.get_acc_identity("global") is None
+
+    p = store.get_project(LEGACY)
+    assert (p["name"], p["status"], p["connector"]) == ("Hospital", "active", "acc")
+    assert p["connector_settings"] == {"project_id": LEGACY}
+    (audit,) = [a for a in store.list_audit(LEGACY) if a["action"] != "decision_set"]
+    assert (audit["action"], audit["by"]) == ("project_registered", "admin@nya.com")
+
+    # the relabeled connection keeps refreshing and fencing as before
+    new = store.refresh_locked(LEGACY, creds.version,
+                               lambda rt: {"access_token": "at-3", "expires_in": 60})
+    assert new.version > creds.version and new.refresh_token == "rt-g"
+    assert store.get_acc_identity(LEGACY)["version"] == ident["version"]
+
+
+def test_register_existing_changes_no_data_rows(store, clock, rfi_factory):
+    a, _ = _legacy(store, clock, rfi_factory)
+    before, raw_before = _dump(store, LEGACY), _raw(store, LEGACY)
+    res = store.register_existing(LEGACY, "Hospital", "admin@nya.com", SEED)
+    assert _dump(store, LEGACY) == before
+    assert _raw(store, LEGACY) == raw_before
+    assert res["seedPeople"] == 0  # already stored (or overridden by a better source)
+    counts = res["rowsUnderProject"]
+    assert set(counts) == {"app_config", "review_decisions", "rfis", "sync_state",
+                           "user_visits", "people", "attachment_crawl", "rfi_derived",
+                           "attribute_labels", "catalog_fields", "catalog_options",
+                           "catalog_versions", "views", "view_decisions", "highlight_rules"}
+    assert counts["rfis"] == 2 and counts["review_decisions"] == 1
+    assert counts["people"] == 3 and counts["sync_state"] == 1
+    # candidates are still stamped with the (relabeled) connected user
+    clock.advance(minutes=1)
+    fresh = rfi_factory(status="open")
+    store.upsert_search_rows(LEGACY, [fresh])
+    assert store.get_rfi(LEGACY, fresh["id"]).became_candidate_at == clock()
+
+
+def test_register_existing_seeds_people(store, clock, rfi_factory):
+    store.replace_connection("global", "at", "rt", 3600, ME, "NYA")
+    store.merge_people(LEGACY, {OTHER: "Exported Name"}, "export")
+    res = store.register_existing(LEGACY, "Hospital", "admin@nya.com", SEED)
+    assert res["seedPeople"] == 2
+    assert store.get_people(LEGACY) == {"SEEDUSER0001": "Seed One", "SEEDUSER0002": "Seed Two",
+                                        OTHER: "Exported Name"}  # a seed never overrides
+    assert res["rowsUnderProject"]["people"] == 1  # counted before seeding
+
+
+def test_register_existing_twice_raises(store, clock, rfi_factory):
+    with pytest.raises(ValueError):  # nothing to register: no connection, no data
+        store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    assert store.get_project(LEGACY) is None
+    _legacy(store, clock, rfi_factory)
+    with pytest.raises(ValueError):
+        store.register_existing("Not An Id", "Hospital", "admin@nya.com", {})
+    with pytest.raises(ValueError):
+        store.register_existing(LEGACY, "  ", "admin@nya.com", {})
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    creds = store.get_credentials(LEGACY)
+    with pytest.raises(ValueError):
+        store.register_existing(LEGACY, "Again", "admin@nya.com", {})
+    assert store.get_project(LEGACY)["name"] == "Hospital"
+    assert store.get_credentials(LEGACY) == creds
+
+
+def test_register_existing_data_only(store, clock, rfi_factory):
+    store.upsert_detail_rows(LEGACY, [rfi_factory()])
+    res = store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    assert res["connectionRelabeled"] is False and res["rowsUnderProject"]["rfis"] == 1
+    assert store.get_acc_identity(LEGACY) is None
+
+
+def test_unregister_refuses_with_second_project(store, clock, rfi_factory):
+    _legacy(store, clock, rfi_factory)
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    store.create_project("other-1", "Other", "acc", "admin@nya.com")
+    with pytest.raises(ValueError):
+        store.unregister_existing(LEGACY, "admin@nya.com")
+    assert store.get_project(LEGACY) is not None and store.get_credentials(LEGACY) is not None
+
+
+def test_unregister_restores_global_row(store, clock, rfi_factory):
+    _legacy(store, clock, rfi_factory)
+    creds, ident = store.get_credentials("global"), store.get_acc_identity("global")
+    before = _dump(store, LEGACY)
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+
+    store.upsert_member(LEGACY, "pm@nya.com", "pm", "admin@nya.com")
+    with pytest.raises(ValueError):  # the project has members
+        store.unregister_existing(LEGACY, "admin@nya.com")
+    store.remove_member(LEGACY, "pm@nya.com", "admin@nya.com")
+
+    store.unregister_existing(LEGACY, "admin@nya.com")
+    assert store.get_project(LEGACY) is None
+    assert store.get_credentials("global") == creds
+    assert store.get_acc_identity("global") == ident
+    assert store.get_credentials(LEGACY) is None and store.get_acc_identity(LEGACY) is None
+    assert _dump(store, LEGACY) == before
+    with pytest.raises(KeyError):
+        store.unregister_existing(LEGACY, "admin@nya.com")
+    # and it can be registered again
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    assert store.get_credentials(LEGACY) == creds
+
+
+def test_unregister_drops_the_field_catalog(store, clock, rfi_factory):
+    """Catalog rows reference the project row: unregistering removes them with it."""
+    from backend.store import DiscoveredField
+    _legacy(store, clock, rfi_factory)
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    store.record_discovered(LEGACY, "rfi", {"attr-1": DiscoveredField({"options"}, {"o1"})},
+                            clock())
+    store.update_catalog_field(LEGACY, "rfi", "title", hidden=True, expected_version=1,
+                               by="admin@nya.com")
+    store.unregister_existing(LEGACY, "admin@nya.com")
+    assert store.get_project(LEGACY) is None
+    assert store.get_catalog(LEGACY, "rfi") == {"version": 0, "fields": [], "options": []}
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    assert store.get_catalog(LEGACY, "rfi")["version"] == 0
+
+
+def test_migrate_concurrent_idempotent(pg_store, second_pg_store):
+    from backend import db
+
+    pools = [pg_store._pool, second_pg_store._pool]
+    errors = []
+    barrier = threading.Barrier(2)
+
+    def run(pool):
+        try:
+            barrier.wait()
+            db.migrate(pool)
+        except Exception as e:  # pragma: no cover - reported below
+            errors.append(e)
+
+    threads = [threading.Thread(target=run, args=(p,)) for p in pools]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert errors == []
+    db.migrate(pools[0])
+    with pools[0].connection() as conn:
+        rows = conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
+    assert [r[0] for r in rows] == [m[0] for m in db.MIGRATIONS]
+
+
+# ------------------------------------------------------------ member initials
+
+def _initials(store, pid="ucsf-1") -> dict[str, str]:
+    return {m["email"]: m["initials"] for m in store.list_members(pid)}
+
+
+def test_member_added_with_name_gets_default_initials(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    m = store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com", name=" Ann  Bee ")
+    assert m["name"] == "Ann  Bee" and m["initials"] == "AB"
+    assert store.list_audit("ucsf-1")[0]["detail"] == {"email": "a@nyase.com", "role": "staff",
+                                                       "initials": "AB"}
+    m = store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com")
+    assert m["name"] == "" and m["initials"] == ""
+    assert store.list_audit("ucsf-1")[0]["detail"] == {"email": "b@nyase.com", "role": "staff"}
+
+
+def test_member_initials_conflict_chain(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.create_project("abc-2", "ABC", "acc", "x@nyase.com")
+    for email in ["a", "b", "c", "d"]:
+        store.upsert_member("ucsf-1", f"{email}@nyase.com", "staff", "x@nyase.com",
+                            name="Eleanor Siow")
+    assert _initials(store) == {"a@nyase.com": "ES", "b@nyase.com": "ESI",
+                                "c@nyase.com": "ESIO", "d@nyase.com": "ES2"}
+    # per project: another project starts over
+    m = store.upsert_member("abc-2", "a@nyase.com", "staff", "x@nyase.com", name="Eleanor Siow")
+    assert m["initials"] == "ES"
+
+
+def test_existing_member_name_and_initials_never_overwritten(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com", name="Ann Bee")
+    m = store.upsert_member("ucsf-1", "a@nyase.com", "pm", "x@nyase.com", name="Zed Yu")
+    assert (m["name"], m["initials"], m["role"]) == ("Ann Bee", "AB", "pm")
+    # an unnamed member gets the name (and initials) on a later add
+    store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com")
+    m = store.upsert_member("ucsf-1", "b@nyase.com", "staff", "y@nyase.com", name="Zed Yu")
+    assert (m["name"], m["initials"]) == ("Zed Yu", "ZY")
+    entry = store.list_audit("ucsf-1")[0]
+    assert (entry["by"], entry["action"], entry["detail"]) == (
+        "y@nyase.com", "member_name_filled",
+        {"email": "b@nyase.com", "nameSet": True, "initials": "ZY"})
+
+
+def test_sign_in_name_derives_initials_once(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com", name="Ann Bee")
+    store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com")
+    assert store.member_role("ucsf-1", "o2", {"b@nyase.com"}, "Alan Brown") == "staff"
+    assert _initials(store)["b@nyase.com"] == "ABR"  # AB is taken
+    # a later sign-in never changes either
+    store.set_member_initials("ucsf-1", "b@nyase.com", "al", "x@nyase.com")
+    assert store.member_role("ucsf-1", "o2", {"b@nyase.com"}, "Someone Else") == "staff"
+    assert _initials(store)["b@nyase.com"] == "AL"
+
+
+def test_sign_in_without_name_leaves_initials_empty(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com")
+    assert store.member_role("ucsf-1", "o1", {"a@nyase.com"}, "") == "staff"
+    assert _initials(store)["a@nyase.com"] == ""
+
+
+def test_set_member_initials_manual_unique_and_audited(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com", name="Ann Bee")
+    store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com", name="Cy Dee")
+    m = store.set_member_initials("ucsf-1", "B@nyase.com", " xy ", "y@nyase.com")
+    assert m["initials"] == "XY" and m["email"] == "b@nyase.com"
+    entry = store.list_audit("ucsf-1")[0]
+    assert entry["action"] == "member_initials_set"
+    assert entry["detail"] == {"email": "b@nyase.com", "from": "CD", "to": "XY"}
+    with pytest.raises(ValueError, match="initials_taken"):
+        store.set_member_initials("ucsf-1", "b@nyase.com", "ab", "y@nyase.com")
+    for bad in ["", "ABCDE", "A1"]:
+        with pytest.raises(ValueError):
+            store.set_member_initials("ucsf-1", "b@nyase.com", bad, "y@nyase.com")
+    # unchanged: no audit; its own value is not a conflict
+    n = len(store.list_audit("ucsf-1"))
+    assert store.set_member_initials("ucsf-1", "b@nyase.com", "XY", "y@nyase.com")["initials"] == "XY"
+    assert len(store.list_audit("ucsf-1")) == n
+    with pytest.raises(KeyError):
+        store.set_member_initials("ucsf-1", "zz@nyase.com", "ZZ", "y@nyase.com")
+    with pytest.raises(KeyError):
+        store.set_member_initials("nope-1", "a@nyase.com", "ZZ", "y@nyase.com")
+    # a manual value is never changed; a new member with that default gets the extended form
+    m = store.upsert_member("ucsf-1", "c@nyase.com", "staff", "x@nyase.com", name="Xavier Yates")
+    assert m["initials"] == "XYA" and _initials(store)["b@nyase.com"] == "XY"
+
+
+def test_fill_member_name(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com")
+    store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com", name="Ann Bee")
+    out = store.fill_member_name("ucsf-1", "A@nyase.com", "Al Bo", "cli@nyase.com")
+    assert out == {"email": "a@nyase.com", "nameSet": True, "initials": "ABO"}
+    entry = store.list_audit("ucsf-1")[0]
+    assert (entry["action"], entry["by"]) == ("member_name_filled", "cli@nyase.com")
+    # already named and initialled: nothing changes, no audit
+    n = len(store.list_audit("ucsf-1"))
+    out = store.fill_member_name("ucsf-1", "b@nyase.com", "Other Name", "cli@nyase.com")
+    assert out == {"email": "b@nyase.com", "nameSet": False, "initials": ""}
+    assert len(store.list_audit("ucsf-1")) == n
+    assert {m["email"]: m["name"] for m in store.list_members("ucsf-1")}["b@nyase.com"] == "Ann Bee"
+    with pytest.raises(KeyError):
+        store.fill_member_name("ucsf-1", "zz@nyase.com", "Zed", "cli@nyase.com")
+    with pytest.raises(ValueError):
+        store.fill_member_name("ucsf-1", "a@nyase.com", "x" * 201, "cli@nyase.com")
+
+
+def test_fill_member_name_derives_from_the_stored_name(store):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com")
+    store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com")
+    # a sign-in name with no letters gives no initials
+    store.member_role("ucsf-1", "o1", {"a@nyase.com"}, "123")
+    assert _initials(store)["a@nyase.com"] == ""
+    out = store.fill_member_name("ucsf-1", "a@nyase.com", "Ann Bee", "cli@nyase.com")
+    assert out == {"email": "a@nyase.com", "nameSet": False, "initials": ""}  # name kept
+    # a named member without initials (named before initials existed) gets them
+    _set_member_raw(store, "ucsf-1", "b@nyase.com", "Bo Cy")
+    out = store.fill_member_name("ucsf-1", "b@nyase.com", "Ignored Name", "cli@nyase.com")
+    assert out == {"email": "b@nyase.com", "nameSet": False, "initials": "BC"}
+
+
+def _set_member_raw(store, pid, email, name):
+    """A display name with no initials, as rows named before initials existed are."""
+    if isinstance(store, InMemoryStore):
+        store._members[(pid, email)]["display_name"] = name
+        return
+    with store._tx() as conn:
+        conn.execute("UPDATE project_members SET display_name = %s"
+                     " WHERE project_id = %s AND user_key = %s", (name, pid, email))
+
+
+# ====================================================================== field catalog
+
+CP = "cat-1"  # catalog tables reference projects(id): the project must exist
+ATTR, ATTR2 = "a0000000-0000-0000-0000-000000000001", "a0000000-0000-0000-0000-000000000002"
+OPT1, OPT2 = "b0000000-0000-0000-0000-000000000001", "b0000000-0000-0000-0000-000000000002"
+
+
+def _cat_project(store, pid=CP):
+    store.create_project(pid, "Catalog", "acc", "x@nyase.com")
+    return pid
+
+
+def _df(kinds=(), options=(), name=None):
+    from backend.store import DiscoveredField
+    return DiscoveredField(kinds=set(kinds), options=set(options), name=name)
+
+
+def _fields(store, pid=CP):
+    return {f["field_key"]: f for f in store.get_catalog(pid, "rfi")["fields"]}
+
+
+def _options(store, pid=CP):
+    return {(o["field_key"], o["option_id"]): o for o in store.get_catalog(pid, "rfi")["options"]}
+
+
+def _version(store, pid=CP):
+    return store.get_catalog(pid, "rfi")["version"]
+
+
+def test_catalog_empty_version_0(store):
+    _cat_project(store)
+    assert store.get_catalog(CP, "rfi") == {"version": 0, "fields": [], "options": []}
+    assert store.get_catalog("nope-1", "rfi") == {"version": 0, "fields": [], "options": []}
+
+
+def test_record_discovered_inserts_and_refreshes(store, clock):
+    _cat_project(store)
+    t0 = clock()
+    n = store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1, OPT2})}, t0)
+    assert n == 3  # one field, two options
+    assert _version(store) == 1
+    f = _fields(store)[ATTR]
+    assert f == {"field_key": ATTR, "origin": "custom", "name_sync": None, "name_import": None,
+                 "name_manual": None, "value_kind": "options", "hidden": False,
+                 "first_seen_at": t0, "last_seen_at": t0, "updated_at": t0, "updated_by": "sync"}
+    o = _options(store)[(ATTR, OPT1)]
+    assert o == {"field_key": ATTR, "option_id": OPT1, "name_sync": None, "name_import": None,
+                 "name_manual": None, "hidden": False, "first_seen_at": t0, "last_seen_at": t0,
+                 "updated_at": t0, "updated_by": "sync"}
+
+    # a sighting within CATALOG_SEEN_RESOLUTION writes nothing (every sync sees the fields)
+    gen = store.view_generation(CP)
+    t_soon = clock.advance(minutes=10)
+    assert store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, t_soon) == 0
+    assert _fields(store)[ATTR]["last_seen_at"] == t0
+    assert store.view_generation(CP) == gen
+
+    t1 = clock.advance(days=1)
+    assert store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, t1) == 0
+    assert _version(store) == 1
+    assert _fields(store)[ATTR]["last_seen_at"] == t1
+    assert _fields(store)[ATTR]["first_seen_at"] == t0
+    assert _fields(store)[ATTR]["updated_at"] == t0  # a seen-time refresh is not a change
+    assert _options(store)[(ATTR, OPT1)]["last_seen_at"] == t1
+    assert _options(store)[(ATTR, OPT2)]["last_seen_at"] == t0
+    # an earlier seen_at never moves last_seen_at back
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"})}, t0)
+    assert _fields(store)[ATTR]["last_seen_at"] == t1
+    # a sync name is a change; built-in / reserved keys are never stored
+    assert store.record_discovered(CP, "rfi", {ATTR: _df(name=" Increment "),
+                                               "status": _df({"text"}),
+                                               "daysOpen": _df({"number"})}, t1) == 1
+    assert _fields(store)[ATTR]["name_sync"] == "Increment"
+    assert set(_fields(store)) == {ATTR}
+    assert _version(store) == 2
+    assert store.record_discovered(CP, "rfi", {}, t1) == 0
+
+
+def test_record_discovered_widens_kind(store, clock):
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, clock())
+    assert store.record_discovered(CP, "rfi", {ATTR: _df({"text"})}, clock()) == 1
+    assert _fields(store)[ATTR]["value_kind"] == "text"
+    store.record_discovered(CP, "rfi", {ATTR2: _df()}, clock())
+    assert _fields(store)[ATTR2]["value_kind"] == "unknown"
+    assert store.record_discovered(CP, "rfi", {ATTR2: _df({"date"})}, clock()) == 1
+    assert _fields(store)[ATTR2]["value_kind"] == "date"
+    assert store.record_discovered(CP, "rfi", {ATTR2: _df({"date"})}, clock()) == 0
+
+
+def test_widen_kind_rules():
+    from backend.store import widen_kind
+    assert widen_kind("date", []) == "date"
+    assert widen_kind("unknown", ["date"]) == "date"
+    assert widen_kind("unknown", ["date", "text"]) == "text"
+    assert widen_kind("options", ["options", "options"]) == "options"
+    assert widen_kind("options", ["text"]) == "text"
+    assert widen_kind("number", ["date"]) == "date"  # epoch-ms values recorded as numbers
+    assert widen_kind("number", ["date", "number"]) == "text"
+    assert widen_kind("date", ["number"]) == "text"
+
+
+def test_check_catalog_name_and_fold():
+    from backend.store import check_catalog_name, fold_name
+    assert check_catalog_name("  Increment ") == "Increment"
+    assert check_catalog_name("x" * 120) == "x" * 120
+    for bad in ("", "   ", "x" * 121, "a\x07b", "a\nb", None, 3):
+        with pytest.raises(ValueError):
+            check_catalog_name(bad)
+    assert fold_name("  INC   3 ") == "inc 3"
+
+
+def test_set_catalog_names_import_never_touches_manual(store, clock):
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, clock())
+    store.update_catalog_field(CP, "rfi", ATTR, name="My Name", expected_version=1,
+                               by="pm@nyase.com")
+    v = _version(store)
+    clock.advance(minutes=1)
+    n = store.set_catalog_names(CP, "rfi", "import", {ATTR: "Increment"},
+                                {ATTR: {OPT1: "INC 3"}}, "import")
+    assert n == {"fields": 1, "options": 1}
+    f = _fields(store)[ATTR]
+    assert (f["name_import"], f["name_manual"], f["name_sync"]) == ("Increment", "My Name", None)
+    assert (f["updated_at"], f["updated_by"]) == (clock(), "import")
+    assert _options(store)[(ATTR, OPT1)]["name_import"] == "INC 3"
+    assert _version(store) == v + 1  # one bump for the whole call
+    # same names again: nothing changed, no bump
+    assert store.set_catalog_names(CP, "rfi", "import", {ATTR: "Increment"},
+                                   {ATTR: {OPT1: "INC 3"}}, "import") == {"fields": 0,
+                                                                          "options": 0}
+    assert _version(store) == v + 1
+    store.set_catalog_names(CP, "rfi", "sync", {ATTR: "From ACC"}, {}, "sync")
+    assert _fields(store)[ATTR]["name_sync"] == "From ACC"
+    with pytest.raises(ValueError):
+        store.set_catalog_names(CP, "rfi", "manual", {ATTR: "x"}, {}, "x")
+
+
+def test_set_catalog_names_clear_only_when_unchanged(store, clock):
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, clock())
+    store.set_catalog_names(CP, "rfi", "sync", {ATTR: "Area"}, {ATTR: {OPT1: "A 4"}}, "sync")
+    store.set_catalog_names(CP, "rfi", "import", {}, {ATTR: {OPT1: "Imp"}}, "import")
+    v = _version(store)
+    # a name that changed since (compare-and-clear) is kept; nothing changes, no bump
+    n = store.set_catalog_names(CP, "rfi", "sync", {}, {}, "sync",
+                                clear={"fields": {ATTR: "Other"}, "options": {}})
+    assert n == {"fields": 0, "options": 0} and _version(store) == v
+    n = store.set_catalog_names(CP, "rfi", "sync", {}, {}, "sync",
+                                clear={"fields": {ATTR: "Area"},
+                                       "options": {ATTR: {OPT1: "A 4"}}})
+    assert n == {"fields": 1, "options": 1} and _version(store) == v + 1
+    assert _fields(store)[ATTR]["name_sync"] is None
+    opt = _options(store)[(ATTR, OPT1)]
+    assert (opt["name_sync"], opt["name_import"]) == (None, "Imp")  # only the sync column
+
+
+def test_set_catalog_names_seed_writes_manual(store):
+    _cat_project(store)
+    n = store.set_catalog_names(CP, "rfi", "seed", {ATTR: "Increment"}, {ATTR: {OPT1: "INC 1"}},
+                                "seed@nyase.com")
+    assert n == {"fields": 1, "options": 1}
+    assert _fields(store)[ATTR]["name_manual"] == "Increment"
+    assert _fields(store)[ATTR]["name_import"] is None
+    assert _options(store)[(ATTR, OPT1)]["name_manual"] == "INC 1"
+
+
+def test_set_catalog_names_creates_unseen_rows(store, clock):
+    _cat_project(store)
+    n = store.set_catalog_names(CP, "rfi", "import", {}, {ATTR: {OPT1: "INC 1"}}, "import")
+    assert n == {"fields": 0, "options": 1}
+    f = _fields(store)[ATTR]  # the field row is created unnamed for its option
+    assert (f["origin"], f["value_kind"], f["first_seen_at"], f["last_seen_at"],
+            f["name_import"]) == ("custom", "unknown", None, None, None)
+    o = _options(store)[(ATTR, OPT1)]
+    assert (o["first_seen_at"], o["last_seen_at"], o["name_import"]) == (None, None, "INC 1")
+    assert _version(store) == 1
+    # built-in and reserved keys are never stored
+    assert store.set_catalog_names(CP, "rfi", "import", {"title": "T", "anyText": "A"},
+                                   {"status": {"open": "Open"}}, "import") == {"fields": 0,
+                                                                               "options": 0}
+    assert set(_fields(store)) == {ATTR}
+    # discovery later fills the seen times
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, clock())
+    assert _fields(store)[ATTR]["first_seen_at"] == clock()
+    assert _fields(store)[ATTR]["value_kind"] == "options"
+    assert _options(store)[(ATTR, OPT1)]["first_seen_at"] == clock()
+
+
+def test_set_catalog_names_skips_invalid_names(store):
+    _cat_project(store)
+    n = store.set_catalog_names(CP, "rfi", "import",
+                                {ATTR: "", ATTR2: "x" * 121, "a3": "a\x07b"},
+                                {ATTR: {OPT1: "   "}}, "import")
+    assert n == {"fields": 0, "options": 0}
+    assert store.get_catalog(CP, "rfi") == {"version": 0, "fields": [], "options": []}
+
+
+def test_update_field_name_clear_and_hide_bump_version(store, clock):
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"text"})}, clock())
+    store.set_catalog_names(CP, "rfi", "import", {ATTR: "Imported"}, {}, "import")
+    assert _version(store) == 2
+    clock.advance(minutes=1)
+    v = store.update_catalog_field(CP, "rfi", ATTR, name="  Manual  ", expected_version=2,
+                                   by="pm@nyase.com")
+    assert v == 3 == _version(store)
+    f = _fields(store)[ATTR]
+    assert (f["name_manual"], f["name_import"]) == ("Manual", "Imported")
+    assert (f["updated_at"], f["updated_by"]) == (clock(), "pm@nyase.com")
+    v = store.update_catalog_field(CP, "rfi", ATTR, name=None, expected_version=3,
+                                   by="pm@nyase.com")
+    assert v == 4 and _fields(store)[ATTR]["name_manual"] is None
+    v = store.update_catalog_field(CP, "rfi", ATTR, hidden=True, expected_version=4,
+                                   by="pm@nyase.com")
+    assert v == 5 and _fields(store)[ATTR]["hidden"] is True
+    # no change: version kept, nothing audited
+    n_audit = len(store.list_audit(CP))
+    assert store.update_catalog_field(CP, "rfi", ATTR, hidden=True, expected_version=5,
+                                      by="pm@nyase.com") == 5
+    assert len(store.list_audit(CP)) == n_audit
+    with pytest.raises(ValueError):
+        store.update_catalog_field(CP, "rfi", ATTR, name="a\x07b", expected_version=5,
+                                   by="pm@nyase.com")
+    assert _version(store) == 5
+
+
+def test_update_stale_version_raises_and_writes_nothing(store, clock):
+    from backend.errors import StaleCatalog
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, clock())
+    before = store.get_catalog(CP, "rfi")
+    n_audit = len(store.list_audit(CP))
+    with pytest.raises(StaleCatalog) as e:
+        store.update_catalog_field(CP, "rfi", ATTR, name="X", expected_version=0, by="pm")
+    assert e.value.version == 1
+    with pytest.raises(StaleCatalog):
+        store.update_catalog_option(CP, "rfi", ATTR, OPT1, name="X", expected_version=7,
+                                    by="pm")
+    with pytest.raises(StaleCatalog):  # stale wins over a built-in hide too
+        store.update_catalog_field(CP, "rfi", "title", hidden=True, expected_version=0,
+                                   by="pm")
+    assert store.get_catalog(CP, "rfi") == before
+    assert len(store.list_audit(CP)) == n_audit
+
+
+def test_update_duplicate_name_folded(store, clock):
+    from backend.errors import DuplicateName
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"text"}), ATTR2: _df({"text"}),
+                                        "a3": _df({"text"})}, clock())
+    store.set_catalog_names(CP, "rfi", "import", {ATTR: "Increment", "a3": "Hidden One"}, {},
+                            "import")
+    v = store.update_catalog_field(CP, "rfi", "a3", hidden=True, expected_version=2, by="pm")
+    with pytest.raises(DuplicateName) as e:
+        store.update_catalog_field(CP, "rfi", ATTR2, name="  increment ", expected_version=v,
+                                   by="pm")
+    assert (e.value.name, e.value.what) == ("increment", "field")
+    assert _fields(store)[ATTR2]["name_manual"] is None and _version(store) == v
+    # a hidden field's name may be reused
+    v = store.update_catalog_field(CP, "rfi", ATTR2, name="hidden  ONE", expected_version=v,
+                                   by="pm")
+    assert _fields(store)[ATTR2]["name_manual"] == "hidden  ONE"
+    # un-hiding the other one now clashes
+    with pytest.raises(DuplicateName):
+        store.update_catalog_field(CP, "rfi", "a3", hidden=False, expected_version=v, by="pm")
+    # renaming a field to its own name (other case) is fine
+    v = store.update_catalog_field(CP, "rfi", ATTR, name="INCREMENT", expected_version=v,
+                                   by="pm")
+    assert _fields(store)[ATTR]["name_manual"] == "INCREMENT"
+
+
+def test_update_duplicate_builtin_name(store, clock):
+    from backend.errors import DuplicateName
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"text"})}, clock())
+    with pytest.raises(DuplicateName) as e:
+        store.update_catalog_field(CP, "rfi", ATTR, name="status", expected_version=1, by="pm")
+    assert e.value.what == "field"
+    # a hidden built-in's name is free
+    v = store.update_catalog_field(CP, "rfi", "status", hidden=True, expected_version=1,
+                                   by="pm")
+    v = store.update_catalog_field(CP, "rfi", ATTR, name="Status", expected_version=v, by="pm")
+    with pytest.raises(DuplicateName):  # and showing the built-in again clashes
+        store.update_catalog_field(CP, "rfi", "status", hidden=False, expected_version=v,
+                                   by="pm")
+
+
+def test_update_option_duplicate_within_field_only(store, clock):
+    from backend.errors import DuplicateName
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1, OPT2}),
+                                        ATTR2: _df({"options"}, {OPT1})}, clock())
+    store.set_catalog_names(CP, "rfi", "import", {}, {ATTR: {OPT1: "INC 3"}}, "import")
+    v = _version(store)
+    with pytest.raises(DuplicateName) as e:
+        store.update_catalog_option(CP, "rfi", ATTR, OPT2, name=" inc  3", expected_version=v,
+                                    by="pm")
+    assert (e.value.name, e.value.what) == ("inc  3", "option")
+    # the same name on another field's option is fine
+    v = store.update_catalog_option(CP, "rfi", ATTR2, OPT1, name="INC 3", expected_version=v,
+                                    by="pm")
+    assert _options(store)[(ATTR2, OPT1)]["name_manual"] == "INC 3"
+    # once the clashing option is hidden its name is free
+    v = store.update_catalog_option(CP, "rfi", ATTR, OPT1, hidden=True, expected_version=v,
+                                    by="pm")
+    v = store.update_catalog_option(CP, "rfi", ATTR, OPT2, name="INC 3", expected_version=v,
+                                    by="pm")
+    assert _options(store)[(ATTR, OPT2)]["name_manual"] == "INC 3"
+    assert _options(store)[(ATTR, OPT1)]["hidden"] is True
+    assert v == _version(store)
+
+
+def test_builtin_hide_only(store, clock):
+    _cat_project(store)
+    v = store.update_catalog_field(CP, "rfi", "title", hidden=True, expected_version=0,
+                                   by="pm")
+    assert v == 1
+    f = _fields(store)["title"]
+    assert (f["origin"], f["hidden"], f["name_manual"], f["updated_by"]) == (
+        "builtin", True, None, "pm")
+    v = store.update_catalog_field(CP, "rfi", "title", hidden=False, expected_version=v,
+                                   by="pm")
+    assert _fields(store)["title"]["hidden"] is False
+    with pytest.raises(ValueError):
+        store.update_catalog_field(CP, "rfi", "title", name="Subject", expected_version=v,
+                                   by="pm")
+    with pytest.raises(KeyError):
+        store.update_catalog_option(CP, "rfi", "status", "open", hidden=True,
+                                    expected_version=v, by="pm")
+    # showing a built-in that was never hidden: nothing to do
+    assert store.update_catalog_field(CP, "rfi", "question", hidden=False, expected_version=v,
+                                      by="pm") == v
+    assert "question" not in _fields(store)
+
+
+def test_update_unknown_key_keyerror(store, clock):
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, clock())
+    with pytest.raises(KeyError):
+        store.update_catalog_field(CP, "rfi", ATTR2, name="X", expected_version=1, by="pm")
+    with pytest.raises(KeyError):
+        store.update_catalog_option(CP, "rfi", ATTR, OPT2, name="X", expected_version=1,
+                                    by="pm")
+    with pytest.raises(KeyError):
+        store.update_catalog_option(CP, "rfi", ATTR2, OPT1, name="X", expected_version=1,
+                                    by="pm")
+    with pytest.raises(KeyError):
+        store.update_catalog_field("nope-1", "rfi", ATTR, name="X", expected_version=0,
+                                   by="pm")
+    assert _version(store) == 1
+
+
+def test_catalog_audit_rows(store, clock):
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, clock())
+    store.set_catalog_names(CP, "rfi", "import", {ATTR: "Increment"}, {ATTR: {OPT1: "INC 3"}},
+                            "import")
+    clock.advance(seconds=1)
+    v = store.update_catalog_field(CP, "rfi", ATTR, name="Phase", expected_version=2,
+                                   by="pm@nyase.com")
+    clock.advance(seconds=1)
+    v = store.update_catalog_option(CP, "rfi", ATTR, OPT1, hidden=True, expected_version=v,
+                                    by="pm@nyase.com")
+    clock.advance(seconds=1)
+    store.update_catalog_field(CP, "rfi", "title", hidden=True, expected_version=v,
+                               by="pm@nyase.com")
+    audit = store.list_audit(CP)[:3]
+    assert [(a["action"], a["by"]) for a in audit] == [
+        ("field_updated", "pm@nyase.com"), ("option_updated", "pm@nyase.com"),
+        ("field_updated", "pm@nyase.com")]
+    assert audit[2]["detail"] == {"key": ATTR, "before": {"name": "Increment", "hidden": False},
+                                  "after": {"name": "Phase", "hidden": False}}
+    assert audit[1]["detail"] == {"key": ATTR, "option": OPT1,
+                                  "before": {"name": "INC 3", "hidden": False},
+                                  "after": {"name": "INC 3", "hidden": True}}
+    assert audit[0]["detail"] == {"key": "title", "before": {"name": "Title", "hidden": False},
+                                  "after": {"name": "Title", "hidden": True}}
+
+
+def test_catalog_never_deletes(store, clock):
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1, OPT2})}, clock())
+    clock.advance(days=30)
+    store.record_discovered(CP, "rfi", {ATTR2: _df({"text"})}, clock())
+    v = _version(store)
+    store.update_catalog_field(CP, "rfi", ATTR, hidden=True, expected_version=v, by="pm")
+    store.set_catalog_names(CP, "rfi", "import", {ATTR2: "Other"}, {}, "import")
+    assert set(_fields(store)) == {ATTR, ATTR2}
+    assert set(_options(store)) == {(ATTR, OPT1), (ATTR, OPT2)}
+
+
+def test_catalog_project_isolation(store, clock):
+    _cat_project(store)
+    _cat_project(store, "cat-2")
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1})}, clock())
+    store.set_catalog_names(CP, "rfi", "import", {ATTR: "Increment"}, {}, "import")
+    assert store.get_catalog("cat-2", "rfi") == {"version": 0, "fields": [], "options": []}
+    store.record_discovered("cat-2", "rfi", {ATTR: _df({"text"})}, clock())
+    # the same name in another project is no duplicate
+    store.update_catalog_field("cat-2", "rfi", ATTR, name="Increment", expected_version=1,
+                               by="pm")
+    assert _fields(store, CP)[ATTR]["value_kind"] == "options"
+    assert _fields(store, "cat-2")[ATTR]["name_manual"] == "Increment"
+    assert _fields(store, CP)[ATTR]["name_manual"] is None
+    assert (_version(store, CP), _version(store, "cat-2")) == (2, 2)
+
+
+def test_catalog_bad_item_kind_valueerror(store, clock):
+    _cat_project(store)
+    calls = [
+        lambda: store.get_catalog(CP, "issue"),
+        lambda: store.record_discovered(CP, "issue", {ATTR: _df({"text"})}, clock()),
+        lambda: store.set_catalog_names(CP, "issue", "import", {ATTR: "X"}, {}, "import"),
+        lambda: store.update_catalog_field(CP, "issue", ATTR, hidden=True,
+                                           expected_version=0, by="pm"),
+        lambda: store.update_catalog_option(CP, "issue", ATTR, OPT1, hidden=True,
+                                            expected_version=0, by="pm"),
+    ]
+    for call in calls:
+        with pytest.raises(ValueError):
+            call()
+    assert store.get_catalog(CP, "rfi") == {"version": 0, "fields": [], "options": []}
+
+
+def test_catalog_writes_need_a_project(store, clock):
+    with pytest.raises(KeyError):
+        store.record_discovered("nope-1", "rfi", {ATTR: _df({"text"})}, clock())
+    with pytest.raises(KeyError):
+        store.set_catalog_names("nope-1", "rfi", "import", {ATTR: "X"}, {}, "import")
+
+
+def test_platform_change_clears_catalog(store, clock):
+    store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
+    store.create_project("abc-2", "ABC", "acc", "x@nyase.com")
+    store.set_platform_project("ucsf-1", HUB, PLAT_A, "Project A", "US", "y@nyase.com")
+    for pid in ("ucsf-1", "abc-2"):
+        store.record_discovered(pid, "rfi", {ATTR: _df({"options"}, {OPT1})}, clock())
+        store.update_catalog_field(pid, "rfi", "title", hidden=True, expected_version=1,
+                                   by="pm")
+    # the same platform project keeps the catalog
+    store.set_platform_project("ucsf-1", HUB, f"b.{PLAT_A}", "Project A2", "US", "y@nyase.com")
+    assert _version(store, "ucsf-1") == 2
+    store.set_platform_project("ucsf-1", HUB, PLAT_B, "Project B", "US", "y@nyase.com")
+    assert store.get_catalog("ucsf-1", "rfi") == {"version": 0, "fields": [], "options": []}
+    counts = store.project_row_counts("ucsf-1")
+    assert (counts["catalog_fields"], counts["catalog_options"],
+            counts["catalog_versions"]) == (0, 0, 0)
+    assert _version(store, "abc-2") == 2 and set(_fields(store, "abc-2")) == {ATTR, "title"}
+    # a locked platform project (data exists) keeps its catalog too
+    store.start_sync("abc-2", "incremental")
+    with pytest.raises(ValueError, match="^platform_project_locked$"):
+        store.set_platform_project("abc-2", HUB, PLAT_B, "Project B", "US", "y@nyase.com")
+    assert _version(store, "abc-2") == 2
+
+
+def test_catalog_row_counts(store, clock):
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"options"}, {OPT1, OPT2})}, clock())
+    counts = store.project_row_counts(CP)
+    assert (counts["catalog_fields"], counts["catalog_options"],
+            counts["catalog_versions"]) == (1, 2, 1)
+
+
+def test_catalog_concurrent_updates_one_wins(store, clock):
+    """Two editors holding the same version: exactly one update lands."""
+    from backend.errors import StaleCatalog
+    _cat_project(store)
+    store.record_discovered(CP, "rfi", {ATTR: _df({"text"}), ATTR2: _df({"text"})}, clock())
+    results: list = []
+    start = threading.Barrier(2)
+
+    def edit(key, name):
+        start.wait()
+        try:
+            results.append(store.update_catalog_field(CP, "rfi", key, name=name,
+                                                      expected_version=1, by="pm"))
+        except StaleCatalog as e:
+            results.append(e)
+
+    threads = [threading.Thread(target=edit, args=(k, n))
+               for k, n in ((ATTR, "One"), (ATTR2, "Two"))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(type(r).__name__ for r in results) == ["StaleCatalog", "int"]
+    assert _version(store) == 2
+
+
+# ====================================================================== conditions (migration 9)
+
+CND = "cond-1"
+
+
+def test_migration_9_is_additive_and_backfills_in_scope():
+    """Migration 9 is appended after 8, only adds (the old container keeps running during the
+    deploy swap) and fills `rfis.in_scope` with today's rule in the migration itself."""
+    import re
+
+    from backend import db
+    from backend.store import PROJECT_DATA_TABLES
+
+    assert db.MIGRATIONS[8] == (9, db._MIGRATION_CONDITIONS)
+    assert [v for v, _ in db.MIGRATIONS][:9] == list(range(1, 10))
+    sql = db._MIGRATION_CONDITIONS
+    assert db._BACKFILL_IN_SCOPE in sql
+    assert sql.index("ADD COLUMN in_scope") < sql.index(db._BACKFILL_IN_SCOPE)
+    for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER COLUMN", "ALTER TYPE"):
+        assert re.search(rf"\b{word}\b", sql, re.I) is None, word
+    assert "'open','openRev1','openRev2'" in db._BACKFILL_IN_SCOPE.replace(" ", "")
+    for table in ("views", "view_decisions"):
+        assert table in db.DATA_TABLES and table in PROJECT_DATA_TABLES
+
+
+def test_legacy_in_scope_is_todays_rule(rfi_factory):
+    from backend.store import legacy_in_scope
+
+    assert legacy_in_scope(rfi_factory(status="openRev2"), ME) is True
+    assert legacy_in_scope(rfi_factory(status="closed"), ME) is False
+    assert legacy_in_scope(rfi_factory(assignedTo=[{"id": OTHER}]), ME) is False
+    assert legacy_in_scope(rfi_factory(), None) is False
+
+
+def _set_in_scope_false(store, pid):
+    """Simulate migration 9's new column before its backfill: every row out of scope."""
+    if hasattr(store, "_pool"):
+        with store._pool.connection() as conn:
+            conn.execute("UPDATE rfis SET in_scope = false WHERE project_id = %s", (pid,))
+    else:
+        for (p, _), row in store._rfis.items():
+            if p == pid:
+                row.in_scope = False
+
+
+def _backfill_in_scope(store):
+    """Run migration 9's backfill (Postgres: the exact migration statement)."""
+    if hasattr(store, "_pool"):
+        from backend import db
+
+        with store._pool.connection() as conn:
+            conn.execute(db._BACKFILL_IN_SCOPE)
+    else:
+        store._backfill_in_scope()
+
+
+def test_upsert_in_scope_legacy_rule_default(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    mine = rfi_factory(status="openRev1")
+    closed = rfi_factory(status="closed")
+    theirs = rfi_factory(assignedTo=[{"id": OTHER}])
+    store.upsert_search_rows(P, [mine, closed])
+    store.upsert_detail_rows(P, [theirs])
+    assert store.scope_ids(P) == {mine["id"]}
+    store.upsert_search_rows(P, [{**mine, "status": "closed"}])
+    store.upsert_detail_rows(P, [{**theirs, "assignedTo": [{"id": ME}]}])
+    assert store.scope_ids(P) == {theirs["id"]}
+    store.upsert_search_rows("no-identity", [mine])  # no connected identity: nothing in scope
+    assert store.scope_ids("no-identity") == set()
+
+
+def test_upsert_in_scope_custom_predicate(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    x = rfi_factory(status="closed", title="X marks")
+    y = rfi_factory(status="open", title="Y")
+    scope = lambda data: data["title"].startswith("X")  # noqa: E731
+    store.upsert_search_rows(P, [x, y], scope=scope)
+    assert store.scope_ids(P) == {x["id"]}
+    # a scope fn given: became_candidate_at tracks group 1 entry, not in_scope
+    assert store.get_rfi(P, x["id"]).became_candidate_at is None  # closed: group 3
+    assert store.get_rfi(P, y["id"]).became_candidate_at == t0  # open + NYA: group 1
+    clock.advance(minutes=1)
+    store.upsert_detail_rows(P, [{**y, "title": "X now"}], scope=scope)
+    assert store.scope_ids(P) == {x["id"], y["id"]}
+    assert store.get_rfi(P, y["id"]).became_candidate_at == t0  # stayed group 1
+    # the predicate sees the merged row (search rows keep the stored fields)
+    store.upsert_search_rows(P, [{"id": y["id"], "status": "closed"}],
+                             scope=lambda d: d["title"] == "X now" and d["status"] == "closed")
+    assert y["id"] in store.scope_ids(P)
+
+
+def test_became_candidate_matches_legacy_rule(store, clock, rfi_factory):
+    """Same timestamps as the old SQL (status/assignee of the stored row)."""
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    new_in = rfi_factory(status="open")
+    out_in = rfi_factory(status="closed")
+    in_in = rfi_factory(status="open")
+    in_out_in = rfi_factory(status="open")
+    revived = rfi_factory(status="open")
+    store.upsert_search_rows(P, [new_in, out_in, in_in, in_out_in, revived])
+    assert store.get_rfi(P, new_in["id"]).became_candidate_at == t0
+    assert store.get_rfi(P, out_in["id"]).became_candidate_at is None
+    t1 = clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**out_in, "status": "openRev1"},
+                                 {**in_in, "title": "edited"},
+                                 {**in_out_in, "assignedTo": [{"id": OTHER}]}])
+    store.mark_deleted(P, {revived["id"]})
+    assert store.get_rfi(P, out_in["id"]).became_candidate_at == t1
+    assert store.get_rfi(P, in_in["id"]).became_candidate_at == t0
+    assert store.get_rfi(P, in_out_in["id"]).became_candidate_at == t0  # not cleared
+    t2 = clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**in_out_in, "assignedTo": [{"id": ME}]}, revived])
+    assert store.get_rfi(P, in_out_in["id"]).became_candidate_at == t2
+    assert store.get_rfi(P, revived["id"]).became_candidate_at == t2
+    assert store.scope_ids(P) == {new_in["id"], out_in["id"], in_in["id"], in_out_in["id"],
+                                  revived["id"]}
+
+
+def test_upsert_after_migration_keeps_became_candidate_at(store, clock, rfi_factory):
+    """Review Focus 1: the first sync after migration 9 must not mark every in-scope RFI new."""
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    a, b, out = rfi_factory(), rfi_factory(), rfi_factory(status="closed")
+    store.upsert_search_rows(P, [a, b, out])
+    # without the backfill, an edit of a row stored out of scope would stamp it "new"
+    _set_in_scope_false(store, P)
+    t1 = clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**a, "title": "edited"}])
+    assert store.get_rfi(P, a["id"]).became_candidate_at == t1
+    # the migration's backfill restores today's rule, so nothing joins on its next upsert
+    _set_in_scope_false(store, P)
+    _backfill_in_scope(store)
+    assert store.scope_ids(P) == {a["id"], b["id"]}
+    clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**a, "title": "edited"}, b])  # unchanged rows
+    store.upsert_search_rows(P, [{**b, "title": "edited too"}])  # changed, still in scope
+    store.upsert_detail_rows(P, [{**a, "title": "edited", "question": "q"}])
+    assert store.get_rfi(P, a["id"]).became_candidate_at == t1
+    assert store.get_rfi(P, b["id"]).became_candidate_at == t0
+    assert store.get_rfi(P, out["id"]).became_candidate_at is None
+
+
+def test_scope_rows_ids_without_detail(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    rows = [rfi_factory(id=i) for i in ("b", "a", "C", "d")]
+    store.upsert_search_rows(P, rows[:3] + [rfi_factory(id="x", status="closed")])
+    store.upsert_detail_rows(P, [rows[3]])
+    store.mark_deleted(P, {"b"})
+    assert store.scope_ids(P) == {"a", "C", "d"}
+    assert [r.data["id"] for r in store.scope_rows(P)] == ["C", "a", "d"]
+    assert store.scope_without_detail(P) == ["C", "a"]
+    assert store.scope_ids("other-project") == set()
+    assert store.scope_rows("other-project") == []
+
+
+def test_rescope_newly_in_keeps_became_and_sets_hash(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    a, b = rfi_factory(status="open"), rfi_factory(status="closed", title="X b")
+    gone = rfi_factory(status="closed", title="X gone")
+    store.upsert_search_rows(P, [a, b, gone])
+    store.mark_deleted(P, {gone["id"]})
+    assert store.get_project(P)["scope_hash"] is None
+    clock.advance(minutes=5)
+    changed = store.rescope(P, lambda d: d["title"].startswith("X"), "hash-1")
+    assert changed == 3  # a out, b in, gone in
+    assert store.scope_ids(P) == {b["id"]}
+    assert store.get_rfi(P, b["id"]).became_candidate_at is None  # kept: never "new"
+    assert store.get_rfi(P, a["id"]).became_candidate_at == t0  # left scope: kept
+    assert store.get_project(P)["scope_hash"] == "hash-1"
+    assert store.get_project(P)["updated_at"] == t0  # not a project edit
+    assert store.rescope(P, lambda d: d["title"].startswith("X"), "hash-1") == 0
+    with pytest.raises(KeyError):
+        store.rescope("nope-1", lambda d: True, "h")
+
+
+def test_settings_doc_versioning_and_409(store):
+    from backend.errors import StaleSettings
+
+    store.create_project(CND, "Cond", "acc", "a@nyase.com")
+    assert store.get_settings_doc(CND, "received:rfi") == {"version": 0, "value": None}
+    assert store.put_settings_doc(CND, "received:rfi", {"v": 1}, 0, "a@nyase.com") == 1
+    assert store.get_settings_doc(CND, "received:rfi") == {"version": 1, "value": {"v": 1}}
+    with pytest.raises(StaleSettings) as e:
+        store.put_settings_doc(CND, "received:rfi", {"v": 2}, 0, "b@nyase.com")
+    assert (e.value.version, e.value.value) == (1, {"v": 1})
+    assert store.get_settings_doc(CND, "received:rfi") == {"version": 1, "value": {"v": 1}}
+    assert store.put_settings_doc(CND, "received:rfi", {"v": 2}, 1, "b@nyase.com") == 2
+    assert store.get_settings_doc(CND, "tag_sets:rfi") == {"version": 0, "value": None}
+    assert store.put_settings_doc(CND, "tag_sets:rfi", [{"id": "inc"}], 0, "a@nyase.com") == 1
+    assert store.get_settings_doc(CND, "received:rfi")["version"] == 2
+    with pytest.raises(StaleSettings) as e:
+        store.put_settings_doc(CND, "scope", {"v": 1}, 3, "a@nyase.com")
+    assert e.value.version == 0
+    with pytest.raises(ValueError):
+        store.get_settings_doc(CND, "increments")
+    with pytest.raises(ValueError):
+        store.put_settings_doc(CND, "increments", {}, 0, "a@nyase.com")
+    with pytest.raises(ValueError):
+        store.put_settings_doc(CND, "scope", None, 0, "a@nyase.com")
+    with pytest.raises(KeyError):
+        store.put_settings_doc("nope-1", "received:rfi", {}, 0, "a@nyase.com")
+    with pytest.raises(KeyError):
+        store.get_settings_doc("nope-1", "scope")
+    assert store.get_settings_doc("nope-1", "received:rfi") == {"version": 0, "value": None}
+
+
+def test_settings_doc_audit_rows(store):
+    from backend.errors import StaleSettings
+
+    store.create_project(CND, "Cond", "acc", "a@nyase.com")
+    legacy = store.get_project(CND)["scope"]
+    store.put_settings_doc(CND, "scope", {"v": 1, "kind": "rfi"}, 0, "a@nyase.com")
+    store.put_settings_doc(CND, "received:rfi", {"v": 1}, 0, "b@nyase.com")
+    store.put_settings_doc(CND, "tag_sets:rfi", [], 0, "c@nyase.com")
+    store.put_settings_doc(CND, "tag_sets:rfi", [{"id": "inc"}], 1, "c@nyase.com")
+    with pytest.raises(StaleSettings):
+        store.put_settings_doc(CND, "tag_sets:rfi", [], 1, "c@nyase.com")
+    got = [(a["action"], a["by"], a["detail"]) for a in store.list_audit(CND)][:4]
+    assert got == [
+        ("tag_sets_updated", "c@nyase.com", {"before": [], "after": [{"id": "inc"}]}),
+        ("tag_sets_updated", "c@nyase.com", {"before": None, "after": []}),
+        ("received_updated", "b@nyase.com", {"before": None, "after": {"v": 1}}),
+        ("scope_updated", "a@nyase.com", {"before": legacy, "after": {"v": 1, "kind": "rfi"}}),
+    ]
+
+
+def test_scope_doc_reads_legacy_projects_scope(store):
+    from backend.store import default_scope
+
+    store.create_project(CND, "Cond", "acc", "a@nyase.com")
+    assert store.get_settings_doc(CND, "scope") == {"version": 0, "value": default_scope()}
+    new = {"v": 1, "kind": "rfi", "root": {"all": []}}
+    assert store.put_settings_doc(CND, "scope", new, 0, "a@nyase.com") == 1
+    assert store.get_settings_doc(CND, "scope") == {"version": 1, "value": new}
+    p = store.get_project(CND)
+    assert (p["scope"], p["scope_version"]) == (new, 1)
+    assert store.get_config(CND, "scope") is None  # the project row, not app_config
+
+
+def test_conditions_mode_default_legacy_set_and_audit(store, clock, rfi_factory):
+    from backend.store import CONDITIONS_MODES
+
+    assert CONDITIONS_MODES == ("legacy", "shadow", "conditions")
+    p = store.create_project(CND, "Cond", "acc", "a@nyase.com")
+    assert (p["conditions_mode"], p["scope_version"], p["scope_hash"]) == ("legacy", 0, None)
+    assert store.list_projects()[0]["conditions_mode"] == "legacy"
+    got = store.set_conditions_mode(CND, "shadow", "admin@nyase.com")
+    assert got["conditions_mode"] == "shadow" == store.get_project(CND)["conditions_mode"]
+    (audit, *_) = store.list_audit(CND)
+    assert (audit["action"], audit["by"], audit["detail"]) == (
+        "conditions_mode_set", "admin@nyase.com", {"before": "legacy", "after": "shadow"})
+    n = len(store.list_audit(CND))
+    with pytest.raises(ValueError):
+        store.set_conditions_mode(CND, "auto", "admin@nyase.com")
+    assert store.get_project(CND)["conditions_mode"] == "shadow"
+    assert len(store.list_audit(CND)) == n
+    with pytest.raises(KeyError):
+        store.set_conditions_mode("nope-1", "legacy", "admin@nyase.com")
+    _legacy(store, clock, rfi_factory)  # a registered existing project starts legacy too
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    assert store.get_project(LEGACY)["conditions_mode"] == "legacy"
+
+
+def test_received_v2_and_backlog_order(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t1 = parse_ts("2026-01-02T03:04:05Z")
+
+    def rfi(i, updated, **kw):
+        return rfi_factory(id=i, updatedAt=f"2026-02-0{updated}T00:00:00Z", **kw)
+
+    store.upsert_search_rows(P, [rfi("a", 1), rfi("b", 3, status="closed"), rfi("c", 2),
+                                 rfi("d", 4), rfi("e", 5)])
+    entries = {i: [{"id": f"{i}-1"}] for i in "abce"}
+    store.set_activity_log(P, {i: ("sig", None, e) for i, e in entries.items()})
+    store.set_activity_results(P, {"d": ("sig", None)})  # no stored entries: not in the backlog
+    store.set_received_v2(P, {"e": (t1, "H")})
+    got = store.received_backlog(P, "H", 10)
+    assert list(got) == ["c", "a", "b"]  # in scope first, then newest ACC update
+    assert got["c"] == entries["c"]
+    assert list(store.received_backlog(P, "H", 2)) == ["c", "a"]
+    assert list(store.received_backlog(P, "H2", 10)) == ["e", "c", "a", "b"]
+    store.set_received_v2(P, {"a": (None, "H"), "c": (t1, "H")})
+    assert list(store.received_backlog(P, "H", 10)) == ["b"]
+    assert store.received_backlog("other-project", "H", 10) == {}
+    store.set_received_v2(P, {})
+
+
+def test_rfi_derived_new_keys(store):
+    t1 = parse_ts("2026-01-02T03:04:05Z")
+    t2 = parse_ts("2026-01-03T03:04:05Z")
+    store.set_activity_results(P, {"r1": ("u1", t1)})
+    assert store.get_rfi_derived(P, ["r1"])["r1"] == {
+        "receivedAt": t1, "attachmentNames": [], "receivedAtV2": None,
+        "receivedDefHash": None, "attachmentFiles": None, **INV0}
+    store.set_received_v2(P, {"r1": (t2, "H"), "r2": (None, "H")})
+    got = store.get_rfi_derived(P, ["r1", "r2"])
+    assert got["r1"] == {"receivedAt": t1, "attachmentNames": [], "receivedAtV2": t2,
+                         "receivedDefHash": "H", "attachmentFiles": None,
+                         **INV0, "nyaFirstSeenAt": t2, "nyaLastSeenAt": t2,
+                         "nyaSeenSource": "history"}  # history half marks it
+    assert got["r2"] == {"receivedAt": None, "attachmentNames": [], "receivedAtV2": None,
+                         "receivedDefHash": "H", "attachmentFiles": None, **INV0}
+    store.set_activity_results(P, {"r1": ("u1b", None)})  # legacy writes keep v2
+    assert store.get_rfi_derived(P, ["r1"])["r1"]["receivedAtV2"] == t2
+
+
+# ====================================================================== views, view decisions
+
+VP = "views-1"  # views reference projects(id): the project must exist
+FLT = {"v": 1, "kind": "rfi", "root": {"all": []}}
+BASE = {"include": {"v": 1, "kind": "rfi", "root": {"all": []}}, "review": None}
+
+
+def _vproject(store, pid=VP):
+    store.create_project(pid, "Views", "acc", "admin@nyase.com")
+    return pid
+
+
+def _shared(name, **kw):
+    return {"name": name, "visibility": "shared", "owner_key": None, "filter": FLT, **kw}
+
+
+def _private(name, owner, **kw):
+    return {"name": name, "visibility": "private", "owner_key": owner, "filter": FLT, **kw}
+
+
+def test_new_view_id_slug():
+    from backend.store import VIEW_ID_RE, new_view_id
+
+    a = new_view_id("INC 3 — Mechanical / Plumbing!")
+    assert a.startswith("inc-3-mechanical-plumbing-") and VIEW_ID_RE.match(a)
+    assert new_view_id("INC 3")[:-7] == "inc-3" and new_view_id("INC 3") != new_view_id("INC 3")
+    assert new_view_id("   ").startswith("view-") and VIEW_ID_RE.match(new_view_id("é"))
+    assert len(new_view_id("x" * 200)) == 40 + 7
+
+
+def test_view_columns_checked_and_normalised_on_write(store):
+    """Columns are stored as ConfigTab's field objects: known props only, in `order`,
+    renumbered, one per key; junk is refused (a bad order would break the jsonb write)."""
+    _vproject(store)
+    cols = [{"key": "status", "label": "Status", "type": "string", "order": 3,
+             "enabled": False, "category": "core", "extra": "dropped"},
+            "title",
+            {"key": "dueDate", "label": "Due (per ACC)", "type": "date", "order": 1,
+             "enabled": True},
+            {"key": "status", "order": 9, "enabled": True}]
+    v = store.create_view(VP, "rfi", _shared("Cols", columns=cols), "pm@nyase.com")
+    want = [{"key": "dueDate", "label": "Due (per ACC)", "type": "date", "order": 1,
+             "enabled": True},
+            {"key": "title", "order": 2, "enabled": True},
+            {"key": "status", "label": "Status", "type": "string", "order": 3,
+             "enabled": False, "category": "core"}]
+    assert v["columns"] == want and store.get_view_def(VP, v["id"])["columns"] == want
+    v2 = store.update_view(VP, v["id"], {"columns": want}, 1, "pm@nyase.com")
+    assert v2["columns"] == want
+    for bad in ([{"key": "x", "order": float("nan")}], [{"key": "x", "order": float("inf")}],
+                [{"key": "x", "order": True}], [{"key": "x", "order": "1"}],
+                [{"key": "x" * 201}], ["x" * 201], [{"key": "x", "label": "l" * 201}],
+                [{"key": "x", "type": "t" * 201}], [{"key": "x", "label": 3}],
+                [f"k{i}" for i in range(301)], [{"key": ""}], [""], [None], [{"label": "x"}]):
+        with pytest.raises(ValueError):
+            store.create_view(VP, "rfi", _shared("Bad", columns=bad), "pm@nyase.com")
+    assert store.create_view(VP, "rfi", _shared("Many", columns=[f"k{i}" for i in range(300)]),
+                             "pm@nyase.com")["columns"][-1]["order"] == 300
+
+def test_views_crud_versions_and_409(store, clock):
+    from backend.errors import StaleView
+
+    _vproject(store)
+    t0 = clock()
+    v = store.create_view(VP, "rfi", _shared("  INC 3 ", id="inc-3", base_filter=BASE,
+                                             query="fire", columns=["title"], position=3),
+                          "pm@nyase.com")
+    assert v == {"id": "inc-3", "item_kind": "rfi", "name": "INC 3", "visibility": "shared",
+                 "owner_key": None, "filter": FLT, "base_filter": BASE, "query": "fire",
+                 "columns": [{"key": "title", "order": 1, "enabled": True}], "position": 3,
+                 "version": 1, "created_at": t0,
+                 "created_by": "pm@nyase.com", "updated_at": t0, "updated_by": "pm@nyase.com"}
+    assert store.get_view_def(VP, "inc-3") == v
+    assert store.get_view_def(VP, "nope") is None
+    assert store.get_view_def("other-1", "inc-3") is None
+    auto = store.create_view(VP, "rfi", _shared("All RFIs"), "pm@nyase.com")
+    assert auto["id"].startswith("all-rfis-") and auto["position"] == 4  # after the last shared
+    assert (auto["query"], auto["columns"], auto["base_filter"]) == ("", [], None)
+    with pytest.raises(ValueError):  # an existing id
+        store.create_view(VP, "rfi", _shared("Other", id="inc-3"), "pm@nyase.com")
+    for bad in (_shared(""), _shared("x" * 121), _shared("a\x00b"), _shared("Id", id="Bad Id"),
+                {**_shared("Vis"), "visibility": "public"}, _private("NoOwner", None),
+                _private("Base", "me@nyase.com", base_filter=BASE), _shared("F", filter=None),
+                _shared("Cols", columns="title"), _shared("Q", query=None)):
+        with pytest.raises(ValueError):
+            store.create_view(VP, "rfi", bad, "pm@nyase.com")
+    with pytest.raises(ValueError):
+        store.create_view(VP, "issue", _shared("Kind"), "pm@nyase.com")
+    with pytest.raises(KeyError):
+        store.create_view("nope-1", "rfi", _shared("X"), "pm@nyase.com")
+
+    clock.advance(minutes=1)
+    v2 = store.update_view(VP, "inc-3", {"name": "INC 3 open", "query": ""}, 1, "b@nyase.com")
+    assert (v2["name"], v2["query"], v2["version"], v2["updated_at"], v2["updated_by"],
+            v2["created_at"], v2["position"]) == ("INC 3 open", "", 2, clock(), "b@nyase.com",
+                                                  t0, 3)
+    with pytest.raises(StaleView) as e:  # a second editor still holding version 1
+        store.update_view(VP, "inc-3", {"name": "Lost"}, 1, "c@nyase.com")
+    assert e.value.view == v2
+    assert store.get_view_def(VP, "inc-3") == v2
+    for bad in ({}, {"position": 1}, {"owner_key": "x"}, {"name": " "}):
+        with pytest.raises(ValueError):
+            store.update_view(VP, "inc-3", bad, 2, "b@nyase.com")
+    assert store.get_view_def(VP, "inc-3") == v2
+    with pytest.raises(KeyError):
+        store.update_view(VP, "nope", {"name": "X"}, 1, "b@nyase.com")
+
+    with pytest.raises(StaleView):
+        store.delete_view(VP, "inc-3", 1, "b@nyase.com")
+    store.delete_view(VP, "inc-3", 2, "b@nyase.com")
+    assert store.get_view_def(VP, "inc-3") is None
+    with pytest.raises(KeyError):
+        store.delete_view(VP, "inc-3", 2, "b@nyase.com")
+    assert store.project_row_counts(VP)["views"] == 1
+
+
+def test_update_views_all_or_nothing(store, clock):
+    from backend.errors import StaleView
+
+    _vproject(store)
+    for n in (1, 2, 3):
+        store.create_view(VP, "rfi", _shared(f"INC {n}", id=f"inc-{n}", base_filter=BASE),
+                          "pm@nyase.com")
+    store.update_view(VP, "inc-2", {"query": "hand edit"}, 1, "pm@nyase.com")  # now v2
+    snap = {v["id"]: v for v in store.list_all_views(VP, "rfi")}
+    n_audit = len(store.list_audit(VP, limit=10_000))
+    new_base = {**BASE, "review": FLT}
+    plan = [(f"inc-{n}", {"base_filter": new_base}, 1) for n in (1, 2, 3)]
+
+    def unchanged():
+        assert {v["id"]: v for v in store.list_all_views(VP, "rfi")} == snap
+        assert len(store.list_audit(VP, limit=10_000)) == n_audit
+
+    with pytest.raises(StaleView) as e:  # inc-2 moved on: inc-1 is not written either
+        store.update_views(VP, plan, "op@nyase.com")
+    assert e.value.view == snap["inc-2"]
+    unchanged()
+    with pytest.raises(KeyError):
+        store.update_views(VP, [plan[0], ("nope", {"name": "X"}, 1)], "op@nyase.com")
+    unchanged()
+    with pytest.raises(ValueError):  # a bad change in the last update
+        store.update_views(VP, [plan[0], ("inc-3", {"position": 9}, 1)], "op@nyase.com")
+    unchanged()
+    with pytest.raises(ValueError):  # the same view twice
+        store.update_views(VP, [plan[0], plan[0]], "op@nyase.com")
+    unchanged()
+
+    clock.advance(minutes=1)
+    plan[1] = ("inc-2", {"base_filter": new_base}, 2)
+    rows = store.update_views(VP, plan, "op@nyase.com")
+    assert [(r["id"], r["version"], r["base_filter"], r["updated_by"], r["updated_at"])
+            for r in rows] == [("inc-1", 2, new_base, "op@nyase.com", clock()),
+                               ("inc-2", 3, new_base, "op@nyase.com", clock()),
+                               ("inc-3", 2, new_base, "op@nyase.com", clock())]
+    for r in rows:
+        assert store.get_view_def(VP, r["id"]) == r
+    audit = store.list_audit(VP, limit=10_000)
+    new = audit[:len(audit) - n_audit]
+    assert [(a["action"], a["by"], a["detail"]["id"]) for a in new] == [
+        ("view_updated", "op@nyase.com", "inc-3"), ("view_updated", "op@nyase.com", "inc-2"),
+        ("view_updated", "op@nyase.com", "inc-1")]
+    assert store.update_views(VP, [], "op@nyase.com") == []
+
+
+def test_view_names_unique_folded_shared_and_per_owner(store):
+    from backend.errors import DuplicateName
+
+    _vproject(store)
+    store.create_view(VP, "rfi", _shared("INC 1", id="inc-1"), "pm")
+    with pytest.raises(DuplicateName) as e:
+        store.create_view(VP, "rfi", _shared(" inc  1"), "pm")
+    assert (e.value.what, e.value.name) == ("view", "inc  1")
+    # private names are per owner; a private name may equal a shared one
+    a = store.create_view(VP, "rfi", _private("Mine", "a@nyase.com"), "a@nyase.com")
+    store.create_view(VP, "rfi", _private("mine", "b@nyase.com"), "b@nyase.com")
+    store.create_view(VP, "rfi", _private("INC 1", "a@nyase.com"), "a@nyase.com")
+    with pytest.raises(DuplicateName):
+        store.create_view(VP, "rfi", _private(" MINE ", "a@nyase.com"), "a@nyase.com")
+    # renames and visibility changes are checked against the target group
+    with pytest.raises(DuplicateName):
+        store.update_view(VP, a["id"], {"visibility": "shared", "name": "INC  1"}, 1,
+                          "a@nyase.com")
+    assert store.update_view(VP, a["id"], {"name": "MINE"}, 1, "a@nyase.com")["version"] == 2
+    shared = store.update_view(VP, a["id"], {"visibility": "shared"}, 2, "a@nyase.com")
+    assert shared["owner_key"] == "a@nyase.com"  # the creator stays recorded
+    with pytest.raises(DuplicateName):
+        store.create_view(VP, "rfi", _shared("mine"), "pm")
+
+
+def test_private_views_listed_only_for_owner(store):
+    _vproject(store)
+    store.create_view(VP, "rfi", _shared("B shared", id="b-shared", position=2), "pm")
+    store.create_view(VP, "rfi", _shared("A shared", id="a-shared", position=2), "pm")
+    store.create_view(VP, "rfi", _shared("Z first", id="z-first", position=0), "pm")
+    store.create_view(VP, "rfi", _private("b mine", "a@nyase.com", id="a-b"), "a")
+    store.create_view(VP, "rfi", _private("A mine", "a@nyase.com", id="a-a"), "a")
+    store.create_view(VP, "rfi", _private("Theirs", "b@nyase.com", id="b-t"), "b")
+
+    def ids(owner):
+        return [v["id"] for v in store.list_views(VP, "rfi", owner)]
+
+    assert ids("a@nyase.com") == ["z-first", "a-shared", "b-shared", "a-a", "a-b"]
+    assert ids("b@nyase.com") == ["z-first", "a-shared", "b-shared", "b-t"]
+    assert ids(None) == ids("nobody@nyase.com") == ["z-first", "a-shared", "b-shared"]
+    assert store.list_views("other-1", "rfi", "a@nyase.com") == []
+    with pytest.raises(ValueError):
+        store.list_views(VP, "issue", None)
+
+
+def test_list_all_views_any_owner(store):
+    _vproject(store)
+    store.create_view(VP, "rfi", _shared("Shared", id="s-1"), "pm")
+    store.create_view(VP, "rfi", _private("Mine", "a@nyase.com", id="p-a"), "a")
+    store.create_view(VP, "rfi", _private("Theirs", "b@nyase.com", id="b-t"), "b")
+    assert [v["id"] for v in store.list_all_views(VP, "rfi")] == ["b-t", "p-a", "s-1"]
+    assert store.list_all_views(VP, "rfi")[1] == store.get_view_def(VP, "p-a")
+    assert store.list_all_views("other-1", "rfi") == []
+    with pytest.raises(ValueError):
+        store.list_all_views(VP, "issue")
+
+
+def test_private_view_limit(store):
+    from backend.store import MAX_PRIVATE_VIEWS
+
+    assert MAX_PRIVATE_VIEWS == 50
+    _vproject(store)
+    for i in range(MAX_PRIVATE_VIEWS):
+        store.create_view(VP, "rfi", _private(f"V{i}", "a@nyase.com", id=f"v{i}"), "a")
+    with pytest.raises(ValueError, match="^too_many_private_views$"):
+        store.create_view(VP, "rfi", _private("One more", "a@nyase.com"), "a")
+    store.create_view(VP, "rfi", _private("Other owner", "b@nyase.com"), "b")
+    shared = store.create_view(VP, "rfi", _shared("Shared", owner_key="a@nyase.com"), "a")
+    with pytest.raises(ValueError, match="^too_many_private_views$"):
+        store.update_view(VP, shared["id"], {"visibility": "private"}, 1, "a")
+    assert store.update_view(VP, "v0", {"name": "Renamed"}, 1, "a")["name"] == "Renamed"
+    store.delete_view(VP, "v1", 1, "a")
+    store.update_view(VP, shared["id"], {"visibility": "private"}, 1, "a")
+    assert len(store.list_views(VP, "rfi", "a@nyase.com")) == MAX_PRIVATE_VIEWS
+
+
+def test_reorder_requires_exact_shared_set(store):
+    _vproject(store)
+    for i in (1, 2, 3):
+        store.create_view(VP, "rfi", _shared(f"INC {i}", id=f"inc-{i}"), "pm")
+    store.create_view(VP, "rfi", _private("Mine", "a@nyase.com", id="mine"), "a")
+    before = store.get_view_def(VP, "inc-1")
+    for bad in (["inc-3", "inc-1"], ["inc-3", "inc-1", "inc-2", "mine"],
+                ["inc-3", "inc-1", "inc-1"], ["inc-3", "inc-1", "inc-2", "nope"], "inc-1"):
+        with pytest.raises(ValueError):
+            store.reorder_views(VP, "rfi", bad, "admin")
+    store.reorder_views(VP, "rfi", ["inc-3", "inc-1", "inc-2"], "admin")
+    assert [v["id"] for v in store.list_views(VP, "rfi", "a@nyase.com")] == [
+        "inc-3", "inc-1", "inc-2", "mine"]
+    assert store.get_view_def(VP, "inc-1")["version"] == before["version"]  # never stale
+    assert store.list_audit(VP)[0]["detail"] == {"before": ["inc-1", "inc-2", "inc-3"],
+                                                 "after": ["inc-3", "inc-1", "inc-2"]}
+    with pytest.raises(KeyError):
+        store.reorder_views("nope-1", "rfi", [], "admin")
+
+
+def test_view_audit_shared_only(store):
+    _vproject(store)
+    n0 = len(store.list_audit(VP))
+    p = store.create_view(VP, "rfi", _private("Mine", "a@nyase.com"), "a@nyase.com")
+    p = store.update_view(VP, p["id"], {"query": "fire"}, 1, "a@nyase.com")
+    assert len(store.list_audit(VP)) == n0  # private-only edits are not audited
+    p = store.update_view(VP, p["id"], {"visibility": "shared"}, 2, "a@nyase.com")
+    p = store.update_view(VP, p["id"], {"name": "Ours"}, 3, "pm@nyase.com")
+    p = store.update_view(VP, p["id"], {"visibility": "private"}, 4, "a@nyase.com")
+    p = store.update_view(VP, p["id"], {"name": "Mine again"}, 5, "a@nyase.com")
+    store.create_view(VP, "rfi", _shared("Team", id="team"), "pm@nyase.com")
+    store.reorder_views(VP, "rfi", ["team"], "admin@nyase.com")
+    store.delete_view(VP, "team", 1, "admin@nyase.com")
+    store.delete_view(VP, p["id"], 6, "a@nyase.com")
+    audit = store.list_audit(VP)[:len(store.list_audit(VP)) - n0]
+    assert [(a["action"], a["by"]) for a in audit] == [
+        ("view_deleted", "admin@nyase.com"), ("views_reordered", "admin@nyase.com"),
+        ("view_created", "pm@nyase.com"), ("view_updated", "a@nyase.com"),
+        ("view_updated", "pm@nyase.com"), ("view_updated", "a@nyase.com")]
+    keys = {"name", "visibility", "filter", "base_filter", "query", "columns"}
+    assert audit[0]["detail"]["id"] == "team" and audit[0]["detail"]["after"] is None
+    assert set(audit[0]["detail"]["before"]) == keys
+    assert audit[2]["detail"]["before"] is None and audit[2]["detail"]["after"]["name"] == "Team"
+    assert (audit[4]["detail"]["before"]["name"], audit[4]["detail"]["after"]["name"]) == (
+        "Mine", "Ours")
+    assert (audit[5]["detail"]["before"]["visibility"],
+            audit[5]["detail"]["after"]["visibility"]) == ("private", "shared")
+
+
+def test_view_decision_cas_and_conflict(store, clock):
+    from backend.store import ViewDecision
+
+    d1 = store.decide_view_atomic(P, "inc-3", "r1", "accepted", None, "s2", ok("s2"), "o|u")
+    assert d1 == ViewDecision("r1", "inc-3", "accepted", "s2", 1, clock(), "o|u")
+    with pytest.raises(Conflict):
+        store.decide_view_atomic(P, "inc-3", "r1", "rejected", None, "s2", ok("s2"), "o|u")
+    with pytest.raises(Conflict):  # signature moved
+        store.decide_view_atomic(P, "inc-3", "r1", "rejected", 1, "s2", ok("s3"), "o|u")
+    with pytest.raises(Conflict):  # not eligible
+        store.decide_view_atomic(P, "inc-3", "r1", "rejected", 1, "s2",
+                                 lambda row: ("s2", False), "o|u")
+    clock.advance(minutes=1)
+    d2 = store.decide_view_atomic(P, "inc-3", "r1", None, 1, "s2", ok("s2"), "o2|u2")
+    assert (d2.decision, d2.version, d2.decided_at, d2.decided_by) == (None, 2, clock(), "o2|u2")
+    assert store.get_view_decisions(P, "inc-3") == {"r1": d2}  # tombstone kept
+    assert store.get_view_decisions(P, "inc-4") == {}
+    assert store.get_view_decisions("other-project", "inc-3") == {}
+    with pytest.raises(ValueError):
+        store.decide_view_atomic(P, "inc-3", "r1", "maybe", 2, "s2", ok("s2"), "o|u")
+    assert store.get_decisions(P, 3) == {}  # no mirror given: the legacy table is untouched
+
+
+def test_decide_mirrors_both_ways_same_tx(store, clock, rfi_factory):
+    from backend.store import ViewDecision
+
+    r = rfi_factory(status="open")
+    store.upsert_detail_rows(P, [r])
+    rid = r["id"]
+    seen = []
+
+    def to_legacy(row):
+        seen.append(row)
+        return (3, "legacy-sig")
+
+    # view decision -> legacy row (its own version + 1)
+    vd = store.decide_view_atomic(P, "inc-3", rid, "accepted", None, "v2", ok("v2"), "o|u",
+                                  mirror=to_legacy)
+    assert isinstance(seen[-1], StoredRfi) and seen[-1].data["id"] == rid
+    assert store.get_decisions(P, 3)[rid] == Decision(rid, 3, "accepted", "legacy-sig", 1,
+                                                      clock(), "o|u")
+    # legacy decision -> view row
+    clock.advance(minutes=1)
+    d = store.decide_atomic(P, 3, rid, "rejected", 1, "legacy-sig", ok("legacy-sig"), "o2|u2",
+                            mirror=lambda row: ("inc-3", "v2b"))
+    assert d.version == 2
+    assert store.get_view_decisions(P, "inc-3")[rid] == ViewDecision(
+        rid, "inc-3", "rejected", "v2b", vd.version + 1, clock(), "o2|u2")
+    # a mirror returning None writes only the primary table
+    store.decide_view_atomic(P, "inc-3", rid, None, 2, "v2b", ok("v2b"), "o|u",
+                             mirror=lambda row: None)
+    assert store.get_decisions(P, 3)[rid].decision == "rejected"
+    assert store.get_view_decisions(P, "inc-3")[rid].decision is None
+    # a refused evaluate (or a stale version) writes neither table, and never calls the mirror
+    before = (store.get_decisions(P, 3), store.get_view_decisions(P, "inc-3"))
+    n = len(seen)
+    with pytest.raises(Conflict):
+        store.decide_view_atomic(P, "inc-3", rid, "accepted", 3, "v2b", ok("other"), "o|u",
+                                 mirror=to_legacy)
+    with pytest.raises(Conflict):
+        store.decide_view_atomic(P, "inc-3", rid, "accepted", 1, "v2b", ok("v2b"), "o|u",
+                                 mirror=to_legacy)
+    with pytest.raises(Conflict):
+        store.decide_atomic(P, 3, rid, "accepted", 2, "legacy-sig", lambda row: ("x", False),
+                            "o|u", mirror=lambda row: ("inc-3", "v2c"))
+    assert len(seen) == n
+    assert (store.get_decisions(P, 3), store.get_view_decisions(P, "inc-3")) == before
+
+    # a failing mirror rolls the primary write back (one transaction)
+    def boom(row):
+        raise RuntimeError("mirror failed")
+
+    with pytest.raises(RuntimeError):
+        store.decide_view_atomic(P, "inc-3", rid, "accepted", 3, "v2b", ok("v2b"), "o|u",
+                                 mirror=boom)
+    with pytest.raises(RuntimeError):
+        store.decide_atomic(P, 3, rid, "accepted", 2, "legacy-sig", ok("legacy-sig"), "o|u",
+                            mirror=boom)
+    assert (store.get_decisions(P, 3), store.get_view_decisions(P, "inc-3")) == before
+
+
+def test_deleted_view_keeps_decisions(store):
+    _vproject(store)
+    v = store.create_view(VP, "rfi", _shared("INC 3", id="inc-3"), "pm")
+    d = store.decide_view_atomic(VP, "inc-3", "r1", "accepted", None, "s", ok("s"), "o|u")
+    store.delete_view(VP, "inc-3", v["version"], "pm")
+    assert store.get_view_decisions(VP, "inc-3") == {"r1": d}
+    assert store.project_row_counts(VP)["view_decisions"] == 1
+
+
+def test_replace_view_decisions_idempotent(store, clock):
+    from backend.store import ViewDecision
+
+    store.decide_view_atomic(P, "inc-3", "old", "accepted", None, "s", ok("s"), "o|u")
+    store.decide_view_atomic(P, "inc-4", "keep", "accepted", None, "s", ok("s"), "o|u")
+    t = clock() - timedelta(days=3)
+    rows = [ViewDecision("r1", "inc-3", "accepted", "a", 2, t, "x|y"),
+            ViewDecision("r2", "inc-3", None, None, 5, t, "x|y")]
+    assert store.replace_view_decisions(P, "inc-3", rows) == 2
+    assert store.get_view_decisions(P, "inc-3") == {"r1": rows[0], "r2": rows[1]}
+    assert store.replace_view_decisions(P, "inc-3", rows) == 2
+    assert store.get_view_decisions(P, "inc-3") == {"r1": rows[0], "r2": rows[1]}
+    assert list(store.get_view_decisions(P, "inc-4")) == ["keep"]
+    for bad in ([ViewDecision("r1", "inc-4", "accepted", "a", 1, t, "x")],
+                [ViewDecision("r1", "inc-3", "maybe", "a", 1, t, "x")],
+                rows + [rows[0]]):
+        with pytest.raises(ValueError):
+            store.replace_view_decisions(P, "inc-3", bad)
+    assert store.get_view_decisions(P, "inc-3") == {"r1": rows[0], "r2": rows[1]}
+    assert store.replace_view_decisions(P, "inc-3", []) == 0
+    assert store.get_view_decisions(P, "inc-3") == {}
+
+
+def test_copy_visits_keeps_later(store, clock):
+    t0 = clock()
+    store.set_last_seen(P, "u1", "INC 3", t0)
+    store.set_last_seen(P, "u2", "INC 3", t0)
+    store.set_last_seen(P, "u2", "inc-3", t0 + timedelta(hours=1))  # already later: kept
+    store.set_last_seen(P, "u3", "inc-3", t0 - timedelta(hours=1))  # earlier: advanced
+    store.set_last_seen(P, "u3", "INC 3", t0)
+    store.set_last_seen(P, "u1", "INC 4", t0)
+    store.set_last_seen("other-project", "u1", "INC 3", t0)
+    assert store.copy_visits(P, {"INC 3": "inc-3"}) == 2  # u1 inserted, u3 advanced
+    assert store.get_last_seen(P, "u1", "inc-3") == t0
+    assert store.get_last_seen(P, "u2", "inc-3") == t0 + timedelta(hours=1)
+    assert store.get_last_seen(P, "u3", "inc-3") == t0
+    assert store.get_last_seen(P, "u1", "INC 3") == t0  # copied, not moved
+    assert store.get_last_seen(P, "u1", "inc-4") is None
+    assert store.get_last_seen("other-project", "u1", "inc-3") is None
+    assert store.copy_visits(P, {"INC 3": "inc-3"}) == 0  # idempotent
+    assert store.copy_visits(P, {}) == 0
+
+
+def test_shadow_counters_accumulate(store, clock):
+    _vproject(store)
+    assert store.get_shadow(VP) == {"checks": 0, "mismatches": 0, "since": None, "last": None}
+    t0 = clock()
+    store.record_shadow(VP, 5, 0, None)
+    clock.advance(hours=1)
+    store.record_shadow(VP, 5, 1, {"view": "inc-3", "rfis": ["101"]})
+    clock.advance(hours=1)
+    store.record_shadow(VP, 5, 0, None)  # no new mismatch: the last one stays
+    assert store.get_shadow(VP) == {"checks": 15, "mismatches": 1, "since": t0.isoformat(),
+                                    "last": {"view": "inc-3", "rfis": ["101"]}}
+    for bad in ((-1, 0), (1, -1), (1.5, 0), (True, 0)):
+        with pytest.raises(ValueError):
+            store.record_shadow(VP, *bad, None)
+    assert store.get_shadow(VP)["checks"] == 15
+    with pytest.raises(KeyError):
+        store.record_shadow("nope-1", 1, 0, None)
+    assert store.get_shadow("nope-1")["checks"] == 0
+
+
+def test_shadow_concurrent_records_all_counted(store):
+    _vproject(store)
+    errors = []
+
+    def run():
+        try:
+            for _ in range(5):
+                store.record_shadow(VP, 1, 1, None)
+        except Exception as e:  # pragma: no cover - reported below
+            errors.append(e)
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    got = store.get_shadow(VP)
+    assert (got["checks"], got["mismatches"]) == (10, 10)
+
+
+def test_view_row_counts(store):
+    _vproject(store)
+    store.create_view(VP, "rfi", _shared("A"), "pm")
+    store.create_view(VP, "rfi", _private("B", "a@nyase.com"), "a")
+    store.decide_view_atomic(VP, "x", "r1", "accepted", None, "s", ok("s"), "o|u")
+    counts = store.project_row_counts(VP)
+    assert (counts["views"], counts["view_decisions"]) == (2, 1)
+
+
+def test_unregister_drops_views_keeps_view_decisions(store, clock, rfi_factory):
+    """Views reference the project row (as the catalog does): unregistering deletes them;
+    view decisions (no foreign key, like review_decisions) stay under the project id."""
+    _legacy(store, clock, rfi_factory)
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    store.create_view(LEGACY, "rfi", _shared("INC 3", id="inc-3"), "admin@nya.com")
+    store.create_view(LEGACY, "rfi", _private("Mine", "a@nya.com"), "a@nya.com")
+    d = store.decide_view_atomic(LEGACY, "inc-3", "r1", "accepted", None, "s", ok("s"), "o|u")
+    store.unregister_existing(LEGACY, "admin@nya.com")
+    assert store.get_project(LEGACY) is None
+    assert store.get_view_def(LEGACY, "inc-3") is None
+    assert store.list_views(LEGACY, "rfi", "a@nya.com") == []
+    assert store.get_view_decisions(LEGACY, "inc-3") == {"r1": d}
+    counts = store.project_row_counts(LEGACY)
+    assert (counts["views"], counts["view_decisions"]) == (0, 1)
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    store.create_view(LEGACY, "rfi", _shared("INC 3", id="inc-3"), "admin@nya.com")
+
+
+def test_platform_change_keeps_views_and_view_decisions(store):
+    """Views and their decisions are the project's own settings (like `increments`), not
+    platform lookups: a platform-project change keeps them."""
+    _vproject(store)
+    store.set_platform_project(VP, HUB, PLAT_A, "Project A", "US", "admin@nyase.com")
+    v = store.create_view(VP, "rfi", _shared("INC 3", id="inc-3"), "pm")
+    d = store.decide_view_atomic(VP, "inc-3", "r1", "accepted", None, "s", ok("s"), "o|u")
+    store.set_platform_project(VP, HUB, PLAT_B, "Project B", "US", "admin@nyase.com")
+    assert store.get_view_def(VP, "inc-3") == v
+    assert store.get_view_decisions(VP, "inc-3") == {"r1": d}
+
+
+# ====================================================================== highlight rules
+
+HP = "hl-1"  # highlight rules reference projects(id): the project must exist
+HCOND = {"v": 1, "kind": "rfi",
+         "root": {"all": [{"field": "status", "op": "in", "values": ["open"]}]}}
+RULE_ID_RE = r"hr_[0-9a-f]{6}"
+
+
+def _hproject(store, pid=HP):
+    store.create_project(pid, "Highlights", "acc", "admin@nyase.com")
+    return pid
+
+
+def _rule(store, name, pid=HP, color="red", by="pm@nyase.com", **kw):
+    return store.create_highlight_rule(pid, "rfi", name=name, color=color, condition=HCOND,
+                                       by=by, **kw)
+
+
+def test_migration_10_highlight_rules_is_additive():
+    import re
+
+    from backend import db
+    from backend.store import PROJECT_DATA_TABLES
+
+    assert db.MIGRATIONS[9] == (10, db._MIGRATION_HIGHLIGHT_RULES)
+    sql = db._MIGRATION_HIGHLIGHT_RULES
+    for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE"):
+        assert re.search(rf"\b{word}\b", sql, re.I) is None, word
+    # existing projects keep today's highlights; new ones default to rules
+    assert sql.index("DEFAULT 'legacy'") < sql.index("SET DEFAULT 'rules'")
+    assert "highlight_rules" in db.DATA_TABLES and "highlight_rules" in PROJECT_DATA_TABLES
+    assert db.DATA_TABLES.index("highlight_rules") < db.DATA_TABLES.index("projects")
+
+
+def test_migration_11_attachment_files_is_additive():
+    import re
+
+    from backend import db
+
+    assert db.MIGRATIONS[10] == (11, db._MIGRATION_ATTACHMENT_FILES)
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 17))
+    sql = db._MIGRATION_ATTACHMENT_FILES
+    for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "NOT NULL"):
+        assert re.search(rf"{word}", sql, re.I) is None, word
+    assert "ADD COLUMN attachment_files jsonb" in sql
+
+
+def test_migration_13_history_unread_is_additive():
+    import re
+
+    from backend import db
+
+    assert db.MIGRATIONS[12] == (13, db._MIGRATION_HISTORY_UNREAD)
+    sql = db._MIGRATION_HISTORY_UNREAD
+    for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
+        assert re.search(rf"{word}", sql, re.I) is None, word
+    # old code (no idea of the column) still inserts: it has a default, the trigger sets it
+    assert "ADD COLUMN history_unread boolean NOT NULL DEFAULT true" in sql
+    assert "BEFORE INSERT ON rfi_derived" in sql
+    assert "BEFORE UPDATE OF activity_entries ON rfi_derived" in sql
+
+
+def test_migration_14_history_inaccessible_is_additive():
+    import re
+
+    from backend import db
+
+    assert db.MIGRATIONS[13] == (14, db._MIGRATION_HISTORY_INACCESSIBLE)
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 17))
+    sql = db._MIGRATION_HISTORY_INACCESSIBLE
+    for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
+        assert re.search(rf"{word}", sql, re.I) is None, word
+    assert "ADD COLUMN history_inaccessible_at timestamptz" in sql
+
+
+def test_migration_16_history_attempts_is_additive():
+    import re
+
+    from backend import db
+
+    assert db.MIGRATIONS[15] == (16, db._MIGRATION_HISTORY_ATTEMPTS)
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 17))
+    sql = db._MIGRATION_HISTORY_ATTEMPTS
+    # older code still running during a deploy keeps writing rfi_derived.history_attempted_at
+    for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER"):
+        assert re.search(rf"{word}", sql, re.I) is None, word
+    assert "CREATE TABLE history_attempts" in sql
+    assert "FROM rfi_derived" in sql and "history_attempted_at IS NOT NULL" in sql
+    assert "history_attempts" in db.DATA_TABLES
+    # bookkeeping, never a view input
+    from backend.pg_store import _VIEW_GENERATION_SQL
+    assert "history_attempts" not in _VIEW_GENERATION_SQL
+
+
+# ====================================================================== closed RFIs (migration 12)
+
+def test_migration_12_closed_rfis_is_additive():
+    import re
+
+    from backend import db
+
+    assert db.MIGRATIONS[11] == (12, db._MIGRATION_CLOSED_RFIS)
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 17))
+    sql = db._MIGRATION_CLOSED_RFIS
+    for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
+        assert re.search(rf"{word}", sql, re.I) is None, word
+    # columns first, then the pin and the backfill (both in the migration itself)
+    assert db._PIN_LEGACY_RECEIVED in sql and db._BACKFILL_CLOSED_RFIS in sql
+    assert sql.index("ADD COLUMN detail_stale") < sql.index(db._BACKFILL_CLOSED_RFIS)
+    assert "ADD COLUMN involvement_hash text" in sql
+
+
+def test_migration_12_legacy_received_literal_matches():
+    """Drift guard: the literal pinned by migration 12 is the old assignee-only rule."""
+    from backend import db
+    from backend.conditions.history import LEGACY_RECEIVED
+
+    assert json.loads(db._LEGACY_RECEIVED_JSON) == LEGACY_RECEIVED
+    assert LEGACY_RECEIVED["condition"] == {"all": [{"field": "assignedTo", "op": "in",
+                                                     "values": [{"ref": "connection"}]}]}
+
+
+def _reset_involvement(store, pid):
+    """Simulate the state before migration 12's backfill: no derived rows at all (RFIs
+    written before any crawl), so the backfill's INSERT step is exercised."""
+    if hasattr(store, "_pool"):
+        with store._pool.connection() as conn:
+            conn.execute("DELETE FROM rfi_derived WHERE project_id = %s", (pid,))
+    else:
+        store._derived.pop(pid, None)
+
+
+def _put_received_v2(store, pid, rid, received, def_hash):
+    """A pre-migration received date: written raw (`set_received_v2` now also marks)."""
+    if hasattr(store, "_pool"):
+        with store._pool.connection() as conn:
+            conn.execute(
+                "INSERT INTO rfi_derived (project_id, rfi_id, received_at_v2,"
+                " received_def_hash, row_updated_at) VALUES (%s, %s, %s, %s, now())",
+                (pid, rid, received, def_hash))
+    else:
+        e = store._derived_row(store._derived.setdefault(pid, {}), rid)
+        e["received_v2"], e["received_def_hash"] = received, def_hash
+
+
+def _migrate_12(store):
+    """Run migration 12's data steps (Postgres: the exact migration statements)."""
+    if hasattr(store, "_pool"):
+        from backend import db
+
+        with store._pool.connection() as conn:
+            conn.execute(db._PIN_LEGACY_RECEIVED)
+            conn.execute(db._BACKFILL_CLOSED_RFIS)
+    else:
+        store._migrate_12()
+
+
+def test_migration_12_status_literals_match_constants():
+    """Drift guard: the backfill's status arrays are TERMINAL_STATUSES / OPEN_STATUSES."""
+    from backend import db
+    from backend.store import TERMINAL_STATUSES
+
+    def arr(values):
+        return "ARRAY[" + ", ".join(f"'{v}'" for v in values) + "]"
+
+    sql = db._BACKFILL_CLOSED_RFIS
+    assert arr(TERMINAL_STATUSES) + ") THEN 3" in sql
+    assert arr(OPEN_STATUSES) + ")" in sql
+
+
+def test_migration_12_backfill_marks_and_groups(store, clock, rfi_factory):
+    store.create_project("noid-1", "No identity", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    open_nya = rfi_factory(status="open")
+    closed_v2 = rfi_factory(status="closed", assignedTo=[{"id": OTHER}])
+    open_other = rfi_factory(status="openRev1", assignedTo=[{"id": OTHER}])
+    answered_nya = rfi_factory(status="answered")
+    rejected_nya = rfi_factory(status="rejected")
+    void_other = rfi_factory(status="void", assignedTo=[{"id": OTHER}])
+    rev2_nya = rfi_factory(status="openRev2")
+    both = rfi_factory(status="closed")  # received in history AND assigned to NYA now
+    gone_nya = rfi_factory(status="open")
+    rows = [open_nya, closed_v2, open_other, answered_nya, rejected_nya, void_other, rev2_nya,
+            both, gone_nya]
+    store.upsert_detail_rows(P, rows)
+    store.mark_deleted(P, {gone_nya["id"]})
+    noid = rfi_factory(status="open")  # assigned to ME, but the project has no identity
+    store.upsert_detail_rows("noid-1", [noid])
+    _reset_involvement(store, P)
+    _reset_involvement(store, "noid-1")
+    ids = [r["id"] for r in rows]
+    assert store.get_rfi_derived(P, ids) == {}
+    assert store.get_rfi_derived("noid-1", [noid["id"]]) == {}
+    received = clock() - timedelta(days=30)
+    _put_received_v2(store, P, closed_v2["id"], received, "h1")
+    _put_received_v2(store, P, both["id"], received, "h1")
+    _migrate_12(store)
+
+    d = store.get_rfi_derived(P, ids)
+    assert set(d) == set(ids)  # a derived row for every stored RFI
+    a, b, c, e = (d[i] for i in ids[:4])
+    assert (a["viewGroup"], a["nyaSeenSource"], a["nyaSeenAccount"]) == (1, "current", ME)
+    assert a["nyaFirstSeenAt"] is not None and a["nyaLastSeenAt"] is not None
+    assert (b["viewGroup"], b["nyaSeenSource"], b["nyaSeenAccount"]) == (3, "history", ME)
+    assert b["nyaFirstSeenAt"] == received == b["nyaLastSeenAt"]
+    assert (c["viewGroup"], c["nyaFirstSeenAt"], c["nyaSeenSource"]) == (2, None, None)
+    assert c["nyaSeenAccount"] is None
+    assert (e["viewGroup"], e["nyaSeenSource"]) == (2, "current")
+    assert all(x["detailStale"] is False for x in d.values())
+    assert (d[rejected_nya["id"]]["viewGroup"], d[rejected_nya["id"]]["nyaSeenSource"]) == (
+        3, "current")
+    assert (d[void_other["id"]]["viewGroup"], d[void_other["id"]]["nyaFirstSeenAt"]) == (3, None)
+    assert (d[rev2_nya["id"]]["viewGroup"], d[rev2_nya["id"]]["nyaSeenSource"]) == (1, "current")
+    # history step runs first: the earlier sighting keeps source 'history'
+    h = d[both["id"]]
+    assert (h["viewGroup"], h["nyaFirstSeenAt"], h["nyaSeenSource"], h["nyaSeenAccount"]) == (
+        3, received, "history", ME)
+    assert h["nyaLastSeenAt"] is not None and h["nyaLastSeenAt"] > received
+    # deleted rows are backfilled too (gone_from_acc counts them)
+    g = d[gone_nya["id"]]
+    assert (g["viewGroup"], g["nyaSeenSource"]) == (1, "current")
+    assert store.view_health(P)["gone_from_acc"] == 1
+    # a project without an ACC identity: no current mark, groups from status only
+    n = store.get_rfi_derived("noid-1", [noid["id"]])[noid["id"]]
+    assert (n["viewGroup"], n["nyaFirstSeenAt"], n["nyaSeenAccount"]) == (2, None, None)
+    got = store.get_rfi(P, closed_v2["id"])
+    assert (got.view_group, got.nya_first_seen_at, got.nya_seen_source) == (3, received,
+                                                                             "history")
+    assert store.get_rfi(P, open_other["id"]).nya_first_seen_at is None
+
+
+def test_migration_12_pins_legacy_received(store):
+    from backend.conditions.history import LEGACY_RECEIVED
+    from backend.store import SETTINGS_AUDIT_ACTIONS
+
+    store.create_project("pin-a", "A", "acc", "admin@nya.com")
+    store.create_project("pin-b", "B", "acc", "admin@nya.com")
+    mine = {"v": 1, "kind": "rfi", "when": "first_true_in_history",
+            "condition": {"all": [{"field": "status", "op": "in", "values": ["open"]}]},
+            "fallback": []}
+    store.put_settings_doc("pin-b", "received:rfi", mine, 0, "pm@nya.com")
+    _migrate_12(store)
+    _migrate_12(store)  # idempotent
+    assert store.get_settings_doc("pin-a", "received:rfi") == {"version": 1,
+                                                               "value": LEGACY_RECEIVED}
+    assert store.get_settings_doc("pin-b", "received:rfi") == {"version": 1, "value": mine}
+    pins = [a for a in store.list_audit("pin-a") if a["by"] == "migration-12"]
+    assert [(a["action"], a["detail"]) for a in pins] == [
+        (SETTINGS_AUDIT_ACTIONS["received:rfi"], {"before": None, "after": LEGACY_RECEIVED})]
+    assert not [a for a in store.list_audit("pin-b") if a["by"] == "migration-12"]
+
+
+def test_stored_rfi_exposes_involvement_fields(store, rfi_factory):
+    r = rfi_factory()
+    store.upsert_detail_rows(P, [r])
+    got = store.get_rfi(P, r["id"])
+    # the upsert groups it (no identity: not involved, unmarked)
+    assert (got.view_group, got.nya_first_seen_at, got.nya_seen_source) == (2, None, None)
+    assert StoredRfi(data={}, first_seen_at=None, became_candidate_at=None,
+                     acc_updated_at=None, has_detail=False,
+                     deleted_at=None).view_group is None
+
+
+def test_list_live_statuses(store, rfi_factory):
+    a, b, c = (rfi_factory(status=s) for s in ("open", "answered", "weirdNew"))
+    store.upsert_detail_rows(P, [a, b, c])
+    store.mark_deleted(P, [c["id"]])
+    assert store.list_live_statuses(P) == {"open", "answered"}
+    assert store.list_live_statuses("nobody") == set()
+
+
+def test_rule_checks():
+    import re
+
+    from backend.store import MAX_RULES, check_rule_color, check_rule_name, new_rule_id
+
+    assert MAX_RULES == 30
+    assert check_rule_name("  Impacting work  ") == "Impacting work"
+    assert check_rule_name("x" * 60) == "x" * 60
+    for bad in ("", "   ", "x" * 61, "a\x07b", None, 5):
+        with pytest.raises(ValueError, match="invalid_name"):
+            check_rule_name(bad)
+    assert check_rule_color("amber") == "amber"
+    for bad in ("pink", "", None, "Red"):
+        with pytest.raises(ValueError, match="invalid_color"):
+            check_rule_color(bad)
+    assert re.fullmatch(RULE_ID_RE, new_rule_id())
+
+
+def test_highlight_rules_empty(store):
+    _hproject(store)
+    assert store.list_highlight_rules(HP, "rfi") == []
+    with pytest.raises(KeyError):
+        store.list_highlight_rules("nope-1", "rfi")
+
+
+def test_create_appends_and_audits(store, clock):
+    import re
+
+    _hproject(store)
+    t0 = clock()
+    a = _rule(store, "  Impacting work in field ", color="orange")
+    assert re.fullmatch(RULE_ID_RE, a["id"])
+    assert a == {"id": a["id"], "kind": "rfi", "name": "Impacting work in field",
+                 "color": "orange", "condition": HCOND, "position": 0, "enabled": True,
+                 "version": 1, "created_at": t0, "created_by": "pm@nyase.com",
+                 "updated_at": t0, "updated_by": "pm@nyase.com"}
+    clock.advance(minutes=1)
+    b = _rule(store, "INC 3 CCD", color="blue", enabled=False, rule_id="inc3_field_ccd")
+    assert (b["id"], b["position"], b["enabled"]) == ("inc3_field_ccd", 1, False)
+    assert store.list_highlight_rules(HP, "rfi") == [a, b]
+    with pytest.raises(ValueError):  # an existing id
+        _rule(store, "Other", rule_id="inc3_field_ccd")
+    with pytest.raises(KeyError):
+        _rule(store, "X", pid="nope-1")
+    (audit, *_) = store.list_audit(HP)
+    assert (audit["action"], audit["by"]) == ("highlight_rule_created", "pm@nyase.com")
+    d = audit["detail"]
+    assert (d["kind"], d["id"], d["name"], d["before"]) == ("rfi", b["id"], "INC 3 CCD", None)
+    assert d["after"]["id"] == b["id"] and d["after"]["color"] == "blue"
+    assert d["after"]["condition"] == HCOND and d["after"]["enabled"] is False
+    assert d["after"]["created_at"] == clock().isoformat()
+
+
+def test_create_duplicate_name_folded(store):
+    from backend.errors import DuplicateName
+
+    _hproject(store)
+    _rule(store, "Impacting work in field")
+    n = len(store.list_audit(HP))
+    with pytest.raises(DuplicateName) as e:
+        _rule(store, "  impacting  WORK in field")
+    assert e.value.what == "rule"
+    assert len(store.list_highlight_rules(HP, "rfi")) == 1
+    assert len(store.list_audit(HP)) == n
+
+
+def test_create_31st_rule_limit(store):
+    from backend.errors import RuleLimit
+
+    _hproject(store)
+    for i in range(30):
+        _rule(store, f"Rule {i}")
+    with pytest.raises(RuleLimit) as e:
+        _rule(store, "Rule 30")
+    assert e.value.limit == 30
+    assert len(store.list_highlight_rules(HP, "rfi")) == 30
+
+
+def test_create_invalid_name_color(store):
+    _hproject(store)
+    for name, color, err in (("", "red", "invalid_name"), ("x" * 61, "red", "invalid_name"),
+                             ("a\x07b", "red", "invalid_name"),
+                             ("Fine", "pink", "invalid_color")):
+        with pytest.raises(ValueError, match=err):
+            _rule(store, name, color=color)
+    with pytest.raises(ValueError):  # a condition must be an object
+        store.create_highlight_rule(HP, "rfi", name="C", color="red", condition=None, by="pm")
+    assert store.list_highlight_rules(HP, "rfi") == []
+    assert [a["action"] for a in store.list_audit(HP)] == ["project_created"]
+
+
+def test_update_version_conflict_returns_current_writes_nothing(store, clock):
+    from backend.errors import StaleRule
+
+    _hproject(store)
+    r = _rule(store, "Overdue")
+    clock.advance(minutes=1)
+    r2 = store.update_highlight_rule(HP, "rfi", r["id"], expected_version=1, by="b@nyase.com",
+                                     name="Overdue now", color="amber")
+    assert (r2["name"], r2["color"], r2["version"], r2["updated_at"], r2["updated_by"],
+            r2["created_at"], r2["position"]) == ("Overdue now", "amber", 2, clock(),
+                                                  "b@nyase.com", r["created_at"], 0)
+    (audit, *_) = store.list_audit(HP)
+    assert audit["action"] == "highlight_rule_updated"
+    assert audit["detail"]["before"]["name"] == "Overdue"
+    assert audit["detail"]["after"]["name"] == "Overdue now"
+    n = len(store.list_audit(HP))
+    with pytest.raises(StaleRule) as e:  # a second editor still holding version 1
+        store.update_highlight_rule(HP, "rfi", r["id"], expected_version=1, by="c@nyase.com",
+                                    name="Lost")
+    assert e.value.current == r2
+    assert store.list_highlight_rules(HP, "rfi") == [r2]
+    assert len(store.list_audit(HP)) == n
+    for bad in ({"name": " "}, {"color": "pink"}, {"condition": "x"}, {}):
+        with pytest.raises(ValueError):
+            store.update_highlight_rule(HP, "rfi", r["id"], expected_version=2, by="b", **bad)
+    assert store.list_highlight_rules(HP, "rfi") == [r2]
+
+
+def test_update_rename_duplicate_folded(store):
+    from backend.errors import DuplicateName
+
+    _hproject(store)
+    a = _rule(store, "Alpha")
+    _rule(store, "Beta")
+    with pytest.raises(DuplicateName):
+        store.update_highlight_rule(HP, "rfi", a["id"], expected_version=1, by="b",
+                                    name=" BETA ")
+    # renaming a rule to a case variant of its own name is fine
+    got = store.update_highlight_rule(HP, "rfi", a["id"], expected_version=1, by="b",
+                                      name="ALPHA")
+    assert got["name"] == "ALPHA"
+
+
+def test_update_enabled_only_audits_enabled_disabled(store):
+    _hproject(store)
+    r = _rule(store, "Overdue")
+    off = store.update_highlight_rule(HP, "rfi", r["id"], expected_version=1, by="b",
+                                      enabled=False)
+    assert (off["enabled"], off["version"]) == (False, 2)
+    on = store.update_highlight_rule(HP, "rfi", r["id"], expected_version=2, by="b",
+                                     enabled=True, name="Overdue")  # same name: not a change
+    assert (on["enabled"], on["version"]) == (True, 3)
+    store.update_highlight_rule(HP, "rfi", r["id"], expected_version=3, by="b",
+                                enabled=False, color="teal")
+    actions = [a["action"] for a in store.list_audit(HP)][:3]
+    assert actions == ["highlight_rule_updated", "highlight_rule_enabled",
+                       "highlight_rule_disabled"]
+    detail = store.list_audit(HP)[2]["detail"]
+    assert (detail["kind"], detail["id"], detail["name"]) == ("rfi", r["id"], "Overdue")
+    assert (detail["before"]["enabled"], detail["after"]["enabled"]) == (True, False)
+
+
+def test_update_unknown_keyerror(store):
+    _hproject(store)
+    with pytest.raises(KeyError):
+        store.update_highlight_rule(HP, "rfi", "hr_000000", expected_version=1, by="b",
+                                    name="X")
+    with pytest.raises(KeyError):
+        store.update_highlight_rule("nope-1", "rfi", "hr_000000", expected_version=1, by="b",
+                                    name="X")
+    with pytest.raises(KeyError):
+        store.delete_highlight_rule(HP, "rfi", "hr_000000", expected_version=1, by="b")
+
+
+def test_delete_compacts_positions_and_audits_before(store):
+    _hproject(store)
+    a, b, c = (_rule(store, n) for n in ("A", "B", "C"))
+    store.delete_highlight_rule(HP, "rfi", b["id"], expected_version=1, by="d@nyase.com")
+    rules = store.list_highlight_rules(HP, "rfi")
+    assert [(r["id"], r["position"], r["version"]) for r in rules] == [
+        (a["id"], 0, 1), (c["id"], 1, 1)]
+    (audit, *_) = store.list_audit(HP)
+    assert (audit["action"], audit["by"]) == ("highlight_rule_deleted", "d@nyase.com")
+    d = audit["detail"]
+    assert (d["kind"], d["id"], d["name"], d["after"]) == ("rfi", b["id"], "B", None)
+    assert d["before"]["condition"] == HCOND and d["before"]["position"] == 1
+    assert _rule(store, "b")["position"] == 2  # the name is free again
+
+
+def test_delete_stale_version(store):
+    from backend.errors import StaleRule
+
+    _hproject(store)
+    r = _rule(store, "A")
+    r2 = store.update_highlight_rule(HP, "rfi", r["id"], expected_version=1, by="b",
+                                     color="gray")
+    n = len(store.list_audit(HP))
+    with pytest.raises(StaleRule) as e:
+        store.delete_highlight_rule(HP, "rfi", r["id"], expected_version=1, by="b")
+    assert e.value.current == r2
+    assert store.list_highlight_rules(HP, "rfi") == [r2]
+    assert len(store.list_audit(HP)) == n
+
+
+def test_reorder_same_set_ok_versions_unchanged(store):
+    _hproject(store)
+    a, b, c = (_rule(store, n) for n in ("A", "B", "C"))
+    got = store.reorder_highlight_rules(HP, "rfi", [c["id"], a["id"], b["id"]], by="r")
+    assert [(r["id"], r["position"], r["version"]) for r in got] == [
+        (c["id"], 0, 1), (a["id"], 1, 1), (b["id"], 2, 1)]
+    assert store.list_highlight_rules(HP, "rfi") == got
+    (audit, *_) = store.list_audit(HP)
+    assert (audit["action"], audit["detail"]) == (
+        "highlight_rule_reordered",
+        {"kind": "rfi", "before": [a["id"], b["id"], c["id"]],
+         "after": [c["id"], a["id"], b["id"]]})
+
+
+def test_reorder_different_set_rules_changed(store):
+    from backend.errors import RulesChanged
+
+    _hproject(store)
+    a, b = _rule(store, "A"), _rule(store, "B")
+    current = store.list_highlight_rules(HP, "rfi")
+    n = len(store.list_audit(HP))
+    for ids in ([a["id"]], [a["id"], b["id"], "hr_ffffff"], [a["id"], a["id"]],
+                [a["id"], a["id"], b["id"]], "nope"):
+        with pytest.raises(RulesChanged) as e:
+            store.reorder_highlight_rules(HP, "rfi", ids, by="r")
+        assert e.value.current == current
+    assert store.list_highlight_rules(HP, "rfi") == current
+    assert len(store.list_audit(HP)) == n
+
+
+def test_replace_rules_one_audit_keeps_ids(store):
+    from backend.errors import DuplicateName, RuleLimit
+
+    _hproject(store)
+    old = _rule(store, "Old")
+    n = len(store.list_audit(HP))
+    given = [{"id": "impacting_field", "name": "Impacting work in field", "color": "red",
+              "condition": HCOND, "enabled": True},
+             {"id": "inc3_field_ccd", "name": "INC 3 CCD", "color": "blue",
+              "condition": HCOND, "enabled": False}]
+    assert store.replace_highlight_rules(HP, "rfi", given, by="import:flags.json") == 2
+    rules = store.list_highlight_rules(HP, "rfi")
+    assert [(r["id"], r["name"], r["color"], r["enabled"], r["position"], r["version"],
+             r["created_by"]) for r in rules] == [
+        ("impacting_field", "Impacting work in field", "red", True, 0, 1, "import:flags.json"),
+        ("inc3_field_ccd", "INC 3 CCD", "blue", False, 1, 1, "import:flags.json")]
+    audits = store.list_audit(HP)
+    assert len(audits) == n + 1
+    assert audits[0]["action"] == "highlight_rules_migrated"
+    d = audits[0]["detail"]
+    assert d["kind"] == "rfi"
+    assert [r["id"] for r in d["before"]] == [old["id"]]
+    assert [r["id"] for r in d["after"]] == ["impacting_field", "inc3_field_ccd"]
+    # invalid input writes nothing
+    for bad, err in (([{**given[0], "color": "pink"}], ValueError),
+                     ([given[0], {**given[1], "name": " impacting WORK in field"}],
+                      DuplicateName),
+                     ([given[0], {**given[1], "id": "impacting_field"}], ValueError),
+                     ([{**given[0], "id": f"r{i}", "name": f"R{i}"} for i in range(31)],
+                      RuleLimit)):
+        with pytest.raises(err):
+            store.replace_highlight_rules(HP, "rfi", bad, by="import:flags.json")
+        assert store.list_highlight_rules(HP, "rfi") == rules
+    assert len(store.list_audit(HP)) == n + 1
+
+
+def test_replace_rules_expect_empty_refuses_when_rules_exist(store):
+    """The import's precondition: checked and replaced under the same lock, so a rule created
+    (e.g. from the app) between the CLI's check and its write is never silently replaced."""
+    from backend.errors import RulesChanged
+
+    _hproject(store)
+    given = [{"id": "impacting_field", "name": "Impacting", "color": "red",
+              "condition": HCOND, "enabled": True}]
+    assert store.replace_highlight_rules(HP, "rfi", given, by="i", expect_empty=True) == 1
+    current = store.list_highlight_rules(HP, "rfi")
+    n = len(store.list_audit(HP))
+    with pytest.raises(RulesChanged) as e:
+        store.replace_highlight_rules(HP, "rfi", [{**given[0], "name": "Other"}], by="i",
+                                      expect_empty=True)
+    assert e.value.current == current
+    assert store.list_highlight_rules(HP, "rfi") == current
+    assert len(store.list_audit(HP)) == n
+
+
+def test_rules_project_isolation(store):
+    from backend.errors import RulesChanged
+
+    _hproject(store)
+    _hproject(store, "hl-2")
+    a = _rule(store, "Same name")
+    b = _rule(store, "Same name", pid="hl-2")  # names are per project
+    assert store.list_highlight_rules(HP, "rfi") == [a]
+    assert store.list_highlight_rules("hl-2", "rfi") == [b]
+    with pytest.raises(KeyError):  # another project's rule id
+        store.update_highlight_rule("hl-2", "rfi", a["id"], expected_version=1, by="b",
+                                    name="X")
+    with pytest.raises(KeyError):
+        store.delete_highlight_rule("hl-2", "rfi", a["id"], expected_version=1, by="b")
+    with pytest.raises(RulesChanged):
+        store.reorder_highlight_rules("hl-2", "rfi", [a["id"]], by="b")
+    assert store.list_highlight_rules(HP, "rfi") == [a]
+    assert store.project_row_counts(HP)["highlight_rules"] == 1
+
+
+def test_rules_bad_item_kind(store):
+    _hproject(store)
+    r = _rule(store, "A")
+    calls = (
+        lambda: store.list_highlight_rules(HP, "issue"),
+        lambda: store.create_highlight_rule(HP, "issue", name="B", color="red",
+                                            condition=HCOND, by="b"),
+        lambda: store.update_highlight_rule(HP, "issue", r["id"], expected_version=1, by="b",
+                                            name="X"),
+        lambda: store.delete_highlight_rule(HP, "issue", r["id"], expected_version=1, by="b"),
+        lambda: store.reorder_highlight_rules(HP, "issue", [r["id"]], by="b"),
+        lambda: store.replace_highlight_rules(HP, "issue", [], by="b"),
+    )
+    for call in calls:
+        with pytest.raises(ValueError):
+            call()
+    assert store.list_highlight_rules(HP, "rfi") == [r]
+
+
+def test_new_project_source_rules_existing_legacy(store, clock, rfi_factory):
+    from backend.store import HIGHLIGHT_SOURCES
+
+    assert HIGHLIGHT_SOURCES == ("legacy", "rules")
+    p = _hproject(store)
+    assert store.get_project(p)["highlight_source"] == "rules"
+    assert store.list_projects()[0]["highlight_source"] == "rules"
+    _legacy(store, clock, rfi_factory)
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    assert store.get_project(LEGACY)["highlight_source"] == "legacy"
+
+
+def test_set_highlight_source_audit_once(store, clock):
+    _hproject(store)
+    clock.advance(minutes=1)
+    got = store.set_highlight_source(HP, "legacy", by="admin@nyase.com")
+    assert got["highlight_source"] == "legacy" == store.get_project(HP)["highlight_source"]
+    assert (got["updated_at"], got["updated_by"]) == (clock(), "admin@nyase.com")
+    (audit, *_) = store.list_audit(HP)
+    assert (audit["action"], audit["by"], audit["detail"]) == (
+        "highlight_source_set", "admin@nyase.com", {"from": "rules", "to": "legacy"})
+    n = len(store.list_audit(HP))
+    store.set_highlight_source(HP, "legacy", by="admin@nyase.com")  # unchanged: no audit
+    assert len(store.list_audit(HP)) == n
+    with pytest.raises(ValueError):
+        store.set_highlight_source(HP, "auto", by="admin@nyase.com")
+    assert store.get_project(HP)["highlight_source"] == "legacy"
+    assert len(store.list_audit(HP)) == n
+    with pytest.raises(KeyError):
+        store.set_highlight_source("nope-1", "rules", by="admin@nyase.com")
+
+
+def test_unregister_existing_deletes_rules(store, clock, rfi_factory):
+    _legacy(store, clock, rfi_factory)
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    _rule(store, "A", pid=LEGACY)
+    store.unregister_existing(LEGACY, "admin@nya.com")
+    assert store.project_row_counts(LEGACY)["highlight_rules"] == 0
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    assert store.list_highlight_rules(LEGACY, "rfi") == []
+    _rule(store, "A", pid=LEGACY)
+
+
+def test_platform_change_keeps_highlight_rules(store):
+    _hproject(store)
+    store.set_platform_project(HP, HUB, PLAT_A, "Project A", "US", "admin@nyase.com")
+    r = _rule(store, "A")
+    store.set_platform_project(HP, HUB, PLAT_B, "Project B", "US", "admin@nyase.com")
+    assert store.list_highlight_rules(HP, "rfi") == [r]
+
+
+def test_noop_rule_update_and_same_order_reorder_write_nothing(store):
+    """Saving a rule unchanged, or dropping it where it was: no version bump, no audit (a
+    stale version is still 409)."""
+    from backend.errors import StaleRule
+
+    _hproject(store)
+    a, b = _rule(store, "A"), _rule(store, "B")
+    n = len(store.list_audit(HP))
+    same = store.update_highlight_rule(HP, "rfi", a["id"], expected_version=1, by="x",
+                                       name="  A ", color="red",
+                                       condition=json.loads(json.dumps(HCOND)), enabled=True)
+    assert same["version"] == 1 and same["updated_by"] == a["updated_by"]
+    assert store.list_highlight_rules(HP, "rfi")[0] == a
+    rules = store.reorder_highlight_rules(HP, "rfi", [a["id"], b["id"]], by="x")
+    assert [r["id"] for r in rules] == [a["id"], b["id"]]
+    assert store.list_highlight_rules(HP, "rfi") == [a, b]
+    assert len(store.list_audit(HP)) == n
+    with pytest.raises(StaleRule):
+        store.update_highlight_rule(HP, "rfi", a["id"], expected_version=7, by="x", name="A")
+    # a real change still bumps and audits
+    renamed = store.update_highlight_rule(HP, "rfi", a["id"], expected_version=1, by="x",
+                                          name="a")
+    assert renamed["version"] == 2 and len(store.list_audit(HP)) == n + 1
+
+
+def test_rule_update_compares_condition_type_strictly(store):
+    """1 == True in Python: a condition edit from 1 to true is still a change."""
+    _hproject(store)
+    one = {"v": 1, "kind": "rfi", "root": {"field": "x", "op": "eq", "value": 1}}
+    rule = store.create_highlight_rule(HP, "rfi", name="A", color="red", condition=one,
+                                       by="x")
+    got = store.update_highlight_rule(HP, "rfi", rule["id"], expected_version=1, by="x",
+                                      condition={**one, "root": {**one["root"], "value": True}})
+    assert got["version"] == 2 and got["condition"]["root"]["value"] is True
+    # key order alone is not a change
+    same = store.update_highlight_rule(HP, "rfi", rule["id"], expected_version=2, by="x",
+                                       condition=dict(reversed(list(got["condition"].items()))))
+    assert same["version"] == 2
+
+
+def test_check_rfi_number():
+    from backend.store import RFI_NUMBER_MAX, check_rfi_number
+    assert check_rfi_number(" 02027 ") == "02027"
+    assert check_rfi_number("#2027.1") == "2027.1" and check_rfi_number("# A-12") == "A-12"
+    for bad in (None, "", "  ", "#", ".1", "20%", "2027;", "x" * (RFI_NUMBER_MAX + 1)):
+        with pytest.raises(ValueError):
+            check_rfi_number(bad)
+
+
+# ====================================================================== involvement on upsert
+
+
+def _d(store, rid):
+    return store.get_rfi_derived(P, [rid])[rid]
+
+
+def _widened(data):
+    ids = [x.get("id") for x in (data.get("assignedTo") or []) + (data.get("coReviewers") or [])
+           if isinstance(x, dict)]
+    return ME in ids
+
+
+def test_upsert_marks_current_involvement_and_group(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    mine, theirs = rfi_factory(status="open"), rfi_factory(assignedTo=[{"id": OTHER}])
+    store.upsert_search_rows(P, [mine, theirs])
+    d = _d(store, mine["id"])
+    assert (d["viewGroup"], d["nyaFirstSeenAt"], d["nyaLastSeenAt"], d["nyaSeenSource"],
+            d["nyaSeenAccount"]) == (1, t0, t0, "current", ME)
+    got = store.get_rfi(P, mine["id"])
+    assert (got.view_group, got.nya_first_seen_at, got.nya_seen_source) == (1, t0, "current")
+    d = _d(store, theirs["id"])
+    assert d["viewGroup"] == 2 and d["nyaFirstSeenAt"] is None and d["nyaSeenSource"] is None
+    assert d["detailStale"] is False
+
+
+def test_upsert_mark_is_sticky_and_advances_last_seen(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    r = rfi_factory(status="open")
+    store.upsert_search_rows(P, [r])
+    clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**r, "assignedTo": [{"id": OTHER}]}])
+    d = _d(store, r["id"])
+    assert (d["nyaFirstSeenAt"], d["nyaLastSeenAt"], d["viewGroup"]) == (t0, t0, 2)
+    t2 = clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**r, "assignedTo": [{"id": ME}]}])
+    d = _d(store, r["id"])
+    assert (d["nyaFirstSeenAt"], d["nyaLastSeenAt"], d["viewGroup"]) == (t0, t2, 1)
+    assert d["nyaSeenSource"] == "current"
+
+
+def test_upsert_involved_predicate_counts_coreviewer(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    r = rfi_factory(status="open", assignedTo=[{"id": OTHER}], coReviewers=[{"id": ME}])
+    store.upsert_detail_rows(P, [r], involved=_widened)
+    d = _d(store, r["id"])
+    assert (d["viewGroup"], d["nyaFirstSeenAt"]) == (1, t0)
+    other = rfi_factory(status="open", assignedTo=[{"id": OTHER}], coReviewers=[{"id": ME}])
+    store.upsert_detail_rows(P, [other])  # no predicate: assignee only
+    assert _d(store, other["id"])["viewGroup"] == 2
+    assert _d(store, other["id"])["nyaFirstSeenAt"] is None
+
+
+def test_view_group_answered_with_nya_is_group_2(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    r = rfi_factory(status="answered")
+    store.upsert_search_rows(P, [r])
+    d = _d(store, r["id"])
+    assert (d["viewGroup"], d["nyaFirstSeenAt"]) == (2, t0)  # marked, but not group 1
+
+
+def test_upsert_reopened_terminal_regroups_and_flags_detail(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = rfi_factory(status="closed")
+    store.upsert_detail_rows(P, [r])
+    d = _d(store, r["id"])
+    assert (d["viewGroup"], d["detailStale"]) == (3, False)
+    store.upsert_search_rows(P, [{"id": r["id"], "status": "open"}])
+    d = _d(store, r["id"])
+    assert (d["viewGroup"], d["detailStale"]) == (1, True)
+    store.upsert_search_rows(P, [{"id": r["id"], "title": "edited"}])  # still open: kept
+    assert _d(store, r["id"])["detailStale"] is True
+    store.upsert_detail_rows(P, [{**r, "status": "open", "title": "edited"}])
+    d = _d(store, r["id"])
+    assert (d["viewGroup"], d["detailStale"]) == (1, False)
+
+
+def test_upsert_open_to_closed_flags_detail_stale(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r, s = rfi_factory(status="open"), rfi_factory(status="answered")
+    store.upsert_detail_rows(P, [r, s])
+    store.upsert_search_rows(P, [{**r, "status": "closed"}, {**s, "status": "openRev1"}])
+    assert (_d(store, r["id"])["viewGroup"], _d(store, r["id"])["detailStale"]) == (3, True)
+    assert (_d(store, s["id"])["viewGroup"], _d(store, s["id"])["detailStale"]) == (1, False)
+    # a detail read that also flips the status leaves it cleared
+    store.upsert_detail_rows(P, [{**r, "status": "open"}])
+    assert (_d(store, r["id"])["viewGroup"], _d(store, r["id"])["detailStale"]) == (1, False)
+
+
+def test_became_candidate_at_tracks_group_1_entry(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    every = lambda d: True  # noqa: E731
+    closed, mine = rfi_factory(status="closed"), rfi_factory(status="open")
+    theirs = rfi_factory(status="open", assignedTo=[{"id": OTHER}])
+    store.upsert_search_rows(P, [closed, mine, theirs], scope=every)
+    assert store.get_rfi(P, closed["id"]).became_candidate_at is None
+    got = store.get_rfi(P, mine["id"])
+    assert got.became_candidate_at == t0 == got.first_seen_at  # not "new"
+    assert store.get_rfi(P, theirs["id"]).became_candidate_at is None
+    t1 = clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**theirs, "assignedTo": [{"id": ME}]}], scope=every)
+    assert store.get_rfi(P, theirs["id"]).became_candidate_at == t1
+    clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**mine, "title": "edited"}], scope=every)  # stays group 1
+    assert store.get_rfi(P, mine["id"]).became_candidate_at == t0
+    # scope is not what drives it
+    nothing = lambda d: False  # noqa: E731
+    store.upsert_search_rows(P, [{**mine, "title": "edited again"}], scope=nothing)
+    assert store.get_rfi(P, mine["id"]).became_candidate_at == t0
+    assert mine["id"] not in store.scope_ids(P)
+    # deleted -> back in group 1 is an entry
+    store.mark_deleted(P, {mine["id"]})
+    t3 = clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**mine, "title": "edited again"}], scope=every)
+    assert store.get_rfi(P, mine["id"]).became_candidate_at == t3
+    # leaving group 1 and coming back is an entry
+    store.upsert_search_rows(P, [{"id": closed["id"], "status": "answered"}], scope=every)
+    assert store.get_rfi(P, closed["id"]).became_candidate_at is None
+    t4 = clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{"id": closed["id"], "status": "open"}], scope=every)
+    assert store.get_rfi(P, closed["id"]).became_candidate_at == t4
+
+
+def test_identical_detail_clears_detail_stale(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = rfi_factory(status="closed")
+    store.upsert_detail_rows(P, [r])
+    store.upsert_search_rows(P, [{"id": r["id"], "status": "open"}])
+    assert _d(store, r["id"])["detailStale"] is True
+    opened = store.get_rfi(P, r["id"]).data
+    assert store.upsert_detail_rows(P, [opened]) == 0  # payload identical: no rfis write
+    assert _d(store, r["id"])["detailStale"] is False
+
+
+def test_legacy_coreviewer_then_assignee_gets_candidate_at(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    clock()
+    r = rfi_factory(status="open", assignedTo=[{"id": OTHER}], coReviewers=[{"id": ME}])
+    store.upsert_search_rows(P, [r], involved=_widened)
+    assert store.get_rfi(P, r["id"]).became_candidate_at is None
+    assert _d(store, r["id"])["viewGroup"] == 1
+    t1 = clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**r, "assignedTo": [{"id": ME}]}], involved=_widened)
+    assert store.get_rfi(P, r["id"]).became_candidate_at == t1
+
+
+# ---------------------------------------------------------- history half, refresh_involvement
+
+def test_set_received_v2_marks_history_first_sighting(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    clock()
+    r = rfi_factory(status="closed", assignedTo=[{"id": OTHER}])
+    store.upsert_search_rows(P, [r])
+    assert _d(store, r["id"])["nyaFirstSeenAt"] is None
+    mar3 = fx.BASE_TIME - timedelta(days=30)
+    store.set_received_v2(P, {r["id"]: (mar3, "h1")})
+    d = _d(store, r["id"])
+    assert (d["nyaFirstSeenAt"], d["nyaLastSeenAt"], d["nyaSeenSource"], d["nyaSeenAccount"],
+            d["receivedAtV2"]) == (mar3, mar3, "history", ME, mar3)
+    t1 = clock.advance(minutes=1)
+    store.upsert_search_rows(P, [{**r, "assignedTo": [{"id": ME}]}])  # later current mark
+    d = _d(store, r["id"])
+    assert (d["nyaFirstSeenAt"], d["nyaLastSeenAt"], d["nyaSeenSource"]) == (mar3, t1, "history")
+
+
+def test_set_received_v2_earlier_history_replaces_later_current(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    r = rfi_factory(status="open")
+    store.upsert_search_rows(P, [r])
+    earlier = t0 - timedelta(days=10)
+    store.set_received_v2(P, {r["id"]: (earlier, "h1")})
+    d = _d(store, r["id"])
+    assert (d["nyaFirstSeenAt"], d["nyaLastSeenAt"], d["nyaSeenSource"]) == (earlier, t0, "history")
+    # a later history date never replaces the first sighting
+    s = rfi_factory(status="open")
+    store.upsert_search_rows(P, [s])
+    later = t0 + timedelta(days=1)
+    store.set_received_v2(P, {s["id"]: (later, "h1")})
+    d = _d(store, s["id"])
+    assert (d["nyaFirstSeenAt"], d["nyaLastSeenAt"], d["nyaSeenSource"]) == (t0, later, "current")
+
+
+def test_set_received_v2_none_never_clears_mark(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    r = rfi_factory(status="open")
+    store.upsert_search_rows(P, [r])
+    store.set_received_v2(P, {r["id"]: (None, "h2")})
+    d = _d(store, r["id"])
+    assert (d["nyaFirstSeenAt"], d["nyaLastSeenAt"], d["nyaSeenSource"], d["nyaSeenAccount"],
+            d["receivedAtV2"], d["receivedDefHash"]) == (t0, t0, "current", ME, None, "h2")
+    u = rfi_factory(status="open", assignedTo=[{"id": OTHER}])
+    store.upsert_search_rows(P, [u])
+    store.set_received_v2(P, {u["id"]: (None, "h2")})
+    assert _d(store, u["id"])["nyaFirstSeenAt"] is None
+
+
+def test_set_received_v2_earlier_history_replaces_account(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    r = rfi_factory(status="open")
+    store.upsert_search_rows(P, [r])
+    assert _d(store, r["id"])["nyaSeenAccount"] == ME
+    store.replace_connection(P, "at2", "rt2", 3600, OTHER, "NYA 2")
+    store.set_received_v2(P, {r["id"]: (t0 + timedelta(days=1), "h1")})  # later: account kept
+    assert _d(store, r["id"])["nyaSeenAccount"] == ME
+    earlier = t0 - timedelta(days=2)
+    store.set_received_v2(P, {r["id"]: (earlier, "h1")})
+    d = _d(store, r["id"])
+    assert (d["nyaFirstSeenAt"], d["nyaSeenSource"], d["nyaSeenAccount"]) == (
+        earlier, "history", OTHER)
+
+
+def test_refresh_involvement_marks_regroups_sets_hash(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    clock()
+    co = rfi_factory(status="open", assignedTo=[{"id": OTHER}], coReviewers=[{"id": ME}])
+    mine = rfi_factory(status="open")
+    gone = rfi_factory(status="closed", assignedTo=[{"id": OTHER}], coReviewers=[{"id": ME}])
+    store.upsert_search_rows(P, [co, mine, gone])
+    store.mark_deleted(P, {gone["id"]})
+    assert _d(store, co["id"])["viewGroup"] == 2
+    assert store.get_project(P)["involvement_hash"] is None
+    t1 = clock.advance(minutes=1)
+    got = store.refresh_involvement(P, _widened, "inv-1")
+    assert got == {"marked": 2, "regrouped": 1}  # co + gone marked; co 2 -> 1
+    d = _d(store, co["id"])
+    assert (d["viewGroup"], d["nyaFirstSeenAt"], d["nyaLastSeenAt"], d["nyaSeenSource"],
+            d["nyaSeenAccount"]) == (1, t1, t1, "current", ME)
+    assert _d(store, gone["id"])["nyaFirstSeenAt"] == t1  # deleted rows too
+    assert store.get_project(P)["involvement_hash"] == "inv-1"
+    assert store.refresh_involvement(P, _widened, "inv-1") == {"marked": 0, "regrouped": 0}
+    with pytest.raises(KeyError):
+        store.refresh_involvement("nope-1", _widened, "h")
+
+
+def test_refresh_involvement_narrower_rule_keeps_marks(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    r = rfi_factory(status="open")
+    store.upsert_search_rows(P, [r])
+    clock.advance(minutes=1)
+    got = store.refresh_involvement(P, lambda d: False, "inv-none")
+    assert got == {"marked": 0, "regrouped": 1}
+    d = _d(store, r["id"])
+    assert (d["viewGroup"], d["nyaFirstSeenAt"], d["nyaLastSeenAt"], d["nyaSeenSource"]) == (
+        2, t0, t0, "current")
+
+
+def test_refresh_involvement_never_touches_became_candidate_at(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    clock()
+    every = lambda d: True  # noqa: E731
+    co = rfi_factory(status="open", assignedTo=[{"id": OTHER}], coReviewers=[{"id": ME}])
+    closed = rfi_factory(status="closed")
+    store.upsert_search_rows(P, [co, closed], scope=every)
+    store.upsert_search_rows(P, [{"id": closed["id"], "status": "open"}], scope=every)
+    before = {i: (store.get_rfi(P, i).became_candidate_at, _d(store, i)["detailStale"])
+              for i in (co["id"], closed["id"])}
+    scope_before = store.scope_ids(P)
+    clock.advance(minutes=1)
+    store.refresh_involvement(P, _widened, "inv-1")
+    assert _d(store, co["id"])["viewGroup"] == 1
+    after = {i: (store.get_rfi(P, i).became_candidate_at, _d(store, i)["detailStale"])
+             for i in (co["id"], closed["id"])}
+    assert after == before
+    assert store.get_rfi(P, co["id"]).became_candidate_at is None  # no "new" badge
+    assert store.scope_ids(P) == scope_before
+
+
+# ====================================================================== group reads, health, detail queue
+
+
+def _x_scope(data):
+    return str(data.get("title") or "").startswith("X")
+
+
+def _ids(rows):
+    return [r.data["id"] for r in rows]
+
+
+def _group_fixture(store, rfi_factory):
+    """a: open NYA (1); b: open other (2, unmarked); c: answered NYA (2); d: closed NYA (3);
+    e: open NYA out of scope; f: closed NYA deleted. All but e in scope."""
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    a = rfi_factory(status="open", title="X a")
+    b = rfi_factory(status="open", title="X b", assignedTo=[{"id": OTHER}])
+    c = rfi_factory(status="answered", title="X c")
+    d = rfi_factory(status="closed", title="X d")
+    e = rfi_factory(status="open", title="Y e")
+    f = rfi_factory(status="closed", title="X f")
+    store.upsert_search_rows(P, [a, b, c, d, e, f], scope=_x_scope)
+    store.mark_deleted(P, {f["id"]})
+    return a, b, c, d, e, f
+
+
+def test_view_rows_filters_scope_mark_group(store, rfi_factory):
+    a, b, c, d, e, f = _group_fixture(store, rfi_factory)
+    assert _ids(store.view_rows(P, 1)) == [a["id"]]
+    assert _ids(store.view_rows(P, 2)) == [c["id"]]
+    assert _ids(store.view_rows(P, 3)) == [d["id"]]
+    assert _ids(store.view_rows(P, None)) == sorted([a["id"], c["id"], d["id"]])
+    got = store.view_rows(P, 1)[0]
+    assert isinstance(got, StoredRfi) and got.view_group == 1
+    assert store.view_rows("other-1", None) == []
+
+
+def test_view_group_counts_match_view_rows(store, rfi_factory):
+    assert store.view_group_counts(P) == {1: 0, 2: 0, 3: 0}
+    _group_fixture(store, rfi_factory)
+    counts = store.view_group_counts(P)
+    assert counts == {1: 1, 2: 1, 3: 1}
+    for g in (1, 2, 3):
+        assert len(store.view_rows(P, g)) == counts[g]
+
+
+def test_view_health_counts_unread_and_old_format(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    none, cur, old, stale, empty, gone = (rfi_factory(status="open") for _ in range(6))
+    store.upsert_detail_rows(P, [none, cur, old, stale, empty, gone])
+    entry = {"model": "rfi", "action": "x", "published": "2026-01-01T00:00:00Z"}
+    store.set_activity_log(P, {
+        cur["id"]: ("s1", None, [entry]),
+        old["id"]: ("s1", None, [{"action": "x"}]),  # stored before `model` was kept
+        stale["id"]: ("s1", None, [entry]),
+        empty["id"]: ("s1", None, []),
+    })
+    store.mark_history_stale(P, {stale["id"]})  # entries stored: not "unread"
+    store.mark_deleted(P, {gone["id"]})
+    comments_only = rfi_factory(status="open")
+    store.upsert_detail_rows(P, [comments_only])
+    store.set_rfi_comments(P, {comments_only["id"]: ("c1", [{"body": "hi"}])})
+    h = store.view_health(P)
+    assert h["history_unread"] == 3  # none + old + comments_only (comments do not count)
+    assert h["history_inaccessible"] == 0
+    assert set(h) == {"history_unread", "history_inaccessible", "gone_from_acc",
+                      "detail_waiting", "ungrouped"}
+
+
+def test_view_health_unread_follows_log_rewrites(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    a, b = rfi_factory(status="open"), rfi_factory(status="open")
+    store.upsert_detail_rows(P, [a, b])
+    entry = {"model": "rfi", "action": "x", "published": "2026-01-01T00:00:00Z"}
+    store.set_activity_log(P, {a["id"]: ("s1", None, [{"action": "x"}]),
+                               b["id"]: ("s1", None, [entry])})
+    assert store.view_health(P)["history_unread"] == 1
+    store.set_activity_log(P, {a["id"]: ("s2", None, [entry])})  # re-read: current
+    store.mark_history_stale(P, {b["id"]})
+    assert store.view_health(P)["history_unread"] == 0
+    if hasattr(store, "_pool"):  # a write by code that does not know the counter column
+        with store._pool.connection() as conn:
+            conn.execute("UPDATE rfi_derived SET activity_entries = '[{\"action\": \"x\"}]'"
+                         " WHERE project_id = %s AND rfi_id = %s", (P, b["id"]))
+            conn.execute("UPDATE rfi_derived SET activity_entries = '{}'::jsonb"
+                         " WHERE project_id = %s AND rfi_id = %s", (P, a["id"]))
+        assert store.view_health(P)["history_unread"] == 2
+
+
+def test_history_inaccessible_leaves_unread_and_clears_on_read(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    a, b, c, gone = (rfi_factory(status="open") for _ in range(4))
+    store.upsert_detail_rows(P, [a, b, c, gone])
+    entry = {"model": "rfi", "action": "x", "published": "2026-01-01T00:00:00Z"}
+    store.set_activity_log(P, {c["id"]: ("s1", None, [entry])})
+    store.mark_deleted(P, {gone["id"]})
+    assert store.history_unread_ids(P) == sorted([a["id"], b["id"]])
+    store.set_history_inaccessible(P, {a["id"], gone["id"]})
+    store.set_history_inaccessible(P, set())
+    h = store.view_health(P)
+    assert (h["history_unread"], h["history_inaccessible"]) == (1, 1)
+    assert store.history_unread_ids(P) == [b["id"]]
+    assert store.history_unread_ids(P, inaccessible=True) == [a["id"]]  # for a retry
+    store.set_history_inaccessible(P, {a["id"]})  # idempotent
+    assert store.view_health(P)["history_inaccessible"] == 1
+    store.set_activity_log(P, {a["id"]: ("s1", None, [entry])})  # a read succeeded: cleared
+    h = store.view_health(P)
+    assert (h["history_unread"], h["history_inaccessible"]) == (1, 0)
+    assert store.history_unread_ids(P) == [b["id"]]
+    assert store.history_unread_ids(P, inaccessible=True) == []
+
+
+@pytest.mark.parametrize("ignored_status", ["void", "draft"])
+def test_void_and_private_rows_are_ignored(store, rfi_factory, ignored_status):
+    """Revision 2: void RFIs and RFIs ACC refuses as not visible stay stored (void keeps its
+    terminal group) but are listed, counted and read nowhere."""
+    a, b, c, d, e, f = _group_fixture(store, rfi_factory)
+    void = rfi_factory(status=ignored_status, title="X void")
+    private = rfi_factory(status="open", title="X private")
+    void_gone = rfi_factory(status=ignored_status, title="X void gone")
+    store.upsert_search_rows(P, [void, private, void_gone], scope=_x_scope)
+    store.mark_deleted(P, {void_gone["id"]})
+    store.set_history_inaccessible(P, {private["id"]})
+    assert store.get_rfi(P, void["id"]).view_group == (3 if ignored_status == "void" else 2)
+    assert store.get_rfi(P, void["id"]).ignored and store.get_rfi(P, private["id"]).ignored
+    assert store.get_rfi(P, private["id"]).history_inaccessible_at is not None
+    assert not store.get_rfi(P, a["id"]).ignored
+    assert store.get_rfi(P, a["id"]).history_inaccessible_at is None
+    assert _ids(store.view_rows(P, None)) == sorted([a["id"], c["id"], d["id"]])
+    assert _ids(store.view_rows(P, 3)) == [d["id"]]
+    assert _ids(store.view_rows(P, 1)) == [a["id"]]
+    assert store.view_group_counts(P) == {1: 1, 2: 1, 3: 1}
+    h = store.view_health(P)
+    assert h["history_unread"] == 5  # a b c d e: no log stored; void/private not counted
+    assert h["history_inaccessible"] == 1
+    assert h["gone_from_acc"] == 1  # f (the deleted void row is ignored)
+    assert h["detail_waiting"] == 1  # d (the void row in group 3 is ignored)
+    assert h["ungrouped"] == 0
+    assert void["id"] not in store.history_unread_ids(P)
+    assert store.history_unread_ids(P, inaccessible=True) == [private["id"]]
+    store.set_history_inaccessible(P, {void["id"]})
+    assert store.history_unread_ids(P, inaccessible=True) == [private["id"]]  # void: never
+    marks = {m["id"]: m for m in store.rfi_marks(P)}
+    assert all(marks[i]["ignored"] for i in (void["id"], private["id"], void_gone["id"]))
+    assert not any(marks[x["id"]]["ignored"] for x in (a, b, c, d, e, f))
+
+
+def test_pg_view_health_never_reads_activity_logs(pg_store):
+    from backend import pg_store as pg_store_mod
+
+    with pg_store._pool.connection() as conn:
+        plan = "\n".join(r[0] for r in conn.execute(
+            "EXPLAIN (VERBOSE) " + pg_store_mod._VIEW_HEALTH_SQL, ("ucsf-1",)).fetchall())
+    assert "history_unread" in plan and "activity_entries" not in plan
+
+
+def test_view_health_counts_gone_marked_rows(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    mine = rfi_factory(status="open", title="X mine")
+    theirs = rfi_factory(status="open", title="X theirs", assignedTo=[{"id": OTHER}])
+    closed_search = rfi_factory(status="closed", title="X cs")
+    closed_detail = rfi_factory(status="closed", title="X cd")
+    closed_other = rfi_factory(status="closed", title="X co", assignedTo=[{"id": OTHER}])
+    reclosed = rfi_factory(status="open", title="X rc")
+    store.upsert_search_rows(P, [mine, theirs, closed_search, closed_other], scope=_x_scope)
+    store.upsert_detail_rows(P, [closed_detail, reclosed], scope=_x_scope)
+    store.upsert_search_rows(P, [{"id": reclosed["id"], "status": "closed"}], scope=_x_scope)
+    assert _d(store, reclosed["id"])["detailStale"] is True
+    store.mark_deleted(P, {mine["id"], theirs["id"]})
+    h = store.view_health(P)
+    assert h["gone_from_acc"] == 1  # marked + deleted; unmarked deleted not counted
+    # closed_search (marked, group 3, no detail) + reclosed (detail read, then closed: stale)
+    assert h["detail_waiting"] == 2
+    assert mine["id"] not in _ids(store.view_rows(P, None))
+
+
+def test_rfi_marks_every_row_with_mark_scope_and_group(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    mine = rfi_factory(status="open", title="X mine", customIdentifier="0042")
+    theirs = rfi_factory(status="open", title="X theirs", assignedTo=[{"id": OTHER}])
+    out = rfi_factory(status="open", title="Y out")  # marked, out of scope
+    gone = rfi_factory(status="closed", title="X gone")
+    blank = rfi_factory(status="open", title="X blank", customIdentifier=None)
+    store.upsert_search_rows(P, [mine, theirs, out, gone, blank], scope=_x_scope)
+    store.mark_deleted(P, {gone["id"]})
+    got = {m["id"]: m for m in store.rfi_marks(P)}
+    assert set(got) == {r["id"] for r in (mine, theirs, out, gone, blank)}
+    assert got[mine["id"]] == {"id": mine["id"], "number": "0042", "deleted": False,
+                               "marked": True, "inScope": True, "viewGroup": 1,
+                               "ignored": False}
+    assert got[theirs["id"]]["marked"] is False and got[theirs["id"]]["viewGroup"] == 2
+    assert got[out["id"]]["marked"] is True and got[out["id"]]["inScope"] is False
+    assert got[gone["id"]]["deleted"] is True and got[gone["id"]]["marked"] is True
+    assert got[blank["id"]]["number"] == ""
+    assert store.rfi_marks("other-project") == []
+
+
+def test_detail_due_oldest_first_and_limit(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t = fx.BASE_TIME
+    c1 = rfi_factory(status="closed", updatedAt=fx.iso(t + timedelta(days=3)))
+    c2 = rfi_factory(status="closed", updatedAt=fx.iso(t + timedelta(days=1)))
+    c3 = rfi_factory(status="closed", updatedAt=fx.iso(t + timedelta(days=2)))
+    s = rfi_factory(status="closed", updatedAt=fx.iso(t + timedelta(days=9)),
+                    assignedTo=[{"id": OTHER}])  # unmarked, will go stale
+    unmarked = rfi_factory(status="closed", assignedTo=[{"id": OTHER}])
+    read = rfi_factory(status="closed")
+    gone = rfi_factory(status="closed", updatedAt=fx.iso(t))
+    store.upsert_search_rows(P, [c1, c2, c3, unmarked, gone])
+    store.upsert_detail_rows(P, [s, read])
+    store.upsert_search_rows(P, [{"id": s["id"], "status": "open"}])  # detail_stale
+    store.mark_deleted(P, {gone["id"]})
+    assert store.detail_due(P, 10) == [s["id"], c2["id"], c3["id"], c1["id"]]
+    assert store.detail_due(P, 2) == [s["id"], c2["id"]]
+    assert store.detail_due(P, 0) == []
+
+
+def test_nonterminal_without_detail_skips_closed(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    op = rfi_factory(status="open", title="X op")
+    ans = rfi_factory(status="answered", title="X ans")
+    odd = rfi_factory(status="weirdNew", title="X odd")
+    other = rfi_factory(status="open", title="X other", assignedTo=[{"id": OTHER}])  # unmarked
+    closed = rfi_factory(status="closed", title="X cl")
+    void = rfi_factory(status="void", title="X vo")
+    read = rfi_factory(status="open", title="X rd")
+    out = rfi_factory(status="open", title="Y out")
+    gone = rfi_factory(status="open", title="X gone")
+    store.upsert_search_rows(P, [op, ans, odd, other, closed, void, out, gone], scope=_x_scope)
+    store.upsert_detail_rows(P, [read], scope=_x_scope)
+    store.mark_deleted(P, {gone["id"]})
+    assert store.get_rfi(P, other["id"]).nya_first_seen_at is None
+    assert store.nonterminal_without_detail(P) == sorted([op["id"], ans["id"], odd["id"]])
+
+
+def test_detail_due_includes_reopened_stale_rows(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = rfi_factory(status="closed")
+    store.upsert_detail_rows(P, [r])
+    assert store.detail_due(P, 10) == []
+    store.upsert_search_rows(P, [{"id": r["id"], "status": "open"}])
+    assert store.get_rfi(P, r["id"]).has_detail is True
+    assert store.detail_due(P, 10) == [r["id"]]
+    assert store.detail_due(P, 10) == [r["id"]]  # a read never clears it
+    store.upsert_detail_rows(P, [{**r, "status": "open"}])
+    assert store.detail_due(P, 10) == []
+
+
+# ---------------------------------------------------------- review follow-ups
+
+
+def _ungroup(store, pid, rid):
+    """A row written by pre-12 code after the migration: marked, no view_group."""
+    if hasattr(store, "_pool"):
+        with store._pool.connection() as conn:
+            conn.execute("UPDATE rfi_derived SET view_group = NULL"
+                         " WHERE project_id = %s AND rfi_id = %s", (pid, rid))
+    else:
+        store._derived[pid][rid]["view_group"] = None
+
+
+def test_view_health_counts_marked_rows_without_group(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    a, b = rfi_factory(status="open", title="X a"), rfi_factory(status="open", title="X b")
+    theirs = rfi_factory(status="open", title="X t", assignedTo=[{"id": OTHER}])
+    store.upsert_search_rows(P, [a, b, theirs], scope=_x_scope)
+    assert store.view_health(P)["ungrouped"] == 0
+    _ungroup(store, P, a["id"])
+    _ungroup(store, P, theirs["id"])  # unmarked rows count too
+    assert store.view_health(P)["ungrouped"] == 2
+    assert _ids(store.view_rows(P, None)) == [b["id"]]  # the drop the counter shows
+    store.upsert_search_rows(P, [{**a, "title": "X a2"}], scope=_x_scope)  # rewritten: fixed
+    assert store.view_health(P)["ungrouped"] == 1
+    store.upsert_search_rows(P, [theirs], scope=_x_scope)  # same data: still rewritten
+    assert store.view_health(P)["ungrouped"] == 0
+
+
+def _drop_derived(store, pid, rid):
+    """A row inserted by pre-12 code after the migration: no derived row at all."""
+    if hasattr(store, "_pool"):
+        with store._pool.connection() as conn:
+            conn.execute("DELETE FROM rfi_derived WHERE project_id = %s AND rfi_id = %s",
+                         (pid, rid))
+    else:
+        store._derived[pid].pop(rid)
+
+
+def test_unchanged_row_without_group_is_regrouped_and_marked(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    a = rfi_factory(status="open", title="X a")
+    store.upsert_search_rows(P, [a], scope=_x_scope)
+    _drop_derived(store, P, a["id"])
+    assert store.view_rows(P, None) == []
+    assert store.view_health(P)["ungrouped"] == 1
+    store.upsert_search_rows(P, [a], scope=_x_scope)  # identical search row
+    assert _ids(store.view_rows(P, 1)) == [a["id"]]
+    assert store.view_health(P)["ungrouped"] == 0
+    assert store.upsert_search_rows(P, [a], scope=_x_scope) == 0  # grouped: no rewrite
+
+
+def _set_raw_activity(store, pid, rid, value):
+    if hasattr(store, "_pool"):
+        from psycopg.types.json import Jsonb
+        with store._pool.connection() as conn:
+            conn.execute("UPDATE rfi_derived SET activity_entries = %s"
+                         " WHERE project_id = %s AND rfi_id = %s", (Jsonb(value), pid, rid))
+    else:
+        store._derived[pid][rid]["acts"] = value
+
+
+def test_history_signatures_non_array_log_counts_as_unread(store):
+    store.set_activity_log(P, {"bad": ("sig-b", None, [{"id": "1", "model": "rfi"}]),
+                               "ok": ("sig-o", None, [{"id": "1", "model": "rfi"}])})
+    _set_raw_activity(store, P, "bad", {"not": "a list"})
+    assert store.get_history_signatures(P, ["bad", "ok"]) == {"ok": ("sig-o", None)}
+
+
+def test_set_activity_log_resets_received_hash(store, clock, rfi_factory):
+    """A re-read log whose received date is not saved is re-derived later (and marks)."""
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = rfi_factory(status="closed", assignedTo=[{"id": OTHER}])
+    store.upsert_search_rows(P, [r])
+    entry = {"model": "rfi", "action": "x", "published": "2026-01-01T00:00:00Z"}
+    store.set_activity_log(P, {r["id"]: ("s1", None, [entry])})
+    store.set_received_v2(P, {r["id"]: (None, "h")})  # derived under h: nothing received
+    assert store.received_backlog(P, "h", 10) == {}
+    store.set_activity_log(P, {r["id"]: ("s2", None, [entry, {**entry, "action": "y"}])})
+    assert _d(store, r["id"])["receivedDefHash"] is None
+    assert list(store.received_backlog(P, "h", 10)) == [r["id"]]  # re-derived next pass
+    received = clock() - timedelta(days=3)
+    store.set_received_v2(P, {r["id"]: (received, "h")})
+    d = _d(store, r["id"])
+    assert (d["receivedAtV2"], d["nyaFirstSeenAt"], d["nyaSeenSource"]) == (
+        received, received, "history")
+    assert store.received_backlog(P, "h", 10) == {}
+
+
+def test_upsert_reconnect_keeps_old_account_and_marks_new_with_new(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = rfi_factory(status="open")
+    store.upsert_search_rows(P, [r])
+    assert _d(store, r["id"])["nyaSeenAccount"] == ME
+    store.replace_connection(P, "at2", "rt2", 3600, OTHER, "NYA 2")
+    clock.advance(minutes=1)
+    s = rfi_factory(status="open", assignedTo=[{"id": OTHER}])
+    store.upsert_search_rows(P, [{**r, "assignedTo": [{"id": OTHER}], "title": "edited"}, s])
+    d = _d(store, r["id"])
+    assert (d["nyaSeenAccount"], d["viewGroup"]) == (ME, 1)  # involved again: account kept
+    d = _d(store, s["id"])
+    assert (d["nyaSeenAccount"], d["nyaSeenSource"], d["viewGroup"]) == (OTHER, "current", 1)
+
+
+def test_closed_rfi_marked_by_history_only_is_listed(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = rfi_factory(status="closed", title="X r", assignedTo=[{"id": OTHER}])
+    store.upsert_search_rows(P, [r], scope=_x_scope)
+    assert store.view_rows(P, 3) == [] and store.view_group_counts(P)[3] == 0
+    received = clock() - timedelta(days=60)
+    store.set_received_v2(P, {r["id"]: (received, "h1")})
+    assert _ids(store.view_rows(P, 3)) == [r["id"]]
+    assert _ids(store.view_rows(P, None)) == [r["id"]]
+    assert store.view_group_counts(P) == {1: 0, 2: 0, 3: 1}
+    got = store.view_rows(P, 3)[0]
+    assert (got.view_group, got.nya_first_seen_at, got.nya_seen_source) == (3, received,
+                                                                            "history")
+
+
+def test_stored_rfi_involvement_fields_on_every_read(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    r = rfi_factory(status="open", customIdentifier="04711")
+    store.upsert_search_rows(P, [r])
+    want = (1, t0, "current")
+
+    def inv(row):
+        return (row.view_group, row.nya_first_seen_at, row.nya_seen_source)
+
+    assert inv(store.get_rfi(P, r["id"])) == want
+    assert inv(store.get_rfis(P, [r["id"]])[r["id"]]) == want
+    assert [inv(x) for _, x in store.find_rfis_by_number(P, "04711")] == [want]
+    assert [inv(x) for x in store.scope_rows(P)] == [want]
+    assert [inv(x) for x in store.open_candidates(P, ME)] == [want]
+    found = store.find_rfis_by_number(P, "04711")[0][1]
+    assert found.data == store.get_rfi(P, r["id"]).data
+    assert found.first_seen_at == t0 and found.has_detail is False
+
+
+def test_involvement_reads_are_per_project(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.create_project("iso-1", "Iso", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    store.replace_connection("iso-1", "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    r = rfi_factory(status="open", title="X r")
+    store.upsert_detail_rows(P, [r], scope=_x_scope)
+    store.upsert_search_rows("iso-1", [{**r, "status": "closed"}], scope=_x_scope)
+    assert store.view_group_counts(P) == {1: 1, 2: 0, 3: 0}
+    assert store.view_group_counts("iso-1") == {1: 0, 2: 0, 3: 1}
+    assert store.detail_due(P, 10) == []
+    assert store.detail_due("iso-1", 10) == [r["id"]]
+    assert store.view_health(P) == {"history_unread": 1, "history_inaccessible": 0,
+                                    "gone_from_acc": 0, "detail_waiting": 0, "ungrouped": 0}
+    assert store.view_health("iso-1")["detail_waiting"] == 1
+    iso_before = store.get_rfi_derived("iso-1", [r["id"]])
+    clock.advance(minutes=1)
+    assert store.refresh_involvement(P, lambda d: False, "inv-x") == {"marked": 0,
+                                                                     "regrouped": 1}
+    assert store.get_rfi_derived("iso-1", [r["id"]]) == iso_before
+    assert store.get_project("iso-1")["involvement_hash"] is None
+    rows = store.view_rows(P, None)  # one row, with P's own derived columns
+    assert [(x.view_group, x.nya_first_seen_at) for x in rows] == [(2, t0)]
+    assert [x.view_group for x in store.view_rows("iso-1", None)] == [3]
+
+
+@pytest.mark.parametrize("status", ["void", "draft"])
+def test_ignored_status_returns_to_views_with_original_mark(store, clock, rfi_factory, status):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = rfi_factory(status="open")
+    store.upsert_detail_rows(P, [r])
+    original = store.get_rfi(P, r["id"]).nya_first_seen_at
+    clock.advance(hours=1)
+    store.upsert_detail_rows(P, [{**r, "status": status}])
+    assert store.view_rows(P, None) == []
+    assert store.view_group_counts(P) == {1: 0, 2: 0, 3: 0}
+    clock.advance(hours=1)
+    store.upsert_detail_rows(P, [r])
+    assert _ids(store.view_rows(P, 1)) == [r["id"]]
+    assert store.get_rfi(P, r["id"]).nya_first_seen_at == original
+
+
+def test_inaccessible_readable_history_is_still_a_retry_candidate(store, rfi_factory):
+    r = rfi_factory(status="open")
+    store.upsert_detail_rows(P, [r])
+    store.set_activity_log(P, {r["id"]: ("s", None, [])})
+    store.set_history_inaccessible(P, [r["id"]])
+    assert store.history_unread_ids(P) == []
+    assert store.history_unread_ids(P, inaccessible=True) == [r["id"]]
+
+
+def test_history_retry_order_rotates_across_readable_and_private(store, clock, rfi_factory):
+    a, b, c = [rfi_factory(id=i, status="open") for i in ("a", "b", "c")]
+    store.upsert_detail_rows(P, [a, b, c])
+    store.set_history_inaccessible(P, ["b"])
+    assert store.history_unread_ids(P, inaccessible=None) == ["a", "b", "c"]
+    store.set_history_attempted(P, ["a", "b"])
+    assert store.history_unread_ids(P, inaccessible=None) == ["c", "a", "b"]
+    clock.advance(minutes=1)
+    store.set_history_attempted(P, ["a"])
+    assert store.history_unread_ids(P, inaccessible=None) == ["c", "b", "a"]
+
+
+def test_history_attempted_reads_last_attempt_times(store, clock, rfi_factory):
+    a, b, c = [rfi_factory(id=i, status="open") for i in ("a", "b", "c")]
+    store.upsert_detail_rows(P, [a, b, c])
+    assert store.history_attempted(P, ["a", "b", "c"]) == {}
+    store.set_history_attempted(P, ["a", "b"])
+    first = clock()
+    clock.advance(minutes=1)
+    store.set_history_attempted(P, ["a"])
+    store.set_activity_log(P, {"b": ("s", None, [])})  # a read keeps the attempt time
+    assert store.history_attempted(P, ["a", "b", "c", "zz"]) == {"a": clock(), "b": first}
+    assert store.history_attempted(P, []) == {}
+
+
+def test_refresh_does_not_claim_sync_observation(store, clock, rfi_factory):
+    store.create_project(P, "Project", "acc", "admin")
+    r = rfi_factory(status="open")
+    store.upsert_detail_rows(P, [r], involved=lambda _: False)
+    clock.advance(hours=1)
+    store.refresh_involvement(P, lambda _: True, "broad")
+    got = store.get_rfi(P, r["id"])
+    assert got.nya_first_seen_at == clock()
+    assert got.nya_observed_at is None
+    clock.advance(hours=1)
+    store.upsert_detail_rows(P, [{**r, "title": "changed"}], involved=lambda _: True)
+    assert store.get_rfi(P, r["id"]).nya_observed_at == clock()
+
+
+def test_pg_store_old_writer_clears_private_mark_only_when_writing_nonnull_log(pg_store, rfi_factory):
+    r = rfi_factory(status="open")
+    pg_store.upsert_detail_rows(P, [r])
+    pg_store.set_activity_log(P, {r["id"]: ("s", None, [])})
+    pg_store.set_history_inaccessible(P, [r["id"]])
+    with pg_store._pool.connection() as conn:
+        conn.execute("UPDATE rfi_derived SET activity_signature = 'old'"
+                     " WHERE project_id = %s AND rfi_id = %s", (P, r["id"]))
+    assert pg_store.get_rfi(P, r["id"]).ignored
+    with pg_store._pool.connection() as conn:
+        conn.execute("UPDATE rfi_derived SET activity_entries = NULL"
+                     " WHERE project_id = %s AND rfi_id = %s", (P, r["id"]))
+    assert pg_store.get_rfi(P, r["id"]).ignored
+    with pg_store._pool.connection() as conn:
+        conn.execute("UPDATE rfi_derived SET activity_entries = '[]'::jsonb"
+                     " WHERE project_id = %s AND rfi_id = %s", (P, r["id"]))
+    assert not pg_store.get_rfi(P, r["id"]).ignored
+    # INSERT, including a writer supplying both columns, also obeys the trigger.
+    other = rfi_factory(status="open", assignedTo=[{"id": OTHER}])
+    pg_store.upsert_detail_rows(P, [other])
+    with pg_store._pool.connection() as conn:
+        conn.execute("DELETE FROM rfi_derived WHERE project_id = %s AND rfi_id = %s", (P, other["id"]))
+        conn.execute("INSERT INTO rfi_derived (project_id, rfi_id, row_updated_at,"
+                     " activity_entries, history_inaccessible_at)"
+                     " VALUES (%s, %s, now(), '[]'::jsonb, now())", (P, other["id"]))
+    assert not pg_store.get_rfi(P, other["id"]).ignored
+
+
+def test_incremental_stale_respects_sync_hours():
+    from datetime import datetime, timedelta, timezone
+
+    from backend.store import incremental_stale
+    utc = timezone.utc
+    # PST (UTC-8): 20:00 PT = 04:00 UTC next day; 06:00 PT = 14:00 UTC
+    last = datetime(2026, 12, 4, 3, 50, tzinfo=utc)  # 19:50 PT, last scheduled run
+    assert not incremental_stale(datetime(2026, 12, 4, 4, 15, tzinfo=utc), last)  # 20:15 PT
+    assert not incremental_stale(datetime(2026, 12, 4, 11, 0, tzinfo=utc), last)  # 03:00 PT
+    assert not incremental_stale(datetime(2026, 12, 4, 14, 20, tzinfo=utc), last)  # 06:20 grace
+    assert incremental_stale(datetime(2026, 12, 4, 14, 31, tzinfo=utc), last)  # 06:31, no run
+    # in hours: plain 30 min
+    now = datetime(2026, 12, 4, 20, 0, tzinfo=utc)  # 12:00 PT
+    assert not incremental_stale(now, now - timedelta(minutes=29))
+    assert incremental_stale(now, now - timedelta(minutes=31))
+    # the scheduler stopped well before the window closed: stale at night too
+    assert incremental_stale(datetime(2026, 12, 4, 11, 0, tzinfo=utc),
+                             datetime(2026, 12, 4, 2, 0, tzinfo=utc))  # last 18:00 PT
+    assert incremental_stale(now, None)
+    assert incremental_stale(now, now - timedelta(minutes=31), hours=None)

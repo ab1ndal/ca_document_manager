@@ -1,0 +1,138 @@
+"""Per-project runtime registry: one client, view service and sync coordinator per project,
+built lazily from the project row and rebuilt when the row changes."""
+from __future__ import annotations
+
+import logging
+import os
+import threading
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from backend.acc.client import AccClient
+from backend.runtime import RefreshCoordinator
+from backend.errors import NotFound
+from backend.store import SYNCABLE_STATUSES, is_syncable  # noqa: F401 - re-exported
+from backend.views import (GENERATION_TTL_SECONDS, GroupPrewarmer, ViewService,
+                           forget_generation)
+
+logger = logging.getLogger(__name__)
+
+
+def _platform_id(project: dict) -> str | None:
+    return (project.get("connector_settings") or {}).get("project_id")
+
+
+@dataclass
+class ProjectRuntime:
+    project: dict
+    client: Any
+    views: ViewService
+    sync: RefreshCoordinator
+
+
+class ProjectRegistry:
+    def __init__(self, settings, store, sync_store, *, now: Callable | None = None,
+                 client_factory: Callable | None = None, sync_slots=None,
+                 prewarm_store=None):
+        self.settings = settings
+        # view pre-warm builds read through this store (own small pool; None = `store`)
+        self.prewarm_store = prewarm_store
+        self.sync_slots = sync_slots  # shared by every coordinator (cap on concurrent syncs)
+        self.store = store
+        self.sync_store = sync_store
+        self.now = now
+        self.client_factory = client_factory or AccClient
+        self._lock = threading.Lock()
+        self._runtimes: dict[str, ProjectRuntime] = {}
+        self._stale: set[str] = set()  # invalidated: rebuild on the next get()
+        # rebuilds recently requested view groups after syncs and writes (`VIEW_PREWARM=0`: off)
+        self.prewarm = (GroupPrewarmer() if os.environ.get("VIEW_PREWARM", "1") != "0"
+                        else None)
+
+    def get(self, project_id: str, *, project: dict | None = None) -> ProjectRuntime:
+        """The project's runtime, rebuilt when its row changed. `project`: the row the caller
+        just read (`project_access`), saving a second read; None = read it here."""
+        if project is None:
+            project = self.store.get_project(project_id)
+        if project is None:
+            with self._lock:
+                self._runtimes.pop(project_id, None)
+            raise NotFound(f"project {project_id!r} not found")
+        with self._lock:
+            cur = self._runtimes.get(project_id)
+            if (cur is not None and project_id not in self._stale
+                    and cur.project.get("updated_at") == project.get("updated_at")):
+                # retry a swap deferred because a job was running
+                if cur.sync.client is not cur.client:
+                    cur.sync.replace_client_if_idle(cur.client, _platform_id(cur.project))
+                return cur
+            rt = self._build(project, cur)
+            self._runtimes[project_id] = rt
+            self._stale.discard(project_id)
+            return rt
+
+    def _build(self, project: dict, old: ProjectRuntime | None) -> ProjectRuntime:
+        pid = project["id"]
+        platform_id = _platform_id(project)
+        client = self.client_factory(self.settings, self.sync_store, pid, platform_id)
+        views = ViewService(self.store, pid, now=self.now, prewarm=self.prewarm,
+                            prewarm_store=self.prewarm_store,
+                            generation_ttl=GENERATION_TTL_SECONDS)
+        sync = old.sync if old is not None else None
+        if sync is None:
+            sync = RefreshCoordinator(self.sync_store, client, pid,
+                                      now=self.now or getattr(self.sync_store, "now", None),
+                                      slots=self.sync_slots, platform_id=platform_id,
+                                      on_finished=lambda: self.kick_prewarm(pid))
+        else:
+            # Never two coordinators for one project. An idle one is repointed at the new
+            # client; a running one keeps its old client; get() retries the swap later.
+            sync.replace_client_if_idle(client, platform_id)
+        if self.prewarm is not None:
+            self.prewarm.register(views)  # its entry point is warmed even with no recents
+        return ProjectRuntime(project, client, views, sync)
+
+    def kick_prewarm(self, project_id: str, *, write: bool = False) -> None:
+        """After a sync run or a write route (`write`: debounced longer): rebuild the
+        project's entry point and recently requested view groups in the background (never
+        blocks, never raises). This process wrote: its next view request reads the
+        generation again."""
+        forget_generation(project_id)
+        if self.prewarm is not None:
+            self.prewarm.kick(project_id, write=write)
+
+    def prewarm_all(self) -> int:
+        """At startup: pre-warm every syncable project's entry point (in the background, one
+        build at a time); the number of projects kicked. Nothing when `VIEW_PREWARM=0`."""
+        if self.prewarm is None:
+            return 0
+        kicked = 0
+        # list through the pre-warm pool: startup must not take request connections
+        for rt in self.syncable(store=self.prewarm_store or self.store):
+            kicked += bool(self.prewarm.kick(rt.project["id"]))
+        return kicked
+
+    def invalidate(self, project_id: str) -> None:
+        """Rebuild the project's runtime (new client from the stored row) on the next `get`,
+        keeping its one sync coordinator."""
+        with self._lock:
+            if project_id in self._runtimes:
+                self._stale.add(project_id)
+
+    def syncable(self, *, store=None) -> list[ProjectRuntime]:
+        """Runtimes of every syncable project. `store`: the store to list through (default the
+        registry's); the listed row is handed to `get`, so no second project read."""
+        store = store or self.store
+        out = []
+        for p in store.list_projects():
+            try:
+                if p.get("status") not in SYNCABLE_STATUSES:
+                    continue  # skip the identity read for archived projects
+                if not is_syncable(p, store.get_acc_identity(p["id"])):
+                    continue
+                out.append(self.get(p["id"], project=p))
+            except NotFound:
+                continue
+            except Exception:  # noqa: BLE001 - one project must not block the others
+                logger.exception("project %s skipped this tick", p.get("id"))
+        return out

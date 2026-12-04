@@ -1,0 +1,1220 @@
+"""FastAPI (ASGI) application: Entra-authenticated API over the Postgres store.
+
+Views read Postgres only. ACC is touched by: the OAuth connect flow, the zip download, and the
+sync job, which runs (one at a time per project, under its advisory sync lock, on a separate
+sync pool) from
+
+- `POST /api/projects/{pid}/views/refresh` - an incremental delta fired by the UI after showing DB data
+  ("show, then refresh"), capped at 12 s wall time, never raises;
+- the in-process `Scheduler` - per syncable project, without waiting (at most
+  `MAX_CONCURRENT_SYNCS` at once, failing projects back off), an incremental every
+  `SYNC_EVERY_SECONDS` (default 600, 0 disables) between 06 and 20 PT only (outside, only a
+  user's Sync now / on-open refresh syncs) and a full sync (01-05 PT only) when the last
+  full success is older than `FULL_SYNC_EVERY_SECONDS` (default 86400);
+- `POST /api/projects/{pid}/sync` and an ACC (re)connect to a different account (full sync).
+
+Each project has a runtime (client, views, sync coordinator) in `app.state.registry`. Every
+`/api/projects/{pid}/...` route checks access server-side (`project_access(action)`): unknown
+project, or archived for a non-admin -> 404; known but not allowed -> 403. `/api/me`,
+`POST /api/projects` (admins), `/api/health` (unauthenticated, aggregate only),
+`/api/acc/connect/start` and `/callback` are global. Every member, connection, project and
+platform-project change is audited (`by` = the acting user's upn).
+
+The condition-builder routes (saved views, Try it, the editor schema, scope / received /
+tag-set settings) live in `backend.app_conditions` and are added by `_add_routes`.
+
+Routes are plain `def` (run in the threadpool). Request-path DB access fails fast (3 s pool
+checkout, 5 s statement timeout) and maps to 503 `{"error": "db_unavailable"}`.
+"""
+from __future__ import annotations
+
+import html
+import logging
+import os
+import re
+import threading
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import Any, Callable, Literal
+from urllib.parse import quote, urlencode
+
+import anyio.to_thread
+from fastapi import Depends, FastAPI, Query, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import (
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    StreamingResponse,
+)
+from pydantic import BaseModel, Field
+
+from backend import attachments, db, highlights
+from backend.access import allowed, permissions, resolve_access
+from backend import obs
+from backend.acc import stats as acc_stats
+from backend.acc.client import authorize_url, safe_filename
+from backend.app_conditions import VIEW_DECISION_ERRORS, add_condition_routes, stored_view
+from backend.app_fields import (  # noqa: F401 - IMPORT_* re-exported
+    IMPORT_MAX_BYTES,
+    IMPORT_MAX_CELLS,
+    IMPORT_MAX_MB,
+    IMPORT_MAX_ROWS,
+    add_field_routes,
+)
+from backend.app_highlights import add_highlight_routes
+from backend.api_deps import (  # noqa: F401 - re-exported: backend.app.X keeps working
+    DB_ERRORS,
+    PUBLIC_ERROR_CODES,
+    ProjectCtx,
+    _OrjsonResponse,
+    iso as _iso,
+    json_response,
+    project_access,
+    public_error,
+    require_admin,
+    require_user,
+)
+from backend.auth import TokenValidator, User
+from backend.errors import (
+    AccAuthExpired,
+    AccError,
+    AuthRequired,
+    AuthUnavailable,
+    Busy,
+    Conflict,
+    DownloadTooLarge,
+    Forbidden,
+    NotFound,
+)
+from backend.catalog import load_catalog
+from backend.initials import INITIALS_TAKEN
+from backend.lookups import build_lookups
+from backend.pg_store import PostgresStore
+from backend.projects import ProjectRegistry
+from backend.secrets_box import SecretBox
+from backend.settings import Settings
+from backend.store import (
+    CONNECTION_CHANGED,
+    LEGACY_CONNECTION_ID,
+    PLATFORM_PROJECT_LOCKED,
+    check_project_name,
+    error_text,
+    is_syncable,
+)
+from backend.runtime import (  # noqa: F401 - re-exported: backend.app.X keeps working
+    MAX_CONCURRENT_SYNCS,
+    MIGRATE_RETRY_SECONDS,
+    RECONNECT_SYNC_ATTEMPTS,
+    RECONNECT_SYNC_DELAY,
+    REFRESH_DEBOUNCE_SECONDS,
+    REFRESH_MAX_WAIT,
+    REFRESH_POLL_SECONDS,
+    SYNC_LOCK_CHECKOUT_TIMEOUT,
+    CompressResponses,
+    DbState,
+    PrewarmOnWrite,
+    RefreshCoordinator,
+    SyncJob,
+    _utcnow,
+)
+from backend.scheduler import (  # noqa: F401 - re-exported
+    DEFAULT_FULL_SYNC_EVERY,
+    DEFAULT_FULL_SYNC_HOURS,
+    DEFAULT_INCREMENTAL_SYNC_HOURS,
+    DEFAULT_SYNC_EVERY,
+    FULL_SYNC_TZ,
+    Scheduler,
+)
+
+logger = logging.getLogger(__name__)
+
+UTC = timezone.utc
+_BUILD_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "BUILD")
+_SHA_RE = re.compile(r"[0-9a-f]{7,40}")
+
+
+def _app_version(build_file=_BUILD_FILE) -> str:
+    """`APP_VERSION` (default 2.0.0-dev) plus `+<commit[:12]>` when the deploy package carries
+    `backend/BUILD` (written by CI): /api/health then tells which build is serving."""
+    base = os.environ.get("APP_VERSION", "2.0.0-dev")
+    try:
+        with open(build_file, encoding="utf-8") as f:
+            sha = f.read().strip().lower()
+    except OSError:
+        return base
+    return f"{base}+{sha[:12]}" if _SHA_RE.fullmatch(sha) else base
+
+
+APP_VERSION = _app_version()
+NONCE_COOKIE = "acc_oauth_nonce"
+NONCE_MAX_AGE = 600
+
+REQUEST_CHECKOUT_TIMEOUT = 3.0  # seconds; request-path pool checkout
+# the view pre-warm's own pool: one build at a time process-wide (`views.PREWARM_BUILD_SLOT`)
+PREWARM_POOL_SIZE = 2
+REQUEST_STATEMENT_TIMEOUT_MS = 5000  # request pool: statement_timeout of each connection
+
+# Request worker threads (anyio's default is 40). One vCPU and little memory: fewer heavy
+# requests at once keep peak memory down; a burst queues instead.
+REQUEST_THREADS = 16
+
+_DB_ERRORS = DB_ERRORS
+
+
+def _env_seconds(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(0, int(float(raw)))
+    except ValueError:
+        logger.warning("ignoring invalid %s=%r; using %s", name, raw, default)
+        return default
+
+
+class RedactOAuthQuery(logging.Filter):
+    """uvicorn's access log prints the full path. OAuth codes, states and nonces in
+    /callback and /api/acc/connect/start are one-time secrets: mask their values."""
+
+    _RE = re.compile(r"\b(code|state|nonce)=[^&\s]*")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple) and len(record.args) >= 3:
+            args = list(record.args)
+            args[2] = self._RE.sub(r"\1=***", str(args[2]))
+            record.args = tuple(args)
+        return True
+
+
+class IntegrationRequired(Exception):
+    """409 {"error": "integration_required"}: the ACC account has not added the app's
+    integration (ACC 403, or no hub visible)."""
+
+
+# ====================================================================== request models
+
+class DecisionBody(BaseModel):
+    rfiId: str
+    decision: Literal["accepted", "rejected"] | None
+    expectedVersion: int | None = None
+    signature: str
+
+
+class SeenBody(BaseModel):
+    cutoff: str
+
+
+class IncrementsBody(BaseModel):
+    configs: dict[str, Any]
+
+
+class FileBody(BaseModel):
+    ref: str
+
+
+class ExportAuditBody(BaseModel):
+    """A client-side export (built in the browser from a view) reported for the audit log."""
+    kind: Literal["excel", "inc3_log"]
+    view: str = Field("", max_length=200)
+    group: str | None = Field(None, max_length=40)
+    rows: int = Field(0, ge=0, le=1_000_000)
+
+
+class SyncBody(BaseModel):
+    mode: Literal["incremental", "full"] = "incremental"
+
+
+class CreateProjectBody(BaseModel):
+    id: str = ""
+    name: str = ""
+
+
+class PatchProjectBody(BaseModel):
+    name: str | None = None
+    status: str | None = None
+
+
+class PlatformProjectBody(BaseModel):
+    hubId: str = ""
+    projectId: str = ""
+    name: str = ""
+    region: str = ""
+
+
+class MemberBody(BaseModel):
+    email: str = ""
+    role: str = ""
+    name: str = ""  # optional: lets initials be derived before the first sign-in
+
+
+class MemberInitialsBody(BaseModel):
+    initials: str = ""
+
+
+def _bad_request(message: str) -> JSONResponse:
+    return JSONResponse({"error": "bad_request", "detail": message}, status_code=400)
+
+
+def _error(code: str, status: int = 409) -> JSONResponse:
+    return JSONResponse({"error": code}, status_code=status)
+
+
+def _html_error(message: str, status: int = 400) -> HTMLResponse:
+    body = ("<!doctype html><meta charset='utf-8'><title>CA Document Manager</title>"
+            f"<p>{html.escape(message)}</p>")
+    return HTMLResponse(body, status_code=status)
+
+
+# ====================================================================== app factory
+
+def connect_and_identify(store, client, project_id: str, code: str, by: str, *,
+                         expect_platform: str) -> None:
+    """Exchange the code and prove the new account against `expect_platform` (the platform
+    project `client` was built for) with the new, not yet stored token; then store tokens
+    and identity in one compare-and-set write (the pick and the connection generation must
+    still be what they were before verifying). Any failure stores nothing: the prior
+    connection (tokens, identity, generation) is left exactly as it was."""
+    generation = store.connection_generation(project_id)
+    tok = client.exchange_code(code)
+    who = client.identify(access_token=tok["access_token"])
+    store.replace_connection(project_id, tok["access_token"], tok["refresh_token"],
+                             int(tok["expires_in"]), who["user_id"], who["name"],
+                             email=who.get("email") or "", by=by,
+                             expect_platform=expect_platform, expect_generation=generation)
+
+
+def _connect_failure(e: Exception) -> dict:
+    """Audit detail of a failed connect: a stable reason (never ACC text)."""
+    if isinstance(e, ValueError):
+        return {"reason": CONNECTION_CHANGED}
+    if isinstance(e, AccAuthExpired):
+        return {"reason": "acc_disconnected"}
+    return {"reason": "acc_error", "status": getattr(e, "status", None)}
+
+
+def _prewarm_at_startup(app: FastAPI) -> threading.Thread | None:
+    """Once migrations ran: pre-warm every syncable project's entry point on a daemon thread
+    (never blocks startup or requests; `VIEW_PREWARM=0` or a database not migrated: nothing,
+    the first sync after it kicks the pre-warm anyway). The thread, for tests."""
+    registry = getattr(app.state, "registry", None)
+    if registry is None or registry.prewarm is None or not app.state.db.ready:
+        return None
+
+    def run() -> None:
+        try:
+            n = registry.prewarm_all()
+            logger.info("view pre-warm at startup: %d projects", n)
+        except Exception:  # noqa: BLE001 - a pre-warm never fails anything else
+            logger.exception("view pre-warm at startup failed")
+
+    t = threading.Thread(target=run, daemon=True, name="view-prewarm-startup")
+    t.start()
+    app.state.startup_prewarm = t
+    return t
+
+
+def _wire(app: FastAPI, store, sync_store, client_factory, now, prewarm_store=None) -> None:
+    app.state.store = store
+    app.state.sync_store = sync_store
+    # one set of sync slots per app, shared by every project's coordinator: scheduled and
+    # user-triggered syncs together never exceed MAX_CONCURRENT_SYNCS (the sync pool's size)
+    app.state.sync_slots = threading.BoundedSemaphore(MAX_CONCURRENT_SYNCS)
+    app.state.registry = ProjectRegistry(app.state.settings, store, sync_store, now=now,
+                                         client_factory=client_factory,
+                                         sync_slots=app.state.sync_slots,
+                                         prewarm_store=prewarm_store)
+
+
+def create_app(settings: Settings | None = None, store=None, client_factory=None,
+               validator=None, *, sync_store=None, sync_every: int | None = None,
+               full_sync_every: int | None = None,
+               now: Callable[[], datetime] | None = None,
+               sleep: Callable[[float], None] = time.sleep,
+               migrate_retry_seconds: float = MIGRATE_RETRY_SECONDS) -> FastAPI:
+    """Build the app. With `store=None` the lifespan builds the Postgres pool, migrates (3
+    attempts; starts anyway on failure) and closes the pool on shutdown. `client_factory(
+    settings, sync_store, project_id, platform_project_id)` builds each project's ACC client
+    (default `AccClient`). `sync_every` / `full_sync_every` default to env `SYNC_EVERY_SECONDS`
+    (600; 0 disables the scheduler) / `FULL_SYNC_EVERY_SECONDS` (86400)."""
+    settings = settings or Settings.from_env()
+    # ACC tokens are sealed at rest; built up front so a missing key fails startup, not a
+    # later connect or refresh (only needed when the lifespan builds the Postgres stores)
+    box = SecretBox.from_settings(settings) if store is None else None
+    if validator is None and settings.auth_mode == "entra":
+        validator = TokenValidator(settings.entra_tenant_id, settings.entra_api_audience,
+                                   firm_admins=settings.firm_admins,
+                                   firm_principals=settings.firm_principals)
+    every = _env_seconds("SYNC_EVERY_SECONDS", DEFAULT_SYNC_EVERY) if sync_every is None \
+        else max(0, int(sync_every))
+    full_every = (_env_seconds("FULL_SYNC_EVERY_SECONDS", DEFAULT_FULL_SYNC_EVERY)
+                  if full_sync_every is None else max(1, int(full_sync_every)))
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        anyio.to_thread.current_default_thread_limiter().total_tokens = REQUEST_THREADS
+        obs.install_gc_timing()
+        access = logging.getLogger("uvicorn.access")
+        if not any(isinstance(f, RedactOAuthQuery) for f in access.filters):
+            access.addFilter(RedactOAuthQuery())
+        pool = sync_pool = prewarm_pool = None
+        if app.state.store is None:
+            # 3 warm connections: opening one from cold (Entra token + TLS) can exceed the 3 s request
+            # checkout timeout during a sync, which would show users a needless 503.
+            # Its connections carry the request statement timeout from connect (no SET LOCAL
+            # round trip per transaction); migrations lift it for their own run.
+            pool = db.make_pool(settings, min_size=3,
+                                statement_timeout_ms=REQUEST_STATEMENT_TIMEOUT_MS)
+            # Syncs get their own pool so they never starve requests: each running sync holds 2
+            # connections (its sync lock + work), plus one spare.
+            sync_pool = db.make_pool(settings, max_size=db.sync_pool_size(MAX_CONCURRENT_SYNCS),
+                                     min_size=1)
+            # The view pre-warm (one build at a time, process-wide) gets its own pool too, so
+            # it never takes one of the request connections.
+            prewarm_pool = db.make_pool(settings, max_size=PREWARM_POOL_SIZE, min_size=1)
+            app.state.pools = {"request": pool, "sync": sync_pool, "prewarm": prewarm_pool}
+            pool.open()  # wait=False: an unreachable DB does not block startup here
+            sync_pool.open()
+            prewarm_pool.open()
+            app.state.db = DbState(pool, sleep=sleep, retry_seconds=migrate_retry_seconds)
+            app.state.db.migrate_at_startup()
+            request_store = PostgresStore(pool, checkout_timeout=REQUEST_CHECKOUT_TIMEOUT,
+                                          box=box)
+            _wire(app, request_store, PostgresStore(sync_pool, box=box), client_factory, now,
+                  prewarm_store=PostgresStore(prewarm_pool, box=box))
+        scheduler = None
+        if every > 0:
+            scheduler = Scheduler(app.state.registry.syncable, app.state.sync_store,
+                                  every=every, full_every=full_every,
+                                  now=now or getattr(app.state.sync_store, "now", None),
+                                  on_tick=app.state.db.ensure,
+                                  max_concurrent=MAX_CONCURRENT_SYNCS)
+            scheduler.start()
+        app.state.scheduler = scheduler
+        _prewarm_at_startup(app)
+        try:
+            yield
+        finally:
+            if scheduler is not None:
+                scheduler.stop()
+            for p in (prewarm_pool, sync_pool, pool):
+                if p is not None:
+                    p.close()
+
+    app = FastAPI(title="CA Document Manager", version=APP_VERSION, lifespan=lifespan)
+    app.state.settings = settings
+    app.state.validator = validator
+    app.state.store = None
+    app.state.scheduler = None
+    app.state.db = DbState(None)
+    app.state.pools = {}
+    if store is not None:
+        _wire(app, store, sync_store if sync_store is not None else store, client_factory, now)
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(settings.frontend_origins),
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
+        allow_credentials=False,
+        max_age=7200,  # browsers cache a preflight for 2 h (Chrome caps it there)
+    )
+    app.add_middleware(CompressResponses, minimum_size=1024)
+
+    def kick_prewarm(pid: str) -> None:
+        registry = getattr(app.state, "registry", None)
+        if registry is not None:
+            registry.kick_prewarm(pid, write=True)
+
+    app.add_middleware(PrewarmOnWrite, kick=kick_prewarm)
+    app.add_middleware(obs.RequestLogMiddleware)  # outermost: times everything below
+    _add_exception_handlers(app)
+    _add_routes(app)
+    return app
+
+
+def _add_exception_handlers(app: FastAPI) -> None:
+    def handler(status: int, body: Callable[[Exception], dict], headers: dict | None = None):
+        def handle(request: Request, exc: Exception) -> JSONResponse:
+            return JSONResponse(jsonable_encoder(body(exc)), status_code=status, headers=headers)
+        return handle
+
+    app.add_exception_handler(AuthRequired, handler(401, lambda e: {"error": "unauthenticated"},
+                                                    {"WWW-Authenticate": "Bearer"}))
+    app.add_exception_handler(Forbidden, handler(403, lambda e: {"error": "forbidden"}))
+    app.add_exception_handler(NotFound, handler(404, lambda e: {"error": "not_found"}))
+    def logged(status: int, body: Callable[[Exception], dict]):
+        inner = handler(status, body)
+
+        def handle(request: Request, exc: Exception) -> JSONResponse:
+            # never the exception text: AccError carries ACC's response body
+            route = getattr(request.scope.get("route"), "path", "unmatched")
+            acc = f" (ACC {exc.status})" if isinstance(exc, AccError) else ""
+            logger.warning("%s %s -> %d: %s%s", request.method, route, status,
+                           type(exc).__name__, acc)
+            return inner(request, exc)
+        return handle
+
+    app.add_exception_handler(AccAuthExpired,
+                              logged(409, lambda e: {"error": "acc_disconnected"}))
+    app.add_exception_handler(AccError, logged(502, lambda e: {"error": "acc_error",
+                                                               "status": e.status}))
+    app.add_exception_handler(DownloadTooLarge, handler(413, lambda e: {
+        "error": "too_large", "maxFiles": e.max_files, "maxMb": e.max_bytes // (1024 * 1024)}))
+    app.add_exception_handler(Busy, lambda request, e: JSONResponse(
+        {"error": "busy"}, status_code=503, headers={"Retry-After": str(e.retry_after)}))
+    app.add_exception_handler(IntegrationRequired,
+                              handler(409, lambda e: {"error": "integration_required"}))
+    app.add_exception_handler(Conflict, handler(409, lambda e: {"error": "conflict",
+                                                                "row": e.row,
+                                                                "bucket": e.bucket}))
+
+    def db_down(request: Request, exc: Exception) -> JSONResponse:
+        logger.warning("database unavailable on %s %s: %s", request.method, request.url.path, exc)
+        return JSONResponse({"error": "db_unavailable"}, status_code=503)
+
+    for exc_type in _DB_ERRORS:
+        app.add_exception_handler(exc_type, db_down)
+
+    def auth_down(request: Request, exc: Exception) -> JSONResponse:
+        logger.warning("sign-in keys unavailable on %s %s", request.method, request.url.path)
+        return JSONResponse({"error": "auth_unavailable"}, status_code=503,
+                            headers={"Retry-After": "30"})
+
+    app.add_exception_handler(AuthUnavailable, auth_down)
+
+
+def _rfi_folder(store, pid: str, rfi_id: str) -> tuple[dict, str]:
+    """(RFI data, attachment folder urn) of a stored, non-deleted RFI of `pid` (the store reads
+    by project, so the folder is that RFI's own); anything else -> NotFound (no cross-project
+    reach, and no folder id ever comes from the client)."""
+    rfi = store.get_rfi(pid, rfi_id) if rfi_id else None
+    if rfi is None or rfi.deleted_at is not None:
+        raise NotFound()
+    urn = str(rfi.data.get("virtualFolderUrn") or "").strip()
+    if not urn:
+        raise NotFound()
+    return rfi.data, urn
+
+
+def _known_files(store, pid: str, rfi_id: str) -> list[dict] | None:
+    """The stored attachment records of an RFI (real names), or None; a DB error -> None
+    (the folder names are shown instead, never an id-only one)."""
+    try:
+        return (store.get_rfi_derived(pid, [rfi_id]).get(rfi_id) or {}).get("attachmentFiles")
+    except _DB_ERRORS as e:
+        logger.warning("attachments: stored names not read: %s", e)
+        return None
+
+
+def _shown_files(store, pid: str, rfi_id: str, files: list[dict]) -> list[dict]:
+    """A fresh folder listing with each file's shown name (stored real name, else the folder
+    name, never an id-only name) in "name"; "file" keeps the folder name."""
+    shown = attachments.shown_for_listing(files, _known_files(store, pid, rfi_id))
+    return [{**f, "file": f.get("name"), "name": n} for f, n in zip(files, shown)]
+
+
+class _SlotStreamingResponse(StreamingResponse):
+    """A streamed download that gives back its download slot and closes its temporary file
+    once the response is over: body sent, client gone (Starlette then skips the background
+    task) or failed."""
+
+    def __init__(self, *args, fileobj, release: Callable[[], None], **kwargs):
+        super().__init__(*args, **kwargs)
+        self._fileobj = fileobj
+        self._release = release
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                self._fileobj.close()
+            finally:
+                self._release()
+
+
+def _file_response(fileobj, media_type: str, filename: str,
+                   release: Callable[[], None]) -> StreamingResponse:
+    """Stream a temporary file (rewound) to the client; it is closed (and its disk spill
+    deleted) and the download slot released (`release`) when the response is over."""
+    fileobj.seek(0, os.SEEK_END)
+    size = fileobj.tell()
+    fileobj.seek(0)
+    return _SlotStreamingResponse(
+        attachments.iter_file(fileobj), media_type=media_type,
+        headers={"Content-Disposition": _content_disposition(filename),
+                 "Content-Length": str(size)},
+        fileobj=fileobj, release=release)
+
+
+def _audit_download(store, pid: str, by: str, rfi_id: str, kind: str,
+                    names: list[str], failed: int | None = None) -> None:
+    """Audit `attachments_downloaded` (RFI id, zip/file, count and shown names of the files
+    actually delivered, and for a zip the count of listed files left out (`failed`: not
+    fetched or not in time); never a URL or storage id). Best effort: the file is already
+    built, a DB error is only logged."""
+    detail = {"rfiId": rfi_id, "kind": kind, "files": len(names), "names": names}
+    if failed is not None:
+        detail["failed"] = failed
+    try:
+        store.add_audit(pid, by, "attachments_downloaded", detail)
+    except _DB_ERRORS as e:
+        logger.warning("attachments: download of %s not audited: %s", rfi_id, e)
+
+
+def _content_disposition(name: str) -> str:
+    """attachment; an ASCII fallback name plus the UTF-8 name (RFC 6266 / 5987)."""
+    safe = attachments.unique_names([name])[0]
+    ascii_name = safe.encode("ascii", "replace").decode("ascii").replace("?", "_")
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(safe, safe='')}"
+
+
+def _project_json(p: dict) -> dict:
+    """The stored project (snake_case, datetimes) as API JSON (camelCase; no platform ids)."""
+    cs = p.get("connector_settings") or {}
+    return {
+        "id": p["id"], "name": p["name"], "status": p["status"],
+        "connector": p.get("connector"),
+        "platformProject": {"name": cs.get("name")} if cs.get("project_id") else None,
+        "scope": p.get("scope"),
+        "createdAt": _iso(p.get("created_at")), "updatedAt": _iso(p.get("updated_at")),
+    }
+
+
+_EMPTY_HEALTH = {"running": False, "lastIncrementalSuccessAt": None, "lastFullSuccessAt": None,
+                 "lastError": None, "stale": False}
+
+
+def _oldest(values: list[str | None]) -> str | None:
+    """The oldest timestamp, or None when any project has none."""
+    if not values or any(v is None for v in values):
+        return None
+    return min(values, key=datetime.fromisoformat)
+
+
+def aggregate_health(healths: list[dict]) -> dict:
+    """Worst-of across projects, keeping the single-project keys. `lastError` is only a marker
+    (per-project error text is at the admin health route)."""
+    if not healths:
+        return dict(_EMPTY_HEALTH)
+    return {
+        "running": any(h.get("running") for h in healths),
+        "lastIncrementalSuccessAt": _oldest([h.get("lastIncrementalSuccessAt") for h in healths]),
+        "lastFullSuccessAt": _oldest([h.get("lastFullSuccessAt") for h in healths]),
+        "lastError": "sync_failed" if any(h.get("lastError") for h in healths) else None,
+        "stale": any(h.get("stale") for h in healths),
+    }
+
+
+def _still_admin(settings: Settings, upn: str | None, emails=()) -> bool:
+    """Whether the admin who started an OAuth connect is still a firm admin, by either
+    verified claim kept with the state (preferred_username or upn, as the token validator
+    matches) or the audit upn (states stored without the claims)."""
+    if settings.auth_mode == "dev":
+        return True  # the dev-mode user is always an admin
+    claims = {e.strip().lower() for e in (upn, *emails) if e and e.strip()}
+    return bool(claims & settings.firm_admins)
+
+
+# Rows that pin the platform project: the store refuses a different pick once any exist (a held
+# sync lock refuses it too, but only for the length of a sync).
+_PLATFORM_PINNING_TABLES = ("rfis", "sync_state")
+
+
+def _platform_of(project: dict) -> str | None:
+    """The platform project id a runtime (and its client) was built for."""
+    return (project.get("connector_settings") or {}).get("project_id")
+
+
+def _platform_project_locked(store, pid: str) -> bool:
+    """Whether the project's platform project can no longer be changed (synced data exists)."""
+    counts = store.project_row_counts(pid)
+    return any(counts.get(t, 0) for t in _PLATFORM_PINNING_TABLES)
+
+
+def _connection_json(store, pid: str, *, details: bool) -> dict:
+    """The project's ACC connection; account details only when `details`."""
+    ident = store.get_acc_identity(pid)
+    connected = (bool(ident.get("connected")) if ident
+                 else store.get_credentials(pid) is not None)
+    out: dict[str, Any] = {"connected": connected}
+    if details:
+        out["accountName"] = (ident or {}).get("name")
+        out["accountEmail"] = (ident or {}).get("email") or None
+    return out
+
+
+def _latest(*values: str | None) -> str | None:
+    present = [v for v in values if v]
+    return max(present, key=datetime.fromisoformat) if present else None
+
+
+def _landing(settings: Settings, pid: str, acc: str) -> str:
+    """Where the OAuth callback sends the browser: the project's setup page."""
+    return f"{settings.frontend_url}/?" + urlencode({"project": pid, "page": "setup",
+                                                     "acc": acc})
+
+
+# ====================================================================== routes
+
+def _mirror_into_views(store, pid: str, configs: dict, by: str) -> None:
+    """`config:increments` -> the `inc-N` views' query / columns (only what changed; on a
+    concurrent edit re-read and retry once). Best effort: the legacy write stands."""
+    from backend.classify import parse_view_increment
+    from backend.conditions_legacy import legacy_columns, legacy_view_query
+    from backend.errors import StaleView
+
+    catalog = None
+    try:
+        catalog = load_catalog(store, pid)
+    except Exception:  # noqa: BLE001 - labels then come from the field list
+        logger.warning("project %s: catalog unavailable for the view mirror", pid, exc_info=True)
+    for name, cfg in configs.items():
+        n = parse_view_increment(name)
+        if n is None or not isinstance(cfg, dict):
+            continue
+        try:
+            want = {"query": legacy_view_query(cfg.get("searchTerm") or "", n),
+                    "columns": legacy_columns(cfg.get("fields"), catalog)}
+            for attempt in range(2):
+                view = store.get_view_def(pid, f"inc-{n}")
+                if view is None:
+                    break
+                changes = {k: v for k, v in want.items() if view.get(k) != v}
+                if not changes:
+                    break
+                try:
+                    store.update_view(pid, view["id"], changes, view["version"], by)
+                    break
+                except StaleView:
+                    if attempt:
+                        raise
+        except Exception:  # noqa: BLE001 - the config write stands; logged for follow-up
+            logger.warning("project %s: INC %s config not mirrored into its view", pid, n,
+                           exc_info=True)
+
+
+def _add_routes(app: FastAPI) -> None:
+    # ------------------------------------------------------------ identity / projects
+
+    @app.get("/api/me")
+    def me(user: User = Depends(require_user)):
+        return {"oid": user.oid, "upn": user.upn, "name": user.name, "isAdmin": user.is_admin,
+                "isPrincipal": user.is_principal}
+
+    @app.get("/api/projects")
+    def list_projects(request: Request, user: User = Depends(require_user)):
+        store = request.app.state.store
+        roles = store.memberships(user.oid, user.emails)
+        out = []
+        for p in store.list_projects():
+            access = resolve_access(user, roles.get(p["id"]), p["status"])
+            if access is None or access.role is None:
+                continue
+            out.append({"id": p["id"], "name": p["name"], "status": p["status"],
+                        "role": access.role, "permissions": permissions(access)})
+        return {"projects": out}
+
+    @app.get("/api/projects/{pid}")
+    def project_detail(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
+        store = request.app.state.store
+        connection = _connection_json(store, ctx.pid,
+                                      details=allowed(ctx.access, "manage_members"))
+        sync = store.sync_health(ctx.pid)
+        sync["lastError"] = public_error(ctx.access, sync.get("lastError"))
+        out = {**_project_json(ctx.runtime.project), "role": ctx.access.role,
+               "permissions": permissions(ctx.access), "connection": connection,
+               "sync": sync}
+        if allowed(ctx.access, "connect"):  # only those who can change the platform project
+            out["platformProjectLocked"] = _platform_project_locked(store, ctx.pid)
+        return out
+
+    @app.post("/api/projects", status_code=201)
+    def create_project(request: Request, body: CreateProjectBody,
+                       user: User = Depends(require_admin)):  # create_project: Admin only
+        store = request.app.state.store
+        pid = body.id.strip()
+        try:
+            name = check_project_name(body.name)
+            if store.get_project(pid) is not None:
+                return _error("project_exists")
+            project = store.create_project(pid, name, "acc", user.upn)
+        except ValueError as e:
+            if "already exists" in str(e):
+                return _error("project_exists")
+            return _bad_request(str(e))
+        return _project_json(project)
+
+    @app.patch("/api/projects/{pid}")
+    def patch_project(request: Request, body: PatchProjectBody,
+                      ctx: ProjectCtx = Depends(project_access("manage_project"))):
+        changes = {k: v for k, v in (("name", body.name), ("status", body.status))
+                   if v is not None}
+        try:
+            if "name" in changes:
+                changes["name"] = check_project_name(changes["name"])
+            project = request.app.state.store.update_project(ctx.pid, changes, ctx.user.upn)
+        except ValueError as e:
+            return _bad_request(str(e))
+        return _project_json(project)
+
+    # ------------------------------------------------------------ ACC connection
+
+    @app.get("/api/projects/{pid}/connection")
+    def connection_detail(request: Request,
+                          ctx: ProjectCtx = Depends(project_access("manage_members"))):
+        store = request.app.state.store
+        ident = store.get_acc_identity(ctx.pid) or {}
+        health = store.sync_health(ctx.pid)
+        return {**_connection_json(store, ctx.pid, details=True),
+                "connectedAt": ident.get("connected_at"),
+                "connectedBy": ident.get("connected_by"),
+                "lastSyncAt": _latest(health.get("lastIncrementalSuccessAt"),
+                                      health.get("lastFullSuccessAt")),
+                "lastError": public_error(ctx.access, health.get("lastError"))}
+
+    @app.post("/api/projects/{pid}/connection/connect")
+    def connect(request: Request, ctx: ProjectCtx = Depends(project_access("connect"))):
+        state, nonce = request.app.state.store.create_oauth_state(
+            ctx.pid, ctx.user.oid, ctx.user.upn, sorted(ctx.user.emails))
+        return {"startUrl": "/api/acc/connect/start?" + urlencode({"state": state,
+                                                                   "nonce": nonce})}
+
+    @app.post("/api/projects/{pid}/connection/disconnect")
+    def disconnect(request: Request, ctx: ProjectCtx = Depends(project_access("connect"))):
+        request.app.state.store.clear_connection(ctx.pid, by=ctx.user.upn)
+        return {"connected": False}
+
+    @app.get("/api/acc/connect/start")
+    def acc_connect_start(request: Request, state: str = "", nonce: str = ""):
+        if not state or not nonce:
+            return _html_error("This connect link is incomplete. Start again from the app.")
+        settings: Settings = request.app.state.settings
+        resp = RedirectResponse(authorize_url(settings, state), status_code=302)
+        secure = (request.url.scheme == "https"
+                  or settings.aps_redirect_uri.lower().startswith("https://"))
+        resp.set_cookie(NONCE_COOKIE, nonce, max_age=NONCE_MAX_AGE, path="/callback",
+                        httponly=True, secure=secure, samesite="lax")
+        return resp
+
+    @app.get("/callback")
+    def callback(request: Request, code: str | None = None, state: str | None = None,
+                 error: str | None = None):
+        st = request.app.state
+        nonce = request.cookies.get(NONCE_COOKIE) or ""
+        consumed = st.store.consume_oauth_state(state, nonce) if state and nonce else None
+        project_id, _admin_oid, admin_upn, admin_emails = consumed or (None, None, None, ())
+        # the state's project is the only target; a state without a registered project (e.g.
+        # one made for the legacy 'global' connection) is invalid
+        project = (st.store.get_project(project_id)
+                   if project_id and project_id != LEGACY_CONNECTION_ID else None)
+        # re-checked now: the initiating admin must still be an admin, the project not archived
+        if (project is None or project["status"] == "archived"
+                or not _still_admin(st.settings, admin_upn, admin_emails)):
+            return _html_error("This ACC sign-in link is invalid or has expired. "
+                               "Start again from the app.")
+
+        def land(acc: str) -> RedirectResponse:
+            return RedirectResponse(_landing(st.settings, project_id, acc), status_code=302)
+
+        if error or not code:
+            logger.info("ACC connect not completed: %s", error or "no code")
+            resp = land("denied")
+        else:
+            rt = st.registry.get(project_id)
+            platform = _platform_of(rt.project)
+            before = (st.store.get_acc_identity(project_id) or {}).get("user_id")
+            try:
+                if platform:
+                    connect_and_identify(st.store, rt.client, project_id, code, admin_upn,
+                                         expect_platform=platform)
+                else:  # identified once its platform project is chosen
+                    rt.client.connect_with_code(code, by=admin_upn)
+            except (AccError, AccAuthExpired, ValueError) as e:
+                # nothing was stored: the prior connection is untouched
+                logger.error("ACC connect failed: %s", e)
+                try:
+                    st.store.add_audit(project_id, admin_upn, "connect_failed",
+                                       _connect_failure(e))
+                except Exception:  # noqa: BLE001 - the browser still lands on setup
+                    logger.exception("could not audit the failed connect")
+                resp = land("error")
+            else:
+                after = (st.store.get_acc_identity(project_id) or {}).get("user_id")
+                if platform and after and after != before:
+                    logger.info("ACC identity changed; starting a full sync")
+                    rt.sync.start_soon("full")
+                resp = land("connected")
+        resp.delete_cookie(NONCE_COOKIE, path="/callback")
+        return resp
+
+    # ------------------------------------------------------------ platform project
+
+    def _platform_call(fn: Callable[[], Any]) -> Any:
+        """ACC 403 on hubs/projects/identify means the firm's ACC account has not added the
+        app's integration -> IntegrationRequired (409 `integration_required`)."""
+        try:
+            return fn()
+        except AccError as e:
+            if e.status == 403:
+                raise IntegrationRequired() from None
+            raise
+
+    @app.get("/api/projects/{pid}/platform/hubs")
+    def platform_hubs(ctx: ProjectCtx = Depends(project_access("connect"))):
+        hubs = _platform_call(ctx.runtime.client.list_hubs)
+        if not hubs:  # ACC answers an empty list when no hub has provisioned the app
+            raise IntegrationRequired()
+        return {"hubs": hubs}
+
+    @app.get("/api/projects/{pid}/platform/hubs/{hub_id}/projects")
+    def platform_projects(hub_id: str, ctx: ProjectCtx = Depends(project_access("connect"))):
+        return {"projects": _platform_call(lambda: ctx.runtime.client.list_projects(hub_id))}
+
+    @app.put("/api/projects/{pid}/platform-project")
+    def set_platform_project(request: Request, body: PlatformProjectBody,
+                             ctx: ProjectCtx = Depends(project_access("connect"))):
+        st = request.app.state
+        try:
+            # a changed pick clears the identity in the same transaction: an unverified pick
+            # is never syncable (a failing sync would write sync_state and lock it in)
+            st.store.set_platform_project(ctx.pid, body.hubId, body.projectId, body.name,
+                                          body.region, ctx.user.upn)
+        except ValueError as e:
+            if str(e) == PLATFORM_PROJECT_LOCKED:
+                return _error(PLATFORM_PROJECT_LOCKED)
+            return _bad_request(str(e))
+        st.registry.invalidate(ctx.pid)  # a client for the new platform project
+        rt = st.registry.get(ctx.pid)
+        if st.store.get_credentials(ctx.pid) is not None:
+            # prove the account against the chosen project (not connected: the callback
+            # does); on failure the settings are kept and the account stays unidentified.
+            # Published only if the pick and connection are still what was verified.
+            generation = st.store.connection_generation(ctx.pid)
+            who = _platform_call(rt.client.identify)
+            try:
+                st.store.set_connection_user(
+                    ctx.pid, who["user_id"], who["name"], who.get("email") or "",
+                    ctx.user.upn, expect_platform=_platform_of(rt.project),
+                    expect_generation=generation)
+            except (ValueError, KeyError):
+                logger.info("platform project %s: changed while verifying", ctx.pid)
+                return _error(CONNECTION_CHANGED)
+        return {**_project_json(rt.project),
+                "connection": _connection_json(st.store, ctx.pid, details=True),
+                "platformProjectLocked": _platform_project_locked(st.store, ctx.pid)}
+
+    # ------------------------------------------------------------ members / audit
+
+    @app.get("/api/projects/{pid}/members")
+    def list_members(request: Request,
+                     ctx: ProjectCtx = Depends(project_access("manage_members"))):
+        return {"members": request.app.state.store.list_members(ctx.pid)}
+
+    @app.post("/api/projects/{pid}/members")
+    def add_member(request: Request, body: MemberBody,
+                   ctx: ProjectCtx = Depends(project_access("manage_members"))):
+        try:
+            return request.app.state.store.upsert_member(ctx.pid, body.email, body.role,
+                                                         ctx.user.upn, name=body.name)
+        except ValueError as e:
+            return _bad_request(str(e))
+
+    @app.patch("/api/projects/{pid}/members/{email}")
+    def set_member_initials(request: Request, email: str, body: MemberInitialsBody,
+                            ctx: ProjectCtx = Depends(project_access("manage_members"))):
+        """Initials typed by a PM/Admin: 1-4 letters A-Z, unique in the project (409
+        `initials_taken`); audited `member_initials_set`."""
+        try:
+            return request.app.state.store.set_member_initials(ctx.pid, email, body.initials,
+                                                               ctx.user.upn)
+        except KeyError:
+            raise NotFound() from None
+        except ValueError as e:
+            if str(e) == INITIALS_TAKEN:
+                return _error(INITIALS_TAKEN)
+            return _bad_request(str(e))
+
+    @app.delete("/api/projects/{pid}/members/{email}")
+    def remove_member(request: Request, email: str,
+                      ctx: ProjectCtx = Depends(project_access("manage_members"))):
+        if not request.app.state.store.remove_member(ctx.pid, email, ctx.user.upn):
+            raise NotFound()
+        return {"removed": True}
+
+    @app.get("/api/projects/{pid}/audit")
+    def audit(request: Request, limit: int = Query(100, ge=1, le=500),
+              ctx: ProjectCtx = Depends(project_access("manage_members"))):
+        return {"entries": request.app.state.store.list_audit(ctx.pid, limit)}
+
+    @app.post("/api/projects/{pid}/audit/export")
+    def audit_export(request: Request, body: ExportAuditBody,
+                     ctx: ProjectCtx = Depends(project_access("export"))):
+        """The browser built an export from a view (Excel workbook or INC 3 log): audited
+        `rfis_exported` (kind, view, group, row count). Nothing else is written."""
+        request.app.state.store.add_audit(ctx.pid, ctx.user.upn, "rfis_exported",
+                                          body.model_dump())
+        return {"ok": True}
+
+    # ------------------------------------------------------------ views
+
+    @app.post("/api/projects/{pid}/views/refresh")
+    def views_refresh(ctx: ProjectCtx = Depends(project_access("view"))):
+        out = ctx.runtime.sync.refresh(REFRESH_MAX_WAIT)
+        if out.get("error"):
+            out = {**out, "error": public_error(ctx.access, out["error"])}
+        return out
+
+    @app.get("/api/projects/{pid}/views/{view}")
+    def get_view(view: str, q: str = "", fields: str | None = None, group: str = "with_nya",
+                 ctx: ProjectCtx = Depends(project_access("view"))):
+        """`group` as the saved-view rows route (conditions mode alias; else ignored)."""
+        try:
+            data = ctx.runtime.views.get_view(view, ctx.user, q=q, fields=fields, group=group,
+                                              notices=allowed(ctx.access, "manage_members"))
+        except ValueError as e:
+            if str(e) == "invalid_group":
+                return _error("invalid_group", 400)
+            raise
+        if isinstance(data.get("sync"), dict):
+            data["sync"] = {**data["sync"],
+                            "lastError": public_error(ctx.access, data["sync"].get("lastError"))}
+        dur = float(data.pop("durationMs", 0.0) or 0.0)
+        return json_response(data, headers={"Server-Timing": f"view;dur={dur:.1f}"})
+
+    @app.post("/api/projects/{pid}/views/{view}/decisions")
+    def decide(request: Request, view: str, body: DecisionBody,
+               ctx: ProjectCtx = Depends(project_access("decide"))):
+        """A saved view's id first (`conditions` mode only, else 409 conditions_not_enabled);
+        anything else is today's by-name route (which aliases in `conditions` mode)."""
+        views = ctx.runtime.views
+        args = (body.rfiId, body.decision, body.expectedVersion, body.signature, ctx.user)
+        try:
+            saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user)
+            if saved is not None:  # read and checked once: handed on
+                return jsonable_encoder(views.decide_view(view, *args, project=ctx.project,
+                                                          view=saved))
+            return jsonable_encoder(views.decide(view, *args, project=ctx.project))
+        except ValueError as e:
+            if str(e) in VIEW_DECISION_ERRORS:
+                return _error(str(e), 409)
+            return _bad_request(str(e))
+
+    @app.post("/api/projects/{pid}/views/{view}/seen")
+    def seen(request: Request, view: str, body: SeenBody,
+             ctx: ProjectCtx = Depends(project_access("view"))):
+        """A saved view's id first (any mode, keyed by the id); else by name as today."""
+        views = ctx.runtime.views
+        try:
+            saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user)
+            if saved is not None:  # read and checked once: handed on
+                views.mark_seen_view(view, ctx.user, body.cutoff, view=saved)
+            else:
+                views.mark_seen(view, ctx.user, body.cutoff, project=ctx.project)
+        except ValueError as e:
+            return _bad_request(str(e))
+        return {"ok": True}
+
+    add_condition_routes(app)  # saved views, Try it, schema, settings (/views/order first)
+    add_highlight_routes(app)  # /highlight-rules (/highlight-rules/order first)
+
+    # ------------------------------------------------------------ sync / health
+
+    @app.post("/api/projects/{pid}/sync")
+    def sync_now(body: SyncBody | None = None,
+                 ctx: ProjectCtx = Depends(project_access("view"))):
+        """Admins (`connect`) start any sync now. Everyone else may start an incremental one,
+        debounced like views/refresh: within REFRESH_DEBOUNCE_SECONDS of the last start nothing
+        new runs (`{"started": false, "recent": true}`) and views/refresh serves that result."""
+        mode = body.mode if body is not None else "incremental"
+        if allowed(ctx.access, "connect"):
+            return {"started": ctx.runtime.sync.start(mode) is not None}
+        if mode == "full":
+            raise Forbidden()
+        job, recent = ctx.runtime.sync.start_unless_recent()
+        return {"started": job is not None, **({"recent": True} if recent else {})}
+
+    def _syncable_health(store) -> list[tuple[dict, dict | None, bool]]:
+        """(project, identity, syncable) for every project."""
+        out = []
+        for p in store.list_projects():
+            ident = store.get_acc_identity(p["id"])
+            out.append((p, ident, is_syncable(p, ident)))
+        return out
+
+    @app.get("/api/health")
+    def health(request: Request):
+        """Unauthenticated, so aggregate only: no project ids, names or accounts."""
+        st = request.app.state
+        ok = st.db.ensure()
+        out = dict(_EMPTY_HEALTH)
+        if ok:
+            try:
+                out = aggregate_health([st.store.sync_health(p["id"])
+                                        for p, _, syncable in _syncable_health(st.store)
+                                        if syncable])
+            except Exception as e:  # noqa: BLE001 - health never errors
+                logger.warning("health: database check failed: %s", e)
+                ok = False
+        return {**out, "version": APP_VERSION, "db": ok}
+
+    @app.get("/api/admin/health")
+    def admin_health(request: Request, user: User = Depends(require_admin)):
+        store = request.app.state.store
+        shadow = highlights.SHADOW.counts()  # per process (reset on restart)
+        projects = [{"id": p["id"], "name": p["name"], "status": p["status"],
+                     "syncable": syncable, "connected": bool((ident or {}).get("connected")),
+                     "sync": store.sync_health(p["id"]),
+                     "conditionsMode": p.get("conditions_mode") or "legacy",
+                     "conditionsShadow": store.get_shadow(p["id"]),
+                     "highlightSource": p.get("highlight_source") or highlights.DEFAULT_SOURCE,
+                     "highlightShadowChecked": shadow.get(p["id"], {}).get("checked", 0),
+                     "highlightShadowMismatches": shadow.get(p["id"], {}).get("mismatches", 0)}
+                    for p, ident, syncable in _syncable_health(store)]
+        return {"version": APP_VERSION, "db": True, "projects": projects}
+
+    @app.get("/api/admin/metrics")
+    async def admin_metrics(request: Request, user: User = Depends(require_admin)):
+        """Counters since process start (no ids, no user names): requests per route, ACC
+        calls per project and path template, DB pool stats, request threads, GC, memory."""
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        pools = {}
+        for name, pool in (getattr(request.app.state, "pools", None) or {}).items():
+            try:
+                pools[name] = pool.get_stats()
+            except Exception as e:  # noqa: BLE001 - metrics never fail the call
+                pools[name] = {"error": type(e).__name__}
+        return {"version": APP_VERSION, "process": obs.metrics(), "acc": acc_stats.snapshot(),
+                "pools": pools,
+                "threads": {"limit": limiter.total_tokens, "busy": limiter.borrowed_tokens}}
+
+    # ------------------------------------------------------------ config / fields
+
+    add_field_routes(app)  # /fields... and /rfis/attributes (before /rfis/{rfi_id})
+
+    # declared before /rfis/{rfi_id}, which would take "find" for an RFI id
+    @app.get("/api/projects/{pid}/rfis/find")
+    def find_rfi(number: str = "", ctx: ProjectCtx = Depends(project_access("view"))):
+        """Stored, non-deleted RFIs of this project by typed number, open or closed (database
+        only): `{"rfis": [{id, number, title, status, match}]}`, see ViewService.find_rfis.
+        Empty, too long or odd text -> 400 bad_number."""
+        try:
+            return {"rfis": ctx.runtime.views.find_rfis(number)}
+        except ValueError:
+            return _error("bad_number", 400)
+
+    # declared after /rfis/attributes so that path keeps matching the field catalog
+    @app.get("/api/projects/{pid}/rfis/{rfi_id}")
+    def rfi_detail(rfi_id: str, ctx: ProjectCtx = Depends(project_access("view"))):
+        """One stored RFI of this project for the detail panel (database only, never ACC);
+        unknown, other-project or deleted RFIs -> 404."""
+        return json_response(ctx.runtime.views.rfi_detail(rfi_id, project=ctx.project))
+
+    @app.get("/api/projects/{pid}/lookups")
+    def lookups(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
+        """People, locations and custom-attribute labels; database + field list only."""
+        return json_response(build_lookups(request.app.state.store, ctx.pid))
+
+    @app.get("/api/projects/{pid}/config/increments")
+    def get_increments(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
+        return request.app.state.store.get_config(ctx.pid, "increments") or {}
+
+    @app.post("/api/projects/{pid}/config/increments")
+    def save_increments(request: Request, body: IncrementsBody,
+                        ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        """Today's INC config write; in `conditions` mode the views own it (410). Otherwise the
+        same search and columns also go into the `inc-N` views that exist (so a later switch
+        to `conditions` shows what was saved last)."""
+        store = request.app.state.store
+        if (ctx.project or {}).get("conditions_mode") == "conditions":
+            return _error("moved_to_views", 410)
+        store.set_config(ctx.pid, "increments", body.configs)
+        _mirror_into_views(store, ctx.pid, body.configs, ctx.user.upn)
+        return {"status": "success"}
+
+    # ------------------------------------------------------------ files
+
+    @app.get("/api/projects/{pid}/rfis/{rfi_id}/attachments")
+    def rfi_attachments(request: Request, rfi_id: str,
+                        ctx: ProjectCtx = Depends(project_access("export"))):
+        """The RFI's files read from ACC now (user-triggered, for when a sync has not stored the
+        names yet): shown name, opaque ref, size, modified time. The attachment records (real
+        names of files stored under ACC's internal names) are read too, best effort: a failed
+        read keeps the stored real names, else the folder names (never an id-only one). Names
+        and records are written through when there are any (an empty list would read as
+        "synced" yet hide the files ACC counts)."""
+        store = request.app.state.store
+        _, urn = _rfi_folder(store, ctx.pid, rfi_id)
+        client = ctx.runtime.client
+        files = client.folder_files(urn)
+        try:
+            records = client.rfi_attachments(rfi_id)
+        except AccAuthExpired:
+            raise
+        except Exception as e:  # noqa: BLE001 - best effort: folder / stored names instead
+            logger.warning("attachments: records of %s not read: %s", rfi_id,
+                           error_text(e))
+            records = None
+        names = [f["name"] for f in files]
+        entries = attachments.file_entries(
+            names, records, known=_known_files(store, ctx.pid, rfi_id) if records is None else None)
+        if any(names):
+            try:
+                store.set_attachment_names(ctx.pid, {rfi_id: names}, files={rfi_id: entries})
+            except _DB_ERRORS as e:
+                logger.warning("attachments: names not stored: %s", e)
+        shown = attachments.shown_names(entries)
+        return {"files": attachments.listing([{**f, "shown": n} for f, n in zip(files, shown)])}
+
+    @app.post("/api/projects/{pid}/rfis/{rfi_id}/attachments/zip")
+    def rfi_attachments_zip(request: Request, rfi_id: str,
+                            ctx: ProjectCtx = Depends(project_access("export"))):
+        """Every file of the RFI's attachment folder as `<RFI number>/<file name>` (see
+        backend.attachments for limits, de-duplication, deadline and partial failure)."""
+        data, urn = _rfi_folder(request.app.state.store, ctx.pid, rfi_id)
+        ident = str(data.get("customIdentifier") or "").strip()
+        folder = safe_filename(ident) if ident else "rfi"
+        client = ctx.runtime.client
+        # full, or ACC paused: 503 busy at once; held until the body is sent
+        release = attachments.take_download_slot()
+        # the zip's time limit counts from here: the listing can sit out a 429 pause too
+        deadline = time.monotonic() + attachments.DEADLINE_SECONDS
+        try:
+            files = _shown_files(request.app.state.store, ctx.pid, rfi_id,
+                                 client.folder_files(urn))
+            report: dict = {}
+            out, _ = attachments.build_zip(client, files, folder, report=report,
+                                           deadline=deadline)
+            _audit_download(request.app.state.store, ctx.pid, ctx.user.upn, rfi_id, "zip",
+                            [files[i]["name"] for i in report["included"]],
+                            failed=len(report["failed"]) + len(report["late"]))
+            return _file_response(out, "application/zip", f"{folder}.zip", release)
+        except BaseException:
+            release()
+            raise
+
+    @app.post("/api/projects/{pid}/rfis/{rfi_id}/attachments/file")
+    def rfi_attachment_file(request: Request, rfi_id: str, body: FileBody,
+                            ctx: ProjectCtx = Depends(project_access("export"))):
+        """One file by its opaque ref, resolved against a fresh listing of this RFI's own
+        folder; a ref that matches nothing there -> 404."""
+        store = request.app.state.store
+        _, urn = _rfi_folder(store, ctx.pid, rfi_id)
+        client = ctx.runtime.client
+        # full, or ACC paused: 503 busy at once; held until the body is sent
+        release = attachments.take_download_slot()
+        try:
+            files = client.folder_files(urn)
+            file = attachments.find_file(files, body.ref.strip())
+            if file is None:
+                raise NotFound()
+            shown = _shown_files(store, ctx.pid, rfi_id, files)[files.index(file)]["name"]
+            out = attachments.download_one(client, file)
+            _audit_download(store, ctx.pid, ctx.user.upn, rfi_id, "file", [shown])
+            return _file_response(out, "application/octet-stream", shown, release)
+        except BaseException:
+            release()
+            raise

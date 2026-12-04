@@ -1,0 +1,1922 @@
+"""Storage contract (Store protocol), value types and the ACC client protocol.
+
+Implementations: `backend.pg_store.PostgresStore` (Postgres) and `tests.fakes.InMemoryStore`.
+Every implementation takes an injectable clock `now: Callable[[], datetime]` in its constructor.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import math
+import re
+import secrets
+import unicodedata
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, ContextManager, Iterable, Protocol, runtime_checkable
+
+from backend.rfi_columns import extract_columns  # noqa: F401 - re-exported
+from backend.rfi_rules import (  # noqa: F401 - re-exported: backend.store.X keeps working
+    OPEN_STATUSES,
+    TERMINAL_STATUSES,
+    NON_TERMINAL_STATUSES,
+    IGNORED_STATUSES,
+    GROUP_WITH_NYA,
+    GROUP_OPEN_OTHER,
+    GROUP_CLOSED,
+    VIEW_GROUPS,
+    GROUP_KEYS,
+    is_candidate,
+    is_terminal,
+    is_ignored,
+    view_group,
+    enters_with_nya,
+    detail_stale_after,
+    legacy_involved,
+    legacy_in_scope,
+    FIND_LIMIT,
+    FIND_CANDIDATES,
+    RFI_NUMBER_MAX,
+    NUMBER_MATCH_KINDS,
+    check_rfi_number,
+    number_text,
+    number_key,
+    number_match,
+    rank_number_matches,
+)
+
+
+# Activity / attachment-crawl signature of an RFI whose history must be re-read (it changed
+# without a new updatedAt): never equal to a real signature, so the crawls pick it up.
+STALE_SIGNATURE = "stale"
+SYNC_KINDS = ("incremental", "full")
+DECISIONS = ("accepted", "rejected", None)
+OAUTH_STATE_TTL_SECONDS = 600
+RUNNING_HEARTBEAT_SECONDS = 120
+STALE_INCREMENTAL_SECONDS = 30 * 60
+STALE_FULL_SECONDS = 36 * 3600
+# Scheduled incremental syncs run only in these Pacific hours ([start, end) local hour); outside
+# them only a user's Sync now / on-open refresh syncs (the scheduler and health share this).
+INCREMENTAL_SYNC_HOURS = (6, 20)
+SYNC_TZ_NAME = "America/Los_Angeles"
+
+
+def error_text(e: BaseException, limit: int | None = None) -> str:
+    """An exception as short text for logs / run warnings / stored errors: its message, else its
+    class name (an exception with no message still says what failed); cut to `limit` chars."""
+    text = str(e) or type(e).__name__
+    return text if limit is None else text[:limit]
+
+
+def incremental_stale(now: datetime, last_ok: datetime | None,
+                      hours: tuple[int, int] | None = INCREMENTAL_SYNC_HOURS) -> bool:
+    """The last incremental success is too old. Inside the sync hours: older than
+    STALE_INCREMENTAL_SECONDS. Outside them (and in the first STALE_INCREMENTAL_SECONDS after
+    they open, before the first tick ran) nothing is scheduled, so the age is measured from the
+    last close of the window: quiet nights never read as stale."""
+    if last_ok is None:
+        return True
+    limit = timedelta(seconds=STALE_INCREMENTAL_SECONDS)
+    if hours is None:
+        return now - last_ok > limit
+    from zoneinfo import ZoneInfo
+    start, end = hours
+    local = now.astimezone(ZoneInfo(SYNC_TZ_NAME))
+    opened = local.replace(hour=start, minute=0, second=0, microsecond=0)
+    if start <= local.hour < end and local - opened >= limit:
+        return now - last_ok > limit
+    close = local.replace(hour=end, minute=0, second=0, microsecond=0)
+    if close > local:
+        close -= timedelta(days=1)
+    return close - last_ok > limit
+
+PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,39}$")
+PROJECT_ROLES = ("pm", "staff")
+PROJECT_STATUSES = ("setup", "active", "archived")
+PROJECT_CONNECTORS = ("acc",)
+PROJECT_UPDATE_KEYS = ("name", "status", "scope")
+# Tables holding a project's data rows (column `project_id`). `register_existing` only counts
+# them: registering an existing project never rewrites one of these rows.
+PROJECT_DATA_TABLES = ("app_config", "review_decisions", "rfis", "sync_state", "user_visits",
+                       "people", "attachment_crawl", "rfi_derived", "attribute_labels",
+                       "catalog_fields", "catalog_options", "catalog_versions", "views",
+                       "view_decisions", "highlight_rules")
+# The connection row (`acc_credentials`/`acc_identity`) of the single pre-projects install,
+# until `register_existing` relabels it to the project's id.
+LEGACY_CONNECTION_ID = "global"
+
+
+# The scope of a new project: no extra condition (the view list is the NYA mark, R3); an
+# empty `all` matches every row. Re-exported as
+# `conditions.project.NYA_SCOPE`. Stored scopes are never rewritten.
+NYA_SCOPE = {"v": 1, "kind": "rfi", "root": {"all": []}}
+
+
+def default_scope() -> dict:
+    return {"rfi": copy.deepcopy(NYA_SCOPE)}
+
+
+# Condition builder: which path serves a project's views (`projects.conditions_mode`), and
+# the versioned settings documents (`scope` lives on the project row, the others in
+# app_config as {"version", "value"}) with the audit action of each.
+CONDITIONS_MODES = ("legacy", "shadow", "conditions")
+SETTINGS_KEYS = ("scope", "received:rfi", "tag_sets:rfi")
+SETTINGS_AUDIT_ACTIONS = {"scope": "scope_updated", "received:rfi": "received_updated",
+                          "tag_sets:rfi": "tag_sets_updated"}
+ScopeFn = Callable[[dict], bool]
+
+
+def check_conditions_mode(mode) -> None:
+    if mode not in CONDITIONS_MODES:
+        raise ValueError(f"invalid conditions mode {mode!r}")
+
+
+def check_settings_key(key) -> None:
+    if key not in SETTINGS_KEYS:
+        raise ValueError(f"invalid settings key {key!r}")
+
+
+def check_new_project(project_id: str, connector: str) -> None:
+    if not PROJECT_ID_RE.match(project_id or ""):
+        raise ValueError(f"invalid project id {project_id!r}")
+    if project_id == LEGACY_CONNECTION_ID:
+        raise ValueError(f"project id {project_id!r} is reserved")
+    if connector not in PROJECT_CONNECTORS:
+        raise ValueError(f"unknown connector {connector!r}")
+
+
+def check_project_name(name) -> str:
+    name = str(name or "").strip()
+    if not name:
+        raise ValueError("project name is required")
+    return name
+
+
+def check_project_changes(changes: dict) -> None:
+    if not changes or set(changes) - set(PROJECT_UPDATE_KEYS):
+        raise ValueError(f"project changes must use only {PROJECT_UPDATE_KEYS}")
+    if "status" in changes and changes["status"] not in PROJECT_STATUSES:
+        raise ValueError(f"invalid project status {changes['status']!r}")
+    if "name" in changes and not str(changes["name"] or "").strip():
+        raise ValueError("project name is required")
+
+
+PLATFORM_PROJECT_LOCKED = "platform_project_locked"
+# compare-and-set refusal: the platform project or connection changed while identifying
+CONNECTION_CHANGED = "connection_changed"
+# app_config keys holding platform-project lookups (cleared when the platform project changes)
+PLATFORM_CONFIG_PREFIXES = ("rfi_types", "locations")
+
+
+def is_platform_config_key(key: str) -> bool:
+    return any(key.startswith(p) for p in PLATFORM_CONFIG_PREFIXES)
+
+
+SYNCABLE_STATUSES = ("setup", "active")
+
+
+def is_syncable(project: dict | None, identity: dict | None) -> bool:
+    """Status setup/active, a platform project set, and a connected, identified account."""
+    return (bool(project) and project.get("status") in SYNCABLE_STATUSES
+            and bool((project.get("connector_settings") or {}).get("project_id"))
+            and bool(identity) and bool(identity.get("connected"))
+            and bool(identity.get("user_id")))
+
+
+def normalize_platform_project_id(value) -> str:
+    """The ACC project id without the Data Management "b." prefix."""
+    pid = str(value or "").strip()
+    return pid[2:] if pid.startswith("b.") else pid
+
+
+def check_platform_project(hub_id, platform_project_id, name, region) -> dict:
+    """The `connector_settings` to store, or ValueError naming the missing field."""
+    settings = {"hub_id": str(hub_id or "").strip(),
+                "project_id": normalize_platform_project_id(platform_project_id),
+                "name": str(name or "").strip(), "region": str(region or "").strip()}
+    labels = {"hub_id": "hub", "project_id": "platform project",
+              "name": "platform project name", "region": "region"}
+    for key, label in labels.items():
+        if not settings[key]:
+            raise ValueError(f"{label} is required")
+    return settings
+
+
+def normalize_emails(emails) -> list[str]:
+    """Lowercased, trimmed, de-duplicated emails; None/blank entries skipped."""
+    return sorted({e.strip().lower() for e in emails or () if e and e.strip()})
+
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s.]+$")
+MAX_EMAIL_LENGTH = 254
+
+
+def check_email(email) -> str:
+    """The member key: a trimmed, lowercased email address; anything else -> ValueError."""
+    key = str(email or "").strip().lower()
+    if not key:
+        raise ValueError("email is required")
+    if len(key) > MAX_EMAIL_LENGTH or not _EMAIL_RE.match(key):
+        raise ValueError(f"invalid email address {key[:80]!r}")
+    return key
+
+
+def check_role(role: str) -> None:
+    if role not in PROJECT_ROLES:
+        raise ValueError(f"invalid project role {role!r}")
+
+
+MAX_MEMBER_NAME_LENGTH = 200
+
+
+def check_member_name(name) -> str:
+    """A member's display name, trimmed ("" = not given); too long -> ValueError."""
+    text = str(name or "").strip()
+    if len(text) > MAX_MEMBER_NAME_LENGTH:
+        raise ValueError(f"name is longer than {MAX_MEMBER_NAME_LENGTH} characters")
+    return text
+
+
+# Where a person's name came from, by trust. A source overwrites names from its own or a
+# lower rank, never from a higher one ("export" = an ACC export imported by an admin;
+# "activity" = RFI activity-log actors and people snapshots).
+PEOPLE_SOURCES = {"seed": 0, "attachment": 1, "activity": 1, "export": 2}
+
+
+def people_source_rank(source: str) -> int:
+    try:
+        return PEOPLE_SOURCES[source]
+    except KeyError:
+        raise ValueError(f"unknown people source {source!r}") from None
+
+
+def clean_people(people: dict) -> dict[str, str]:
+    """Drop blank ids/names; trim names."""
+    out: dict[str, str] = {}
+    for pid_, name in (people or {}).items():
+        pid_ = str(pid_ or "").strip()
+        name = str(name or "").strip()
+        if pid_ and name:
+            out[pid_] = name
+    return out
+
+
+@dataclass(frozen=True)
+class Credentials:
+    """Stored ACC OAuth tokens.
+
+    `version` is the credential version: it increases on every credential write
+    (`replace_connection` and each successful refresh in `refresh_locked`) and is used only
+    for refresh staleness. It is NOT the connection generation
+    (`get_acc_identity(project_id)["version"]`).
+    """
+
+    access_token: str = field(repr=False)  # never in a repr, log line or traceback
+    refresh_token: str = field(repr=False)
+    expires_at: datetime
+    version: int
+
+
+@dataclass(frozen=True)
+class Decision:
+    rfi_id: str
+    increment: int
+    decision: str | None  # None = cleared (tombstone)
+    signature: str
+    version: int
+    decided_at: datetime
+    decided_by: str  # "<oid>|<upn>"
+
+
+@dataclass(frozen=True)
+class StoredRfi:
+    data: dict
+    first_seen_at: datetime
+    became_candidate_at: datetime | None
+    acc_updated_at: datetime | None
+    has_detail: bool
+    deleted_at: datetime | None
+    # closed RFIs in the views (rfi_derived, migration 12); None = not written yet
+    view_group: int | None = None  # noqa: F811 - a field (class scope), not the rule
+    nya_first_seen_at: datetime | None = None
+    nya_seen_source: str | None = None
+    # when ACC refused the RFI as not visible (`set_history_inaccessible`); None = not marked
+    history_inaccessible_at: datetime | None = None
+    # First current involvement actually observed on an upsert, never a rule refresh.
+    nya_observed_at: datetime | None = None
+
+    @property
+    def ignored(self) -> bool:
+        """Void/draft or not visible to NYA's account: in no view group (`is_ignored`)."""
+        return is_ignored((self.data or {}).get("status"), self.history_inaccessible_at)
+
+
+@dataclass
+class DiscoveredField:
+    """What sync saw of one custom field: inferred value kinds, option ids, the platform's name."""
+
+    kinds: set[str]
+    options: set[str]
+    name: str | None = None
+
+    def merge(self, other: "DiscoveredField") -> None:
+        """Union kinds and options; the first non-None name is kept."""
+        self.kinds |= other.kinds
+        self.options |= other.options
+        if self.name is None:
+            self.name = other.name
+
+
+# ---------------------------------------------------------------- field catalog rules
+# Shared by every Store implementation: each one locks the project's catalog (the
+# `catalog_versions` row), reads the rows, plans with the pure functions below, then writes
+# the planned rows and bumps the version, all in one transaction.
+
+logger = logging.getLogger(__name__)
+
+
+class _Unset:
+    def __repr__(self) -> str:
+        return "UNSET"
+
+
+UNSET: Any = _Unset()  # "leave unchanged" for update_catalog_field / update_catalog_option
+CATALOG_ITEM_KINDS = ("rfi",)
+MAX_CATALOG_NAME_LENGTH = 120
+# set_catalog_names source -> the column it writes ("seed" = the legacy seed, a manual name)
+CATALOG_NAME_COLUMNS = {"import": "name_import", "sync": "name_sync", "seed": "name_manual"}
+CATALOG_FIELD_COLS = ("field_key", "origin", "name_sync", "name_import", "name_manual",
+                      "value_kind", "hidden", "first_seen_at", "last_seen_at", "updated_at",
+                      "updated_by")
+CATALOG_OPTION_COLS = ("field_key", "option_id", "name_sync", "name_import", "name_manual",
+                       "hidden", "first_seen_at", "last_seen_at", "updated_at", "updated_by")
+
+
+def check_item_kind(kind) -> None:
+    if kind not in CATALOG_ITEM_KINDS:
+        raise ValueError(f"unknown item kind {kind!r}")
+
+
+def check_catalog_name(name) -> str:
+    """Trimmed; 1-120 characters; no control (or other `C*` category) characters."""
+    if not isinstance(name, str):
+        raise ValueError("invalid_name")
+    name = name.strip()
+    if not 1 <= len(name) <= MAX_CATALOG_NAME_LENGTH or any(
+            unicodedata.category(c)[0] == "C" for c in name):
+        raise ValueError("invalid_name")
+    return name
+
+
+def fold_name(s) -> str:
+    """Folding for duplicate names and option-text matching (case and spacing only)."""
+    return " ".join(str(s or "").split()).lower()
+
+
+def widen_kind(stored: str, seen: Iterable[str]) -> str:
+    """The value kind after seeing `seen`: unchanged when nothing was seen or everything seen
+    equals it, the seen kind when only `unknown` was stored and one kind was seen, else
+    `text` (the kind every value can be shown as). A stored `number` seen only as `date`
+    becomes `date`: before epoch-millisecond values were read as dates such a field was
+    recorded as a number, and a rescan of its (all-date) values corrects it. This is safe for
+    real number fields because a number only infers as `date` when it is a 13-digit epoch at
+    exactly midnight UTC (`fields.epoch_ms_date`), which ordinary numbers and codes are not; a
+    `date` field later seen as `number` widens to `text` (never back to `number`: a true date
+    field could then show its dates as plain numbers)."""
+    seen = set(seen)
+    if not seen or seen == {stored}:
+        return stored
+    if (stored == "unknown" and len(seen) == 1) or (stored == "number" and seen == {"date"}):
+        return next(iter(seen))
+    return "text"
+
+
+def catalog_display_name(row: dict | None) -> str | None:
+    """First non-empty of `name_manual` > `name_import` > `name_sync`, else None."""
+    if not row:
+        return None
+    for col in ("name_manual", "name_import", "name_sync"):
+        if row.get(col):
+            return row[col]
+    return None
+
+
+def _valid_name(name) -> str | None:
+    try:
+        return check_catalog_name(name)
+    except ValueError:
+        return None
+
+
+def _new_field(key: str, now: datetime, by: str, origin: str = "custom",
+               value_kind: str = "unknown") -> dict:
+    return {"field_key": key, "origin": origin, "name_sync": None, "name_import": None,
+            "name_manual": None, "value_kind": value_kind, "hidden": False,
+            "first_seen_at": None, "last_seen_at": None, "updated_at": now, "updated_by": by}
+
+
+def _new_option(key: str, option_id: str, now: datetime, by: str) -> dict:
+    return {"field_key": key, "option_id": option_id, "name_sync": None, "name_import": None,
+            "name_manual": None, "hidden": False, "first_seen_at": None, "last_seen_at": None,
+            "updated_at": now, "updated_by": by}
+
+
+# A catalog row's `last_seen_at` moves forward only once it is this much older than the new
+# sighting: every sync sees the same fields, and rewriting each row on each sync (only the
+# seen time differing) moved `view_generation` and so dropped every built view.
+CATALOG_SEEN_RESOLUTION = timedelta(days=1)
+
+
+def _seen(row: dict, seen_at: datetime) -> tuple[dict, bool]:
+    """`row` with its seen times moved to `seen_at`; True when that filled a never-seen row
+    (counts as a change; a later `last_seen_at` alone does not). `last_seen_at` moves only
+    when `seen_at` is at least `CATALOG_SEEN_RESOLUTION` later (else the row is unchanged)."""
+    new = dict(row)
+    filled = new["first_seen_at"] is None
+    if filled:
+        new["first_seen_at"] = seen_at
+    last = new["last_seen_at"]
+    if last is None or seen_at - last >= CATALOG_SEEN_RESOLUTION:
+        new["last_seen_at"] = seen_at
+    return new, filled
+
+
+def plan_discovered(fields: dict[str, dict], options: dict[tuple[str, str], dict],
+                    discovered: dict[str, "DiscoveredField"], seen_at: datetime,
+                    now: datetime) -> tuple[list[dict], list[dict], int]:
+    """Rows to upsert for `record_discovered` and how many were inserted or changed."""
+    from backend.acc.fields import custom_key_allowed  # acc.fields imports this module
+
+    out_fields: list[dict] = []
+    out_options: list[dict] = []
+    changed = 0
+    for key, found in discovered.items():
+        if not isinstance(key, str) or not custom_key_allowed(key):
+            logger.info("catalog: skipped discovered field key %r (built-in or reserved)", key)
+            continue
+        row = fields.get(key)
+        if row is not None and row["origin"] != "custom":
+            continue
+        base = row or _new_field(key, now, "sync")
+        new = dict(base)
+        new["value_kind"] = widen_kind(base["value_kind"], found.kinds)
+        name = _valid_name(found.name)
+        if name is not None:
+            new["name_sync"] = name
+        new, filled = _seen(new, seen_at)
+        if row is None or filled or any(new[c] != row[c] for c in ("value_kind", "name_sync")):
+            changed += 1
+            new["updated_at"], new["updated_by"] = now, "sync"
+        if new != row:
+            out_fields.append(new)
+        for oid in sorted(o for o in found.options if isinstance(o, str) and o.strip()):
+            orow = options.get((key, oid))
+            onew, filled = _seen(orow or _new_option(key, oid, now, "sync"), seen_at)
+            if orow is None or filled:
+                changed += 1
+                onew["updated_at"], onew["updated_by"] = now, "sync"
+            if onew != orow:
+                out_options.append(onew)
+    return out_fields, out_options, changed
+
+
+def plan_names(fields: dict[str, dict], options: dict[tuple[str, str], dict], source: str,
+               field_names: dict, option_names: dict, by: str, now: datetime,
+               clear: dict | None = None
+               ) -> tuple[list[dict], list[dict], dict[str, int]]:
+    """Rows to upsert for `set_catalog_names` and the changed counts. Unknown source ->
+    ValueError; built-in/reserved keys, blank ids and invalid names are skipped. `clear`
+    (`{"fields": {key: expected name}, "options": {key: {option id: expected name}}}`)
+    empties `name_<source>` of rows that still hold the expected name (`_plan_clear`)."""
+    from backend.acc.fields import custom_key_allowed
+
+    if source not in CATALOG_NAME_COLUMNS:
+        raise ValueError(f"unknown name source {source!r}")
+    col = CATALOG_NAME_COLUMNS[source]
+    new_fields: dict[str, dict] = {}
+    new_options: dict[tuple[str, str], dict] = {}
+    counts = {"fields": 0, "options": 0}
+    for key, name in (field_names or {}).items():
+        key, name = str(key or "").strip(), _valid_name(name)
+        if name is None or not custom_key_allowed(key):
+            continue
+        row = fields.get(key)
+        if row is not None and row["origin"] != "custom":
+            continue
+        if row is None or row[col] != name:
+            new = dict(row or _new_field(key, now, by))
+            new[col], new["updated_at"], new["updated_by"] = name, now, by
+            new_fields[key] = new
+            counts["fields"] += 1
+    for key, labels in (option_names or {}).items():
+        key = str(key or "").strip()
+        if (not custom_key_allowed(key) or not isinstance(labels, dict)
+                or fields.get(key, {}).get("origin", "custom") != "custom"):
+            continue
+        for oid, name in labels.items():
+            oid, name = str(oid or "").strip(), _valid_name(name)
+            if not oid or name is None:
+                continue
+            if key not in fields and key not in new_fields:  # an option names it first
+                new_fields[key] = _new_field(key, now, by)
+            orow = options.get((key, oid))
+            if orow is None or orow[col] != name:
+                new = dict(orow or _new_option(key, oid, now, by))
+                new[col], new["updated_at"], new["updated_by"] = name, now, by
+                new_options[(key, oid)] = new
+                counts["options"] += 1
+    _plan_clear(fields, options, col, clear or {}, by, now, new_fields, new_options, counts)
+    return list(new_fields.values()), list(new_options.values()), counts
+
+
+def _plan_clear(fields, options, col, clear: dict, by, now, new_fields, new_options,
+                counts) -> None:
+    """Compare-and-clear: `col` of an existing custom row set to None only while it still
+    holds the expected name (a name written since is kept). Rows named in this same call are
+    left alone."""
+    def cleared(row, expected):
+        if row is None or not isinstance(expected, str) or row[col] != expected:
+            return None
+        new = dict(row)
+        new[col], new["updated_at"], new["updated_by"] = None, now, by
+        return new
+
+    for key, expected in (clear.get("fields") or {}).items():
+        row = fields.get(key)
+        if key in new_fields or (row is not None and row["origin"] != "custom"):
+            continue
+        if (new := cleared(row, expected)) is not None:
+            new_fields[key] = new
+            counts["fields"] += 1
+    for key, labels in (clear.get("options") or {}).items():
+        if not isinstance(labels, dict):
+            continue
+        for oid, expected in labels.items():
+            if (key, oid) in new_options:
+                continue
+            if (new := cleared(options.get((key, oid)), expected)) is not None:
+                new_options[(key, oid)] = new
+                counts["options"] += 1
+
+
+def _visible_name(name: str | None, hidden: bool) -> str | None:
+    return fold_name(name) if name and not hidden else None
+
+
+def plan_field_update(fields: dict[str, dict], key: str, name, hidden, by: str,
+                      now: datetime) -> tuple[dict | None, dict, dict]:
+    """(row to upsert or None when nothing changes, before, after) for
+    `update_catalog_field`; before/after are `{name, hidden}`. Unknown custom key ->
+    KeyError; a name for a built-in or an invalid name -> ValueError; a duplicate visible
+    name (folded; built-ins included) -> DuplicateName."""
+    from backend.acc.fields import BUILTIN_KEYS, BUILTIN_RFI_FIELDS, builtin_value_kind
+    from backend.errors import DuplicateName
+
+    builtin_names = {f["key"]: f["name"] for f in BUILTIN_RFI_FIELDS}
+    row = fields.get(key)
+    if key in BUILTIN_KEYS:
+        if name is not UNSET:
+            raise ValueError("builtin_name")
+        spec = next(f for f in BUILTIN_RFI_FIELDS if f["key"] == key)
+        base = row or _new_field(key, now, by, "builtin",
+                                 builtin_value_kind(key, spec["type"]))
+        shown = lambda r: builtin_names[key]  # noqa: E731
+    else:
+        if row is None or row["origin"] != "custom":
+            raise KeyError(key)
+        base = row
+        shown = catalog_display_name
+    new = dict(base)
+    if name is not UNSET:
+        new["name_manual"] = None if name is None else check_catalog_name(name)
+    if hidden is not UNSET:
+        if not isinstance(hidden, bool):
+            raise ValueError("hidden must be a boolean")
+        new["hidden"] = hidden
+    before = {"name": shown(base), "hidden": bool(base["hidden"])}
+    after = {"name": shown(new), "hidden": bool(new["hidden"])}
+    if all(new[c] == base[c] for c in ("name_manual", "hidden")):
+        return None, before, after
+    folded = _visible_name(after["name"], after["hidden"])
+    if folded is not None and folded != _visible_name(before["name"], before["hidden"]):
+        others = {k: _visible_name(n, bool((fields.get(k) or {}).get("hidden")))
+                  for k, n in builtin_names.items()}
+        others.update({k: _visible_name(catalog_display_name(r), bool(r["hidden"]))
+                       for k, r in fields.items() if r["origin"] == "custom"})
+        others.pop(key, None)
+        if folded in others.values():
+            raise DuplicateName(after["name"], "field")
+    new["updated_at"], new["updated_by"] = now, by
+    return new, before, after
+
+
+def plan_option_update(fields: dict[str, dict], options: dict[tuple[str, str], dict],
+                       key: str, option_id: str, name, hidden, by: str, now: datetime
+                       ) -> tuple[dict | None, dict, dict]:
+    """As `plan_field_update` for one option of a custom field. Built-in field, unknown
+    field or option -> KeyError; a duplicate visible name among the field's other options ->
+    DuplicateName."""
+    from backend.errors import DuplicateName
+
+    field = fields.get(key)
+    row = options.get((key, option_id))
+    if field is None or field["origin"] != "custom" or row is None:
+        raise KeyError(option_id if field is not None else key)
+    new = dict(row)
+    if name is not UNSET:
+        new["name_manual"] = None if name is None else check_catalog_name(name)
+    if hidden is not UNSET:
+        if not isinstance(hidden, bool):
+            raise ValueError("hidden must be a boolean")
+        new["hidden"] = hidden
+    before = {"name": catalog_display_name(row), "hidden": bool(row["hidden"])}
+    after = {"name": catalog_display_name(new), "hidden": bool(new["hidden"])}
+    if all(new[c] == row[c] for c in ("name_manual", "hidden")):
+        return None, before, after
+    folded = _visible_name(after["name"], after["hidden"])
+    if folded is not None and folded != _visible_name(before["name"], before["hidden"]):
+        if any(_visible_name(catalog_display_name(o), bool(o["hidden"])) == folded
+               for (k, oid), o in options.items() if k == key and oid != option_id):
+            raise DuplicateName(after["name"], "option")
+    new["updated_at"], new["updated_by"] = now, by
+    return new, before, after
+
+
+def catalog_audit_detail(key: str, option_id: str | None, before: dict, after: dict) -> dict:
+    detail: dict = {"key": key}
+    if option_id is not None:
+        detail["option"] = option_id
+    detail.update({"before": before, "after": after})
+    return detail
+
+
+# ---------------------------------------------------------------- saved views
+# Shared by every Store implementation: each one locks the project row, reads the project's
+# views, plans with the pure functions below and writes the planned row(s), all in one
+# transaction. Names are unique (`fold_name`) among a kind's shared views and among one
+# owner's private views of that kind.
+
+VIEW_VISIBILITIES = ("private", "shared")
+VIEW_UPDATE_KEYS = ("name", "visibility", "filter", "base_filter", "query", "columns")
+VIEW_COLS = ("id", "item_kind", "name", "visibility", "owner_key", "filter", "base_filter",
+             "query", "columns", "position", "version", "created_at", "created_by",
+             "updated_at", "updated_by")
+VIEW_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+MAX_PRIVATE_VIEWS = 50
+TOO_MANY_PRIVATE_VIEWS = "too_many_private_views"
+
+
+@dataclass(frozen=True)
+class ViewDecision:
+    rfi_id: str
+    view_id: str
+    decision: str | None  # None = cleared (tombstone)
+    signature: str | None
+    version: int
+    decided_at: datetime
+    decided_by: str  # "<oid>|<upn>"
+
+
+def new_view_id(name) -> str:
+    """Slug of `name` (`[a-z0-9-]`, at most 40 characters; "view" when nothing is left) plus
+    6 random hex digits, so a generated id is never reused."""
+    ascii_name = unicodedata.normalize("NFKD", str(name or "")).encode("ascii", "ignore")
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_name.decode().lower()).strip("-")
+    return f"{slug[:40].strip('-') or 'view'}-{secrets.token_hex(3)}"
+
+
+MAX_VIEW_COLUMNS = 300
+MAX_COLUMN_TEXT = 200
+VIEW_COLUMN_PROPS = ("key", "label", "type", "order", "enabled", "category")
+
+
+def _column_text(value: object) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= MAX_COLUMN_TEXT
+
+
+def _column_order(value: object) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def _column_ok(c: object) -> bool:
+    if isinstance(c, str):
+        return _column_text(c)
+    return (isinstance(c, dict) and _column_text(c.get("key"))
+            and all(c.get(k) is None or _column_text(c[k]) for k in ("label", "type", "category"))
+            and (c.get("order") is None or _column_order(c["order"])))
+
+
+def view_columns_ok(columns: object) -> bool:
+    """View columns: ConfigTab's field objects (`{key, label, type, enabled, order}`, the
+    shape the frontend reads and writes) or plain keys (older rows): at most
+    MAX_VIEW_COLUMNS, text of at most MAX_COLUMN_TEXT, a finite number as the order."""
+    return (isinstance(columns, list) and len(columns) <= MAX_VIEW_COLUMNS
+            and all(_column_ok(c) for c in columns))
+
+
+def normalize_view_columns(columns: object) -> list[dict]:
+    """Columns as stored: field objects with only VIEW_COLUMN_PROPS, in `order` (stable; a
+    missing or bad order, or a plain key - enabled - counts as its list position), renumbered
+    1..n, one per key (the first wins); `enabled` is a bool (absent = off, as the legacy table
+    shows it). Lenient: invalid entries and props are dropped, never an error."""
+    entries: list[tuple[float, int, dict]] = []
+    seen: set[str] = set()
+    for i, c in enumerate(columns if isinstance(columns, list) else []):
+        if isinstance(c, str):
+            col = {"key": c, "enabled": True}
+        elif isinstance(c, dict):
+            col = {k: c[k] for k in ("key", "label", "type", "category") if _column_text(c.get(k))}
+            col["enabled"] = bool(c.get("enabled"))
+        else:
+            continue
+        key = col.get("key")
+        if not _column_text(key) or key in seen:
+            continue
+        seen.add(key)
+        order = c.get("order") if isinstance(c, dict) else None
+        entries.append((float(order) if _column_order(order) else float(i + 1), i, col))
+    entries.sort(key=lambda e: (e[0], e[1]))
+    out = []
+    for pos, (_, _, col) in enumerate(entries, start=1):
+        row = {"key": col["key"]}
+        row.update({k: col[k] for k in ("label", "type") if k in col})
+        row.update(order=pos, enabled=col["enabled"])
+        if "category" in col:
+            row["category"] = col["category"]
+        out.append(row)
+    return out
+
+
+def _check_view(row: dict) -> dict:
+    """`row` with its name trimmed; any invalid part -> ValueError."""
+    row = dict(row, name=check_catalog_name(row.get("name")))
+    if row.get("visibility") not in VIEW_VISIBILITIES:
+        raise ValueError(f"invalid view visibility {row.get('visibility')!r}")
+    if row["visibility"] == "private" and (not row.get("owner_key")
+                                           or row.get("base_filter") is not None):
+        raise ValueError("a private view needs an owner and has no base filter")
+    if not isinstance(row.get("filter"), dict) or not (
+            row.get("base_filter") is None or isinstance(row["base_filter"], dict)):
+        raise ValueError("view filters must be objects")
+    if not isinstance(row.get("query"), str):
+        raise ValueError("view query must be text")
+    if not view_columns_ok(row.get("columns")):
+        raise ValueError("view columns must be a list of fields with a key")
+    row["columns"] = normalize_view_columns(row["columns"])
+    if row.get("owner_key") is not None and not isinstance(row["owner_key"], str):
+        raise ValueError("view owner must be text")
+    return row
+
+
+def _check_view_place(views: list[dict], row: dict) -> None:
+    """DuplicateName within `row`'s group (same kind; shared, or the owner's private views);
+    a private view beyond MAX_PRIVATE_VIEWS -> ValueError(TOO_MANY_PRIVATE_VIEWS)."""
+    from backend.errors import DuplicateName
+
+    group = [v for v in views
+             if v["id"] != row["id"] and v["item_kind"] == row["item_kind"]
+             and v["visibility"] == row["visibility"]
+             and (row["visibility"] == "shared" or v["owner_key"] == row["owner_key"])]
+    if any(fold_name(v["name"]) == fold_name(row["name"]) for v in group):
+        raise DuplicateName(row["name"], "view")
+    if row["visibility"] == "private" and len(group) >= MAX_PRIVATE_VIEWS:
+        raise ValueError(TOO_MANY_PRIVATE_VIEWS)
+
+
+def _next_shared_position(views: list[dict], kind: str) -> int:
+    return max((v["position"] for v in views
+                if v["item_kind"] == kind and v["visibility"] == "shared"), default=-1) + 1
+
+
+def plan_new_view(views: list[dict], kind: str, view: dict, by: str, now: datetime) -> dict:
+    """The full row for `create_view`, given the project's views (all kinds). A given `id` is
+    used verbatim (an existing or malformed one -> ValueError), else `new_view_id`. Missing
+    `query`/`columns`/`base_filter` default to ""/[]/None; `position` to after the last
+    shared view (0 for a private one)."""
+    check_item_kind(kind)
+    view_id = view.get("id") or new_view_id(view.get("name"))
+    if not isinstance(view_id, str) or not VIEW_ID_RE.match(view_id):
+        raise ValueError(f"invalid view id {view_id!r}")
+    if any(v["id"] == view_id for v in views):
+        raise ValueError(f"view {view_id!r} already exists")
+    position = view.get("position")
+    if position is None:
+        position = (_next_shared_position(views, kind)
+                    if view.get("visibility") == "shared" else 0)
+    if not isinstance(position, int) or isinstance(position, bool):
+        raise ValueError("view position must be a number")
+    row = _check_view({
+        "id": view_id, "item_kind": kind, "name": view.get("name"),
+        "visibility": view.get("visibility"), "owner_key": view.get("owner_key"),
+        "filter": view.get("filter"), "base_filter": view.get("base_filter"),
+        "query": view.get("query", ""), "columns": view.get("columns", []),
+        "position": position, "version": 1, "created_at": now, "created_by": by,
+        "updated_at": now, "updated_by": by})
+    _check_view_place(views, row)
+    return row
+
+
+def plan_view_update(views: list[dict], current: dict, changes: dict, by: str,
+                     now: datetime) -> dict:
+    """The new row for `update_view` (version + 1). Keys outside VIEW_UPDATE_KEYS (or none)
+    -> ValueError. A view becoming shared moves after the last shared view."""
+    if not changes or set(changes) - set(VIEW_UPDATE_KEYS):
+        raise ValueError(f"view changes must use only {VIEW_UPDATE_KEYS}")
+    row = {**current, **changes, "version": current["version"] + 1, "updated_at": now,
+           "updated_by": by}
+    if row["visibility"] == "shared" and current["visibility"] != "shared":
+        row["position"] = _next_shared_position(views, current["item_kind"])
+    row = _check_view(row)
+    _check_view_place(views, row)
+    return row
+
+
+def sort_views(views: list[dict], kind: str, owner_key: str | None) -> list[dict]:
+    """`kind`'s shared views by (position, name), then `owner_key`'s private views by name."""
+    shared = sorted((v for v in views if v["item_kind"] == kind and v["visibility"] == "shared"),
+                    key=lambda v: (v["position"], fold_name(v["name"]), v["id"]))
+    own = sorted((v for v in views if v["item_kind"] == kind and v["visibility"] == "private"
+                  and owner_key is not None and v["owner_key"] == owner_key),
+                 key=lambda v: (fold_name(v["name"]), v["id"]))
+    return shared + own
+
+
+def plan_reorder(views: list[dict], kind: str, ids) -> list[str]:
+    """The shared ids of `kind` in their current order; ValueError unless `ids` lists exactly
+    those ids, each once."""
+    check_item_kind(kind)
+    before = [v["id"] for v in sort_views(views, kind, None)]
+    if (not isinstance(ids, list) or len(set(ids)) != len(ids)
+            or set(ids) != set(before)):
+        raise ValueError("the new order must list every shared view exactly once")
+    return before
+
+
+def view_audited(before: dict | None, after: dict | None) -> bool:
+    """Only changes that involve a shared view are audited."""
+    return any(v is not None and v["visibility"] == "shared" for v in (before, after))
+
+
+def view_audit_detail(view_id: str, before: dict | None, after: dict | None) -> dict:
+    def part(v):
+        return None if v is None else {k: v[k] for k in VIEW_UPDATE_KEYS}
+    return {"id": view_id, "before": part(before), "after": part(after)}
+
+
+DECISION_AUDIT_ACTION = "decision_set"
+
+
+def decision_audit_detail(table: str, key, rfi_id: str, before: str | None, after: str | None,
+                          mirrored_to=None) -> dict:
+    """The audit_log detail of one shared decision write (P3: the decision tables keep only
+    the last decided_by/at; the audit row keeps every change, written in the same
+    transaction). `table` review_decisions (key = increment) or view_decisions (key = view id);
+    `before`/`after` accepted|rejected|None (None = no decision / cleared); `mirrored_to` the
+    other table's key the same decision was mirrored to, if any."""
+    detail: dict = ({"increment": key} if table == "review_decisions" else {"view": key})
+    detail.update({"rfi": rfi_id, "from": before, "to": after})
+    if mirrored_to is not None:
+        detail["mirrored_to"] = mirrored_to
+    return detail
+
+
+def check_view_decisions(view_id: str, rows: list["ViewDecision"]) -> None:
+    """Rows for `replace_view_decisions`: all of `view_id`, valid decisions, one per RFI."""
+    if any(r.view_id != view_id or r.decision not in DECISIONS for r in rows):
+        raise ValueError("view decisions must belong to the view and be valid")
+    if len({r.rfi_id for r in rows}) != len(rows):
+        raise ValueError("one view decision per RFI")
+
+
+# Highlight rules (docs/superpowers/specs/2026-12-01-highlight-rules-design.md). Shared by
+# every Store implementation: each one locks the project row, reads the project's rules of
+# the kind, plans with the pure functions below and writes the planned rows with their audit
+# row, all in one transaction. Names are unique per project and kind (`fold_name`); position 0
+# is the highest priority. Which path serves a project's highlights: `projects.highlight_source`.
+
+HIGHLIGHT_SOURCES = ("legacy", "rules")
+MAX_RULES = 30
+MAX_RULE_NAME_LENGTH = 60
+RULE_COLS = ("id", "kind", "name", "color", "condition", "position", "enabled", "version",
+             "created_at", "created_by", "updated_at", "updated_by")
+RULE_UPDATE_KEYS = ("name", "color", "condition", "enabled")
+# generated ids are `hr_` + 6 hex digits; migrated rules keep their legacy flag keys
+RULE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+
+
+def check_highlight_source(source) -> None:
+    if source not in HIGHLIGHT_SOURCES:
+        raise ValueError(f"invalid highlight source {source!r}")
+
+
+def check_rule_name(name) -> str:
+    """Trimmed; 1-60 characters; no control (or other `C*` category) characters."""
+    if not isinstance(name, str):
+        raise ValueError("invalid_name")
+    name = name.strip()
+    if not 1 <= len(name) <= MAX_RULE_NAME_LENGTH or any(
+            unicodedata.category(c)[0] == "C" for c in name):
+        raise ValueError("invalid_name")
+    return name
+
+
+def check_rule_color(color) -> str:
+    """A palette id (backend/highlight_palette.py)."""
+    from backend.highlight_palette import PALETTE_IDS
+
+    if not isinstance(color, str) or color not in PALETTE_IDS:
+        raise ValueError("invalid_color")
+    return color
+
+
+def new_rule_id() -> str:
+    return f"hr_{secrets.token_hex(3)}"
+
+
+def _check_rule_condition(condition) -> dict:
+    """Only the shape: the condition's meaning is the engine's (validated by the API)."""
+    if not isinstance(condition, dict):
+        raise ValueError("invalid_condition")
+    return condition
+
+
+def _check_rule_enabled(enabled) -> bool:
+    if not isinstance(enabled, bool):
+        raise ValueError("rule enabled must be true or false")
+    return enabled
+
+
+def check_rule_changes(changes: dict) -> dict:
+    """`changes` (keys of RULE_UPDATE_KEYS, at least one) with the name trimmed."""
+    if not changes or set(changes) - set(RULE_UPDATE_KEYS):
+        raise ValueError(f"rule changes must use only {RULE_UPDATE_KEYS}")
+    out = dict(changes)
+    if "name" in out:
+        out["name"] = check_rule_name(out["name"])
+    if "color" in out:
+        check_rule_color(out["color"])
+    if "condition" in out:
+        _check_rule_condition(out["condition"])
+    if "enabled" in out:
+        _check_rule_enabled(out["enabled"])
+    return out
+
+
+def sort_rules(rules: list[dict]) -> list[dict]:
+    """Priority order (position, then id)."""
+    return sorted(rules, key=lambda r: (r["position"], r["id"]))
+
+
+def _check_rule_name_free(rules: list[dict], name: str, rule_id: str | None) -> None:
+    from backend.errors import DuplicateName
+
+    if any(r["id"] != rule_id and fold_name(r["name"]) == fold_name(name) for r in rules):
+        raise DuplicateName(name, "rule")
+
+
+def _rule_id(rule_id, taken: set[str]) -> str:
+    """A given id verbatim (malformed or taken -> ValueError), else a fresh generated one."""
+    if rule_id is None:
+        rule_id = new_rule_id()
+        while rule_id in taken:
+            rule_id = new_rule_id()
+        return rule_id
+    if not isinstance(rule_id, str) or not RULE_ID_RE.match(rule_id):
+        raise ValueError(f"invalid rule id {rule_id!r}")
+    if rule_id in taken:
+        raise ValueError(f"rule {rule_id!r} already exists")
+    return rule_id
+
+
+def plan_new_rule(rules: list[dict], kind: str, *, name, color, condition, enabled, by: str,
+                  now: datetime, rule_id=None) -> dict:
+    """The full row for `create_highlight_rule`, given the project's rules of `kind`: at the
+    bottom (`position` = max + 1), version 1. Invalid parts -> ValueError; the 31st rule ->
+    RuleLimit; a folded duplicate name -> DuplicateName(name, "rule")."""
+    from backend.errors import RuleLimit
+
+    check_item_kind(kind)
+    name = check_rule_name(name)
+    check_rule_color(color)
+    _check_rule_condition(condition)
+    _check_rule_enabled(enabled)
+    if len(rules) >= MAX_RULES:
+        raise RuleLimit(MAX_RULES)
+    _check_rule_name_free(rules, name, None)
+    return {"id": _rule_id(rule_id, {r["id"] for r in rules}), "kind": kind, "name": name,
+            "color": color, "condition": condition,
+            "position": max((r["position"] for r in rules), default=-1) + 1,
+            "enabled": enabled, "version": 1, "created_at": now, "created_by": by,
+            "updated_at": now, "updated_by": by}
+
+
+def _same_value(a, b) -> bool:
+    """Type-strict equality (`1 == True` in Python, not in a condition); key order ignored."""
+    return json.dumps(a, sort_keys=True, default=str) == json.dumps(b, sort_keys=True,
+                                                                    default=str)
+
+
+def plan_rule_update(rules: list[dict], current: dict, changes: dict, by: str,
+                     now: datetime) -> tuple[dict, str | None]:
+    """(the new row, its audit action) for `update_highlight_rule` (version + 1). Only
+    `enabled` actually changed -> `highlight_rule_enabled`/`_disabled`, else
+    `highlight_rule_updated`. Nothing actually changed -> (`current`, None): write nothing,
+    no audit, no version bump."""
+    changes = check_rule_changes(changes)
+    changed = {k for k in changes if not _same_value(changes[k], current[k])}
+    if not changed:
+        return current, None
+    if "name" in changes:
+        _check_rule_name_free(rules, changes["name"], current["id"])
+    row = {**current, **changes, "version": current["version"] + 1, "updated_at": now,
+           "updated_by": by}
+    if changed == {"enabled"}:
+        action = "highlight_rule_enabled" if row["enabled"] else "highlight_rule_disabled"
+    else:
+        action = "highlight_rule_updated"
+    return row, action
+
+
+def plan_rules_reorder(rules: list[dict], ids) -> list[str]:
+    """The stored ids in their current order; RulesChanged(current rules) unless `ids` lists
+    exactly those ids, each once."""
+    from backend.errors import RulesChanged
+
+    current = sort_rules(rules)
+    before = [r["id"] for r in current]
+    if (not isinstance(ids, list) or len(set(ids)) != len(ids)
+            or set(ids) != set(before)):
+        raise RulesChanged(current)
+    return before
+
+
+def plan_replace_rules(kind: str, given, by: str, now: datetime) -> list[dict]:
+    """The full rows for `replace_highlight_rules`: each `{id, name, color, condition,
+    enabled}` (a missing id is generated, `enabled` defaults to true), positions in list
+    order, version 1. Names and colors checked, ids unique, cap applied."""
+    from backend.errors import RuleLimit
+
+    check_item_kind(kind)
+    if not isinstance(given, list) or not all(isinstance(r, dict) for r in given):
+        raise ValueError("rules must be a list of objects")
+    if len(given) > MAX_RULES:
+        raise RuleLimit(MAX_RULES)
+    rows: list[dict] = []
+    for i, r in enumerate(given):
+        row = plan_new_rule(rows, kind, name=r.get("name"), color=r.get("color"),
+                            condition=r.get("condition"), enabled=r.get("enabled", True),
+                            by=by, now=now, rule_id=r.get("id"))
+        rows.append({**row, "position": i})
+    return rows
+
+
+def rule_audit(rule: dict | None) -> dict | None:
+    """A JSON copy of a rule for an audit detail (timestamps as UTC ISO text, whatever the
+    database session's time zone)."""
+    if rule is None:
+        return None
+    return {k: (v.astimezone(timezone.utc).isoformat() if isinstance(v, datetime) else v)
+            for k, v in rule.items()}
+
+
+def rule_audit_detail(kind: str, before: dict | None, after: dict | None) -> dict:
+    """`{kind, id, name, before, after}` (full rules; None for none); the name is after's,
+    else before's."""
+    rule = after or before
+    return {"kind": kind, "id": rule["id"], "name": rule["name"],
+            "before": rule_audit(before), "after": rule_audit(after)}
+
+
+# Shadow-mode counters (app_config key; each record is one atomic read-add-write).
+SHADOW_KEY = "shadow:conditions"
+# app_config keys no view reads (sync bookkeeping, shadow counters): never move
+# `view_generation`, so a sync that changed nothing keeps the view caches warm
+# `Store.view_generation` = rows part + GENERATION_SEP + context part
+GENERATION_SEP = "#"
+
+
+def split_generation(gen: str) -> tuple[str, str]:
+    """`(rows part, context part)` of a `view_generation` value; a value without the
+    separator is all context (any change of it then counts as a context change)."""
+    rows, sep, context = str(gen).partition(GENERATION_SEP)
+    return (rows, context) if sep else ("", rows)
+
+
+# the view pre-warm's recently requested groups (`views.GroupPrewarmer`), kept across restarts;
+# never a view input
+PREWARM_RECENT_KEY = "view_prewarm_recent"
+VIEW_GENERATION_SKIP_CONFIG = ("rfi_types_at", "locations_at", "open_detail_cursor",
+                               SHADOW_KEY, PREWARM_RECENT_KEY)
+
+
+def empty_shadow() -> dict:
+    return {"checks": 0, "mismatches": 0, "since": None, "last": None}
+
+
+def plan_shadow(current: dict | None, checks, mismatches, last, now: datetime) -> dict:
+    """Counters after one shadow comparison batch: added up; `since` = the first record;
+    `last` replaced only when given. Negative or non-integer counts -> ValueError."""
+    for n in (checks, mismatches):
+        if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+            raise ValueError("shadow counts must be non-negative integers")
+    out = dict(current or empty_shadow())
+    out["checks"] += checks
+    out["mismatches"] += mismatches
+    out["since"] = out["since"] or now.isoformat()
+    if last is not None:
+        out["last"] = last
+    return out
+
+
+class SyncLock(Protocol):
+    def alive(self) -> bool: ...
+
+
+@runtime_checkable
+class AccLike(Protocol):
+    def search_rfis(self, body: dict) -> dict: ...
+    def rfi_detail(self, rfi_id: str) -> dict: ...  # AccError(404) when gone
+    def rfi_types(self) -> dict[str, str]: ...
+    def rfi_activities(self, rfi_id: str) -> list[dict]:
+        """Every activity-log entry of one RFI (all pages; AccError(404) when it is gone)."""
+        ...
+
+    def rfi_comments(self, rfi_id: str) -> list[dict]:
+        """Every comment of one RFI (all pages; AccError(404) when it is gone)."""
+        ...
+
+    def folder_contents(self, folder_urn: str) -> list[dict]:
+        """Items of an RFI attachment folder (read-only; AccError(404) when it is gone)."""
+        ...
+
+    def rfi_attachments(self, rfi_id: str) -> list[dict]:
+        """ACC's attachment records of one RFI (real file names; all pages; read-only)."""
+        ...
+
+    def location_nodes(self) -> list[dict]:
+        """Every node of the project's default locations tree (id, parentId, type, name)."""
+        ...
+
+    def credentials_version(self) -> int:
+        """The connection generation (== `Store.get_acc_identity(project_id)["version"]`), NOT
+        `Credentials.version`. Unchanged by token refreshes; a change means an admin
+        reconnected or disconnected ACC, which fences a running sync."""
+        ...
+
+
+@runtime_checkable
+class Store(Protocol):
+    # credentials and identity: one connection per project (rows keyed by the project id)
+    #
+    # Two independent counters per project:
+    # - credential version (`Credentials.version`): bumps on every credential write, i.e.
+    #   replace_connection and each successful refresh. Used only for refresh staleness.
+    # - connection generation (`get_acc_identity(project_id)["version"]`): bumps ONLY in
+    #   replace_connection, clear_connection and set_connection_user, never on refresh.
+    #   Fences running syncs.
+    # Every connection change writes `audit_log` (`by`; automatic disconnects use "system").
+    def get_credentials(self, project_id: str) -> Credentials | None: ...
+
+    def replace_connection(self, project_id: str, access_token: str, refresh_token: str,
+                           expires_in: int, user_id: str, name: str, *, email: str = "",
+                           by: str = "system", expect_platform: str | None = None,
+                           expect_generation: int | None = None) -> int:
+        """Atomically save the project's credentials, set its identity (connected_at = now,
+        connected_by = `by`), delete that project's pending oauth states, bump both counters
+        and audit `connected`. Returns the new connection generation.
+
+        Compare-and-set (each check only when given, values captured before identifying):
+        the project's stored platform project id (normalized) must equal `expect_platform`
+        and the connection generation must equal `expect_generation` (0 = no connection
+        yet); otherwise ValueError("connection_changed") and nothing is written (no audit,
+        pending states kept)."""
+        ...
+
+    def clear_connection(self, project_id: str, *, by: str = "system") -> int:
+        """Delete the project's credentials and pending oauth states, keep its identity
+        (connected=false), bump the generation, audit `disconnected`. Returns the new
+        connection generation."""
+        ...
+
+    def refresh_locked(self, project_id: str, stale_version: int,
+                       do_refresh: Callable[[str], dict]) -> Credentials:
+        """Serialized refresh. If `Credentials.version != stale_version`, return the current
+        credentials untouched; otherwise call `do_refresh(refresh_token)` and save the result
+        with a bumped credential version. Never changes the connection generation. A dead
+        refresh token (AccAuthExpired) disconnects the project (audited, by "system")."""
+        ...
+
+    def reseal_tokens(self, *, dry_run: bool = False) -> dict:
+        """Re-encrypt every stored token pair that is legacy plaintext or sealed under an older
+        key with the current key (`backend/secrets_box.py`), each row under its row lock;
+        tokens, expiry, both counters and the audit log are untouched. Idempotent. Returns
+        `{rows, resealed, unreadable}` (`resealed` = would be, with `dry_run`; `unreadable` =
+        sealed under none of the keys, left as is). Without a key to seal with (and not
+        `dry_run`) raises TokenCryptoError before writing anything."""
+        ...
+
+    def get_acc_identity(self, project_id: str) -> dict | None:
+        """`{user_id, name, email, connected, version, connected_at, connected_by}` (`version` =
+        connection generation; `connected_at` ISO or None); None without a connected user."""
+        ...
+
+    def connection_generation(self, project_id: str) -> int:
+        """The connection generation (`get_acc_identity()["version"]`), also while nobody is
+        identified; 0 when the project never had a connection."""
+        ...
+
+    def set_connection_user(self, project_id: str, user_id: str, name: str, email: str,
+                            by: str, *, expect_platform: str | None = None,
+                            expect_generation: int | None = None) -> int:
+        """Set the connected platform account of an existing connection (tokens untouched);
+        bumps the generation, audits `connection_user_set`. No identity row -> KeyError.
+        Compare-and-set as `replace_connection` (`expect_platform` / `expect_generation`):
+        a mismatch -> ValueError("connection_changed"), nothing written, no audit."""
+        ...
+
+    # oauth state
+    def clear_connection_user(self, project_id: str, by: str) -> bool:
+        """Forget the identified platform user (tokens kept): `get_acc_identity` -> None, so
+        the project is not syncable until identified again. Audit `connection_user_cleared`;
+        False (no audit) when nobody was identified."""
+        ...
+
+    def create_oauth_state(self, project_id: str | None, admin_oid: str, admin_upn: str,
+                           admin_emails: Iterable[str] = ()) -> tuple[str, str]:
+        """`admin_emails`: the initiating admin's verified claims (preferred_username, upn),
+        kept normalized (`normalize_emails`) for the callback's admin re-check."""
+        ...
+
+    def consume_oauth_state(self, state: str, browser_nonce: str
+                            ) -> tuple[str, str, str, tuple[str, ...]] | None:
+        """Single use. `(project_id, admin_oid, admin_upn, admin_emails)` (`admin_emails` a
+        sorted tuple, () when none were stored); None when unknown, expired, the nonce differs
+        or the state has no project."""
+        ...
+
+    # config
+    def get_config(self, project_id: str, key: str) -> Any | None: ...
+    def set_config(self, project_id: str, key: str, value: Any) -> None: ...
+
+    # decisions
+    def get_decisions(self, project_id: str, increment: int) -> dict[str, Decision]: ...
+    def decide_atomic(self, project_id: str, increment: int, rfi_id: str,
+                      decision: str | None, expected_version: int | None,
+                      expected_signature: str,
+                      evaluate: Callable[[StoredRfi | None], tuple[str | None, bool]],
+                      decided_by: str, *,
+                      mirror: Callable[[StoredRfi | None], tuple[str, str] | None] | None = None
+                      ) -> Decision:
+        """One transaction with the RFI row locked: `evaluate(row)` must return
+        (`expected_signature`, True) and the stored version must equal `expected_version`
+        (None = no row ever), else Conflict and nothing is written. `mirror(row)` (called
+        only then) -> `(view_id, signature)`: the same decision is also upserted into
+        `view_decisions` (its own version + 1); None -> nothing mirrored."""
+        ...
+
+    # view decisions (`view_decisions`; no foreign key to `views`: a deleted view keeps them)
+    def get_view_decisions(self, project_id: str, view_id: str) -> dict[str, ViewDecision]: ...
+    def decide_view_atomic(self, project_id: str, view_id: str, rfi_id: str,
+                           decision: str | None, expected_version: int | None,
+                           expected_signature: str,
+                           evaluate: Callable[[StoredRfi | None], tuple[str | None, bool]],
+                           decided_by: str, *,
+                           mirror: Callable[[StoredRfi | None], tuple[int, str] | None]
+                           | None = None) -> ViewDecision:
+        """As `decide_atomic` on `view_decisions`; `mirror(row)` -> `(increment, legacy
+        signature)` also upserts `review_decisions` (its own version + 1), same transaction."""
+        ...
+
+    def replace_view_decisions(self, project_id: str, view_id: str,
+                               rows: list[ViewDecision]) -> int:
+        """One transaction: the view's decisions become exactly `rows` (see
+        `check_view_decisions`, else ValueError and nothing written). Returns len(rows)."""
+        ...
+
+    # saved views (store shape: VIEW_COLS; `kind` other than "rfi" -> ValueError; writes lock
+    # the project row; unknown project -> KeyError; others' private views are the API's
+    # concern: `get_view_def` returns any view)
+    def list_views(self, project_id: str, kind: str, owner_key: str | None) -> list[dict]:
+        """See `sort_views`: shared views, then `owner_key`'s private views."""
+        ...
+
+    def list_all_views(self, project_id: str, kind: str) -> list[dict]:
+        """Every view of `kind`, any owner (private ones included), ordered by id: for checks
+        that must see all of them (a tag set in use). Never for listing to a user."""
+        ...
+
+    def get_view_def(self, project_id: str, view_id: str) -> dict | None: ...
+    def create_view(self, project_id: str, kind: str, view: dict, by: str) -> dict:
+        """See `plan_new_view` (ValueError, DuplicateName, TOO_MANY_PRIVATE_VIEWS). Audit
+        `view_created` `{id, before: None, after}` when shared."""
+        ...
+
+    def update_view(self, project_id: str, view_id: str, changes: dict,
+                    expected_version: int, by: str) -> dict:
+        """See `plan_view_update`. Unknown view -> KeyError; version != `expected_version` ->
+        StaleView(current), nothing written. Audit `view_updated` `{id, before, after}` when
+        shared before or after."""
+        ...
+
+    def update_views(self, project_id: str, updates: list[tuple[str, dict, int]],
+                     by: str) -> list[dict]:
+        """`update_view` for each `(view_id, changes, expected_version)` in ONE transaction,
+        all or nothing: any unknown view (KeyError), stale version (StaleView(current)), bad
+        change or repeated id (ValueError) -> nothing written, no audit. Returns the new rows
+        in `updates` order; audits as `update_view`, one row per view, in that order."""
+        ...
+
+    def delete_view(self, project_id: str, view_id: str, expected_version: int,
+                    by: str) -> None:
+        """Unknown view -> KeyError; stale -> StaleView. Its decisions are kept. Audit
+        `view_deleted` `{id, before, after: None}` when shared."""
+        ...
+
+    def reorder_views(self, project_id: str, kind: str, ids: list[str], by: str) -> None:
+        """Positions of the shared views = their index in `ids` (exactly the shared ids, else
+        ValueError); versions unchanged. Audit `views_reordered` `{before, after}` (ids)."""
+        ...
+
+    # highlight rules (`kind` must be in CATALOG_ITEM_KINDS, else ValueError; unknown project
+    # -> KeyError; every write audits in its own transaction, see `rule_audit_detail`)
+    def list_highlight_rules(self, project_id: str, kind: str) -> list[dict]:
+        """The project's rules of `kind` (RULE_COLS) in priority order (`sort_rules`)."""
+        ...
+
+    def create_highlight_rule(self, project_id: str, kind: str, *, name: str, color: str,
+                              condition: dict, enabled: bool = True, by: str,
+                              rule_id: str | None = None) -> dict:
+        """See `plan_new_rule` (ValueError, RuleLimit, DuplicateName). Audit
+        `highlight_rule_created` (`before: None`)."""
+        ...
+
+    def update_highlight_rule(self, project_id: str, kind: str, rule_id: str, *,
+                              expected_version: int, by: str, name=UNSET, color=UNSET,
+                              condition=UNSET, enabled=UNSET) -> dict:
+        """See `plan_rule_update` (nothing given / invalid -> ValueError, DuplicateName).
+        Unknown rule -> KeyError; version != `expected_version` -> StaleRule(current),
+        nothing written. Audit `highlight_rule_enabled`/`_disabled` when only `enabled`
+        changed, else `highlight_rule_updated`. Nothing actually changed -> the current rule,
+        nothing written (no audit, no version bump)."""
+        ...
+
+    def delete_highlight_rule(self, project_id: str, kind: str, rule_id: str, *,
+                              expected_version: int, by: str) -> None:
+        """Hard delete; the rules below move up (positions compacted, versions unchanged).
+        Unknown -> KeyError; stale -> StaleRule(current). Audit `highlight_rule_deleted`
+        (`after: None`)."""
+        ...
+
+    def reorder_highlight_rules(self, project_id: str, kind: str, ids: list[str], *,
+                                by: str) -> list[dict]:
+        """Positions = index in `ids` (exactly the stored ids, each once, else
+        RulesChanged(current)); versions unchanged. Audit `highlight_rule_reordered`
+        `{kind, before, after}` (ids); the stored order again writes and audits nothing.
+        Returns the rules in the new order."""
+        ...
+
+    def replace_highlight_rules(self, project_id: str, kind: str, rules: list[dict], *,
+                                by: str, expect_empty: bool = False) -> int:
+        """One transaction: delete the kind's rules, insert `plan_replace_rules(rules)`.
+        Audit `highlight_rules_migrated` `{kind, before, after}` (full rules). Returns the
+        number inserted. `expect_empty`: the kind has rules (checked under the same lock as the
+        write) -> RulesChanged(current), nothing written. Only for the legacy import
+        (highlights_cli)."""
+        ...
+
+    def set_highlight_source(self, project_id: str, source: str, *, by: str) -> dict:
+        """Set `highlight_source` (HIGHLIGHT_SOURCES, else ValueError, nothing written) and
+        `updated_at`/`updated_by`; audit `highlight_source_set {from, to}` only when it
+        changed. Returns the project."""
+        ...
+
+    # condition-builder shadow mode (app_config SHADOW_KEY)
+    def record_shadow(self, project_id: str, checks: int, mismatches: int,
+                      last: dict | None) -> None:
+        """Atomically add a comparison batch (see `plan_shadow`). Unknown project -> KeyError."""
+        ...
+
+    def get_shadow(self, project_id: str) -> dict:
+        """`{"checks", "mismatches", "since" (ISO or None), "last"}` (zeros when none)."""
+        ...
+
+    # rfis
+    # Upserts set `in_scope = scope(merged data)` (None: `legacy_in_scope` with the project's
+    # identity user, today's rule). Rows whose data did not change are not written.
+    # Per written row, same transaction (rfi_derived, closed RFIs in the views):
+    #  - `inv = involved(merged)` (None: `legacy_involved` with the identity user). inv ->
+    #    sticky mark: nya_first_seen_at / nya_seen_source ('current') / nya_seen_account
+    #    (identity user) kept when set, else now; nya_last_seen_at = now. Not inv -> mark
+    #    columns unchanged (nothing ever clears a mark).
+    #  - involved upserts set `nya_observed_at` once, to now (sync evidence); rule refresh
+    #    never sets it. Existing pre-migration marks are not observation evidence.
+    #  - `view_group = view_group(status, inv)`.
+    #  - `detail_stale` -> true when the stored and the new status differ in TERMINAL_STATUSES
+    #    membership (search rows; else unchanged). `upsert_detail_rows` clears it for every
+    #    id it gets, payload-identical (unwritten) rows included.
+    #  - `became_candidate_at`: scope None (legacy/shadow) -> an insert: now when in scope; an
+    #    update: now only when newly in scope (stored row deleted or out of scope). scope
+    #    given (conditions) -> tracks group 1 entry, not `in_scope`: an insert: now when
+    #    group 1; an update: now when the new group is 1 and the stored group was not 1 or
+    #    the row was deleted. Else unchanged.
+    def upsert_search_rows(self, project_id: str, rows: Iterable[dict], *,
+                           scope: ScopeFn | None = None,
+                           involved: ScopeFn | None = None) -> int: ...
+    def upsert_detail_rows(self, project_id: str, rows: Iterable[dict], *,
+                           scope: ScopeFn | None = None,
+                           involved: ScopeFn | None = None) -> int: ...
+    def scope_ids(self, project_id: str) -> set[str]:
+        """Ids of the live in-scope rows."""
+        ...
+
+    def scope_rows(self, project_id: str) -> list[StoredRfi]:
+        """Live in-scope rows, ordered by id (byte order)."""
+        ...
+
+    def scope_without_detail(self, project_id: str) -> list[str]:
+        """Ids of live in-scope rows never read in detail, ordered by id (byte order)."""
+        ...
+
+    # view groups (conditions mode): the list = live AND in_scope AND marked
+    def view_rows(self, project_id: str, group: int | None) -> list[StoredRfi]:
+        """Live, in-scope, NYA-marked (`nya_first_seen_at` set), not ignored (`is_ignored`:
+        draft/void or history-inaccessible) rows with `view_group = group` (None = all three
+        groups), ordered by id (byte order)."""
+        ...
+
+    def view_group_counts(self, project_id: str) -> dict[int, int]:
+        """`view_rows` sizes per group in one read: `{1: n, 2: n, 3: n}` (missing -> 0)."""
+        ...
+
+    def view_health(self, project_id: str) -> dict:
+        """Coverage counters; ignored rows (`is_ignored`: draft/void or history-inaccessible) count
+        in none but `history_inaccessible`. `history_unread` = live rows with no stored
+        activity log or one failing `history.log_is_current` (comments ignored; a STALE
+        signature over stored entries does not count); `history_inaccessible` = live rows
+        marked by `set_history_inaccessible` (ACC: no view permission; ops only, never shown);
+        `gone_from_acc` = marked rows deleted in ACC; `detail_waiting` = live marked group-3
+        rows with `detail_stale` or never read in detail; `ungrouped` = live rows with no
+        `view_group`, marked or not (written by code from before migration 12: missing from
+        every group until the next upsert of the row, which rewrites it even when its data is
+        unchanged)."""
+        ...
+
+    def history_unread_ids(self, project_id: str, inaccessible: bool | None = False) -> list[str]:
+        """Live non-void/non-draft history retry ids, oldest attempt first (never attempted
+        first), then id byte order. False selects unread accessible logs; True selects all
+        inaccessible rows, even with a readable stored log; None combines both queues.
+        The crawls read these by id when ACC's search omits them."""
+        ...
+
+    def set_history_attempted(self, project_id: str, ids: Iterable[str]) -> None:
+        """Record the start of an activity attempt, including attempts that fail. Used to
+        rotate capped by-id retries; does not change history signatures or visibility, and
+        is no view input (never moves `view_generation`)."""
+        ...
+
+    def history_attempted(self, project_id: str, ids: Iterable[str]) -> dict[str, datetime]:
+        """{id: last `set_history_attempted` time} of `ids` (never attempted: absent). The
+        activity crawl orders due RFIs by it (oldest attempt first)."""
+        ...
+
+    def set_history_inaccessible(self, project_id: str, ids: Iterable[str]) -> None:
+        """Mark `ids`' history as inaccessible (ACC refused the activity log with "no view
+        permission on rfi"); keeps an earlier mark's time: an already marked RFI is not
+        written at all, so only a new mark moves `view_generation`. `set_activity_log`
+        clears it."""
+        ...
+
+    def rfi_marks(self, project_id: str) -> list[dict]:
+        """Every row of the project (deleted ones too), id order (byte order): `{"id",
+        "number": customIdentifier or "", "deleted": bool, "marked": bool (nya_first_seen_at
+        set), "inScope": bool, "viewGroup": 1|2|3|None, "ignored": bool (`is_ignored`: void
+        or history-inaccessible)}` (the Excel log reconcile; one read, not for request
+        paths)."""
+        ...
+
+    def detail_due(self, project_id: str, limit: int) -> list[str]:
+        """Ids whose detail should be (re-)read, at most `limit`: live rows with
+        `detail_stale` (any group, marked or not) first, then live marked group-3 rows never
+        read in detail; each part oldest `acc_updated_at` first (NULLs first), then id. A
+        failed fetch leaves the flag, so the next run retries."""
+        ...
+
+    def nonterminal_without_detail(self, project_id: str) -> list[str]:
+        """Ids of live in-scope NYA-marked (`nya_first_seen_at` set) rows whose status is not
+        terminal (`is_terminal`; unknown codes and None count as non-terminal) and that were
+        never read in detail, id order. Unmarked rows are never listed, so never read here."""
+        ...
+
+    def rescope(self, project_id: str, scope: ScopeFn, scope_hash: str) -> int:
+        """One transaction with the project row locked: recompute `in_scope` of every row
+        (deleted ones too); `became_candidate_at` is never touched (a scope edit never makes
+        rows "new"); set `projects.scope_hash`. Returns the rows whose `in_scope` changed.
+        Unknown project -> KeyError."""
+        ...
+
+    def refresh_involvement(self, project_id: str, involved: ScopeFn,
+                            involvement_hash: str) -> dict:
+        """The rule-change pass, DB only. One transaction with the project row locked: for
+        every row (deleted ones too) `inv = involved(data)`; inv -> the sticky mark as in an
+        upsert (first seen / source 'current' / account kept when set, else now / identity
+        user; last seen = now); not inv -> mark unchanged (nothing clears a mark).
+        `view_group` recomputed. Never touches `became_candidate_at`, `in_scope` or
+        `detail_stale`. Sets `projects.involvement_hash`. Returns `{"marked": rows newly
+        marked, "regrouped": rows whose group changed}`. Unknown project -> KeyError."""
+        ...
+
+    # condition-builder project settings
+    def set_conditions_mode(self, project_id: str, mode: str, by: str) -> dict:
+        """Set `conditions_mode` (one of CONDITIONS_MODES, else ValueError, nothing written);
+        audit `conditions_mode_set {before, after}`. Returns the project; unknown -> KeyError."""
+        ...
+
+    def get_settings_doc(self, project_id: str, key: str) -> dict:
+        """`{"version": int, "value": Any | None}` of a SETTINGS_KEYS document (else
+        ValueError). `scope` is the project row's `scope`/`scope_version` (unknown project ->
+        KeyError); the others an app_config row (absent -> version 0, value None)."""
+        ...
+
+    def put_settings_doc(self, project_id: str, key: str, value: Any, expected_version: int,
+                         by: str) -> int:
+        """One transaction with the document's row locked: version != `expected_version` ->
+        StaleSettings(current version, current value), nothing written; else write `value`
+        with version + 1 and audit SETTINGS_AUDIT_ACTIONS[key] `{before, after}`. A `scope`
+        of None -> ValueError. Unknown project -> KeyError. Returns the new version."""
+        ...
+
+    # received-by v2 (beside the legacy `receivedAt`, which it never touches)
+    def set_received_v2(self, project_id: str,
+                        values: dict[str, tuple[datetime | None, str]]) -> None:
+        """Upsert rfi_id -> (received_at_v2, definition hash). The history half of the NYA
+        mark, per non-None date `at`: `nya_first_seen_at = LEAST(old, at)`; when `at`
+        replaces the first sighting (unmarked, or `at` earlier) the source becomes 'history'
+        and the account the current identity user; `nya_last_seen_at = GREATEST(old, at)`.
+        A None date never clears a mark."""
+        ...
+
+    def received_backlog(self, project_id: str, def_hash: str, limit: int
+                         ) -> dict[str, list[dict]]:
+        """rfi_id -> stored activity entries for at most `limit` RFIs with stored entries
+        whose definition hash is not `def_hash`: live in-scope first, then newest ACC
+        update, then id (byte order)."""
+        ...
+
+    def detail_states(self, project_id: str) -> dict[str, tuple[bool, datetime | None]]:
+        """rfi_id -> (has_detail, acc_updated_at) of every live row, in one read (the
+        sync's pre-run detail state)."""
+        ...
+
+    def open_without_detail(self, project_id: str) -> list[str]: ...
+    def candidate_ids(self, project_id: str, user_id: str) -> set[str]: ...
+    def open_candidates(self, project_id: str, user_id: str) -> list[StoredRfi]: ...
+    def get_rfi(self, project_id: str, rfi_id: str) -> StoredRfi | None: ...
+    def find_rfis_by_number(self, project_id: str, text: str,
+                            limit: int = FIND_LIMIT) -> list[tuple[str, StoredRfi]]:
+        """Live (non-deleted) rows of the project whose `customIdentifier` matches the typed
+        number, as `rank_number_matches` orders and limits them: [(kind, row)]."""
+        ...
+
+    def get_rfis(self, project_id: str, ids: Iterable[str]) -> dict[str, StoredRfi]:
+        """rfi_id -> stored row (deleted rows included) for the `ids` that exist, in one
+        read (the sync's open refresh compares a search page with it)."""
+        ...
+
+    def all_ids(self, project_id: str) -> set[str]: ...
+    def mark_deleted(self, project_id: str, ids: set[str]) -> int: ...
+
+    def list_live_statuses(self, project_id: str) -> set[str]:
+        """Distinct stored `status` of the project's non-deleted RFIs (None included when a
+        row has no status)."""
+        ...
+
+    # sync state
+    def get_sync_state(self, project_id: str, kind: str) -> dict | None: ...
+    def start_sync(self, project_id: str, kind: str) -> None: ...
+    def heartbeat(self, project_id: str, kind: str) -> None: ...
+    def finish_sync(self, project_id: str, kind: str, status: str, counts: dict,
+                    warnings: list[str], error: str | None,
+                    watermark: datetime | None) -> None: ...
+    def sync_health(self, project_id: str) -> dict: ...
+
+    # visits
+    def get_last_seen(self, project_id: str, user_oid: str, view: str) -> datetime | None: ...
+    def set_last_seen(self, project_id: str, user_oid: str, view: str,
+                      cutoff: datetime) -> None: ...
+    def copy_visits(self, project_id: str, mapping: dict[str, str]) -> int:
+        """Copy every user's visit of view key `old` to `new` for each `old -> new` (the old
+        rows stay); an existing `new` row keeps the later time. Returns the rows inserted or
+        advanced."""
+        ...
+
+    # lookups (ACC user id -> name, location id -> path, attachment-crawl signatures)
+    def merge_people(self, project_id: str, people: dict[str, str], source: str,
+                     companies: dict[str, str] | None = None) -> int:
+        """Upsert names from `source` ("export" > "attachment" = "activity" > "seed"). A name is
+        written when the stored one comes from the same or a lower rank. Blank ids/names are
+        ignored. `companies` (id -> company name, ids of `people` only) is stored with the name
+        when the name may be written, and always fills a missing company. Returns how many
+        names were added or changed. Unknown source -> ValueError."""
+        ...
+
+    def get_people(self, project_id: str) -> dict[str, str]: ...
+    def get_companies(self, project_id: str) -> dict[str, str]:
+        """user id -> company name (only people whose company is known)."""
+        ...
+    def set_locations(self, project_id: str, locations: dict[str, str]) -> None:
+        """Replace the whole location map."""
+        ...
+
+    def get_locations(self, project_id: str) -> dict[str, str]: ...
+    def get_crawl_signatures(self, project_id: str,
+                             ids: Iterable[str] | None = None) -> dict[str, str]:
+        """rfi_id -> signature of the attachment folder state last crawled successfully
+        (only `ids` when given)."""
+        ...
+
+    def set_crawl_signatures(self, project_id: str, signatures: dict[str, str]) -> None:
+        """Merge (upsert) signatures."""
+        ...
+
+    # per-RFI derived data (activity crawl, attachment names)
+    def get_activity_signatures(self, project_id: str,
+                                ids: Iterable[str] | None = None) -> dict[str, str]:
+        """rfi_id -> signature (the RFI `updatedAt`) of the activity log last read."""
+        ...
+
+    def set_activity_results(self, project_id: str,
+                             results: dict[str, tuple[str, datetime | None]]) -> None:
+        """Merge rfi_id -> (signature, received_at) from an activity crawl."""
+        ...
+
+    def set_activity_log(self, project_id: str,
+                         results: dict[str, tuple[str, datetime | None, list[dict]]]) -> None:
+        """Merge rfi_id -> (signature, received_at, entries) from an activity crawl: like
+        `set_activity_results`, and the RFI's stored activity entries are replaced. Clears
+        the history-inaccessible mark and `received_def_hash`, so `received_backlog` re-derives the date (and the history mark)
+        from the new entries unless `set_received_v2` stores it first."""
+        ...
+
+    def set_rfi_comments(self, project_id: str,
+                         results: dict[str, tuple[str, list[dict]]]) -> None:
+        """Merge rfi_id -> (comments signature, comments): replaces that RFI's comments."""
+        ...
+
+    def get_history_signatures(self, project_id: str, ids: Iterable[str]
+                               ) -> dict[str, tuple[str | None, str | None]]:
+        """rfi_id -> (activity signature when entries are stored, comments signature when
+        comments are stored), for `ids` with either. A stored log in the old format (an entry
+        without `model`, see `history.log_is_current`) counts as not stored: its activity part
+        is None, so the crawl/backfill re-reads it (the comments part is unaffected)."""
+        ...
+
+    def mark_history_stale(self, project_id: str, ids: Iterable[str],
+                           attachments: bool = True) -> None:
+        """Set the activity signature of `ids` (and, with `attachments`, the attachment-crawl
+        signature of those already crawled) to STALE_SIGNATURE: the next crawls re-read them,
+        and keep retrying until a read succeeds. Stored entries, comments and received dates
+        are kept. `attachments=False` leaves the attachment crawl alone (a change that cannot
+        touch the folder, e.g. only assignedTo)."""
+        ...
+
+    def stale_history_ids(self, project_id: str) -> set[str]:
+        """Live RFIs whose activity or attachment-crawl signature is STALE_SIGNATURE."""
+        ...
+
+    def get_rfi_history(self, project_id: str, rfi_id: str) -> dict:
+        """{"activity": [entry] | None, "comments": [comment] | None} of one RFI
+        (None = never read)."""
+        ...
+
+    def set_attachment_names(self, project_id: str, names: dict[str, list[str]], *,
+                             files: dict[str, list[dict]] | None = None) -> None:
+        """Merge rfi_id -> attachment folder file names (replaces that RFI's list) and, per
+        RFI, its attachment records from `files` (`backend.attachments.file_entries`, same
+        order); an RFI not in `files` gets None (records unknown for this listing)."""
+        ...
+
+    def get_rfi_derived(self, project_id: str, ids: Iterable[str]) -> dict[str, dict]:
+        """rfi_id -> {"receivedAt": datetime|None, "attachmentNames": [str],
+        "attachmentFiles": [dict]|None, "receivedAtV2": datetime|None,
+        "receivedDefHash": str|None, "nyaFirstSeenAt": datetime|None,
+        "nyaLastSeenAt": datetime|None, "nyaSeenSource": "current"|"history"|None,
+        "nyaSeenAccount": str|None, "viewGroup": 1|2|3|None, "detailStale": bool} for `ids`
+        that have derived data."""
+        ...
+
+    # custom attribute labels learned from an ACC RFI export
+    def merge_attribute_labels(self, project_id: str, attributes: dict[str, str],
+                               options: dict[str, dict[str, str]]) -> dict[str, int]:
+        """Upsert attr id -> name and attr id -> {option id -> label} (never deletes).
+        Returns {"attributes": n, "options": n} added or changed."""
+        ...
+
+    def get_attribute_labels(self, project_id: str) -> dict:
+        """{"attributes": {attr id: name}, "options": {attr id: {option id: label}}}."""
+        ...
+
+    # field catalog (per project and item kind; `kind` other than "rfi" -> ValueError).
+    # Rows are never deleted (only a platform-project change clears a project's catalog).
+    # Every write takes the project's catalog lock (its `catalog_versions` row, created at 0)
+    # and bumps the version once, in the same transaction, when anything changed. Writes to an
+    # unknown project -> KeyError.
+    def get_catalog(self, project_id: str, kind: str) -> dict:
+        """`{"version": int (0 when none), "fields": [row], "options": [row]}`; field rows have
+        CATALOG_FIELD_COLS, option rows CATALOG_OPTION_COLS (ordered by key, option id)."""
+        ...
+
+    def record_discovered(self, project_id: str, kind: str,
+                          discovered: dict[str, DiscoveredField], seen_at: datetime) -> int:
+        """What a sync saw (see `plan_discovered`): inserts unseen custom fields/options
+        (seen times = `seen_at`, `updated_by` "sync"), refreshes `last_seen_at`, widens
+        `value_kind`, sets `name_sync` when given and valid. Returns the rows inserted or
+        changed (a seen-time refresh alone does not count)."""
+        ...
+
+    def set_catalog_names(self, project_id: str, kind: str, source: str,
+                          fields: dict[str, str], options: dict[str, dict[str, str]],
+                          by: str, *, clear: dict | None = None) -> dict[str, int]:
+        """Write only `name_<source>` (`"seed"` writes `name_manual`), creating missing custom
+        field/option rows (unseen, `value_kind` unknown); `clear` empties that column of rows
+        still holding an expected name (compare-and-clear); see `plan_names`. Returns
+        `{"fields": n, "options": n}` changed (written or cleared)."""
+        ...
+
+    def update_catalog_field(self, project_id: str, kind: str, key: str, *, name=UNSET,
+                             hidden=UNSET, expected_version: int, by: str) -> int:
+        """An editor's change (see `plan_field_update`): version != `expected_version` ->
+        StaleCatalog, nothing written. `name=None` clears `name_manual`. A built-in accepts
+        only `hidden` (its row is created on first hide). Audit `field_updated`
+        `{key, before, after}` in the same transaction. Returns the (new) version; an update
+        that changes nothing writes nothing and returns the current version."""
+        ...
+
+    def update_catalog_option(self, project_id: str, kind: str, key: str, option_id: str, *,
+                              name=UNSET, hidden=UNSET, expected_version: int,
+                              by: str) -> int:
+        """As `update_catalog_field` for one option of a custom field (see
+        `plan_option_update`); audit `option_updated` `{key, option, before, after}`."""
+        ...
+
+    def list_rfis(self, project_id: str) -> list[dict]:
+        """Data of every non-deleted RFI (importer joins; not for request paths)."""
+        ...
+
+    def list_custom_attributes(self, project_id: str) -> list[tuple[str, list]]:
+        """`(customIdentifier or "", customAttributes list)` of every non-deleted RFI, in one
+        query that reads only those two parts of the stored JSON (field usage counts on the
+        setup page; a non-list `customAttributes` reads as [])."""
+        ...
+
+    def get_rfi_data_version(self, project_id: str) -> str:
+        """An opaque version of the project's RFI rows (one cheap aggregate read): it changes
+        when a row is inserted, its data changes, it is deleted or comes back (each such write
+        stamps `row_updated_at`), and stays the same when a sync wrote nothing."""
+        ...
+
+    def view_generation(self, project_id: str) -> str:
+        """An opaque version of everything a view result is built from (one cheap read): it
+        changes after any committed write to the project's RFIs, derived rows, decisions,
+        views, settings / config (sync bookkeeping keys aside), catalog, labels, people,
+        highlight rules, project row or ACC identity, and stays the same after reads and
+        after writes views never read (sync state, visits, tokens, audit, crawl signatures,
+        shadow counters). Process caches of view inputs and results key on it.
+        Format: `<rows part>#<context part>` (`split_generation`): the rows part moves with
+        writes to RFI rows, derived rows and view decisions only, the context part with
+        every other view input."""
+        ...
+
+    def rfi_versions(self, project_id: str) -> dict[str, str]:
+        """Live (non-deleted) RFI id -> an opaque version of its row and derived row (one
+        cheap read, no payloads): it changes with any write to either row. Incremental view
+        builds re-read only the rows whose version moved (`rfi_rows_versioned`)."""
+        ...
+
+    def rfi_rows_versioned(self, project_id: str, ids) -> dict[str, tuple[str, StoredRfi, bool]]:
+        """Live rows of `ids` (None = every live row) -> `(version, row, in_scope)`, each
+        version read with its row (as `rfi_versions` would list it)."""
+        ...
+
+    def rfi_folder_urns(self, project_id: str) -> set[str]:
+        """`virtualFolderUrn` of every non-deleted RFI of the project (download allow-list)."""
+        ...
+
+    # locks
+    def try_sync_lock(self, project_id: str, *, timeout: float | None = None
+                      ) -> ContextManager[SyncLock | None]:
+        """The project's sync lock, or None when another session holds it. `timeout` bounds
+        the wait for the lock's own connection (None: the pool default); giving up -> None."""
+        ...
+
+    # projects, members, audit (`by` = the acting user's upn; unknown project -> KeyError)
+    def create_project(self, project_id: str, name: str, connector: str, by: str) -> dict:
+        """New project in status `setup`, `highlight_source` "rules". Bad id/connector or
+        duplicate id -> ValueError."""
+        ...
+
+    def get_project(self, project_id: str) -> dict | None:
+        """The project row, incl. `scope_version`, `scope_hash`, `involvement_hash`,
+        `conditions_mode` and `highlight_source`."""
+        ...
+
+    def list_projects(self) -> list[dict]:
+        """Every project, by name."""
+        ...
+
+    def update_project(self, project_id: str, changes: dict, by: str) -> dict:
+        """Only `name`, `status`, `scope`; anything else -> ValueError."""
+        ...
+
+    def set_platform_project(self, project_id: str, hub_id: str, platform_project_id: str,
+                             name: str, region: str, by: str) -> dict:
+        """One transaction. Saves `connector_settings = {hub_id, project_id, name, region}`
+        (ACC project id without "b."; any field blank -> ValueError naming it). When the
+        platform project id changes: if the project has any `rfis` or `sync_state` row (or its
+        sync lock is held) -> ValueError("platform_project_locked"), nothing changed; else the
+        project's platform lookups are cleared (`app_config` keys `rfi_types*`/`locations*`,
+        `people`, `attachment_crawl`, `rfi_derived`, `attribute_labels`, and the field catalog
+        `catalog_options`, `catalog_fields`, `catalog_versions`); the project's own settings
+        (`increments`, views, decisions, highlight rules) are kept. The same id only updates the
+        hub/name/region. Audit `platform_project_set` (no raw ids). A changed id
+        also clears the identified platform user in the same transaction (as
+        `clear_connection_user`; its `connection_user_cleared` audit follows
+        `platform_project_set`, only when someone was identified), so a pick is never syncable
+        until identified against it; the same id leaves the identity untouched. Returns the
+        project; unknown project -> KeyError."""
+        ...
+
+    def list_members(self, project_id: str) -> list[dict]:
+        """`{email, name, initials, role, status ("Active"|"Invited"), addedAt, addedBy}`
+        (no ids; "" for a missing name or initials)."""
+        ...
+
+    # Initials (see backend/initials.py) are unique per project, case-insensitively. They are
+    # derived automatically only while a member has none, when their name first becomes known
+    # (added with a name, named later, or named by sign-in); existing initials are never
+    # changed automatically. Every derivation/check runs under a per-project lock.
+    def upsert_member(self, project_id: str, email: str, role: str, by: str,
+                      name: str = "") -> dict:
+        """Add a member (audit `member_added`, with `initials` when derived from `name`) or
+        change their role (audit `role_changed`). A `name` for an existing member is
+        `fill_member_name` (never overwrites)."""
+        ...
+
+    def set_member_initials(self, project_id: str, email: str, initials: str,
+                            by: str) -> dict:
+        """Set initials by hand (1-4 letters A-Z, else ValueError). Held by another member ->
+        ValueError(INITIALS_TAKEN). Audit `member_initials_set {email, from, to}` when
+        changed. Unknown project or member -> KeyError. Returns the member.
+        Automatic values may contain a digit (ES2, ME10) and so cannot be typed back here;
+        the UI never resubmits an unchanged value (it short-circuits), so keeping a numbered
+        default needs no call, and replacing it takes letters only."""
+        ...
+
+    def fill_member_name(self, project_id: str, email: str, name: str, by: str) -> dict:
+        """Set the display name only when empty, then initials (from the stored name) only
+        when empty. `{email, nameSet: bool, initials: newly set or ""}`; audit
+        `member_name_filled` with that detail when anything changed. Unknown member ->
+        KeyError; a too-long name -> ValueError."""
+        ...
+
+    def remove_member(self, project_id: str, email: str, by: str) -> bool: ...
+    def member_role(self, project_id: str, oid: str, emails: Iterable[str],
+                    display_name: str = "") -> str | None:
+        """Role of the member whose `entra_oid == oid`, else whose email is in `emails`
+        (an email match fills `entra_oid`/`display_name`, and initials when it fills the name
+        and they are empty; not audited)."""
+        ...
+
+    def memberships(self, oid: str, emails: Iterable[str]) -> dict[str, str]:
+        """project id -> role for every project the user is a member of."""
+        ...
+
+    def add_audit(self, project_id: str | None, by: str, action: str, detail: dict) -> None: ...
+    def list_audit(self, project_id: str, limit: int = 100) -> list[dict]:
+        """`{at, by, action, detail}`, newest first."""
+        ...
+
+    # registering the existing (pre-projects) project in place
+    def project_row_counts(self, project_id: str) -> dict[str, int]:
+        """Rows under `project_id` in each of PROJECT_DATA_TABLES (read only)."""
+        ...
+
+    def register_existing(self, project_id: str, name: str, by: str,
+                          seed_people: dict[str, str]) -> dict:
+        """One transaction: create the project (status `active`, `connector_settings =
+        {"project_id": project_id}`, `highlight_source` "legacy": today's flags), relabel the
+        'global' connection rows to `project_id` (tokens and counters untouched), `merge_people(project_id, seed_people, "seed")`, audit
+        `project_registered`. Already registered, a bad id/name, or nothing to register (no
+        'global' connection and no data rows under the id) -> ValueError. Returns
+        `{"connectionRelabeled": bool, "seedPeople": n, "rowsUnderProject": {table: count}}`
+        (counts taken before seeding); no data row is rewritten."""
+        ...
+
+    def unregister_existing(self, project_id: str, by: str) -> None:
+        """Reverse `register_existing`: relabel the connection back to 'global' and delete the
+        project row with the rows that reference it: its field catalog (rebuilt by the next
+        sync), its saved views (decisions, like `review_decisions`, stay under the id) and
+        its highlight rules.
+        Unknown project -> KeyError; members or another project -> ValueError."""
+        ...

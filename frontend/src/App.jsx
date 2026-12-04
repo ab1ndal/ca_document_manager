@@ -1,104 +1,489 @@
-import React, { useEffect, useState } from "react";
-import MainPage from "./pages/MainPage";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { InteractionRequiredAuthError, InteractionStatus } from "@azure/msal-browser";
+import { useIsAuthenticated, useMsal } from "@azure/msal-react";
 import LoginPage from "./pages/LoginPage";
+import ProjectPickerPage from "./pages/ProjectPickerPage";
+// Loaded on demand: the RFI page never needs the highlights editor.
+const HighlightsPage = React.lazy(() => import("./pages/HighlightsPage"));
+// The project pages (and AG Grid with them) load as their own chunks. The main page's chunk starts
+// downloading as soon as the workspace mounts, alongside /api/me, so opening a project rarely waits.
+const loadMainPage = () => import("./pages/MainPage");
+const MainPage = React.lazy(loadMainPage);
+const ProjectSetupPage = React.lazy(() => import("./pages/ProjectSetupPage"));
+import NewProjectDialog from "./components/setup/NewProjectDialog";
+import { Button } from "./components/ui/button";
+import { apiScopes } from "./lib/authConfig";
+import { AuthError, TimeoutError, createApi, unavailableText } from "./lib/api";
+import { clearAllCaches, setCacheUser } from "./lib/viewCache";
+import { afterRecheck, startNotice, startProjectId, takeFreshSignIn } from "./lib/projectPicker";
+import { writeRfiParam } from "./lib/findRfi";
+import {
+  can,
+  isProjectGoneError,
+  readLastProject,
+  readLocation,
+  reconcileProject,
+  saveLastProject,
+  writeLocation,
+} from "./lib/projects";
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
+const LOAD_TIMEOUT_MS = 8000;
+
+const SETUP_PAGE = "setup";
+const HIGHLIGHTS_PAGE = "highlights"; // every project member (view); editing needs edit_rules
+const PAGES = [SETUP_PAGE, HIGHLIGHTS_PAGE];
+const canOpenSetup = (project) => can(project, "manage_members");
+
+const PROJECT_GONE_NOTICE = { message: "This project is no longer available.", kind: "warning" };
+
+const ACC_NOTICES = {
+  connected: { message: "ACC connected. A sync will bring the data up to date.", kind: "success" },
+  denied: { message: "ACC connection was cancelled.", kind: "warning" },
+  error: { message: "ACC connection failed — please try again.", kind: "error" },
+};
+
+// One-shot notice from the ACC OAuth callback (`?acc=connected|denied|error`).
+function readAccNotice() {
+  const value = new URLSearchParams(window.location.search).get("acc");
+  return value ? ACC_NOTICES[value] ?? null : null;
+}
+
+function describeProjectsError(err) {
+  if (err instanceof AuthError) return "Your sign-in has expired — please sign in again.";
+  if (err instanceof TimeoutError) return "The server is taking too long to answer.";
+  if (err?.status === 0) return "Can't reach the server.";
+  if (err?.status === 503) return unavailableText(err);
+  return "Couldn't load your projects.";
+}
+
+function CenteredStatus({ children }) {
+  return (
+    <div className="flex min-h-screen w-full flex-col items-center justify-center gap-4 bg-nya-ground px-6 text-center">
+      {children}
+    </div>
+  );
+}
+
+function Spinner({ label }) {
+  return (
+    <CenteredStatus>
+      <div className="h-10 w-10 animate-spin rounded-full border-4 border-nya-rule border-t-nya-ink motion-reduce:animate-none" aria-hidden="true" />
+      <p className="text-sm text-slate-600" role="status">{label}</p>
+    </CenteredStatus>
+  );
+}
+
+// Fallback while a page's code chunk downloads (usually well under a second): the page ground and
+// a quiet line, no spinner.
+function PageLoading() {
+  return (
+    <CenteredStatus>
+      <p className="text-sm text-slate-600" role="status">Opening the project…</p>
+    </CenteredStatus>
+  );
+}
+
+/**
+ * Signed in: loads /api/me and the visible projects once, keeps the selected project in the URL
+ * (`?project=`) and localStorage, and renders that project's page. With no project selected -
+ * right after a fresh sign-in (unless the URL names a visible project), from the header's "All
+ * projects", or when the user has none - it shows the "Choose a project" page. The selected project's
+ * detail (connection, sync) loads in the background; the list entry already carries the
+ * permissions, so the page never waits for it. A 404/403 on the selected project (archived,
+ * removed, access revoked) reloads the list and moves to another project.
+ */
+function Workspace({ api, onLogout }) {
+  useEffect(() => {
+    // Warm-up only: a failed download surfaces when the page renders (error boundary, Reload).
+    loadMainPage().catch(() => {});
+  }, []);
+  const [me, setMe] = useState(null);
+  const [projects, setProjects] = useState(null); // null = loading
+  const [loadError, setLoadError] = useState(null);
+  const [attempt, setAttempt] = useState(0);
+  const [projectId, setProjectId] = useState(null);
+  const [detail, setDetail] = useState(null); // {id, data}
+  const [detailFailed, setDetailFailed] = useState(null); // project id whose detail failed to load
+  const [detailAttempt, setDetailAttempt] = useState(0);
+  const [notice, setNotice] = useState(readAccNotice); // one-shot toast for the next page
+  // `?page=setup` opens project setup (only for projects the user may manage), `?page=highlights`
+  // the highlight rules
+  const [page, setPage] = useState(() => (PAGES.includes(readLocation().page) ? readLocation().page : null));
+  const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const projectIdRef = useRef(projectId);
+  useEffect(() => {
+    projectIdRef.current = projectId;
+  }, [projectId]);
+
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.has("acc")) {
+      url.searchParams.delete("acc");
+      window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const opts = { timeoutMs: LOAD_TIMEOUT_MS };
+    Promise.all([api.get("/api/me", opts).catch(() => null), api.get("/api/projects", opts)])
+      .then(([who, res]) => {
+        if (cancelled) return;
+        const list = Array.isArray(res?.projects) ? res.projects : [];
+        setMe(who);
+        setProjects(list);
+        // taken here, after the cancel check: StrictMode's first (cancelled) run must not eat it
+        const start = { urlId: readLocation().projectId, storedId: readLastProject(), freshSignIn: takeFreshSignIn() };
+        setProjectId(startProjectId(list, start));
+        const linkNotice = startNotice(list, start);
+        if (linkNotice) setNotice(linkNotice);
+      })
+      .catch((err) => {
+        if (!cancelled) setLoadError(err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, attempt]);
+
+  // The project `goneId` answered 404/403: reload the visible projects and, if it is no longer
+  // among them, switch to another (or the no-projects page). Network failures change nothing.
+  const recheckingRef = useRef(false);
+  const recheckProjects = useCallback(
+    (goneId) => {
+      if (recheckingRef.current) return;
+      recheckingRef.current = true;
+      api
+        .get("/api/projects", { timeoutMs: LOAD_TIMEOUT_MS })
+        .then((res) => {
+          const list = Array.isArray(res?.projects) ? res.projects : [];
+          const current = projectIdRef.current;
+          // on the picker (no project selected) the list refreshes but nothing moves
+          const next = afterRecheck(list, current);
+          setProjects(list);
+          if (next.gone) {
+            setNotice(current === goneId ? PROJECT_GONE_NOTICE : null);
+            setProjectId(next.projectId);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          recheckingRef.current = false;
+        });
+    },
+    [api]
+  );
+
+  useEffect(() => {
+    if (!projectId) return undefined;
+    saveLastProject(projectId);
+    let cancelled = false;
+    api
+      .forProject(projectId)
+      .get("", { timeoutMs: LOAD_TIMEOUT_MS })
+      .then((data) => {
+        if (cancelled) return;
+        setDetail({ id: projectId, data });
+        setDetailFailed(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (isProjectGoneError(err)) recheckProjects(projectId);
+        // the RFI pages work from the list entry; setup shows the failure and offers a retry
+        else setDetailFailed(projectId);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, projectId, recheckProjects, detailAttempt]);
+
+  const retryDetail = useCallback(() => {
+    setDetailFailed(null);
+    setDetailAttempt((n) => n + 1);
+  }, []);
+
+  const project = useMemo(() => {
+    const entry = projects?.find((p) => p.id === projectId);
+    if (!entry) return null;
+    return detail?.id === projectId ? { ...entry, ...detail.data } : entry;
+  }, [projects, projectId, detail]);
+
+  const onSetupPage = page === SETUP_PAGE && canOpenSetup(project);
+  const onHighlightsPage = page === HIGHLIGHTS_PAGE && !!project;
+  // lost the right to manage this project (own role changed, list reloaded): leave setup for
+  // good, so it doesn't reopen if the permission comes back later
+  if (page === SETUP_PAGE && project && !onSetupPage) setPage(null);
+  const detailState =
+    detail?.id === projectId ? "ready" : detailFailed === projectId ? "error" : "loading";
+
+  const listLoaded = projects !== null;
+  useEffect(() => {
+    const shown = onSetupPage ? SETUP_PAGE : onHighlightsPage ? HIGHLIGHTS_PAGE : null;
+    if (projectId) writeLocation({ projectId, page: shown });
+    else if (listLoaded) writeLocation({ projectId: null, page: null }); // the picker
+  }, [projectId, onSetupPage, onHighlightsPage, listLoaded]);
+
+  const selectProject = useCallback(
+    (id) => {
+      setNotice(null); // a pending notice belongs to the project it was raised for
+      writeRfiParam(""); // an ?rfi= link belongs to the project it was opened in
+      setProjectId(id);
+      // setup stays open across projects the user may manage, else back to the RFIs; highlights
+      // stays open (every member may see them)
+      setPage((current) =>
+        current === SETUP_PAGE && !canOpenSetup(projects?.find((p) => p.id === id)) ? null : current
+      );
+    },
+    [projects]
+  );
+
+  /**
+   * Re-read the visible projects and the current project's detail after a setup change (name,
+   * status, connection, platform project, own role). Resolves to the fresh detail, or null.
+   */
+  const refreshProject = useCallback(async () => {
+    const id = projectIdRef.current;
+    if (!id) return null;
+    const opts = { timeoutMs: LOAD_TIMEOUT_MS };
+    const [res, data] = await Promise.all([
+      api.get("/api/projects", opts).catch(() => null),
+      api.forProject(id).get("", opts).catch(() => null),
+    ]);
+    if (Array.isArray(res?.projects)) {
+      const next = reconcileProject(res.projects, projectIdRef.current);
+      setProjects(res.projects);
+      if (next.gone) {
+        setNotice(PROJECT_GONE_NOTICE);
+        setProjectId(next.projectId);
+        return null;
+      }
+    }
+    if (data && projectIdRef.current === id) setDetail({ id, data });
+    return data;
+  }, [api]);
+
+  // A new project (from the New project dialog) opens on its setup page.
+  const openCreatedProject = useCallback(
+    async (created) => {
+      const res = await api.get("/api/projects", { timeoutMs: LOAD_TIMEOUT_MS }).catch(() => null);
+      setProjects((list) => {
+        if (Array.isArray(res?.projects)) return res.projects;
+        // list unavailable: show it until the next reload; its detail brings the permissions
+        return [...(list || []).filter((p) => p.id !== created.id), { ...created, permissions: [] }];
+      });
+      setNotice(null);
+      setProjectId(created.id);
+      setPage(SETUP_PAGE);
+    },
+    [api]
+  );
+
+  const openNewProject = useCallback(() => setNewProjectOpen(true), []);
+  const showProjects = useCallback(() => {
+    setNotice(null);
+    setPage(null);
+    setProjectId(null);
+  }, []);
+  const showPage = useCallback((next) => {
+    setNotice(null); // a notice is shown once, on the page it was raised for
+    setPage(next);
+  }, []);
+
+  if (loadError) {
+    return (
+      <CenteredStatus>
+        <p className="text-base font-medium text-slate-800" role="alert">{describeProjectsError(loadError)}</p>
+        <div className="flex gap-3">
+          <Button
+            onClick={() => {
+              setLoadError(null);
+              setAttempt((n) => n + 1);
+            }}
+          >
+            Try again
+          </Button>
+          <Button variant="outline" onClick={onLogout}>Sign out</Button>
+        </div>
+      </CenteredStatus>
+    );
+  }
+  if (projects === null) return <Spinner label="Loading your projects…" />;
+
+  const newProjectDialog = me?.isAdmin ? (
+    <NewProjectDialog
+      api={api}
+      open={newProjectOpen}
+      onOpenChange={setNewProjectOpen}
+      onCreated={openCreatedProject}
+    />
+  ) : null;
+
+  if (!project) {
+    return (
+      <>
+        <ProjectPickerPage
+          projects={projects}
+          lastProjectId={readLastProject()}
+          me={me}
+          notice={notice}
+          onChoose={selectProject}
+          onNewProject={me?.isAdmin ? openNewProject : undefined}
+          onLogout={onLogout}
+        />
+        {newProjectDialog}
+      </>
+    );
+  }
+
+  if (onSetupPage) {
+    return (
+      <>
+        <React.Suspense fallback={<PageLoading />}>
+          <ProjectSetupPage
+            key={project.id}
+            api={api.forProject(project.id)}
+            me={me}
+            project={project}
+            projects={projects}
+            onSelectProject={selectProject}
+            onShowProjects={showProjects}
+            onBack={() => showPage(null)}
+            onOpenHighlights={() => showPage(HIGHLIGHTS_PAGE)}
+            onNewProject={openNewProject}
+            onProjectChanged={refreshProject}
+            detailState={detailState}
+            onRetryDetail={retryDetail}
+            onLogout={onLogout}
+            initialNotice={notice}
+          />
+        </React.Suspense>
+        {newProjectDialog}
+      </>
+    );
+  }
+
+  if (onHighlightsPage) {
+    return (
+      <>
+        <React.Suspense fallback={<Spinner label="Loading highlights…" />}>
+          <HighlightsPage
+            key={project.id}
+            api={api.forProject(project.id)}
+            me={me}
+            project={project}
+            projects={projects}
+            onSelectProject={selectProject}
+            onShowProjects={showProjects}
+            onNewProject={openNewProject}
+            onBack={() => showPage(null)}
+            onProjectGone={recheckProjects}
+            onLogout={onLogout}
+          />
+        </React.Suspense>
+        {newProjectDialog}
+      </>
+    );
+  }
+
+  return (
+    <>
+      <React.Suspense fallback={<PageLoading />}>
+        <MainPage
+          key={project.id}
+          api={api.forProject(project.id)}
+          me={me}
+          project={project}
+          projects={projects}
+          onSelectProject={selectProject}
+          onShowProjects={showProjects}
+          onOpenSetup={() => showPage(SETUP_PAGE)}
+          onOpenHighlights={() => showPage(HIGHLIGHTS_PAGE)}
+          onNewProject={openNewProject}
+          onProjectGone={recheckProjects}
+          onLogout={onLogout}
+          initialNotice={notice}
+        />
+      </React.Suspense>
+      {newProjectDialog}
+    </>
+  );
+}
 
 function App() {
-  const [isLoggedIn, setIsLoggedIn] = useState(false);
-  const [checkingAuth, setCheckingAuth] = useState(true);
-  const [loginInProgress, setLoginInProgress] = useState(false);
+  const { instance, inProgress } = useMsal();
+  const isAuthenticated = useIsAuthenticated();
   const [loginError, setLoginError] = useState("");
 
-  const checkAuthStatus = async (retries = 1) => {
-    setCheckingAuth(true);
+  // Bearer token for the API: silent first, redirect when Entra needs the user.
+  const getToken = useCallback(async () => {
+    const account = instance.getActiveAccount() ?? instance.getAllAccounts()[0];
+    if (!account) throw new AuthError(null);
     try {
-      const sessionId = localStorage.getItem("session_id");
-      const res = await fetch(`${API_BASE}/api/auth/status`,{
-        headers: {
-          "X-Session-Id": sessionId 
-        } 
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.logged_in){
-          setIsLoggedIn(true);
-          return;
-        }
-      }
-      if (retries > 0) {
-      setTimeout(() => checkAuthStatus(retries - 1), 500);
-      return;
-    }
-    setIsLoggedIn(false);
+      const result = await instance.acquireTokenSilent({ scopes: apiScopes, account });
+      return result.accessToken;
     } catch (err) {
-      setLoginError(err.message || "Failed to check Auth Status")
-      console.log(`Error: ${err}`)
-      setIsLoggedIn(false);
-    } finally {
-      setCheckingAuth(false);
+      if (err instanceof InteractionRequiredAuthError) {
+        await instance.acquireTokenRedirect({ scopes: apiScopes, account });
+        throw new AuthError(null); // the page navigates away
+      }
+      throw err;
     }
-  };
+  }, [instance]);
 
-  useEffect(() => {
-  const params = new URLSearchParams(window.location.search);
-  const sessionId = params.get("session_id");
-
-  if (sessionId) {
-    localStorage.setItem("session_id", sessionId);
-    window.history.replaceState({}, "", window.location.pathname);
-  }
-  }, []);
-
-
-  useEffect(() => {
-    checkAuthStatus();
-  }, []);
+  const api = useMemo(() => createApi(getToken), [getToken]);
 
   const handleLogin = async () => {
     setLoginError("");
-    window.location.href = `${API_BASE}/api/login`;
+    try {
+      await instance.loginRedirect({ scopes: apiScopes });
+    } catch (err) {
+      setLoginError(err?.message || "Sign-in failed");
+    }
   };
 
   const handleLogout = async () => {
-    try {
-      const sessionId = localStorage.getItem("session_id");
-      await fetch(`${API_BASE}/api/logout`, { 
-        method: "POST", 
-        headers: {
-          "X-Session-Id": sessionId 
-        } 
-      });
-      localStorage.removeItem("session_id");
-    } catch (_) {
-      // ignore network errors on logout
-    }
-    setIsLoggedIn(false);
+    await clearAllCaches(); // cached views, names and settings of every project (waits <= 1.5 s)
+    const account = instance.getActiveAccount() ?? undefined;
+    instance.logoutRedirect({ account, postLogoutRedirectUri: window.location.origin }).catch(() => {});
   };
 
-  const handleAuthFailure = () => {
-    setIsLoggedIn(false);
-  };
+  if (!isAuthenticated && inProgress !== InteractionStatus.None) {
+    return <Spinner label="Checking sign-in…" />;
+  }
 
-  if (!isLoggedIn) {
+  if (!isAuthenticated) {
     return (
       <LoginPage
         onLogin={handleLogin}
-        loading={loginInProgress}
+        loading={inProgress !== InteractionStatus.None}
         error={loginError}
       />
     );
   }
 
-  return (
-    <MainPage
-      isLoggedIn={isLoggedIn}
-      onLogin={handleLogin}
-      onLogout={handleLogout}
-      loginInProgress={loginInProgress}
-      onAuthFailure={handleAuthFailure}
-    />
-  );
+  return <CacheUserGate instance={instance}>
+    <Workspace api={api} onLogout={handleLogout} />
+  </CacheUserGate>;
+}
+
+/** Keys every browser cache by the signed-in user before anything reads one, so a shared PC
+ * never shows the previous user's cached views (other users' entries are purged). */
+const CACHE_USER_MAX_WAIT_MS = 1500;
+
+function CacheUserGate({ instance, children }) {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    let live = true;
+    const account = instance.getActiveAccount() ?? instance.getAllAccounts()[0];
+    const oid = account?.idTokenClaims?.oid || account?.localAccountId || null;
+    // The purge waits on IndexedDB, which can hang (Safari, locked-down profiles): never let it
+    // keep the app blank. The user key is set before the first await, so reads after the cap
+    // already use this user's entries; the purge just finishes in the background.
+    const cap = new Promise((resolve) => setTimeout(resolve, CACHE_USER_MAX_WAIT_MS));
+    Promise.race([setCacheUser(oid), cap]).finally(() => { if (live) setReady(true); });
+    return () => { live = false; };
+  }, [instance]);
+  return ready ? children : null;
 }
 
 export default App;

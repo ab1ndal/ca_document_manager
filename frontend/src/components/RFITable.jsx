@@ -1,296 +1,381 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AllCommunityModule, ModuleRegistry, themeQuartz } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
 import { Button } from "@/components/ui/button";
+import { Badge, NewStateBadge } from "@/components/Badges";
+import { formatDate, formatDateTime } from "@/lib/dates";
+import { statusLabel, userName } from "@/lib/labels";
+import { formatCell } from "@/lib/cellFormat";
+import { makeFieldComparator, makeTextComparator } from "@/lib/sortCompare";
+import { NAME_MISSING, NAME_MISSING_HINT, columnHeader } from "@/lib/fieldCatalog";
+import { activeFlagDefs, flagChip, rowFlagDefs, topFlagDef } from "@/lib/flags";
+import { paletteEntry } from "@/lib/highlightPalette";
+import { downloadErrorText, fetchRfiZip, saveBlob } from "@/lib/attachments";
 
 ModuleRegistry.registerModules([AllCommunityModule]);
+const STATUS_KEYS = new Set(["status", "previousStatus"]);
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
+// Row tints by RFI status; the legend uses the same Tailwind colours (emerald-50 / amber-50).
+const ROW_TINT = {
+  open: { background: "#ecfdf5" },
+  openrev1: { background: "#fffbeb" },
+  openrev2: { background: "#fffbeb" },
+};
 
-const RFITable = ({ data, fields, userMap, onGridReadyApi }) => {
+const fieldType = (field) => String(field?.type || "string").toLowerCase();
+const isDateType = (t) => t === "date" || t === "datetime";
+const isEmpty = (v) => v === undefined || v === null || v === "";
 
-  const handleGridReady = (params) => {
-    onGridReadyApi?.(params.api);
-  };
+const CLAMP = { 2: "line-clamp-2", 4: "line-clamp-4" };
 
-  const enabledFields = useMemo(() => {
-  if (!Array.isArray(fields)) return [];
-  return fields
-    .filter((f) => f?.enabled)
-    .slice()
-    .sort((a, b) => Number(a?.order ?? 0) - Number(b?.order ?? 0));
-}, [fields]);
-  
-  // Row colors
-  const getRowStyle = (params) => {
-    const status = (params.data.status || "").toLowerCase();
-    if (!status) return null;
-    if (status == "open"){
-        return {background:'#ecfdf5'}
-    }
-    if (status === 'openrev1' || status === 'openrev2'){
-        return {background: '#fffbeb'}
-    }
-    return null;
-  }
+/**
+ * Plain value cell. `clamp` limits long text to N lines (full text on hover); `tooltip`
+ * returns hover text for the raw value (e.g. the full PT date-time behind a date).
+ */
+const TextCell = ({ value, valueFormatted, clamp, tooltip }) => {
+  const text = valueFormatted ?? (isEmpty(value) ? "-" : String(value));
+  const hover = tooltip ? tooltip(value) : clamp ? text : "";
+  const title = hover && (clamp || hover !== text) && text !== "-" ? hover : undefined;
+  return (
+    <div className={clamp ? CLAMP[clamp] : undefined} title={title}>
+      {text}
+    </div>
+  );
+};
 
-  const formatValue = (value, field) => {
-    if (value === undefined || value === null || value === '') {
-      return '-';
-    }
-
-    const t = String(field?.type || 'string').toLowerCase();
-
-    if (t === 'date' || t === 'datetime') {
-      const d = new Date(value);
-      if (Number.isNaN(d.getTime())) return String(value);
-      return d.toLocaleDateString();
-    }
-    
-    if (t === 'userid') return userMap[value] || `ID: ${value}`;
-    if (t === 'number' || t === 'int') return Number(value);
-    if (t === 'boolean') return value ? 'Yes' : 'No';
-    return String(value);
-  }
-
-  const DownloadCell = (props) => {
-  const storageUrn = props.value; // this is virtualFolderUrn
+// Every file of the RFI as one zip (the server resolves the folder from the RFI id).
+const DownloadCell = (props) => {
+  const hasFolder = !!props.value; // virtualFolderUrn: only tells whether there is a folder
+  const rfiId = props.data?.id;
   const customIdentifier = props.data?.customIdentifier || "RFI";
+  const { api, onToast, canDownload } = props.context || {};
   const [loading, setLoading] = useState(false);
 
-  if (!storageUrn) return <span>-</span>;
+  if (!hasFolder || !rfiId || !canDownload) return <span>-</span>;
 
   const handleDownload = async () => {
     try {
       setLoading(true);
-      const sessionId = localStorage.getItem("session_id");
-
-      const res = await fetch(`${API_BASE}/api/acc/download-zip`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Session-Id": sessionId,
-        },
-        body: JSON.stringify({
-          storageUrn,
-          customIdentifier,
-        }),
-      });
-
-      if (!res.ok) return;
-
-      const blob = await res.blob();
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${customIdentifier}.zip`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.URL.revokeObjectURL(url);
+      saveBlob(await fetchRfiZip(api, { rfiId }), `${customIdentifier}.zip`);
+    } catch (e) {
+      onToast?.(downloadErrorText(e, customIdentifier), "error");
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <Button type="button" variant="outline" size="sm" onClick={handleDownload} disabled={loading}>
-      {loading ? "Preparing..." : "Download"}
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      onClick={handleDownload}
+      disabled={loading}
+      aria-label={`Download all attachments of RFI ${customIdentifier} as a zip`}
+    >
+      {loading ? "Preparing…" : "Download all"}
     </Button>
   );
 };
 
+const NewStateCell = (props) => <NewStateBadge state={props.data?.newState} />;
 
-  const ResponsesCell = (props) => {
-    const { value, context } = props;
-
-    const [expanded, setExpanded] = useState(false);
-
-    if (!Array.isArray(value) || value.length === 0) return <span>-</span>;
-
-    const toTime = (v) => {
-      const d = new Date(v);
-      return Number.isNaN(d.getTime()) ? 0 : d.getTime();
-    };
-
-    const bestTime = (obj) => Math.max(toTime(obj?.updatedAt), toTime(obj?.createdAt));
-
-    const sorted = [...value].sort((a, b) => bestTime(b) - bestTime(a));
-
-    const maxShown = expanded ? sorted.length : 2;
-    const shown = sorted.slice(0, maxShown);
-
-    const formatLine = (item) => {
-      const timeRaw = item.updatedAt || item.createdAt;
-      const time = timeRaw ? new Date(timeRaw).toLocaleDateString() : '';
-      const createdBy = item.createdBy || '';
-      const name = userMap[createdBy] || createdBy;
-      const status = item.status || '';
-      const text = item.text || '';
-
-      return `${time ? `[${time}] ` : ''}${status ? `(${status}) ` : ''}${name ? `${name}: ` : ''}\n${text}`.trim();
-    };
-
-    return (
-      <div style={{ whiteSpace: "pre-wrap", lineHeight: "1.4" }}>
-        {shown.map((item, idx) => (
-          <div key={idx} style={{ marginBottom: 8 }}>
-            {formatLine(item)}
-          </div>
-        ))}
-
-        {sorted.length > 2 && (
-          <button
-            type="button"
-            onClick={() => setExpanded((v) => !v)}
-            style={{
-              fontSize: 12,
-              color: "#2563eb",
-              textDecoration: "underline",
-              background: "transparent",
-              border: "none",
-              padding: 0,
-              cursor: "pointer"
-            }}
-          >
-            {expanded ? "Show less" : `Show ${sorted.length - 2} more`}
-          </button>
-        )}
-      </div>
-    );
-  };
+const FlagsCell = (props) => {
+  const chips = rowFlagDefs(props.data, props.context?.flagDefs).map(flagChip);
+  if (!chips.length) return null;
+  return (
+    <div className="flex flex-wrap gap-1 py-0.5">
+      {chips.map(({ key, name, color }) => (
+        <span
+          key={key}
+          title={`Highlight: ${name}`}
+          aria-label={`Highlight: ${name}`}
+          style={{ background: color.chip.bg, color: color.chip.text, borderColor: color.chip.border }}
+          className="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-left text-xs font-semibold leading-tight"
+        >
+          <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full" style={{ background: color.marker }} />
+          {name}
+        </span>
+      ))}
+    </div>
+  );
+};
 
 
-  const colDefs = useMemo(() => {
-    return enabledFields.map((field) => {
-      const key = field.key;
-      const t = String(field?.type || "string").toLowerCase();
+const toTime = (v) => {
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? 0 : d.getTime();
+};
+const bestTime = (obj) => Math.max(toTime(obj?.updatedAt), toTime(obj?.createdAt));
 
-      const col = {
-        field: key,
-        headerName: field.label ?? key,
-        filter: true,
-        sortable: true,
-        resizable: true,
-        wrapText: true,
-        autoHeight: true,
-        flex: 1,
-        minWidth: 140,
-        cellStyle: { textAlign: "left" }
-      };
+const ResponsesCell = (props) => {
+  const { value, context } = props;
+  const people = context?.lookups?.people;
+  const [expanded, setExpanded] = useState(false);
 
-      if (key === "question") {
-        col.flex = 3;
-        col.minWidth = 500;
-      }
+  if (!Array.isArray(value) || value.length === 0) return <span>-</span>;
 
-      if (key === "title") {
-        col.flex = 2;
-        col.minWidth = 300;
-      }
-
-      if (t === "array[object]") {
-        col.cellRenderer = ResponsesCell;
-        col.valueGetter = (p) => p.data?.[key]; // ensures renderer gets the array
-        col.flex = 3;
-        col.minWidth = 500;
-        return col;
-      }
-
-      if (key === "virtualFolderUrn") {
-        col.cellRenderer = DownloadCell;
-        col.valueGetter = (p) => p.data?.[key];
-        col.minWidth = 160;
-        col.flex = 0;
-        return col;
-      }
-
-      col.valueFormatter = (p) => formatValue(p.value, field);
-      return col;
-    });
-  }, [enabledFields]);
-
-
-  const rowSelection = useMemo(() => { 
-    return { mode: 'singleRow' };
-  }, []);
-
-  // Default Column Definitions
-  const defaultColDef = useMemo(() => ({
-    sortable: true,
-    resizable: true,
-    filter: true,
-    wrapText: true,
-    autoHeight: true,
-    headerClass: "justify-center", // <--- Centers the Header Text
-    cellStyle: { wordBreak: 'normal', lineHeight: '1.6', paddingTop: '12px', paddingBottom: '12px', textAlign:'left', whiteSpace:'pre-wrap' } 
-  }), []);
-
-  // Inline styles for the Legend Dots (Bypasses Tailwind issues)
-  const legendDotStyle = {
-    width: '12px',
-    height: '12px',
-    borderRadius: '50%',
-    display: 'inline-block',
-    marginRight: '8px',
-    flexShrink: 0 // Prevents dot from squishing
-  };
-  // Container for each legend item (Dot + Text)
-  const legendItemStyle = {
-    display: 'flex',
-    alignItems: 'center',
-    marginRight: '24px' // Space between legend groups
-  };
-
-  if (!data || data.length === 0) {
-    return (
-      <div className="flex h-full items-center justify-center text-slate-400">
-        No data to display
-      </div>
-    );
-  }
-
-  
-
+  const sorted = [...value].sort((a, b) => bestTime(b) - bestTime(a));
+  const shown = expanded ? sorted : sorted.slice(0, 2);
+  const canExpand = sorted.length > 2 || sorted.some((r) => String(r.text || "").length > 180);
 
   return (
-    <div className="flex flex-col h-full gap-3">
-      
-      {/* 3. Legend Section */}
-      <div className="flex flex-wrap items-center text-xs px-2 pt-2 border-b border-slate-100 pb-2 shrink-0">
-        <span className="font-bold text-slate-700 uppercase tracking-wider" style={{ marginRight: '16px' }}>
-          Legend:
-        </span>
-        
-        {/* Item 1: Open */}
-        <div style={legendItemStyle}>
-          <span style={{...legendDotStyle, background: '#ecfdf5', border: '1px solid #6ee7b7'}}></span>
-          <span className="text-slate-600">Open / New</span>
-        </div>
+    <div className="space-y-2">
+      {shown.map((item, idx) => {
+        const at = item.updatedAt || item.createdAt;
+        const status = statusLabel(item.status);
+        const name = userName(item.createdBy, people);
+        return (
+          <div key={item.id ?? idx}>
+            <p className="text-xs text-slate-500">
+              {at ? <span title={formatDateTime(at)}>{formatDate(at)}</span> : null}
+              {at && (name || status) ? " · " : null}
+              {name ? <span className="font-semibold text-slate-700">{name}</span> : null}
+              {status ? ` (${status})` : null}
+            </p>
+            {/* Collapsed: 3 lines per response (full text on hover); "Show all" lifts the clamp. */}
+            <p className={expanded ? undefined : "line-clamp-3"} title={expanded ? undefined : item.text || undefined}>
+              {item.text || "-"}
+            </p>
+          </div>
+        );
+      })}
 
-        {/* Item 2: Revision */}
-        <div style={legendItemStyle}>
-          <span style={{...legendDotStyle, background: '#fffbeb', border: '1px solid #fcd34d'}}></span>
-          <span className="text-slate-600">Revision Requested</span>
-        </div>
+      {canExpand && (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="rounded-sm text-xs font-semibold text-sky-700 underline underline-offset-2 hover:text-sky-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600"
+          aria-expanded={expanded}
+        >
+          {expanded ? "Show less" : sorted.length > 2 ? `Show all ${sorted.length}` : "Show full text"}
+        </button>
+      )}
+    </div>
+  );
+};
+
+// Stable row identity: background reloads update rows in place (scroll/selection kept).
+const getRowId = (p) => String(p.data.id);
+
+const newStateText = (v) => (v === "new" ? "New" : v === "updated" ? "Updated" : "");
+
+// A click opens the detail panel unless it was meant for a control inside the cell (Download,
+// "Show all") or ended a text selection (cells allow copying text).
+const isControlClick = (event) => !!event?.target?.closest?.("button, a, input, select, textarea, [role='button']");
+const isSelectingText = () => !!window.getSelection?.()?.toString();
+
+/** The grid's rows in display order (after its sort and column filters). */
+function displayedRows(gridApi) {
+  const rows = [];
+  gridApi?.forEachNodeAfterFilterAndSort((n) => n.data && rows.push(n.data));
+  return rows;
+}
+
+const getRowStyle = (params) => ROW_TINT[String(params.data?.status || "").toLowerCase()];
+
+const escapeHtml = (s) =>
+  String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+// Single-row selection keeps the row highlighted while reading across wide rows; no checkbox
+// column (selection drives no action).
+const ROW_SELECTION = { mode: 'singleRow', checkboxes: false, enableClickSelection: true };
+
+const DEFAULT_COL_DEF = {
+  sortable: true,
+  resizable: true,
+  filter: true,
+  wrapText: true,
+  autoHeight: true,
+  cellStyle: { wordBreak: 'normal', lineHeight: '1.5', paddingTop: '8px', paddingBottom: '8px', textAlign: 'left', whiteSpace: 'pre-wrap' },
+};
+
+/** Header text of an unnamed field's column, with its "Name missing" mark (sort/filter stay AG Grid's). */
+export function UnnamedHeader({ displayName }) {
+  return (
+    <span className="inline-flex min-w-0 items-center gap-1.5">
+      <span className="truncate">{displayName}</span>
+      <Badge className="border-amber-200 bg-amber-50 text-amber-800">{NAME_MISSING}</Badge>
+    </span>
+  );
+}
+
+/** Column sizing and rendering by field key/type: narrow fixed columns for short values. */
+function fieldColumn(field, lookups) {
+  const key = field.key;
+  const t = fieldType(field);
+  const display = (v) => formatCell(v, field, lookups);
+
+  const col = {
+    field: key,
+    headerName: columnHeader(field),
+    flex: 1,
+    minWidth: 140,
+    valueFormatter: (p) => display(p.value),
+    filterValueGetter: (p) => display(p.data?.[key]),
+    // Sort by what the cell shows (names, not ids; dates by time; responses by latest time).
+    comparator: makeFieldComparator(field, lookups),
+    cellRenderer: TextCell,
+  };
+  if (field.unnamed) {
+    // Loud, not silent: the column shows under its neutral label with a "Name missing" mark.
+    col.headerTooltip = NAME_MISSING_HINT;
+    col.headerComponentParams = { innerHeaderComponent: UnnamedHeader };
+  }
+
+  if (t === "array[object]") {
+    return { ...col, valueFormatter: undefined, filterValueGetter: undefined, cellRenderer: ResponsesCell, flex: 3, minWidth: 380 };
+  }
+  if (key === "virtualFolderUrn") {
+    return { ...col, valueFormatter: undefined, filterValueGetter: undefined, cellRenderer: DownloadCell, filter: false, flex: 0, width: 150 };
+  }
+  if (key === "customIdentifier") return { ...col, flex: 0, width: 110, pinned: "left" };
+  if (key === "title") return { ...col, flex: 2, minWidth: 260, cellRendererParams: { clamp: 2 } };
+  if (key === "question") return { ...col, flex: 3, minWidth: 380, cellRendererParams: { clamp: 4 } };
+  if (isDateType(t)) {
+    // Dates show MM/DD/YYYY (PT); hover gives the full PT date-time for timestamps.
+    return { ...col, flex: 0, width: 140, cellRendererParams: { tooltip: (v) => (isEmpty(v) || t === "date" ? "" : formatDateTime(v)) } };
+  }
+  if (STATUS_KEYS.has(key)) return { ...col, flex: 0, width: 150 };
+  if (t === "number" || t === "int" || t === "boolean") return { ...col, flex: 0, width: 130 };
+  if (t === "userid") return { ...col, minWidth: 170 };
+  if (t === "userlist" || t === "locationlist") return { ...col, minWidth: 200 };
+  return col;
+}
+
+const LEGEND = [
+  { label: "Open", swatch: "border-emerald-300 bg-emerald-50" },
+  { label: "Revision requested (Open Rev. 1/2)", swatch: "border-amber-300 bg-amber-50" },
+];
+
+const RFITable = ({
+  data,
+  fields,
+  lookups,
+  onGridReadyApi,
+  api,
+  onToast,
+  canDownload = true,
+  emptyMessage = "No RFIs in this list",
+  flagDefs,
+  onOpenRfi,
+}) => {
+  const [gridApi, setGridApi] = useState(null);
+
+  const handleGridReady = (params) => {
+    setGridApi(params.api);
+    onGridReadyApi?.(params.api);
+  };
+
+  const enabledFields = useMemo(() => {
+    if (!Array.isArray(fields)) return [];
+    return fields
+      .filter((f) => f?.enabled)
+      .slice()
+      .sort((a, b) => Number(a?.order ?? 0) - Number(b?.order ?? 0));
+  }, [fields]);
+
+  const showFlags = activeFlagDefs(flagDefs).length > 0;
+
+  const colDefs = useMemo(() => {
+    const flagCol = {
+      colId: "__newState",
+      field: "newState",
+      headerName: "New?",
+      cellRenderer: NewStateCell,
+      valueFormatter: (p) => newStateText(p.value),
+      filterValueGetter: (p) => newStateText(p.data?.newState),
+      comparator: makeTextComparator(newStateText),
+      width: 100,
+      flex: 0,
+      pinned: "left",
+      autoHeight: false,
+      wrapText: false,
+      cellStyle: (p) => {
+        const top = topFlagDef(p.data, flagDefs);
+        return top ? { borderLeft: "4px solid " + paletteEntry(top.color).marker } : null;
+      },
+    };
+    const cols = [flagCol];
+    if (showFlags) {
+      cols.push({
+        colId: "__flags",
+        headerName: "Highlights",
+        valueGetter: (p) => rowFlagDefs(p.data, flagDefs).map((d) => flagChip(d).name).join(", "),
+        comparator: makeTextComparator(),
+        cellRenderer: FlagsCell,
+        width: 190,
+        flex: 0,
+        pinned: "left",
+      });
+    }
+    cols.push(...enabledFields.map((f) => fieldColumn(f, lookups)));
+    return cols;
+  }, [enabledFields, lookups, showFlags, flagDefs]);
+
+  const gridContext = useMemo(
+    () => ({ lookups, api, onToast, canDownload, flagDefs }),
+    [lookups, api, onToast, canDownload, flagDefs]
+  );
+
+  // Names arrive in the background: redraw cells (incl. response authors) when they change, and
+  // re-sort, since columns sort by the shown names.
+  useEffect(() => {
+    if (!gridApi || gridApi.isDestroyed()) return;
+    gridApi.refreshCells({ force: true });
+    gridApi.onSortChanged();
+  }, [gridApi, lookups]);
+
+  // Row click or Enter on a focused cell opens the RFI; Previous / Next follow the shown order.
+  const openRow = (params) => onOpenRfi?.(params.data, displayedRows(params.api));
+  const handleRowClicked = (params) => {
+    if (!params.data || isControlClick(params.event) || isSelectingText()) return;
+    openRow(params);
+  };
+  const handleCellKeyDown = (params) => {
+    const e = params.event;
+    if (!params.data || e?.key !== "Enter" || e.defaultPrevented || isControlClick(e)) return;
+    e.preventDefault();
+    openRow(params);
+  };
+
+  const overlay = useMemo(
+    () => `<span style="color:#64748b;font-size:14px">${escapeHtml(emptyMessage)}</span>`,
+    [emptyMessage]
+  );
+
+  return (
+    <div className="flex h-full flex-col">
+      <div className="flex shrink-0 flex-wrap items-center gap-x-5 gap-y-1 border-b border-slate-100 px-4 pb-1.5 text-xs text-slate-600">
+        {onOpenRfi ? <span className="text-slate-500">Click a row (or press Enter) to read the full RFI.</span> : null}
+        <span className="font-semibold text-slate-700">Row colour</span>
+        {LEGEND.map((l) => (
+          <span key={l.label} className="flex items-center gap-1.5">
+            <span className={`h-3 w-3 shrink-0 rounded-full border ${l.swatch}`} aria-hidden="true" />
+            {l.label}
+          </span>
+        ))}
       </div>
-    
-      {/* FIX: Changed from height:'100%' to className="flex-1". 
-         This allows the grid to fill remaining space without pushing the Legend off-screen.
-      */}
-      <div className="h-full w-full overflow-hidden">
+
+      <div className="min-h-0 w-full flex-1 overflow-hidden">
         <AgGridReact
-          rowData={data}
+          rowData={data || []}
           columnDefs={colDefs}
-          defaultColDef={defaultColDef}
+          getRowId={getRowId}
+          defaultColDef={DEFAULT_COL_DEF}
           enableCellTextSelection={true}
           ensureDomOrder={true}
           pagination={true}
           paginationPageSize={20}
           theme={themeQuartz}
-          rowSelection={rowSelection}
+          rowSelection={ROW_SELECTION}
           getRowStyle={getRowStyle}
           onGridReady={handleGridReady}
+          onRowClicked={onOpenRfi ? handleRowClicked : undefined}
+          onCellKeyDown={onOpenRfi ? handleCellKeyDown : undefined}
+          rowClass={onOpenRfi ? "cursor-pointer" : undefined}
+          context={gridContext}
+          overlayNoRowsTemplate={overlay}
         />
       </div>
     </div>

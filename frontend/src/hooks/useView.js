@@ -1,0 +1,386 @@
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { viewReducer, initialViewState } from "@/lib/viewState";
+import { saveView, readView } from "@/lib/viewCache";
+import {
+  ApiError,
+  ConflictError,
+  TimeoutError,
+  isAbortError,
+  viewPath,
+} from "@/lib/api";
+import { rowsRequestUrl, sameRequestMode } from "@/lib/views";
+
+// Responsiveness rule: nothing the UI waits on may block for long.
+export const VIEW_TIMEOUT_MS = 8000;
+// A view load that timed out once is asked again, quietly, with this budget: the server keeps
+// building a big group the first try started (e.g. a closed group right after a deploy), so
+// the second try usually finds it ready. Only a second timeout is shown as an error.
+export const VIEW_RETRY_TIMEOUT_MS = 30000;
+export const DECISION_TIMEOUT_MS = 8000;
+export const REFRESH_TIMEOUT_MS = 15000;
+// Refresh again on window focus / tab visible when the last one is older than this.
+export const FOCUS_REFRESH_AFTER_MS = 30000;
+// A view load (group / view / search switch) refreshes only when the last refresh is older than
+// this: the server would answer from its debounce anyway, so the request would be wasted.
+export const LOAD_REFRESH_AFTER_MS = 90000;
+// Show "what is happening" text for anything slower than this.
+export const SLOW_AFTER_MS = 1000;
+
+const isOfflineError = (e) => e instanceof ApiError && (e.status === 0 || e.status === 503);
+
+const optimisticBucket = (decision) =>
+  decision === "accepted" ? "items" : decision === "rejected" ? "rejected" : undefined;
+
+/**
+ * View loading, decisions, seen markers and the background ACC refresh.
+ *
+ * - load(view, q, fieldKeys, group): aborts the previous load; shows the cached copy at once on
+ *   a view or group switch (cached per group); first load = skeleton, later loads keep rows (loading=true -> thin bar);
+ *   on success caches the response and fires a background refresh.
+ * - refresh(): POST views/refresh; changed > 0 -> silent reload. Failures only update
+ *   `refreshInfo` (shown in SyncStatus), never the main error state.
+ * - decide(row, decision): optimistic, settled by the server's {row, bucket}. A saved Accept /
+ *   Reject is confirmed by a toast with Undo (= decide(row, null), as the Accepted / Rejected
+ *   lists do).
+ *
+ * `api` is the project-scoped api (`api.forProject(id)`); `projectId` keys the cached copies.
+ * `byId`: `view` is a saved view's id (conditions mode): rows come from /views/{id}/rows;
+ * decisions and seen markers go to /views/{id}/... as by name.
+ */
+export function useView(api, { projectId, onToast, byId = false } = {}) {
+  const [state, dispatch] = useReducer(viewReducer, initialViewState);
+  const [slow, setSlow] = useState(false);
+  // the first try timed out and the quiet retry runs (shown as "Preparing …")
+  const [preparing, setPreparing] = useState(false);
+  const [refreshInfo, setRefreshInfo] = useState({ checking: false, result: null, at: null });
+
+  const stateRef = useRef(state);
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+
+  const toastRef = useRef(onToast);
+  useEffect(() => {
+    toastRef.current = onToast;
+  }, [onToast]);
+  // `opts.action` = {label, onClick, ariaLabel?}: a button on the toast (e.g. Undo).
+  const toast = useCallback((msg, kind, opts) => toastRef.current?.(msg, kind, opts), []);
+
+  const reqIdRef = useRef(0);
+  const loadCtrlRef = useRef(null);
+  const slowTimerRef = useRef(null);
+  // {view, q, fieldKeys, byId, group} of the latest load: every reload (refresh, retry, conflict)
+  // repeats it as it was asked, so a request never mixes one mode's view with the other's URL.
+  const argsRef = useRef(null);
+  const refreshPromiseRef = useRef(null);
+  const lastRefreshAtRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadCtrlRef.current?.abort();
+      clearTimeout(slowTimerRef.current);
+    };
+  }, []);
+
+  // ------------------------------------------------------------------ load
+
+  const fetchView = useCallback(
+    async (args, { silent = false, afterLoad } = {}) => {
+      const { view, q, group } = args;
+      const groupChanged = (argsRef.current?.group ?? null) !== (group ?? null);
+      loadCtrlRef.current?.abort();
+      const ctrl = new AbortController();
+      loadCtrlRef.current = ctrl;
+      const reqId = ++reqIdRef.current;
+      argsRef.current = args;
+
+      dispatch({ type: "load/start", reqId, view, silent, reset: groupChanged });
+      if (!stateRef.current.data || stateRef.current.view !== view || groupChanged) {
+        // Shown as soon as it is read, unless a newer load started or the server answered first
+        // (the reducer ignores it then: another reqId, or data already there).
+        readView(projectId, view, q, group).then((cached) => {
+          if (cached && reqIdRef.current === reqId) dispatch({ type: "load/cached", reqId, data: cached });
+        });
+      }
+
+      clearTimeout(slowTimerRef.current);
+      setPreparing(false);
+      if (!silent) {
+        setSlow(false);
+        slowTimerRef.current = setTimeout(() => {
+          if (reqIdRef.current === reqId) setSlow(true);
+        }, SLOW_AFTER_MS);
+      }
+
+      try {
+        const url = rowsRequestUrl(args);
+        let data;
+        try {
+          data = await api.get(url, { timeoutMs: VIEW_TIMEOUT_MS, signal: ctrl.signal });
+        } catch (first) {
+          // Only a timeout of the current load is retried; an abort (a newer load, leaving the
+          // page) or any other error goes straight to the handling below.
+          if (!(first instanceof TimeoutError) || ctrl.signal.aborted || reqIdRef.current !== reqId) {
+            throw first;
+          }
+          if (!silent) setPreparing(true);
+          data = await api.get(url, { timeoutMs: VIEW_RETRY_TIMEOUT_MS, signal: ctrl.signal });
+        }
+        if (reqIdRef.current !== reqId) return;
+        dispatch({ type: "load/success", reqId, data });
+        void saveView(projectId, view, q, data, group);
+        afterLoad?.();
+      } catch (e) {
+        if (isAbortError(e) || reqIdRef.current !== reqId) return;
+        if (isOfflineError(e)) {
+          const cached = await readView(projectId, view, q, group);
+          if (reqIdRef.current !== reqId) return;
+          if (cached) {
+            dispatch({ type: "load/success", reqId, data: cached, fromCache: true, error: e });
+            return;
+          }
+        }
+        if (silent && stateRef.current.data && !stateRef.current.fromCache) {
+          // A background reload failing must not replace good rows with an error.
+          dispatch({ type: "load/success", reqId, data: stateRef.current.data });
+          return;
+        }
+        dispatch({ type: "load/failure", reqId, error: e });
+      } finally {
+        if (reqIdRef.current === reqId) {
+          clearTimeout(slowTimerRef.current);
+          setSlow(false);
+          setPreparing(false);
+          if (loadCtrlRef.current === ctrl) loadCtrlRef.current = null;
+        }
+      }
+    },
+    [api, projectId]
+  );
+
+  const refresh = useCallback(() => {
+    if (refreshPromiseRef.current) return refreshPromiseRef.current;
+    lastRefreshAtRef.current = Date.now();
+    setRefreshInfo((r) => ({ ...r, checking: true }));
+    const startedFor = argsRef.current;
+    const p = (async () => {
+      let result;
+      try {
+        result = await api.post("/views/refresh", undefined, { timeoutMs: REFRESH_TIMEOUT_MS });
+      } catch (e) {
+        result = {
+          done: false,
+          changed: 0,
+          syncedAt: null,
+          error: e instanceof TimeoutError ? "timeout" : e?.body?.error || (e?.status === 0 ? "offline" : "unavailable"),
+        };
+      }
+      lastRefreshAtRef.current = Date.now();
+      if (!mountedRef.current) return result;
+      setRefreshInfo({ checking: false, result, at: new Date().toISOString() });
+      // The page switched between saved views and increments meanwhile: that load fetched (and
+      // refreshes) on its own, so this reply reloads nothing.
+      if (!sameRequestMode(startedFor, argsRef.current)) return result;
+      // `changed` is only a yes/no signal: reload the current view without a loading state.
+      if (result && Number(result.changed) > 0 && argsRef.current) {
+        fetchView(argsRef.current, { silent: true });
+      } else if (stateRef.current.fromCache && argsRef.current && !result?.error) {
+        // We were showing a cached copy but the server answers again: reload properly.
+        fetchView(argsRef.current, { silent: true });
+      }
+      return result;
+    })().finally(() => {
+      refreshPromiseRef.current = null;
+    });
+    refreshPromiseRef.current = p;
+    return p;
+  }, [api, fetchView]);
+
+  const refreshIfStale = useCallback(() => {
+    if (refreshPromiseRef.current) return refreshPromiseRef.current;
+    if (Date.now() - lastRefreshAtRef.current < LOAD_REFRESH_AFTER_MS) return undefined;
+    return refresh();
+  }, [refresh]);
+
+  const load = useCallback(
+    (view, q = "", fieldKeys = [], group = null) =>
+      fetchView({ view, q, fieldKeys, byId, group }, { afterLoad: refreshIfStale }),
+    [fetchView, refreshIfStale, byId]
+  );
+
+  const retry = useCallback(() => {
+    if (argsRef.current) return fetchView(argsRef.current, { afterLoad: refresh });
+  }, [fetchView, refresh]);
+
+  // Near-real-time: check ACC again when the user comes back to the tab.
+  useEffect(() => {
+    const onFocus = () => {
+      if (document.visibilityState === "hidden" || !argsRef.current) return;
+      if (Date.now() - lastRefreshAtRef.current <= FOCUS_REFRESH_AFTER_MS) return;
+      const s = stateRef.current;
+      if (s.error && !s.loading) retry();
+      else refresh();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onFocus);
+    };
+  }, [refresh, retry]);
+
+  // ------------------------------------------------------------------ decisions
+
+  const decideRef = useRef(null);
+
+  // Undo from the confirmation toast: only the decision the toast acknowledged (same
+  // decisionVersion), in the view it was decided in.
+  const undoDecision = useCallback(
+    (view, settled) => {
+      const s = stateRef.current;
+      if (s.view !== view) {
+        toast("Go back to that view to undo — its Accepted / Rejected list has Undo.", "info");
+        return;
+      }
+      const current = ["items", "review", "rejected"]
+        .flatMap((b) => s.data?.[b] || [])
+        .find((r) => r.id === settled.id);
+      // Undo only the decision this toast acknowledged: if someone decided again since (a reload
+      // brought a newer version), leave their decision alone and say so.
+      if (current && (current.decisionVersion ?? null) !== (settled.decisionVersion ?? null)) {
+        toast("This RFI's decision changed since; nothing was undone.", "info");
+        return;
+      }
+      decideRef.current?.(current || settled, null);
+    },
+    [toast]
+  );
+
+  const decide = useCallback(
+    async (row, decision) => {
+      const s = stateRef.current;
+      if (!s.data || !s.view || s.pending[row.id]) return;
+      const viewGen = s.viewGen;
+      const view = s.view;
+      const original = row;
+      const originalBucket = ["items", "review", "rejected"].find((b) =>
+        (s.data[b] || []).some((r) => r.id === row.id)
+      );
+
+      dispatch({ type: "decide/optimistic", rfiId: row.id, decision, bucket: optimisticBucket(decision), viewGen });
+      try {
+        const res = await api.post(
+          `${viewPath(view)}/decisions`,
+          {
+            rfiId: row.id,
+            decision,
+            expectedVersion: row.decisionVersion ?? null,
+            signature: row.signature ?? "",
+          },
+          { timeoutMs: DECISION_TIMEOUT_MS }
+        );
+        dispatch({ type: "decide/settled", rfiId: row.id, row: res?.row ?? null, bucket: res?.row ? res.bucket : null, viewGen });
+        if (!res?.row) {
+          toast("This RFI no longer belongs in this view — removed from the list.", "info");
+          return;
+        }
+        const ident = row.customIdentifier ? `RFI ${row.customIdentifier}` : "The RFI";
+        if (decision) {
+          const said = decision === "accepted" ? `${ident} accepted.` : `${ident} rejected for everyone.`;
+          toast(said, "success", {
+            action: {
+              label: "Undo",
+              ariaLabel: `Undo: ${said}`,
+              onClick: () => undoDecision(view, res.row),
+            },
+          });
+        } else {
+          toast(`Decision undone for ${ident}.`, "info");
+        }
+      } catch (e) {
+        if (e instanceof ConflictError) {
+          // The 409 carries the current row and its bucket: settle it directly. Older servers
+          // without a bucket: replace in place, then reload quietly.
+          const bucket = e.row ? (e.bucket ?? undefined) : null;
+          dispatch({ type: "decide/settled", rfiId: row.id, row: e.row, bucket, viewGen });
+          toast("This RFI changed — please re-check", "warning");
+          if (bucket === undefined && argsRef.current && stateRef.current.view === view) {
+            fetchView(argsRef.current, { silent: true });
+          }
+          return;
+        }
+        // Roll back just this row (other decisions or a reload may have happened meanwhile).
+        dispatch({ type: "decide/settled", rfiId: row.id, row: original, bucket: originalBucket ?? null, viewGen });
+        toast(
+          e instanceof TimeoutError
+            ? `Saving the decision for ${row.customIdentifier || "this RFI"} timed out — please try again.`
+            : `Couldn't save the decision for ${row.customIdentifier || "this RFI"} — please try again.`,
+          "error"
+        );
+      }
+    },
+    [api, fetchView, toast, undoDecision]
+  );
+  useEffect(() => {
+    decideRef.current = decide;
+  }, [decide]);
+
+  // ------------------------------------------------------------------ seen / sync
+
+  const markSeen = useCallback(async () => {
+    const s = stateRef.current;
+    const cutoff = s.data?.generatedAt;
+    if (!s.view || !cutoff || s.fromCache) return;
+    const view = s.view;
+    dispatch({ type: "seen/success", cutoff });
+    try {
+      await api.post(`${viewPath(view)}/seen`, { cutoff }, { timeoutMs: DECISION_TIMEOUT_MS });
+    } catch {
+      toast("Couldn't mark RFIs as seen — they may show as New again.", "error");
+      if (argsRef.current && stateRef.current.view === view) fetchView(argsRef.current, { silent: true });
+    }
+  }, [api, fetchView, toast]);
+
+  const syncNow = useCallback(
+    async (mode = "incremental") => {
+      try {
+        const res = await api.post("/sync", { mode }, { timeoutMs: DECISION_TIMEOUT_MS });
+        toast(
+          res?.started
+            ? mode === "full" ? "Full sync started." : "Sync started."
+            : res?.recent
+              ? "Checked ACC less than 2 minutes ago; showing the latest."
+              : "A sync is already running.",
+          "info"
+        );
+      } catch (e) {
+        toast(e instanceof TimeoutError ? "Sync request timed out." : "Couldn't start a sync.", "error");
+        return;
+      }
+      // Joins the running sync (up to ~12 s) and reloads the view if anything changed.
+      if (mode !== "full") refresh();
+    },
+    [api, refresh, toast]
+  );
+
+  return {
+    data: state.data,
+    view: state.view,
+    loading: state.loading,
+    slow,
+    preparing,
+    error: state.error,
+    fromCache: state.fromCache,
+    pending: state.pending,
+    refreshInfo,
+    load,
+    retry,
+    refresh,
+    decide,
+    markSeen,
+    syncNow,
+  };
+}

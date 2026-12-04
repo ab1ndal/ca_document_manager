@@ -1,0 +1,902 @@
+"""Condition-builder API (piece 3): saved views, Try it, the editor schema, tag parsing and the
+project's condition settings (scope, "Received by NYA" definition, tag sets).
+
+All routes are under `/api/projects/{pid}` and checked server-side with `project_access`:
+
+- Views: `view` to list / read rows and for one's own private views; shared views need
+  `edit_rules` to create and to edit or delete one's own, `edit_settings` for any shared view, a
+  base filter (review pile) and the order. Someone else's private view is 404 for everyone,
+  Admins included. Every view and settings document carries a `version`; a stale write is 409
+  with the current copy.
+- Try it (`POST /conditions/try`) never writes and never calls ACC: it evaluates the condition
+  in-process over stored rows (the live RFI list is cached per data version by the project's
+  `ViewService`). Targets dispatch through `TRY_TARGETS` (piece 4 adds nothing of its own;
+  `highlight` needs `edit_rules`).
+- Settings PUTs need `edit_settings` and the project in `conditions` mode
+  (`projects.conditions_mode`; never inferred from views existing). Each takes the project's
+  sync lock (waiting up to `SETTINGS_LOCK_WAIT`; busy -> 409 `sync_running`, nothing written),
+  then writes and applies the rules (`conditions.project.apply_rules`, DB only) in the request
+  (R7); an apply error after the write -> 200 with `warning: rules_not_applied` and a follow-up
+  sync.
+
+Error codes: 400 `bad_request` (malformed body), 403, 404, 409 (`stale_view`,
+`stale_settings`, `sync_running`, `duplicate_name`, `tag_set_in_use`, `conditions_not_enabled`
+and the decision codes `no_review_pile` / `review_rules_unusable`: state conflicts, not bad input),
+410 `moved_to_views`, 422 (`invalid_condition` with plain-language `messages`, `invalid_name`,
+`invalid_order`, `invalid_tag_set`, `too_many_tag_sets`, `too_many_private_views`). Texts
+never contain ids; ids travel in JSON only.
+"""
+from __future__ import annotations
+
+import copy
+import logging
+import re
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Callable
+
+from fastapi import Body, Depends, FastAPI, Query, Request
+from fastapi.responses import JSONResponse, Response
+
+from backend.access import allowed
+from backend.acc.fields import STATUS_OPTIONS
+from backend.api_deps import ProjectCtx, json_response, project_access, public_error
+from backend.conditions import project as cproject
+from backend.conditions.engine import Compiled, compile_base
+from backend.conditions.engine import compile as compile_condition
+from backend.conditions.fields import PT, RECEIVED_KEY
+from backend.conditions.history import (check_received_definition, compile_received,
+                                        received_at)
+from backend.conditions.model import (ALL_IN_SCOPE, CONDITION_VERSION, CONNECTION_PERSON,
+                                      DUE_DATE_KEY, MAX_TAG_SETS, OPERATORS, PSEUDO_FIELDS,
+                                      TOO_DEEP, CompileError, ConditionContext, describe,
+                                      kind_of, too_deep, validate)
+from backend.conditions.tags import TagSet, find
+from backend.conditions_legacy import legacy_columns
+from backend.errors import DuplicateName, Forbidden, NotFound, StaleSettings, StaleView
+from backend.store import TOO_MANY_PRIVATE_VIEWS, check_catalog_name, view_columns_ok
+from backend.sync import waiting_sync_lock
+from backend.views import ViewService, _owner_key
+
+__all__ = ["TRY_TARGETS", "TryRequest", "add_condition_routes", "stored_view",
+           "VIEW_DECISION_ERRORS"]
+
+logger = logging.getLogger(__name__)
+
+KIND = "rfi"
+EMPTY_FILTER = {"v": CONDITION_VERSION, "kind": KIND, "root": {"all": []}}
+MAX_EXAMPLES = 10
+MAX_PARSE_TEXT = 5000
+VISIBILITIES = ("private", "shared")
+# ViewService.decide_view refusals -> 409 {"error": code} (state, not malformed input)
+VIEW_DECISION_ERRORS = frozenset({"conditions_not_enabled", "no_review_pile",
+                                  "review_rules_unusable"})
+PRIVATE_NO_BASE = "Only shared views can have review rules"
+ALL_RFIS = "All RFIs"
+RECEIVED_NAME = "Received by NYA"
+# Editor status groups (piece 4 wording); statuses not listed go to "Other".
+STATUS_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Open", ("open", "openRev1", "openRev2")),
+    ("Answered", ("answered", "answeredManager", "answeredRev1", "answeredRev2")),
+    ("Closed", ("closed",)),
+    ("Void", ("void",)),
+)
+# settings route name -> (store document key, audit/sync behaviour handled below)
+SETTINGS_ROUTES = {"scope": "scope", "received": "received:rfi", "tags": "tag_sets:rfi"}
+_SLUG = re.compile(r"[^a-z0-9]+")
+# a settings save waits this long for a running sync to release the project's sync lock
+SETTINGS_LOCK_WAIT = 20.0
+SETTINGS_LOCK_RETRY = 0.5
+SETTINGS_LOCK_CHECKOUT = 1.0  # the lock's own connection; not available = busy
+
+
+# ====================================================================== small helpers
+
+def _json(body: Any, status: int = 200, headers: dict | None = None) -> JSONResponse:
+    return json_response(body, status, headers)
+
+
+def _err(code: str, status: int, **extra) -> JSONResponse:
+    return _json({"error": code, **extra}, status)
+
+
+def _bad(detail: str) -> JSONResponse:
+    return _err("bad_request", 400, detail=detail)
+
+
+def _invalid(messages) -> JSONResponse:
+    return _err("invalid_condition", 422, messages=list(dict.fromkeys(messages)))
+
+
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _mode(store, pid: str, project: dict | None = None) -> str:
+    """The project's `conditions_mode` column (never inferred from views existing).
+    `project`: the row the request already read (`ProjectCtx.project`)."""
+    if project is None:
+        project = store.get_project(pid)
+    return cproject.effective_mode(project or {})
+
+
+def _full(cond):
+    """A condition stored or sent as a bare root node -> the full `{v, kind, root}` form."""
+    if isinstance(cond, dict) and ("root" in cond or "v" in cond or "kind" in cond):
+        return cond
+    return {"v": CONDITION_VERSION, "kind": KIND, "root": cond}
+
+
+def _me(ctx: ProjectCtx) -> str:
+    return _owner_key(ctx.user)
+
+
+def stored_view(store, pid: str, view_id: str, user) -> dict | None:
+    """The saved RFI view `view_id` the user may see; None when no view has that id; NotFound
+    when it is someone else's private view (indistinguishable from unknown)."""
+    view = store.get_view_def(pid, view_id) if view_id else None
+    if view is None or view.get("item_kind", KIND) != KIND:
+        return None
+    if view["visibility"] != "shared" and view.get("owner_key") != _owner_key(user):
+        raise NotFound()
+    return view
+
+
+def _visible_view(store, pid: str, view_id, user) -> dict:
+    view = stored_view(store, pid, view_id, user) if isinstance(view_id, str) else None
+    if view is None:
+        raise NotFound()
+    return view
+
+
+def _can_edit(view: dict, ctx: ProjectCtx) -> bool:
+    """Private: the owner (the only one who can see it). Shared: `edit_settings`, or
+    `edit_rules` for the view's own creator."""
+    if view["visibility"] != "shared":
+        return view.get("owner_key") == _me(ctx)
+    if allowed(ctx.access, "edit_settings"):
+        return True
+    return allowed(ctx.access, "edit_rules") and bool(view.get("owner_key")) \
+        and view.get("owner_key") == _me(ctx)
+
+
+def _has_review(view: dict) -> bool:
+    base = view.get("base_filter")
+    return isinstance(base, dict) and base.get("review") is not None
+
+
+def _summary(cond, cctx: ConditionContext) -> str:
+    try:
+        return describe(cond, cctx)
+    except Exception:  # noqa: BLE001 - a summary never breaks the list
+        logger.warning("view filter summary failed", exc_info=True)
+        return ""
+
+
+def _view_json(view: dict, ctx: ProjectCtx, cctx: ConditionContext) -> dict:
+    me = _me(ctx)
+    shared = view["visibility"] == "shared"
+    return {
+        "id": view["id"], "name": view["name"], "visibility": view["visibility"],
+        "mine": bool(me) and view.get("owner_key") == me,
+        "hasReview": _has_review(view), "position": view["position"],
+        "version": view["version"], "canEdit": _can_edit(view, ctx),
+        "canEditBase": shared and allowed(ctx.access, "edit_settings"),
+        "filter": view["filter"], "baseFilter": view.get("base_filter"),
+        "filterSummary": _summary(view["filter"], cctx),
+        "query": view.get("query") or "", "columns": legacy_columns(
+            view.get("columns"), cctx.catalog if cctx is not None else None),
+    }
+
+
+def _views_json(store, ctx: ProjectCtx, cctx: ConditionContext | None) -> list[dict]:
+    """The user's views; `cctx` None -> built here only when there is a view to summarise
+    (the context's value lists read every stored RFI)."""
+    views = store.list_views(ctx.pid, KIND, _me(ctx) or None)
+    if views and cctx is None:
+        cctx = ctx.runtime.views.condition_context()
+    return [_view_json(v, ctx, cctx) for v in views]
+
+
+# ====================================================================== view bodies
+
+# API key -> (store key, check(value) -> bool, message)
+_VIEW_KEYS: dict[str, tuple[str, Callable[[Any], bool], str]] = {
+    "name": ("name", lambda v: isinstance(v, str), "name must be text"),
+    "visibility": ("visibility", lambda v: v in VISIBILITIES,
+                   "visibility must be private or shared"),
+    "filter": ("filter", lambda v: isinstance(v, dict), "filter must be a condition"),
+    "baseFilter": ("base_filter", lambda v: v is None or isinstance(v, dict),
+                   "baseFilter must be an object or null"),
+    "query": ("query", lambda v: isinstance(v, str), "query must be text"),
+    "columns": ("columns", view_columns_ok, "columns must be a list of fields with a key"),
+}
+
+
+def _view_changes(body: dict, *, skip_null: tuple[str, ...] = ()) -> dict | JSONResponse:
+    """The store-keyed parts present in `body` (keys in `skip_null` sent as null count as
+    absent), or a 400."""
+    out: dict[str, Any] = {}
+    for api_key, (store_key, check, message) in _VIEW_KEYS.items():
+        if api_key not in body or (api_key in skip_null and body[api_key] is None):
+            continue
+        if not check(body[api_key]):
+            return _bad(message)
+        if too_deep(body[api_key]):
+            return _invalid([TOO_DEEP])
+        out[store_key] = copy.deepcopy(body[api_key])
+    return out
+
+
+def _condition_messages(changes: dict, cctx: ConditionContext) -> list[str]:
+    messages: list[str] = []
+    if "filter" in changes:
+        messages += validate(changes["filter"], cctx)
+    if changes.get("base_filter") is not None:
+        got = compile_base(changes["base_filter"], cctx)
+        if isinstance(got, CompileError):
+            messages += got.messages
+    return messages
+
+
+def _name_error(changes: dict) -> JSONResponse | None:
+    if "name" not in changes:
+        return None
+    try:
+        changes["name"] = check_catalog_name(changes["name"])
+    except ValueError:
+        return _err("invalid_name", 422)
+    return None
+
+
+# ====================================================================== Try it
+
+@dataclass
+class TryRequest:
+    """What a Try-it target gets: the request's access, the store, the project's views service
+    and condition context, the request body and the saved view named by `viewId` (or None)."""
+    ctx: ProjectCtx
+    store: Any
+    views: ViewService
+    cctx: ConditionContext
+    body: dict
+    view: dict | None
+
+
+def _example(data: dict, why: str) -> dict:
+    return {"id": data.get("id"), "customIdentifier": data.get("customIdentifier"),
+            "title": data.get("title"), "why": why}
+
+
+def _examples(rows: list[dict], why: Callable[[dict], str]) -> list[dict]:
+    """At most MAX_EXAMPLES rows, newest RFI number first (as views sort)."""
+    top = sorted(rows, key=lambda d: str(d.get("customIdentifier") or ""),
+                 reverse=True)[:MAX_EXAMPLES]
+    return [_example(d, why(d)) for d in top]
+
+
+def _reason(compiled: Compiled, data: dict, fallback: str) -> str:
+    return compiled.explain(data).get("reason") or fallback
+
+
+def _failed(messages) -> dict:
+    return {"count": 0, "examples": [], "errors": list(dict.fromkeys(messages))}
+
+
+def _compile_scope(cond, cctx: ConditionContext) -> Compiled | CompileError:
+    """A scope condition, with the scope's own rules (materialised: no dates relative to
+    today, no Received by NYA)."""
+    compiled = compile_condition(cond, cctx)
+    if isinstance(compiled, CompileError):
+        return compiled
+    if RECEIVED_KEY in compiled.reads:
+        return CompileError((cproject.SCOPE_NO_RECEIVED,))
+    if compiled.time_dependent:
+        return CompileError((cproject.SCOPE_NOT_TIMED,))
+    return compiled
+
+
+def _saved_scope_ids(t: TryRequest, live: list[dict]) -> set[str]:
+    """Ids in the saved scope: the stored list when current, else the saved scope evaluated
+    over the same rows (the stored list when it can't be used)."""
+    got = cproject.scope_predicate(t.store, t.ctx.pid, t.cctx)
+    if isinstance(got, CompileError):
+        return t.store.scope_ids(t.ctx.pid)
+    fn, h = got
+    if h == (t.store.get_project(t.ctx.pid) or {}).get("scope_hash"):
+        return t.store.scope_ids(t.ctx.pid)
+    return {d["id"] for d in live if fn(d)}
+
+
+def _scope_data(t: TryRequest) -> list[dict]:
+    rows, _ = t.views.try_scope(t.cctx, t.ctx.user)
+    return [r.data for r in rows]
+
+
+def try_scope(t: TryRequest) -> dict:
+    """Over every live RFI; delta vs the saved scope."""
+    compiled = _compile_scope(t.body.get("condition"), t.cctx)
+    if isinstance(compiled, CompileError):
+        return _failed(compiled.messages)
+    live = t.views.live_rfis()
+    matched = [d for d in live if compiled.matches(d)]
+    ids = {d["id"] for d in matched}
+    saved = _saved_scope_ids(t, live)
+    return {"count": len(matched),
+            "delta": {"added": len(ids - saved), "removed": len(saved - ids)},
+            "examples": _examples(matched, lambda d: _reason(compiled, d, ALL_RFIS)),
+            "errors": []}
+
+
+def try_base(t: TryRequest) -> dict:
+    """Over the scope rows, without decisions: included / to review; delta vs the view's saved
+    base filter when `viewId` names a view that has a usable one."""
+    base = compile_base(t.body.get("baseFilter"), t.cctx)
+    if isinstance(base, CompileError):
+        return _failed(base.messages)
+    rows = _scope_data(t)
+    where = {d["id"]: base.bucket(d) for d in rows}
+    matched = [d for d in rows if where[d["id"]] is not None]
+
+    def why(d: dict) -> str:
+        if where[d["id"]] == "include":
+            return f"Included: {_reason(base.include, d, ALL_IN_SCOPE)}"
+        return f"To review: {_reason(base.review, d, ALL_IN_SCOPE)}"
+
+    items = sum(1 for d in matched if where[d["id"]] == "include")
+    out = {"count": len(matched), "counts": {"items": items, "review": len(matched) - items},
+           "examples": _examples(matched, why), "errors": []}
+    saved_def = (t.view or {}).get("base_filter")
+    saved = compile_base(saved_def, t.cctx) if isinstance(saved_def, dict) else None
+    if saved is not None and not isinstance(saved, CompileError):
+        ids = {d["id"] for d in matched}
+        before = {d["id"] for d in rows if saved.bucket(d) is not None}
+        out["delta"] = {"added": len(ids - before), "removed": len(before - ids)}
+    return out
+
+
+def _condition_over(t: TryRequest, *, require_leaf: bool, delta: bool) -> dict:
+    cond = t.body.get("condition")
+    messages = validate(cond, t.cctx, require_leaf=require_leaf)
+    compiled = None if messages else compile_condition(cond, t.cctx)
+    if isinstance(compiled, CompileError):
+        messages = list(compiled.messages)
+    if messages:
+        return _failed(messages)
+    saved = None
+    if t.view is not None:
+        rows, saved = t.views.try_view_rows(t.view, t.ctx.user, t.cctx)
+    else:
+        rows = _scope_data(t)
+    matched = [d for d in rows if compiled.matches(d)]
+    out = {"count": len(matched),
+           "examples": _examples(matched, lambda d: _reason(compiled, d, ALL_IN_SCOPE)),
+           "errors": []}
+    if t.view is not None and delta:
+        ids = {d["id"] for d in matched}
+        before = {d["id"] for d in rows if saved is None or saved.matches(d)}
+        out["delta"] = {"added": len(ids - before), "removed": len(before - ids)}
+    return out
+
+
+def try_filter(t: TryRequest) -> dict:
+    """A draft view filter. With `viewId`: over the scope rows the view's base filter places in
+    items / review, before its saved filter and saved query (the draft replaces the saved
+    filter), delta vs the saved filter on the same rows. Without: over the scope rows."""
+    return _condition_over(t, require_leaf=False, delta=True)
+
+
+def try_highlight(t: TryRequest) -> dict:
+    """A draft highlight rule (piece 4; needs at least one rule): over the same rows as a
+    view filter (`viewId`) or the scope rows; no delta."""
+    return _condition_over(t, require_leaf=True, delta=False)
+
+
+def _day(at: datetime | None) -> str:
+    return at.astimezone(PT).date().isoformat() if at is not None else "no date"
+
+
+def try_received(t: TryRequest) -> dict:
+    """In-scope RFIs whose "Received by NYA" would change, from stored activity entries
+    (`pending` = in-scope RFIs without stored entries: they need an activity read first)."""
+    defn = t.body.get("definition")
+    messages = check_received_definition(defn, t.cctx)
+    if messages:
+        return _failed(messages)
+    compiled = compile_received(defn, t.cctx)
+    rows, stale = t.views.try_scope(t.cctx, t.ctx.user)
+    if not rows:
+        return {"count": 0, "pending": 0, "examples": [], "errors": []}
+    pid, cctx = t.ctx.pid, t.cctx
+    new_hash = cproject.received_hash(defn, cctx.tag_sets, cctx.catalog.version,
+                                      cctx.connection_user_id)
+    current = t.views.received_spec(cctx)
+    # the backlog lists materialised in-scope rows first; a scope being updated may differ
+    limit = len(t.views.live_rfis()) if stale else len(rows)
+    backlog = t.store.received_backlog(pid, new_hash, max(limit, 1))
+    derived = t.store.get_rfi_derived(pid, [r.data["id"] for r in rows])
+    changed: list[tuple[dict, datetime | None, datetime | None]] = []
+    pending = 0
+    for r in rows:
+        rid = r.data["id"]
+        extra = derived.get(rid) or {}
+        if rid in backlog:
+            at = received_at(backlog[rid], compiled)
+        elif extra.get("receivedDefHash") == new_hash:
+            at = extra.get("receivedAtV2")
+        else:
+            pending += 1
+            continue
+        before = ViewService.shown_received(r.data, extra, current)
+        after = ViewService.shown_received(
+            r.data, {**extra, "receivedAtV2": at, "receivedDefHash": new_hash},
+            (defn, new_hash))
+        if before != after:
+            changed.append((r.data, before, after))
+    whys = {d["id"]: f"{RECEIVED_NAME} would change from {_day(b)} to {_day(a)}"
+            for d, b, a in changed}
+    return {"count": len(changed), "pending": pending,
+            "examples": _examples([c[0] for c in changed], lambda d: whys[d["id"]]),
+            "errors": []}
+
+
+# target -> evaluator; the piece 4 seam (a target may need more than `view`: TRY_ACCESS)
+TRY_TARGETS: dict[str, Callable[[TryRequest], dict]] = {
+    "scope": try_scope, "base": try_base, "filter": try_filter, "received": try_received,
+    "highlight": try_highlight,
+}
+TRY_ACCESS: dict[str, str] = {"highlight": "edit_rules"}
+
+
+# ====================================================================== schema / tags
+
+def _operators(key: str, kind: str | None) -> list[str]:
+    ops = OPERATORS.get(kind or "unknown", ())
+    return [o for o in ops if o != "overdue" or key == DUE_DATE_KEY]
+
+
+def _options(field) -> list[dict]:
+    return [{"id": o.id, "name": o.label, **({"unnamed": True} if not o.name else {})}
+            for o in field.options if not o.hidden]
+
+
+def schema_json(store, pid: str, cctx: ConditionContext) -> dict:
+    catalog = cctx.catalog
+    fields: list[dict] = []
+    for f in catalog.visible_fields():
+        kind = kind_of(f.key, catalog)
+        ops = _operators(f.key, kind)
+        if not ops:
+            continue
+        entry = {"key": f.key, "name": f.label, "valueKind": kind, "operators": ops}
+        if f.unnamed:
+            entry["unnamed"] = True
+        if kind in ("status", "options", "location"):
+            entry["options"] = _options(f)
+        fields.append(entry)
+    if not any(f["key"] == RECEIVED_KEY for f in fields):
+        rf = catalog.field(RECEIVED_KEY)
+        fields.append({"key": RECEIVED_KEY, "name": (rf.name if rf and rf.name else RECEIVED_NAME),
+                       "valueKind": "date", "operators": _operators(RECEIVED_KEY, "date")})
+    for key, (name, kind) in PSEUDO_FIELDS.items():
+        fields.append({"key": key, "name": name, "valueKind": kind,
+                       "operators": _operators(key, kind)})
+
+    status = catalog.field("status")
+    names = {sid: name for sid, name in STATUS_OPTIONS}
+    if status is not None:
+        names.update({o.id: o.name for o in status.options if o.name})
+    grouped = {s for _, ids in STATUS_GROUPS for s in ids}
+    groups = [(name, ids) for name, ids in STATUS_GROUPS]
+    groups.append(("Other", tuple(s for s in names if s not in grouped)))
+    status_groups = [{"name": name, "statuses": [{"id": s, "name": names[s]}
+                                                 for s in ids if s in names]}
+                     for name, ids in groups]
+    return {
+        "fields": fields,
+        "statusGroups": [g for g in status_groups if g["statuses"]],
+        "tagSets": [{"id": ts.id, "name": ts.name, "from": ts.values_from, "to": ts.values_to}
+                    for ts in sorted(cctx.tag_sets.values(), key=lambda s: s.name.casefold())],
+        "people": sorted(({"id": pid_, "name": name}
+                          for pid_, name in (cctx.people_names or {}).items() if name),
+                         key=lambda p: (p["name"].casefold(), p["id"])),
+        "connection": {"ref": "connection", "name": CONNECTION_PERSON},
+    }
+
+
+def _tag_set_id(name: str, taken: set[str]) -> str:
+    base = _SLUG.sub("-", str(name or "").lower()).strip("-")[:30] or "tags"
+    tid, i = base, 2
+    while tid in taken:
+        tid, i = f"{base}-{i}", i + 1
+    return tid
+
+
+def _parse_tag_set(raw, taken: set[str]) -> TagSet:
+    """A tag set from JSON; a missing/blank id is derived from the name. ValueError if bad."""
+    if isinstance(raw, dict) and not str(raw.get("id") or "").strip():
+        raw = {**raw, "id": _tag_set_id(raw.get("name"), taken)}
+    return TagSet.from_json(raw)
+
+
+# ====================================================================== settings documents
+
+def _settings_value(name: str, store, pid: str, raw=None, *, stored: bool = False):
+    """The effective value of a settings document in its API shape (never null): scope ->
+    `{"rfi": full condition}`, received -> the definition with a full condition, tags -> a
+    list. `stored=True` normalises `raw` (a stored value) instead of reading the store."""
+    if name == "scope":
+        project = {"scope": raw} if stored else (store.get_project(pid) or {})
+        return {"rfi": _full(cproject.scope_condition(project))}
+    if name == "received":
+        defn = (copy.deepcopy(raw) if stored and raw is not None
+                else cproject.received_definition(store, pid))
+        if isinstance(defn, dict) and "condition" in defn:
+            defn["condition"] = _full(defn["condition"])
+        return defn
+    value = raw if stored else store.get_settings_doc(pid, SETTINGS_ROUTES[name])["value"]
+    return copy.deepcopy(value) if isinstance(value, list) else []
+
+
+def _check_settings(name: str, value, t_store, pid: str, cctx: ConditionContext
+                    ) -> tuple[Any, JSONResponse | None]:
+    """(value to store, None) or (None, error response)."""
+    if name == "scope":
+        cond = value.get("rfi") if isinstance(value, dict) and "rfi" in value else value
+        if not isinstance(cond, dict):
+            return None, _invalid(["The scope must be a condition"])
+        cond = _full(cond)
+        got = _compile_scope(cond, cctx)
+        if isinstance(got, CompileError):
+            return None, _invalid(got.messages)
+        return {"rfi": cond}, None
+    if name == "received":
+        messages = check_received_definition(value, cctx)
+        if messages:
+            return None, _invalid(messages)
+        return {**value, "condition": _full(value["condition"])}, None  # stored normalized
+    if not isinstance(value, list):
+        return None, _err("invalid_tag_set", 422, messages=["Tag sets must be a list"])
+    if len(value) > MAX_TAG_SETS:
+        return None, _err("too_many_tag_sets", 422)
+    sets: list[TagSet] = []
+    taken = {str(r.get("id")) for r in value if isinstance(r, dict) and r.get("id")}
+    for raw in value:
+        try:
+            ts = _parse_tag_set(raw, taken)
+        except ValueError as e:
+            return None, _err("invalid_tag_set", 422, messages=[str(e)])
+        taken.add(ts.id)
+        sets.append(ts)
+    if len({ts.id for ts in sets}) != len(sets):
+        return None, _err("invalid_tag_set", 422, messages=["Each tag set needs its own id"])
+    kept = {ts.id for ts in sets}
+    current = cproject.load_tag_sets(t_store, pid)
+    in_use = cproject.tag_sets_in_use(t_store, pid)
+    for tid in sorted(set(current) - kept):
+        if tid in in_use:
+            return None, _err("tag_set_in_use", 409, name=current[tid].name)
+    return [ts.to_json() for ts in sets], None
+
+
+# ====================================================================== routes
+
+def add_condition_routes(app: FastAPI) -> None:
+    def store_of(request: Request):
+        return request.app.state.store
+
+    # ------------------------------------------------------------ views
+
+    @app.get("/api/projects/{pid}/views")
+    def list_views(request: Request, kind: str = KIND,
+                   ctx: ProjectCtx = Depends(project_access("view"))):
+        if kind != KIND:
+            return _bad("unknown item kind")
+        store = store_of(request)
+        # the condition context (a read of every stored RFI on a miss) only when a view's
+        # summary needs it: a legacy project without views reads no RFI here
+        return _json({"mode": _mode(store, ctx.pid, ctx.project),
+                      "canCreateShared": allowed(ctx.access, "edit_rules"),
+                      "views": _views_json(store, ctx, None)})
+
+    @app.post("/api/projects/{pid}/views", status_code=201)
+    def create_view(request: Request, body: Any = Body(None),
+                    ctx: ProjectCtx = Depends(project_access("view"))):
+        if not isinstance(body, dict):
+            return _bad("expected a JSON object")
+        store = store_of(request)
+        changes = _view_changes(body, skip_null=("filter", "query", "columns"))
+        if isinstance(changes, JSONResponse):
+            return changes
+        if "name" not in changes or "visibility" not in changes:
+            return _bad("name and visibility are required")
+        src = None
+        if body.get("fromViewId") is not None:
+            src = _visible_view(store, ctx.pid, body["fromViewId"], ctx.user)
+        for key, default in (("filter", EMPTY_FILTER), ("query", ""), ("columns", [])):
+            if key not in changes:
+                changes[key] = copy.deepcopy(src[key] if src is not None else default)
+        shared = changes["visibility"] == "shared"
+        if shared and not allowed(ctx.access, "edit_rules"):
+            raise Forbidden()
+        if changes.get("base_filter") is not None:
+            if not shared:
+                return _invalid([PRIVATE_NO_BASE])
+            if not allowed(ctx.access, "edit_settings"):
+                raise Forbidden()
+        bad_name = _name_error(changes)
+        if bad_name is not None:
+            return bad_name
+        cctx = ctx.runtime.views.condition_context()
+        messages = _condition_messages(changes, cctx)
+        if messages:
+            return _invalid(messages)
+        try:
+            row = store.create_view(ctx.pid, KIND, {**changes, "owner_key": _me(ctx) or None},
+                                    ctx.user.upn)
+        except DuplicateName:
+            return _err("duplicate_name", 409)
+        except ValueError as e:
+            if str(e) == TOO_MANY_PRIVATE_VIEWS:
+                return _err(TOO_MANY_PRIVATE_VIEWS, 422)
+            return _bad(str(e))
+        return _json(_view_json(row, ctx, cctx), 201)
+
+    # declared before /views/{view}
+    @app.put("/api/projects/{pid}/views/order")
+    def reorder_views(request: Request, body: Any = Body(None),
+                      ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        ids = body.get("ids") if isinstance(body, dict) else None
+        if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+            return _err("invalid_order", 422)
+        store = store_of(request)
+        try:
+            store.reorder_views(ctx.pid, KIND, ids, ctx.user.upn)
+        except ValueError:
+            return _err("invalid_order", 422)
+        return {"views": _views_json(store, ctx, None)}
+
+    @app.put("/api/projects/{pid}/views/{view}")
+    def update_view(request: Request, view: str, body: Any = Body(None),
+                    ctx: ProjectCtx = Depends(project_access("view"))):
+        store = store_of(request)
+        current = _visible_view(store, ctx.pid, view, ctx.user)
+        if not isinstance(body, dict):
+            return _bad("expected a JSON object")
+        version = body.get("version")
+        if not _is_int(version):
+            return _bad("version is required")
+        changes = _view_changes(body)
+        if isinstance(changes, JSONResponse):
+            return changes
+        changes = {k: v for k, v in changes.items() if v != current.get(k)}
+        if not _can_edit(current, ctx):
+            raise Forbidden()
+        if "base_filter" in changes and not allowed(ctx.access, "edit_settings"):
+            raise Forbidden()
+        target = changes.get("visibility", current["visibility"])
+        if changes.get("visibility") == "shared" and not allowed(ctx.access, "edit_rules"):
+            raise Forbidden()
+        if changes.get("visibility") == "private" and current.get("owner_key") != _me(ctx):
+            raise Forbidden()
+        if target == "private" and changes.get("base_filter",
+                                               current.get("base_filter")) is not None:
+            return _invalid([PRIVATE_NO_BASE])
+        bad_name = _name_error(changes)
+        if bad_name is not None:
+            return bad_name
+        cctx = ctx.runtime.views.condition_context()
+        messages = _condition_messages(changes, cctx)
+        if messages:
+            return _invalid(messages)
+        if not changes:
+            if version != current["version"]:
+                return _err("stale_view", 409, view=_view_json(current, ctx, cctx))
+            return _view_json(current, ctx, cctx)
+        try:
+            row = store.update_view(ctx.pid, current["id"], changes, version, ctx.user.upn)
+        except StaleView as e:
+            return _stale_view(e.view, ctx, cctx)
+        except KeyError:
+            raise NotFound() from None
+        except DuplicateName:
+            return _err("duplicate_name", 409)
+        except ValueError as e:
+            return _bad(str(e))
+        if "query" in changes or "columns" in changes:
+            _mirror_increments(store, ctx.pid, row)
+        return _view_json(row, ctx, cctx)
+
+    @app.delete("/api/projects/{pid}/views/{view}")
+    def delete_view(request: Request, view: str, version: int | None = Query(None),
+                    ctx: ProjectCtx = Depends(project_access("view"))):
+        store = store_of(request)
+        current = _visible_view(store, ctx.pid, view, ctx.user)
+        if version is None:
+            return _bad("version is required")
+        if not _can_edit(current, ctx):
+            raise Forbidden()
+        try:
+            store.delete_view(ctx.pid, current["id"], version, ctx.user.upn)
+        except StaleView as e:
+            return _stale_view(e.view, ctx, ctx.runtime.views.condition_context())
+        except KeyError:
+            raise NotFound() from None
+        return Response(status_code=204)
+
+    @app.get("/api/projects/{pid}/views/{view}/rows")
+    def view_rows(view: str, q: str = "", fields: str | None = None, group: str = "with_nya",
+                  ctx: ProjectCtx = Depends(project_access("view"))):
+        """`group`: with_nya | open_other | closed | all (conditions mode; else ignored);
+        unknown -> 400 invalid_group. Coverage notices only for those managing the project."""
+        try:
+            data = ctx.runtime.views.get_view_rows(
+                view, ctx.user, q=q, fields=fields, group=group,
+                notices=allowed(ctx.access, "manage_members"))
+        except ValueError as e:
+            if str(e) == "invalid_group":
+                return _err("invalid_group", 400)
+            raise
+        if isinstance(data.get("sync"), dict):
+            data["sync"] = {**data["sync"],
+                            "lastError": public_error(ctx.access, data["sync"].get("lastError"))}
+        dur = float(data.pop("durationMs", 0.0) or 0.0)
+        return _json(data, headers={"Server-Timing": f"view;dur={dur:.1f}"})
+
+    # ------------------------------------------------------------ conditions
+
+    @app.post("/api/projects/{pid}/conditions/try")
+    def try_condition(request: Request, body: Any = Body(None),
+                      ctx: ProjectCtx = Depends(project_access("view"))):
+        t0 = time.perf_counter()
+        if not isinstance(body, dict):
+            return _bad("expected a JSON object")
+        if body.get("kind", KIND) != KIND:
+            return _bad("unknown item kind")
+        target = body.get("target")
+        run = TRY_TARGETS.get(target) if isinstance(target, str) else None
+        if run is None:
+            return _bad("unknown target")
+        need = TRY_ACCESS.get(target)
+        if need is not None and not allowed(ctx.access, need):
+            raise Forbidden()
+        if too_deep(body):
+            return _json({**_failed([TOO_DEEP]),
+                          "durationMs": round((time.perf_counter() - t0) * 1000.0, 1)})
+        store = store_of(request)
+        view = None
+        if body.get("viewId") is not None:
+            view = _visible_view(store, ctx.pid, body["viewId"], ctx.user)
+        views = ctx.runtime.views
+        out = run(TryRequest(ctx, store, views, views.condition_context(), body, view))
+        out.setdefault("errors", [])
+        out["durationMs"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        return _json(out)
+
+    @app.get("/api/projects/{pid}/conditions/schema")
+    def condition_schema(request: Request, kind: str = KIND,
+                         ctx: ProjectCtx = Depends(project_access("view"))):
+        if kind != KIND:
+            return _bad("unknown item kind")
+        return _json(schema_json(store_of(request), ctx.pid,
+                                 ctx.runtime.views.condition_context()))
+
+    @app.post("/api/projects/{pid}/conditions/tags/parse")
+    def parse_tags(request: Request, body: Any = Body(None),
+                   ctx: ProjectCtx = Depends(project_access("view"))):
+        if not isinstance(body, dict):
+            return _bad("expected a JSON object")
+        text = body.get("text")
+        if not isinstance(text, str) or len(text) > MAX_PARSE_TEXT:
+            return _bad(f"text must be at most {MAX_PARSE_TEXT} characters")
+        raw = body.get("tagSet")
+        if isinstance(raw, str):
+            tag_set = cproject.load_tag_sets(store_of(request), ctx.pid).get(raw)
+            if tag_set is None:
+                return _err("invalid_tag_set", 422, messages=["This tag set no longer exists"])
+        else:
+            try:
+                tag_set = _parse_tag_set(raw, set())
+            except ValueError as e:
+                return _err("invalid_tag_set", 422, messages=[str(e)])
+        return {"findings": [{"raw": f.raw, "values": sorted(f.values), "kind": f.kind}
+                             for f in find(text, tag_set)]}
+
+    # ------------------------------------------------------------ settings
+
+    for name in SETTINGS_ROUTES:
+        _add_settings_routes(app, name)
+
+
+def _stale_view(view: dict, ctx: ProjectCtx, cctx: ConditionContext) -> JSONResponse:
+    if view["visibility"] != "shared" and view.get("owner_key") != _me(ctx):
+        raise NotFound()
+    return _err("stale_view", 409, view=_view_json(view, ctx, cctx))
+
+
+def _mirror_increments(store, pid: str, view: dict) -> None:
+    """An `inc-N` view's query / columns also go to the legacy `config:increments` (rollback
+    until phase F). Best effort after the view write."""
+    from backend.catalog import load_catalog
+    from backend.conditions_legacy import mirror_config
+
+    mirrored = mirror_config(view)
+    if mirrored is None:
+        return
+    try:
+        configs = store.get_config(pid, "increments") or {}
+        configs = dict(configs) if isinstance(configs, dict) else {}
+        try:
+            catalog = load_catalog(store, pid)
+        except Exception:  # noqa: BLE001 - labels then come from the field list
+            logger.warning("view %s: catalog unavailable for the config mirror", view.get("id"),
+                           exc_info=True)
+            catalog = None
+        key, value = mirror_config(view, configs.get(mirrored[0]), catalog)
+        configs[key] = value
+        store.set_config(pid, "increments", configs)
+    except Exception:  # noqa: BLE001 - the view write stands; the mirror is for rollback
+        logger.warning("view %s: config mirror not written", view.get("id"), exc_info=True)
+
+
+def _add_settings_routes(app: FastAPI, name: str) -> None:
+    key = SETTINGS_ROUTES[name]
+    path = f"/api/projects/{{pid}}/settings/{name}"
+
+    def get_settings(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
+        store = request.app.state.store
+        doc = store.get_settings_doc(ctx.pid, key)
+        return _json({"version": doc["version"], "value": _settings_value(name, store, ctx.pid)})
+
+    def put_settings(request: Request, body: Any = Body(None),
+                     ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        if not isinstance(body, dict) or not _is_int(body.get("version")) or "value" not in body:
+            return _bad("version and value are required")
+        store = request.app.state.store
+        if _mode(store, ctx.pid, ctx.project) != "conditions":
+            return _err("conditions_not_enabled", 409)
+        if too_deep(body["value"]):
+            return _invalid([TOO_DEEP])
+        cctx = ctx.runtime.views.condition_context()
+        value, error = _check_settings(name, copy.deepcopy(body["value"]), store, ctx.pid, cctx)
+        if error is not None:
+            return error
+        # R7: under the project's sync lock, write -> re-derive -> regroup -> rescope, so a
+        # save never interleaves with a sync (each of these settings feeds the rule hashes)
+        warning = None
+        with waiting_sync_lock(store, ctx.pid, time.sleep, SETTINGS_LOCK_WAIT,
+                               SETTINGS_LOCK_RETRY,
+                               checkout_timeout=SETTINGS_LOCK_CHECKOUT) as held:
+            if held is None:
+                return _err("sync_running", 409)
+            try:
+                version = store.put_settings_doc(ctx.pid, key, value, body["version"],
+                                                 ctx.user.upn)
+            except StaleSettings as e:
+                return _err("stale_settings", 409, version=e.version,
+                            value=_settings_value(name, store, ctx.pid, e.value, stored=True))
+            except KeyError:
+                raise NotFound() from None
+            try:
+                cproject.apply_rules(store, ctx.pid, rederive_limit=None)
+            except Exception:  # noqa: BLE001 - the save stands; views show stale, sync retries
+                logger.warning("project %s: rules not applied after %s save", ctx.pid, name,
+                               exc_info=True)
+                warning = "rules_not_applied"
+        if warning is not None:
+            try:
+                ctx.runtime.sync.start_soon("incremental")
+            except Exception:  # noqa: BLE001 - the next scheduled sync applies them
+                logger.warning("project %s: sync after %s save not started", ctx.pid, name,
+                               exc_info=True)
+        out = {"version": version,
+               "value": _settings_value(name, store, ctx.pid, value, stored=True)}
+        if warning is not None:
+            out["warning"] = warning
+        return _json(out)
+
+    get_settings.__name__ = f"get_settings_{name}"
+    put_settings.__name__ = f"put_settings_{name}"
+    app.get(path)(get_settings)
+    app.put(path)(put_settings)

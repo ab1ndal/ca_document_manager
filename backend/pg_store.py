@@ -1,0 +1,2643 @@
+"""Postgres implementation of the `Store` protocol (see `backend/store.py`).
+
+All timestamps come from the injected clock `now`, never from SQL `now()`.
+"""
+from __future__ import annotations
+
+import hmac
+import secrets
+import threading
+import zlib
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Iterable, NamedTuple
+
+import psycopg
+from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool, PoolTimeout
+
+from backend import db
+from backend.errors import (AccAuthExpired, Conflict, DuplicateName, RulesChanged,
+                            StaleCatalog, StaleRule, StaleSettings, StaleView)
+from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
+from backend.rfi_columns import extract_columns
+from backend.secrets_box import SecretBox, TokenCryptoError
+from backend.store import (
+    DECISION_AUDIT_ACTION,
+    DECISIONS,
+    FIND_CANDIDATES,
+    FIND_LIMIT,
+    OAUTH_STATE_TTL_SECONDS,
+    OPEN_STATUSES,
+    STALE_SIGNATURE,
+    RUNNING_HEARTBEAT_SECONDS,
+    STALE_FULL_SECONDS,
+    incremental_stale,
+    SYNC_KINDS,
+    TERMINAL_STATUSES,
+    CONNECTION_CHANGED,
+    LEGACY_CONNECTION_ID,
+    PLATFORM_CONFIG_PREFIXES,
+    PLATFORM_PROJECT_LOCKED,
+    PROJECT_DATA_TABLES,
+    CATALOG_FIELD_COLS,
+    CATALOG_OPTION_COLS,
+    SETTINGS_AUDIT_ACTIONS,
+    SHADOW_KEY,
+    VIEW_GENERATION_SKIP_CONFIG,
+    GENERATION_SEP,
+    UNSET,
+    VIEW_COLS,
+    Credentials,
+    Decision,
+    StoredRfi,
+    ViewDecision,
+    catalog_audit_detail,
+    check_conditions_mode,
+    check_email,
+    check_item_kind,
+    check_new_project,
+    check_platform_project,
+    normalize_platform_project_id,
+    check_project_changes,
+    check_project_name,
+    check_member_name,
+    check_role,
+    check_settings_key,
+    check_view_decisions,
+    decision_audit_detail,
+    clean_people,
+    default_scope,
+    empty_shadow,
+    legacy_in_scope,
+    legacy_involved,
+    view_group,
+    VIEW_GROUPS,
+    IGNORED_STATUSES,
+    detail_stale_after,
+    enters_with_nya,
+    normalize_emails,
+    people_source_rank,
+    plan_discovered,
+    plan_field_update,
+    plan_names,
+    plan_new_view,
+    plan_option_update,
+    plan_reorder,
+    plan_shadow,
+    plan_view_update,
+    sort_views,
+    view_audit_detail,
+    view_audited,
+    RULE_COLS,
+    check_highlight_source,
+    check_rule_changes,
+    plan_new_rule,
+    plan_replace_rules,
+    plan_rule_update,
+    plan_rules_reorder,
+    rule_audit,
+    rule_audit_detail,
+    sort_rules,
+    number_key,
+    number_text,
+    rank_number_matches,
+)
+
+UTC = timezone.utc
+BATCH_SIZE = 500
+SYNC_LOCK_CLASS = 1
+INITIALS_LOCK_CLASS = 3  # per-project xact lock serialising member initials changes
+_OPEN = list(OPEN_STATUSES)
+# A StoredRfi read: `rfis r` with its derived row's involvement columns (migration 12), so
+# every query reading `_RFI_COLS` selects `FROM {_RFI_FROM}` and qualifies its rfis columns
+# with `r.` (`FOR UPDATE OF r`). `_RFI_NAMES`: the same columns read back from a subquery.
+_RFI_FIELDS = (("r", "data"), ("r", "first_seen_at"), ("r", "became_candidate_at"),
+               ("r", "acc_updated_at"), ("r", "has_detail"), ("r", "deleted_at"),
+               ("d", "view_group"), ("d", "nya_first_seen_at"), ("d", "nya_seen_source"),
+               ("d", "history_inaccessible_at"), ("d", "nya_observed_at"))
+_RFI_NAMES = ", ".join(col for _, col in _RFI_FIELDS)
+_RFI_COLS = ", ".join(f"{alias}.{col}" for alias, col in _RFI_FIELDS)
+_RFI_FROM = ("rfis r LEFT JOIN rfi_derived d"
+             " ON d.project_id = r.project_id AND d.rfi_id = r.id")
+# An activity log stored before entries kept `model`, or not a JSON array (old format: counts
+# as unread). SQL form of `not conditions.history.log_is_current` for a non-NULL `{col}` (the
+# activity_entries column); CASE keeps jsonb_array_elements off non-arrays.
+_LOG_OLD_FORMAT_SQL = ("(CASE WHEN jsonb_typeof({col}) = 'array'"
+                       " THEN EXISTS (SELECT 1 FROM jsonb_array_elements({col}) e"
+                       " WHERE jsonb_typeof(e) = 'object' AND NOT e ? 'model')"
+                       " ELSE true END)")
+# SQL form of `store.is_ignored` over `{_RFI_FROM}` (draft/void or history-inaccessible); NULL-safe
+# (a NULL status or a missing derived row is not ignored)
+_IGNORED_SQL = ("(COALESCE(r.status IN ("
+                + ", ".join(f"'{st}'" for st in IGNORED_STATUSES)
+                + "), false) OR d.history_inaccessible_at IS NOT NULL)")
+# `view_health` (every manager view request): counts only, never reads the activity logs
+# (`rfi_derived.history_unread`, migration 13, is kept by a trigger)
+_VIEW_HEALTH_SQL = (
+    "SELECT"
+    "  count(*) FILTER (WHERE r.deleted_at IS NULL AND COALESCE(d.history_unread, true)"
+    f"    AND NOT {_IGNORED_SQL}),"
+    "  count(*) FILTER (WHERE r.deleted_at IS NOT NULL AND d.nya_first_seen_at IS NOT NULL"
+    f"    AND NOT {_IGNORED_SQL}),"
+    "  count(*) FILTER (WHERE r.deleted_at IS NULL"
+    "    AND d.nya_first_seen_at IS NOT NULL AND d.view_group = 3"
+    f"    AND (d.detail_stale OR NOT r.has_detail) AND NOT {_IGNORED_SQL}),"
+    f"  count(*) FILTER (WHERE r.deleted_at IS NULL AND d.view_group IS NULL"
+    f"    AND NOT {_IGNORED_SQL}),"
+    "  count(*) FILTER (WHERE r.deleted_at IS NULL AND d.history_inaccessible_at IS NOT NULL)"
+    f" FROM {_RFI_FROM} WHERE r.project_id = %s")
+_CAT_TABLES = ("catalog_options", "catalog_fields", "catalog_versions")  # delete order (FK)
+
+
+class _Prev(NamedTuple):
+    """A stored rfis row as `_upsert` reads it before writing (with its derived columns)."""
+    data: dict
+    status: str | None
+    deleted: bool
+    view_group: int | None
+    detail_stale: bool
+
+
+def _catalog_upsert(table: str, cols: tuple[str, ...], key: tuple[str, ...]) -> str:
+    """Full-row upsert of a planned catalog row (columns are constants, never input)."""
+    return (f"INSERT INTO {table} (project_id, item_kind, {', '.join(cols)})"
+            f" VALUES (%(pid)s, %(kind)s, {', '.join(f'%({c})s' for c in cols)})"
+            f" ON CONFLICT (project_id, item_kind, {', '.join(key)}) DO UPDATE SET "
+            + ", ".join(f"{c} = excluded.{c}" for c in cols if c not in key))
+
+
+_UPSERT_CATALOG_FIELD = _catalog_upsert("catalog_fields", CATALOG_FIELD_COLS, ("field_key",))
+_UPSERT_CATALOG_OPTION = _catalog_upsert("catalog_options", CATALOG_OPTION_COLS,
+                                         ("field_key", "option_id"))
+_VIEW_SQL_COLS = ", ".join(VIEW_COLS)
+_VIEW_JSON_COLS = ("filter", "base_filter", "columns")
+# full-row upsert of a planned view row (columns are constants, never input)
+_UPSERT_VIEW = (f"INSERT INTO views (project_id, {_VIEW_SQL_COLS})"
+                f" VALUES (%(pid)s, {', '.join(f'%({c})s' for c in VIEW_COLS)})"
+                " ON CONFLICT (project_id, id) DO UPDATE SET "
+                + ", ".join(f"{c} = excluded.{c}" for c in VIEW_COLS if c != "id"))
+# decision tables -> the column keying a decision besides (project_id, rfi_id)
+_DECISION_KEY = {"review_decisions": "increment", "view_decisions": "view_id"}
+
+
+def _view_params(project_id: str, row: dict) -> dict:
+    # None stays SQL NULL (a private view's CHECK needs `base_filter IS NULL`, not JSON null)
+    return {"pid": project_id, **{c: (Jsonb(row[c]) if c in _VIEW_JSON_COLS
+                                      and row[c] is not None else row[c]) for c in VIEW_COLS}}
+
+
+# highlight_rules columns in RULE_COLS order (the rule dict's `kind` is `item_kind`)
+_RULE_SQL_COLS = ", ".join("item_kind" if c == "kind" else c for c in RULE_COLS)
+_INSERT_RULE = (f"INSERT INTO highlight_rules (project_id, {_RULE_SQL_COLS})"
+                f" VALUES (%(pid)s, {', '.join(f'%({c})s' for c in RULE_COLS)})")
+_RULE_NAME_INDEX = "highlight_rules_name"
+
+
+def _rule_params(project_id: str, row: dict) -> dict:
+    return {"pid": project_id,
+            **{c: (Jsonb(row[c]) if c == "condition" else row[c]) for c in RULE_COLS}}
+
+
+_SYNC_COLS = ("last_started_at", "last_finished_at", "last_success_at", "heartbeat_at",
+              "watermark", "status", "counts", "warnings", "error")
+
+
+def _lock_key(project_id: str) -> int:
+    """crc32 of the project id as a signed int4 (pg_try_advisory_lock(int, int))."""
+    c = zlib.crc32(project_id.encode("utf-8"))
+    return c - (1 << 32) if c >= (1 << 31) else c
+
+
+def _like_prefix(text: str) -> str:
+    """A LIKE pattern (ESCAPE '!') matching values that start with `text` literally."""
+    return text.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+
+
+def _rfi(row) -> StoredRfi:
+    (data, first_seen, became, updated, has_detail, deleted, group, nya_first, nya_src,
+     hidden_at, observed_at) = row
+    return StoredRfi(data=data, first_seen_at=first_seen, became_candidate_at=became,
+                     acc_updated_at=updated, has_detail=has_detail, deleted_at=deleted,
+                     view_group=group, nya_first_seen_at=nya_first, nya_seen_source=nya_src,
+                     history_inaccessible_at=hidden_at, nya_observed_at=observed_at)
+
+
+def _creds(row, box: SecretBox) -> Credentials | None:
+    if row is None:
+        return None
+    return Credentials(access_token=box.open(row[0]), refresh_token=box.open(row[1]),
+                       expires_at=row[2], version=int(row[3]))
+
+
+_PROJECT_KEYS = ("id", "name", "connector", "connector_settings", "item_kinds", "scope",
+                 "status", "created_at", "created_by", "updated_at", "updated_by",
+                 "scope_version", "scope_hash", "conditions_mode", "highlight_source",
+                 "involvement_hash")
+_PROJECT_COLS = ", ".join(_PROJECT_KEYS)
+
+
+def _project(row) -> dict:
+    return dict(zip(_PROJECT_KEYS, row))
+
+
+_MEMBER_COLS = "user_key, entra_oid, display_name, initials, role, added_at, added_by"
+
+
+def _member_view(row) -> dict:
+    user_key, oid, name, initials, role, added_at, added_by = row
+    return {"email": user_key, "name": name or "", "initials": initials or "", "role": role,
+            "status": "Active" if oid else "Invited",
+            "addedAt": added_at.isoformat(), "addedBy": added_by}
+
+
+class PgSyncLock:
+    """A held `pg_try_advisory_lock` on a dedicated connection."""
+
+    def __init__(self, conn: psycopg.Connection):
+        self._conn = conn
+
+    def alive(self) -> bool:
+        if self._conn.closed:
+            return False
+        try:
+            self._conn.execute("SELECT 1").fetchone()
+            return True
+        except psycopg.Error:
+            return False
+
+
+# `view_generation`, per table: row count + the sum of the rows' `xmin` (the id of the
+# transaction that wrote each row version). Any committed insert / update / delete changes it
+# whatever columns the writer stamps (an update gives the row a newer xid; commit order does
+# not matter, unlike max(row_updated_at)); reads and row locks (FOR UPDATE) do not.
+_GEN_PART = ("(SELECT count(*) || ':' || COALESCE(sum(xmin::text::bigint), 0)"
+             " FROM {t} WHERE {w})")
+_GEN_ROWS = (("rfis", "project_id = %(p)s"),
+             ("rfi_derived", "project_id = %(p)s"),
+             ("view_decisions", "project_id = %(p)s"))
+_GEN_CONTEXT = (("review_decisions", "project_id = %(p)s"),
+                ("views", "project_id = %(p)s"),
+                ("highlight_rules", "project_id = %(p)s"),
+                ("catalog_fields", "project_id = %(p)s"),
+                ("catalog_options", "project_id = %(p)s"),
+                ("catalog_versions", "project_id = %(p)s"),
+                ("attribute_labels", "project_id = %(p)s"),
+                ("people", "project_id = %(p)s"),
+                ("app_config", "project_id = %(p)s AND key <> ALL(%(skip)s)"),
+                ("projects", "id = %(p)s"))
+# The ACC identity by content, not row version: the token refresh (hourly) bumps only its
+# `credentials_version` (tokens are no view input), which must not reset every view cache;
+# any other column change (reconnect, disconnect, identity re-pick) moves it. Connection
+# presence (`connected` as views read it) is the acc_credentials count.
+_GEN_IDENTITY = ("(SELECT count(*) || ':' || COALESCE(md5(string_agg("
+                 "(to_jsonb(i) - 'credentials_version')::text, '')), '')"
+                 " FROM acc_identity i WHERE id = %(p)s)")
+# rows part (RFI rows, derived rows, view decisions) GENERATION_SEP context part
+_VIEW_GENERATION_SQL = (
+    "SELECT concat_ws('|', " + ", ".join(_GEN_PART.format(t=t, w=w) for t, w in _GEN_ROWS)
+    + f") || '{GENERATION_SEP}' || concat_ws('|', "
+    + ", ".join(_GEN_PART.format(t=t, w=w) for t, w in _GEN_CONTEXT)
+    + ", " + _GEN_IDENTITY
+    + ", (SELECT count(*) FROM acc_credentials WHERE id = %(p)s))")
+# `rfi_versions`: the row versions of the rfis row and its derived row
+_ROW_VERSION_SQL = "r.xmin::text || '.' || COALESCE(d.xmin::text, '-')"
+
+
+class PostgresStore:
+    def __init__(self, pool: ConnectionPool, now: Callable[[], datetime] | None = None, *,
+                 checkout_timeout: float | None = None,
+                 statement_timeout_ms: int | None = None, box: SecretBox | None = None):
+        """`box` seals the ACC tokens at rest (`SecretBox.from_settings(settings)`); without
+        one the store still reads legacy plaintext tokens but refuses to write any.
+        `checkout_timeout` (seconds; None = the pool's timeout) and a statement timeout make
+        a store for user-facing request paths fail fast (PoolTimeout / QueryCanceled, both
+        `psycopg.OperationalError` -> 503). The app's request pool sets the timeout on each
+        connection (`db.make_pool(statement_timeout_ms=...)`, no extra round trip);
+        `statement_timeout_ms` here adds a `SET LOCAL statement_timeout` to every transaction
+        for a pool without one (None = none). Sync paths use a store without them."""
+        self._pool = pool
+        self._box = box if box is not None else SecretBox()
+        self.now = now or (lambda: datetime.now(UTC))
+        # one in-process refresher per project (held across the token HTTP call, so per
+        # project: a hung refresh never stalls the others); the row lock covers other processes
+        self._refresh_locks: dict[str, threading.Lock] = {}
+        self._refresh_locks_mu = threading.Lock()
+        self._checkout_timeout = checkout_timeout
+        self._statement_timeout_ms = (int(statement_timeout_ms)
+                                      if statement_timeout_ms is not None else None)
+
+    @contextmanager
+    def _tx(self):
+        with self._pool.connection(timeout=self._checkout_timeout) as conn:
+            with conn.transaction():
+                if self._statement_timeout_ms is not None:
+                    conn.execute(f"SET LOCAL statement_timeout = {self._statement_timeout_ms}")
+                yield conn
+
+    # ------------------------------------------------------------ credentials
+
+    def get_credentials(self, project_id) -> Credentials | None:
+        with self._tx() as conn:
+            return _creds(conn.execute(
+                "SELECT access_token, refresh_token, expires_at, version"
+                " FROM acc_credentials WHERE id = %s", (project_id,)).fetchone(), self._box)
+
+    @staticmethod
+    def _check_platform(conn, project_id, expect_platform) -> None:
+        """Compare-and-set: the stored platform project (row locked until commit, so a
+        concurrent set_platform_project waits) must still be `expect_platform`."""
+        row = conn.execute("SELECT connector_settings FROM projects WHERE id = %s FOR UPDATE",
+                           (project_id,)).fetchone()
+        stored = normalize_platform_project_id((row[0] or {}).get("project_id")) if row else None
+        if stored is None or stored != normalize_platform_project_id(expect_platform):
+            raise ValueError(CONNECTION_CHANGED)
+
+    def connection_generation(self, project_id) -> int:
+        with self._tx() as conn:
+            row = conn.execute("SELECT version FROM acc_identity WHERE id = %s",
+                               (project_id,)).fetchone()
+        return int(row[0]) if row else 0
+
+    def replace_connection(self, project_id, access_token, refresh_token, expires_in, user_id,
+                           name, *, email="", by="system", expect_platform=None,
+                           expect_generation=None) -> int:
+        now = self.now()
+        sealed_access, sealed_refresh = self._box.seal(access_token), self._box.seal(refresh_token)
+        with self._tx() as conn:
+            # lock order everywhere: acc_credentials, then projects, then acc_identity
+            conn.execute("SELECT 1 FROM acc_credentials WHERE id = %s FOR UPDATE", (project_id,))
+            if expect_platform is not None:
+                self._check_platform(conn, project_id, expect_platform)
+            generation, cred_version = conn.execute(
+                "INSERT INTO acc_identity (id, user_id, name, email, connected, version,"
+                "                          credentials_version, connected_at, connected_by)"
+                " VALUES (%s, %s, %s, %s, true, 1, 1, %s, %s)"
+                " ON CONFLICT (id) DO UPDATE SET user_id = excluded.user_id,"
+                "   name = excluded.name, email = excluded.email, connected = true,"
+                "   version = acc_identity.version + 1,"
+                "   credentials_version = acc_identity.credentials_version + 1,"
+                "   connected_at = excluded.connected_at, connected_by = excluded.connected_by,"
+                "   last_error = NULL"
+                " RETURNING version, credentials_version",
+                (project_id, user_id, name, email or "", now, by)).fetchone()
+            # the upsert locked the identity row: version - 1 is the generation it replaced
+            # (a first insert returns 1, i.e. replaced 0); raising rolls everything back
+            if expect_generation is not None and int(generation) != int(expect_generation) + 1:
+                raise ValueError(CONNECTION_CHANGED)
+            conn.execute(
+                "INSERT INTO acc_credentials (id, access_token, refresh_token, expires_at, version)"
+                " VALUES (%s, %s, %s, %s, %s)"
+                " ON CONFLICT (id) DO UPDATE SET access_token = excluded.access_token,"
+                "   refresh_token = excluded.refresh_token, expires_at = excluded.expires_at,"
+                "   version = excluded.version",
+                (project_id, sealed_access, sealed_refresh,
+                 now + timedelta(seconds=int(expires_in)), cred_version))
+            conn.execute("DELETE FROM oauth_states WHERE project_id = %s", (project_id,))
+            self._audit(conn, project_id, by, "connected", {"name": name, "email": email or ""})
+            return int(generation)
+
+    def clear_connection(self, project_id, *, by="system") -> int:
+        with self._tx() as conn:
+            conn.execute("SELECT 1 FROM acc_credentials WHERE id = %s FOR UPDATE", (project_id,))
+            conn.execute("DELETE FROM acc_credentials WHERE id = %s", (project_id,))
+            conn.execute("DELETE FROM oauth_states WHERE project_id = %s", (project_id,))
+            (generation,) = conn.execute(
+                "INSERT INTO acc_identity (id, user_id, name, connected, version)"
+                " VALUES (%s, NULL, NULL, false, 1)"
+                " ON CONFLICT (id) DO UPDATE SET connected = false,"
+                "   version = acc_identity.version + 1"
+                " RETURNING version", (project_id,)).fetchone()
+            self._audit(conn, project_id, by, "disconnected", {})
+            return int(generation)
+
+    def _refresh_lock_for(self, project_id) -> threading.Lock:
+        with self._refresh_locks_mu:
+            lock = self._refresh_locks.get(project_id)
+            if lock is None:
+                lock = self._refresh_locks[project_id] = threading.Lock()
+            return lock
+
+    def refresh_locked(self, project_id, stale_version: int,
+                       do_refresh: Callable[[str], dict]) -> Credentials:
+        with self._refresh_lock_for(project_id):
+            expired: AccAuthExpired | None = None
+            with self._pool.connection() as conn:
+                with conn.transaction():
+                    conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                    conn.execute("SET LOCAL lock_timeout = '15s'")
+                    creds = _creds(conn.execute(
+                        "SELECT access_token, refresh_token, expires_at, version"
+                        " FROM acc_credentials WHERE id = %s FOR UPDATE",
+                        (project_id,)).fetchone(), self._box)
+                    if creds is None:
+                        raise AccAuthExpired()
+                    if creds.version != stale_version:
+                        return creds  # someone else refreshed (or reconnected) already
+                    # ACC rotates the refresh token: never refresh what we could not store
+                    self._box.require_sealable()
+                    try:
+                        tok = do_refresh(creds.refresh_token)
+                    except AccAuthExpired as e:
+                        # the refresh token is dead: drop the credentials and COMMIT that
+                        conn.execute("DELETE FROM acc_credentials WHERE id = %s", (project_id,))
+                        conn.execute("UPDATE acc_identity SET connected = false"
+                                     " WHERE id = %s", (project_id,))
+                        self._audit(conn, project_id, "system", "disconnected",
+                                    {"reason": "refresh_failed"})
+                        expired = e
+                    else:
+                        # any other exception propagates and rolls the transaction back
+                        refresh_token = tok.get("refresh_token") or creds.refresh_token
+                        sealed = (self._box.seal(tok["access_token"]),
+                                  self._box.seal(refresh_token))
+                        (cred_version,) = conn.execute(
+                            "UPDATE acc_identity SET credentials_version = credentials_version + 1"
+                            " WHERE id = %s RETURNING credentials_version",
+                            (project_id,)).fetchone()
+                        new = Credentials(
+                            access_token=tok["access_token"],
+                            refresh_token=refresh_token,
+                            expires_at=self.now() + timedelta(seconds=int(tok["expires_in"])),
+                            version=int(cred_version))
+                        conn.execute(
+                            "UPDATE acc_credentials SET access_token = %s, refresh_token = %s,"
+                            " expires_at = %s, version = %s WHERE id = %s",
+                            (*sealed, new.expires_at, new.version, project_id))
+            if expired is not None:
+                raise expired
+            return new
+
+    def reseal_tokens(self, *, dry_run: bool = False) -> dict:
+        box = self._box
+        if not dry_run:
+            box.require_sealable()
+        counts = {"rows": 0, "resealed": 0, "unreadable": 0}
+        with self._tx() as conn:
+            ids = [r[0] for r in conn.execute("SELECT id FROM acc_credentials ORDER BY id")]
+        for cid in ids:
+            # one short transaction per row; the row lock serialises with refresh/replace
+            with self._tx() as conn:
+                row = conn.execute("SELECT access_token, refresh_token FROM acc_credentials"
+                                   " WHERE id = %s FOR UPDATE", (cid,)).fetchone()
+                if row is None:
+                    continue  # disconnected meanwhile
+                counts["rows"] += 1
+                try:
+                    stale = [box.needs_reseal(v) for v in row]
+                except TokenCryptoError:
+                    counts["unreadable"] += 1
+                    continue
+                if not any(stale):
+                    continue
+                counts["resealed"] += 1
+                if not dry_run:
+                    # same tokens, so the credential version is unchanged
+                    conn.execute("UPDATE acc_credentials SET access_token = %s,"
+                                 " refresh_token = %s WHERE id = %s",
+                                 (box.reseal(row[0]), box.reseal(row[1]), cid))
+        return counts
+
+    def get_acc_identity(self, project_id) -> dict | None:
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT user_id, name, email, version, connected_at, connected_by,"
+                "  EXISTS (SELECT 1 FROM acc_credentials WHERE id = %s)"
+                " FROM acc_identity WHERE id = %s AND user_id IS NOT NULL",
+                (project_id, project_id)).fetchone()
+        if row is None:
+            return None
+        user_id, name, email, version, at, by, connected = row
+        return {"user_id": user_id, "name": name, "email": email or "",
+                "connected": bool(connected), "version": int(version),
+                "connected_at": at.astimezone(UTC).isoformat() if at else None,
+                "connected_by": by}
+
+    def set_connection_user(self, project_id, user_id, name, email, by, *,
+                            expect_platform=None, expect_generation=None) -> int:
+        with self._tx() as conn:
+            # lock order everywhere: projects, then acc_identity
+            if expect_platform is not None:
+                self._check_platform(conn, project_id, expect_platform)
+            row = conn.execute(
+                "UPDATE acc_identity SET user_id = %s, name = %s, email = %s,"
+                "  version = version + 1 WHERE id = %s RETURNING version",
+                (user_id, name, email or "", project_id)).fetchone()
+            if row is None:
+                raise KeyError(project_id)
+            if expect_generation is not None and int(row[0]) != int(expect_generation) + 1:
+                raise ValueError(CONNECTION_CHANGED)  # rolls the update back
+            self._audit(conn, project_id, by, "connection_user_set",
+                        {"name": name, "email": email or ""})
+            return int(row[0])
+
+    def clear_connection_user(self, project_id, by) -> bool:
+        with self._tx() as conn:
+            return self._clear_connection_user(conn, project_id, by)
+
+    def _clear_connection_user(self, conn, project_id, by) -> bool:
+        row = conn.execute(
+            "UPDATE acc_identity SET user_id = NULL, name = NULL, email = '',"
+            "  version = version + 1 WHERE id = %s AND user_id IS NOT NULL"
+            " RETURNING version", (project_id,)).fetchone()
+        if row is None:
+            return False
+        self._audit(conn, project_id, by, "connection_user_cleared", {})
+        return True
+
+    # ------------------------------------------------------------ oauth state
+
+    def create_oauth_state(self, project_id, admin_oid, admin_upn,
+                           admin_emails=()) -> tuple[str, str]:
+        state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        now = self.now()
+        with self._tx() as conn:
+            conn.execute("DELETE FROM oauth_states WHERE expires_at < %s", (now,))
+            conn.execute(
+                "INSERT INTO oauth_states (state, browser_nonce, admin_oid, expires_at,"
+                "  project_id, admin_upn, admin_emails) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                (state, nonce, admin_oid, now + timedelta(seconds=OAUTH_STATE_TTL_SECONDS),
+                 project_id, admin_upn, normalize_emails(admin_emails)))
+        return state, nonce
+
+    def consume_oauth_state(self, state, browser_nonce):
+        with self._tx() as conn:  # single use, even on mismatch
+            row = conn.execute(
+                "DELETE FROM oauth_states WHERE state = %s"
+                " RETURNING browser_nonce, admin_oid, expires_at, project_id, admin_upn,"
+                "   admin_emails",
+                (state,)).fetchone()
+        if row is None:
+            return None
+        nonce, oid, expires, project_id, upn, emails = row
+        if (project_id is None or self.now() > expires
+                or not hmac.compare_digest(nonce, browser_nonce or "")):
+            return None
+        return project_id, oid, upn or "", tuple(normalize_emails(emails or ()))
+
+    # ------------------------------------------------------------ register existing
+
+    @staticmethod
+    def _row_counts(conn, project_id) -> dict[str, int]:
+        # table names come from the PROJECT_DATA_TABLES constant, never from input
+        sql = " UNION ALL ".join(
+            f"SELECT '{t}', count(*) FROM {t} WHERE project_id = %(pid)s"
+            for t in PROJECT_DATA_TABLES)
+        rows = dict(conn.execute(sql, {"pid": project_id}).fetchall())
+        return {t: int(rows.get(t, 0)) for t in PROJECT_DATA_TABLES}
+
+    def project_row_counts(self, project_id) -> dict[str, int]:
+        with self._tx() as conn:
+            return self._row_counts(conn, project_id)
+
+    def register_existing(self, project_id, name, by, seed_people) -> dict:
+        check_new_project(project_id, "acc")
+        name = check_project_name(name)
+        legacy = LEGACY_CONNECTION_ID
+        now = self.now()
+        with self._tx() as conn:
+            # lock order everywhere: acc_credentials, then acc_identity
+            conn.execute("SELECT 1 FROM acc_credentials WHERE id IN (%s, %s) FOR UPDATE",
+                         (legacy, project_id))
+            if conn.execute("SELECT 1 FROM projects WHERE id = %s",
+                            (project_id,)).fetchone() is not None:
+                raise ValueError(f"project {project_id!r} already exists")
+            has_legacy = conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM acc_credentials WHERE id = %(g)s)"
+                "    OR EXISTS (SELECT 1 FROM acc_identity WHERE id = %(g)s)",
+                {"g": legacy}).fetchone()[0]
+            counts = self._row_counts(conn, project_id)
+            if not has_legacy and not any(counts.values()):
+                raise ValueError(f"nothing to register under {project_id!r}")
+            if has_legacy and conn.execute(
+                    "SELECT EXISTS (SELECT 1 FROM acc_credentials WHERE id = %(p)s)"
+                    "    OR EXISTS (SELECT 1 FROM acc_identity WHERE id = %(p)s)",
+                    {"p": project_id}).fetchone()[0]:
+                raise ValueError(f"project {project_id!r} already has a connection")
+            # highlight_source 'legacy': the existing project keeps today's flags until switched
+            conn.execute(
+                "INSERT INTO projects (id, name, connector, connector_settings, scope, status,"
+                " highlight_source, created_at, created_by, updated_at, updated_by)"
+                " VALUES (%s, %s, 'acc', %s, %s, 'active', 'legacy', %s, %s, %s, %s)",
+                (project_id, name, Jsonb({"project_id": project_id}), Jsonb(default_scope()),
+                 now, by, now, by))
+            if has_legacy:
+                conn.execute("UPDATE acc_credentials SET id = %s WHERE id = %s",
+                             (project_id, legacy))
+                conn.execute("UPDATE acc_identity SET id = %s WHERE id = %s",
+                             (project_id, legacy))
+            seeded = self._merge_people(conn, project_id, seed_people or {}, "seed", None)
+            self._audit(conn, project_id, by, "project_registered",
+                        {"name": name, "connectionRelabeled": bool(has_legacy),
+                         "seedPeople": seeded})
+        return {"connectionRelabeled": bool(has_legacy), "seedPeople": seeded,
+                "rowsUnderProject": counts}
+
+    def unregister_existing(self, project_id, by) -> None:
+        legacy = LEGACY_CONNECTION_ID
+        with self._tx() as conn:
+            conn.execute("SELECT 1 FROM acc_credentials WHERE id IN (%s, %s) FOR UPDATE",
+                         (legacy, project_id))
+            if conn.execute("SELECT 1 FROM projects WHERE id = %s FOR UPDATE",
+                            (project_id,)).fetchone() is None:
+                raise KeyError(project_id)
+            if conn.execute("SELECT 1 FROM project_members WHERE project_id = %s LIMIT 1",
+                            (project_id,)).fetchone() is not None:
+                raise ValueError(f"project {project_id!r} has members")
+            if conn.execute("SELECT 1 FROM projects WHERE id <> %s LIMIT 1",
+                            (project_id,)).fetchone() is not None:
+                raise ValueError("another project exists")
+            if conn.execute(
+                    "SELECT EXISTS (SELECT 1 FROM acc_credentials WHERE id = %(g)s)"
+                    "    OR EXISTS (SELECT 1 FROM acc_identity WHERE id = %(g)s)",
+                    {"g": legacy}).fetchone()[0]:
+                raise ValueError("a legacy connection already exists")
+            conn.execute("UPDATE acc_credentials SET id = %s WHERE id = %s", (legacy, project_id))
+            conn.execute("UPDATE acc_identity SET id = %s WHERE id = %s", (legacy, project_id))
+            conn.execute("DELETE FROM oauth_states WHERE project_id = %s", (project_id,))
+            # the rows referencing the project row (constants, not input: the catalog, views
+            # and highlight rules); view decisions have no foreign key and stay, as
+            # review_decisions do
+            for table in (*_CAT_TABLES, "views", "highlight_rules"):
+                conn.execute(f"DELETE FROM {table} WHERE project_id = %s", (project_id,))
+            conn.execute("DELETE FROM projects WHERE id = %s", (project_id,))
+            self._audit(conn, project_id, by, "project_unregistered", {})
+
+    # ------------------------------------------------------------ projects, members, audit
+
+    def _audit(self, conn, project_id, by, action, detail) -> None:
+        conn.execute(
+            "INSERT INTO audit_log (at, by_user, project_id, action, detail)"
+            " VALUES (%s, %s, %s, %s, %s)",
+            (self.now(), by, project_id, action, Jsonb(detail)))
+
+    @staticmethod
+    def _need_project(conn, project_id) -> None:
+        if conn.execute("SELECT 1 FROM projects WHERE id = %s", (project_id,)).fetchone() is None:
+            raise KeyError(project_id)
+
+    @staticmethod
+    def _lock_project(conn, project_id) -> None:
+        """Lock the project row (serialises the project's settings, views and shadow
+        counters, also a first write that has no row of its own to lock yet)."""
+        if conn.execute("SELECT 1 FROM projects WHERE id = %s FOR UPDATE",
+                        (project_id,)).fetchone() is None:
+            raise KeyError(project_id)
+
+    def create_project(self, project_id, name, connector, by) -> dict:
+        check_new_project(project_id, connector)
+        now = self.now()
+        try:
+            with self._tx() as conn:
+                row = conn.execute(
+                    "INSERT INTO projects (id, name, connector, scope, status,"
+                    " created_at, created_by, updated_at, updated_by)"
+                    " VALUES (%s, %s, %s, %s, 'setup', %s, %s, %s, %s)"
+                    f" RETURNING {_PROJECT_COLS}",
+                    (project_id, name, connector, Jsonb(default_scope()), now, by, now, by)
+                ).fetchone()
+                self._audit(conn, project_id, by, "project_created",
+                            {"name": name, "connector": connector})
+        except psycopg.errors.UniqueViolation:
+            raise ValueError(f"project {project_id!r} already exists") from None
+        return _project(row)
+
+    def get_project(self, project_id) -> dict | None:
+        with self._tx() as conn:
+            row = conn.execute(f"SELECT {_PROJECT_COLS} FROM projects WHERE id = %s",
+                               (project_id,)).fetchone()
+        return _project(row) if row else None
+
+    def list_projects(self) -> list[dict]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT {_PROJECT_COLS} FROM projects ORDER BY name, id").fetchall()
+        return [_project(r) for r in rows]
+
+    def update_project(self, project_id, changes, by) -> dict:
+        check_project_changes(changes)
+        sets, params = [], []
+        for key, value in changes.items():
+            sets.append(f"{key} = %s")  # key is one of the whitelisted names
+            params.append(Jsonb(value) if key == "scope" else value)
+        with self._tx() as conn:
+            row = conn.execute(
+                f"UPDATE projects SET {', '.join(sets)}, updated_at = %s, updated_by = %s"
+                f" WHERE id = %s RETURNING {_PROJECT_COLS}",
+                (*params, self.now(), by, project_id)).fetchone()
+            if row is None:
+                raise KeyError(project_id)
+            self._audit(conn, project_id, by, "project_updated", {"changes": changes})
+        return _project(row)
+
+    def set_platform_project(self, project_id, hub_id, platform_project_id, name, region,
+                             by) -> dict:
+        settings = check_platform_project(hub_id, platform_project_id, name, region)
+        with self._tx() as conn:
+            row = conn.execute("SELECT connector_settings FROM projects WHERE id = %s"
+                               " FOR UPDATE", (project_id,)).fetchone()
+            if row is None:
+                raise KeyError(project_id)
+            old = normalize_platform_project_id((row[0] or {}).get("project_id"))
+            changed = old != settings["project_id"]
+            if changed:
+                # a running sync (holding the session lock) is about to write rows: locked too
+                (free,) = conn.execute("SELECT pg_try_advisory_xact_lock(%s, %s)",
+                                       (SYNC_LOCK_CLASS, _lock_key(project_id))).fetchone()
+                (has_data,) = conn.execute(
+                    "SELECT EXISTS (SELECT 1 FROM rfis WHERE project_id = %(p)s)"
+                    "    OR EXISTS (SELECT 1 FROM sync_state WHERE project_id = %(p)s)",
+                    {"p": project_id}).fetchone()
+                if has_data or not free:
+                    raise ValueError(PLATFORM_PROJECT_LOCKED)
+                conn.execute("DELETE FROM app_config WHERE project_id = %s AND ("
+                             + " OR ".join("starts_with(key, %s)"
+                                           for _ in PLATFORM_CONFIG_PREFIXES)
+                             + ")", (project_id, *PLATFORM_CONFIG_PREFIXES))
+                # table names are constants, never input
+                for table in ("people", "attachment_crawl", "rfi_derived", "history_attempts",
+                              "attribute_labels", *_CAT_TABLES):
+                    conn.execute(f"DELETE FROM {table} WHERE project_id = %s", (project_id,))
+            out = conn.execute(
+                "UPDATE projects SET connector_settings = %s, updated_at = %s, updated_by = %s"
+                f" WHERE id = %s RETURNING {_PROJECT_COLS}",
+                (Jsonb(settings), self.now(), by, project_id)).fetchone()
+            self._audit(conn, project_id, by, "platform_project_set",
+                        {"name": settings["name"], "region": settings["region"],
+                         "changed": changed})
+            if changed:
+                # the identity was proven against the previous pick: not syncable until
+                # identified against this one (same tx, so no sync sees the stale identity)
+                self._clear_connection_user(conn, project_id, by)
+        return _project(out)
+
+    def list_members(self, project_id) -> list[dict]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT {_MEMBER_COLS}"
+                " FROM project_members WHERE project_id = %s ORDER BY user_key",
+                (project_id,)).fetchall()
+        return [_member_view(r) for r in rows]
+
+    @staticmethod
+    def _member_row(conn, project_id, key):
+        return conn.execute(
+            f"SELECT {_MEMBER_COLS} FROM project_members WHERE project_id = %s AND user_key = %s",
+            (project_id, key)).fetchone()
+
+    @staticmethod
+    def _lock_initials(conn, project_id) -> None:
+        """Serialise initials changes in one project (taken before any member row lock)."""
+        conn.execute("SELECT pg_advisory_xact_lock(%s, %s)",
+                     (INITIALS_LOCK_CLASS, _lock_key(project_id)))
+
+    @staticmethod
+    def _derive_initials(conn, project_id, key) -> str:
+        """Give the member initials from their stored name when they have none (the caller
+        holds the initials lock); the new value or ""."""
+        row = conn.execute(
+            "SELECT display_name, initials FROM project_members"
+            " WHERE project_id = %s AND user_key = %s", (project_id, key)).fetchone()
+        if row is None or row[1] or not row[0]:
+            return ""
+        taken = [r[0] for r in conn.execute(
+            "SELECT initials FROM project_members WHERE project_id = %s AND user_key <> %s"
+            " AND initials IS NOT NULL", (project_id, key))]
+        value = unique_initials(row[0], taken)
+        if value:
+            conn.execute(
+                "UPDATE project_members SET initials = %s"
+                " WHERE project_id = %s AND user_key = %s AND initials IS NULL",
+                (value, project_id, key))
+        return value
+
+    def _fill_name(self, conn, project_id, key, name, by) -> dict:
+        name_set = False
+        if name:
+            name_set = conn.execute(
+                "UPDATE project_members SET display_name = %s WHERE project_id = %s"
+                " AND user_key = %s AND (display_name IS NULL OR display_name = '')"
+                " RETURNING 1", (name, project_id, key)).fetchone() is not None
+        initials = self._derive_initials(conn, project_id, key)
+        out = {"email": key, "nameSet": name_set, "initials": initials}
+        if name_set or initials:
+            self._audit(conn, project_id, by, "member_name_filled", out)
+        return out
+
+    def upsert_member(self, project_id, email, role, by, name="") -> dict:
+        check_role(role)
+        key = check_email(email)
+        name = check_member_name(name)
+        with self._tx() as conn:
+            self._need_project(conn, project_id)
+            self._lock_initials(conn, project_id)
+            old = conn.execute(
+                "SELECT role FROM project_members WHERE project_id = %s AND user_key = %s"
+                " FOR UPDATE", (project_id, key)).fetchone()
+            if old is None:
+                conn.execute(
+                    "INSERT INTO project_members"
+                    " (project_id, user_key, display_name, role, added_at, added_by)"
+                    " VALUES (%s, %s, %s, %s, %s, %s)",
+                    (project_id, key, name or None, role, self.now(), by))
+                initials = self._derive_initials(conn, project_id, key)
+                detail = {"email": key, "role": role}
+                if initials:
+                    detail["initials"] = initials
+                self._audit(conn, project_id, by, "member_added", detail)
+            else:
+                if old[0] != role:
+                    conn.execute(
+                        "UPDATE project_members SET role = %s WHERE project_id = %s"
+                        " AND user_key = %s", (role, project_id, key))
+                    self._audit(conn, project_id, by, "role_changed",
+                                {"email": key, "from": old[0], "to": role})
+                if name:
+                    self._fill_name(conn, project_id, key, name, by)
+            row = self._member_row(conn, project_id, key)
+        return _member_view(row)
+
+    def set_member_initials(self, project_id, email, initials, by) -> dict:
+        value = check_initials(initials)
+        key = (email or "").strip().lower()
+        with self._tx() as conn:
+            self._need_project(conn, project_id)
+            self._lock_initials(conn, project_id)
+            old = conn.execute(
+                "SELECT initials FROM project_members WHERE project_id = %s AND user_key = %s"
+                " FOR UPDATE", (project_id, key)).fetchone()
+            if old is None:
+                raise KeyError(key)
+            if conn.execute(
+                    "SELECT 1 FROM project_members WHERE project_id = %s AND user_key <> %s"
+                    " AND upper(initials) = %s", (project_id, key, value)).fetchone():
+                raise ValueError(INITIALS_TAKEN)
+            if old[0] != value:
+                conn.execute(
+                    "UPDATE project_members SET initials = %s"
+                    " WHERE project_id = %s AND user_key = %s", (value, project_id, key))
+                self._audit(conn, project_id, by, "member_initials_set",
+                            {"email": key, "from": old[0] or "", "to": value})
+            row = self._member_row(conn, project_id, key)
+        return _member_view(row)
+
+    def fill_member_name(self, project_id, email, name, by) -> dict:
+        name = check_member_name(name)
+        key = (email or "").strip().lower()
+        with self._tx() as conn:
+            self._lock_initials(conn, project_id)
+            if conn.execute(
+                    "SELECT 1 FROM project_members WHERE project_id = %s AND user_key = %s"
+                    " FOR UPDATE", (project_id, key)).fetchone() is None:
+                raise KeyError(key)
+            return self._fill_name(conn, project_id, key, name, by)
+
+    def remove_member(self, project_id, email, by) -> bool:
+        key = (email or "").strip().lower()
+        with self._tx() as conn:
+            row = conn.execute(
+                "DELETE FROM project_members WHERE project_id = %s AND user_key = %s"
+                " RETURNING role", (project_id, key)).fetchone()
+            if row is None:
+                return False
+            self._audit(conn, project_id, by, "member_removed", {"email": key, "role": row[0]})
+        return True
+
+    def member_role(self, project_id, oid, emails, display_name="") -> str | None:
+        keys = normalize_emails(emails)
+        oid = oid or ""
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT user_key, role, entra_oid, display_name FROM project_members"
+                " WHERE project_id = %s AND ((%s <> '' AND entra_oid = %s)"
+                "   OR (user_key = ANY(%s) AND (entra_oid IS NULL OR entra_oid = %s)))"
+                " ORDER BY (entra_oid = %s) DESC NULLS LAST, user_key LIMIT 1",
+                (project_id, oid, oid, keys, oid, oid)).fetchone()
+            if row is None:
+                return None
+            user_key, role, member_oid, name = row
+            if oid and member_oid == oid:
+                return role  # matched by account: nothing to fill
+            fill_name = bool(display_name) and not name
+            if fill_name:
+                self._lock_initials(conn, project_id)  # before any member row lock
+            if oid and member_oid is None:
+                conn.execute(
+                    "UPDATE project_members SET entra_oid = %s WHERE project_id = %s"
+                    " AND user_key = %s", (oid, project_id, user_key))
+            if fill_name:
+                filled = conn.execute(
+                    "UPDATE project_members SET display_name = %s WHERE project_id = %s"
+                    " AND user_key = %s AND (display_name IS NULL OR display_name = '')"
+                    " RETURNING 1", (display_name, project_id, user_key)).fetchone()
+                if filled:
+                    self._derive_initials(conn, project_id, user_key)
+        return role
+
+    def memberships(self, oid, emails) -> dict[str, str]:
+        oid = oid or ""
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT project_id, role FROM project_members"
+                " WHERE (%s <> '' AND entra_oid = %s)"
+                "   OR (user_key = ANY(%s) AND (entra_oid IS NULL OR entra_oid = %s))",
+                (oid, oid, normalize_emails(emails), oid)).fetchall()
+        return {pid: role for pid, role in rows}
+
+    def add_audit(self, project_id, by, action, detail) -> None:
+        with self._tx() as conn:
+            self._audit(conn, project_id, by, action, detail)
+
+    def list_audit(self, project_id, limit=100) -> list[dict]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT at, by_user, action, detail FROM audit_log WHERE project_id = %s"
+                " ORDER BY at DESC, id DESC LIMIT %s", (project_id, limit)).fetchall()
+        return [{"at": at.isoformat(), "by": by, "action": action, "detail": detail}
+                for at, by, action, detail in rows]
+
+    # ------------------------------------------------------------ config
+
+    def get_config(self, project_id, key) -> Any | None:
+        with self._tx() as conn:
+            row = conn.execute("SELECT value FROM app_config WHERE project_id = %s AND key = %s",
+                               (project_id, key)).fetchone()
+        return row[0] if row else None
+
+    def set_config(self, project_id, key, value) -> None:
+        with self._tx() as conn:
+            self._put_config(conn, project_id, key, value)
+
+    def _put_config(self, conn, project_id, key, value) -> None:
+        conn.execute(
+            "INSERT INTO app_config (project_id, key, value, row_updated_at)"
+            " VALUES (%s, %s, %s, %s)"
+            " ON CONFLICT (project_id, key) DO UPDATE SET value = excluded.value,"
+            "   row_updated_at = excluded.row_updated_at"
+            # an unchanged value writes nothing (no new row version: `view_generation` and
+            # `row_updated_at` stay put)
+            " WHERE app_config.value IS DISTINCT FROM excluded.value",
+            (project_id, key, Jsonb(value), self.now()))
+
+    # ------------------------------------------------------------ condition-builder settings
+
+    def set_conditions_mode(self, project_id, mode, by) -> dict:
+        check_conditions_mode(mode)
+        with self._tx() as conn:
+            cur = conn.execute("SELECT conditions_mode FROM projects WHERE id = %s FOR UPDATE",
+                               (project_id,)).fetchone()
+            if cur is None:
+                raise KeyError(project_id)
+            row = conn.execute(
+                f"UPDATE projects SET conditions_mode = %s WHERE id = %s"
+                f" RETURNING {_PROJECT_COLS}", (mode, project_id)).fetchone()
+            self._audit(conn, project_id, by, "conditions_mode_set",
+                        {"before": cur[0], "after": mode})
+        return _project(row)
+
+    @staticmethod
+    def _settings_doc(conn, project_id, key, lock: bool) -> dict:
+        if key == "scope":
+            row = conn.execute(
+                "SELECT scope_version, scope FROM projects WHERE id = %s"
+                + (" FOR UPDATE" if lock else ""), (project_id,)).fetchone()
+            if row is None:
+                raise KeyError(project_id)
+            return {"version": row[0], "value": row[1]}
+        row = conn.execute("SELECT value FROM app_config WHERE project_id = %s AND key = %s",
+                           (project_id, key)).fetchone()
+        return row[0] if row else {"version": 0, "value": None}
+
+    def get_settings_doc(self, project_id, key) -> dict:
+        check_settings_key(key)
+        with self._tx() as conn:
+            return self._settings_doc(conn, project_id, key, lock=False)
+
+    def put_settings_doc(self, project_id, key, value, expected_version, by) -> int:
+        check_settings_key(key)
+        if key == "scope" and value is None:
+            raise ValueError("scope cannot be empty")
+        with self._tx() as conn:
+            self._lock_project(conn, project_id)
+            cur = self._settings_doc(conn, project_id, key, lock=True)
+            if cur["version"] != expected_version:
+                raise StaleSettings(cur["version"], cur["value"])
+            version = cur["version"] + 1
+            if key == "scope":
+                conn.execute("UPDATE projects SET scope = %s, scope_version = %s WHERE id = %s",
+                             (Jsonb(value), version, project_id))
+            else:
+                self._put_config(conn, project_id, key, {"version": version, "value": value})
+            self._audit(conn, project_id, by, SETTINGS_AUDIT_ACTIONS[key],
+                        {"before": cur["value"], "after": value})
+        return version
+
+    # ------------------------------------------------------------ shadow mode
+
+    def record_shadow(self, project_id, checks, mismatches, last) -> None:
+        with self._tx() as conn:  # bad counts raise inside: rolled back, nothing written
+            # lock the counters' own row (created empty first), not the project row: view
+            # requests record here and must not wait for a rescope holding the project row
+            self._need_project(conn, project_id)
+            conn.execute(
+                "INSERT INTO app_config (project_id, key, value, row_updated_at)"
+                " VALUES (%s, %s, %s, %s) ON CONFLICT (project_id, key) DO NOTHING",
+                (project_id, SHADOW_KEY, Jsonb(empty_shadow()), self.now()))
+            (current,) = conn.execute(
+                "SELECT value FROM app_config WHERE project_id = %s AND key = %s FOR UPDATE",
+                (project_id, SHADOW_KEY)).fetchone()
+            self._put_config(conn, project_id, SHADOW_KEY,
+                             plan_shadow(current, checks, mismatches, last, self.now()))
+
+    def get_shadow(self, project_id) -> dict:
+        return self.get_config(project_id, SHADOW_KEY) or empty_shadow()
+
+    # ------------------------------------------------------------ saved views
+
+    @staticmethod
+    def _views(conn, project_id) -> list[dict]:
+        rows = conn.execute(f"SELECT {_VIEW_SQL_COLS} FROM views WHERE project_id = %s",
+                            (project_id,)).fetchall()
+        return [dict(zip(VIEW_COLS, r)) for r in rows]
+
+    def list_views(self, project_id, kind, owner_key) -> list[dict]:
+        check_item_kind(kind)
+        with self._tx() as conn:
+            return sort_views(self._views(conn, project_id), kind, owner_key)
+
+    def list_all_views(self, project_id, kind) -> list[dict]:
+        check_item_kind(kind)
+        with self._tx() as conn:
+            views = self._views(conn, project_id)
+        return sorted((v for v in views if v["item_kind"] == kind),
+                      key=lambda v: v["id"].encode("utf-8"))
+
+    def get_view_def(self, project_id, view_id) -> dict | None:
+        with self._tx() as conn:
+            row = conn.execute(f"SELECT {_VIEW_SQL_COLS} FROM views"
+                               " WHERE project_id = %s AND id = %s",
+                               (project_id, view_id)).fetchone()
+        return dict(zip(VIEW_COLS, row)) if row else None
+
+    def _locked_views(self, conn, project_id, view_id=None, expected_version=None):
+        """(the project's views, the view `view_id` checked against `expected_version`) with
+        the project row locked; unknown project or view -> KeyError, stale -> StaleView."""
+        self._lock_project(conn, project_id)
+        views = self._views(conn, project_id)
+        if view_id is None:
+            return views, None
+        cur = next((v for v in views if v["id"] == view_id), None)
+        if cur is None:
+            raise KeyError(view_id)
+        if cur["version"] != expected_version:
+            raise StaleView(cur)
+        return views, cur
+
+    def _audit_view(self, conn, project_id, by, action, view_id, before, after) -> None:
+        if view_audited(before, after):
+            self._audit(conn, project_id, by, action, view_audit_detail(view_id, before, after))
+
+    def create_view(self, project_id, kind, view, by) -> dict:
+        with self._tx() as conn:
+            views, _ = self._locked_views(conn, project_id)
+            row = plan_new_view(views, kind, view, by, self.now())
+            conn.execute(_UPSERT_VIEW, _view_params(project_id, row))
+            self._audit_view(conn, project_id, by, "view_created", row["id"], None, row)
+        return row
+
+    def update_view(self, project_id, view_id, changes, expected_version, by) -> dict:
+        with self._tx() as conn:
+            views, cur = self._locked_views(conn, project_id, view_id, expected_version)
+            row = plan_view_update(views, cur, changes, by, self.now())
+            conn.execute(_UPSERT_VIEW, _view_params(project_id, row))
+            self._audit_view(conn, project_id, by, "view_updated", view_id, cur, row)
+        return row
+
+    def update_views(self, project_id, updates, by) -> list[dict]:
+        ids = [u[0] for u in updates]
+        if len(set(ids)) != len(ids):
+            raise ValueError("each view may be updated only once")
+        out: list[dict] = []
+        with self._tx() as conn:  # any raise rolls the whole batch back
+            views, _ = self._locked_views(conn, project_id)
+            by_id = {v["id"]: v for v in views}
+            for view_id, _, expected in updates:
+                cur = by_id.get(view_id)
+                if cur is None:
+                    raise KeyError(view_id)
+                if cur["version"] != expected:
+                    raise StaleView(cur)
+            now = self.now()
+            for view_id, changes, _ in updates:
+                cur = by_id[view_id]
+                row = plan_view_update(list(by_id.values()), cur, changes, by, now)
+                by_id[view_id] = row
+                conn.execute(_UPSERT_VIEW, _view_params(project_id, row))
+                self._audit_view(conn, project_id, by, "view_updated", view_id, cur, row)
+                out.append(row)
+        return out
+
+    def delete_view(self, project_id, view_id, expected_version, by) -> None:
+        with self._tx() as conn:
+            _, cur = self._locked_views(conn, project_id, view_id, expected_version)
+            conn.execute("DELETE FROM views WHERE project_id = %s AND id = %s",
+                         (project_id, view_id))
+            self._audit_view(conn, project_id, by, "view_deleted", view_id, cur, None)
+
+    def reorder_views(self, project_id, kind, ids, by) -> None:
+        with self._tx() as conn:
+            views, _ = self._locked_views(conn, project_id)
+            before = plan_reorder(views, kind, ids)
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "UPDATE views SET position = %s WHERE project_id = %s AND id = %s",
+                    [(i, project_id, vid) for i, vid in enumerate(ids)])
+            self._audit(conn, project_id, by, "views_reordered",
+                        {"before": before, "after": list(ids)})
+
+    # ------------------------------------------------------------ highlight rules
+
+    @staticmethod
+    def _rules(conn, project_id, kind) -> list[dict]:
+        rows = conn.execute(
+            f"SELECT {_RULE_SQL_COLS} FROM highlight_rules"
+            " WHERE project_id = %s AND item_kind = %s", (project_id, kind)).fetchall()
+        return sort_rules([dict(zip(RULE_COLS, r)) for r in rows])
+
+    def _locked_rules(self, conn, project_id, kind, rule_id=None, expected_version=None):
+        """(the kind's rules, the rule `rule_id` row-locked and checked against
+        `expected_version`) with the project row locked (serialises the cap, names and
+        positions); unknown project or rule -> KeyError, stale -> StaleRule(current)."""
+        self._lock_project(conn, project_id)
+        if rule_id is not None:
+            conn.execute("SELECT 1 FROM highlight_rules"
+                         " WHERE project_id = %s AND item_kind = %s AND id = %s FOR UPDATE",
+                         (project_id, kind, rule_id))
+        rules = self._rules(conn, project_id, kind)
+        if rule_id is None:
+            return rules, None
+        cur = next((r for r in rules if r["id"] == rule_id), None)
+        if cur is None:
+            raise KeyError(rule_id)
+        if cur["version"] != expected_version:
+            raise StaleRule(cur)
+        return rules, cur
+
+    @contextmanager
+    def _rule_names(self, name):
+        """Map the unique index on lower(name) to DuplicateName (the planned check
+        already catches it under the project lock; this is the database's backstop)."""
+        try:
+            yield
+        except psycopg.errors.UniqueViolation as e:
+            if e.diag.constraint_name == _RULE_NAME_INDEX:
+                raise DuplicateName(name, "rule") from None
+            raise
+
+    def list_highlight_rules(self, project_id, kind) -> list[dict]:
+        check_item_kind(kind)
+        with self._tx() as conn:
+            self._need_project(conn, project_id)
+            return self._rules(conn, project_id, kind)
+
+    def create_highlight_rule(self, project_id, kind, *, name, color, condition,
+                              enabled=True, by, rule_id=None) -> dict:
+        check_item_kind(kind)
+        with self._rule_names(name), self._tx() as conn:
+            rules, _ = self._locked_rules(conn, project_id, kind)
+            row = plan_new_rule(rules, kind, name=name, color=color, condition=condition,
+                                enabled=enabled, by=by, now=self.now(), rule_id=rule_id)
+            conn.execute(_INSERT_RULE, _rule_params(project_id, row))
+            self._audit(conn, project_id, by, "highlight_rule_created",
+                        rule_audit_detail(kind, None, row))
+        return row
+
+    def update_highlight_rule(self, project_id, kind, rule_id, *, expected_version, by,
+                              name=UNSET, color=UNSET, condition=UNSET,
+                              enabled=UNSET) -> dict:
+        check_item_kind(kind)
+        changes = check_rule_changes(
+            {k: v for k, v in (("name", name), ("color", color), ("condition", condition),
+                               ("enabled", enabled)) if v is not UNSET})
+        with self._rule_names(changes.get("name")), self._tx() as conn:
+            rules, cur = self._locked_rules(conn, project_id, kind, rule_id, expected_version)
+            row, action = plan_rule_update(rules, cur, changes, by, self.now())
+            if action is None:  # nothing changed: no write, no audit, no version bump
+                return cur
+            conn.execute(
+                "UPDATE highlight_rules SET name = %(name)s, color = %(color)s,"
+                " condition = %(condition)s, enabled = %(enabled)s, version = %(version)s,"
+                " updated_at = %(updated_at)s, updated_by = %(updated_by)s"
+                " WHERE project_id = %(pid)s AND item_kind = %(kind)s AND id = %(id)s",
+                _rule_params(project_id, row))
+            self._audit(conn, project_id, by, action, rule_audit_detail(kind, cur, row))
+        return row
+
+    @staticmethod
+    def _set_positions(conn, project_id, kind, ids) -> None:
+        with conn.cursor() as cur:
+            cur.executemany(
+                "UPDATE highlight_rules SET position = %s"
+                " WHERE project_id = %s AND item_kind = %s AND id = %s AND position <> %s",
+                [(i, project_id, kind, rid, i) for i, rid in enumerate(ids)])
+
+    def delete_highlight_rule(self, project_id, kind, rule_id, *, expected_version,
+                              by) -> None:
+        check_item_kind(kind)
+        with self._tx() as conn:
+            rules, cur = self._locked_rules(conn, project_id, kind, rule_id, expected_version)
+            conn.execute("DELETE FROM highlight_rules"
+                         " WHERE project_id = %s AND item_kind = %s AND id = %s",
+                         (project_id, kind, rule_id))
+            self._set_positions(conn, project_id, kind,
+                                [r["id"] for r in rules if r["id"] != rule_id])
+            self._audit(conn, project_id, by, "highlight_rule_deleted",
+                        rule_audit_detail(kind, cur, None))
+
+    def reorder_highlight_rules(self, project_id, kind, ids, *, by) -> list[dict]:
+        check_item_kind(kind)
+        with self._tx() as conn:
+            rules, _ = self._locked_rules(conn, project_id, kind)
+            before = plan_rules_reorder(rules, ids)
+            if before == list(ids):  # same order: nothing written
+                return rules
+            self._set_positions(conn, project_id, kind, ids)
+            self._audit(conn, project_id, by, "highlight_rule_reordered",
+                        {"kind": kind, "before": before, "after": list(ids)})
+            return self._rules(conn, project_id, kind)
+
+    def replace_highlight_rules(self, project_id, kind, rules, *, by, expect_empty=False) -> int:
+        rows = plan_replace_rules(kind, rules, by, self.now())
+        with self._rule_names(next((r["name"] for r in rows), "")), self._tx() as conn:
+            before, _ = self._locked_rules(conn, project_id, kind)
+            if expect_empty and before:
+                raise RulesChanged(before)
+            conn.execute("DELETE FROM highlight_rules WHERE project_id = %s AND item_kind = %s",
+                         (project_id, kind))
+            with conn.cursor() as cur:
+                cur.executemany(_INSERT_RULE, [_rule_params(project_id, r) for r in rows])
+            self._audit(conn, project_id, by, "highlight_rules_migrated",
+                        {"kind": kind, "before": [rule_audit(r) for r in before],
+                         "after": [rule_audit(r) for r in rows]})
+        return len(rows)
+
+    def set_highlight_source(self, project_id, source, *, by) -> dict:
+        check_highlight_source(source)
+        with self._tx() as conn:
+            cur = conn.execute("SELECT highlight_source FROM projects WHERE id = %s FOR UPDATE",
+                               (project_id,)).fetchone()
+            if cur is None:
+                raise KeyError(project_id)
+            row = conn.execute(
+                "UPDATE projects SET highlight_source = %s, updated_at = %s, updated_by = %s"
+                f" WHERE id = %s RETURNING {_PROJECT_COLS}",
+                (source, self.now(), by, project_id)).fetchone()
+            if cur[0] != source:
+                self._audit(conn, project_id, by, "highlight_source_set",
+                            {"from": cur[0], "to": source})
+        return _project(row)
+
+    # ------------------------------------------------------------ lookups
+
+    def merge_people(self, project_id, people, source, companies=None) -> int:
+        people_source_rank(source)
+        if not clean_people(people):
+            return 0
+        with self._tx() as conn:
+            return self._merge_people(conn, project_id, people, source, companies)
+
+    def _merge_people(self, conn, project_id, people, source, companies) -> int:
+        rank = people_source_rank(source)
+        people = clean_people(people)
+        if not people:
+            return 0
+        companies = {k: v for k, v in clean_people(companies).items() if k in people}
+        now = self.now()
+        stored = {r[0]: (r[1], r[2], r[3]) for r in conn.execute(
+            "SELECT user_id, name, source_rank, company FROM people"
+            " WHERE project_id = %s AND user_id = ANY(%s) FOR UPDATE",
+            (project_id, list(people))).fetchall()}
+        writes, changed = [], 0
+        for uid, name in people.items():
+            old = stored.get(uid)
+            # nothing to write: a higher-ranked name, or the same name and rank without a new
+            # company (every sync re-reads the same people; sources of one rank, attachment
+            # and activity, never flip the row back and forth)
+            if old is not None and (old[1] > rank or (
+                    old[:2] == (name, rank)
+                    and (uid not in companies or companies[uid] == old[2]))):
+                continue
+            if old is None or old[0] != name:
+                changed += 1
+            writes.append((uid, name))
+        if writes:
+            # the rank guard also covers rows another transaction inserted meanwhile
+            conn.execute(
+                "INSERT INTO people (project_id, user_id, name, source, source_rank,"
+                "                    row_updated_at, company)"
+                " SELECT %s, u, n, %s, %s, %s, c"
+                " FROM unnest(%s::text[], %s::text[], %s::text[]) AS t(u, n, c)"
+                " ON CONFLICT (project_id, user_id) DO UPDATE SET name = excluded.name,"
+                "   source = excluded.source, source_rank = excluded.source_rank,"
+                "   row_updated_at = excluded.row_updated_at,"
+                "   company = COALESCE(excluded.company, people.company)"
+                " WHERE people.source_rank <= excluded.source_rank"
+                "   AND (people.name, people.source_rank, people.company) IS DISTINCT FROM"
+                "     (excluded.name, excluded.source_rank,"
+                "      COALESCE(excluded.company, people.company))",
+                (project_id, source, rank, now, [w[0] for w in writes],
+                 [w[1] for w in writes], [companies.get(w[0]) for w in writes]))
+        if companies:
+            # a missing company is filled whatever the rank of the stored name
+            conn.execute(
+                "UPDATE people SET company = t.c"
+                " FROM unnest(%s::text[], %s::text[]) AS t(u, c)"
+                " WHERE people.project_id = %s AND people.user_id = t.u"
+                "   AND people.company IS NULL",
+                (list(companies), list(companies.values()), project_id))
+        return changed
+
+    def get_people(self, project_id) -> dict[str, str]:
+        with self._tx() as conn:
+            return {r[0]: r[1] for r in conn.execute(
+                "SELECT user_id, name FROM people WHERE project_id = %s", (project_id,))}
+
+    def get_companies(self, project_id) -> dict[str, str]:
+        with self._tx() as conn:
+            return {r[0]: r[1] for r in conn.execute(
+                "SELECT user_id, company FROM people WHERE project_id = %s"
+                " AND company IS NOT NULL", (project_id,))}
+
+    def set_locations(self, project_id, locations) -> None:
+        self.set_config(project_id, "locations",
+                        {str(k): str(v) for k, v in (locations or {}).items()})
+
+    def get_locations(self, project_id) -> dict[str, str]:
+        value = self.get_config(project_id, "locations")
+        return dict(value) if isinstance(value, dict) else {}
+
+    def get_crawl_signatures(self, project_id, ids=None) -> dict[str, str]:
+        sql = "SELECT rfi_id, signature FROM attachment_crawl WHERE project_id = %s"
+        params: tuple = (project_id,)
+        if ids is not None:
+            ids = list(ids)
+            if not ids:
+                return {}
+            sql += " AND rfi_id = ANY(%s)"
+            params = (project_id, ids)
+        with self._tx() as conn:
+            return {r[0]: r[1] for r in conn.execute(sql, params)}
+
+    def set_crawl_signatures(self, project_id, signatures) -> None:
+        items = [(str(k), str(v)) for k, v in (signatures or {}).items()]
+        if not items:
+            return
+        now = self.now()
+        with self._tx() as conn:
+            for i in range(0, len(items), BATCH_SIZE):
+                batch = items[i:i + BATCH_SIZE]
+                conn.execute(
+                    "INSERT INTO attachment_crawl (project_id, rfi_id, signature, crawled_at)"
+                    " SELECT %s, r, s, %s FROM unnest(%s::text[], %s::text[]) AS t(r, s)"
+                    " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
+                    "   signature = excluded.signature, crawled_at = excluded.crawled_at",
+                    (project_id, now, [b[0] for b in batch], [b[1] for b in batch]))
+
+    # ------------------------------------------------------------ derived
+
+    def get_activity_signatures(self, project_id, ids=None) -> dict[str, str]:
+        sql = ("SELECT rfi_id, activity_signature FROM rfi_derived WHERE project_id = %s"
+               " AND activity_signature IS NOT NULL")
+        params: tuple = (project_id,)
+        if ids is not None:
+            ids = list(ids)
+            if not ids:
+                return {}
+            sql += " AND rfi_id = ANY(%s)"
+            params = (project_id, ids)
+        with self._tx() as conn:
+            return {r[0]: r[1] for r in conn.execute(sql, params)}
+
+    def set_activity_results(self, project_id, results) -> None:
+        items = [(str(k), str(v[0]), v[1]) for k, v in (results or {}).items()]
+        if not items:
+            return
+        now = self.now()
+        with self._tx() as conn:
+            for i in range(0, len(items), BATCH_SIZE):
+                batch = items[i:i + BATCH_SIZE]
+                conn.execute(
+                    "INSERT INTO rfi_derived (project_id, rfi_id, activity_signature,"
+                    "  received_at, activity_crawled_at, row_updated_at)"
+                    " SELECT %s, r, s, t, %s, %s"
+                    " FROM unnest(%s::text[], %s::text[], %s::timestamptz[]) AS x(r, s, t)"
+                    " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
+                    "   activity_signature = excluded.activity_signature,"
+                    "   received_at = excluded.received_at,"
+                    "   activity_crawled_at = excluded.activity_crawled_at,"
+                    "   row_updated_at = excluded.row_updated_at"
+                    " WHERE (rfi_derived.activity_signature, rfi_derived.received_at)"
+                    "   IS DISTINCT FROM (excluded.activity_signature, excluded.received_at)",
+                    (project_id, now, now, [b[0] for b in batch], [b[1] for b in batch],
+                     [b[2] for b in batch]))
+
+    def set_activity_log(self, project_id, results) -> None:
+        items = [(str(k), str(v[0]), v[1], Jsonb(list(v[2] or [])))
+                 for k, v in (results or {}).items()]
+        if not items:
+            return
+        now = self.now()
+        with self._tx() as conn:
+            for i in range(0, len(items), BATCH_SIZE):
+                batch = items[i:i + BATCH_SIZE]
+                conn.execute(
+                    "INSERT INTO rfi_derived (project_id, rfi_id, activity_signature,"
+                    "  received_at, activity_entries, activity_crawled_at, row_updated_at)"
+                    " SELECT %s, r, s, t, e, %s, %s"
+                    " FROM unnest(%s::text[], %s::text[], %s::timestamptz[], %s::jsonb[])"
+                    "   AS x(r, s, t, e)"
+                    " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
+                    "   activity_signature = excluded.activity_signature,"
+                    "   received_at = excluded.received_at,"
+                    "   activity_entries = excluded.activity_entries,"
+                    "   received_def_hash = NULL,"
+                    "   history_inaccessible_at = NULL,"
+                    "   activity_crawled_at = excluded.activity_crawled_at,"
+                    "   row_updated_at = excluded.row_updated_at"
+                    # the same log again writes nothing (its received date, derived from
+                    # these entries, stays current); a read still clears the inaccessible mark
+                    " WHERE (rfi_derived.activity_signature, rfi_derived.received_at,"
+                    "        rfi_derived.activity_entries) IS DISTINCT FROM"
+                    "   (excluded.activity_signature, excluded.received_at,"
+                    "    excluded.activity_entries)"
+                    "   OR rfi_derived.history_inaccessible_at IS NOT NULL",
+                    (project_id, now, now, [b[0] for b in batch], [b[1] for b in batch],
+                     [b[2] for b in batch], [b[3] for b in batch]))
+
+    def set_rfi_comments(self, project_id, results) -> None:
+        items = [(str(k), str(v[0]), Jsonb(list(v[1] or [])))
+                 for k, v in (results or {}).items()]
+        if not items:
+            return
+        now = self.now()
+        with self._tx() as conn:
+            for i in range(0, len(items), BATCH_SIZE):
+                batch = items[i:i + BATCH_SIZE]
+                conn.execute(
+                    "INSERT INTO rfi_derived (project_id, rfi_id, comments_signature,"
+                    "  comments, comments_crawled_at, row_updated_at)"
+                    " SELECT %s, r, s, c, %s, %s"
+                    " FROM unnest(%s::text[], %s::text[], %s::jsonb[]) AS x(r, s, c)"
+                    " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
+                    "   comments_signature = excluded.comments_signature,"
+                    "   comments = excluded.comments,"
+                    "   comments_crawled_at = excluded.comments_crawled_at,"
+                    "   row_updated_at = excluded.row_updated_at"
+                    " WHERE (rfi_derived.comments_signature, rfi_derived.comments)"
+                    "   IS DISTINCT FROM (excluded.comments_signature, excluded.comments)",
+                    (project_id, now, now, [b[0] for b in batch], [b[1] for b in batch],
+                     [b[2] for b in batch]))
+
+    def get_history_signatures(self, project_id, ids) -> dict[str, tuple[str | None, str | None]]:
+        ids = list(ids)
+        if not ids:
+            return {}
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT rfi_id,"
+                "  CASE WHEN activity_entries IS NOT NULL AND NOT "
+                + _LOG_OLD_FORMAT_SQL.format(col="activity_entries") +
+                "   THEN activity_signature END,"
+                "  CASE WHEN comments IS NOT NULL THEN comments_signature END"
+                " FROM rfi_derived WHERE project_id = %s AND rfi_id = ANY(%s)"
+                "  AND ((activity_entries IS NOT NULL AND activity_signature IS NOT NULL)"
+                "    OR (comments IS NOT NULL AND comments_signature IS NOT NULL))",
+                (project_id, ids)).fetchall()
+        # an old-format log (entries without `model`) counts as unread (history.log_is_current)
+        return {r[0]: (r[1], r[2]) for r in rows if r[1] is not None or r[2] is not None}
+
+    def mark_history_stale(self, project_id, ids, attachments=True) -> None:
+        ids = sorted({str(i) for i in ids})
+        if not ids:
+            return
+        now = self.now()
+        with self._tx() as conn:
+            for i in range(0, len(ids), BATCH_SIZE):
+                batch = ids[i:i + BATCH_SIZE]
+                conn.execute(
+                    "INSERT INTO rfi_derived (project_id, rfi_id, activity_signature,"
+                    "  row_updated_at)"
+                    " SELECT %s, r, %s, %s FROM unnest(%s::text[]) AS x(r)"
+                    " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
+                    "   activity_signature = excluded.activity_signature,"
+                    "   row_updated_at = excluded.row_updated_at"
+                    " WHERE rfi_derived.activity_signature IS DISTINCT FROM"
+                    "   excluded.activity_signature",
+                    (project_id, STALE_SIGNATURE, now, batch))
+                if attachments:
+                    conn.execute(
+                        "UPDATE attachment_crawl SET signature = %s"
+                        " WHERE project_id = %s AND rfi_id = ANY(%s)",
+                        (STALE_SIGNATURE, project_id, batch))
+
+    def stale_history_ids(self, project_id) -> set[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT d.rfi_id FROM rfi_derived d JOIN rfis r"
+                "  ON r.project_id = d.project_id AND r.id = d.rfi_id AND r.deleted_at IS NULL"
+                " WHERE d.project_id = %s AND d.activity_signature = %s"
+                " UNION SELECT a.rfi_id FROM attachment_crawl a JOIN rfis r"
+                "  ON r.project_id = a.project_id AND r.id = a.rfi_id AND r.deleted_at IS NULL"
+                " WHERE a.project_id = %s AND a.signature = %s",
+                (project_id, STALE_SIGNATURE, project_id, STALE_SIGNATURE)).fetchall()
+        return {r[0] for r in rows}
+
+    def get_rfi_history(self, project_id, rfi_id) -> dict:
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT activity_entries, comments FROM rfi_derived"
+                " WHERE project_id = %s AND rfi_id = %s", (project_id, rfi_id)).fetchone()
+        if row is None:
+            return {"activity": None, "comments": None}
+        return {"activity": row[0], "comments": row[1]}
+
+    def set_attachment_names(self, project_id, names, *, files=None) -> None:
+        files = files or {}
+        items = [(str(k), Jsonb([str(x) for x in v or []]),
+                  Jsonb(list(files[k])) if files.get(k) is not None else None)
+                 for k, v in (names or {}).items()]
+        if not items:
+            return
+        now = self.now()
+        with self._tx() as conn:
+            for i in range(0, len(items), BATCH_SIZE):
+                batch = items[i:i + BATCH_SIZE]
+                conn.execute(
+                    "INSERT INTO rfi_derived (project_id, rfi_id, attachment_names,"
+                    "  attachment_files, row_updated_at)"
+                    " SELECT %s, r, n, f, %s"
+                    " FROM unnest(%s::text[], %s::jsonb[], %s::jsonb[]) AS x(r, n, f)"
+                    " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
+                    "   attachment_names = excluded.attachment_names,"
+                    "   attachment_files = excluded.attachment_files,"
+                    "   row_updated_at = excluded.row_updated_at"
+                    " WHERE (rfi_derived.attachment_names, rfi_derived.attachment_files)"
+                    "   IS DISTINCT FROM (excluded.attachment_names,"
+                    "                     excluded.attachment_files)",
+                    (project_id, now, [b[0] for b in batch], [b[1] for b in batch],
+                     [b[2] for b in batch]))
+
+    def get_rfi_derived(self, project_id, ids) -> dict[str, dict]:
+        ids = list(ids)
+        if not ids:
+            return {}
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT rfi_id, received_at, attachment_names, received_at_v2,"
+                "  received_def_hash, attachment_files, nya_first_seen_at, nya_last_seen_at,"
+                "  nya_seen_source, nya_seen_account, view_group, detail_stale FROM rfi_derived"
+                " WHERE project_id = %s AND rfi_id = ANY(%s)", (project_id, ids)).fetchall()
+        return {r[0]: {"receivedAt": r[1], "attachmentNames": list(r[2] or []),
+                       "attachmentFiles": list(r[5]) if r[5] is not None else None,
+                       "receivedAtV2": r[3], "receivedDefHash": r[4],
+                       "nyaFirstSeenAt": r[6], "nyaLastSeenAt": r[7], "nyaSeenSource": r[8],
+                       "nyaSeenAccount": r[9], "viewGroup": r[10], "detailStale": bool(r[11])}
+                for r in rows}
+
+    # The history half (Store protocol): a received date marks the RFI; the earliest sighting
+    # wins (time, source 'history', the identity account); last seen only moves forward; a
+    # None date never clears anything.
+    # `excluded` replaces the first sighting: a date earlier than the stored one (or none).
+    _EARLIER = "excluded.received_at_v2 < COALESCE(d.nya_first_seen_at, 'infinity')"
+    _RECEIVED_V2_UPSERT = f"""
+        INSERT INTO rfi_derived AS d (project_id, rfi_id, received_at_v2, received_def_hash,
+                                      row_updated_at, nya_first_seen_at, nya_last_seen_at,
+                                      nya_seen_source, nya_seen_account)
+        SELECT %(pid)s, x.r, x.t, x.h, %(now)s, x.t, x.t,
+               CASE WHEN x.t IS NOT NULL THEN 'history' END,
+               CASE WHEN x.t IS NOT NULL THEN %(user)s::text END
+        FROM unnest(%(ids)s::text[], %(t)s::timestamptz[], %(h)s::text[]) AS x(r, t, h)
+        ON CONFLICT (project_id, rfi_id) DO UPDATE SET
+            received_at_v2 = excluded.received_at_v2,
+            received_def_hash = excluded.received_def_hash,
+            row_updated_at = excluded.row_updated_at,
+            nya_first_seen_at = LEAST(d.nya_first_seen_at, excluded.received_at_v2),
+            nya_seen_source = CASE WHEN {_EARLIER} THEN 'history' ELSE d.nya_seen_source END,
+            nya_seen_account = CASE WHEN {_EARLIER}
+                THEN excluded.nya_seen_account ELSE d.nya_seen_account END,
+            nya_last_seen_at = CASE WHEN excluded.received_at_v2 IS NULL THEN d.nya_last_seen_at
+                ELSE GREATEST(d.nya_last_seen_at, excluded.received_at_v2) END
+        -- the same values again write nothing (source / account move only with the first
+        -- sighting, which is compared)
+        WHERE (d.received_at_v2, d.received_def_hash, d.nya_first_seen_at, d.nya_last_seen_at)
+            IS DISTINCT FROM (excluded.received_at_v2, excluded.received_def_hash,
+                              LEAST(d.nya_first_seen_at, excluded.received_at_v2),
+                              CASE WHEN excluded.received_at_v2 IS NULL
+                                  THEN d.nya_last_seen_at
+                                  ELSE GREATEST(d.nya_last_seen_at, excluded.received_at_v2)
+                              END)
+    """
+
+    @staticmethod
+    def _identity_user(conn, project_id) -> str | None:
+        """The project's connected ACC user id (None: no identity)."""
+        row = conn.execute("SELECT user_id FROM acc_identity WHERE id = %s",
+                           (project_id,)).fetchone()
+        return row[0] if row else None
+
+    def set_received_v2(self, project_id, values) -> None:
+        items = [(str(k), v[0], str(v[1])) for k, v in (values or {}).items()]
+        if not items:
+            return
+        now = self.now()
+        with self._tx() as conn:
+            user_id = self._identity_user(conn, project_id)
+            for i in range(0, len(items), BATCH_SIZE):
+                batch = items[i:i + BATCH_SIZE]
+                conn.execute(self._RECEIVED_V2_UPSERT, {
+                    "pid": project_id, "now": now, "user": user_id,
+                    "ids": [b[0] for b in batch], "t": [b[1] for b in batch],
+                    "h": [b[2] for b in batch]})
+
+    def received_backlog(self, project_id, def_hash, limit) -> dict[str, list[dict]]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT d.rfi_id, d.activity_entries FROM rfi_derived d"
+                " LEFT JOIN rfis r ON r.project_id = d.project_id AND r.id = d.rfi_id"
+                " WHERE d.project_id = %s AND d.activity_entries IS NOT NULL"
+                "   AND d.received_def_hash IS DISTINCT FROM %s"
+                " ORDER BY COALESCE(r.in_scope AND r.deleted_at IS NULL, false) DESC,"
+                "   r.acc_updated_at DESC NULLS LAST, d.rfi_id COLLATE \"C\""
+                " LIMIT %s", (project_id, def_hash, int(limit))).fetchall()
+        return {r[0]: r[1] for r in rows}
+
+    def merge_attribute_labels(self, project_id, attributes, options) -> dict[str, int]:
+        writes: list[tuple[str, str, str]] = [
+            (aid, "", name) for aid, name in clean_people(attributes).items()]
+        for aid, labels in (options or {}).items():
+            aid = str(aid or "").strip()
+            if aid:
+                writes.extend((aid, oid, label) for oid, label in clean_people(labels).items())
+        if not writes:
+            return {"attributes": 0, "options": 0}
+        now = self.now()
+        with self._tx() as conn:
+            stored = {(r[0], r[1]): r[2] for r in conn.execute(
+                "SELECT attr_id, option_id, label FROM attribute_labels"
+                " WHERE project_id = %s FOR UPDATE", (project_id,)).fetchall()}
+            changed = [w for w in writes if stored.get((w[0], w[1])) != w[2]]
+            if changed:
+                conn.execute(
+                    "INSERT INTO attribute_labels (project_id, attr_id, option_id, label,"
+                    "  row_updated_at)"
+                    " SELECT %s, a, o, l, %s FROM unnest(%s::text[], %s::text[], %s::text[])"
+                    "   AS t(a, o, l)"
+                    " ON CONFLICT (project_id, attr_id, option_id) DO UPDATE SET"
+                    "   label = excluded.label, row_updated_at = excluded.row_updated_at",
+                    (project_id, now, [c[0] for c in changed], [c[1] for c in changed],
+                     [c[2] for c in changed]))
+        n_attr = sum(1 for c in changed if c[1] == "")
+        return {"attributes": n_attr, "options": len(changed) - n_attr}
+
+    def get_attribute_labels(self, project_id) -> dict:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT attr_id, option_id, label FROM attribute_labels WHERE project_id = %s",
+                (project_id,)).fetchall()
+        out: dict = {"attributes": {}, "options": {}}
+        for aid, oid, label in rows:
+            if oid == "":
+                out["attributes"][aid] = label
+            else:
+                out["options"].setdefault(aid, {})[oid] = label
+        return out
+
+    # ------------------------------------------------------------ field catalog
+
+    @staticmethod
+    def _catalog_rows(conn, project_id, kind) -> tuple[dict[str, dict], dict[tuple, dict]]:
+        fields = {r[0]: dict(zip(CATALOG_FIELD_COLS, r)) for r in conn.execute(
+            f"SELECT {', '.join(CATALOG_FIELD_COLS)} FROM catalog_fields"
+            " WHERE project_id = %s AND item_kind = %s ORDER BY field_key COLLATE \"C\"",
+            (project_id, kind)).fetchall()}
+        options = {(r[0], r[1]): dict(zip(CATALOG_OPTION_COLS, r)) for r in conn.execute(
+            f"SELECT {', '.join(CATALOG_OPTION_COLS)} FROM catalog_options"
+            " WHERE project_id = %s AND item_kind = %s"
+            " ORDER BY field_key COLLATE \"C\", option_id COLLATE \"C\"",
+            (project_id, kind)).fetchall()}
+        return fields, options
+
+    def get_catalog(self, project_id, kind) -> dict:
+        check_item_kind(kind)
+        with self._tx() as conn:
+            row = conn.execute("SELECT version FROM catalog_versions"
+                               " WHERE project_id = %s AND item_kind = %s",
+                               (project_id, kind)).fetchone()
+            fields, options = self._catalog_rows(conn, project_id, kind)
+        return {"version": int(row[0]) if row else 0, "fields": list(fields.values()),
+                "options": list(options.values())}
+
+    def _lock_catalog(self, conn, project_id, kind) -> int:
+        """The project's catalog lock: its `catalog_versions` row (created at 0), held FOR
+        UPDATE until the transaction ends. Returns the current version. Lock order as
+        `set_platform_project` (which clears the catalog): the project row first (KEY SHARE,
+        so a concurrent platform change finishes first), then the version row."""
+        if conn.execute("SELECT 1 FROM projects WHERE id = %s FOR KEY SHARE",
+                        (project_id,)).fetchone() is None:
+            raise KeyError(project_id)
+        conn.execute("INSERT INTO catalog_versions (project_id, item_kind, version)"
+                     " VALUES (%s, %s, 0) ON CONFLICT (project_id, item_kind) DO NOTHING",
+                     (project_id, kind))
+        (version,) = conn.execute(
+            "SELECT version FROM catalog_versions WHERE project_id = %s AND item_kind = %s"
+            " FOR UPDATE", (project_id, kind)).fetchone()
+        return int(version)
+
+    @staticmethod
+    def _write_catalog(conn, project_id, kind, fields, options, bump: bool) -> int | None:
+        """Upsert planned rows (fields first: options reference them); bump the version once
+        when `bump`. Returns the new version (None when not bumped)."""
+        ids = {"pid": project_id, "kind": kind}
+        with conn.cursor() as cur:
+            if fields:
+                cur.executemany(_UPSERT_CATALOG_FIELD, [{**r, **ids} for r in fields])
+            if options:
+                cur.executemany(_UPSERT_CATALOG_OPTION, [{**r, **ids} for r in options])
+        if not bump:
+            return None
+        (version,) = conn.execute(
+            "INSERT INTO catalog_versions (project_id, item_kind, version) VALUES (%s, %s, 1)"
+            " ON CONFLICT (project_id, item_kind)"
+            " DO UPDATE SET version = catalog_versions.version + 1 RETURNING version",
+            (project_id, kind)).fetchone()
+        return int(version)
+
+    def record_discovered(self, project_id, kind, discovered, seen_at) -> int:
+        check_item_kind(kind)
+        if not discovered:
+            return 0
+        with self._tx() as conn:
+            self._lock_catalog(conn, project_id, kind)
+            fields, options = self._catalog_rows(conn, project_id, kind)
+            new_fields, new_options, n = plan_discovered(fields, options, discovered, seen_at,
+                                                         self.now())
+            self._write_catalog(conn, project_id, kind, new_fields, new_options, n > 0)
+        return n
+
+    def set_catalog_names(self, project_id, kind, source, fields, options, by, *,
+                          clear=None) -> dict:
+        check_item_kind(kind)
+        with self._tx() as conn:
+            self._lock_catalog(conn, project_id, kind)
+            cur_fields, cur_options = self._catalog_rows(conn, project_id, kind)
+            new_fields, new_options, counts = plan_names(cur_fields, cur_options, source,
+                                                         fields, options, by, self.now(),
+                                                         clear)
+            self._write_catalog(conn, project_id, kind, new_fields, new_options,
+                                any(counts.values()))
+        return counts
+
+    def update_catalog_field(self, project_id, kind, key, *, name=UNSET, hidden=UNSET,
+                             expected_version, by) -> int:
+        check_item_kind(kind)
+        with self._tx() as conn:
+            version = self._lock_catalog(conn, project_id, kind)
+            if version != expected_version:
+                raise StaleCatalog(version)
+            fields, _ = self._catalog_rows(conn, project_id, kind)
+            row, before, after = plan_field_update(fields, key, name, hidden, by, self.now())
+            if row is None:
+                return version
+            version = self._write_catalog(conn, project_id, kind, [row], [], True)
+            self._audit(conn, project_id, by, "field_updated",
+                        catalog_audit_detail(key, None, before, after))
+        return version
+
+    def update_catalog_option(self, project_id, kind, key, option_id, *, name=UNSET,
+                              hidden=UNSET, expected_version, by) -> int:
+        check_item_kind(kind)
+        with self._tx() as conn:
+            version = self._lock_catalog(conn, project_id, kind)
+            if version != expected_version:
+                raise StaleCatalog(version)
+            fields, options = self._catalog_rows(conn, project_id, kind)
+            row, before, after = plan_option_update(fields, options, key, option_id, name,
+                                                    hidden, by, self.now())
+            if row is None:
+                return version
+            version = self._write_catalog(conn, project_id, kind, [], [row], True)
+            self._audit(conn, project_id, by, "option_updated",
+                        catalog_audit_detail(key, option_id, before, after))
+        return version
+
+    def get_rfi_data_version(self, project_id) -> str:
+        with self._tx() as conn:
+            count, last = conn.execute(
+                "SELECT count(*), max(row_updated_at) FROM rfis WHERE project_id = %s",
+                (project_id,)).fetchone()
+        return f"{int(count)}:{last.isoformat() if last else ''}"
+
+    def view_generation(self, project_id) -> str:
+        with self._tx() as conn:
+            (gen,) = conn.execute(_VIEW_GENERATION_SQL, {
+                "p": project_id, "skip": list(VIEW_GENERATION_SKIP_CONFIG)}).fetchone()
+        return str(gen)
+
+    def rfi_versions(self, project_id) -> dict[str, str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT r.id, {_ROW_VERSION_SQL} FROM {_RFI_FROM}"
+                " WHERE r.project_id = %s AND r.deleted_at IS NULL", (project_id,)).fetchall()
+        return {r[0]: r[1] for r in rows}
+
+    def rfi_rows_versioned(self, project_id, ids) -> dict[str, tuple[str, StoredRfi, bool]]:
+        sql = (f"SELECT r.id, {_ROW_VERSION_SQL}, r.in_scope, {_RFI_COLS} FROM {_RFI_FROM}"
+               " WHERE r.project_id = %s AND r.deleted_at IS NULL")
+        params: tuple = (project_id,)
+        if ids is not None:
+            ids = sorted({str(i) for i in ids})
+            if not ids:
+                return {}
+            sql += " AND r.id = ANY(%s)"
+            params = (project_id, ids)
+        with self._tx() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return {r[0]: (r[1], _rfi(r[3:]), bool(r[2])) for r in rows}
+
+    def list_rfis(self, project_id) -> list[dict]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT data FROM rfis WHERE project_id = %s AND deleted_at IS NULL"
+                " ORDER BY id COLLATE \"C\"", (project_id,)).fetchall()
+        return [r[0] for r in rows]
+
+    def list_custom_attributes(self, project_id) -> list[tuple[str, list]]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT COALESCE(data->>'customIdentifier', ''), data->'customAttributes'"
+                " FROM rfis WHERE project_id = %s AND deleted_at IS NULL"
+                " ORDER BY id COLLATE \"C\"", (project_id,)).fetchall()
+        return [(ident, attrs if isinstance(attrs, list) else []) for ident, attrs in rows]
+
+    def rfi_folder_urns(self, project_id) -> set[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT data->>'virtualFolderUrn' FROM rfis"
+                " WHERE project_id = %s AND deleted_at IS NULL"
+                "   AND COALESCE(data->>'virtualFolderUrn', '') <> ''", (project_id,)).fetchall()
+        return {r[0] for r in rows}
+
+    # ------------------------------------------------------------ decisions
+
+    def get_decisions(self, project_id, increment) -> dict[str, Decision]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT rfi_id, increment, decision, signature, version, decided_at, decided_by"
+                " FROM review_decisions WHERE project_id = %s AND increment = %s",
+                (project_id, increment)).fetchall()
+        return {r[0]: Decision(*r) for r in rows}
+
+    def decide_atomic(self, project_id, increment, rfi_id, decision, expected_version,
+                      expected_signature, evaluate, decided_by, *, mirror=None) -> Decision:
+        version, now = self._decide("review_decisions", project_id, increment, rfi_id,
+                                    decision, expected_version, expected_signature, evaluate,
+                                    decided_by, mirror, "view_decisions")
+        return Decision(rfi_id=rfi_id, increment=increment, decision=decision,
+                        signature=expected_signature, version=version, decided_at=now,
+                        decided_by=decided_by)
+
+    def get_view_decisions(self, project_id, view_id) -> dict[str, ViewDecision]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT rfi_id, view_id, decision, signature, version, decided_at, decided_by"
+                " FROM view_decisions WHERE project_id = %s AND view_id = %s",
+                (project_id, view_id)).fetchall()
+        return {r[0]: ViewDecision(*r) for r in rows}
+
+    def decide_view_atomic(self, project_id, view_id, rfi_id, decision, expected_version,
+                           expected_signature, evaluate, decided_by, *,
+                           mirror=None) -> ViewDecision:
+        version, now = self._decide("view_decisions", project_id, view_id, rfi_id, decision,
+                                    expected_version, expected_signature, evaluate,
+                                    decided_by, mirror, "review_decisions")
+        return ViewDecision(rfi_id=rfi_id, view_id=view_id, decision=decision,
+                            signature=expected_signature, version=version, decided_at=now,
+                            decided_by=decided_by)
+
+    @staticmethod
+    def _insert_decision_sql(table: str, on_conflict: str) -> str:
+        # table and key column come from _DECISION_KEY (constants, never input)
+        col = _DECISION_KEY[table]
+        return (f"INSERT INTO {table} (project_id, {col}, rfi_id, decision, signature, version,"
+                "  decided_at, decided_by) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"
+                f" ON CONFLICT (project_id, {col}, rfi_id) {on_conflict}")
+
+    def _decide(self, table, project_id, key, rfi_id, decision, expected_version,
+                expected_signature, evaluate, decided_by, mirror, mirror_table
+                ) -> tuple[int, datetime]:
+        """The shared compare-and-set of `decide_atomic` / `decide_view_atomic` on `table`
+        (keyed by `key`), plus the optional mirror into `mirror_table`, in one transaction.
+        Returns (new version, decided_at)."""
+        if decision not in DECISIONS:
+            raise ValueError(f"invalid decision {decision!r}")
+        now = self.now()
+        col = _DECISION_KEY[table]
+        with self._tx() as conn:
+            row = conn.execute(
+                f"SELECT {_RFI_COLS} FROM {_RFI_FROM} WHERE r.project_id = %s AND r.id = %s"
+                " FOR UPDATE OF r",
+                (project_id, rfi_id)).fetchone()
+            stored = _rfi(row) if row else None
+            sig, eligible = evaluate(stored)
+            if not eligible or sig != expected_signature:
+                raise Conflict()
+            cur = conn.execute(
+                f"SELECT version, decision FROM {table}"
+                f" WHERE project_id = %s AND {col} = %s AND rfi_id = %s FOR UPDATE",
+                (project_id, key, rfi_id)).fetchone()
+            current_version = cur[0] if cur else None
+            if expected_version != current_version:
+                raise Conflict()
+            version = (current_version or 0) + 1
+            if cur is None:
+                written = conn.execute(
+                    self._insert_decision_sql(table, "DO NOTHING"),
+                    (project_id, key, rfi_id, decision, expected_signature, version, now,
+                     decided_by)).rowcount
+                if written != 1:  # a concurrent writer created it first
+                    raise Conflict()
+            else:
+                conn.execute(
+                    f"UPDATE {table} SET decision = %s, signature = %s, version = %s,"
+                    "  decided_at = %s, decided_by = %s"
+                    f" WHERE project_id = %s AND {col} = %s AND rfi_id = %s",
+                    (decision, expected_signature, version, now, decided_by,
+                     project_id, key, rfi_id))
+            target = mirror(stored) if mirror is not None else None
+            if target is not None:  # the other table: no compare-and-set, its own version + 1
+                mirror_key, mirror_signature = target
+                conn.execute(
+                    self._insert_decision_sql(
+                        mirror_table,
+                        "DO UPDATE SET decision = excluded.decision,"
+                        " signature = excluded.signature,"
+                        f" version = {mirror_table}.version + 1,"
+                        " decided_at = excluded.decided_at, decided_by = excluded.decided_by"),
+                    (project_id, mirror_key, rfi_id, decision, mirror_signature, 1, now,
+                     decided_by))
+            self._audit(conn, project_id, decided_by, DECISION_AUDIT_ACTION, decision_audit_detail(
+                table, key, rfi_id, cur[1] if cur else None, decision,
+                target[0] if target is not None else None))
+        return version, now
+
+    def replace_view_decisions(self, project_id, view_id, rows) -> int:
+        rows = list(rows)
+        check_view_decisions(view_id, rows)
+        with self._tx() as conn:
+            conn.execute("DELETE FROM view_decisions WHERE project_id = %s AND view_id = %s",
+                         (project_id, view_id))
+            if rows:
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        self._insert_decision_sql("view_decisions", "DO NOTHING"),
+                        [(project_id, view_id, r.rfi_id, r.decision, r.signature, r.version,
+                          r.decided_at, r.decided_by) for r in rows])
+        return len(rows)
+
+    # ------------------------------------------------------------ rfis
+
+    # The current-data half of every written row (Store protocol: sticky mark, group,
+    # detail_stale). Not-involved rows send NULL mark values, so COALESCE keeps the stored ones.
+    _DERIVED_UPSERT = """
+        INSERT INTO rfi_derived AS d (project_id, rfi_id, row_updated_at, view_group,
+                                      nya_first_seen_at, nya_last_seen_at, nya_seen_source,
+                                      nya_seen_account, detail_stale, nya_observed_at)
+        SELECT %(pid)s, x.id, %(now)s, x.g,
+               CASE WHEN x.inv THEN %(now)s::timestamptz END,
+               CASE WHEN x.inv THEN %(now)s::timestamptz END,
+               CASE WHEN x.inv THEN 'current' END,
+               CASE WHEN x.inv THEN %(user)s::text END, x.ds,
+               CASE WHEN x.inv AND %(observed)s THEN %(now)s::timestamptz END
+        FROM unnest(%(ids)s::text[], %(g)s::smallint[], %(inv)s::boolean[], %(ds)s::boolean[])
+             AS x(id, g, inv, ds)
+        ON CONFLICT (project_id, rfi_id) DO UPDATE SET
+            view_group = excluded.view_group,
+            nya_observed_at = COALESCE(d.nya_observed_at, excluded.nya_observed_at),
+            nya_first_seen_at = COALESCE(d.nya_first_seen_at, excluded.nya_first_seen_at),
+            nya_last_seen_at = COALESCE(excluded.nya_last_seen_at, d.nya_last_seen_at),
+            nya_seen_source = COALESCE(d.nya_seen_source, excluded.nya_seen_source),
+            nya_seen_account = CASE WHEN excluded.nya_last_seen_at IS NOT NULL
+                THEN COALESCE(d.nya_seen_account, excluded.nya_seen_account)
+                ELSE d.nya_seen_account END,
+            detail_stale = excluded.detail_stale,
+            row_updated_at = excluded.row_updated_at
+    """
+
+    def _upsert(self, project_id, rows: Iterable[dict], detail: bool, scope, involved) -> int:
+        # Fold duplicate ids (one statement cannot touch a row twice), keeping input semantics.
+        folded: dict[str, dict] = {}
+        for rfi in rows:
+            rid = rfi["id"]
+            folded[rid] = rfi if detail or rid not in folded else {**folded[rid], **rfi}
+        ids = sorted(folded)  # stable lock order
+        now = self.now()
+        new_data = ("excluded.data" if detail else "rfis.data || excluded.data")
+        # A row with no view_group (written by code from before migration 12, e.g. an old
+        # instance sharing the database) is rewritten even when its data is unchanged.
+        changed = ("(rfis.data IS DISTINCT FROM excluded.data OR rfis.deleted_at IS NOT NULL"
+                   " OR NOT rfis.has_detail" if detail else
+                   "(rfis.data IS DISTINCT FROM (rfis.data || excluded.data)"
+                   " OR rfis.deleted_at IS NOT NULL") + (
+                   " OR NOT EXISTS (SELECT 1 FROM rfi_derived g"
+                   " WHERE g.project_id = rfis.project_id AND g.rfi_id = rfis.id"
+                   " AND g.view_group IS NOT NULL))")
+        # became_candidate_at: `u.bn` = stamp now. Legacy (no scope): an insert in scope, an
+        # update newly in scope (SQL below). Conditions: computed per row (group 1 entry).
+        became = ("CASE WHEN excluded.in_scope AND NOT (rfis.deleted_at IS NULL AND rfis.in_scope)"
+                  " THEN excluded.became_candidate_at ELSE rfis.became_candidate_at END"
+                  if scope is None else
+                  "COALESCE(excluded.became_candidate_at, rfis.became_candidate_at)")
+        sql = f"""
+            INSERT INTO rfis (project_id, id, custom_identifier, status, assigned_ids,
+                              rfi_type_id, created_at, acc_updated_at, first_seen_at,
+                              became_candidate_at, last_synced_at, row_updated_at, deleted_at,
+                              has_detail, data, in_scope)
+            SELECT %(pid)s, u.id, u.ci, u.st, u.ai, u.rt, u.ca, u.ua, %(now)s,
+                   CASE WHEN u.bn THEN %(now)s::timestamptz END,
+                   %(now)s, %(now)s, NULL, %(detail)s, u.data, u.sc
+            FROM (
+                SELECT x.id, x.ci, x.st,
+                       ARRAY(SELECT jsonb_array_elements_text(x.ai))::text[] AS ai,
+                       x.rt, x.ca, x.ua, x.data, x.sc, x.bn
+                FROM unnest(%(ids)s::text[], %(ci)s::text[], %(st)s::text[], %(ai)s::jsonb[],
+                            %(rt)s::text[], %(ca)s::timestamptz[], %(ua)s::timestamptz[],
+                            %(data)s::jsonb[], %(sc)s::boolean[], %(bn)s::boolean[])
+                     AS x(id, ci, st, ai, rt, ca, ua, data, sc, bn)
+            ) u
+            ON CONFLICT (project_id, id) DO UPDATE SET
+                data = {new_data},
+                custom_identifier = excluded.custom_identifier,
+                status = excluded.status,
+                assigned_ids = excluded.assigned_ids,
+                rfi_type_id = excluded.rfi_type_id,
+                created_at = excluded.created_at,
+                acc_updated_at = excluded.acc_updated_at,
+                became_candidate_at = {became},
+                in_scope = excluded.in_scope,
+                last_synced_at = excluded.last_synced_at,
+                row_updated_at = excluded.row_updated_at,
+                deleted_at = NULL,
+                has_detail = rfis.has_detail OR excluded.has_detail
+            WHERE {changed}
+            RETURNING id
+        """
+        written = 0
+        for start in range(0, len(ids), BATCH_SIZE):
+            batch = ids[start:start + BATCH_SIZE]
+            with self._tx() as conn:
+                old = {r[0]: _Prev(*r[1:]) for r in conn.execute(
+                    "SELECT r.id, r.data, r.status, r.deleted_at IS NOT NULL, d.view_group,"
+                    "  COALESCE(d.detail_stale, false)"
+                    f" FROM {_RFI_FROM} WHERE r.project_id = %s AND r.id = ANY(%s)"
+                    " ORDER BY r.id FOR UPDATE OF r", (project_id, batch)).fetchall()}
+                if detail:
+                    merged = {rid: folded[rid] for rid in batch}
+                else:
+                    merged = {rid: {**(old[rid].data if rid in old else {}), **folded[rid]}
+                              for rid in batch}
+                user_id = self._identity_user(conn, project_id)
+                if scope is None:  # today's rule with the project's identity user
+                    sc = [legacy_in_scope(merged[rid], user_id) for rid in batch]
+                else:
+                    sc = [bool(scope(merged[rid])) for rid in batch]
+                inv = [bool(involved(merged[rid])) if involved is not None
+                       else legacy_involved(merged[rid], user_id) for rid in batch]
+                cols = [extract_columns(merged[rid]) for rid in batch]
+                grp = [view_group(c["status"], i) for c, i in zip(cols, inv)]
+                bn, ds = [], []
+                for rid, s, g, c in zip(batch, sc, grp, cols):
+                    prev = old.get(rid)
+                    new = prev is None
+                    bn.append(s if scope is None else enters_with_nya(
+                        g, is_new=new, prev_group=None if new else prev.view_group,
+                        prev_deleted=not new and prev.deleted))
+                    ds.append(detail_stale_after(
+                        detail=detail, is_new=new, prev_status=None if new else prev.status,
+                        new_status=c["status"], prev_stale=not new and prev.detail_stale))
+                params = {
+                    "pid": project_id, "now": now, "detail": detail, "sc": sc, "bn": bn,
+                    "ids": batch,
+                    "ci": [c["custom_identifier"] for c in cols],
+                    "st": [c["status"] for c in cols],
+                    "ai": [Jsonb(c["assigned_ids"]) for c in cols],
+                    "rt": [c["rfi_type_id"] for c in cols],
+                    "ca": [c["created_at"] for c in cols],
+                    "ua": [c["acc_updated_at"] for c in cols],
+                    "data": [Jsonb(merged[rid]) for rid in batch],
+                }
+                done = {r[0] for r in conn.execute(sql, params).fetchall()}
+                written += len(done)
+                at = [k for k, rid in enumerate(batch) if rid in done]
+                if at:
+                    conn.execute(self._DERIVED_UPSERT, {
+                        "pid": project_id, "now": now, "user": user_id, "observed": True,
+                        "ids": [batch[k] for k in at], "g": [grp[k] for k in at],
+                        "inv": [inv[k] for k in at], "ds": [ds[k] for k in at]})
+                if detail:  # a detail read clears the flag, identical payloads included
+                    conn.execute(
+                        "UPDATE rfi_derived SET detail_stale = false WHERE project_id = %s"
+                        " AND rfi_id = ANY(%s) AND detail_stale", (project_id, batch))
+        return written
+
+    def upsert_search_rows(self, project_id, rows, *, scope=None, involved=None) -> int:
+        return self._upsert(project_id, rows, detail=False, scope=scope, involved=involved)
+
+    def upsert_detail_rows(self, project_id, rows, *, scope=None, involved=None) -> int:
+        return self._upsert(project_id, rows, detail=True, scope=scope, involved=involved)
+
+    def scope_ids(self, project_id) -> set[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id FROM rfis WHERE project_id = %s AND deleted_at IS NULL AND in_scope",
+                (project_id,)).fetchall()
+        return {r[0] for r in rows}
+
+    def scope_rows(self, project_id) -> list[StoredRfi]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT {_RFI_COLS} FROM {_RFI_FROM} WHERE r.project_id = %s"
+                " AND r.deleted_at IS NULL AND r.in_scope ORDER BY r.id COLLATE \"C\"",
+                (project_id,)).fetchall()
+        return [_rfi(r) for r in rows]
+
+    def scope_without_detail(self, project_id) -> list[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id FROM rfis WHERE project_id = %s AND deleted_at IS NULL"
+                " AND in_scope AND NOT has_detail ORDER BY id COLLATE \"C\"",
+                (project_id,)).fetchall()
+        return [r[0] for r in rows]
+
+    # the view list: live AND in_scope AND marked AND not ignored (rfi_derived_view_group
+    # index)
+    _VIEW_WHERE = ("r.project_id = %(pid)s AND r.deleted_at IS NULL AND r.in_scope"
+                   " AND d.nya_first_seen_at IS NOT NULL AND d.view_group IS NOT NULL"
+                   f" AND NOT {_IGNORED_SQL}")
+
+    def view_rows(self, project_id, group) -> list[StoredRfi]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT {_RFI_COLS} FROM {_RFI_FROM} WHERE {self._VIEW_WHERE}"
+                " AND (%(g)s::smallint IS NULL OR d.view_group = %(g)s::smallint)"
+                " ORDER BY r.id COLLATE \"C\"",
+                {"pid": project_id, "g": group}).fetchall()
+        return [_rfi(r) for r in rows]
+
+    def view_group_counts(self, project_id) -> dict[int, int]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT d.view_group, count(*) FROM {_RFI_FROM} WHERE {self._VIEW_WHERE}"
+                " GROUP BY d.view_group", {"pid": project_id}).fetchall()
+        out = dict.fromkeys(VIEW_GROUPS.values(), 0)
+        out.update({int(g): int(n) for g, n in rows if g in out})
+        return out
+
+    def view_health(self, project_id) -> dict:
+        with self._tx() as conn:
+            row = conn.execute(_VIEW_HEALTH_SQL, (project_id,)).fetchone()
+        return {"history_unread": int(row[0]), "history_inaccessible": int(row[4]),
+                "gone_from_acc": int(row[1]), "detail_waiting": int(row[2]),
+                "ungrouped": int(row[3])}
+
+    def history_unread_ids(self, project_id, inaccessible=False) -> list[str]:
+        if inaccessible is None:
+            selected = "(COALESCE(d.history_unread, true) OR d.history_inaccessible_at IS NOT NULL)"
+        elif inaccessible:
+            selected = "d.history_inaccessible_at IS NOT NULL"
+        else:
+            selected = "COALESCE(d.history_unread, true) AND d.history_inaccessible_at IS NULL"
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT r.id FROM {_RFI_FROM} LEFT JOIN history_attempts a"
+                " ON a.project_id = r.project_id AND a.rfi_id = r.id"
+                " WHERE r.project_id = %s AND r.deleted_at IS NULL"
+                f" AND {selected} AND NOT COALESCE(r.status = ANY(%s), false)"
+                ' ORDER BY a.attempted_at NULLS FIRST, r.id COLLATE "C"',
+                (project_id, list(IGNORED_STATUSES))).fetchall()
+        return [r[0] for r in rows]
+
+    def set_history_attempted(self, project_id, ids) -> None:
+        # its own table: never a view input (`view_generation` does not read it)
+        ids = sorted({str(i) for i in ids})
+        now = self.now()
+        with self._tx() as conn:
+            for i in range(0, len(ids), BATCH_SIZE):
+                conn.execute(
+                    "INSERT INTO history_attempts (project_id, rfi_id, attempted_at)"
+                    " SELECT %s, r, %s FROM unnest(%s::text[]) AS x(r)"
+                    " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
+                    " attempted_at = excluded.attempted_at",
+                    (project_id, now, ids[i:i + BATCH_SIZE]))
+
+    def history_attempted(self, project_id, ids) -> dict[str, datetime]:
+        ids = sorted({str(i) for i in ids})
+        if not ids:
+            return {}
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT rfi_id, attempted_at FROM history_attempts"
+                " WHERE project_id = %s AND rfi_id = ANY(%s)", (project_id, ids)).fetchall()
+        return {r[0]: r[1] for r in rows}
+
+    def set_history_inaccessible(self, project_id, ids) -> None:
+        # a row already marked is not written (a new row version would move view_generation)
+        ids = sorted({str(i) for i in ids})
+        if not ids:
+            return
+        now = self.now()
+        with self._tx() as conn:
+            for i in range(0, len(ids), BATCH_SIZE):
+                conn.execute(
+                    "INSERT INTO rfi_derived AS d (project_id, rfi_id, history_inaccessible_at,"
+                    "  row_updated_at)"
+                    " SELECT %s, r, %s, %s FROM unnest(%s::text[]) AS x(r)"
+                    " ON CONFLICT (project_id, rfi_id) DO UPDATE SET"
+                    "   history_inaccessible_at = excluded.history_inaccessible_at,"
+                    "   row_updated_at = excluded.row_updated_at"
+                    " WHERE d.history_inaccessible_at IS NULL",
+                    (project_id, now, now, ids[i:i + BATCH_SIZE]))
+
+    def rfi_marks(self, project_id) -> list[dict]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT r.id, COALESCE(r.data->>'customIdentifier', ''),"
+                " r.deleted_at IS NOT NULL, d.nya_first_seen_at IS NOT NULL,"
+                f" COALESCE(r.in_scope, false), d.view_group, {_IGNORED_SQL} FROM {_RFI_FROM}"
+                " WHERE r.project_id = %s ORDER BY r.id COLLATE \"C\"",
+                (project_id,)).fetchall()
+        return [{"id": r[0], "number": r[1], "deleted": bool(r[2]), "marked": bool(r[3]),
+                 "inScope": bool(r[4]),
+                 "viewGroup": None if r[5] is None else int(r[5]),
+                 "ignored": bool(r[6])} for r in rows]
+
+    def detail_due(self, project_id, limit) -> list[str]:
+        limit = max(int(limit), 0)
+        if not limit:
+            return []
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT r.id FROM {_RFI_FROM}"
+                " WHERE r.project_id = %s AND r.deleted_at IS NULL AND ("
+                "   COALESCE(d.detail_stale, false)"
+                "   OR (d.nya_first_seen_at IS NOT NULL AND d.view_group = 3"
+                "       AND NOT r.has_detail))"
+                " ORDER BY COALESCE(d.detail_stale, false) DESC,"
+                "   r.acc_updated_at ASC NULLS FIRST, r.id COLLATE \"C\""
+                " LIMIT %s", (project_id, limit)).fetchall()
+        return [r[0] for r in rows]
+
+    def nonterminal_without_detail(self, project_id) -> list[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT r.id FROM {_RFI_FROM}"
+                " WHERE r.project_id = %s AND r.deleted_at IS NULL"
+                " AND r.in_scope AND NOT r.has_detail AND d.nya_first_seen_at IS NOT NULL"
+                " AND (r.status IS NULL OR NOT r.status = ANY(%s))"
+                " ORDER BY r.id COLLATE \"C\"",
+                (project_id, list(TERMINAL_STATUSES))).fetchall()
+        return [r[0] for r in rows]
+
+    def rescope(self, project_id, scope, scope_hash) -> int:
+        with self._tx() as conn:
+            if conn.execute("SELECT 1 FROM projects WHERE id = %s FOR UPDATE",
+                            (project_id,)).fetchone() is None:
+                raise KeyError(project_id)
+            rows = conn.execute(
+                "SELECT id, data, in_scope FROM rfis WHERE project_id = %s"
+                " ORDER BY id FOR UPDATE", (project_id,)).fetchall()
+            flips = [(rid, not was) for rid, data, was in rows if bool(scope(data)) != was]
+            for i in range(0, len(flips), BATCH_SIZE):
+                batch = flips[i:i + BATCH_SIZE]
+                conn.execute(  # became_candidate_at kept: a scope edit is never "new"
+                    "UPDATE rfis SET in_scope = x.sc"
+                    " FROM unnest(%s::text[], %s::boolean[]) AS x(id, sc)"
+                    " WHERE rfis.project_id = %s AND rfis.id = x.id",
+                    ([b[0] for b in batch], [b[1] for b in batch], project_id))
+            conn.execute("UPDATE projects SET scope_hash = %s WHERE id = %s",
+                         (scope_hash, project_id))
+        return len(flips)
+
+    def refresh_involvement(self, project_id, involved, involvement_hash) -> dict:
+        now = self.now()
+        with self._tx() as conn:
+            if conn.execute("SELECT 1 FROM projects WHERE id = %s FOR UPDATE",
+                            (project_id,)).fetchone() is None:
+                raise KeyError(project_id)
+            user_id = self._identity_user(conn, project_id)
+            rows = conn.execute(
+                "SELECT r.id, r.data, r.status, d.view_group, d.nya_first_seen_at IS NOT NULL,"
+                "  COALESCE(d.detail_stale, false)"
+                f" FROM {_RFI_FROM} WHERE r.project_id = %s ORDER BY r.id FOR UPDATE OF r",
+                (project_id,)).fetchall()
+            marked = regrouped = 0
+            todo = []  # (id, group, inv, detail_stale): rows whose derived columns change
+            for rid, data, status, old_group, was_marked, stale in rows:
+                inv = bool(involved(data))
+                grp = view_group(status, inv)
+                marked += inv and not was_marked
+                regrouped += grp != old_group
+                if inv or grp != old_group:
+                    todo.append((rid, grp, inv, stale))
+            for i in range(0, len(todo), BATCH_SIZE):
+                batch = todo[i:i + BATCH_SIZE]
+                conn.execute(self._DERIVED_UPSERT, {  # detail_stale written back unchanged
+                    "pid": project_id, "now": now, "user": user_id, "observed": False,
+                    "ids": [b[0] for b in batch], "g": [b[1] for b in batch],
+                    "inv": [b[2] for b in batch], "ds": [b[3] for b in batch]})
+            conn.execute("UPDATE projects SET involvement_hash = %s WHERE id = %s",
+                         (involvement_hash, project_id))
+        return {"marked": int(marked), "regrouped": int(regrouped)}
+
+    def detail_states(self, project_id) -> dict[str, tuple[bool, datetime | None]]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id, has_detail, acc_updated_at FROM rfis"
+                " WHERE project_id = %s AND deleted_at IS NULL", (project_id,)).fetchall()
+        return {r[0]: (bool(r[1]), r[2]) for r in rows}
+
+    def open_without_detail(self, project_id) -> list[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id FROM rfis WHERE project_id = %s AND deleted_at IS NULL"
+                " AND status = ANY(%s) AND NOT has_detail ORDER BY id COLLATE \"C\"",
+                (project_id, _OPEN)).fetchall()
+        return [r[0] for r in rows]
+
+    def candidate_ids(self, project_id, user_id) -> set[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id FROM rfis WHERE project_id = %s AND deleted_at IS NULL"
+                " AND status = ANY(%s) AND assigned_ids @> ARRAY[%s]::text[]",
+                (project_id, _OPEN, user_id)).fetchall()
+        return {r[0] for r in rows}
+
+    def open_candidates(self, project_id, user_id) -> list[StoredRfi]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT {_RFI_COLS} FROM {_RFI_FROM} WHERE r.project_id = %s"
+                " AND r.deleted_at IS NULL"
+                " AND r.status = ANY(%s) AND r.assigned_ids @> ARRAY[%s]::text[]"
+                " ORDER BY r.id COLLATE \"C\"",
+                (project_id, _OPEN, user_id)).fetchall()
+        return [_rfi(r) for r in rows]
+
+    def get_rfi(self, project_id, rfi_id) -> StoredRfi | None:
+        with self._tx() as conn:
+            row = conn.execute(
+                f"SELECT {_RFI_COLS} FROM {_RFI_FROM} WHERE r.project_id = %s AND r.id = %s",
+                (project_id, rfi_id)).fetchone()
+        return _rfi(row) if row else None
+
+    def find_rfis_by_number(self, project_id, text, limit=FIND_LIMIT):
+        # Candidates in one read of the project's live rows: every number that starts with
+        # the text (without leading zeros, or as stored); the same-number ones (the exact and
+        # suffix matches) first, then in `rank_number_matches`' prefix order. That Python rule
+        # then decides each match, so every store shares one definition.
+        q, key = number_text(text), number_key(text)
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT ident, {_RFI_NAMES} FROM ("
+                f" SELECT r.custom_identifier AS ident, r.id, {_RFI_COLS},"
+                r"  regexp_replace(lower(btrim(r.custom_identifier)), '^0+([0-9])', '\1') AS k,"
+                "   lower(btrim(r.custom_identifier)) AS lit"
+                f"  FROM {_RFI_FROM} WHERE r.project_id = %(pid)s AND r.deleted_at IS NULL"
+                "   AND r.custom_identifier IS NOT NULL) t"
+                " WHERE k LIKE %(kp)s ESCAPE '!' OR lit LIKE %(lp)s ESCAPE '!'"
+                " ORDER BY split_part(k, '.', 1) = %(key)s DESC, length(k),"
+                "  k COLLATE \"C\", id COLLATE \"C\""
+                " LIMIT %(n)s",
+                {"pid": project_id, "kp": _like_prefix(key), "lp": _like_prefix(q),
+                 "key": key, "n": max(FIND_CANDIDATES, 5 * limit)}).fetchall()
+        return rank_number_matches([(r[0], _rfi(r[1:])) for r in rows], text, limit)
+
+    def get_rfis(self, project_id, ids) -> dict[str, StoredRfi]:
+        ids = sorted({str(i) for i in ids})
+        if not ids:
+            return {}
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT r.id, {_RFI_COLS} FROM {_RFI_FROM}"
+                " WHERE r.project_id = %s AND r.id = ANY(%s)",
+                (project_id, ids)).fetchall()
+        return {r[0]: _rfi(r[1:]) for r in rows}
+
+    def all_ids(self, project_id) -> set[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id FROM rfis WHERE project_id = %s AND deleted_at IS NULL",
+                (project_id,)).fetchall()
+        return {r[0] for r in rows}
+
+    def mark_deleted(self, project_id, ids) -> int:
+        ids = sorted(ids)
+        if not ids:
+            return 0
+        now = self.now()
+        written = 0
+        for start in range(0, len(ids), BATCH_SIZE):
+            with self._tx() as conn:
+                written += conn.execute(
+                    "UPDATE rfis SET deleted_at = %s, row_updated_at = %s"
+                    " WHERE project_id = %s AND id = ANY(%s) AND deleted_at IS NULL",
+                    (now, now, project_id, ids[start:start + BATCH_SIZE])).rowcount
+        return written
+
+    def list_live_statuses(self, project_id) -> set[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT status FROM rfis WHERE project_id = %s AND deleted_at IS NULL",
+                (project_id,)).fetchall()
+        return {r[0] for r in rows}
+
+    # ------------------------------------------------------------ sync state
+
+    @staticmethod
+    def _check_kind(kind):
+        if kind not in SYNC_KINDS:
+            raise ValueError(f"invalid sync kind {kind!r}")
+
+    def _sync_row(self, conn, project_id, kind) -> dict | None:
+        row = conn.execute(
+            f"SELECT {', '.join(_SYNC_COLS)} FROM sync_state"
+            " WHERE project_id = %s AND kind = %s", (project_id, kind)).fetchone()
+        return dict(zip(_SYNC_COLS, row)) if row else None
+
+    def get_sync_state(self, project_id, kind) -> dict | None:
+        self._check_kind(kind)
+        with self._tx() as conn:
+            return self._sync_row(conn, project_id, kind)
+
+    def start_sync(self, project_id, kind) -> None:
+        self._check_kind(kind)
+        with self._tx() as conn:
+            # a previous run still marked "running" never finished: record it as interrupted
+            conn.execute(
+                "INSERT INTO sync_state (project_id, kind, last_started_at, heartbeat_at,"
+                "  status, counts, warnings)"
+                " VALUES (%(p)s, %(k)s, %(now)s, %(now)s, 'running', '{}', '[]')"
+                " ON CONFLICT (project_id, kind) DO UPDATE SET"
+                "  error = CASE WHEN sync_state.status = 'running' THEN 'interrupted'"
+                "               ELSE sync_state.error END,"
+                "  last_finished_at = CASE WHEN sync_state.status = 'running' THEN %(now)s"
+                "               ELSE sync_state.last_finished_at END,"
+                "  last_started_at = %(now)s, heartbeat_at = %(now)s, status = 'running',"
+                "  counts = '{}', warnings = '[]'",
+                {"p": project_id, "k": kind, "now": self.now()})
+
+    def heartbeat(self, project_id, kind) -> None:
+        self._check_kind(kind)
+        with self._tx() as conn:
+            conn.execute("UPDATE sync_state SET heartbeat_at = %s"
+                         " WHERE project_id = %s AND kind = %s", (self.now(), project_id, kind))
+
+    def finish_sync(self, project_id, kind, status, counts, warnings, error, watermark) -> None:
+        self._check_kind(kind)
+        now = self.now()
+        success = now if status in ("ok", "warning") else None
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO sync_state (project_id, kind, last_finished_at, last_success_at,"
+                "  watermark, status, counts, warnings, error)"
+                " VALUES (%(p)s, %(k)s, %(now)s, %(success)s, %(wm)s, %(status)s, %(counts)s,"
+                "  %(warnings)s, %(error)s)"
+                " ON CONFLICT (project_id, kind) DO UPDATE SET"
+                "  last_finished_at = excluded.last_finished_at,"
+                "  last_success_at = COALESCE(excluded.last_success_at,"
+                "                             sync_state.last_success_at),"
+                "  watermark = COALESCE(excluded.watermark, sync_state.watermark),"
+                "  status = excluded.status, counts = excluded.counts,"
+                "  warnings = excluded.warnings, error = excluded.error",
+                {"p": project_id, "k": kind, "now": now, "success": success, "wm": watermark,
+                 "status": status, "counts": Jsonb(counts or {}),
+                 "warnings": Jsonb(list(warnings or [])), "error": error})
+
+    def sync_health(self, project_id) -> dict:
+        now = self.now()
+        with self._tx() as conn:
+            inc = self._sync_row(conn, project_id, "incremental") or {}
+            full = self._sync_row(conn, project_id, "full") or {}
+        running = any(
+            st.get("status") == "running" and st.get("heartbeat_at")
+            and now - st["heartbeat_at"] <= timedelta(seconds=RUNNING_HEARTBEAT_SECONDS)
+            for st in (inc, full))
+        inc_ok, full_ok = inc.get("last_success_at"), full.get("last_success_at")
+        stale = (incremental_stale(now, inc_ok)
+                 or full_ok is None or now - full_ok > timedelta(seconds=STALE_FULL_SECONDS))
+        errs = [st for st in (inc, full) if st.get("error")]
+        errs.sort(key=lambda st: st.get("last_finished_at") or st.get("last_started_at")
+                  or datetime.min.replace(tzinfo=UTC))
+        return {
+            "running": bool(running),
+            "lastIncrementalSuccessAt": inc_ok.astimezone(UTC).isoformat() if inc_ok else None,
+            "lastFullSuccessAt": full_ok.astimezone(UTC).isoformat() if full_ok else None,
+            "lastError": errs[-1]["error"] if errs else None,
+            "stale": bool(stale),
+        }
+
+    # ------------------------------------------------------------ visits
+
+    def get_last_seen(self, project_id, user_oid, view) -> datetime | None:
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT last_seen_at FROM user_visits"
+                " WHERE project_id = %s AND user_oid = %s AND view = %s",
+                (project_id, user_oid, view)).fetchone()
+        return row[0] if row else None
+
+    def set_last_seen(self, project_id, user_oid, view, cutoff) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO user_visits (project_id, user_oid, view, last_seen_at)"
+                " VALUES (%s, %s, %s, %s)"
+                " ON CONFLICT (project_id, user_oid, view) DO UPDATE"
+                " SET last_seen_at = GREATEST(user_visits.last_seen_at, excluded.last_seen_at)",
+                (project_id, user_oid, view, cutoff))
+
+    def copy_visits(self, project_id, mapping) -> int:
+        n = 0
+        with self._tx() as conn:
+            for old, new in mapping.items():
+                if old == new:
+                    continue
+                # rowcount = rows inserted plus rows advanced (the WHERE skips later ones)
+                n += conn.execute(
+                    "INSERT INTO user_visits (project_id, user_oid, view, last_seen_at)"
+                    " SELECT project_id, user_oid, %s, last_seen_at FROM user_visits"
+                    " WHERE project_id = %s AND view = %s"
+                    " ON CONFLICT (project_id, user_oid, view) DO UPDATE"
+                    " SET last_seen_at = excluded.last_seen_at"
+                    " WHERE user_visits.last_seen_at < excluded.last_seen_at",
+                    (new, project_id, old)).rowcount
+        return n
+
+    # ------------------------------------------------------------ locks
+
+    @contextmanager
+    def try_sync_lock(self, project_id, *, timeout: float | None = None):
+        key = _lock_key(project_id)
+        if timeout is None:
+            conn = self._pool.getconn()  # dedicated to this lock until released
+        else:
+            try:
+                conn = self._pool.getconn(timeout=timeout)
+            except PoolTimeout:  # pool exhausted: "cannot start now", never a long stall
+                yield None
+                return
+        try:
+            db.mark_session_lock(conn)  # the pool reset unlocks it before any reuse
+            conn.autocommit = True  # session lock, no idle-in-transaction while held
+            (got,) = conn.execute("SELECT pg_try_advisory_lock(%s, %s)",
+                                  (SYNC_LOCK_CLASS, key)).fetchone()
+        except BaseException:
+            self._release_conn(conn)
+            raise
+        if not got:
+            self._release_conn(conn)
+            yield None
+            return
+        try:
+            yield PgSyncLock(conn)
+        finally:
+            try:
+                conn.execute("SELECT pg_advisory_unlock(%s, %s)", (SYNC_LOCK_CLASS, key))
+            except Exception:
+                conn.close()  # closing the session releases the lock server-side
+            self._release_conn(conn)
+
+    def _release_conn(self, conn) -> None:
+        if not conn.closed:
+            try:
+                conn.autocommit = False
+            except psycopg.Error:
+                conn.close()
+        self._pool.putconn(conn)
+
+
+def open_store(settings) -> tuple[PostgresStore, ConnectionPool]:
+    """(store, pool) for a CLI: a small migrated pool and tokens sealed with the settings' keys.
+    The caller closes the pool."""
+    pool = db.make_pool(settings, max_size=2)
+    pool.open()
+    try:
+        db.migrate(pool)
+        return PostgresStore(pool, box=SecretBox.from_settings(settings)), pool
+    except BaseException:
+        pool.close()
+        raise
+
+
+def open_from_env() -> tuple[PostgresStore, ConnectionPool]:
+    """`open_store` with settings from the environment / `.env` (prod refuses without keys)."""
+    from backend.settings import Settings
+
+    return open_store(Settings.from_env(require_entra=False))

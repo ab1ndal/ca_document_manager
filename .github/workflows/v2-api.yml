@@ -1,0 +1,133 @@
+# v2 API -> Azure App Service (Linux, Python 3.12). See docs/deploy/azure.md.
+# Auth to Azure is OIDC only (no stored credentials). Runtime dependencies are installed HERE
+# (ubuntu, Python 3.12 = the App Service image) into .python_packages and shipped in the zip,
+# so App Service does no build (app settings SCM_DO_BUILD_DURING_DEPLOYMENT=false,
+# PYTHONPATH=/home/site/wwwroot/.python_packages/lib/site-packages).
+name: v2 API
+
+on:
+  push:
+    branches: [v2]
+    paths:
+      - "backend/**"
+      - "pyproject.toml"
+      - "poetry.lock"
+      - ".github/workflows/v2-api.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One API deploy at a time; a newer push waits rather than cancelling a deploy mid-flight.
+concurrency:
+  group: v2-api-deploy
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.12"
+  POETRY_VERSION: "2.1.4"
+  POETRY_EXPORT_VERSION: "1.9.0"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Poetry
+        run: |
+          pipx install "poetry==${POETRY_VERSION}"
+          pipx inject poetry "poetry-plugin-export==${POETRY_EXPORT_VERSION}"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: poetry
+
+      - name: Install dependencies
+        run: |
+          poetry env use "$(which python)"
+          poetry check --lock
+          poetry install --no-interaction
+
+      # In-memory fakes only: PG_TEST_DB / RUN_LIVE are deliberately never set here.
+      # Parallel; wall-clock `timing` tests are excluded (they flake on shared runners).
+      - name: Test
+        run: poetry run pytest -n auto -q -m "not timing"
+
+      - name: Export requirements.txt
+        run: poetry export --only main -f requirements.txt -o requirements.txt
+
+      - name: Install runtime dependencies into the package
+        run: |
+          python -m pip install --no-cache-dir --disable-pip-version-check --only-binary=:all: \
+            -r requirements.txt --target .python_packages/lib/site-packages
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          echo "$GITHUB_SHA" > backend/BUILD  # /api/health reports it as version "+<sha12>"
+          zip -r -q dist/api.zip backend requirements.txt .python_packages \
+            -x "*/__pycache__/*" "*.pyc" "*.pyo"
+          unzip -l dist/api.zip | tail -n 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: api-package
+          path: dist/api.zip
+          retention-days: 7
+          if-no-files-found: error
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: production
+      url: https://${{ vars.AZURE_WEBAPP_NAME }}.azurewebsites.net/api/health
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: api-package
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy to App Service
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ vars.AZURE_WEBAPP_NAME }}
+          package: api.zip
+          type: zip
+          clean: true  # wwwroot = exactly this package (no stale modules or old build output)
+
+      # Wait for the NEW build: the old container keeps answering /api/health while the new
+      # one starts, so a bare 200 is not enough - the version must carry this commit. The
+      # body must also say "db":true (health answers 200 with db:false: a build that cannot
+      # reach Postgres or failed its migrations must not deploy green).
+      - name: Wait for /api/health on this build
+        env:
+          HEALTH_URL: https://${{ vars.AZURE_WEBAPP_NAME }}.azurewebsites.net/api/health
+        run: |
+          want="+${GITHUB_SHA:0:12}"
+          for i in $(seq 1 45); do
+            code=$(curl -s -o /tmp/health.json -w '%{http_code}' --max-time 20 "$HEALTH_URL" || true)
+            if [ "$code" = "200" ] && grep -q -- "$want\"" /tmp/health.json \
+               && grep -Eq '"db": ?true' /tmp/health.json; then
+              echo "healthy on this build:"; cat /tmp/health.json; echo
+              exit 0
+            fi
+            seen=$(grep -Eo '"(version|db)": ?("[^"]*"|true|false)' /tmp/health.json 2>/dev/null | tr '\n' ' ')
+            echo "attempt $i: HTTP $code $seen; retrying in 10s"
+            sleep 10
+          done
+          echo "::error::API did not report healthy (db:true) on build $want at $HEALTH_URL"
+          exit 1

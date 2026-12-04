@@ -1,0 +1,270 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+
+async function load() {
+  vi.resetModules();
+  return import("../api.js");
+}
+const resp = (status, body) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  json: async () => body,
+  blob: async () => new Blob(["x"]),
+});
+
+describe("api", () => {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn());
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  it("empty VITE_API_BASE_URL is honoured (same-origin)", async () => {
+    vi.stubEnv("VITE_API_BASE_URL", "");
+    const { API_BASE, createApi } = await load();
+    expect(API_BASE).toBe("");
+    fetch.mockResolvedValue(resp(200, {}));
+    await createApi(async () => "t").get("/api/x");
+    expect(fetch.mock.calls[0][0]).toBe("/api/x");
+  });
+
+  it("attaches bearer and encodes view", async () => {
+    const { createApi, viewUrl } = await load();
+    fetch.mockResolvedValue(resp(200, { ok: 1 }));
+    const api = createApi(async () => "tok");
+    expect(await api.get(viewUrl("INC 3", "a b", ["x", "y"]))).toEqual({ ok: 1 });
+    const [url, init] = fetch.mock.calls[0];
+    expect(url).toContain("/views/INC%203?q=a+b&fields=x%2Cy");
+    expect(init.headers.Authorization).toBe("Bearer tok");
+  });
+
+  it("viewUrl adds group only when not the default", async () => {
+    const { viewUrl } = await load();
+    expect(viewUrl("INC 3", "", [], "with_nya")).toBe("/views/INC%203");
+    expect(viewUrl("INC 3", "a", ["x"], "closed")).toBe("/views/INC%203?q=a&fields=x&group=closed");
+    expect(viewUrl("INC 3", "", undefined, "open_other")).toBe("/views/INC%203?group=open_other");
+  });
+
+  it("post sends JSON", async () => {
+    const { createApi } = await load();
+    fetch.mockResolvedValue(resp(200, { row: {} }));
+    await createApi(async () => "t").post("/p", { a: 1 });
+    const init = fetch.mock.calls[0][1];
+    expect(init.method).toBe("POST");
+    expect(init.body).toBe('{"a":1}');
+  });
+
+  it("maps errors", async () => {
+    const m = await load();
+    const api = m.createApi(async () => "t");
+    const cases = [
+      [401, {}, m.AuthError],
+      [403, {}, m.ForbiddenError],
+      [404, {}, m.NotFoundError],
+      [409, { error: "acc_disconnected" }, m.AccDisconnectedError],
+      [409, { error: "conflict", row: { id: "r" } }, m.ConflictError],
+      [503, { error: "db_unavailable" }, m.ApiError],
+    ];
+    for (const [status, body, Cls] of cases) {
+      fetch.mockResolvedValueOnce(resp(status, body));
+      const e = await api.get("/x").catch((err) => err);
+      expect(e).toBeInstanceOf(Cls);
+      expect(e.status).toBe(status);
+    }
+    fetch.mockResolvedValueOnce(resp(409, { error: "conflict", row: { id: "r" } }));
+    expect((await api.get("/x").catch((e) => e)).row).toEqual({ id: "r" });
+    fetch.mockResolvedValueOnce(resp(409, { error: "conflict", row: { id: "r" }, bucket: "review" }));
+    expect((await api.get("/x").catch((e) => e)).bucket).toBe("review");
+  });
+
+  it("network TypeError becomes ApiError(0)", async () => {
+    const { createApi, ApiError } = await load();
+    fetch.mockRejectedValue(new TypeError("Failed to fetch"));
+    const e = await createApi(async () => "t").get("/x").catch((err) => err);
+    expect(e).toBeInstanceOf(ApiError);
+    expect(e.status).toBe(0);
+  });
+
+  // fetch that never settles unless its signal aborts
+  const hangingFetch = () =>
+    vi.fn((url, init) => new Promise((_, reject) => {
+      init.signal.addEventListener("abort", () => {
+        const e = new Error("aborted");
+        e.name = "AbortError";
+        reject(e);
+      });
+    }));
+
+  it("times out with TimeoutError (status 0) and aborts the fetch", async () => {
+    vi.useFakeTimers();
+    try {
+      const { createApi, TimeoutError, ApiError } = await load();
+      const f = hangingFetch();
+      vi.stubGlobal("fetch", f);
+      const p = createApi(async () => "t").get("/x", { timeoutMs: 8000 }).catch((e) => e);
+      await vi.advanceTimersByTimeAsync(8000);
+      const e = await p;
+      expect(e).toBeInstanceOf(TimeoutError);
+      expect(e).toBeInstanceOf(ApiError);
+      expect(e.status).toBe(0);
+      expect(f.mock.calls[0][1].signal.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("times out even when token acquisition hangs", async () => {
+    vi.useFakeTimers();
+    try {
+      const { createApi, TimeoutError } = await load();
+      const p = createApi(() => new Promise(() => {})).post("/x", {}, { timeoutMs: 15000 }).catch((e) => e);
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(await p).toBeInstanceOf(TimeoutError);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("caller abort rejects with AbortError, not an ApiError", async () => {
+    const { createApi, ApiError, isAbortError } = await load();
+    vi.stubGlobal("fetch", hangingFetch());
+    const ctrl = new AbortController();
+    const p = createApi(async () => "t").get("/x", { signal: ctrl.signal }).catch((e) => e);
+    await Promise.resolve();
+    ctrl.abort();
+    const e = await p;
+    expect(isAbortError(e)).toBe(true);
+    expect(e).not.toBeInstanceOf(ApiError);
+  });
+
+  it("always passes an abort signal (default timeout)", async () => {
+    const { createApi } = await load();
+    fetch.mockResolvedValue(resp(200, {}));
+    await createApi(async () => "t").get("/x");
+    expect(fetch.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("blob POSTs JSON when a body is given", async () => {
+    const { createApi } = await load();
+    fetch.mockResolvedValue(resp(200, {}));
+    const b = await createApi(async () => "t").blob("/api/acc/download-zip", { body: { storageUrn: "u" } });
+    expect(b).toBeInstanceOf(Blob);
+    const init = fetch.mock.calls[0][1];
+    expect(init.method).toBe("POST");
+    expect(init.body).toBe('{"storageUrn":"u"}');
+    expect(init.headers["Content-Type"]).toBe("application/json");
+  });
+
+  it("blob without body is a GET", async () => {
+    const { createApi } = await load();
+    fetch.mockResolvedValue(resp(200, {}));
+    await createApi(async () => "t").blob("/f");
+    expect(fetch.mock.calls[0][1].method).toBeUndefined();
+  });
+
+  it("viewPath is project-relative", async () => {
+    const { viewPath } = await load();
+    expect(viewPath("INC 3")).toBe("/views/INC%203");
+  });
+
+  it("put, patch and del send their methods", async () => {
+    const { createApi } = await load();
+    fetch.mockResolvedValue(resp(200, {}));
+    const api = createApi(async () => "t");
+    await api.put("/a", { x: 1 });
+    await api.patch("/b", { y: 2 });
+    await api.del("/c");
+    const [put, patch, del] = fetch.mock.calls.map((c) => c[1]);
+    expect(put.method).toBe("PUT");
+    expect(put.body).toBe('{"x":1}');
+    expect(patch.method).toBe("PATCH");
+    expect(patch.body).toBe('{"y":2}');
+    expect(del.method).toBe("DELETE");
+    expect(del.body).toBeUndefined();
+  });
+
+  it("del resolves to null on 204 No Content", async () => {
+    const { createApi } = await load();
+    fetch.mockResolvedValue({ ok: true, status: 204, json: async () => { throw new SyntaxError("Unexpected end of JSON input"); } });
+    await expect(createApi(async () => "t").del("/rule")).resolves.toBeNull();
+  });
+
+  it("forProject prefixes and encodes the project id", async () => {
+    vi.stubEnv("VITE_API_BASE_URL", "");
+    const { createApi, viewUrl } = await load();
+    fetch.mockResolvedValue(resp(200, {}));
+    const p = createApi(async () => "t").forProject("a b/c");
+    await p.get(viewUrl("INC 3"));
+    await p.post("/views/refresh");
+    await p.put("/platform-project", {});
+    await p.patch("", { name: "n" });
+    await p.del("/members/x");
+    await p.blob("/download-zip", { body: {} });
+    expect(fetch.mock.calls.map((c) => [c[0], c[1].method])).toEqual([
+      ["/api/projects/a%20b%2Fc/views/INC%203", undefined],
+      ["/api/projects/a%20b%2Fc/views/refresh", "POST"],
+      ["/api/projects/a%20b%2Fc/platform-project", "PUT"],
+      ["/api/projects/a%20b%2Fc", "PATCH"],
+      ["/api/projects/a%20b%2Fc/members/x", "DELETE"],
+      ["/api/projects/a%20b%2Fc/download-zip", "POST"],
+    ]);
+  });
+
+  it("forProject is memoized per id", async () => {
+    const { createApi } = await load();
+    const api = createApi(async () => "t");
+    expect(api.forProject("a")).toBe(api.forProject("a"));
+    expect(api.forProject("a")).not.toBe(api.forProject("b"));
+  });
+
+  it("postForm sends FormData without a JSON content type and reads JSON", async () => {
+    const { createApi } = await load();
+    fetch.mockResolvedValue(resp(200, { ok: true }));
+    const api = createApi(async () => "t");
+    const form = new FormData();
+    form.append("dryRun", "true");
+    expect(await api.postForm("/x", form)).toEqual({ ok: true });
+    const [url, init] = fetch.mock.calls[0];
+    expect(url).toContain("/x");
+    expect(init.method).toBe("POST");
+    expect(init.body).toBe(form);
+    expect(init.headers.Authorization).toBe("Bearer t");
+    expect(Object.keys(init.headers).map((k) => k.toLowerCase())).not.toContain("content-type");
+  });
+
+  it("forProject.postForm prefixes the project path and maps errors", async () => {
+    const { createApi, ApiError } = await load();
+    fetch.mockResolvedValueOnce(resp(200, {}));
+    const p = createApi(async () => "t").forProject("p 1");
+    const form = new FormData();
+    await p.postForm("/fields/import", form);
+    expect(fetch.mock.calls[0][0]).toContain("/api/projects/p%201/fields/import");
+    expect(fetch.mock.calls[0][1].body).toBe(form);
+    fetch.mockResolvedValueOnce(resp(413, { error: "file_too_large" }));
+    const e = await p.postForm("/fields/import", form).catch((err) => err);
+    expect(e).toBeInstanceOf(ApiError);
+    expect(e.status).toBe(413);
+  });
+});
+
+describe("unavailableText", () => {
+  it("words a sign-in key outage apart from a database outage", async () => {
+    const { ApiError, unavailableText } = await load();
+    expect(unavailableText(new ApiError(503, { error: "auth_unavailable" }))).toMatch(/^Sign-in can't be checked right now/);
+    expect(unavailableText(new ApiError(503, { error: "db_unavailable" }))).toBe("The database is unavailable right now.");
+    expect(unavailableText(new ApiError(503, null))).toBe("The database is unavailable right now.");
+  });
+});
+
+describe("auditExport", () => {
+  it("posts a trimmed body and swallows failures", async () => {
+    const { auditExport } = await load();
+    const api = { post: vi.fn(() => Promise.reject(new Error("offline"))) };
+    expect(auditExport(api, { kind: "inc3_log", view: "v".repeat(250), rows: -2 })).toBeUndefined();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(api.post).toHaveBeenCalledWith("/audit/export", { kind: "inc3_log", view: "v".repeat(200), group: null, rows: 0 }, { timeoutMs: 10000 });
+    expect(() => auditExport(null, { kind: "excel" })).not.toThrow();
+  });
+});

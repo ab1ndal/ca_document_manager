@@ -1,162 +1,217 @@
 // src/components/ExportButton.jsx
-import React from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { Download } from "lucide-react";
-import ExcelJS from "exceljs";
+import { ChevronDown, Download } from "lucide-react";
+import { buildSheets, exportFileName } from "@/lib/exportSheets";
+import { formatFileStamp } from "@/lib/dates";
+import { makeExportFormatter } from "@/lib/cellFormat";
+import { exportInc3Log as runInc3LogExport } from "@/lib/inc3LogExport";
+import { exportGroupLabel } from "@/lib/viewGroups";
+import { auditExport } from "@/lib/api";
 
-const ExportButton = ({ data, fields, userMap }) => {
-  const toTime = (v) => {
-    const d = new Date(v);
-    return Number.isNaN(d.getTime()) ? 0 : d.getTime();
-  };
+function download(buffer, filename) {
+  const blob = new Blob([buffer], {
+    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  });
+  const url = window.URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.URL.revokeObjectURL(url);
+}
 
-  const bestTime = (obj) => Math.max(toTime(obj?.updatedAt), toTime(obj?.createdAt));
+function viewWorkbook(ExcelJS, data, fields, lookups, meta, exportedAt) {
+  const formatCellForExport = makeExportFormatter(lookups);
+  const sheets = buildSheets(data, fields, { ...meta, exportedAt });
+  const wb = new ExcelJS.Workbook();
+  wb.creator = "CA Document Manager";
+  wb.created = exportedAt;
 
-  const formatResponsesForExport = (arr) => {
-    if (!Array.isArray(arr) || arr.length === 0) return "-";
-    const sorted = [...arr].sort((a, b) => bestTime(b) - bestTime(a));
-    const lines = sorted.map((item) => {
-      const timeRaw = item.updatedAt || item.createdAt;
-      const time = timeRaw ? new Date(timeRaw).toLocaleDateString() : "";
-      const createdBy = item.createdBy || "";
-      const name = userMap?.[createdBy] || createdBy;
-      const status = item.status || "";
-      const text = item.text || "";
-      return `${time ? `[${time}] ` : ""}${status ? `(${status}) ` : ""}${name ? `${name}: ` : ""}${text}`.trim();
-    });
-    return lines.join("\n\n");
-  };
-
-  const formatCellForExport = (value, fieldType) => {
-    if (value === undefined || value === null || value === "") return "-";
-
-    const t = String(fieldType || "string").toLowerCase();
-
-    if (t === "date" || t === "datetime") {
-      const d = new Date(value);
-      return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleDateString();
-    }
-
-    if (t === "userid") return userMap?.[value] || String(value);
-
-    if (t === "boolean") return value ? "Yes" : "No";
-
-    if (t === "number" || t === "int") return String(Number(value));
-
-    if (t === "array[object]") return formatResponsesForExport(value);
-
-    return String(value);
-  };
-
-  const estimateWidth = (header, rows, key, fieldType) => {
-    let maxLen = String(header || "").length;
-    const sample = rows.slice(0, 50);
-    for (const r of sample) {
-      const v = formatCellForExport(r?.[key], fieldType);
-      const firstLine = String(v).split("\n")[0];
-      maxLen = Math.max(maxLen, firstLine.length);
-    }
-    // clamp
-    return Math.min(Math.max(maxLen + 2, 12), 60);
-  };
-
-  const handleExport = async () => {
-    if (!Array.isArray(data) || data.length === 0) return;
-
-    const enabledFields = Array.isArray(fields)
-      ? fields
-          .filter((f) => f?.enabled)
-          .slice()
-          .sort((a, b) => Number(a?.order ?? 0) - Number(b?.order ?? 0))
-      : [];
-
-    if (enabledFields.length === 0) return;
-
-    const headers = enabledFields.map((f) => f.label ?? f.key);
-
-    const wb = new ExcelJS.Workbook();
-    wb.creator = "CA Document Manager";
-    wb.created = new Date();
-
-    const ws = wb.addWorksheet("RFI Export", {
-      views: [{ state: "frozen", ySplit: 1 }],
+  for (const sheet of sheets) {
+    const ws = wb.addWorksheet(sheet.name, { views: [{ state: "frozen", ySplit: 1 }] });
+    const cells = sheet.rows.map((row) => {
+      const values = {};
+      for (const c of sheet.columns) values[c.key] = formatCellForExport(row?.[c.key], c.type);
+      return values;
     });
 
-    // Define columns with widths
-    ws.columns = enabledFields.map((f, idx) => ({
-      header: headers[idx],
-      key: f.key,
-      width: estimateWidth(headers[idx], data, f.key, f.type),
-      style: { alignment: { wrapText: true, vertical: "top" } },
-    }));
+    ws.columns = sheet.columns.map((c) => {
+      let maxLen = String(c.header || "").length;
+      for (const v of cells.slice(0, 50)) {
+        maxLen = Math.max(maxLen, String(v[c.key]).split("\n")[0].length);
+      }
+      return {
+        header: c.header,
+        key: c.key,
+        width: Math.min(Math.max(maxLen + 2, 12), 60),
+        style: { alignment: { wrapText: true, vertical: "top" } },
+      };
+    });
 
-    // Header styling
     const headerRow = ws.getRow(1);
     headerRow.font = { bold: true };
     headerRow.alignment = { vertical: "middle" };
     headerRow.height = 20;
 
-    // Add rows
-    for (const row of data) {
-      const values = {};
-      for (const f of enabledFields) {
-        values[f.key] = formatCellForExport(row?.[f.key], f.type);
+    // A column with `fillKey` colours its own cell only, from the row's fill (ARGB) when set.
+    const fillCols = sheet.columns.filter((c) => c.fillKey);
+    cells.forEach((values, i) => {
+      const added = ws.addRow(values);
+      for (const c of fillCols) {
+        const argb = sheet.rows[i]?.[c.fillKey];
+        if (argb && values[c.key]) {
+          added.getCell(c.key).fill = { type: "pattern", pattern: "solid", fgColor: { argb } };
+        }
       }
-      ws.addRow(values);
-    }
+    });
 
-    // Make all data rows wrap + top align
     ws.eachRow((row, rowNumber) => {
       row.eachCell((cell) => {
         cell.alignment = { wrapText: true, vertical: "top" };
       });
-      // give multi-line cells some breathing room
       if (rowNumber > 1) row.height = 18;
     });
 
-    // Light header bottom border
     headerRow.eachCell((cell) => {
-      cell.border = {
-        bottom: { style: "thin", color: { argb: "FFE2E8F0" } },
-      };
-      cell.fill = {
-        type: "pattern",
-        pattern: "solid",
-        fgColor: { argb: "FFF8FAFC" },
-      };
+      cell.border = { bottom: { style: "thin", color: { argb: "FFE2E8F0" } } };
+      cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF8FAFC" } };
     });
+  }
+  return wb;
+}
 
-    const now = new Date();
-    const datePart = now.toISOString().slice(0, 10);
-    const timePart = now.toTimeString().slice(0, 5).replace(":", "-");
-    const filename = `RFI_Export_${datePart}_${timePart}.xlsx`;
+/**
+ * Export menu for the current view: the full Excel workbook ("Included", "Needs review",
+ * "About") and the "INC 3 log" sheet (master-sheet columns, derived on the server).
+ * data: the view response; meta: {view, q, viewId?, byId?} (a saved view is asked by id).
+ * group: the shown group (conditions mode; null on legacy views): both exports follow it and
+ * name it (file name, and "Show" in About / the INC 3 log's subject).
+ * A disclosure (button + list of buttons, Tab moves through them), not an ARIA menu: Escape and
+ * choosing an export return focus to the Export button. While an export runs the button stays
+ * focusable (aria-disabled), so focus is never dropped to the page.
+ */
+const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast }) => {
+  const [busy, setBusy] = useState(null); // null | "view" | "inc3"
+  const [open, setOpen] = useState(false);
+  const menuRef = useRef(null);
+  const triggerRef = useRef(null);
+  const listId = useId();
+  const items = data?.items || [];
+  const review = data?.review || [];
+  const enabled = items.length > 0 || review.length > 0;
 
-    const buffer = await wb.xlsx.writeBuffer();
+  useEffect(() => {
+    if (!open) return undefined;
+    const onDoc = (e) => {
+      if (menuRef.current && !menuRef.current.contains(e.target)) setOpen(false);
+    };
+    const onKey = (e) => {
+      if (e.key !== "Escape") return;
+      const inside = menuRef.current?.contains(document.activeElement);
+      setOpen(false);
+      if (inside) triggerRef.current?.focus();
+    };
+    document.addEventListener("mousedown", onDoc);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDoc);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
 
-    const blob = new Blob([buffer], {
-      type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    });
-
-    const url = window.URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.URL.revokeObjectURL(url);
+  // Close the list and put focus back on the Export button (the chosen item is about to go).
+  const closeToTrigger = () => {
+    setOpen(false);
+    triggerRef.current?.focus();
   };
 
+  const exportView = async () => {
+    closeToTrigger();
+    if (!enabled) return;
+    setBusy("view");
+    try {
+      // Loaded on demand: keeps ExcelJS out of the initial bundle.
+      const { default: ExcelJS } = await import("exceljs");
+      const exportedAt = new Date();
+      const wb = viewWorkbook(ExcelJS, data, fields, lookups, { ...meta, group }, exportedAt);
+      download(await wb.xlsx.writeBuffer(), exportFileName("RFI_Export", meta?.view, group, formatFileStamp(exportedAt)));
+      auditExport(api, { kind: "excel", view: meta?.view, group, rows: items.length + review.length });
+    } catch (err) {
+      console.error("Excel export failed:", err);
+      onToast?.("Couldn't create the Excel file — please try again.", "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  // Rows come from a fresh view request with the server-derived `inc3Log` field (bounded wait).
+  const exportInc3Log = async () => {
+    closeToTrigger();
+    if (!items.length || !api) return;
+    setBusy("inc3");
+    try {
+      const n = await runInc3LogExport({
+        api, data, meta, group, loadExcel: () => import("exceljs"), save: download,
+        // a field the log reads is missing in this project: say which columns are blank
+        warn: (message) => onToast?.(message, "warning"),
+      });
+      if (n) auditExport(api, { kind: "inc3_log", view: meta?.view, group, rows: n });
+      if (!n) {
+        const where = group ? exportGroupLabel(group) : "this view";
+        onToast?.(`Nothing to export for the INC 3 log in ${where}.`, "info");
+      }
+    } catch (err) {
+      console.error("INC 3 log export failed:", err);
+      onToast?.("Couldn't create the INC 3 log file — please try again.", "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const itemClass =
+    "w-full rounded-lg px-3 py-2 text-left text-sm hover:bg-slate-100 focus-visible:bg-slate-100 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50";
+
   return (
-    <Button
-      variant="secondary"
-      className="shadow-sm gap-2"
-      onClick={handleExport}
-      disabled={!data || data.length === 0}
-    >
-      <Download className="h-4 w-4" />
-      Export Excel
-    </Button>
+    <div className="relative" ref={menuRef}>
+      <Button
+        ref={triggerRef}
+        variant="secondary"
+        size="sm"
+        className="shadow-sm gap-2 aria-disabled:cursor-wait aria-disabled:opacity-50"
+        onClick={() => {
+          if (!busy) setOpen((o) => !o);
+        }}
+        disabled={!enabled}
+        aria-disabled={busy ? true : undefined}
+        aria-expanded={open}
+        aria-controls={open ? listId : undefined}
+        title={enabled ? "Download this view as Excel" : "Nothing to export in this view"}
+      >
+        <Download className="h-4 w-4" aria-hidden="true" />
+        {busy === "view" ? "Exporting…" : busy === "inc3" ? "Preparing INC 3 log…" : "Export"}
+        <ChevronDown className="h-4 w-4" aria-hidden="true" />
+      </Button>
+      {open ? (
+        <div id={listId} className="absolute right-0 z-20 mt-1 w-64 rounded-xl border border-slate-200 bg-white p-1 shadow-lg">
+          <button type="button" className={itemClass} onClick={exportView}>
+            Export Excel
+            <span className="block text-xs text-slate-500">This view, with Needs review and About</span>
+          </button>
+          <button
+            type="button"
+            className={itemClass}
+            onClick={exportInc3Log}
+            disabled={!items.length || !api}
+          >
+            Export for INC 3 log
+            <span className="block text-xs text-slate-500">Master-sheet columns, ready to paste</span>
+          </button>
+        </div>
+      ) : null}
+    </div>
   );
 };
 

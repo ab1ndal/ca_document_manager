@@ -1,0 +1,197 @@
+// Project setup helpers: client-side validation that mirrors the server's rules (the server
+// still checks everything) and copy for the setup API's error codes. No raw ids or codes reach
+// the UI.
+
+import { AccDisconnectedError, ApiError, ForbiddenError, NotFoundError, TimeoutError } from "./api.js";
+
+const PROJECT_ID_RE = /^[a-z0-9][a-z0-9-]{1,39}$/;
+const RESERVED_IDS = new Set(["global"]); // the pre-projects connection row
+const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s.]+$/;
+const MAX_EMAIL_LENGTH = 254;
+
+export const PROJECT_ROLES = [
+  { value: "pm", label: "PM" },
+  { value: "staff", label: "Staff" },
+];
+
+export const PROJECT_STATUSES = [
+  { value: "setup", label: "Setting up" },
+  { value: "active", label: "Active" },
+  { value: "archived", label: "Archived" },
+];
+
+export const roleLabel = (role) => PROJECT_ROLES.find((r) => r.value === role)?.label ?? "Member";
+
+export const INTEGRATION_REMINDER =
+  "Before connecting, ask the owner's ACC account admin to add our app under Account Admin → Custom Integrations.";
+export const RECONNECT_WARNING =
+  "This project's scope uses the connected account. Signing in as a different account changes which RFIs are included.";
+export const LOCKED_NOTE = "Locked — this project already has synced data.";
+export const NOT_SET_UP = "Not set up yet";
+
+/** null when `id` is a valid new project id, else what to fix. */
+export function validateProjectId(id) {
+  const value = String(id ?? "").trim();
+  if (!value) return "Enter a project ID.";
+  if (value.length < 2) return "Use at least 2 characters.";
+  if (value.length > 40) return "Use at most 40 characters.";
+  if (!PROJECT_ID_RE.test(value)) {
+    return "Use lowercase letters, numbers and hyphens, starting with a letter or number.";
+  }
+  if (RESERVED_IDS.has(value)) return "That ID is reserved — choose another.";
+  return null;
+}
+
+/** null when `email` looks like an address (trimmed, any case), else what to fix. */
+export function validateEmail(email) {
+  const value = String(email ?? "").trim();
+  if (!value) return "Enter an email address.";
+  if (value.length > MAX_EMAIL_LENGTH || !EMAIL_RE.test(value)) return "Enter a valid email address.";
+  return null;
+}
+
+const INITIALS_RE = /^[A-Z]{1,4}$/;
+export const MAX_MEMBER_NAME_LENGTH = 200;
+
+/** Initials as stored: trimmed and uppercased. */
+export const normalizeInitials = (value) => String(value ?? "").trim().toUpperCase();
+
+/** null when `value` is 1–4 letters A–Z (any case, trimmed), else what to fix. */
+export function validateInitials(value) {
+  const v = normalizeInitials(value);
+  if (!v) return "Enter initials.";
+  if (!INITIALS_RE.test(v)) return "Use 1 to 4 letters, A to Z.";
+  return null;
+}
+
+/**
+ * What submitting the add-person form does for `existing` (the member with that email, or
+ * undefined): "add" a new person; change their "role"; fill a missing "name" (the server only
+ * fills an empty name, and sets initials from it); both ("role+name"); or "duplicate" when
+ * nothing would change.
+ */
+export function addMemberIntent(existing, role, name) {
+  if (!existing) return "add";
+  const fillsName = !existing.name && !!String(name ?? "").trim();
+  const changesRole = existing.role !== role;
+  if (changesRole) return fillsName ? "role+name" : "role";
+  return fillsName ? "name" : "duplicate";
+}
+
+/** A project id derived from a name ("Main Hospital — Phase 2" -> "main-hospital-phase-2"). */
+export function suggestProjectId(name) {
+  return String(name ?? "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "") // accents left as combining marks by NFKD
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+/, "")
+    .slice(0, 40)
+    .replace(/-+$/, "");
+}
+
+export const sameEmail = (a, b) => String(a ?? "").trim().toLowerCase() === String(b ?? "").trim().toLowerCase();
+
+/** Whether `email` is the project's only PM (removing or demoting them leaves no PM). */
+export function isLastPm(members, email) {
+  const pms = (members || []).filter((m) => m.role === "pm");
+  return pms.length === 1 && sameEmail(pms[0].email, email);
+}
+
+/**
+ * What a role change costs, or null when it needs no confirmation: `lastPm` when it demotes
+ * the project's only PM, `self` when a non-Admin PM demotes themselves (they lose setup).
+ */
+export function roleChangeWarnings(members, member, nextRole, me) {
+  if (member?.role !== "pm" || nextRole === "pm") return null;
+  const lastPm = isLastPm(members, member.email);
+  const self = !me?.isAdmin && sameEmail(member.email, me?.upn);
+  return lastPm || self ? { lastPm, self } : null;
+}
+
+/**
+ * Whether the platform project can no longer be changed: the server's `platformProjectLocked`
+ * (synced data exists; sent to Admins). Its 409 `platform_project_locked` stays authoritative.
+ */
+export function isPlatformLocked(project) {
+  return project?.platformProjectLocked === true;
+}
+
+// Stored sync errors are either these codes or raw text that may hold ACC URLs or ids; raw
+// text is never shown.
+const SYNC_ERRORS = {
+  acc_disconnected: "The ACC connection has expired — reconnect to resume syncing.",
+  full_sync_required: "ACC needs a full sync. It will run on the next scheduled full sync.",
+  platform_project_changed: "The ACC project changed during a sync. The next sync uses the new one.",
+  fenced: "A newer connection replaced the one this sync was using.",
+  db_unavailable: "The database was unavailable during the last sync.",
+  sync_failed: "The last sync didn't finish. It will try again.",
+};
+
+/** Words for the connection's last sync error; null when there is none. */
+export function describeSyncError(code) {
+  if (!code) return null;
+  return SYNC_ERRORS[code] ?? "The last sync didn't finish. It will try again.";
+}
+
+const CODE_MESSAGES = {
+  project_exists: "A project with that ID already exists — choose another.",
+  initials_taken: "Someone on this project already uses those initials — try another set.",
+  platform_project_locked: LOCKED_NOTE,
+  integration_required: INTEGRATION_REMINDER,
+  acc_disconnected: "The ACC connection has expired — reconnect, then try again.",
+  connection_changed: "The ACC settings changed while this was being checked — reload the page and try again.",
+  db_unavailable: "The database is unavailable right now.",
+  auth_unavailable: "Sign-in can't be checked right now — please try again in a minute.",
+  sync_running: "A sync is running — try again in a minute.",
+};
+
+/**
+ * Change the project's status: the project PATCH the Details form used (audited server-side);
+ * shared by the Project status section and the setup checklist's "Make project active".
+ */
+export function patchProjectStatus(api, status, { timeoutMs = 8000 } = {}) {
+  return api.patch("", { status }, { timeoutMs });
+}
+
+/** User-facing text for a setup API failure; `fallback` for anything unrecognised. */
+export function describeSetupError(err, fallback = "Something went wrong — please try again.") {
+  const code = err?.body?.error;
+  if (code && CODE_MESSAGES[code]) return CODE_MESSAGES[code];
+  if (err instanceof AccDisconnectedError) return CODE_MESSAGES.acc_disconnected;
+  if (err instanceof TimeoutError) return "The server is taking too long to answer.";
+  if (err instanceof ForbiddenError) return "You don't have permission to do that.";
+  if (err instanceof NotFoundError) return "This project is no longer available.";
+  if (err?.status === 0) return "Can't reach the server.";
+  if (err?.status === 503) return CODE_MESSAGES.db_unavailable;
+  if (code === "acc_error") return "ACC didn't answer as expected — please try again.";
+  return fallback;
+}
+
+/**
+ * A failure worth retrying with the same input: offline, timed out, rate-limited, a server
+ * error, or no HTTP answer at all (e.g. sign-in token trouble). Other 4xx answers (bad value,
+ * conflict, no permission, gone) stand until the input changes.
+ */
+export function isTransientError(err) {
+  if (err instanceof TimeoutError) return true;
+  if (!(err instanceof ApiError)) return true;
+  return err.status === 0 || err.status === 429 || err.status >= 500;
+}
+
+/** "Coming later" placeholders on the setup page; the scope one until conditions mode has it. */
+const LATER_SCOPE = { title: "Scope & base filters", text: "Which RFIs belong to the project's log." };
+
+/**
+ * The setup page's condition settings (Scope / Received by NYA / Tags) are shown only for a
+ * project in conditions mode (`listing` = GET /views; not loaded, failed or any other mode ->
+ * hidden, so a legacy project's setup page is unchanged), to people who manage members.
+ */
+export function showConditionSettings(listing, canManageMembers) {
+  return !!canManageMembers && listing?.mode === "conditions";
+}
+
+/** The "Coming later" items: the scope placeholder stays until the scope section is shown. */
+export function setupLaterItems(conditionSettingsShown) {
+  return conditionSettingsShown ? [] : [LATER_SCOPE];
+}
