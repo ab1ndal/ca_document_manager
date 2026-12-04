@@ -663,6 +663,49 @@ def test_every_decision_write_is_audited_same_tx(store, clock, rfi_factory):
 
 # ====================================================================== rfis
 
+def test_rfi_versions_move_with_row_and_derived_writes(store, clock, rfi_factory):
+    """T8: `rfi_versions` / `rfi_rows_versioned` (incremental view builds re-read only rows
+    whose version moved). Not asserted: whether an identical-content write keeps the version
+    (the stores differ there; only "a change moves it" is the contract)."""
+    a, b, c = (rfi_factory(status="open") for _ in range(3))
+    store.upsert_detail_rows(P, [a, b, c])
+    v0 = store.rfi_versions(P)
+    assert set(v0) == {a["id"], b["id"], c["id"]}
+    assert all(isinstance(v, str) and v for v in v0.values())
+    assert store.rfi_versions(P) == v0  # stable across reads
+    assert store.rfi_versions("other-project") == {}
+
+    # rows read with their version: as rfi_versions lists them; ids filter; ids=[] -> {}
+    rows = store.rfi_rows_versioned(P, None)
+    assert {rid: v for rid, (v, _, _) in rows.items()} == v0
+    assert all(isinstance(row, StoredRfi) and row.data["id"] == rid
+               and isinstance(in_scope, bool) for rid, (_, row, in_scope) in rows.items())
+    some = store.rfi_rows_versioned(P, [a["id"], "missing"])
+    assert set(some) == {a["id"]} and some[a["id"]][0] == v0[a["id"]]
+    assert store.rfi_rows_versioned(P, []) == {}
+
+    # a changed row moves its version only
+    clock.advance(minutes=1)
+    store.upsert_detail_rows(P, [dict(a, title="changed", updatedAt=fx.iso(clock()))])
+    v1 = store.rfi_versions(P)
+    assert v1[a["id"]] != v0[a["id"]]
+    assert (v1[b["id"]], v1[c["id"]]) == (v0[b["id"]], v0[c["id"]])
+    assert store.rfi_rows_versioned(P, [a["id"]])[a["id"]][0] == v1[a["id"]]
+
+    # a derived-row write (history-inaccessible mark) moves that RFI's version
+    clock.advance(minutes=1)
+    store.set_history_inaccessible(P, [b["id"]])
+    v2 = store.rfi_versions(P)
+    assert v2[b["id"]] != v1[b["id"]]
+    assert (v2[a["id"]], v2[c["id"]]) == (v1[a["id"]], v1[c["id"]])
+
+    # deleted rows are omitted by both reads
+    store.mark_deleted(P, {c["id"]})
+    assert set(store.rfi_versions(P)) == {a["id"], b["id"]}
+    assert set(store.rfi_rows_versioned(P, None)) == {a["id"], b["id"]}
+    assert store.rfi_rows_versioned(P, [c["id"]]) == {}
+
+
 def test_search_upsert_preserves_detail_fields(store, rfi_factory):
     r = rfi_factory(customAttributes=[fx.increment_attr(3)], draftResponses=[{"id": "d1"}],
                     previousStatus="draft")
