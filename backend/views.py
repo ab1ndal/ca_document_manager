@@ -356,12 +356,16 @@ class GenerationCache:
     """`Store.view_generation` per (cache store, project), reused for `ttl` seconds: a view
     request then costs no generation read. `forget(project)` (after this process's writes:
     a write route, a sync run) drops it, so this process reads its own writes at once;
-    another process's write (the sync CLI) is seen within `ttl`."""
+    another process's write (the sync CLI) is seen within `ttl`. A read started before a
+    `forget` (or `clear`) may predate that write: its value is returned but never cached
+    (per-project epochs, moved by `forget`; `clear` moves every one)."""
 
     def __init__(self, clock: Callable[[], float] = time.monotonic):
         self._mu = threading.Lock()
         self._items: dict[tuple, tuple[str, float, Any]] = {}  # (gen, at, store kept alive)
         self._clock = clock
+        self._epochs: dict[str, int] = {}  # project -> forgets so far (a few ints per project)
+        self._cleared = 0
 
     def get(self, key_store, store, project_id: str, ttl: float) -> str:
         if ttl <= 0:
@@ -372,18 +376,22 @@ class GenerationCache:
             got = self._items.get(key)
             if got is not None and now - got[1] < ttl:
                 return got[0]
+            epoch = (self._cleared, self._epochs.get(project_id, 0))
         gen = store.view_generation(project_id)
         with self._mu:
-            self._items[key] = (gen, now, key_store)  # stamped before the read
+            if epoch == (self._cleared, self._epochs.get(project_id, 0)):
+                self._items[key] = (gen, now, key_store)  # stamped before the read
         return gen
 
     def forget(self, project_id: str) -> None:
         with self._mu:
+            self._epochs[project_id] = self._epochs.get(project_id, 0) + 1
             for key in [k for k in self._items if k[1] == project_id]:
                 del self._items[key]
 
     def clear(self) -> None:
         with self._mu:
+            self._cleared += 1
             self._items.clear()
 
 

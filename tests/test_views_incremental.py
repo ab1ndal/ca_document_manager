@@ -323,3 +323,39 @@ def test_memo_context_change_reevaluates_everything(memory_store):
     assert again.evaluated == 0 and again.reused == again.in_scope
     store.merge_people(P, {OTHER: "Renamed"}, "export")  # a context change
     assert build().reused == 0
+
+
+# ---------------------------------------------------------------- cache races (review fixes)
+
+class _GenStore:
+    """A store whose `view_generation` returns the queued values, running `during` (once)
+    while the first read is in flight."""
+
+    def __init__(self, *gens, during=None):
+        self.gens, self.during, self.reads = list(gens), during, 0
+
+    def view_generation(self, project_id):
+        self.reads += 1
+        if self.during is not None:
+            hook, self.during = self.during, None
+            hook()
+        return self.gens.pop(0)
+
+
+def test_generation_read_started_before_forget_is_not_cached():
+    """A read started before a write (`forget`) returns its value but never caches it: the
+    next request reads the generation again instead of serving the pre-write one."""
+    cache = views_mod.GenerationCache(clock=lambda: 100.0)
+    store = _GenStore("old", "new", during=lambda: cache.forget(P))
+    assert cache.get(store, store, P, ttl=60) == "old"
+    assert cache.get(store, store, P, ttl=60) == "new"
+    assert store.reads == 2
+    assert cache.get(store, store, P, ttl=60) == "new"  # a clean read is cached
+    assert store.reads == 2
+
+
+def test_generation_read_started_before_clear_is_not_cached():
+    cache = views_mod.GenerationCache(clock=lambda: 100.0)
+    store = _GenStore("old", "new", during=cache.clear)
+    assert cache.get(store, store, P, ttl=60) == "old"
+    assert cache.get(store, store, P, ttl=60) == "new"
