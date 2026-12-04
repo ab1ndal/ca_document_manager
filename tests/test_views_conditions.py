@@ -501,9 +501,10 @@ def test_effective_mode_override_else_project_column(store):
 
 def test_conditions_context_cached_per_data_version(store, monkeypatch, clock):
     migrate(store)
-    calls = []
-    real = store.list_rfis
-    monkeypatch.setattr(store, "list_rfis", lambda pid: calls.append(pid) or real(pid))
+    calls = []  # reads of RFI rows (all: the first; then only the ones written since)
+    real = store.rfi_rows_versioned
+    monkeypatch.setattr(store, "rfi_rows_versioned",
+                        lambda pid, ids: calls.append(pid) or real(pid, ids))
     s = svc(store)
     s.get_view_rows("inc-3", ALICE)
     s.get_view_rows("inc-4", ALICE)

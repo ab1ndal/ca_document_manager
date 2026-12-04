@@ -2941,9 +2941,10 @@ def test_get_has_no_raw_ids_except_rule_and_condition(env):
 
 def test_get_reads_every_rfi_only_for_value_list_rules(env, monkeypatch):
     calls = []
-    real = env.store.list_rfis
-    monkeypatch.setattr(env.store, "list_rfis",
-                        lambda *a, **k: calls.append(1) or real(*a, **k))
+    for name in ("list_rfis", "rfi_rows_versioned"):  # either reads every RFI
+        real = getattr(env.store, name)
+        monkeypatch.setattr(env.store, name,
+                            lambda *a, _real=real, **k: calls.append(1) or _real(*a, **k))
     hl_seed(env.store)
     assert hl_rules(env) and calls == []
     r = env.http.post(HL, headers=AUTH, json=hl_body("Two"))

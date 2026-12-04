@@ -83,6 +83,7 @@ from backend.store import (
     check_project_name,
 )
 from backend.sync import run_sync
+from backend.views import forget_generation
 
 logger = logging.getLogger(__name__)
 
@@ -633,6 +634,10 @@ class PrewarmOnWrite:
         async def capture(message):
             if message.get("type") == "http.response.start":
                 status.append(int(message.get("status") or 500))
+                if status[0] < 400:
+                    # before the client sees the answer: its next view request must read
+                    # the new generation (not one cached for GENERATION_TTL_SECONDS)
+                    forget_generation(m.group(1))
             await send(message)
 
         await self.app(scope, receive, capture)

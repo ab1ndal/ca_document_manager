@@ -12,7 +12,7 @@ from backend.app_conditions import TRY_TARGETS
 from backend.conditions import project as cp
 from backend.conditions.history import DEFAULT_RECEIVED
 from backend.store import MAX_PRIVATE_VIEWS
-from backend.views import LIVE_ROWS
+from backend.views import LIVE_ROWS, ROW_SNAPSHOTS
 from tests import fixtures as fx
 from tests.fakes import InMemoryStore
 from tests.test_app import (ADMIN_AUTH, AUTH, BASE, OUTSIDER_AUTH, PM_AUTH, PRINCIPAL_AUTH, P,
@@ -441,7 +441,8 @@ def test_decision_errors_are_409(cenv):
 class WriteGuard:
     """Forwards to the store; once armed, any call that is not a read raises."""
     READS = ("get_", "list_", "scope_", "member_role", "memberships", "received_backlog",
-             "sync_health", "all_ids", "candidate_ids", "open_")
+             "sync_health", "all_ids", "candidate_ids", "open_", "rfi_versions",
+             "rfi_rows_versioned")
 
     def __init__(self, store):
         self._store = store
@@ -882,9 +883,12 @@ def test_received_stored_normalized_and_unchanged_save_keeps_hash(cenv):
 
 def test_legacy_views_list_without_views_reads_no_rfis(env, monkeypatch):
     calls = []
-    real = env.store.list_rfis
-    monkeypatch.setattr(env.store, "list_rfis", lambda *a, **kw: calls.append(a) or real(*a, **kw))
+    for name in ("list_rfis", "rfi_rows_versioned"):  # either reads every RFI
+        real = getattr(env.store, name)
+        monkeypatch.setattr(env.store, name,
+                            lambda *a, _real=real, **kw: calls.append(a) or _real(*a, **kw))
     LIVE_ROWS.clear()  # a cold cache: a context would read every stored RFI
+    ROW_SNAPSHOTS.clear()
     out = listed(env)
     assert (out["mode"], out["views"]) == ("legacy", [])
     assert calls == []

@@ -12,7 +12,8 @@ from backend.acc.client import AccClient
 from backend.app import RefreshCoordinator
 from backend.errors import NotFound
 from backend.store import SYNCABLE_STATUSES, is_syncable  # noqa: F401 - re-exported
-from backend.views import GroupPrewarmer, ViewService
+from backend.views import (GENERATION_TTL_SECONDS, GroupPrewarmer, ViewService,
+                           forget_generation)
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +73,8 @@ class ProjectRegistry:
         platform_id = _platform_id(project)
         client = self.client_factory(self.settings, self.sync_store, pid, platform_id)
         views = ViewService(self.store, pid, now=self.now, prewarm=self.prewarm,
-                            prewarm_store=self.prewarm_store)
+                            prewarm_store=self.prewarm_store,
+                            generation_ttl=GENERATION_TTL_SECONDS)
         sync = old.sync if old is not None else None
         if sync is None:
             sync = RefreshCoordinator(self.sync_store, client, pid,
@@ -88,7 +90,8 @@ class ProjectRegistry:
     def kick_prewarm(self, project_id: str, *, write: bool = False) -> None:
         """After a sync run or a write route (`write`: debounced longer): rebuild the
         project's recently requested view groups in the background (never blocks, never
-        raises)."""
+        raises). This process wrote: its next view request reads the generation again."""
+        forget_generation(project_id)
         if self.prewarm is not None:
             self.prewarm.kick(project_id, write=write)
 

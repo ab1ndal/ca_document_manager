@@ -17,7 +17,7 @@ import random
 import re
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
@@ -51,7 +51,8 @@ from backend.fields import (
 from backend.rfi_columns import extract_columns, parse_ts
 from backend.acc.fields import STATUS_OPTIONS
 from backend.store import (GROUP_KEYS, STALE_INCREMENTAL_SECONDS, VIEW_GROUPS, Decision,
-                           StoredRfi, ViewDecision, check_rfi_number, fold_name, is_candidate)
+                           StoredRfi, ViewDecision, check_rfi_number, fold_name, is_candidate,
+                           split_generation)
 
 log = logging.getLogger(__name__)
 
@@ -162,6 +163,271 @@ LIVE_ROWS_MAX_PROJECTS = 2
 LIVE_ROWS = LiveRowsCache(LIVE_ROWS_MAX_PROJECTS)  # process-wide, shared by every ViewService
 
 
+class _Snapshot:
+    """Every live RFI row of one project (`Store.rfi_rows_versioned`) with its row version
+    and `in_scope`, ids in byte order (as the store orders them). Never mutated once built;
+    the rows (and their data) are shared with the next snapshot when unchanged."""
+
+    __slots__ = ("versions", "rows", "in_scope", "order")
+
+    def __init__(self, got: dict[str, tuple[str, StoredRfi, bool]]):
+        self.versions = {rid: v for rid, (v, _, _) in got.items()}
+        self.rows = {rid: r for rid, (_, r, _) in got.items()}
+        self.in_scope = frozenset(rid for rid, (_, _, sc) in got.items() if sc)
+        self.order = sorted(got, key=lambda rid: rid.encode("utf-8"))
+
+    def live_data(self) -> list[dict]:
+        """`Store.list_rfis`: the data of every live row, id order."""
+        return [self.rows[rid].data for rid in self.order]
+
+    def _listed(self, r: StoredRfi, rid: str) -> bool:
+        # `Store.view_rows`: in scope, NYA-marked, grouped, not ignored (live: every row here)
+        return (rid in self.in_scope and r.nya_first_seen_at is not None
+                and r.view_group is not None and not r.ignored)
+
+    def view_rows(self, group: int | None) -> list[StoredRfi]:
+        """`Store.view_rows(group)` from the snapshot."""
+        out = []
+        for rid in self.order:
+            r = self.rows[rid]
+            if self._listed(r, rid) and (group is None or r.view_group == group):
+                out.append(r)
+        return out
+
+    def group_counts(self) -> dict[int, int]:
+        """`Store.view_group_counts` from the snapshot."""
+        out = dict.fromkeys(VIEW_GROUPS.values(), 0)
+        for rid in self.order:
+            r = self.rows[rid]
+            if self._listed(r, rid) and r.view_group in out:
+                out[r.view_group] += 1
+        return out
+
+
+class RowSnapshotCache:
+    """The live rows of the `max_projects` most recently used projects process-wide (LRU),
+    kept current incrementally: a refresh lists every live row's version (no payloads) and
+    re-reads only the rows that are new or whose version moved, dropping deleted ones; a
+    first load, or more than `full_share` of the rows changed, reads every row. A refresh
+    runs only for a `token` (a value that moves with every write to RFI / derived rows: the
+    rows part of `view_generation`, or the RFI data version) not seen since the last change;
+    concurrent refreshes of one project wait for one (per-project lock). Keyed by the
+    caller's cache store (its id; kept alive while cached), read through any store of the
+    same database (e.g. the pre-warm store)."""
+
+    def __init__(self, max_projects: int = 2, full_share: float = 0.5, full_min: int = 500):
+        self.max_projects = max_projects
+        self.full_share = full_share
+        self.full_min = full_min
+        self._mu = threading.Lock()
+        self._items: OrderedDict[tuple, tuple[_Snapshot, set, Any]] = OrderedDict()
+        self._locks: dict[tuple, threading.Lock] = {}
+        self.reads = Counter()  # "full" / "partial" / "none" refreshes (tests, diagnostics)
+
+    def _hit(self, key: tuple, token) -> _Snapshot | None:
+        got = self._items.get(key)
+        if got is None or token not in got[1]:
+            return None
+        self._items.move_to_end(key)
+        return got[0]
+
+    def get(self, store, key_store, project_id: str, token) -> _Snapshot:
+        key = (id(key_store), project_id)
+        with self._mu:
+            snap = self._hit(key, token)
+            if snap is not None:
+                return snap
+            lock = self._locks.setdefault(key, threading.Lock())
+        with lock:
+            with self._mu:
+                snap = self._hit(key, token)
+                if snap is not None:
+                    return snap
+                got = self._items.get(key)
+            old = got[0] if got is not None else None
+            snap = self._refresh(store, project_id, old)
+            with self._mu:
+                tokens = (got[1] if got is not None and snap is old else set())
+                tokens.add(token)
+                self._items[key] = (snap, tokens, key_store)
+                self._items.move_to_end(key)
+                while len(self._items) > self.max_projects:
+                    gone, _ = self._items.popitem(last=False)
+                    held = self._locks.get(gone)
+                    if held is not None and not held.locked():
+                        del self._locks[gone]
+            return snap
+
+    def _refresh(self, store, project_id: str, old: _Snapshot | None) -> _Snapshot:
+        if old is None:
+            self.reads["full"] += 1
+            return _Snapshot(store.rfi_rows_versioned(project_id, None))
+        versions = store.rfi_versions(project_id)
+        changed = [rid for rid, v in versions.items() if old.versions.get(rid) != v]
+        if not changed and len(versions) == len(old.versions):
+            self.reads["none"] += 1
+            return old
+        if len(changed) > max(self.full_min, self.full_share * len(versions)):
+            self.reads["full"] += 1
+            return _Snapshot(store.rfi_rows_versioned(project_id, None))
+        self.reads["partial"] += 1
+        fetched = store.rfi_rows_versioned(project_id, changed) if changed else {}
+        got: dict[str, tuple[str, StoredRfi, bool]] = {}
+        for rid in versions:
+            if rid in fetched:
+                got[rid] = fetched[rid]
+            elif rid in old.rows and rid not in changed:
+                got[rid] = (old.versions[rid], old.rows[rid], rid in old.in_scope)
+            # else: changed and gone (deleted) since the listing: dropped
+        return _Snapshot(got)
+
+    def clear(self) -> None:
+        with self._mu:
+            self._items.clear()
+            self._locks.clear()
+
+
+ROW_SNAPSHOTS = RowSnapshotCache(LIVE_ROWS_MAX_PROJECTS)  # process-wide
+
+
+_MISS = object()
+
+
+class _RowMemo:
+    """One saved view's per-RFI build results (`_Placed`, or None = not listed) under one
+    context key (`ViewService._memo_context`): rfi id -> (row key, result). A row key is the
+    RFI's row version and its decision in the view; the result is reused only while both
+    and the context are unchanged. Results are shared, never mutated."""
+
+    __slots__ = ("context", "entries")
+
+    def __init__(self, context: tuple):
+        self.context = context
+        self.entries: dict[str, tuple[tuple, Any]] = {}
+
+    def get(self, rid: str, rkey: tuple):
+        got = self.entries.get(rid)
+        if got is None or got[0] != rkey:
+            return _MISS
+        return got[1]
+
+    def put(self, rid: str, rkey: tuple, result) -> None:
+        self.entries[rid] = (rkey, result)
+
+    def prune(self, live: dict) -> None:
+        """Drop RFIs no longer live (deleted), once the memo holds clearly more than them."""
+        if len(self.entries) > 1.2 * len(live) + 50:
+            for rid in [r for r in self.entries if r not in live]:
+                self.entries.pop(rid, None)
+
+
+class RowMemoCache:
+    """`_RowMemo`s of the `max_items` most recently built (view, fields, ...) keys
+    process-wide (LRU). A context change replaces the key's memo (everything re-evaluated)."""
+
+    def __init__(self, max_items: int):
+        self.max_items = max_items
+        self._mu = threading.Lock()
+        self._items: OrderedDict[tuple, tuple[_RowMemo, Any]] = OrderedDict()
+
+    def get(self, key: tuple, context: tuple, store=None) -> _RowMemo:
+        """`store`: whose id is in `key` (kept alive while its memo is held)."""
+        with self._mu:
+            got = self._items.get(key)
+            if got is None or got[0].context != context:
+                got = self._items[key] = (_RowMemo(context), store)
+            self._items.move_to_end(key)
+            while len(self._items) > self.max_items:
+                self._items.popitem(last=False)
+            return got[0]
+
+    def clear(self) -> None:
+        with self._mu:
+            self._items.clear()
+
+
+# per-RFI results of the most recently built views (rows mostly shared with GROUP_CACHE's
+# built groups; a big project's view is a few MB of rows)
+ROW_MEMO_MAX = 6
+ROW_MEMOS = RowMemoCache(ROW_MEMO_MAX)
+
+
+class GenerationCache:
+    """`Store.view_generation` per (cache store, project), reused for `ttl` seconds: a view
+    request then costs no generation read. `forget(project)` (after this process's writes:
+    a write route, a sync run) drops it, so this process reads its own writes at once;
+    another process's write (the sync CLI) is seen within `ttl`."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic):
+        self._mu = threading.Lock()
+        self._items: dict[tuple, tuple[str, float, Any]] = {}  # (gen, at, store kept alive)
+        self._clock = clock
+
+    def get(self, key_store, store, project_id: str, ttl: float) -> str:
+        if ttl <= 0:
+            return store.view_generation(project_id)
+        key = (id(key_store), project_id)
+        now = self._clock()
+        with self._mu:
+            got = self._items.get(key)
+            if got is not None and now - got[1] < ttl:
+                return got[0]
+        gen = store.view_generation(project_id)
+        with self._mu:
+            self._items[key] = (gen, now, key_store)  # stamped before the read
+        return gen
+
+    def forget(self, project_id: str) -> None:
+        with self._mu:
+            for key in [k for k in self._items if k[1] == project_id]:
+                del self._items[key]
+
+    def clear(self) -> None:
+        with self._mu:
+            self._items.clear()
+
+
+GENERATIONS = GenerationCache()
+GENERATION_TTL_SECONDS = 1.0  # ProjectRegistry's services (tests build services without it)
+
+
+def forget_generation(project_id: str) -> None:
+    """This process wrote to the project's view inputs: its next view request reads the
+    generation again (`GenerationCache.forget`)."""
+    GENERATIONS.forget(project_id)
+
+
+class _HealthCache:
+    """`Store.view_health` per (cache store, project, view generation), the most recent
+    `max_items` (it is a whole-project aggregate; it changes only with the generation)."""
+
+    def __init__(self, max_items: int = 16):
+        self.max_items = max_items
+        self._mu = threading.Lock()
+        self._items: OrderedDict[tuple, tuple[dict, Any]] = OrderedDict()
+
+    def get(self, key: tuple, load: Callable[[], dict], store=None) -> dict:
+        """`store`: whose id is in `key` (kept alive while its entry is held)."""
+        with self._mu:
+            got = self._items.get(key)
+            if got is not None:
+                self._items.move_to_end(key)
+                return got[0]
+        value = load()
+        with self._mu:
+            self._items[key] = (value, store)
+            while len(self._items) > self.max_items:
+                self._items.popitem(last=False)
+        return value
+
+    def clear(self) -> None:
+        with self._mu:
+            self._items.clear()
+
+
+HEALTH_CACHE = _HealthCache()
+
+
 @dataclass
 class _Placed:
     """One listed RFI of a built group: its search text (lower case, for `q`), the inputs of
@@ -184,6 +450,8 @@ class _GroupResult:
     counts_by_group: dict[int, int] | None
     in_scope: int
     ctx: dict
+    evaluated: int = 0  # RFIs classified / built by this build
+    reused: int = 0     # RFIs taken from the per-RFI memo (`_RowMemo`)
 
 
 class _Flight:
@@ -586,8 +854,13 @@ class ViewService:
                  catalog_source: str | None = None, conditions_mode: str | None = None,
                  shadow_sample: Callable[[], bool] | None = None,
                  highlight_source: str | None = None, highlight_shadow: bool = True,
-                 prewarm: GroupPrewarmer | None = None, prewarm_store=None):
+                 prewarm: GroupPrewarmer | None = None, prewarm_store=None,
+                 generation_ttl: float = 0.0):
         self.store = store
+        # seconds a request may reuse the view generation read by an earlier one
+        # (`GENERATIONS`; 0 = read per request). The app's services use
+        # GENERATION_TTL_SECONDS and forget it after their own writes.
+        self.generation_ttl = generation_ttl
         # records the groups this service serves and rebuilds them after writes (None: off)
         self.prewarm = prewarm
         # pre-warm builds read through this store (its own small pool, so they never take a
@@ -845,7 +1118,7 @@ class ViewService:
         Unknown group -> ValueError("invalid_group")."""
         t0 = time.perf_counter()
         group = _group_key(group)
-        gen = self.store.view_generation(self.project_id)  # first: see get_view_rows
+        gen = self._generation()  # first: see get_view_rows
         project = self.store.get_project(self.project_id) or {}  # read once per request
         mode = cproject.effective_mode(project, self.conditions_mode)
         if mode == "conditions":
@@ -895,7 +1168,8 @@ class ViewService:
 
         sync = self._sync_warnings(warnings, user, ctx, pending)
         duration_ms = (time.perf_counter() - t0) * 1000.0
-        log.info("view %s: %d candidates, %.1f ms", name, len(rfis), duration_ms)
+        log.info("view %s (legacy): %d candidates, %.1f ms (full: %d evaluated)", name,
+                 len(rfis), duration_ms, len(rfis))
         return {
             "view": name,
             "increment": n,
@@ -957,7 +1231,17 @@ class ViewService:
 
     def _live_at(self, version: str) -> list[dict]:
         return LIVE_ROWS.get(self.store, self.project_id, version,
-                             lambda: self.store.list_rfis(self.project_id))
+                             lambda: self._snapshot(("data", version)).live_data())
+
+    def _snapshot(self, token) -> _Snapshot:
+        """The project's live rows, current for `token` (`ROW_SNAPSHOTS`), read through this
+        service's store, kept under its cache store."""
+        return ROW_SNAPSHOTS.get(self.store, self._cache_store, self.project_id, token)
+
+    def _generation(self) -> str:
+        """`Store.view_generation`, reused for `generation_ttl` seconds (`GENERATIONS`)."""
+        return GENERATIONS.get(self._cache_store, self.store, self.project_id,
+                               self.generation_ttl)
 
     # ------------------------------------------------------------------ Try it (read-only)
 
@@ -1088,13 +1372,17 @@ class ViewService:
             return lambda data: data.get("id") in ids
         return got[0]
 
-    def _group_rows(self, cctx: ConditionContext, user, group: str, project: dict
-                    ) -> tuple[list[StoredRfi], list[str], dict[int, int]]:
+    def _group_rows(self, cctx: ConditionContext, user, group: str, project: dict,
+                    gen: str | None = None
+                    ) -> tuple[list[StoredRfi], list[str], dict[int, int], dict | None]:
         """The listed rows of `group` (live, in scope, NYA-marked, not ignored: void or
-        history-inaccessible RFIs are in no group), the warnings and the rows
-        per stored group. Scope and marks current -> the store's group read and its GROUP BY
-        counts; else the request's scope rows (`_scope`) split by their stored `view_group`
-        (the marks are never evaluated here) with a warning, counted from that same list."""
+        history-inaccessible RFIs are in no group), the warnings, the rows per stored group
+        and the rows' versions (None when unknown). Scope and marks current -> the store's
+        group read and its GROUP BY counts, or with `gen` the same from the project's row
+        snapshot (`ROW_SNAPSHOTS`, refreshed incrementally: only rows written since are read
+        again) with their versions; else the request's scope rows (`_scope`) split by their
+        stored `view_group` (the marks are never evaluated here) with a warning, counted from
+        that same list."""
         want = VIEW_GROUPS.get(group)  # None = all three groups
         scope = cproject.scope_predicate(self.store, self.project_id, cctx)
         scope_ok = (not isinstance(scope, CompileError)
@@ -1102,8 +1390,11 @@ class ViewService:
         inv = cproject.involvement_predicate(self.store, self.project_id, cctx)
         inv_ok = not isinstance(inv, CompileError) and inv[1] == project.get("involvement_hash")
         if scope_ok and inv_ok:
+            if gen is not None:
+                snap = self._snapshot(("gen", split_generation(gen)[0]))
+                return snap.view_rows(want), [], snap.group_counts(), snap.versions
             return (self.store.view_rows(self.project_id, want), [],
-                    self.store.view_group_counts(self.project_id))
+                    self.store.view_group_counts(self.project_id), None)
         rows, warnings = self._scope(cctx, user, scope)
         rows = [r for r in rows if not r.ignored]  # void / private: in no group (as view_rows)
         if isinstance(inv, CompileError):
@@ -1119,9 +1410,10 @@ class ViewService:
                 counts[r.view_group] += 1
         listed = [r for r in rows
                   if (r.view_group in counts if want is None else r.view_group == want)]
-        return listed, warnings, counts
+        return listed, warnings, counts, None
 
-    def _group_payload(self, group: str, counts: dict[int, int], notices: bool) -> dict:
+    def _group_payload(self, group: str, counts: dict[int, int], notices: bool,
+                       gen: str | None = None) -> dict:
         """`group`, `groupCounts` (rows per group before classification), `coverage` (RFIs
         whose history is unread, outside "With NYA now" only; None when 0) and, for managers,
         `notices` (marked RFIs gone from ACC, closed RFIs waiting for a detail refresh, live RFIs
@@ -1132,7 +1424,12 @@ class ViewService:
         out: dict[str, Any] = {"group": group, "groupCounts": by_key, "coverage": None}
         if group == DEFAULT_GROUP and not notices:
             return out
-        health = self.store.view_health(self.project_id)
+        if gen is None:
+            health = self.store.view_health(self.project_id)
+        else:  # a whole-project aggregate: once per generation (`HEALTH_CACHE`)
+            health = HEALTH_CACHE.get(
+                (id(self._cache_store), self.project_id, gen),
+                lambda: self.store.view_health(self.project_id), self._cache_store)
         unread = int(health.get("history_unread") or 0)
         if group != DEFAULT_GROUP and unread > 0:
             out["coverage"] = {"historyUnread": unread}
@@ -1180,7 +1477,7 @@ class ViewService:
         group = _group_key(group)
         # read first: whatever is read after it is at least as new, so a result cached under
         # it is never older than the generation it is filed under
-        gen = self.store.view_generation(self.project_id)
+        gen = self._generation()
         project = self.store.get_project(self.project_id) or {}  # read once per request
         view = self._own_view(view_id, user)
         grouped = cproject.effective_mode(project, self.conditions_mode) == "conditions"
@@ -1189,46 +1486,78 @@ class ViewService:
 
     def _build_group(self, view: dict, user, terms: list[str], fields, ctx: dict,
                      cctx: ConditionContext, *, saved_query: bool, project: dict | None,
-                     group: str | None) -> _GroupResult:
+                     group: str | None, gen: str | None = None,
+                     memo: _RowMemo | None = None) -> _GroupResult:
         """The view's rows before per-user state: scope / group rows -> view filter -> base
         filter (decision-first) -> saved query -> `terms`, each built with `newState` None,
-        sorted per bucket (RFI number, newest first)."""
+        sorted per bucket (RFI number, newest first). `gen`: group rows from the row snapshot
+        (`_group_rows`). `memo` (a cacheable build without `terms`): an RFI whose row version
+        and decision are those of its memo entry reuses the entry's result (listed or not,
+        bucket, row); only the others are evaluated (and remembered)."""
         warnings = self._base_warnings(ctx)
         plan = self._plan(view, cctx, warnings)
-        counts_by_group = None
+        counts_by_group = versions = None
         if group is None:
             rfis, scope_warnings = self._scope(cctx, user)
         else:
             if project is None:
                 project = self.store.get_project(self.project_id) or {}
-            rfis, scope_warnings, counts_by_group = self._group_rows(cctx, user, group, project)
+            rfis, scope_warnings, counts_by_group, versions = self._group_rows(
+                cctx, user, group, project, gen)
+        if versions is None or terms:
+            memo = None  # rows without versions (stale scope fallback): evaluated afresh
         warnings += scope_warnings
         decisions = (self.store.get_view_decisions(self.project_id, view["id"])
                      if plan.base is not None else {})
         saved = parse_query(view.get("query")) if saved_query else []
 
         pending = 0
-        shown: list[tuple[StoredRfi, str, dict]] = []
-        for rfi in rfis:
+        results: list = []  # per row: _Placed, None (not listed) or _MISS (evaluate)
+        keys: dict[int, tuple] = {}  # position -> (rfi id, row key) to remember
+        todo: list[int] = []
+        for i, rfi in enumerate(rfis):
             if not rfi.has_detail:
                 pending += 1
+            rid = rfi.data.get("id")
+            got = _MISS
+            if memo is not None and rid and versions.get(rid) is not None:
+                d = decisions.get(rid)
+                rkey = (versions[rid],
+                        None if d is None else (d.decision, d.version, d.signature))
+                got = memo.get(rid, rkey)
+                if got is _MISS:
+                    keys[i] = (rid, rkey)
+            results.append(got)
+            if got is _MISS:
+                todo.append(i)
+        shown: list[tuple[int, str, dict]] = []
+        for i in todo:
+            rfi = rfis[i]
+            results[i] = None
             if plan.filter is not None and not plan.filter.matches(rfi.data):
                 continue
             bucket, meta = self._place(rfi, plan, decisions)
             if (bucket is None or not matches_query(rfi.data, saved)
                     or not matches_query(rfi.data, terms)):
                 continue
-            shown.append((rfi, bucket, meta))
-        derived = self._derived([s[0] for s in shown], fields)
-        placed = [_Placed(search_text(rfi.data).lower(),
-                          (parse_ts(rfi.data.get("createdAt")), rfi.became_candidate_at,
-                           rfi.first_seen_at, rfi.acc_updated_at),
-                          bucket, self._row(rfi, meta, None, fields, ctx, derived))
-                  for rfi, bucket, meta in shown]
+            shown.append((i, bucket, meta))
+        derived = self._derived([rfis[i] for i, _, _ in shown], fields)
+        for i, bucket, meta in shown:
+            rfi = rfis[i]
+            results[i] = _Placed(search_text(rfi.data).lower(),
+                                 (parse_ts(rfi.data.get("createdAt")), rfi.became_candidate_at,
+                                  rfi.first_seen_at, rfi.acc_updated_at),
+                                 bucket, self._row(rfi, meta, None, fields, ctx, derived))
+        if memo is not None:
+            for i, (rid, rkey) in keys.items():
+                memo.put(rid, rkey, results[i])
+            memo.prune(versions)
+        placed = [p for p in results if p is not None]
         # one stable sort of every bucket at once: a bucket's rows keep the order a sort of
         # that bucket alone gives (and so does any subset of them, e.g. after `q`)
         placed.sort(key=lambda p: str(p.row.get("customIdentifier") or ""), reverse=True)
-        return _GroupResult(placed, pending, warnings, counts_by_group, len(rfis), ctx)
+        return _GroupResult(placed, pending, warnings, counts_by_group, len(rfis), ctx,
+                            evaluated=len(todo), reused=len(rfis) - len(todo))
 
     def _ctx_key(self, gen: str, kind) -> tuple:
         """What a cached request context depends on besides the store (`gen`): the catalog
@@ -1249,6 +1578,23 @@ class ViewService:
         value = build()
         self._ctx_cache[kind] = (key, value)
         return value
+
+    def _row_memo(self, view: dict, fields, saved_query: bool, highlight_shadow: bool,
+                  gen: str, ctx: dict, cctx: ConditionContext) -> _RowMemo:
+        """The view's per-RFI results (`ROW_MEMOS`). Its key holds everything of the build
+        that is not per RFI and not in the store (view, fields, saved query, overrides); its
+        context everything a result depends on besides the RFI's own row, derived row and
+        decision: the view generation's context part (views, settings, rules, catalog,
+        people, config, project row, ACC identity: any write to them starts the memo over),
+        the Pacific date and catalog source (`_ctx_key`), and both catalogs of the request
+        (the conditions one holds Discipline / Category values read from every RFI)."""
+        key = (id(self._cache_store), self.project_id, view["id"],
+               fields if not isinstance(fields, list) else tuple(fields), saved_query,
+               highlight_shadow, self.conditions_mode, self.highlight_source,
+               self.highlight_shadow)
+        context = (split_generation(gen)[1], self._ctx_key("", "memo")[2:], ctx["catalog"],
+                   cctx.catalog)
+        return ROW_MEMOS.get(key, context, self._cache_store)
 
     def _group_result(self, view: dict, user, terms: list[str], fields, *, saved_query: bool,
                       highlight_shadow: bool, project: dict | None, group: str | None,
@@ -1277,17 +1623,20 @@ class ViewService:
         ctx, cctx = self._cached_ctx(gen, ("conditions", highlight_shadow), lambda: (
             self._conditions_ctx(highlight_shadow=highlight_shadow, project=project)))
         cache = key is not None and not terms and ctx["highlights"].pure
+        # a cacheable build reuses the per-RFI results of the view's earlier builds
+        memo = self._row_memo(view, fields, saved_query, highlight_shadow, gen, ctx,
+                              cctx) if cache else None
 
         def build() -> _GroupResult:
             if not foreground:
                 with GC_PAUSE:
                     return self._build_group(view, user, [], fields, ctx, cctx,
                                              saved_query=saved_query, project=project,
-                                             group=group)
+                                             group=group, gen=gen, memo=memo)
             with FOREGROUND_BUILDS, GC_PAUSE:
                 return self._build_group(view, user, [] if cache else terms, fields, ctx,
                                          cctx, saved_query=saved_query, project=project,
-                                         group=group)
+                                         group=group, gen=gen, memo=memo)
 
         if not cache:
             if not foreground:
@@ -1367,7 +1716,7 @@ class ViewService:
         is unchanged; None = built from the store."""
         t0 = time.perf_counter() if t0 is None else t0
         fields = self._parse_fields(fields)
-        built, _, cacheable = self._group_result(
+        built, fresh, cacheable = self._group_result(
             view, user, terms, fields, saved_query=saved_query,
             highlight_shadow=highlight_shadow, project=project, group=group, gen=gen)
         if self.prewarm is not None and gen is not None and group is not None and not terms:
@@ -1392,10 +1741,14 @@ class ViewService:
         sync = self._sync_warnings(warnings, user, ctx, built.pending)
         base = view.get("base_filter")
         duration_ms = (time.perf_counter() - t0) * 1000.0
-        log.info("view %s: %d in scope, %.1f ms", view["id"], built.in_scope, duration_ms)
+        # group cache: hit (cached), incremental (built reusing per-RFI results) or full
+        how = ("hit" if not fresh else "incremental" if built.reused else "full")
+        log.info("view %s group %s: %d in scope, %.1f ms (%s: %d evaluated, %d reused)",
+                 view["id"], group or "-", built.in_scope, duration_ms, how,
+                 built.evaluated if fresh else 0, built.reused if fresh else built.in_scope)
         counts_by_group = built.counts_by_group
         extra = ({} if counts_by_group is None
-                 else self._group_payload(group, counts_by_group, notices))
+                 else self._group_payload(group, counts_by_group, notices, gen))
         return {
             "view": view["name"],
             "viewId": view["id"],
