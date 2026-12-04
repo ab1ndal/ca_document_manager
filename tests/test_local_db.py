@@ -1,0 +1,439 @@
+"""scripts/local_db_setup.py + local_db_refresh.py (backend/local_db.py): pure helpers and both
+flows with a fake connection, fake tools and a fake token. No database, no network."""
+from __future__ import annotations
+
+import io
+import os
+from types import SimpleNamespace
+
+import pytest
+from psycopg import sql
+
+from backend import local_db as ldb
+from backend.settings import DEFAULT_PG_HOST
+
+
+def _text(q) -> str:
+    return q.as_string(None) if isinstance(q, sql.Composable) else q
+
+
+# ---------------------------------------------------------------------- .env rewrite
+
+def test_update_env_replaces_in_place_and_appends():
+    text = ("# live settings\n"
+            "APS_CLIENT_ID=cid\n"
+            "PG_HOST=nya.postgres.database.azure.com\n"
+            "# PG_DB=commented_out\n"
+            "PG_DB=cadocmgr\n"
+            "\n"
+            "FIRM_ADMINS=a@x.com\n")
+    out = ldb.update_env_text(text, {"PG_HOST": "localhost", "PG_DB": "cadocmgr_dev",
+                                     "PG_PORT": "5433"})
+    assert out == ("# live settings\n"
+                   "APS_CLIENT_ID=cid\n"
+                   "PG_HOST=localhost\n"
+                   "# PG_DB=commented_out\n"
+                   "PG_DB=cadocmgr_dev\n"
+                   "\n"
+                   "FIRM_ADMINS=a@x.com\n"
+                   "PG_PORT=5433\n")
+
+
+def test_update_env_keeps_crlf_and_handles_no_final_newline():
+    text = "A=1\r\nPG_HOST=remote\r\nB=2"
+    out = ldb.update_env_text(text, {"PG_HOST": "localhost", "C": "3"})
+    assert out == "A=1\r\nPG_HOST=localhost\r\nB=2\r\nC=3\r\n"
+
+
+def test_update_env_export_spaces_and_duplicates():
+    text = "export PG_HOST = a\nPG_HOST=b\nPG_HOSTX=keep\n"
+    out = ldb.update_env_text(text, {"PG_HOST": "localhost"})
+    assert out == "PG_HOST=localhost\nPG_HOST=localhost\nPG_HOSTX=keep\n"
+
+
+def test_update_env_empty_file():
+    assert ldb.update_env_text("", {"A": "1", "B": "2"}) == "A=1\nB=2\n"
+
+
+def test_update_env_refuses_values_needing_quotes():
+    for bad in ("a b", "x#y", 'q"', "l\nm"):
+        with pytest.raises(ValueError):
+            ldb.update_env_text("", {"K": bad})
+
+
+def test_update_env_result_parses_back():
+    pw = ldb.new_password()
+    out = ldb.update_env_text("X=1\n", ldb.local_env_values(5433, pw))
+    values = ldb.parse_env_text(out)
+    assert values["X"] == "1" and values["PG_PASSWORD"] == pw
+    assert values["PG_HOST"] == "localhost" and values["PG_PORT"] == "5433"
+    assert values["PG_USER"] == "cadocmgr_app" and values["PG_DB"] == "cadocmgr_dev"
+    assert values["PG_TEST_DB"] == "cadocmgr_test" and values["APP_ENV"] == "dev"
+    assert values["TOKEN_ENC_ALLOW_PLAINTEXT"] == "1" and values["SYNC_EVERY_SECONDS"] == "0"
+
+
+def test_new_password_is_random_and_url_safe():
+    a, b = ldb.new_password(), ldb.new_password()
+    assert a != b and len(a) >= 32
+    ldb.update_env_text("", {"PG_PASSWORD": a})  # safe to write unquoted
+
+
+# ---------------------------------------------------------------------- .env.prod rule
+
+def test_needs_prod_copy():
+    remote = {"PG_HOST": "nya.postgres.database.azure.com"}
+    assert ldb.needs_prod_copy(remote, prod_exists=False)
+    assert not ldb.needs_prod_copy(remote, prod_exists=True)  # never overwrite it
+    assert ldb.needs_prod_copy({}, prod_exists=False)  # unset host = the Azure default
+    assert not ldb.needs_prod_copy({"PG_HOST": "localhost"}, prod_exists=False)
+    assert not ldb.needs_prod_copy(None, prod_exists=False)  # no .env at all
+
+
+# ---------------------------------------------------------------------- SQL / naming
+
+def test_role_sql_quotes_identifier_and_literal():
+    assert _text(ldb.role_sql("cadocmgr_app", "p'w", exists=False)) == (
+        "CREATE ROLE \"cadocmgr_app\" WITH LOGIN CREATEDB PASSWORD 'p''w'")
+    assert _text(ldb.role_sql('od"d', "pw", exists=True)).startswith('ALTER ROLE "od""d" ')
+
+
+def test_database_sql():
+    assert _text(ldb.create_db_sql("cadocmgr_dev", "cadocmgr_app")) == (
+        'CREATE DATABASE "cadocmgr_dev" OWNER "cadocmgr_app"')
+    assert _text(ldb.owner_sql("cadocmgr_test", "cadocmgr_app")) == (
+        'ALTER DATABASE "cadocmgr_test" OWNER TO "cadocmgr_app"')
+    assert _text(ldb.drop_db_sql("cadocmgr_dev")) == (
+        'DROP DATABASE IF EXISTS "cadocmgr_dev" WITH (FORCE)')
+    assert _text(ldb.delete_sql("acc_credentials")) == 'DELETE FROM "acc_credentials"'
+
+
+def test_names():
+    assert (ldb.APP_ROLE, ldb.DEV_DB, ldb.TEST_DB) == (
+        "cadocmgr_app", "cadocmgr_dev", "cadocmgr_test")
+    assert set(ldb.SCRUB_TABLES) == {"acc_credentials", "oauth_states"}
+
+
+# ---------------------------------------------------------------------- pg_bin
+
+def _fake_install(tmp_path, versions, tool="pg_dump"):
+    for v in versions:
+        d = tmp_path / v / "bin"
+        d.mkdir(parents=True)
+        (d / f"{tool}.exe").write_text("")
+    return tmp_path
+
+
+def test_pg_bin_picks_newest_version(tmp_path):
+    root = _fake_install(tmp_path, ["9.6", "16", "18"])
+    (tmp_path / "data").mkdir()  # not a version
+    assert ldb.pg_bin("pg_dump", root, which=lambda t: None) == str(
+        tmp_path / "18" / "bin" / "pg_dump.exe")
+
+
+def test_pg_bin_skips_versions_without_the_tool(tmp_path):
+    root = _fake_install(tmp_path, ["16"])
+    (tmp_path / "18" / "bin").mkdir(parents=True)
+    assert ldb.pg_bin("pg_dump", root, which=lambda t: None).endswith(
+        os.path.join("16", "bin", "pg_dump.exe"))
+
+
+def test_pg_bin_falls_back_to_path(tmp_path):
+    assert ldb.pg_bin("pg_restore", tmp_path / "none", which=lambda t: "/usr/bin/" + t) == (
+        "/usr/bin/pg_restore")
+    with pytest.raises(FileNotFoundError):
+        ldb.pg_bin("pg_restore", tmp_path / "none", which=lambda t: None)
+
+
+# ---------------------------------------------------------------------- fake database
+
+class FakeConn:
+    def __init__(self, log, kwargs, roles=(), databases=(), tables=(), fail_on=None):
+        self.log, self.kwargs = log, kwargs
+        self.roles, self.databases, self.tables = set(roles), set(databases), set(tables)
+        self.fail_on = fail_on
+        self.closed = False
+        self.committed = False
+
+    def execute(self, query, params=None):
+        q = _text(query)
+        self.log.append((self.kwargs.get("dbname"), q))
+        if self.fail_on and self.fail_on in q:
+            raise RuntimeError("boom")
+        if "FROM pg_roles" in q:
+            return SimpleNamespace(fetchone=lambda: (1,) if params[0] in self.roles else None)
+        if "FROM pg_database" in q:
+            return SimpleNamespace(
+                fetchone=lambda: (1,) if params[0] in self.databases else None)
+        if "to_regclass" in q:
+            return SimpleNamespace(
+                fetchone=lambda: (params[0] if params[0] in self.tables else None,))
+        if q.startswith("SELECT count(*)"):
+            return SimpleNamespace(fetchone=lambda: (7,))
+        return SimpleNamespace(fetchone=lambda: None)
+
+    def commit(self):
+        self.committed = True
+
+    def close(self):
+        self.closed = True
+
+
+class FakeConnect:
+    def __init__(self, **state):
+        self.state = state
+        self.calls = []
+        self.log = []
+        self.conns = []
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        conn = FakeConn(self.log, kwargs, **self.state)
+        self.conns.append(conn)
+        return conn
+
+
+# ---------------------------------------------------------------------- setup flow
+
+REMOTE_ENV = "# live\nPG_HOST=nya.postgres.database.azure.com\nPG_USER=me@x.com\nAPS_CLIENT_ID=c\n"
+
+
+def _setup(tmp_path, argv, connect=None, pw="fixed-pw_123"):
+    out = io.StringIO()
+    connect = connect or FakeConnect()
+    asked = []
+    rc = ldb.setup_main(argv, root=tmp_path, connect=connect,
+                        getpass=lambda prompt: asked.append(prompt) or "super-secret",
+                        password_factory=lambda: pw, out=out)
+    return rc, out.getvalue(), connect, asked
+
+
+def test_setup_dry_run_changes_nothing(tmp_path):
+    (tmp_path / ".env").write_text(REMOTE_ENV, encoding="utf-8")
+    rc, out, connect, asked = _setup(tmp_path, ["--dry-run", "--port", "5433"])
+    assert rc == 0 and not connect.calls and not asked
+    assert ".env.prod" in out and "5433" in out and "Dry run" in out
+    assert (tmp_path / ".env").read_text(encoding="utf-8") == REMOTE_ENV
+    assert not (tmp_path / ".env.prod").exists()
+
+
+def test_setup_creates_role_and_dbs_copies_prod_and_rewrites_env(tmp_path):
+    (tmp_path / ".env").write_text(REMOTE_ENV, encoding="utf-8")
+    rc, out, connect, asked = _setup(tmp_path, ["--port", "5433"])
+    assert rc == 0 and len(asked) == 1
+    (call,) = connect.calls
+    assert call == {"host": "localhost", "port": 5433, "user": "postgres",
+                    "password": "super-secret", "dbname": "postgres", "autocommit": True}
+    statements = [q for _, q in connect.log]
+    assert 'CREATE ROLE "cadocmgr_app" WITH LOGIN CREATEDB PASSWORD \'fixed-pw_123\'' in statements
+    assert 'CREATE DATABASE "cadocmgr_dev" OWNER "cadocmgr_app"' in statements
+    assert 'CREATE DATABASE "cadocmgr_test" OWNER "cadocmgr_app"' in statements
+    assert connect.conns[0].closed
+    # the live settings are kept, untouched, in .env.prod
+    assert (tmp_path / ".env.prod").read_text(encoding="utf-8") == REMOTE_ENV
+    values = ldb.parse_env_text((tmp_path / ".env").read_text(encoding="utf-8"))
+    assert values["PG_HOST"] == "localhost" and values["PG_PORT"] == "5433"
+    assert values["PG_PASSWORD"] == "fixed-pw_123" and values["APS_CLIENT_ID"] == "c"
+    assert values["PG_USER"] == "cadocmgr_app"
+    assert (tmp_path / ".env").read_text(encoding="utf-8").startswith("# live\n")
+    # neither password is ever printed
+    assert "fixed-pw_123" not in out and "super-secret" not in out
+
+
+def test_setup_rerun_is_idempotent_and_keeps_existing_prod(tmp_path):
+    (tmp_path / ".env").write_text(REMOTE_ENV, encoding="utf-8")
+    (tmp_path / ".env.prod").write_text("PG_HOST=older\n", encoding="utf-8")
+    connect = FakeConnect(roles={"cadocmgr_app"}, databases={"cadocmgr_dev", "cadocmgr_test"})
+    rc, out, connect, _ = _setup(tmp_path, [], connect=connect)
+    assert rc == 0
+    statements = [q for _, q in connect.log]
+    assert not any(q.startswith(("CREATE ROLE", "CREATE DATABASE")) for q in statements)
+    assert any(q.startswith('ALTER ROLE "cadocmgr_app"') for q in statements)
+    assert 'ALTER DATABASE "cadocmgr_dev" OWNER TO "cadocmgr_app"' in statements
+    assert (tmp_path / ".env.prod").read_text(encoding="utf-8") == "PG_HOST=older\n"
+    assert ldb.parse_env_text((tmp_path / ".env").read_text())["PG_PORT"] == "5432"
+
+
+def test_setup_local_env_is_not_copied(tmp_path):
+    (tmp_path / ".env").write_text("PG_HOST=localhost\nPG_PASSWORD=old\n", encoding="utf-8")
+    rc, _, _, _ = _setup(tmp_path, [])
+    assert rc == 0 and not (tmp_path / ".env.prod").exists()
+    assert ldb.parse_env_text((tmp_path / ".env").read_text())["PG_PASSWORD"] == "fixed-pw_123"
+
+
+def test_setup_connect_failure_changes_no_file(tmp_path):
+    (tmp_path / ".env").write_text(REMOTE_ENV, encoding="utf-8")
+
+    def refuse(**kwargs):
+        raise OSError("password authentication failed")
+
+    rc, out, _, _ = _setup(tmp_path, [], connect=refuse)
+    assert rc == 1 and "password authentication failed" in out
+    assert (tmp_path / ".env").read_text(encoding="utf-8") == REMOTE_ENV
+    assert not (tmp_path / ".env.prod").exists()
+
+
+# ---------------------------------------------------------------------- refresh plan
+
+LOCAL_ENV = ("PG_HOST=localhost\nPG_PORT=5433\nPG_USER=cadocmgr_app\nPG_PASSWORD=lpw\n"
+             "PG_DB=cadocmgr_dev\n")
+PROD_ENV = "PG_HOST=nya.postgres.database.azure.com\nPG_USER=me@x.com\nPG_DB=cadocmgr\n"
+
+
+def test_refresh_plan():
+    plan = ldb.refresh_plan(ldb.parse_env_text(LOCAL_ENV), ldb.parse_env_text(PROD_ENV))
+    assert plan["local"] == {"host": "localhost", "port": 5433, "user": "cadocmgr_app",
+                             "password": "lpw", "db": "cadocmgr_dev"}
+    assert plan["live"] == {"host": "nya.postgres.database.azure.com", "port": 5432,
+                            "user": "me@x.com", "db": "cadocmgr"}
+    plan = ldb.refresh_plan(ldb.parse_env_text(LOCAL_ENV), {"PG_USER": "me@x.com"})
+    assert plan["live"]["host"] == DEFAULT_PG_HOST and plan["live"]["db"] == "cadocmgr"
+
+
+@pytest.mark.parametrize("local,live,match", [
+    (PROD_ENV, PROD_ENV, "not a local database"),
+    ("PG_USER=u\nPG_PASSWORD=p\nPG_DB=d\n", PROD_ENV, "not a local database"),  # Azure default
+    ("PG_HOST=localhost\nPG_USER=u\nPG_DB=d\n", PROD_ENV, "PG_PASSWORD"),
+    (LOCAL_ENV, LOCAL_ENV, "local host"),
+    (LOCAL_ENV, PROD_ENV + "PG_PASSWORD=x\n", "Entra"),
+    (LOCAL_ENV, "PG_HOST=nya.example.com\n", "PG_USER"),
+])
+def test_refresh_plan_refusals(local, live, match):
+    with pytest.raises(ldb.Refused, match=match):
+        ldb.refresh_plan(ldb.parse_env_text(local), ldb.parse_env_text(live))
+
+
+def test_dump_is_read_only_with_the_token():
+    live = {"host": "h.example", "port": 5432, "user": "me@x.com", "db": "cadocmgr"}
+    cmd = ldb.dump_command("pg_dump.exe", live, "out.dump")
+    assert cmd[:3] == ["pg_dump.exe", "-Fc", "-w"]
+    assert cmd[cmd.index("-h") + 1] == "h.example" and cmd[cmd.index("-f") + 1] == "out.dump"
+    env = ldb.dump_env({"PATH": "p", "PGPASSWORD": "stale"}, "tok")
+    assert env == {"PATH": "p", "PGPASSWORD": "tok", "PGSSLMODE": "require",
+                   "PGOPTIONS": "-c default_transaction_read_only=on"}
+
+
+def test_restore_command_and_env():
+    local = {"host": "localhost", "port": 5433, "user": "cadocmgr_app", "password": "lpw",
+             "db": "cadocmgr_dev"}
+    cmd = ldb.restore_command("pg_restore.exe", local, "x.dump")
+    assert "--no-owner" in cmd and "--no-privileges" in cmd
+    assert cmd[cmd.index("--role") + 1] == "cadocmgr_app"
+    assert cmd[cmd.index("-d") + 1] == "cadocmgr_dev" and cmd[-1] == "x.dump"
+    assert "lpw" not in cmd  # the password rides in the environment
+    env = ldb.restore_env({"PATH": "p", "PGOPTIONS": "-c x=1", "PGSSLMODE": "require"}, "lpw")
+    assert env == {"PATH": "p", "PGPASSWORD": "lpw", "PGSSLMODE": "prefer"}
+
+
+# ---------------------------------------------------------------------- refresh flow
+
+class FakeRun:
+    def __init__(self, dump_rc=0, restore_rc=0):
+        self.dump_rc, self.restore_rc = dump_rc, restore_rc
+        self.calls = []
+
+    def __call__(self, cmd, env=None, capture_output=None, text=None):
+        self.calls.append((cmd, env))
+        if "-Fc" in cmd:
+            path = cmd[cmd.index("-f") + 1]
+            with open(path, "w") as f:
+                f.write("dump")
+            self.dump_path = path
+            return SimpleNamespace(returncode=self.dump_rc, stderr="dump err")
+        return SimpleNamespace(returncode=self.restore_rc, stderr="restore err")
+
+
+def _write_envs(tmp_path, local=LOCAL_ENV, prod=PROD_ENV):
+    if local is not None:
+        (tmp_path / ".env").write_text(local, encoding="utf-8")
+    if prod is not None:
+        (tmp_path / ".env.prod").write_text(prod, encoding="utf-8")
+
+
+def _refresh(tmp_path, argv=("--yes",), connect=None, run=None, answer="yes"):
+    out = io.StringIO()
+    connect = connect or FakeConnect(tables={"acc_credentials", "oauth_states", "rfis",
+                                             "projects"})
+    run = run or FakeRun()
+    tokens = []
+    rc = ldb.refresh_main(list(argv), root=tmp_path, connect=connect, run=run,
+                          token=lambda: tokens.append(1) or "entra-tok",
+                          ask=lambda prompt: answer, tool=lambda t: f"/pg/{t}",
+                          environ={"PATH": "p"}, out=out)
+    return rc, out.getvalue(), connect, run, tokens
+
+
+def test_refresh_copies_then_scrubs_tokens(tmp_path):
+    _write_envs(tmp_path)
+    rc, out, connect, run, tokens = _refresh(tmp_path)
+    assert rc == 0 and tokens == [1]
+    (dump_cmd, dump_env), (restore_cmd, restore_env) = run.calls
+    assert dump_cmd[0] == "/pg/pg_dump" and dump_env["PGPASSWORD"] == "entra-tok"
+    assert dump_env["PGOPTIONS"] == "-c default_transaction_read_only=on"
+    assert restore_cmd[0] == "/pg/pg_restore" and restore_env["PGPASSWORD"] == "lpw"
+    # only the local server is ever connected to
+    assert {c["host"] for c in connect.calls} == {"localhost"}
+    assert [c["dbname"] for c in connect.calls] == ["postgres", "cadocmgr_dev"]
+    statements = [q for _, q in connect.log]
+    assert statements[:2] == ['DROP DATABASE IF EXISTS "cadocmgr_dev" WITH (FORCE)',
+                              'CREATE DATABASE "cadocmgr_dev" OWNER "cadocmgr_app"']
+    assert 'DELETE FROM "acc_credentials"' in statements
+    assert 'DELETE FROM "oauth_states"' in statements
+    assert connect.conns[1].committed and all(c.closed for c in connect.conns)
+    assert "rfis: 7" in out and "acc_credentials: 7" in out
+    assert not os.path.exists(run.dump_path)  # the temp dump is gone
+    assert "entra-tok" not in out and "lpw" not in out
+
+
+def test_refresh_asks_and_cancel_changes_nothing(tmp_path):
+    _write_envs(tmp_path)
+    rc, out, connect, run, tokens = _refresh(tmp_path, argv=(), answer="no")
+    assert rc == 1 and "Cancelled" in out
+    assert not connect.calls and not run.calls and not tokens
+
+
+def test_refresh_dump_failure_leaves_local_untouched(tmp_path):
+    _write_envs(tmp_path)
+    rc, out, connect, run, _ = _refresh(tmp_path, run=FakeRun(dump_rc=1))
+    assert rc == 1 and "unchanged" in out and "dump err" in out
+    assert not connect.calls and len(run.calls) == 1
+    assert not os.path.exists(run.dump_path)
+
+
+def test_refresh_restore_errors_still_scrub_and_fail(tmp_path):
+    _write_envs(tmp_path)
+    rc, out, connect, _, _ = _refresh(tmp_path, run=FakeRun(restore_rc=1))
+    assert rc == 1 and "restore err" in out
+    assert 'DELETE FROM "acc_credentials"' in [q for _, q in connect.log]
+
+
+def test_refresh_scrub_failure_drops_the_copy(tmp_path):
+    _write_envs(tmp_path)
+    connect = FakeConnect(tables={"acc_credentials", "oauth_states"},
+                          fail_on='DELETE FROM "acc_credentials"')
+    rc, out, connect, _, _ = _refresh(tmp_path, connect=connect)
+    assert rc == 1 and "dropping cadocmgr_dev" in out
+    statements = [q for _, q in connect.log]
+    assert statements[-1] == 'DROP DATABASE IF EXISTS "cadocmgr_dev" WITH (FORCE)'
+
+
+@pytest.mark.parametrize("local,prod,match", [
+    (None, PROD_ENV, "no .env"),
+    (LOCAL_ENV, None, "no .env.prod"),
+    (PROD_ENV, PROD_ENV, "not a local database"),
+])
+def test_refresh_refusals_touch_nothing(tmp_path, local, prod, match):
+    _write_envs(tmp_path, local, prod)
+    rc, out, connect, run, tokens = _refresh(tmp_path)
+    assert rc == 2 and match in out
+    assert not connect.calls and not run.calls and not tokens
+
+
+def test_refresh_missing_tools_refused(tmp_path):
+    _write_envs(tmp_path)
+
+    def no_tool(name):
+        raise FileNotFoundError(f"{name} not found")
+
+    rc = ldb.refresh_main(["--yes"], root=tmp_path, connect=FakeConnect(), run=FakeRun(),
+                          token=lambda: "t", tool=no_tool, environ={}, out=io.StringIO())
+    assert rc == 2

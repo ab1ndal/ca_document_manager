@@ -17,6 +17,7 @@ ENV_KEYS = [
     "ACC_PROJECT_ID", "FRONTEND_URL", "PG_HOST", "PG_DB", "PG_USER",
     "ENTRA_TENANT_ID", "ENTRA_API_AUDIENCE", "AUTH_MODE",
     "TOKEN_ENC_KEYS", "TOKEN_ENC_ALLOW_PLAINTEXT",
+    "PG_PORT", "PG_PASSWORD", "PG_ALLOW_REMOTE", "ENV_FILE",
 ]
 
 BASE_ENV = {
@@ -33,6 +34,9 @@ BASE_ENV = {
     "ENTRA_API_AUDIENCE": "11111111-2222-3333-4444-555555555555",
     "TOKEN_ENC_KEYS": fixtures.TEST_TOKEN_KEY,
 }
+
+# a local database (password auth): what APP_ENV=dev runs against
+LOCAL_DB = {"PG_HOST": "localhost", "PG_PASSWORD": "local-pw"}
 
 
 @pytest.fixture
@@ -118,7 +122,7 @@ def test_settings_prod_refuses_missing_token_keys(env):
 
 def test_settings_dev_plaintext_only_when_allowed(env):
     from backend.secrets_box import SecretBox
-    env(**{**BASE_ENV, "APP_ENV": "dev", "TOKEN_ENC_KEYS": None})
+    env(**{**BASE_ENV, **LOCAL_DB, "APP_ENV": "dev", "TOKEN_ENC_KEYS": None})
     with pytest.raises(RuntimeError, match="TOKEN_ENC_ALLOW_PLAINTEXT"):
         Settings.from_env()
     env(TOKEN_ENC_ALLOW_PLAINTEXT="1")
@@ -188,7 +192,7 @@ def test_settings_sync_cli_without_entra(env):
 
 
 def test_dev_auth_refused_outside_loopback_dev(env):
-    local = {**BASE_ENV, "FRONTEND_URL": "http://localhost:5173", "AUTH_MODE": "dev"}
+    local = {**BASE_ENV, **LOCAL_DB, "FRONTEND_URL": "http://localhost:5173", "AUTH_MODE": "dev"}
     # prod env + dev auth -> refused
     env(**{**local, "APP_ENV": "prod"})
     with pytest.raises(RuntimeError):
@@ -209,6 +213,116 @@ def test_dev_auth_refused_outside_loopback_dev(env):
     for host in ("localhost", "::1"):
         env(BIND_HOST=host)
         assert Settings.from_env().bind_host == host
+
+
+# ---------------------------------------------------------------- database host (local vs Azure)
+
+def test_settings_remote_host_uses_entra_no_password(env):
+    env(**BASE_ENV)
+    s = Settings.from_env()
+    assert s.pg_host == "pg.example.com" and s.pg_port == 5432 and s.pg_password is None
+    assert not settings_mod.is_local_host(s.pg_host)
+
+
+def test_settings_default_host_is_azure(env):
+    env(**{**BASE_ENV, "PG_HOST": None})
+    assert Settings.from_env().pg_host == settings_mod.DEFAULT_PG_HOST
+
+
+def test_settings_local_host_password_auth(env):
+    env(**{**BASE_ENV, **LOCAL_DB, "PG_PORT": "5433"})
+    s = Settings.from_env()
+    assert s.pg_host == "localhost" and s.pg_port == 5433 and s.pg_password == "local-pw"
+    assert "local-pw" not in repr(s)  # never in a repr / log line
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "::1", "LOCALHOST"])
+def test_is_local_host(host):
+    assert settings_mod.is_local_host(host)
+
+
+@pytest.mark.parametrize("host", ["pg.example.com", settings_mod.DEFAULT_PG_HOST, "", None,
+                                  "localhost.example.com", "10.0.0.1"])
+def test_is_not_local_host(host):
+    assert not settings_mod.is_local_host(host)
+
+
+def test_settings_local_host_requires_password(env):
+    env(**{**BASE_ENV, "PG_HOST": "127.0.0.1"})
+    with pytest.raises(RuntimeError, match="PG_PASSWORD"):
+        Settings.from_env()
+    with pytest.raises(RuntimeError, match="PG_PASSWORD"):
+        Settings.from_env(require_entra=False)  # the CLIs too
+
+
+def test_settings_password_with_remote_host_refused(env):
+    env(**{**BASE_ENV, "PG_PASSWORD": "pw-SECRETISH"})
+    with pytest.raises(RuntimeError, match="PG_PASSWORD") as e:
+        Settings.from_env()
+    assert "SECRETISH" not in str(e.value)
+
+
+def test_settings_bad_port(env):
+    for bad in ("abc", "0", "70000"):
+        env(**{**BASE_ENV, **LOCAL_DB, "PG_PORT": bad})
+        with pytest.raises(RuntimeError, match="PG_PORT"):
+            Settings.from_env()
+
+
+def test_settings_dev_refuses_remote_host_unless_allowed(env):
+    env(**{**BASE_ENV, "APP_ENV": "dev"})
+    with pytest.raises(RuntimeError, match="PG_ALLOW_REMOTE") as e:
+        Settings.from_env()
+    assert ".env.prod" in str(e.value)
+    with pytest.raises(RuntimeError, match="PG_ALLOW_REMOTE"):
+        Settings.from_env(require_entra=False)  # the CLIs too
+    env(PG_HOST=None)  # the Azure default counts as remote
+    with pytest.raises(RuntimeError, match="PG_ALLOW_REMOTE"):
+        Settings.from_env()
+    env(PG_ALLOW_REMOTE="0")
+    with pytest.raises(RuntimeError, match="PG_ALLOW_REMOTE"):
+        Settings.from_env()
+    env(PG_ALLOW_REMOTE="1")
+    s = Settings.from_env()
+    assert s.app_env == "dev" and s.pg_host == settings_mod.DEFAULT_PG_HOST
+    # a local database never needs the override
+    env(**LOCAL_DB, PG_ALLOW_REMOTE=None)
+    assert Settings.from_env().pg_host == "localhost"
+
+
+def test_settings_prod_remote_host_unchanged(env):
+    env(**{**BASE_ENV, "PG_ALLOW_REMOTE": None})
+    assert Settings.from_env().pg_host == "pg.example.com"
+
+
+def test_settings_env_file_default_and_override(env, monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(settings_mod, "load_dotenv", lambda *a, **k: calls.append(a) or False)
+    env(**BASE_ENV)
+    Settings.from_env()
+    assert calls == [()]  # default: python-dotenv finds `.env` as before
+    prod = tmp_path / ".env.prod"
+    prod.write_text("PG_HOST=pg.example.com\n", encoding="utf-8")
+    env(ENV_FILE=str(prod))
+    calls.clear()
+    Settings.from_env()
+    assert calls == [(str(prod),)]  # that file instead of `.env`
+    env(ENV_FILE=str(tmp_path / "missing.env"))
+    with pytest.raises(RuntimeError, match="ENV_FILE"):
+        Settings.from_env()
+
+
+def test_settings_env_file_values_are_loaded(env, monkeypatch, tmp_path):
+    """The real python-dotenv: ENV_FILE's values land in the environment, not `.env`'s."""
+    from dotenv import load_dotenv
+    monkeypatch.setattr(settings_mod, "load_dotenv", load_dotenv)
+    (tmp_path / ".env").write_text("PG_HOST=localhost\nPG_PASSWORD=x\n", encoding="utf-8")
+    other = tmp_path / ".env.other"
+    other.write_text("PG_HOST=other.example.com\nPG_DB=from_other\n", encoding="utf-8")
+    env(**{**BASE_ENV, "PG_HOST": None, "PG_DB": None, "ENV_FILE": str(other)})
+    monkeypatch.delenv("PG_HOST", raising=False)
+    s = Settings.from_env()
+    assert s.pg_host == "other.example.com" and s.pg_db == "from_other"
 
 
 # ---------------------------------------------------------------- InMemoryStore

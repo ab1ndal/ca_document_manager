@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 
+import pytest
 from psycopg import sql
 
 from backend import db
@@ -161,3 +162,65 @@ def test_sync_lock_connection_is_always_unlocked_by_the_reset():
             assert (lock is not None) is got
         assert conn.executed[-1] == "SELECT pg_advisory_unlock_all()", got
         assert conn.commits == 1
+
+
+# ---------------------------------------------------------------------- local vs Azure auth
+
+def _no_azure(monkeypatch):
+    """Fail the test if anything reaches for an Entra credential."""
+    def boom():
+        raise AssertionError("a local database must never ask azure.identity for a token")
+    monkeypatch.setattr(db, "_get_credential", boom)
+
+
+def test_make_pool_local_host_uses_password_and_prefer_ssl(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    _no_azure(monkeypatch)
+    before = "azure.identity" in sys.modules
+    s = SimpleNamespace(pg_host="localhost", pg_port=5433, pg_db="cadocmgr_dev",
+                        pg_user="cadocmgr_app", pg_password="pw-local")
+    pool = db.make_pool(s)
+    assert "sslmode=prefer" in pool.conninfo and "sslmode=require" not in pool.conninfo
+    assert "port=5433" in pool.conninfo and "host=localhost" in pool.conninfo
+    assert "pw-local" not in pool.conninfo  # the password rides in kwargs, not the conninfo
+    assert pool.kwargs == {"password": "pw-local"}
+    assert ("azure.identity" in sys.modules) == before  # nothing imported it
+
+
+def test_make_pool_local_host_without_password_refused(monkeypatch):
+    from types import SimpleNamespace
+    _no_azure(monkeypatch)
+    s = SimpleNamespace(pg_host="127.0.0.1", pg_port=5432, pg_db="d", pg_user="u",
+                        pg_password=None)
+    with pytest.raises(RuntimeError, match="PG_PASSWORD"):
+        db.make_pool(s)
+
+
+def test_make_pool_remote_host_unchanged_entra_token():
+    """Azure: the same conninfo as before (no port at the default, sslmode=require) and the
+    Entra token callable as the connect kwargs."""
+    pool = db.make_pool(_settings())
+    assert pool.conninfo == (
+        "host=db.example dbname=cadocmgr_x user=u sslmode=require"
+        " application_name=ca-document-manager options='-c TimeZone=UTC'")
+    assert pool.kwargs is db._connect_kwargs
+    from types import SimpleNamespace
+    s = SimpleNamespace(pg_host="db.example", pg_port=5432, pg_db="cadocmgr_x", pg_user="u",
+                        pg_password=None)
+    assert db.make_pool(s).conninfo == pool.conninfo
+    s.pg_port = 6432
+    assert "port=6432" in db.make_pool(s).conninfo
+
+
+def test_make_pool_remote_host_with_password_refused():
+    from types import SimpleNamespace
+    s = SimpleNamespace(pg_host="db.example", pg_port=5432, pg_db="d", pg_user="u",
+                        pg_password="pw")
+    with pytest.raises(RuntimeError, match="PG_PASSWORD"):
+        db.make_pool(s)
+
+
+def test_connect_kwargs_remote_asks_for_a_token(monkeypatch):
+    monkeypatch.setattr(db, "_access_token", lambda: "tok")
+    assert db._connect_kwargs() == {"password": "tok"}
