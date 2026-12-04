@@ -351,10 +351,11 @@ def download_one(client, file: dict, *, max_bytes: int | None = None):
 def build_zip(client, files: list[dict], folder: str, *, max_files: int | None = None,
               max_bytes: int | None = None, concurrency: int | None = None,
               deadline_seconds: float | None = None,
-              clock: Callable[[], float] = time.monotonic):
+              clock: Callable[[], float] = time.monotonic, report: dict | None = None):
     """Zip `files` (from `client.folder_files`) as `<folder>/<unique name>`. Returns a rewound
     binary file object (the caller closes it) and its size. Limits and the deadline default to
-    the module values at call time."""
+    the module values at call time. `report`, when given, receives the indexes (into `files`,
+    ascending) of the files zipped ("included") and of those not ("failed", "late")."""
     max_files = MAX_FILES if max_files is None else max_files
     max_bytes = MAX_BYTES if max_bytes is None else max_bytes
     concurrency = max(1, CONCURRENCY if concurrency is None else concurrency)
@@ -367,6 +368,7 @@ def build_zip(client, files: list[dict], folder: str, *, max_files: int | None =
     stop = threading.Event()
     failed: list[int] = []
     late: list[int] = []
+    included: list[int] = []
     zipped = 0
     first_error: Exception | None = None
     out = tempfile.SpooledTemporaryFile(max_size=_ZIP_SPOOL_BYTES)
@@ -411,6 +413,7 @@ def build_zip(client, files: list[dict], folder: str, *, max_files: int | None =
                     with data, zf.open(f"{folder}/{names[i]}", "w") as entry:
                         shutil.copyfileobj(data, entry, _COPY_CHUNK)
                     zipped += 1
+                    included.append(i)
             if not zipped:
                 raise first_error or AccError(NO_RESPONSE, "no file downloaded in time")
             if failed or late:
@@ -427,6 +430,8 @@ def build_zip(client, files: list[dict], folder: str, *, max_files: int | None =
         pool.shutdown(wait=False, cancel_futures=True)
     size = out.tell()
     out.seek(0)
+    if report is not None:
+        report.update(included=sorted(included), failed=sorted(failed), late=sorted(late))
     return out, size
 
 

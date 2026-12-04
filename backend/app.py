@@ -529,12 +529,16 @@ def _file_response(fileobj, media_type: str, filename: str,
 
 
 def _audit_download(store, pid: str, by: str, rfi_id: str, kind: str,
-                    names: list[str]) -> None:
-    """Audit `attachments_downloaded` (RFI id, zip/file, file count and shown names; never a
-    URL or storage id). Best effort: the file is already built, a DB error is only logged."""
+                    names: list[str], failed: int | None = None) -> None:
+    """Audit `attachments_downloaded` (RFI id, zip/file, count and shown names of the files
+    actually delivered, and for a zip the count of listed files left out (`failed`: not
+    fetched or not in time); never a URL or storage id). Best effort: the file is already
+    built, a DB error is only logged."""
+    detail = {"rfiId": rfi_id, "kind": kind, "files": len(names), "names": names}
+    if failed is not None:
+        detail["failed"] = failed
     try:
-        store.add_audit(pid, by, "attachments_downloaded",
-                        {"rfiId": rfi_id, "kind": kind, "files": len(names), "names": names})
+        store.add_audit(pid, by, "attachments_downloaded", detail)
     except _DB_ERRORS as e:
         logger.warning("attachments: download of %s not audited: %s", rfi_id, e)
 
@@ -1157,9 +1161,11 @@ def _add_routes(app: FastAPI) -> None:
         try:
             files = _shown_files(request.app.state.store, ctx.pid, rfi_id,
                                  client.folder_files(urn))
-            out, _ = attachments.build_zip(client, files, folder)
+            report: dict = {}
+            out, _ = attachments.build_zip(client, files, folder, report=report)
             _audit_download(request.app.state.store, ctx.pid, ctx.user.upn, rfi_id, "zip",
-                            [f["name"] for f in files])
+                            [files[i]["name"] for i in report["included"]],
+                            failed=len(report["failed"]) + len(report["late"]))
             return _file_response(out, "application/zip", f"{folder}.zip", release)
         except BaseException:
             release()

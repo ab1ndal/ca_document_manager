@@ -3463,7 +3463,7 @@ def test_attachment_downloads_are_audited(env):
     entry = env.store.list_audit(P, 1)[0]
     assert (entry["action"], entry["by"]) == ("attachments_downloaded", PRINCIPAL.upn)
     assert entry["detail"] == {"rfiId": rfi["id"], "kind": "zip", "files": 3,
-                               "names": ["Sheet.pdf", "Photo.jpg", "Sheet.pdf"]}
+                               "names": ["Sheet.pdf", "Photo.jpg", "Sheet.pdf"], "failed": 0}
     ref = env.http.get(f"{BASE}/rfis/{rfi['id']}/attachments", headers=AUTH).json()["files"][1]["ref"]
     assert env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/file", headers=AUTH,
                          json={"ref": ref}).status_code == 200
@@ -3553,3 +3553,24 @@ def test_download_slot_released_on_client_disconnect_and_on_failure(env, monkeyp
     with pytest.raises(RuntimeError):
         env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/zip", headers=AUTH)
     assert attachments._SLOTS._value == attachments.DOWNLOAD_SLOTS
+
+
+def test_zip_audit_lists_only_the_files_included(env, monkeypatch):
+    """A zip with a file ACC failed to send is still delivered (with "missing files.txt");
+    its audit row names only the files actually in it and counts the one left out."""
+    from backend.errors import AccError
+    rfi = _files_env(env)
+    real = env.acc.iter_version
+
+    def flaky(version_id):
+        if version_id == "v1":
+            raise AccError(503, "down")
+        return real(version_id)
+    monkeypatch.setattr(env.acc, "iter_version", flaky)
+    r = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/zip", headers=AUTH)
+    assert r.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+        assert "05887/missing files.txt" in zf.namelist()
+    entry = env.store.list_audit(P, 1)[0]
+    assert entry["detail"] == {"rfiId": rfi["id"], "kind": "zip", "files": 2,
+                               "names": ["Sheet.pdf", "Sheet.pdf"], "failed": 1}
