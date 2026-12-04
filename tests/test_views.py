@@ -528,6 +528,13 @@ def test_responded_by_nya_field(memory_store):
     assert rows[b["id"]]["respondedByNyaAt"] is None
     assert rows[c["id"]]["respondedByNyaAt"] is None  # before Received by NYA
     assert "respondedByNyaAt" not in svc.get_view("INC 3", ALICE)["items"][0]
+    # no Received by NYA at all (no derived date, openedAt or createdAt): blank, never
+    # "any response"
+    store.upsert_detail_rows(P, [{**a, "openedAt": None, "createdAt": None}])
+    store.set_activity_results(P, {a["id"]: (a["updatedAt"], None)})
+    row = {r["id"]: r for r in svc.get_view("INC 3", ALICE, fields=["receivedByNyaAt",
+                                                              "respondedByNyaAt"])["items"]}[a["id"]]
+    assert row["receivedByNyaAt"] is None and row["respondedByNyaAt"] is None
 
 
 def test_inc3_log_field_on_request(memory_store):

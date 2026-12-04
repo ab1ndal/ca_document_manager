@@ -1408,7 +1408,9 @@ class ViewService:
             if self._wants(fields, RECEIVED_FIELD):
                 row[RECEIVED_FIELD] = received.isoformat() if received else None
             if self._wants(fields, RESPONDED_FIELD):
-                responded = inc3_log.first_response_at(rfi.data, received, ctx["user_id"])
+                # blank without a receipt date ("at/after Received by NYA")
+                responded = (inc3_log.first_response_at(rfi.data, received, ctx["user_id"])
+                             if received is not None else None)
                 row[RESPONDED_FIELD] = responded.isoformat() if responded else None
             if self._wants(fields, INC3_LOG_FIELD, star=False):
                 row[INC3_LOG_FIELD] = inc3_log.log_row(
