@@ -9,6 +9,8 @@ from datetime import datetime
 from typing import Any, Callable
 
 import orjson
+import psycopg
+import psycopg_pool
 from fastapi import Depends, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
@@ -16,6 +18,10 @@ from fastapi.responses import JSONResponse
 from backend.access import ACTIONS, Access, allowed, resolve_access
 from backend.auth import User, current_user
 from backend.errors import Forbidden, NotFound, ServiceUnavailable
+
+
+# What a request-path database failure raises (mapped to 503 db_unavailable).
+DB_ERRORS = (ServiceUnavailable, psycopg.OperationalError, psycopg_pool.PoolTimeout)
 
 
 def iso(dt: datetime | None) -> str | None:

@@ -2706,7 +2706,8 @@ def test_import_rejects_extension_and_size(clock, monkeypatch):
     assert r.status_code == 400 and r.json()["error"] == "unreadable_file"
     r = _upload(env, "log.csv", b"just,some\ncells,here\n")
     assert r.status_code == 400 and r.json()["error"] == "unreadable_file"
-    monkeypatch.setattr(app_mod, "IMPORT_MAX_BYTES", 1024)
+    from backend import app_fields
+    monkeypatch.setattr(app_fields, "IMPORT_MAX_BYTES", 1024)
     r = _upload(env, "log.csv", b"x" * 2048)
     assert r.status_code == 413
     assert r.json() == {"error": "file_too_large", "code": "file_too_large", "maxMb": 10}
