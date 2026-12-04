@@ -6,13 +6,16 @@
   before backoff sleeps and before the token refresh. The token endpoint and the S3 GET
   bypass it.
 - A 401 triggers one serialized refresh through `store.refresh_locked`, then one retry.
+- A token within REFRESH_AHEAD_SECONDS of `expires_at` is refreshed before the call (same
+  serialized path), so the hourly expiry does not waste a 401 on every in-flight call. A failed
+  early refresh (other than a dead refresh token) is logged and the call goes on with the old token.
 """
 from __future__ import annotations
 
 import logging
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Iterator
 from urllib.parse import quote, urlencode, urlsplit
@@ -121,6 +124,9 @@ def authorize_url(settings: Settings, state: str) -> str:
     })
 
 
+REFRESH_AHEAD_SECONDS = 120
+
+
 class AccClient:
     """Implements `backend.store.AccLike`, plus OAuth connect and file download.
 
@@ -129,8 +135,10 @@ class AccClient:
 
     def __init__(self, settings: Settings, store: Store, project_id: str,
                  platform_project_id: str | None, http=None,
-                 sleep: Callable[[float], None] = time.sleep):
+                 sleep: Callable[[float], None] = time.sleep,
+                 now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
         self.settings = settings
+        self.now = now
         self.store = store
         self.project_id = project_id
         self.platform_project_id = platform_project_id
@@ -189,6 +197,7 @@ class AccClient:
         creds = self.store.get_credentials(self.project_id)
         if creds is None:
             raise AccAuthExpired()
+        creds = self._refresh_if_expiring(creds)
         url = self._url(path)
         resp = self._send(method, url, headers=self._auth_headers(creds.access_token),
                           params=params, json=json)
@@ -200,6 +209,24 @@ class AccClient:
             if resp.status_code == 401:
                 raise AccAuthExpired()
         return self._checked(resp)
+
+    def _refresh_if_expiring(self, creds):
+        expires_at = creds.expires_at
+        if expires_at is None:
+            return creds
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if expires_at - self.now() > timedelta(seconds=REFRESH_AHEAD_SECONDS):
+            return creds
+        try:
+            # serialized: a no-op returning the new creds if another caller already refreshed
+            return self.store.refresh_locked(self.project_id, creds.version, self._refresh)
+        except AccAuthExpired:
+            raise  # refresh token dead: the store disconnected; a 401 path would end the same
+        except Exception as e:  # noqa: BLE001 - the old token may still work; 401 path retries
+            logger.warning("ACC early token refresh failed (%s); using the current token",
+                           type(e).__name__)
+            return creds
 
     # ------------------------------------------------------------ AccLike
 

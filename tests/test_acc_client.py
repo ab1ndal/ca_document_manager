@@ -718,3 +718,52 @@ def test_rfi_attachments_404_raises():
     with pytest.raises(AccError) as e:
         make_client(http).rfi_attachments("r1")
     assert e.value.status == 404
+
+
+# ---------------------------------------------------------------- early refresh
+
+def test_token_near_expiry_refreshes_before_the_call():
+    store = connected_store()
+    now = [store.get_credentials(PID).expires_at - timedelta(seconds=60)]
+    http = FakeHttp()
+    http.route("GET", "/rfis/x",
+               lambda m, u, h, *_: (200, {"ok": 1}) if h["Authorization"] == "Bearer new" else (401, None))
+    http.route("POST", "authentication/v2/token",
+               lambda *_: (200, {"access_token": "new", "refresh_token": "r2", "expires_in": 3600}))
+    client = AccClient(make_settings(), store, PID, PID, http=http, sleep=Sleeps(),
+                       now=lambda: now[0])
+    assert client.rfi_detail("x") == {"ok": 1}
+    rfi_calls = [c for c in http.calls if "/rfis/x" in c["url"]]
+    assert len(rfi_calls) == 1  # no wasted 401
+    assert len(token_calls(http)) == 1
+
+
+def test_fresh_token_does_not_refresh():
+    store = connected_store()
+    http = FakeHttp().route("GET", "/rfis/x", lambda *_: (200, {"ok": 1}))
+    assert make_client(http, store=store).rfi_detail("x") == {"ok": 1}
+    assert token_calls(http) == []
+
+
+def test_failed_early_refresh_falls_back_to_current_token():
+    store = connected_store()
+    now = store.get_credentials(PID).expires_at - timedelta(seconds=30)
+    http = FakeHttp()
+    http.route("GET", "/rfis/x", lambda *_: (200, {"ok": 1}))
+    http.route("POST", "authentication/v2/token", lambda *_: (503, None))
+    client = AccClient(make_settings(), store, PID, PID, http=http, sleep=Sleeps(),
+                       now=lambda: now)
+    assert client.rfi_detail("x") == {"ok": 1}
+    assert store.get_credentials(PID).access_token == "old"
+
+
+def test_dead_refresh_token_on_early_refresh_is_auth_expired():
+    store = connected_store()
+    now = store.get_credentials(PID).expires_at - timedelta(seconds=30)
+    http = FakeHttp()
+    http.route("GET", "/rfis/x", lambda *_: (200, {"ok": 1}))
+    http.route("POST", "authentication/v2/token", lambda *_: (400, {"error": "invalid_grant"}))
+    client = AccClient(make_settings(), store, PID, PID, http=http, sleep=Sleeps(),
+                       now=lambda: now)
+    with pytest.raises(AccAuthExpired):
+        client.rfi_detail("x")
