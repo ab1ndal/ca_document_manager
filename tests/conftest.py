@@ -127,12 +127,15 @@ def pg_store(clock, monkeypatch):
     from backend.secrets_box import SecretBox
     from backend.settings import Settings
 
-    monkeypatch.setenv("TOKEN_ENC_KEYS", fx.TEST_TOKEN_KEY)  # a test-only key, not .env's
-    settings = dataclasses.replace(Settings.from_env(require_entra=False), pg_db=test_db)
-    from backend.settings import is_local_host
+    from tests.pg_guard import PgTestRefused, check_resolved
 
-    if not is_local_host(settings.pg_host):  # configure checked it; never wipe a remote DB
-        pytest.fail(f"PG_TEST_DB refused: PG_HOST {settings.pg_host!r} is not local")
+    monkeypatch.setenv("TOKEN_ENC_KEYS", fx.TEST_TOKEN_KEY)  # a test-only key, not .env's
+    resolved = Settings.from_env(require_entra=False)
+    try:  # configure checked the inputs; this checks what Settings made of them
+        check_resolved(test_db, resolved)
+    except PgTestRefused as e:
+        pytest.fail(str(e))
+    settings = dataclasses.replace(resolved, pg_db=test_db)
     pool = db.make_pool(settings, max_size=2)
     pool.open()
     try:

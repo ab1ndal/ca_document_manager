@@ -87,7 +87,8 @@ row counts.
 - Postgres variants: `poetry run pytest tests/test_store_contract.py` (no `-n`). They use
   `PG_TEST_DB` from the environment, else from the file Settings would load (`ENV_FILE`, else the
   repo's `.env.local`; never `.env`), and refuse to run unless `PG_HOST` is local and
-  `PG_TEST_DB` differs from `PG_DB`.
+  `PG_TEST_DB` differs from `PG_DB` (both plain database names). A variable set in the
+  environment, even empty, wins over the file (as Settings loads it).
 
 ## Live database on purpose
 

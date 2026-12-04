@@ -2,8 +2,9 @@
 
 The variants wipe their database, so they run only against a local host and never against the
 app's own database (`PG_DB`). `PG_TEST_DB` comes from the environment, else from the env file
-(`ENV_FILE`, else the repo root's `.env.local`, never the retired `.env`; the environment wins, as python-dotenv loads it). With -n (xdist)
-the fast suite runs: an env-file `PG_TEST_DB` is then ignored, one set in the environment is a
+(`ENV_FILE`, else the repo root's `.env.local`, never the retired `.env`). The environment wins
+as python-dotenv loads it: a variable that exists there, even empty, hides the file's. With -n
+(xdist) the fast suite runs: an env-file `PG_TEST_DB` is then ignored, one set in the environment is a
 usage error (the variants share one database and must run in one process)."""
 from __future__ import annotations
 
@@ -27,17 +28,16 @@ def env_file_values(environ: Mapping, repo_root) -> dict:
 
 
 def _value(name: str, environ: Mapping, file_values: Mapping) -> str | None:
-    for source in (environ, file_values):
-        value = (source.get(name) or "").strip()
-        if value:
-            return value
-    return None
+    """`name` as Settings sees it: python-dotenv never overrides a variable that exists, even
+    empty, so key presence (not a non-empty value) decides the source; blank = unset."""
+    source = environ if name in environ else file_values
+    return (source.get(name) or "").strip() or None
 
 
 def pg_test_db(environ: Mapping, file_values: Mapping, parallel: bool) -> str | None:
     """The test database name, or None for the fast suite. Raises `PgTestRefused`."""
     from_env = (environ.get("PG_TEST_DB") or "").strip()
-    test_db = from_env or (file_values.get("PG_TEST_DB") or "").strip()
+    test_db = _value("PG_TEST_DB", environ, file_values)
     if not test_db:
         return None
     if parallel:
@@ -61,3 +61,15 @@ def pg_test_db(environ: Mapping, file_values: Mapping, parallel: bool) -> str | 
             f"PG_TEST_DB equals PG_DB ({test_db!r}): the tests wipe it; use the test database "
             "(cadocmgr_test)")
     return test_db
+
+
+def check_resolved(test_db: str, settings) -> None:
+    """The pg_store fixture's last check, on the Settings it actually built, right before it
+    points them at `test_db`: a local host, a plain name, never the app's own database."""
+    if not is_local_host(settings.pg_host):
+        raise PgTestRefused("PG_TEST_DB refused: the resolved PG_HOST is not local")
+    if not is_plain_db_name(test_db):
+        raise PgTestRefused("PG_TEST_DB is not a plain database name")
+    if test_db == settings.pg_db:
+        raise PgTestRefused(f"PG_TEST_DB equals the resolved PG_DB ({test_db!r}): the tests "
+                            "wipe it")

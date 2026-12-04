@@ -2,7 +2,7 @@
 import pytest
 
 from backend.settings import DEFAULT_PG_HOST
-from tests.pg_guard import PgTestRefused, pg_test_db
+from tests.pg_guard import PgTestRefused, check_resolved, pg_test_db
 
 LOCAL = {"PG_HOST": "localhost", "PG_DB": "cadocmgr_dev"}
 
@@ -84,3 +84,31 @@ def test_non_plain_database_names_refused(bad):
         pg_test_db({"PG_TEST_DB": "cadocmgr_test", "PG_HOST": "localhost", "PG_DB": bad},
                    {}, False)
     assert "s3cret" not in str(e.value)
+
+
+def test_an_empty_environment_value_wins_over_the_file_as_in_dotenv():
+    """python-dotenv never overrides a variable that exists, even empty: Settings then sees
+    PG_DB empty -> the default `cadocmgr`. The guard resolves the same way, so a file value
+    can never make it approve a database Settings would not use."""
+    with pytest.raises(PgTestRefused, match="PG_DB"):
+        pg_test_db({"PG_DB": "", "PG_TEST_DB": "cadocmgr", "PG_HOST": "localhost"},
+                   {"PG_DB": "cadocmgr_dev"}, False)
+    with pytest.raises(PgTestRefused, match="not local"):  # empty PG_HOST -> the Azure default
+        pg_test_db({"PG_HOST": "", "PG_TEST_DB": "t"}, {"PG_HOST": "localhost"}, False)
+    # an empty PG_TEST_DB in the environment hides the file's: the fast suite
+    assert pg_test_db({"PG_TEST_DB": ""}, {"PG_TEST_DB": "cadocmgr_test", **LOCAL}, False)         is None
+
+
+def test_check_resolved_settings():
+    """The pg_store fixture's last check on the Settings it really built, right before it
+    points them at the test database."""
+    from types import SimpleNamespace
+    ok = SimpleNamespace(pg_host="localhost", pg_db="cadocmgr_dev")
+    check_resolved("cadocmgr_test", ok)
+    with pytest.raises(PgTestRefused, match="PG_DB"):
+        check_resolved("cadocmgr", SimpleNamespace(pg_host="localhost", pg_db="cadocmgr"))
+    with pytest.raises(PgTestRefused, match="not local"):
+        check_resolved("cadocmgr_test", SimpleNamespace(pg_host=DEFAULT_PG_HOST,
+                                                        pg_db="cadocmgr_dev"))
+    with pytest.raises(PgTestRefused, match="plain database name"):
+        check_resolved("dbname=x host=evil", ok)
