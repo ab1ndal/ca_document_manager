@@ -10,6 +10,10 @@
 - A process-wide BoundedSemaphore(8) is held only around one HTTP send; it is released
   before backoff sleeps and before the token refresh. The token endpoint and the S3 GET
   bypass it.
+- Capped paged readers (activities, comments, attachment records, folder listings, hub
+  projects) that stop at their page cap while ACC says more pages remain log a warning (path
+  template, no ids) and count it: `client.truncations` (path template -> n, cumulative per
+  client) and `stats` (`truncated`). What they return is unchanged.
 - A 401 triggers one serialized refresh through `store.refresh_locked`, then one retry.
 - A token within REFRESH_AHEAD_SECONDS of `expires_at` is refreshed before the call (same
   serialized path), so the hourly expiry does not waste a 401 on every in-flight call. A failed
@@ -20,6 +24,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Iterator
@@ -188,6 +193,9 @@ class AccClient:
         self.now = now
         self._early_refresh_failed_at: datetime | None = None
         self._storage_urns: dict[str, str] = {}
+        # path template -> reads cut short at the page cap (cumulative; diff around a run)
+        self.truncations: Counter[str] = Counter()
+        self._truncations_lock = threading.Lock()
         self.store = store
         self.project_id = project_id
         self.platform_project_id = platform_project_id
@@ -329,6 +337,22 @@ class AccClient:
                            type(e).__name__)
             return creds
 
+    def _note_truncated(self, path: str, max_pages: int) -> None:
+        """A paged read stopped at `max_pages` while ACC said more pages remain: what was read
+        is returned as is, but say so (template only: no ids)."""
+        url = self._url(path)
+        tmpl = stats.template(url)
+        with self._truncations_lock:
+            self.truncations[tmpl] += 1
+        stats.record_truncated(self.project_id, url)
+        logger.warning("ACC GET %s: stopped at the %d-page cap with more pages left; the "
+                       "result is incomplete", tmpl, max_pages)
+
+    def truncated_total(self) -> int:
+        """Reads cut short at a page cap so far (all paths), for a before/after diff."""
+        with self._truncations_lock:
+            return sum(self.truncations.values())
+
     # ------------------------------------------------------------ AccLike
 
     def _platform_id(self) -> str:
@@ -385,6 +409,8 @@ class AccClient:
             if not results or total is None or offset >= int(total):
                 break
             params = {"limit": ACTIVITY_PAGE_LIMIT, "offset": offset}
+        else:
+            self._note_truncated(path, ACTIVITY_MAX_PAGES)
         return out
 
     def rfi_comments(self, rfi_id: str) -> list[dict]:
@@ -405,6 +431,8 @@ class AccClient:
             offset += len(raw)
             if not raw or total is None or offset >= int(total):
                 break
+        else:
+            self._note_truncated(path, COMMENTS_MAX_PAGES)
         return out
 
     def rfi_attachments(self, rfi_id: str) -> list[dict]:
@@ -436,6 +464,8 @@ class AccClient:
             if not raw or total is None or offset >= int(total):
                 break
             params = {"limit": PAGE_LIMIT, "offset": offset}
+        else:
+            self._note_truncated(path, FOLDER_MAX_PAGES)
         return out
 
     def _dm_project_id(self) -> str:
@@ -452,6 +482,7 @@ class AccClient:
             yield page
             if not page.get("data") or not ((page.get("links") or {}).get("next") or {}).get("href"):
                 return
+        self._note_truncated(path, FOLDER_MAX_PAGES)
 
     def folder_contents(self, folder_urn: str) -> list[dict]:
         """Items of an RFI attachment folder, every page (see `_folder_pages`)."""
@@ -627,6 +658,8 @@ class AccClient:
                                 "name": (p.get("attributes") or {}).get("name") or ""})
             if not data or not ((page.get("links") or {}).get("next") or {}).get("href"):
                 break
+        else:
+            self._note_truncated(path, PROJECT_MAX_PAGES)
         return out
 
     # ------------------------------------------------------------ download

@@ -908,3 +908,82 @@ def test_callers_queued_behind_a_failed_early_refresh_do_not_retry_it():
     # a caller that read the credentials before the failure, queued on the refresh lock
     assert client._refresh_if_expiring(stale) is stale
     assert len(token_calls(http)) == first
+
+
+# ---------------------------------------------------------------- page caps (truncation)
+
+def _endless_offset(method, url, headers, params, *_):
+    off = int((params or {}).get("offset") or 0)
+    return 200, {"results": [{"id": f"e{off}"}], "pagination": {"totalResults": 10 ** 6}}
+
+
+def _endless_token(method, url, headers, params, *_):
+    n = int(((params or {}).get("nextToken") or "t0")[1:])
+    return 200, {"results": [{"id": f"e{n}"}], "pagination": {"nextToken": f"t{n + 1}"}}
+
+
+def _endless_links(method, url, headers, params, *_):
+    return 200, {"data": [{"id": "x", "type": "items"}],
+                 "links": {"next": {"href": "https://x/next"}}}
+
+
+@pytest.mark.parametrize("route,handler,read,pages,template", [
+    ("/activities", _endless_token, lambda c: c.rfi_activities("r-secret"), 20,
+     "construction/rfis/v3/projects/{id}/rfis/{id}/activities"),
+    ("/activities", _endless_offset, lambda c: c.rfi_activities("r-secret"), 20,
+     "construction/rfis/v3/projects/{id}/rfis/{id}/activities"),
+    ("/comments", _endless_offset, lambda c: c.rfi_comments("r-secret"), 10,
+     "construction/rfis/v3/projects/{id}/rfis/{id}/comments"),
+    ("/attachments", _endless_token, lambda c: c.rfi_attachments("r-secret"), 10,
+     "construction/rfis/v3/projects/{id}/rfis/{id}/attachments"),
+    ("/contents", _endless_links, lambda c: c.folder_contents("urn:secret"), 10,
+     "data/v1/projects/{id}/folders/{id}/contents"),
+    ("/contents", _endless_links, lambda c: c.folder_files("urn:secret"), 10,
+     "data/v1/projects/{id}/folders/{id}/contents"),
+    ("/projects", _endless_links, lambda c: c.list_projects("b.hub-secret"), 50,
+     "project/v1/hubs/{id}/projects"),
+])
+def test_page_cap_with_more_pages_is_flagged_and_warned(route, handler, read, pages, template,
+                                                        caplog):
+    stats.reset()
+    http = FakeHttp().route("GET", route, handler)
+    client = make_client(http)
+    with caplog.at_level("WARNING"):
+        out = read(client)
+    assert len(http.calls) == pages
+    if read.__code__.co_names[-1] != "folder_files":  # folder_files skips tip-less items
+        assert len(out) == pages  # what was read is still returned
+    assert client.truncations == {template: 1}
+    assert client.truncated_total() == 1
+    snap = stats.snapshot()
+    assert snap["totals"]["truncated"] == 1
+    assert snap["truncated"] == [{"project": PID, "path": template, "n": 1}]
+    warned = [r.getMessage() for r in caplog.records if "page cap" in r.getMessage()]
+    assert warned and template in warned[0]
+    assert not any("secret" in r.getMessage() for r in caplog.records)  # no ids logged
+    stats.reset()
+
+
+def test_reads_that_end_on_their_own_are_not_flagged():
+    stats.reset()
+    pages = {0: [{"id": f"a{i}"} for i in range(50)], 50: [{"id": "last"}]}
+
+    def acts(method, url, headers, params, *_):
+        off = int((params or {}).get("offset") or 0)
+        return 200, {"results": pages[off], "pagination": {"totalResults": 51}}
+
+    http = FakeHttp().route("GET", "/activities", acts)
+    client = make_client(http)
+    assert len(client.rfi_activities("r1")) == 51
+    # exactly at the cap but done: 20 pages whose last one has no next link
+    calls = {"n": 0}
+
+    def links(method, url, headers, params, *_):
+        calls["n"] += 1
+        nxt = {"next": {"href": "https://x"}} if calls["n"] < 50 else {}
+        return 200, {"data": [{"id": f"p{calls['n']}"}], "links": nxt}
+
+    client.http = FakeHttp().route("GET", "/projects", links)
+    assert len(client.list_projects("b.h")) == 50
+    assert client.truncated_total() == 0
+    assert stats.snapshot()["totals"].get("truncated", 0) == 0

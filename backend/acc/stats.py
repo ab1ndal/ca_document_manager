@@ -21,6 +21,7 @@ _VERSION_SEG = re.compile(r"^v\d+$")
 _lock = threading.Lock()
 _calls: dict[tuple, int] = defaultdict(int)      # (project, method, template, status) -> n
 _retries: dict[tuple, int] = defaultdict(int)    # (project, method, template) -> n
+_truncated: dict[tuple, int] = defaultdict(int)  # (project, template) -> n
 _totals: dict[str, float] = defaultdict(float)   # retry_sleep_s, semaphore_wait_ms, gave_up,
 #                                                    rate_limited, rate_limit_wait_s, ...
 
@@ -76,6 +77,13 @@ def record_rate_limit_wait(seconds: float) -> None:
         _totals["rate_limit_waits"] += 1
 
 
+def record_truncated(project: str, url: str) -> None:
+    """A paged read stopped at its page cap while ACC said more pages remain."""
+    with _lock:
+        _truncated[(project, template(url))] += 1
+        _totals["truncated"] += 1
+
+
 def record_gave_up() -> None:
     with _lock:
         _totals["gave_up"] += 1
@@ -88,6 +96,8 @@ def snapshot() -> dict:
                       for (p, m, t, s), n in sorted(_calls.items())],
             "retries": [{"project": p, "method": m, "path": t, "n": n}
                         for (p, m, t), n in sorted(_retries.items())],
+            "truncated": [{"project": p, "path": t, "n": n}
+                          for (p, t), n in sorted(_truncated.items())],
             "totals": dict(_totals),
         }
 
@@ -112,4 +122,5 @@ def reset() -> None:
     with _lock:
         _calls.clear()
         _retries.clear()
+        _truncated.clear()
         _totals.clear()
