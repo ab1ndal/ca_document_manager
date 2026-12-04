@@ -29,6 +29,7 @@ class BuildSpy:
 
     def __init__(self, monkeypatch):
         self.calls: list[str | None] = []
+        self.views: list[str] = []  # the view id of each build
         self.gate: threading.Event | None = None
         self.started = threading.Event()
         self.fail = 0  # how many of the next builds raise
@@ -37,6 +38,7 @@ class BuildSpy:
 
         def wrapped(svc, view, user, terms, fields, ctx, cctx, **kw):
             spy.calls.append(kw.get("group"))
+            spy.views.append(view["id"])
             spy.started.set()
             if spy.gate is not None:
                 assert spy.gate.wait(10)
@@ -236,7 +238,7 @@ def test_recents_expire():
     t = [0.0]
     pw = GroupPrewarmer(debounce=0, max_age=60, monotonic=lambda: t[0])
     svc = _svc(store, pw)
-    svc.get_view_rows("inc-3", ALICE)
+    svc.get_view_rows("inc-3", ALICE, group="closed")  # not the default group: expires
     t[0] = 61
     pw.kick(P)
     assert pw.wait_idle(P)
@@ -275,9 +277,10 @@ def test_app_sync_run_prewarms_requested_groups(penv, monkeypatch):
     _write(env.store)
     env.coord.on_finished()  # as after a sync run that wrote
     assert pw.wait_idle(P)
-    assert spy.calls == ["with_nya"]
+    # the entry point (first shared view) and the requested group
+    assert spy.calls == ["with_nya", "with_nya"] and sorted(spy.views) == ["inc-1", "inc-3"]
     assert env.http.get(f"{BASE}/views/inc-3/rows", headers=AUTH).status_code == 200
-    assert spy.calls == ["with_nya"]  # the user's request was a hit
+    assert len(spy.calls) == 2  # the user's request was a hit
 
 
 def test_app_write_route_kicks_prewarm(penv, monkeypatch):
@@ -291,9 +294,9 @@ def test_app_write_route_kicks_prewarm(penv, monkeypatch):
                             "signature": row["signature"]})
     assert r.status_code == 200, r.text
     assert pw.wait_idle(P)
-    assert spy.calls == ["with_nya"]
+    assert sorted(spy.views) == ["inc-1", "inc-3"]  # the entry point + the requested group
     got = env.http.get(f"{BASE}/views/inc-3/rows", headers=ADMIN_AUTH).json()
-    assert spy.calls == ["with_nya"]  # hit
+    assert len(spy.calls) == 2  # hit
     assert row["id"] in {x["id"] for x in got["rejected"]}
     # a refused write (4xx) and a read-only POST kick nothing
     passes = pw.passes
@@ -463,3 +466,104 @@ def test_write_kicks_debounce_longer_than_sync_kicks(monkeypatch):
     _write(store)
     assert pw.kick(P)  # a sync kick: due now, no clock move needed
     assert pw.wait_idle(P) and pw.passes == 2
+
+
+# ====================================================================== entry point
+
+def test_entry_point_prewarmed_with_no_recent_groups(monkeypatch):
+    """After a restart or a quiet night nothing was requested: a kick still builds the first
+    shared view's default group with its saved columns, and the first request (any user,
+    the UI's fields) and the views list (condition context) are warm."""
+    from tests.test_views_cache import Counting
+
+    inner = _small_store()
+    req_store, warm_store = Counting(inner), Counting(inner)
+    pw = GroupPrewarmer(debounce=0)
+    svc = ViewService(req_store, P, conditions_mode="conditions", prewarm=pw,
+                      prewarm_store=warm_store)
+    assert pw.kick(P) is False  # nothing known about the project yet
+    pw.register(svc)
+    spy = BuildSpy(monkeypatch)
+    assert pw.kick(P) is True and pw.wait_idle(P)
+    assert spy.views == ["inc-3"] and spy.calls == ["with_nya"]
+    assert not pw._recent  # an entry point is not a recent group
+    req_store.calls.clear()
+    fields = "customIdentifier,title,question,createdAt,dueDate,status"  # the view's columns
+    svc.get_view_rows("inc-3", ALICE, fields=fields)
+    assert len(spy.calls) == 1  # the request was a hit
+    svc.condition_context()  # GET /views: the Discipline / Category lists
+    assert req_store.calls["rfi_rows_versioned"] == 0
+    assert req_store.calls["rfi_versions"] == 0
+
+
+def test_entry_point_skipped_outside_conditions_mode(monkeypatch):
+    store = _small_store()
+    pw = GroupPrewarmer(debounce=0)
+    svc = ViewService(store, P, conditions_mode="legacy", prewarm=pw)
+    assert svc.entry_groups() == []
+    pw.register(svc)
+    spy = BuildSpy(monkeypatch)
+    assert pw.kick(P) and pw.wait_idle(P)
+    assert spy.calls == []
+
+
+def test_last_requested_default_group_kept_past_max_age(monkeypatch):
+    store = _small_store()
+    t = [0.0]
+    pw = GroupPrewarmer(debounce=0, max_age=60, monotonic=lambda: t[0])
+    svc = _svc(store, pw)
+    svc.get_view_rows("inc-3", ALICE, group="closed")
+    svc.get_view_rows("inc-3", ALICE)  # the default group: the landing
+    t[0] = 3600  # a quiet night
+    spy = BuildSpy(monkeypatch)
+    _write(store)
+    assert pw.kick(P) and pw.wait_idle(P)
+    assert spy.calls == ["with_nya"]  # "closed" expired, the landing did not
+    assert not pw._recent
+
+
+def test_entry_point_counts_within_the_cap(monkeypatch):
+    store = _small_store()
+    pw = GroupPrewarmer(debounce=0, max_keys=2)
+    svc = _svc(store, pw)
+    pw.register(svc)
+    for g in ("closed", "all", "open_other"):
+        svc.get_view_rows("inc-3", ALICE, group=g)
+    todo = pw._todo(P)
+    assert [k[2] for k, _, _ in todo] == ["with_nya", "open_other"]  # entry first
+
+
+def test_startup_prewarms_every_syncable_project(clock, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("VIEW_PREWARM", "1")
+    env = conditions(make(clock))
+    spy = BuildSpy(monkeypatch)
+    with TestClient(env.app):  # runs the lifespan (startup)
+        t = env.app.state.startup_prewarm
+        t.join(10)
+        assert not t.is_alive()
+        assert env.app.state.registry.prewarm.wait_idle(P)
+    assert spy.views == ["inc-1"] and spy.calls == ["with_nya"]
+    # the UI: the first shared view of the list, asked with its enabled columns in order
+    first = env.http.get(f"{BASE}/views?kind=rfi", headers=AUTH).json()["views"][0]
+    keys = [c["key"] for c in sorted(first["columns"], key=lambda c: c["order"])
+            if c["enabled"]]
+    r = env.http.get(f"{BASE}/views/{first['id']}/rows", headers=AUTH,
+                     params={"fields": ",".join(keys)} if keys else None)
+    assert r.status_code == 200
+    assert len(spy.calls) == 1  # the first request of the day was a hit
+
+
+def test_startup_prewarm_off_by_env(clock, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from backend.app import _prewarm_at_startup
+
+    env = conditions(make(clock))  # conftest: VIEW_PREWARM=0
+    spy = BuildSpy(monkeypatch)
+    with TestClient(env.app):
+        assert _prewarm_at_startup(env.app) is None
+        assert getattr(env.app.state, "startup_prewarm", None) is None
+    assert env.app.state.registry.prewarm_all() == 0
+    assert spy.calls == []

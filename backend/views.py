@@ -35,6 +35,7 @@ from backend.conditions.fields import PT, with_value_lists
 from backend.conditions.history import received_value
 from backend.conditions.model import CompileError, ConditionContext
 from backend.classify import classify, collect_evidence, evidence_signature, parse_view_increment
+from backend.conditions_legacy import column_keys
 from backend.errors import Conflict, NotFound
 from backend.history import activity_timeline, comment_list, replace_mentions
 from backend.fields import (
@@ -683,6 +684,23 @@ class _Recent:
     at: float
 
 
+@dataclass(frozen=True)
+class _PrewarmUser:
+    """Who an entry-point pre-warm builds for: nobody in particular (shared views only, no
+    admin-only warnings), as most people opening the project see it."""
+    oid: str = ""
+    upn: str = ""
+    name: str = "view pre-warm"
+    is_admin: bool = False
+
+
+def _recent_key(project_id: str, view_id: str, group: str, fields, user, saved_query: bool,
+                highlight_shadow: bool) -> tuple:
+    fkey = tuple(fields) if isinstance(fields, list) else fields
+    return (project_id, view_id, group, fkey, bool(getattr(user, "is_admin", False)),
+            saved_query, highlight_shadow)
+
+
 class GroupPrewarmer:
     """Rebuilds, after a write, the cached groups (`GROUP_CACHE`) that were requested recently,
     so the next request for them is warm. One per app (`ProjectRegistry.prewarm`).
@@ -699,7 +717,15 @@ class GroupPrewarmer:
     (`FOREGROUND_BUILDS`, waited up to `PREWARM_YIELD_SECONDS`), a group someone else is
     building is skipped, and builds read through the service's own pre-warm store (its own
     small pool) when it has one. Uncacheable groups are never remembered. Failures are
-    logged, never raised."""
+    logged, never raised.
+
+    Besides the recent groups, every pass also rebuilds the project's entry point, whatever
+    its age and also right after a restart (nothing requested yet): the "With NYA now" group
+    of its first shared view (the view the UI opens without a remembered one, with that
+    view's saved columns; `ViewService.entry_groups`) and the "With NYA now" group last
+    requested in the project (`_landing`: the view people reopen, kept past `max_age`). Both
+    first, then the recents; at most `max_keys` groups a pass. `register(service)` (the
+    registry, per project runtime) lets a project with no recents be kicked."""
 
     def __init__(self, *, max_keys: int = PREWARM_MAX_KEYS,
                  max_age: float = PREWARM_MAX_AGE_SECONDS,
@@ -715,40 +741,55 @@ class GroupPrewarmer:
         self.monotonic = monotonic
         self._mu = threading.Lock()
         self._recent: OrderedDict[tuple, _Recent] = OrderedDict()
+        # project -> its ViewService (entry-point groups) / last requested default group
+        self._services: dict[str, Any] = {}
+        self._landing: dict[str, tuple[tuple, _Recent]] = {}
         self._threads: dict[str, threading.Thread] = {}
         # project -> time its pending (not yet served) pass may start (latest of the kicks)
         self._kicked: dict[str, float] = {}
         self.passes = 0  # passes started (tests / diagnostics)
         self.threads_started = 0
 
+    def register(self, service) -> None:
+        """The project's current ViewService: its entry point is pre-warmed on a kick even
+        when nothing was requested yet (after a restart, a quiet night)."""
+        with self._mu:
+            self._services[service.project_id] = service
+
     def note(self, service, view_id: str, user, fields, group: str, *, saved_query: bool,
              highlight_shadow: bool) -> None:
-        fkey = tuple(fields) if isinstance(fields, list) else fields
-        key = (service.project_id, view_id, group, fkey,
-               bool(getattr(user, "is_admin", False)), saved_query, highlight_shadow)
+        key = _recent_key(service.project_id, view_id, group, fields, user, saved_query,
+                          highlight_shadow)
         with self._mu:
-            self._recent[key] = _Recent(service, view_id, user, fields, group, saved_query,
-                                        highlight_shadow, self.monotonic())
+            recent = _Recent(service, view_id, user, fields, group, saved_query,
+                             highlight_shadow, self.monotonic())
+            self._recent[key] = recent
             self._recent.move_to_end(key)
+            if group == DEFAULT_GROUP:
+                self._landing[service.project_id] = (key, recent)
             while len(self._recent) > self.max_keys:
                 self._recent.popitem(last=False)
 
     def forget(self, service, view_id: str, user, fields, group: str, *, saved_query: bool,
                highlight_shadow: bool) -> None:
         """Drop a group from the recents (it can't be cached: pre-warming it is wasted)."""
-        fkey = tuple(fields) if isinstance(fields, list) else fields
-        key = (service.project_id, view_id, group, fkey,
-               bool(getattr(user, "is_admin", False)), saved_query, highlight_shadow)
+        key = _recent_key(service.project_id, view_id, group, fields, user, saved_query,
+                          highlight_shadow)
         with self._mu:
             self._recent.pop(key, None)
+            landing = self._landing.get(service.project_id)
+            if landing is not None and landing[0] == key:
+                del self._landing[service.project_id]
 
     def kick(self, project_id: str, *, write: bool = False) -> bool:
-        """Pre-warm the project's recent groups in the background; False when it has none.
+        """Pre-warm the project's entry point and recent groups in the background; False
+        when it has neither (no registered service, nothing requested).
         `write`: kicked by a write route (debounced `write_debounce`, else `debounce`).
         Never blocks, never raises."""
         try:
             with self._mu:
-                if not any(k[0] == project_id for k in self._recent):
+                if (project_id not in self._services and project_id not in self._landing
+                        and not any(k[0] == project_id for k in self._recent)):
                     return False
                 due = self.monotonic() + (self.write_debounce if write else self.debounce)
                 self._kicked[project_id] = max(due, self._kicked.get(project_id, due))
@@ -801,16 +842,49 @@ class GroupPrewarmer:
                 self._threads.pop(pid, None)
                 self._kicked.pop(pid, None)
 
-    def _pass(self, pid: str) -> None:
+    def _entry(self, pid: str, service) -> list[tuple[tuple, _Recent, bool]]:
+        """The project's entry-point groups (`ViewService.entry_groups`); [] on a failure."""
+        if service is None:
+            return []
+        try:
+            groups = service.entry_groups()
+        except Exception:  # noqa: BLE001 - the recents are still pre-warmed
+            log.exception("project %s: view pre-warm entry point not read", pid)
+            return []
+        user = _PrewarmUser()
+        return [(_recent_key(pid, view_id, group, fields, user, True, True),
+                 _Recent(service, view_id, user, fields, group, True, True, self.monotonic()),
+                 True)
+                for view_id, fields, group in groups]
+
+    def _todo(self, pid: str) -> list[tuple[tuple, _Recent, bool]]:
+        """(key, group, entry point) to rebuild, in order: the first shared view's default
+        group, the last requested default group, then the recents, most recent first; each
+        key once, at most `max_keys`."""
         now = self.monotonic()
         with self._mu:
             for k in [k for k, r in self._recent.items()
                       if k[0] == pid and now - r.at > self.max_age]:
                 del self._recent[k]
-            todo = [(k, r) for k, r in reversed(self._recent.items()) if k[0] == pid]
+            service = self._services.get(pid)
+            landing = self._landing.get(pid)
+            recent = [(k, r, False) for k, r in reversed(self._recent.items()) if k[0] == pid]
+        todo = self._entry(pid, service)
+        if landing is not None:
+            todo.append((landing[0], landing[1], True))
+        seen: set[tuple] = set()
+        out = []
+        for item in todo + recent:
+            if item[0] not in seen:
+                seen.add(item[0])
+                out.append(item)
+        return out[:self.max_keys]
+
+    def _pass(self, pid: str) -> None:
+        todo = self._todo(pid)
         t0 = time.perf_counter()
         built = 0
-        for k, r in todo:
+        for k, r, entry in todo:
             with self._mu:
                 if pid in self._kicked:
                     log.info("project %s: view pre-warm restarted by a newer write", pid)
@@ -827,11 +901,13 @@ class GroupPrewarmer:
                             return
                     built += bool(r.service.prewarm_group(
                         r.view_id, r.user, r.fields, r.group, saved_query=r.saved_query,
-                        highlight_shadow=r.highlight_shadow))
+                        highlight_shadow=r.highlight_shadow, health=entry))
             except (NotFound, NotCacheable):
                 with self._mu:
                     if self._recent.get(k) is r:
                         del self._recent[k]  # the view is gone (or no longer theirs / cacheable)
+                    if self._landing.get(pid, (None, None))[1] is r:
+                        del self._landing[pid]
             except Exception:  # noqa: BLE001 - one group never stops the others
                 log.exception("project %s: pre-warm of view %s (%s) failed", pid, r.view_id,
                               r.group)
@@ -925,6 +1001,9 @@ class ViewService:
         self.prewarm_store = prewarm_store
         self._cache_store = store  # whose id keys GROUP_CACHE entries
         self._prewarm_view: ViewService | None = None
+        # whose `_conditions_catalog` this service reads and fills: itself, or for the
+        # pre-warm sibling the request service (so a pre-warm also warms GET /views)
+        self._catalog_owner: ViewService = self
         self.project_id = project_id
         self.now = now or getattr(store, "now", None) or (lambda: datetime.now(timezone.utc))
         # None = `FIELD_CATALOG_SOURCE`, read per request (switching needs no rebuild)
@@ -1280,17 +1359,20 @@ class ViewService:
         nothing keeps it warm) or the project catalog changed."""
         catalog = catalog if catalog is not None else self._catalog()
         version = self.store.get_rfi_data_version(self.project_id)
-        hit = self._conditions_catalog
+        owner = self._catalog_owner
+        hit = owner._conditions_catalog
         if hit is not None and hit[0] == version and hit[1] == catalog:
             lists = hit[2]
         else:
             lists = with_value_lists(catalog, self._live_at(version))
-            self._conditions_catalog = (version, catalog, lists)
+            owner._conditions_catalog = (version, catalog, lists)
         return cproject.context(self.store, self.project_id, catalog=lists,
                                 now=self.now().astimezone(PT))
 
     def _live_at(self, version: str) -> list[dict]:
-        return LIVE_ROWS.get(self.store, self.project_id, version,
+        # kept under the cache store (read through this service's store): the pre-warm
+        # sibling fills the request service's entry, never a second copy of the rows
+        return LIVE_ROWS.get(self._cache_store, self.project_id, version,
                              lambda: self._snapshot(("data", version)).live_data())
 
     def _snapshot(self, token) -> _Snapshot:
@@ -1742,16 +1824,35 @@ class ViewService:
                               highlight_source=self.highlight_source,
                               highlight_shadow=self.highlight_shadow)
             sib._cache_store = self._cache_store
+            sib._catalog_owner = self
             self._prewarm_view = sib
         return self._prewarm_view
 
+    def entry_groups(self) -> list[tuple[str, list[str] | None, str]]:
+        """The project's entry point as (view id, fields, group): the default group of the
+        view the UI opens when none is remembered (its first shared view, as `list_views`
+        orders them), with the fields the UI asks it with (the view's enabled columns, None
+        when it has none). [] unless the project is in `conditions` mode (legacy views are
+        never cached) and has a shared view. Read through `prewarm_store`."""
+        svc = self._prewarm_service()
+        project = svc.store.get_project(self.project_id) or {}
+        if cproject.effective_mode(project, self.conditions_mode) != "conditions":
+            return []
+        shared = svc.store.list_views(self.project_id, "rfi", None)
+        if not shared:
+            return []
+        first = shared[0]
+        return [(first["id"], column_keys(first.get("columns")) or None, DEFAULT_GROUP)]
+
     def prewarm_group(self, view_id: str, user, fields, group: str, *,
-                      saved_query: bool = True, highlight_shadow: bool = True) -> bool:
+                      saved_query: bool = True, highlight_shadow: bool = True,
+                      health: bool = False) -> bool:
         """Build (and cache) a saved view's group as `get_view_rows` does, without any
         per-user state, at the current view generation, through `prewarm_store`; True if
         built, False if already cached, being built elsewhere or the project is not in
-        `conditions` mode. NotFound: the view is gone; NotCacheable: the group can't be
-        cached (nothing to pre-warm)."""
+        `conditions` mode. `health` (an entry-point group): also the project's coverage
+        counts managers' requests add (`HEALTH_CACHE`). NotFound: the view is gone;
+        NotCacheable: the group can't be cached (nothing to pre-warm)."""
         svc = self._prewarm_service()
         gen = svc.store.view_generation(self.project_id)  # first: see get_view_rows
         project = svc.store.get_project(self.project_id) or {}
@@ -1764,6 +1865,9 @@ class ViewService:
             foreground=False)
         if not cacheable:
             raise NotCacheable()
+        if health:
+            HEALTH_CACHE.get((id(self._cache_store), self.project_id, gen),
+                             lambda: svc.store.view_health(self.project_id), self._cache_store)
         return built
 
     def _view_rows(self, view: dict, user, terms: list[str], fields, *,
