@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { READY_STEPS_HINT, checklistSteps, readyToActivate, showChecklist } from "../setupChecklist.js";
+import { FIELDS_UNAVAILABLE, READY_STEPS_HINT, checklistSteps, progressText, readyToActivate, showChecklist } from "../setupChecklist.js";
 
 const project = (over = {}) => ({
   id: "p1",
@@ -57,6 +57,13 @@ describe("checklistSteps", () => {
     const failed = byKey(checklistSteps({ project: project(), detailReady: true, members: false, missingNames: null }));
     expect(failed.pm.state).toBe("unknown");
     expect(failed.fields.state).toBe("unknown");
+  });
+
+  it("leaves out the optional fields step when the server has no fields list yet", () => {
+    const steps = checklistSteps({ project: project(), detailReady: true, members: [pm], missingNames: FIELDS_UNAVAILABLE });
+    expect(steps.map((s) => s.key)).toEqual(["connect", "platform", "pm", "sync"]);
+    expect(readyToActivate(steps)).toBe(true);
+    expect(progressText(steps)).toBe("4 of 4 done");
   });
 
   it("links each open step to its section", () => {

@@ -5,6 +5,8 @@ import React from "react";
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import FieldsSection from "../FieldsSection.jsx";
+import { NotFoundError } from "@/lib/api";
+import { FIELDS_UNAVAILABLE } from "@/lib/setupChecklist";
 
 afterEach(cleanup);
 
@@ -88,5 +90,34 @@ describe("FieldsSection Show switch", () => {
     const api = { get: vi.fn().mockRejectedValue(new Error("down")), patch: vi.fn() };
     render(<FieldsSection api={api} canEdit onToast={() => {}} onMissingNames={failing} />);
     await waitFor(() => expect(failing).toHaveBeenLastCalledWith(null));
+  });
+
+  it("reports checking while it reloads, and null (not the old count) when the reload fails", async () => {
+    const onMissingNames = vi.fn();
+    let reload;
+    const api = {
+      get: vi
+        .fn()
+        .mockResolvedValueOnce(catalog())
+        .mockImplementationOnce(() => new Promise((_res, rej) => { reload = rej; })),
+      patch: vi.fn().mockResolvedValue({}), // no catalog in the answer: the section reloads
+    };
+    render(<FieldsSection api={api} canEdit onToast={() => {}} onMissingNames={onMissingNames} />);
+    await waitFor(() => expect(onMissingNames).toHaveBeenLastCalledWith(1));
+    fireEvent.click(screen.getByRole("switch", { name: "Show Area" }));
+    await waitFor(() => expect(api.get).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(onMissingNames).toHaveBeenLastCalledWith(undefined));
+    reload(new Error("down"));
+    await waitFor(() => expect(onMissingNames).toHaveBeenLastCalledWith(null));
+  });
+
+  it("reports the fields list as unavailable on a server without it (no false 'couldn't check')", async () => {
+    const onMissingNames = vi.fn();
+    const api = { get: vi.fn().mockRejectedValue(new NotFoundError({})), patch: vi.fn() };
+    render(<FieldsSection api={api} canEdit onToast={() => {}} onMissingNames={onMissingNames} />);
+    await screen.findByText(/isn't available on this server yet/);
+    expect(onMissingNames).toHaveBeenLastCalledWith(FIELDS_UNAVAILABLE);
+    expect(FIELDS_UNAVAILABLE).toBeTruthy();
+    expect(onMissingNames).not.toHaveBeenCalledWith(null);
   });
 });

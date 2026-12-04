@@ -275,7 +275,7 @@ export default function ProjectSetupPage({
             <DetailPending state={detailState} onRetry={onRetryDetail} />
           )}
           <PeopleSection
-            key={project.id}
+            key={`people-${project.id}`}
             api={api}
             me={me}
             canManage={can(project, "manage_members")}
@@ -285,7 +285,7 @@ export default function ProjectSetupPage({
           />
           {can(project, "manage_members") ? (
             <FieldsSection
-              key={project.id}
+              key={`fields-${project.id}`}
               api={api}
               canEdit={can(project, "edit_settings")}
               onToast={toast}

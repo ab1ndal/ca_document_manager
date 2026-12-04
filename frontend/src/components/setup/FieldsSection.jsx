@@ -9,6 +9,7 @@ import { Note, Section } from "@/components/setup/parts";
 import { NotFoundError } from "@/lib/api";
 import { normalizeCatalog } from "@/lib/fieldCatalog";
 import { isTransientError } from "@/lib/setup";
+import { FIELDS_UNAVAILABLE } from "@/lib/setupChecklist";
 import { cn } from "@/lib/utils";
 import {
   IMPORT_ACCEPT,
@@ -271,13 +272,17 @@ function ImportPreview({ fileName, preview, busy, onApply, onCancel }) {
  * names from an ACC export. Editable with `edit_settings`; others with setup access read the
  * visible list. Before the fields API is on the server (404) it shows a neutral note.
  * `onMissingNames(n)` reports how many fields hold values but have no name (the "Fields missing
- * names" list; the setup checklist), or null when the fields can't be read.
+ * names" list; the setup checklist) after a successful read; undefined while (re)reading, null
+ * when the last read failed, FIELDS_UNAVAILABLE on a server without the fields API.
  */
 export default function FieldsSection({ api, canEdit, onToast, onMissingNames }) {
   const fileRef = useRef(null);
   const [catalog, setCatalog] = useState(null);
   const [loadState, setLoadState] = useState("loading"); // loading | ready | error | unavailable
   const [loadError, setLoadError] = useState("");
+  // The checklist's view of the last read: "loading" (a read in flight, also a reload),
+  // "ok" or "failed". A failed reload keeps the list on screen but no longer counts as checked.
+  const [check, setCheck] = useState("loading");
   const [pending, setPending] = useState(null); // key, or key\0optionId, being saved
   const [rowError, setRowError] = useState("");
   const [upload, setUpload] = useState(null); // {file, preview, busy, error}
@@ -293,17 +298,20 @@ export default function FieldsSection({ api, canEdit, onToast, onMissingNames })
 
   const load = useCallback(async () => {
     setLoadError("");
+    setCheck("loading");
     try {
       const raw = await api.get(canEdit ? "/fields?kind=rfi&all=1" : "/fields?kind=rfi", { timeoutMs: TIMEOUT_MS });
       const next = normalizeCatalog(raw);
       if (!next) throw new Error("bad catalog");
       adopt(next);
       setLoadState("ready");
+      setCheck("ok");
     } catch (err) {
       if (isFieldsUnavailable(err)) {
         setLoadState("unavailable");
         return;
       }
+      setCheck("failed");
       setLoadState((s) => (s === "ready" ? s : "error"));
       setLoadError(errorText(err, "Couldn't load this project's fields."));
     }
@@ -381,7 +389,14 @@ export default function FieldsSection({ api, canEdit, onToast, onMissingNames })
 
   const description = FIELDS_DESCRIPTION;
   const missingCount = catalog ? splitCustomRows(catalog).missing.length : undefined;
-  const reportedMissing = loadState === "ready" ? missingCount : loadState === "loading" ? undefined : null;
+  const reportedMissing =
+    loadState === "unavailable"
+      ? FIELDS_UNAVAILABLE
+      : check === "ok"
+        ? missingCount
+        : check === "loading"
+          ? undefined
+          : null;
   useEffect(() => {
     onMissingNames?.(reportedMissing);
   }, [onMissingNames, reportedMissing]);

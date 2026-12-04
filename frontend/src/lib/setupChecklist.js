@@ -9,6 +9,12 @@ export const CHECKLIST_TITLE = "Set up this project";
 export const READY_STEPS_HINT = "Finish steps 1–4 first.";
 export const ACTIVATE_LABEL = "Make project active";
 
+/**
+ * `missingNames` when the server has no fields list yet (GET /fields 404): the optional
+ * "Name the fields" step is left out rather than shown as "couldn't check".
+ */
+export const FIELDS_UNAVAILABLE = "unavailable";
+
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /** Whether the checklist shows: the project is being set up and the user can manage it. */
@@ -26,7 +32,7 @@ const step = (key, title, target, state, text, optional = false) => ({ key, titl
  * Inputs: `project` (the detail: connection, platformProject, sync), `detailReady` (the detail
  * has loaded), `members` (array; null while loading; false when it failed to load),
  * `missingNames` (fields holding values with no name; undefined while loading, null when the
- * fields could not be loaded).
+ * fields could not be loaded, FIELDS_UNAVAILABLE when the server has no fields list: no step).
  */
 export function checklistSteps({ project, detailReady, members, missingNames }) {
   const conn = project?.connection || {};
@@ -76,6 +82,8 @@ export function checklistSteps({ project, detailReady, members, missingNames }) 
       ? step("pm", "Add a PM", "people", "done", `${plural(n, "PM")} on the project.`)
       : step("pm", "Add a PM", "people", "todo", "Add at least one person with the PM role.");
   }
+
+  if (missingNames === FIELDS_UNAVAILABLE) return [connect, platform, pm, synced];
 
   let fields;
   if (missingNames === undefined) fields = step("fields", "Name the fields", "fields", "checking", "Checking…", true);

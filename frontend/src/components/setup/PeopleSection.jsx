@@ -142,8 +142,8 @@ const LAST_PM_WARNING =
  * Who is on the project. Anyone with `manage_members` adds people by email, changes roles and
  * removes people; the server checks every change. Removing anyone asks first; so does demoting
  * the last PM, or a non-Admin PM demoting themselves (they lose project setup).
- * `onMembers(members)` reports the loaded list (the setup checklist's "Add a PM"), or false
- * when it failed to load.
+ * `onMembers(members)` reports the list after a successful read (the setup checklist's "Add a
+ * PM"), null while (re)reading, false when the last read failed.
  */
 export default function PeopleSection({ api, me, canManage, onChanged, onToast, onMembers }) {
   const emailId = useId();
@@ -151,6 +151,9 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast, 
   const roleId = useId();
   const [members, setMembers] = useState(null); // null = loading
   const [loadError, setLoadError] = useState("");
+  // The checklist's view of the last read: "loading" (also a reload after a change), "ok" or
+  // "failed". A failed reload keeps the list on screen but no longer counts as checked.
+  const [check, setCheck] = useState("loading");
   const [email, setEmail] = useState("");
   const [name, setName] = useState("");
   const [role, setRole] = useState("staff");
@@ -165,10 +168,13 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast, 
 
   const load = useCallback(async () => {
     setLoadError("");
+    setCheck("loading");
     try {
       const res = await api.get("/members", { timeoutMs: TIMEOUT_MS });
       setMembers(Array.isArray(res?.members) ? res.members : []);
+      setCheck("ok");
     } catch (err) {
+      setCheck("failed");
       setLoadError(describeSetupError(err, "Couldn't load the people on this project."));
     }
   }, [api]);
@@ -178,9 +184,8 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast, 
   }, [load]);
 
   useEffect(() => {
-    if (members) onMembers?.(members);
-    else if (loadError) onMembers?.(false);
-  }, [members, loadError, onMembers]);
+    onMembers?.(check === "ok" ? members : check === "failed" ? false : null);
+  }, [members, check, onMembers]);
 
   const isMe = (m) => !!me?.upn && sameEmail(m.email, me.upn);
 
