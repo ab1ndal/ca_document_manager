@@ -81,6 +81,7 @@ from backend.pg_store import PostgresStore
 from backend.secrets_box import SecretBox
 from backend.settings import Settings
 from backend.store import (
+    INCREMENTAL_SYNC_HOURS,
     CONNECTION_CHANGED,
     LEGACY_CONNECTION_ID,
     PLATFORM_PROJECT_LOCKED,
@@ -137,7 +138,7 @@ FULL_SYNC_TZ = ZoneInfo("America/Los_Angeles")
 DEFAULT_FULL_SYNC_HOURS = (1, 5)  # [start, end) local hour
 # Scheduled incremental syncs run only in working hours (Pacific). Outside them only a user's
 # Sync now or on-open refresh syncs; the daily full sync keeps its own night window.
-DEFAULT_INCREMENTAL_SYNC_HOURS = (6, 20)  # [start, end) local hour
+DEFAULT_INCREMENTAL_SYNC_HOURS = INCREMENTAL_SYNC_HOURS  # [start, end) local hour, store.py
 RECONNECT_SYNC_ATTEMPTS = 30
 # Wait at most this long for the sync lock's own pooled connection: a full sync pool means
 # "cannot start now" (skip), never a long stall of the scheduler tick or a refresh.

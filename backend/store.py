@@ -44,6 +44,33 @@ OAUTH_STATE_TTL_SECONDS = 600
 RUNNING_HEARTBEAT_SECONDS = 120
 STALE_INCREMENTAL_SECONDS = 30 * 60
 STALE_FULL_SECONDS = 36 * 3600
+# Scheduled incremental syncs run only in these Pacific hours ([start, end) local hour); outside
+# them only a user's Sync now / on-open refresh syncs (the scheduler and health share this).
+INCREMENTAL_SYNC_HOURS = (6, 20)
+SYNC_TZ_NAME = "America/Los_Angeles"
+
+
+def incremental_stale(now: datetime, last_ok: datetime | None,
+                      hours: tuple[int, int] | None = INCREMENTAL_SYNC_HOURS) -> bool:
+    """The last incremental success is too old. Inside the sync hours: older than
+    STALE_INCREMENTAL_SECONDS. Outside them (and in the first STALE_INCREMENTAL_SECONDS after
+    they open, before the first tick ran) nothing is scheduled, so the age is measured from the
+    last close of the window: quiet nights never read as stale."""
+    if last_ok is None:
+        return True
+    limit = timedelta(seconds=STALE_INCREMENTAL_SECONDS)
+    if hours is None:
+        return now - last_ok > limit
+    from zoneinfo import ZoneInfo
+    start, end = hours
+    local = now.astimezone(ZoneInfo(SYNC_TZ_NAME))
+    opened = local.replace(hour=start, minute=0, second=0, microsecond=0)
+    if start <= local.hour < end and local - opened >= limit:
+        return now - last_ok > limit
+    close = local.replace(hour=end, minute=0, second=0, microsecond=0)
+    if close > local:
+        close -= timedelta(days=1)
+    return close - last_ok > limit
 
 PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,39}$")
 PROJECT_ROLES = ("pm", "staff")

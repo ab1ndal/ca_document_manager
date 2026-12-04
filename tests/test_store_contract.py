@@ -938,6 +938,8 @@ def test_sync_state_success_vs_error_and_interrupted(store, clock):
 
 
 def test_sync_health_stale_and_running(store, clock):
+    from datetime import datetime as _dt, timezone as _tz
+    clock.set(_dt(2026, 11, 25, 20, 0, tzinfo=_tz.utc))  # 12:00 PT: inside the sync hours
     assert store.sync_health(P) == {"running": False, "lastIncrementalSuccessAt": None,
                                     "lastFullSuccessAt": None, "lastError": None, "stale": True}
     store.start_sync(P, "incremental")
@@ -5090,3 +5092,25 @@ def test_pg_store_old_writer_clears_private_mark_only_when_writing_nonnull_log(p
                      " activity_entries, history_inaccessible_at)"
                      " VALUES (%s, %s, now(), '[]'::jsonb, now())", (P, other["id"]))
     assert not pg_store.get_rfi(P, other["id"]).ignored
+
+
+def test_incremental_stale_respects_sync_hours():
+    from datetime import datetime, timedelta, timezone
+
+    from backend.store import incremental_stale
+    utc = timezone.utc
+    # PST (UTC-8): 20:00 PT = 04:00 UTC next day; 06:00 PT = 14:00 UTC
+    last = datetime(2026, 12, 4, 3, 50, tzinfo=utc)  # 19:50 PT, last scheduled run
+    assert not incremental_stale(datetime(2026, 12, 4, 4, 15, tzinfo=utc), last)  # 20:15 PT
+    assert not incremental_stale(datetime(2026, 12, 4, 11, 0, tzinfo=utc), last)  # 03:00 PT
+    assert not incremental_stale(datetime(2026, 12, 4, 14, 20, tzinfo=utc), last)  # 06:20 grace
+    assert incremental_stale(datetime(2026, 12, 4, 14, 31, tzinfo=utc), last)  # 06:31, no run
+    # in hours: plain 30 min
+    now = datetime(2026, 12, 4, 20, 0, tzinfo=utc)  # 12:00 PT
+    assert not incremental_stale(now, now - timedelta(minutes=29))
+    assert incremental_stale(now, now - timedelta(minutes=31))
+    # the scheduler stopped well before the window closed: stale at night too
+    assert incremental_stale(datetime(2026, 12, 4, 11, 0, tzinfo=utc),
+                             datetime(2026, 12, 4, 2, 0, tzinfo=utc))  # last 18:00 PT
+    assert incremental_stale(now, None)
+    assert incremental_stale(now, now - timedelta(minutes=31), hours=None)

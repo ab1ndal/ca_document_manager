@@ -308,6 +308,8 @@ def test_sync_lock_is_exclusive_and_released(memory_store):
 
 
 def test_sync_state_and_health(memory_store, clock):
+    from datetime import datetime as _dt, timezone as _tz
+    clock.set(_dt(2026, 11, 25, 20, 0, tzinfo=_tz.utc))  # 12:00 PT: inside the sync hours
     memory_store.start_sync(P, "incremental")
     assert memory_store.sync_health(P)["running"] is True
     # an unfinished previous run is recorded as interrupted

@@ -38,6 +38,7 @@ from backend.store import (
     RUNNING_HEARTBEAT_SECONDS,
     STALE_FULL_SECONDS,
     STALE_INCREMENTAL_SECONDS,
+    incremental_stale,
     SYNC_KINDS,
     CONNECTION_CHANGED,
     LEGACY_CONNECTION_ID,
@@ -1458,7 +1459,7 @@ class InMemoryStore:
                 and now - st["heartbeat_at"] <= timedelta(seconds=RUNNING_HEARTBEAT_SECONDS)
                 for st in (inc, full))
             inc_ok, full_ok = inc.get("last_success_at"), full.get("last_success_at")
-            stale = (inc_ok is None or now - inc_ok > timedelta(seconds=STALE_INCREMENTAL_SECONDS)
+            stale = (incremental_stale(now, inc_ok)
                      or full_ok is None or now - full_ok > timedelta(seconds=STALE_FULL_SECONDS))
             errs = [st for st in (inc, full) if st.get("error")]
             errs.sort(key=lambda st: st.get("last_finished_at") or st.get("last_started_at")
