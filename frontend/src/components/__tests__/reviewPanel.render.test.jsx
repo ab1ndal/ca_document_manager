@@ -72,3 +72,12 @@ describe("NoticeLine", () => {
     expect(html).toContain("3,993 closed RFIs waiting for a refresh");
   });
 });
+
+describe("ReviewPanel icons", () => {
+  it("hides every decorative icon from screen readers", () => {
+    const html = renderToStaticMarkup(<ReviewPanel review={REVIEW.slice(0, 2)} accepted={ACCEPTED} onDecide={() => {}} open />);
+    const svgs = html.match(/<svg[^>]*>/g) || [];
+    expect(svgs.length).toBeGreaterThan(2);
+    for (const svg of svgs) expect(svg).toContain('aria-hidden="true"');
+  });
+});
