@@ -29,10 +29,20 @@ Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs 
   (bounded, builds ~20-25% faster).
 - [x] Snapshot `take` reads once via MemoStore: ~24 s from a laptop (was > 40 min); branch
   `perf/snapshot-one-read`.
+- [x] **View efficiency** (2026-12-03, spec `docs/superpowers/plans/2026-12-03-view-efficiency.md`, branch
+  `perf/view-efficiency`): measured cold builds 9-25 s on the B1 API (memory 90-96 %, Postgres idle) because
+  every sync rewrote unchanged catalog/people/config rows and each change reclassified all ~5,600 RFIs. Now:
+  no-op writes skipped, incremental rebuild of changed RFIs only (closed group after a 1-RFI change ~1.9 s ->
+  ~0.2 s locally), token refresh no longer empties caches, gzip, CORS max-age. Frontend: sort by the shown
+  value across all pages, view cache in IndexedDB, Select warning fixed. Live old-vs-new snapshot `identical`;
+  Codex + Claude review, one fix round (8 findings).
 **Next:**
-1. Measure real INC 3 latency on Azure once users open views (server log "view inc-N: ... ms").
-2. Internal fields + people design (item from session 4, unchanged).
-3. Submittals (Goal 3).
+1. Measure real INC 3 latency on Azure: server log "view inc-N group G: ... (hit|incremental|full ...)".
+   If cold first builds after restart (~6 s on B1) still hurt, consider B2 plan or persisting results.
+2. Session `e9` post-merge list: `docs/superpowers/plans/2026-12-03-calls-efficiency.md` (fewer DB round
+   trips, RFI detail memo, sync read path, refresh debounce, scheduler window 06-20 PT, silent failures).
+3. Internal fields + people design (item from session 4, unchanged).
+4. Submittals (Goal 3).
 **(you):** 40 INC 3 log numbers not in ACC + ~57 older closed RFIs in the app but not in the log
 (`../_scratch/reverse.txt`); save the live SharePoint log to `backups/nya-logs/` (Graph download blocked
 for the CLI sign-in); add `C:\Users\abindal\NodeJS` to PATH for the Codex setup check; rotate the shared
