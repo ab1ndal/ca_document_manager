@@ -58,6 +58,7 @@ BUILTIN_RFI_FIELDS: tuple[dict, ...] = (
     _f("closedAt", "Closed At", "datetime", "dates"),
     _f("openedAt", "Opened At", "datetime", "dates"),
     _f("receivedByNyaAt", "Received by NYA", "datetime", "dates"),
+    _f("respondedByNyaAt", "Responded by NYA", "datetime", "dates"),
     _f("createdBy", "Created By", "userId", "people"),
     _f("updatedBy", "Updated By", "userId", "people"),
     _f("closedBy", "Closed By", "userId", "people"),
@@ -114,6 +115,9 @@ VALUE_LIST_KEYS = ("discipline", "category")
 # Engine pseudo-field keys (condition builder); never catalog fields.
 RESERVED_FIELD_KEYS = frozenset({"daysOpen", "anyText"})
 BUILTIN_KEYS: frozenset[str] = frozenset(f["key"] for f in BUILTIN_RFI_FIELDS)
+# Built-ins the views compute for the table only (`views.RESPONDED_FIELD`): never offered to
+# conditions (no value there) nor as a received-by fallback date.
+VIEW_ONLY_KEYS: frozenset[str] = frozenset({"respondedByNyaAt"})
 
 
 def custom_key_allowed(key: str) -> bool:

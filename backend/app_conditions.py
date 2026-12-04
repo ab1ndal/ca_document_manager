@@ -40,7 +40,7 @@ from fastapi import Body, Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse, Response
 
 from backend.access import allowed
-from backend.acc.fields import STATUS_OPTIONS
+from backend.acc.fields import STATUS_OPTIONS, VIEW_ONLY_KEYS
 from backend.api_deps import ProjectCtx, json_response, project_access, public_error
 from backend.conditions import project as cproject
 from backend.conditions.engine import Compiled, compile_base
@@ -465,6 +465,8 @@ def schema_json(store, pid: str, cctx: ConditionContext) -> dict:
     catalog = cctx.catalog
     fields: list[dict] = []
     for f in catalog.visible_fields():
+        if f.key in VIEW_ONLY_KEYS:
+            continue  # a table column only: conditions have no value for it
         kind = kind_of(f.key, catalog)
         ops = _operators(f.key, kind)
         if not ops:

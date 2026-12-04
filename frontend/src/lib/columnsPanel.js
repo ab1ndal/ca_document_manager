@@ -7,7 +7,7 @@ import { UNNAMED_FIELD, fieldLabel, fillFieldTypes, isOpaqueId, sourceColumns, s
 import { getDefaultIncrementConfig } from "./fieldDefaults.js";
 
 /** Columns every table keeps: shown with a lock ("Always shown") instead of a Show switch. */
-export const REQUIRED_COLUMN_KEYS = new Set(["customIdentifier", "title", "question", "receivedByNyaAt", "dueDate"]);
+export const REQUIRED_COLUMN_KEYS = new Set(["customIdentifier", "title", "question", "receivedByNyaAt", "respondedByNyaAt", "dueDate"]);
 
 export const ALWAYS_SHOWN = "Always shown";
 export const HIDDEN_GROUP = "Hidden for this project";

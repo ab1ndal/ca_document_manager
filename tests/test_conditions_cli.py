@@ -97,7 +97,8 @@ def test_migrate_legacy_takes_the_saved_field_objects(store):
         ("question", "Question", False), ("dueDate", "Due (per ACC)", True)]
     # no saved fields: the defaults the legacy table shows
     assert [c["key"] for c in store.get_view_def(PID, "inc-1")["columns"]] == [
-        "customIdentifier", "title", "question", "receivedByNyaAt", "dueDate", "status"]
+        "customIdentifier", "title", "question", "receivedByNyaAt", "respondedByNyaAt", "dueDate",
+        "status"]
 
 def test_migrate_refuses_when_views_exist_and_replace_works(store):
     conditions_cli.migrate_legacy(store, PID)
@@ -615,3 +616,51 @@ def test_migrate_and_inc_rule_refuse_without_an_increment_field(cli, monkeypatch
     assert conditions_cli.main(["migrate-legacy", "--project", PID, "--replace"]) == 2
     assert 'no field named "Increment"' in capsys.readouterr().err
     assert {v["id"]: v["version"] for v in cli.list_all_views(PID, "rfi")} == versions
+
+
+# ---------------------------------------------------------------- add-columns
+
+def test_with_nya_columns_places_after_question_and_shows_hidden():
+    cols, changed = conditions_cli._with_nya_columns([
+        {"key": "customIdentifier", "enabled": True}, {"key": "title", "enabled": True},
+        {"key": "status", "enabled": True},
+        {"key": "respondedByNyaAt", "label": "Responded by NYA", "enabled": False}])
+    assert [c["key"] for c in cols] == ["customIdentifier", "title", "receivedByNyaAt",
+                                        "status", "respondedByNyaAt"]
+    assert all(c["enabled"] for c in cols) and [c["order"] for c in cols] == [1, 2, 3, 4, 5]
+    assert changed == ["added: Received by NYA", "shown: Responded by NYA"]
+    cols, changed = conditions_cli._with_nya_columns(["question", "status"])
+    assert [c["key"] for c in cols] == ["question", "receivedByNyaAt", "respondedByNyaAt",
+                                        "status"]
+    cols, changed = conditions_cli._with_nya_columns([])
+    assert [c["key"] for c in cols] == ["receivedByNyaAt", "respondedByNyaAt"]
+    again, changed = conditions_cli._with_nya_columns(cols)
+    assert changed == [] and again == cols
+
+
+def test_add_columns_dry_run_then_confirm_idempotent(store):
+    ucsf_like(store)
+    before = {n: store.get_view_def(PID, f"inc-{n}") for n in range(1, 7)}
+    code, out = conditions_cli.add_columns(store, PID)
+    due = out["due"]  # inc views written from saved columns; defaults list both already
+    assert code == 0 and out["changed"] is False and due >= 1
+    assert all(store.get_view_def(PID, f"inc-{n}") == before[n] for n in range(1, 7))
+    code, out = conditions_cli.add_columns(store, PID, confirm=True, by="op@nyase.com")
+    assert code == 0 and out["changed"] is True
+    for n in range(1, 7):
+        view = store.get_view_def(PID, f"inc-{n}")
+        shown = [c["key"] for c in view["columns"] if c["enabled"]]
+        assert "receivedByNyaAt" in shown and "respondedByNyaAt" in shown
+        assert view["base_filter"] == before[n]["base_filter"]
+    audits = [a for a in store.list_audit(PID) if a["by"] == "op@nyase.com"]
+    assert {a["action"] for a in audits} == {"view_updated"}
+    n_audit = len(store.list_audit(PID, limit=10_000))
+    code, again = conditions_cli.add_columns(store, PID, confirm=True)
+    assert code == 0 and again["changed"] is False and again["due"] == 0
+    assert len(store.list_audit(PID, limit=10_000)) == n_audit
+
+
+def test_add_columns_without_views_and_unknown_project(cli, capsys):
+    code, out = conditions_cli.add_columns(cli, PID)
+    assert code == 0 and out["note"] == "no saved views"
+    assert conditions_cli.main(["add-columns", "--project", "nope"]) == 2

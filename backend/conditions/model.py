@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Literal, Union
 
+from backend.acc.fields import VIEW_ONLY_KEYS
 from backend.catalog import Catalog
 from backend.fields import UNNAMED_FIELD
 
@@ -290,6 +291,8 @@ def _valid_value(kind: str, op: str, v) -> bool:
 
 
 def _leaf_message(leaf: Leaf, ctx: ConditionContext) -> str | None:
+    if leaf.field in VIEW_ONLY_KEYS:  # computed for the table only: no value in conditions
+        return f"{_field_name(leaf.field, ctx.catalog)} can't be used in a condition"
     kind = kind_of(leaf.field, ctx.catalog)
     if kind is None:
         return None

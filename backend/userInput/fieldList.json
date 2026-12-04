@@ -67,6 +67,7 @@
         { "key": "closedAt", "label": "Closed At", "type": "datetime", "category": "dates" },
         { "key": "openedAt", "label": "Opened At", "type": "datetime", "category": "dates" },
         { "key": "receivedByNyaAt", "label": "Received by NYA", "type": "datetime", "category": "dates" },
+        { "key": "respondedByNyaAt", "label": "Responded by NYA", "type": "datetime", "category": "dates" },
         { "key": "createdBy", "label": "Created By", "type": "userId", "category": "people" },
         { "key": "updatedBy", "label": "Updated By", "type": "userId", "category": "people" },
         { "key": "closedBy", "label": "Closed By", "type": "userId", "category": "people" },

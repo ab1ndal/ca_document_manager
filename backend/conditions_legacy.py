@@ -142,8 +142,10 @@ DEFAULT_FIELDS: tuple[dict, ...] = (
     {"key": "question", "label": "Question", "order": 3, "enabled": True, "type": "string"},
     {"key": "receivedByNyaAt", "label": "Received by NYA", "order": 4, "enabled": True,
      "type": "datetime"},
-    {"key": "dueDate", "label": "Due (per ACC)", "order": 5, "enabled": True, "type": "date"},
-    {"key": "status", "label": "Status", "order": 6, "enabled": True, "type": "string"},
+    {"key": "respondedByNyaAt", "label": "Responded by NYA", "order": 5, "enabled": True,
+     "type": "datetime"},
+    {"key": "dueDate", "label": "Due (per ACC)", "order": 6, "enabled": True, "type": "date"},
+    {"key": "status", "label": "Status", "order": 7, "enabled": True, "type": "string"},
 )
 
 
