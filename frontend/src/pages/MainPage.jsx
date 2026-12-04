@@ -58,6 +58,8 @@ import {
 // Conditions mode only: loaded on first Edit / Save as, so legacy pages never download them.
 const FiltersSheet = lazy(() => import("@/components/filters/FiltersSheet"));
 const SaveViewDialog = lazy(() => import("@/components/SaveViewDialog"));
+// Loaded on the first "Table columns" click.
+const ColumnsPanel = lazy(() => import("@/components/ColumnsPanel"));
 
 const CONFIG_TIMEOUT_MS = 8000;
 const PAGE_CANVAS_COLOR = "#f7f9fc"; // document background behind the page (overscroll areas)
@@ -609,6 +611,33 @@ export default function MainPage({
     load(filters.increment, filters.searchText, fieldKeysOf(activeConfig));
   };
 
+  // "Table columns": the side panel for the view / increment open in the table. A fresh `key`
+  // per open restarts its draft; it stays mounted after closing (close animation, focus return).
+  const [columnsPanel, setColumnsPanel] = useState({ open: false, key: 0 });
+  const openColumns = () => setColumnsPanel((p) => ({ open: true, key: p.key + 1 }));
+  const closeColumns = useCallback(() => setColumnsPanel((p) => ({ ...p, open: false })), []);
+  // Legacy save: apply the configs and reload the increment with its new columns, keeping
+  // whatever is in the search box.
+  const handleColumnsSavedIncrement = (updatedConfigs) => {
+    setAllConfigs(updatedConfigs);
+    writeCachedConfigs(projectId, updatedConfigs);
+    const inc = filtersRef.current.increment;
+    load(inc, filtersRef.current.searchText, fieldKeysOf(configFor(updatedConfigs, inc)));
+  };
+  // Conditions: the returned view replaces the listed one; its new version reloads the rows.
+  const handleColumnsSavedView = (view) => setListing((l) => withView(l, view));
+  const openFullSettings = () => {
+    closeColumns();
+    setShowConfig(true);
+  };
+  const canOpenSetup = !!onOpenSetup && can(project, "manage_members");
+  // Project setup scrolled to Fields (the setup page owns the `fields` anchor).
+  const openSetupFields = () => {
+    const { pathname, search } = window.location;
+    window.history.replaceState({}, "", `${pathname}${search}#fields`);
+    onOpenSetup();
+  };
+
   const handleConfigSave = (updatedConfigs) => {
     if (conditions) {
       // The Views tab saves views itself; take the server's copies.
@@ -721,7 +750,7 @@ export default function MainPage({
           />
         ) : null}
         {allowSettings && !isSetup && !showConfig ? (
-          <Button variant="outline" onClick={() => setShowConfig(true)}>
+          <Button variant="outline" onClick={openColumns} aria-haspopup="dialog">
             <Columns3 className="h-4 w-4" aria-hidden="true" />
             Table columns
           </Button>
@@ -779,6 +808,8 @@ export default function MainPage({
                 setShowConfig(false);
               }}
               viewsListing={listing}
+              initialViewId={selectedView?.id ?? null}
+              onOpenSetupFields={canOpenSetup ? openSetupFields : null}
               onViewsSaved={(view) => setListing((l) => withView(l, view))}
             />
           </div>
@@ -1118,6 +1149,28 @@ export default function MainPage({
             canShared={canShared}
             sharedReason={sharedReason}
             onSave={saveAs}
+          />
+        </Suspense>
+      ) : null}
+      {columnsPanel.key ? (
+        <Suspense fallback={null}>
+          <ColumnsPanel
+            key={columnsPanel.key}
+            open={columnsPanel.open}
+            onClose={closeColumns}
+            conditions={conditions}
+            api={api}
+            increment={filters.increment}
+            initialConfigs={allConfigs}
+            view={selectedView}
+            fieldSource={fieldSource}
+            fieldsFailed={fieldsFailed}
+            onReloadFields={reloadFields}
+            onSaved={conditions ? handleColumnsSavedView : handleColumnsSavedIncrement}
+            onChanged={handleColumnsSavedView}
+            onToast={toast}
+            onMore={openFullSettings}
+            onOpenSetupFields={canOpenSetup ? openSetupFields : null}
           />
         </Suspense>
       ) : null}
