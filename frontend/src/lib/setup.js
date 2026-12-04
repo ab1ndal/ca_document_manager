@@ -146,6 +146,14 @@ const CODE_MESSAGES = {
   sync_running: "A sync is running — try again in a minute.",
 };
 
+/**
+ * Change the project's status: the project PATCH the Details form used (audited server-side);
+ * shared by the Project status section and the setup checklist's "Make project active".
+ */
+export function patchProjectStatus(api, status, { timeoutMs = 8000 } = {}) {
+  return api.patch("", { status }, { timeoutMs });
+}
+
 /** User-facing text for a setup API failure; `fallback` for anything unrecognised. */
 export function describeSetupError(err, fallback = "Something went wrong — please try again.") {
   const code = err?.body?.error;
