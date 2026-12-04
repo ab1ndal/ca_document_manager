@@ -146,6 +146,11 @@ HISTORY_BY_ID_MAX = 100
 # no extra ACC calls there; full syncs retry them via `unread_rows_by_id`): an unchanged RFI
 # outside the window is otherwise only retried by the next full sync (hidden until then).
 INCREMENTAL_INACCESSIBLE_RETRY_MAX = 6
+# ... but each such RFI at most once per this interval (its last history attempt, table
+# `history_attempts`, stamped when a read starts): private RFIs mostly stay private, so
+# retrying the same ones every run only spends ACC calls. Full syncs (once a day) and the
+# history backfill retry them whatever the age.
+INCREMENTAL_INACCESSIBLE_RETRY_EVERY = timedelta(hours=24)
 # ACC's 403 body title for an RFI the connected account can't see: history inaccessible, not a
 # retryable failure (`Store.set_history_inaccessible`; cleared by a later successful read).
 NO_VIEW_PERMISSION = "no view permission on rfi"
@@ -1134,10 +1139,17 @@ class _Run:
         return rows
 
     def inaccessible_rows(self, seen: set[str]) -> list[dict]:
-        """Stored live rows marked history-inaccessible and not in `seen`, oldest attempt
-        first, at most INCREMENTAL_INACCESSIBLE_RETRY_MAX (incremental crawl input)."""
-        ids = [i for i in self.store.history_unread_ids(self.pid, inaccessible=True)
-               if i not in seen][:INCREMENTAL_INACCESSIBLE_RETRY_MAX]
+        """Stored live rows marked history-inaccessible and not in `seen` whose last history
+        attempt is at least INCREMENTAL_INACCESSIBLE_RETRY_EVERY old (or never made), oldest
+        attempt first, at most INCREMENTAL_INACCESSIBLE_RETRY_MAX (incremental crawl input)."""
+        marked = [i for i in self.store.history_unread_ids(self.pid, inaccessible=True)
+                  if i not in seen]
+        if not marked:
+            return []
+        tried = self.store.history_attempted(self.pid, marked)
+        due_before = self.now() - INCREMENTAL_INACCESSIBLE_RETRY_EVERY
+        due = [i for i in marked if tried.get(i) is None or tried[i] <= due_before]
+        ids = due[:INCREMENTAL_INACCESSIBLE_RETRY_MAX]
         if not ids:
             return []
         return [s.data for s in self.store.get_rfis(self.pid, ids).values()

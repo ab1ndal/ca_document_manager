@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 import types
+from datetime import timedelta
 
 import pytest
 
@@ -546,6 +547,7 @@ def test_inaccessible_marks_are_retried_by_incremental_runs(clock, monkeypatch):
     ids = {r["id"] for r in rfis[:3]}
     store.set_history_inaccessible(PID, ids)  # as `fetch_details` marks a detail 403
     monkeypatch.setattr(sync, "INCREMENTAL_INACCESSIBLE_RETRY_MAX", 2)
+    clock.advance(hours=24)  # past the per-RFI retry back-off
     read: list[str] = []
     for _ in range(2):
         acc.calls.clear()
@@ -558,6 +560,41 @@ def test_inaccessible_marks_are_retried_by_incremental_runs(clock, monkeypatch):
     assert set(read) == ids
     assert all(store.get_rfi(PID, i).history_inaccessible_at is None for i in ids)
     assert store.view_health(PID)["history_inaccessible"] == 0
+
+
+def test_incremental_retries_each_inaccessible_rfi_at_most_once_a_day(clock, monkeypatch):
+    """A private RFI mostly stays private: scheduled incrementals skip a marked RFI whose last
+    history attempt is younger than INCREMENTAL_INACCESSIBLE_RETRY_EVERY (24 h), oldest attempt
+    first among the due ones; full syncs retry marked RFIs whatever the age."""
+    store, acc, rfis = env(clock, monkeypatch, n=4)
+    sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    marked = [r["id"] for r in rfis[:3]]
+    for rid in marked:
+        acc.activities[rid] = NO_VIEW
+    store.set_history_inaccessible(PID, marked)
+    assert sync.INCREMENTAL_INACCESSIBLE_RETRY_EVERY == timedelta(hours=24)
+
+    def incremental() -> list[str]:
+        acc.calls.clear()
+        res = run_sync(acc, store, PID, "incremental", now=clock, expect_platform=NO_PICK_CHECK)
+        assert res["status"] in ("ok", "warning"), res
+        return calls(acc, "rfi_activities")
+
+    clock.advance(minutes=10)  # attempted by the backfill just now: not due
+    assert incremental() == []
+    clock.advance(hours=24)
+    assert set(incremental()) == set(marked)  # due: retried (and refused again)
+    assert all(store.get_rfi(PID, i).history_inaccessible_at is not None for i in marked)
+    for _ in range(3):  # the rest of the day: no re-read
+        clock.advance(hours=2)
+        assert incremental() == []
+    store.set_history_attempted(PID, marked[:1])  # marked[0] tried later than the others
+    clock.advance(hours=24 - 6, minutes=1)  # the others are due, marked[0] is not
+    assert set(incremental()) == set(marked[1:])
+    acc.calls.clear()
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    assert res["status"] in ("ok", "warning"), res
+    assert set(marked) <= set(calls(acc, "rfi_activities"))  # full: whatever the age
 
 
 def test_changed_with_nya_rfi_keeps_an_incremental_slot(clock):
@@ -612,7 +649,7 @@ def test_scheduled_incremental_retries_inaccessible_on_open_refresh_never(clock,
     for rid in reversed(marked):  # marked[-1] attempted longest ago
         clock.advance(minutes=1)
         store.set_history_attempted(PID, [rid])
-    clock.advance(minutes=10)
+    clock.advance(hours=24)  # past the per-RFI retry back-off
     acc.calls.clear()
     res = run_sync(acc, store, PID, "incremental", now=clock, lookups=False,
                    allow_full_fallback=False, expect_platform=NO_PICK_CHECK)

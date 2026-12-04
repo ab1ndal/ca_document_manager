@@ -1472,7 +1472,7 @@ def test_background_incremental_with_only_inaccessible_rfis_keeps_view_generatio
     run_sync(acc, store, P, "incremental", now=clock, expect_platform=NO_PICK_CHECK)
     g = store.view_generation(P)
     acc.calls.clear()
-    clock.advance(minutes=10)
+    clock.advance(hours=24)  # past the per-RFI retry back-off
     res = run_sync(acc, store, P, "incremental", now=clock, expect_platform=NO_PICK_CHECK)
     assert res["status"] in ("ok", "warning"), res
     assert sorted(a for n, a in acc.calls if n == "rfi_activities") == sorted(
