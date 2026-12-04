@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Badge, NewStateBadge } from "@/components/Badges";
 import Toaster from "@/components/Toaster";
 import { useReturnFocus } from "@/hooks/useReturnFocus";
+import { useDetailCache, useNeighbourPrefetch } from "@/hooks/useDetailPrefetch";
 import { AccDisconnectedError, NotFoundError, TimeoutError, isAbortError, unavailableText } from "@/lib/api";
 import {
   attachmentList,
@@ -58,9 +59,11 @@ function loadErrorText(e) {
 /**
  * The stored RFI for `rfiId` (database only). `openSeq` changes on every open/step, so a
  * reopened RFI starts from loading and fresh data, never an earlier result or error; within
- * one open, a failed Retry keeps the RFI already shown.
+ * one open, a failed Retry keeps the RFI already shown. A copy in `cache` (prefetched while
+ * stepping) is shown at once while the fresh read runs, then replaced by it ("show, then
+ * refresh"); every fresh result is put back in `cache`.
  */
-function useRfiDetail(api, rfiId, openSeq) {
+function useRfiDetail(api, rfiId, openSeq, cache) {
   const [attempt, setAttempt] = useState(0);
   // `key` = the request a result belongs to; loading is "no result for the current request yet".
   const [res, setRes] = useState({ key: null, session: null, detail: null, error: null });
@@ -74,19 +77,27 @@ function useRfiDetail(api, rfiId, openSeq) {
     const reqKey = `${reqSession}#${attempt}`;
     api
       .get(rfiDetailPath(rfiId), { timeoutMs: DETAIL_TIMEOUT_MS, signal: ctrl.signal })
-      .then((detail) => setRes({ key: reqKey, session: reqSession, detail, error: null }))
+      .then((detail) => {
+        cache.set(rfiId, detail);
+        setRes({ key: reqKey, session: reqSession, detail, error: null });
+      })
       .catch((error) => {
         if (isAbortError(error)) return;
         setRes((s) => ({ key: reqKey, session: reqSession, detail: s.session === reqSession ? s.detail : null, error }));
       });
     return () => ctrl.abort();
-  }, [api, rfiId, openSeq, attempt]);
+  }, [api, rfiId, openSeq, attempt, cache]);
 
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
+  const loading = !!key && res.key !== key;
+  const fresh = session && res.session === session ? res.detail : null;
+  const error = res.key === key ? res.error : null;
   return {
-    detail: session && res.session === session ? res.detail : null,
-    error: res.key === key ? res.error : null,
-    loading: !!key && res.key !== key,
+    detail: fresh ?? (session ? cache.get(rfiId) : null),
+    error,
+    loading,
+    // the current request's own detail is in: neighbours may be read ahead
+    ready: !!fresh && !loading && !error,
     retry,
   };
 }
@@ -497,7 +508,8 @@ export default function RFIDetailPanel({
   placement, onDecide, canDecide = false, allowDecide = false, pending = {},
   toasts = [], onDismissToast, focusFallbacks, notInView = null,
 }) {
-  const { detail, error, loading, retry } = useRfiDetail(api, open ? rfiId : null, openSeq);
+  const detailCache = useDetailCache(api, open);
+  const { detail, error, loading, ready, retry } = useRfiDetail(api, open ? rfiId : null, openSeq, detailCache);
   const returnFocus = useReturnFocus(focusFallbacks);
   const contentRef = useRef(null);
   const bodyRef = useRef(null);
@@ -509,6 +521,10 @@ export default function RFIDetailPanel({
   const rfi = detail?.rfi ?? row ?? {};
   const people = lookups?.people;
   const nav = neighbors(list, rfiId);
+  useNeighbourPrefetch(detailCache, {
+    api, open, ready, prevId: nav.prev?.id ?? null, nextId: nav.next?.id ?? null,
+    path: rfiDetailPath, timeoutMs: DETAIL_TIMEOUT_MS,
+  });
   const due = dueState(rfi);
   const openDays = daysOpen(rfi);
   // Until the stored RFI arrives, the table row only has the configured columns: a field it
