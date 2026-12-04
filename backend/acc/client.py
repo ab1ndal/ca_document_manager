@@ -128,6 +128,10 @@ REFRESH_AHEAD_SECONDS = 120
 # After a failed early refresh, skip early refreshes for this long: during an OAuth outage every
 # caller would otherwise wait out the token endpoint's retries while its token still works.
 EARLY_REFRESH_COOLDOWN_SECONDS = 60
+# Storage urns of file versions seen in folder listings (a version id never changes its storage),
+# so a download right after a listing skips one GET versions/{id} call per file.
+STORAGE_URN_MEMO_MAX = 5000
+STORAGE_URN_PREFIX = "urn:adsk.objects:os.object:"
 
 
 class AccClient:
@@ -143,6 +147,7 @@ class AccClient:
         self.settings = settings
         self.now = now
         self._early_refresh_failed_at: datetime | None = None
+        self._storage_urns: dict[str, str] = {}
         self.store = store
         self.project_id = project_id
         self.platform_project_id = platform_project_id
@@ -386,7 +391,9 @@ class AccClient:
                 if not version_id:
                     continue
                 attrs = item.get("attributes") or {}
-                v_attrs = (versions.get(version_id) or {}).get("attributes") or {}
+                version = versions.get(version_id) or {}
+                v_attrs = version.get("attributes") or {}
+                self._remember_storage(version_id, version)
                 size = v_attrs.get("storageSize")
                 files.append({
                     "name": str(attrs.get("displayName") or v_attrs.get("name") or "").strip(),
@@ -538,15 +545,30 @@ class AccClient:
 
     # ------------------------------------------------------------ download
 
+    @staticmethod
+    def _storage_urn(version: dict) -> str | None:
+        storage = (((version.get("data") or version).get("relationships") or {})
+                   .get("storage") or {})
+        return (storage.get("data") or {}).get("id")
+
+    def _remember_storage(self, version_id: str, version: dict) -> None:
+        urn = self._storage_urn(version) if version else None
+        if not urn or not urn.startswith(STORAGE_URN_PREFIX) or "/" not in urn:
+            return
+        if len(self._storage_urns) >= STORAGE_URN_MEMO_MAX:
+            self._storage_urns.clear()  # rare; a miss only costs the GET versions call
+        self._storage_urns[version_id] = urn
+
     def iter_version(self, version_id: str, chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
         """The bytes of one file version, streamed in chunks (never the whole file in memory):
         version -> storage urn -> signed S3 URL (ACC calls, semaphore) -> S3 GET (pre-signed,
         unauthenticated, outside the semaphore). Closing the generator closes the response."""
-        pid = _q(self._dm_project_id())  # Data Management needs the "b." prefixed id
-        version = self.request("GET", f"data/v1/projects/{pid}/versions/{_q(version_id)}")
-        storage = (((version.get("data") or {}).get("relationships") or {}).get("storage") or {})
-        storage_urn = (storage.get("data") or {}).get("id")
-        prefix = "urn:adsk.objects:os.object:"
+        storage_urn = self._storage_urns.get(version_id)
+        if storage_urn is None:
+            pid = _q(self._dm_project_id())  # Data Management needs the "b." prefixed id
+            version = self.request("GET", f"data/v1/projects/{pid}/versions/{_q(version_id)}")
+            storage_urn = self._storage_urn({"data": version.get("data") or {}})
+        prefix = STORAGE_URN_PREFIX
         if not storage_urn or not storage_urn.startswith(prefix) or "/" not in storage_urn:
             raise AccError(502, f"invalid storage urn {storage_urn!r}")
         bucket, object_id = storage_urn[len(prefix):].split("/", 1)

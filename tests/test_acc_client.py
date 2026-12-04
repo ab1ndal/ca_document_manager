@@ -786,3 +786,30 @@ def test_failed_early_refresh_cools_down():
     t[0] += timedelta(seconds=31)
     client.rfi_detail("x")
     assert len(token_calls(http)) > first  # cooldown over: tries again
+
+
+def test_download_after_listing_skips_versions_call():
+    http = FakeHttp()
+    http.route("GET", "signeds3download",
+               lambda *_: (200, {"url": "https://s3.example/file?sig=1"}))
+    http.route("GET", "s3.example", lambda *_: (200, b"PDFBYTES"))
+    http.route("GET", "/contents", lambda *_: (200, {
+        "data": [{"id": ITEM, "attributes": {"displayName": "a.pdf"},
+                  "relationships": {"tip": {"data": {"id": VERSION}}}}],
+        "included": [{"type": "versions", "id": VERSION, "attributes": {"storageSize": 8},
+                      "relationships": {"storage": {"data": {"id": STORAGE}}}}]}))
+    client = make_client(http)
+    client.folder_files("urn:folder")
+    assert b"".join(client.iter_version(VERSION)) == b"PDFBYTES"
+    assert not [c for c in http.calls if "/versions/" in c["url"]]
+    signed = [c for c in http.calls if "signeds3download" in c["url"]]
+    assert signed[0]["url"].endswith(
+        "oss/v2/buckets/wip.dm.prod/objects/abc%20def.pdf/signeds3download")
+
+
+def test_listing_without_storage_still_reads_version():
+    http = download_http({"url": "https://s3.example/file?sig=1"})
+    client = make_client(http)
+    client.folder_files("urn:folder")  # the default listing has no `included`
+    assert b"".join(client.iter_version(VERSION)) == b"PDFBYTES"
+    assert [c for c in http.calls if "/versions/" in c["url"]]
