@@ -23,6 +23,18 @@ def _no_view_prewarm(monkeypatch):
     monkeypatch.setenv("VIEW_PREWARM", "0")
 
 
+@pytest.fixture(autouse=True)
+def _fresh_view_caches():
+    """`backend.views` keeps process-wide caches (built groups, row memos, live rows,
+    generations...) keyed by store id and project: a test must never see another test's
+    entries (an id can be reused once a store is freed). Cleared before and after each test."""
+    from tests.test_views_incremental import _clear
+
+    _clear()
+    yield
+    _clear()
+
+
 def pytest_configure(config):
     """Postgres variants share one test database (`PG_TEST_DB`, wiped per test): never run
     them on several xdist workers at once. The fast suite (`PG_TEST_DB` unset) may use -n."""
