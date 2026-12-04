@@ -51,7 +51,8 @@ from backend.fields import (
 )
 from backend.rfi_columns import extract_columns, parse_ts
 from backend.acc.fields import STATUS_OPTIONS
-from backend.store import (GROUP_KEYS, STALE_INCREMENTAL_SECONDS, VIEW_GROUPS, Decision,
+from backend.store import (GROUP_KEYS, PREWARM_RECENT_KEY, STALE_INCREMENTAL_SECONDS,
+                           VIEW_GROUPS, Decision,
                            StoredRfi, ViewDecision, check_rfi_number, fold_name, is_candidate,
                            split_generation)
 
@@ -663,6 +664,11 @@ PREWARM_WRITE_DEBOUNCE_SECONDS = 3.0  # after a write route (users clicking thro
 PREWARM_YIELD_SECONDS = 10.0
 # one pre-warm build at a time, process-wide (every project's pre-warm thread shares it)
 PREWARM_BUILD_SLOT = threading.Lock()
+# The recents are also kept in the project's config (`PREWARM_RECENT_KEY`, never a view input)
+# so a restart (deploy, platform restart) pre-warms what people used, not just the entry point.
+# Written off the request path: when a group is first remembered, and by each pass (times in
+# whole minutes, so an unchanged list writes nothing).
+PREWARM_PERSIST_VERSION = 1
 
 
 class NotCacheable(Exception):
@@ -681,7 +687,8 @@ class _Recent:
     group: str
     saved_query: bool
     highlight_shadow: bool
-    at: float
+    at: float  # monotonic
+    wall: float = 0.0  # epoch seconds (kept across restarts)
 
 
 @dataclass(frozen=True)
@@ -692,6 +699,35 @@ class _PrewarmUser:
     upn: str = ""
     name: str = "view pre-warm"
     is_admin: bool = False
+
+
+def _recent_record(r: _Recent, landing: bool) -> dict:
+    """One remembered group as stored in `PREWARM_RECENT_KEY` (JSON; time in whole minutes).
+    `upn` only for the owner check of a private view; admin only as the cache key has it."""
+    fields = list(r.fields) if isinstance(r.fields, (list, tuple)) else r.fields
+    return {"view": r.view_id, "group": r.group, "fields": fields,
+            "admin": bool(getattr(r.user, "is_admin", False)),
+            "upn": str(getattr(r.user, "upn", "") or ""),
+            "savedQuery": bool(r.saved_query), "shadow": bool(r.highlight_shadow),
+            "at": int(r.wall // 60) * 60, "landing": landing}
+
+
+def _parse_record(rec) -> tuple | None:
+    """(view, group, fields, user, saved_query, shadow, at, landing) of a stored record;
+    None when it is not one (an older or damaged value is ignored, never raised)."""
+    if not isinstance(rec, dict):
+        return None
+    view, group, fields, at = rec.get("view"), rec.get("group"), rec.get("fields"), rec.get("at")
+    if not isinstance(view, str) or group not in GROUP_KEYS:
+        return None
+    if not (fields is None or isinstance(fields, str)
+            or (isinstance(fields, list) and all(isinstance(f, str) for f in fields))):
+        return None
+    if not isinstance(at, (int, float)) or isinstance(at, bool):
+        return None
+    user = _PrewarmUser(upn=str(rec.get("upn") or ""), is_admin=bool(rec.get("admin")))
+    return (view, group, fields, user, bool(rec.get("savedQuery", True)),
+            bool(rec.get("shadow", True)), float(at), bool(rec.get("landing")))
 
 
 def _recent_key(project_id: str, view_id: str, group: str, fields, user, saved_query: bool,
@@ -725,20 +761,31 @@ class GroupPrewarmer:
     view's saved columns; `ViewService.entry_groups`) and the "With NYA now" group last
     requested in the project (`_landing`: the view people reopen, kept past `max_age`). Both
     first, then the recents; at most `max_keys` groups a pass. `register(service)` (the
-    registry, per project runtime) lets a project with no recents be kicked."""
+    registry, per project runtime) lets a project with no recents be kicked.
+
+    The recents and the landing group are also kept in the project's config
+    (`PREWARM_RECENT_KEY`, not a view input), so the first pass after a restart rebuilds what
+    people used before it (each record's age counts from its stored time; older than
+    `max_age` is dropped, the landing group is kept). Restored once per project and process,
+    before the first pass or write; written on a background thread when a group is first
+    remembered and at the end of every pass (minutes only: an unchanged list writes nothing).
+    Read and written through the pre-warm store; failures are logged, never raised."""
 
     def __init__(self, *, max_keys: int = PREWARM_MAX_KEYS,
                  max_age: float = PREWARM_MAX_AGE_SECONDS,
                  debounce: float = PREWARM_DEBOUNCE_SECONDS,
                  write_debounce: float = PREWARM_WRITE_DEBOUNCE_SECONDS,
                  yield_seconds: float = PREWARM_YIELD_SECONDS,
-                 monotonic: Callable[[], float] = time.monotonic):
+                 monotonic: Callable[[], float] = time.monotonic,
+                 wall: Callable[[], float] = time.time, persist: bool = True):
         self.max_keys = max_keys
         self.max_age = max_age
         self.debounce = debounce
         self.write_debounce = write_debounce
         self.yield_seconds = yield_seconds
         self.monotonic = monotonic
+        self.wall = wall
+        self.persist = persist  # keep the recents in the project's config (across restarts)
         self._mu = threading.Lock()
         self._recent: OrderedDict[tuple, _Recent] = OrderedDict()
         # project -> its ViewService (entry-point groups) / last requested default group
@@ -749,6 +796,12 @@ class GroupPrewarmer:
         self._kicked: dict[str, float] = {}
         self.passes = 0  # passes started (tests / diagnostics)
         self.threads_started = 0
+        # projects whose stored recents were read in this process (once each)
+        self._restored: set[str] = set()
+        self._restore_mu = threading.Lock()
+        # project -> a persist thread runs; True = write again when it is done
+        self._persisting: dict[str, bool] = {}
+        self.persist_writes = 0  # tests / diagnostics
 
     def register(self, service) -> None:
         """The project's current ViewService: its entry point is pre-warmed on a kick even
@@ -761,14 +814,17 @@ class GroupPrewarmer:
         key = _recent_key(service.project_id, view_id, group, fields, user, saved_query,
                           highlight_shadow)
         with self._mu:
+            new = key not in self._recent
             recent = _Recent(service, view_id, user, fields, group, saved_query,
-                             highlight_shadow, self.monotonic())
+                             highlight_shadow, self.monotonic(), self.wall())
             self._recent[key] = recent
             self._recent.move_to_end(key)
             if group == DEFAULT_GROUP:
                 self._landing[service.project_id] = (key, recent)
             while len(self._recent) > self.max_keys:
                 self._recent.popitem(last=False)
+        if new:
+            self._persist_soon(service.project_id, service)
 
     def forget(self, service, view_id: str, user, fields, group: str, *, saved_query: bool,
                highlight_shadow: bool) -> None:
@@ -842,6 +898,118 @@ class GroupPrewarmer:
                 self._threads.pop(pid, None)
                 self._kicked.pop(pid, None)
 
+    # ------------------------------------------------------------ kept across restarts
+
+    @staticmethod
+    def _config_store(service):
+        return service._prewarm_service().store
+
+    def _restore(self, pid: str, service) -> None:
+        """Once per project and process: add the stored recents (and landing group) that are
+        not remembered in memory yet. Never raises."""
+        if not self.persist or service is None:
+            return
+        with self._restore_mu:
+            if pid in self._restored:
+                return
+            try:
+                value = self._config_store(service).get_config(pid, PREWARM_RECENT_KEY)
+            except Exception:  # noqa: BLE001 - retried before the next pass / write
+                log.exception("project %s: view pre-warm recents not read", pid)
+                return
+            self._restored.add(pid)
+        records = value.get("groups") if isinstance(value, dict) else None
+        if not isinstance(records, list):
+            return
+        now_m, now_w = self.monotonic(), self.wall()
+        # newest first: by stored time, then by stored position (the list is oldest first)
+        parsed = [p for _, p in sorted(
+            ((i, p) for i, p in enumerate(map(_parse_record, records)) if p is not None),
+            key=lambda ip: (ip[1][6], ip[0]), reverse=True)]
+        restored = 0
+        with self._mu:
+            for view, group, fields, user, sq, sh, at, landing in parsed:
+                age = max(0.0, now_w - at)
+                key = _recent_key(pid, view, group, fields, user, sq, sh)
+                r = _Recent(service, view, user, fields, group, sq, sh, now_m - age, at)
+                if landing and pid not in self._landing:
+                    self._landing[pid] = (key, r)
+                if age <= self.max_age and key not in self._recent:
+                    # older than anything remembered in this process: behind it
+                    self._recent[key] = r
+                    self._recent.move_to_end(key, last=False)
+                    restored += 1
+            while len(self._recent) > self.max_keys:
+                self._recent.popitem(last=False)
+        if restored:
+            log.info("project %s: view pre-warm restored %d recent groups", pid, restored)
+
+    def _snapshot(self, pid: str) -> dict:
+        """The project's recents (oldest first) and landing group, as stored."""
+        with self._mu:
+            items = [r for k, r in self._recent.items() if k[0] == pid]
+            landing = self._landing.get(pid)
+        out = [_recent_record(r, False) for r in items]
+        if landing is not None:
+            rec = _recent_record(landing[1], False)
+            for o in out:
+                if o == rec:
+                    o["landing"] = True
+                    break
+            else:
+                out.insert(0, {**rec, "landing": True})
+        return {"v": PREWARM_PERSIST_VERSION, "groups": out}
+
+    def _persist_now(self, pid: str, service) -> None:
+        """Write the project's recents (after restoring the stored ones). Never raises."""
+        if not self.persist or service is None:
+            return
+        try:
+            self._restore(pid, service)
+            if pid not in self._restored:
+                return  # never overwrite stored recents that could not be read
+            self._config_store(service).set_config(pid, PREWARM_RECENT_KEY,
+                                                   self._snapshot(pid))
+            self.persist_writes += 1
+        except Exception:  # noqa: BLE001 - a pre-warm never fails anything else
+            log.exception("project %s: view pre-warm recents not saved", pid)
+
+    def _persist_soon(self, pid: str, service) -> None:
+        """`_persist_now` on a background thread (one per project; a burst -> one more
+        write)."""
+        if not self.persist:
+            return
+        with self._mu:
+            if pid in self._persisting:
+                self._persisting[pid] = True
+                return
+            self._persisting[pid] = False
+
+        def run() -> None:
+            while True:
+                self._persist_now(pid, service)
+                with self._mu:
+                    if not self._persisting.get(pid):
+                        self._persisting.pop(pid, None)
+                        return
+                    self._persisting[pid] = False
+        try:
+            threading.Thread(target=run, daemon=True, name=f"view-prewarm-save-{pid}").start()
+        except Exception:  # noqa: BLE001
+            log.exception("project %s: view pre-warm recents not saved", pid)
+            with self._mu:
+                self._persisting.pop(pid, None)
+
+    def wait_saved(self, project_id: str, timeout: float = 10.0) -> bool:
+        """Tests / diagnostics: wait for the project's background recents write to end."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._mu:
+                if project_id not in self._persisting:
+                    return True
+            time.sleep(0.01)
+        return False
+
     def _entry(self, pid: str, service) -> list[tuple[tuple, _Recent, bool]]:
         """The project's entry-point groups (`ViewService.entry_groups`); [] on a failure."""
         if service is None:
@@ -861,6 +1029,10 @@ class GroupPrewarmer:
         """(key, group, entry point) to rebuild, in order: the first shared view's default
         group, the last requested default group, then the recents, most recent first; each
         key once, at most `max_keys`."""
+        with self._mu:
+            service = self._services.get(pid) or next(
+                (r.service for k, r in reversed(self._recent.items()) if k[0] == pid), None)
+        self._restore(pid, service)
         now = self.monotonic()
         with self._mu:
             for k in [k for k, r in self._recent.items()
@@ -914,6 +1086,7 @@ class GroupPrewarmer:
         if todo:
             log.info("project %s: view pre-warm built %d of %d groups in %.0f ms", pid, built,
                      len(todo), (time.perf_counter() - t0) * 1000.0)
+            self._persist_now(pid, todo[0][1].service)
 
 
 @dataclass

@@ -1432,6 +1432,25 @@ def test_history_bookkeeping_keeps_view_generation(store, clock):
     assert store.view_generation(P) != g
 
 
+def test_prewarm_recents_config_keeps_view_generation(store, clock):
+    """The view pre-warm's stored recents are no view input: writing them (changed or not)
+    leaves view_generation unchanged; an ordinary config key still moves it."""
+    from backend.store import PREWARM_RECENT_KEY, VIEW_GENERATION_SKIP_CONFIG
+
+    assert PREWARM_RECENT_KEY in VIEW_GENERATION_SKIP_CONFIG
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    g = store.view_generation(P)
+    value = {"v": 1, "groups": [{"view": "inc-3", "group": "closed", "fields": None,
+                                 "at": 1800000000}]}
+    store.set_config(P, PREWARM_RECENT_KEY, value)
+    store.set_config(P, PREWARM_RECENT_KEY, value)
+    store.set_config(P, PREWARM_RECENT_KEY, {**value, "groups": []})
+    assert store.view_generation(P) == g
+    assert store.get_config(P, PREWARM_RECENT_KEY) == {**value, "groups": []}
+    store.set_config(P, "locations", {"a": "b"})
+    assert store.view_generation(P) != g
+
+
 def test_token_refresh_keeps_view_generation(store, clock):
     """The hourly ACC token refresh is no view input (the views read the identity, not the
     tokens): it leaves view_generation unchanged, so built views and memos stay warm. A

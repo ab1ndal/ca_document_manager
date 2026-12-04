@@ -904,7 +904,11 @@ export default function MainPage({
                     ) : null}
                     {counts.new ? <Badge className="border-sky-200 bg-sky-50 text-sky-700">{counts.new} new</Badge> : null}
                     {counts.updated ? <Badge className="border-violet-200 bg-violet-50 text-violet-700">{counts.updated} updated</Badge> : null}
-                    {v.loading && v.slow ? (
+                    {v.loading && v.preparing ? (
+                      <span className="text-xs text-slate-500" role="status">
+                        Preparing {loadingName}… the first load after an update can take up to half a minute.
+                      </span>
+                    ) : v.loading && v.slow ? (
                       <span className="text-xs text-slate-500" role="status">Loading {loadingName}…</span>
                     ) : null}
                     {v.fromCache && v.loading && data?.generatedAt ? (

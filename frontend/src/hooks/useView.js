@@ -12,6 +12,10 @@ import { rowsRequestUrl, sameRequestMode } from "@/lib/views";
 
 // Responsiveness rule: nothing the UI waits on may block for long.
 export const VIEW_TIMEOUT_MS = 8000;
+// A view load that timed out once is asked again, quietly, with this budget: the server keeps
+// building a big group the first try started (e.g. a closed group right after a deploy), so
+// the second try usually finds it ready. Only a second timeout is shown as an error.
+export const VIEW_RETRY_TIMEOUT_MS = 30000;
 export const DECISION_TIMEOUT_MS = 8000;
 export const REFRESH_TIMEOUT_MS = 15000;
 // Refresh again on window focus / tab visible when the last one is older than this.
@@ -46,6 +50,8 @@ const optimisticBucket = (decision) =>
 export function useView(api, { projectId, onToast, byId = false } = {}) {
   const [state, dispatch] = useReducer(viewReducer, initialViewState);
   const [slow, setSlow] = useState(false);
+  // the first try timed out and the quiet retry runs (shown as "Preparing …")
+  const [preparing, setPreparing] = useState(false);
   const [refreshInfo, setRefreshInfo] = useState({ checking: false, result: null, at: null });
 
   const stateRef = useRef(state);
@@ -101,6 +107,7 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
       }
 
       clearTimeout(slowTimerRef.current);
+      setPreparing(false);
       if (!silent) {
         setSlow(false);
         slowTimerRef.current = setTimeout(() => {
@@ -109,10 +116,19 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
       }
 
       try {
-        const data = await api.get(rowsRequestUrl(args), {
-          timeoutMs: VIEW_TIMEOUT_MS,
-          signal: ctrl.signal,
-        });
+        const url = rowsRequestUrl(args);
+        let data;
+        try {
+          data = await api.get(url, { timeoutMs: VIEW_TIMEOUT_MS, signal: ctrl.signal });
+        } catch (first) {
+          // Only a timeout of the current load is retried; an abort (a newer load, leaving the
+          // page) or any other error goes straight to the handling below.
+          if (!(first instanceof TimeoutError) || ctrl.signal.aborted || reqIdRef.current !== reqId) {
+            throw first;
+          }
+          if (!silent) setPreparing(true);
+          data = await api.get(url, { timeoutMs: VIEW_RETRY_TIMEOUT_MS, signal: ctrl.signal });
+        }
         if (reqIdRef.current !== reqId) return;
         dispatch({ type: "load/success", reqId, data });
         void saveView(projectId, view, q, data, group);
@@ -137,6 +153,7 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
         if (reqIdRef.current === reqId) {
           clearTimeout(slowTimerRef.current);
           setSlow(false);
+          setPreparing(false);
           if (loadCtrlRef.current === ctrl) loadCtrlRef.current = null;
         }
       }
@@ -354,6 +371,7 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
     view: state.view,
     loading: state.loading,
     slow,
+    preparing,
     error: state.error,
     fromCache: state.fromCache,
     pending: state.pending,

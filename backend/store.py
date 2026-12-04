@@ -1104,8 +1104,11 @@ def split_generation(gen: str) -> tuple[str, str]:
     return (rows, context) if sep else ("", rows)
 
 
+# the view pre-warm's recently requested groups (`views.GroupPrewarmer`), kept across restarts;
+# never a view input
+PREWARM_RECENT_KEY = "view_prewarm_recent"
 VIEW_GENERATION_SKIP_CONFIG = ("rfi_types_at", "locations_at", "open_detail_cursor",
-                               SHADOW_KEY)
+                               SHADOW_KEY, PREWARM_RECENT_KEY)
 
 
 def empty_shadow() -> dict:

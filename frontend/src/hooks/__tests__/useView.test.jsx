@@ -3,9 +3,9 @@
 // refresh, its silent reload, its errors (never the page's error) and the load-time debounce.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
-import { useView, LOAD_REFRESH_AFTER_MS } from "../useView.js";
+import { useView, LOAD_REFRESH_AFTER_MS, VIEW_TIMEOUT_MS, VIEW_RETRY_TIMEOUT_MS } from "../useView.js";
 import { setViewStore } from "@/lib/viewCache";
-import { ApiError } from "@/lib/api";
+import { ApiError, TimeoutError } from "@/lib/api";
 
 function deferred() {
   let resolve;
@@ -233,5 +233,79 @@ describe("useView", () => {
       await result.current.decide(result.current.data.items[0], "rejected");
     });
     expect(onToast.mock.calls.at(-1)[0]).toBe("RFI 0123 rejected for everyone.");
+  });
+
+  it("a first timeout is retried quietly with a longer budget, shown as preparing", async () => {
+    const api = stubApi();
+    const first = deferred();
+    const second = deferred();
+    api.gets.push(first, second);
+    const { result } = renderHook(() => useView(api, { projectId: "p1" }));
+    act(() => {
+      result.current.load("INC 3", "", [], "closed");
+    });
+    first.reject(new TimeoutError(VIEW_TIMEOUT_MS));
+    await flush();
+    expect(api.get).toHaveBeenCalledTimes(2);
+    expect(api.get.mock.calls[0][1].timeoutMs).toBe(VIEW_TIMEOUT_MS);
+    expect(api.get.mock.calls[1][1].timeoutMs).toBe(VIEW_RETRY_TIMEOUT_MS);
+    expect(api.get.mock.calls[1][0]).toBe(api.get.mock.calls[0][0]);
+    expect(result.current.preparing).toBe(true);
+    expect(result.current.error).toBeNull();
+    second.resolve(viewData("ready"));
+    await flush();
+    expect(result.current.preparing).toBe(false);
+    expect(result.current.error).toBeNull();
+    expect(result.current.data.items[0].id).toBe("ready-1");
+  });
+
+  it("a second timeout is the page's error", async () => {
+    const api = stubApi();
+    const first = deferred();
+    const second = deferred();
+    api.gets.push(first, second);
+    const { result } = renderHook(() => useView(api, { projectId: "p1" }));
+    act(() => {
+      result.current.load("INC 3", "", [], "closed");
+    });
+    first.reject(new TimeoutError(VIEW_TIMEOUT_MS));
+    await flush();
+    second.reject(new TimeoutError(VIEW_RETRY_TIMEOUT_MS));
+    await flush();
+    expect(api.get).toHaveBeenCalledTimes(2);
+    expect(result.current.error).toBeInstanceOf(TimeoutError);
+    expect(result.current.preparing).toBe(false);
+  });
+
+  it("a load superseded while its first try times out is never retried", async () => {
+    const api = stubApi();
+    const first = deferred();
+    api.gets.push(first);
+    const { result } = renderHook(() => useView(api, { projectId: "p1" }));
+    act(() => {
+      result.current.load("INC 3", "", [], "closed");
+    });
+    act(() => {
+      result.current.load("INC 3", "", [], "all"); // the user moved on (aborts the first)
+    });
+    first.reject(new TimeoutError(VIEW_TIMEOUT_MS));
+    await flush();
+    expect(api.get).toHaveBeenCalledTimes(2); // the two loads, no retry of the first
+    expect(result.current.preparing).toBe(false);
+    expect(result.current.error).toBeNull();
+  });
+
+  it("other errors are not retried", async () => {
+    const api = stubApi();
+    const first = deferred();
+    api.gets.push(first);
+    const { result } = renderHook(() => useView(api, { projectId: "p1" }));
+    act(() => {
+      result.current.load("INC 3", "", [], "closed");
+    });
+    first.reject(new ApiError(500, { error: "boom" }));
+    await flush();
+    expect(api.get).toHaveBeenCalledTimes(1);
+    expect(result.current.error).toBeInstanceOf(ApiError);
   });
 });
