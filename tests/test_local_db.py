@@ -126,7 +126,7 @@ def test_database_sql():
         'ALTER DATABASE "cadocmgr_test" OWNER TO "cadocmgr_app"')
     assert _text(ldb.drop_db_sql("cadocmgr_dev")) == (
         'DROP DATABASE IF EXISTS "cadocmgr_dev" WITH (FORCE)')
-    assert _text(ldb.delete_sql("acc_credentials")) == 'DELETE FROM "acc_credentials"'
+    assert _text(ldb.delete_sql("acc_credentials")) == 'DELETE FROM "public"."acc_credentials"'
 
 
 def test_names():
@@ -169,10 +169,13 @@ def test_pg_bin_falls_back_to_path(tmp_path):
 # ---------------------------------------------------------------------- fake database
 
 class FakeConn:
-    def __init__(self, log, kwargs, roles=(), databases=(), tables=(), fail_on=None):
+    def __init__(self, log, kwargs, roles=(), databases=(), tables=(), fail_on=None,
+                 deletes_ignored=False, deleted=None):
         self.log, self.kwargs = log, kwargs
         self.roles, self.databases, self.tables = set(roles), set(databases), set(tables)
         self.fail_on = fail_on
+        self.deletes_ignored = deletes_ignored  # a DELETE that leaves rows behind
+        self.deleted = deleted if deleted is not None else set()
         self.closed = False
         self.committed = False
 
@@ -186,11 +189,15 @@ class FakeConn:
         if "FROM pg_database" in q:
             return SimpleNamespace(
                 fetchone=lambda: (1,) if params[0] in self.databases else None)
-        if "to_regclass" in q:
-            return SimpleNamespace(
-                fetchone=lambda: (params[0] if params[0] in self.tables else None,))
+        if "to_regclass" in q:  # only schema-qualified names resolve (no search_path)
+            name = params[0]
+            found = name.startswith("public.") and name[len("public."):] in self.tables
+            return SimpleNamespace(fetchone=lambda: (name if found else None,))
+        if q.startswith("DELETE FROM") and not self.deletes_ignored:
+            self.deleted.add(q.split(".")[-1].strip('"'))
         if q.startswith("SELECT count(*)"):
-            return SimpleNamespace(fetchone=lambda: (7,))
+            table = q.split(".")[-1].strip('"')
+            return SimpleNamespace(fetchone=lambda: (0 if table in self.deleted else 7,))
         return SimpleNamespace(fetchone=lambda: None)
 
     def commit(self):
@@ -206,10 +213,11 @@ class FakeConnect:
         self.calls = []
         self.log = []
         self.conns = []
+        self.deleted = set()
 
     def __call__(self, **kwargs):
         self.calls.append(kwargs)
-        conn = FakeConn(self.log, kwargs, **self.state)
+        conn = FakeConn(self.log, kwargs, deleted=self.deleted, **self.state)
         self.conns.append(conn)
         return conn
 
@@ -477,10 +485,11 @@ def test_refresh_copies_then_scrubs_tokens(tmp_path):
     statements = [q for _, q in connect.log]
     assert statements[:2] == ['DROP DATABASE IF EXISTS "cadocmgr_dev" WITH (FORCE)',
                               'CREATE DATABASE "cadocmgr_dev" OWNER "cadocmgr_app"']
-    assert 'DELETE FROM "acc_credentials"' in statements
-    assert 'DELETE FROM "oauth_states"' in statements
+    assert 'DELETE FROM "public"."acc_credentials"' in statements
+    assert 'DELETE FROM "public"."oauth_states"' in statements
+    assert 'SELECT count(*) FROM "public"."rfis"' in statements
     assert connect.conns[1].committed and all(c.closed for c in connect.conns)
-    assert "rfis: 7" in out and "acc_credentials: 7" in out
+    assert "rfis: 7" in out and "acc_credentials: 0" in out and "oauth_states: 0" in out
     assert not os.path.exists(run.dump_path)  # the temp dump is gone
     assert "entra-tok" not in out and "lpw" not in out
 
@@ -504,13 +513,13 @@ def test_refresh_restore_errors_still_scrub_and_fail(tmp_path):
     _write_envs(tmp_path)
     rc, out, connect, _, _ = _refresh(tmp_path, run=FakeRun(restore_rc=1))
     assert rc == 1 and "restore err" in out
-    assert 'DELETE FROM "acc_credentials"' in [q for _, q in connect.log]
+    assert 'DELETE FROM "public"."acc_credentials"' in [q for _, q in connect.log]
 
 
 def test_refresh_scrub_failure_drops_the_copy(tmp_path):
     _write_envs(tmp_path)
     connect = FakeConnect(tables={"acc_credentials", "oauth_states"},
-                          fail_on='DELETE FROM "acc_credentials"')
+                          fail_on='DELETE FROM "public"."acc_credentials"')
     rc, out, connect, _, _ = _refresh(tmp_path, connect=connect)
     assert rc == 1 and "dropping cadocmgr_dev" in out
     statements = [q for _, q in connect.log]
@@ -585,3 +594,29 @@ def test_database_sql_refuses_non_plain_names(bad):
                   lambda: ldb.drop_db_sql(bad)):
         with pytest.raises(ValueError):
             build()
+
+
+@pytest.mark.parametrize("tables", [{"oauth_states", "rfis"}, {"acc_credentials", "rfis"}, set()])
+def test_refresh_scrub_fails_closed_when_a_token_table_is_missing(tmp_path, tables):
+    """A token table that does not resolve as public.<name> (restore failed, or a search_path
+    pointed elsewhere) is never 'nothing to delete': the copy is dropped, exit 1."""
+    _write_envs(tmp_path)
+    rc, out, connect, _, _ = _refresh(tmp_path, connect=FakeConnect(tables=tables))
+    assert rc == 1 and "dropping cadocmgr_dev" in out
+    statements = [q for _, q in connect.log]
+    assert statements[-1] == 'DROP DATABASE IF EXISTS "cadocmgr_dev" WITH (FORCE)'
+    assert "Deleted the copied ACC tokens" not in out
+
+
+def test_refresh_scrub_fails_closed_when_rows_remain(tmp_path):
+    _write_envs(tmp_path)
+    connect = FakeConnect(tables={"acc_credentials", "oauth_states", "rfis"},
+                          deletes_ignored=True)
+    rc, out, connect, _, _ = _refresh(tmp_path, connect=connect)
+    assert rc == 1 and "dropping cadocmgr_dev" in out
+    assert [q for _, q in connect.log][-1] ==         'DROP DATABASE IF EXISTS "cadocmgr_dev" WITH (FORCE)'
+
+
+def test_scrub_sql_is_schema_qualified():
+    assert _text(ldb.delete_sql("acc_credentials")) == 'DELETE FROM "public"."acc_credentials"'
+    assert _text(ldb.count_sql("rfis")) == 'SELECT count(*) FROM "public"."rfis"'

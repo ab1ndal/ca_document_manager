@@ -52,9 +52,18 @@ are installed (ports 5432 / 5433, password auth; binaries under `C:\Program File
 2. `local_db_refresh.py [--yes]`: copies live -> local `cadocmgr_dev`. Reads live connection settings
    from `.env.production` (Entra token via `azure.identity`, read-only session:
    `PGOPTIONS=-c default_transaction_read_only=on`), runs `pg_dump -Fc` (newest local `pg_dump`) to a
-   temp file, drops and recreates `cadocmgr_dev`, `pg_restore --no-owner --role cadocmgr_app`, then in the
-   local DB deletes all rows of `acc_credentials` and `oauth_states` (a local token refresh would rotate
-   the live refresh token and disconnect the live project) and prints row counts of the main tables.
+   temp file with `--exclude-table-data` for `public.acc_credentials` and `public.oauth_states` (live
+   tokens never reach the dump), drops and recreates `cadocmgr_dev`, `pg_restore --no-owner --role
+   cadocmgr_app`, then in the local DB deletes all rows of `public.acc_credentials` and
+   `public.oauth_states` again (a local token refresh would rotate the live refresh token and disconnect
+   the live project; fails closed: a missing table or rows left drop the local copy, exit 1) and prints
+   row counts of the main tables. Both `PG_DB` values must be plain identifiers
+   (`^[A-Za-z_][A-Za-z0-9_]{0,62}$`; a URI / `key=value` string is refused, exit 2, never echoed).
+   The tools get an environment without any `PG*` variable plus only `PGPASSWORD` (and `PGSSLMODE` /
+   `PGOPTIONS` for the dump); `pg_restore -d` is a conninfo naming host, `hostaddr` (loopback), port,
+   user and database. Every local Python connection (`db.make_pool`, setup, refresh) names host,
+   `hostaddr`, port, user, database, password and sslmode (setup/refresh also `options=''`), so an
+   inherited `PGHOSTADDR` / `PGSERVICE` / `PGOPTIONS` ... cannot redirect it.
    Target settings come from `.env.local`. Refuses unless the target is local. Asks for confirmation unless `--yes`. Temp dump deleted after.
 
 ## Docs

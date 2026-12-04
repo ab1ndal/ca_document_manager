@@ -50,6 +50,7 @@ PG_ROOT = r"C:\Program Files\PostgreSQL"
 OLD_PROD_ENV_FILE = ".env.prod"  # the first layout's live settings: renamed by hand
 # Never in the local file: it would let a local run reach the live database.
 LOCAL_FORBIDDEN_KEYS = ("PG_ALLOW_REMOTE",)
+SCHEMA = "public"  # the app's tables (always named with it: no search_path decides)
 # Deleted from the local copy: tokens / OAuth states of the live ACC connection.
 SCRUB_TABLES = ("acc_credentials", "oauth_states")
 COUNT_TABLES = ("projects", "project_members", "rfis", "rfi_derived", "people", "views",
@@ -185,11 +186,11 @@ def drop_db_sql(dbname: str) -> sql.Composed:
 
 
 def delete_sql(table: str) -> sql.Composed:
-    return sql.SQL("DELETE FROM {}").format(sql.Identifier(table))
+    return sql.SQL("DELETE FROM {}").format(sql.Identifier(SCHEMA, table))
 
 
 def count_sql(table: str) -> sql.Composed:
-    return sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(table))
+    return sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(SCHEMA, table))
 
 
 def _read_text(path: Path) -> str | None:
@@ -378,7 +379,7 @@ def dump_command(pg_dump: str, live: Mapping, path: str) -> list[str]:
     # scrub stays as the second line of defence.
     return [pg_dump, "-Fc", "-w", "-h", live["host"], "-p", str(live["port"]),
             "-U", live["user"], "-d", live["db"],
-            *(f"--exclude-table-data=public.{t}" for t in SCRUB_TABLES), "-f", path]
+            *(f"--exclude-table-data={SCHEMA}.{t}" for t in SCRUB_TABLES), "-f", path]
 
 
 def dump_env(base: Mapping[str, str], token: str) -> dict[str, str]:
@@ -510,16 +511,27 @@ def refresh_main(argv: list[str] | None = None, *, root: Path | None = None,
 
 
 def _scrub_and_count(connect: Callable, local: Mapping) -> list[tuple[str, int]]:
+    """Delete the token / OAuth state rows (schema-qualified: no search_path decides which
+    tables) and count the main tables. Fails closed (raises; the caller drops the copy) when
+    a token table is missing or still has rows."""
     conn = connect(**_local_params(local, local["db"]))
     try:
         def exists(table):
-            return conn.execute("SELECT to_regclass(%s::text)", (table,)).fetchone()[0] is not None
+            return conn.execute("SELECT to_regclass(%s::text)",
+                                (f"{SCHEMA}.{table}",)).fetchone()[0] is not None
 
+        missing = [t for t in SCRUB_TABLES if not exists(t)]
+        if missing:
+            raise RuntimeError(f"table {', '.join(f'{SCHEMA}.{t}' for t in missing)} not"
+                               " found in the restored copy")
         for table in SCRUB_TABLES:
-            if exists(table):
-                conn.execute(delete_sql(table))
+            conn.execute(delete_sql(table))
         conn.commit()
-        return [(t, conn.execute(count_sql(t)).fetchone()[0])
-                for t in COUNT_TABLES if exists(t)]
+        counts = [(t, conn.execute(count_sql(t)).fetchone()[0])
+                  for t in COUNT_TABLES if exists(t)]
+        left = [t for t, n in counts if t in SCRUB_TABLES and n]
+        if left:
+            raise RuntimeError(f"rows left in {', '.join(f'{SCHEMA}.{t}' for t in left)}")
+        return counts
     finally:
         conn.close()

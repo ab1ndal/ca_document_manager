@@ -62,14 +62,20 @@ poetry run python scripts/local_db_refresh.py
 ```
 
 Target: `.env.local` (must be a local host with a password). Source: `.env.production` (must be a
-remote host, Entra user, no `PG_PASSWORD`). Otherwise it refuses and changes nothing.
+remote host, Entra user, no `PG_PASSWORD`). Both `PG_DB` values must be plain database names
+(letters, digits, underscores; never a `postgresql://` URI or `key=value` string). Otherwise it
+refuses and changes nothing. Inherited `PG*` variables (`PGHOSTADDR`, `PGSERVICE`, ...) are
+ignored: every local connection names its host, loopback address, port, user and database.
 
 It asks before replacing `cadocmgr_dev` (`--yes` skips the question). Steps: read-only
-`pg_dump` of the live database, drop and recreate `cadocmgr_dev`, `pg_restore` into it, then
-delete the copied ACC tokens (`acc_credentials`) and OAuth states, and print row counts.
+`pg_dump` of the live database without the rows of `acc_credentials` (ACC tokens) and
+`oauth_states` (they never leave the server), drop and recreate `cadocmgr_dev`, `pg_restore`
+into it, then delete any rows of those two tables again (second line of defence), and print
+row counts.
 
 - If the dump fails, the local database is left as it was.
-- If deleting the tokens fails, the local copy is dropped (a local token refresh would rotate
+- If deleting the tokens fails, either table is missing or still has rows, the local copy is
+  dropped (a local token refresh would rotate
   the live refresh token and disconnect the live project). Fix the problem and run it again.
 - After a refresh the projects show as connected but cannot sync locally (no tokens). Do not
   reconnect ACC from a local session.
