@@ -346,7 +346,10 @@ export default function MainPage({
       .then((res) => {
         if (cancelled || !res) return;
         const next = normalizeLookups(res);
-        setLookups(next);
+        // Unchanged names (the usual case): keep the same object, so the table's columns and
+        // cells are not rebuilt and force-refreshed on every open.
+        const nextText = JSON.stringify(next);
+        setLookups((prev) => (JSON.stringify(prev) === nextText ? prev : next));
         saveCachedLookups(projectId, next);
       })
       .catch(() => {}); // cached names (or "Unknown user") still show
