@@ -43,10 +43,9 @@ own view columns; column edits from the grid header; "Last error: None"; sentenc
    `audit_log` (check no code path updates/deletes audit rows first); migration-list tests.
 6. [ ] Retire the legacy increment mode (approved): spec first - new projects start in conditions mode
    (setup page offers view creation), then retire legacy axes one at a time (catalog first).
-7. [ ] Verify the nightly full sync rewrite fix from the app logs (no live DB queries): the
-   "sync done" mode=full line around 09:25Z should show changed ~0-20 (was 6,292).
-   Already seen after e75a8ba: a quiet incremental at 19:03Z had changed=0, acc_calls=3 (the 5
-   draft-response RFIs are fixed); memory 83-88 % at 18:45-19:00Z.
+7. [ ] Verify the nightly full sync rewrite fix: **next week, when the user starts it** (user decision
+   2026-12-04). Log-only, no DB queries: `az webapp log download` (App Service logs), then grep the
+   "sync done" lines with `"mode":"full"` (changed should be ~0-20, was 6,292) and any ERROR lines.
 8. [x] API restarts 2026-12-04: 18:50Z = a diagnostic-settings change (restarts the app), 19:00:52Z =
    the 810f56e deploy; not out-of-memory (other session, from the logs).
 
