@@ -130,6 +130,28 @@ def test_equivalence_legacy_classify_vs_engine():
     assert mismatches == [], f"{len(mismatches)} differences, first: {mismatches[:5]}"
 
 
+# A project whose catalog has no Increment field (not discovered yet): the field holds no data,
+# so the rules read as "field empty" (as the legacy classifier does without the field).
+NO_INC_CATALOG = build_catalog("p1", "rfi", {"version": 1, "fields": [], "options": []}, TYPES)
+NO_INC_CTX = ConditionContext(catalog=NO_INC_CATALOG,
+                              tag_sets={"inc": TagSet.from_json(L.LEGACY_TAG_SET)},
+                              connection_user_id=fx.NYA_USER_ID, people_names={},
+                              now_pt=datetime(2026, 12, 1, 9, tzinfo=PT))
+
+
+@pytest.mark.parametrize("data", [
+    rfi(None, None, "INC 3 bars"),
+    rfi(TYPE_BY_INC[3], None, "Boundary Vertical Bars"),
+], ids=["title", "type"])
+def test_catalog_without_increment_field_includes_as_legacy(data):
+    for n in INCS:
+        base = compile_base(L.legacy_base_filter(n), NO_INC_CTX)
+        assert isinstance(base, CompiledBase), base
+        want = "include" if n == 3 else None
+        assert legacy_bucket(data, n) == want, n
+        assert base.bucket(data) == want, n
+
+
 T3 = TYPE_BY_INC[3]
 
 # (data, {n: expected bucket}); increments not listed are None. Each row is checked on both

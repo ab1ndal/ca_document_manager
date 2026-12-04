@@ -1,6 +1,7 @@
 """Pure helpers: field list, custom attribute flattening, field picking, query parsing."""
 from __future__ import annotations
 
+import copy
 import json
 import re
 from datetime import date, datetime, timezone
@@ -23,13 +24,19 @@ _SEARCH_KEYS = ("title", "question", "customIdentifier")
 
 
 @lru_cache(maxsize=1)
-def load_field_list() -> dict:
+def _field_list() -> dict:
+    """The parsed `fieldList.json`, read once. Shared: never mutate it or hand it out."""
     with open(_FIELD_LIST_PATH, encoding="utf-8") as f:
         return json.load(f)
 
 
+def load_field_list() -> dict:
+    """The field list (a fresh copy: callers may change it without touching the cache)."""
+    return copy.deepcopy(_field_list())
+
+
 def increment_options() -> dict[str, str]:
-    group = load_field_list().get("custom_groups", {}).get(_INCREMENT_ATTR, {})
+    group = _field_list().get("custom_groups", {}).get(_INCREMENT_ATTR, {})
     return dict(group.get("options", {}))
 
 
@@ -55,7 +62,7 @@ def norm_label(label) -> str:
 
 @lru_cache(maxsize=1)
 def _attribute_labels() -> dict[str, str]:
-    fl = load_field_list()
+    fl = _field_list()
     out = {k: v.get("label") for k, v in fl.get("custom_groups", {}).items() if v.get("label")}
     for g in fl.get("groups", []):
         if g.get("category") == "customAttributes" and g.get("key") and g.get("label"):
@@ -75,7 +82,7 @@ def option_labels(learned: dict | None = None) -> dict[str, dict[str, str]]:
     """attr id -> {option id -> label}: fieldList custom_groups, learned labels fill gaps."""
     out = {k: dict(v) for k, v in ((learned or {}).get("options") or {}).items()
            if isinstance(v, dict)}
-    for k, v in load_field_list().get("custom_groups", {}).items():
+    for k, v in _field_list().get("custom_groups", {}).items():
         out.setdefault(k, {}).update(v.get("options") or {})
     return out
 
@@ -83,7 +90,7 @@ def option_labels(learned: dict | None = None) -> dict[str, dict[str, str]]:
 def field_catalog(learned: dict | None = None) -> list[dict]:
     """The selectable fields (`groups`), plus custom attributes named by an ACC export that the
     field list does not have (they stay hidden until a name is known)."""
-    groups = load_field_list().get("groups", [])
+    groups = copy.deepcopy(_field_list().get("groups", []))
     if not learned:
         return list(groups)
     known = {g.get("key") for g in groups}
@@ -106,7 +113,7 @@ def custom_field_order(learned: dict | None = None) -> list[str]:
     """Custom attribute ids in display order: the field list's custom-attribute fields, then its
     other known ids (`custom_groups`), then names learned from an ACC export (alphabetical, the
     same order as `field_catalog`)."""
-    fl = load_field_list()
+    fl = _field_list()
     order = [g["key"] for g in fl.get("groups", [])
              if g.get("category") == "customAttributes" and g.get("key")]
     order += list(fl.get("custom_groups", {}))
@@ -263,7 +270,7 @@ def parse_query(q) -> list[str]:
     """Split on uppercase OR outside double quotes; surrounding quotes are removed."""
     if not q:
         return []
-    terms, buf, in_quotes = [], [], False
+    terms, in_quotes = [], False
     # tokenise by whitespace-preserving scan
     parts = re.split(r'(\s+)', q)
     cur: list[str] = []

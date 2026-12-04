@@ -5,11 +5,13 @@ from dataclasses import dataclass
 
 import jwt
 from fastapi import Depends, Request
-from jwt import PyJWKClient, PyJWKClientError
+from jwt import PyJWKClient, PyJWKClientConnectionError, PyJWKClientError
 
-from backend.errors import AuthRequired, Forbidden
+from backend.errors import AuthRequired, Forbidden, ServiceUnavailable
 
 REQUIRED_SCOPE = "access_as_user"
+# Seconds to wait for Entra's signing keys (fetched under the client's lock: keep it short).
+JWKS_TIMEOUT_SECONDS = 5
 
 
 @dataclass(frozen=True)
@@ -51,7 +53,7 @@ class TokenValidator:
         self.issuer = f"https://login.microsoftonline.com/{tenant_id}/v2.0"
         self.jwks_client = jwks_client or PyJWKClient(
             f"https://login.microsoftonline.com/{tenant_id}/discovery/v2.0/keys",
-            lifespan=3600)
+            lifespan=3600, timeout=JWKS_TIMEOUT_SECONDS)
 
     def validate(self, raw_jwt: str) -> User:
         try:
@@ -61,6 +63,10 @@ class TokenValidator:
                 audience=[self.audience, f"api://{self.audience}"],
                 issuer=self.issuer, leeway=60,
                 options={"require": ["exp", "iat", "nbf", "aud", "iss", "tid", "oid"]})
+        except PyJWKClientConnectionError:
+            # Entra's keys can't be fetched: our outage, not a bad token (a 401 would look
+            # like the user was signed out)
+            raise ServiceUnavailable() from None
         except (jwt.PyJWTError, PyJWKClientError):
             raise AuthRequired() from None
         if claims.get("tid") != self.tenant_id:

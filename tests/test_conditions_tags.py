@@ -208,3 +208,16 @@ def test_normalize_remembers_only_short_texts():
     assert T.normalize("INC\u20133  item") == "INC-3 item"
     assert T._normalize_text.cache_info().currsize == 1
     assert T._normalize_text.cache_info().maxsize <= 16384
+
+
+def test_find_remembers_only_short_texts():
+    """Tag findings of long texts (question bodies) are not held by the cache."""
+    inc = T.TagSet.from_json({"id": "inc", "name": "Increment", "word": "INC",
+                              "values": {"from": 1, "to": 6}, "misspellings": ["NC"]})
+    T._find_cached.cache_clear()
+    long_text = "Coordinate the slab edge with INC 3. " * 40
+    assert len(long_text) > T.FIND_CACHE_MAX_LEN
+    assert [f.values for f in T.find(long_text, inc)] == [frozenset({3})] * 40
+    assert T._find_cached.cache_info().currsize == 0
+    assert [f.values for f in T.find("INC 4 - Slab", inc)] == [frozenset({4})]
+    assert T._find_cached.cache_info().currsize == 1

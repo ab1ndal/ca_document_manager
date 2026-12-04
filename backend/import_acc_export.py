@@ -22,11 +22,13 @@ import argparse
 import csv
 import json
 import logging
+import math
 import re
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from itertools import islice
 from pathlib import Path
 
 from backend.acc.fields import BUILTIN_RFI_FIELDS, custom_key_allowed
@@ -38,6 +40,10 @@ from backend.store import check_catalog_name, fold_name, plan_names
 logger = logging.getLogger(__name__)
 
 HEADER_SCAN_ROWS = 30
+# Read limits per sheet / CSV: a small zipped workbook can hold millions of cells, so rows are
+# read lazily and the read stops (ExportTooLarge) past these (an ACC log is a few thousand rows).
+MAX_ROWS = 50_000
+MAX_CELLS = 5_000_000  # cells kept (trailing blank cells of a row are dropped, not counted)
 MIN_PAIRS = 2  # joined rows with both a cell and a stored value before a column is trusted
 MIN_SCORE = 0.8
 MIN_SCORE_NAMED = 0.5  # the header already matches a known attribute name
@@ -94,7 +100,7 @@ def cell_text(value) -> str:
         if isinstance(value, bool):
             return "Yes" if value else "No"
         if isinstance(value, float):
-            if value != value:  # NaN
+            if math.isnan(value):
                 return ""
             if value.is_integer():
                 return str(int(value))
@@ -106,8 +112,45 @@ def cell_text(value) -> str:
         return ""
 
 
+class ExportTooLarge(ValueError):
+    """The export has more rows / cells than `MAX_ROWS` / `MAX_CELLS` (nothing is learned)."""
+
+
+def _trimmed(row) -> list:
+    """`row` as a list without its trailing blank cells."""
+    out = list(row)
+    while out and (out[-1] is None or out[-1] == ""):
+        out.pop()
+    return out
+
+
+def _read_capped(rows, scan_only: bool = False) -> list[list]:
+    """Rows of one sheet / CSV, read lazily up to the limits. With `scan_only`, only the rows
+    `find_header` looks at, and only those when they hold no header (the sheet isn't used)."""
+    out: list[list] = []
+    cells = 0
+    it = iter(rows)
+    for row in islice(it, HEADER_SCAN_ROWS):
+        out.append(_trimmed(row))
+        cells += len(out[-1])
+    if scan_only and find_header(out) is None:
+        return out
+    for row in islice(it, MAX_ROWS - len(out) + 1):
+        out.append(_trimmed(row))
+        cells += len(out[-1])
+        if len(out) > MAX_ROWS or cells > MAX_CELLS:
+            raise ExportTooLarge(
+                f"the export is too large to read (at most {MAX_ROWS:,} rows and "
+                f"{MAX_CELLS:,} cells per sheet)")
+    if cells > MAX_CELLS:
+        raise ExportTooLarge(f"the export is too large to read (at most {MAX_CELLS:,} cells)")
+    return out
+
+
 def read_rows(path: str | Path) -> list[list]:
-    """Rows of an .xlsx/.xlsm (the first sheet with an RFI-number header) or .csv file."""
+    """Rows of an .xlsx/.xlsm (the first sheet with an RFI-number header) or .csv file, each
+    without trailing blank cells. Raises `ExportTooLarge` past `MAX_ROWS` / `MAX_CELLS`; a
+    sheet without a header is only read as far as the header scan."""
     path = Path(path)
     suffix = path.suffix.lower()
     if suffix in (".xlsx", ".xlsm"):
@@ -117,7 +160,7 @@ def read_rows(path: str | Path) -> list[list]:
         try:
             first: list[list] | None = None
             for ws in wb.worksheets:
-                rows = [list(r) for r in ws.iter_rows(values_only=True)]
+                rows = _read_capped(ws.iter_rows(values_only=True), scan_only=True)
                 if first is None:
                     first = rows
                 if find_header(rows) is not None:
@@ -131,7 +174,7 @@ def read_rows(path: str | Path) -> list[list]:
         dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t")
     except csv.Error:
         dialect = csv.excel
-    return [list(r) for r in csv.reader(text.splitlines(), dialect)]
+    return _read_capped(csv.reader(text.splitlines(), dialect))
 
 
 def find_header(rows: list[list]) -> tuple[int, int] | None:

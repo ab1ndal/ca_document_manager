@@ -2,10 +2,10 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from jwt import PyJWKClientError
+from jwt import PyJWKClientConnectionError, PyJWKClientError
 
 from backend.auth import TokenValidator, User, admin_user, current_user, is_guest, user_emails
-from backend.errors import AuthRequired, Forbidden
+from backend.errors import AuthRequired, Forbidden, ServiceUnavailable
 from tests.fakes import TEST_KID, jwks, make_jwt, new_signing_key
 
 TENANT = "96a11eb7-8237-408d-9d24-8414b5b510c7"
@@ -13,11 +13,14 @@ GUID = "ee957256-507b-493f-9d00-cf602ba9d06d"
 
 
 class FakeJwksClient:
-    def __init__(self, fail=False):
+    def __init__(self, fail=False, unreachable=False):
         self.fail = fail
+        self.unreachable = unreachable
 
     def get_signing_key_from_jwt(self, token):
         import jwt
+        if self.unreachable:
+            raise PyJWKClientConnectionError("Fail to fetch data from the url, err: timed out")
         if self.fail:
             raise PyJWKClientError("jwks down")
         kid = jwt.get_unverified_header(token)["kid"]
@@ -136,6 +139,17 @@ def test_jwks_error_auth_required():
     v = TokenValidator(TENANT, GUID, jwks_client=FakeJwksClient(fail=True))
     with pytest.raises(AuthRequired):
         v.validate(make_jwt(claims()))
+
+
+def test_jwks_unreachable_is_service_unavailable_not_signed_out():
+    v = TokenValidator(TENANT, GUID, jwks_client=FakeJwksClient(unreachable=True))
+    with pytest.raises(ServiceUnavailable):
+        v.validate(make_jwt(claims()))
+
+
+def test_default_jwks_client_has_a_short_timeout():
+    v = TokenValidator(TENANT, GUID)
+    assert v.jwks_client.timeout == 5
 
 
 def _req(settings, validator, auth=None):
