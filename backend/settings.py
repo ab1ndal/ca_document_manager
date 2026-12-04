@@ -12,6 +12,36 @@ from backend.secrets_box import ENV_ALLOW_PLAINTEXT, ENV_KEYS, parse_keys
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_PG_HOST = "nya-codesearch-cus.postgres.database.azure.com"
+DEFAULT_PG_PORT = 5432
+
+
+def is_local_host(host: str | None) -> bool:
+    """A database on this machine (password auth); anything else is Azure (Entra token)."""
+    return bool(host) and host.strip().lower() in LOOPBACK_HOSTS
+
+
+def _load_env_file() -> None:
+    """`.env` (python-dotenv's lookup, as before), or the file `ENV_FILE` names instead (e.g.
+    `.env.prod` for deliberate live access). Values already in the environment win."""
+    path = _get("ENV_FILE")
+    if path is None:
+        load_dotenv()
+        return
+    if not os.path.isfile(path):
+        raise RuntimeError(f"ENV_FILE names a file that does not exist: {path!r}")
+    load_dotenv(path)
+
+
+def _port(raw: str | None) -> int:
+    if raw is None:
+        return DEFAULT_PG_PORT
+    try:
+        port = int(raw)
+    except ValueError:
+        port = 0
+    if not 0 < port < 65536:
+        raise RuntimeError(f"PG_PORT must be a port number (1-65535), got {raw!r}")
+    return port
 
 
 def _get(name: str) -> str | None:
@@ -54,6 +84,9 @@ class Settings:
     # with APP_ENV=dev and TOKEN_ENC_ALLOW_PLAINTEXT=1 (then tokens are stored as plaintext).
     token_enc_keys: tuple[str, ...] = field(default=(), repr=False)
     token_plaintext_allowed: bool = False
+    pg_port: int = DEFAULT_PG_PORT
+    # Local database only (password auth); None on Azure (Entra token, backend/db.py).
+    pg_password: str | None = field(default=None, repr=False)
 
     @property
     def frontend_url(self) -> str:
@@ -62,7 +95,7 @@ class Settings:
 
     @classmethod
     def from_env(cls, require_entra: bool = True) -> "Settings":
-        load_dotenv()
+        _load_env_file()
 
         app_env = (_get("APP_ENV") or "prod").lower()
         if app_env not in ("dev", "prod"):
@@ -110,6 +143,26 @@ class Settings:
                     f" shared), or set {ENV_ALLOW_PLAINTEXT}=1 to store tokens as plaintext"
                     " (APP_ENV=dev with a private database only)")
 
+        pg_host = _get("PG_HOST") or DEFAULT_PG_HOST
+        pg_port = _port(_get("PG_PORT"))
+        pg_password = _get("PG_PASSWORD")
+        if is_local_host(pg_host):
+            if not pg_password:
+                raise RuntimeError(
+                    f"Missing required environment variables: PG_PASSWORD (PG_HOST {pg_host!r}"
+                    " is a local database: password auth; see scripts/local_db_setup.py)")
+        else:
+            if pg_password:
+                raise RuntimeError(
+                    f"PG_PASSWORD is set but PG_HOST {pg_host!r} is not local: the Azure"
+                    " database takes Entra tokens only; remove PG_PASSWORD")
+            allow_remote = (_get("PG_ALLOW_REMOTE") or "").lower() in ("1", "true", "yes")
+            if app_env == "dev" and not allow_remote:
+                raise RuntimeError(
+                    f"APP_ENV=dev refused the remote database {pg_host!r}: use the local"
+                    " database (PG_HOST=localhost, scripts/local_db_setup.py), or for live"
+                    " access on purpose ENV_FILE=.env.prod with PG_ALLOW_REMOTE=1")
+
         return cls(
             app_env=app_env,
             bind_host=bind_host,
@@ -117,7 +170,7 @@ class Settings:
             aps_client_secret=_get("APS_CLIENT_SECRET"),
             aps_redirect_uri=_get("APS_REDIRECT_URI"),
             frontend_origins=origins,
-            pg_host=_get("PG_HOST") or DEFAULT_PG_HOST,
+            pg_host=pg_host,
             pg_db=_get("PG_DB") or "cadocmgr",
             pg_user=_get("PG_USER"),
             entra_tenant_id=_get("ENTRA_TENANT_ID"),
@@ -127,4 +180,6 @@ class Settings:
             firm_principals=_email_set("FIRM_PRINCIPALS"),
             token_enc_keys=token_keys,
             token_plaintext_allowed=allow_plaintext and not token_keys,
+            pg_port=pg_port,
+            pg_password=pg_password,
         )
