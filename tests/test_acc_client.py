@@ -1026,3 +1026,78 @@ def test_lost_code_exchange_is_not_a_lost_refresh(caplog):
             client.exchange_code("code")
     assert client.refresh_response_lost_at is None
     assert not any("refresh response lost" in r.getMessage() for r in caplog.records)
+
+
+def test_rate_pause_extended_while_sleeping_is_waited_out_within_the_budget():
+    """A concurrent 429 that extends the pause while this call sleeps: the call waits again
+    (never sends inside the pause), but never more than RATE_LIMIT_MAX_DELAY per attempt."""
+    clock = [50.0]
+    RATE_PAUSE.extend(70.0)
+    sent_at = []
+
+    def sleep(s):
+        clock[0] += s
+        if clock[0] == 70.0:
+            RATE_PAUSE.extend(100.0)  # another caller hit a 429 meanwhile
+
+    def handler(*_):
+        sent_at.append(clock[0])
+        return (200, {"id": "x"})
+
+    client = AccClient(make_settings(), connected_store(), PID, PID, sleep=sleep,
+                       http=FakeHttp().route("GET", "/rfis/x", handler),
+                       monotonic=lambda: clock[0])
+    assert client.rfi_detail("x") == {"id": "x"}
+    assert sent_at == [100.0]
+
+    RATE_PAUSE.reset()
+    clock[0] = 0.0
+    RATE_PAUSE.extend(50.0)
+    sent_at.clear()
+
+    def sleep_extending(s):
+        clock[0] += s
+        RATE_PAUSE.extend(clock[0] + 50)  # keeps getting extended
+
+    client.sleep = sleep_extending
+    client.rfi_detail("x")
+    assert sent_at == [60.0]  # bounded: 60 s per attempt
+
+
+def test_rate_pause_extended_while_queued_for_the_permit_is_waited_out(monkeypatch):
+    import backend.acc.client as client_mod
+    clock = [0.0]
+    real = client_mod.ACC_SEMAPHORE
+    extended = []
+
+    class Sem:
+        def acquire(self):
+            real.acquire()
+            if not extended:  # a 429 elsewhere while this call queued for a permit
+                extended.append(1)
+                RATE_PAUSE.extend(clock[0] + 20)
+
+        def release(self):
+            real.release()
+
+        def __enter__(self):
+            self.acquire()
+
+        def __exit__(self, *a):
+            self.release()
+
+    monkeypatch.setattr(client_mod, "ACC_SEMAPHORE", Sem())
+    sent_at = []
+
+    def sleep(s):
+        clock[0] += s
+
+    def handler(*_):
+        sent_at.append(clock[0])
+        return (200, {})
+
+    client = AccClient(make_settings(), connected_store(), PID, PID, sleep=sleep,
+                       http=FakeHttp().route("GET", "/rfis/x", handler),
+                       monotonic=lambda: clock[0])
+    client.rfi_detail("x")
+    assert sent_at == [20.0]

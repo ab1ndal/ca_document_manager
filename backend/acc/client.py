@@ -216,37 +216,58 @@ class AccClient:
     def _url(self, path: str) -> str:
         return f"{BASE_URL}/{path.lstrip('/')}"
 
-    def _wait_for_rate_pause(self, honored: float) -> float:
-        """Sleep out the process-wide 429 pause when it ends later than `honored` (a deadline
-        this call already slept for). At most RATE_LIMIT_MAX_DELAY. Returns the deadline now
-        honored."""
-        until = RATE_PAUSE.until()
-        if until <= honored:
-            return honored
-        wait = min(until - self.monotonic(), RATE_LIMIT_MAX_DELAY)
-        if wait > 0:
+    def _wait_for_rate_pause(self, honored: float, spent: float) -> tuple[float, float]:
+        """Sleep out the process-wide 429 pause while it ends later than `honored` (a deadline
+        this call already slept for), re-reading it after each sleep: a concurrent 429 may have
+        extended it meanwhile. `spent` seconds of this attempt's RATE_LIMIT_MAX_DELAY budget are
+        already used; never waits past it. Returns (deadline now honored, seconds spent)."""
+        while True:
+            until = RATE_PAUSE.until()
+            if until <= honored:
+                return honored, spent
+            wait = min(until - self.monotonic(), RATE_LIMIT_MAX_DELAY - spent)
+            if wait <= 0:  # the pause is over, or this attempt's budget is used up
+                return until, spent
             stats.record_rate_limit_wait(wait)
             self.sleep(wait)
-        return until
+            spent += wait
+            honored = until
+
+    def _acquire_acc_permit(self, honored: float) -> float:
+        """Wait out the 429 pause, then take an ACC_SEMAPHORE permit; if the pause was extended
+        while queued for the permit, give it back and wait again (same per-attempt budget).
+        Returns the deadline honored; the caller releases the permit."""
+        spent = 0.0
+        while True:
+            honored, spent = self._wait_for_rate_pause(honored, spent)
+            waited = time.perf_counter()
+            ACC_SEMAPHORE.acquire()
+            stats.record_semaphore_wait((time.perf_counter() - waited) * 1000)
+            until = RATE_PAUSE.until()
+            if (until <= honored or until <= self.monotonic()
+                    or spent >= RATE_LIMIT_MAX_DELAY):
+                return honored
+            ACC_SEMAPHORE.release()
 
     def _send(self, method: str, url: str, *, headers: dict | None = None, params=None,
               json=None, use_semaphore: bool = True, stream: bool = False):
         """One HTTP attempt loop with retries. Returns the last response; raises AccError when
         every attempt failed without a response. The permit covers one send only. ACC calls
-        (`use_semaphore`) first wait out the process-wide 429 pause; a 429 extends it."""
+        (`use_semaphore`) first wait out the process-wide 429 pause (re-checked after the wait
+        and after taking the permit, at most RATE_LIMIT_MAX_DELAY per attempt); a 429 extends
+        it."""
         last_exc: Exception | None = None
         honored = 0.0  # the 429 pause deadline this call has already waited for
         for attempt in range(MAX_ATTEMPTS):
             resp = None
-            if use_semaphore:
-                honored = self._wait_for_rate_pause(honored)
             try:
                 if use_semaphore:
-                    waited = time.perf_counter()
-                    with ACC_SEMAPHORE:
-                        stats.record_semaphore_wait((time.perf_counter() - waited) * 1000)
+                    honored = self._acquire_acc_permit(honored)
+                    try:
                         resp = self.http.request(method, url, headers=headers, params=params,
                                                  json=json, timeout=TIMEOUT, stream=stream)
+                    finally:
+                        ACC_SEMAPHORE.release()
                 else:
                     resp = self.http.request(method, url, headers=headers, params=params,
                                              json=json, timeout=TIMEOUT, stream=stream)
