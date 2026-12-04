@@ -1,11 +1,24 @@
 """Autodesk ACC HTTP client (v2).
 
 - Every call uses timeouts (10, 60) and retries 429/500/502/503/504 and connection errors /
-  timeouts up to 3 attempts (delay: Retry-After, else 0.5*2**attempt, capped at 8 s).
+  timeouts up to 3 attempts (delay: Retry-After, else 0.5*2**attempt, capped at 8 s; a 429's
+  Retry-After is honored up to 60 s).
+- A 429 also sets a process-wide pause (`RATE_PAUSE`): every ACC send in the process waits for
+  it first (at most 60 s, through the client's injectable `sleep`), so one rate-limited call
+  slows every caller instead of each one hitting the limit on its own. Counted in
+  `stats` totals `rate_limited` / `rate_limit_wait_s`.
 - A process-wide BoundedSemaphore(8) is held only around one HTTP send; it is released
   before backoff sleeps and before the token refresh. The token endpoint and the S3 GET
   bypass it.
+- Capped paged readers (activities, comments, attachment records, folder listings, hub
+  projects) that stop at their page cap while ACC says more pages remain log a warning (path
+  template, no ids) and count it: `client.truncations` (path template -> n, cumulative per
+  client) and `stats` (`truncated`). What they return is unchanged.
 - A 401 triggers one serialized refresh through `store.refresh_locked`, then one retry.
+- Token endpoint calls use TOKEN_TIMEOUT (10, 20). A refresh whose answer is lost after the
+  request may have reached ACC (read timeout, dropped connection) is logged as such - ACC may
+  have rotated the refresh token, so the stored one may be stale - and recorded in
+  `client.refresh_response_lost_at` and `stats` (`token_refresh_lost`).
 - A token within REFRESH_AHEAD_SECONDS of `expires_at` is refreshed before the call (same
   serialized path), so the hourly expiry does not waste a 401 on every in-flight call. A failed
   early refresh (other than a dead refresh token) is logged and the call goes on with the old token.
@@ -15,6 +28,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Iterator
@@ -34,9 +48,13 @@ TOKEN_URL = f"{BASE_URL}/authentication/v2/token"
 AUTHORIZE_URL = f"{BASE_URL}/authentication/v2/authorize"
 SCOPES = "data:read account:read offline_access"
 TIMEOUT = (10, 60)
+# The token endpoint answers fast; a long read wait there only widens the window in which a
+# refresh is accepted (the refresh token rotates) but its answer is lost.
+TOKEN_TIMEOUT = (10, 20)
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 MAX_ATTEMPTS = 3
 MAX_DELAY = 8.0
+RATE_LIMIT_MAX_DELAY = 60.0  # a 429's Retry-After is honored up to this (5xx stay at MAX_DELAY)
 PAGE_LIMIT = 200
 FOLDER_MAX_PAGES = 10
 PROJECT_MAX_PAGES = 50
@@ -85,11 +103,38 @@ def _retry_after(headers) -> float | None:
     return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
 
 
-def _backoff(attempt: int, headers) -> float:
+def _backoff(attempt: int, headers, status=None) -> float:
     delay = _retry_after(headers)
     if delay is None:
-        delay = 0.5 * 2 ** attempt
-    return min(delay, MAX_DELAY)
+        return min(0.5 * 2 ** attempt, MAX_DELAY)
+    return min(delay, RATE_LIMIT_MAX_DELAY if status == 429 else MAX_DELAY)
+
+
+class _RatePause:
+    """Process-wide "no ACC call before" deadline (monotonic seconds), set by any 429."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._until = 0.0
+
+    def extend(self, until: float) -> float:
+        """Push the deadline to `until` (never earlier); returns the deadline now in force."""
+        with self._lock:
+            if until > self._until:
+                self._until = until
+            return self._until
+
+    def until(self) -> float:
+        with self._lock:
+            return self._until
+
+    def reset(self) -> None:
+        """Tests only."""
+        with self._lock:
+            self._until = 0.0
+
+
+RATE_PAUSE = _RatePause()
 
 
 def redact_url(url: str) -> str:
@@ -148,11 +193,18 @@ class AccClient:
     def __init__(self, settings: Settings, store: Store, project_id: str,
                  platform_project_id: str | None, http=None,
                  sleep: Callable[[float], None] = time.sleep,
-                 now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
+                 now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+                 monotonic: Callable[[], float] = time.monotonic):
         self.settings = settings
+        self.monotonic = monotonic
         self.now = now
         self._early_refresh_failed_at: datetime | None = None
+        # last time a refresh request may have reached ACC but its answer was lost
+        self.refresh_response_lost_at: datetime | None = None
         self._storage_urns: dict[str, str] = {}
+        # path template -> reads cut short at the page cap (cumulative; diff around a run)
+        self.truncations: Counter[str] = Counter()
+        self._truncations_lock = threading.Lock()
         self.store = store
         self.project_id = project_id
         self.platform_project_id = platform_project_id
@@ -164,13 +216,30 @@ class AccClient:
     def _url(self, path: str) -> str:
         return f"{BASE_URL}/{path.lstrip('/')}"
 
+    def _wait_for_rate_pause(self, honored: float) -> float:
+        """Sleep out the process-wide 429 pause when it ends later than `honored` (a deadline
+        this call already slept for). At most RATE_LIMIT_MAX_DELAY. Returns the deadline now
+        honored."""
+        until = RATE_PAUSE.until()
+        if until <= honored:
+            return honored
+        wait = min(until - self.monotonic(), RATE_LIMIT_MAX_DELAY)
+        if wait > 0:
+            stats.record_rate_limit_wait(wait)
+            self.sleep(wait)
+        return until
+
     def _send(self, method: str, url: str, *, headers: dict | None = None, params=None,
               json=None, use_semaphore: bool = True, stream: bool = False):
         """One HTTP attempt loop with retries. Returns the last response; raises AccError when
-        every attempt failed without a response. The permit covers one send only."""
+        every attempt failed without a response. The permit covers one send only. ACC calls
+        (`use_semaphore`) first wait out the process-wide 429 pause; a 429 extends it."""
         last_exc: Exception | None = None
+        honored = 0.0  # the 429 pause deadline this call has already waited for
         for attempt in range(MAX_ATTEMPTS):
             resp = None
+            if use_semaphore:
+                honored = self._wait_for_rate_pause(honored)
             try:
                 if use_semaphore:
                     waited = time.perf_counter()
@@ -187,11 +256,18 @@ class AccClient:
                               resp.status_code if resp is not None else type(last_exc).__name__)
             if resp is not None and resp.status_code not in RETRY_STATUSES:
                 return resp
+            status = resp.status_code if resp is not None else None
+            delay = _backoff(attempt, resp.headers if resp is not None else None, status)
+            if status == 429:
+                stats.record_rate_limited()
+                if use_semaphore:  # ACC itself is limiting us: every caller pauses
+                    mine = self.monotonic() + delay
+                    RATE_PAUSE.extend(mine)
+                    honored = max(honored, mine)  # this call sleeps `delay` below
             if attempt == MAX_ATTEMPTS - 1:
                 break
             if stream and resp is not None:
                 resp.close()  # a streamed body is not read; free its connection before retrying
-            delay = _backoff(attempt, resp.headers if resp is not None else None)
             stats.record_retry(self.project_id, method, url, delay)
             # Never log the raw URL or exception text: a pre-signed URL is a credential.
             logger.warning("ACC %s %s: %s; retry in %.1fs", method, redact_url(url),
@@ -270,6 +346,22 @@ class AccClient:
                            type(e).__name__)
             return creds
 
+    def _note_truncated(self, path: str, max_pages: int) -> None:
+        """A paged read stopped at `max_pages` while ACC said more pages remain: what was read
+        is returned as is, but say so (template only: no ids)."""
+        url = self._url(path)
+        tmpl = stats.template(url)
+        with self._truncations_lock:
+            self.truncations[tmpl] += 1
+        stats.record_truncated(self.project_id, url)
+        logger.warning("ACC GET %s: stopped at the %d-page cap with more pages left; the "
+                       "result is incomplete", tmpl, max_pages)
+
+    def truncated_total(self) -> int:
+        """Reads cut short at a page cap so far (all paths), for a before/after diff."""
+        with self._truncations_lock:
+            return sum(self.truncations.values())
+
     # ------------------------------------------------------------ AccLike
 
     def _platform_id(self) -> str:
@@ -326,6 +418,8 @@ class AccClient:
             if not results or total is None or offset >= int(total):
                 break
             params = {"limit": ACTIVITY_PAGE_LIMIT, "offset": offset}
+        else:
+            self._note_truncated(path, ACTIVITY_MAX_PAGES)
         return out
 
     def rfi_comments(self, rfi_id: str) -> list[dict]:
@@ -346,6 +440,8 @@ class AccClient:
             offset += len(raw)
             if not raw or total is None or offset >= int(total):
                 break
+        else:
+            self._note_truncated(path, COMMENTS_MAX_PAGES)
         return out
 
     def rfi_attachments(self, rfi_id: str) -> list[dict]:
@@ -377,6 +473,8 @@ class AccClient:
             if not raw or total is None or offset >= int(total):
                 break
             params = {"limit": PAGE_LIMIT, "offset": offset}
+        else:
+            self._note_truncated(path, FOLDER_MAX_PAGES)
         return out
 
     def _dm_project_id(self) -> str:
@@ -393,6 +491,7 @@ class AccClient:
             yield page
             if not page.get("data") or not ((page.get("links") or {}).get("next") or {}).get("href"):
                 return
+        self._note_truncated(path, FOLDER_MAX_PAGES)
 
     def folder_contents(self, folder_urn: str) -> list[dict]:
         """Items of an RFI attachment folder, every page (see `_folder_pages`)."""
@@ -457,9 +556,16 @@ class AccClient:
     def _token_post(self, form: dict):
         """Direct token endpoint POST: form body, no semaphore, no retries."""
         try:
-            return self.http.request("POST", TOKEN_URL, data=form, timeout=TIMEOUT,
+            return self.http.request("POST", TOKEN_URL, data=form, timeout=TOKEN_TIMEOUT,
                                      headers={"Content-Type": "application/x-www-form-urlencoded"})
         except _TRANSIENT_EXC as e:
+            # a connect timeout never sent the request; anything else may have reached ACC
+            if form.get("grant_type") == "refresh_token" and not isinstance(
+                    e, requests.ConnectTimeout):
+                self.refresh_response_lost_at = self.now()
+                stats.record_token_refresh_lost()
+                logger.error("ACC token refresh response lost (%s); the stored refresh token "
+                             "may be stale", type(e).__name__)
             raise AccError(NO_RESPONSE, f"token endpoint: {type(e).__name__}") from None
 
     @staticmethod
@@ -568,6 +674,8 @@ class AccClient:
                                 "name": (p.get("attributes") or {}).get("name") or ""})
             if not data or not ((page.get("links") or {}).get("next") or {}).get("href"):
                 break
+        else:
+            self._note_truncated(path, PROJECT_MAX_PAGES)
         return out
 
     # ------------------------------------------------------------ download

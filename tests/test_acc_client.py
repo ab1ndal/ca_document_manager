@@ -7,12 +7,21 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 import requests
 
-from backend.acc.client import SCOPES, AccClient, authorize_url
+from backend.acc import stats
+from backend.acc.client import RATE_PAUSE, SCOPES, AccClient, authorize_url
 from backend.errors import AccAuthExpired, AccError
 from backend.settings import Settings
 from tests.fakes import FakeHttp, InMemoryStore
 
 PID = "proj-1"
+
+
+@pytest.fixture(autouse=True)
+def _no_rate_pause():
+    """The 429 pause is process-wide: never let one test's pause reach another test."""
+    RATE_PAUSE.reset()
+    yield
+    RATE_PAUSE.reset()
 
 
 def make_settings() -> Settings:
@@ -82,6 +91,76 @@ def test_retry_backoff_without_retry_after_and_cap():
     sleeps = Sleeps()
     make_client(http, sleeps=sleeps).rfi_detail("x")
     assert sleeps == [0.5, 8]
+
+
+def test_429_retry_after_honored_up_to_60s_5xx_still_capped():
+    http = FakeHttp().route("GET", "/rfis/x", sequence(
+        (429, None, {"Retry-After": "45"}), (429, None, {"Retry-After": "600"}),
+        (200, {"id": "x"})))
+    sleeps = Sleeps()
+    clock = [1000.0]
+    client = AccClient(make_settings(), connected_store(), PID, PID, http=http, sleep=sleeps,
+                       monotonic=lambda: clock[0])
+    assert client.rfi_detail("x") == {"id": "x"}
+    assert sleeps == [45, 60]  # each honored once (no double wait for its own pause)
+
+    http2 = FakeHttp().route("GET", "/rfis/x", sequence(
+        (503, None, {"Retry-After": "45"}), (200, {"id": "x"})))
+    sleeps2 = Sleeps()
+    RATE_PAUSE.reset()
+    make_client(http2, sleeps=sleeps2).rfi_detail("x")
+    assert sleeps2 == [8]  # 5xx backoff unchanged
+
+
+def test_429_pauses_every_client_in_the_process():
+    clock = [1000.0]
+    stats.reset()
+
+    def client_for(http, sleeps):
+        return AccClient(make_settings(), connected_store(), PID, PID, http=http,
+                         sleep=sleeps, monotonic=lambda: clock[0])
+
+    a_sleeps, b_sleeps = Sleeps(), Sleeps()
+    a = client_for(FakeHttp().route("GET", "/rfis/x", sequence(
+        (429, None, {"Retry-After": "30"}), (200, {"id": "x"}))), a_sleeps)
+    assert a.rfi_detail("x") == {"id": "x"}
+    assert a_sleeps == [30]
+
+    clock[0] += 10  # a fake sleep does not move the clock: 20 s of the pause remain
+    b_http = FakeHttp().route("GET", "/rfis/y", lambda *_: (200, {"id": "y"}))
+    b = client_for(b_http, b_sleeps)
+    assert b.rfi_detail("y") == {"id": "y"}
+    assert b_sleeps == [20]
+    totals = stats.snapshot()["totals"]
+    assert totals["rate_limited"] == 1
+    assert totals["rate_limit_waits"] == 1 and totals["rate_limit_wait_s"] == 20
+
+    clock[0] += 25  # pause over: no wait
+    b_sleeps.clear()
+    b.rfi_detail("y")
+    assert b_sleeps == []
+    stats.reset()
+
+
+def test_rate_pause_wait_is_bounded_and_429_on_last_attempt_still_pauses():
+    clock = [50.0]
+    http = FakeHttp().route("GET", "/rfis/x", lambda *_: (429, None, {"Retry-After": "5"}))
+    sleeps = Sleeps()
+    client = AccClient(make_settings(), connected_store(), PID, PID, http=http, sleep=sleeps,
+                       monotonic=lambda: clock[0])
+    with pytest.raises(AccError) as ei:
+        client.rfi_detail("x")
+    assert ei.value.status == 429
+    assert sleeps == [5, 5]
+    assert RATE_PAUSE.until() == 55.0  # the last 429 (no retry after it) still sets the pause
+
+    RATE_PAUSE.extend(clock[0] + 500)
+    later = Sleeps()
+    other = AccClient(make_settings(), connected_store(), PID, PID, sleep=later,
+                      http=FakeHttp().route("GET", "/rfis/y", lambda *_: (200, {})),
+                      monotonic=lambda: clock[0])
+    other.rfi_detail("y")
+    assert later == [60]  # never more than RATE_LIMIT_MAX_DELAY
 
 
 def test_retries_connection_errors():
@@ -178,7 +257,7 @@ def test_refresh_uses_form_body_and_no_semaphore():
     assert tc["json"] is None
     assert tc["data"]["client_id"] == "cid" and tc["data"]["client_secret"] == "secret"
     assert "Authorization" not in tc["headers"]
-    assert tc["timeout"] == (10, 60)
+    assert tc["timeout"] == (10, 20)  # token endpoint only: shorter read timeout
 
 
 def test_invalid_grant_acc_auth_expired():
@@ -829,3 +908,121 @@ def test_callers_queued_behind_a_failed_early_refresh_do_not_retry_it():
     # a caller that read the credentials before the failure, queued on the refresh lock
     assert client._refresh_if_expiring(stale) is stale
     assert len(token_calls(http)) == first
+
+
+# ---------------------------------------------------------------- page caps (truncation)
+
+def _endless_offset(method, url, headers, params, *_):
+    off = int((params or {}).get("offset") or 0)
+    return 200, {"results": [{"id": f"e{off}"}], "pagination": {"totalResults": 10 ** 6}}
+
+
+def _endless_token(method, url, headers, params, *_):
+    n = int(((params or {}).get("nextToken") or "t0")[1:])
+    return 200, {"results": [{"id": f"e{n}"}], "pagination": {"nextToken": f"t{n + 1}"}}
+
+
+def _endless_links(method, url, headers, params, *_):
+    return 200, {"data": [{"id": "x", "type": "items"}],
+                 "links": {"next": {"href": "https://x/next"}}}
+
+
+@pytest.mark.parametrize("route,handler,read,pages,template", [
+    ("/activities", _endless_token, lambda c: c.rfi_activities("r-secret"), 20,
+     "construction/rfis/v3/projects/{id}/rfis/{id}/activities"),
+    ("/activities", _endless_offset, lambda c: c.rfi_activities("r-secret"), 20,
+     "construction/rfis/v3/projects/{id}/rfis/{id}/activities"),
+    ("/comments", _endless_offset, lambda c: c.rfi_comments("r-secret"), 10,
+     "construction/rfis/v3/projects/{id}/rfis/{id}/comments"),
+    ("/attachments", _endless_token, lambda c: c.rfi_attachments("r-secret"), 10,
+     "construction/rfis/v3/projects/{id}/rfis/{id}/attachments"),
+    ("/contents", _endless_links, lambda c: c.folder_contents("urn:secret"), 10,
+     "data/v1/projects/{id}/folders/{id}/contents"),
+    ("/contents", _endless_links, lambda c: c.folder_files("urn:secret"), 10,
+     "data/v1/projects/{id}/folders/{id}/contents"),
+    ("/projects", _endless_links, lambda c: c.list_projects("b.hub-secret"), 50,
+     "project/v1/hubs/{id}/projects"),
+])
+def test_page_cap_with_more_pages_is_flagged_and_warned(route, handler, read, pages, template,
+                                                        caplog):
+    stats.reset()
+    http = FakeHttp().route("GET", route, handler)
+    client = make_client(http)
+    with caplog.at_level("WARNING"):
+        out = read(client)
+    assert len(http.calls) == pages
+    if read.__code__.co_names[-1] != "folder_files":  # folder_files skips tip-less items
+        assert len(out) == pages  # what was read is still returned
+    assert client.truncations == {template: 1}
+    assert client.truncated_total() == 1
+    snap = stats.snapshot()
+    assert snap["totals"]["truncated"] == 1
+    assert snap["truncated"] == [{"project": PID, "path": template, "n": 1}]
+    warned = [r.getMessage() for r in caplog.records if "page cap" in r.getMessage()]
+    assert warned and template in warned[0]
+    assert not any("secret" in r.getMessage() for r in caplog.records)  # no ids logged
+    stats.reset()
+
+
+def test_reads_that_end_on_their_own_are_not_flagged():
+    stats.reset()
+    pages = {0: [{"id": f"a{i}"} for i in range(50)], 50: [{"id": "last"}]}
+
+    def acts(method, url, headers, params, *_):
+        off = int((params or {}).get("offset") or 0)
+        return 200, {"results": pages[off], "pagination": {"totalResults": 51}}
+
+    http = FakeHttp().route("GET", "/activities", acts)
+    client = make_client(http)
+    assert len(client.rfi_activities("r1")) == 51
+    # exactly at the cap but done: 20 pages whose last one has no next link
+    calls = {"n": 0}
+
+    def links(method, url, headers, params, *_):
+        calls["n"] += 1
+        nxt = {"next": {"href": "https://x"}} if calls["n"] < 50 else {}
+        return 200, {"data": [{"id": f"p{calls['n']}"}], "links": nxt}
+
+    client.http = FakeHttp().route("GET", "/projects", links)
+    assert len(client.list_projects("b.h")) == 50
+    assert client.truncated_total() == 0
+    assert stats.snapshot()["totals"].get("truncated", 0) == 0
+
+
+# ---------------------------------------------------------------- lost refresh answer (C5)
+
+@pytest.mark.parametrize("exc,lost", [
+    (requests.ReadTimeout("slow"), True),
+    (requests.ConnectionError("reset"), True),
+    (requests.ConnectTimeout("never connected"), False),
+])
+def test_lost_refresh_answer_is_logged_without_tokens(exc, lost, caplog):
+    stats.reset()
+    store = connected_store("old-access", "r1-secret")
+    http = FakeHttp()
+    http.route("GET", "/rfis/x", lambda *_: (401, None))
+    http.route("POST", "authentication/v2/token", sequence(exc))
+    client = make_client(http, store=store)
+    with caplog.at_level("WARNING"):
+        with pytest.raises(AccError) as ei:
+            client.rfi_detail("x")
+    assert ei.value.status == 0
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("refresh response lost" in m and "may be stale" in m for m in msgs) is lost
+    assert (client.refresh_response_lost_at is not None) is lost
+    assert stats.snapshot()["totals"].get("token_refresh_lost", 0) == (1 if lost else 0)
+    assert not any("r1-secret" in m or "old-access" in m for m in msgs)
+    assert token_calls(http)[0]["timeout"] == (10, 20)
+    assert store.get_credentials(PID).refresh_token == "r1-secret"  # refresh_locked unchanged
+    stats.reset()
+
+
+def test_lost_code_exchange_is_not_a_lost_refresh(caplog):
+    http = FakeHttp().route("POST", "authentication/v2/token",
+                            sequence(requests.ReadTimeout("slow")))
+    client = AccClient(make_settings(), InMemoryStore(), PID, None, http=http, sleep=Sleeps())
+    with caplog.at_level("WARNING"):
+        with pytest.raises(AccError):
+            client.exchange_code("code")
+    assert client.refresh_response_lost_at is None
+    assert not any("refresh response lost" in r.getMessage() for r in caplog.records)

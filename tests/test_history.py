@@ -594,3 +594,48 @@ def test_status_words_dates_in_objects_and_padded_ids():
                                     "to": "someNewState"}
     assert _option_text(f"  {OPT_NEW} ", {}) == "Unnamed option"
     assert not _UUID_RE.search(str(got))
+
+
+# ---------------------------------------------------------------- unparseable activity (C3)
+
+def test_trim_activity_checked_counts_unparseable_and_keeps_good_entries(caplog):
+    from backend.acc import stats
+    from backend.history import count_unparseable, trim_activity, trim_activity_checked
+
+    good = {"id": "a1", "published": "2026-01-02T03:04:05Z", "verb": "update", "model": "rfi",
+            "differences": [{"propertyName": "status", "oldValue": "draft", "newValue": "open"}],
+            "rfi": {"status": "open", "question": "long text"}}
+    no_time = {"id": "a2", "verb": "update"}
+    bad_time = {"id": "a3", "published": "yesterday"}
+    bad_diffs = {"id": "a4", "published": "2026-01-02T03:04:05Z", "differences": "x"}
+    entries = [good, "junk", None, no_time, bad_time, bad_diffs]
+    stats.reset()
+    with caplog.at_level("WARNING"):
+        kept, bad = trim_activity_checked(entries, where="RFI 00012")
+    assert kept == trim_activity(entries)  # stored result unchanged
+    assert bad == 5
+    assert stats.snapshot()["totals"]["activity_unparseable"] == 5
+    assert not caplog.records  # some entries parsed: counted, not a whole-batch warning
+
+    assert trim_activity_checked([good]) == (trim_activity([good]), 0)
+    assert count_unparseable(None) == 0 and count_unparseable([]) == 0
+    assert count_unparseable({"results": []}) == 1
+    stats.reset()
+
+
+def test_trim_activity_checked_warns_when_nothing_parses(caplog):
+    from backend.acc import stats
+    from backend.history import trim_activity_checked
+
+    stats.reset()
+    with caplog.at_level("WARNING"):
+        kept, bad = trim_activity_checked([{"when": "2026-01-01"}, ["x"]], where="RFI 00007")
+    assert bad == 2
+    assert kept == [{}]
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("RFI 00007" in m and "none of 2" in m for m in msgs)
+    with caplog.at_level("WARNING"):
+        assert trim_activity_checked([]) == ([], 0)
+        assert trim_activity_checked(None) == ([], 0)
+    assert len(caplog.records) == 1
+    stats.reset()

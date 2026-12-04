@@ -21,7 +21,9 @@ _VERSION_SEG = re.compile(r"^v\d+$")
 _lock = threading.Lock()
 _calls: dict[tuple, int] = defaultdict(int)      # (project, method, template, status) -> n
 _retries: dict[tuple, int] = defaultdict(int)    # (project, method, template) -> n
-_totals: dict[str, float] = defaultdict(float)   # retry_after_s, semaphore_wait_ms, gave_up
+_truncated: dict[tuple, int] = defaultdict(int)  # (project, template) -> n
+_totals: dict[str, float] = defaultdict(float)   # retry_sleep_s, semaphore_wait_ms, gave_up,
+#                                                    rate_limited, rate_limit_wait_s, ...
 
 
 def template(url: str) -> str:
@@ -62,6 +64,38 @@ def record_semaphore_wait(ms: float) -> None:
             _totals["semaphore_wait_max_ms"] = ms
 
 
+def record_rate_limited() -> None:
+    """One 429 answer from ACC (or another host)."""
+    with _lock:
+        _totals["rate_limited"] += 1
+
+
+def record_rate_limit_wait(seconds: float) -> None:
+    """A call waited out the process-wide 429 pause."""
+    with _lock:
+        _totals["rate_limit_wait_s"] += seconds
+        _totals["rate_limit_waits"] += 1
+
+
+def record_truncated(project: str, url: str) -> None:
+    """A paged read stopped at its page cap while ACC said more pages remain."""
+    with _lock:
+        _truncated[(project, template(url))] += 1
+        _totals["truncated"] += 1
+
+
+def record_unparseable_activity(n: int) -> None:
+    """Activity-log entries whose shape we could not read (`backend.history`)."""
+    with _lock:
+        _totals["activity_unparseable"] += n
+
+
+def record_token_refresh_lost() -> None:
+    """A token refresh may have reached ACC but its answer never came back."""
+    with _lock:
+        _totals["token_refresh_lost"] += 1
+
+
 def record_gave_up() -> None:
     with _lock:
         _totals["gave_up"] += 1
@@ -74,6 +108,8 @@ def snapshot() -> dict:
                       for (p, m, t, s), n in sorted(_calls.items())],
             "retries": [{"project": p, "method": m, "path": t, "n": n}
                         for (p, m, t), n in sorted(_retries.items())],
+            "truncated": [{"project": p, "path": t, "n": n}
+                          for (p, t), n in sorted(_truncated.items())],
             "totals": dict(_totals),
         }
 
@@ -98,4 +134,5 @@ def reset() -> None:
     with _lock:
         _calls.clear()
         _retries.clear()
+        _truncated.clear()
         _totals.clear()

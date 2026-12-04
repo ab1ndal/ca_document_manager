@@ -1,6 +1,7 @@
 import pytest
 
 from backend.acc import stats
+from backend.acc.client import RATE_PAUSE
 from tests.fakes import FakeHttp
 from tests.test_acc_client import PID, make_client
 
@@ -8,8 +9,10 @@ from tests.test_acc_client import PID, make_client
 @pytest.fixture(autouse=True)
 def _reset():
     stats.reset()
+    RATE_PAUSE.reset()
     yield
     stats.reset()
+    RATE_PAUSE.reset()
 
 
 def test_template_replaces_ids_keeps_api_version():
