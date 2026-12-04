@@ -3305,3 +3305,24 @@ def test_json_response_falls_back_on_values_orjson_refuses():
     got = app_mod.json_response(body)
     assert not isinstance(got, app_mod._OrjsonResponse)
     assert _json.loads(got.body) == jsonable_encoder(body)
+
+
+def test_lookups_views_list_and_detail_render_through_json_response(env, monkeypatch):
+    """L8: the big read routes skip FastAPI's encoder walk (orjson via json_response)."""
+    from backend import app_conditions
+    seen = []
+    real = app_mod.json_response
+
+    def spy(body, *a, **kw):
+        out = real(body, *a, **kw)
+        seen.append(type(out))
+        return out
+    monkeypatch.setattr(app_mod, "json_response", spy)
+    monkeypatch.setattr(app_conditions, "json_response", spy)
+    rfi = fx.make_rfi()
+    env.store.upsert_detail_rows(P, [rfi])
+    for path in (f"{BASE}/lookups", f"{BASE}/views", f"{BASE}/rfis/{rfi['id']}"):
+        seen.clear()
+        r = env.http.get(path, headers=AUTH)
+        assert r.status_code == 200, path
+        assert seen == [app_mod._OrjsonResponse], path

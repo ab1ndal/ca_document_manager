@@ -1933,12 +1933,12 @@ def _add_routes(app: FastAPI) -> None:
     def rfi_detail(rfi_id: str, ctx: ProjectCtx = Depends(project_access("view"))):
         """One stored RFI of this project for the detail panel (database only, never ACC);
         unknown, other-project or deleted RFIs -> 404."""
-        return jsonable_encoder(ctx.runtime.views.rfi_detail(rfi_id, project=ctx.project))
+        return json_response(ctx.runtime.views.rfi_detail(rfi_id, project=ctx.project))
 
     @app.get("/api/projects/{pid}/lookups")
     def lookups(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
         """People, locations and custom-attribute labels; database + field list only."""
-        return build_lookups(request.app.state.store, ctx.pid)
+        return json_response(build_lookups(request.app.state.store, ctx.pid))
 
     @app.get("/api/projects/{pid}/config/increments")
     def get_increments(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):

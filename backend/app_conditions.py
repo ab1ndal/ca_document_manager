@@ -596,9 +596,9 @@ def add_condition_routes(app: FastAPI) -> None:
         store = store_of(request)
         # the condition context (a read of every stored RFI on a miss) only when a view's
         # summary needs it: a legacy project without views reads no RFI here
-        return {"mode": _mode(store, ctx.pid, ctx.project),
-                "canCreateShared": allowed(ctx.access, "edit_rules"),
-                "views": _views_json(store, ctx, None)}
+        return _json({"mode": _mode(store, ctx.pid, ctx.project),
+                      "canCreateShared": allowed(ctx.access, "edit_rules"),
+                      "views": _views_json(store, ctx, None)})
 
     @app.post("/api/projects/{pid}/views", status_code=201)
     def create_view(request: Request, body: Any = Body(None),
