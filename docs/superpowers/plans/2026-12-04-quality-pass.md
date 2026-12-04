@@ -183,4 +183,13 @@ Rules:
   NaN as null (no cheap raise; jsonb cannot hold NaN), float exponent formatting differs (same values),
   single-file downloads have no deadline, one project's 429 pause slows other projects' ACC calls
   (bounded 60 s per attempt), bulk view-decision copies not audited, env reads not moved into Settings.
+- [x] Post-gate fixes from production evidence (other session's overnight watch of 934c997):
+  - 5 open RFIs with draftResponses rewritten every incremental (search shape never equals the
+    detail; ~15 ACC calls/run, view_generation moved every 10 min). Root cause from read-only live
+    queries; fixed in sync.py (the detail read decides; equal = no write, remembered).
+  - Cold first view after a quiet night (7.2 s vs 8 s timeout): each project's default entry group
+    and its last requested with_nya group stay in the pre-warm set; one pre-warm at startup.
+- [ ] Next pass (found, not fixed): the daily full sync reports changed=6292 (most rows rewritten every
+  full sync -> needless writes + cache invalidation); an older race where the reconcile stores a new
+  detail before the open refresh compares rows (no history re-read; fails at HEAD too).
 - [ ] **(you)** deploy: merge quality/pass-1 into v2.  - [ ] Wave 3  - [ ] Release gate
