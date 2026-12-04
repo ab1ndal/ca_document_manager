@@ -57,3 +57,44 @@ def test_truncate_all_with_no_data_tables_runs_nothing():
     conn = _Conn([])
     db.truncate_all(_Pool(conn))
     assert len(conn.executed) == 1
+
+
+# ---------------------------------------------------------------------- statement timeout
+
+def _settings():
+    from types import SimpleNamespace
+    return SimpleNamespace(pg_host="db.example", pg_db="cadocmgr_x", pg_user="u")
+
+
+def test_make_pool_sets_statement_timeout_per_connection():
+    """The request pool's timeout rides in the connect options (no SET LOCAL per tx)."""
+    pool = db.make_pool(_settings(), statement_timeout_ms=5000)
+    assert "-c TimeZone=UTC -c statement_timeout=5000" in pool.conninfo
+    plain = db.make_pool(_settings())
+    assert "statement_timeout" not in plain.conninfo and "TimeZone=UTC" in plain.conninfo
+
+
+class _MigrateConn:
+    def __init__(self):
+        self.executed: list[str] = []
+        self.autocommit = False
+        self.closed = False
+
+    def execute(self, query, params=None):
+        self.executed.append(_text(query))
+        if "SELECT version FROM schema_migrations" in self.executed[-1]:
+            return [(v,) for v, _ in db.MIGRATIONS]  # nothing pending
+        return _Rows([])
+
+    @contextmanager
+    def transaction(self):
+        yield
+
+
+def test_migrate_lifts_the_statement_timeout_and_restores_it():
+    conn = _MigrateConn()
+    assert db.migrate(_Pool(conn)) == []
+    assert conn.executed[0] == "SET statement_timeout = 0"  # before the blocking lock wait
+    assert "pg_advisory_lock" in conn.executed[1]
+    assert conn.executed[-1] == "RESET statement_timeout"  # the connection default again
+    assert conn.autocommit is False

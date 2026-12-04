@@ -113,7 +113,7 @@ NONCE_MAX_AGE = 600
 REQUEST_CHECKOUT_TIMEOUT = 3.0  # seconds; request-path pool checkout
 # the view pre-warm's own pool: one build at a time process-wide (`views.PREWARM_BUILD_SLOT`)
 PREWARM_POOL_SIZE = 2
-REQUEST_STATEMENT_TIMEOUT_MS = 5000  # request-path SET LOCAL statement_timeout
+REQUEST_STATEMENT_TIMEOUT_MS = 5000  # request pool: statement_timeout of each connection
 MIGRATE_ATTEMPTS = 3
 MIGRATE_DELAYS = (2, 4, 8)  # sleep after failed attempt i (the last one is not slept)
 MIGRATE_RETRY_SECONDS = 30.0  # later background re-attempts while the schema is not ready
@@ -912,7 +912,10 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
         if app.state.store is None:
             # 3 warm connections: opening one from cold (Entra token + TLS) can exceed the 3 s request
             # checkout timeout during a sync, which would show users a needless 503.
-            pool = db.make_pool(settings, min_size=3)
+            # Its connections carry the request statement timeout from connect (no SET LOCAL
+            # round trip per transaction); migrations lift it for their own run.
+            pool = db.make_pool(settings, min_size=3,
+                                statement_timeout_ms=REQUEST_STATEMENT_TIMEOUT_MS)
             # Syncs get their own pool so they never starve requests: each running sync holds 2
             # connections (its sync lock + work), plus one spare.
             sync_pool = db.make_pool(settings, max_size=db.sync_pool_size(MAX_CONCURRENT_SYNCS),
@@ -926,7 +929,6 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
             app.state.db = DbState(pool, sleep=sleep, retry_seconds=migrate_retry_seconds)
             app.state.db.migrate_at_startup()
             request_store = PostgresStore(pool, checkout_timeout=REQUEST_CHECKOUT_TIMEOUT,
-                                          statement_timeout_ms=REQUEST_STATEMENT_TIMEOUT_MS,
                                           box=box)
             _wire(app, request_store, PostgresStore(sync_pool, box=box), client_factory, now,
                   prewarm_store=PostgresStore(prewarm_pool, box=box))

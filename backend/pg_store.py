@@ -307,10 +307,12 @@ class PostgresStore:
                  statement_timeout_ms: int | None = None, box: SecretBox | None = None):
         """`box` seals the ACC tokens at rest (`SecretBox.from_settings(settings)`); without
         one the store still reads legacy plaintext tokens but refuses to write any.
-        `checkout_timeout` (seconds; None = the pool's timeout) and `statement_timeout_ms`
-        (`SET LOCAL statement_timeout` in every transaction; None = none) make a store for
-        user-facing request paths fail fast (PoolTimeout / QueryCanceled, both
-        `psycopg.OperationalError` -> 503). Sync paths use a store without them."""
+        `checkout_timeout` (seconds; None = the pool's timeout) and a statement timeout make
+        a store for user-facing request paths fail fast (PoolTimeout / QueryCanceled, both
+        `psycopg.OperationalError` -> 503). The app's request pool sets the timeout on each
+        connection (`db.make_pool(statement_timeout_ms=...)`, no extra round trip);
+        `statement_timeout_ms` here adds a `SET LOCAL statement_timeout` to every transaction
+        for a pool without one (None = none). Sync paths use a store without them."""
         self._pool = pool
         self._box = box if box is not None else SecretBox()
         self.now = now or (lambda: datetime.now(UTC))

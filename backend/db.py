@@ -53,14 +53,20 @@ def sync_pool_size(max_concurrent: int) -> int:
     return 2 * max_concurrent + 1
 
 
-def make_pool(settings, max_size: int = 5, min_size: int = 1) -> ConnectionPool:
+def make_pool(settings, max_size: int = 5, min_size: int = 1,
+              statement_timeout_ms: int | None = None) -> ConnectionPool:
+    """`statement_timeout_ms`: the session default of every connection (set once at connect,
+    not a `SET LOCAL` round trip per transaction); None = the server's (no timeout)."""
+    options = "-c TimeZone=UTC"
+    if statement_timeout_ms is not None:
+        options += f" -c statement_timeout={int(statement_timeout_ms)}"
     conninfo = make_conninfo(
         host=settings.pg_host,
         dbname=settings.pg_db,
         user=settings.pg_user,
         sslmode="require",
         application_name="ca-document-manager",
-        options="-c TimeZone=UTC",
+        options=options,
     )
     return ConnectionPool(
         conninfo,
@@ -597,11 +603,14 @@ DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
 
 def migrate(pool: ConnectionPool) -> list[int]:
     """Apply pending migrations under advisory lock 2 (safe to run concurrently from the API
-    and the sync CLI). Each migration runs in its own transaction. Returns the versions applied."""
+    and the sync CLI). Each migration runs in its own transaction. Returns the versions applied.
+    No statement timeout while migrating (the request pool sets one per connection): waiting
+    for the lock and long DDL must not be cancelled; the connection's default is restored."""
     applied_now: list[int] = []
     with pool.connection() as conn:
         conn.autocommit = True
         try:
+            conn.execute("SET statement_timeout = 0")
             conn.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
             try:
                 conn.execute(
@@ -621,7 +630,12 @@ def migrate(pool: ConnectionPool) -> list[int]:
                 conn.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_KEY,))
         finally:
             if not conn.closed:
-                conn.autocommit = False
+                try:
+                    conn.execute("RESET statement_timeout")  # back to the connection default
+                except Exception:  # noqa: BLE001 - the pool then drops it
+                    conn.close()  # never hand out a connection without its timeout
+                else:
+                    conn.autocommit = False
     return applied_now
 
 

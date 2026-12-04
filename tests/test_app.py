@@ -1659,7 +1659,8 @@ def test_lifespan_starts_when_migrate_fails(monkeypatch, clock):
             assert r.status_code == 503 and r.json() == {"error": "db_unavailable"}
             # request store fails fast, the sync store keeps the pool defaults
             kws = [kw for _, kw in stores]
-            assert {"checkout_timeout": 3.0, "statement_timeout_ms": 5000} in kws and {} in kws
+            # (its statement timeout is set per connection by the request pool)
+            assert {"checkout_timeout": 3.0} in kws and {} in kws
 
             DownStore.down = False  # the database comes back
             deadline = time.monotonic() + 5
@@ -1697,11 +1698,14 @@ def test_lifespan_uses_separate_sync_pool(monkeypatch, clock):
         assert len(pools) == 3 and all(p.opened for p, _ in pools)
         (req_pool, req_kw), (sync_pool, sync_kw), (warm_pool, warm_kw) = pools
         assert "max_size" not in req_kw  # requests keep the existing pool (default size)
+        # request connections carry the statement timeout from connect; the others none
+        assert req_kw["statement_timeout_ms"] == app_mod.REQUEST_STATEMENT_TIMEOUT_MS == 5000
+        assert "statement_timeout_ms" not in sync_kw and "statement_timeout_ms" not in warm_kw
         assert sync_kw["max_size"] == 2 * app_mod.MAX_CONCURRENT_SYNCS + 1 == 5
         # the view pre-warm never takes a request connection: its own small pool
         assert warm_kw["max_size"] == app_mod.PREWARM_POOL_SIZE == 2
         by_pool = {id(p): kw for p, kw in stores}
-        assert by_pool[id(req_pool)] == {"checkout_timeout": 3.0, "statement_timeout_ms": 5000}
+        assert by_pool[id(req_pool)] == {"checkout_timeout": 3.0}  # no SET LOCAL per tx
         assert by_pool[id(sync_pool)] == {}  # the sync store is on the sync pool
         assert by_pool[id(warm_pool)] == {}
         assert len(boxes) == 3 and boxes[0] is boxes[1] is boxes[2] and boxes[0].encrypting
