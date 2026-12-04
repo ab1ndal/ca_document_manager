@@ -162,8 +162,18 @@ def _parse_list(grammar: _Grammar, list_text: str) -> tuple[frozenset[int], bool
     return frozenset(values), misspelled
 
 
-@lru_cache(maxsize=50_000)
+FIND_CACHE_MAX_LEN = NORMALIZE_CACHE_MAX_LEN  # longer texts are not remembered by `_find`
+
+
 def _find(tagset: TagSet, text: str) -> tuple[Finding, ...]:
+    """Findings in normalised `text`; remembered for short texts only (titles, option labels
+    repeat across builds), long ones (question bodies, megabytes over a project) never held."""
+    if len(text) <= FIND_CACHE_MAX_LEN:
+        return _find_cached(tagset, text)
+    return _find_text(tagset, text)
+
+
+def _find_text(tagset: TagSet, text: str) -> tuple[Finding, ...]:
     grammar = _grammar(tagset)
     out: list[Finding] = []
     for m in grammar.tag.finditer(text):
@@ -171,6 +181,9 @@ def _find(tagset: TagSet, text: str) -> tuple[Finding, ...]:
         kind = "clean" if m.group("clean") and not list_misspelled else "misspelled"
         out.append(Finding(raw=m.group(0), values=values, kind=kind))
     return tuple(out)
+
+
+_find_cached = lru_cache(maxsize=50_000)(_find_text)
 
 
 def find(text, tagset: TagSet) -> list[Finding]:
