@@ -4,8 +4,10 @@
 // Small caches (lookups, settings) live in localStorage under `projectKey`. Whole view payloads
 // live in IndexedDB (localStorage's ~5 MB quota silently dropped large views): one store holds
 // the payloads, a second small one holds {key, savedAt} for eviction, so eviction never reads a
-// payload. Without IndexedDB there is simply no view cache. Every call is best-effort: nothing
-// here throws or rejects.
+// payload. A save writes the payload and evicts in ONE transaction, so concurrent saves never
+// evict from a stale view of the ages. Without IndexedDB there is simply no view cache. Every
+// call is best-effort: nothing here throws or rejects. After `clearAllCaches` (sign-out) nothing
+// is cached again until the page reloads (the sign-out redirect does that).
 
 import { DEFAULT_GROUP } from "./viewGroups.js";
 
@@ -92,6 +94,25 @@ export function indexedDbViewStore(idb) {
       tx.objectStore(META).put({ key, savedAt });
       return txDone(tx);
     },
+    // Put `key` and keep the newest `max` entries, in one readwrite transaction (eviction reads
+    // the ages inside it). `ok()` is asked right before the transaction starts: false = skip.
+    async save(key, data, savedAt, max, ok = () => true) {
+      const d = await db();
+      if (!ok()) return;
+      const tx = d.transaction([PAYLOADS, META], "readwrite");
+      const payloads = tx.objectStore(PAYLOADS);
+      const meta = tx.objectStore(META);
+      payloads.put(data, key);
+      meta.put({ key, savedAt });
+      const all = meta.getAll();
+      all.onsuccess = () => {
+        for (const k of evictable(all.result, max)) {
+          payloads.delete(k);
+          meta.delete(k);
+        }
+      };
+      return txDone(tx);
+    },
     async listMeta() {
       const tx = (await db()).transaction(META, "readonly");
       return reqDone(tx.objectStore(META).getAll());
@@ -114,13 +135,31 @@ export function indexedDbViewStore(idb) {
   };
 }
 
-/** An in-memory view store with the same interface (tests). */
+/** The keys to evict so that at most `max` of the `meta` entries ({key, savedAt}) stay: the
+ * oldest by savedAt. */
+function evictable(meta, max) {
+  const list = (meta || []).filter(Boolean);
+  list.sort((a, b) => (a.savedAt ?? 0) - (b.savedAt ?? 0));
+  const extra = list.length - max;
+  return extra > 0 ? list.slice(0, extra).map((m) => m.key) : [];
+}
+
+/** An in-memory view store with the same interface (tests). `save` is atomic (no await). */
 export function memoryViewStore() {
   const payloads = new Map();
   const meta = new Map();
   return {
     async get(key) { return payloads.get(key); },
     async put(key, data, savedAt) { payloads.set(key, data); meta.set(key, { key, savedAt }); },
+    async save(key, data, savedAt, max, ok = () => true) {
+      if (!ok()) return;
+      payloads.set(key, data);
+      meta.set(key, { key, savedAt });
+      for (const k of evictable([...meta.values()], max)) {
+        payloads.delete(k);
+        meta.delete(k);
+      }
+    },
     async listMeta() { return [...meta.values()]; },
     async remove(keys) { keys.forEach((k) => { payloads.delete(k); meta.delete(k); }); },
     async clear() { payloads.clear(); meta.clear(); },
@@ -129,6 +168,7 @@ export function memoryViewStore() {
 }
 
 let store; // undefined = not chosen yet; null = no view cache
+let signedOut = false; // set by clearAllCaches: no view is cached again (until reload)
 
 function defaultStore() {
   try {
@@ -146,9 +186,11 @@ function viewStore() {
   return store;
 }
 
-/** Use `s` as the view store (null = no cache); `undefined` goes back to IndexedDB. Tests. */
+/** Use `s` as the view store (null = no cache); `undefined` goes back to IndexedDB. Caching
+ * starts again (as after a reload). Tests. */
 export function setViewStore(s) {
   store = s;
+  signedOut = false;
 }
 
 /** Remove view payloads older builds kept in localStorage (they only waste its quota). */
@@ -166,17 +208,16 @@ export function purgeLegacyViewEntries() {
 
 // ------------------------------------------------------------------ view payloads
 
-/** Cache a view response; keeps the newest MAX_ENTRIES (by savedAt). Never rejects. */
+/** Cache a view response; keeps the newest MAX_ENTRIES (by savedAt), saved and evicted in one
+ * transaction. A no-op once signed out (`clearAllCaches`), also for a save already under way
+ * whose write had not started. Never rejects. */
 export async function saveView(projectId, view, q, data, group) {
+  if (signedOut) return;
   const s = viewStore();
   if (!s) return;
   try {
     const k = viewKey(projectId, view, q, group);
-    await s.put(k, data, Date.now());
-    const meta = (await s.listMeta()).filter((m) => m && m.key !== k);
-    meta.sort((a, b) => (a.savedAt ?? 0) - (b.savedAt ?? 0));
-    const extra = meta.length - (MAX_ENTRIES - 1);
-    if (extra > 0) await s.remove(meta.slice(0, extra).map((m) => m.key));
+    await s.save(k, data, Date.now(), MAX_ENTRIES, () => !signedOut);
   } catch { /* storage unavailable or full: caching is best-effort */ }
 }
 
@@ -197,6 +238,7 @@ export async function readView(projectId, view, q, group) {
  * every cached view. Called on sign-out; resolves when done (at most ~1.5 s), never rejects.
  */
 export function clearAllCaches() {
+  signedOut = true; // first: a save that has not started writing never will
   try {
     const ls = window.localStorage;
     const names = [];

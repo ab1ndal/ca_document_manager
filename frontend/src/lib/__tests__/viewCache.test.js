@@ -67,7 +67,7 @@ describe("viewCache", () => {
 
   it("never rejects when the store fails", async () => {
     const boom = async () => { throw new Error("x"); };
-    setViewStore({ get: boom, put: boom, listMeta: boom, remove: boom, clear: boom });
+    setViewStore({ get: boom, put: boom, save: boom, listMeta: boom, remove: boom, clear: boom });
     await expect(saveView("p", "a", "", {})).resolves.toBeUndefined();
     expect(await readView("p", "a", "")).toBeNull();
     await expect(clearAllCaches()).resolves.toBeUndefined();
@@ -111,6 +111,49 @@ describe("viewCache", () => {
     expect([...ls._m.keys()]).toEqual(["msal.token"]);
     expect(store._payloads.size).toBe(0);
     expect(await readView("p", "INC 1", "")).toBeNull();
+  });
+
+  it("a concurrent save never evicts an entry another save just refreshed", async () => {
+    let t = 1000;
+    vi.spyOn(Date, "now").mockImplementation(() => t++);
+    for (let i = 0; i < 10; i++) await saveView("p", "v" + i, "", { i });
+    // B's eviction (of the then-oldest v0) is held until A has re-saved v0
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    let held = false;
+    setViewStore({
+      ...store,
+      async remove(keys) {
+        if (!held) { held = true; await gate; }
+        return store.remove(keys);
+      },
+    });
+    const b = saveView("p", "b", "", { b: 1 });
+    await new Promise((r) => setTimeout(r, 0)); // B has read the ages, waits to evict
+    await saveView("p", "v0", "", { i: "fresh" });
+    release();
+    await b;
+    expect(await readView("p", "v0", "")).toEqual({ i: "fresh" });
+    expect(await readView("p", "b", "")).toEqual({ b: 1 });
+    expect(store._payloads.size).toBe(10);
+  });
+
+  it("a save still in flight at sign-out never lands afterwards", async () => {
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const gated = {
+      ...store,
+      async put(...a) { await gate; return store.put(...a); },
+      async save(...a) { await gate; return store.save(...a); },
+    };
+    setViewStore(gated);
+    const saving = saveView("p", "INC 1", "", { secret: 1 });
+    const clearing = clearAllCaches();
+    release();
+    await Promise.all([saving, clearing]);
+    expect(store._payloads.size).toBe(0);
+    await saveView("p", "INC 2", "", { later: 1 }); // signed out: no more caching
+    expect(store._payloads.size).toBe(0);
   });
 
   it("purges old localStorage view payloads, leaving other caches alone", () => {
