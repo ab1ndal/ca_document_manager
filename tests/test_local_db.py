@@ -390,6 +390,9 @@ def test_dump_is_read_only_with_the_token():
     cmd = ldb.dump_command("pg_dump.exe", live, "out.dump")
     assert cmd[:3] == ["pg_dump.exe", "-Fc", "-w"]
     assert cmd[cmd.index("-h") + 1] == "h.example" and cmd[cmd.index("-f") + 1] == "out.dump"
+    # the live tokens / OAuth states never reach the dump (schema kept, rows left out)
+    assert "--exclude-table-data=public.acc_credentials" in cmd
+    assert "--exclude-table-data=public.oauth_states" in cmd
     env = ldb.dump_env({"PATH": "p", "PGPASSWORD": "stale", **PG_INHERITED}, "tok")
     assert env == {"PATH": "p", "PGPASSWORD": "tok", "PGSSLMODE": "require",
                    "PGOPTIONS": "-c default_transaction_read_only=on"}

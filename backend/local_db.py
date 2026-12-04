@@ -373,8 +373,12 @@ def refresh_plan(local: Mapping[str, str | None], live: Mapping[str, str | None]
 
 
 def dump_command(pg_dump: str, live: Mapping, path: str) -> list[str]:
+    # The live ACC tokens and OAuth states never leave the server: their rows are left out
+    # of the dump (an interrupted refresh can not leave them locally); the post-restore
+    # scrub stays as the second line of defence.
     return [pg_dump, "-Fc", "-w", "-h", live["host"], "-p", str(live["port"]),
-            "-U", live["user"], "-d", live["db"], "-f", path]
+            "-U", live["user"], "-d", live["db"],
+            *(f"--exclude-table-data=public.{t}" for t in SCRUB_TABLES), "-f", path]
 
 
 def dump_env(base: Mapping[str, str], token: str) -> dict[str, str]:
