@@ -616,6 +616,8 @@ export default function MainPage({
   const [columnsPanel, setColumnsPanel] = useState({ open: false, key: 0 });
   const openColumns = () => setColumnsPanel((p) => ({ open: true, key: p.key + 1 }));
   const closeColumns = useCallback(() => setColumnsPanel((p) => ({ ...p, open: false })), []);
+  const columnsButtonRef = useRef(null);
+  const columnsFocusFallbacks = useCallback(() => [columnsButtonRef.current], []);
   // Legacy save: apply the configs and reload the increment with its new columns, keeping
   // whatever is in the search box.
   const handleColumnsSavedIncrement = (updatedConfigs) => {
@@ -750,7 +752,7 @@ export default function MainPage({
           />
         ) : null}
         {allowSettings && !isSetup && !showConfig ? (
-          <Button variant="outline" onClick={openColumns} aria-haspopup="dialog">
+          <Button ref={columnsButtonRef} variant="outline" onClick={openColumns} aria-haspopup="dialog">
             <Columns3 className="h-4 w-4" aria-hidden="true" />
             Table columns
           </Button>
@@ -1171,6 +1173,7 @@ export default function MainPage({
             onToast={toast}
             onMore={openFullSettings}
             onOpenSetupFields={canOpenSetup ? openSetupFields : null}
+            focusFallbacks={columnsFocusFallbacks}
           />
         </Suspense>
       ) : null}

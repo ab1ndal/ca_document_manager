@@ -3,6 +3,7 @@ import { AlertCircle, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { ConfirmDialog } from "@/components/setup/parts";
+import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { ColumnsEditor } from "@/components/columns/ColumnList";
 import { viewPath } from "@/lib/api";
 import { sourcePickerFields } from "@/lib/fieldCatalog";
@@ -22,31 +23,36 @@ import { cn } from "@/lib/utils";
 const TIMEOUT_MS = 10000;
 const NOT_EDITABLE = "You can't change this view's columns. Save a view of your own from Filters to pick your own.";
 const NO_VIEW = "Open a view first: the columns belong to the view shown in the table.";
+const LOADING = "Loading the saved columns…";
+const NEWER_FAILED = "Couldn't load the newer copy of this view. Close the panel and open it again before saving.";
 const LOAD_FAILED = "Couldn't load the saved settings, so saving is paused to avoid overwriting other increments.";
 
 const fieldsOf = (configs, inc) => (configs?.[inc] || getDefaultIncrementConfig()).fields || [];
 
 /**
- * Legacy increment: the columns of `increment`. Opens at once from the configs the page holds,
- * then takes the server copy (Save waits for it: the save writes every increment, and its
- * search term is kept as saved).
+ * Legacy increment: the columns of `increment` (fixed when the panel mounts: the panel stays on
+ * the increment it opened on). Shows the configs the page holds at once, but editing waits for
+ * the server copy (read when the panel opens, not while it is closed): the save writes every
+ * increment, so the draft is always built from that fresh copy, never from a cached one.
  */
-function useIncrementTarget({ api, increment, initialConfigs, fieldSource, onSaved }) {
+function useIncrementTarget({ api, open, increment: openedOn, initialConfigs, fieldSource, onSaved }) {
+  const [increment] = useState(openedOn);
   const [configs, setConfigs] = useState(() => initialConfigs || {});
   const [loaded, setLoaded] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [draft, setDraftState] = useState(() => fieldsOf(initialConfigs, increment));
-  const touched = useRef(false);
+  const [draft, setDraft] = useState(() => fieldsOf(initialConfigs, increment));
 
   const [attempt, setAttempt] = useState(0);
+  const wanted = open && !loaded;
   useEffect(() => {
+    if (!wanted) return undefined;
     let cancelled = false;
     api.get("/config/increments", { timeoutMs: TIMEOUT_MS }).then(
       (raw) => {
         if (cancelled) return;
         const fresh = raw || {};
         setConfigs(fresh);
-        if (!touched.current) setDraftState(fieldsOf(fresh, increment));
+        setDraft(fieldsOf(fresh, increment));
         setLoaded(true);
       },
       (err) => {
@@ -58,12 +64,8 @@ function useIncrementTarget({ api, increment, initialConfigs, fieldSource, onSav
     return () => {
       cancelled = true;
     };
-  }, [api, increment, attempt]);
+  }, [api, increment, attempt, wanted]);
 
-  const setDraft = (next) => {
-    touched.current = true;
-    setDraftState(next);
-  };
   const saved = fieldsOf(configs, increment);
 
   const save = async () => {
@@ -86,6 +88,7 @@ function useIncrementTarget({ api, increment, initialConfigs, fieldSource, onSav
     canEdit: true,
     ready: loaded,
     loading: !loaded && !loadFailed,
+    loadingText: LOADING,
     loadError: loadFailed ? LOAD_FAILED : "",
     retry: () => {
       setLoadFailed(false);
@@ -102,6 +105,24 @@ function useViewTarget({ api, view, onSaved, onChanged }) {
   const [draft, setDraft] = useState(() => (view ? draftFromView(view).columns : []));
   const saved = base ? draftFromView(base).columns : [];
 
+  const adopt = (next) => {
+    setBase(next);
+    setDraft(draftFromView(next).columns);
+    onChanged(next);
+  };
+
+  // A stale save without the newer copy in its answer: read the views again for it (else the
+  // panel keeps the old version and every save would be refused).
+  const newerCopy = async (id) => {
+    try {
+      const listing = await api.get("/views?kind=rfi", { timeoutMs: TIMEOUT_MS });
+      return (listing?.views || []).find((v) => v?.id === id) || null;
+    } catch (err) {
+      console.error("Failed to reload the view:", err);
+      return null;
+    }
+  };
+
   const save = async () => {
     const body = putBody({ ...draftFromView(base), columns: draft }, base);
     try {
@@ -111,12 +132,9 @@ function useViewTarget({ api, view, onSaved, onChanged }) {
     } catch (err) {
       const out = saveOutcome(err);
       if (out.kind === "stale") {
-        if (out.view) {
-          setBase(out.view);
-          setDraft(draftFromView(out.view).columns);
-          onChanged(out.view);
-        }
-        return { ok: false, notice: out.text };
+        const newer = out.view || (await newerCopy(base.id));
+        if (newer) adopt(newer);
+        return newer ? { ok: false, notice: out.text } : { ok: false, notice: out.text, lines: [NEWER_FAILED] };
       }
       return { ok: false, lines: out.lines };
     }
@@ -157,6 +175,7 @@ function ViewColumnsPanel(props) {
  *   onToast          (message, kind)
  *   onMore           open the full editor (Increment settings / Edit views)
  *   onOpenSetupFields  open Project setup → Fields (null when the user may not)
+ *   focusFallbacks   () => [elements] for focus on close when the opener is gone
  */
 export default function ColumnsPanel({ conditions, ...props }) {
   return conditions ? <ViewColumnsPanel {...props} /> : <IncrementColumnsPanel {...props} />;
@@ -176,13 +195,15 @@ function ErrorLines({ lines }) {
   );
 }
 
-function ColumnsSheet({ open, onClose, target, fieldSource, fieldsFailed, onReloadFields, onToast, onMore, onOpenSetupFields }) {
-  const { scope, draft, setDraft, saved, canEdit, ready, loading, loadError, retry } = target;
+function ColumnsSheet({ open, onClose, target, fieldSource, fieldsFailed, onReloadFields, onToast, onMore, onOpenSetupFields, focusFallbacks }) {
+  const { scope, draft, setDraft, saved, canEdit, ready, loading, loadingText, loadError, retry } = target;
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState([]);
   const [notice, setNotice] = useState("");
   const [pending, setPending] = useState(null); // the close action waiting on "Discard changes?"
   const contentRef = useRef(null);
+  // No Radix trigger opens the sheet: give focus back to whatever opened it (Table columns).
+  const returnFocus = useReturnFocus(focusFallbacks);
 
   // Fresh field catalog each time the panel opens (the main page holds it).
   const reloadRef = useRef(onReloadFields);
@@ -194,6 +215,9 @@ function ColumnsSheet({ open, onClose, target, fieldSource, fieldsFailed, onRelo
   const locked = useMemo(() => lockedKeys(saved), [saved]);
   const dirty = columnsDirty(draft, saved);
   const editable = canEdit && !!scope;
+  // Editing waits for the saved copy and is locked while a save is in flight (a success closes
+  // the panel, so an edit made meanwhile would be lost).
+  const editing = editable && ready && !saving;
 
   const leave = (action) => {
     if (dirty && !saving) setPending(() => action);
@@ -230,9 +254,11 @@ function ColumnsSheet({ open, onClose, target, fieldSource, fieldsFailed, onRelo
           tabIndex={-1}
           closeLabel="Close columns"
           onOpenAutoFocus={(e) => {
+            returnFocus.onOpenAutoFocus();
             e.preventDefault();
             contentRef.current?.focus();
           }}
+          onCloseAutoFocus={returnFocus.onCloseAutoFocus}
         >
           <SheetHeader>
             <SheetTitle>Columns</SheetTitle>
@@ -260,7 +286,7 @@ function ColumnsSheet({ open, onClose, target, fieldSource, fieldsFailed, onRelo
                 fieldsFailed={fieldsFailed}
                 locked={locked}
                 onOpenSetupFields={onOpenSetupFields ? () => leave(onOpenSetupFields) : null}
-                disabled={!editable}
+                disabled={!editing}
                 idPrefix="columns-panel"
               />
             ) : null}
@@ -274,7 +300,12 @@ function ColumnsSheet({ open, onClose, target, fieldSource, fieldsFailed, onRelo
                   {status}
                 </p>
               ) : null}
-              {loading ? <p className="text-slate-500">Loading saved settings…</p> : null}
+              {loading ? (
+                <p className="text-slate-500">
+                  <Loader2 className="mr-1.5 inline h-4 w-4 animate-spin align-[-3px] motion-reduce:animate-none" aria-hidden="true" />
+                  {loadingText}
+                </p>
+              ) : null}
               {notice ? <p role="alert" className="text-rose-800">{notice}</p> : null}
               <ErrorLines lines={problem} />
             </div>
@@ -290,7 +321,7 @@ function ColumnsSheet({ open, onClose, target, fieldSource, fieldsFailed, onRelo
               ) : (
                 <span className="mr-auto" />
               )}
-              <Button variant="outline" onClick={onClose} disabled={saving}>
+              <Button variant="outline" onClick={() => leave(onClose)} disabled={saving}>
                 Cancel
               </Button>
               <Button onClick={save} disabled={!dirty || saving || !ready || !editable}>
