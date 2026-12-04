@@ -126,6 +126,13 @@ Rules:
    - R3 download semaphore → 503 busy; R6 POST /sync cooldown for non-connect; P4 audit downloads
      (+ export audit route used by ExportButton);
    - T5 role × route matrix.
+   - Carry-overs from wave 1a:
+     - R2: map `ExportTooLarge` -> 413 with its own code (not `unreadable_file`).
+     - R5: an auth/JWKS `ServiceUnavailable` must not log or answer "db_unavailable" (give it its
+       own code).
+     - C2: a download request must not sit through a process-wide 429 pause of up to 60 s; answer
+       503 busy with Retry-After.
+     - P7: App.jsx wires the user into viewCache if FE-2 needs it.
 2. **SYNC/STORE** (`sync.py`, `pg_store.py`, `store.py`, `fakes.py`, `test_store_contract.py`):
    - D3 `error_text`; D5 warn once; C4 sync surfaces truncation as a warning; C3 surfaces the
      unparseable count as a warning;
