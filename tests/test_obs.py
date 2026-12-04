@@ -94,3 +94,22 @@ def test_gc_timing_records_collections():
         assert stats["gen2_count"] >= 1 and "gen2_ms" in stats
     finally:
         gc.callbacks.remove(obs._gc_callback)
+
+
+def test_gc_during_metrics_lock_does_not_deadlock():
+    import threading
+    obs.install_gc_timing()
+    done = threading.Event()
+
+    def run():
+        with obs._lock:  # a collection starting while the lock is held on this thread
+            gc.collect()
+        obs.metrics()
+        done.set()
+
+    t = threading.Thread(target=run, daemon=True)
+    try:
+        t.start()
+        assert done.wait(5), "gc callback deadlocked on the metrics lock"
+    finally:
+        gc.callbacks.remove(obs._gc_callback)

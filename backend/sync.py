@@ -24,7 +24,7 @@
 
 Every batch first heartbeats and checks fencing: the lock connection must be alive and the ACC
 connection generation (`acc.credentials_version()`) unchanged. Credentials are never modified.
-The RFI type map is re-read by every full sync, otherwise at most once per `TYPES_MAX_AGE` (24 h,
+The RFI type map is re-read by every full sync, otherwise at most once per `TYPES_MAX_AGE` (6 h,
 config `"rfi_types_at"`); always when missing.
 The result's `changed` = rows whose stored data changed (search + detail upserts) + deletions.
 Custom fields/options seen (`backend.discovery`) are recorded once at the end of a run (a full
@@ -120,8 +120,8 @@ QUARANTINE_FRACTION = 0.02
 MAX_ERROR_LEN = 500
 MAX_IDS_IN_WARNING = 50
 # Incremental runs re-read the RFI type map at most this often (full syncs always do): types
-# rarely change, and an hourly re-read was one ACC call per project per hour for nothing.
-TYPES_MAX_AGE = timedelta(hours=24)
+# rarely change; 6 h keeps a new type's RFIs placed the same working day.
+TYPES_MAX_AGE = timedelta(hours=6)
 FULL_SYNC_REQUIRED = "full_sync_required"
 PLATFORM_PICK_CHANGED = "platform_project_changed"
 # received-by (v2) re-derivations per sync end: background syncs / the on-open refresh
@@ -159,7 +159,7 @@ INCREMENTAL_INACCESSIBLE_RETRY_MAX = 6
 # `history_attempts`, stamped when a read starts): private RFIs mostly stay private, so
 # retrying the same ones every run only spends ACC calls. Full syncs (once a day) and the
 # history backfill retry them whatever the age.
-INCREMENTAL_INACCESSIBLE_RETRY_EVERY = timedelta(hours=24)
+INCREMENTAL_INACCESSIBLE_RETRY_EVERY = timedelta(hours=6)
 # ACC's 403 body title for an RFI the connected account can't see: history inaccessible, not a
 # retryable failure (`Store.set_history_inaccessible`; cleared by a later successful read).
 NO_VIEW_PERMISSION = "no view permission on rfi"
@@ -985,6 +985,9 @@ class _Run:
         stale: dict[str, dict] = {}
         try:
             stale = {r["id"]: r for r in self.stale_rows()}
+            if self.kind != "full":
+                for rid in self.recently_refused(set(stale)):
+                    del stale[rid]  # private + stale: retried like the others, every 6 h
         except Exception as e:  # noqa: BLE001 - the next run retries
             logger.warning("sync %s %s: stale history not read: %s", self.pid, self.kind, e)
             self.warn("history of changed RFIs not re-read")
@@ -1162,6 +1165,20 @@ class _Run:
         self.counts["history_by_id"] = len(rows)
         self.counts["history_by_id_left"] = len((set(candidates) - set(pick)) & readable)
         return rows
+
+    def recently_refused(self, ids: set[str]) -> set[str]:
+        """Of `ids`, those marked history-inaccessible whose last history attempt is younger
+        than INCREMENTAL_INACCESSIBLE_RETRY_EVERY: a stale mark must not bring a private RFI
+        back into every incremental crawl (ACC refuses it again, the mark stays)."""
+        if not ids:
+            return set()
+        marked = [i for i in self.store.history_unread_ids(self.pid, inaccessible=True)
+                  if i in ids]
+        if not marked:
+            return set()
+        tried = self.store.history_attempted(self.pid, marked)
+        due_before = self.now() - INCREMENTAL_INACCESSIBLE_RETRY_EVERY
+        return {i for i in marked if tried.get(i) is not None and tried[i] > due_before}
 
     def inaccessible_rows(self, seen: set[str]) -> list[dict]:
         """Stored live rows marked history-inaccessible and not in `seen` whose last history

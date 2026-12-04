@@ -26,6 +26,8 @@ logger = logging.getLogger("backend.request")
 SLOW_REQUEST_MS = 8000.0
 _RID_RE = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
 SKIP_LOG_ROUTES = frozenset({"/api/health"})  # polled by the availability test; still counted
+# Streamed file downloads are timed to the last byte: long by nature, never "slow".
+SLOW_EXEMPT_MARK = "/attachments"
 
 request_id: contextvars.ContextVar[str | None] = contextvars.ContextVar("request_id",
                                                                        default=None)
@@ -82,7 +84,7 @@ class RequestLogMiddleware:
 
 
 def _finish(method: str, route: str, status: int, ms: float, rid: str) -> None:
-    slow = ms >= SLOW_REQUEST_MS
+    slow = ms >= SLOW_REQUEST_MS and SLOW_EXEMPT_MARK not in route
     with _lock:
         r = _routes[(method, route)]
         r["n"] += 1
@@ -110,11 +112,13 @@ def _gc_callback(phase: str, info: dict) -> None:
     if began is None:
         return
     ms = (time.perf_counter() - began) * 1000
-    with _lock:
-        _gc[f"gen{gen}_count"] += 1
-        _gc[f"gen{gen}_ms"] += ms
-        if ms > _gc[f"gen{gen}_max_ms"]:
-            _gc[f"gen{gen}_max_ms"] = ms
+    # No lock here: a collection can start inside any allocation, including one made while
+    # `_lock` is held on this thread, and `_lock` is not re-entrant (deadlock). The callback
+    # runs under the GIL with collection serialized, so these dict updates do not interleave.
+    _gc[f"gen{gen}_count"] += 1
+    _gc[f"gen{gen}_ms"] += ms
+    if ms > _gc[f"gen{gen}_max_ms"]:
+        _gc[f"gen{gen}_max_ms"] = ms
 
 
 def install_gc_timing() -> None:
@@ -143,7 +147,7 @@ def metrics() -> dict:
                    "slow": int(v["slow"]), "avg_ms": round(v["total_ms"] / v["n"], 1),
                    "max_ms": round(v["max_ms"], 1)}
                   for (m, r), v in sorted(_routes.items()) if v["n"]]
-        gc_stats = {k: round(v, 1) for k, v in _gc.items()}
+    gc_stats = {k: round(v, 1) for k, v in list(_gc.items())}  # see _gc_callback: no lock
     return {"uptime_s": round(time.time() - _started_at), "rss_mb": rss_mb(),
             "threads": threading.active_count(), "routes": routes, "gc": gc_stats}
 
@@ -152,4 +156,4 @@ def reset() -> None:
     """Tests only."""
     with _lock:
         _routes.clear()
-        _gc.clear()
+    _gc.clear()

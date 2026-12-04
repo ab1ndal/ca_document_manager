@@ -813,3 +813,19 @@ def test_listing_without_storage_still_reads_version():
     client.folder_files("urn:folder")  # the default listing has no `included`
     assert b"".join(client.iter_version(VERSION)) == b"PDFBYTES"
     assert [c for c in http.calls if "/versions/" in c["url"]]
+
+
+def test_callers_queued_behind_a_failed_early_refresh_do_not_retry_it():
+    store = connected_store()
+    t = [store.get_credentials(PID).expires_at - timedelta(seconds=90)]
+    http = FakeHttp()
+    http.route("GET", "/rfis/x", lambda *_: (200, {"ok": 1}))
+    http.route("POST", "authentication/v2/token", lambda *_: (503, None))
+    client = AccClient(make_settings(), store, PID, PID, http=http, sleep=Sleeps(),
+                       now=lambda: t[0])
+    stale = store.get_credentials(PID)
+    client.rfi_detail("x")  # the first caller's early refresh fails
+    first = len(token_calls(http))
+    # a caller that read the credentials before the failure, queued on the refresh lock
+    assert client._refresh_if_expiring(stale) is stale
+    assert len(token_calls(http)) == first

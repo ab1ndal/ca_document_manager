@@ -614,8 +614,8 @@ def test_overlap_does_not_refetch_unchanged_detail(clock, monkeypatch):
     assert store.get_rfi(PID, nodetail["id"]).has_detail is True
 
 
-def test_types_snapshot_daily_and_on_full_syncs(clock):
-    assert sync.TYPES_MAX_AGE == timedelta(hours=24)
+def test_types_snapshot_every_6_hours_and_on_full_syncs(clock):
+    assert sync.TYPES_MAX_AGE == timedelta(hours=6)
     store, acc = make_env(clock, [fx.make_rfi()])
     sync_(acc, store, "full", clock)
     assert store.get_config(PID, "rfi_types") == fx.RFI_TYPES
@@ -627,11 +627,11 @@ def test_types_snapshot_daily_and_on_full_syncs(clock):
     acc.calls.clear()
     clock.advance(minutes=10)
     sync_(acc, store, "incremental", clock)
-    clock.advance(hours=23, minutes=40)
+    clock.advance(hours=5, minutes=40)
     sync_(acc, store, "incremental", clock)
-    assert type_calls() == []  # within the day: not refreshed
+    assert type_calls() == []  # within 6 h: not refreshed
 
-    clock.advance(minutes=11)  # 24 h 1 min since the snapshot
+    clock.advance(minutes=11)  # 6 h 1 min since the snapshot
     sync_(acc, store, "incremental", clock)
     assert len(type_calls()) == 1
 
