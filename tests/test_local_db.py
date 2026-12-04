@@ -17,7 +17,7 @@ def _text(q) -> str:
     return q.as_string(None) if isinstance(q, sql.Composable) else q
 
 
-# ---------------------------------------------------------------------- .env rewrite
+# ---------------------------------------------------------------------- env file rewrite
 
 def test_update_env_replaces_in_place_and_appends():
     text = ("# live settings\n"
@@ -72,13 +72,25 @@ def test_update_env_result_parses_back():
     assert values["TOKEN_ENC_ALLOW_PLAINTEXT"] == "1" and values["SYNC_EVERY_SECONDS"] == "0"
 
 
+def test_update_env_removes_keys():
+    text = "A=1\nPG_ALLOW_REMOTE=1\n# PG_ALLOW_REMOTE=1\nexport PG_ALLOW_REMOTE = yes\nB=2"
+    out = ldb.update_env_text(text, {"A": "3"}, remove=("PG_ALLOW_REMOTE",))
+    assert out == "A=3\n# PG_ALLOW_REMOTE=1\nB=2"
+    assert ldb.update_env_text("A=1\n", {}, remove=("B",)) == "A=1\n"
+
+
 def test_new_password_is_random_and_url_safe():
     a, b = ldb.new_password(), ldb.new_password()
     assert a != b and len(a) >= 32
     ldb.update_env_text("", {"PG_PASSWORD": a})  # safe to write unquoted
 
 
-# ---------------------------------------------------------------------- .env.prod rule
+# ---------------------------------------------------------------------- env file names / rules
+
+def test_env_file_names():
+    assert (ldb.LOCAL_ENV_FILE, ldb.PROD_ENV_FILE, ldb.RETIRED_ENV_FILE) == (
+        ".env.local", ".env.production", ".env")
+
 
 def test_needs_prod_copy():
     remote = {"PG_HOST": "nya.postgres.database.azure.com"}
@@ -87,6 +99,15 @@ def test_needs_prod_copy():
     assert ldb.needs_prod_copy({}, prod_exists=False)  # unset host = the Azure default
     assert not ldb.needs_prod_copy({"PG_HOST": "localhost"}, prod_exists=False)
     assert not ldb.needs_prod_copy(None, prod_exists=False)  # no .env at all
+
+
+def test_local_seed_source():
+    # an existing .env.local is only updated
+    assert ldb.local_seed("L=1\n", "P=1\n", "E=1\n") == ("L=1\n", ".env.local")
+    # else the live settings, else the old .env, else nothing
+    assert ldb.local_seed(None, "P=1\n", "E=1\n") == ("P=1\n", ".env.production")
+    assert ldb.local_seed(None, None, "E=1\n") == ("E=1\n", ".env")
+    assert ldb.local_seed(None, None, None) == ("", None)
 
 
 # ---------------------------------------------------------------------- SQL / naming
@@ -194,7 +215,10 @@ class FakeConnect:
 
 # ---------------------------------------------------------------------- setup flow
 
-REMOTE_ENV = "# live\nPG_HOST=nya.postgres.database.azure.com\nPG_USER=me@x.com\nAPS_CLIENT_ID=c\n"
+REMOTE_ENV = ("# live\nPG_HOST=nya.postgres.database.azure.com\nPG_USER=me@x.com\nAPS_CLIENT_ID=c\n"
+              "TOKEN_ENC_KEYS=k1\nFIRM_ADMINS=a@x.com\nPG_ALLOW_REMOTE=1\n")
+LOCAL_KEYS = {"PG_HOST", "PG_PORT", "PG_USER", "PG_PASSWORD", "PG_DB", "PG_TEST_DB", "APP_ENV",
+              "TOKEN_ENC_ALLOW_PLAINTEXT", "SYNC_EVERY_SECONDS"}
 
 
 def _setup(tmp_path, argv, connect=None, pw="fixed-pw_123"):
@@ -207,16 +231,22 @@ def _setup(tmp_path, argv, connect=None, pw="fixed-pw_123"):
     return rc, out.getvalue(), connect, asked
 
 
+def _read(tmp_path, name):
+    return (tmp_path / name).read_text(encoding="utf-8")
+
+
 def test_setup_dry_run_changes_nothing(tmp_path):
     (tmp_path / ".env").write_text(REMOTE_ENV, encoding="utf-8")
     rc, out, connect, asked = _setup(tmp_path, ["--dry-run", "--port", "5433"])
     assert rc == 0 and not connect.calls and not asked
-    assert ".env.prod" in out and "5433" in out and "Dry run" in out
-    assert (tmp_path / ".env").read_text(encoding="utf-8") == REMOTE_ENV
-    assert not (tmp_path / ".env.prod").exists()
+    assert ".env.production" in out and ".env.local" in out
+    assert "5433" in out and "Dry run" in out
+    assert _read(tmp_path, ".env") == REMOTE_ENV
+    assert not (tmp_path / ".env.production").exists()
+    assert not (tmp_path / ".env.local").exists()
 
 
-def test_setup_creates_role_and_dbs_copies_prod_and_rewrites_env(tmp_path):
+def test_setup_creates_role_and_dbs_copies_prod_and_writes_local(tmp_path):
     (tmp_path / ".env").write_text(REMOTE_ENV, encoding="utf-8")
     rc, out, connect, asked = _setup(tmp_path, ["--port", "5433"])
     assert rc == 0 and len(asked) == 1
@@ -228,20 +258,44 @@ def test_setup_creates_role_and_dbs_copies_prod_and_rewrites_env(tmp_path):
     assert 'CREATE DATABASE "cadocmgr_dev" OWNER "cadocmgr_app"' in statements
     assert 'CREATE DATABASE "cadocmgr_test" OWNER "cadocmgr_app"' in statements
     assert connect.conns[0].closed
-    # the live settings are kept, untouched, in .env.prod
-    assert (tmp_path / ".env.prod").read_text(encoding="utf-8") == REMOTE_ENV
-    values = ldb.parse_env_text((tmp_path / ".env").read_text(encoding="utf-8"))
+    # .env is never modified; the live settings are copied verbatim to .env.production
+    assert _read(tmp_path, ".env") == REMOTE_ENV
+    assert _read(tmp_path, ".env.production") == REMOTE_ENV
+    assert "Copied .env to .env.production" in out
+    # .env.local starts from the live settings: the other keys carry over
+    text = _read(tmp_path, ".env.local")
+    values = ldb.parse_env_text(text)
+    assert text.startswith("# live\n")
     assert values["PG_HOST"] == "localhost" and values["PG_PORT"] == "5433"
-    assert values["PG_PASSWORD"] == "fixed-pw_123" and values["APS_CLIENT_ID"] == "c"
-    assert values["PG_USER"] == "cadocmgr_app"
-    assert (tmp_path / ".env").read_text(encoding="utf-8").startswith("# live\n")
+    assert values["PG_PASSWORD"] == "fixed-pw_123" and values["PG_USER"] == "cadocmgr_app"
+    assert values["PG_DB"] == "cadocmgr_dev" and values["PG_TEST_DB"] == "cadocmgr_test"
+    assert values["APP_ENV"] == "dev" and values["SYNC_EVERY_SECONDS"] == "0"
+    assert values["APS_CLIENT_ID"] == "c" and values["TOKEN_ENC_KEYS"] == "k1"
+    assert values["FIRM_ADMINS"] == "a@x.com"
+    assert "PG_ALLOW_REMOTE" not in values
+    # the old .env may go now
+    assert "delete .env" in out
     # neither password is ever printed
     assert "fixed-pw_123" not in out and "super-secret" not in out
 
 
-def test_setup_rerun_is_idempotent_and_keeps_existing_prod(tmp_path):
-    (tmp_path / ".env").write_text(REMOTE_ENV, encoding="utf-8")
-    (tmp_path / ".env.prod").write_text("PG_HOST=older\n", encoding="utf-8")
+def test_setup_seeds_local_from_existing_production_not_env(tmp_path):
+    (tmp_path / ".env").write_text("APS_CLIENT_ID=from_env\n", encoding="utf-8")
+    prod = "PG_HOST=nya.example.com\nPG_USER=me@x.com\nAPS_CLIENT_ID=from_prod\n"
+    (tmp_path / ".env.production").write_text(prod, encoding="utf-8")
+    rc, out, _, _ = _setup(tmp_path, [])
+    assert rc == 0 and ".env.production exists: kept" in out
+    assert _read(tmp_path, ".env.production") == prod  # never gets PG_PASSWORD / PG_TEST_DB
+    assert _read(tmp_path, ".env") == "APS_CLIENT_ID=from_env\n"
+    values = ldb.parse_env_text(_read(tmp_path, ".env.local"))
+    assert values["APS_CLIENT_ID"] == "from_prod" and values["PG_HOST"] == "localhost"
+
+
+def test_setup_rerun_only_updates_local_keys(tmp_path):
+    (tmp_path / ".env.production").write_text("PG_HOST=older\n", encoding="utf-8")
+    (tmp_path / ".env.local").write_text(
+        "# mine\nAPS_CLIENT_ID=keep\nPG_PORT=5433\nPG_PASSWORD=old\nPG_ALLOW_REMOTE=1\n",
+        encoding="utf-8")
     connect = FakeConnect(roles={"cadocmgr_app"}, databases={"cadocmgr_dev", "cadocmgr_test"})
     rc, out, connect, _ = _setup(tmp_path, [], connect=connect)
     assert rc == 0
@@ -249,15 +303,35 @@ def test_setup_rerun_is_idempotent_and_keeps_existing_prod(tmp_path):
     assert not any(q.startswith(("CREATE ROLE", "CREATE DATABASE")) for q in statements)
     assert any(q.startswith('ALTER ROLE "cadocmgr_app"') for q in statements)
     assert 'ALTER DATABASE "cadocmgr_dev" OWNER TO "cadocmgr_app"' in statements
-    assert (tmp_path / ".env.prod").read_text(encoding="utf-8") == "PG_HOST=older\n"
-    assert ldb.parse_env_text((tmp_path / ".env").read_text())["PG_PORT"] == "5432"
+    assert _read(tmp_path, ".env.production") == "PG_HOST=older\n"
+    assert not (tmp_path / ".env").exists()  # never created
+    text = _read(tmp_path, ".env.local")
+    values = ldb.parse_env_text(text)
+    assert text.startswith("# mine\nAPS_CLIENT_ID=keep\n")
+    assert values["PG_PORT"] == "5432" and values["PG_PASSWORD"] == "fixed-pw_123"
+    assert set(values) == LOCAL_KEYS | {"APS_CLIENT_ID"}  # PG_ALLOW_REMOTE removed
 
 
-def test_setup_local_env_is_not_copied(tmp_path):
-    (tmp_path / ".env").write_text("PG_HOST=localhost\nPG_PASSWORD=old\n", encoding="utf-8")
+def test_setup_local_env_is_not_copied_to_production(tmp_path):
+    (tmp_path / ".env").write_text("PG_HOST=localhost\nPG_PASSWORD=old\nX=1\n", encoding="utf-8")
     rc, _, _, _ = _setup(tmp_path, [])
-    assert rc == 0 and not (tmp_path / ".env.prod").exists()
-    assert ldb.parse_env_text((tmp_path / ".env").read_text())["PG_PASSWORD"] == "fixed-pw_123"
+    assert rc == 0 and not (tmp_path / ".env.production").exists()
+    assert _read(tmp_path, ".env") == "PG_HOST=localhost\nPG_PASSWORD=old\nX=1\n"
+    values = ldb.parse_env_text(_read(tmp_path, ".env.local"))
+    assert values["PG_PASSWORD"] == "fixed-pw_123" and values["X"] == "1"
+
+
+def test_setup_without_any_env_file(tmp_path):
+    rc, _, _, _ = _setup(tmp_path, [])
+    assert rc == 0 and not (tmp_path / ".env.production").exists()
+    assert not (tmp_path / ".env").exists()
+    assert set(ldb.parse_env_text(_read(tmp_path, ".env.local"))) == LOCAL_KEYS
+
+
+def test_setup_points_at_older_env_prod(tmp_path):
+    (tmp_path / ".env.prod").write_text("PG_HOST=nya.example.com\n", encoding="utf-8")
+    rc, out, _, _ = _setup(tmp_path, ["--dry-run"])
+    assert rc == 0 and "rename .env.prod to .env.production" in out
 
 
 def test_setup_connect_failure_changes_no_file(tmp_path):
@@ -268,8 +342,9 @@ def test_setup_connect_failure_changes_no_file(tmp_path):
 
     rc, out, _, _ = _setup(tmp_path, [], connect=refuse)
     assert rc == 1 and "password authentication failed" in out
-    assert (tmp_path / ".env").read_text(encoding="utf-8") == REMOTE_ENV
-    assert not (tmp_path / ".env.prod").exists()
+    assert _read(tmp_path, ".env") == REMOTE_ENV
+    assert not (tmp_path / ".env.production").exists()
+    assert not (tmp_path / ".env.local").exists()
 
 
 # ---------------------------------------------------------------------- refresh plan
@@ -344,9 +419,9 @@ class FakeRun:
 
 def _write_envs(tmp_path, local=LOCAL_ENV, prod=PROD_ENV):
     if local is not None:
-        (tmp_path / ".env").write_text(local, encoding="utf-8")
+        (tmp_path / ".env.local").write_text(local, encoding="utf-8")
     if prod is not None:
-        (tmp_path / ".env.prod").write_text(prod, encoding="utf-8")
+        (tmp_path / ".env.production").write_text(prod, encoding="utf-8")
 
 
 def _refresh(tmp_path, argv=("--yes",), connect=None, run=None, answer="yes"):
@@ -417,8 +492,8 @@ def test_refresh_scrub_failure_drops_the_copy(tmp_path):
 
 
 @pytest.mark.parametrize("local,prod,match", [
-    (None, PROD_ENV, "no .env"),
-    (LOCAL_ENV, None, "no .env.prod"),
+    (None, PROD_ENV, "no .env.local"),
+    (LOCAL_ENV, None, "no .env.production"),
     (PROD_ENV, PROD_ENV, "not a local database"),
 ])
 def test_refresh_refusals_touch_nothing(tmp_path, local, prod, match):

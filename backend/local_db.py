@@ -2,10 +2,11 @@
 `scripts/local_db_refresh.py` (run from the repo root; the user runs them, never the app).
 
 setup: creates the login role `cadocmgr_app` (random password) and the databases `cadocmgr_dev` /
-`cadocmgr_test` it owns on the local server, then points `.env` at them (the live settings are
-copied to `.env.prod` first when `.env` still points at Azure).
-refresh: copies the live database (from `.env.prod`, Entra token, read-only session) into the
-local `cadocmgr_dev` and deletes the copied ACC tokens and OAuth states (a local token refresh
+`cadocmgr_test` it owns on the local server, then writes them into `.env.local` (created from the
+live settings, so the other keys carry over). It never modifies the retired `.env`: it only reads it
+once, copying it verbatim to `.env.production` when that file is absent and `.env` points at Azure.
+refresh: copies the live database (from `.env.production`, Entra token, read-only session) into the
+local `cadocmgr_dev` (from `.env.local`) and deletes the copied ACC tokens and OAuth states (a local token refresh
 would rotate the live refresh token and disconnect the live project).
 
 Everything that decides something is a small pure function; the database, the PostgreSQL tools,
@@ -28,7 +29,14 @@ from pathlib import Path
 from dotenv import dotenv_values
 from psycopg import sql
 
-from backend.settings import DEFAULT_PG_HOST, DEFAULT_PG_PORT, is_local_host
+from backend.settings import (
+    DEFAULT_PG_HOST,
+    DEFAULT_PG_PORT,
+    LOCAL_ENV_FILE,
+    PROD_ENV_FILE,
+    RETIRED_ENV_FILE,
+    is_local_host,
+)
 
 APP_ROLE = "cadocmgr_app"
 DEV_DB = "cadocmgr_dev"
@@ -36,8 +44,9 @@ TEST_DB = "cadocmgr_test"
 SUPERUSER = "postgres"
 LOCAL_HOST = "localhost"
 PG_ROOT = r"C:\Program Files\PostgreSQL"
-ENV_FILE = ".env"
-PROD_ENV_FILE = ".env.prod"
+OLD_PROD_ENV_FILE = ".env.prod"  # the first layout's live settings: renamed by hand
+# Never in the local file: it would let a local run reach the live database.
+LOCAL_FORBIDDEN_KEYS = ("PG_ALLOW_REMOTE",)
 # Deleted from the local copy: tokens / OAuth states of the live ACC connection.
 SCRUB_TABLES = ("acc_credentials", "oauth_states")
 COUNT_TABLES = ("projects", "project_members", "rfis", "rfi_derived", "people", "views",
@@ -55,7 +64,7 @@ def new_password() -> str:
 
 
 def local_env_values(port: int, password: str) -> dict[str, str]:
-    """What setup writes into `.env` (other keys stay as they are)."""
+    """What setup writes into `.env.local` (other keys stay as they are)."""
     return {
         "PG_HOST": LOCAL_HOST,
         "PG_PORT": str(port),
@@ -73,10 +82,11 @@ def parse_env_text(text: str) -> dict[str, str | None]:
     return dict(dotenv_values(stream=io.StringIO(text)))
 
 
-def update_env_text(text: str, values: Mapping[str, str]) -> str:
+def update_env_text(text: str, values: Mapping[str, str], remove=()) -> str:
     """`text` (an env file) with each key of `values` set: every assignment of the key is
-    replaced in place, a missing key is appended. Other lines, comments (also commented-out
-    assignments) and the line endings stay as they are."""
+    replaced in place, a missing key is appended; every assignment of a key in `remove` is
+    dropped. Other lines, comments (also commented-out assignments) and the line endings stay
+    as they are."""
     for key, value in values.items():
         if not _SAFE_VALUE.match(value):
             raise ValueError(f"{key}: value needs quoting; refusing to write it")
@@ -85,6 +95,8 @@ def update_env_text(text: str, values: Mapping[str, str]) -> str:
     seen: set[str] = set()
     for line in text.splitlines(keepends=True):
         m = _KEY_RE.match(line)
+        if m and m.group(1) in remove:
+            continue
         if m and m.group(1) in values:
             key = m.group(1)
             ending = line[len(line.rstrip("\r\n")):]
@@ -101,12 +113,24 @@ def update_env_text(text: str, values: Mapping[str, str]) -> str:
 
 
 def needs_prod_copy(env_values: Mapping[str, str | None] | None, prod_exists: bool) -> bool:
-    """Copy `.env` to `.env.prod` before pointing it at the local database: only when `.env`
-    exists, still points at a remote host (the Azure default when PG_HOST is unset) and no
-    `.env.prod` is there yet (never overwrite it)."""
+    """Copy the retired `.env` verbatim to `.env.production`: only when `.env` exists, points
+    at a remote host (the Azure default when PG_HOST is unset) and no `.env.production` is
+    there yet (never overwrite it)."""
     if env_values is None or prod_exists:
         return False
     return not is_local_host(env_values.get("PG_HOST") or DEFAULT_PG_HOST)
+
+
+def local_seed(local_text: str | None, prod_text: str | None,
+               env_text: str | None) -> tuple[str, str | None]:
+    """The text `.env.local` is written from, and the file it came from: an existing
+    `.env.local` (only its local keys change), else `.env.production`, else the retired `.env`
+    (so the non-database keys carry over), else empty."""
+    for text, name in ((local_text, LOCAL_ENV_FILE), (prod_text, PROD_ENV_FILE),
+                       (env_text, RETIRED_ENV_FILE)):
+        if text is not None:
+            return text, name
+    return "", None
 
 
 def pg_bin(tool: str, root: str | os.PathLike = PG_ROOT,
@@ -188,28 +212,45 @@ def setup_main(argv: list[str] | None = None, *, root: Path | None = None,
     out = out or sys.stdout
     ap = argparse.ArgumentParser(
         prog="local_db_setup.py",
-        description="Create the local role and databases and point .env at them.")
+        description="Create the local role and databases and write them into .env.local"
+                    " (the live settings stay in .env.production; .env is never modified).")
     ap.add_argument("--port", type=int, default=DEFAULT_PG_PORT,
                     help="local PostgreSQL port (default 5432)")
     ap.add_argument("--dry-run", action="store_true", help="print the plan, change nothing")
     args = ap.parse_args(argv)
 
     root = Path(root or Path.cwd())
-    env_path, prod_path = root / ENV_FILE, root / PROD_ENV_FILE
+    env_path, prod_path = root / RETIRED_ENV_FILE, root / PROD_ENV_FILE
+    local_path = root / LOCAL_ENV_FILE
     env_text = _read_text(env_path)
     env_values = None if env_text is None else parse_env_text(env_text)
-    copy_prod = needs_prod_copy(env_values, prod_path.is_file())
+    prod_text = _read_text(prod_path)
+    copy_prod = needs_prod_copy(env_values, prod_text is not None)
+    local_text = _read_text(local_path)
+    # after the copy `.env.production` holds `.env`'s text
+    _, seed_from = local_seed(local_text, env_text if copy_prod else prod_text, env_text)
     keys = list(local_env_values(args.port, "x"))
 
     print(f"Local server: {LOCAL_HOST}:{args.port} (superuser {SUPERUSER})", file=out)
     print(f"Role {APP_ROLE} (login, new random password); databases {DEV_DB} and {TEST_DB}"
           f" owned by it", file=out)
     if copy_prod:
-        print(f"{ENV_FILE} points at a remote database: copy it to {PROD_ENV_FILE} first"
-              " (live settings kept for deliberate use)", file=out)
-    elif env_values is not None and prod_path.is_file():
+        print(f"{RETIRED_ENV_FILE} points at a remote database: copy it to {PROD_ENV_FILE}"
+              f" (live settings kept for deliberate use; {RETIRED_ENV_FILE} itself is not"
+              " changed)", file=out)
+    elif prod_text is not None:
         print(f"{PROD_ENV_FILE} exists: kept as it is", file=out)
-    print(f"Set in {ENV_FILE}: " + ", ".join(keys) + " (other keys unchanged)", file=out)
+    elif (root / OLD_PROD_ENV_FILE).is_file():
+        print(f"Found {OLD_PROD_ENV_FILE} (older layout): rename {OLD_PROD_ENV_FILE} to"
+              f" {PROD_ENV_FILE} to keep the live settings for deliberate use", file=out)
+    if local_text is not None:
+        print(f"Update {LOCAL_ENV_FILE}: " + ", ".join(keys) + " (other keys unchanged)",
+              file=out)
+    else:
+        origin = f"a copy of {seed_from}" if seed_from else "an empty file"
+        print(f"Create {LOCAL_ENV_FILE} from {origin} (its other keys carry over) and set: "
+              + ", ".join(keys), file=out)
+    print(f"{LOCAL_ENV_FILE} never keeps " + ", ".join(LOCAL_FORBIDDEN_KEYS), file=out)
     if args.dry_run:
         print("Dry run: nothing changed.", file=out)
         return 0
@@ -240,10 +281,15 @@ def setup_main(argv: list[str] | None = None, *, root: Path | None = None,
 
     if copy_prod:
         shutil.copy2(env_path, prod_path)
-        print(f"Copied {ENV_FILE} to {PROD_ENV_FILE}", file=out)
-    _write_text(env_path, update_env_text(env_text or "", local_env_values(args.port, password)))
-    print(f"{ENV_FILE} now points at {LOCAL_HOST}:{args.port}/{DEV_DB} (tests:"
+        print(f"Copied {RETIRED_ENV_FILE} to {PROD_ENV_FILE}", file=out)
+    seed, _ = local_seed(local_text, _read_text(prod_path), env_text)
+    _write_text(local_path, update_env_text(seed, local_env_values(args.port, password),
+                                            remove=LOCAL_FORBIDDEN_KEYS))
+    print(f"{LOCAL_ENV_FILE} now points at {LOCAL_HOST}:{args.port}/{DEV_DB} (tests:"
           f" {TEST_DB}). Copy the live data in with scripts/local_db_refresh.py.", file=out)
+    if env_path.is_file():
+        print(f"{RETIRED_ENV_FILE} is no longer read: check {LOCAL_ENV_FILE} and"
+              f" {PROD_ENV_FILE}, then delete {RETIRED_ENV_FILE}.", file=out)
     return 0
 
 
@@ -254,15 +300,15 @@ class Refused(Exception):
 
 
 def refresh_plan(local: Mapping[str, str | None], live: Mapping[str, str | None]) -> dict:
-    """Target (local, from `.env`) and source (live, from `.env.prod`) connection settings.
+    """Target (local, from `.env.local`) and source (live, from `.env.production`) settings.
     Raises `Refused` unless the target is local and the source is a remote (Entra) host."""
     host = (local.get("PG_HOST") or DEFAULT_PG_HOST).strip()
     if not is_local_host(host):
-        raise Refused(f"{ENV_FILE} points at {host!r}, not a local database: run"
+        raise Refused(f"{LOCAL_ENV_FILE} points at {host!r}, not a local database: run"
                       " scripts/local_db_setup.py first; the refresh only writes locally")
     for key in ("PG_USER", "PG_PASSWORD", "PG_DB"):
         if not (local.get(key) or "").strip():
-            raise Refused(f"{ENV_FILE} has no {key}: run scripts/local_db_setup.py first")
+            raise Refused(f"{LOCAL_ENV_FILE} has no {key}: run scripts/local_db_setup.py first")
     live_host = (live.get("PG_HOST") or DEFAULT_PG_HOST).strip()
     if is_local_host(live_host):
         raise Refused(f"{PROD_ENV_FILE} points at a local host ({live_host!r}): it must hold"
@@ -326,16 +372,18 @@ def refresh_main(argv: list[str] | None = None, *, root: Path | None = None,
     out = out or sys.stdout
     ap = argparse.ArgumentParser(
         prog="local_db_refresh.py",
-        description="Copy the live database (.env.prod) into the local dev database (.env).")
+        description="Copy the live database (.env.production) into the local dev database"
+                    " (.env.local).")
     ap.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     args = ap.parse_args(argv)
 
     root = Path(root or Path.cwd())
     environ = dict(os.environ if environ is None else environ)
-    local_text, live_text = _read_text(root / ENV_FILE), _read_text(root / PROD_ENV_FILE)
+    local_text = _read_text(root / LOCAL_ENV_FILE)
+    live_text = _read_text(root / PROD_ENV_FILE)
     try:
         if local_text is None:
-            raise Refused(f"no {ENV_FILE}: run scripts/local_db_setup.py first")
+            raise Refused(f"no {LOCAL_ENV_FILE}: run scripts/local_db_setup.py first")
         if live_text is None:
             raise Refused(f"no {PROD_ENV_FILE}: it holds the live settings to copy from")
         plan = refresh_plan(parse_env_text(local_text), parse_env_text(live_text))
