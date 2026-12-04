@@ -189,64 +189,64 @@ def env(clock):
 
 DECISION = {"rfiId": "x", "decision": "accepted", "expectedVersion": None, "signature": "s"}
 PROTECTED = [
-    ("GET", "/api/me", None),
-    ("GET", "/api/projects", None),
-    ("GET", "/api/admin/health", None),
-    ("GET", "/api/admin/metrics", None),
-    ("GET", BASE, None),
-    ("POST", f"{BASE}/connection/connect", None),
-    ("POST", f"{BASE}/connection/disconnect", None),
-    ("GET", f"{BASE}/views/INC%203", None),
-    ("POST", f"{BASE}/views/INC%203/decisions", DECISION),
-    ("POST", f"{BASE}/views/INC%203/seen", {"cutoff": "2026-11-25T12:00:00+00:00"}),
-    ("POST", f"{BASE}/views/refresh", None),
-    ("POST", f"{BASE}/sync", None),
-    ("GET", f"{BASE}/rfis/attributes", None),
-    ("GET", f"{BASE}/rfis/find?number=5887", None),
-    ("GET", f"{BASE}/rfis/{fx.RFI_05887['id']}", None),
-    ("GET", f"{BASE}/lookups", None),
-    ("GET", f"{BASE}/config/increments", None),
-    ("POST", f"{BASE}/config/increments", {"configs": {"INC 1": {"searchTerm": "x"}}}),
-    ("GET", f"{BASE}/rfis/{fx.RFI_05887['id']}/attachments", None),
-    ("POST", f"{BASE}/rfis/{fx.RFI_05887['id']}/attachments/zip", None),
-    ("POST", f"{BASE}/rfis/{fx.RFI_05887['id']}/attachments/file", {"ref": "x"}),
-    ("POST", "/api/projects", {"id": "new-1", "name": "New"}),
-    ("PATCH", BASE, {"name": "Renamed"}),
-    ("GET", f"{BASE}/connection", None),
-    ("GET", f"{BASE}/platform/hubs", None),
-    ("GET", f"{BASE}/platform/hubs/b.hub-1/projects", None),
+    ("GET", "/api/me", None, "user"),
+    ("GET", "/api/projects", None, "user"),
+    ("GET", "/api/admin/health", None, "admin"),
+    ("GET", "/api/admin/metrics", None, "admin"),
+    ("GET", BASE, None, "view"),
+    ("POST", f"{BASE}/connection/connect", None, "connect"),
+    ("POST", f"{BASE}/connection/disconnect", None, "connect"),
+    ("GET", f"{BASE}/views/INC%203", None, "view"),
+    ("POST", f"{BASE}/views/INC%203/decisions", DECISION, "decide"),
+    ("POST", f"{BASE}/views/INC%203/seen", {"cutoff": "2026-11-25T12:00:00+00:00"}, "view"),
+    ("POST", f"{BASE}/views/refresh", None, "view"),
+    ("POST", f"{BASE}/sync", None, "view"),
+    ("GET", f"{BASE}/rfis/attributes", None, "view"),
+    ("GET", f"{BASE}/rfis/find?number=5887", None, "view"),
+    ("GET", f"{BASE}/rfis/{fx.RFI_05887['id']}", None, "view"),
+    ("GET", f"{BASE}/lookups", None, "view"),
+    ("GET", f"{BASE}/config/increments", None, "view"),
+    ("POST", f"{BASE}/config/increments", {"configs": {"INC 1": {"searchTerm": "x"}}}, "edit_settings"),
+    ("GET", f"{BASE}/rfis/{fx.RFI_05887['id']}/attachments", None, "export"),
+    ("POST", f"{BASE}/rfis/{fx.RFI_05887['id']}/attachments/zip", None, "export"),
+    ("POST", f"{BASE}/rfis/{fx.RFI_05887['id']}/attachments/file", {"ref": "x"}, "export"),
+    ("POST", "/api/projects", {"id": "new-1", "name": "New"}, "create_project"),
+    ("PATCH", BASE, {"name": "Renamed"}, "manage_project"),
+    ("GET", f"{BASE}/connection", None, "manage_members"),
+    ("GET", f"{BASE}/platform/hubs", None, "connect"),
+    ("GET", f"{BASE}/platform/hubs/b.hub-1/projects", None, "connect"),
     ("PUT", f"{BASE}/platform-project",
-     {"hubId": "b.hub-1", "projectId": "plat-b", "name": "Project B", "region": "US"}),
-    ("GET", f"{BASE}/members", None),
-    ("POST", f"{BASE}/members", {"email": "new@nya.com", "role": "staff"}),
-    ("DELETE", f"{BASE}/members/user%40nya.com", None),
-    ("PATCH", f"{BASE}/members/user%40nya.com", {"initials": "UU"}),
-    ("GET", f"{BASE}/audit", None),
-    ("POST", f"{BASE}/audit/export", {"kind": "excel", "view": "INC 3", "rows": 1}),
-    ("GET", f"{BASE}/fields", None),
-    ("PATCH", f"{BASE}/fields/status", {"hidden": True, "version": 0}),
-    ("PATCH", f"{BASE}/fields/status/options/open", {"hidden": True, "version": 0}),
-    ("POST", f"{BASE}/fields/import", None),
-    ("GET", f"{BASE}/views", None),
-    ("POST", f"{BASE}/views", {"name": "Mine", "visibility": "private"}),
-    ("PUT", f"{BASE}/views/order", {"ids": []}),
-    ("PUT", f"{BASE}/views/INC%203", {"version": 1, "name": "X"}),
-    ("DELETE", f"{BASE}/views/INC%203?version=1", None),
-    ("GET", f"{BASE}/views/INC%203/rows", None),
-    ("POST", f"{BASE}/conditions/try", {"kind": "rfi", "target": "filter"}),
-    ("GET", f"{BASE}/conditions/schema", None),
-    ("POST", f"{BASE}/conditions/tags/parse", {"tagSet": "inc", "text": "INC 3"}),
-    ("GET", f"{BASE}/settings/scope", None),
-    ("PUT", f"{BASE}/settings/scope", {"version": 0, "value": None}),
-    ("GET", f"{BASE}/settings/received", None),
-    ("PUT", f"{BASE}/settings/received", {"version": 0, "value": None}),
-    ("GET", f"{BASE}/settings/tags", None),
-    ("PUT", f"{BASE}/settings/tags", {"version": 0, "value": []}),
-    ("GET", f"{BASE}/highlight-rules", None),
-    ("POST", f"{BASE}/highlight-rules", {"kind": "rfi", "name": "X", "color": "red"}),
-    ("PUT", f"{BASE}/highlight-rules/order", {"kind": "rfi", "ids": []}),
-    ("PUT", f"{BASE}/highlight-rules/hr_000001", {"version": 1, "name": "X"}),
-    ("DELETE", f"{BASE}/highlight-rules/hr_000001?version=1", None),
+     {"hubId": "b.hub-1", "projectId": "plat-b", "name": "Project B", "region": "US"}, "connect"),
+    ("GET", f"{BASE}/members", None, "manage_members"),
+    ("POST", f"{BASE}/members", {"email": "new@nya.com", "role": "staff"}, "manage_members"),
+    ("DELETE", f"{BASE}/members/user%40nya.com", None, "manage_members"),
+    ("PATCH", f"{BASE}/members/user%40nya.com", {"initials": "UU"}, "manage_members"),
+    ("GET", f"{BASE}/audit", None, "manage_members"),
+    ("POST", f"{BASE}/audit/export", {"kind": "excel", "view": "INC 3", "rows": 1}, "export"),
+    ("GET", f"{BASE}/fields", None, "view"),
+    ("PATCH", f"{BASE}/fields/status", {"hidden": True, "version": 0}, "edit_settings"),
+    ("PATCH", f"{BASE}/fields/status/options/open", {"hidden": True, "version": 0}, "edit_settings"),
+    ("POST", f"{BASE}/fields/import", None, "edit_settings"),
+    ("GET", f"{BASE}/views", None, "view"),
+    ("POST", f"{BASE}/views", {"name": "Mine", "visibility": "private"}, "view"),
+    ("PUT", f"{BASE}/views/order", {"ids": []}, "edit_settings"),
+    ("PUT", f"{BASE}/views/INC%203", {"version": 1, "name": "X"}, "view"),
+    ("DELETE", f"{BASE}/views/INC%203?version=1", None, "view"),
+    ("GET", f"{BASE}/views/INC%203/rows", None, "view"),
+    ("POST", f"{BASE}/conditions/try", {"kind": "rfi", "target": "filter"}, "view"),
+    ("GET", f"{BASE}/conditions/schema", None, "view"),
+    ("POST", f"{BASE}/conditions/tags/parse", {"tagSet": "inc", "text": "INC 3"}, "view"),
+    ("GET", f"{BASE}/settings/scope", None, "view"),
+    ("PUT", f"{BASE}/settings/scope", {"version": 0, "value": None}, "edit_settings"),
+    ("GET", f"{BASE}/settings/received", None, "view"),
+    ("PUT", f"{BASE}/settings/received", {"version": 0, "value": None}, "edit_settings"),
+    ("GET", f"{BASE}/settings/tags", None, "view"),
+    ("PUT", f"{BASE}/settings/tags", {"version": 0, "value": []}, "edit_settings"),
+    ("GET", f"{BASE}/highlight-rules", None, "view"),
+    ("POST", f"{BASE}/highlight-rules", {"kind": "rfi", "name": "X", "color": "red"}, "edit_rules"),
+    ("PUT", f"{BASE}/highlight-rules/order", {"kind": "rfi", "ids": []}, "edit_rules"),
+    ("PUT", f"{BASE}/highlight-rules/hr_000001", {"version": 1, "name": "X"}, "edit_rules"),
+    ("DELETE", f"{BASE}/highlight-rules/hr_000001?version=1", None, "edit_rules"),
 ]
 PUBLIC = {"/api/acc/connect/start", "/callback", "/api/health"}
 
@@ -267,13 +267,13 @@ def test_requires_bearer_except_oauth_routes(env):
     declared = {(m, r.path) for r in env.app.routes if hasattr(r, "methods")
                 for m in r.methods if m != "HEAD"
                 if r.path.startswith("/api") or r.path == "/callback"}
-    covered = {(m, _template(p)) for m, p, _ in PROTECTED}
+    covered = {(m, _template(p)) for m, p, _, _ in PROTECTED}
     assert {(m, p) for m, p in declared if p not in PUBLIC} == covered
 
 
 # one test per route, so xdist spreads the sweep over the workers
-@pytest.mark.parametrize("method,path,body", PROTECTED,
-                         ids=[f"{m} {_template(p)}" for m, p, _ in PROTECTED])
+@pytest.mark.parametrize("method,path,body", [e[:3] for e in PROTECTED],
+                         ids=[f"{m} {_template(p)}" for m, p, _, _ in PROTECTED])
 def test_protected_route_without_bearer_is_401(env, method, path, body):
     for headers in ({}, {"Authorization": "Bearer junk"}, {"Authorization": "Basic x"}):
         r = env.http.request(method, path, json=body, headers=headers)
@@ -418,8 +418,44 @@ def test_archived_project_404_for_pm_200_for_admin(env):
     assert _ids(env.http.get("/api/projects", headers=PM_AUTH)) == []
 
 
+# (role id, headers, Access as access.py models that user on P; "assigned" principal = a
+# principal who is also a project member)
+ROLES = [
+    ("pm", PM_AUTH, ("pm", True)),
+    ("staff", AUTH, ("staff", True)),
+    ("principal", PRINCIPAL_AUTH, ("principal", False)),
+    ("principal_assigned", PRINCIPAL_AUTH, ("principal", True)),
+]
+
+
+def _expect_forbidden(access, action: str) -> bool:
+    from backend.access import Access, allowed
+    if action == "user":
+        return False
+    if action == "admin":  # firm Admins only (require_admin); none of ROLES is one
+        return True
+    return not allowed(Access(*access), action)
+
+
+# one test per route and role (a fresh app each: an allowed write must not leak into the
+# next role's request), so xdist spreads the sweep over the workers
+@pytest.mark.parametrize("method,path,body,action", PROTECTED,
+                         ids=[f"{m} {_template(p)}" for m, p, _, _ in PROTECTED])
+@pytest.mark.parametrize("role,headers,access", ROLES, ids=[r[0] for r in ROLES])
+def test_role_route_matrix(clock, method, path, body, action, role, headers, access):
+    """T5: each route answers 403 exactly when access.allowed(role, its action) is false."""
+    env = make(clock)
+    if role == "principal_assigned":
+        env.store.upsert_member(P, PRINCIPAL.upn, "staff", "admin@nya.com")
+    r = env.http.request(method, path, json=body, headers=headers)
+    if _expect_forbidden(access, action):
+        assert r.status_code == 403 and r.json() == {"error": "forbidden"}, (role, r.text)
+    else:
+        assert r.status_code != 403, (role, action, r.text)
+
+
 def test_non_member_403(env):
-    for method, path, body in PROTECTED:
+    for method, path, body, _ in PROTECTED:
         if not path.startswith(BASE):
             continue
         r = env.http.request(method, path, json=body, headers=OUTSIDER_AUTH)
