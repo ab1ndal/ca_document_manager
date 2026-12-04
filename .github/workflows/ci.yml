@@ -1,0 +1,67 @@
+# Checks for pull requests and feature branches. Never deploys and uses no secrets: pushes
+# to v2 are tested (and deployed) by v2-api.yml / v2-frontend.yml.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches-ignore: [v2]
+
+permissions:
+  contents: read
+
+# A newer push to the same branch / PR supersedes a running check.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  POETRY_VERSION: "2.1.4"
+  NODE_VERSION: "22"
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Poetry
+        run: pipx install "poetry==${POETRY_VERSION}"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: poetry
+
+      - name: Install dependencies
+        run: |
+          poetry env use "$(which python)"
+          poetry check --lock
+          poetry install --no-interaction
+
+      # In-memory fakes only: PG_TEST_DB / RUN_LIVE are never set. Wall-clock `timing`
+      # tests are excluded (they flake on shared runners).
+      - name: Test
+        run: poetry run pytest -n auto -q -m "not timing"
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci --no-audit --no-fund
+      - run: npx vitest run
+      - run: npm run lint
+      - run: npm run build

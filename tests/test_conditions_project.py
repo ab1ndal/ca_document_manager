@@ -207,7 +207,6 @@ def test_live_scope_rows_stale_fallback_no_writes(memory_store, clock):
     gone = fx.make_rfi(status="closed")
     store.upsert_search_rows(P, [a, b, gone])
     store.mark_deleted(P, {gone["id"]})
-    t0 = clock()
     cp.ensure_scope(store, P)
     # current: the stored rows, not stale
     rows, stale = cp.live_scope_rows(snapshot_cli.MemoStore(store), P, cp.context(store, P))

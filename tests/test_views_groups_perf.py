@@ -17,17 +17,21 @@ from tests.fakes import FakeClock, InMemoryStore
 from tests.test_views_conditions import ALICE, BY, P
 
 N_TOTAL, N_WITH_NYA, N_OPEN_OTHER = 6500, 150, 150
+# the behaviour (not timing) tests: same shape, small (the real-size data is only for the
+# `timing` test, rule 8; building it costs ~10 s per test)
+S_TOTAL, S_WITH_NYA, S_OPEN_OTHER = 130, 15, 15
 RUNS = 40
 LOG_ENTRIES = 25  # per RFI: the coverage counter must not scan the stored logs
 
 
-def _rows() -> list[dict]:
+def _rows(total: int = N_TOTAL, with_nya: int = N_WITH_NYA,
+          open_other: int = N_OPEN_OTHER) -> list[dict]:
     mk = fx.make_rfi
-    rows = [mk(title=f"INC 3 - Open item {i}") for i in range(N_WITH_NYA)]
+    rows = [mk(title=f"INC 3 - Open item {i}") for i in range(with_nya)]
     rows += [mk(title=f"INC 3 - Answered item {i}", status="answered")
-             for i in range(N_OPEN_OTHER)]
+             for i in range(open_other)]
     rows += [mk(title=f"INC {1 + i % 6} - Closed item {i}", status="closed")
-             for i in range(N_TOTAL - N_WITH_NYA - N_OPEN_OTHER)]
+             for i in range(total - with_nya - open_other)]
     return rows
 
 
@@ -65,6 +69,12 @@ def stores():
     # involvement hashes are the ones the requests compute (no stale path)
     rows = _rows()
     return _store(rows, widened=True), _store(rows, widened=False)
+
+
+@pytest.fixture
+def grouped_store():
+    """The project after the rule switch, small (behaviour tests)."""
+    return _store(_rows(S_TOTAL, S_WITH_NYA, S_OPEN_OTHER), widened=True)
 
 
 @pytest.mark.parametrize("manager", [False, True], ids=["staff", "manager"])
@@ -106,10 +116,9 @@ def _time(grouped, today, manager, ta, tb):
         tb.append(time.perf_counter() - t)
 
 
-def test_with_nya_classifies_only_group_1_rows(stores, monkeypatch):
-    grouped_store, _ = stores
+def test_with_nya_classifies_only_group_1_rows(grouped_store, monkeypatch):
     group1 = {r.data["id"] for r in grouped_store.view_rows(P, GROUP_WITH_NYA)}
-    assert len(group1) == N_WITH_NYA
+    assert len(group1) == S_WITH_NYA
     placed, built = [], []
     real_place, real_row = ViewService._place, ViewService._row
 
@@ -125,13 +134,12 @@ def test_with_nya_classifies_only_group_1_rows(stores, monkeypatch):
     res = ViewService(grouped_store, P, conditions_mode="conditions").get_view_rows(
         "inc-3", ALICE)
     assert placed and set(placed) <= group1 and set(built) <= group1
-    assert len(placed) == N_WITH_NYA and res["groupCounts"]["closed"] == (
-        N_TOTAL - N_WITH_NYA - N_OPEN_OTHER)
+    assert len(placed) == S_WITH_NYA and res["groupCounts"]["closed"] == (
+        S_TOTAL - S_WITH_NYA - S_OPEN_OTHER)
 
 
-def test_closed_group_for_a_manager_reads_counters_once(stores, monkeypatch):
+def test_closed_group_for_a_manager_reads_counters_once(grouped_store, monkeypatch):
     """Group 3 with notices: one coverage read per request, all its rows, counts consistent."""
-    grouped_store, _ = stores
     calls = []
     real = grouped_store.view_health
     monkeypatch.setattr(grouped_store, "view_health",
@@ -141,4 +149,4 @@ def test_closed_group_for_a_manager_reads_counters_once(stores, monkeypatch):
     assert calls == [P]
     assert res["group"] == "closed" and res["coverage"] is None  # every log stored, current
     assert res["notices"]["ungrouped"] == 0
-    assert res["groupCounts"]["closed"] == N_TOTAL - N_WITH_NYA - N_OPEN_OTHER
+    assert res["groupCounts"]["closed"] == S_TOTAL - S_WITH_NYA - S_OPEN_OTHER

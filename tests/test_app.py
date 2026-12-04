@@ -262,18 +262,22 @@ def _template(path: str) -> str:
 
 
 def test_requires_bearer_except_oauth_routes(env):
-    # every API route is either protected (checked below) or one of the public ones
+    # every API route is either protected (each checked by the test below) or a public one
     declared = {(m, r.path) for r in env.app.routes if hasattr(r, "methods")
                 for m in r.methods if m != "HEAD"
                 if r.path.startswith("/api") or r.path == "/callback"}
     covered = {(m, _template(p)) for m, p, _ in PROTECTED}
     assert {(m, p) for m, p in declared if p not in PUBLIC} == covered
 
-    for method, path, body in PROTECTED:
-        for headers in ({}, {"Authorization": "Bearer junk"}, {"Authorization": "Basic x"}):
-            r = env.http.request(method, path, json=body, headers=headers)
-            assert r.status_code == 401, (method, path, headers, r.text)
-            assert r.json() == {"error": "unauthenticated"}
+
+# one test per route, so xdist spreads the sweep over the workers
+@pytest.mark.parametrize("method,path,body", PROTECTED,
+                         ids=[f"{m} {_template(p)}" for m, p, _ in PROTECTED])
+def test_protected_route_without_bearer_is_401(env, method, path, body):
+    for headers in ({}, {"Authorization": "Bearer junk"}, {"Authorization": "Basic x"}):
+        r = env.http.request(method, path, json=body, headers=headers)
+        assert r.status_code == 401, (method, path, headers, r.text)
+        assert r.json() == {"error": "unauthenticated"}
     # no side effects
     assert env.acc.calls == [] and env.acc.download_urns == []
     assert env.store.get_config(P, "increments") is None
@@ -281,6 +285,8 @@ def test_requires_bearer_except_oauth_routes(env):
     assert env.store.get_project("new-1") is None
     assert len(env.store.list_members(P)) == 2
 
+
+def test_bearerless_routes_are_guarded_otherwise(env):
     # the bearer-less routes are guarded by state/nonce/cookie instead, never 401
     assert env.http.get("/api/acc/connect/start", follow_redirects=False).status_code == 400
     assert env.http.get("/callback?code=c&state=s", follow_redirects=False).status_code == 400
@@ -1835,9 +1841,24 @@ def test_refresh_joins_running_sync(clock):
     t1 = threading.Thread(target=call, args=(0,))
     t1.start()
     assert env.acc.entered.wait(5)
+    # Signal (instead of a fixed sleep) once t2 has read the running job under the
+    # coordinator's lock: only t2 takes it while the sync is blocked, and once it holds the
+    # job it is served that job's result even if the job finishes before it waits.
+    t2_joined = threading.Event()
+    inner = env.coord._mu
+
+    class _SignalingLock:
+        def __enter__(self):
+            return inner.__enter__()
+
+        def __exit__(self, *exc):
+            inner.__exit__(*exc)
+            t2_joined.set()
+
+    env.coord._mu = _SignalingLock()
     t2 = threading.Thread(target=call, args=(1,))
     t2.start()
-    time.sleep(0.2)  # t2 is now waiting on the running job
+    assert t2_joined.wait(10)
     env.acc.release.set()
     t1.join(10)
     t2.join(10)

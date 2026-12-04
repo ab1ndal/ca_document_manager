@@ -112,15 +112,29 @@ def test_burst_of_writes_one_prewarm(monkeypatch):
     assert len(spy.calls) == before
 
 
+class FakeMonotonic:
+    """The pre-warmer's debounce clock, moved by the test only: whether kicks coalesce no
+    longer depends on how fast the test thread runs (the thread still sleeps in real time,
+    then re-reads this clock)."""
+
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
 def test_debounce_coalesces_kicks_before_the_pass(monkeypatch):
     store = _small_store()
-    pw = GroupPrewarmer(debounce=0.2)
+    clock = FakeMonotonic()
+    pw = GroupPrewarmer(debounce=0.2, monotonic=clock)
     svc = _svc(store, pw)
     svc.get_view_rows("inc-3", ALICE)
     spy = BuildSpy(monkeypatch)
     _write(store)
-    for _ in range(4):
+    for _ in range(4):  # all within the debounce: the clock has not moved
         pw.kick(P)
+    clock.t += 0.2
     assert pw.wait_idle(P)
     assert pw.threads_started == 1 and pw.passes == 1 and len(spy.calls) == 1
 
@@ -436,13 +450,16 @@ def test_prewarm_reads_through_its_own_store_request_store_untouched(monkeypatch
 
 def test_write_kicks_debounce_longer_than_sync_kicks(monkeypatch):
     store = _small_store()
-    pw = GroupPrewarmer(debounce=0, write_debounce=0.5)
+    clock = FakeMonotonic()
+    pw = GroupPrewarmer(debounce=0, write_debounce=0.5, monotonic=clock)
     svc = _svc(store, pw)
     svc.get_view_rows("inc-3", ALICE)
     _write(store)
     assert pw.kick(P, write=True)
-    assert not pw.wait_idle(P, timeout=0.25) and pw.passes == 0
+    clock.t += 0.25  # half the write debounce: no pass yet, however long we wait
+    assert not pw.wait_idle(P, timeout=0.3) and pw.passes == 0
+    clock.t += 0.25
     assert pw.wait_idle(P) and pw.passes == 1
     _write(store)
-    assert pw.kick(P)  # a sync kick: no extra wait
-    assert pw.wait_idle(P, timeout=0.4) and pw.passes == 2
+    assert pw.kick(P)  # a sync kick: due now, no clock move needed
+    assert pw.wait_idle(P) and pw.passes == 2

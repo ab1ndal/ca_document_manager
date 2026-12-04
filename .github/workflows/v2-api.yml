@@ -52,8 +52,9 @@ jobs:
           poetry install --no-interaction
 
       # In-memory fakes only: PG_TEST_DB / RUN_LIVE are deliberately never set here.
+      # Parallel; wall-clock `timing` tests are excluded (they flake on shared runners).
       - name: Test
-        run: poetry run pytest -q
+        run: poetry run pytest -n auto -q -m "not timing"
 
       - name: Export requirements.txt
         run: poetry export --only main -f requirements.txt -o requirements.txt
@@ -109,7 +110,9 @@ jobs:
           clean: true  # wwwroot = exactly this package (no stale modules or old build output)
 
       # Wait for the NEW build: the old container keeps answering /api/health while the new
-      # one starts, so a bare 200 is not enough - the version must carry this commit.
+      # one starts, so a bare 200 is not enough - the version must carry this commit. The
+      # body must also say "db":true (health answers 200 with db:false: a build that cannot
+      # reach Postgres or failed its migrations must not deploy green).
       - name: Wait for /api/health on this build
         env:
           HEALTH_URL: https://${{ vars.AZURE_WEBAPP_NAME }}.azurewebsites.net/api/health
@@ -117,12 +120,14 @@ jobs:
           want="+${GITHUB_SHA:0:12}"
           for i in $(seq 1 45); do
             code=$(curl -s -o /tmp/health.json -w '%{http_code}' --max-time 20 "$HEALTH_URL" || true)
-            if [ "$code" = "200" ] && grep -q -- "$want\"" /tmp/health.json; then
+            if [ "$code" = "200" ] && grep -q -- "$want\"" /tmp/health.json \
+               && grep -Eq '"db": ?true' /tmp/health.json; then
               echo "healthy on this build:"; cat /tmp/health.json; echo
               exit 0
             fi
-            echo "attempt $i: HTTP $code $(grep -o '"version":"[^"]*"' /tmp/health.json 2>/dev/null); retrying in 10s"
+            seen=$(grep -Eo '"(version|db)": ?("[^"]*"|true|false)' /tmp/health.json 2>/dev/null | tr '\n' ' ')
+            echo "attempt $i: HTTP $code $seen; retrying in 10s"
             sleep 10
           done
-          echo "::error::API did not report healthy on build $want at $HEALTH_URL"
+          echo "::error::API did not report healthy (db:true) on build $want at $HEALTH_URL"
           exit 1

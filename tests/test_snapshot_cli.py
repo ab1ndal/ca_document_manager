@@ -17,7 +17,6 @@ from backend.conditions_legacy import legacy_scope
 from backend.store import ViewDecision
 from backend.views import ViewService
 from tests import fixtures as fx
-from tests.fakes import InMemoryStore
 
 P = fx.PROJECT_ID
 USER = User("snapshot", "snapshot@localhost", "Snapshot", True)
