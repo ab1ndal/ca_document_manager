@@ -1339,6 +1339,36 @@ def test_history_bookkeeping_keeps_view_generation(store, clock):
     assert store.view_generation(P) != g
 
 
+def test_token_refresh_keeps_view_generation(store, clock):
+    """The hourly ACC token refresh is no view input (the views read the identity, not the
+    tokens): it leaves view_generation unchanged, so built views and memos stay warm. A
+    reconnect, a disconnect and a refresh that finds the token dead (disconnects) move it."""
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    g = store.view_generation(P)
+    v = store.get_credentials(P).version
+    clock.advance(seconds=10)
+    new = store.refresh_locked(P, v, lambda rt: {"access_token": "at2", "refresh_token": "rt2",
+                                                 "expires_in": 3600})
+    store.refresh_locked(P, new.version, lambda rt: {"access_token": "at3", "expires_in": 60})
+    assert store.view_generation(P) == g
+    store.replace_connection(P, "at4", "rt4", 3600, ME, "NYA")  # reconnect
+    assert store.view_generation(P) != g
+    g = store.view_generation(P)
+    store.clear_connection(P)
+    assert store.view_generation(P) != g
+    store.replace_connection(P, "at5", "rt5", 3600, ME, "NYA")
+    g = store.view_generation(P)
+
+    def dead(rt):
+        raise AccAuthExpired()
+
+    with pytest.raises(AccAuthExpired):
+        store.refresh_locked(P, store.get_credentials(P).version, dead)
+    assert store.get_acc_identity(P)["connected"] is False
+    assert store.view_generation(P) != g
+
+
 def test_identical_repeat_writes_keep_view_generation(store, clock):
     """Every sync re-writes the same lookups (config, people, catalog, derived history): a
     write whose content is already stored is no write at all, so the views stay warm."""

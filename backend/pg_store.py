@@ -282,13 +282,20 @@ _GEN_CONTEXT = (("review_decisions", "project_id = %(p)s"),
                 ("attribute_labels", "project_id = %(p)s"),
                 ("people", "project_id = %(p)s"),
                 ("app_config", "project_id = %(p)s AND key <> ALL(%(skip)s)"),
-                ("projects", "id = %(p)s"),
-                ("acc_identity", "id = %(p)s"))
+                ("projects", "id = %(p)s"))
+# The ACC identity by content, not row version: the token refresh (hourly) bumps only its
+# `credentials_version` (tokens are no view input), which must not reset every view cache;
+# any other column change (reconnect, disconnect, identity re-pick) moves it. Connection
+# presence (`connected` as views read it) is the acc_credentials count.
+_GEN_IDENTITY = ("(SELECT count(*) || ':' || COALESCE(md5(string_agg("
+                 "(to_jsonb(i) - 'credentials_version')::text, '')), '')"
+                 " FROM acc_identity i WHERE id = %(p)s)")
 # rows part (RFI rows, derived rows, view decisions) GENERATION_SEP context part
 _VIEW_GENERATION_SQL = (
     "SELECT concat_ws('|', " + ", ".join(_GEN_PART.format(t=t, w=w) for t, w in _GEN_ROWS)
     + f") || '{GENERATION_SEP}' || concat_ws('|', "
     + ", ".join(_GEN_PART.format(t=t, w=w) for t, w in _GEN_CONTEXT)
+    + ", " + _GEN_IDENTITY
     + ", (SELECT count(*) FROM acc_credentials WHERE id = %(p)s))")
 # `rfi_versions`: the row versions of the rfis row and its derived row
 _ROW_VERSION_SQL = "r.xmin::text || '.' || COALESCE(d.xmin::text, '-')"

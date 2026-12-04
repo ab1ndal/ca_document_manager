@@ -336,6 +336,7 @@ class InMemoryStore:
                 c["creds"] = None  # refresh token is dead: disconnect, keep identity
                 self._audit_add(project_id, "system", "disconnected",
                                 {"reason": "refresh_failed"})
+                self._moved()  # "connected" is a view input (a plain refresh is not)
                 raise
             c["cred_version"] += 1  # credential version only; the generation is unchanged
             c["creds"] = self._sealed(tok["access_token"],
