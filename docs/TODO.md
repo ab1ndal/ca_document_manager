@@ -5,6 +5,24 @@ Detail and history: `docs/superpowers/plans/remaining-tasks.md`. Branch: `v2` (v
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
+## Calls efficiency + observability (branch `perf/acc-token-prerefresh`, 2026-12-03, not pushed)
+Plan `docs/superpowers/plans/2026-12-03-calls-efficiency.md`. On `v2` 4416bf2; fast suite, full Postgres
+suite (2219 passed) and Codex + Claude reviews done (one fix round).
+- [x] Scheduled incrementals 06-20 PT only; off-hours only Sync now / on-open refresh; full sync 01-05 PT.
+- [x] On-open refresh: server debounce 90 s; frontend skips the post-load refresh within 90 s.
+- [x] ACC calls: token refreshed before expiry (cooldown on failure); download storage urns from the
+  listing; open-detail slice 40 -> 15; private RFIs retried every 6 h; attachments re-crawled only on
+  responses/count change; RFI types every 6 h + full syncs.
+- [x] DB: statement_timeout per connection; pool reset only after a lock; project row read once; RFI
+  detail and saved-view decide/seen read each thing once. Request threads 40 -> 16.
+- [x] Observability: request log (request id, route template, ms), `/api/admin/metrics` (Admin), "sync
+  done" line with step timings + ACC calls; silent failures in app.py now logged.
+- [ ] **(you)** OK to push to `v2` (= deploy). Then: App Service logs -> Log Analytics (diagnostic setting).
+- [ ] **(you)** Decide: merge the two status-group lists (changes the condition editor options);
+  move `backend/test_assignment.py` / `tests_assignment.py` to `prototypes/`?
+- [ ] Later: refactors in the plan (toast hook, unused Store methods, ACC paging helper, splits when touched).
+  Pre-existing: `full_due` start time drifts later each day (can slip past 05 PT, then runs at 48 h).
+
 ## RESUME HERE (end of session 5, 2026-12-03 ~23:00 UTC)
 **Live:** `v2` = `cdc278a` (+ snapshot speed-up once pushed) on Azure (calog.nyase.com), migrations 1-16. UCSF project id
 `b473ef72-b524-429c-bb7e-a657af7433ea`. Local branches: `v2`, `main`, `wt/task4` (other session).
