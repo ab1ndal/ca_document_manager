@@ -60,9 +60,13 @@ _PREFIX = rf"(?:{_PREFIX_EXACT}|{_PREFIX_TYPO})"
 _PREFIX_ANY = rf"(?:{_EXACT_WORD}|{_TYPO_WORDS})"
 _SEP = r"[\s#:.\-]*"
 _DIGIT = r"[1-6](?!\d)"
-# A value after a spaced range word is not followed by a letter, a date or a sheet tail either
-# ('INC 3 - 4th floor' = 3, 'INC 1 - 3/4/2026' = 1, 'INC 1 - 3.5' = 1).
-_DIGIT_SPACED = r"[1-6](?![\dA-Za-z])(?!/\d{1,2}/\d)(?!\.\d)"
+# A value after a spaced range word is not followed by a letter, a date, a sheet tail or a
+# dimension either ('INC 3 - 4th floor' = 3, 'INC 1 - 3/4/2026' = 1, 'INC 1 - 3.5' = 1,
+# "INC2 - 4' Diameter Pile" = 2, 'INC 3 - 4-inch' = 3, 'INC 2 - 3/4"' = 2, 'INC 2 - 4 FT' = 2).
+_UNIT = (r"(?:['\"’”′″]"
+         r"|(?:ft|in|inch|inches|mm|cm|m|feet|foot)(?![A-Za-z]))")
+_NOT_DIMENSION = rf"(?!\s*-?\s*{_UNIT})(?!/\d+\s*{_UNIT})"
+_DIGIT_SPACED = rf"[1-6](?![\dA-Za-z])(?!/\d{{1,2}}/\d)(?!\.\d){_NOT_DIMENSION}"
 _JOINER = rf"\s*(?:/|&|,\s*and\b|,|\band\b)\s*(?:{_PREFIX_ANY}{_SEP})?"
 # Inclusive ranges: '2-4', '2-INC4', 'INC 2 - INC 4', '1 - 3', '2 thru 4', '2 through INC 4'.
 _RANGE = (rf"(?:-{_DIGIT}|\s*-\s*{_PREFIX_ANY}{_SEP}{_DIGIT}|\s*-\s*{_DIGIT_SPACED}"

@@ -154,6 +154,22 @@ WRITTEN_FORMS = [
     ("INC 1 - 3/4/2026 minutes", {1}, "exact"),   # a date after a spaced dash is not a value
     ("INC 1 - 3.5 sheet", {1}, "exact"),
     ("INC2 - WP 17-20", {2}, "exact"),
+    # dimensions after a spaced dash / thru are not increments (live false positive 2026-12-04)
+    ("INC2 - 4' Diameter Pile Rebar Coverage", {2}, "exact"),   # RFI 00528
+    ("INC2 - 3' Diameter Pile Rebar Coverage", {2}, "exact"),   # RFI 00494.2
+    ("INC 3 - 2x4", {3}, "exact"),
+    ("INC 3 - 4-inch", {3}, "exact"),
+    ('INC 3 - 12" dia', {3}, "exact"),
+    ('INC 2 - 3/4"', {2}, "exact"),
+    ("INC 2 - 4 FT", {2}, "exact"),
+    ("INC 2 - 4 ft wall", {2}, "exact"),
+    ("INC 2 - 4 inches", {2}, "exact"),
+    ("INC 2 - 4 mm plate", {2}, "exact"),
+    ("INC 2 - 4’ wall", {2}, "exact"),
+    ("INC 2 - 4′", {2}, "exact"),
+    ("INC 2 - 4 ″", {2}, "exact"),
+    ("INC 2 thru 4 feet", {2}, "exact"),
+    ("INC 1 - 3 meeting", {1, 2, 3}, "exact"),
 ]
 
 

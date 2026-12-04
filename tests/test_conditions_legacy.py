@@ -98,7 +98,11 @@ MULTI_QUESTIONS = [f"Affects INC {a} and INC {b}." for a, b in itertools.combina
 RANGE_TITLES = ["INC 2-4 - Shared plates", "INC 3-5 - Shared plates", "NC2-4 - Typo range",
                 # written-out forms (user decision 2026-12-04)
                 "INCs 3 and 4 - Plates", "Increments 3 & 4 - Plates", "INC 2 - INC 4 - Plates",
-                "INC 3 thru 5 - Plates", "INC 1 - 3 - Plates"]
+                "INC 3 thru 5 - Plates", "INC 1 - 3 - Plates",
+                # dimensions, not ranges: {2} only (live titles of RFIs 00528, 00494.2)
+                "INC2 - 4' Diameter Pile Rebar Coverage",
+                "INC2 - 3' Diameter Pile Rebar Coverage",
+                'INC 2 - 3/4" Plates', "INC 2 - 4 FT Wall"]
 
 
 

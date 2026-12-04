@@ -109,6 +109,11 @@ _LEFT = r"(?<![\w/\\.])"
 _SEP = r"[\s#:.\-]*"
 # A list followed by '/dd'-'/dddd' is a date ('3/4/2026'), by '.digit' a sheet number ('NC3.1').
 _TAIL = r"(?!/\d{2,4})(?!\.\d)"
+# A foot/inch mark or a unit word: a value followed by one (after a spaced range word) is a
+# dimension, not an increment.
+_UNIT = (r"(?:['\"’”′″]"
+         r"|(?:ft|in|inch|inches|mm|cm|m|feet|foot)(?![A-Za-z]))")
+_NOT_DIMENSION = rf"(?!\s*-?\s*{_UNIT})(?!/\d+\s*{_UNIT})"
 
 
 @dataclass(frozen=True)
@@ -141,8 +146,9 @@ def _grammar(tagset: TagSet) -> _Grammar:
     # Longest values first, none followed by another digit ('INC10', 'WP 120' -> nothing).
     values = _alternation(str(v) for v in range(tagset.values_from, tagset.values_to + 1))
     value = rf"(?:{values})(?!\d)"
-    # After a spaced range word also no letter, date or sheet tail ('INC 3 - 4th floor' = 3).
-    value_spaced = rf"(?:{values})(?![\dA-Za-z])(?!/\d{{1,2}}/\d)(?!\.\d)"
+    # After a spaced range word also no letter, date, sheet tail or dimension ('INC 3 - 4th
+    # floor' = 3, "INC2 - 4' Diameter" = 2, 'INC 2 - 3/4"' = 2, 'INC 2 - 4 FT' = 2).
+    value_spaced = rf"(?:{values})(?![\dA-Za-z])(?!/\d{{1,2}}/\d)(?!\.\d){_NOT_DIMENSION}"
     joiner = rf"\s*(?:/|&|,\s*and\b|,|\band\b)\s*(?:{prefix_any}{_SEP})?"
     # Inclusive ranges: '2-4', '2-INC4', 'INC 2 - INC 4', '1 - 3', '2 thru 4', '2 through INC 4'.
     range_ = (rf"(?:-{value}|\s*-\s*{prefix_any}{_SEP}{value}|\s*-\s*{value_spaced}"
