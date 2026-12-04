@@ -31,6 +31,10 @@ _TIME_KEYS = frozenset({F.DAYS_OPEN_KEY, F.RECEIVED_KEY})
 
 # ---------------------------------------------------------------- leaves
 
+# "no data seen yet" of the last-data memos: matches no argument, not even None
+_NOTHING = object()
+
+
 class _Tags:
     """Tag findings of one field for a leaf, memoised per compile (shared by every leaf and by
     the include / review halves of a base filter) per (tag set, text)."""
@@ -41,7 +45,7 @@ class _Tags:
         # the findings of the RFI data evaluated last: one RFI's include / review tests,
         # explanation and signature all ask for them (held with the data object, so an
         # identity match is that very object; swapped as one tuple: thread safe)
-        self._last: tuple = (None, None)
+        self._last: tuple = (_NOTHING, None)
 
     def __call__(self, data: dict) -> list[Finding]:
         last = self._last
@@ -207,7 +211,7 @@ def _remember_last(test: Predicate) -> Predicate:
     explanation and signature evaluate the same leaves on the same data one after another.
     (The data object is held with its answer, so an identity match is that very object;
     the pair is swapped as one tuple, so concurrent callers never mix answers.)"""
-    last: list[tuple] = [(None, False)]
+    last: list[tuple] = [(_NOTHING, False)]
 
     def remembered(d: dict) -> bool:
         hit = last[0]

@@ -543,3 +543,18 @@ def test_bench_engine():
     assert scope_ms <= 300
     assert bucket_ms <= 60
     assert both_warm_ms <= 60
+
+
+def test_remembered_answers_start_empty_even_for_none():
+    """The 'last data seen' memos start with a private sentinel: a first call with None is
+    evaluated, never answered from the initial state."""
+    from backend.conditions import engine as E
+
+    calls = []
+    test = E._remember_last(lambda d: calls.append(d) or True)
+    assert test(None) is True and calls == [None]
+    assert test(None) is True and calls == [None]  # remembered now
+
+    tags = E._Tags("title", "text", None, None, {})
+    tags._findings = lambda data: ["found"]
+    assert tags(None) == ["found"]
