@@ -37,14 +37,12 @@ import re
 import threading
 import time
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal
 from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
 import anyio.to_thread
-import orjson
 import psycopg
 import psycopg_pool
 from fastapi import Depends, FastAPI, Query, Request
@@ -61,11 +59,24 @@ from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from backend import attachments, db, highlights
-from backend.access import ACTIONS, Access, allowed, permissions, resolve_access
+from backend.access import allowed, permissions, resolve_access
 from backend import obs
 from backend.acc import stats as acc_stats
 from backend.acc.client import authorize_url, safe_filename
-from backend.auth import TokenValidator, User, current_user
+from backend.app_conditions import VIEW_DECISION_ERRORS, add_condition_routes, stored_view
+from backend.app_highlights import add_highlight_routes
+from backend.api_deps import (  # noqa: F401 - re-exported: backend.app.X keeps working
+    PUBLIC_ERROR_CODES,
+    ProjectCtx,
+    _OrjsonResponse,
+    iso as _iso,
+    json_response,
+    project_access,
+    public_error,
+    require_admin,
+    require_user,
+)
+from backend.auth import TokenValidator, User
 from backend.errors import (
     AccAuthExpired,
     AccError,
@@ -92,6 +103,7 @@ from backend.store import (
     SYNC_KINDS,
     check_project_name,
     error_text,
+    is_syncable,
 )
 from backend.sync import run_sync
 from backend.views import forget_generation
@@ -155,10 +167,6 @@ _DB_ERRORS = (ServiceUnavailable, psycopg.OperationalError, psycopg_pool.PoolTim
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
-
-
-def _iso(dt: datetime | None) -> str | None:
-    return dt.isoformat() if dt is not None else None
 
 
 def _env_seconds(name: str, default: int) -> int:
@@ -847,56 +855,6 @@ class MemberInitialsBody(BaseModel):
     initials: str = ""
 
 
-# ====================================================================== dependencies
-
-def require_user(request: Request) -> User:
-    user = current_user(request)
-    if not request.app.state.db.ensure():
-        raise ServiceUnavailable()
-    return user
-
-
-def require_admin(user: User = Depends(require_user)) -> User:
-    if not user.is_admin:
-        raise Forbidden()
-    return user
-
-
-_ORJSON_OPTIONS = (orjson.OPT_NON_STR_KEYS | orjson.OPT_PASSTHROUGH_DATETIME
-                   | orjson.OPT_PASSTHROUGH_DATACLASS)
-
-
-def _orjson_default(value: Any) -> Any:
-    """Dates as `jsonable_encoder` writes them (`isoformat()`); anything else is not plain
-    JSON -> TypeError, and `json_response` takes the encoder path."""
-    if hasattr(value, "isoformat") and not isinstance(value, type):
-        return value.isoformat()
-    raise TypeError
-
-
-class _OrjsonResponse(JSONResponse):
-    """JSONResponse rendered by orjson (several times faster on a multi-MB view payload)."""
-
-    def render(self, content: Any) -> bytes:
-        return orjson.dumps(content, default=_orjson_default, option=_ORJSON_OPTIONS)
-
-
-def json_response(body: Any, status: int = 200,
-                  headers: dict | None = None) -> JSONResponse:
-    """`JSONResponse(jsonable_encoder(body))`, the same JSON, rendered by orjson (the stdlib
-    dump of a 7 MB view payload costs ~120 ms per request) and without the encoder walk.
-    Anything orjson refuses (a set, a model, an int past 64 bits) takes the previous path:
-    the stdlib dump, else the encoder first."""
-    try:
-        return _OrjsonResponse(body, status_code=status, headers=headers)
-    except TypeError:
-        pass
-    try:
-        return JSONResponse(body, status_code=status, headers=headers)
-    except (TypeError, ValueError):
-        return JSONResponse(jsonable_encoder(body), status_code=status, headers=headers)
-
-
 def _bad_request(message: str) -> JSONResponse:
     return JSONResponse({"error": "bad_request", "detail": message}, status_code=400)
 
@@ -1170,43 +1128,6 @@ def _content_disposition(name: str) -> str:
     return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(safe, safe='')}"
 
 
-# ====================================================================== project access
-
-@dataclass(frozen=True)
-class ProjectCtx:
-    runtime: Any  # backend.projects.ProjectRuntime
-    access: Access
-    user: User
-    # the project row read by `project_access` for this request (reuse it: no second read)
-    project: dict | None = None
-
-    @property
-    def pid(self) -> str:
-        return self.runtime.project["id"]
-
-
-def project_access(action: str) -> Callable[..., ProjectCtx]:
-    """Dependency for `/api/projects/{pid}/...`: unknown project, or archived for a non-admin
-    -> 404; known but `action` not allowed -> 403."""
-    if action not in ACTIONS:
-        raise ValueError(f"unknown action: {action!r}")
-
-    def dependency(request: Request, pid: str, user: User = Depends(require_user)) -> ProjectCtx:
-        st = request.app.state
-        project = st.store.get_project(pid)
-        if project is None:
-            raise NotFound()
-        role = st.store.member_role(pid, user.oid, user.emails, user.name)
-        access = resolve_access(user, role, project["status"])
-        if access is None:
-            raise NotFound()
-        if not allowed(access, action):
-            raise Forbidden()
-        return ProjectCtx(st.registry.get(pid, project=project), access, user, project)
-
-    return dependency
-
-
 def _project_json(p: dict) -> dict:
     """The stored project (snake_case, datetimes) as API JSON (camelCase; no platform ids)."""
     cs = p.get("connector_settings") or {}
@@ -1242,19 +1163,6 @@ def aggregate_health(healths: list[dict]) -> dict:
         "lastError": "sync_failed" if any(h.get("lastError") for h in healths) else None,
         "stale": any(h.get("stale") for h in healths),
     }
-
-
-# Sync/refresh error values that are stable codes (the frontend words them): safe for anyone.
-PUBLIC_ERROR_CODES = frozenset({"acc_disconnected", "fenced", "full_sync_required",
-                                "platform_project_changed", "db_unavailable", "sync_failed"})
-
-
-def public_error(access: Access, error: str | None) -> str | None:
-    """The one place sync/ACC error text is released: raw text (may hold ACC URLs or ids) only
-    for Admins (`connect`); everyone else gets a stable code (`sync_failed` for raw text)."""
-    if not error or allowed(access, "connect"):
-        return error
-    return error if error in PUBLIC_ERROR_CODES else "sync_failed"
 
 
 def _still_admin(settings: Settings, upn: str | None, emails=()) -> bool:
@@ -1581,11 +1489,6 @@ def _mirror_into_views(store, pid: str, configs: dict, by: str) -> None:
 
 
 def _add_routes(app: FastAPI) -> None:
-    from backend.projects import is_syncable  # backend.projects imports this module
-    from backend.app_conditions import (  # imports this module
-        VIEW_DECISION_ERRORS, add_condition_routes, stored_view)
-    from backend.app_highlights import add_highlight_routes  # imports this module
-
     # ------------------------------------------------------------ identity / projects
 
     @app.get("/api/me")

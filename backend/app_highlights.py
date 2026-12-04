@@ -27,7 +27,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
 
 from backend.access import allowed
-from backend.app import ProjectCtx, _iso, project_access
+from backend.api_deps import ProjectCtx, iso, project_access
 from backend.conditions.model import CompileError, ConditionContext, describe, validate
 from backend.errors import DuplicateName, NotFound, RuleLimit, RulesChanged, StaleRule
 from backend.highlight_palette import PALETTE
@@ -169,8 +169,8 @@ def _rule_json(rule: dict, cctx: ConditionContext | _Unreadable, authors: _Autho
         "id": rule["id"], "name": rule["name"], "color": rule["color"],
         "enabled": rule["enabled"], "position": rule["position"], "version": rule["version"],
         "condition": cond, "summary": summary, "warnings": warnings,
-        "createdBy": authors(rule.get("created_by")), "createdAt": _iso(rule.get("created_at")),
-        "updatedBy": authors(rule.get("updated_by")), "updatedAt": _iso(rule.get("updated_at")),
+        "createdBy": authors(rule.get("created_by")), "createdAt": iso(rule.get("created_at")),
+        "updatedBy": authors(rule.get("updated_by")), "updatedAt": iso(rule.get("updated_at")),
     }
 
 

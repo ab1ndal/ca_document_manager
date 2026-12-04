@@ -41,7 +41,7 @@ from fastapi.responses import JSONResponse, Response
 
 from backend.access import allowed
 from backend.acc.fields import STATUS_OPTIONS
-from backend.app import ProjectCtx, json_response, project_access, public_error
+from backend.api_deps import ProjectCtx, json_response, project_access, public_error
 from backend.conditions import project as cproject
 from backend.conditions.engine import Compiled, compile_base
 from backend.conditions.engine import compile as compile_condition
