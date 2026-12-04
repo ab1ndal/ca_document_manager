@@ -110,6 +110,19 @@ def test_draft_only_change_found_by_rotating_detail_slice(clock, monkeypatch):
     assert store.get_rfi(PID, target).data["draftResponses"] == [{"id": "draft"}]
 
 
+def test_default_detail_slice_caps_open_detail_reads_per_run(clock):
+    """Each slice detail is one ACC call per background run: the default stays small."""
+    assert sync.OPEN_DETAIL_SLICE == 15
+    rfis = [other() for _ in range(sync.OPEN_DETAIL_SLICE + 7)]
+    store, acc = make_env(clock, rfis)
+    sync_(acc, store, "full", clock)
+    clock.advance(minutes=10)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    assert res["status"] == "ok", res
+    assert len(detail_ids(acc)) == sync.OPEN_DETAIL_SLICE
+
+
 def test_on_open_refresh_has_no_open_pass_or_detail_slice(clock):
     theirs = other()
     store, acc = make_env(clock, [theirs, other()])

@@ -86,8 +86,9 @@ OPEN_END = "9999-12-31T23:59:59Z"
 DETAIL_WORKERS = 8
 DETAIL_CHUNK = 40  # detail fetches between two fencing checks / heartbeats
 # Background incremental runs re-read this many open RFI details (rotating, cursor in config
-# OPEN_DETAIL_CURSOR): detail-only fields change without moving updatedAt.
-OPEN_DETAIL_SLICE = 40
+# OPEN_DETAIL_CURSOR): detail-only fields (draftResponses; search covers the rest) change
+# without moving updatedAt. Kept small: each is one ACC call per background run.
+OPEN_DETAIL_SLICE = 15
 OPEN_DETAIL_CURSOR = "open_detail_cursor"
 # Open RFIs changed without a new updatedAt that get a detail call + history re-read per run.
 OPEN_CHANGED_MAX = 100
