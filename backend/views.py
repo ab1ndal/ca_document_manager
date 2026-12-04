@@ -1611,14 +1611,16 @@ class ViewService:
         context everything a result depends on besides the RFI's own row, derived row and
         decision: the view generation's context part (views, settings, rules, catalog,
         people, config, project row, ACC identity: any write to them starts the memo over),
-        the Pacific date and catalog source (`_ctx_key`), and both catalogs of the request
-        (the conditions one holds Discipline / Category values read from every RFI)."""
+        the Pacific date the results are computed with (`cctx.now_pt`'s, the date of the
+        cached context: never the clock's now, which may be past midnight already), the
+        catalog source, and both catalogs of the request (the conditions one holds
+        Discipline / Category values read from every RFI)."""
         key = (id(self._cache_store), self.project_id, view["id"],
                fields if not isinstance(fields, list) else tuple(fields), saved_query,
                highlight_shadow, self.conditions_mode, self.highlight_source,
                self.highlight_shadow)
-        context = (split_generation(gen)[1], self._ctx_key("", "memo")[2:], ctx["catalog"],
-                   cctx.catalog)
+        context = (split_generation(gen)[1], self.catalog_source or default_source(),
+                   cctx.now_pt.astimezone(PT).date(), ctx["catalog"], cctx.catalog)
         return ROW_MEMOS.get(key, context, self._cache_store)
 
     def _group_result(self, view: dict, user, terms: list[str], fields, *, saved_query: bool,

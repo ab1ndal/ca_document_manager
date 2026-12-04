@@ -384,3 +384,26 @@ def test_row_memo_put_waits_for_a_prune_in_progress():
     putter[0].join(5)
     assert set(memo.entries) == {"r0", "new"}
     assert memo.get("new", ("v",)) is None
+
+
+def test_row_memo_is_filed_under_the_date_its_results_used(memory_store):
+    """Results computed with the condition context of day D (`cctx.now_pt`) are filed under
+    D even when the memo is looked up after midnight PT: a build for D+1 never reuses them."""
+    import dataclasses
+    from datetime import datetime, timedelta
+
+    from backend.views import PT
+
+    store = memory_store
+    _setup(store, random.Random(5))
+    after_midnight = datetime(2026, 12, 4, 0, 0, 5, tzinfo=PT)
+    svc = ViewService(store, P, conditions_mode="conditions", highlight_shadow=False,
+                      now=lambda: after_midnight)
+    view = store.get_view_def(P, "inc-3")
+    gen = store.view_generation(P)
+    ctx, cctx = svc._conditions_ctx(highlight_shadow=True)
+    day_before = dataclasses.replace(cctx, now_pt=after_midnight - timedelta(seconds=10))
+    old = svc._row_memo(view, None, True, True, gen, ctx, day_before)
+    old.put("r1", ("v",), "computed on Dec 3")
+    new = svc._row_memo(view, None, True, True, gen, ctx, cctx)
+    assert new.get("r1", ("v",)) is views_mod._MISS
