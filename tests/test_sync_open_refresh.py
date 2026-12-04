@@ -578,3 +578,71 @@ def test_silent_change_detail_failure_falls_back_to_the_search_row(clock, monkey
     assert data["assignedTo"] == [{"id": OTHER2, "type": "user"}]
     assert data["responses"] == [{"id": "resp1"}]
     assert ("rfi_activities", rfi["id"]) in acc.calls
+
+
+def test_search_only_attachment_count_change_still_recrawls(clock, monkeypatch):
+    """Codex review of 1a0ca6d: the search row shows a new attachmentsCount while the detail
+    is still equal to the stored row. Only `responses` is a known search/detail shape
+    difference: any other changed key keeps its invalidation (crawl), once."""
+    monkeypatch.setattr(sync, "OPEN_DETAIL_SLICE", 0)
+    rfi = other(attachmentsCount=0, virtualFolderUrn="urn:folder:1")
+    store, acc = make_env(clock, [rfi])
+    sync_(acc, store, "full", clock)
+    acc.search_shape[rfi["id"]] = {"attachmentsCount": 1}
+    clock.advance(minutes=10)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    assert res["status"] == "ok", res
+    assert res["counts"].get("attachment_folders") == 1
+    assert ("rfi_activities", rfi["id"]) in acc.calls
+    clock.advance(minutes=10)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    assert not _crawl_calls(acc, rfi["id"]) and res["changed"] == 0, res["counts"]
+
+
+def test_rotating_detail_read_of_a_proven_shape_marks_the_change(clock, monkeypatch):
+    """Codex review of 1a0ca6d: the search row matches the remembered (search, detail) pair,
+    so the open refresh leaves it alone; the rotating detail slice then reads a new response.
+    The silent change must still re-read history and attachments."""
+    monkeypatch.setattr(sync, "OPEN_DETAIL_SLICE", 0)
+    rfi = other(responses=[], draftResponses=[{"id": "d1"}], virtualFolderUrn="urn:folder:1")
+    store, acc = make_env(clock, [rfi])
+    acc.search_shape[rfi["id"]] = {"responses": [{"id": "d1"}]}
+    sync_(acc, store, "full", clock)
+    for _ in range(2):
+        clock.advance(minutes=10)
+        sync_(acc, store, "incremental", clock)
+    acc.edit(rfi["id"], bump=False, responses=[{"id": "r1"}])  # search row unchanged
+    monkeypatch.setattr(sync, "OPEN_DETAIL_SLICE", 50)
+    clock.advance(minutes=10)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    assert res["status"] == "ok", res
+    assert store.get_rfi(PID, rfi["id"]).data["responses"] == [{"id": "r1"}]
+    assert ("rfi_activities", rfi["id"]) in acc.calls
+    assert res["counts"]["attachment_folders"] == 1
+
+
+def test_rfi_in_reconcile_and_open_refresh_is_suppressed_in_both(clock, monkeypatch):
+    """Codex review of 1a0ca6d: an NYA-assigned open RFI comes back from the candidate
+    reconcile and the open refresh. The second pass must keep the first pass's decision,
+    not upsert the search shape again (2 writes, a detail read and crawls every run)."""
+    monkeypatch.setattr(sync, "OPEN_DETAIL_SLICE", 0)
+    mine = fx.make_rfi(responses=[], draftResponses=[{"id": "d1"}],
+                       virtualFolderUrn="urn:folder:1")
+    store, acc = make_env(clock, [mine])
+    acc.search_shape[mine["id"]] = {"responses": [{"id": "d1"}]}
+    sync_(acc, store, "full", clock)
+    stored = store.get_rfi(PID, mine["id"]).data
+    reads = 0
+    for _ in range(3):
+        clock.advance(minutes=10)
+        acc.calls.clear()
+        res = sync_(acc, store, "incremental", clock)
+        assert res["status"] == "ok", res
+        assert res["changed"] == 0, res["counts"]
+        assert not _crawl_calls(acc, mine["id"])
+        reads += detail_ids(acc).count(mine["id"])
+    assert reads <= 1
+    assert store.get_rfi(PID, mine["id"]).data == stored
