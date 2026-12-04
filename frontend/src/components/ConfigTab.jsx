@@ -127,6 +127,12 @@ function IncrementConfigTab({
   const handleCancel = () => {
     if (confirmDiscard("go back to the RFI list")) onCancel();
   };
+  // Leaving for Project setup → Fields drops unsaved edits too: same check as Cancel.
+  const openSetupFields = onOpenSetupFields
+    ? () => {
+        if (confirmDiscard("open Project setup")) onOpenSetupFields();
+      }
+    : null;
 
   const handleSave = async () => {
     if (!loaded) return;
@@ -245,7 +251,7 @@ function IncrementConfigTab({
               onChange={(fields) => edit((prev) => ({ ...prev, fields }))}
               fieldSource={fieldSource}
               locked={locked}
-              onOpenSetupFields={onOpenSetupFields}
+              onOpenSetupFields={openSetupFields}
               idPrefix="config-field"
             />
           </CardContent>

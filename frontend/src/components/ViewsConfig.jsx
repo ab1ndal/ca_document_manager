@@ -159,6 +159,12 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
   const cancel = () => {
     if (!dirty || window.confirm("You have unsaved changes. Discard them and go back to the RFI list?")) onCancel();
   };
+  // Leaving for Project setup → Fields drops unsaved edits too: same check as Cancel.
+  const openSetupFields = onOpenSetupFields
+    ? () => {
+        if (!dirty || window.confirm("You have unsaved changes. Discard them and open Project setup?")) onOpenSetupFields();
+      }
+    : null;
 
   const save = async () => {
     if (!view || !draft || blockers.length || !dirty) return;
@@ -341,7 +347,7 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
                     onChange={(columns) => set({ columns })}
                     fieldSource={fieldSource}
                     locked={locked}
-                    onOpenSetupFields={onOpenSetupFields}
+                    onOpenSetupFields={openSetupFields}
                     idPrefix="view-col"
                   />
                 </Section>
