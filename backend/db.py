@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
+import weakref
 
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
@@ -41,8 +42,28 @@ def _connect_kwargs() -> dict:
     return {"password": _access_token()}
 
 
+# Connections that took (or tried) a session advisory lock: only these need the reset's unlock
+# round trips. Marked BEFORE the lock call, so a lock the server granted is always covered.
+_session_locked: weakref.WeakSet = weakref.WeakSet()
+_session_locked_mu = threading.Lock()
+
+
+def mark_session_lock(conn) -> None:
+    """Call before taking a session advisory lock on a pooled connection: the pool reset then
+    runs `pg_advisory_unlock_all` before the connection is handed out again."""
+    with _session_locked_mu:
+        _session_locked.add(conn)
+
+
 def _reset(conn) -> None:
-    """Pool reset hook: never hand out a connection that still holds a session advisory lock."""
+    """Pool reset hook: never hand out a connection that still holds a session advisory lock.
+    Only marked connections (`mark_session_lock`) can hold one; the others skip the two round
+    trips. A failed unlock raises, and the pool then discards the connection (closing the
+    session releases its locks)."""
+    with _session_locked_mu:
+        if conn not in _session_locked:
+            return
+        _session_locked.discard(conn)
     conn.execute("SELECT pg_advisory_unlock_all()")
     conn.commit()
 
@@ -611,6 +632,7 @@ def migrate(pool: ConnectionPool) -> list[int]:
         conn.autocommit = True
         try:
             conn.execute("SET statement_timeout = 0")
+            mark_session_lock(conn)
             conn.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
             try:
                 conn.execute(

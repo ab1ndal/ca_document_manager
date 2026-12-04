@@ -98,3 +98,66 @@ def test_migrate_lifts_the_statement_timeout_and_restores_it():
     assert "pg_advisory_lock" in conn.executed[1]
     assert conn.executed[-1] == "RESET statement_timeout"  # the connection default again
     assert conn.autocommit is False
+
+
+# ---------------------------------------------------------------------- pool reset
+
+class _ResetConn:
+    def __init__(self, got_lock=True):
+        self.executed: list[str] = []
+        self.commits = 0
+        self.autocommit = False
+        self.closed = False
+        self.got_lock = got_lock
+
+    def execute(self, query, params=None):
+        self.executed.append(_text(query))
+        conn = self
+
+        class _R:
+            def fetchone(self):
+                return (conn.got_lock,)
+        return _R()
+
+    def commit(self):
+        self.commits += 1
+
+
+def test_reset_skips_connections_that_took_no_session_lock():
+    conn = _ResetConn()
+    db._reset(conn)
+    assert conn.executed == [] and conn.commits == 0  # no round trips
+
+
+def test_reset_unlocks_a_marked_connection_once():
+    conn = _ResetConn()
+    db.mark_session_lock(conn)
+    db._reset(conn)
+    assert conn.executed == ["SELECT pg_advisory_unlock_all()"] and conn.commits == 1
+    db._reset(conn)  # reused without a new lock: nothing to release
+    assert len(conn.executed) == 1
+
+
+class _LockPool:
+    """getconn / putconn as psycopg_pool: putconn runs the reset hook."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def getconn(self, timeout=None):
+        return self.conn
+
+    def putconn(self, conn):
+        db._reset(conn)
+
+
+def test_sync_lock_connection_is_always_unlocked_by_the_reset():
+    from backend.pg_store import PostgresStore
+
+    for got in (True, False):  # held and released, or refused: both reset
+        conn = _ResetConn(got_lock=got)
+        store = PostgresStore(_LockPool(conn))
+        with store.try_sync_lock("p1") as lock:
+            assert (lock is not None) is got
+        assert conn.executed[-1] == "SELECT pg_advisory_unlock_all()", got
+        assert conn.commits == 1

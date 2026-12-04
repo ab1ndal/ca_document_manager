@@ -16,6 +16,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
+from backend import db
 from backend.errors import (AccAuthExpired, Conflict, DuplicateName, RulesChanged,
                             StaleCatalog, StaleRule, StaleSettings, StaleView)
 from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
@@ -2588,6 +2589,7 @@ class PostgresStore:
                 yield None
                 return
         try:
+            db.mark_session_lock(conn)  # the pool reset unlocks it before any reuse
             conn.autocommit = True  # session lock, no idle-in-transaction while held
             (got,) = conn.execute("SELECT pg_try_advisory_lock(%s, %s)",
                                   (SYNC_LOCK_CLASS, key)).fetchone()
@@ -2619,8 +2621,6 @@ class PostgresStore:
 def open_store(settings) -> tuple[PostgresStore, ConnectionPool]:
     """(store, pool) for a CLI: a small migrated pool and tokens sealed with the settings' keys.
     The caller closes the pool."""
-    from backend import db
-
     pool = db.make_pool(settings, max_size=2)
     pool.open()
     try:
