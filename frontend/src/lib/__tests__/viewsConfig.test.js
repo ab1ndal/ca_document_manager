@@ -146,6 +146,13 @@ describe("saveBarText", () => {
     expect(saveBarText({ dirty: true, saving: false, blockers: [] })).toBe("Unsaved changes");
     expect(saveBarText({ dirty: false, saving: false, blockers: [] })).toBe("No changes");
   });
+  it("repeats who a save reaches when there is one", () => {
+    const scope = { name: "INC 3", visibility: "shared" };
+    expect(saveBarText({ dirty: true, saving: false, blockers: [], scope })).toBe("Unsaved changes · Saves for INC 3 · everyone on the project");
+    expect(saveBarText({ dirty: false, saving: false, blockers: [], scope: { name: "Mine", visibility: "private" } }))
+      .toBe("No changes · Saves for Mine · only you");
+    expect(saveBarText({ dirty: true, saving: false, blockers: [NAME_REQUIRED], scope })).toBe(NAME_REQUIRED);
+  });
 });
 
 describe("reconcileListing", () => {

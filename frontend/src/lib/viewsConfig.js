@@ -3,6 +3,7 @@
 
 import { clientErrors, emptyCondition } from "./conditions.js";
 import { SHARED_REASON, TRY_IT_FAILED, tryItErrorText } from "./views.js";
+import { saveScopeText } from "./columnsPanel.js";
 
 export const STALE_VIEW_TEXT = "Someone else changed this view — your edit was not saved.";
 export const NO_EDITABLE_VIEWS = "You can't edit any views in this project yet. Save a view of your own from the RFI list.";
@@ -199,9 +200,13 @@ export function nudgeColumn(cols, shown, index, delta) {
   return renumber(next);
 }
 
-/** The save bar's status line. */
-export function saveBarText({ dirty, saving, blockers }) {
+/**
+ * The save bar's status line; with `scope` ({name, visibility} as the save would write them)
+ * it also says who the save reaches ("Unsaved changes · Saves for INC 3 · everyone on the project").
+ */
+export function saveBarText({ dirty, saving, blockers, scope }) {
   if (saving) return "Saving…";
   if (blockers.length) return blockers[0];
-  return dirty ? "Unsaved changes" : "No changes";
+  const state = dirty ? "Unsaved changes" : "No changes";
+  return scope?.name ? `${state} · ${saveScopeText(scope)}` : state;
 }
