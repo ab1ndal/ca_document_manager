@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { AllCommunityModule, ModuleRegistry, themeQuartz } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
 import { Button } from "@/components/ui/button";
-import { NewStateBadge } from "@/components/Badges";
+import { Badge, NewStateBadge } from "@/components/Badges";
 import { formatDate, formatDateTime } from "@/lib/dates";
 import { statusLabel, userName } from "@/lib/labels";
 import { formatCell } from "@/lib/cellFormat";
@@ -191,7 +191,7 @@ const DEFAULT_COL_DEF = {
 };
 
 /** Header text of an unnamed field's column, with its "Name missing" mark (sort/filter stay AG Grid's). */
-function UnnamedHeader({ displayName }) {
+export function UnnamedHeader({ displayName }) {
   return (
     <span className="inline-flex min-w-0 items-center gap-1.5">
       <span className="truncate">{displayName}</span>
