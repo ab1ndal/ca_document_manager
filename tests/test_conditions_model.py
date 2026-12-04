@@ -387,3 +387,10 @@ def test_parse_does_not_mutate_input():
     validate(c, CTX)
     describe(c, CTX)
     assert c == SPEC_EXAMPLE
+
+
+def test_view_only_field_is_refused_in_conditions():
+    """Responded by NYA is computed for the table only: no condition can use it."""
+    for op, kw in (("is_empty", {}), ("after", {"value": "2026-01-01"})):
+        msgs = validate(leaf("respondedByNyaAt", op, **kw), CTX)
+        assert msgs == ["Responded by NYA can't be used in a condition"], (op, msgs)

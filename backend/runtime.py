@@ -39,7 +39,9 @@ RECONNECT_SYNC_ATTEMPTS = 30
 # Wait at most this long for the sync lock's own pooled connection: a full sync pool means
 # "cannot start now" (skip), never a long stall of the scheduler tick or a refresh.
 SYNC_LOCK_CHECKOUT_TIMEOUT = 1.0
-MAX_CONCURRENT_SYNCS = 2
+# One sync at a time process-wide: the sync pool is 2*N+1 connections on a Postgres server
+# shared with other apps (max 50); a second project's sync waits for the next tick.
+MAX_CONCURRENT_SYNCS = 1
 RECONNECT_SYNC_DELAY = 2.0
 
 
@@ -433,9 +435,14 @@ class DbState:
                 self.ready = True
                 return
             except Exception as e:  # noqa: BLE001 - start anyway; /api/health reports db:false
-                logger.error("migrate attempt %d/%d failed: %s", attempt + 1, MIGRATE_ATTEMPTS, e)
+                # A cold start often misses its first connection (Entra token + first connect
+                # during the deploy overlap): a retried attempt is a WARNING, only the last an ERROR.
                 if attempt < MIGRATE_ATTEMPTS - 1:
+                    logger.warning("migrate attempt %d/%d failed (retrying in %s s): %s",
+                                   attempt + 1, MIGRATE_ATTEMPTS, MIGRATE_DELAYS[attempt], e)
                     self.sleep(MIGRATE_DELAYS[attempt])
+                else:
+                    logger.error("migrate attempt %d/%d failed: %s", attempt + 1, MIGRATE_ATTEMPTS, e)
         self._last_try = time.monotonic()
         logger.error("starting without migrations; will retry in the background")
 

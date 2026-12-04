@@ -182,6 +182,8 @@ def test_field_catalog_adds_learned_attributes():
     assert fields.field_catalog(None) == fields.load_field_list()["groups"]
     assert by_key["receivedByNyaAt"] == {"key": "receivedByNyaAt", "label": "Received by NYA",
                                          "type": "datetime", "category": "dates"}
+    assert by_key["respondedByNyaAt"] == {"key": "respondedByNyaAt", "label": "Responded by NYA",
+                                          "type": "datetime", "category": "dates"}
 
 
 def test_norm_attr_name():

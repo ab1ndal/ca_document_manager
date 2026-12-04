@@ -1,34 +1,40 @@
 # CA Document Manager v2 — TODO
 
 Status board for the launch goals. Updated as work lands (newest status first in each section).
-Detail and history: `docs/superpowers/plans/remaining-tasks.md`. Branch: `v2` (v1 frozen on `main`, tag `v1-final`).
+Detail and history: `docs/superpowers/plans/remaining-tasks.md`. Deploy branch: `main` (PR -> merge = deploy, since 2026-12-04); `v2` is history; v1 only at tag `v1-final`.
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
-## RESUME HERE (session 7, 2026-12-04 ~20:30 UTC)
-**Live:** `v2` = `5e1dc7a` (`perf/prewarm-restart` 7b6d87f + `work/tags`: increment tag forms, custom
-fields by name), health ok; restart at 19:32Z restored pre-warm recents. Other session has no branches.
-**Ready, not deployed (needs user OK):** branch `work/ux-pass` (worktree `.claude/worktrees/w-ux`), spec
-`docs/superpowers/specs/2026-12-04-ux-pass-columns-setup-design.md` (critique 21/40): "Table columns"
-opens a side panel for the open view/increment (scope sentence, Show switches, required locked,
-setup-hidden and ACC-dropped columns listed greyed); full pages renamed "Increment settings" / "Edit
-views"; Setup checklist + "Make project active" (Admins), status at the bottom, Fields "Show" switch.
-Codex + Claude review, one fix round (13 findings fixed). vitest 682, lint/build green. Not yet seen in
-a browser.
-**New small item:** startup "migrate attempt 1/3 failed: couldn't get a connection after 10.00 sec"
-logs ERROR on cold starts (retry succeeds): log attempt 1 as WARNING or longer first timeout.
+## RESUME HERE (session 7, 2026-12-04 ~23:30 UTC)
+**Deploys now come from `main`** (user decision 2026-12-04): work branch -> PR to `main` -> merge =
+deploy (API on `backend/**`, frontend on `frontend/**`); `production` environment allows only `main`;
+`v2` is history; v1 only at tag `v1-final` (Render/Vercel deleted). Runbooks + CLAUDE.md updated.
+**Live:** `main` = `92e1954` (API + frontend), health ok. Includes the UX pass (`d278c34`: Table columns
+side panel, setup checklist, Show switches; not yet checked in a browser by the user).
+**Open PR #3 `release/next` -> `main` (one batch PR, user decision; CI green, mergeable; merge = deploy,
+**(you)** OK to merge):** worktree `.claude/worktrees/w-next`. Contents: sync pool trim
+(`MAX_CONCURRENT_SYNCS` 1, sync pool 5 -> 3); "Received by NYA" replaces "Created At" as a required
+default column; new required "Responded by NYA" column (`respondedByNyaAt`, NYA's first response at or
+after received) + `conditions_cli add-columns`; local DB (item 1); env files `.env.local` /
+`.env.production` (`.env` retired, warning only); startup migrate retry logs WARNING. Checks: fast 2586,
+full Postgres on the local DB 2844 passed / 6 skipped, vitest 682, lint clean; Codex review of the
+responded branch (2 findings fixed).
+**After the merge (needs the user's OK):** from a deployed-`main` checkout with
+`ENV_FILE=.env.production PG_ALLOW_REMOTE=1`: `python -m backend.conditions_cli add-columns --project <id>`
+(dry run first, then `--confirm`) so every saved view lists both NYA date columns. Then check the
+UX pass + new columns in a browser. Ff-only the main checkout's local `main` after the merge.
 **Later (UX, P2/P3 of the critique):** ACC client id with Copy + merged connection panel; Staff edit
 own view columns; column edits from the grid header; "Last error: None"; sentence case elsewhere.
 
 **Next session, in order:**
-1. [ ] **Local DB only (user decision 2026-12-04):** tests and local sessions off the live
+1. [x] **Local DB only (user decision 2026-12-04; built, in PR #3; `.env.local` set up here):** tests and local sessions off the live
    Azure DB. Local PostgreSQL 16 + 18 are installed and running here (ports 5432/5433, password auth).
    Plan: one-time setup script the user runs (asks for the local `postgres` password; creates an app
    login with a random password kept only in the gitignored local config; DBs `cadocmgr_dev`,
    `cadocmgr_test`); `db.py` password auth for local hosts (Entra stays for Azure); test guard refusing
    any non-local PG_TEST_DB; `scripts/local-db-refresh` = pg_dump of live (read-only) -> restore local
    with `acc_credentials` removed (a local token refresh would disconnect the live project), sync
-   off, `TOKEN_ENC_ALLOW_PLAINTEXT=1`; live access only on purpose via a separate `.env.prod`;
+   off, `TOKEN_ENC_ALLOW_PLAINTEXT=1`; live access only on purpose via `.env.production` (`.env.local` = local; `.env` retired);
    agents never query live without the user's OK. Update CLAUDE.md (rules 5, 6, env section), runbooks.
 2. [x] Deployed `perf/prewarm-restart` then `work/tags` (2026-12-04, v2 5e1dc7a).
    `perf/prewarm-restart` = 7b6d87f on 810f56e: fast 2364, vitest 569, lint/build green; Codex's 3
@@ -45,12 +51,11 @@ own view columns; column edits from the grid header; "Last error: None"; sentenc
    `audit_log` (check no code path updates/deletes audit rows first); migration-list tests.
 6. [ ] Retire the legacy increment mode (approved): spec first - new projects start in conditions mode
    (setup page offers view creation), then retire legacy axes one at a time (catalog first).
-7. [ ] Verify the nightly full sync rewrite fix from the app logs (no live DB queries): the
-   "sync done" mode=full line around 09:25Z should show changed ~0-20 (was 6,292).
-   Already seen after e75a8ba: a quiet incremental at 19:03Z had changed=0, acc_calls=3 (the 5
-   draft-response RFIs are fixed); memory 83-88 % at 18:45-19:00Z.
-8. [ ] Investigate API restarts at 18:50Z (likely the phase-1 deploy) and 19:00:52Z (cause unknown:
-   check platform logs / memory for an OOM restart).
+7. [ ] Verify the nightly full sync rewrite fix: **next week, when the user starts it** (user decision
+   2026-12-04). Log-only, no DB queries: `az webapp log download` (App Service logs), then grep the
+   "sync done" lines with `"mode":"full"` (changed should be ~0-20, was 6,292) and any ERROR lines.
+8. [x] API restarts 2026-12-04: 18:50Z = a diagnostic-settings change (restarts the app), 19:00:52Z =
+   the 810f56e deploy; not out-of-memory (other session, from the logs).
 
 **Later (logged, user decision 2026-12-04):**
 - Dependency upgrades phase 2: fastapi 0.128 -> a version allowing starlette >= 1.3.1 (clears the last
@@ -86,9 +91,9 @@ suite (2219 passed) and Codex + Claude reviews done (one fix round).
   detail and saved-view decide/seen read each thing once. Request threads 40 -> 16.
 - [x] Observability: request log (request id, route template, ms), `/api/admin/metrics` (Admin), "sync
   done" line with step timings + ACC calls; silent failures in app.py now logged.
-- [ ] **(you)** OK to push to `v2` (= deploy). Then: App Service logs -> Log Analytics (diagnostic setting).
-- [ ] **(you)** Decide: merge the two status-group lists (changes the condition editor options);
-  move `backend/test_assignment.py` / `tests_assignment.py` to `prototypes/`?
+- [x] Deployed (in `main`); App Service logs -> Log Analytics done 2026-12-04.
+- [x] Decided 2026-12-04: status-group lists merged as recommended (RESUME item 4); the assignment
+  prototype stays in `backend/` (works; delete only if not functional).
 - [ ] Later: refactors in the plan (toast hook, unused Store methods, ACC paging helper, splits when touched).
   Pre-existing: `full_due` start time drifts later each day (can slip past 05 PT, then runs at 48 h).
 

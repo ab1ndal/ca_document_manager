@@ -1,4 +1,5 @@
-"""Postgres connection pool (Entra-token auth) and versioned schema migrations."""
+"""Postgres connection pool (Entra-token auth on Azure, password auth on a local database) and
+versioned schema migrations."""
 from __future__ import annotations
 
 import threading
@@ -8,6 +9,8 @@ import weakref
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg_pool import ConnectionPool
+
+from backend.settings import DEFAULT_PG_PORT, is_local_host, loopback_hostaddr
 
 PG_SCOPE = "https://ossrdbms-aad.database.windows.net/.default"
 MIGRATION_LOCK_KEY = 2
@@ -74,6 +77,40 @@ def sync_pool_size(max_concurrent: int) -> int:
     return 2 * max_concurrent + 1
 
 
+def _conninfo_and_auth(settings, options: str):
+    """(conninfo, connect kwargs). A local host (`is_local_host`): password auth with
+    `pg_password` (kept out of the conninfo), `sslmode=prefer`, never an Entra token. Any other
+    host is Azure: the Entra token callable and `sslmode=require`, as always."""
+    host = settings.pg_host
+    port = getattr(settings, "pg_port", DEFAULT_PG_PORT)
+    password = getattr(settings, "pg_password", None)
+    if is_local_host(host):
+        if not password:
+            raise RuntimeError(f"PG_PASSWORD is required for the local database {host!r}")
+        # every param named (hostaddr pinned to loopback): libpq fills only missing ones
+        # from PGHOSTADDR / PGPORT / PGDATABASE / PGUSER / PGOPTIONS / a PGSERVICE entry
+        conninfo = make_conninfo(
+            host=host, hostaddr=loopback_hostaddr(host), port=port, dbname=settings.pg_db,
+            user=settings.pg_user, sslmode="prefer", application_name="ca-document-manager",
+            options=options)
+        return conninfo, {"password": password}
+    if password:
+        raise RuntimeError(f"PG_PASSWORD is set but {host!r} is not local: the Azure database"
+                           " takes Entra tokens only")
+    params = {"host": host}
+    if port != DEFAULT_PG_PORT:
+        params["port"] = port
+    conninfo = make_conninfo(
+        **params,
+        dbname=settings.pg_db,
+        user=settings.pg_user,
+        sslmode="require",
+        application_name="ca-document-manager",
+        options=options,
+    )
+    return conninfo, _connect_kwargs
+
+
 def make_pool(settings, max_size: int = 5, min_size: int = 1,
               statement_timeout_ms: int | None = None) -> ConnectionPool:
     """`statement_timeout_ms`: the session default of every connection (set once at connect,
@@ -81,14 +118,7 @@ def make_pool(settings, max_size: int = 5, min_size: int = 1,
     options = "-c TimeZone=UTC"
     if statement_timeout_ms is not None:
         options += f" -c statement_timeout={int(statement_timeout_ms)}"
-    conninfo = make_conninfo(
-        host=settings.pg_host,
-        dbname=settings.pg_db,
-        user=settings.pg_user,
-        sslmode="require",
-        application_name="ca-document-manager",
-        options=options,
-    )
+    conninfo, kwargs = _conninfo_and_auth(settings, options)
     return ConnectionPool(
         conninfo,
         open=False,
@@ -96,7 +126,7 @@ def make_pool(settings, max_size: int = 5, min_size: int = 1,
         max_size=max_size,
         timeout=10,
         max_lifetime=2700,
-        kwargs=_connect_kwargs,
+        kwargs=kwargs,
         reset=_reset,
         name=f"cadocmgr-{settings.pg_db}",
     )

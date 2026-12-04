@@ -1746,7 +1746,7 @@ def test_lifespan_uses_separate_sync_pool(monkeypatch, clock):
         # request connections carry the statement timeout from connect; the others none
         assert req_kw["statement_timeout_ms"] == app_mod.REQUEST_STATEMENT_TIMEOUT_MS == 5000
         assert "statement_timeout_ms" not in sync_kw and "statement_timeout_ms" not in warm_kw
-        assert sync_kw["max_size"] == 2 * app_mod.MAX_CONCURRENT_SYNCS + 1 == 5
+        assert sync_kw["max_size"] == 2 * app_mod.MAX_CONCURRENT_SYNCS + 1 == 3
         # the view pre-warm never takes a request connection: its own small pool
         assert warm_kw["max_size"] == app_mod.PREWARM_POOL_SIZE == 2
         by_pool = {id(p): kw for p, kw in stores}
@@ -2141,6 +2141,7 @@ def _runtimes(*pids):
 def _multi(clock, rts, **kw):
     store = InMemoryStore(now=clock)
     kw.setdefault("incremental_hours", None)  # hour gate tested on its own
+    kw.setdefault("max_concurrent", 2)  # per-project independence; the cap is tested on its own
     return Scheduler(lambda: list(rts.values()), store, every=600, full_every=86400, now=clock,
                      **kw), store
 

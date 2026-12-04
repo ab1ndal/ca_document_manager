@@ -46,13 +46,36 @@ def _fresh_same_shape():
     reset_same_shape()
 
 
+# The Postgres variants' database, decided once at configure time (tests/pg_guard.py): a later
+# env-file load by some test must never switch them on mid-run.
+_PG_TEST_DB: str | None = None
+
+
+def _env_file_values() -> dict:
+    """The env file Settings loads (`ENV_FILE`, else the repo's `.env.local`; never `.env`),
+    read without touching the environment; {} when there is none."""
+    from pathlib import Path
+
+    from tests.pg_guard import env_file_values
+
+    return env_file_values(os.environ, Path(__file__).resolve().parents[1])
+
+
 def pytest_configure(config):
-    """Postgres variants share one test database (`PG_TEST_DB`, wiped per test): never run
-    them on several xdist workers at once. The fast suite (`PG_TEST_DB` unset) may use -n."""
-    if os.environ.get("PG_TEST_DB") and getattr(config.option, "numprocesses", None):
-        raise pytest.UsageError(
-            "PG_TEST_DB is set: run the Postgres tests without -n (one process); "
-            "use -n only for the fast suite with PG_TEST_DB unset")
+    """Postgres variants (`PG_TEST_DB`, from the environment or the env file) wipe their
+    database: only a local host, never `PG_DB`, never on several xdist workers at once
+    (`PG_TEST_DB` in the environment with -n is refused; the env file's is then ignored)."""
+    global _PG_TEST_DB
+    from tests.pg_guard import PgTestRefused, pg_test_db
+
+    parallel = bool(getattr(config.option, "numprocesses", None)
+                    or os.environ.get("PYTEST_XDIST_WORKER"))
+    try:
+        _PG_TEST_DB = pg_test_db(os.environ, _env_file_values(), parallel)
+    except PgTestRefused as e:
+        raise pytest.UsageError(str(e)) from None
+    if _PG_TEST_DB:
+        os.environ["PG_TEST_DB"] = _PG_TEST_DB  # for fixtures that read it (second_pg_store)
 
 
 def pytest_collection_modifyitems(config, items):
@@ -91,9 +114,9 @@ def rfi_factory():
 
 @pytest.fixture
 def pg_store(clock, monkeypatch):
-    """Real Postgres store on the PG_TEST_DB database (Entra-token auth via Settings).
-    Skipped when PG_TEST_DB is unset or the Task 3 modules do not exist yet."""
-    test_db = os.environ.get("PG_TEST_DB")
+    """Real Postgres store on the PG_TEST_DB database (the local database, password auth via
+    Settings). Skipped when PG_TEST_DB is unset (or ignored under -n, see pytest_configure)."""
+    test_db = _PG_TEST_DB
     if not test_db:
         pytest.skip("PG_TEST_DB not set")
     try:
@@ -104,8 +127,15 @@ def pg_store(clock, monkeypatch):
     from backend.secrets_box import SecretBox
     from backend.settings import Settings
 
+    from tests.pg_guard import PgTestRefused, check_resolved
+
     monkeypatch.setenv("TOKEN_ENC_KEYS", fx.TEST_TOKEN_KEY)  # a test-only key, not .env's
-    settings = dataclasses.replace(Settings.from_env(require_entra=False), pg_db=test_db)
+    resolved = Settings.from_env(require_entra=False)
+    try:  # configure checked the inputs; this checks what Settings made of them
+        check_resolved(test_db, resolved)
+    except PgTestRefused as e:
+        pytest.fail(str(e))
+    settings = dataclasses.replace(resolved, pg_db=test_db)
     pool = db.make_pool(settings, max_size=2)
     pool.open()
     try:

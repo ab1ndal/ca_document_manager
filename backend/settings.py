@@ -1,7 +1,10 @@
-"""Process settings read from the environment (and `.env` via python-dotenv)."""
+"""Process settings read from the environment (and an env file via python-dotenv: `ENV_FILE`,
+else `.env.local`; `.env` is retired)."""
 from __future__ import annotations
 
+import logging
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Literal
 from urllib.parse import urlparse
@@ -12,6 +15,75 @@ from backend.secrets_box import ENV_ALLOW_PLAINTEXT, ENV_KEYS, parse_keys
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_PG_HOST = "nya-codesearch-cus.postgres.database.azure.com"
+DEFAULT_PG_PORT = 5432
+LOCAL_ENV_FILE = ".env.local"  # the local database and test values (scripts/local_db_setup.py)
+PROD_ENV_FILE = ".env.production"  # the live (Azure) settings, only via ENV_FILE on purpose
+RETIRED_ENV_FILE = ".env"  # no longer read
+
+log = logging.getLogger(__name__)
+
+
+def is_local_host(host: str | None) -> bool:
+    """A database on this machine (password auth); anything else is Azure (Entra token)."""
+    return bool(host) and host.strip().lower() in LOOPBACK_HOSTS
+
+
+def loopback_hostaddr(host: str) -> str:
+    """The loopback address a local connection pins as `hostaddr` (localhost / 127.0.0.1 ->
+    127.0.0.1, ::1 -> ::1): an inherited PGHOSTADDR then never redirects it."""
+    if not is_local_host(host):
+        raise ValueError("not a local host")
+    return "::1" if host.strip() == "::1" else "127.0.0.1"
+
+
+_PLAIN_DB_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
+
+
+def is_plain_db_name(name: str | None) -> bool:
+    """A bare identifier: never a URI or `key=value` connection string (pg_restore / pg_dump
+    `-d` would read those as connection parameters)."""
+    return bool(name) and _PLAIN_DB_NAME.fullmatch(name) is not None
+
+
+def env_file_path(environ, base) -> str | None:
+    """The env file to load: `ENV_FILE` (as given), else `<base>/.env.local` when it exists,
+    else None (environment only, as on Azure). The retired `.env` is never chosen."""
+    explicit = (environ.get("ENV_FILE") or "").strip()
+    if explicit:
+        return explicit
+    local = os.path.join(str(base), LOCAL_ENV_FILE)
+    return local if os.path.isfile(local) else None
+
+
+def _load_env_file() -> None:
+    """`ENV_FILE` (missing = error), else `.env.local` in the current directory, else nothing;
+    a lone `.env` is only warned about. Values already in the environment win."""
+    cwd = os.getcwd()
+    path = env_file_path(os.environ, cwd)
+    if _get("ENV_FILE") is not None:
+        if not os.path.isfile(path):
+            raise RuntimeError(f"ENV_FILE names a file that does not exist: {path!r}")
+        load_dotenv(path)
+        return
+    if path is not None:
+        load_dotenv(path)
+        return
+    if os.path.isfile(os.path.join(cwd, RETIRED_ENV_FILE)):
+        # logging's last-resort handler prints this to stderr when logging is not set up yet
+        log.warning(".env is no longer read: run scripts/local_db_setup.py (creates"
+                    " .env.local) or use ENV_FILE=.env.production")
+
+
+def _port(raw: str | None) -> int:
+    if raw is None:
+        return DEFAULT_PG_PORT
+    try:
+        port = int(raw)
+    except ValueError:
+        port = 0
+    if not 0 < port < 65536:
+        raise RuntimeError(f"PG_PORT must be a port number (1-65535), got {raw!r}")
+    return port
 
 
 def _get(name: str) -> str | None:
@@ -54,6 +126,9 @@ class Settings:
     # with APP_ENV=dev and TOKEN_ENC_ALLOW_PLAINTEXT=1 (then tokens are stored as plaintext).
     token_enc_keys: tuple[str, ...] = field(default=(), repr=False)
     token_plaintext_allowed: bool = False
+    pg_port: int = DEFAULT_PG_PORT
+    # Local database only (password auth); None on Azure (Entra token, backend/db.py).
+    pg_password: str | None = field(default=None, repr=False)
 
     @property
     def frontend_url(self) -> str:
@@ -62,7 +137,7 @@ class Settings:
 
     @classmethod
     def from_env(cls, require_entra: bool = True) -> "Settings":
-        load_dotenv()
+        _load_env_file()
 
         app_env = (_get("APP_ENV") or "prod").lower()
         if app_env not in ("dev", "prod"):
@@ -110,6 +185,26 @@ class Settings:
                     f" shared), or set {ENV_ALLOW_PLAINTEXT}=1 to store tokens as plaintext"
                     " (APP_ENV=dev with a private database only)")
 
+        pg_host = _get("PG_HOST") or DEFAULT_PG_HOST
+        pg_port = _port(_get("PG_PORT"))
+        pg_password = _get("PG_PASSWORD")
+        if is_local_host(pg_host):
+            if not pg_password:
+                raise RuntimeError(
+                    f"Missing required environment variables: PG_PASSWORD (PG_HOST {pg_host!r}"
+                    " is a local database: password auth; see scripts/local_db_setup.py)")
+        else:
+            if pg_password:
+                raise RuntimeError(
+                    f"PG_PASSWORD is set but PG_HOST {pg_host!r} is not local: the Azure"
+                    " database takes Entra tokens only; remove PG_PASSWORD")
+            allow_remote = (_get("PG_ALLOW_REMOTE") or "").lower() in ("1", "true", "yes")
+            if app_env == "dev" and not allow_remote:
+                raise RuntimeError(
+                    f"APP_ENV=dev refused the remote database {pg_host!r}: use the local"
+                    " database (PG_HOST=localhost, scripts/local_db_setup.py), or for live"
+                    " access on purpose ENV_FILE=.env.production with PG_ALLOW_REMOTE=1")
+
         return cls(
             app_env=app_env,
             bind_host=bind_host,
@@ -117,7 +212,7 @@ class Settings:
             aps_client_secret=_get("APS_CLIENT_SECRET"),
             aps_redirect_uri=_get("APS_REDIRECT_URI"),
             frontend_origins=origins,
-            pg_host=_get("PG_HOST") or DEFAULT_PG_HOST,
+            pg_host=pg_host,
             pg_db=_get("PG_DB") or "cadocmgr",
             pg_user=_get("PG_USER"),
             entra_tenant_id=_get("ENTRA_TENANT_ID"),
@@ -127,4 +222,6 @@ class Settings:
             firm_principals=_email_set("FIRM_PRINCIPALS"),
             token_enc_keys=token_keys,
             token_plaintext_allowed=allow_plaintext and not token_keys,
+            pg_port=pg_port,
+            pg_password=pg_password,
         )

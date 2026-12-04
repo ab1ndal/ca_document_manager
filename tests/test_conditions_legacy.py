@@ -553,4 +553,5 @@ def test_legacy_view_without_saved_fields_uses_the_defaults():
     assert key == "INC 1"
     assert [(f["key"], f["enabled"]) for f in out["fields"]] == [
         ("status", True), ("title", True), ("customIdentifier", False), ("question", False),
-        ("createdAt", False), ("dueDate", False)]
+        ("receivedByNyaAt", False), ("respondedByNyaAt", False),
+        ("dueDate", False)]

@@ -94,13 +94,20 @@ def _responses(data: dict, user_id: str | None) -> list[dict]:
     return sorted(out, key=lambda r: _ts(r.get("createdAt")))
 
 
-def returned_at(data: dict, received: datetime | None, user_id: str | None) -> datetime | None:
-    """First response by `user_id` (NYA) created at/after `received`, else `answeredAt`."""
+def first_response_at(data: dict, received: datetime | None,
+                      user_id: str | None) -> datetime | None:
+    """First response by `user_id` (NYA) created at/after `received` (any, when `received` is
+    None); None when there is none."""
     for r in _responses(data, user_id):
         at = _ts(r.get("createdAt"))
         if received is None or at >= received:
             return at
-    return _ts(data.get("answeredAt"))
+    return None
+
+
+def returned_at(data: dict, received: datetime | None, user_id: str | None) -> datetime | None:
+    """First response by `user_id` (NYA) created at/after `received`, else `answeredAt`."""
+    return first_response_at(data, received, user_id) or _ts(data.get("answeredAt"))
 
 
 def response_text(data: dict, user_id: str | None) -> str:

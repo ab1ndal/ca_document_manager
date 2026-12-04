@@ -469,6 +469,76 @@ def inc_rule(store, pid: str, *, confirm: bool = False, by: str = INC_RULE_BY
     return 0, {**out, "changed": True}
 
 
+# ---------------------------------------------------------------- add-columns
+
+ADD_COLUMNS_BY = "conditions_cli add-columns"
+# The locked NYA date columns (frontend `REQUIRED_COLUMN_KEYS`), placed after the RFI#,
+# Title and Question columns, in this order.
+NYA_DATE_COLUMNS = (("receivedByNyaAt", "Received by NYA"),
+                    ("respondedByNyaAt", "Responded by NYA"))
+_ANCHOR_KEYS = ("customIdentifier", "title", "question")
+
+
+def _with_nya_columns(columns) -> tuple[list[dict], list[str]]:
+    """The view's columns with every NYA date column listed and shown: a missing one is
+    inserted after the last of RFI# / Title / Question (else first), each after the one
+    before it; one saved hidden is switched on. Returns (columns, what changed)."""
+    from backend.store import normalize_view_columns
+
+    cols = normalize_view_columns(columns)
+    changed: list[str] = []
+    for key, label in NYA_DATE_COLUMNS:
+        at = next((i for i, c in enumerate(cols) if c["key"] == key), None)
+        if at is not None:
+            if not cols[at]["enabled"]:
+                cols[at] = {**cols[at], "enabled": True}
+                changed.append(f"shown: {label}")
+            continue
+        before = {n for n, _ in NYA_DATE_COLUMNS[:[n for n, _ in NYA_DATE_COLUMNS].index(key)]}
+        anchors = [i for i, c in enumerate(cols)
+                   if c["key"] in _ANCHOR_KEYS or c["key"] in before]
+        pos = max(anchors) + 1 if anchors else 0
+        cols.insert(pos, {"key": key, "label": label, "type": "datetime", "enabled": True})
+        changed.append(f"added: {label}")
+    for i, c in enumerate(cols, start=1):
+        c["order"] = i
+    return cols, changed
+
+
+def add_columns(store, pid: str, *, confirm: bool = False, by: str = ADD_COLUMNS_BY
+                ) -> tuple[int, dict]:
+    """List "Received by NYA" and "Responded by NYA" (shown) in every saved view of the
+    project, shared and private. Without `confirm` nothing is written: per view what would
+    change. With it, all due views in ONE transaction (`update_views`: versioned; shared ones
+    audited `view_updated`); a view changed meanwhile -> exit 1, nothing written, run again.
+    Idempotent. Legacy increment configs (legacy mode) are not changed. Unknown project ->
+    KeyError."""
+    from backend.errors import StaleView
+
+    _need_project(store, pid)
+    views = store.list_all_views(pid, "rfi")
+    out: dict = {"projectId": pid, "views": {}}
+    due: list[tuple[str, dict, int]] = []
+    for v in views:
+        cols, changed = _with_nya_columns(v.get("columns"))
+        out["views"][f"{v.get('name')} ({v['id']}, {v.get('visibility')})"] = changed or "current"
+        if changed:
+            due.append((v["id"], {"columns": cols}, v["version"]))
+    out["due"] = len(due)
+    if not views:
+        return 0, {**out, "changed": False, "note": "no saved views"}
+    if not confirm or not due:
+        note = ("nothing to change" if not due
+                else "not changed; add --confirm to update the views")
+        return 0, {**out, "changed": False, "note": note}
+    try:
+        store.update_views(pid, due, by)
+    except StaleView:
+        return 1, {**out, "changed": False, "error": "view_changed",
+                   "note": "a view changed meanwhile; nothing written; run it again"}
+    return 0, {**out, "changed": True}
+
+
 # ---------------------------------------------------------------- CLI
 
 def _rules_cmd(store, args) -> tuple[int, dict]:
@@ -541,6 +611,15 @@ def main(argv: list[str] | None = None) -> int:
     inc.add_argument("--project", required=True, help="the project id")
     inc.add_argument("--confirm", action="store_true", help="really update the views")
     inc.add_argument("--by", default=INC_RULE_BY, help="audit name (e.g. your upn)")
+    addc = sub.add_parser(
+        "add-columns", help="list Received by NYA + Responded by NYA in every saved view",
+        description="Show (default) or, with --confirm, add the locked NYA date columns "
+                    "(Received by NYA, Responded by NYA) to every saved view, shared and "
+                    "private (one saved hidden is shown). Idempotent; shared views audited. "
+                    "Exit 1: a view changed meanwhile (run again). Exit 2: unknown project.")
+    addc.add_argument("--project", required=True, help="the project id")
+    addc.add_argument("--confirm", action="store_true", help="really update the views")
+    addc.add_argument("--by", default=ADD_COLUMNS_BY, help="audit name (e.g. your upn)")
     args = parser.parse_args(argv)
 
     pool = None
@@ -562,6 +641,8 @@ def main(argv: list[str] | None = None) -> int:
                 out["out"] = str(path)
         elif args.cmd == "inc-rule":
             code, out = inc_rule(store, args.project, confirm=args.confirm, by=args.by)
+        elif args.cmd == "add-columns":
+            code, out = add_columns(store, args.project, confirm=args.confirm, by=args.by)
         elif args.cmd == "rules":
             code, out = _rules_cmd(store, args)
         elif args.cmd == "received-check":

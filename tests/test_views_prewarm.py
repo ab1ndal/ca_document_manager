@@ -488,7 +488,7 @@ def test_entry_point_prewarmed_with_no_recent_groups(monkeypatch):
     assert spy.views == ["inc-3"] and spy.calls == ["with_nya"]
     assert not pw._recent  # an entry point is not a recent group
     req_store.calls.clear()
-    fields = "customIdentifier,title,question,createdAt,dueDate,status"  # the view's columns
+    fields = "customIdentifier,title,question,receivedByNyaAt,respondedByNyaAt,dueDate,status"  # the view's columns
     svc.get_view_rows("inc-3", ALICE, fields=fields)
     assert len(spy.calls) == 1  # the request was a hit
     svc.condition_context()  # GET /views: the Discipline / Category lists
