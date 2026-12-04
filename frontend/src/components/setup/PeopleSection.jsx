@@ -142,8 +142,10 @@ const LAST_PM_WARNING =
  * Who is on the project. Anyone with `manage_members` adds people by email, changes roles and
  * removes people; the server checks every change. Removing anyone asks first; so does demoting
  * the last PM, or a non-Admin PM demoting themselves (they lose project setup).
+ * `onMembers(members)` reports the loaded list (the setup checklist's "Add a PM"), or false
+ * when it failed to load.
  */
-export default function PeopleSection({ api, me, canManage, onChanged, onToast }) {
+export default function PeopleSection({ api, me, canManage, onChanged, onToast, onMembers }) {
   const emailId = useId();
   const nameId = useId();
   const roleId = useId();
@@ -174,6 +176,11 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(() => {
+    if (members) onMembers?.(members);
+    else if (loadError) onMembers?.(false);
+  }, [members, loadError, onMembers]);
 
   const isMe = (m) => !!me?.upn && sameEmail(m.email, me.upn);
 
@@ -311,6 +318,7 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
 
   return (
     <Section
+      id="people"
       title="People"
       description="Who can open this project. PMs manage people and settings; Staff review RFIs."
     >

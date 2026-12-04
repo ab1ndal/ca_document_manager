@@ -9,10 +9,14 @@ import ConnectionSection from "@/components/setup/ConnectionSection";
 import PlatformProjectSection from "@/components/setup/PlatformProjectSection";
 import PeopleSection from "@/components/setup/PeopleSection";
 import FieldsSection from "@/components/setup/FieldsSection";
+import ProjectStatusSection from "@/components/setup/ProjectStatusSection";
+import SetupChecklist from "@/components/setup/SetupChecklist";
 // Loaded on demand: keeps the condition editor out of the first-paint bundle.
 const ConditionSettings = React.lazy(() => import("@/components/setup/ConditionSettings"));
 import { Note, Section } from "@/components/setup/parts";
 import { can } from "@/lib/projects";
+import { goToSection } from "@/lib/focus";
+import { showChecklist } from "@/lib/setupChecklist";
 import { NOT_SET_UP, PROJECT_STATUSES, setupLaterItems, showConditionSettings } from "@/lib/setup";
 
 const TOAST_MS = 6000;
@@ -47,6 +51,38 @@ function DetailPending({ state, onRetry }) {
       ))}
     </>
   );
+}
+
+/**
+ * Opened with a hash (`?page=setup#fields`): scroll to that section, again whenever `settled`
+ * changes (sections above it finish loading and move it), until the user scrolls, clicks or
+ * types themselves.
+ */
+function useScrollToHash(settled) {
+  const [target] = useState(() => {
+    try {
+      return decodeURIComponent(window.location.hash.slice(1));
+    } catch {
+      return "";
+    }
+  });
+  const userMoved = useRef(false);
+  useEffect(() => {
+    if (!target) return undefined;
+    const stop = () => {
+      userMoved.current = true;
+    };
+    const events = ["wheel", "touchstart", "keydown", "pointerdown"];
+    for (const e of events) window.addEventListener(e, stop, { passive: true });
+    return () => {
+      for (const e of events) window.removeEventListener(e, stop);
+    };
+  }, [target]);
+  useEffect(() => {
+    if (!target || userMoved.current) return undefined;
+    const frame = requestAnimationFrame(() => goToSection(target, { smooth: false }));
+    return () => cancelAnimationFrame(frame);
+  }, [target, settled]);
 }
 
 const STATUS_TONE = {
@@ -85,6 +121,16 @@ export default function ProjectSetupPage({
   // The project's filter mode (GET /views): the condition settings exist only in conditions mode.
   const [viewsListing, setViewsListing] = useState(null); // { projectId, listing }
   const canManageMembers = can(project, "manage_members");
+  // What the checklist needs from the People and Fields sections, per project (a switch to
+  // another project never shows the previous one's answer).
+  const [membersFor, setMembersFor] = useState(null); // {projectId, members: array | false}
+  const [missingFor, setMissingFor] = useState(null); // {projectId, n: number | null | undefined}
+  const projectId = project.id;
+  const reportMembers = useCallback((members) => setMembersFor({ projectId, members }), [projectId]);
+  const reportMissing = useCallback((n) => setMissingFor({ projectId, n }), [projectId]);
+  const members = membersFor?.projectId === projectId ? membersFor.members : null;
+  const missingNames = missingFor?.projectId === projectId ? missingFor.n : undefined;
+  useScrollToHash(`${detailState}|${members ? "m" : ""}|${missingNames ?? ""}`);
 
   useEffect(() => {
     if (!canManageMembers) return undefined;
@@ -178,9 +224,20 @@ export default function ProjectSetupPage({
             </Note>
           ) : null}
 
+          {showChecklist(project) ? (
+            <SetupChecklist
+              api={api}
+              project={project}
+              detailReady={detailState === "ready"}
+              members={members}
+              missingNames={missingNames}
+              onActivated={onProjectChanged}
+              onToast={toast}
+            />
+          ) : null}
           <ProjectDetails
-            // re-seed the form whenever the server's name or status changes
-            key={JSON.stringify([project.name, project.status])}
+            // re-seed the form whenever the server's name changes
+            key={JSON.stringify([project.id, project.name])}
             api={api}
             project={project}
             canEdit={can(project, "manage_project")}
@@ -210,14 +267,22 @@ export default function ProjectSetupPage({
             <DetailPending state={detailState} onRetry={onRetryDetail} />
           )}
           <PeopleSection
+            key={project.id}
             api={api}
             me={me}
             canManage={can(project, "manage_members")}
             onChanged={onProjectChanged}
             onToast={toast}
+            onMembers={reportMembers}
           />
           {can(project, "manage_members") ? (
-            <FieldsSection key={project.id} api={api} canEdit={can(project, "edit_settings")} onToast={toast} />
+            <FieldsSection
+              key={project.id}
+              api={api}
+              canEdit={can(project, "edit_settings")}
+              onToast={toast}
+              onMissingNames={reportMissing}
+            />
           ) : null}
           {conditionSettings ? (
             <React.Suspense fallback={null}>
@@ -253,6 +318,16 @@ export default function ProjectSetupPage({
               </ul>
             </Section>
           ) : null}
+
+          <ProjectStatusSection
+            // re-seed the select whenever the server's status changes
+            key={JSON.stringify([project.id, project.status])}
+            api={api}
+            project={project}
+            canEdit={can(project, "manage_project")}
+            onSaved={onProjectChanged}
+            onToast={toast}
+          />
         </main>
       </div>
       <Toaster toasts={toasts} onDismiss={dismissToast} />

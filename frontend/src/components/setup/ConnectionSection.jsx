@@ -118,6 +118,7 @@ export default function ConnectionSection({ api, project, canConnect: canConnect
 
   return (
     <Section
+      id="connection"
       title="ACC connection"
       description="The Autodesk account this project syncs through. Sign-in happens on Autodesk's site; we never ask for ACC passwords."
       actions={actions}

@@ -153,7 +153,7 @@ export default function PlatformProjectSection({ api, project, canEdit: canEditR
   }
 
   return (
-    <Section title="ACC project" description={description} actions={actions}>
+    <Section id="acc-project" title="ACC project" description={description} actions={actions}>
       <div className="flex flex-col gap-4">
         <Facts
           rows={[
