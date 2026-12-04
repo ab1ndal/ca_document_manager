@@ -3326,3 +3326,36 @@ def test_lookups_views_list_and_detail_render_through_json_response(env, monkeyp
         r = env.http.get(path, headers=AUTH)
         assert r.status_code == 200, path
         assert seen == [app_mod._OrjsonResponse], path
+
+
+def test_downloads_busy_when_slots_full_or_acc_paused(env, monkeypatch):
+    """R3 / C2: a download over the process-wide slots, or during a long ACC 429 pause, is
+    refused at once with 503 busy + Retry-After (never queued, nothing read from ACC)."""
+    from backend import attachments
+    from backend.acc.client import RATE_PAUSE
+    rfi = _files_env(env)
+    zip_path = f"{BASE}/rfis/{rfi['id']}/attachments/zip"
+    ref = env.http.get(f"{BASE}/rfis/{rfi['id']}/attachments", headers=AUTH).json()["files"][0]["ref"]
+    file_req = (f"{BASE}/rfis/{rfi['id']}/attachments/file", {"ref": ref})
+    taken = [attachments._SLOTS.acquire(blocking=False) for _ in range(attachments.DOWNLOAD_SLOTS)]
+    assert all(taken)
+    try:
+        calls = len(env.acc.calls)
+        for r in (env.http.post(zip_path, headers=AUTH),
+                  env.http.post(file_req[0], headers=AUTH, json=file_req[1])):
+            assert r.status_code == 503 and r.json() == {"error": "busy"}
+            assert r.headers["retry-after"] == str(attachments.BUSY_RETRY_SECONDS)
+        assert len(env.acc.calls) == calls
+    finally:
+        for _ in taken:
+            attachments._SLOTS.release()
+    RATE_PAUSE.reset()
+    try:
+        RATE_PAUSE.extend(time.monotonic() + 30)
+        r = env.http.post(zip_path, headers=AUTH)
+        assert r.status_code == 503 and r.json() == {"error": "busy"}
+        assert 28 <= int(r.headers["retry-after"]) <= 30
+    finally:
+        RATE_PAUSE.reset()
+    assert env.http.post(zip_path, headers=AUTH).status_code == 200
+    assert env.http.post(file_req[0], headers=AUTH, json=file_req[1]).status_code == 200

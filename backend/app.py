@@ -70,6 +70,7 @@ from backend.errors import (
     AccAuthExpired,
     AccError,
     AuthRequired,
+    Busy,
     Conflict,
     DownloadTooLarge,
     Forbidden,
@@ -1064,6 +1065,8 @@ def _add_exception_handlers(app: FastAPI) -> None:
                                                                "status": e.status}))
     app.add_exception_handler(DownloadTooLarge, handler(413, lambda e: {
         "error": "too_large", "maxFiles": e.max_files, "maxMb": e.max_bytes // (1024 * 1024)}))
+    app.add_exception_handler(Busy, lambda request, e: JSONResponse(
+        {"error": "busy"}, status_code=503, headers={"Retry-After": str(e.retry_after)}))
     app.add_exception_handler(IntegrationRequired,
                               handler(409, lambda e: {"error": "integration_required"}))
     app.add_exception_handler(Conflict, handler(409, lambda e: {"error": "conflict",
@@ -2000,8 +2003,10 @@ def _add_routes(app: FastAPI) -> None:
         ident = str(data.get("customIdentifier") or "").strip()
         folder = safe_filename(ident) if ident else "rfi"
         client = ctx.runtime.client
-        files = _shown_files(request.app.state.store, ctx.pid, rfi_id, client.folder_files(urn))
-        out, _ = attachments.build_zip(client, files, folder)
+        with attachments.download_slot():  # full, or ACC paused: 503 busy at once
+            files = _shown_files(request.app.state.store, ctx.pid, rfi_id,
+                                 client.folder_files(urn))
+            out, _ = attachments.build_zip(client, files, folder)
         return _file_response(out, "application/zip", f"{folder}.zip")
 
     @app.post("/api/projects/{pid}/rfis/{rfi_id}/attachments/file")
@@ -2012,10 +2017,11 @@ def _add_routes(app: FastAPI) -> None:
         store = request.app.state.store
         _, urn = _rfi_folder(store, ctx.pid, rfi_id)
         client = ctx.runtime.client
-        files = client.folder_files(urn)
-        file = attachments.find_file(files, body.ref.strip())
-        if file is None:
-            raise NotFound()
-        shown = _shown_files(store, ctx.pid, rfi_id, files)[files.index(file)]["name"]
-        out = attachments.download_one(client, file)
+        with attachments.download_slot():  # full, or ACC paused: 503 busy at once
+            files = client.folder_files(urn)
+            file = attachments.find_file(files, body.ref.strip())
+            if file is None:
+                raise NotFound()
+            shown = _shown_files(store, ctx.pid, rfi_id, files)[files.index(file)]["name"]
+            out = attachments.download_one(client, file)
         return _file_response(out, "application/octet-stream", shown)

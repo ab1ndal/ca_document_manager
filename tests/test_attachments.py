@@ -332,3 +332,41 @@ def test_dot_only_names_are_never_path_parts():
     for bad in ("..", ".", "...", " .. "):
         assert safe_filename(bad) == "download.bin"
     assert safe_filename(".env") == ".env"
+
+
+# ---------------------------------------------------------------- download slots (R3, C2)
+
+def test_download_slot_refuses_when_every_slot_is_taken():
+    from backend.errors import Busy
+    with att.download_slot(pause_left=lambda: 0.0):
+        with att.download_slot(pause_left=lambda: 0.0):
+            with pytest.raises(Busy) as e:
+                with att.download_slot(pause_left=lambda: 0.0):
+                    pass
+            assert e.value.retry_after == att.BUSY_RETRY_SECONDS
+    with att.download_slot(pause_left=lambda: 0.0):  # released again
+        pass
+
+
+def test_download_slot_refuses_during_a_long_acc_pause():
+    from backend.errors import Busy
+    with att.download_slot(pause_left=lambda: att.RATE_PAUSE_BUSY_SECONDS):  # short: waits
+        pass
+    with pytest.raises(Busy) as e:
+        with att.download_slot(pause_left=lambda: 41.2):
+            pass
+    assert e.value.retry_after == 42
+    with att.download_slot(pause_left=lambda: 0.0):  # a refused call holds no slot
+        with att.download_slot(pause_left=lambda: 0.0):
+            pass
+
+
+def test_rate_pause_left_reads_the_client_pause():
+    from backend.acc.client import RATE_PAUSE
+    RATE_PAUSE.reset()
+    try:
+        assert att.rate_pause_left(lambda: 100.0) == 0.0
+        RATE_PAUSE.extend(130.0)
+        assert att.rate_pause_left(lambda: 100.0) == 30.0
+    finally:
+        RATE_PAUSE.reset()

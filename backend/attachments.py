@@ -16,6 +16,10 @@ Rules
 - Partial failure: the zip still downloads and its "missing files.txt" names the files that could
   not be fetched (no ACC error text, no ids). When no file made it, the first error is raised
   (AccError -> 502, AccAuthExpired -> 409); AccAuthExpired always stops the download.
+- Load: at most DOWNLOAD_SLOTS downloads (zip or single file) run at once process-wide; one
+  more is refused at once with Busy (503 + Retry-After), never queued. While ACC's process-wide
+  429 pause (`backend.acc.client.RATE_PAUSE`) has more than RATE_PAUSE_BUSY_SECONDS left, a new
+  download is refused the same way (Retry-After = the pause left) instead of sitting through it.
 - A file reference is opaque to the client: base64url of [name, n] = the n-th file of that name
   in the folder listing. The server resolves it against a fresh listing of the RFI's own folder,
   so a reference can never reach a file outside that folder.
@@ -26,6 +30,7 @@ import base64
 import binascii
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -34,10 +39,11 @@ import threading
 import time
 import zipfile
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from typing import Callable, Iterable, Iterator
 
-from backend.acc.client import NO_RESPONSE, safe_filename
-from backend.errors import AccAuthExpired, AccError, DownloadTooLarge, NotFound
+from backend.acc.client import NO_RESPONSE, RATE_PAUSE, safe_filename
+from backend.errors import AccAuthExpired, AccError, Busy, DownloadTooLarge, NotFound
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +56,32 @@ UNNAMED = "Unnamed file"
 _ZIP_SPOOL_BYTES = 32 * 1024 * 1024  # zips larger than this spill to a temporary file
 _FILE_SPOOL_BYTES = 8 * 1024 * 1024  # each fetched file likewise
 _COPY_CHUNK = 1024 * 1024
+# each download may hold up to a spooled zip plus CONCURRENCY spooled files (~56 MB of RAM)
+DOWNLOAD_SLOTS = 2
+_SLOTS = threading.BoundedSemaphore(DOWNLOAD_SLOTS)
+BUSY_RETRY_SECONDS = 10  # Retry-After when every slot is taken
+RATE_PAUSE_BUSY_SECONDS = 3.0  # an ACC 429 pause longer than this refuses a new download
+
+
+def rate_pause_left(monotonic: Callable[[], float] = time.monotonic) -> float:
+    """Seconds left of ACC's process-wide 429 pause (0 when none); read only."""
+    return max(0.0, RATE_PAUSE.until() - monotonic())
+
+
+@contextmanager
+def download_slot(*, pause_left: Callable[[], float] = rate_pause_left):
+    """Hold one of the DOWNLOAD_SLOTS for a download, or raise Busy at once: during an ACC
+    429 pause longer than RATE_PAUSE_BUSY_SECONDS (Retry-After = the pause left), or when
+    every slot is taken (Retry-After = BUSY_RETRY_SECONDS)."""
+    left = pause_left()
+    if left > RATE_PAUSE_BUSY_SECONDS:
+        raise Busy(math.ceil(left))
+    if not _SLOTS.acquire(blocking=False):
+        raise Busy(BUSY_RETRY_SECONDS)
+    try:
+        yield
+    finally:
+        _SLOTS.release()
 
 
 # ---------------------------------------------------------------- names and references

@@ -40,6 +40,15 @@ class ServiceUnavailable(Exception):
     """503 {"error": "db_unavailable"}."""
 
 
+class Busy(Exception):
+    """503 {"error": "busy"} + Retry-After: a download cannot start now (every download slot is
+    taken, or ACC asked the whole process to pause); try again after `retry_after` seconds."""
+
+    def __init__(self, retry_after: int):
+        super().__init__("busy")
+        self.retry_after = max(1, int(retry_after))
+
+
 class DownloadTooLarge(Exception):
     """413 {"error": "too_large", "maxFiles": n, "maxMb": n}: an attachment download over the
     file-count or byte limit."""
