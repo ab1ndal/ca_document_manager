@@ -35,6 +35,17 @@ def _fresh_view_caches():
     _clear()
 
 
+@pytest.fixture(autouse=True)
+def _fresh_same_shape():
+    """`backend.sync` remembers search rows proven equal to their stored detail, per project
+    and RFI, process-wide: never carried from one test to the next."""
+    from backend.sync import reset_same_shape
+
+    reset_same_shape()
+    yield
+    reset_same_shape()
+
+
 def pytest_configure(config):
     """Postgres variants share one test database (`PG_TEST_DB`, wiped per test): never run
     them on several xdist workers at once. The fast suite (`PG_TEST_DB` unset) may use -n."""

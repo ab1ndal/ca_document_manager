@@ -502,3 +502,79 @@ def test_open_refresh_enum_mismatch_twice_is_one_warning(clock, monkeypatch):
     assert any("open RFIs not refreshed" in w for w in res["warnings"])
     assert len(tried) == 2 and tried[0][0] not in tried[1]  # one retry, then a warning
     assert is_open_refresh({"filter": {"status": tried[0], "includeHidden": True}})
+
+
+def _crawl_calls(acc, rid):
+    return [name for name, arg in acc.calls
+            if arg == rid and name in ("rfi_activities", "rfi_attachments")]
+
+
+def test_search_shape_differing_from_detail_is_not_a_change_every_run(clock, monkeypatch):
+    """Live (RFIs 05367, 05572, 05600, 05661, 05735.1): open RFIs with draft responses whose
+    search row never equals the stored detail (`responses`). Each incremental flagged them as
+    changed, wrote the search shape, re-read the detail (writing it back), marked history and
+    attachments stale and re-crawled them: rows rewritten with no content change every run,
+    view_generation moved, ~15 ACC calls per run."""
+    monkeypatch.setattr(sync, "OPEN_DETAIL_SLICE", 0)
+    rfi = other(responses=[], draftResponses=[{"id": "d1", "state": "draft"}],
+                virtualFolderUrn="urn:folder:1")
+    store, acc = make_env(clock, [rfi, other()])
+    acc.search_shape[rfi["id"]] = {"responses": [{"id": "d1", "state": "draft"}]}
+    sync_(acc, store, "full", clock)
+    stored = store.get_rfi(PID, rfi["id"]).data
+    assert stored["responses"] == [] and stored["draftResponses"] == [{"id": "d1",
+                                                                       "state": "draft"}]
+    reads = 0
+    for _ in range(3):
+        clock.advance(minutes=10)
+        gen = store.view_generation(PID)
+        acc.calls.clear()
+        res = sync_(acc, store, "incremental", clock)
+        assert res["status"] == "ok", res
+        assert res["changed"] == 0, res["counts"]
+        assert store.view_generation(PID) == gen
+        assert not _crawl_calls(acc, rfi["id"])
+        reads += detail_ids(acc).count(rfi["id"])
+    assert reads <= 1  # verified once, then known to be the same RFI
+    assert store.get_rfi(PID, rfi["id"]).data == stored
+
+
+def test_search_shape_difference_with_a_real_change_still_rereads(clock, monkeypatch):
+    """The detail is re-read and differs: a real silent change (history and, for responses,
+    attachments re-read), even when the search row always differs from the detail."""
+    monkeypatch.setattr(sync, "OPEN_DETAIL_SLICE", 0)
+    rfi = other(responses=[], draftResponses=[{"id": "d1"}], virtualFolderUrn="urn:folder:1")
+    store, acc = make_env(clock, [rfi])
+    acc.search_shape[rfi["id"]] = {"responses": [{"id": "d1"}]}
+    sync_(acc, store, "full", clock)
+    for _ in range(2):
+        clock.advance(minutes=10)
+        sync_(acc, store, "incremental", clock)
+    acc.edit(rfi["id"], bump=False, responses=[{"id": "r1"}], draftResponses=[])
+    acc.search_shape[rfi["id"]] = {"responses": [{"id": "r1"}, {"id": "d2"}]}
+    clock.advance(minutes=10)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    assert res["status"] == "ok", res
+    assert store.get_rfi(PID, rfi["id"]).data["responses"] == [{"id": "r1"}]
+    assert ("rfi_activities", rfi["id"]) in acc.calls
+    assert res["counts"]["attachment_folders"] == 1
+
+
+def test_silent_change_detail_failure_falls_back_to_the_search_row(clock, monkeypatch):
+    """A changed RFI whose detail read fails keeps today's behaviour: the search row is
+    stored and its history (and attachments) marked stale for the crawls."""
+    monkeypatch.setattr(sync, "OPEN_DETAIL_SLICE", 0)
+    rfi = other(virtualFolderUrn="urn:folder:1")
+    store, acc = make_env(clock, [rfi])
+    sync_(acc, store, "full", clock)
+    acc.edit(rfi["id"], bump=False, assignedTo=[{"id": OTHER2, "type": "user"}],
+             responses=[{"id": "resp1"}])
+    acc.detail_errors[rfi["id"]] = AccError(500, "boom")
+    clock.advance(minutes=10)
+    res = sync_(acc, store, "incremental", clock)
+    assert res["counts"]["detail_failed"] == 1
+    data = store.get_rfi(PID, rfi["id"]).data
+    assert data["assignedTo"] == [{"id": OTHER2, "type": "user"}]
+    assert data["responses"] == [{"id": "resp1"}]
+    assert ("rfi_activities", rfi["id"]) in acc.calls
