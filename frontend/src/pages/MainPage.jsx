@@ -1,7 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader, CardContent } from "@/components/ui/card";
-import { AlertTriangle, ChevronLeft, ChevronRight, CloudOff, Eye, RefreshCw, Settings, Wrench } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight, CloudOff, Columns3, Eye, RefreshCw, Wrench } from "lucide-react";
 import FiltersPanel from "@/components/filters/FiltersPanel";
 import RFITable from "@/components/RFITable";
 import ExportButton from "@/components/ExportButton";
@@ -258,7 +258,7 @@ export default function MainPage({
   // Opened by its number (Find RFI or the ?rfi= link): any stored RFI, in this view or not;
   // the number stays in the URL while it is open, so the link can be shared.
   // The link is searched once: cleared when that search answers (no re-search when the box
-  // remounts after Configure Table); a link that opened nothing leaves the URL.
+  // remounts after Table columns); a link that opened nothing leaves the URL.
   const [initialRfi, setInitialRfi] = useState(() => readRfiParam(window.location.search));
   const initialRfiDone = useCallback((opened) => {
     setInitialRfi("");
@@ -715,8 +715,8 @@ export default function MainPage({
         ) : null}
         {allowSettings && !isSetup && !showConfig ? (
           <Button variant="outline" onClick={() => setShowConfig(true)}>
-            <Settings className="h-4 w-4" aria-hidden="true" />
-            Configure Table
+            <Columns3 className="h-4 w-4" aria-hidden="true" />
+            Table columns
           </Button>
         ) : null}
         {me?.name ? <span className="hidden text-sm text-slate-500 md:inline">{me.name}</span> : null}
