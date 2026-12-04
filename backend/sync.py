@@ -315,6 +315,7 @@ class _Run:
         # the received rule on current data ("NYA took part now"), passed to every upsert
         # (mark + view group); None = the stores' legacy rule (assigned to the identity user)
         self.involved_fn = None
+        self._involved_failed_logged = False  # involved_fn raised: logged once per run
         self.received = None  # (compiled received definition, its hash) or None
         self.ctx = None  # the run-start condition context (its catalog is reused at the end)
         self.ctx_value_lists = False  # its catalog has the Discipline/Category value lists
@@ -1277,7 +1278,8 @@ class _Run:
 
     def _with_nya_now(self, row: dict, user_id: str | None) -> bool:
         """Group 1 on current data: open and NYA involved now (`involved_fn`, else the legacy
-        rule: assigned to the connected ACC user). A rule that raises counts as not."""
+        rule: assigned to the connected ACC user). A rule that raises counts as not (crawl order
+        only); the first failure of a run is logged with its traceback, so a broken rule is seen."""
         if not _is_open(row):
             return False
         if self.involved_fn is None:
@@ -1285,6 +1287,10 @@ class _Run:
         try:
             return bool(self.involved_fn(row))
         except Exception:  # noqa: BLE001 - ordering only
+            if not self._involved_failed_logged:
+                self._involved_failed_logged = True
+                logger.warning("sync %s/%s: received rule failed on an RFI (crawl order only; "
+                               "logged once per run)", self.pid, self.kind, exc_info=True)
             return False
 
     def crawl_activities(self, rows: list[dict], first=(), *, cap: int | None = None,

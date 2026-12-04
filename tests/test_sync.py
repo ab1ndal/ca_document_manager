@@ -1438,3 +1438,22 @@ def test_crawl_reads_group_1_rows_first(clock, monkeypatch):
     assert sync_(acc, store, "full", clock)["status"] == "ok"
     reads = [arg for name, arg in acc.calls if name == "rfi_activities"]
     assert reads == [co["id"]]
+
+
+# ---------------------------------------------------------------- D5: a raising received rule
+
+def test_with_nya_now_logs_a_raising_rule_once_per_run(clock, caplog):
+    store, acc = make_env(clock)
+    run = sync._Run(acc, store, PID, "incremental", InMemoryLock(), executor=None, now=clock,
+                    max_attempts=sync.DEFAULT_MAX_ATTEMPTS)
+
+    def broken(_row):
+        raise ValueError("rule broke")
+
+    run.involved_fn = broken
+    row = fx.make_rfi(status="open")
+    with caplog.at_level("WARNING", logger="backend.sync"):
+        assert run._with_nya_now(row, fx.NYA_USER_ID) is False  # still "not with NYA"
+        assert run._with_nya_now(row, fx.NYA_USER_ID) is False
+    logged = [r for r in caplog.records if "received rule failed" in r.getMessage()]
+    assert len(logged) == 1 and logged[0].exc_info is not None
