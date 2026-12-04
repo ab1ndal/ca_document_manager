@@ -1634,7 +1634,7 @@ class InMemoryStore:
                     out[i] = (act, com)
             return out
 
-    def mark_history_stale(self, project_id, ids) -> None:
+    def mark_history_stale(self, project_id, ids, attachments=True) -> None:
         with self._lock:
             d = self._derived.setdefault(project_id, {})
             crawl = self._crawl.get(project_id, {})
@@ -1643,7 +1643,7 @@ class InMemoryStore:
                 if e["sig"] != STALE_SIGNATURE:
                     e["sig"] = STALE_SIGNATURE
                     self._moved(rows=True)
-                if rid in crawl:
+                if attachments and rid in crawl:
                     crawl[rid] = STALE_SIGNATURE
 
     def stale_history_ids(self, project_id) -> set[str]:

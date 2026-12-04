@@ -1511,7 +1511,7 @@ class PostgresStore:
         # an old-format log (entries without `model`) counts as unread (history.log_is_current)
         return {r[0]: (r[1], r[2]) for r in rows if r[1] is not None or r[2] is not None}
 
-    def mark_history_stale(self, project_id, ids) -> None:
+    def mark_history_stale(self, project_id, ids, attachments=True) -> None:
         ids = sorted({str(i) for i in ids})
         if not ids:
             return
@@ -1529,10 +1529,11 @@ class PostgresStore:
                     " WHERE rfi_derived.activity_signature IS DISTINCT FROM"
                     "   excluded.activity_signature",
                     (project_id, STALE_SIGNATURE, now, batch))
-                conn.execute(
-                    "UPDATE attachment_crawl SET signature = %s"
-                    " WHERE project_id = %s AND rfi_id = ANY(%s)",
-                    (STALE_SIGNATURE, project_id, batch))
+                if attachments:
+                    conn.execute(
+                        "UPDATE attachment_crawl SET signature = %s"
+                        " WHERE project_id = %s AND rfi_id = ANY(%s)",
+                        (STALE_SIGNATURE, project_id, batch))
 
     def stale_history_ids(self, project_id) -> set[str]:
         with self._tx() as conn:

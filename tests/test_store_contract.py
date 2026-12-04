@@ -829,6 +829,22 @@ def test_mark_history_stale(store, rfi_factory):
     assert store.stale_history_ids("other-project") == set()
 
 
+def test_mark_history_stale_without_attachments(store, rfi_factory):
+    """`attachments=False` marks the activity log stale only: the attachment crawl signature
+    is kept (a change such as assignedTo cannot touch the folder)."""
+    a = rfi_factory(status="open")
+    store.upsert_search_rows(P, [a])
+    store.set_activity_log(P, {a["id"]: ("sig-1", None, [])})
+    store.set_crawl_signatures(P, {a["id"]: "2|t"})
+    assert store.stale_history_ids(P) == set()
+    store.mark_history_stale(P, [a["id"]], attachments=False)
+    assert store.get_history_signatures(P, [a["id"]])[a["id"]][0] == STALE_SIGNATURE
+    assert store.get_crawl_signatures(P)[a["id"]] == "2|t"
+    assert store.stale_history_ids(P) == {a["id"]}
+    store.mark_history_stale(P, [a["id"]])  # default: the crawl too
+    assert store.get_crawl_signatures(P)[a["id"]] == STALE_SIGNATURE
+
+
 def test_mark_deleted_and_undelete(store, clock, rfi_factory):
     store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
     t0 = clock()

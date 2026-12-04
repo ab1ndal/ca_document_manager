@@ -1733,10 +1733,13 @@ class Store(Protocol):
         is None, so the crawl/backfill re-reads it (the comments part is unaffected)."""
         ...
 
-    def mark_history_stale(self, project_id: str, ids: Iterable[str]) -> None:
-        """Set the activity signature of `ids` (and the attachment-crawl signature of those
-        already crawled) to STALE_SIGNATURE: the next crawls re-read them, and keep retrying
-        until a read succeeds. Stored entries, comments and received dates are kept."""
+    def mark_history_stale(self, project_id: str, ids: Iterable[str],
+                           attachments: bool = True) -> None:
+        """Set the activity signature of `ids` (and, with `attachments`, the attachment-crawl
+        signature of those already crawled) to STALE_SIGNATURE: the next crawls re-read them,
+        and keep retrying until a read succeeds. Stored entries, comments and received dates
+        are kept. `attachments=False` leaves the attachment crawl alone (a change that cannot
+        touch the folder, e.g. only assignedTo)."""
         ...
 
     def stale_history_ids(self, project_id: str) -> set[str]:

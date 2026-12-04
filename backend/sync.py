@@ -14,7 +14,8 @@
   Non-terminal rows any non-window search finds changed (ids compared order-insensitively,
   volatile keys ignored) are upserted (in scope / candidate / mark / group re-evaluated), get a
   detail call and have their history marked stale in the store (`mark_history_stale`), so the
-  activity and attachment crawls re-read them first and retry until read (at most
+  activity crawl (and, only when responses or attachmentsCount changed, the attachment crawl)
+  re-reads them first and retries until read (at most
   `OPEN_CHANGED_MAX` per run; counts `open_refreshed` / `open_changed` / `open_details` /
   `history_stale`).
 - **full**: page every RFI (`createdAt ASC`) with count verification, confirm missing ids by
@@ -108,6 +109,11 @@ _SEARCH_REJECTED_MU = threading.Lock()
 # Keys that change without the RFI changing (or differ per user): never a content change.
 VOLATILE_KEYS = frozenset({"permittedActions", "isEditable", "hash", "syncVersion",
                            "bridgeSyncOutdated"})
+# Keys of a silent change (same updatedAt) that can change the attachment folder's contents
+# (`lookups.crawl_signature`: count + responses; updatedAt did not move): only a change of
+# one of these marks the attachment crawl stale. Others (assignedTo, coReviewers...) re-read
+# the activity log only: a folder re-read is a few ACC calls per RFI for nothing.
+ATTACHMENT_KEYS = ("responses", "attachmentsCount")
 QUARANTINE_MIN = 20
 QUARANTINE_FRACTION = 0.02
 MAX_ERROR_LEN = 500
@@ -284,6 +290,9 @@ class _Run:
         # open rows whose stored content a non-window search changed (same updatedAt):
         # detail + activity re-read. `_checked`: ids already compared by this run.
         self.silent_changes: dict[str, dict] = {}
+        # ... of which a key the attachment crawl signature reads changed (ATTACHMENT_KEYS):
+        # only these get their attachment crawl marked stale too
+        self.silent_attachment_changes: set[str] = set()
         self._checked: set[str] = set()
         # background run (not the on-open refresh): open refresh + rotating detail slice
         self.background = background
@@ -481,8 +490,13 @@ class _Run:
             row = {k: v for k, v in r.items() if k not in VOLATILE_KEYS}
             if stored.deleted_at is not None or any(
                     k in old and _norm(old[k]) != _norm(v) for k, v in row.items()):
+                attach = stored.deleted_at is not None or any(
+                    k in row and k in old and _norm(old[k]) != _norm(row[k])
+                    for k in ATTACHMENT_KEYS)
                 with self._mu:
                     self.silent_changes[rid] = r
+                    if attach:
+                        self.silent_attachment_changes.add(rid)
             elif all(k in old for k in row):
                 same.add(rid)
         return [r for r in rows if r["id"] not in same]
@@ -777,13 +791,19 @@ class _Run:
 
     def mark_stale(self, ids) -> None:
         """Changed without a new updatedAt: their activity log (e.g. an assignment, "received
-        by NYA") and attachment folder are re-read by the next background crawls, retried
-        until read (a durable mark, also from the on-open refresh)."""
+        by NYA") is re-read by the next background crawls, retried until read (a durable
+        mark, also from the on-open refresh); their attachment folder too, but only when
+        responses or attachmentsCount changed (`silent_attachment_changes`)."""
         if not ids:
             return
         self.guard()
+        attach = [i for i in ids if i in self.silent_attachment_changes]
+        other = [i for i in ids if i not in self.silent_attachment_changes]
         try:
-            self.store.mark_history_stale(self.pid, ids)
+            if attach:
+                self.store.mark_history_stale(self.pid, attach)
+            if other:
+                self.store.mark_history_stale(self.pid, other, attachments=False)
         except Exception as e:  # noqa: BLE001 - the rows themselves are stored
             logger.warning("sync %s %s: history not marked stale: %s", self.pid, self.kind, e)
             self.warn("history of changed RFIs not marked for a re-read")

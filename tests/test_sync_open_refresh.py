@@ -5,7 +5,7 @@ from __future__ import annotations
 from backend import sync
 from backend.errors import AccError
 from backend.rfi_columns import parse_ts
-from backend.store import NON_TERMINAL_STATUSES, OPEN_STATUSES
+from backend.store import NON_TERMINAL_STATUSES, OPEN_STATUSES, STALE_SIGNATURE
 from tests import fixtures as fx
 from tests.test_activity import assign, entry
 from tests.test_sync import PID, detail_ids, make_env, other, searches, sync_
@@ -187,6 +187,38 @@ def test_silent_attachment_change_rereads_folder(clock):
     assert res["status"] == "ok", res
     assert folder_calls(acc) == [urn]
     assert store.get_people(PID)["U7"] == "New Person"
+    assert store.stale_history_ids(PID) == set()
+
+
+def test_silent_assignment_only_change_leaves_attachment_folder_alone(clock, monkeypatch):
+    """Only assignedTo changed (same updatedAt, same responses / attachmentsCount): the
+    activity log is re-read, the attachment folder and records are not (nothing there moved)."""
+    from tests.test_lookups import folder_calls, folder_item, with_folder
+    monkeypatch.setattr(sync, "OPEN_DETAIL_SLICE", 0)
+    theirs = other()
+    store, acc = make_env(clock, [theirs])
+    urn = with_folder(acc, theirs, [folder_item()])
+    acc.add(theirs)
+    sync_(acc, store, "full", clock)
+    assert folder_calls(acc) == [urn]
+    crawled = store.get_crawl_signatures(PID, ids=[theirs["id"]])[theirs["id"]]
+    acc.edit(theirs["id"], bump=False, assignedTo=[{"id": OTHER2, "type": "user"}])
+    clock.advance(hours=2)
+    acc.calls.clear()
+    with monkeypatch.context() as m:  # hold the crawls back: inspect the marks themselves
+        m.setattr(sync, "INCREMENTAL_ACTIVITY_MAX_RFIS", 0)
+        m.setattr(sync, "INCREMENTAL_CRAWL_MAX_FOLDERS", 0)
+        res = sync_(acc, store, "incremental", clock)
+    assert res["status"] == "ok", res
+    assert res["counts"]["open_changed"] == 1
+    assert store.get_history_signatures(PID, [theirs["id"]])[theirs["id"]][0] == STALE_SIGNATURE
+    assert store.get_crawl_signatures(PID, ids=[theirs["id"]])[theirs["id"]] == crawled
+    clock.advance(minutes=10)
+    acc.calls.clear()
+    res = sync_(acc, store, "incremental", clock)
+    assert res["status"] == "ok", res
+    assert ("rfi_activities", theirs["id"]) in acc.calls
+    assert folder_calls(acc) == [] and ("rfi_attachments", theirs["id"]) not in acc.calls
     assert store.stale_history_ids(PID) == set()
 
 
