@@ -39,7 +39,9 @@ RECONNECT_SYNC_ATTEMPTS = 30
 # Wait at most this long for the sync lock's own pooled connection: a full sync pool means
 # "cannot start now" (skip), never a long stall of the scheduler tick or a refresh.
 SYNC_LOCK_CHECKOUT_TIMEOUT = 1.0
-MAX_CONCURRENT_SYNCS = 2
+# One sync at a time process-wide: the sync pool is 2*N+1 connections on a Postgres server
+# shared with other apps (max 50); a second project's sync waits for the next tick.
+MAX_CONCURRENT_SYNCS = 1
 RECONNECT_SYNC_DELAY = 2.0
 
 
