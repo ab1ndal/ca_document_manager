@@ -710,3 +710,26 @@ def test_stale_mark_does_not_bring_a_private_rfi_into_every_incremental(clock, m
     assert rid not in incremental()
     clock.advance(hours=6)
     assert rid in incremental()  # due again
+
+
+def test_backfill_surfaces_page_cap_cuts_and_unreadable_entries(clock, monkeypatch):
+    """C4 / C3: a batch whose ACC lists were cut at the page cap, or whose logs hold entries we
+    cannot read, says so (plain words, counted) instead of passing as a clean read."""
+    from collections import Counter
+
+    store, acc, rfis = env(clock, monkeypatch, n=2)
+    acc.activities[rfis[0]["id"]].append({"published": "never", "model": "rfi"})
+    acc.truncations = Counter()
+    real = acc.rfi_activities
+
+    def capped(rfi_id):
+        acc.truncations["construction/rfis/v3/projects/{id}/rfis/{id}/activities"] += 1
+        return real(rfi_id)
+
+    monkeypatch.setattr(acc, "rfi_activities", capped)
+    out = sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK, sleep=no_sleep)
+    assert out["status"] == "warning", out
+    assert out["counts"]["acc_truncated"] == 2 and out["counts"]["activity_unparseable"] == 1
+    assert ("some ACC lists were cut at the page limit (the rest was not read): "
+            "activity logs 2") in out["warnings"]
+    assert any("1 entry could not be read" in w for w in out["warnings"])

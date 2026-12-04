@@ -69,7 +69,7 @@ from backend.conditions import history as chistory
 from backend.conditions import project as cproject
 from backend.conditions.model import CompileError
 from backend.discovery import ITEM_KIND, Discovery, rescan
-from backend.history import comments_signature, has_no_comments, json_safe, trim_activity
+from backend.history import comments_signature, has_no_comments, json_safe, trim_activity_checked
 from backend.errors import AccAuthExpired, AccError
 from backend.attachments import file_entries
 from backend.lookups import (crawl_signature, item_names,
@@ -320,6 +320,8 @@ class _Run:
         self.ctx = None  # the run-start condition context (its catalog is reused at the end)
         self.ctx_value_lists = False  # its catalog has the Discipline/Category value lists
         self.rederive_limit = rederive_limit
+        self._truncations0 = _truncations(acc)  # the client's page-cap cuts before this run
+        self._truncations_noted = False
 
     @property
     def scoped(self) -> bool:
@@ -425,6 +427,28 @@ class _Run:
     def changed(self) -> int:
         return (self.counts.get("upserted", 0) + self.counts.get("detail_changed", 0)
                 + self.counts.get("deleted", 0) + self.counts.get("attributes_changed", 0))
+
+    def note_truncations(self) -> None:
+        """Once per run: if ACC paged reads of this client were cut at their page cap during the
+        run (C4; what was read is kept, the rest is missing), say so as a run warning in plain
+        words with a count per kind of list (no ACC paths or ids)."""
+        if self._truncations_noted:
+            return
+        self._truncations_noted = True
+        now = _truncations(self.acc)
+        if now is None or self._truncations0 is None:
+            return
+        grown: dict[str, int] = {}
+        for tmpl, n in now.items():
+            d = n - self._truncations0.get(tmpl, 0)
+            if d > 0:
+                word = _TRUNCATED_WORDS.get(tmpl.rsplit("/", 1)[-1], "other lists")
+                grown[word] = grown.get(word, 0) + d
+        if not grown:
+            return
+        self.add("acc_truncated", sum(grown.values()))
+        parts = ", ".join(f"{w} {n}" for w, n in sorted(grown.items()))
+        self.warn(f"some ACC lists were cut at the page limit (the rest was not read): {parts}")
 
     def warn(self, message: str) -> None:
         logger.warning("sync %s %s: %s", self.pid, self.kind, message)
@@ -1345,7 +1369,7 @@ class _Run:
             budget = FULL_ACTIVITY_BUDGET_SECONDS if full else INCREMENTAL_ACTIVITY_BUDGET_SECONDS
         deadline = time.monotonic() + budget
         limit = min(cap, len(due))
-        done = failed = com_done = com_failed = unsaved = found = found_v2 = 0
+        done = failed = com_done = com_failed = unsaved = found = found_v2 = unparseable = 0
         tried: list[str] = []
         i = 0
         while i < limit and time.monotonic() < deadline:
@@ -1359,6 +1383,7 @@ class _Run:
             received_v2: dict[str, tuple[datetime | None, str]] = {}
             hidden: set[str] = set()
             outcomes = list(self.executor.map(self._history, chunk))
+            numbers = {j[0]["id"]: _rfi_label(j[0]) for j in chunk}  # log text: no ACC ids
             # an attempt = a read that started (not a comments part the breaker skipped)
             started = [rid for rid, _, act, _, com in outcomes
                        if act is not None or (com is not None and com[0] != "skipped")]
@@ -1380,7 +1405,9 @@ class _Run:
                         people.update(names)
                         companies.update(comps)
                         self._harvest_names(rid, entries)  # field/option names
-                        kept = json_safe(trim_activity(entries))
+                        trimmed, bad = trim_activity_checked(entries, where=numbers[rid])
+                        unparseable += bad
+                        kept = json_safe(trimmed)
                         results[rid] = (act_sig, received_at(entries, user_id), kept)
                         if self.received is not None:  # v2 from what is stored, as re-derived
                             compiled, def_hash = self.received
@@ -1429,6 +1456,10 @@ class _Run:
         if failed:
             self.add("activity_failed", failed)
             self.warn(f"activity log: {failed} RFI(s) could not be read (retried next run)")
+        if unparseable:
+            self.add("activity_unparseable", unparseable)
+            self.warn(f"activity log: {unparseable} entr{'y' if unparseable == 1 else 'ies'} "
+                      "could not be read (unexpected format) and were left out")
         if com_failed:
             self.add("comment_failed", com_failed)
             self.warn(f"comments: {com_failed} RFI(s) could not be read (retried next run)")
@@ -1440,6 +1471,27 @@ class _Run:
             self.warn(f"activity/comments: {unsaved} RFI(s) could not be saved"
                       " (retried next run)")
         return tried
+
+
+# last path segment of a truncated ACC list (client.truncations key) -> plain words
+_TRUNCATED_WORDS = {"activities": "activity logs", "comments": "comments",
+                    "attachments": "attachment records", "contents": "attachment folders",
+                    "projects": "project lists"}
+
+
+def _truncations(acc) -> dict[str, int] | None:
+    """A copy of the client's page-cap cuts per path template (`AccClient.truncations`), or None
+    for a client without them (fakes, wrappers)."""
+    counter = getattr(acc, "truncations", None)
+    if counter is None:
+        return None
+    return dict(counter)  # one C-level copy (no Python iteration racing the client's threads)
+
+
+def _rfi_label(row: dict) -> str:
+    """An RFI for log text: its number, never its ACC id."""
+    number = row.get("customIdentifier")
+    return f"RFI {number}" if number else "an RFI"
 
 
 def _no_view_permission(e: AccError) -> bool:
@@ -1551,6 +1603,7 @@ def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: Sy
     finally:
         executor.shutdown(wait=True, cancel_futures=True)
 
+    run.note_truncations()
     run.counts["changed"] = run.changed()
     status = "error" if error else ("warning" if run.warnings else "ok")
     new_watermark = run_start if (verified and not error) else None
@@ -1719,9 +1772,10 @@ def backfill_attachments(acc: AccLike, store: Store, project_id: str, *, expect_
             finally:
                 executor.shutdown(wait=True, cancel_futures=True)
         batches += 1
+        run.note_truncations()  # before the counts are summed (acc_truncated)
         for k, v in run.counts.items():
             if (k.startswith("attachment") and k != "attachments_pending") \
-                    or k == "people_changed":
+                    or k in ("people_changed", "acc_truncated"):
                 counts[k] = counts.get(k, 0) + int(v or 0)
         warnings.extend(run.warnings)
         if error:
@@ -1748,7 +1802,8 @@ HISTORY_BACKFILL_LOCK_RETRY_SECONDS = 2.0
 HISTORY_BACKFILL_ABORT_MIN = 4  # abort when > half of a batch (>= this many RFIs) fails
 _HISTORY_COUNTS = ("activity_rfis", "comment_rfis", "activity_failed", "comment_failed",
                    "history_unsaved", "people_changed", "names_from_history",
-                   "names_cleared_from_history", "received_found", "received_v2_found")
+                   "names_cleared_from_history", "received_found", "received_v2_found",
+                   "activity_unparseable", "acc_truncated")
 
 
 def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_platform,
@@ -1860,6 +1915,7 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
             finally:
                 executor.shutdown(wait=True, cancel_futures=True)
         batches += 1
+        run.note_truncations()  # before the counts are summed (acc_truncated)
         for k in _HISTORY_COUNTS:
             if run.counts.get(k):
                 counts[k] = counts.get(k, 0) + int(run.counts[k])

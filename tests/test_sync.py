@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from datetime import timedelta
 
 import pytest
@@ -1457,3 +1458,58 @@ def test_with_nya_now_logs_a_raising_rule_once_per_run(clock, caplog):
         assert run._with_nya_now(row, fx.NYA_USER_ID) is False
     logged = [r for r in caplog.records if "received rule failed" in r.getMessage()]
     assert len(logged) == 1 and logged[0].exc_info is not None
+
+
+# ---------------------------------------------------------------- C4 / C3: loud partial reads
+
+class _CappedAcc(FakeAcc):
+    """A FakeAcc whose activity / comment reads say they stopped at the page cap (as
+    `AccClient.truncations` does: path template -> count, cumulative per client)."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.truncations = Counter({"construction/rfis/v3/projects/{id}/rfis": 4})  # before
+
+    def rfi_activities(self, rfi_id):
+        self.truncations["construction/rfis/v3/projects/{id}/rfis/{id}/activities"] += 1
+        return super().rfi_activities(rfi_id)
+
+    def rfi_comments(self, rfi_id):
+        self.truncations["construction/rfis/v3/projects/{id}/rfis/{id}/comments"] += 1
+        return super().rfi_comments(rfi_id)
+
+
+def test_sync_warns_when_acc_lists_were_cut_at_the_page_limit(clock):
+    rfis = [fx.make_rfi(), fx.make_rfi()]
+    store = InMemoryStore(now=clock)
+    store.create_project(PID, "Project", "acc", "a@nya.com")
+    store.replace_connection(PID, "access", "refresh", 3600, fx.NYA_USER_ID, "NYA")
+    acc = _CappedAcc(rfis, types=fx.RFI_TYPES, now=clock)
+
+    res = sync_(acc, store, "full", clock)
+
+    assert res["status"] == "warning"
+    cut = [w for w in res["warnings"] if "cut at the page limit" in w]
+    assert cut == ["some ACC lists were cut at the page limit (the rest was not read): "
+                   "activity logs 2, comments 2"]  # only this run's growth; plain words
+    assert res["counts"]["acc_truncated"] == 4
+    assert "construction" not in cut[0] and rfis[0]["id"] not in cut[0]
+
+
+def test_sync_without_new_cuts_adds_no_truncation_warning(clock):
+    store, acc = make_env(clock, [fx.make_rfi()])
+    acc.truncations = Counter({"construction/rfis/v3/projects/{id}/rfis/{id}/activities": 3})
+    res = sync_(acc, store, "full", clock)
+    assert res["status"] == "ok" and "acc_truncated" not in res["counts"]
+
+
+def test_sync_warns_on_unparseable_activity_entries(clock):
+    rfi = fx.make_rfi()
+    store, acc = make_env(clock, [rfi])
+    acc.activities[rfi["id"]] = [_assign_entry("2026-03-01T08:00:00Z", fx.NYA_USER_ID),
+                                 {"published": "not a time"}, "not an entry"]
+    res = sync_(acc, store, "full", clock)
+    assert res["counts"]["activity_unparseable"] == 2
+    assert ("activity log: 2 entries could not be read (unexpected format) and were left out"
+            in res["warnings"])
+    assert res["counts"]["activity_rfis"] == 1  # the log itself is still stored
