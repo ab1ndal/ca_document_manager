@@ -505,7 +505,7 @@ export default function FieldsSection({ api, canEdit, onToast }) {
                       key={b.key}
                       className={cn("flex items-center justify-between gap-4 px-4 py-2 sm:border-b sm:border-slate-100", busy && "opacity-60")}
                     >
-                      <span className={cn("min-w-0 truncate text-sm", b.hidden ? "text-slate-400 line-through decoration-slate-300" : "text-slate-800")}>
+                      <span className={cn("min-w-0 truncate text-sm", b.hidden ? "text-slate-500 line-through decoration-slate-300" : "text-slate-800")}>
                         {b.title}
                       </span>
                       {canEdit ? (

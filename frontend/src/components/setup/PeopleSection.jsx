@@ -411,7 +411,7 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
                   return (
                     <tr key={m.email} className={busy ? "opacity-60" : undefined}>
                       <td className="px-3 py-2 font-medium text-slate-800">
-                        {m.name || <span className="font-normal text-slate-400">—</span>}
+                        {m.name || <span className="font-normal text-slate-500">—</span>}
                         {isMe(m) ? <span className="ml-1.5 text-xs font-normal text-slate-500">(you)</span> : null}
                       </td>
                       <td className="px-3 py-1.5 align-top">
@@ -419,7 +419,7 @@ export default function PeopleSection({ api, me, canManage, onChanged, onToast }
                           <InitialsInput member={m} who={who} disabled={busy} onSave={saveInitials} />
                         ) : (
                           <span className="font-medium tracking-wide text-slate-700">
-                            {m.initials || <span className="font-normal text-slate-400">—</span>}
+                            {m.initials || <span className="font-normal text-slate-500">—</span>}
                           </span>
                         )}
                       </td>

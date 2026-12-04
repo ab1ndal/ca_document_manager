@@ -39,7 +39,7 @@ export function Facts({ rows }) {
       {rows.map(({ label, value }) => (
         <React.Fragment key={label}>
           <dt className="text-slate-500">{label}</dt>
-          <dd className="min-w-0 break-words text-slate-800">{value ?? <span className="text-slate-400">—</span>}</dd>
+          <dd className="min-w-0 break-words text-slate-800">{value ?? <span className="text-slate-500">—</span>}</dd>
         </React.Fragment>
       ))}
     </dl>
