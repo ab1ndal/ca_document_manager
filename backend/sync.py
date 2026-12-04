@@ -326,6 +326,9 @@ class _Run:
         self.detail_ok: set[str] = set()  # ids whose detail this run read and stored
         # ... of which the detail differed from the stored data (before the write)
         self.detail_moved: set[str] = set()
+        # full sync: open rows with a stored detail whose search row differs from it; not
+        # rewritten with the search shape, their detail re-read this run decides (`full`)
+        self.full_deferred: dict[str, dict] = {}
         self._checked: set[str] = set()
         # background run (not the on-open refresh): open refresh + rotating detail slice
         self.background = background
@@ -572,6 +575,32 @@ class _Run:
                 same.add(rid)
         return [r for r in rows if r["id"] not in same]
 
+    def full_changes(self, rows: list[dict]) -> list[dict]:
+        """A full sync search page (under the page lock): the rows to upsert. A row whose
+        every key equals the stored row (volatile keys ignored, member lists in any order) is
+        left alone: ACC moves `hash` of every RFI without any change (live: all 6,300 rows
+        rewritten by each daily full sync). An open row with a stored detail that differs is
+        not rewritten with the search shape either (live: draft responses): its detail is
+        re-read this run (`full`), which decides; a failed read stores the search row then."""
+        stored_rows = self.store.get_rfis(self.pid, [r["id"] for r in rows])
+        todo = []
+        for r in rows:
+            stored = stored_rows.get(r["id"])
+            if (stored is None or stored.deleted_at is not None or stored.view_group is None
+                    or not isinstance(stored.data, dict)):
+                todo.append(r)  # new, revived, or a row from before migration 12 (no group)
+                continue
+            old = stored.data
+            if all(k in old and _norm(old[k]) == _norm(v)
+                   for k, v in r.items() if k not in VOLATILE_KEYS):
+                continue
+            if stored.has_detail and _is_open(r):
+                with self._mu:
+                    self.full_deferred[r["id"]] = r
+                continue
+            todo.append(r)
+        return todo
+
     # ------------------------------------------------------------ search
 
     def page_all(self, flt: dict, sort_field: str, snapshot: bool = False, upsert: bool = True,
@@ -619,12 +648,14 @@ class _Run:
         return rows, verified
 
     def page_verified(self, flt: dict, sort_field: str, label: str, snapshot: bool = False,
-                      upsert: bool = True) -> tuple[dict[str, dict], bool]:
+                      upsert: bool = True,
+                      on_page: Callable[[list[dict]], list[dict]] | None = None
+                      ) -> tuple[dict[str, dict], bool]:
         """Page with count verification, retrying up to `max_attempts` passes. Returns the union
         of rows seen in every pass and whether any pass verified."""
         seen: dict[str, dict] = {}
         for attempt in range(1, self.max_attempts + 1):
-            rows, verified = self.page_all(flt, sort_field, snapshot, upsert)
+            rows, verified = self.page_all(flt, sort_field, snapshot, upsert, on_page)
             seen.update(rows)
             with self._mu:
                 self.counts[f"{label}_attempts"] = attempt
@@ -674,6 +705,12 @@ class _Run:
                 before = self.store.get_rfis(self.pid, [d["id"] for d in good])
                 moved = {d["id"] for d in good if d["id"] not in before
                          or _norm(before[d["id"]].data) != _norm(d)}
+                # an unchanged detail (volatile keys / member order aside: ACC moves `hash`
+                # daily) is written as stored, so the store's no-change guard skips the row
+                # (its detail_stale flag is still cleared)
+                good = [before[d["id"]].data if d["id"] not in moved
+                        and before[d["id"]].has_detail and before[d["id"]].deleted_at is None
+                        else d for d in good]
                 with self._mu:
                     self.detail_ok.update(d["id"] for d in good)
                     self.detail_moved |= moved
@@ -973,6 +1010,19 @@ class _Run:
         self.rows_seen = window
         return verified
 
+    def store_full_deferred(self) -> None:
+        ids = [rid for rid in self.full_deferred
+               if rid not in self.detail_ok and rid not in self.inaccessible]
+        if not ids:
+            return
+        stored = self.store.get_rfis(self.pid, ids)
+        rows = [self.full_deferred[rid] for rid in ids
+                if rid in stored and stored[rid].deleted_at is None]
+        if rows:
+            self.add("upserted", self.store.upsert_search_rows(
+                self.pid, [strip_per_user(r) for r in rows], scope=self.scope_fn,
+                involved=self.involved_fn))
+
     def store_searched(self, ids) -> None:
         """Deferred silent changes not settled by a detail read this run: stored as searched
         (search-upsert merge, as rows without a detail), marked stale by the caller."""
@@ -1026,7 +1076,7 @@ class _Run:
     def full(self) -> bool:
         t = time.monotonic()
         before = self.store.all_ids(self.pid)
-        seen, verified = self.page_verified({}, "createdAt", "full")
+        seen, verified = self.page_verified({}, "createdAt", "full", on_page=self.full_changes)
         self.counts["total"] = len(seen)
         self.timed("paging", t)
         self.custom_attributes({}, "createdAt", seen)
@@ -1053,6 +1103,8 @@ class _Run:
             wanted |= set(self.store.nonterminal_without_detail(self.pid))
         wanted |= self.detail_queue(wanted | checked)
         self.fetch_details(wanted - checked)
+        # deferred open rows whose detail was not read (failed): stored as searched, as before
+        self.store_full_deferred()
         self.timed("details", t)
         self.rows_seen = seen
         return verified
