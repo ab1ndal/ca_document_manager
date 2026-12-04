@@ -113,4 +113,13 @@ describe("ProjectSetupPage hash", () => {
     await waitFor(() => expect(scrolled).toContain("fields"));
     expect(document.activeElement?.id).toBe("fields");
   });
+
+  it("clears the hash once used, so a later visit to setup doesn't jump to Fields", async () => {
+    window.history.replaceState({ keep: 1 }, "", "/?project=p1&page=setup#fields");
+    renderPage();
+    await waitFor(() => expect(scrolled).toContain("fields"));
+    expect(window.location.hash).toBe("");
+    expect(window.location.search).toBe("?project=p1&page=setup");
+    expect(window.history.state).toEqual({ keep: 1 });
+  });
 });

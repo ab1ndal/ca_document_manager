@@ -54,7 +54,8 @@ function DetailPending({ state, onRetry }) {
 }
 
 /**
- * Opened with a hash (`?page=setup#fields`): scroll to that section, again whenever `settled`
+ * Opened with a hash (`?page=setup#fields`): scroll to that section (the hash is then cleared
+ * from the URL), again whenever `settled`
  * changes (sections above it finish loading and move it), until the user scrolls, clicks or
  * types themselves.
  */
@@ -67,6 +68,13 @@ function useScrollToHash(settled) {
     }
   });
   const userMoved = useRef(false);
+  // Used once: drop the hash from the URL (state and query kept), so a later visit to setup
+  // (or a reload) doesn't jump to the section again.
+  useEffect(() => {
+    if (!target || !window.location.hash) return;
+    const { pathname, search } = window.location;
+    window.history.replaceState(window.history.state, "", `${pathname}${search}`);
+  }, [target]);
   useEffect(() => {
     if (!target) return undefined;
     const stop = () => {
