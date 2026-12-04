@@ -1,15 +1,18 @@
 import React, { useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { describeSyncError } from "@/lib/setup";
 import { describeRefresh, describeSynced } from "@/lib/syncStatus";
 
 /**
  * One-line sync state: last ACC sync (PT), "Checking ACC…" while the background refresh runs,
- * refresh problems (never a blocking error), and Sync now (+ Full sync when `canFullSync`).
+ * refresh problems (never a blocking error), and Sync now (+ Full sync when `canFullSync`, set
+ * apart from Sync now and confirmed first: it re-reads every RFI and takes a while).
  */
 export default function SyncStatus({ sync, refreshInfo, onSyncNow, canFullSync = false }) {
   const [starting, setStarting] = useState(false);
+  const [confirmFull, setConfirmFull] = useState(false);
   const result = refreshInfo?.result;
   const problem = describeRefresh(result);
   const stale = !!sync?.stale;
@@ -41,9 +44,35 @@ export default function SyncStatus({ sync, refreshInfo, onSyncNow, canFullSync =
         {starting ? "Starting…" : "Sync now"}
       </Button>
       {canFullSync ? (
-        <Button variant="link" size="sm" className="text-xs text-slate-600" onClick={() => run("full")} disabled={starting} title="Re-read every RFI from ACC (slow)">
-          Full sync
+        <Button variant="link" size="sm" className="ml-4 text-xs text-slate-600" onClick={() => setConfirmFull(true)} disabled={starting} title="Re-read every RFI from ACC (slow)">
+          Full sync…
         </Button>
+      ) : null}
+      {canFullSync ? (
+        <Dialog open={confirmFull} onOpenChange={setConfirmFull}>
+          <DialogContent role="alertdialog" className="max-w-md rounded-2xl border-slate-200 p-0">
+            <DialogHeader className="px-6 pb-2 pt-5">
+              <DialogTitle className="text-base">Run a full sync?</DialogTitle>
+              <DialogDescription className="text-pretty text-slate-600">
+                Re-reads every RFI from ACC; can take a while.
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter className="gap-2 px-6 pb-5 pt-3">
+              <Button type="button" variant="outline" onClick={() => setConfirmFull(false)}>
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                onClick={() => {
+                  setConfirmFull(false);
+                  run("full");
+                }}
+              >
+                Start full sync
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       ) : null}
     </div>
   );
