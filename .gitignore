@@ -219,3 +219,11 @@ backend/BUILD
 
 # agent worktrees (Claude Code)
 .claude/worktrees/
+
+# OS / tool strays
+.DS_Store
+.superpowers/
+# ACC tokens and local outputs at any depth (also covered by the bare names above)
+**/aps_token.json
+**/build/
+**/outputs/
