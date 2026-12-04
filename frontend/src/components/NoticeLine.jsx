@@ -15,10 +15,11 @@ export default function NoticeLine({ notices = [], defaultOpen = false }) {
   const more = notices.length - 1;
 
   return (
-    <div role="status" className="rounded-lg border border-slate-200 bg-white/70 px-3 py-1 text-xs text-slate-600">
+    <div className="rounded-lg border border-slate-200 bg-white/70 px-3 py-1 text-xs text-slate-600">
       <div className="flex items-center gap-2">
         <Icon className={`h-3.5 w-3.5 shrink-0 ${attention ? "text-amber-600" : "text-slate-400"}`} aria-hidden="true" />
-        <span className="min-w-0 flex-1 truncate" title={notices[0].text}>
+        {/* Only the notice text is announced, not the Details button. */}
+        <span role="status" className="min-w-0 flex-1 truncate" title={notices[0].text}>
           {notices[0].text}
           {more > 0 && !open ? <span className="text-slate-500"> · {more} more</span> : null}
         </span>
