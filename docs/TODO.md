@@ -5,6 +5,11 @@ Detail and history: `docs/superpowers/plans/remaining-tasks.md`. Branch: `v2` (v
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
+## Quality pass 1 (branch `quality/pass-1`, 2026-12-04, not pushed)
+Plan + reasoning: `docs/superpowers/plans/2026-12-04-quality-pass.md` (11 assessment angles; findings log
+`2026-12-04-quality-findings.md`). All auto-safe items done; release gate green (Postgres 2579, fast 2328,
+vitest 589). **(you)** deploy OK, then the decisions table in section 3 of the plan.
+
 ## Calls efficiency + observability (branch `perf/acc-token-prerefresh`, 2026-12-03, not pushed)
 Plan `docs/superpowers/plans/2026-12-03-calls-efficiency.md`. On `v2` 4416bf2; fast suite, full Postgres
 suite (2219 passed) and Codex + Claude reviews done (one fix round).

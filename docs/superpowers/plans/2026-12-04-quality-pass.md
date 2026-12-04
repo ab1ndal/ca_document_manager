@@ -175,4 +175,12 @@ Rules:
 - [x] Wave 1b (TOOL, DOCS merged; fast suite 2058 passed in ~28 s; vitest 575; lint, build green;
   quality worktree has its own node_modules now)
 - Remaining ruff F findings for wave 2: pg_store.py:34, tests/fakes.py:40 unused import; test_app.py:1224 F541.
-- [ ] Wave 2  - [ ] Wave 3  - [ ] Release gate
+- [x] Wave 2 (APP routes, SYNC/STORE)
+- [x] Wave 3 (app.py split: api_deps, app_fields, runtime, scheduler; rfi_rules; migration lint; detail prefetch)
+- [x] Release gate: full Postgres suite 2579 passed; Codex + Claude reviews, one fix round (blank-page
+  cap, stale detail copy, Undo version guard, 429 pause re-check, download slot held through streaming,
+  zip audit lists included files, zip deadline from before the listing). Accepted as-is: orjson writes
+  NaN as null (no cheap raise; jsonb cannot hold NaN), float exponent formatting differs (same values),
+  single-file downloads have no deadline, one project's 429 pause slows other projects' ACC calls
+  (bounded 60 s per attempt), bulk view-decision copies not audited, env reads not moved into Settings.
+- [ ] **(you)** deploy: merge quality/pass-1 into v2.  - [ ] Wave 3  - [ ] Release gate
