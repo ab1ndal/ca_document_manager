@@ -50,6 +50,13 @@ INCREMENTAL_SYNC_HOURS = (6, 20)
 SYNC_TZ_NAME = "America/Los_Angeles"
 
 
+def error_text(e: BaseException, limit: int | None = None) -> str:
+    """An exception as short text for logs / run warnings / stored errors: its message, else its
+    class name (an exception with no message still says what failed); cut to `limit` chars."""
+    text = str(e) or type(e).__name__
+    return text if limit is None else text[:limit]
+
+
 def incremental_stale(now: datetime, last_ok: datetime | None,
                       hours: tuple[int, int] | None = INCREMENTAL_SYNC_HOURS) -> bool:
     """The last incremental success is too old. Inside the sync hours: older than

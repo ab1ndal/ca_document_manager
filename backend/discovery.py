@@ -15,7 +15,7 @@ from collections.abc import Iterable
 from datetime import datetime
 
 from backend.acc.fields import discover_rfi
-from backend.store import DiscoveredField, Store
+from backend.store import DiscoveredField, Store, error_text
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +36,7 @@ class Discovery:
         except Exception as e:  # noqa: BLE001 - discovery must never break a sync
             rid = rfi.get("id") if isinstance(rfi, dict) else None
             logger.warning("field discovery skipped RFI %s: %s", rid,
-                           (str(e) or type(e).__name__)[:200])
+                           error_text(e, limit=200))
             return
         if not found:
             return

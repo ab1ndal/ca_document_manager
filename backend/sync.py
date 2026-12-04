@@ -76,7 +76,7 @@ from backend.lookups import (crawl_signature, item_names,
                              location_paths, people_from_items)
 from backend.rfi_columns import extract_columns, parse_ts
 from backend.store import (IGNORED_STATUSES, NON_TERMINAL_STATUSES, OPEN_STATUSES, STALE_SIGNATURE, SYNC_KINDS,
-                           AccLike, Store, SyncLock, is_candidate, is_syncable, is_terminal,
+                           AccLike, Store, SyncLock, error_text, is_candidate, is_syncable, is_terminal,
                            normalize_platform_project_id)
 
 logger = logging.getLogger(__name__)
@@ -118,6 +118,7 @@ ATTACHMENT_KEYS = ("responses", "attachmentsCount")
 QUARANTINE_MIN = 20
 QUARANTINE_FRACTION = 0.02
 MAX_ERROR_LEN = 500
+DEFAULT_MAX_ATTEMPTS = 3  # search passes per paged read (count verification retries)
 MAX_IDS_IN_WARNING = 50
 # Incremental runs re-read the RFI type map at most this often (full syncs always do): types
 # rarely change; 6 h keeps a new type's RFIs placed the same working day.
@@ -346,7 +347,7 @@ class _Run:
             self.scope_fn = got[0]
         except Exception as e:  # noqa: BLE001 - never fails the run
             logger.warning("sync %s %s: scope not evaluated: %s", self.pid, self.kind,
-                           (str(e) or type(e).__name__)[:200])
+                           error_text(e, limit=200))
             self.scope_fn = None
             self.warn("scope could not be evaluated")
         try:
@@ -356,7 +357,7 @@ class _Run:
             self.involved_fn = got[0]
         except Exception as e:  # noqa: BLE001 - never fails the run
             logger.warning("sync %s %s: received rule not evaluated: %s", self.pid, self.kind,
-                           (str(e) or type(e).__name__)[:200])
+                           error_text(e, limit=200))
             self.involved_fn = None
             self.warn("received rule could not be evaluated")
         if ctx is None:
@@ -410,7 +411,7 @@ class _Run:
             raise
         except Exception as e:  # noqa: BLE001 - next sync retries
             logger.warning("sync %s %s: rules not applied: %s", self.pid, self.kind,
-                           (str(e) or type(e).__name__)[:200])
+                           error_text(e, limit=200))
             self.warn("scope, NYA marks and received dates not refreshed")
         self.timed("scope", t)
 
@@ -582,7 +583,7 @@ class _Run:
                 return rfi_id, "inaccessible", None
             return rfi_id, "failed", str(e)
         except Exception as e:  # noqa: BLE001 - one bad RFI must not stop the sync
-            return rfi_id, "failed", str(e) or type(e).__name__
+            return rfi_id, "failed", error_text(e)
 
     def fetch_details(self, ids) -> None:
         """Fetch details on the run's pool. Success -> upsert_detail_rows; 404 -> mark_deleted;
@@ -657,7 +658,7 @@ class _Run:
             raise
         except Exception as e:  # noqa: BLE001 - attributes are best-effort
             logger.warning("sync %s %s: custom attributes pass failed: %s", self.pid, self.kind, e)
-            self.warn(f"custom attributes not refreshed: {(str(e) or type(e).__name__)[:200]}")
+            self.warn(f"custom attributes not refreshed: {error_text(e, limit=200)}")
         self.add("attribute_rows", seen)
         self.timed("attributes", t)
 
@@ -755,7 +756,7 @@ class _Run:
             raise
         except Exception as e:  # noqa: BLE001 - best effort: the window decides the run
             logger.warning("sync %s %s: open refresh failed: %s", self.pid, self.kind, e)
-            self.warn(f"open RFIs not refreshed: {(str(e) or type(e).__name__)[:200]}")
+            self.warn(f"open RFIs not refreshed: {error_text(e, limit=200)}")
             rows = {}
         self.note_open(rows)
         self.timed("open_refresh", t)
@@ -947,7 +948,7 @@ class _Run:
             raise
         except Exception as e:  # noqa: BLE001 - the field list is best-effort
             logger.warning("sync %s %s: field discovery not recorded: %s", self.pid, self.kind,
-                           (str(e) or type(e).__name__)[:200])
+                           error_text(e, limit=200))
             self.warn("field list not updated")
         self.timed("fields", t)
 
@@ -972,7 +973,7 @@ class _Run:
             raise
         except Exception as e:  # noqa: BLE001 - names are best-effort
             logger.warning("sync %s %s: names from activity history not recorded: %s",
-                           self.pid, self.kind, (str(e) or type(e).__name__)[:200])
+                           self.pid, self.kind, error_text(e, limit=200))
             self.warn("field names from activity history not updated")
         self.timed("history_names", t)
 
@@ -999,7 +1000,7 @@ class _Run:
             raise
         except Exception as e:  # noqa: BLE001 - lookups are best-effort
             logger.exception("sync %s %s: lookups failed", self.pid, self.kind)
-            self.warn(f"lookups not updated: {(str(e) or type(e).__name__)[:200]}")
+            self.warn(f"lookups not updated: {error_text(e, limit=200)}")
         self.timed("lookups", t)
         t = time.monotonic()
         try:
@@ -1023,7 +1024,7 @@ class _Run:
             raise
         except Exception as e:  # noqa: BLE001 - best-effort
             logger.exception("sync %s %s: activity crawl failed", self.pid, self.kind)
-            self.warn(f"activity log not read: {(str(e) or type(e).__name__)[:200]}")
+            self.warn(f"activity log not read: {error_text(e, limit=200)}")
         self.timed("activities", t)
 
     def refresh_locations(self) -> None:
@@ -1036,7 +1037,7 @@ class _Run:
         except Fenced:
             raise
         except Exception as e:  # noqa: BLE001 - keep the previous map
-            self.warn(f"locations not refreshed: {(str(e) or type(e).__name__)[:200]}")
+            self.warn(f"locations not refreshed: {error_text(e, limit=200)}")
             return
         paths = location_paths(nodes)
         self.store.set_locations(self.pid, paths)
@@ -1056,7 +1057,7 @@ class _Run:
                 return row["id"], sig, "gone", None, [], "ok"
             return row["id"], sig, "failed", str(e), None, None
         except Exception as e:  # noqa: BLE001 - incl. AccAuthExpired: one warning, run goes on
-            return row["id"], sig, "failed", str(e) or type(e).__name__, None, None
+            return row["id"], sig, "failed", error_text(e), None, None
         try:
             return row["id"], sig, "ok", items, self.acc.rfi_attachments(row["id"]), "ok"
         except AccError as e:
@@ -1066,7 +1067,7 @@ class _Run:
             return row["id"], sig, "ok", items, None, state
         except Exception as e:  # noqa: BLE001 - best effort: the folder names are kept
             logger.warning("sync %s: attachment records of %s not read: %s", self.pid,
-                           row["id"], str(e) or type(e).__name__)
+                           row["id"], error_text(e))
             return row["id"], sig, "ok", items, None, "failed"
 
     def crawl_attachments(self, rows: list[dict], *, cap: int | None = None,
@@ -1210,7 +1211,7 @@ class _Run:
                 return "inaccessible", None
             return "failed", str(e)
         except Exception as e:  # noqa: BLE001 - incl. AccAuthExpired: one warning, run goes on
-            return "failed", str(e) or type(e).__name__
+            return "failed", error_text(e)
 
     def _comments(self, rid: str):
         """`_fetch` of one RFI's comments behind a per-run breaker: after
@@ -1228,9 +1229,9 @@ class _Run:
             else:
                 result, refused = ("failed", str(e)), 400 <= e.status < 500
         except AccAuthExpired as e:
-            result, refused = ("failed", str(e) or type(e).__name__), True
+            result, refused = ("failed", error_text(e)), True
         except Exception as e:  # noqa: BLE001 - one warning, run goes on
-            result, refused = ("failed", str(e) or type(e).__name__), False
+            result, refused = ("failed", error_text(e)), False
         with self._mu:
             self._comments_strikes = self._comments_strikes + 1 if refused else 0
             if self._comments_strikes >= COMMENTS_BREAKER_STRIKES:
@@ -1540,7 +1541,7 @@ def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: Sy
         error = "acc_disconnected"
     except Exception as e:  # noqa: BLE001 - recorded in sync_state, never crashes the caller
         logger.exception("sync %s %s failed", project_id, kind)
-        error = (str(e) or type(e).__name__)[:MAX_ERROR_LEN]
+        error = error_text(e, limit=MAX_ERROR_LEN)
     finally:
         executor.shutdown(wait=True, cancel_futures=True)
 
@@ -1558,7 +1559,7 @@ def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: Sy
 
 def run_sync(acc: AccLike, store: Store, project_id: str, mode: str, *,
              lock: SyncLock | None = None, now: Callable[[], datetime] | None = None,
-             max_attempts: int = 3, allow_full_fallback: bool = True,
+             max_attempts: int = DEFAULT_MAX_ATTEMPTS, allow_full_fallback: bool = True,
              lookups: bool = True, expect_platform) -> dict:
     """Run one sync. Returns `{"status": "ok"|"warning"|"error"|"skipped", "mode", "counts",
     "warnings", "durations_ms", "error", "changed"}`. `mode` "incremental" runs a full sync
@@ -1689,7 +1690,8 @@ def backfill_attachments(acc: AccLike, store: Store, project_id: str, *, expect_
             if held is None:
                 return result("incomplete", "locked")
             executor = ThreadPoolExecutor(DETAIL_WORKERS, thread_name_prefix="acc-backfill")
-            run = _Run(acc, store, project_id, "full", held, 3, executor, clock)
+            run = _Run(acc, store, project_id, "full", held, executor=executor, now=clock,
+                       max_attempts=DEFAULT_MAX_ATTEMPTS)
             error = None
             try:
                 if expect_platform is not NO_PICK_CHECK and not _pick_still_valid(
@@ -1816,7 +1818,8 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
             if held is None:
                 return result("incomplete", "locked")
             executor = ThreadPoolExecutor(DETAIL_WORKERS, thread_name_prefix="acc-history")
-            run = _Run(acc, store, project_id, "full", held, 3, executor, clock)
+            run = _Run(acc, store, project_id, "full", held, executor=executor, now=clock,
+                       max_attempts=DEFAULT_MAX_ATTEMPTS)
             error = None
             read: list[str] = []
             try:
@@ -1847,7 +1850,7 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
                 error = "acc_disconnected"
             except Exception as e:  # noqa: BLE001 - reported with the counts so far
                 logger.exception("history backfill %s failed", project_id)
-                error = (str(e) or type(e).__name__)[:MAX_ERROR_LEN]
+                error = error_text(e, limit=MAX_ERROR_LEN)
             finally:
                 executor.shutdown(wait=True, cancel_futures=True)
         batches += 1
@@ -1988,7 +1991,7 @@ def main(argv: list[str] | None = None) -> int:
                                   expect_platform=platform)
             except Exception as e:  # noqa: BLE001 - e.g. DB unreachable; the loop survives
                 logger.exception("sync %s failed", args.mode)
-                result = _result("error", args.mode, error=(str(e) or type(e).__name__)[:MAX_ERROR_LEN])
+                result = _result("error", args.mode, error=error_text(e, limit=MAX_ERROR_LEN))
             print(json.dumps(result, default=str), flush=True)
             if result.get("error") == PLATFORM_PICK_CHANGED and deps is not None:
                 # the pick changed (or is not verified yet): rebuild the client next time

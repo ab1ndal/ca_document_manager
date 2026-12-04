@@ -91,6 +91,7 @@ from backend.store import (
     RUNNING_HEARTBEAT_SECONDS,
     SYNC_KINDS,
     check_project_name,
+    error_text,
 )
 from backend.sync import run_sync
 from backend.views import forget_generation
@@ -458,7 +459,7 @@ def _error_text(e: BaseException) -> str:
         return "db_unavailable"
     if isinstance(e, AccAuthExpired):
         return "acc_disconnected"
-    return (str(e) or type(e).__name__)[:200]
+    return error_text(e, limit=200)
 
 
 class RedactOAuthQuery(logging.Filter):
@@ -2043,7 +2044,7 @@ def _add_routes(app: FastAPI) -> None:
             raise
         except Exception as e:  # noqa: BLE001 - best effort: folder / stored names instead
             logger.warning("attachments: records of %s not read: %s", rfi_id,
-                           str(e) or type(e).__name__)
+                           error_text(e))
             records = None
         names = [f["name"] for f in files]
         entries = attachments.file_entries(
