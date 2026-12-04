@@ -192,6 +192,7 @@ PROTECTED = [
     ("GET", "/api/me", None),
     ("GET", "/api/projects", None),
     ("GET", "/api/admin/health", None),
+    ("GET", "/api/admin/metrics", None),
     ("GET", BASE, None),
     ("POST", f"{BASE}/connection/connect", None),
     ("POST", f"{BASE}/connection/disconnect", None),
@@ -3196,3 +3197,45 @@ def test_rfi_detail_reads_each_thing_once(clock, mode):
     names = [c.split("'")[1] for c in calls]
     assert len(calls) == len(set(calls)), names  # no read repeated with the same arguments
     assert names.count("get_project") == 1 and names.count("get_people") == 1
+
+
+def test_admin_metrics_requires_admin_and_reports_counters(env, clock):
+    full_sync(env, clock)
+    for headers in (AUTH, PM_AUTH, PRINCIPAL_AUTH):
+        assert env.http.get("/api/admin/metrics", headers=headers).status_code == 403
+    env.http.get(f"{BASE}/views", headers=AUTH)
+    r = env.http.get("/api/admin/metrics", headers=ADMIN_AUTH)
+    assert r.status_code == 200 and r.headers["x-request-id"]
+    body = r.json()
+    routes = {x["route"] for x in body["process"]["routes"]}
+    assert "/api/projects/{pid}/views" in routes
+    assert not any(P in x for x in routes)  # templates, never ids
+    assert set(body) >= {"version", "process", "acc", "pools", "threads"}
+    assert body["threads"]["limit"] >= 1
+
+
+def test_sync_done_line_has_durations_and_acc_calls(env, clock, caplog):
+    import json as _json
+    import logging as _logging
+    full_sync(env, clock)
+    clock.advance(minutes=5)
+    with caplog.at_level(_logging.INFO, logger="backend.app"):
+        env.http.post(f"{BASE}/views/refresh", headers=AUTH)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("sync done ")]
+    assert lines
+    rec = _json.loads(lines[-1][len("sync done "):])
+    assert rec["project"] == P and rec["mode"] == "incremental"
+    assert rec["status"] in ("ok", "warning") and "total" in rec["durations_ms"]
+    assert isinstance(rec["acc"], dict) and rec["acc_calls"] == sum(rec["acc"].values())
+
+
+def test_acc_error_on_a_route_is_logged_without_body(env, caplog):
+    import logging as _logging
+    rfi = fx.make_rfi(virtualFolderUrn="urn:f")
+    env.store.upsert_detail_rows(P, [rfi])
+    env.acc.download_error = AccError(503, "SECRET-BODY")
+    with caplog.at_level(_logging.WARNING, logger="backend.app"):
+        r = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/zip", headers=AUTH)
+    assert r.status_code == 502
+    assert "SECRET-BODY" not in caplog.text
+    assert "/attachments/zip -> 502: AccError (ACC 503)" in caplog.text

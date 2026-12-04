@@ -29,6 +29,7 @@ checkout, 5 s statement timeout) and maps to 503 `{"error": "db_unavailable"}`.
 from __future__ import annotations
 
 import html
+import json
 import logging
 import math
 import os
@@ -42,6 +43,7 @@ from typing import Any, Callable, Literal
 from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
+import anyio.to_thread
 import psycopg
 import psycopg_pool
 from fastapi import Depends, FastAPI, Query, Request
@@ -59,6 +61,8 @@ from starlette.background import BackgroundTask
 
 from backend import attachments, db, highlights
 from backend.access import ACTIONS, Access, allowed, permissions, resolve_access
+from backend import obs
+from backend.acc import stats as acc_stats
 from backend.acc.client import authorize_url, safe_filename
 from backend.auth import TokenValidator, User, current_user
 from backend.errors import (
@@ -119,6 +123,9 @@ MIGRATE_DELAYS = (2, 4, 8)  # sleep after failed attempt i (the last one is not 
 MIGRATE_RETRY_SECONDS = 30.0  # later background re-attempts while the schema is not ready
 
 REFRESH_MAX_WAIT = 12.0
+# Request worker threads (anyio's default is 40). One vCPU and little memory: fewer heavy
+# requests at once keep peak memory down; a burst queues instead.
+REQUEST_THREADS = 16
 REFRESH_DEBOUNCE_SECONDS = 90.0  # on-open refreshes this close to the last start reuse its result
 REFRESH_POLL_SECONDS = 0.5
 DEFAULT_SYNC_EVERY = 600
@@ -245,6 +252,7 @@ class RefreshCoordinator:
         client, platform_id = self.client, self.platform_id  # one pair for the whole run
 
         def work():
+            acc_before = acc_stats.calls_by_project(self.pid)
             try:
                 job.result = run_sync(client, self.store, self.pid, mode, lock=lock,
                                       now=self.now, allow_full_fallback=allow_full_fallback,
@@ -255,6 +263,8 @@ class RefreshCoordinator:
                 job.result = {"status": "error", "mode": mode, "changed": 0,
                               "error": _error_text(e)}
             finally:
+                _log_sync_done(self.pid, mode, job.result or {},
+                               acc_stats.diff(acc_before, acc_stats.calls_by_project(self.pid)))
                 try:
                     cm.__exit__(None, None, None)
                 except Exception:  # noqa: BLE001
@@ -356,6 +366,8 @@ class RefreshCoordinator:
 
         threading.Thread(target=body, daemon=True, name="refresh").start()
         if not finished.wait(max_wait):
+            logger.info("refresh %s: not done within %.0f s (the sync goes on)", self.pid,
+                        max_wait)
             return {"done": False, "changed": 0, "syncedAt": None}
         return box["r"]
 
@@ -371,6 +383,7 @@ class RefreshCoordinator:
         if job is None:  # another process holds the lock
             return self._poll(deadline)
         if not job.done.wait(max(0.0, deadline - self.monotonic())):
+            logger.info("refresh %s: sync still running at the deadline", self.pid)
             return {"done": False, "changed": 0, "syncedAt": self._synced_at()}
         return self._from_result(job.result or {})
 
@@ -404,7 +417,9 @@ class RefreshCoordinator:
     def _synced_at(self) -> str | None:
         try:
             st = self.store.get_sync_state(self.pid, "incremental") or {}
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001 - the reply goes out without a sync time
+            logger.warning("refresh %s: last sync time not read: %s", self.pid,
+                           type(e).__name__)
             return None
         return _iso(st.get("last_success_at"))
 
@@ -459,6 +474,16 @@ class _ProjectSchedule:
 
 
 FIRST_TICK_SECONDS = 60  # scheduler: first tick this long after start
+
+
+def _log_sync_done(pid: str, mode: str, res: dict, acc_calls: dict[str, int]) -> None:
+    """One structured line per sync run: status, changes, step timings and ACC calls by path
+    template (no ids, no error text: that can carry ACC's response body)."""
+    line = {"project": pid, "mode": res.get("mode") or mode, "status": res.get("status"),
+            "changed": res.get("changed"), "durations_ms": res.get("durations_ms") or {},
+            "acc_calls": sum(acc_calls.values()), "acc": acc_calls}
+    logger.info("sync done %s", json.dumps(line, separators=(",", ":"), sort_keys=True,
+                                           default=str))
 
 
 class Scheduler:
@@ -905,6 +930,8 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        anyio.to_thread.current_default_thread_limiter().total_tokens = REQUEST_THREADS
+        obs.install_gc_timing()
         access = logging.getLogger("uvicorn.access")
         if not any(isinstance(f, RedactOAuthQuery) for f in access.filters):
             access.addFilter(RedactOAuthQuery())
@@ -923,6 +950,7 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
             # The view pre-warm (one build at a time, process-wide) gets its own pool too, so
             # it never takes one of the request connections.
             prewarm_pool = db.make_pool(settings, max_size=PREWARM_POOL_SIZE, min_size=1)
+            app.state.pools = {"request": pool, "sync": sync_pool, "prewarm": prewarm_pool}
             pool.open()  # wait=False: an unreachable DB does not block startup here
             sync_pool.open()
             prewarm_pool.open()
@@ -956,6 +984,7 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
     app.state.store = None
     app.state.scheduler = None
     app.state.db = DbState(None)
+    app.state.pools = {}
     if store is not None:
         _wire(app, store, sync_store if sync_store is not None else store, client_factory, now)
 
@@ -975,6 +1004,7 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
             registry.kick_prewarm(pid, write=True)
 
     app.add_middleware(PrewarmOnWrite, kick=kick_prewarm)
+    app.add_middleware(obs.RequestLogMiddleware)  # outermost: times everything below
     _add_exception_handlers(app)
     _add_routes(app)
     return app
@@ -990,9 +1020,22 @@ def _add_exception_handlers(app: FastAPI) -> None:
                                                     {"WWW-Authenticate": "Bearer"}))
     app.add_exception_handler(Forbidden, handler(403, lambda e: {"error": "forbidden"}))
     app.add_exception_handler(NotFound, handler(404, lambda e: {"error": "not_found"}))
-    app.add_exception_handler(AccAuthExpired, handler(409, lambda e: {"error": "acc_disconnected"}))
-    app.add_exception_handler(AccError, handler(502, lambda e: {"error": "acc_error",
-                                                                "status": e.status}))
+    def logged(status: int, body: Callable[[Exception], dict]):
+        inner = handler(status, body)
+
+        def handle(request: Request, exc: Exception) -> JSONResponse:
+            # never the exception text: AccError carries ACC's response body
+            route = getattr(request.scope.get("route"), "path", "unmatched")
+            acc = f" (ACC {exc.status})" if isinstance(exc, AccError) else ""
+            logger.warning("%s %s -> %d: %s%s", request.method, route, status,
+                           type(exc).__name__, acc)
+            return inner(request, exc)
+        return handle
+
+    app.add_exception_handler(AccAuthExpired,
+                              logged(409, lambda e: {"error": "acc_disconnected"}))
+    app.add_exception_handler(AccError, logged(502, lambda e: {"error": "acc_error",
+                                                               "status": e.status}))
     app.add_exception_handler(DownloadTooLarge, handler(413, lambda e: {
         "error": "too_large", "maxFiles": e.max_files, "maxMb": e.max_bytes // (1024 * 1024)}))
     app.add_exception_handler(IntegrationRequired,
@@ -1828,6 +1871,21 @@ def _add_routes(app: FastAPI) -> None:
                      "highlightShadowMismatches": shadow.get(p["id"], {}).get("mismatches", 0)}
                     for p, ident, syncable in _syncable_health(store)]
         return {"version": APP_VERSION, "db": True, "projects": projects}
+
+    @app.get("/api/admin/metrics")
+    async def admin_metrics(request: Request, user: User = Depends(require_admin)):
+        """Counters since process start (no ids, no user names): requests per route, ACC
+        calls per project and path template, DB pool stats, request threads, GC, memory."""
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        pools = {}
+        for name, pool in (getattr(request.app.state, "pools", None) or {}).items():
+            try:
+                pools[name] = pool.get_stats()
+            except Exception as e:  # noqa: BLE001 - metrics never fail the call
+                pools[name] = {"error": type(e).__name__}
+        return {"version": APP_VERSION, "process": obs.metrics(), "acc": acc_stats.snapshot(),
+                "pools": pools,
+                "threads": {"limit": limiter.total_tokens, "busy": limiter.borrowed_tokens}}
 
     # ------------------------------------------------------------ config / fields
 
