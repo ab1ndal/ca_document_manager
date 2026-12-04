@@ -5,23 +5,21 @@ Detail and history: `docs/superpowers/plans/remaining-tasks.md`. Branch: `v2` (v
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
-## RESUME HERE (session 7, 2026-12-04 ~20:30 UTC)
-**Live:** `v2` = `5e1dc7a` (`perf/prewarm-restart` 7b6d87f + `work/tags`: increment tag forms, custom
-fields by name), health ok; restart at 19:32Z restored pre-warm recents. Other session has no branches.
-**Ready, not deployed (needs user OK):** branch `work/ux-pass` (worktree `.claude/worktrees/w-ux`), spec
-`docs/superpowers/specs/2026-12-04-ux-pass-columns-setup-design.md` (critique 21/40): "Table columns"
-opens a side panel for the open view/increment (scope sentence, Show switches, required locked,
-setup-hidden and ACC-dropped columns listed greyed); full pages renamed "Increment settings" / "Edit
-views"; Setup checklist + "Make project active" (Admins), status at the bottom, Fields "Show" switch.
-Codex + Claude review, one fix round (13 findings fixed). vitest 682, lint/build green. Not yet seen in
-a browser.
-**New small item:** startup "migrate attempt 1/3 failed: couldn't get a connection after 10.00 sec"
-logs ERROR on cold starts (retry succeeds): log attempt 1 as WARNING or longer first timeout.
+## RESUME HERE (session 7, 2026-12-04 ~23:00 UTC)
+**Deploys now come from `main`** (user decision 2026-12-04): work branch -> PR to `main` -> merge =
+deploy (API on `backend/**`, frontend on `frontend/**`); `production` environment allows only `main`;
+`v2` is history; v1 only at tag `v1-final` (Render/Vercel deleted). Runbooks + CLAUDE.md updated.
+**Live:** `main` = `92e1954` (API + frontend), health ok. Includes the UX pass (`d278c34`: Table columns
+side panel, setup checklist, Show switches; not yet checked in a browser by the user).
+**Open PR batch (user: one PR for the pending updates):** branch `release/next` (worktree
+`.claude/worktrees/w-next`): sync pool trim (other session, `MAX_CONCURRENT_SYNCS` 1, pool 5 -> 3,
+user-approved), startup migrate retry logs WARNING (only the last attempt ERROR), local DB (item 1,
+`work/local-db`, spec `docs/superpowers/specs/2026-12-04-local-db-design.md`), TODO.
 **Later (UX, P2/P3 of the critique):** ACC client id with Copy + merged connection panel; Staff edit
 own view columns; column edits from the grid header; "Last error: None"; sentence case elsewhere.
 
 **Next session, in order:**
-1. [ ] **Local DB only (user decision 2026-12-04):** tests and local sessions off the live
+1. [~] **Local DB only (user decision 2026-12-04; building on `work/local-db`):** tests and local sessions off the live
    Azure DB. Local PostgreSQL 16 + 18 are installed and running here (ports 5432/5433, password auth).
    Plan: one-time setup script the user runs (asks for the local `postgres` password; creates an app
    login with a random password kept only in the gitignored local config; DBs `cadocmgr_dev`,
@@ -49,8 +47,8 @@ own view columns; column edits from the grid header; "Last error: None"; sentenc
    "sync done" mode=full line around 09:25Z should show changed ~0-20 (was 6,292).
    Already seen after e75a8ba: a quiet incremental at 19:03Z had changed=0, acc_calls=3 (the 5
    draft-response RFIs are fixed); memory 83-88 % at 18:45-19:00Z.
-8. [ ] Investigate API restarts at 18:50Z (likely the phase-1 deploy) and 19:00:52Z (cause unknown:
-   check platform logs / memory for an OOM restart).
+8. [x] API restarts 2026-12-04: 18:50Z = a diagnostic-settings change (restarts the app), 19:00:52Z =
+   the 810f56e deploy; not out-of-memory (other session, from the logs).
 
 **Later (logged, user decision 2026-12-04):**
 - Dependency upgrades phase 2: fastapi 0.128 -> a version allowing starlette >= 1.3.1 (clears the last
