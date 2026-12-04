@@ -359,3 +359,28 @@ def test_generation_read_started_before_clear_is_not_cached():
     store = _GenStore("old", "new", during=cache.clear)
     assert cache.get(store, store, P, ttl=60) == "old"
     assert cache.get(store, store, P, ttl=60) == "new"
+
+
+def test_row_memo_put_waits_for_a_prune_in_progress():
+    """Concurrent builds share a memo: a put from another build while a prune walks the
+    entries waits for it (never 'dictionary changed size during iteration')."""
+    import threading
+
+    memo = views_mod._RowMemo(("ctx",))
+    putter: list[threading.Thread] = []
+
+    class _Entries(dict):
+        def __iter__(self):
+            for i, k in enumerate(super().__iter__()):
+                if i == 0:  # another build stores a result mid-walk
+                    t = threading.Thread(target=memo.put, args=("new", ("v",), None))
+                    t.start()
+                    t.join(0.3)
+                    putter.append(t)
+                yield k
+
+    memo.entries = _Entries({f"r{i}": (("v",), None) for i in range(200)})
+    memo.prune({"r0": None})  # 200 entries > 1.2 * 1 + 50: drops the dead ones
+    putter[0].join(5)
+    assert set(memo.entries) == {"r0", "new"}
+    assert memo.get("new", ("v",)) is None

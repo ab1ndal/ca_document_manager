@@ -297,13 +297,16 @@ class _RowMemo:
     """One saved view's per-RFI build results (`_Placed`, or None = not listed) under one
     context key (`ViewService._memo_context`): rfi id -> (row key, result). A row key is the
     RFI's row version and its decision in the view; the result is reused only while both
-    and the context are unchanged. Results are shared, never mutated."""
+    and the context are unchanged. Results are shared, never mutated. Concurrent builds of
+    one view share the memo: writes (`put`, `put_many`, `prune`) hold its lock; `get` is
+    one atomic dict read (the per-RFI hot path takes no lock)."""
 
-    __slots__ = ("context", "entries")
+    __slots__ = ("context", "entries", "_mu")
 
     def __init__(self, context: tuple):
         self.context = context
         self.entries: dict[str, tuple[tuple, Any]] = {}
+        self._mu = threading.Lock()
 
     def get(self, rid: str, rkey: tuple):
         got = self.entries.get(rid)
@@ -312,10 +315,25 @@ class _RowMemo:
         return got[1]
 
     def put(self, rid: str, rkey: tuple, result) -> None:
-        self.entries[rid] = (rkey, result)
+        with self._mu:
+            self.entries[rid] = (rkey, result)
+
+    def put_many(self, items, live: dict | None = None) -> None:
+        """`put` every (rid, row key, result) of `items`, then `prune(live)` (if given), under
+        one lock."""
+        with self._mu:
+            entries = self.entries
+            for rid, rkey, result in items:
+                entries[rid] = (rkey, result)
+            if live is not None:
+                self._prune(live)
 
     def prune(self, live: dict) -> None:
         """Drop RFIs no longer live (deleted), once the memo holds clearly more than them."""
+        with self._mu:
+            self._prune(live)
+
+    def _prune(self, live: dict) -> None:
         if len(self.entries) > 1.2 * len(live) + 50:
             for rid in [r for r in self.entries if r not in live]:
                 self.entries.pop(rid, None)
@@ -1557,9 +1575,8 @@ class ViewService:
                                   rfi.first_seen_at, rfi.acc_updated_at),
                                  bucket, self._row(rfi, meta, None, fields, ctx, derived))
         if memo is not None:
-            for i, (rid, rkey) in keys.items():
-                memo.put(rid, rkey, results[i])
-            memo.prune(versions)
+            memo.put_many(((rid, rkey, results[i]) for i, (rid, rkey) in keys.items()),
+                          versions)
         placed = [p for p in results if p is not None]
         # one stable sort of every bucket at once: a bucket's rows keep the order a sort of
         # that bucket alone gives (and so does any subset of them, e.g. after `q`)
