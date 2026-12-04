@@ -325,7 +325,14 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
     async (mode = "incremental") => {
       try {
         const res = await api.post("/sync", { mode }, { timeoutMs: DECISION_TIMEOUT_MS });
-        toast(res?.started ? (mode === "full" ? "Full sync started." : "Sync started.") : "A sync is already running.", "info");
+        toast(
+          res?.started
+            ? mode === "full" ? "Full sync started." : "Sync started."
+            : res?.recent
+              ? "Checked ACC less than 2 minutes ago; showing the latest."
+              : "A sync is already running.",
+          "info"
+        );
       } catch (e) {
         toast(e instanceof TimeoutError ? "Sync request timed out." : "Couldn't start a sync.", "error");
         return;
