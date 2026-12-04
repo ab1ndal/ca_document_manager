@@ -8,7 +8,8 @@ sync pool) from
   ("show, then refresh"), capped at 12 s wall time, never raises;
 - the in-process `Scheduler` - per syncable project, without waiting (at most
   `MAX_CONCURRENT_SYNCS` at once, failing projects back off), an incremental every
-  `SYNC_EVERY_SECONDS` (default 600, 0 disables) and a full sync (01-05 PT only) when the last
+  `SYNC_EVERY_SECONDS` (default 600, 0 disables) between 06 and 20 PT only (outside, only a
+  user's Sync now / on-open refresh syncs) and a full sync (01-05 PT only) when the last
   full success is older than `FULL_SYNC_EVERY_SECONDS` (default 86400);
 - `POST /api/projects/{pid}/sync` and an ACC (re)connect to a different account (full sync).
 
@@ -127,6 +128,9 @@ DEFAULT_FULL_SYNC_EVERY = 86400
 # or is more than 2x overdue (window missed, e.g. host asleep).
 FULL_SYNC_TZ = ZoneInfo("America/Los_Angeles")
 DEFAULT_FULL_SYNC_HOURS = (1, 5)  # [start, end) local hour
+# Scheduled incremental syncs run only in working hours (Pacific). Outside them only a user's
+# Sync now or on-open refresh syncs; the daily full sync keeps its own night window.
+DEFAULT_INCREMENTAL_SYNC_HOURS = (6, 20)  # [start, end) local hour
 RECONNECT_SYNC_ATTEMPTS = 30
 # Wait at most this long for the sync lock's own pooled connection: a full sync pool means
 # "cannot start now" (skip), never a long stall of the scheduler tick or a refresh.
@@ -468,8 +472,9 @@ class Scheduler:
     refresh) or it could not start now (`start` returned None: another process holds its sync
     lock, no free sync slot, or the lock's connection was not free within
     `SYNC_LOCK_CHECKOUT_TIMEOUT` - so a tick never waits long on one project), `"backoff"`,
-    `"capped"` (already `max_concurrent` projects running), `"started"`, or `"error"` (could
-    not start). `run()` survives any exception from a tick.
+    `"capped"` (already `max_concurrent` projects running), `"off_hours"` (no full sync due and
+    the Pacific hour is outside `incremental_hours`), `"started"`, or `"error"` (could not
+    start). `run()` survives any exception from a tick.
 
     Back-off: the consecutive-failure count comes from the result of the last job this
     scheduler started for the project (status `"error"`, or a start that raised, is a
@@ -480,6 +485,7 @@ class Scheduler:
     def __init__(self, projects: Callable[[], list], store, *,
                  every: int, full_every: int, now: Callable[[], datetime] | None = None,
                  full_hours: tuple[int, int] = DEFAULT_FULL_SYNC_HOURS,
+                 incremental_hours: tuple[int, int] | None = DEFAULT_INCREMENTAL_SYNC_HOURS,
                  wait: Callable[[float], bool] | None = None,
                  on_tick: Callable[[], None] | None = None,
                  max_concurrent: int = MAX_CONCURRENT_SYNCS):
@@ -488,6 +494,7 @@ class Scheduler:
         self.every = every
         self.full_every = full_every
         self.full_hours = full_hours
+        self.incremental_hours = incremental_hours
         self.max_concurrent = max(1, int(max_concurrent))
         self.now = now or _utcnow
         self._stop = threading.Event()
@@ -508,6 +515,13 @@ class Scheduler:
         start, end = self.full_hours
         return (age >= timedelta(seconds=self.full_every)
                 and start <= self.now().astimezone(FULL_SYNC_TZ).hour < end)
+
+    def incremental_due(self) -> bool:
+        """Scheduled incrementals only inside `incremental_hours` (Pacific; None = always)."""
+        if self.incremental_hours is None:
+            return True
+        start, end = self.incremental_hours
+        return start <= self.now().astimezone(FULL_SYNC_TZ).hour < end
 
     def _failed(self, ps: _ProjectSchedule) -> None:
         ps.failures += 1
@@ -568,7 +582,13 @@ class Scheduler:
                 if running >= self.max_concurrent:
                     out[pid] = "capped"
                     continue
-                mode = "full" if self.full_due(pid) else "incremental"
+                if self.full_due(pid):
+                    mode = "full"
+                elif self.incremental_due():
+                    mode = "incremental"
+                else:
+                    out[pid] = "off_hours"  # only a user's Sync now / on-open refresh syncs
+                    continue
                 job = rt.sync.start(mode)
                 if job is None:  # lock held elsewhere / no free slot / lock checkout timed out
                     logger.info("scheduled %s sync for %s not started now", mode, pid)

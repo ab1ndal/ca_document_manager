@@ -1957,6 +1957,7 @@ def test_scheduler_disabled_with_zero(clock, monkeypatch):
 
 def _app_scheduler(env, clock, **kw):
     """A scheduler over the app's registry, like the lifespan's (projects = syncable)."""
+    kw.setdefault("incremental_hours", None)  # hour gate tested on its own
     return Scheduler(env.app.state.registry.syncable, env.store, every=600, full_every=86400,
                      now=clock, **kw)
 
@@ -2075,6 +2076,7 @@ def _runtimes(*pids):
 
 def _multi(clock, rts, **kw):
     store = InMemoryStore(now=clock)
+    kw.setdefault("incremental_hours", None)  # hour gate tested on its own
     return Scheduler(lambda: list(rts.values()), store, every=600, full_every=86400, now=clock,
                      **kw), store
 
@@ -3070,3 +3072,44 @@ def test_delete_huge_version_is_the_api_400(env):
     r = env.http.delete(f"{HL}/{rule['id']}?version={'9' * 400}", headers=AUTH)
     assert r.status_code == 400 and r.json()["error"] == "bad_request"
     assert len(env.store.list_highlight_rules(P, "rfi")) == 1
+
+
+def test_scheduled_incrementals_only_in_pacific_working_hours():
+    from datetime import datetime, timezone
+
+    from tests.fakes import FakeClock
+    # 2026-12-03 is PST (UTC-8): 14:00 UTC = 06:00 PT, 04:00 UTC = 20:00 PT the day before
+    clock = FakeClock(datetime(2026, 12, 3, 13, 59, tzinfo=timezone.utc))  # 05:59 PT
+    rts = _runtimes("A")
+    sch, store = _multi(clock, rts, incremental_hours=(6, 20))
+    store.finish_sync("A", "full", "ok", {}, [], None, None)  # no full sync due
+    assert sch.tick() == {"A": "off_hours"}
+    assert rts["A"].sync.started == []
+    clock.set(datetime(2026, 12, 3, 14, 0, tzinfo=timezone.utc))  # 06:00 PT
+    assert sch.tick() == {"A": "started"}
+    assert rts["A"].sync.started == ["incremental"]
+    rts["A"].sync.finish()
+    rts["A"].sync.started.clear()
+    clock.set(datetime(2026, 12, 4, 4, 0, tzinfo=timezone.utc))  # 20:00 PT
+    assert sch.tick() == {"A": "off_hours"}
+    # summer time (PDT, UTC-7): 13:00 UTC = 06:00 PT
+    clock.set(datetime(2026, 7, 1, 13, 0, tzinfo=timezone.utc))
+    store.finish_sync("A", "full", "ok", {}, [], None, None)
+    assert sch.incremental_due() is True
+
+
+def test_full_sync_still_runs_at_night_when_incrementals_are_off():
+    from datetime import datetime, timezone
+
+    from tests.fakes import FakeClock
+    clock = FakeClock(datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc))  # 02:00 PT
+    rts = _runtimes("A")
+    sch, _store = _multi(clock, rts, incremental_hours=(6, 20))
+    assert sch.tick() == {"A": "started"}  # never had a full sync: due
+    assert rts["A"].sync.started == ["full"]
+
+
+def test_app_scheduler_defaults_to_working_hours():
+    assert app_mod.DEFAULT_INCREMENTAL_SYNC_HOURS == (6, 20)
+    sch = Scheduler(lambda: [], InMemoryStore(), every=600, full_every=86400)
+    assert sch.incremental_hours == (6, 20)
