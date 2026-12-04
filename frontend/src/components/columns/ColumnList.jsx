@@ -1,0 +1,259 @@
+import React, { useMemo, useState } from "react";
+import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, EyeOff, GripVertical, Lock, Plus } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Badge } from "@/components/Badges";
+import { NAME_MISSING, NAME_MISSING_HINT } from "@/lib/fieldCatalog";
+import { ALWAYS_SHOWN, HIDDEN_GROUP, HIDDEN_HINT, availableByCategory, columnRows } from "@/lib/columnsPanel";
+import { addColumn, moveColumn, nudgeColumn, toggleColumn } from "@/lib/viewsConfig";
+import { cn } from "@/lib/utils";
+
+function NameMissing() {
+  return (
+    <Badge className="shrink-0 border-amber-200 bg-amber-50 text-amber-800" title={NAME_MISSING_HINT}>
+      {NAME_MISSING}
+    </Badge>
+  );
+}
+
+/**
+ * A view's columns as one ordered list: Show switch (on = shown), drag handle and always-visible
+ * up/down buttons per row; required columns (`locked`) show a lock and "Always shown" instead of
+ * the switch. Columns Project setup hides are listed greyed at the end under "Hidden for this
+ * project" (kept in `columns`, never dropped). `onOpenSetupFields`: link to setup → Fields
+ * (only for people who may open setup).
+ */
+export function ColumnRows({ columns, onChange, fieldSource, locked, onOpenSetupFields, disabled = false, idPrefix = "col" }) {
+  const [dragged, setDragged] = useState(null);
+  const { listed, hidden } = useMemo(() => columnRows(columns, fieldSource, locked), [columns, fieldSource, locked]);
+
+  return (
+    <div className="space-y-5">
+      {listed.length === 0 ? (
+        <p className="rounded-lg border border-dashed border-slate-200 px-4 py-6 text-center text-sm text-slate-500">
+          No columns yet. Add one below.
+        </p>
+      ) : (
+        <div className="space-y-1.5">
+        <div className="flex items-center justify-between px-3 text-xs font-medium text-slate-500" aria-hidden="true">
+          <span>In table order</span>
+          <span>Show</span>
+        </div>
+        <ul className="space-y-1.5" aria-label="Columns, in table order">
+          {listed.map((row, index) => {
+            const id = `${idPrefix}-show-${index}`;
+            return (
+              <li
+                key={row.key}
+                draggable={!disabled}
+                onDragStart={() => setDragged(row.key)}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  if (dragged && dragged !== row.key) onChange(moveColumn(columns, dragged, row.key));
+                }}
+                onDragEnd={() => setDragged(null)}
+                className={cn(
+                  "flex items-center gap-2 rounded-lg border border-slate-200 bg-white py-1.5 pl-2 pr-3 transition-colors hover:border-sky-300",
+                  dragged === row.key && "opacity-50"
+                )}
+              >
+                <GripVertical className="h-4 w-4 shrink-0 cursor-grab text-slate-400" aria-hidden="true" />
+                <label
+                  htmlFor={row.locked ? undefined : id}
+                  className={cn(
+                    "flex min-w-0 flex-1 items-center gap-2 text-sm",
+                    row.enabled ? "text-slate-800" : "text-slate-500"
+                  )}
+                  title={row.label}
+                >
+                  <span className="truncate">{row.label}</span>
+                  {row.unnamed ? <NameMissing /> : null}
+                </label>
+                <div className="flex shrink-0 items-center">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 text-slate-600"
+                    disabled={disabled || index === 0}
+                    onClick={() => onChange(nudgeColumn(columns, listed, index, -1))}
+                    aria-label={`Move ${row.label} up`}
+                  >
+                    <ArrowUp aria-hidden="true" />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 text-slate-600"
+                    disabled={disabled || index === listed.length - 1}
+                    onClick={() => onChange(nudgeColumn(columns, listed, index, 1))}
+                    aria-label={`Move ${row.label} down`}
+                  >
+                    <ArrowDown aria-hidden="true" />
+                  </Button>
+                </div>
+                {row.locked ? (
+                  <span className="flex w-[7.5rem] shrink-0 items-center justify-end gap-1.5 text-xs text-slate-500">
+                    <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                    {ALWAYS_SHOWN}
+                  </span>
+                ) : (
+                  <span className="flex w-[7.5rem] shrink-0 items-center justify-end">
+                    <Switch
+                      id={id}
+                      checked={row.enabled}
+                      disabled={disabled}
+                      onCheckedChange={() => onChange(toggleColumn(columns, row.key))}
+                      aria-label={`Show ${row.label}`}
+                    />
+                  </span>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+        </div>
+      )}
+
+      {hidden.length ? (
+        <section aria-labelledby={`${idPrefix}-hidden-heading`} className="space-y-2">
+          <div>
+            <h3 id={`${idPrefix}-hidden-heading`} className="text-sm font-semibold text-slate-700">
+              {HIDDEN_GROUP} ({hidden.length})
+            </h3>
+            <p className="text-xs text-slate-500">
+              {HIDDEN_HINT}{" "}
+              {onOpenSetupFields ? (
+                <button
+                  type="button"
+                  onClick={onOpenSetupFields}
+                  className="font-semibold text-sky-800 underline decoration-sky-800/30 underline-offset-2 hover:decoration-sky-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600"
+                >
+                  Open Fields
+                </button>
+              ) : null}
+            </p>
+          </div>
+          <ul className="space-y-1.5" aria-label={HIDDEN_GROUP}>
+            {hidden.map((row) => (
+              <li
+                key={row.key}
+                className="flex items-center gap-2 rounded-lg border border-dashed border-slate-200 bg-slate-50 px-3 py-1.5 text-sm text-slate-500"
+              >
+                <EyeOff className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="truncate" title={row.label}>{row.label}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+    </div>
+  );
+}
+
+const DEFAULT_OPEN = { core: true, customAttributes: true };
+
+/**
+ * The fields that can still be added, by category (collapsible); a click adds the field as a
+ * shown column at the end. `fieldsFailed`: the catalog could not be loaded (no list yet).
+ */
+export function AvailableFields({ columns, fieldSource, fieldsFailed, onAdd, disabled = false, className }) {
+  const [open, setOpen] = useState(DEFAULT_OPEN);
+  const groups = useMemo(() => availableByCategory(columns, fieldSource), [columns, fieldSource]);
+  const anyFields = groups.length > 0;
+
+  if (!anyFields) {
+    const known = (fieldSource?.catalog?.fields?.length ?? 0) > 0 || (fieldSource?.legacy?.length ?? 0) > 0;
+    return (
+      <p className={cn("py-6 text-center text-sm text-slate-500", className)} role="status">
+        {known ? "Every field is already a column." : fieldsFailed ? "Fields couldn't be loaded." : "Loading fields…"}
+      </p>
+    );
+  }
+
+  return (
+    <div className={cn("space-y-2", className)}>
+      {groups.map(({ category, label, fields }) => {
+        const isOpen = !!open[category];
+        return (
+          <Collapsible key={category} open={isOpen} onOpenChange={() => setOpen((o) => ({ ...o, [category]: !o[category] }))}>
+            <CollapsibleTrigger className="flex w-full items-center justify-between rounded-lg bg-slate-100 px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600">
+              <span>{label}</span>
+              <span className="flex items-center gap-2">
+                <span className="text-xs font-normal tabular-nums text-slate-500">{fields.length}</span>
+                {isOpen ? <ChevronDown className="h-4 w-4" aria-hidden="true" /> : <ChevronRight className="h-4 w-4" aria-hidden="true" />}
+              </span>
+            </CollapsibleTrigger>
+            <CollapsibleContent className="mt-1.5 space-y-1">
+              {fields.map((f) => (
+                <Button
+                  key={f.key}
+                  type="button"
+                  variant="outline"
+                  disabled={disabled}
+                  onClick={() => onAdd(f)}
+                  className="w-full justify-start text-left"
+                  aria-label={`Add ${f.label} column`}
+                >
+                  <Plus className="text-slate-500" aria-hidden="true" />
+                  <span className="truncate">{f.label}</span>
+                  {f.unnamed ? <span className="ml-auto"><NameMissing /></span> : null}
+                </Button>
+              ))}
+            </CollapsibleContent>
+          </Collapsible>
+        );
+      })}
+    </div>
+  );
+}
+
+/**
+ * The rows plus "Add column" (opens the available fields below the list): the Columns panel
+ * and Edit views use it as is; Increment settings shows the fields beside the list instead.
+ */
+export function ColumnsEditor({ columns, onChange, fieldSource, fieldsFailed, locked, onOpenSetupFields, disabled = false, idPrefix = "col" }) {
+  const [adding, setAdding] = useState(false);
+  const listId = `${idPrefix}-add`;
+  return (
+    <div className="space-y-4">
+      <ColumnRows
+        columns={columns}
+        onChange={onChange}
+        fieldSource={fieldSource}
+        locked={locked}
+        onOpenSetupFields={onOpenSetupFields}
+        disabled={disabled}
+        idPrefix={idPrefix}
+      />
+      {disabled ? null : (
+        <div className="space-y-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setAdding((a) => !a)}
+            aria-expanded={adding}
+            aria-controls={listId}
+          >
+            <Plus aria-hidden="true" />
+            Add column
+            {adding ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}
+          </Button>
+          {adding ? (
+            <div id={listId}>
+              <AvailableFields
+                columns={columns}
+                fieldSource={fieldSource}
+                fieldsFailed={fieldsFailed}
+                onAdd={(f) => onChange(addColumn(columns, f))}
+              />
+            </div>
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+}
