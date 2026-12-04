@@ -72,3 +72,15 @@ def test_env_file_values_reads_what_settings_would(tmp_path):
     other.write_text("PG_HOST=nya.example.com\n", encoding="utf-8")
     assert env_file_values({"ENV_FILE": str(other)}, tmp_path) == {"PG_HOST": "nya.example.com"}
     assert env_file_values({"ENV_FILE": str(tmp_path / "missing")}, tmp_path) == {}
+
+
+@pytest.mark.parametrize("bad", ["postgresql://u:s3cret@localhost/cadocmgr",
+                                 "dbname=cadocmgr host=localhost", "has space", "x" * 64])
+def test_non_plain_database_names_refused(bad):
+    with pytest.raises(PgTestRefused, match="plain database name") as e:
+        pg_test_db({"PG_TEST_DB": bad, **LOCAL}, {}, False)
+    assert "s3cret" not in str(e.value)
+    with pytest.raises(PgTestRefused, match="plain database name") as e:
+        pg_test_db({"PG_TEST_DB": "cadocmgr_test", "PG_HOST": "localhost", "PG_DB": bad},
+                   {}, False)
+    assert "s3cret" not in str(e.value)

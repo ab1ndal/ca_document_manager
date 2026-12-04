@@ -535,3 +535,50 @@ def test_refresh_missing_tools_refused(tmp_path):
     rc = ldb.refresh_main(["--yes"], root=tmp_path, connect=FakeConnect(), run=FakeRun(),
                           token=lambda: "t", tool=no_tool, environ={}, out=io.StringIO())
     assert rc == 2
+
+
+# a connection string / URI as a database name: pg_restore / pg_dump -d would read it as
+# connection params; never accepted, never echoed (it could carry a password)
+BAD_DB_NAMES = ["postgresql://u:s3cret@evil/db", "dbname=x host=evil password=s3cret",
+                "has space", "1starts_with_digit", "x" * 64, "semi;colon", ""]
+
+
+@pytest.mark.parametrize("bad", BAD_DB_NAMES[:-1])
+def test_refresh_plan_refuses_connection_strings_as_db_names(bad):
+    local = {**ldb.parse_env_text(LOCAL_ENV), "PG_DB": bad}
+    with pytest.raises(ldb.Refused, match="plain database name") as e:
+        ldb.refresh_plan(local, ldb.parse_env_text(PROD_ENV))
+    assert "s3cret" not in str(e.value)
+    live = {**ldb.parse_env_text(PROD_ENV), "PG_DB": bad}
+    with pytest.raises(ldb.Refused, match="plain database name") as e:
+        ldb.refresh_plan(ldb.parse_env_text(LOCAL_ENV), live)
+    assert "s3cret" not in str(e.value)
+
+
+@pytest.mark.parametrize("host", ["postgresql://u:s3cret@evil/db", "host=evil password=s3cret"])
+def test_refresh_plan_never_echoes_a_connection_string_host(host):
+    local = {**ldb.parse_env_text(LOCAL_ENV), "PG_HOST": host}
+    with pytest.raises(ldb.Refused) as e:
+        ldb.refresh_plan(local, ldb.parse_env_text(PROD_ENV))
+    assert "s3cret" not in str(e.value)
+    live = {**ldb.parse_env_text(PROD_ENV), "PG_HOST": host}
+    with pytest.raises(ldb.Refused, match="plain host name") as e:
+        ldb.refresh_plan(ldb.parse_env_text(LOCAL_ENV), live)
+    assert "s3cret" not in str(e.value)
+
+
+def test_refresh_with_a_uri_db_prints_nothing_but_the_refusal(tmp_path):
+    _write_envs(tmp_path, local=LOCAL_ENV.replace("PG_DB=cadocmgr_dev",
+                                                  "PG_DB=postgresql://u:s3cret@evil/db"))
+    rc, out, connect, run, tokens = _refresh(tmp_path)
+    assert rc == 2 and out.startswith("Refused:") and len(out.splitlines()) == 1
+    assert "s3cret" not in out
+    assert not connect.calls and not run.calls and not tokens
+
+
+@pytest.mark.parametrize("bad", BAD_DB_NAMES)
+def test_database_sql_refuses_non_plain_names(bad):
+    for build in (lambda: ldb.create_db_sql(bad, "o"), lambda: ldb.owner_sql(bad, "o"),
+                  lambda: ldb.drop_db_sql(bad)):
+        with pytest.raises(ValueError):
+            build()

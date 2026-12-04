@@ -12,7 +12,7 @@ from collections.abc import Mapping
 
 from dotenv import dotenv_values
 
-from backend.settings import DEFAULT_PG_HOST, env_file_path, is_local_host
+from backend.settings import DEFAULT_PG_HOST, env_file_path, is_local_host, is_plain_db_name
 
 
 class PgTestRefused(Exception):
@@ -52,6 +52,10 @@ def pg_test_db(environ: Mapping, file_values: Mapping, parallel: bool) -> str | 
             f"PG_TEST_DB is set but PG_HOST {host!r} is not local: the Postgres tests wipe "
             "their database and run only against the local one (PG_HOST=localhost)")
     app_db = _value("PG_DB", environ, file_values) or "cadocmgr"
+    for name, value in (("PG_TEST_DB", test_db), ("PG_DB", app_db)):
+        if not is_plain_db_name(value):  # never echoed: a URI could carry a password
+            raise PgTestRefused(f"{name} is not a plain database name (letters, digits, "
+                                "underscores; not a connection string)")
     if test_db == app_db:
         raise PgTestRefused(
             f"PG_TEST_DB equals PG_DB ({test_db!r}): the tests wipe it; use the test database "

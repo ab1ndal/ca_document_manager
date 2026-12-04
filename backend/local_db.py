@@ -37,6 +37,7 @@ from backend.settings import (
     PROD_ENV_FILE,
     RETIRED_ENV_FILE,
     is_local_host,
+    is_plain_db_name,
     loopback_hostaddr,
 )
 
@@ -162,18 +163,25 @@ def role_sql(role: str, password: str, exists: bool) -> sql.Composed:
         sql.Identifier(role), sql.Literal(password))
 
 
+def _plain(dbname: str) -> str:
+    if not is_plain_db_name(dbname):
+        raise ValueError("not a plain database name")
+    return dbname
+
+
 def create_db_sql(dbname: str, owner: str) -> sql.Composed:
     return sql.SQL("CREATE DATABASE {} OWNER {}").format(
-        sql.Identifier(dbname), sql.Identifier(owner))
+        sql.Identifier(_plain(dbname)), sql.Identifier(owner))
 
 
 def owner_sql(dbname: str, owner: str) -> sql.Composed:
     return sql.SQL("ALTER DATABASE {} OWNER TO {}").format(
-        sql.Identifier(dbname), sql.Identifier(owner))
+        sql.Identifier(_plain(dbname)), sql.Identifier(owner))
 
 
 def drop_db_sql(dbname: str) -> sql.Composed:
-    return sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(dbname))
+    return sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
+        sql.Identifier(_plain(dbname)))
 
 
 def delete_sql(table: str) -> sql.Composed:
@@ -316,17 +324,36 @@ class Refused(Exception):
     """The configuration does not allow the refresh; nothing was changed."""
 
 
+_PLAIN_HOST = re.compile(r"[A-Za-z0-9:][A-Za-z0-9.:\-]*")
+
+
+def _shown_host(host: str) -> str:
+    """`host` for a message, unless it looks like a connection string (could hold a password)."""
+    return repr(host) if _PLAIN_HOST.fullmatch(host) else "a value that is not a plain host name"
+
+
 def refresh_plan(local: Mapping[str, str | None], live: Mapping[str, str | None]) -> dict:
     """Target (local, from `.env.local`) and source (live, from `.env.production`) settings.
     Raises `Refused` unless the target is local and the source is a remote (Entra) host."""
     host = (local.get("PG_HOST") or DEFAULT_PG_HOST).strip()
     if not is_local_host(host):
-        raise Refused(f"{LOCAL_ENV_FILE} points at {host!r}, not a local database: run"
-                      " scripts/local_db_setup.py first; the refresh only writes locally")
+        raise Refused(f"{LOCAL_ENV_FILE} points at {_shown_host(host)}, not a local database:"
+                      " run scripts/local_db_setup.py first; the refresh only writes locally")
     for key in ("PG_USER", "PG_PASSWORD", "PG_DB"):
         if not (local.get(key) or "").strip():
             raise Refused(f"{LOCAL_ENV_FILE} has no {key}: run scripts/local_db_setup.py first")
+    # never a URI / key=value string (pg_restore / pg_dump -d would read it as connection
+    # params) and never echoed (it could carry a password)
+    if not is_plain_db_name(local["PG_DB"].strip()):
+        raise Refused(f"{LOCAL_ENV_FILE}: PG_DB is not a plain database name (letters, digits,"
+                      " underscores; not a connection string)")
+    if not is_plain_db_name((live.get("PG_DB") or "cadocmgr").strip()):
+        raise Refused(f"{PROD_ENV_FILE}: PG_DB is not a plain database name (letters, digits,"
+                      " underscores; not a connection string)")
     live_host = (live.get("PG_HOST") or DEFAULT_PG_HOST).strip()
+    if not _PLAIN_HOST.fullmatch(live_host):
+        raise Refused(f"{PROD_ENV_FILE}: PG_HOST is not a plain host name (not a connection"
+                      " string)")
     if is_local_host(live_host):
         raise Refused(f"{PROD_ENV_FILE} points at a local host ({live_host!r}): it must hold"
                       " the live (Azure) settings")
