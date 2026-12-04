@@ -27,6 +27,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from dotenv import dotenv_values
+from dotenv.parser import parse_stream
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
@@ -57,8 +58,7 @@ COUNT_TABLES = ("projects", "project_members", "rfis", "rfi_derived", "people", 
                 "view_decisions", "review_decisions", "audit_log", "acc_identity",
                 "acc_credentials", "oauth_states")
 
-_KEY_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
-_SAFE_VALUE = re.compile(r"^[A-Za-z0-9_.\-]*$")
+_SAFE_VALUE = re.compile(r"[A-Za-z0-9_.\-]*")
 
 
 # ---------------------------------------------------------------------- pure helpers
@@ -90,24 +90,29 @@ def update_env_text(text: str, values: Mapping[str, str], remove=()) -> str:
     """`text` (an env file) with each key of `values` set: every assignment of the key is
     replaced in place, a missing key is appended; every assignment of a key in `remove` is
     dropped. Other lines, comments (also commented-out assignments) and the line endings stay
-    as they are."""
+    as they are.
+
+    Works on python-dotenv's own bindings (its parser, the one Settings loads with), not on
+    lines: a quoted key (`'PG_HOST'=x`) is the key PG_HOST, and a quoted multiline value is one
+    binding (an assignment-looking line inside it is never rewritten); a line dotenv can not
+    parse stays as it is (dotenv ignores it too)."""
     for key, value in values.items():
-        if not _SAFE_VALUE.match(value):
+        if not _SAFE_VALUE.fullmatch(value):
             raise ValueError(f"{key}: value needs quoting; refusing to write it")
     newline = "\r\n" if "\r\n" in text else "\n"
     out: list[str] = []
     seen: set[str] = set()
-    for line in text.splitlines(keepends=True):
-        m = _KEY_RE.match(line)
-        if m and m.group(1) in remove:
+    for binding in parse_stream(io.StringIO(text)):
+        original = binding.original.string
+        key = binding.key
+        if key is not None and key in remove:
             continue
-        if m and m.group(1) in values:
-            key = m.group(1)
-            ending = line[len(line.rstrip("\r\n")):]
+        if key is not None and key in values:
+            ending = original[len(original.rstrip("\r\n")):]
             out.append(f"{key}={values[key]}{ending}")
             seen.add(key)
         else:
-            out.append(line)
+            out.append(original)
     missing = [k for k in values if k not in seen]
     if missing:
         if out and not out[-1].endswith(("\n", "\r")):

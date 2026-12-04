@@ -52,12 +52,40 @@ def test_update_env_export_spaces_and_duplicates():
     assert out == "PG_HOST=localhost\nPG_HOST=localhost\nPG_HOSTX=keep\n"
 
 
+def test_update_env_quoted_keys_are_replaced_and_removed():
+    """python-dotenv reads `'PG_HOST'=x` as PG_HOST: the rewrite must see it too, else the
+    live host (or PG_ALLOW_REMOTE) would survive in .env.local."""
+    text = "'PG_HOST'=remote.example\n'PG_ALLOW_REMOTE'=1\nA=1\n"
+    out = ldb.update_env_text(text, {"PG_HOST": "localhost"}, remove=("PG_ALLOW_REMOTE",))
+    assert out == "PG_HOST=localhost\nA=1\n"
+    assert ldb.parse_env_text(out) == {"PG_HOST": "localhost", "A": "1"}
+    # dotenv reads a double-quoted key with its quotes (another key): left as it is, and
+    # never read as PG_ALLOW_REMOTE
+    text = "\"PG_ALLOW_REMOTE\"=1\n"
+    out = ldb.update_env_text(text, {}, remove=("PG_ALLOW_REMOTE",))
+    assert "PG_ALLOW_REMOTE" not in ldb.parse_env_text(out)
+
+
+def test_update_env_leaves_multiline_values_alone():
+    """An assignment-looking line inside a quoted multiline value is part of that value."""
+    text = ("NOTE='first\r\nPG_HOST=evil\r\nPG_ALLOW_REMOTE=1\r\nlast'\r\n"
+            "PG_HOST=remote\r\n")
+    out = ldb.update_env_text(text, {"PG_HOST": "localhost"}, remove=("PG_ALLOW_REMOTE",))
+    assert out == ("NOTE='first\r\nPG_HOST=evil\r\nPG_ALLOW_REMOTE=1\r\nlast'\r\n"
+                   "PG_HOST=localhost\r\n")
+    values = ldb.parse_env_text(out)
+    assert values["PG_HOST"] == "localhost" and "PG_ALLOW_REMOTE" not in values
+    # a multiline value of a key we set is replaced as a whole
+    out = ldb.update_env_text("PG_HOST='a\nB=2'\nC=3\n", {"PG_HOST": "localhost"})
+    assert out == "PG_HOST=localhost\nC=3\n"
+
+
 def test_update_env_empty_file():
     assert ldb.update_env_text("", {"A": "1", "B": "2"}) == "A=1\nB=2\n"
 
 
 def test_update_env_refuses_values_needing_quotes():
-    for bad in ("a b", "x#y", 'q"', "l\nm"):
+    for bad in ("a b", "x#y", 'q"', "l\nm", "trailing\n"):
         with pytest.raises(ValueError):
             ldb.update_env_text("", {"K": bad})
 
