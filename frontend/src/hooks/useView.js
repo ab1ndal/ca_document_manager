@@ -87,8 +87,11 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
 
       dispatch({ type: "load/start", reqId, view, silent, reset: groupChanged });
       if (!stateRef.current.data || stateRef.current.view !== view || groupChanged) {
-        const cached = readView(projectId, view, q, group);
-        if (cached) dispatch({ type: "load/cached", reqId, data: cached });
+        // Shown as soon as it is read, unless a newer load started or the server answered first
+        // (the reducer ignores it then: another reqId, or data already there).
+        readView(projectId, view, q, group).then((cached) => {
+          if (cached && reqIdRef.current === reqId) dispatch({ type: "load/cached", reqId, data: cached });
+        });
       }
 
       clearTimeout(slowTimerRef.current);
@@ -106,12 +109,13 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
         });
         if (reqIdRef.current !== reqId) return;
         dispatch({ type: "load/success", reqId, data });
-        saveView(projectId, view, q, data, group);
+        void saveView(projectId, view, q, data, group);
         afterLoad?.();
       } catch (e) {
         if (isAbortError(e) || reqIdRef.current !== reqId) return;
         if (isOfflineError(e)) {
-          const cached = readView(projectId, view, q, group);
+          const cached = await readView(projectId, view, q, group);
+          if (reqIdRef.current !== reqId) return;
           if (cached) {
             dispatch({ type: "load/success", reqId, data: cached, fromCache: true, error: e });
             return;

@@ -28,7 +28,7 @@ function Picker({ projects, current, projectId, onChange }) {
   }
 
   return (
-    <Select value={projectId ?? undefined} onValueChange={onChange}>
+    <Select value={projectId ?? ""} onValueChange={onChange}>
       <SelectTrigger
         aria-label="Project"
         title="Switch project"

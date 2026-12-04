@@ -35,7 +35,7 @@ function StatusBadge({ status }) {
 
 function RoleSelect({ value, onChange, disabled, label, id }) {
   return (
-    <Select value={value} onValueChange={onChange} disabled={disabled}>
+    <Select value={value ?? ""} onValueChange={onChange} disabled={disabled}>
       <SelectTrigger id={id} aria-label={label} className="h-8 w-28 bg-white">
         <SelectValue />
       </SelectTrigger>

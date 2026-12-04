@@ -420,8 +420,8 @@ function App() {
     }
   };
 
-  const handleLogout = () => {
-    clearAllCaches(); // cached views, names and settings of every project
+  const handleLogout = async () => {
+    await clearAllCaches(); // cached views, names and settings of every project (waits <= 1.5 s)
     const account = instance.getActiveAccount() ?? undefined;
     instance.logoutRedirect({ account, postLogoutRedirectUri: window.location.origin }).catch(() => {});
   };

@@ -155,7 +155,7 @@ function TagValues({ leaf, schema, onPatch, n, describedBy, invalid }) {
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
       <div className="flex flex-wrap gap-2">
-        <Select value={known ? leaf.tag : undefined} onValueChange={(id) => onPatch(changeTagSet(leaf, id))}>
+        <Select value={known ? leaf.tag : ""} onValueChange={(id) => onPatch(changeTagSet(leaf, id))}>
           <SelectTrigger aria-label={`Tag for condition ${n}`} className={cn(control, "w-auto min-w-[7rem]")}>
             <SelectValue placeholder={sets.length ? "Choose a tag" : "No tags set up"} />
           </SelectTrigger>
@@ -167,7 +167,7 @@ function TagValues({ leaf, schema, onPatch, n, describedBy, invalid }) {
             ))}
           </SelectContent>
         </Select>
-        <Select value={leaf.match ?? undefined} onValueChange={(m) => onPatch(changeMatch(leaf, m))}>
+        <Select value={leaf.match ?? ""} onValueChange={(m) => onPatch(changeMatch(leaf, m))}>
           <SelectTrigger aria-label={`How the tag must match, condition ${n}`} className={cn(control, "w-auto min-w-[9rem]")}>
             <SelectValue placeholder="Choose how" />
           </SelectTrigger>
@@ -255,7 +255,7 @@ function LeafRow({ leaf, path, n, ctx }) {
             <p className="self-center text-sm text-slate-500 sm:col-span-2">This field can't be checked here.</p>
           ) : (
             <Select
-              value={ops.some((o) => o.op === leaf.op) ? leaf.op : undefined}
+              value={ops.some((o) => o.op === leaf.op) ? leaf.op : ""}
               onValueChange={(op) => patch(changeOp(leaf, op, ctx.schema))}
               disabled={!leaf.field}
             >
@@ -314,7 +314,7 @@ function GroupNode({ node, path, ctx }) {
       )}
     >
       <div className="flex items-center gap-2">
-        <Select value={group.op} onValueChange={(op) => ctx.edit((c) => setGroupOp(c, path, op))}>
+        <Select value={group.op ?? ""} onValueChange={(op) => ctx.edit((c) => setGroupOp(c, path, op))}>
           <SelectTrigger aria-label={`How the conditions in ${name} combine`} className={cn(control, "w-auto min-w-[6.5rem] font-medium")}>
             <SelectValue />
           </SelectTrigger>
