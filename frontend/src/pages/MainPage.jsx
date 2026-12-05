@@ -484,6 +484,14 @@ export default function MainPage({
 
   const summary = useMemo(() => viewSummary(selectedView, { draft, schema }), [selectedView, draft, schema]);
   const canSave = !!selectedView?.canEdit && summary.dirty;
+  // The collapsed filter bar: only the search text is an active filter; unsaved view edits
+  // are shown apart (a dot), never counted.
+  const activeCount = useMemo(() => (filters.searchText.trim() ? 1 : 0), [filters.searchText]);
+  const unsaved = useMemo(() => !!conditions && summary.dirty, [conditions, summary.dirty]);
+  const showFiltersLabel = useMemo(() => {
+    const notes = [activeCount ? `${activeCount} active` : "", unsaved ? "unsaved view changes" : ""].filter(Boolean);
+    return notes.length ? `Show filters (${notes.join(", ")})` : "Show filters";
+  }, [activeCount, unsaved]);
   const [saving, setSaving] = useState(false);
   const [saveErrors, setSaveErrors] = useState(null);
 
@@ -818,9 +826,9 @@ export default function MainPage({
                 size="icon"
                 className="rounded-full border border-slate-200 shadow-md"
                 onClick={() => setShowSidebar((prev) => !prev)}
-                aria-label={showSidebar ? "Hide filters" : "Show filters"}
+                aria-label={showSidebar ? "Hide filters" : showFiltersLabel}
                 aria-expanded={showSidebar}
-                title={showSidebar ? "Hide filters" : "Show filters"}
+                title={showSidebar ? "Hide filters" : showFiltersLabel}
               >
                 {showSidebar ? <ChevronLeft aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}
               </Button>
@@ -863,7 +871,26 @@ export default function MainPage({
                 </div>
               </div>
             ) : (
-              <div className="h-full rounded-2xl border border-slate-200 bg-white shadow-sm" />
+              // a mouse target only: the chevron above is the announced, focusable control
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-hidden="true"
+                data-testid="filters-strip"
+                onClick={() => setShowSidebar(true)}
+                className="flex h-full w-full cursor-pointer flex-col items-center gap-2 rounded-2xl border border-slate-200 bg-white pt-14 shadow-sm transition-colors hover:bg-slate-50"
+              >
+                <span className="rotate-180 text-xs font-semibold text-slate-600 [writing-mode:vertical-rl]">Filters</span>
+                {activeCount ? (
+                  <span
+                    data-testid="filters-active"
+                    className="flex h-5 min-w-5 items-center justify-center rounded-full bg-sky-100 px-1 text-[11px] font-semibold tabular-nums text-sky-800"
+                  >
+                    {activeCount}
+                  </span>
+                ) : null}
+                {unsaved ? <span data-testid="filters-unsaved" className="h-2 w-2 rounded-full bg-amber-500" /> : null}
+              </button>
             )}
           </aside>
 
