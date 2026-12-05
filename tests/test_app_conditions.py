@@ -621,6 +621,18 @@ def test_try_highlight_needs_edit_rules(cenv):
 
 # ====================================================================== schema / tags
 
+def test_schema_unknown_status_code_listed_under_other(cenv, monkeypatch):
+    """A status the app does not group (ACC added one) is listed under "Other", never dropped."""
+    from backend import app_conditions
+    from backend.acc.fields import STATUS_OPTIONS
+    monkeypatch.setattr(app_conditions, "STATUS_OPTIONS",
+                        STATUS_OPTIONS + (("inReview", "In review"),))
+    r = cenv.http.get(f"{BASE}/conditions/schema?kind=rfi", headers=AUTH)
+    assert r.status_code == 200
+    last = r.json()["statusGroups"][-1]
+    assert last == {"name": "Other", "statuses": [{"id": "inReview", "name": "In review"}]}
+
+
 def test_schema_names_and_ids(cenv):
     r = cenv.http.get(f"{BASE}/conditions/schema?kind=rfi", headers=AUTH)
     assert r.status_code == 200
@@ -643,6 +655,8 @@ def test_schema_names_and_ids(cenv):
     groups = {g["name"]: [x["id"] for x in g["statuses"]] for g in s["statusGroups"]}
     assert groups["Open"] == ["open", "openRev1", "openRev2"]
     assert groups["Answered"][0] == "answered" and groups["Closed"] == ["closed"]
+    assert [g["name"] for g in s["statusGroups"]] == [
+        "Open", "Answered", "Closed", "Void", "Draft", "Submitted", "Rejected"]
     assert all(x["name"] for g in s["statusGroups"] for x in g["statuses"])
     assert s["tagSets"] == [{"id": "inc", "name": "Increment", "from": 1, "to": 6}]
     assert {"id": fx.NYA_USER_ID, "name": "NYA"} in s["people"] or s["people"] == [] or \
