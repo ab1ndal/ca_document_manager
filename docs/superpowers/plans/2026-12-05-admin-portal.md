@@ -30,20 +30,104 @@ project side sheet, the 14-day full-sync "Changed" trend on the Projects tab), s
 Every read is Postgres or process memory; nothing calls ACC on the request path.
 
 **Depends on (lands first):** instrumentation Tasks 1-2 (obs aggregates incl. `record_view_build`),
-4-5 (`sync_runs`, migration = next free at build time) and 6 (`app_admin.py` created,
-admin routes moved, `/api/admin/sync-runs`). This plan's audit index takes the **next free number at
-build time after `sync_runs`** (no fixed number: retire-legacy A1 also adds one before it, see the master
-sequence in §5). The people-directory plan (migration 19) also lands first (People tab reads it).
-Response dashboard: its Task 4 (`DashboardService`) merges into `release/next4` before this plan's Task
-4b, and its Task 7 (`App.jsx` / `ProjectSwitcher.jsx`) before this plan's frontend Tasks 6-9. Branch
-topology (Round 3, identical in the instrumentation and response-dashboard plans): §5 item 0 —
-`release/next4` cut from `main` after the retire A deploy; instrumentation + this plan + the response
-dashboard ship as **one combined release PR** (dashboard Q10 / instrumentation Q10 default; Q12 here).
+4-5 (`sync_runs`, migration 19) and 6 (`app_admin.py` created, admin routes moved,
+`/api/admin/sync-runs`). This plan's audit index is **migration 20** (checked as next free at build time:
+Task 3 asserts the last is 19; retire-legacy adds none). **Lands after this plan (consistency pass
+2026-12-05):** the response dashboard (stage 6): its Task 4 (`DashboardService`) merges before this
+plan's Task 4b, which is therefore built in stage 6; this plan's Task 6 adds `?page=admin` to
+`App.jsx` / `ProjectSwitcher.jsx` first and the dashboard's Task 7 rebases onto it. The
+people-directory plan (migration 21) is built after Monday; the People tab waits for it (Q4). One
+integration branch `release/next2`; instrumentation + this plan + the response dashboard go to `main`
+as **one PR** after Monday (TODO "For Monday" item 1).
 
 **Tech stack:** FastAPI, psycopg 3, Postgres; React 19 + Vite, shadcn/ui (`components/ui/tabs.jsx`,
 `table.jsx`, `sheet.jsx`, `dialog.jsx`), vitest; pytest (+ xdist).
 
 ---
+
+## Consistency pass 2026-12-05 (binding; supersedes any conflicting order, branch, migration-number or gate text below)
+
+User decisions 2026-12-05: the user is away until Monday and wants unattended work. Legacy mode is
+retired in practice (UCSF, the only project, runs conditions mode; `FIELD_CATALOG_SOURCE` is unset =
+catalog), so retire-legacy Phases A-D are approved to **build now**, including deleting
+`fieldList.json` and the legacy paths. No live database access, no deploy and no merge to `main`
+without the user. Questions only the user can answer go to this plan's open questions (collected in
+`docs/TODO.md` "For Monday") with the default used meanwhile; they never block the build.
+
+- **One integration branch: `release/next2`** (worktree
+  `C:/Users/abindal/Documents/00_Python/CA_document_manager/.claude/worktrees/release-next2`):
+  origin/main + fastapi 0.165.2 / starlette 1.10.0, the scheduler full-sync window fix, the
+  single-file download deadline, the migrate-legacy decision-copy audit, and refactors that
+  **removed** `Store.detail_states`, `Store.rfi_folder_urns`, `Store.scope_without_detail`, added the
+  `acc/client.py` paging helpers `_offset_pages` / `_link_pages`, and moved the toast stacks into
+  `frontend/src/hooks/useToast.js`. Every feature branch is cut from the latest `release/next2` after
+  the previous plan merged into it, and merges back into it. There is no `release/next3` or
+  `release/next4`. Verify file:line against that worktree; cited lines are hints, Step 0 re-greps by
+  symbol name.
+- **Build order (one plan at a time; hot files strictly sequential):**
+  1 small-batch -> 2 retire-legacy (A, then B0/B1/B2, C1/C2, C3, D1, all stacked on `release/next2`)
+  -> 3 internal-columns phase 1 -> 4 instrumentation -> 5 admin portal -> 6 response dashboard ->
+  7 people-directory (plan only; built after Monday) -> Excel-log import (own plan, after
+  people-directory).
+- **Migration numbers, assigned in build order:** 17 small-batch (audit log append-only) ·
+  retire-legacy none · 18 internal-columns · 19 instrumentation `sync_runs` · 20 admin portal audit
+  index · response dashboard none · 21 people-directory. Each still takes the **next free number at
+  build time**: its Step 0 asserts `db.MIGRATIONS[-1][0]` equals the predecessor in this list; on a
+  mismatch the builder stops and reports (never renumbers a migration any database has run;
+  `migrate()` skips recorded versions without comparing DDL). The same commit bumps every
+  `list(range(1, N))` in `tests/test_store_contract.py` (found by grep).
+- **`backend/views.py` order:** retire A2 -> B2 -> C2 -> D1 -> internal-columns Task 4 ->
+  instrumentation Task 2 -> admin portal Task 2 -> response dashboard Task 3 -> people-directory.
+- **Cross-plan interfaces (resolved):**
+  - *Instrumentation* owns `backend/obs.py` (incl. `obs.record_view_build`, the only view-build
+    counter), the `sync_runs` table, `POST /api/client-events`, and creates `backend/app_admin.py`
+    (its Task 6 moves `/api/admin/health` and `/api/admin/metrics` out of `app.py` and adds
+    `/api/admin/sync-runs`). It adds no page of its own. *Admin portal* extends `app_admin.py`, reads
+    `obs.metrics()["views"]`, owns `?page=admin` / `pages/AdminPage.jsx`, the audit search index and
+    `GET /api/admin/responses`. *Response dashboard* owns `GET /api/projects/{pid}/dashboard`,
+    `backend/dashboard*.py`, `?page=dashboard`, and never touches `app_admin.py`.
+  - Admin before dashboard: admin Task 4b (`/api/admin/responses`, reads `DashboardService`) and the
+    Projects-overview headline numbers are built **right after dashboard Task 4** (in stage 6), not in
+    stage 5. Admin Task 6 adds `?page=admin` to `App.jsx` / `ProjectSwitcher.jsx` first; dashboard
+    Task 7 rebases onto it. Instrumentation Task 9 (its sections inside the portal) is built in stage
+    5 right after admin Tasks 6-9; instrumentation Task 8 (`App.jsx` telemetry init) in stage 4.
+  - Dashboard before people-directory: the dashboard creates `backend/nya_ball.py`
+    (`STAMP_TOLERANCE`, `observed_entry`, `with_nya_since`, `ball_state`, `is_overdue`, `due_day`)
+    and `Store.conditions_since` (its Task 1 / 3b); people-directory Task 9b imports them instead of
+    defining them. The dashboard builds the `byEngineer` contract but, until people-directory, only
+    its `{"column": null, "reason": "no_person_column"}` answer can occur (internal-columns phase 1
+    refuses `person` columns); the Person / directory wiring (`people_map`, `directory_labels`,
+    `people_tally.counts`, parity test `test_engineer_counts_match_people_tally`) is a
+    people-directory task. The admin portal's People tab (`GET /api/admin/members`, Task 9 part)
+    reads the directory, so it is built in stage 7 with people-directory (admin Q4 default "wait").
+  - Retire-legacy C2/D1 land before stages 3-6, so no later plan builds: a `legacy_mode` 409
+    branch, a `LegacyMode` error, a `mirror_config` filter, a `migrate-legacy` / `conditions_cli
+    mode` guard or warning, a `catalog_source` cache-key element, a `legacy` arm of
+    `loadFieldSource`, a `fieldList.json` entry, the admin "Increment rules" column, a
+    `notAvailable: "legacy_mode"` answer, a `legacy` view-build kind, or a "field catalog source"
+    setting / `catalog_source` argument in the admin Settings tab (converge r1; at most a
+    "FIELD_CATALOG_SOURCE set (ignored)" yes/no). `conditionsShadow` and the
+    highlight shadow are already gone from admin health when instrumentation Task 6 moves the route
+    (it moves what is there; `conditionsMode` stays one release as retire C2 says).
+- **Live and deploy:** none in this build. Retire-legacy's live gates run on the local copy of live
+  (`cadocmgr_dev` via `.env.local`), and each is listed again as a **Monday live re-check** before
+  any merge to `main`. PRs to `main` are user steps after Monday, in build order (default split:
+  `docs/TODO.md` "For Monday" item 1).
+
+**For this plan (stage 5):** branch from `release/next2` after instrumentation Tasks 0-8 merged
+into it. Stage 5 builds Tasks 1, 2 (`views.py`), 3 (hot; **migration 20**, gate
+`db.MIGRATIONS[-1][0] == 19`), 4, 5, 6 (adds `?page=admin` to `App.jsx` / `ProjectSwitcher.jsx`
+first), 7, 8 and 9 **without the People tab**, then instrumentation Task 9 inside the portal. Task
+4b and the Projects-overview headline numbers (the part of Task 7 that reads
+`/api/admin/responses`) are built in stage 6 right after response-dashboard Task 4; Task 10 at the
+end of stage 6. The People tab (Task 9's `PeopleAcrossProjects.jsx`, `GET /api/admin/members`) is
+built in stage 7 with people-directory (Q4 default "wait"; until then the tab is not shown, no
+plain-members fallback). Because legacy mode is retired first, do not build the "Increment rules"
+column, `admin_portal.classify`'s mode input, any `notAvailable: "legacy_mode"` answer or its tests
+(`test_coverage_skips_legacy_archived_unsyncable` and `test_responses_legacy_and_unsyncable_not_available`
+keep only their archived / not-syncable halves), and drop `conditions_cli migrate-legacy / mode /
+inc-rule` and `catalog_cli seed-legacy` from the CLI-only list (deleted by retire B2 / C2). Q12 is
+superseded by the build order.
 
 ## 1. Inventory: what exists and is reused
 
@@ -61,7 +145,7 @@ dashboard ship as **one combined release PR** (dashboard Q10 / instrumentation Q
 | `store.get_acc_identity(pid)` (name, email, connected, connected_at/by, version) + `is_syncable` | `backend/pg_store.py:501-514`, `backend/store.py:179-184` | Connection column. |
 | `store.view_health(pid)` + `HEALTH_CACHE` keyed by view generation | `backend/pg_store.py:2205-2211`, `backend/views.py:443-471`, `:1783-1788` | Coverage counts through one new module-level `views.coverage_counts(store, cache_store, pid)` (no runtime build) that uses the same cache key as the view route, so a warm project costs one generation read (cached ~1 s in `GENERATIONS`); read on demand, never on the 60 s poll. |
 | `store.list_audit(pid, limit)` (per project, newest first) and `GET /api/projects/{pid}/audit` | `backend/pg_store.py:951-957`, `backend/app.py:948-951` | Kept. The portal needs cross-project filters and keyset paging: new `search_audit` (Task 3). The frontend never called the per-project route (no audit UI exists today). |
-| `store.list_projects()`; people directory `list_directory(pid)` + `list_firm_people()` (people-directory plan, migration 19; after it `list_members` also returns inactive people) | `backend/pg_store.py:711`; directory plan Task 2 | People tab, one directory read per project + one firm read. |
+| `store.list_projects()`; people directory `list_directory(pid)` + `list_firm_people()` (people-directory plan, migration 21; after it `list_members` also returns inactive people) | `backend/pg_store.py:711`; directory plan Task 2 | People tab, one directory read per project + one firm read. |
 | Setup page (status, connection, platform project, people, fields, conditions settings) | `frontend/src/pages/ProjectSetupPage.jsx`, `components/setup/*` | The portal links to it (`?project=<id>&page=setup`) for every edit; it does not duplicate archive/connect/members/fields editing. |
 | `SyncStatus` (one-line state + Sync now + Full sync confirm) | `frontend/src/components/SyncStatus.jsx:12-82` | Its confirm wording and `describeSynced` / `describeRefresh` (`lib/syncStatus.js:21,38`) and `describeSyncError(code)` (`lib/setup.js:132`) are reused for the project rows. |
 | Page routing (`?page=setup|highlights`) | `frontend/src/App.jsx:32-35`, `:211-223`; `lib/projects.js:41-54` | `?page=admin` added; it must work with no project selected (today `App.jsx:222-223` clears `page` when `projectId` is null: fixed in Task 6). |
@@ -127,11 +211,12 @@ One row per project (problems first: error, back-off, stale, disconnected, then 
   visible to the ACC account"). Not part of the 60 s poll: read by the "Show coverage" button above the
   table (one `GET /api/admin/coverage` for every syncable, conditions-mode, non-archived project) and in the
   side sheet. Before it is loaded the column reads "Show coverage" (a button, never a blank or a zero);
-  legacy-mode / not-syncable projects read "Not available" with the reason. Zero shows as an en dash.
+  not-syncable projects read "Not available" with the reason. Zero shows as an en dash.
   A count that could not be read shows "Couldn't read" (loud, never blank).
 - **Changed (14 days)**: a sparkline of the full sync's `changed` per day from instrumentation's
   `/api/admin/sync-runs/summary?days=14` (TODO item 5), with the numbers in its accessible label.
-- **Increment rules**: Conditions / Legacy / Shadow (`projects.conditions_mode`), until the retire-legacy
+- **(Not built, consistency pass 2026-12-05: retire-legacy C2 / D1 land before this plan.)**
+  **Increment rules**: Conditions / Legacy / Shadow (`projects.conditions_mode`), until the retire-legacy
   plan removes the axis: after retire B the value "Shadow" can no longer occur (the label stays harmless);
   retire D removes the column, `admin_portal.classify`'s mode input and the `notAvailable: "legacy_mode"`
   branches of §2.2/§2.2a (whichever lands second applies the removal, see §5).
@@ -158,7 +243,7 @@ Task 4b), never by building through the request caches:
 | On time (26 weeks) | `window.onTime` (`rate`, `onTime`, `late`; `noDueDate` in the tooltip) | "81% · 34 of 42"; `rate: null` (or `onTime: null`) -> "—" with the reason "No answers with a due date in this period" (or the dashboard's disconnected reason), never 0% |
 | Median response (26 weeks) | `responseTime.medianDays` + `responses` | "4 business days · from 38 responses"; `null` -> "No responses in this period" |
 | Received (26 weeks) | `window.received` (intake volume, for staffing; Round 3) | "42"; 0 -> en dash |
-| PM | `pms` (route, active PMs from the people directory; names, never ids; Round 3) | "Jane Doe, Sam Lee"; none -> "No PM listed" (muted, never blank) |
+| PM | `pms` (route; names, never ids; Round 3. converge r1: stage 6 reads `store.list_members(pid)` with role `pm` (no directory yet, so every member is current); stage 7 switches it to the directory's active PMs, `list_directory(pid)`) | "Jane Doe, Sam Lee"; none -> "No PM listed" (muted, never blank) |
 
 "Answered so far" (`window.answeredRate`) is not a column (a cohort rate with moved-on / too-recent
 exclusions, still an open dashboard question): it stays on the project dashboard. Rows sort by Overdue,
@@ -180,9 +265,11 @@ coverage; **Recent syncs** (instrumentation's `/api/admin/sync-runs?project=<id>
 filter; runs without a heartbeat shown "Stopped (no heartbeat)"); and the action buttons.
 
 Auto-refresh (one rule for the whole page): the Projects tab polls the overview every 60 s while the tab
-is visible (`document.visibilityState`), plus after an action; one poller (instrumentation's 30 s Ops
-poll is dropped with `?page=ops`). Other tabs: manual Refresh button + "Updated 12:03 PT". Never faster
-(database cost and log volume).
+is visible (`document.visibilityState`), plus after an action; one overview poller (instrumentation's 30 s Ops
+poll is dropped with `?page=ops`). The one other timer is instrumentation's 14-day "Changed" trend summary
+(`/sync-runs/summary`, one SQL aggregate): fetched on tab open and every 5 min while the tab is visible
+(instrumentation D8 / Task 9; sync cadence is 10 min); the side sheet's Recent syncs load on open, no
+polling. Other tabs: manual Refresh button + "Updated 12:03 PT". Never faster (database cost and log volume).
 
 Narrow widths: below `md` each project row becomes a stacked card (name + Health badge on line 1, last
 sync on line 2, "Details" opens the sheet); coverage and trend live in the sheet there.
@@ -204,9 +291,9 @@ sync on line 2, "Details" opens the sheet); coverage and trend live in the sheet
 | `sync --backfill-attachments`, `sync --backfill-history` | Run for minutes to hours in batches under the sync lock with yields and "exit 1 = run again" resumes; the API process restarts on every deploy (would kill it half-way) and shares one B1/B2 CPU with requests; heavy ACC call volume. A server-side background job table is a separate design (Q5). |
 | `sync --every` | A loop; the scheduler already does this. |
 | `snapshot_cli take/compare/prove/gate/moves`, `reconcile-log` | Operator rollout gates that read/write files on the operator's disk (snapshots, NYA's Excel log); the before/after proof must not depend on the server being changed. |
-| `conditions_cli migrate-legacy / mode / rules save|template|switch / inc-rule / add-columns / received-check` | One-way data migrations with dry-run + `--confirm`, backup files and preconditions ("no one is deciding"); the retire-legacy plan (`2026-12-05-retire-legacy-mode.md`) is reshaping them. `received-check --live` reads ACC. The portal shows the *result* (mode column, coverage) only. |
+| `conditions_cli rules save|template|switch / add-columns / received-check` (`migrate-legacy`, `mode`, `inc-rule` are deleted by retire-legacy C2 before this plan) | One-way data migrations with dry-run + `--confirm`, backup files and preconditions ("no one is deciding"). `received-check --live` reads ACC. The portal shows the *result* (mode column, coverage) only. |
 | `tokens_cli genkey / reseal` | Key material: keys live in Key Vault; nothing secret ever crosses HTTP. |
-| `catalog_cli seed-legacy / discover / names-from-history` | Legacy-source migration (being retired) and live ACC reads; `discover` is a whole-project rescan (candidate for later, Q5). |
+| `catalog_cli discover / names-from-history` (`seed-legacy` deleted by retire-legacy B2) | Live ACC reads; `discover` is a whole-project rescan (candidate for later, Q5). |
 | `projects_cli register-existing / unregister-existing` | One-off; `unregister` deletes a project's data. |
 | `scripts/local_db_*` | Dev machine only. |
 
@@ -243,12 +330,14 @@ sync on line 2, "Details" opens the sheet); coverage and trend live in the sheet
   exactly the counted rows (loud, never silently truncated or grown). Cells starting with
   `= + - @ \t \r` are prefixed with `'` (CSV formula injection). Each export is audited
   `audit_exported {filters, rows}` with project `NULL`, written **after** the generator finished, with
-  `rows` = rows actually written (a broken download records what was sent, `complete: false`).
+  `rows` = rows actually written (a broken download records what was sent, `complete: false`; written
+  off the event loop from a route-owned async generator, also on client disconnect, Task 4).
 
 ### 2.6 People tab
 
-Source: the people directory (`2026-12-05-people-directory.md`, migration 19), which lands first
-(unconditional; after it `remove_member` marks inactive instead of deleting, so `list_members` is no
+Source: the people directory (`2026-12-05-people-directory.md`, migration 21). **Consistency pass
+2026-12-05:** the directory is built after Monday (stage 7), so this tab is built then, as part of that
+stage (Q4 default "wait"); until then the tab is not shown. (Once the directory lands: after it `remove_member` marks inactive instead of deleting, so `list_members` is no
 longer "current membership"). Per project `store.list_directory(pid)` (members: role, initials,
 `status` active / inactive / former, `signIn` signed_in / invited) plus `store.list_firm_people()`
 (left-the-company marks, incl. people with no project).
@@ -269,9 +358,11 @@ never shown until someone adds it): app version, `APP_ENV`, `AUTH_MODE`, databas
 host and database name, frontend origins, APS client id (public; with Copy, the UX item from
 `docs/TODO.md`) and redirect URI, firm Admins and Principals (emails), token encryption (number of keys,
 plaintext allowed yes/no: never key values), scheduler (every / full every seconds, incremental hours and
-full-sync hours Pacific, max concurrent syncs, enabled), view pre-warm on/off and its pool size, field
-catalog source, group build wait. Values are the **effective** ones read from the running objects
-(`app.state.scheduler`, `registry.prewarm`, `catalog.default_source()`), not re-read env. Never:
+full-sync hours Pacific, max concurrent syncs, enabled), view pre-warm on/off and its pool size, group
+build wait, and "FIELD_CATALOG_SOURCE set (ignored)" yes/no (read from the environment, matching
+retire-legacy's startup warning; converge r1: retire-legacy B2 deletes `catalog.default_source()` and the
+source switch before this plan, so there is no catalog source to show). Values are the **effective** ones
+read from the running objects (`app.state.scheduler`, `registry.prewarm`), not re-read env. Never:
 `APS_CLIENT_SECRET`, `PG_PASSWORD`, `PG_USER`, `TOKEN_ENC_KEYS`, any token.
 
 ### 2.8 Server tab (instrumentation, in memory, this instance, since start)
@@ -321,16 +412,17 @@ calls) sit in `overflow-x-auto` with a sticky first column.
 
 - **Hot files** (`CLAUDE.md` working rule 2): only Task 3 touches `backend/store.py`, `backend/pg_store.py`,
   `backend/db.py`, `tests/fakes.py`, `tests/test_store_contract.py`. It runs **after** the small-batch
-  (migration 17), internal-columns (18), people-directory (19), retire-legacy A (its A1 migration) and
-  instrumentation `sync_runs` store tasks (Tasks 4-5, merged into `release/next4`) have merged, one after
-  the other (master sequence, §5); the response dashboard's Task 3b runs **after** this task (on
-  `release/next4`). Tasks 1, 2, 4-10
+  (migration 17), retire-legacy A-D (no migration), internal-columns (18) and instrumentation `sync_runs`
+  store tasks (Tasks 4-5, migration 19) have merged into `release/next2`, one after the other (master
+  sequence, §5); the response dashboard's Task 3b runs **after** this task (on
+  `release/next2`). Tasks 1, 2, 4-10
   touch no hot file and may run in parallel with other plans' non-hot tasks, except as §5 orders them.
 - **Shared files with instrumentation:** `backend/app_admin.py` is created by instrumentation Task 6;
   this plan only adds routes to it (Task 4 starts after that task merged). `backend/views.py` view-build
   counting is instrumentation's `obs.record_view_build` at the single log site (`views.py:2120-2127`);
   this plan adds nothing at that line.
-- **Migration number:** next free at build time, after retire A1 and `sync_runs` (no fixed number). Expand-only (`CREATE INDEX`), passes
+- **Migration number:** 20 (next free at build time after `sync_runs` = 19; Task 3 Step 0 asserts
+  `db.MIGRATIONS[-1][0] == 19`, a mismatch stops the builder). Expand-only (`CREATE INDEX`), passes
   `tests/test_migrations_lint.py`; the migration-list tests in `tests/test_store_contract.py`
   (`list(range(1, N))`, today at `:3750,3778,3791,3812`) are updated in the same commit.
 - **Reads:** Postgres and process memory only; no ACC call in any portal route (tested with the fake
@@ -382,8 +474,10 @@ calls) sit in `overflow-x-auto` with a sticky first column.
 ```python
 SETTINGS_ALLOWED: tuple[str, ...]  # output keys, in display order
 def settings_overview(settings: Settings, *, app_version: str, scheduler: dict | None,
-                      prewarm_enabled: bool, prewarm_pool_size: int, catalog_source: str,
-                      group_build_wait: float) -> dict
+                      prewarm_enabled: bool, prewarm_pool_size: int,
+                      group_build_wait: float, catalog_source_env_set: bool) -> dict
+    # converge r1: no `catalog_source` (retire-legacy B2 removes `default_source()`); the key
+    # `fieldCatalogSourceIgnored` (bool) is in SETTINGS_ALLOWED, never a source value
 def classify_health(project: dict, identity: dict | None, health: dict, sched: dict | None,
                     running: bool, *, now: datetime, incremental_hours: tuple[int, int]) -> dict
     # {"state": "running|error|backoff|disconnected|stale|not_syncable|off_hours|ok",
@@ -424,6 +518,9 @@ def audit_csv_rows(entries, names) -> Iterator[list[str]]
   `json.dumps(out)`; `set(out) == set(SETTINGS_ALLOWED)`),
   `test_settings_overview_token_keys_counted_not_shown`,
   `test_settings_overview_db_kind_local_vs_azure`,
+  `test_settings_overview_has_no_catalog_source` (no key naming a catalog source; only
+  `fieldCatalogSourceIgnored`, true when `FIELD_CATALOG_SOURCE` is in the environment; `admin_portal`
+  does not import `catalog.default_source`),
   `test_classify_health_order` (running beats error beats backoff beats stale ...),
   `test_classify_health_not_syncable_reasons` (archived / no platform / not connected / unidentified,
   each on a project that never synced),
@@ -471,8 +568,9 @@ def audit_csv_rows(entries, names) -> Iterator[list[str]]
 
 ### Task 2: In-process snapshots and stats (scheduler, sync jobs, caches, warm-up, registry)
 
-**Starts after** retire A has merged and deployed and instrumentation Tasks 1-2 merged into
-`release/next4` (`obs.record_view_build` at the views.py log site, `obs.metrics()["views"]`). The
+**Starts after** retire-legacy A-D and instrumentation Tasks 1-2 have merged into `release/next2`
+(converge r1: no deploy is needed or possible before Monday; the post-deploy check moves to the Monday
+live re-check, §5 item 4) (`obs.record_view_build` at the views.py log site, `obs.metrics()["views"]`). The
 response dashboard's Task 3 (`views.py`) runs **after** this task; see §5 for the branch topology.
 
 **Files:** modify `backend/scheduler.py`, `backend/runtime.py`, `backend/views.py`, `backend/projects.py`;
@@ -555,7 +653,7 @@ def coverage_counts(store, cache_store, project_id: str, *, generation_ttl: floa
   - Caches: counters as ints incremented inside the existing `with self._mu:` blocks of
     `GroupResultCache.get/put/claim/take_fallback` (`backend/views.py:523-574`) and `RowMemoCache.get`
     (`:368-377`). **No** build-kind Counter: instrumentation's `obs.record_view_build` already counts
-    `hit|incremental|full|legacy` at the log site (`:2120-2127`); one counter, one lock, per request.
+    `hit|incremental|full` at the log site (`:2120-2127`); one counter, one lock, per request.
     `byProject` = count of keys by `key[1]` (key layout `(id(store), project_id, view, ...)`, `:1948`,
     `:1970`).
   - `_HealthCache.get`: on put, drop the entries with the same `(key[0], key[1])` and another generation
@@ -589,10 +687,10 @@ def coverage_counts(store, cache_store, project_id: str, *, generation_ttl: floa
 
 ### Task 3: Store: cross-project audit search, facets, name lookups, index (hot files; sequential)
 
-**Run only after** the small-batch (17), internal-columns (18), people-directory (19), retire-legacy A
-(A1 migration) and instrumentation `sync_runs` store tasks (4-5) are merged (the last into
-`release/next4`); the response dashboard's Task 3b follows this task on `release/next4`
-(rule 2; master sequence §5). Re-read `db.MIGRATIONS` and take the next free number.
+**Run only after** the small-batch (17), retire-legacy A-D, internal-columns (18) and instrumentation
+`sync_runs` store tasks (4-5, migration 19) are merged into `release/next2`; the response dashboard's Task
+3b follows this task (rule 2; master sequence §5). Re-read `db.MIGRATIONS`: the last must be 19; this
+task adds 20.
 
 **Files:** `backend/db.py` (migration `_MIGRATION_AUDIT_SEARCH`), `backend/store.py` (protocol),
 `backend/pg_store.py`, `tests/fakes.py`, `tests/test_store_contract.py`, `tests/test_migrations_lint.py`
@@ -632,8 +730,10 @@ def rfi_numbers(self, project_id: str, ids: Iterable[str]) -> dict[str, str | No
 def view_names(self, project_id: str, ids: Iterable[str]) -> dict[str, tuple[str, str]]
     # id -> (name, visibility); the summary words non-shared views "a private view"
 ```
-Migration (expand-only, four indexes):
+Migration (expand-only, four indexes; converge r3: starts with `SET LOCAL lock_timeout = '5s';`, as
+small-batch migration 17 does, because `migrate` runs with `statement_timeout = 0`, `backend/db.py:664`):
 ```sql
+SET LOCAL lock_timeout = '5s';
 CREATE INDEX audit_log_at ON audit_log (at DESC, id DESC);
 CREATE INDEX audit_log_project_at_id ON audit_log (project_id, at DESC, id DESC);
 CREATE INDEX audit_log_by_at ON audit_log (by_user, at DESC, id DESC);
@@ -663,7 +763,12 @@ an index; count = capped subquery on the index matching the filter; facets = ski
 distinct value), cached (5 min, per process), and the action list is built from `AUDIT_LABELS` plus the
 cached distinct actions (so new or unknown actions still appear); `by` is an exact match on the stored value (the UI
 picks it from the facet list; `upn` is stored as Entra sends it), so it is an index-friendly equality
-filter applied on the ordered scan, not a `lower()` walk.
+filter applied on the ordered scan, not a `lower()` walk. Case (converge r2): `by_user` keeps Entra's spelling
+(`backend/auth.py:84`, often `First.Last@Firm.com`) while `FIRM_ADMINS` / `FIRM_PRINCIPALS` are lowercased
+(`backend/settings.py:97-98`), so the facets route (Task 4) folds case when it merges them: a settings email
+is added only when no stored `by_user` equals it case-insensitively (`casefold()`), otherwise the stored
+spelling is listed (it is the one that matches rows); stored values are never rewritten. Two stored
+spellings of one address that differ only by case are both listed (each matches its own rows exactly).
 
 - [ ] **Step 1: Failing contract tests** (`tests/test_store_contract.py`, run on fake and Postgres):
   `test_search_audit_all_projects_newest_first`, `test_search_audit_filters_project_action_by_dates`,
@@ -680,6 +785,12 @@ filter applied on the ordered scan, not a `lower()` walk.
   `test_audit_search_indexes_exist` (Postgres only: `pg_indexes` has `audit_log_at`,
   `audit_log_project_at_id`, `audit_log_by_at` and `audit_log_action_at`),
   `test_audit_actions_seen_distinct_sorted`; migration-list tests bumped to `list(range(1, N+1))`.
+  Converge r3 (lock timeout, mirrors small-batch's migration-17 lock test; Postgres only, no `-n`):
+  `test_migration_20_sets_lock_timeout` (the migration's SQL starts with `SET LOCAL lock_timeout`) and
+  `test_migration_20_lock_timeout_fails_fast_and_retries` (a second connection opens a transaction holding
+  ROW EXCLUSIVE on `audit_log` (an uncommitted INSERT); `db.migrate` raises within ~6 s, `pg_indexes` has
+  none of the four new indexes and `schema_migrations` lacks 20; after the holder rolls back, `migrate`
+  succeeds and all four indexes exist).
   `tests/test_audit_search_perf.py` (Postgres only, `-m timing`, no `-n`): **1,500,000** audit rows over
   10 projects and ~40 people (Round 3: the 1-2 year volume), generated server-side with
   `INSERT ... SELECT generate_series` (small `detail` for most rows, 20,000 rows of 10 kB
@@ -700,17 +811,24 @@ filter applied on the ordered scan, not a `lower()` walk.
   `ENV_FILE=C:/Users/abindal/Documents/00_Python/CA_document_manager/.env.local PG_TEST_DB=cadocmgr_test_admin poetry run pytest tests/test_store_contract.py tests/test_migrations_lint.py -rs`
   (no `-n`) green with 0 Postgres skips (§3 acceptance rule); the same prefix with
   `tests/test_audit_search_perf.py -m timing -rs` once (0 skipped).
-- [ ] **Step 5: Commit** `feat(admin): audit search, facets and name lookups (next free migration)`.
+- [ ] **Step 5: Commit** `feat(admin): audit search, facets and name lookups (migration 20)`.
 
 **What can go wrong**
 - *Migration number collision with parallel plans.* Mitigation: taken at build time after 17-19 and
   `sync_runs` merged; the migration is self-contained (depends only on `audit_log`, migration 4) so its
   number can move at merge, like `backend/db.py:337-348` notes.
-- *Index build blocks audit inserts on the live DB.* Mitigation: the table is tens of thousands of rows
-  at build time (measure with `SELECT count(*) FROM audit_log` read-only before the release); a plain
-  `CREATE INDEX` holds a SHARE lock for well under a second at that size; migrations run at startup
-  before traffic (`DbState.migrate_at_startup`). If the count is over ~1M, the release note says so and
-  the operator runs it in the quiet hours.
+- *Index build blocks audit inserts on the live DB.* Migrations do **not** run before traffic: during
+  the App Service deploy overlap the old instance keeps writing audited rows (decisions, view saves,
+  member changes, downloads; audit rows are written in the same transaction, `backend/store.py:868-882`,
+  `backend/pg_store.py:1096-1145`). `CREATE INDEX` takes a SHARE lock: without a limit it would wait
+  behind any open old-instance transaction that inserted into `audit_log` (`migrate` sets
+  `statement_timeout = 0`, `backend/db.py:664`) and every audited write would queue behind it and fail
+  on the old instance's 5 s request statement timeout. Mitigation (converge r3): the migration starts
+  with `SET LOCAL lock_timeout = '5s'`, so a blocked attempt rolls back cleanly (no index left behind)
+  and `DbState` retries (`backend/runtime.py:431-447`, then background re-attempts). The builds
+  themselves hold the lock for well under a second per index at tens of thousands of rows (measure with
+  `SELECT count(*) FROM audit_log` read-only before the release); if the count is over ~1M, the release
+  note says so and the operator deploys in the quiet hours.
 - *The audit-log protection trigger (small-batch migration 17) refuses UPDATE/DELETE.* No conflict: this
   task only reads and inserts. `test_search_audit_*` must not clean up with DELETE (the fixture recreates
   the DB).
@@ -737,13 +855,13 @@ filter applied on the ordered scan, not a `lower()` walk.
 | Route | Who | Body |
 |---|---|---|
 | `GET /api/admin/overview` | Admin, Principal | `{version, now, viewer: "admin"|"principal", summary: {attention, upToDate}, projects: [...]}`; Principal rows: name, status, health state + worded code, sync times, `connected` bool, mode. Admin rows add: account name/email, connected at/by, raw last error, scheduler + coordinator snapshot (`registry.peek`; no runtime = idle), warm-up pass. **No coverage** (on demand, below). Each part fails alone: `{"scheduler": {"error": "unavailable"}}` (logged), never the whole response. |
-| `GET /api/admin/coverage` | Admin | `{projects: {pid: counts | {"error": "unavailable"} | {"notAvailable": "legacy_mode"|"not_syncable"|"archived"}}}`; counts through `views.coverage_counts(store, cache_store, pid)` only for syncable, conditions-mode, non-archived projects; never `registry.get`. |
+| `GET /api/admin/coverage` | Admin | `{projects: {pid: counts | {"error": "unavailable"} | {"notAvailable": "not_syncable"|"archived"}}}`; counts through `views.coverage_counts(store, cache_store, pid)` only for syncable, conditions-mode, non-archived projects; never `registry.get`. |
 | `GET /api/admin/projects/{pid}/status` | Admin | per kind `get_sync_state` (times, status, counts, warnings, raw error), coordinator snapshot (`peek`), scheduler entry, warm-up stats, coverage (as above, one project). 404 unknown. |
 | `POST /api/admin/projects/{pid}/backoff/clear` | Admin | 404 unknown project before anything else; 409 `scheduler_off`; `{cleared: bool, failures}`; audited `sync_backoff_cleared {failures}` only when failures > 0 (no back-off: `{cleared: false, failures: 0}`, nothing written). |
 | `POST /api/admin/projects/{pid}/prewarm` | Admin | 404 unknown; 409 `prewarm_off`; 409 `not_syncable`; `{kicked: true}` or, after the register-and-retry of §2.3, `{kicked: false, reason: "nothing_to_warm"}`. |
 | `GET /api/admin/audit` | Admin | query `project` (id or `firm`), `action` (repeatable), `by`, `since`, `until`, `cursor`, `limit` (1-200, default 100) -> `{entries: [{at, by, project: {id, name} | null, action, label, summary}], next: cursor | null}`. Bad dates/cursor -> 400. |
 | `GET /api/admin/audit/count` | Admin | same filters -> `{count, overCap, cap: 20000}` (`count_audit(q, cap)`; the result line and the Export button state). |
-| `GET /api/admin/audit/facets` | Admin | `{actions: [{action, label, group}], by: [...], projects: [{id, name}]}`; actions = `AUDIT_LABELS` keys + the cached `audit_actions_seen()` (skip scan); `by` from the cached `audit_by_values()` (skip scan) plus the firm Admins / Principals from settings; cache 5 min per process (module dict + timestamp, lock). |
+| `GET /api/admin/audit/facets` | Admin | `{actions: [{action, label, group}], by: [...], projects: [{id, name}]}`; actions = `AUDIT_LABELS` keys + the cached `audit_actions_seen()` (skip scan); `by` from the cached `audit_by_values()` (skip scan) plus each firm Admin / Principal from settings whose email matches no stored `by_user` case-insensitively (a match lists the stored spelling only, never the lowercased settings copy, so every entry filters to its rows; converge r2); cache 5 min per process (module dict + timestamp, lock). |
 | `GET /api/admin/audit/export` | Admin | same filters; `text/csv; charset=utf-8` with BOM (Excel), `Content-Disposition` `activity-log-<PT stamp>.csv`; 409 `audit_export_too_large {count, cap, bytes?, byteCap?}` over 20,000 rows or over 50 MB of detail; audited `audit_exported` after the stream (below). CSV is compressible; `CompressResponses` only skips attachment downloads (`backend/runtime.py:396-397`). |
 | `GET /api/admin/responses` | Admin, Principal | Task 4b. `{asOf, weeks: 26, projects: [row]}` (§2.2a), rows from `admin_portal.firm_response_row`, sorted by `sort_firm_responses`. |
 | `GET /api/admin/members` | Admin | `{people: [{email, name, firmRole, leftCompany: bool, projects: [{id, name, projectStatus, role, initials, status: "active"|"inactive"|"former", signIn: "signed_in"|"invited"}], outsideCounts: {pid: n}}]}` from `list_directory(pid)` per project + `list_firm_people()`; incl. firm Admins/Principals with no membership. |
@@ -770,8 +888,16 @@ is one page plus the name maps);
 each page is its own short `store.search_audit(..., max_id=max_id)` call (connection checked out and
 returned inside the call; **no transaction or connection held across a `yield`**), so a slow client
 never pins one of the 5 request-pool connections and no single query nears the 5 s
-`REQUEST_STATEMENT_TIMEOUT_MS` (`backend/app.py:159`). 4. After the generator finishes (also in its
-`finally`), write `audit_exported {filters, rows: written, complete: bool}` with project `NULL`.
+`REQUEST_STATEMENT_TIMEOUT_MS` (`backend/app.py:159`). 4. The body is an **async** generator owned by
+the route (converge r3), never a sync generator: Starlette 1.10 wraps a sync iterable in
+`iterate_in_threadpool`, which never closes it, and uvicorn reports ASGI spec 2.3, so on
+`http.disconnect` the task group cancels the wrapper and the sync generator's `finally` would run
+whenever it is garbage-collected, usually on the event-loop thread (a blocking pool checkout + INSERT
+stalling the single worker), late or never. So each page is fetched with
+`await anyio.to_thread.run_sync(store.search_audit, ...)`, and the generator's `finally` writes
+`audit_exported {filters, rows: written, complete: bool}` with project `NULL` inside
+`with anyio.CancelScope(shield=True): await anyio.to_thread.run_sync(store.add_audit, ...)`, so it runs
+off the event loop, exactly once, also on cancellation (complete only when the last page was sent).
 
 **Route-coverage test (`tests/test_app.py`):** `test_requires_bearer_except_oauth_routes` (`:265-271`)
 asserts every declared `/api` route is in `PROTECTED` or `PUBLIC`. Add a `PROTECTED` row per new route
@@ -807,10 +933,18 @@ routes are proven to work for Admins, not only refused for others.
   `test_audit_search_filters_and_cursor`, `test_audit_summary_has_no_ids` (decision rows: the JSON
   contains neither RFI nor view ids outside `project.id`), `test_audit_summary_private_view_worded`,
   `test_audit_bad_cursor_400`, `test_audit_count_capped`, `test_audit_facets_include_labelled_actions_and_cached`
-  (second call within 5 min reads no store),
+  (second call within 5 min reads no store), `test_audit_facets_by_folds_case_with_settings` (stored row
+  `by_user="First.Last@Firm.com"` + `FIRM_ADMINS=first.last@firm.com` -> exactly one `by` entry,
+  `First.Last@Firm.com`; `GET /api/admin/audit?by=<that entry>` returns the row; a settings admin with no
+  rows is still listed),
   `test_audit_export_csv_headers_bom_and_injection_guard`, `test_audit_export_over_cap_409`,
   `test_audit_export_pinned_to_count` (rows inserted during the export are not in the file; CSV rows ==
   count), `test_audit_export_audited_after_stream_with_rows_written`,
+  `test_audit_export_disconnect_audits_once_off_loop` (converge r3: drives the ASGI app directly, not
+  `TestClient`, with ASGI spec 2.3 like uvicorn; `receive` yields `http.disconnect` after the first body
+  chunk; asserts exactly one `audit_exported` row with `complete: false` and `rows` = rows sent, and that
+  the fake store recorded `threading.current_thread()` for that `add_audit` call as a worker thread, not
+  the event-loop thread),
   `test_audit_export_releases_connection_between_chunks` (a pool-checkout counter on the store returns
   to zero between chunks), `test_audit_export_over_byte_budget_409` (`audit_detail_bytes` over the cap ->
   409 with `bytes` / `byteCap`, no `search_audit` call, no audit row), `test_audit_export_name_pass_is_narrow`
@@ -835,8 +969,11 @@ routes are proven to work for Admins, not only refused for others.
   the §3 `ENV_FILE=... PG_TEST_DB=cadocmgr_test_admin ... -rs` prefix; 0 skipped or the step fails): 20,000
   rows of 2.5 kB detail (50 MB, exactly at the byte budget) and, separately, 20,000 rows of 10 kB (must
   409 on the byte budget without reading any row's detail): the at-budget export completes under 60 s,
-  peak RSS growth (`psutil.Process().memory_info().rss`, sampled per page) under 60 MB, and no single
-  store call over 1 s.
+  peak Python allocation growth under 60 MB, measured with `tracemalloc` (stdlib; works on the Windows
+  dev machine, where `psutil` is not installed and `backend/obs.py` `rss_mb()` returns None):
+  `tracemalloc.start()` before the request, `tracemalloc.get_traced_memory()[1]` (peak) read per
+  streamed page, `tracemalloc.reset_peak()` not used, assert `peak - baseline < 60 * 2**20`;
+  `tracemalloc.stop()` in a `finally`. No new dependency. And no single store call over 1 s.
 - [ ] **Step 5: Commit** `feat(admin): admin portal API`.
 
 **What can go wrong**
@@ -857,8 +994,9 @@ routes are proven to work for Admins, not only refused for others.
 
 ### Task 4b: Firm response numbers (`GET /api/admin/responses`)
 
-**Starts after** Task 4 and after the response dashboard's Task 4 has merged into `release/next4` (§5
-item 0: `DashboardService`, `ProjectRuntime.dashboard`, `DASHBOARD_FACTS`, `views.FOREGROUND_BUILDS`; not
+**Starts after** Task 4 and after the response dashboard's Task 4 has merged into `release/next2`
+(consistency pass 2026-12-05: built in stage 6, right after dashboard Task 4, together with the Projects
+tab's headline-number columns that read this route; §5 item 0: `DashboardService`, `ProjectRuntime.dashboard`, `DASHBOARD_FACTS`, `views.FOREGROUND_BUILDS`; not
 "on `main`": the three plans ship in one PR). Touches `backend/app_admin.py`,
 `backend/dashboard.py` (the dashboard plan's module, not a hot file; a small additive change),
 `backend/projects.py` (the daily queue in the coordinator's `on_finished` hook, Round 3),
@@ -899,8 +1037,12 @@ projects every click and every Retry would rebuild every project. So the firm ro
   If any row is missing or stale: `FIRM_BUILDER.request(pids)`, and the route returns at once (no
   waiting). It reads no RFI rows and no `rfi_received`, and touches no `ROW_SNAPSHOTS` / `GROUP_CACHE` /
   `ROW_MEMOS` / `DASHBOARD_MEMOS` / `DASHBOARD_FACTS` entry. Round 3: each row also carries `pms`: the
-  names (display name, else e-mail; never an oid) of the project's **active** PMs from
-  `store.list_directory(pid)` (people-directory plan; status `active`, role `pm`), one read per project,
+  names (display name, else e-mail; never an oid) of the project's PMs. **converge r1 (stage 6 source):**
+  `store.list_members(pid)` filtered to `role == "pm"` (`backend/pg_store.py:774`, `_member_view`:
+  `name`, `email`, `role`); `list_directory` does not exist until people-directory (stage 7, after
+  Monday), and before it nobody is inactive, so every member is current. **Stage 7 task (with
+  people-directory):** switch the read to `store.list_directory(pid)` (status `active`, role `pm`) and
+  extend `test_responses_lists_active_pm_names` with the inactive-PM case. One read per project,
   cached per process 5 min (the facets' cache pattern), so a principal knows whom to call about overdue
   items.
 - `FIRM_BUILDER` (one daemon thread per process, started lazily; **one build at a time process-wide**): a
@@ -941,11 +1083,12 @@ projects every click and every Retry would rebuild every project. So the firm ro
   project dashboard (gets `WARN_SCOPE_BROKEN`), then the builder runs, then a Principal's
   `/api/admin/responses` row carries no `WARN_SCOPE_BROKEN` / `WARN_GROUPS_BROKEN`),
   `test_firm_builder_daily_after_first_successful_sync` (two successful sync runs the same PT day -> one
-  queue; an error / skipped run -> none; next PT day -> queued again; legacy / archived -> never; a
+  queue; an error / skipped run -> none; next PT day -> queued again; archived / not syncable -> never; a
   raising builder does not break `on_finished`'s pre-warm kick),
-  `test_responses_lists_active_pm_names` (an active PM and an inactive PM -> only the active one's name,
+  `test_responses_lists_active_pm_names` (stage 6: a PM member and a Staff member -> only the PM's name,
   e-mail when no display name; no oids; a project without a PM -> "No PM listed"; the members read is
-  cached with the facets' 5-min cache, a second call reads no store),
+  cached with the facets' 5-min cache, a second call reads no store; stage 7 adds: an active PM and an
+  inactive PM -> only the active one's name, read from `list_directory`),
   `test_firm_click_keeps_open_projects_caches` (6 projects; user A has project P open: its
   `ROW_SNAPSHOTS` entry, `GROUP_CACHE` group and `DASHBOARD_MEMOS` / `DASHBOARD_FACTS` entries warm; a
   firm click + builder run over all 6 -> P's snapshot, group and dashboard memo are still hits
@@ -990,10 +1133,13 @@ projects every click and every Retry would rebuild every project. So the firm ro
 **Files:** create `frontend/src/lib/admin.js`, `frontend/src/lib/__tests__/admin.test.js`.
 
 **Interfaces:** `fetchOverview(api, {signal})`, `fetchCoverage(api, {signal})`,
-`fetchProjectStatus(api, pid)`, `fetchSyncRuns(api, {project, kind})` and `fetchSyncSummary(api, days)`
-(instrumentation's routes), `clearBackoff(api, pid)`, `warmViews(api, pid)`,
+`fetchProjectStatus(api, pid)` (the sync-runs requests, `formatDuration` and the run status words are
+added to this file by instrumentation Task 9, not here; converge r2), `clearBackoff(api, pid)`, `warmViews(api, pid)`,
 `fetchAudit(api, filters, cursor)`, `fetchAuditCount(api, filters)`, `fetchAuditFacets(api)`,
-`downloadAuditCsv(api, filters)` (via `api.blob`, saves `activity-log-<formatFileStamp()>.csv`),
+`downloadAuditCsv(api, filters)` (via `api.blob` with an explicit `timeoutMs: 180000`, longer than the
+server's 60 s at-budget export plus a 50 MB transfer; the default 30 s, `frontend/src/lib/api.js:66`, would
+abort it; a `TimeoutError` is worded "The export took too long; narrow the dates or filters"; saves
+`activity-log-<formatFileStamp()>.csv`),
 `fetchMembers(api)`, `fetchSettings(api)`, `fetchServer(api)`, `fetchFirmResponses(api, {signal})`;
 pure: `describeFirmResponse(row)` (§2.2a words: "9 awaiting NYA" + "+3 answered, waiting on others",
 "14 business days", "81% · 34 of 42", "No answers with a due date in this period", "No responses in this
@@ -1013,7 +1159,9 @@ period", "Not available: <reason>", "Couldn't read", "Preparing", "as of 11:40 P
   `describeHealth words disconnected with the frozen-since PT time`, `healthSummary counts disconnected as attention`,
   `describeMemberStatus words active inactive former and sign-in separately`,
   `writeAdminLocation round-trips filters`, `downloadAuditCsv surfaces too_large with count`,
-  `downloadAuditCsv words the byte limit with MB`, `describeFirmResponse never shows 0% for a null on-time rate`,
+  `downloadAuditCsv words the byte limit with MB`,
+  `downloadAuditCsv passes a timeout longer than the server budget` (the `api.blob` opts carry
+  `timeoutMs >= 180000`), `downloadAuditCsv words a timeout as narrow the dates or filters`, `describeFirmResponse never shows 0% for a null on-time rate`,
   `describeFirmResponse words awaiting NYA with the answered-waiting sub-line`,
   `describeFirmResponse words not available, error, pending and updating`,
   `describeFirmResponse words received and PMs (No PM listed)`.
@@ -1071,18 +1219,21 @@ Projects (no tab bar). Tab and filters in the URL (`tab=`). Back link returns to
 ### Task 7: Projects tab
 
 **Use `impeccable` + `taste`.** **Files:** `frontend/src/components/admin/ProjectsHealth.jsx`,
-`HealthBadge.jsx`, `ProjectStatusSheet.jsx`, `RecentSyncs.jsx`, tests
-`frontend/src/components/admin/__tests__/projectsHealth.render.test.jsx`.
+`HealthBadge.jsx`, `ProjectStatusSheet.jsx`, tests
+`frontend/src/components/admin/__tests__/projectsHealth.render.test.jsx`. File ownership (converge r2):
+this task builds the table, badges and the side-sheet frame with an empty "Recent syncs" mount point and an
+empty trend slot on the Projects tab; `RecentSyncs.jsx`, `SyncTrend.jsx`, their 5-min summary poll and
+their tests are created by instrumentation Task 9 (which mounts them in `ProjectStatusSheet.jsx` /
+`ProjectsHealth.jsx` after this task merges).
 
 - [ ] **Step 1: Failing tests:** `rows sorted problems first` (§2.2 order), `summary line counts attention`,
   `every badge has a visible label and an aria-hidden icon`, `running icon spins only under motion-safe`,
   `admin sees account name principal does not`,
   `raw error only under technical detail for admins`, `coverage is a Show coverage button until loaded`,
-  `coverage zero shows dash, failure shows Couldn't read, legacy shows Not available`,
+  `coverage zero shows dash, failure shows Couldn't read, not syncable shows Not available`,
   `overview poll never requests coverage`, `full sync asks for confirmation`,
   `clear back-off shows result toast`, `clear back-off with no back-off says nothing to clear`,
-  `warm views nothing_to_warm is worded`, `recent syncs list in the sheet with stopped runs worded`,
-  `changed trend has an accessible label with the numbers`,
+  `warm views nothing_to_warm is worded`,
   `no ids rendered` (render with uuid ids; assert `container.textContent` has none),
   `auto refresh pauses when hidden`, `below md rows render as cards` (matchMedia mock),
   `principal lands on RFI numbers loaded once on tab open and never on the 60 s poll`,
@@ -1142,19 +1293,24 @@ WAI-ARIA combobox the people-directory plan also uses), not a long `<select>`.
 ### Task 9: People, Settings and Server tabs
 
 **Use `impeccable` + `taste`.** **Files:** `frontend/src/components/admin/PeopleAcrossProjects.jsx`,
-`SettingsOverview.jsx`, `ServerStats.jsx` (sections: Requests, View builds, Browser, ACC calls, View
-caches, Warm-up, Scheduler, Process; the panel components instrumentation planned under
-`components/ops/*` are built here instead, one set), tests `adminTabs.render.test.jsx`.
+`SettingsOverview.jsx`, `ServerStats.jsx` (the Server tab frame: "Since the server started at ..." header,
+manual Refresh + "Updated 12:03 PT", and the sections ACC calls, View caches, Warm-up, Scheduler built
+here; empty mount points for Requests, View builds, Browser and Process, whose components
+(`ServerRequests.jsx`, `ServerViewBuilds.jsx`, `ServerBrowser.jsx`, `ServerProcess.jsx`) and tests are
+created by instrumentation Task 9 and mounted into this file after it merges; one owner per file, converge
+r2), tests `adminTabs.render.test.jsx`.
 
-The People tab reads `GET /api/admin/members`, which is built on the people directory (landed first,
-§5); there is no "plain members list" fallback.
+The People tab reads `GET /api/admin/members`, which is built on the people directory; consistency
+pass 2026-12-05: `PeopleAcrossProjects.jsx`, `GET /api/admin/members` and their tests are built in stage 7
+with people-directory (after Monday); stage 5 builds the Settings and Server tabs only and does not show a
+People tab. There is no "plain members list" fallback.
 
 - [ ] **Step 1: Failing tests:** `people grouped by email with project chips`, `firm admins without
   projects listed`, `inactive and former people shown with their status word, never hidden`
   (fixture: one inactive member, one person marked left the company), `sign-in state shown separately
   from status`, `status filter defaults to all`, `outside people counted with a setup link`,
   `settings shows key count not keys`, `APS client id copy button`, `server tab says since start time`,
-  `server tab maps ACC rows to project names`, `server tab view builds come from obs views`,
+  `server tab maps ACC rows to project names`,
   `server tab refresh is manual with updated time`, `wide server tables scroll with a sticky first column`.
 - [ ] **Step 2-4;** **Look at it** at 375 px and 1280 px. **Step 5: Commit**
   `feat(admin): people, settings and server tabs`.
@@ -1173,9 +1329,9 @@ plan's status line.
 
 - [ ] **Step 1:** update docs. **Step 2:** fast suite + frontend lint/test/build green. **Step 3:** full
   Postgres suite once in the background while the reviews run (rule 6). **Step 4:** one Codex + one Claude
-  review on the complete branch; one fix round. **Step 5: Commit** `docs: admin portal`; one PR
-  `release/next4` -> `main` together with the instrumentation and response-dashboard plans (§5 item 0;
-  merge = deploy, after the user's OK).
+  review on the complete branch; one fix round. **Step 5: Commit** `docs: admin portal` (end of stage 6, after the dashboard's
+  Task 7); one PR `release/next2` -> `main` after Monday together with the instrumentation and
+  response-dashboard plans (§5 item 0; merge = deploy, after the user's OK).
 
 **What can go wrong**
 - *Deploy order: new API routes before the new frontend.* Harmless: the API deploys first on `backend/**`,
@@ -1188,68 +1344,50 @@ plan's status line.
 
 ## 5. Order and parallelism
 
-**Master sequence across plans (Round 3: one topology, the same text as the instrumentation plan's
-"Master sequence" items 0-2 and the response-dashboard plan's Global Constraints "Branch topology"
-items 0-5; the orchestrator writes it into `docs/TODO.md`). Default = the combined release PR
-(dashboard Q10 / instrumentation Q10; Q12 here). The Round 2 "dashboard first, own PR" order is
-withdrawn: it made admin Task 2 / 3 / 4b wait for the dashboard on `main` while the dashboard waited for
-admin Task 2 / 3 on `release/next4` (a cycle no builder could start).**
+**Master sequence across plans (consistency pass 2026-12-05; replaces the Round 3 topology; the same
+order as every other plan's "Consistency pass" block and `docs/TODO.md`):**
 
-0. **Branch and PR topology:**
-   - (a) Retire-legacy 1a stands: small-batch -> internal-columns -> people-directory -> **retire A**
-     stack on `release/next3` and merge to `main` in that order. **Retire A merges and deploys first.**
-     No task of the dashboard, instrumentation or this plan goes into that stack.
-   - (b) After the A deploy the orchestrator cuts **`release/next4` from `main`**. Every task of the
-     instrumentation, response-dashboard and admin-portal plans branches from the latest `release/next4`
-     (after the previous task merged into it) and merges back into it. Pure tasks (this plan's Tasks 1
-     and 5) may be written earlier on a feature branch but are rebased onto `release/next4` and merged
-     there, never into `release/next3` or `main`.
-   - (c) **Shipping:** `release/next4` -> `main` as **one combined release PR** (instrumentation + admin
-     portal + response dashboard, all switched on; merge = deploy). No part merges alone (no dormant
-     pushes): admin Task 4b reads the dashboard's `DashboardService`, the dashboard's 3b follows admin
-     Task 3, the instrumentation UI lives in the portal.
-   - (d) Retire **B0/B1/B2 -> C1/C2 -> C3 -> D** branch from the deployed `main` after `release/next4`
-     merged, so their `views.py` edits come after every `views.py` task above.
-1. Hot-file / migration order (one at a time): small-batch (17) -> internal-columns (18) ->
-   people-directory (19) -> **retire A** (A1 migration) [all on `release/next3`, deployed] -> on
-   `release/next4`: instrumentation **Task 4 -> Task 5** (`sync_runs` migration) -> **this plan's Task
-   3** (audit index migration) -> **response-dashboard Task 3b** (store methods, no migration) -> after
-   deploy: retire **B0/B1/B2** -> **C1/C2** -> **C3** -> **D**. Migration numbers are "next free at build
-   time" (no fixed 20/21).
-2. `views.py` (hot throughout, retire 1a) one task at a time: internal-columns Task 4 -> retire A2 (import
-   line) [`release/next3`] -> on `release/next4`: **instrumentation Task 2** (`record_view_build` at the log
-   site) -> **this plan's Task 2** (-> Task 4b only if its Step 0 needs a keyword there; then it takes
-   this slot, before the dashboard's Task 3) -> **response-dashboard Task 3** -> (after deploy) retire B
-   -> C -> D. Each re-verifies the `views.py` line numbers it cites against the latest `release/next4` as
-   its Step 0.
+0. **Branch and PR topology:** one integration branch `release/next2`. Build order small-batch ->
+   retire-legacy A-D -> internal-columns -> instrumentation (stage 4: its Tasks 0-8) -> **this plan
+   (stage 5)** -> response dashboard (stage 6) -> people-directory (stage 7, after Monday). Every task
+   branches from the latest `release/next2` after the previous task merged into it and merges back.
+   Instrumentation + this plan + the response dashboard go to `main` as one PR after Monday (no part
+   merges alone: instrumentation's UI lives here, Task 4b reads `DashboardService`).
+1. Hot-file / migration order (one at a time): small-batch (17) -> retire-legacy B2 / C2 / C3 / D1 (no
+   migration) -> internal-columns (18) -> instrumentation **Task 4 -> Task 5** (`sync_runs`, 19) ->
+   **this plan's Task 3** (audit index, 20) -> response-dashboard Task 3b (no migration) ->
+   people-directory (21). Each migration task asserts its predecessor at Step 0 (no renumber).
+2. `views.py` one task at a time: retire A2 -> B2 -> C2 -> D1 -> internal-columns Task 4 ->
+   instrumentation Task 2 -> **this plan's Task 2** (-> Task 4b only if its Step 0 needs a keyword there;
+   it then runs in stage 6 right after dashboard Task 4) -> response-dashboard Task 3 -> people-directory.
+   Each re-verifies the `views.py` line numbers it cites against the latest `release/next2` as Step 0.
 3. Instrumentation Task 6 (creates `app_admin.py`, moves `/api/admin/health` + `/metrics`, adds
-   `/sync-runs`) before this plan's Task 4. **Admin-health edits:** retire B drops `conditionsShadow` and
-   retire D drops `conditionsMode` from `/api/admin/health`; whichever of instrumentation Task 6 and the
-   retire phase lands second applies that removal in the route's then-current home (`backend/app_admin.py`
-   once Task 6 merged, `backend/app.py:1067-1075` before). Likewise this plan's "Increment rules" column
-   and `notAvailable: "legacy_mode"` branches go with retire D, applied by whichever lands second.
-3a. Response-dashboard Task 4 (`DashboardService`, `ProjectRuntime.dashboard`) merged into
-   `release/next4` before this plan's Task 4b.
-4. Instrumentation's frontend: its `lib/telemetry.js` / client-events work (Tasks 7-8) is independent;
-   its Operations page (Task 9: `OpsPage.jsx`, `components/ops/*`, `?page=ops`, the switcher entry) is
-   **not built**: its panels are this plan's Server tab / side sheet / trend (Tasks 7 and 9 here).
-   `App.jsx` / `ProjectSwitcher.jsx`: the response dashboard's Task 7 edits them first (on
-   `release/next4`); this plan's Task 6 rebases onto those edits and adds `?page=admin` and the Admin /
-   Projects overview entries (the unique-accessible-name test in Task 6 covers the dashboard's button
-   too); instrumentation Task 8 (`App.jsx` telemetry init) after both.
+   `/sync-runs`) before this plan's Task 4. Admin health: retire-legacy C2 / D1 have already removed
+   `conditionsShadow` and the highlight shadow before Task 6 moves it; `conditionsMode` stays one
+   release. This plan builds no "Increment rules" column and no `notAvailable: "legacy_mode"` branch.
+4. Frontend: this plan's Task 6 adds `?page=admin` and the Admin / Projects overview entries to `App.jsx`
+   / `ProjectSwitcher.jsx` (instrumentation Task 8's telemetry init is already there); the dashboard's
+   Task 7 rebases onto them and adds `?page=dashboard` and its button (the unique-accessible-name test of
+   Task 6 is extended by the dashboard's Task 7 for its button). Instrumentation Task 9 mounts its
+   sections after this plan's Tasks 6, 7 and 9.
 
 Within this plan:
 
-1. Task 1 any time (rebased onto `release/next4`). Task 2 after instrumentation Tasks 1-2 merged into
-   `release/next4` (`views.py`; retire A already on `main`); the dashboard's Task 3 waits for it.
-2. Task 3 after instrumentation Tasks 4-5 merged into `release/next4`; the dashboard's Task 3b waits for it.
-3. Task 4 after 1-3 and instrumentation Task 6; Task 4b after Task 4 and the dashboard's Task 4 (item
-   3a). Task 5 can start with Task 4 (mock responses); Tasks 6-9 after 5 and after the dashboard's Task 7
-   (item 4), sequential (shared `AdminPage.jsx`). Task 10 last, then the one combined PR (item 0c).
+1. Stage 5: Task 1 -> Task 2 (`views.py`, after instrumentation Tasks 1-2) -> Task 3 (hot, after
+   instrumentation Tasks 4-5) -> Task 4 (after instrumentation Task 6) -> Task 5 -> Tasks 6, 7 (without
+   the headline-number columns), 8, 9 (Settings + Server; no People tab), sequential (shared
+   `AdminPage.jsx`) -> instrumentation Task 9.
+2. Stage 6: after the dashboard's Task 4: Task 4b + the Projects tab's headline numbers; after the
+   dashboard's Task 7: Task 10 (with instrumentation Task 10), then the one PR (item 0).
+3. Stage 7 (after Monday, with people-directory): the People tab (`GET /api/admin/members`,
+   `PeopleAcrossProjects.jsx`, its tests), and the switch of Task 4b's `pms` from `list_members` (role
+   `pm`) to `list_directory` active PMs, with the inactive-PM test (converge r1).
+4. Monday live re-check (converge r1, before the one PR to `main`): after the retire-legacy PRs deploy,
+   re-run the stage 5 Settings and Projects tab checks against the deployed API (read-only, user present);
+   nothing in stage 5 waits for a deploy.
 
-The resulting chain on `release/next4` has no cycle: instr 1-2 -> admin 2 -> dash 3 ; instr 4-5 -> admin
-3 -> dash 3b ; instr 6 + admin 1-3 -> admin 4 ; dash 4 + admin 4 -> admin 4b ; dash 7 -> admin 6-9 ->
-admin 10 -> PR.
+The chain has no cycle: instr 1-2 -> admin 2 -> dash 3 ; instr 4-5 -> admin 3 -> dash 3b ; instr 6 +
+admin 1-3 -> admin 4 ; dash 4 + admin 4 -> admin 4b ; admin 6 -> dash 7 -> admin 10 -> PR.
 
 ## 6. Open questions for the user (Monday)
 
@@ -1258,7 +1396,7 @@ admin 10 -> PR.
 | Q1 | Should Principals see the portal at all, and which parts? | Yes, Projects tab only, read-only, RFI numbers first (§2.2a) with sync health as one badge + "as of" (freshness, connected yes/no, worded error codes in its tooltip); no audit, people, settings, server. |
 | Q2 | May Admins see the full audit detail of every project (decisions, downloads, exports by person)? | Yes (Admins already see every project); the screen shows summaries (private view names worded "a private view"), the CSV has the raw detail. |
 | Q3 | Audit export cap and format: CSV with 20,000 rows, or an Excel workbook? | CSV (opens in Excel; BOM for UTF-8), 20,000 rows, over the cap refused with the count. |
-| Q4 | People tab: wait for the people directory (it lands first in the order), or ship the portal earlier with a plain members list? | Wait: the tab reads the directory only (a plain members list would show inactive people as current after the directory lands). |
+| Q4 | People tab: wait for the people directory (consistency pass: built after Monday, stage 7), or ship the portal earlier with a plain members list? | Wait: the tab reads the directory only (a plain members list would show inactive people as current after the directory lands). |
 | Q5 | Should the long backfills (`--backfill-history`, `--backfill-attachments`) ever run from the portal (server background job with resume and a job table)? | No: CLI-only; the portal shows their effect (coverage counts). |
 | Q6 | The RFI response-rate dashboard: a tab here (firm-wide, Principals too) or per project on the main page? | Both, split: the full dashboard per project (`?page=dashboard`, response-dashboard plan); the portal's Projects overview shows each project's headline numbers (Awaiting NYA, Overdue, Oldest waiting, On time, Median response, Received, PM; the Principals' landing view, an Admin toggle; loaded once on tab open, Round 3) linking into the dashboards (§2.2a). Say if Principals should not see it, or if a full firm-wide tab is wanted instead. |
 | Q7 | One firm page for everything (this portal, with the instrumentation Operations panels as its Server tab and side sheet), labelled "Admin" for Admins and "Projects overview" for Principals? | Yes (settled with the instrumentation plan's Q7): no `?page=ops`. |
@@ -1266,7 +1404,8 @@ admin 10 -> PR.
 | Q9 | (Closed in Round 2.) "On time (26 weeks)" is shown from the dashboard's ungated `window.onTime`; no dashboard change needed. | n/a |
 | Q11 | Should PMs who run CA on several projects get the cross-project RFI numbers (limited to the projects they can `view`, a "My projects" entry)? | Not in this release: Admins and Principals only (`/api/admin/responses`); a PM opens each project's dashboard. If yes, a sibling `GET /api/responses` reuses `FIRM_HEADLINES` filtered by `view` access (cheap; no builds beyond the projects they can open). |
 | Q10 | Audit export size limit: 20,000 rows **and** 50 MB of detail (internal-column notes make rows large)? | Yes, both; over either limit the export is refused with the reason and the user narrows the filters. |
-| Q12 | Ship the response dashboard first as its own PR (reaches principals sooner), or with instrumentation + the admin portal in one `release/next4` PR? (Same question as the dashboard's and instrumentation's Q10; one answer for all three.) | One combined PR (the default all three plans state). If the answer is "dashboard first": the dashboard branches from `main` after the retire A deploy with its Tasks 1-7 (3 and 3b no longer wait for admin Tasks 2 / 3), ships alone; `release/next4` is cut after its deploy, admin Task 2 / 3 follow the dashboard's `views.py` / store edits, Task 4b finds `DashboardService` on `main`; the orchestrator rewrites the same text into all three plans and `docs/TODO.md` before dispatch. |
+| Q13 | (converge r1) PM column source before people-directory: members with role PM (every member counts as current), or no PM column until the directory lands? | Members with role PM in stage 6; stage 7 switches to the directory's active PMs. |
+| Q12 | (Superseded by the build order, consistency pass 2026-12-05; PR split = TODO "For Monday" item 1.) Ship the response dashboard first as its own PR (reaches principals sooner), or with instrumentation + the admin portal in one `release/next2` PR? (Same question as the dashboard's and instrumentation's Q10; one answer for all three.) | One combined PR (the default all three plans state). If the answer is "dashboard first": the dashboard branches from `main` after the retire A deploy with its Tasks 1-7 (3 and 3b no longer wait for admin Tasks 2 / 3), ships alone; `release/next2` is cut after its deploy, admin Task 2 / 3 follow the dashboard's `views.py` / store edits, Task 4b finds `DashboardService` on `main`; the orchestrator rewrites the same text into all three plans and `docs/TODO.md` before dispatch. |
 
 ## 7. Review focus (for the Codex + Claude reviews)
 
@@ -1277,7 +1416,7 @@ admin 10 -> PR.
   scheduler state mutated only on its thread; a back-off clear is not undone by a job finishing in the
   same tick.
 - Audit keyset paging correct on ties (also project-filtered, no sort); count capped; CSV injection guard;
-  export pinned to the counted rows, no connection held across a `yield`, audited after the stream.
+  export pinned to the counted rows, no connection held across a `yield`, audited after the stream (async generator, audit row shielded and off the event loop on disconnect); migration 20 sets `lock_timeout`.
 - `HEALTH_CACHE` one entry per (store, project); coverage on demand only.
 - Every `/api/admin/projects/{pid}` route 404s on an unknown project before writing.
 - No ids rendered anywhere on the page; private view names never shown; inactive / former people shown
@@ -1464,3 +1603,23 @@ Round 3 (2026-12-05), verified against the code (`release/next2`) and the siblin
     instrumentation / dashboard form with a `psql -lqt` existence check.
 
 Round 3 totals: applied 8, rejected 1 (#39, carried as Q12).
+
+Consistency pass (2026-12-05):
+- consistency pass: build order small-batch -> retire-legacy A-D -> internal-columns -> instrumentation ->
+  this plan (stage 5) -> response dashboard -> people-directory; one integration branch `release/next2`
+  (no next3/next4); audit index = migration 20 (gate 19; `sync_runs` 19, people 21); §5 rewritten: Task
+  4b + headline numbers move to stage 6 after dashboard Task 4, Task 10 to the end of stage 6, this plan's
+  Task 6 adds `?page=admin` before the dashboard's Task 7; the People tab moves to stage 7 (people-directory
+  after Monday; Q4 default kept); "Increment rules" column, `notAvailable: "legacy_mode"` and the legacy
+  CLIs in the CLI-only list dropped (retire C2 / B2 land first); Q12 superseded.
+- converge r1: PM column needs `list_directory` (stage 7) but is built in stage 6 -> applied (stage 6 reads `list_members` role `pm`; stage 7 switches to `list_directory` + inactive-PM test; Q13).
+- converge r1: Settings tab reads `catalog.default_source()`, removed by retire-legacy B2 -> applied (dropped from §2.7, the `settings_overview` signature and `SETTINGS_ALLOWED`; only "FIELD_CATALOG_SOURCE set (ignored)" yes/no; added to the not-built list; new test).
+- converge r1: PM column in Tasks 4b/5/7 (duplicate of the first finding) -> applied (same fix; Task 5/7 tests keep "No PM listed" with the stage 6 source).
+- converge r1: catalog source in Task 1 / Task 4 (duplicate of the second finding) -> applied (same fix).
+- converge r1: Task 2 waits for retire A "merged and deployed" -> applied (now "merged into `release/next2`"; post-deploy check moved to §5 item 4, Monday live re-check).
+- converge r1: audit CSV download aborted by the 30 s client default (`api.js:66`) -> applied (`timeoutMs: 180000`, timeout wording, two Task 5 tests).
+- converge r2: audit `by` facet mixes Entra-cased `by_user` with lowercased `FIRM_ADMINS`/`FIRM_PRINCIPALS`, exact filter on the lowercase copy shows 0 rows (verified `auth.py:84`, `settings.py:97-98`) -> applied (facets add a settings email only when no stored `by_user` matches it case-insensitively, else the stored spelling; exact index filter kept; test `test_audit_facets_by_folds_case_with_settings`; §Task 3 note, Task 4 facets row).
+- converge r2: admin Tasks 5/7/9 and instrumentation Task 9 both claim `RecentSyncs.jsx`, trend, Server Requests/View builds/Browser/Process and the sync-runs requests in `lib/admin.js`; polling rules disagreed (verified instrumentation l.1085-1098) -> applied (admin builds shell, table, side-sheet and Server-tab frames with mount points plus ACC calls / View caches / Warm-up / Scheduler; instrumentation Task 9 owns those components, their tests and the sync-runs requests; dropped `fetchSyncRuns`/`fetchSyncSummary` and the recent-syncs / trend / view-builds tests here; §2.2a now allows the trend summary's 5-min visible-only poll, matching instrumentation D8).
+- converge r2: export perf test needs `psutil` (not installed; `obs.rss_mb()` None on Windows) -> applied (Task 4 Step 4 measures peak growth with stdlib `tracemalloc`, < 60 MB, no new dependency).
+- converge r3: migration 20's four `CREATE INDEX` on `audit_log` had no `lock_timeout` under `statement_timeout = 0` (verified `db.py:664`), and the risk entry assumed migrations run before traffic (false in the deploy overlap) -> applied (`SET LOCAL lock_timeout = '5s'` first, as migration 17; risk entry rewritten; tests `test_migration_20_sets_lock_timeout`, `test_migration_20_lock_timeout_fails_fast_and_retries`).
+- converge r3: CSV export audited in the `finally` of a sync generator, which Starlette 1.10's `iterate_in_threadpool` never closes (verified in the installed starlette; uvicorn sends spec 2.3, so disconnect cancels the task group) -> applied (route-owned async generator, pages via `anyio.to_thread.run_sync`, audit row in a shielded `CancelScope` via `to_thread`; test `test_audit_export_disconnect_audits_once_off_loop` drives ASGI directly).

@@ -131,6 +131,9 @@ way). **(call)**: mirror whatever those functions do for `view_decisions`.
   PM/Admin to restore. No hard delete in phase 1.
 - `PUT /views/{view}/internal-values` `{rfiId, columnId, value, expectedVersion}` -> `{value, version,
   updatedAt, updatedBy}`; conflict -> 409 `{error: "conflict", value, version, updatedBy, updatedAt}`.
+  The client sends the version it last read for that cell (the table row's, else the detail panel's
+  own read, so a hidden column edits cleanly) and tells the 409 answers apart by `error`
+  (`conflict` / `column_archived` / `not_in_view`), never by the error class.
   Write rule (all must hold): the caller can see the view; the view's saved `columns` list the column
   (shown or hidden); the column is not archived; **and** the RFI is in the view's "All" group (scope +
   NYA mark; any bucket, rejected included; ignored RFIs refused). Storage `view_id` comes from the

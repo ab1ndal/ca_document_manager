@@ -1,5 +1,139 @@
 # CA Document Manager v2 — TODO
 
+## For Monday (user input needed)
+
+Unattended build since 2026-12-05 on `release/next2`, in order: 1 small-batch (migration 17) -> 2 retire-legacy
+A-D (none) -> 3 internal-columns (18) -> 4 instrumentation (19) -> 5 admin portal (20) -> 6 response dashboard
+(none) -> 7 people-directory (21, plan only; built after Monday). No live DB, deploy or merge to `main`
+until you answer. Each item: question; **default used meanwhile**; plan. Plans:
+SB = `docs/superpowers/plans/2026-12-05-small-batch.md`, RL = `.../2026-12-05-retire-legacy-mode.md`,
+IC = `.../2026-12-04-internal-columns.md`, IN = `.../2026-12-05-instrumentation.md`,
+AP = `.../2026-12-05-admin-portal.md`, RD = `.../2026-12-05-response-dashboard.md`,
+PD = `.../2026-12-05-people-directory.md`.
+
+**Release and live access**
+1. How do stages 1-6 go to `main`? **Default:** PRs in build order from each stage's merge commit on
+   `release/next2`: small-batch; retire-legacy A, B, C1+C2, C3 (weekday 06-18 PT), D1; internal-columns;
+   instrumentation + admin portal + dashboard as one PR (the ops UI lives in the portal, admin 4b reads the
+   dashboard). IN Q10, AP Q12, RD Q10, RL §4.
+2. OK to run the retire-legacy live re-check before its first PR (az settings read, read-only `psql`,
+   `local_db_refresh.py --yes` from live, gates + proofs rerun on the fresh copy, `pg_dump` before C2)?
+   **Default:** nothing touches live. RL §4a, Q13.
+3. Connect NYA's ACC account to the local app once for the C3 real-sync check? **Default:** not connected;
+   C3 merges only after that check or your explicit waiver. RL Q8.
+4. Remove `/rfis/attributes` and the `/config/increments` stubs now, or one release later? **Default:** next
+   release (old browser tabs keep working). RL Q12.
+5. Phase 1 NYA columns ship before people-directory (no Person "Engr" yet), or hold them for it?
+   **Default:** ship first; Text-"Engr" rule, Person help line and the Text -> Person conversion (PD 5b) are
+   built. IC Q3, PD Q12.
+6. Excel-log import after people-directory, one log at a time, then that log read-only; until then NYA columns
+   for new RFIs only? **Default:** yes. IC Q9, PD Q7, SB Q10.
+7. Rounds: one row per RFI, NYA values shared across rounds, export notes RFIs answered more than once;
+   per-round rows later? **Default:** yes. IC Q10, PD Q10.
+
+**Small batch (SB)**
+8. Merge "ACC connection" and "ACC project" into one panel? **Default:** not built (proposal: one section, two
+   blocks). SB Q1.
+9. Show the APS client id ("App to allow in ACC") to PMs and Admins? **Default:** yes, built. SB Q2.
+10. Leave ACC field names in Title Case (no sentence-case change)? **Default:** no change. SB Q3.
+11. Hint "Not listed in views" under Draft / Void in the condition editor? **Default:** not built (proposal:
+    yes). SB Q4.
+12. Should a rejected RFI stop being overdue (use terminal statuses)? **Default:** unchanged (needs a prove
+    check). SB Q5.
+13. Export only the highlighted rows when a highlight filter is on? **Default:** unchanged (whole group).
+    SB Q6.
+14. Separate Azure runtime role (INSERT/SELECT on `audit_log`) from the migration role? **Default:** no. SB Q7.
+15. Task 0 (`truncate_all` guard) to `main` on its own? **Default:** no, with small-batch. SB Q8.
+
+**Retire legacy (RL)**
+16. New projects: no view at creation, setup offers "All RFIs" / "Increment views" and requires one?
+    **Default:** yes (vs auto-create "All RFIs"). RL Q1.
+17. Decisions table end state: stop writing `review_decisions`, keep `view_decisions` only, drop the old
+    table in Phase E? **Default:** yes (option a). RL Q3.
+18. Offer "Add increment views" on projects that already have views? **Default:** no. RL Q4.
+19. Default tag set for the increments starter: `INC`, 1-6, UCSF's misspellings? **Default:** yes. RL Q5.
+20. Delete `snapshot_cli prove` once it has no axes? **Default:** delete. RL Q6.
+21. Coverage notice "N RFIs NYA took part in aren't in any view"? **Default:** small follow-up after A, not
+    built. RL Q11.
+
+**Internal columns (IC)**
+22. Single click selects an editable NYA cell (double-click / Enter edits) instead of opening the panel?
+    **Default:** yes. IC Q1.
+23. "Save as" drops that view's own NYA columns with a notice (project-wide ones copied)? **Default:** yes.
+    IC Q2.
+24. Audit every cell edit with full before/after text (Notes up to 10,000 chars)? **Default:** yes. IC Q5.
+25. On a conflict offer "Keep theirs" / "Use mine" (audited)? **Default:** both. IC Q6.
+26. "Copy this view's NYA columns (empty)" on by default in Save as? **Default:** on. IC Q7.
+27. INC 3 export fills team columns by NYA column name (no mapping screen)? **Default:** name match + preset.
+    IC Q8.
+28. Add "Status of NMA/ACD" and colour rows by "NYA status" in the INC 3 export? **Default:** not in phase 1
+    (header note); you supply position and colours. IC Q11.
+29. Log formats: catalogue in code, chosen per project (new projects start with none)? **Default:** yes.
+    IC Q12.
+30. "Back with NYA": mark only, never reset values? **Default:** mark only. IC Q13.
+
+**Instrumentation (IN)**
+31. Log Analytics daily cap on the shared `projectfinder-logs` (0.2 GB/day, agree with projectfinder's
+    owner)? **Default:** no Azure change. IN Q1.
+32. Keep `AppServiceHTTPLogs`? **Default:** keep. IN Q2.
+33. Can PMs see their project's sync history? **Default:** Admins only. IN Q3.
+34. `sync_runs` retention 90 days (incremental) / 400 days (full)? **Default:** yes. IN Q4.
+35. Browser error reports with scrubbed stack traces? **Default:** yes. IN Q5.
+36. OpenTelemetry later (trigger: second instance or P0v3)? **Default:** in-app only. IN Q6.
+37. Keep `sync_runs` after `unregister_existing`? **Default:** keep. IN Q8.
+38. Should a deliberate disconnect of a synced project trip the health alert? **Default:** yes (archive to
+    silence). IN Q11.
+
+**Admin portal (AP)**
+39. Principals see the portal? **Default:** Projects tab only, read-only. AP Q1.
+40. Admins see full audit detail of every project? **Default:** yes (screen summarises, CSV raw). AP Q2.
+41. Audit export: CSV, 20,000 rows and 50 MB cap, refused over either? **Default:** yes. AP Q3, Q10.
+42. People tab waits for people-directory (built after Monday) instead of a plain members list?
+    **Default:** wait (tab hidden until then). AP Q4.
+43. Long backfills stay CLI-only? **Default:** yes. AP Q5.
+44. Response numbers: full dashboard per project plus headline numbers on the portal's Projects overview?
+    **Default:** both, split. AP Q6.
+45. Audit full-sync starts (`sync_requested`, full only)? **Default:** yes. AP Q8.
+46. Cross-project RFI numbers for PMs on several projects? **Default:** not this release. AP Q11.
+46a. Portal PM column before people-directory: project members with role PM, or no PM column until the
+    directory lands? **Default:** members with role PM; switched to the directory's active PMs with it. AP Q13.
+
+**Response dashboard (RD)**
+47. Holidays in business days? **Default:** Mon-Fri, no holidays. RD Q1.
+48. Aging buckets 0-2 / 3-5 / 6-10 / 11-20 / 21+ business days? **Default:** yes. RD Q2.
+49. Who sees per-engineer numbers (dashboard) and the Engr tally strip (people-directory)? **Defaults
+    differ:** dashboard PM / Admin / Principal; tally everyone with `view` (dashboard per-engineer stays
+    empty until people-directory, so no conflict before you decide). RD Q3, PD Q11.
+50. "Answered so far" = answered / (answered + still with NYA), received 5+ business days ago? **Default:**
+    yes. RD Q4.
+51. Count RFIs with an estimated received date in timing stats (reasons shown)? **Default:** yes. RD Q5.
+52. "Due soon" = next 5 business days? **Default:** yes. RD Q6.
+53. Co-reviewer RFIs NYA answered, still open: in "With NYA now" but not overdue? **Default:** yes. RD Q7.
+54. Stamp RFIs a received-rule change moves into "With NYA now"? **Default:** no. RD Q8.
+55. Count answers made through an earlier ACC account as NYA's? **Default:** no (say so, show no numbers).
+    RD Q9.
+56. Waiting-since for RFIs NYA had at the first sync counts from the received date? **Default:** yes. RD Q11.
+56a. Which day is an RFI due: ACC `dueDate` as its UTC calendar day (as the table shows; `...T00:00:00Z` = that
+    date)? **Default:** yes, one definition in `nya_ball.due_day`; PD's "Pacific day" wording to be aligned. RD Q12.
+56b. "Waiting since estimated" only for RFIs received more than 14 h before the sync that first stored them
+    (or stamped before conditions mode); new RFIs stored by the next sync count as exact? **Default:** yes,
+    14 h (covers the 8 pm-6 am no-sync night). RD Q13.
+56c. Until people-directory, the dashboard's per-engineer area shows only "Open RFIs per engineer will appear
+    once the people directory is set up." (no Person-column prompt; the TODO item stays open)? **Default:**
+    yes; the table, picker and Person wiring ship with PD Task 9b. RD Q14.
+
+**People directory (PD; built after Monday)**
+57. Ship "Mark inactive" early as a small fix? **Default:** with the directory. PD Q1.
+58. Person columns project-scope only? **Default:** yes. PD Q2.
+59. Excel export "Name (XX)" or initials only; mark inactive people? **Default:** name + initials, no marker.
+    PD Q3.
+60. "Left the company" blocks env Admins / Principals too; former people assignable via "Show inactive /
+    former" (audited)? **Default:** yes / yes. PD Q4.
+61. Erasure request = anonymise the name in place? **Default:** yes, as the future answer. PD Q5.
+62. Initials reserved forever, typos included? **Default:** yes. PD Q6.
+63. Text -> Person conversion writes inactive matches (audited)? **Default:** yes. PD Q8.
+64. A Person value is an ordered team (first = lead)? **Default:** yes (blocker before PD Task 5). PD Q9.
+
 Status board for the launch goals: open work only (done items live in git history; pruned 2026-12-04).
 Detail and history: `docs/superpowers/plans/remaining-tasks.md` and the dated plans in `docs/superpowers/plans/`.
 Deploy branch: `main` (PR -> merge = deploy); `v2` is history; v1 only at tag `v1-final`.

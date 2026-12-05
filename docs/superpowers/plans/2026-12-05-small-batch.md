@@ -20,33 +20,111 @@ the transaction set `cadocmgr.allow_audit_truncate = 'on'` (only `db.truncate_al
 **Tech stack:** FastAPI, psycopg 3 / Postgres (local `cadocmgr_test` for PG variants), pytest
 (`tests/fakes.py` InMemoryStore + `tests/test_store_contract.py`), React 19 + vitest.
 
-**Branch:** `feat/small-batch` from the integration branch `release/next3`, which is cut from the head
-of `release/next2` (rule 3: the latest integration branch, not `main`; `release/next2` holds 11 unmerged
-commits that change `pg_store.py`, `store.py`, `fakes.py`, `test_store_contract.py`, `app.py`,
-`conditions_cli.py`, `MainPage.jsx` and add `frontend/src/hooks/useToast.js`). Migration 17 is this
-plan's (fixed number); internal-columns takes 18, people-directory 19, retire-legacy A1 20.
+**Branch:** `feat/small-batch` from the integration branch `release/next2` itself (rule 3: the latest
+integration branch, not `main`; `release/next2` holds unmerged commits that change `pg_store.py`,
+`store.py`, `fakes.py`, `test_store_contract.py`, `app.py`, `conditions_cli.py`, `MainPage.jsx` and add
+`frontend/src/hooks/useToast.js`). Migration 17 is this plan's; then internal-columns 18,
+instrumentation 19, admin portal 20, people-directory 21 (retire-legacy has none; see "Consistency
+pass").
 
 **Step 0 of every task (anchors):** line numbers in this plan were taken from `release/next2` 6b018d8 where
 re-checked (2026-12-05), else from `main` 4d92ff4; they are hints only. Before editing, re-find every anchor
 with `grep -n` (function / constant name) on the branch and use what grep shows. A named anchor that no
 longer exists stops the task (report it), never a guess.
 
+## Consistency pass 2026-12-05 (binding; supersedes any conflicting order, branch, migration-number or gate text below)
+
+User decisions 2026-12-05: the user is away until Monday and wants unattended work. Legacy mode is
+retired in practice (UCSF, the only project, runs conditions mode; `FIELD_CATALOG_SOURCE` is unset =
+catalog), so retire-legacy Phases A-D are approved to **build now**, including deleting
+`fieldList.json` and the legacy paths. No live database access, no deploy and no merge to `main`
+without the user. Questions only the user can answer go to this plan's open questions (collected in
+`docs/TODO.md` "For Monday") with the default used meanwhile; they never block the build.
+
+- **One integration branch: `release/next2`** (worktree
+  `C:/Users/abindal/Documents/00_Python/CA_document_manager/.claude/worktrees/release-next2`):
+  origin/main + fastapi 0.165.2 / starlette 1.10.0, the scheduler full-sync window fix, the
+  single-file download deadline, the migrate-legacy decision-copy audit, and refactors that
+  **removed** `Store.detail_states`, `Store.rfi_folder_urns`, `Store.scope_without_detail`, added the
+  `acc/client.py` paging helpers `_offset_pages` / `_link_pages`, and moved the toast stacks into
+  `frontend/src/hooks/useToast.js`. Every feature branch is cut from the latest `release/next2` after
+  the previous plan merged into it, and merges back into it. There is no `release/next3` or
+  `release/next4`. Verify file:line against that worktree; cited lines are hints, Step 0 re-greps by
+  symbol name.
+- **Build order (one plan at a time; hot files strictly sequential):**
+  1 small-batch -> 2 retire-legacy (A, then B0/B1/B2, C1/C2, C3, D1, all stacked on `release/next2`)
+  -> 3 internal-columns phase 1 -> 4 instrumentation -> 5 admin portal -> 6 response dashboard ->
+  7 people-directory (plan only; built after Monday) -> Excel-log import (own plan, after
+  people-directory).
+- **Migration numbers, assigned in build order:** 17 small-batch (audit log append-only) ·
+  retire-legacy none · 18 internal-columns · 19 instrumentation `sync_runs` · 20 admin portal audit
+  index · response dashboard none · 21 people-directory. Each still takes the **next free number at
+  build time**: its Step 0 asserts `db.MIGRATIONS[-1][0]` equals the predecessor in this list; on a
+  mismatch the builder stops and reports (never renumbers a migration any database has run;
+  `migrate()` skips recorded versions without comparing DDL). The same commit bumps every
+  `list(range(1, N))` in `tests/test_store_contract.py` (found by grep).
+- **`backend/views.py` order:** retire A2 -> B2 -> C2 -> D1 -> internal-columns Task 4 ->
+  instrumentation Task 2 -> admin portal Task 2 -> response dashboard Task 3 -> people-directory.
+- **Cross-plan interfaces (resolved):**
+  - *Instrumentation* owns `backend/obs.py` (incl. `obs.record_view_build`, the only view-build
+    counter), the `sync_runs` table, `POST /api/client-events`, and creates `backend/app_admin.py`
+    (its Task 6 moves `/api/admin/health` and `/api/admin/metrics` out of `app.py` and adds
+    `/api/admin/sync-runs`). It adds no page of its own. *Admin portal* extends `app_admin.py`, reads
+    `obs.metrics()["views"]`, owns `?page=admin` / `pages/AdminPage.jsx`, the audit search index and
+    `GET /api/admin/responses`. *Response dashboard* owns `GET /api/projects/{pid}/dashboard`,
+    `backend/dashboard*.py`, `?page=dashboard`, and never touches `app_admin.py`.
+  - Admin before dashboard: admin Task 4b (`/api/admin/responses`, reads `DashboardService`) and the
+    Projects-overview headline numbers are built **right after dashboard Task 4** (in stage 6), not in
+    stage 5. Admin Task 6 adds `?page=admin` to `App.jsx` / `ProjectSwitcher.jsx` first; dashboard
+    Task 7 rebases onto it. Instrumentation Task 9 (its sections inside the portal) is built in stage
+    5 right after admin Tasks 6-9; instrumentation Task 8 (`App.jsx` telemetry init) in stage 4.
+  - Dashboard before people-directory: the dashboard creates `backend/nya_ball.py`
+    (`STAMP_TOLERANCE`, `observed_entry`, `with_nya_since`, `ball_state`, `is_overdue`, `due_day`)
+    and `Store.conditions_since` (its Task 1 / 3b); people-directory Task 9b imports them instead of
+    defining them. The dashboard builds the `byEngineer` contract but, until people-directory, only
+    its `{"column": null, "reason": "no_person_column"}` answer can occur (internal-columns phase 1
+    refuses `person` columns); the Person / directory wiring (`people_map`, `directory_labels`,
+    `people_tally.counts`, parity test `test_engineer_counts_match_people_tally`) is a
+    people-directory task. The admin portal's People tab (`GET /api/admin/members`, Task 9 part)
+    reads the directory, so it is built in stage 7 with people-directory (admin Q4 default "wait").
+  - Retire-legacy C2/D1 land before stages 3-6, so no later plan builds: a `legacy_mode` 409
+    branch, a `LegacyMode` error, a `mirror_config` filter, a `migrate-legacy` / `conditions_cli
+    mode` guard or warning, a `catalog_source` cache-key element, a `legacy` arm of
+    `loadFieldSource`, a `fieldList.json` entry, the admin "Increment rules" column, a
+    `notAvailable: "legacy_mode"` answer, or a `legacy` view-build kind. `conditionsShadow` and the
+    highlight shadow are already gone from admin health when instrumentation Task 6 moves the route
+    (it moves what is there; `conditionsMode` stays one release as retire C2 says).
+- **Live and deploy:** none in this build. Retire-legacy's live gates run on the local copy of live
+  (`cadocmgr_dev` via `.env.local`), and each is listed again as a **Monday live re-check** before
+  any merge to `main`. PRs to `main` are user steps after Monday, in build order (default split:
+  `docs/TODO.md` "For Monday" item 1).
+
+**For this plan (stage 1):** branch `feat/small-batch` from `release/next2` (no `release/next3`); the
+Task 2 gate is `db.MIGRATIONS[-1][0] == 16` and the plan adds 17; merge back into `release/next2`,
+after which retire-legacy A starts. The scratch-database lock-test helper is reused later by
+internal-columns (18), instrumentation (19), the admin portal (20) and people-directory
+(`make_scratch_db(20, "m21")`); retire-legacy has no migration and no scratch test.
+
 ## Cross-plan order and test-database isolation (binding; mirrored in TODO.md by the orchestrator)
-- **Integration branch, stacked:** `release/next2` (already built) -> cut `release/next3` from it ->
-  `feat/small-batch` merges into `release/next3` -> `feat/internal-columns` branches from (rebases onto)
-  `release/next3` after that -> people-directory from it after internal-columns merged into it -> import of
-  the Excel logs (own plan, see below) -> retire-legacy A -> B0/B1/B2 -> C1/C2 -> C3 -> D. The unattended
-  build only merges into `release/next3`; it never waits on a deploy.
-- **Fixed migration numbers:** 17 small-batch, 18 internal-columns, 19 people-directory, 20 retire-legacy
-  A1. No "next free number" fallback (`migrate()` skips any recorded version without comparing DDL, so a
-  renumbered migration would silently not run where the other number was applied). A plan's migration
+- **Integration branch, stacked (consistency pass 2026-12-05):** `release/next2` (already built) ->
+  `feat/small-batch` merges into `release/next2` -> retire-legacy A -> B0/B1/B2 -> C1/C2 -> C3 -> D1 ->
+  internal-columns -> instrumentation -> admin portal -> response dashboard -> people-directory (after
+  Monday) -> import of the Excel logs (own plan, see below); each branches from `release/next2` after
+  the previous merged into it. The unattended build only merges into `release/next2`; it never waits
+  on a deploy.
+- **Migration numbers in build order:** 17 small-batch, 18 internal-columns, 19 instrumentation
+  `sync_runs`, 20 admin portal audit index, 21 people-directory (retire-legacy and the dashboard have
+  none). Each is still "next free at build time" in the sense that its gate below must hold; a
+  mismatch stops the builder, never a renumber (`migrate()` skips any recorded version without
+  comparing DDL, so a renumbered migration would silently not run where the other number was applied). A plan's migration
   task starts only when the branch it rebases onto ends at its predecessor:
   `poetry run python -c "from backend import db; assert db.MIGRATIONS[-1][0] == N-1"` on the rebased
   branch (for this plan N = 17: `== 16`). Each plan adds a Postgres `test_migration_N_objects_exist`
   (this plan: Task 2).
 - **PRs to `main` are user steps (you):** merging to `main` deploys, so it needs the user's OK. The PRs
-  go to `main` in the same order as the merges into `release/next3` (release/next2 content first, then
-  small-batch, then internal-columns, ...); since the order is the same the migration numbers stay valid.
+  go to `main` after Monday in the same order as the merges into `release/next2` (release/next2 content
+  first, then small-batch, then retire-legacy, internal-columns, ...); since the order is the same the
+  migration numbers stay valid.
   Each plan's Release section lists its PR as a (you) step.
 - **Excel-log import (not this plan):** a separate plan, placed after people-directory (it maps Engr
   initials to people). The orchestrator owns writing it; see the open question in "Needs the user".
@@ -61,7 +139,9 @@ longer exists stops the task (report it), never a guess.
   `main` as a separate PR.
 - **One test database per plan worktree:** a full PG suite wipes its database for each test, so two plans
   must never share one. Each plan worktree runs its PG tests against its own database
-  (`cadocmgr_test_smallbatch`, `cadocmgr_test_internal`, `cadocmgr_test_people`, `cadocmgr_test_retire`),
+  (`cadocmgr_test_smallbatch`, `cadocmgr_test_retire`, `cadocmgr_test_internal`, `cadocmgr_test_instr`
+  (instrumentation; its plan names it), `cadocmgr_test_admin`, `cadocmgr_test_dashboard`,
+  `cadocmgr_test_people`),
   created once **as the app role** (it has `CREATEDB`, `backend/local_db.py:167`; no superuser and no
   password prompt): `PGPASSWORD=<PG_PASSWORD of the main checkout's .env.local> createdb -h localhost
   -p <PG_PORT of that file> -U cadocmgr_app cadocmgr_test_smallbatch` (skip if `psql -l` already lists it).
@@ -360,8 +440,8 @@ databases; allow audit truncate`. Every open branch rebases onto it before migra
     - `scratch_db_name(test_db: str, suffix: str = "") -> str`: strip the `_test` part,
       `re.sub(r"_test(?=(_|$))", "_guard", test_db, count=1)`, then append `_<suffix>` when given
       (`[a-z0-9]{1,12}`, else `ValueError`): `cadocmgr_test` -> `cadocmgr_guard`,
-      `cadocmgr_test_smallbatch` + `m17` -> `cadocmgr_guard_smallbatch_m17`, `cadocmgr_test_retire` + `m20`
-      -> `cadocmgr_guard_retire_m20`. The name derives from the worktree's own `PG_TEST_DB`, so two
+      `cadocmgr_test_smallbatch` + `m17` -> `cadocmgr_guard_smallbatch_m17`, `cadocmgr_test_people` + `m21`
+      -> `cadocmgr_guard_people_m21`. The name derives from the worktree's own `PG_TEST_DB`, so two
       worktrees running PG suites at once never drop each other's scratch database (R2-1), and the suffix
       keeps two callers in one worktree apart. A name without `_test` raises `ValueError`.
     - `@contextlib.contextmanager make_scratch_db(upto: int | None, suffix: str) -> Iterator[ConnectionPool]`,
@@ -404,8 +484,9 @@ databases; allow audit truncate`. Every open branch rebases onto it before migra
       cadocmgr.allow_audit_truncate = 'on'` followed by `TRUNCATE audit_log` raises; the row is still there.
     - `test_scratch_tests_do_not_leak_migrations` (`pg_store`): `db.MIGRATIONS[-1][0] == 17` and the test
       database's `schema_migrations` contains 17; passes in any position (catches a cut list left patched).
-    - Cross-plan: people Task 2 (`make_scratch_db(18, "m19")`) and retire A1 (`make_scratch_db(19, "m20")`)
-      import this helper; the people plan's fixed name `cadocmgr_peoplelockcheck` and any copied fixture are
+    - Cross-plan: internal-columns (`make_scratch_db(17, "m18")`, if it adds a lock test),
+      instrumentation (`make_scratch_db(18, "m19")`), admin portal (`make_scratch_db(19, "m20")`) and
+      people Task 2 (`make_scratch_db(20, "m21")`) import this helper (retire-legacy has no migration); the people plan's fixed name `cadocmgr_peoplelockcheck` and any copied fixture are
       replaced by it (those plans' owners edit their text; recorded as R3-1).
   - `tests/test_db.py`: rename/extend `test_truncate_all_empties_every_table_in_the_schema_but_migrations`
     to expect **four** statements in this order: `current_database()`, the pg_tables lookup,
@@ -463,7 +544,7 @@ databases; allow audit truncate`. Every open branch rebases onto it before migra
   PG test at the TRUNCATE with "append-only: TRUNCATE refused". Primary prevention: Task 0 lands first
   and every open branch rebases onto it; each plan uses its own `PG_TEST_DB` (see "Cross-plan order").
   Fallback only, in `docs/runbooks/local-db.md` (Task 8): "TRUNCATE refused on
-  audit_log = your branch predates migration 17: rebase onto `release/next3`; or, to run the old branch
+  audit_log = your branch predates migration 17: rebase onto `release/next2`; or, to run the old branch
   anyway, as `cadocmgr_app` (the database owner; no superuser needed) run `DROP DATABASE cadocmgr_test WITH (FORCE)`, then
   `poetry run python scripts/local_db_setup.py` (it only creates a missing database,
   `local_db.py:302-309`; the old branch then migrates it to its own last version; a newer branch later just migrates it
@@ -817,12 +898,12 @@ undo route under `views.py`).
    PG_TEST_DB=cadocmgr_test_smallbatch poetry run pytest -rs`, no `-n`; the summary must show zero skipped
    `db`-marked tests, else the run is redone, not counted;
    this plan's own test database, see "Cross-plan order") while one Codex + one Claude review
-   run on the diff `release/next3...feat/small-batch` (focus list above). One fix round; a second only
+   run on the diff `release/next2...feat/small-batch` (focus list above). One fix round; a second only
    for blocker/major.
-2. Merge `feat/small-batch` into `release/next3` (no deploy). The internal-columns build may start from
-   here; it does not wait for step 3.
-3. **(you)** PR to `main`, in order: first the `release/next2` content (if not merged yet), then
-   `release/next3` up to and including small-batch. Merging deploys API (backend changed) and frontend;
+2. Merge `feat/small-batch` into `release/next2` (no deploy). The retire-legacy build (stage 2) starts
+   from here; it does not wait for step 3.
+3. **(you, after Monday)** PR to `main`, in order: first the `release/next2` content (if not merged yet),
+   then `release/next2` up to and including small-batch. Merging deploys API (backend changed) and frontend;
    needs the user's OK. The orchestrator prepares the PR and stops there.
 4. After deploy: `GET /api/health` OK; App Service log shows migration 17 applied once; on calog: Mark all
    seen -> Undo; setup page Copy; a busy download is hard to force — covered by tests.
@@ -964,3 +1045,11 @@ undo route under `views.py`).
   applied to this plan: Task 2 Steps 3/5, Task 3 Step 4 and the Release full suite write out `ENV_FILE=...
   PG_TEST_DB=cadocmgr_test_smallbatch` and `-rs`; a skipped `db`/`timing` test fails the step (global
   constraint). The internal-columns / people commands named in the evidence belong to their owners.
+
+## Hardening log (consistency pass, 2026-12-05)
+- consistency pass: one integration branch `release/next2` (no `release/next3`); build order small-batch
+  -> retire-legacy A-D -> internal-columns -> instrumentation -> admin portal -> response dashboard ->
+  people-directory; migration numbers 17 (this plan), 18 internal-columns, 19 instrumentation, 20 admin
+  portal, 21 people-directory, each gated as next free at build time; per-plan test databases list and
+  scratch-db cross-plan calls updated (retire has no migration; people `make_scratch_db(20, "m21")`);
+  PRs to `main` after Monday; Q10 (Excel-log import) unchanged, collected in `docs/TODO.md` "For Monday".

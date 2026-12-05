@@ -7,7 +7,7 @@ Refined 2026-12-05 (unattended): every file:line below was re-read against `plan
 "Refinements" at the end; the spec got a matching "Refinements 2026-12-05" section.
 
 **Line numbers are hints, not anchors (hardening round 1).** The build branches from the
-integration branch (`release/next3`, cut from `release/next2`, which already changes `pg_store.py`,
+integration branch (`release/next2`, which already changes `pg_store.py`,
 `store.py`, `fakes.py`, `test_store_contract.py`, `app.py`, `conditions_cli.py` and moves the toast
 code of `MainPage.jsx` into `frontend/src/hooks/useToast.js`), not from `main`. Every task's
 first step re-greps its anchors (function names, not `:NNN`) on the branch it builds on; a
@@ -53,6 +53,89 @@ tests on both stores), React 19, AG Grid Community 34.3 (`AllCommunityModule` re
   current state; idempotent retry: a retried write whose value already equals the stored one is a
   success, not a conflict (the first attempt committed but its response was lost).
 
+## Consistency pass 2026-12-05 (binding; supersedes any conflicting order, branch, migration-number or gate text below)
+
+User decisions 2026-12-05: the user is away until Monday and wants unattended work. Legacy mode is
+retired in practice (UCSF, the only project, runs conditions mode; `FIELD_CATALOG_SOURCE` is unset =
+catalog), so retire-legacy Phases A-D are approved to **build now**, including deleting
+`fieldList.json` and the legacy paths. No live database access, no deploy and no merge to `main`
+without the user. Questions only the user can answer go to this plan's open questions (collected in
+`docs/TODO.md` "For Monday") with the default used meanwhile; they never block the build.
+
+- **One integration branch: `release/next2`** (worktree
+  `C:/Users/abindal/Documents/00_Python/CA_document_manager/.claude/worktrees/release-next2`):
+  origin/main + fastapi 0.165.2 / starlette 1.10.0, the scheduler full-sync window fix, the
+  single-file download deadline, the migrate-legacy decision-copy audit, and refactors that
+  **removed** `Store.detail_states`, `Store.rfi_folder_urns`, `Store.scope_without_detail`, added the
+  `acc/client.py` paging helpers `_offset_pages` / `_link_pages`, and moved the toast stacks into
+  `frontend/src/hooks/useToast.js`. Every feature branch is cut from the latest `release/next2` after
+  the previous plan merged into it, and merges back into it. There is no `release/next3` or
+  `release/next4`. Verify file:line against that worktree; cited lines are hints, Step 0 re-greps by
+  symbol name.
+- **Build order (one plan at a time; hot files strictly sequential):**
+  1 small-batch -> 2 retire-legacy (A, then B0/B1/B2, C1/C2, C3, D1, all stacked on `release/next2`)
+  -> 3 internal-columns phase 1 -> 4 instrumentation -> 5 admin portal -> 6 response dashboard ->
+  7 people-directory (plan only; built after Monday) -> Excel-log import (own plan, after
+  people-directory).
+- **Migration numbers, assigned in build order:** 17 small-batch (audit log append-only) ·
+  retire-legacy none · 18 internal-columns · 19 instrumentation `sync_runs` · 20 admin portal audit
+  index · response dashboard none · 21 people-directory. Each still takes the **next free number at
+  build time**: its Step 0 asserts `db.MIGRATIONS[-1][0]` equals the predecessor in this list; on a
+  mismatch the builder stops and reports (never renumbers a migration any database has run;
+  `migrate()` skips recorded versions without comparing DDL). The same commit bumps every
+  `list(range(1, N))` in `tests/test_store_contract.py` (found by grep).
+- **`backend/views.py` order:** retire A2 -> B2 -> C2 -> D1 -> internal-columns Task 4 ->
+  instrumentation Task 2 -> admin portal Task 2 -> response dashboard Task 3 -> people-directory.
+- **Cross-plan interfaces (resolved):**
+  - *Instrumentation* owns `backend/obs.py` (incl. `obs.record_view_build`, the only view-build
+    counter), the `sync_runs` table, `POST /api/client-events`, and creates `backend/app_admin.py`
+    (its Task 6 moves `/api/admin/health` and `/api/admin/metrics` out of `app.py` and adds
+    `/api/admin/sync-runs`). It adds no page of its own. *Admin portal* extends `app_admin.py`, reads
+    `obs.metrics()["views"]`, owns `?page=admin` / `pages/AdminPage.jsx`, the audit search index and
+    `GET /api/admin/responses`. *Response dashboard* owns `GET /api/projects/{pid}/dashboard`,
+    `backend/dashboard*.py`, `?page=dashboard`, and never touches `app_admin.py`.
+  - Admin before dashboard: admin Task 4b (`/api/admin/responses`, reads `DashboardService`) and the
+    Projects-overview headline numbers are built **right after dashboard Task 4** (in stage 6), not in
+    stage 5. Admin Task 6 adds `?page=admin` to `App.jsx` / `ProjectSwitcher.jsx` first; dashboard
+    Task 7 rebases onto it. Instrumentation Task 9 (its sections inside the portal) is built in stage
+    5 right after admin Tasks 6-9; instrumentation Task 8 (`App.jsx` telemetry init) in stage 4.
+  - Dashboard before people-directory: the dashboard creates `backend/nya_ball.py`
+    (`STAMP_TOLERANCE`, `observed_entry`, `with_nya_since`, `ball_state`, `is_overdue`, `due_day`)
+    and `Store.conditions_since` (its Task 1 / 3b); people-directory Task 9b imports them instead of
+    defining them. The dashboard builds the `byEngineer` contract but, until people-directory, only
+    its `{"column": null, "reason": "no_person_column"}` answer can occur (internal-columns phase 1
+    refuses `person` columns); the Person / directory wiring (`people_map`, `directory_labels`,
+    `people_tally.counts`, parity test `test_engineer_counts_match_people_tally`) is a
+    people-directory task. The admin portal's People tab (`GET /api/admin/members`, Task 9 part)
+    reads the directory, so it is built in stage 7 with people-directory (admin Q4 default "wait").
+  - Retire-legacy C2/D1 land before stages 3-6, so no later plan builds: a `legacy_mode` 409
+    branch, a `LegacyMode` error, a `mirror_config` filter, a `migrate-legacy` / `conditions_cli
+    mode` guard or warning, a `catalog_source` cache-key element, a `legacy` arm of
+    `loadFieldSource`, a `fieldList.json` entry, the admin "Increment rules" column, a
+    `notAvailable: "legacy_mode"` answer, or a `legacy` view-build kind. `conditionsShadow` and the
+    highlight shadow are already gone from admin health when instrumentation Task 6 moves the route
+    (it moves what is there; `conditionsMode` stays one release as retire C2 says).
+- **Live and deploy:** none in this build. Retire-legacy's live gates run on the local copy of live
+  (`cadocmgr_dev` via `.env.local`), and each is listed again as a **Monday live re-check** before
+  any merge to `main`. PRs to `main` are user steps after Monday, in build order (default split:
+  `docs/TODO.md` "For Monday" item 1).
+
+**For this plan (stage 3):** branch from `release/next2` after retire-legacy D1 merged into it. The
+Task 2 gate stays `db.MIGRATIONS[-1][0] == 17` (retire-legacy adds no migration); this plan adds 18;
+the next number (19) is instrumentation's `sync_runs`, people-directory takes 21. Because legacy
+mode, `conditions_legacy.py`, `conditions_cli migrate-legacy` / `mode`, `fieldList.json` and the
+frontend legacy field source are already gone, **do not build** (and drop from the file lists and
+test lists below): the `legacy_mode` 409 branch of every route and `test_legacy_and_shadow_mode_409`;
+the `mirror_config` `nya:` filter and `test_mirror_config_drops_internal_keys`; the `migrate-legacy
+--replace` refusal and `test_migrate_legacy_replace_refuses_owned_columns_before_writing`; the
+`mode legacy` warning and `test_mode_legacy_warns_internal_columns`; the `legacy` arm of
+`loadFieldSource` and the vitest `legacy_mode answer gives an empty list`; the `fieldList.json`
+registration of "Back with NYA since" in Task 4 (catalog registration only). Open question 4
+(rollback to legacy) is obsolete. Release cut (open question 3): the default is now **phase 1 may
+ship before people-directory** (people-directory is built after Monday), so 8b's Text-"Engr" rule
+is built as written and the "New NYA column" dialog's Text help adds "Need to assign people? A
+Person type is coming; Text values can be converted to it." (people-directory Task 5b converts them).
+
 ## Global Constraints
 - Column key `nya:<id>`; `<id>` matches `^[a-z0-9][a-z0-9-]{0,39}$`, unique per project, never
   reused (no hard delete exists, so every id ever issued stays in the table).
@@ -80,13 +163,15 @@ tests on both stores), React 19, AG Grid Community 34.3 (`AllCommunityModule` re
 - Every write audited in its own transaction: `internal_column_created`, `internal_column_updated`,
   `internal_column_archived`, `internal_column_restored`, `internal_value_set`. Audit rows are
   INSERT-only (compatible with the planned migration-17 UPDATE/DELETE trigger on `audit_log`).
-- Conditions mode only (`cproject.effective_mode(project) == "conditions"`); otherwise 409
-  `legacy_mode` (legacy and shadow).
+- Conditions mode only, which after retire-legacy C2 is every project (`effective_mode` always
+  answers `conditions` and logs ERROR for a leftover row); no `legacy_mode` branch is built
+  (consistency pass 2026-12-05).
 - No ids in UI or export (column ids, option ids, RFI ids); a stored value that no longer validates
   is still shown ("(retired)").
-- CLAUDE.md working rules: migration **18**, fixed (17 = small-batch's audit-log trigger, 19 =
-  people directory, 20 = retire-legacy A1; the same rule in all four plans). **Task 2 is a hard
-  block until small-batch (migration 17) is merged into the integration branch `release/next3`**
+- CLAUDE.md working rules: migration **18** in build order (17 = small-batch's audit-log trigger,
+  19 = instrumentation `sync_runs`, 20 = admin portal audit index, 21 = people directory; retire-legacy
+  has none; the same list in all plans; still checked as "next free at build time" by the gate). **Task 2 is a hard
+  block until small-batch (migration 17) is merged into the integration branch `release/next2`**
   and this branch is rebased on it (gate: `poetry run python -c "from backend import db;
   print(db.MIGRATIONS[-1][0])"` prints 17 on the rebased branch); `main` is not the gate (merging
   to `main` is a user-approved deploy, see Task 10); there is no "take 17" or "next free number"
@@ -111,18 +196,18 @@ tests on both stores), React 19, AG Grid Community 34.3 (`AllCommunityModule` re
   refuses an env `PG_TEST_DB` with `-n`, so the fast suite `poetry run pytest -n auto` is run
   without both). Never written into any `.env.*`. No two PG-using steps of any plan share a test
   DB; if a worktree can't have its own, its PG steps take the orchestrator's global PG lock.
-- **Master order across plans** (also in `docs/TODO.md`, orchestrator-owned): release/next2 (the
-  unmerged integration work) -> small-batch -> internal-columns -> people-directory -> Excel-log
-  import (own plan, needs Person for "Engr") -> retire-legacy A -> B0/B1/B2 -> C1/C2 -> C3 -> D.
-  **Stacked on one integration branch** `release/next3` (cut from `release/next2`): each plan's
-  feature branch starts from its tip and merges back into it; PRs to `main` go in the same order,
-  each a separate **(you)** step (merge = deploy), so migration numbers never change;
-  `backend/views.py` is treated as a hot file throughout. Retire-legacy C2/D1 rebase onto this
-  branch and keep `fields, _ = split_fields(fields)` as the first line of `_group_result`; C2's
-  inventory/grep gate must include this plan's legacy artifacts (the `legacy_mode` 409 branches
-  and `test_legacy_and_shadow_mode_409`, the `mirror_config` `nya:` filter and
-  `test_mirror_config_drops_internal_keys`, `test_mode_legacy_warns_internal_columns`, the
-  `legacy` arm of `loadFieldSource`).
+- **Master order across plans** (consistency pass 2026-12-05; also in `docs/TODO.md`): release/next2
+  (the unmerged integration work) -> small-batch -> retire-legacy A, B0/B1/B2, C1/C2, C3, D1 -> **this
+  plan** -> instrumentation -> admin portal -> response dashboard -> people-directory (after Monday) ->
+  Excel-log import (own plan, needs Person for "Engr"). **Stacked on one integration branch**
+  `release/next2`: each plan's feature branch starts from its tip and merges back into it; PRs to
+  `main` go in the same order after Monday, each a separate **(you)** step (merge = deploy), so
+  migration numbers never change; `backend/views.py` is treated as a hot file throughout. Retire-legacy
+  has already removed the legacy paths when this plan starts, so this plan adds no legacy artifacts
+  (see "Consistency pass" for the list not to build); Task 4 **adds** `fields, _ =
+  split_fields(fields)` as the first line of `_group_result` (C2 has already reduced the key tuple;
+  C2 neither creates `split_fields` nor tests `nya:` keys: Task 4 owns the strip and
+  `test_nya_keys_do_not_change_group_cache_key`).
 - **Deploy skew for added routes**: the SWA (frontend) and the API deploy separately; the new UI
   must work against the old API: a 404 from `/internal-columns` means "feature not on this
   server" -> `[]`, no warning (tested, Task 6).
@@ -594,9 +679,9 @@ a column" always means `column.view_id == view.id AND column.view_created_at == 
   in `tests/test_acc_fields.py`: `test_custom_key_allowed_refuses_nya_prefix`.
 - [ ] **Step 2: Run** `poetry run pytest tests/test_store_contract.py -k "internal or owning or
   foreign" -q -n auto` -> FAIL.
-- [ ] **Step 0: Gate.** On this branch, rebased onto the tip of `release/next3`: `poetry run
+- [ ] **Step 0: Gate.** On this branch, rebased onto the tip of `release/next2`: `poetry run
   python -c "from backend import db; print(db.MIGRATIONS[-1][0])"` prints `17` (small-batch
-  merged into the integration branch; `main` is not required: merging to `main` is a
+  and retire-legacy A-D merged into the integration branch; retire adds no migration; `main` is not required: merging to `main` is a
   user-approved deploy). If not, stop and report to the orchestrator; do not pick another
   number. Re-grep this task's anchors (`def unregister_existing`, `def create_view`,
   `def delete_view`, `_GENERATION_NEUTRAL`, `DATA_TABLES`, `PROJECT_DATA_TABLES`).
@@ -835,8 +920,12 @@ Changes in `views.py`:
     the 6 columns enabled, 2 kB notes, gzip accepted, warm `GROUP_CACHE`): median total ≤ the
     same route without `nya:` keys + 150 ms, and the gzipped body ≤ 1.5x the body without
     internal columns + the notes' compressed size (asserted, numbers printed);
-  - `test_overlay_query_uses_pk` (EXPLAIN of the one statement: no Seq Scan on
-    `internal_values`);
+  - `test_overlay_query_uses_pk` (converge r1): EXPLAIN of the **`rfi_ids` path only** (the
+    150-row With-NYA-now call): the plan reads `internal_values` through `internal_values_pkey`
+    (Index / Index Only / Bitmap Index scan), no Seq Scan. The whole-column path (`rfi_ids=None`,
+    All group > 500 rows) reads every row of this single-project fully filled fixture, so a Seq
+    Scan is the planner's right choice there: it is checked by the median budgets only, never by
+    EXPLAIN (never "fix" it with `enable_seqscan=off` or an extra index);
   - `test_internal_stamp_median` (round 3): `internal_stamp` on the 6 x 6,500 filled cells
     ≤ 10 ms median (it is read on every rows request with `nya:` keys and every
     `views/refresh`); over budget twice -> finding, remedy: cache it per project for ~1 s
@@ -1137,7 +1226,8 @@ View routes:
 - *A view made private while owning columns* would strand values: refused in the store
   transaction (Task 2), mapped to a 409 the dialog words (Task 7).
 - *Pre-warm thrash on every keystroke-save*: value route in `_NO_PREWARM` (tested both ways).
-- *Rollback to legacy mode* (`conditions_cli mode legacy`): the API answers `legacy_mode`, the UI
+- *(Obsolete, consistency pass 2026-12-05: retire-legacy C2 removed `conditions_cli mode`; not built.)*
+  *Rollback to legacy mode* (`conditions_cli mode legacy`): the API answers `legacy_mode`, the UI
   shows no internal columns; values stay. `conditions_cli mode` prints `N internal columns, M
   values are hidden in legacy mode` before `--confirm` (small change in `backend/conditions_cli.py`,
   test `test_mode_legacy_warns_internal_columns` in `tests/test_conditions_cli.py`).
@@ -1178,7 +1268,10 @@ projectLogLayouts() / setProjectLogLayouts(ids) // GET / PUT /log-layouts (Task 
 addPresetColumns(viewId, { layout, version, columns }) // POST /views/{v}/internal-columns/preset
 setInternalValue(viewId, { rfiId, columnId, value, expectedVersion })
   // 409 {error:"conflict"} -> ConflictError (api.js:22, already carries the body):
-  //   err.body = {value, version, updatedAt, updatedBy}  (updatedBy = a display name)
+  //   err.body = {error:"conflict", value, version, updatedAt, updatedBy}  (updatedBy = a display name)
+  // converge r1: api.js toError maps EVERY 409 except acc_disconnected to ConflictError, so
+  //   409 column_archived / not_in_view are ConflictErrors too: callers dispatch on
+  //   err.body?.error ("conflict" | "column_archived" | "not_in_view"), never on the class.
 
 // lib/internalColumns.js
 export const NYA_PREFIX = "nya:";
@@ -1225,7 +1318,8 @@ cells; choice cells show "Not loaded" (never an option id).
   internal list`, `displayInternal retired and unknown option never shows an id`,
   `validateInternal mirrors server limits` (reads `tests/data/internal_values_cases.json` via a
   relative import, same cases as Task 1), `export formats choice label, yes/no, date, number,
-  notes`, `setInternalValue maps 409 to ConflictError with current value`,
+  notes`, `setInternalValue maps 409 to ConflictError with current value`, `setInternalValue keeps
+  body.error on 409 column_archived and not_in_view` (converge r1),
   `legacy_mode answer gives an empty list`, `older server without internal columns (404) gives
   an empty list and no warning`, `nya keys never appear in gone` (live, archived and not-loaded
   keys: none in `gone`, each in exactly one of listed / archived / notLoaded),
@@ -1260,10 +1354,18 @@ cells; choice cells show "Not loaded" (never an option id).
 `frontend/src/components/columns/ColumnList.jsx`; Create
 `frontend/src/components/columns/InternalColumnDialog.jsx`,
 `frontend/src/components/columns/OptionsEditor.jsx`; Modify
-`frontend/src/components/ViewsConfig.jsx` / `frontend/src/lib/views.js` (map
-`view_has_internal_columns` and `droppedInternalColumns` to words); Test
+`frontend/src/components/ViewsConfig.jsx` (only the delete / make-private 409
+`view_has_internal_columns` wording), `frontend/src/components/SaveViewDialog.jsx` (the Save-as
+dialog, lazy-loaded at `MainPage.jsx:61`, opened from FiltersPanel / FiltersSheet "Save as view":
+the "Copy this view's NYA columns (empty)" checkbox), `frontend/src/lib/views.js` (`saveAsBody`
+`:295` gains `copyInternalColumns`; words for `droppedInternalColumns` / copied columns), and the
+MainPage `onSave` handler of `SaveViewDialog` (`MainPage.jsx:1121`; copied / dropped toasts); Test
 `frontend/src/components/__tests__/internalColumnDialog.render.test.jsx`,
-`columnsPanel.render.test.jsx` (extend), `viewsConfig.render.test.jsx` (extend).
+`columnsPanel.render.test.jsx` (extend), `viewsConfig.render.test.jsx` (extend: delete /
+make-private refusal only), `saveViewDialog.render.test.jsx` (new: checkbox on by default when the
+source owns NYA columns, the user has `edit_internal` and the copy is shared; disabled with "Only
+shared views can have their own NYA columns" when private; `saveAsBody` carries
+`copyInternalColumns`; copied / "stay with INC 3" toast) (converge r1).
 
 **Behaviour** (impeccable + taste skills for layout and copy; sentence case; no ids):
 - Panel section "NYA columns" under the listed columns: the view's internal columns with the
@@ -1309,7 +1411,7 @@ cells; choice cells show "Not loaded" (never an option id).
   sends `copyInternalColumns(viewId, {sourceIds, version, columns: <full draft>})`; the panel
   adopts the returned view (one write, as create). Skipped names -> inline note "Not copied:
   Notes (this view already has one)". 409 `stale_view` -> the same Reload message as create.
-  Save as dialog (`ViewsConfig.jsx` / `lib/views.js`): a checkbox "Copy this view's NYA columns
+  Save as dialog (`SaveViewDialog.jsx` + `lib/views.js` `saveAsBody` + MainPage `onSave`): a checkbox "Copy this view's NYA columns
   (empty)", **on** by default when the source owns any and the user has `edit_internal` and the
   new view is shared (disabled with "Only shared views can have their own NYA columns" when the
   copy is private); toast after save: "Copied NYA columns (empty): Hot, Notes" or, unticked, the
@@ -1486,12 +1588,20 @@ row and focuses the cell). A conflict toast reads "Eleanor Siow changed Addl Not
 Your text is kept: Review." (Review opens the detail panel's resolution). WCAG 2.1.1 / 4.1.3:
 every failure is announced and reachable by keyboard (chip buttons, Enter/F2 on the cell).
 
-`setInternal(row, key, value)` in `useView`: `validateInternal` (instant message, no request);
-dispatch optimistic; `api.setInternalValue(viewId, {rfiId, columnId, value, expectedVersion:
-row._internal?.[key] ?? null})` with an 8 s timeout (`DECISION_TIMEOUT_MS`); success ->
-settled; `ConflictError` -> conflict (edit kept) + toast above; 409 `column_archived` ->
+`setInternal(row, key, value, {baseVersion})` in `useView` (converge r1: explicit base version):
+`validateInternal` (instant message, no request); dispatch optimistic; `api.setInternalValue(viewId,
+{rfiId, columnId, value, expectedVersion: base})` with an 8 s timeout (`DECISION_TIMEOUT_MS`), where
+`base` = the live row's `_internal[key].version` when the row carries the key (the row wins), else
+the passed `baseVersion`, else null. The table passes nothing (its rows carry every enabled key);
+the detail panel passes the `version` from its `internalValuesFor` answer, so editing a **hidden**
+column that already holds a value never sends null against a stored row (that would 409 on every
+first edit: the round-0 "tombstone version" case through the panel). Success -> settled (the panel
+also stores the new version in its fetched state). Errors dispatch on `err.body?.error`, never on
+the error class (api.js `toError` turns every 409 but `acc_disconnected` into `ConflictError`):
+`"conflict"` -> conflict (edit kept) + toast above; `"column_archived"` -> the row's value and
+version untouched,
 edit kept as "conflict" with the reason + field-source reload + toast "This column was
-archived"; 409 `not_in_view` -> toast "This RFI is no longer in this view" + silent reload (edit
+archived"; `"not_in_view"` (row untouched) -> toast "This RFI is no longer in this view" + silent reload (edit
 kept as failed until Discard); 400 -> failed with the message; network / 5xx / timeout -> failed
 (Retry re-sends with the same `base` version: if the first attempt committed, the server's
 same-value rule returns 200).
@@ -1499,7 +1609,8 @@ same-value rule returns 200).
 **Detail panel:** `RFIDetailPanel` gets the live row (`MainPage.jsx:1106`) and, on open, reads
 `api.internalValuesFor(viewId, rfiId)` (one PK read per open, Task 5): the section "NYA fields"
 lists every internal column the view lists (enabled or not) with value, last change ("Changed by
-Eleanor Siow, 2:14 PM"), the same validation and the same `setInternal`; values of the live row's
+Eleanor Siow, 2:14 PM"), the same validation and the same `setInternal` (with `baseVersion` = the
+fetched `version`; after a settled write the panel keeps the returned version); values of the live row's
 pending edits win over the fetched ones, so table and panel never disagree. While the read is in
 flight the section shows a skeleton; a failed read says "NYA fields couldn't be loaded" with
 Retry (never an empty section). Opened from "Find RFI" for an RFI not in the view: the section
@@ -1525,7 +1636,12 @@ says "Open this RFI from a view to see its NYA fields".
   Enter on a failed cell retries; help line and header tooltips per permission; read-only
   without `edit_internal` (no editor, plain values); detail panel fetches on open, shows
   disabled listed columns, a failed fetch says so with Retry; detail-panel edit updates the
-  table row; choice editor lists labels, never ids; `header filter "In review" matches a Choice
+  table row; choice editor lists labels, never ids; (converge r1) `detail panel edit of a disabled
+  column with an existing value sends the fetched version and settles with no conflict` (and a
+  second edit sends the settled version); `409 column_archived keeps the row's value and version,
+  keeps the edit with its reason and reloads the field source`; `409 not_in_view keeps the edit as
+  failed, shows the toast and reloads silently` (row value and `_internal` unchanged, no
+  "undefined changed" toast); `header filter "In review" matches a Choice
   cell and "Yes" a Yes/No cell` (grid-level render test with the text filter); `sorting a
   Choice column follows the option order`.
 - [ ] **Step 2: Run** `npx vitest run src/lib/__tests__/viewState.test.js src/components/__tests__`
@@ -1751,8 +1867,8 @@ add action go away." Read-only users do not see the section.
   with 6.5k RFIs followed by the next All request (the project-wide `ROW_MEMOS` re-evaluation
   a `views` write causes; expected the same as any column save today) and note it in the PR.
 - [ ] **Step 4:** Commit `docs(internal-columns): CLAUDE.md, TODO`; merge the feature branch into
-  the integration branch `release/next3` (the people-directory plan branches from there; its
-  migration-19 gate checks `release/next3`, not `main`). Phase 1 release notes in `docs/TODO.md`:
+  the integration branch `release/next2` (instrumentation, stage 4, branches from there; its
+  migration-19 gate checks `release/next2`, not `main`). Phase 1 release notes in `docs/TODO.md`:
   "Use NYA columns for new RFIs; existing Excel log values stay in Excel until the Excel-log
   import lands (own plan, after people-directory); then each log is imported and marked
   read-only. NYA column values belong to the RFI across every round: when an RFI comes back
@@ -1764,8 +1880,8 @@ add action go away." Read-only users do not see the section.
   marked. Log formats (Export for INC 3 log, Add the INC 3 log's columns) are per project:
   existing projects keep the INC 3 log; new projects start with none (Project setup -> Log
   formats)." (rounds 2-3)
-- [ ] **Step 5 (you):** the PR `release/next3` -> `main` for this plan's commits, in master order
-  after small-batch's PR; merging deploys, so it is the user's step. After deploy: browser
+- [ ] **Step 5 (you, after Monday):** the PR `release/next2` -> `main` for this plan's commits, in
+  master order after small-batch's and retire-legacy's PRs; merging deploys, so it is the user's step. After deploy: browser
   check (user) of create, edit, conflict, export (view and INC 3 log), copy from another view,
   archive/restore on calog.
 
@@ -1773,16 +1889,16 @@ add action go away." Read-only users do not see the section.
 - *Merging a partial feature* ("no dormant pushes"): Tasks 1-9 land on one feature branch; the PR
   opens only after Task 9; nothing is visible until someone creates a column (opt-in per view).
 - *Migration ordering with the small-batch release*: small-batch (17) merges into
-  `release/next3` first; this branch rebases on it (Task 2 Step 0); PRs to `main` follow the
+  `release/next2` first; this branch rebases on it (Task 2 Step 0); PRs to `main` follow the
   same order, so 17 always reaches every database before 18.
 
 ---
 
 ## Task order and parallelism
-Across plans (master order, also in `docs/TODO.md`): small-batch (migration 17) merged first ->
-this plan (18) -> people-directory (19) -> retire-legacy A, B0/B1/B2, C1/C2, C3, D (they rebase
-onto this branch; see Global Constraints). Within this plan:
-1 -> 2 (hot files, alone; waits for 17 on `release/next3`, Step 0) -> 3 -> 4 -> 5 -> 6 -> 7 ->
+Across plans (master order, also in `docs/TODO.md`; consistency pass 2026-12-05): small-batch
+(migration 17) -> retire-legacy A-D (no migration) -> this plan (18) -> instrumentation (19) -> admin
+portal (20) -> response dashboard -> people-directory (21). Within this plan:
+1 -> 2 (hot files, alone; waits for 17 on `release/next2`, Step 0) -> 3 -> 4 -> 5 -> 6 -> 7 ->
 8 -> 8b -> 9 -> 10, **one after another in one worktree** (round 3: each task's failing tests
 would turn a parallel task's commit gate red; see Global Constraints "One working tree"). Each
 commit stages only its task's files. If the orchestrator parallelises anyway (e.g. 3 with 4,
@@ -1822,8 +1938,11 @@ No other branch may touch `views.py` `_view_rows` / `_group_result` while Task 4
 2. "Save as" from a view drops that view's own NYA columns (with a notice naming them); project-wide
    columns are copied. OK, or should Save as refuse instead?
 3. Release cut: phase 1 ships without Person ("Engr"), opt-in per view. Ship it alone, or hold it
-   for phase 2?
-4. Rolling a project back to legacy mode hides its NYA columns (values kept, the CLI warns). OK?
+   for phase 2? (Consistency pass default: phase 1 may ship before people-directory, which is built
+   after Monday; 8b's Text-"Engr" rule and the "A Person type is coming" help line are built; same
+   question as people-directory Q12.)
+4. *(Obsolete, consistency pass 2026-12-05: legacy mode is retired before this plan is built.)*
+   Rolling a project back to legacy mode hides its NYA columns (values kept, the CLI warns). OK?
 5. Every cell edit is audited with full before/after text (Notes up to 10,000 chars each). OK, or
    cap the audited text?
 6. On a conflict the user's typed text is kept and they choose "Keep theirs" / "Use mine"
@@ -2069,3 +2188,19 @@ No other branch may touch `views.py` `_view_rows` / `_group_result` while Task 4
    full `ENV_FILE=... PG_TEST_DB=cadocmgr_test_internal` prefix and `-rs`; a skipped `db` or
    `timing` test is a failed step (Global Constraints). The people-directory commands belong
    to that plan's owner.
+
+## Hardening log (consistency pass, 2026-12-05)
+- consistency pass: build order small-batch -> retire-legacy A-D -> this plan -> instrumentation ->
+  admin portal -> response dashboard -> people-directory; one integration branch `release/next2`;
+  migration 18 (gate `MIGRATIONS[-1][0] == 17`, retire adds none; 19 = instrumentation, 20 = admin
+  portal, 21 = people); legacy artifacts not built (`legacy_mode` 409, `mirror_config` filter,
+  `migrate-legacy` refusal, `mode legacy` warning, `loadFieldSource` legacy arm, `fieldList.json`
+  registration) since retire C2/B2 land first; open question 4 obsolete; open question 3 default now
+  "phase 1 may ship before people-directory" (Text-"Engr" rule + Person help line built).
+
+## Hardening log (converge r1, 2026-12-05; verified against `release/next2`)
+- converge r1: panel edit of a hidden column sent `expectedVersion: null` against a stored value (409 on every first edit) -> applied (Task 8 `setInternal` takes an explicit base version: the row's `_internal[key]` wins, else the panel's fetched `version`; the panel keeps the settled version; vitest added).
+- converge r1: `split_fields` ownership vs build order (retire C2 runs before Task 4; `views.py:1971` key still holds `tuple(fields)`) -> applied here (Global Constraints: Task 4 adds the strip and owns `test_nya_keys_do_not_change_group_cache_key`); the retire plan's side (drop the `nya:` assertion from C2 `test_view_cache_key_without_mode_override`, RL line ~978; reword RL hardening line ~1178 to "internal-columns adds `split_fields` after C2") is left to that plan's owner (not this file).
+- converge r1: every 409 but `acc_disconnected` is a `ConflictError` (`api.js:74-82`), so `column_archived` / `not_in_view` would hit the conflict branch and blank the cell -> applied (Task 6/8 dispatch on `err.body?.error`; vitest for both answers).
+- converge r1: Save-as checkbox placed in `ViewsConfig.jsx`; the dialog is `SaveViewDialog.jsx` (`MainPage.jsx:61`, `saveAsBody` `lib/views.js:295`) -> applied (Task 7 files/behaviour/tests; new `saveViewDialog.render.test.jsx`; `ViewsConfig.jsx` keeps only the 409 `view_has_internal_columns` wording).
+- converge r1: `test_overlay_query_uses_pk` asserted no Seq Scan on the whole-column path of a single-project fully filled fixture (Seq Scan is correct there) -> applied (EXPLAIN only on the `rfi_ids` path, PK scan required; whole-column path checked by the medians only).

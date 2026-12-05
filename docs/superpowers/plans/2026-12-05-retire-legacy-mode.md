@@ -1,8 +1,9 @@
 # Retire the legacy increment mode — spec + implementation plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: superpowers:subagent-driven-development (or
-> superpowers:executing-plans). Steps use checkbox (`- [ ]`) syntax. Plan only: **not built this
-> round**. TODO board item #4 (`docs/TODO.md:29-31`).
+> superpowers:executing-plans). Steps use checkbox (`- [ ]`) syntax. **Buildable now** (user
+> decision 2026-12-05: Phases A-D approved to build, stage 2 of the build order; merge to `main` only
+> after the Monday live re-check, §4a, and the user's OK). TODO board item #4.
 
 **Goal:** every project, new and existing, runs on one path (conditions mode, catalog field
 names, highlight rules). New projects start in conditions mode and the setup page offers to create
@@ -13,8 +14,9 @@ their views. Then the three legacy axes are removed one at a time, each behind a
 
 **Architecture:** the "expand, then contract" pattern (Fowler, *Parallel Change*) applied to code
 paths. (1) **Expand:** new projects get the live path, and the setup page can create their views.
-(2) **Gate:** read-only checks show that no project uses a legacy value (live DB, user OK), and a
-snapshot proof (local copy of live) shows the code change changes no view. (3) **Contract the
+(2) **Gate:** read-only checks show that no project uses a legacy value (local copy of live during
+the build; repeated against live on Monday, §4a), and a snapshot proof (local copy of live) shows
+the code change changes no view. (3) **Contract the
 code:** delete one axis per PR, frontend callers first, then the backend routes. (4) **Contract
 the schema:** a later, separately approved release drops the columns and tables (not in this
 plan). Feature-flag cleanup practice says the same (sources at the end): confirm that production
@@ -26,6 +28,90 @@ each removal on its own so a revert is one PR.
 suite; Postgres variants on the local DB only).
 
 ---
+
+## Consistency pass 2026-12-05 (binding; supersedes any conflicting order, branch, migration-number or gate text below)
+
+User decisions 2026-12-05: the user is away until Monday and wants unattended work. Legacy mode is
+retired in practice (UCSF, the only project, runs conditions mode; `FIELD_CATALOG_SOURCE` is unset =
+catalog), so retire-legacy Phases A-D are approved to **build now**, including deleting
+`fieldList.json` and the legacy paths. No live database access, no deploy and no merge to `main`
+without the user. Questions only the user can answer go to this plan's open questions (collected in
+`docs/TODO.md` "For Monday") with the default used meanwhile; they never block the build.
+
+- **One integration branch: `release/next2`** (worktree
+  `C:/Users/abindal/Documents/00_Python/CA_document_manager/.claude/worktrees/release-next2`):
+  origin/main + fastapi 0.165.2 / starlette 1.10.0, the scheduler full-sync window fix, the
+  single-file download deadline, the migrate-legacy decision-copy audit, and refactors that
+  **removed** `Store.detail_states`, `Store.rfi_folder_urns`, `Store.scope_without_detail`, added the
+  `acc/client.py` paging helpers `_offset_pages` / `_link_pages`, and moved the toast stacks into
+  `frontend/src/hooks/useToast.js`. Every feature branch is cut from the latest `release/next2` after
+  the previous plan merged into it, and merges back into it. There is no `release/next3` or
+  `release/next4`. Verify file:line against that worktree; cited lines are hints, Step 0 re-greps by
+  symbol name.
+- **Build order (one plan at a time; hot files strictly sequential):**
+  1 small-batch -> 2 retire-legacy (A, then B0/B1, C1/C2, C3, B2, D1, all stacked on `release/next2`;
+  converge r3: B2 runs **after** C2/C3, so `fieldList.json` goes only once the classifier, the legacy
+  view path and their tests are gone)
+  -> 3 internal-columns phase 1 -> 4 instrumentation -> 5 admin portal -> 6 response dashboard ->
+  7 people-directory (plan only; built after Monday) -> Excel-log import (own plan, after
+  people-directory).
+- **Migration numbers, assigned in build order:** 17 small-batch (audit log append-only) ·
+  retire-legacy none · 18 internal-columns · 19 instrumentation `sync_runs` · 20 admin portal audit
+  index · response dashboard none · 21 people-directory. Each still takes the **next free number at
+  build time**: its Step 0 asserts `db.MIGRATIONS[-1][0]` equals the predecessor in this list; on a
+  mismatch the builder stops and reports (never renumbers a migration any database has run;
+  `migrate()` skips recorded versions without comparing DDL). The same commit bumps every
+  `list(range(1, N))` in `tests/test_store_contract.py` (found by grep).
+- **`backend/views.py` order:** retire A2 -> C2 -> B2 -> D1 (converge r3: inside stage 2, C2 before
+  B2; the other plans' copy of this line still reads A2 -> B2 -> C2 -> D1, which only orders stage 2
+  internally, so this plan's order wins) -> internal-columns Task 4 ->
+  instrumentation Task 2 -> admin portal Task 2 -> response dashboard Task 3 -> people-directory.
+- **Cross-plan interfaces (resolved):**
+  - *Instrumentation* owns `backend/obs.py` (incl. `obs.record_view_build`, the only view-build
+    counter), the `sync_runs` table, `POST /api/client-events`, and creates `backend/app_admin.py`
+    (its Task 6 moves `/api/admin/health` and `/api/admin/metrics` out of `app.py` and adds
+    `/api/admin/sync-runs`). It adds no page of its own. *Admin portal* extends `app_admin.py`, reads
+    `obs.metrics()["views"]`, owns `?page=admin` / `pages/AdminPage.jsx`, the audit search index and
+    `GET /api/admin/responses`. *Response dashboard* owns `GET /api/projects/{pid}/dashboard`,
+    `backend/dashboard*.py`, `?page=dashboard`, and never touches `app_admin.py`.
+  - Admin before dashboard: admin Task 4b (`/api/admin/responses`, reads `DashboardService`) and the
+    Projects-overview headline numbers are built **right after dashboard Task 4** (in stage 6), not in
+    stage 5. Admin Task 6 adds `?page=admin` to `App.jsx` / `ProjectSwitcher.jsx` first; dashboard
+    Task 7 rebases onto it. Instrumentation Task 9 (its sections inside the portal) is built in stage
+    5 right after admin Tasks 6-9; instrumentation Task 8 (`App.jsx` telemetry init) in stage 4.
+  - Dashboard before people-directory: the dashboard creates `backend/nya_ball.py`
+    (`STAMP_TOLERANCE`, `observed_entry`, `with_nya_since`, `ball_state`, `is_overdue`, `due_day`)
+    and `Store.conditions_since` (its Task 1 / 3b); people-directory Task 9b imports them instead of
+    defining them. The dashboard builds the `byEngineer` contract but, until people-directory, only
+    its `{"column": null, "reason": "no_person_column"}` answer can occur (internal-columns phase 1
+    refuses `person` columns); the Person / directory wiring (`people_map`, `directory_labels`,
+    `people_tally.counts`, parity test `test_engineer_counts_match_people_tally`) is a
+    people-directory task. The admin portal's People tab (`GET /api/admin/members`, Task 9 part)
+    reads the directory, so it is built in stage 7 with people-directory (admin Q4 default "wait").
+  - Retire-legacy C2/D1 land before stages 3-6, so no later plan builds: a `legacy_mode` 409
+    branch, a `LegacyMode` error, a `mirror_config` filter, a `migrate-legacy` / `conditions_cli
+    mode` guard or warning, a `catalog_source` cache-key element, a `legacy` arm of
+    `loadFieldSource`, a `fieldList.json` entry, the admin "Increment rules" column, a
+    `notAvailable: "legacy_mode"` answer, or a `legacy` view-build kind. `conditionsShadow` and the
+    highlight shadow are already gone from admin health when instrumentation Task 6 moves the route
+    (it moves what is there; `conditionsMode` stays one release as retire C2 says).
+- **Live and deploy:** none in this build. Retire-legacy's live gates run on the local copy of live
+  (`cadocmgr_dev` via `.env.local`), and each is listed again as a **Monday live re-check** before
+  any merge to `main`. PRs to `main` are user steps after Monday, in build order (default split:
+  `docs/TODO.md` "For Monday" item 1).
+
+**For this plan (stage 2):** Phases **A, B, C and D are approved and buildable now**, one after the
+other, all stacked on `release/next2` (they no longer branch from a deployed `main`). The "needs the
+user's OK" marks below now mean: **merge to `main` needs the Monday live re-check (§4a) and the
+user's OK**; building does not wait. Every phase's Step 0 asserts `db.MIGRATIONS[-1][0] == 17`
+(this plan adds none). Live gates G-B0, G-B1, G-B2, G-C0, G-C1 and G-D0 run on the local copy of
+live (`cadocmgr_dev`) during the build and are repeated on Monday (§4a). Not built in this round:
+B3 (`/rfis/attributes` alias removal) and the removal of the two `/config/increments` routes, which
+wait for the release after this one deploys (stale browser tabs; C2 keeps them as stubs: GET
+returns the stored `config:increments` unchanged, POST always answers 410 `retired`), and the C3
+real-sync check against ACC (needs the user's OK to connect ACC locally, Q8; Monday).
+Internal-columns, instrumentation, the admin portal and the dashboard are built **after** this plan,
+so C2 finds none of their legacy artifacts and they never add any.
 
 ## 0. Where we stand (verified 2026-12-05 against the code and the local copy of live)
 
@@ -41,7 +127,7 @@ Local `cadocmgr_dev` (a live copy; read-only query, `default_transaction_read_on
 | `attribute_labels` rows (UCSF) | 89 |
 | Schema | migrations 1-16 |
 
-**Re-check on live before Phase B** (Task 0): the local copy can be days old.
+**Re-check on live before merging to `main`** (Monday, §4a): the local copy can be days old.
 
 What is **not** done from the earlier plans:
 - Condition-builder **Task 22** ("new projects start in conditions mode") was never built.
@@ -88,7 +174,7 @@ What is **not** done from the earlier plans:
 | `backend/conditions/project.py:360-366` (`effective_mode`) | override + column | return `"conditions"` for a `conditions` row; a `legacy`/`shadow` row -> `"conditions"` **plus a once-per-process ERROR log** (loud; see Task C3 "What can go wrong") |
 | `backend/views.py:6-12` (docstring), `:88-89` (`SHADOW_RATE`, `SHADOW_MAX_LINES`), `:1176-1218` (`conditions_mode`, `shadow_sample`), `:1280-1310` (`_base_context`: increment options for the classifier), `:1350-1380` (`_bucket`), `:1468-1560` (`view()` legacy branch, `_legacy_view`), `:2120-2230` (`_sampled`, `_shadow`, `_differences`), `:2335-2385` (`decide` legacy branch, `_legacy_mirror`), `:2396-2440` (`_decide_view` mirror into `review_decisions`) | legacy views, shadow, decision mirror | delete; `decide` by name keeps only the `_alias` branch |
 | `backend/classify.py` (250 lines), `tests/test_classify.py` (507) | INC classifier | delete **after** its rule moves to `conditions/presets.py` (Task A2) and its cases are pinned there |
-| `backend/conditions_legacy.py` (231 lines) | legacy -> data converter, `legacy_base_filter(_v1)`, `mirror_config`, `legacy_signature_fresh` | split: the **current** rule moves to `conditions/presets.py` (Task A2, kept: new projects need it); `column_keys` moves to `conditions/presets.py`; the rest is deleted in Phase C |
+| `backend/conditions_legacy.py` (231 lines) | legacy -> data converter, `legacy_base_filter(_v1)`, `mirror_config`, `legacy_signature_fresh` | split: the **current** rule moves to `conditions/presets.py` (Task A2, kept: new projects need it); `column_keys`, `legacy_columns` (renamed `view_columns`; `app_conditions._view_json` uses it for every listed view) with `_field_meta`, `_is_label`, `_BUILTINS`, `DEFAULT_FIELDS` move to `conditions/presets.py` (kept); `classify.parse_view_increment` + `VIEW_RE` move to `conditions/tags.py` (kept: the conditions-mode `?view=` alias, `views.py:1681-1683`); the rest is deleted in Phase C |
 | `backend/app.py:661-700` (`_mirror_into_views`, imports `classify.parse_view_increment` :666), `:1121-1136` (`GET/POST /config/increments`) | legacy config routes | delete (the POST already returns 410 in conditions mode) |
 | `backend/app_conditions.py:820-845` (`_mirror_increments`) | view -> `config:increments` mirror | delete (stops writing `app_config.increments`) |
 | `backend/app.py:1067-1075` | admin health `conditionsMode`, `conditionsShadow` | drop `conditionsShadow`; `conditionsMode` stays one release (ops readers), then goes |
@@ -143,41 +229,32 @@ Inventory gate for every PR: `grep -rn "<axis terms>" backend frontend/src tests
    fixed with `conditions_cli mode --project <id> conditions --confirm`, which exists until C2),
    (b) gate G-C0, (c) the C2 ERROR fallback, (d) the Views-section notice for a non-conditions
    listing (A4).
-   **Migration-number rule (same in all plans):** fixed numbers, 17 = small-batch, 18 =
-   internal-columns, 19 = people-directory. This plan owns **no** number. No "next free number"
-   fallback anywhere (`migrate()` skips any recorded version without comparing its DDL).
+   **Migration-number rule (same in all plans; consistency pass 2026-12-05):** numbers assigned in
+   build order, 17 = small-batch, 18 = internal-columns, 19 = instrumentation `sync_runs`, 20 =
+   admin portal audit index, 21 = people-directory; each still checked as "next free at build time"
+   by its plan's Step 0 (`migrate()` skips any recorded version without comparing its DDL, so a
+   mismatch stops the builder, never a renumber). This plan owns **no** number.
    The schema contract (drop `conditions_mode` / `highlight_source` /
    `attribute_labels` / `review_decisions` or `view_decisions` / `config:increments` +
    `shadow:conditions` rows / `rfi_derived.received_at`) is Phase E: a separate plan, a separate
    user OK and a raised `GRANDFATHERED_THROUGH`.
-1a. **Master order across plans (binding; also to be written into `docs/TODO.md` by the
-   orchestrator):** **`release/next2`** (unmerged integration branch: refactor/when-touched,
-   fix/later-backend, deps phase 2; it already edits `pg_store.py`, `store.py`, `tests/fakes.py`,
-   `tests/test_store_contract.py`, `app.py`, `conditions_cli.py`, `ProjectSetupPage.jsx`,
-   `MainPage.jsx` and adds `frontend/src/hooks/useToast.js`) → small-batch (17) → retire **A**
-   (no migration) → internal-columns (18) → people-directory (19) → (Excel-log import, if its plan
-   exists by then; see below) → **B0 / B1 / B2** (B3 rides with C2) → **C1 / C2** → **C3** → **D**.
-   `views.py` is treated as hot throughout. **Why A moved up (round 3):** TODO Goal 2 says a
-   second project is coming soon, and until A ships `create_project` stores `legacy` (column
-   default), so a new project gets no condition settings on the setup page and only the CLI
-   (`migrate-legacy`, UCSF-tuned `inc-1..6`) gets it out. A is small and has no migration now.
-   **Cross-plan edits this needs (orchestrator, not this plan's owner):** internal-columns and
-   people-directory branch after A has merged into `release/next3`; people-directory's
-   "retire A (20)" / "If retire A must jump ahead, it keeps 20" lines and its migration list
-   (`20 = retire-legacy A1`) drop retire's number; `docs/TODO.md` and the spec's Constraints line
-   get the new order. Internal-columns may keep its `legacy_mode` 409 branches (a legacy row can
-   still be made with `conditions_cli mode`); C2 deletes them as listed.
-   **Branching (stacked integration branch):** small-batch, retire **A**, internal-columns and
-   people-directory stack on one integration branch `release/next3`, cut from `release/next2`.
-   Each plan branches from `release/next3` after the previous plan merged **into it**; its Step 0
-   gate checks that branch, not `main` (for A: small-batch merged, `db.MIGRATIONS[-1][0] == 17`
-   on the base, and still 17 after A). The merge order into `main` is the same as the stack
-   order, so the fixed migration numbers hold.
-   Each PR to `main` (merge = deploy) is a separate **(you)** step, in that order.
-   **Phases B, C, D are not stackable:** their gates read live (G-B0/B1/B2 need the B0 command
-   deployed, G-C0 runs `inc-rule` from deployed `main`, G-D0 reads live), so each of them
-   branches from `main` after the user merged and deployed the previous item (**(you)** step,
-   listed in each phase's PR section).
+1a. **Master order across plans (consistency pass 2026-12-05; binding):** see "Consistency pass"
+   at the top. This plan is stage 2: release/next2 (already built) -> small-batch (17) -> **retire A
+   -> B0 / B1 -> C1 / C2 -> C3 -> B2 -> D1** (no migration; tags `retire-before` before A and
+   `retire-after` after D1, §4a) -> internal-columns (18) ->
+   instrumentation (19) -> admin portal (20) -> response dashboard -> people-directory (21, after
+   Monday) -> Excel-log import. `views.py` is treated as hot throughout. **Why A first:** TODO Goal 2
+   says a second project is coming soon, and until A ships `create_project` stores `legacy` (column
+   default). **Why B-D now:** the user retired legacy mode (2026-12-05) and approved the cleanup, and
+   the later plans then never build legacy branches (no `legacy_mode` 409s, no `mirror_config`
+   filter, no `catalog_source` key element).
+   **Branching (one stacked integration branch):** every phase branches from `release/next2` after
+   the previous one merged **into it**; its Step 0 gate checks that branch, not `main`
+   (`db.MIGRATIONS[-1][0] == 17` on the base, and still 17 after the phase). Gates that used to read
+   live (G-B0/B1/B2 needed the B0 command deployed, G-C0 ran `inc-rule` from deployed `main`, G-D0
+   read live) now run on the local copy of live (`cadocmgr_dev`, `.env.local`) from the branch, and
+   are repeated on Monday (§4a) before any PR to `main`. PRs to `main` (merge = deploy) are
+   separate **(you)** steps after Monday, in build order (default split: TODO "For Monday" item 1).
    **Step 0 of every phase:** re-grep each anchor this plan cites (function/constant names, not
    line numbers) on the branch it is based on; §1's line numbers are from `37fc325` and are
    hints only (`release/next2` already moves `pg_store.py` -23, `test_store_contract.py` -24,
@@ -227,10 +304,12 @@ Inventory gate for every PR: `grep -rn "<axis terms>" backend frontend/src tests
    logs ERROR once per process and project, admin health shows it, and the views serve the
    conditions path (it exists for every project after Task A1 + gate). No data is deleted.
    Fields that hold data are never hidden. No ids in the UI or in exports.
-5. **Proofs run on the local copy of live** (`scripts/local_db_refresh.py --yes` ->
-   `cadocmgr_dev`, then `snapshot_cli take` with the old and the new code). Live is touched only
-   for read-only gates (`psql` with `default_transaction_read_only=on`) and post-deploy `take`
-   from a **deployed-`main` worktree**, both with the user's OK (`ENV_FILE=.env.production
+5. **Proofs and gates run on the local copy of live** (`cadocmgr_dev`, refreshed 2026-12-05;
+   `snapshot_cli take` with the old and the new code; the gate commands with `ENV_FILE=<main
+   checkout>/.env.local`). No live access in this build. Live is touched only on Monday, with the
+   user's OK, for the re-check in §4a (a fresh read-only copy via `scripts/local_db_refresh.py
+   --yes`, read-only `psql` with `default_transaction_read_only=on`, the `az` settings read) and
+   post-deploy `take` from a **deployed-`main` worktree** (`ENV_FILE=.env.production
    PG_ALLOW_REMOTE=1`). No branch code runs against live (rule 5; there are no migrations
    anyway).
 6. **Tests:** `poetry run pytest -n auto` green before every commit. Postgres variants of the
@@ -282,19 +361,52 @@ Inventory gate for every PR: `grep -rn "<axis terms>" backend frontend/src tests
 
 | Phase | PRs | Gate before merge | Rollback | Needs the user |
 |---|---|---|---|---|
-| **A** New projects start in conditions mode + setup "Views" | A (backend + frontend, one PR; no migration) | fast suite, PG variants, **local** browser check (`AUTH_MODE=dev`, `cadocmgr_dev`) | revert PR (old code runs conditions projects fine; nothing in the schema changed) | OK to merge; Q1, Q4, Q11 |
-| **B** Retire the catalog axis (Piece 2 Task 17) | B1 frontend, B2 backend, B3 alias route | G-B0 Azure setting, G-B1 Increment options, G-B2 labels, local `take`/`compare` identical | revert PR; `fieldList.json` returns with it | **explicit OK (TODO says "(you) OK")**, live read-only gate |
-| **C** Retire legacy/shadow modes + increments config + classifier | C1 frontend, C2 backend, C3 sync fallback rename | G-C0 all projects `conditions`, local `take`/`compare` identical, `prove` none | revert PR = code back; legacy *data* stale (Q2) | **explicit OK (point of no return for legacy data)** |
-| **D** Retire legacy highlights | D1 (backend + tiny frontend) | G-D0 all projects `rules`, `take`/`compare` identical | revert PR | OK |
+| **A** New projects start in conditions mode + setup "Views" | A (backend + frontend, one PR; no migration) | fast suite, PG variants, **local** browser check (`AUTH_MODE=dev`, `cadocmgr_dev`) | revert PR (old code runs conditions projects fine; nothing in the schema changed) | OK to merge (after Monday); Q1, Q4, Q11 |
+| **B** Retire the catalog axis (Piece 2 Task 17) | B1 frontend, B2 backend (B3 alias route: next release) | G-B0 Azure setting (user-confirmed unset; Monday `az` read), G-B1 Increment options, G-B2 labels on the local copy, local `take`/`compare` identical; Monday re-check §4a | revert PR; `fieldList.json` returns with it | approved to build 2026-12-05; merge after the Monday re-check |
+| **C** Retire legacy/shadow modes + increments config + classifier | C1 frontend, C2 backend, C3 sync fallback rename | G-C0 all projects `conditions` (local copy), local `take`/`compare` identical, `prove` none; Monday re-check §4a + `pg_dump` | revert PR = code back; legacy *data* stale (Q2) | approved to build 2026-12-05; merge after the Monday re-check (point of no return for legacy data) |
+| **D** Retire legacy highlights | D1 (backend + tiny frontend) | G-D0 all projects `rules` (local copy), `take`/`compare` identical; Monday re-check §4a | revert PR | approved to build; merge after Monday |
 | **E** Schema contract + leftovers | separate plan | one release after D, user OK | restore from `pg_dump` | yes |
 
-**Branch bases:** A stacks on `release/next3` (§2 item 1a). B0, B1, B2, C1, C2, C3 and D1 each
-branch from `main` after **(you)** merged and deployed the previous item, because their gates
-read live. The unattended build therefore stops after Phase A until that merge.
+**Branch bases (consistency pass 2026-12-05; order converge r3):** A, B0, B1, C1, C2, C3, B2 and
+D1 all stack on `release/next2`, in that order, each after the previous merged into it. The
+unattended build runs through D1; nothing waits for a deploy. **Why B2 after C:** B2 deletes
+`fieldList.json` and `fields.increment_options`; `tests/test_classify.py:10-19` reads the file at
+import and `test_views.py` / `test_views_conditions.py` / `test_conditions_cli.py` import
+`increment_options` for the legacy classifier paths that C2 deletes, so B2 before C2 cannot reach a
+green fast suite. **Proof tags (local, not pushed):** `retire-before` = the `release/next2` commit
+just before Task A1 (small-batch merged, migration 17); `retire-after` = the D1 commit, set before
+internal-columns branches. Both are at migration 17, so neither migrates the copy past the other. B3 and the `/config/increments` route removal are not
+built in this round (next release).
 
-Order rationale: A first (new projects stop entering legacy at all, so the gates stay true). B
-next (the TODO says catalog first; it is the smallest axis and UCSF has read the catalog since
-Piece 2 Task 16). C is the largest. D is independent of C but touches the same `views.py` lines,
+### 4a. Monday live re-check (before any PR of this plan to `main`; user present, read-only)
+
+1. **(you)** OK to touch live read-only. `MSYS_NO_PATHCONV=1 az webapp config appsettings list -g
+   projectfinder -n nya-cadocmgr-api --query "[?name=='FIELD_CATALOG_SOURCE']"` -> empty or `catalog`
+   (G-B0; the user said it is unset).
+2. Read-only `psql` on live (`SET default_transaction_read_only = on`): `SELECT id, name,
+   conditions_mode, highlight_source FROM projects;` -> every row `conditions` / `rules` (G-C0 /
+   G-D0); a second project created since 2026-12-05 is the case to look for.
+3. `poetry run python scripts/local_db_refresh.py --yes` (read-only dump of live -> fresh
+   `cadocmgr_dev`), then rerun on that copy, from a worktree at tag `retire-gates` (the last
+   `release/next2` commit before B2 deletes `catalog_cli legacy-check`; the tag is set in Task B0):
+   G-B1 / G-B2 (`catalog_cli legacy-check`), G-C0's `conditions_cli inc-rule --project <id>` dry run,
+   G-C1; then the retire proof on the same fresh copy: `snapshot_cli take` first from a worktree at
+   tag `retire-before` (`backups/retire-monday-before.json`), then from a worktree at tag
+   `retire-after` (`retire-monday-after.json`), `compare` identical and `moves` no move. Any
+   difference: stop, nothing merges. Not `main` vs `release/next2` HEAD: by Monday HEAD also holds
+   stages 3-6 (internal-columns adds the "Back with NYA since" field to the `fields` section,
+   `2026-12-04-internal-columns.md:769-770`), whose intended differences would hide a retire
+   regression. A `main` vs HEAD `compare` may be run afterwards as **informational only**, each line
+   attributed to the stage that intends it (never a gate for this plan).
+4. **(you)** `pg_dump` backup of live (`backups/cadocmgr-pre-retire-C-<date>.dump`) before the PR
+   carrying C2 merges.
+5. C3 only: the real-sync check (Task C3) if the user OKs connecting ACC locally (Q8); C2 / C3 merge
+   in the weekday 06-18 PT window.
+
+Order rationale: A first (new projects stop entering legacy at all, so the gates stay true). B0/B1
+next (gate command + `retire-gates` tag; frontend stops reading `/rfis/attributes`). C1-C3 then
+remove the classifier and legacy view path, and B2 removes the catalog axis only after them
+(converge r3: B2 first would delete `fieldList.json` under tests C2 deletes later). C is the largest. D is independent of C but touches the same `views.py` lines,
 so it runs after C (hot-file rule).
 
 ---
@@ -339,7 +451,8 @@ so it runs after C (hot-file rule).
       ids, see above),
       each with the **current increment rule** (`legacy_base_filter`, moved to
       `conditions/presets.py`) as review rules, so the "a doubt only on a mismatch" behaviour is
-      the same as UCSF's. **No RFI may end up in no view** (loud failures; an RFI that names no
+      the same as UCSF's, generalised to the chosen tag set (its id in every leaf, its
+      from..to range in every loop; see A2). **No RFI may end up in no view** (loud failures; an RFI that names no
       increment, common early in a job, would be in no INC view): the card has a checkbox
       `Also create "All RFIs" (every RFI, increment or not)`, **on** by default; with it the
       request adds `"withAll": true` and the store writes `INC 1..N` + `All RFIs` (last
@@ -350,8 +463,10 @@ so it runs after C (hot-file rule).
       the reference (classify's no-dropdown behaviour), and the response carries a notice shown
       in the section: `The Increment field isn't used to place RFIs: no field named "Increment" in this project` (existing `IncrementField.warning()` wording).
   - Shared views exist: the section lists them (name, "Review rules" badge when a base filter is
-    set) with **Edit views** (opens the existing `ViewsConfig` via MainPage's "More view settings"
-    deep link `?page=main&edit=views`) and no starter cards. The starters never replace or add to
+    set) with **Edit views**, which opens the RFI list with ConfigTab on "Edit views"
+    (`ViewsConfig`). That link does **not exist yet** (App.jsx `PAGES` = setup/highlights only;
+    nothing reads an `edit` param); Task A4 builds it: `?edit=views` (no `page`), read once by
+    MainPage, honoured only with `edit_rules`, then removed from the URL. No starter cards. The starters never replace or add to
     existing views (Q4: offer "add increment views" later).
 - **Setup checklist** gains step 5 **"Create the views"** (required: an active project with no
   views opens to an empty page). Done text: `{n} views: {first}, {second}…`; to-do text:
@@ -364,7 +479,8 @@ so it runs after C (hot-file rule).
   (No ids, no "conditions mode" jargon.)
 - API: `POST /api/projects/{pid}/views/starter` body `{"preset": "all"}` or
   `{"preset": "increments", "tagSetId": "<id>"}` or
-  `{"preset": "increments", "tagSet": {"word": "INC", "from": 1, "to": 6}}`, each increments
+  `{"preset": "increments", "tagSet": {"word": "INC", "from": 1, "to": 6}}` (id/name derived
+  server-side, A3), each increments
   body with `"withAll": true|false` (missing = `true`, so an old or hand-written client never
   leaves RFIs unlisted); access
   `edit_settings` for both presets; 409 `views_exist` when any shared view
@@ -376,6 +492,9 @@ so it runs after C (hot-file rule).
   `view_created` rows the store already writes.
 
 ### Task A1: create projects in conditions mode **[HOT: db, pg_store, fakes, test_store_contract]**
+
+**Before any A1 edit:** tag the current `release/next2` commit (small-batch merged, migration 17)
+`retire-before` (local, not pushed; §4 Proof tags, used by the Monday proof §4a step 3).
 
 **Files:** no `backend/db.py` change and no migration (§2 item 1; the migration-list tests stay
 at small-batch's `list(range(1, 18))`);
@@ -438,16 +557,29 @@ at small-batch's `list(range(1, 18))`);
 ### Task A2: increment preset module (move the current rule out of `conditions_legacy`)
 
 **Files:** Create `backend/conditions/presets.py`; Modify `backend/conditions_legacy.py` (import
-`increment_base_filter`, `column_keys` from presets; keep the old names as aliases until
-Phase C), `backend/views.py:39` (import `column_keys` from presets); Test
-`tests/test_conditions_presets.py` (new), `tests/test_conditions_legacy.py` (unchanged, must stay
-green).
+`increment_base_filter`, `column_keys`, `view_columns` (as `legacy_columns`), `DEFAULT_FIELDS`
+from presets; keep the old names as aliases until Phase C), `backend/classify.py` (re-export
+`parse_view_increment` / `VIEW_RE` from `conditions/tags.py`), `backend/views.py:38-39` (import
+`column_keys` from presets and `parse_view_increment` from `conditions.tags`),
+`backend/app_conditions.py:56` (import `view_columns` from presets; used by `_view_json` :188 for
+every view in the listing), `backend/conditions/tags.py` (gains `VIEW_RE` +
+`parse_view_increment`, moved verbatim from `classify.py:81, 245-250`; tags.py imports nothing
+from classify, so no cycle); Test `tests/test_conditions_presets.py` (new),
+`tests/test_conditions_tags.py` (added cases), `tests/test_conditions_legacy.py` (unchanged, must
+stay green). After A2 no conditions-mode code path imports `classify` or `conditions_legacy`
+except legacy-only paths C2 deletes (`views.py` `classify` / `collect_evidence` /
+`evidence_signature` in the legacy branch; `app_conditions.py:824` `mirror_config`;
+`app.py:667-668` `_mirror_into_views`).
 
 **Interfaces:**
 ```python
 # backend/conditions/presets.py (pure, no I/O)
-def increment_base_filter(n: int, increment_key: str | None) -> dict
-    # == conditions_legacy.legacy_base_filter(n, key) when key is a str;
+def increment_base_filter(n: int, increment_key: str | None, tag_set: dict) -> dict
+    # tag_set = the saved tag-set JSON (TagSet.to_json shape). Every has_tag leaf uses
+    # tag_set["id"]; the settled (_review) and _shares loops run over
+    # range(values.from, values.to + 1) (never the fixed _INCS = range(1, 7)); leaf labels use
+    # tag_set["word"]. ValueError when n is outside from..to.
+    # == conditions_legacy.legacy_base_filter(n, key) when tag_set == LEGACY_TAG_SET and key is a str;
     # key None: the same rule with the type as the only reference (no dropdown leaves)
 def increment_views(tag_set: dict, increment_key: str | None, columns: list[dict]) -> list[dict]
     # [{"id": new_view_id(f"{word} {n}"), "name": f"{word} {n}", "visibility": "shared",
@@ -458,15 +590,35 @@ def increment_views(tag_set: dict, increment_key: str | None, columns: list[dict
 def all_rfis_view(columns: list[dict]) -> dict
 def starter_columns(catalog) -> list[dict]   # default columns + the two NYA date columns
 def column_keys(columns) -> list[str]         # moved verbatim from conditions_legacy:188
+def view_columns(fields, catalog=None) -> list[dict]
+    # == conditions_legacy.legacy_columns, moved verbatim (renamed) with its helpers
+    # _field_meta, _is_label, _BUILTINS (conditions_legacy.py:135-185) and DEFAULT_FIELDS
+    # (:139; pinned to frontend fieldDefaults.js); starter_columns builds on DEFAULT_FIELDS
+# backend/conditions/tags.py (added)
+VIEW_RE; def parse_view_increment(view) -> int | None   # moved verbatim from classify.py:81, 245-250
+    # used by views.py _alias (:1681-1683, the "INC3" spellings of ?view=) after C2
 ```
-Today `legacy_base_filter` is hard-wired to the `inc` tag-set id and values 1..6 (`_INCS`,
-`conditions_legacy.py:32`). The preset takes the tag set's id/word/range, so a project with
-"Phase 1-4" works. The leaf shapes are identical for `inc` / 1..6 (pinned).
+Today `legacy_base_filter` is hard-wired to the `inc` tag-set id (`_tag`,
+`conditions_legacy.py:61`, `LEGACY_TAG_SET["id"]`) and values 1..6 (`_INCS`, :30, used by
+`_review` :76-77 and `_shares` :94-96). The move is therefore not verbatim for these three
+helpers: they take the tag set as a parameter (`conditions_legacy` keeps calling them with
+`LEGACY_TAG_SET`, so its output is byte-identical; `legacy_base_filter_v1` stays frozen as is).
+`TagSet.from_json` bounds values to the set's from/to (`conditions/tags.py:76-81`) and the engine
+looks up `ctx.tag_sets[leaf.tag]` (`engine.py:253`), so a hard-wired `inc` / 1..6 would fail to
+compile for a `phase` set (`review_rules_unusable`, group served degraded) and miss INC 7+
+mismatches for INC 1..10.
 
 - [ ] **Step 1: failing tests:**
   `test_increment_base_filter_equals_legacy_for_inc_1_to_6` (for n in 1..6, for a real key and
-  None: `presets.increment_base_filter(n, k) == conditions_legacy.legacy_base_filter(n, k)` for
+  None: `presets.increment_base_filter(n, k, LEGACY_TAG_SET) == conditions_legacy.legacy_base_filter(n, k)` for
   str keys);
+  `test_increment_base_filter_uses_tag_set_id_and_range` (tag set `phase` 1..4: every leaf's
+  `tag` is `phase`, every leaf value is within 1..4, and both rules compile in a context holding
+  only that tag set);
+  `test_increment_base_filter_wide_range_sees_inc_7` (tag set `inc` 1..10: an RFI titled
+  "INC 7" whose Increment field says INC 3 is `review` in view 7 and view 3 through the compiled
+  rule, as `classify.mismatch` would say);
+  `test_increment_base_filter_refuses_n_outside_range` (ValueError);
   `test_increment_base_filter_without_field_matches_classify` (table of RFIs: the
   `classify.classify(ev, n)` bucket with **empty options** == the compiled preset's bucket; reuse
   the cases of `tests/test_classify.py` for title/type/question, including ranges "INC 2-4",
@@ -476,7 +628,15 @@ Today `legacy_base_filter` is hard-wired to the `inc` tag-set id and values 1..6
   `test_increment_views_ids_are_generated_never_fixed` (two calls give disjoint ids; no id
   equals `{tagSet}-{n}`; ids are slug+hex, never UUIDs);
   `test_starter_columns_include_required_nya_dates`;
-  `test_all_rfis_view_has_no_base_filter`.
+  `test_all_rfis_view_has_no_base_filter`;
+  `test_view_columns_equals_legacy_columns` (saved fields with raw-id labels, missing types,
+  duplicates, with a catalog and without: `presets.view_columns(f, cat) == conditions_legacy.legacy_columns(f, cat)`),
+  `test_default_fields_pinned` (presets `DEFAULT_FIELDS` is `conditions_legacy.DEFAULT_FIELDS`);
+  in `test_conditions_tags.py`: `test_parse_view_increment_moved` ("INC 3", "inc3", " INC 6 " ->
+  n; "INC 7", "Custom Search", None -> None; `classify.parse_view_increment is tags.parse_view_increment`);
+  `test_conditions_modules_do_not_import_legacy` (AST scan: `app_conditions.py` has no
+  module-level import from `classify` / `conditions_legacy`; `views.py` imports
+  `parse_view_increment` and `column_keys` from their new homes).
 - [ ] **Step 2:** run, FAIL. **Step 3:** implement by moving code (no rewrite).
   `conditions_legacy` re-exports, so `inc-rule` / `migrate-legacy` stay byte-identical.
   **Step 4:** `poetry run pytest -n auto` green, including `tests/test_conditions_legacy.py`.
@@ -511,8 +671,14 @@ Tag set path: when the body has `tagSet` (not `tagSetId`), the route first saves
 through the same function the `PUT /settings/tags` route uses (`_add_settings_routes`,
 `app_conditions.py:845+`: version check, sync lock wait up to `SETTINGS_LOCK_WAIT` 20 s, audit
 `tag_sets_updated`, rescope). Factor the PUT body into `_save_settings(store, ctx, name, value,
-version)` and call it from both places. Then it creates the views. When the tag set already
-exists (same id), return 409 `tag_set_exists` and let the UI pick it via `tagSetId`.
+version)` and call it from both places. Then it creates the views.
+The inline body's tag set gets: `word` = the body's word (trimmed), `values` = from/to,
+`id` = slug(word) with the same rule as the UI's `assignTagSetIds` (`lib/conditionsSetup.js:185`:
+lowercase, non `[a-z0-9]` runs to `-`, trimmed, 30 chars, `tags` when empty), so "INC" -> `inc`,
+"Phase" -> `phase`; `name` = `Increment` when the word folds to `INC` (as `LEGACY_TAG_SET`),
+else the word; `misspellings` = `LEGACY_TAG_SET.misspellings` for INC, else `[]` (Q5).
+`tag_set_exists` (409, nothing written) fires when a saved tag set already has that id **or**
+the same folded name; the UI then re-reads the tag sets and retries with `tagSetId`.
 
 - [ ] **Step 1: failing tests** (`test_app_conditions.py`):
   `test_starter_all_creates_one_shared_view`,
@@ -532,8 +698,14 @@ exists (same id), return 409 `tag_set_exists` and let the UI pick it via `tagSet
   `test_starter_route_triggers_prewarm` (`views/starter` does not match `runtime._NO_PREWARM`;
   any edit to that regex appends an alternative to the then-current text, never restates it),
   `test_starter_missing_increment_field_notice` (201 + notice text exact, no ids),
-  `test_starter_tag_set_busy_sync_lock` (lock held -> 409 `busy`, the same code the settings
-  route returns, nothing written);
+  `test_starter_views_compile_for_any_tag_set` (parametrized: `{"word": "Phase", "from": 1, "to": 4}`
+  and `{"word": "INC", "from": 1, "to": 10}`: 201, the saved tag set id is `phase` / `inc`,
+  every created view's group request serves **undegraded** (no `review_rules_unusable`), and
+  for INC 1..10 an RFI titled INC 7 with Increment field INC 3 is in review in `INC 7`),
+  `test_starter_tag_set_exists` (a saved set with id `inc`, or a set named "inc" with another
+  id, then an inline INC body -> 409 `tag_set_exists`, nothing written),
+  `test_starter_tag_set_sync_running` (lock held -> 409 `sync_running`, the same code the settings
+  route returns (`app_conditions.py:870-873`; `busy` is the 503 download code), nothing written);
   contract: `test_create_views_atomic_all_or_nothing` (second view duplicate name -> nothing
   stored), `test_create_views_atomic_concurrent_second_refused` (PG variant: two threads, one
   wins, the other gets `ViewsExist`),
@@ -550,9 +722,9 @@ exists (same id), return 409 `tag_set_exists` and let the UI pick it via `tagSet
 - *Tag set saved, then the view insert fails* (two transactions): the tag set stays, which is
   harmless (Tags shows it) and the retry uses `tagSetId`. The UI handles the 409
   `tag_set_exists` by re-reading the tag sets and retrying with the id, once, quietly.
-- *Rescope after the tag-set save runs a sync-locked step:* a sync is running → `busy` (409)
-  after 20 s; the UI says `A sync is running. Try again in a minute.` (existing
-  `describeSetupError` path).
+- *Rescope after the tag-set save runs a sync-locked step:* a sync is running → `sync_running` (409)
+  after 20 s (the shared settings-save helper returns the existing code); the UI shows the existing
+  `lib/setup.js` copy `A sync is running — try again in a minute.` (`describeSetupError` path).
 - *View-generation caches:* the view inserts move `view_generation` (views are a context input)
   → the prewarmer rebuilds on its next pass (write-route debounce 3 s). Nothing extra.
 - *Huge N* (`to` = 500): the tag-set validator bounds the range (reuse its existing limit). If it
@@ -566,14 +738,22 @@ exists (same id), return 409 `tag_set_exists` and let the UI pick it via `tagSet
 `conditionSettings` is shown; pass the listing it already loads at :129-158),
 `frontend/src/lib/setupChecklist.js` (+ test), `frontend/src/components/setup/SetupChecklist.jsx`
 (`views` prop), `frontend/src/pages/MainPage.jsx` (empty state when conditions and
-`listing.views.length === 0`), `frontend/src/lib/viewGroups.js` or a new
-`lib/emptyViews.js` (words).
+`listing.views.length === 0`; also the `?edit=views` deep link below), `frontend/src/App.jsx`
+(the Views section's Edit views calls an `onEditViews` prop: App sets `page` to null and passes
+MainPage a one-shot `initialEdit="views"`), `frontend/src/lib/viewGroups.js` or a new
+`lib/emptyViews.js` (words), new `frontend/src/lib/editLink.js` (+ test): pure
+`initialEditSheet({search, initialEdit, canEditRules})` -> `"views"` | `null` (`edit=views` in
+the URL or `initialEdit`, only with `edit_rules` in conditions mode; any other value -> `null`)
+and `withoutEditParam(url)`. MainPage inits `showConfig` (:231) from it (ConfigTab opened on
+"Edit views") and removes `edit` from the URL once on mount (`history.replaceState`, as App does
+for `acc` at :120-122), so a reload does not reopen it; without `edit_rules` no panel opens and
+the list shows as usual.
 
 View-model (`starterViews.js`, pure): `starterCards({canEditSettings, tagSets})`
 (no cards without `edit_settings`)
 → cards with exact copy; `starterRequest(card, form)` → request body;
 `describeStarterError(err)` → copy for `views_exist` (`Views were just created by someone else.` + reload),
-`tag_set_exists`, `busy`, `view_id_used` (`Couldn't create the views. Try again.`; a retry
+`tag_set_exists`, `sync_running` (the existing `lib/setup.js` copy), `view_id_used` (`Couldn't create the views. Try again.`; a retry
 generates new ids), `invalid_tag_set` (server messages), `conditions_not_enabled`
 (`This project still uses the old increment setup. Ask an admin to switch it.`), and network
 errors (generic).
@@ -602,12 +782,17 @@ UI/UX pass (decisions to carry into impeccable):
   `starterCards shows the no-increment warning only when All RFIs is unchecked`,
   `describeStarterError maps every code`, `checklistSteps adds Create the views (todo/done/unknown/checking)`,
   `readyToActivate needs views`, `progressText counts 5 required`,
-  `emptyViewsText for editors and viewers`.
+  `emptyViewsText for editors and viewers`,
+  `initialEditSheet from ?edit=views opens views with edit_rules`,
+  `initialEditSheet ignores edit=views without edit_rules`, `initialEditSheet ignores other values`,
+  `withoutEditParam removes only edit`.
 - [ ] **Step 2:** FAIL. **Step 3:** implement (impeccable before, taste after).
 - [ ] **Step 4:** `npx vitest run && npm run lint && npm run build` green; browser check against
   the local API (`AUTH_MODE=dev`): new project → setup → both starters (on two projects), double
   click, second tab 409, sync-lock busy (start `backend.sync --every` in another shell), keyboard
-  only, 375 px width.
+  only, 375 px width; Edit views from the setup section opens ConfigTab on "Edit views" (PM), a
+  Staff user's `?edit=views` shows the plain list, and a reload after either has no `edit` param;
+  a "Phase 1-4" starter project's views open undegraded.
 - [ ] **Step 5: commit** `feat(setup): views section with starter views and checklist step`
 
 **What can go wrong**
@@ -621,19 +806,20 @@ UI/UX pass (decisions to carry into impeccable):
 
 ### Phase A PR
 
-- [ ] Branch `feat/new-projects-conditions` from the integration branch `release/next3`
+- [ ] Branch `feat/new-projects-conditions` from the integration branch `release/next2`
   **after small-batch has merged into it** (§2 item 1a). Step 0 gate (stops the task when
   false): on the base, `poetry run python -c "from backend import db; assert db.MIGRATIONS[-1][0] == 17"`;
   re-grep every §1 anchor by name (line numbers are hints); tasks A1→A2→A3→A4 in order.
   Before the PR, the same assert still holds on the branch (A adds no migration).
-- [ ] Merge `feat/new-projects-conditions` into `release/next3` after the review round;
-  internal-columns then branches from it.
-- [ ] **(you)** PRs to `main` in stack order (small-batch, this one, internal-columns,
-  people-directory), each merge = deploy, each with your OK.
+- [ ] Merge `feat/new-projects-conditions` into `release/next2` after the review round;
+  Phase B then branches from it (consistency pass: B-D follow A on the same branch).
+- [ ] **(you, after Monday)** PRs to `main` in build order (TODO "For Monday" item 1), each
+  merge = deploy, each with your OK.
 - [ ] **(you, read-only, after deploy)** `SET default_transaction_read_only = on; SELECT id, name,
   conditions_mode FROM projects WHERE conditions_mode <> 'conditions';` on live → expected no
   rows (UCSF is `conditions`). A row created during the swap → `conditions_cli mode --project
-  <id> conditions --confirm` from a deployed-`main` worktree (user OK).
+  <id> conditions --confirm` from a deployed-`main` worktree while C2 is not deployed yet, else
+  `projects_cli set-conditions-mode --project <id>` (C2's escape hatch) (user OK).
 - [ ] Full Postgres suite in the background; Codex + Claude review in parallel; one fix round.
 - [ ] **Merge gate = the local browser check** (Task A4 Step 4: `AUTH_MODE=dev`, `cadocmgr_dev`)
   plus **user OK to merge**. Merge = deploy, so nothing on the deployed app can gate the merge.
@@ -646,9 +832,9 @@ UI/UX pass (decisions to carry into impeccable):
 
 ---
 
-## Phase B — retire the catalog axis (Piece 2 Task 17) — **needs the user's OK**
+## Phase B — retire the catalog axis (Piece 2 Task 17) — **approved to build (2026-12-05); merge after the Monday re-check**
 
-### Task B0: gates (live read-only; user present)
+### Task B0: gates (local copy of live; repeated on Monday, §4a)
 
 - [ ] **G-B0 Azure setting:** `MSYS_NO_PATHCONV=1 az webapp config appsettings list -g
   projectfinder -n nya-cadocmgr-api --query "[?name=='FIELD_CATALOG_SOURCE']"` → empty or
@@ -663,12 +849,15 @@ UI/UX pass (decisions to carry into impeccable):
 - [ ] **G-B2 learned labels covered:** the same command checks that every `attribute_labels` row
   (attr and option) has a catalog display name for that key/option. Exit 1 lists the uncovered
   labels by name. Fix: `catalog_cli seed-legacy` (still present, idempotent) or a manual name.
-- [ ] Run both on the local copy first, then live from a deployed-`main` worktree (B0 code must
-  be merged first: Task B0 is its own tiny PR `feat(catalog): legacy-check gate`, tier "small
-  fix": one Codex review).
+- [ ] G-B0 in this build: the user confirmed `FIELD_CATALOG_SOURCE` is unset (2026-12-05); the
+  `az` read is step 1 of the Monday re-check (§4a).
+- [ ] Run G-B1 / G-B2 on the local copy (`ENV_FILE=<main checkout>/.env.local`), from the branch.
+  Commit `feat(catalog): legacy-check gate` on `release/next2` (tier "small fix": one Codex review)
+  and tag that commit `retire-gates` (local tag, not pushed) so the Monday re-check can rerun the
+  command after B2 deletes it.
 
-**What can go wrong:** the live run needs `ENV_FILE=.env.production PG_ALLOW_REMOTE=1` and the
-user's OK. The command must be read-only: test `test_legacy_check_writes_nothing` asserts the
+**What can go wrong:** the copy can be days old: the Monday re-check reruns the gates on a fresh
+copy (§4a step 3); no branch code ever runs against live. The command must be read-only: test `test_legacy_check_writes_nothing` asserts the
 store saw no write calls (fake with write methods raising).
 
 ### Task B1: frontend stops using `/rfis/attributes` (impeccable/taste not needed: no visible change)
@@ -682,9 +871,29 @@ legacy key), its tests.
   `fieldCatalog: legacy cache key removed on load`, existing
   `first visit with /fields failing and no cached catalog` still passes (Piece 2 review focus 5).
 - [ ] `npx vitest run && npm run lint && npm run build`; commit
-  `refactor(fields): frontend reads only the field catalog`. Merge B1 alone (frontend deploy).
+  `refactor(fields): frontend reads only the field catalog`. Merge B1 into `release/next2`
+  before B2 (it reaches `main` in the same or an earlier PR; the old route stays, B3 is next
+  release).
 
 ### Task B2: backend removes the legacy catalog **[HOT: store, pg_store, fakes, test_store_contract]**
+
+**Runs after C3** (converge r3; §4 Branch bases): Step 0 asserts `backend/classify.py`,
+`backend/conditions_legacy.py`, `tests/test_classify.py` and `tests/test_conditions_legacy.py` are
+already gone; if not, stop and report (never rewrite a classifier test here).
+
+**Test fixture for the Increment options:** add `fx.INCREMENT_OPTIONS_MAP` to `tests/fixtures.py`
+(UCSF's Increment option id -> label map, copied verbatim from `fieldList.json`
+`custom_groups[fx.INCREMENT_ATTR]["options"]` before the file is deleted) and a helper
+`fx.seed_increment_catalog(store, pid)` that writes those names into the project catalog for
+`fx.INCREMENT_ATTR` (as `named_fields.increment_field` now reads the catalog). Every remaining test
+that imported `backend.fields.increment_options` or read `fieldList.json` is repointed to these:
+after C2 the expected set is `tests/test_views.py` (shared-helper tests left by C2, e.g. the
+`:667` detail-order case and `:855`, replaced below), `tests/test_views_conditions.py` (`INC_FIELD`
+= `IncrementField(fx.INCREMENT_ATTR, fx.INCREMENT_OPTIONS_MAP)`), `tests/conftest.py`,
+`tests/test_catalog.py`, `tests/test_fields.py`, `tests/test_import_acc_export.py`,
+`tests/test_lookups.py`, `tests/test_snapshot_cli.py`, `tests/test_views_incremental.py`,
+`tests/test_conditions_project.py`, `tests/test_conditions_cli.py` (any import left after C2).
+A file outside this list that the Step 1 grep hits: stop and report.
 
 **Files:** Delete `backend/catalog_legacy.py`, `backend/userInput/fieldList.json`,
 `tests/test_catalog_legacy.py`; Modify `backend/catalog.py` (rows in §1a), `backend/fields.py`
@@ -706,8 +915,9 @@ startup `FIELD_CATALOG_SOURCE is retired and ignored` (loud, not a startup failu
 Azure setting must not take the API down). Test `test_retired_catalog_source_env_warns`.
 
 - [ ] **Step 1:** `grep -rn "fieldList\|load_field_list\|attribute_labels(\|option_labels(\|field_catalog(\|custom_field_order\|increment_options\|FIELD_CATALOG_SOURCE\|default_source\|catalog_source\|catalog_legacy\|LEGACY_VERSION\|seed-legacy\|\"seed\"" backend frontend/src tests`
-  must list only the code being removed and the `Catalog.attribute_labels/option_labels` methods.
-  Write the list into the PR description.
+  must list only the code being removed, the `Catalog.attribute_labels/option_labels` methods and
+  the test files named in "Test fixture for the Increment options" above (repointed in Step 2).
+  `tests/test_classify.py` must not appear (deleted in C2). Write the list into the PR description.
 - [ ] **Step 2: failing/updated tests:** `test_increment_field_options_from_catalog` (replaces
   `test_increment_options_stay_field_list_only`, the pinned user decision; G-B1 proved the data
   equal), `test_import_known_names_from_catalog_only`,
@@ -718,8 +928,11 @@ Azure setting must not take the API down). Test `test_retired_catalog_source_env
 - [ ] **Step 3:** remove; **Step 4:** `pytest -n auto` green; PG variants of
   `test_store_contract.py`, `test_catalog*.py`, `test_import_acc_export.py`, `test_views*.py`
   touched files.
-- [ ] **Step 5: proof (local copy of live):** `poetry run python scripts/local_db_refresh.py --yes`;
-  from a `main` worktree `snapshot_cli take --project <ucsf> --out backups/retire-B-before.json`;
+- [ ] **Step 5: proof (local copy of live):** use the existing `cadocmgr_dev` copy (refreshed
+  2026-12-05); **no refresh during the build** (`local_db_refresh.py` dumps live; it runs only in
+  §4a step 3, Monday, with the user's OK, where this proof is rerun on the fresh copy);
+  from a worktree at the commit just before B2 (C3 merged; not `main`, which lacks small-batch and
+  A-C) `snapshot_cli take --project <ucsf> --out backups/retire-B-before.json`;
   from the branch `take --out backups/retire-B-after.json`; `compare` → identical (exit 0). Any
   line: stop and report.
 - [ ] **Step 6: commit** `refactor(catalog): remove fieldList.json and the legacy field path`
@@ -738,31 +951,33 @@ Azure setting must not take the API down). Test `test_retired_catalog_source_env
 - *Rollback:* revert B2 (the files come back with git). There is no data change. The
   `attribute_labels` rows are unchanged, so the legacy source would work again.
 
-### Task B3 (one release after B1 is deployed): remove the `/rfis/attributes` alias
+### Task B3 (one release after B1 is deployed; **not built in this round**): remove the `/rfis/attributes` alias
 
 **Files:** `backend/app_fields.py:2, 102-130, 232-250`, `backend/app.py:1096, 1109` comments,
 `tests/test_app_fields.py`. Test `test_rfis_attributes_route_gone` (404, and `/rfis/{rfi_id}`
 with id `attributes` → the normal 404 for an unknown RFI, not a 500). Commit
-`refactor(fields): drop the /rfis/attributes alias`. It can ride with the Phase C backend PR.
+`refactor(fields): drop the /rfis/attributes alias`. Built in the release after this one deploys
+(together with the removal of the two `/config/increments` stubs C2 leaves).
 
 ---
 
-## Phase C — retire `legacy` / `shadow` modes, increments config, classifier — **needs the user's OK**
+## Phase C — retire `legacy` / `shadow` modes, increments config, classifier — **approved to build (2026-12-05); merge after the Monday re-check**
 
-### Task C0: gate (live read-only; user present)
+### Task C0: gate (local copy of live; repeated on Monday, §4a)
 
-- [ ] **G-C0:** read-only `psql` on live:
+- [ ] **G-C0:** read-only `psql` on the local copy (`cadocmgr_dev`; live on Monday, §4a):
   `SELECT id, name, conditions_mode, highlight_source FROM projects;` → every row `conditions`.
   Also `SELECT count(*) FROM views WHERE id ~ '^inc-[1-6]$' AND base_filter IS NOT NULL` per
-  project and `conditions_cli inc-rule --project <id>` (dry run, from deployed `main`) → every
-  view `current`. A project not in conditions mode: run its migration first (condition-builder
+  project and `conditions_cli inc-rule --project <id>` (dry run, from the branch before C2, on the
+  local copy) → every view `current`. A project not in conditions mode: run its migration first (condition-builder
   runbook: `migrate-legacy` → `prove --axis conditions` identical → `mode conditions --confirm`)
   **before** this phase, while the tools still exist.
 - [ ] **G-C1 decisions parity** (so stopping the `review_decisions` mirror loses nothing that
   matters): read-only query: count of `view_decisions` rows for `inc-N` with no
   `review_decisions` row (same rfi, increment N) and the reverse. It is informational and
   printed to the user. Under Q3 option (a) nothing is ported.
-- [ ] `pg_dump` backup of live by the user (`backups/cadocmgr-pre-retire-C-<date>.dump`).
+- [ ] `pg_dump` backup of live by the user before the PR carrying C2 merges (Monday, §4a step 4;
+  `backups/cadocmgr-pre-retire-C-<date>.dump`). Not a build gate.
 
 ### Task C1: frontend drops the INC (legacy) flow (impeccable → taste for the touched screens)
 
@@ -781,7 +996,8 @@ in the listing shows the loud note from A1), `lib/setup.js` (`setupLaterItems`).
 - [ ] `npx vitest run && npm run lint && npm run build`; browser check (UCSF copy locally): open
   each INC view and group, Accept/Reject/Undo, Table columns save, export, detail panel, a
   stale `?view=INC%203` URL (by name → alias).
-- [ ] Commit `refactor(views): frontend uses saved views only`. Merge C1 alone first.
+- [ ] Commit `refactor(views): frontend uses saved views only`. Merge C1 into `release/next2`
+  before C2.
 
 **What can go wrong**
 - *Bookmarks with the old by-name view param* (`?view=INC 3`): the server alias `_alias` stays
@@ -793,11 +1009,17 @@ in the listing shows the loud note from A1), `lib/setup.js` (`setupLaterItems`).
 ### Task C2: backend removes legacy/shadow modes, increments config, classifier **[HOT: store, pg_store, fakes, test_store_contract]**
 
 **Files:** Delete `backend/classify.py`, `backend/conditions_legacy.py` (after A2 moved what
-stays), `tests/test_classify.py` (cases live in `test_conditions_presets.py` and
+stays: `increment_base_filter`, `column_keys`, `view_columns` + helpers, `DEFAULT_FIELDS` in
+`conditions/presets.py`, `parse_view_increment` in `conditions/tags.py`; a conditions-mode
+import of either module still left at C2 is a stop-and-report, never improvised), `tests/test_classify.py` (cases live in `test_conditions_presets.py` and
 `test_conditions_tags.py`), `tests/test_conditions_legacy.py`; Modify (lines in §1b)
 `backend/views.py`, `backend/app.py` (`/config/increments` both routes, `_mirror_into_views`,
 admin health `conditionsShadow`), `backend/app_conditions.py` (`_mirror_increments` and its
-callers; `_mode` checks stay since a non-conditions row is still refused for settings writes),
+callers; `_mode` (:116-121) stops calling `effective_mode` and reads the raw column,
+`(project or {}).get("conditions_mode") or "legacy"`, so a non-conditions row is still refused
+for settings writes and the starter (409 `conditions_not_enabled`), and the `GET /views`
+listing's `mode` (:601) still reports it, which keeps the A4/C1 "old increment setup" note live;
+only view serving uses `effective_mode`'s ERROR-logged fallback),
 `backend/conditions/project.py:360-366` (`effective_mode` per §1b), `backend/conditions/tags.py:4, 25`
 (docstrings), `backend/store.py` + `pg_store.py` + `fakes.py` (delete the shadow methods,
 `get_decisions`, `decide_atomic`, and the `mirror` parameter of the view-decision write;
@@ -808,7 +1030,8 @@ callers; `_mode` checks stay since a non-conditions row is still refused for set
 are unchanged; shadow…", CLIs), tests: `test_views.py` (legacy-path tests deleted; tests of
 shared helpers kept), `test_snapshot_cli.py`, `test_conditions_cli.py`, `test_app.py`,
 `test_app_conditions.py`, `test_views_conditions.py`, `test_highlights.py` (cases built with
-`conditions_mode="legacy"` rebuilt in conditions mode), `test_conditions_project.py:247-249`; the other importers of `conditions_legacy`:
+`conditions_mode="legacy"` rebuilt in conditions mode), `test_conditions_project.py:247-249`,
+`tests/test_sync.py` (converge r3, below); the other importers of `conditions_legacy`:
 `tests/test_views_groups_perf.py` (lines 10, 38-52: the R5 timing baseline `widened=False` uses
 `L.legacy_scope` / `legacy_received` / `legacy_view` / `LEGACY_TAG_SET`),
 `tests/test_views_incremental.py`, `tests/test_store_contract.py`, `tests/test_snapshot_cli.py`,
@@ -817,23 +1040,46 @@ tests need (narrow scope, v1 received rule, a `legacy_view`-shaped view, the `in
 verbatim into `tests/fixtures.py` (test-only, no production import), so the timing test keeps
 its "within 20 % of the narrow scope" baseline; retiring that relative budget for an absolute one
 needs the user's OK (not proposed).
-**Internal-columns artifacts (merged before this phase, §2 item 1a):** its `legacy_mode` 409
-branches and their tests (`test_legacy_and_shadow_mode_409`), the `mirror_config` filter that
-drops `nya:` keys (`test_mirror_config_drops_internal_keys`, deleted together with
-`mirror_config`), the `conditions_cli mode legacy` warning (`test_mode_legacy_warns_internal_columns`,
-deleted with `mode`), and the `legacy` arm of the frontend `loadFieldSource` (C1). Keep
-`split_fields` as the first line of `_group_result` when shrinking the cache-key tuple.
+**Sync behaviour changes in C2, not C3 (converge r3):** `sync.py:395` sets `self.scope_mode =
+cproject.effective_mode(project)`, so once `effective_mode` returns `conditions` for a legacy or
+shadow row, the sync already runs such a row on the conditions scope (`scoped` at `sync.py:377-378`
+is true whenever the scope compiles). `backend/sync.py` is **not** edited in C2; C3 only removes the
+now-dead `scope_mode == "legacy"` branches and renames the fallback. C2 edits `tests/test_sync.py`:
+`set_scope(..., mode)` (`:921-927`) stops calling `set_conditions_mode` for `legacy` (it now refuses)
+and uses `fakes.force_conditions_mode(store, PID, mode)`; `test_legacy_mode_search_bodies_unchanged`
+(`:948-964`) is replaced by `test_legacy_row_syncs_on_conditions_scope` (a row forced to `legacy`
+with a stored scope `status in closed`: full/incremental search bodies are the conditions-mode ones,
+not the `assignedTo` reconcile); `:990` and `:1344` comments/assertions that rely on legacy mode are
+rebuilt in conditions mode or deleted as legacy-only (named in the PR description). Any test pinned
+to legacy by A1 Step 4 via `set_conditions_mode(..., "legacy")` moves to `force_conditions_mode` in
+the same commit. Spec line for C2: "From C2 on, `effective_mode` decides `sync.scope_mode`; a
+non-conditions row syncs on its scope."
+**Internal-columns artifacts:** none (consistency pass 2026-12-05: internal-columns is built
+after this phase and never adds `legacy_mode` branches, a `mirror_config` filter or a `mode legacy`
+warning). **`/config/increments`:** C2 reduces both routes to stubs (GET returns the stored
+`config:increments` document unchanged, POST always answers 410 `{"error": "retired"}`), with no
+import of `classify` / `conditions_legacy`; test `test_config_increments_stubs`. They are removed
+with B3 in the next release (stale browser tabs, review focus 5).
 
 - [ ] **Step 1:** `grep -rn "classify\|conditions_legacy\|legacy_base_filter\|is_candidate\|config/increments\|\"increments\"\|shadow\|SHADOW\|set_conditions_mode\|conditions_mode=\|decide_atomic\|get_decisions\|migrate-legacy\|inc-rule" backend frontend/src tests`
-  → only code being removed, the highlight shadow (Phase D) and the C3 sync fallback. Add the
-  internal-columns terms to the same grep: `legacy_mode\|mirror_config\|mode_legacy_warns\|loadFieldSource.*legacy`.
+  → only code being removed, the highlight shadow (Phase D), the C3 sync fallback and the two
+  `/config/increments` stubs. `/rfis/attributes` stays (B3, next release). `presets.view_columns`
+  and `tags.parse_view_increment` (moved in A2) are kept, not removed.
 - [ ] **Step 2: tests:** `test_effective_mode_legacy_row_serves_conditions_and_logs_error`
-  (caplog ERROR once per project per process), `test_set_conditions_mode_refuses_legacy`,
+  (caplog ERROR once per project per process),
+  `test_settings_put_on_legacy_row_after_c2` (legacy row: settings PUT and `POST /views/starter`
+  -> 409 `conditions_not_enabled`, nothing written; `GET /views` -> `mode: "legacy"`; a view
+  group still serves through the conditions path). A legacy row is made without
+  `set_conditions_mode` (it now refuses): in the fake through a test-only helper
+  `fakes.force_conditions_mode(store, pid, mode)` (sets `store._projects[pid]["conditions_mode"]`);
+  in the PG contract variant by direct SQL `UPDATE projects SET conditions_mode = 'legacy'
+  WHERE id = %s` through the test pool (the CHECK allows it until Phase E), `test_set_conditions_mode_refuses_legacy`,
   `test_admin_health_flags_non_conditions_project` (`conditionsMode: "legacy"` still shown for
-  that row, so ops sees it), `test_config_increments_routes_gone` (404),
+  that row, so ops sees it), `test_config_increments_stubs` (GET unchanged document, POST 410),
   `test_view_decision_writes_only_view_decisions`,
-  `test_view_cache_key_without_mode_override` (also asserts that `nya:` internal-column keys do
-  not change the group-cache key, as internal-columns pinned),
+  `test_view_cache_key_without_mode_override` (no `nya:` clause: internal-columns is built after
+  this plan, so `nya:` keys and `split_fields` don't exist yet; that assertion belongs to the
+  internal-columns plan Task 4),
   `test_prewarm_records_from_previous_version_still_parse` (a stored record with
   `"shadow": true` keys loads),
   `test_snapshot_axes_only_none_left` (`prove` rejects `--axis conditions` with exit 2 and a
@@ -844,11 +1090,14 @@ deleted with `mode`), and the `legacy` arm of the frontend `loadFieldSource` (C1
   (no `-n`, on its own: timing tests skip under `-n`; the file uses `InMemoryStore`, so no
   `PG_TEST_DB`) green against the moved fixtures, **with zero skipped and the p95 lines
   printed**; a skip is a failed step.
-- [ ] **Step 5: proof:** local refresh; `take` with `main` vs branch → `compare` identical
+- [ ] **Step 5: proof:** on the existing `cadocmgr_dev` copy (refreshed 2026-12-05; no refresh
+  during the build, §4a step 3 reruns it on a fresh copy on Monday); `take` from a worktree at the
+  commit just before C2 (C1 merged), then from the branch → `compare` identical
   (views, values, fields, scope, received, groups). Also `snapshot_cli moves` before → after:
   no move. Any line → stop.
-- [ ] **Step 6:** commit `refactor(conditions): remove the legacy increment mode`. B3 rides
-  along (`refactor(fields): drop the /rfis/attributes alias`).
+- [ ] **Step 6:** commit `refactor(conditions): remove the legacy increment mode`. B3 is **not**
+  built in this round (next release, with the `/config/increments` stubs; Q12): `/rfis/attributes`
+  (`app_fields.py`) and the two `/config/increments` stubs must still exist after C2.
 
 **What can go wrong**
 - *A `legacy` row exists after all* (gate missed it, or an old instance created it): it is served
@@ -888,8 +1137,8 @@ functioning").
   `test_sync_scope_mode_always_conditions`, `test_sync_reconcile_uses_scope_not_candidates`.
 - [ ] `ENV_FILE=<main checkout>/.env.local poetry run pytest -n auto`; PG run (§2 item 1b, `-rs`)
   of `tests/test_sync.py`, no `db` test skipped.
-- [ ] **Real-sync check before merge (needs the user's OK: it uses NYA's ACC account,
-  read-only):** the local refresh deletes the copied tokens, so connect ACC on the local app
+- [ ] **Real-sync check before merge to `main` (Monday; needs the user's OK, Q8: it uses NYA's ACC
+  account, read-only; not a build gate, the build commits C3 on green tests):** the local refresh deletes the copied tokens, so connect ACC on the local app
   instead (APS creds in `.env.local`, `APS_REDIRECT_URI=http://localhost:8000/callback`,
   `TOKEN_ENC_ALLOW_PLAINTEXT=1`, Setup → Connect on `cadocmgr_dev`). Then, from a `main`
   worktree: `backend.sync --project <ucsf> --mode incremental`, `--mode full`,
@@ -910,9 +1159,9 @@ small, and it merges only after C2 has been live for a day with clean sync logs.
 
 ## Phase D — retire legacy highlights (highlight-rules Task 12)
 
-### Task D0: gate
-- [ ] **G-D0:** live read-only `SELECT id, highlight_source FROM projects` → all `rules`; local
-  `take` shows the `highlights` section for every view.
+### Task D0: gate (local copy; repeated on Monday, §4a)
+- [ ] **G-D0:** read-only `SELECT id, highlight_source FROM projects` on the local copy → all
+  `rules` (live on Monday); local `take` shows the `highlights` section for every view.
 
 ### Task D1: remove the legacy flag path **[views.py, store, pg_store, fakes]**
 
@@ -930,8 +1179,10 @@ frontend: any `legacyInactive` / flags warning copy (`grep -rn "flags inactive\|
 - [ ] Grep gate: `grep -rn "flags.json\|backend.flags\|from backend import flags\|WARN_FLAGS_INACTIVE\|highlights_legacy\|highlight_shadow\|SHADOW\|legacy_inactive\|highlight_source=" backend frontend/src tests` → only removed code.
 - [ ] Tests: `test_highlights_rules_only`, `test_legacy_highlight_row_served_as_rules_and_logs_error`,
   `test_group_cache_never_not_cacheable_for_highlights`, `test_set_highlight_source_refuses_legacy`.
-- [ ] Proof: local `take` main vs branch → `compare` identical.
-- [ ] Commit `refactor(highlights): remove flags.json and the legacy flag path`.
+- [ ] Proof: local `take` from a worktree at the commit just before D1 (B2 merged), then from the
+  branch → `compare` identical.
+- [ ] Commit `refactor(highlights): remove flags.json and the legacy flag path`; then tag the D1
+  commit `retire-after` (local, not pushed; §4 Proof tags) before internal-columns branches.
 
 **What can go wrong:** groups that were uncacheable (legacy + rules shadow) become cacheable, so
 prewarm now builds them. That is intended. The prewarm budget (12 a pass) is unchanged. Rollback:
@@ -961,12 +1212,16 @@ reviewed migration:
 
 ---
 
-## Open questions for the user
+## Open questions for the user (Monday)
+
+Consistency pass 2026-12-05: Q2, Q7, Q9 and Q10 are answered by the user's decisions / build order
+(marked below); Q12 and Q13 are new. All are collected in `docs/TODO.md` "For Monday".
 
 1. **New project views (Phase A):** no view at creation, with the setup page offering "All RFIs"
    or "Increment views", and the checklist requires one (proposed). Or create "All RFIs"
    automatically?
-2. **Point of no return (Phase C):** after C2, switching a project back to *legacy* would show
+2. **(Answered 2026-12-05: legacy is retired, cleanup approved; kept for the record.)**
+   **Point of no return (Phase C):** after C2, switching a project back to *legacy* would show
    stale increment configs and miss newer decisions (conditions mode keeps working, and a code
    revert is still possible). OK?
 3. **Decisions table end state:** the 2026-12-01 decision 1 was "port `view_decisions` into
@@ -980,16 +1235,19 @@ reviewed migration:
    editable defaults. OK, or start with no misspellings?
 6. **`snapshot_cli prove`** has no axes left after D. Delete the command, or keep it for future
    axes?
-7. **Timing:** Phase B right after A, or wait for the second project to be set up on A first?
+7. **(Answered 2026-12-05: B-D are built right after A, stage 2.)** **Timing:** Phase B right
+   after A, or wait for the second project to be set up on A first?
 8. **Local ACC connection for the C3 sync check:** connect NYA's ACC account to the local app
    (read-only sync on `cadocmgr_dev`, plaintext tokens in a private local DB) so the sync change
    is proven before merge? Recommended: yes, once, for C3 only; disconnect afterwards.
-9. **Order:** retire A (now code only, no migration) stacks right after release/next2 and
-   small-batch, **before** internal-columns and people-directory, on `release/next3` (§2 item
+9. **(Answered 2026-12-05 by the build order: retire A-D right after small-batch.)** **Order:**
+   retire A (now code only, no migration) stacks right after release/next2 and
+   small-batch, **before** internal-columns and people-directory, on `release/next2` (§2 item
    1a), so the second project starts in conditions mode with starter views. Recommended: yes.
    The alternative (A last, after people-directory) leaves any project created meanwhile in
    legacy mode with only the CLI to fix it.
-10. **Excel-log import ordering:** the import plan (not yet written; orchestrator) goes after
+10. **(Answered by the build order: the import follows people-directory.)** **Excel-log import
+   ordering:** the import plan (not yet written; orchestrator) goes after
    people-directory. Should it also go before retire A (both touch the store hot files)?
    Recommended default (updated round 3): no; A now goes right after small-batch and does not
    wait for it; the import follows people-directory (it maps Engr initials to people).
@@ -999,6 +1257,14 @@ reviewed migration:
    coverage notice `N RFIs NYA took part in aren't in any view` (listed by number, like the
    other coverage notices)? Recommended: yes, as a small follow-up item after Phase A (it needs
    a scope-minus-union-of-view-filters count per view generation; not built in A).
+
+12. **Route removals next release:** B3 (`/rfis/attributes` alias) and the two `/config/increments`
+   stubs stay until the release after this one deploys, so a days-old browser tab keeps working.
+   Default: as stated. Alternative: remove them now (one deploy; an old tab gets a 404 that the
+   error copy handles).
+13. **Monday live re-check (§4a):** OK to run it before the first PR of this plan (az settings read,
+   read-only `psql`, `local_db_refresh.py --yes` from live, the gates and proofs rerun on the fresh
+   copy, `pg_dump` before C2's PR)? Default meanwhile: nothing touches live; nothing merges.
 
 ## Sources (coding-practice research)
 
@@ -1043,3 +1309,30 @@ Round 3 (2026-12-05):
 - [major] Increments starter can leave RFIs with no increment in no view -> **applied**: increments card adds `All RFIs` by default (`withAll`, missing = true), unchecking shows a warning; tests `test_increment_starter_leaves_no_rfi_unlisted`, `test_increment_starter_without_all_creates_only_increments`, two vitest cases; the general "in no view" coverage notice is Q11 (recommended follow-up).
 - [minor] A3 `ViewIdUsed` conditional on internal-columns; §1b pg_guard sentence stale -> **applied** (verified internal-columns plan `view_created_at` binding, small-batch `TEST_DB_PATTERN`): no internal-columns check needed; §1b states the name must match `db.TEST_DB_PATTERN`.
 - [minor] PG/timing commands without the inline prefix skip quietly -> **applied (this plan's part)**: §2 item 1b defines "PG run" with the full prefix and `-rs`, any skipped `db`/`timing` test = failed step; A1 Step 5, A3 Step 4, C2 Step 4 (timing run, in-memory, zero skips), C3 updated. The internal-columns and people-directory commands named in the finding belong to those owners.
+
+Consistency pass (2026-12-05):
+- consistency pass: user decisions applied (legacy retired, Phases A-D approved to build now, no live
+  access / deploy / merge without the user); one integration branch `release/next2` (no next3/next4);
+  build order small-batch -> retire A-D -> internal-columns -> instrumentation -> admin portal ->
+  dashboard -> people-directory; migration numbers 17/18/19/20/21 in that order, each still checked as
+  next free at build time; this plan owns none. Live gates G-B0..G-D0 rewritten to run on the local
+  copy of live with a Monday live re-check (§4a, new); B/C/D stacked on `release/next2` instead of
+  branching from deployed `main`; B0's command tagged `retire-gates` for the re-check; B3 and the
+  `/config/increments` route removal deferred one release (C2 leaves stubs, `test_config_increments_stubs`);
+  C2's internal-columns artifact list and grep terms dropped (internal-columns is built after); C3
+  real-sync check and the `pg_dump` moved to Monday; Q2/Q7/Q9/Q10 marked answered, Q12/Q13 added.
+- converge r1: B2/C2 Step 5 ran `local_db_refresh.py --yes` (dumps live) during the unattended build -> applied (both proofs use the existing cadocmgr_dev copy; the refresh stays only in §4a step 3, Monday).
+- converge r1: C2 deletes classify/conditions_legacy while conditions code imports `legacy_columns` (app_conditions.py:56/188) and `parse_view_increment` (views.py:38, _alias :1681-1683) -> applied (A2 moves `legacy_columns` as `presets.view_columns` with `_field_meta`/`_is_label`/`_BUILTINS`/`DEFAULT_FIELDS`, `parse_view_increment`+`VIEW_RE` to `conditions/tags.py`, repoints both importers, pin tests; §1b and C2 Files updated).
+- converge r1: C2 Step 6 "B3 rides along" contradicted the B3 deferral -> applied (sentence replaced: B3 not built this round; Step 1 grep note says `/rfis/attributes` and the stubs stay).
+- converge r1: duplicate of the B3 finding -> applied (same edit).
+- converge r1: A3/A4 starter sync-lock code `busy` (that is the 503 download code; settings route returns 409 `sync_running`, app_conditions.py:870-873) -> applied (test renamed `test_starter_tag_set_sync_running`, What can go wrong and `describeStarterError` use `sync_running` and the existing setup.js copy).
+- converge r1: C2 `effective_mode` fallback made `_mode` stop refusing legacy rows and killed the listing note -> applied (option 1: `_mode`/listing read the raw column, only view serving uses the ERROR-logged fallback; `test_settings_put_on_legacy_row_after_c2`; legacy rows made via `fakes.force_conditions_mode` / direct SQL in PG). No new user-only questions.
+- converge r2: increment preset hard-wired to tag set `inc` / 1..6 (verified `conditions_legacy.py:30,61,76-77,94-96`, `tags.py:76-81`, `engine.py:253`) -> applied (A2 interface `increment_base_filter(n, increment_key, tag_set)`: leaves use `tag_set["id"]`, loops over from..to; legacy pin kept with `LEGACY_TAG_SET`; tests `..._uses_tag_set_id_and_range` (phase 1..4 compiles), `..._wide_range_sees_inc_7`, `..._refuses_n_outside_range`).
+- converge r2: inline `tagSet` body never said the saved id/name, so `tag_set_exists` had nothing to compare -> applied (A3: id = slug(word) as UI `assignTagSetIds`, "INC" -> `inc`; name `Increment` for INC else word; misspellings legacy list for INC else []; 409 on same id or folded name; tests `test_starter_views_compile_for_any_tag_set` (Phase 1..4, INC 1..10, undegraded) and `test_starter_tag_set_exists`).
+- converge r2: duplicate of the tag-set finding (blocker variant) -> applied (same edits).
+- converge r2: "existing" deep link `?page=main&edit=views` does not exist (verified App.jsx:32-34 `PAGES`, no `edit` param read in frontend/src) -> applied (spec says it is new; A4 builds `?edit=views` + in-app `onEditViews`/`initialEdit`: pure `lib/editLink.js` `initialEditSheet` / `withoutEditParam`, honoured only with `edit_rules`, cleared once; App.jsx/MainPage in Files; 4 vitest cases; browser check extended).
+- converge r2: duplicate of the deep-link finding -> applied (same edits).
+- converge r2: C2 `test_view_cache_key_without_mode_override` asserted `nya:` keys that don't exist until internal-columns (stage 3; verified no `nya:`/`split_fields` in release/next2 backend) -> applied (clause dropped; orchestrator: add that assertion to the internal-columns plan Task 4, not owned here). No new user-only questions.
+- converge r3: B2 deletes `fieldList.json` / `fields.increment_options` while `tests/test_classify.py:10-19` reads the file at import and `test_views.py:11,59,994`, `test_views_conditions.py:20,28,100`, `test_conditions_cli.py:16,55` import it (verified on release/next2) -> applied (both fixes: order now A -> B0/B1 -> C1/C2 -> C3 -> B2 -> D1, B2 Step 0 asserts the classifier and its tests are gone; B2 adds `fx.INCREMENT_OPTIONS_MAP` + `fx.seed_increment_catalog` and names the remaining test files in the Step 1 grep expectations; orchestrator: the other plans' "views.py order" line still says A2 -> B2 -> C2 -> D1, stage-internal only, align when convenient).
+- converge r3: Monday proof `main` vs `release/next2` HEAD would mix in stages 3-6 (internal-columns' "Back with NYA since" field in the `fields` section) -> applied (local tags `retire-before` (before A1, migration 17) and `retire-after` (D1 commit); §4a step 3 takes before first, then after, `compare` + `moves`; main vs HEAD only informational; in-build B2/C2/D1 proofs compare against the commit just before the task, not `main`).
+- converge r3: C2 changes `sync.scope_mode` through `effective_mode` (`sync.py:395`) and breaks `tests/test_sync.py:921-927, 948-964` but did not list test_sync.py -> applied (test_sync.py in C2 Files; `set_scope` uses `fakes.force_conditions_mode`; `test_legacy_mode_search_bodies_unchanged` replaced by `test_legacy_row_syncs_on_conditions_scope`; C2 spec says sync behaviour changes from C2, `sync.py` untouched until C3, which only removes dead branches). No new user-only questions.
