@@ -25,7 +25,7 @@ const CLEAR_WAIT_MS = 1500;
 
 let cacheUser = null; // the signed-in user's key segment ("@<oid>"), null = not set
 
-/** The localStorage key for a project's cache of `kind` (e.g. "lookups", "increments"). */
+/** The localStorage key for a project's cache of `kind` (e.g. "lookups", "views"). */
 export const projectKey = (projectId, kind) =>
   cacheUser ? `${PREFIX}${cacheUser}:${projectId}:${kind}` : `${PREFIX}${projectId}:${kind}`;
 

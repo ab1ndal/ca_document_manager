@@ -138,24 +138,24 @@ const INC3_TIMEOUT_MS = 15000;
 
 /**
  * The view's rows with the server-derived `inc3Log` field, from the same endpoint as the shown
- * list (a saved view's rows by id, else the increment by name) and for the shown group.
+ * list (the saved view's rows by id) and for the shown group.
  */
-export async function fetchInc3LogRows(api, { view, viewId, byId = false, q = "", group = null }) {
-  const url = rowsRequestUrl({ view: byId ? viewId || view : view, q, fieldKeys: [INC3_LOG_FIELD], byId, group });
+export async function fetchInc3LogRows(api, { viewId, q = "", group = null }) {
+  const url = rowsRequestUrl({ view: viewId, q, fieldKeys: [INC3_LOG_FIELD], group });
   const res = await api.get(url, { timeoutMs: INC3_TIMEOUT_MS });
   return res?.items || [];
 }
 
 /**
- * The INC 3 log export of the shown view and group: fresh rows from the server (by id for a
- * saved view), the workbook, then `save(buffer, fileName)`. Returns the rows exported (0 =
+ * The INC 3 log export of the shown view and group: fresh rows from the server (by the view's
+ * id), the workbook, then `save(buffer, fileName)`. Returns the rows exported (0 =
  * nothing to export, nothing saved). `loadExcel`: resolves to the ExcelJS module. `warn`:
  * called with the message when columns were left blank (a field the log reads is missing).
  */
 export async function exportInc3Log({ api, data, meta, group = null, loadExcel, save, now = () => new Date(), warn }) {
-  const view = meta?.byId ? meta?.view : data?.view || meta?.view;
+  const view = meta?.view || data?.view || "";
   const [items, { default: ExcelJS }] = await Promise.all([
-    fetchInc3LogRows(api, { view, viewId: meta?.viewId, byId: !!meta?.byId, q: meta?.q || "", group }),
+    fetchInc3LogRows(api, { viewId: meta?.viewId, q: meta?.q || "", group }),
     loadExcel(),
   ]);
   const rows = buildInc3LogRows(items);

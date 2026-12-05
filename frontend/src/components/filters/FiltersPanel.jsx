@@ -13,14 +13,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { INCREMENTS, toIncrement } from "@/lib/increments";
 import { EMPTY_FILTER_TEXT } from "@/lib/views";
 import { cn } from "@/lib/utils";
 
 /*
- * The sidebar's filters. Without `views` it is today's panel (Increment select + search). With
- * `views` (conditions mode) the Increment select becomes the View picker and a Filters summary
- * with Edit / Save / Discard / Save as view… sits under it. Every word comes from lib/views.js.
+ * The sidebar's filters: the View picker, the search box, and a Filters summary with Edit /
+ * Save / Discard / Save as view… under it. Every word comes from lib/views.js.
  *
  *   views       pickerGroups(listing): [{label, views: [{id, name}]}]
  *   viewId      the open view's id (a Select value only, never shown)
@@ -32,7 +30,6 @@ import { cn } from "@/lib/utils";
 function FiltersPanel({
   filters,
   setFilters,
-  onIncrementChange,
   search,
   loadingResults,
   views,
@@ -47,7 +44,7 @@ function FiltersPanel({
   onDiscard,
   onSaveAs,
 }) {
-  const conditions = Array.isArray(views);
+  const groups = Array.isArray(views) ? views : [];
   return (
     <div className="flex flex-col gap-6">
       <form
@@ -57,27 +54,7 @@ function FiltersPanel({
           search();
         }}
       >
-        {conditions ? (
-          <ViewPicker groups={views} viewId={viewId} onChange={onViewChange} />
-        ) : (
-          <div className="space-y-2">
-            <Label htmlFor="filter-increment" className="text-xs font-semibold text-slate-600">
-              Increment
-            </Label>
-            <Select value={toIncrement(filters.increment)} onValueChange={(v) => onIncrementChange(v)}>
-              <SelectTrigger id="filter-increment" className="bg-white/90">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {INCREMENTS.map((inc) => (
-                  <SelectItem key={inc} value={inc}>
-                    {inc}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        )}
+        <ViewPicker groups={groups} viewId={viewId} onChange={onViewChange} />
 
         <div className="space-y-2">
           <Label htmlFor="filter-search" className="text-xs font-semibold text-slate-600">
@@ -86,7 +63,7 @@ function FiltersPanel({
           <Input
             id="filter-search"
             type="search"
-            placeholder={conditions ? "Search within this view" : "Search RFIs"}
+            placeholder="Search within this view"
             className="bg-white/90"
             aria-describedby="filter-search-hint"
             value={filters.searchText}
@@ -102,7 +79,7 @@ function FiltersPanel({
         </Button>
       </form>
 
-      {conditions && viewId ? (
+      {viewId ? (
         <FiltersSummary
           summary={summary}
           canSave={canSave}

@@ -30,20 +30,13 @@ describe("api", () => {
   });
 
   it("attaches bearer and encodes view", async () => {
-    const { createApi, viewUrl } = await load();
+    const { createApi, viewPath } = await load();
     fetch.mockResolvedValue(resp(200, { ok: 1 }));
     const api = createApi(async () => "tok");
-    expect(await api.get(viewUrl("INC 3", "a b", ["x", "y"]))).toEqual({ ok: 1 });
+    expect(await api.get(`${viewPath("INC 3")}/rows`)).toEqual({ ok: 1 });
     const [url, init] = fetch.mock.calls[0];
-    expect(url).toContain("/views/INC%203?q=a+b&fields=x%2Cy");
+    expect(url).toContain("/views/INC%203/rows");
     expect(init.headers.Authorization).toBe("Bearer tok");
-  });
-
-  it("viewUrl adds group only when not the default", async () => {
-    const { viewUrl } = await load();
-    expect(viewUrl("INC 3", "", [], "with_nya")).toBe("/views/INC%203");
-    expect(viewUrl("INC 3", "a", ["x"], "closed")).toBe("/views/INC%203?q=a&fields=x&group=closed");
-    expect(viewUrl("INC 3", "", undefined, "open_other")).toBe("/views/INC%203?group=open_other");
   });
 
   it("post sends JSON", async () => {
@@ -193,10 +186,10 @@ describe("api", () => {
 
   it("forProject prefixes and encodes the project id", async () => {
     vi.stubEnv("VITE_API_BASE_URL", "");
-    const { createApi, viewUrl } = await load();
+    const { createApi, viewPath } = await load();
     fetch.mockResolvedValue(resp(200, {}));
     const p = createApi(async () => "t").forProject("a b/c");
-    await p.get(viewUrl("INC 3"));
+    await p.get(viewPath("INC 3"));
     await p.post("/views/refresh");
     await p.put("/platform-project", {});
     await p.patch("", { name: "n" });

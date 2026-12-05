@@ -1,4 +1,4 @@
-// The RFI page of a project with no views yet (conditions mode): who can fix it, and how.
+// The RFI page of a project with no views yet: who can fix it, and how.
 // Pure, so the words are testable.
 
 export const EMPTY_VIEWS_TITLE = "No views yet";
@@ -15,6 +15,6 @@ export function emptyViewsText({ canManageMembers }) {
 }
 
 /** Show the empty state only from a fresh listing (never the cached copy) that has no view. */
-export function showEmptyViews({ conditions, fresh, listing }) {
-  return !!conditions && !!fresh && Array.isArray(listing?.views) && listing.views.length === 0;
+export function showEmptyViews({ fresh, listing }) {
+  return !!fresh && Array.isArray(listing?.views) && listing.views.length === 0;
 }

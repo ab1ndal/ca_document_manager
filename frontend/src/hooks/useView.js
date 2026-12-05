@@ -8,7 +8,7 @@ import {
   isAbortError,
   viewPath,
 } from "@/lib/api";
-import { rowsRequestUrl, sameRequestMode } from "@/lib/views";
+import { rowsRequestUrl } from "@/lib/views";
 
 // Responsiveness rule: nothing the UI waits on may block for long.
 export const VIEW_TIMEOUT_MS = 8000;
@@ -44,10 +44,10 @@ const optimisticBucket = (decision) =>
  *   lists do).
  *
  * `api` is the project-scoped api (`api.forProject(id)`); `projectId` keys the cached copies.
- * `byId`: `view` is a saved view's id (conditions mode): rows come from /views/{id}/rows;
- * decisions and seen markers go to /views/{id}/... as by name.
+ * `view` is a saved view's id: rows come from /views/{id}/rows, decisions and seen markers go
+ * to /views/{id}/....
  */
-export function useView(api, { projectId, onToast, byId = false } = {}) {
+export function useView(api, { projectId, onToast } = {}) {
   const [state, dispatch] = useReducer(viewReducer, initialViewState);
   const [slow, setSlow] = useState(false);
   // the first try timed out and the quiet retry runs (shown as "Preparing …")
@@ -69,8 +69,8 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
   const reqIdRef = useRef(0);
   const loadCtrlRef = useRef(null);
   const slowTimerRef = useRef(null);
-  // {view, q, fieldKeys, byId, group} of the latest load: every reload (refresh, retry, conflict)
-  // repeats it as it was asked, so a request never mixes one mode's view with the other's URL.
+  // {view, q, fieldKeys, group} of the latest load: every reload (refresh, retry, conflict)
+  // repeats it as it was asked.
   const argsRef = useRef(null);
   const refreshPromiseRef = useRef(null);
   const lastRefreshAtRef = useRef(0);
@@ -165,7 +165,6 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
     if (refreshPromiseRef.current) return refreshPromiseRef.current;
     lastRefreshAtRef.current = Date.now();
     setRefreshInfo((r) => ({ ...r, checking: true }));
-    const startedFor = argsRef.current;
     const p = (async () => {
       let result;
       try {
@@ -181,9 +180,6 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
       lastRefreshAtRef.current = Date.now();
       if (!mountedRef.current) return result;
       setRefreshInfo({ checking: false, result, at: new Date().toISOString() });
-      // The page switched between saved views and increments meanwhile: that load fetched (and
-      // refreshes) on its own, so this reply reloads nothing.
-      if (!sameRequestMode(startedFor, argsRef.current)) return result;
       // `changed` is only a yes/no signal: reload the current view without a loading state.
       if (result && Number(result.changed) > 0 && argsRef.current) {
         fetchView(argsRef.current, { silent: true });
@@ -207,8 +203,8 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
 
   const load = useCallback(
     (view, q = "", fieldKeys = [], group = null) =>
-      fetchView({ view, q, fieldKeys, byId, group }, { afterLoad: refreshIfStale }),
-    [fetchView, refreshIfStale, byId]
+      fetchView({ view, q, fieldKeys, group }, { afterLoad: refreshIfStale }),
+    [fetchView, refreshIfStale]
   );
 
   const retry = useCallback(() => {

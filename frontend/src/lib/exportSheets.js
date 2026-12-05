@@ -25,8 +25,8 @@ const highlightFill = (row, defs) => {
 /**
  * Build worksheet descriptions for the Excel export.
  * data: view response; fields: [{key,label,type,enabled,order}];
- * meta: {view, q, exportedAt, group}; `group` (conditions mode) names the shown group in About
- * ("Show: <label>"), absent on legacy views. Each sheet: {name, columns:[{header,key,type}], rows}.
+ * meta: {view, q, exportedAt, group}; `group` names the shown group in About ("Show: <label>"),
+ * absent when the response has no groups. Each sheet: {name, columns:[{header,key,type}], rows}.
  */
 export function buildSheets(data, fields, meta = {}) {
   const enabled = (fields || [])

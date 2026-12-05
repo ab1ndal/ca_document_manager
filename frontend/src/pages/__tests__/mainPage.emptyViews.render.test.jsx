@@ -15,10 +15,6 @@ import MainPage from "../MainPage.jsx";
 const PERMS = ["view", "export", "decide", "edit_rules", "manage_members", "edit_settings"];
 const project = { id: "p-empty", name: "Main Hospital", status: "active", permissions: PERMS };
 const col = (key, label) => ({ key, label, enabled: true, order: 1, type: "string" });
-const CONFIGS = {
-  "INC 1": { searchTerm: "", fields: [col("title", "Title")] },
-  "INC 4": { searchTerm: "", fields: [col("status", "Status")] },
-};
 const VIEW = (id, name, position) => ({
   id, name, visibility: "shared", position, version: 1, canEdit: true, canEditBase: false,
   query: "", columns: [col("title", "Title")], filter: { v: 1, kind: "rfi", root: { all: [] } }, baseFilter: null,
@@ -31,7 +27,6 @@ function stubApi({ listing }) {
         if (!listing) throw new NotFoundError({});
         return listing;
       }
-      if (path === "/config/increments") return CONFIGS;
       if (path.startsWith("/fields")) throw new NotFoundError({});
       if (path === "/lookups") return {};
       return { rfis: [], items: [], review: [], rejected: [], counts: {} };

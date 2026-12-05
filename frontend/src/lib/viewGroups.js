@@ -65,7 +65,7 @@ export const ungroupedText = (n) => `${rfis(n)} not sorted into a group yet — 
 
 /**
  * The group an export follows and names: the group the shown rows came from (the response's,
- * else the asked one) when the response has groups (conditions mode); legacy rows have none.
+ * else the asked one) when the response has groups; null otherwise.
  */
 export const exportGroupOf = (groupCounts, data, asked) => (groupCounts ? data?.group || asked || null : null);
 
