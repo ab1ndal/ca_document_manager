@@ -1435,10 +1435,6 @@ class Store(Protocol):
         """Live in-scope rows, ordered by id (byte order)."""
         ...
 
-    def scope_without_detail(self, project_id: str) -> list[str]:
-        """Ids of live in-scope rows never read in detail, ordered by id (byte order)."""
-        ...
-
     # view groups (conditions mode): the list = live AND in_scope AND marked
     def view_rows(self, project_id: str, group: int | None) -> list[StoredRfi]:
         """Live, in-scope, NYA-marked (`nya_first_seen_at` set), not ignored (`is_ignored`:
@@ -1562,11 +1558,6 @@ class Store(Protocol):
         """rfi_id -> stored activity entries for at most `limit` RFIs with stored entries
         whose definition hash is not `def_hash`: live in-scope first, then newest ACC
         update, then id (byte order)."""
-        ...
-
-    def detail_states(self, project_id: str) -> dict[str, tuple[bool, datetime | None]]:
-        """rfi_id -> (has_detail, acc_updated_at) of every live row, in one read (the
-        sync's pre-run detail state)."""
         ...
 
     def open_without_detail(self, project_id: str) -> list[str]: ...
@@ -1797,10 +1788,6 @@ class Store(Protocol):
     def rfi_rows_versioned(self, project_id: str, ids) -> dict[str, tuple[str, StoredRfi, bool]]:
         """Live rows of `ids` (None = every live row) -> `(version, row, in_scope)`, each
         version read with its row (as `rfi_versions` would list it)."""
-        ...
-
-    def rfi_folder_urns(self, project_id: str) -> set[str]:
-        """`virtualFolderUrn` of every non-deleted RFI of the project (download allow-list)."""
         ...
 
     # locks

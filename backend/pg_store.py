@@ -1879,14 +1879,6 @@ class PostgresStore:
                 " ORDER BY id COLLATE \"C\"", (project_id,)).fetchall()
         return [(ident, attrs if isinstance(attrs, list) else []) for ident, attrs in rows]
 
-    def rfi_folder_urns(self, project_id) -> set[str]:
-        with self._tx() as conn:
-            rows = conn.execute(
-                "SELECT DISTINCT data->>'virtualFolderUrn' FROM rfis"
-                " WHERE project_id = %s AND deleted_at IS NULL"
-                "   AND COALESCE(data->>'virtualFolderUrn', '') <> ''", (project_id,)).fetchall()
-        return {r[0] for r in rows}
-
     # ------------------------------------------------------------ decisions
 
     def get_decisions(self, project_id, increment) -> dict[str, Decision]:
@@ -2170,14 +2162,6 @@ class PostgresStore:
                 (project_id,)).fetchall()
         return [_rfi(r) for r in rows]
 
-    def scope_without_detail(self, project_id) -> list[str]:
-        with self._tx() as conn:
-            rows = conn.execute(
-                "SELECT id FROM rfis WHERE project_id = %s AND deleted_at IS NULL"
-                " AND in_scope AND NOT has_detail ORDER BY id COLLATE \"C\"",
-                (project_id,)).fetchall()
-        return [r[0] for r in rows]
-
     # the view list: live AND in_scope AND marked AND not ignored (rfi_derived_view_group
     # index)
     _VIEW_WHERE = ("r.project_id = %(pid)s AND r.deleted_at IS NULL AND r.in_scope"
@@ -2357,13 +2341,6 @@ class PostgresStore:
             conn.execute("UPDATE projects SET involvement_hash = %s WHERE id = %s",
                          (involvement_hash, project_id))
         return {"marked": int(marked), "regrouped": int(regrouped)}
-
-    def detail_states(self, project_id) -> dict[str, tuple[bool, datetime | None]]:
-        with self._tx() as conn:
-            rows = conn.execute(
-                "SELECT id, has_detail, acc_updated_at FROM rfis"
-                " WHERE project_id = %s AND deleted_at IS NULL", (project_id,)).fetchall()
-        return {r[0]: (bool(r[1]), r[2]) for r in rows}
 
     def open_without_detail(self, project_id) -> list[str]:
         with self._tx() as conn:
