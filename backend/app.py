@@ -9,8 +9,9 @@ sync pool) from
 - the in-process `Scheduler` - per syncable project, without waiting (at most
   `MAX_CONCURRENT_SYNCS` at once, failing projects back off), an incremental every
   `SYNC_EVERY_SECONDS` (default 600, 0 disables) between 06 and 20 PT only (outside, only a
-  user's Sync now / on-open refresh syncs) and a full sync (01-05 PT only) when the last
-  full success is older than `FULL_SYNC_EVERY_SECONDS` (default 86400);
+  user's Sync now / on-open refresh syncs) and a full sync once per Pacific night in the
+  01-05 PT window (never outside it, except a project's first ever; a missed window catches
+  up in the next), every `FULL_SYNC_EVERY_SECONDS` / 86400 nights (default 86400 = nightly);
 - `POST /api/projects/{pid}/sync` and an ACC (re)connect to a different account (full sync).
 
 Each project has a runtime (client, views, sync coordinator) in `app.state.registry`. Every
@@ -1206,13 +1207,15 @@ def _add_routes(app: FastAPI) -> None:
         client = ctx.runtime.client
         # full, or ACC paused: 503 busy at once; held until the body is sent
         release = attachments.take_download_slot()
+        # as the zip's: the time limit counts from here (the listing can sit out a 429 pause)
+        deadline = time.monotonic() + attachments.FILE_DEADLINE_SECONDS
         try:
             files = client.folder_files(urn)
             file = attachments.find_file(files, body.ref.strip())
             if file is None:
                 raise NotFound()
             shown = _shown_files(store, ctx.pid, rfi_id, files)[files.index(file)]["name"]
-            out = attachments.download_one(client, file)
+            out = attachments.download_one(client, file, deadline=deadline)
             _audit_download(store, ctx.pid, ctx.user.upn, rfi_id, "file", [shown])
             return _file_response(out, "application/octet-stream", shown, release)
         except BaseException:

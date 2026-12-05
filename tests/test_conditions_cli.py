@@ -147,6 +147,28 @@ def test_migrate_fresh_vs_stale_decisions(store):
     assert got[tomb].decision is None and got[tomb].signature is not None
 
 
+def test_migrate_audits_each_bulk_decision_copy(store):
+    """One audit row per view's bulk decision copy: from (legacy increment), to (view), count;
+    a `--replace` run says so (the view's earlier decisions were dropped)."""
+    a, b = rfi_id("05887"), rfi_id("05891")
+    put_decision(store, a, 3, "accepted", legacy_sig(store, a))
+    put_decision(store, b, 3, "rejected", "an-old-signature")
+    conditions_cli.migrate_legacy(store, PID, by="me@nyase.com")
+    rows = [r for r in store.list_audit(PID, 500) if r["action"] == "view_decisions_copied"]
+    assert len(rows) == 6 and all(r["by"] == "me@nyase.com" for r in rows)
+    got = {r["detail"]["to"]: r["detail"] for r in rows}
+    assert got["inc-3"] == {"from": "INC 3", "to": "inc-3", "count": 2, "replaced": False}
+    assert got["inc-1"] == {"from": "INC 1", "to": "inc-1", "count": 0, "replaced": False}
+    conditions_cli.migrate_legacy(store, PID, replace=True)
+    rows = [r for r in store.list_audit(PID, 500) if r["action"] == "view_decisions_copied"]
+    assert len(rows) == 12
+    assert {r["detail"]["replaced"] for r in rows[:6]} == {True}  # newest first
+    # a dry run copies nothing and audits nothing
+    conditions_cli.migrate_legacy(store, PID, replace=True, dry_run=True)
+    assert len([r for r in store.list_audit(PID, 500)
+                if r["action"] == "view_decisions_copied"]) == 12
+
+
 def test_migrate_copies_visits(store):
     store.set_last_seen(PID, "oid-1", "INC 3", T0)
     out = conditions_cli.migrate_legacy(store, PID)

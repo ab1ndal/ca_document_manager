@@ -204,6 +204,24 @@ def test_download_one_stops_streaming_once_over_the_cap():
     assert client.yielded == ["v", "v"] and client.closed == ["v"]  # aborted, stream closed
 
 
+def test_download_one_stops_at_its_deadline():
+    """A single file has a server deadline too (as the zip): past it the stream is closed and
+    the download fails like a zip with nothing in time (AccError, no ACC text)."""
+    client = ChunkClient({"v": [b"aaaa", b"bbbb", b"cccc"]})
+    ticks = iter([0.0, 50.0, 500.0])
+    with pytest.raises(AccError) as e:
+        att.download_one(client, {"name": "x.pdf", "versionId": "v", "size": None},
+                         deadline=200.0, clock=lambda: next(ticks, 500.0))
+    assert e.value.status == 0
+    assert client.yielded == ["v", "v", "v"] and client.closed == ["v"]
+
+
+def test_file_deadline_under_the_ui_wait():
+    # the UI waits 120 s for one file (FILE_TIMEOUT_MS): the server gives up first
+    assert 0 < att.FILE_DEADLINE_SECONDS < 120
+    assert att.FILE_DEADLINE_SECONDS <= att.DEADLINE_SECONDS
+
+
 def test_zip_deadline_lists_files_not_reached():
     now = [0.0]
     client = ChunkClient({"v0": [b"zero"], "v1": [b"one"], "v2": [b"two"]},

@@ -175,16 +175,23 @@ def migrate_legacy(store, pid: str, *, dry_run: bool = False, replace: bool = Fa
             shown.pop(k)
         return {**counts, "dryRun": True, "plan": json.loads(json.dumps(shown, default=str))}
     legacy_ids = {f"inc-{n}" for n in INCS}
+    replaced: set[str] = set()
     for view in existing:
         if view["id"] in legacy_ids:
             store.delete_view(pid, view["id"], view["version"], by)
             store.replace_view_decisions(pid, view["id"], [])
+            replaced.add(view["id"])
     _put(store, pid, "tag_sets:rfi", plan["tagSets"], by)
     _put(store, pid, "scope", plan["scope"], by)
     _put(store, pid, "received:rfi", plan["received"], by)
-    for view in plan["views"]:
+    for n, view in zip(INCS, plan["views"]):
         store.create_view(pid, KIND, view, by)
-        store.replace_view_decisions(pid, view["id"], plan["decisions"][view["id"]])
+        rows = plan["decisions"][view["id"]]
+        store.replace_view_decisions(pid, view["id"], rows)
+        # one audit row per bulk copy (the decision rows themselves are not audited one by one)
+        store.add_audit(pid, by, "view_decisions_copied",
+                        {"from": f"INC {n}", "to": view["id"], "count": len(rows),
+                         "replaced": view["id"] in replaced})
     counts["visits"] = store.copy_visits(pid, plan["visits"])
     return {**counts, "dryRun": False}
 
