@@ -82,6 +82,7 @@ from backend.store import (
     plan_field_update,
     plan_names,
     plan_new_view,
+    plan_new_views,
     plan_option_update,
     plan_reorder,
     plan_shadow,
@@ -1107,6 +1108,25 @@ class PostgresStore:
             conn.execute(_UPSERT_VIEW, _view_params(project_id, row))
             self._audit_view(conn, project_id, by, "view_created", row["id"], None, row)
         return row
+
+    def create_views_atomic(self, project_id, kind, views, by, *, require_no_shared=True,
+                            starter=None) -> list[dict]:
+        ids = [v.get("id") for v in views if isinstance(v.get("id"), str)]
+        with self._tx() as conn:
+            current, _ = self._locked_views(conn, project_id)
+            used = {r[0] for r in conn.execute(
+                "SELECT view_id FROM view_decisions WHERE project_id = %(p)s"
+                " AND view_id = ANY(%(ids)s)"
+                " UNION SELECT view FROM user_visits WHERE project_id = %(p)s"
+                " AND view = ANY(%(ids)s)", {"p": project_id, "ids": ids}).fetchall()}
+            rows = plan_new_views(current, kind, views, by, self.now(),
+                                  require_no_shared=require_no_shared, used_ids=used)
+            for row in rows:
+                conn.execute(_UPSERT_VIEW, _view_params(project_id, row))
+                self._audit_view(conn, project_id, by, "view_created", row["id"], None, row)
+            if starter is not None:
+                self._audit(conn, project_id, by, "views_created_from_starter", starter)
+        return rows
 
     def update_view(self, project_id, view_id, changes, expected_version, by) -> dict:
         with self._tx() as conn:

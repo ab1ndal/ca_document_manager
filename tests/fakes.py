@@ -55,6 +55,7 @@ from backend.store import (
     decision_audit_detail,
     empty_shadow,
     plan_new_view,
+    plan_new_views,
     plan_reorder,
     plan_shadow,
     plan_view_update,
@@ -845,6 +846,22 @@ class InMemoryStore:
             self._views.setdefault(project_id, {})[row["id"]] = row
             self._audit_view(project_id, by, "view_created", row["id"], None, row)
             return copy.deepcopy(row)
+
+    def create_views_atomic(self, project_id, kind, views, by, *, require_no_shared=True,
+                            starter=None) -> list[dict]:
+        with self._lock:
+            self._need_project(project_id)
+            used = {k[1] for k in self._view_decisions if k[0] == project_id} | {
+                k[2] for k in self._visits if k[0] == project_id}
+            rows = plan_new_views(self._project_views(project_id), kind,
+                                  copy.deepcopy(views), by, self.now(),
+                                  require_no_shared=require_no_shared, used_ids=used)
+            for row in rows:
+                self._views.setdefault(project_id, {})[row["id"]] = row
+                self._audit_view(project_id, by, "view_created", row["id"], None, row)
+            if starter is not None:
+                self._audit_add(project_id, by, "views_created_from_starter", starter)
+            return copy.deepcopy(rows)
 
     def update_view(self, project_id, view_id, changes, expected_version, by) -> dict:
         with self._lock:

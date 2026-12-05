@@ -8,6 +8,8 @@ calls these helpers with its `inc` 1-6 tag set, so its output is unchanged.
 """
 from __future__ import annotations
 
+import re
+
 from backend.acc.fields import BUILTIN_RFI_FIELDS
 from backend.conditions.model import MAX_LEAVES
 from backend.fields import _UUID, UNNAMED_FIELD
@@ -176,3 +178,49 @@ def all_rfis_view(columns: list[dict], position: int = 0) -> dict:
     return {"id": new_view_id(ALL_RFIS), "name": ALL_RFIS, "visibility": "shared",
             "filter": _cond({"all": []}), "base_filter": None, "query": "",
             "columns": [dict(c) for c in columns], "position": position}
+
+
+# ---------------------------------------------------------------- starter helpers
+
+_SLUG = re.compile(r"[^a-z0-9]+")
+# Generic typos of the word INC (the UCSF list, editable in Tags; spec Q5 default).
+INC_MISSPELLINGS = ("Increment", "I NC", "LNC", "1NC", "|NC", "INK", "IMC", "ICN", "NC")
+
+
+def tag_set_slug(word: str) -> str:
+    """The id the UI gives a new tag set (`assignTagSetIds`): lowercase, non `[a-z0-9]` runs
+    to '-', trimmed, 30 characters, "tags" when nothing is left."""
+    return _SLUG.sub("-", str(word or "").lower()).strip("-")[:30].strip("-") or "tags"
+
+
+def inline_tag_set(word: str, lo: int, hi: int) -> dict:
+    """The tag set the increments starter saves from `{word, from, to}`: id = the word's slug,
+    name "Increment" and the INC typos for the word INC, else the word and no typos."""
+    word = str(word or "").strip()
+    inc = word.casefold() == "inc"
+    return {"id": tag_set_slug(word), "name": "Increment" if inc else word, "word": word,
+            "values": {"from": lo, "to": hi},
+            "misspellings": list(INC_MISSPELLINGS) if inc else []}
+
+
+def preset_increment(view: dict, tag_sets: list[dict]) -> tuple[dict, int] | None:
+    """(tag set, n) when `view` is an increment starter view still on the rule without the
+    Increment field: shared, named "{word} {n}" for one of `tag_sets`, an empty filter and a
+    base filter exactly `increment_base_filter(n, None, tag set)` (a hand-edited rule is never
+    matched). Else None."""
+    if view.get("visibility") != "shared" or view.get("filter") != EMPTY_FILTER:
+        return None
+    base = view.get("base_filter")
+    if not isinstance(base, dict):
+        return None
+    for ts in tag_sets:
+        m = re.fullmatch(rf"\s*{re.escape(ts['word'])}\s+(\d+)\s*", str(view.get("name") or ""),
+                         re.IGNORECASE)
+        if m is None:
+            continue
+        try:
+            if base == increment_base_filter(int(m.group(1)), None, ts):
+                return ts, int(m.group(1))
+        except ValueError:
+            continue
+    return None

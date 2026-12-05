@@ -3789,6 +3789,115 @@ def test_shadow_concurrent_records_all_counted(store):
     assert (got["checks"], got["mismatches"]) == (10, 10)
 
 
+def _starter(*names):
+    from backend.store import new_view_id
+    return [{**_shared(n), "id": new_view_id(n), "position": i} for i, n in enumerate(names)]
+
+
+def test_create_views_atomic_writes_all_with_audit(store, clock):
+    _vproject(store)
+    rows = store.create_views_atomic(VP, "rfi", _starter("INC 1", "INC 2", "All RFIs"), "pm",
+                                     starter={"preset": "increments", "count": 3})
+    assert [r["name"] for r in rows] == ["INC 1", "INC 2", "All RFIs"]
+    assert [v["name"] for v in store.list_views(VP, "rfi", None)] == [
+        "INC 1", "INC 2", "All RFIs"]
+    audit = [(a["action"], a["detail"].get("id")) for a in store.list_audit(VP)]
+    assert audit[:4] == [("views_created_from_starter", None)] + [
+        ("view_created", r["id"]) for r in reversed(rows)]
+    (starter,) = [a for a in store.list_audit(VP) if a["action"] == "views_created_from_starter"]
+    assert starter["detail"] == {"preset": "increments", "count": 3}
+
+
+def test_create_views_atomic_all_or_nothing(store, clock):
+    from backend.errors import DuplicateName
+    _vproject(store)
+    n_audit = len(store.list_audit(VP))
+    views = _starter("INC 1", "INC 2")
+    views[1]["name"] = "INC 1"  # duplicate name: nothing stored
+    with pytest.raises(DuplicateName):
+        store.create_views_atomic(VP, "rfi", views, "pm")
+    assert store.list_views(VP, "rfi", None) == []
+    assert len(store.list_audit(VP)) == n_audit
+    with pytest.raises(KeyError):
+        store.create_views_atomic("nope-1", "rfi", _starter("A"), "pm")
+
+
+def test_create_views_atomic_refuses_when_shared_views_exist(store, clock):
+    from backend.errors import ViewsExist
+    _vproject(store)
+    store.create_view(VP, "rfi", _private("Mine", "a@nyase.com"), "a")  # private: no block
+    store.create_views_atomic(VP, "rfi", _starter("A"), "pm")
+    n_audit = len(store.list_audit(VP))
+    with pytest.raises(ViewsExist):
+        store.create_views_atomic(VP, "rfi", _starter("B"), "pm")
+    assert [v["name"] for v in store.list_views(VP, "rfi", None)] == ["A"]
+    assert len(store.list_audit(VP)) == n_audit
+    rows = store.create_views_atomic(VP, "rfi", _starter("B"), "pm", require_no_shared=False)
+    assert rows[0]["name"] == "B"
+
+
+@pytest.mark.parametrize("used", ["decision", "visit"])
+def test_create_views_atomic_refuses_used_id(store, clock, used):
+    from backend.errors import ViewIdUsed
+    _vproject(store)
+    views = _starter("INC 1", "INC 2")
+    if used == "decision":
+        store.decide_view_atomic(VP, views[1]["id"], "r1", "accepted", None, "s", ok("s"),
+                                 "o|u")
+    else:
+        store.set_last_seen(VP, "oid", views[1]["id"], clock())
+    with pytest.raises(ViewIdUsed):
+        store.create_views_atomic(VP, "rfi", views, "pm")
+    assert store.list_views(VP, "rfi", None) == []
+
+
+def test_starter_after_delete_has_no_old_decisions(store, clock):
+    from backend.conditions import presets
+    from backend.conditions_legacy import LEGACY_TAG_SET
+    _vproject(store)
+    first = store.create_views_atomic(
+        VP, "rfi", presets.increment_views(LEGACY_TAG_SET, None, []), "pm")
+    store.decide_view_atomic(VP, first[2]["id"], "r1", "rejected", None, "s", ok("s"), "o|u")
+    store.set_last_seen(VP, "oid", first[2]["id"], clock())
+    for v in store.list_views(VP, "rfi", None):
+        store.delete_view(VP, v["id"], v["version"], "pm")
+    second = store.create_views_atomic(
+        VP, "rfi", presets.increment_views(LEGACY_TAG_SET, None, []), "pm")
+    assert [v["name"] for v in second] == [v["name"] for v in first]
+    assert not {v["id"] for v in first} & {v["id"] for v in second}
+    for v in second:
+        assert store.get_view_decisions(VP, v["id"]) == {}
+        assert store.get_last_seen(VP, "oid", v["id"]) is None
+
+
+@pytest.mark.db
+def test_create_views_atomic_concurrent_second_refused(pg_store, clock):
+    from backend import pg_store as pg_store_mod
+    from backend.errors import ViewsExist
+
+    _vproject(pg_store)
+    second = pg_store_mod.PostgresStore(pg_store._pool, now=clock, box=pg_store._box)
+    barrier = threading.Barrier(2)
+    results: list = []
+
+    def run(store, name):
+        barrier.wait(timeout=10)
+        try:
+            results.append(store.create_views_atomic(VP, "rfi", _starter(name), "pm"))
+        except Exception as e:  # noqa: BLE001 - checked below
+            results.append(e)
+
+    threads = [threading.Thread(target=run, args=a)
+               for a in ((pg_store, "A"), (second, "B"))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert sorted(type(r).__name__ for r in results) == ["ViewsExist", "list"]
+    assert len(pg_store.list_views(VP, "rfi", None)) == 1
+    assert any(isinstance(r, ViewsExist) for r in results)
+
+
 def test_view_row_counts(store):
     _vproject(store)
     store.create_view(VP, "rfi", _shared("A"), "pm")
