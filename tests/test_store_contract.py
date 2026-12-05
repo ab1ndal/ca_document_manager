@@ -3725,7 +3725,7 @@ def test_migration_11_attachment_files_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[10] == (11, db._MIGRATION_ATTACHMENT_FILES)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 17))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 18))
     sql = db._MIGRATION_ATTACHMENT_FILES
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "NOT NULL"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3753,7 +3753,7 @@ def test_migration_14_history_inaccessible_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[13] == (14, db._MIGRATION_HISTORY_INACCESSIBLE)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 17))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 18))
     sql = db._MIGRATION_HISTORY_INACCESSIBLE
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3766,7 +3766,7 @@ def test_migration_16_history_attempts_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[15] == (16, db._MIGRATION_HISTORY_ATTEMPTS)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 17))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 18))
     sql = db._MIGRATION_HISTORY_ATTEMPTS
     # older code still running during a deploy keeps writing rfi_derived.history_attempted_at
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER"):
@@ -3779,6 +3779,28 @@ def test_migration_16_history_attempts_is_additive():
     assert "history_attempts" not in _VIEW_GENERATION_SQL
 
 
+def test_migration_17_audit_append_only_shape():
+    from backend import db
+    from tests.test_migrations_lint import problems
+
+    sql = db._MIGRATION_AUDIT_APPEND_ONLY
+    assert db.MIGRATIONS[16] == (17, sql)
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 18))
+    assert problems(sql) == []
+    for part in ("BEFORE UPDATE OR DELETE ON audit_log", "FOR EACH ROW",
+                 "BEFORE TRUNCATE ON audit_log", "FOR EACH STATEMENT",
+                 f"current_setting('{db.AUDIT_TRUNCATE_GUC}', true) = 'on'",
+                 f"current_database() ~ '{db.TEST_DB_PATTERN}'"):
+        assert part in sql, part
+    assert "CREATE OR REPLACE" not in sql  # a name clash fails loudly
+
+
+def test_migration_17_sets_lock_timeout():
+    from backend import db
+
+    assert db._MIGRATION_AUDIT_APPEND_ONLY.lstrip().startswith("SET LOCAL lock_timeout = '5s';")
+
+
 # ====================================================================== closed RFIs (migration 12)
 
 def test_migration_12_closed_rfis_is_additive():
@@ -3787,7 +3809,7 @@ def test_migration_12_closed_rfis_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[11] == (12, db._MIGRATION_CLOSED_RFIS)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 17))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 18))
     sql = db._MIGRATION_CLOSED_RFIS
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word

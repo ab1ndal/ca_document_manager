@@ -626,6 +626,37 @@ SELECT project_id, rfi_id, history_attempted_at FROM rfi_derived
 WHERE history_attempted_at IS NOT NULL;
 """
 
+# Migration 17: audit_log is append-only. UPDATE and DELETE are refused per row; TRUNCATE (which
+# fires no row triggers) per statement, unless the transaction set cadocmgr.allow_audit_truncate =
+# 'on' AND the database is a test database (db.truncate_all; the pattern is TEST_DB_PATTERN). A
+# guard against code mistakes: the table owner can still disable it. A feature that must purge
+# audit rows needs its own migration and the user's OK, never a dropped trigger. Additive: no
+# column, no data change. lock_timeout: CREATE TRIGGER takes SHARE ROW EXCLUSIVE on audit_log;
+# behind an open transaction of the old instance it would queue every audited INSERT behind it
+# with no limit (migrate runs with statement_timeout = 0). With 5 s the attempt fails cleanly
+# (transaction rolled back, advisory lock released in migrate's finally) and DbState retries.
+_MIGRATION_AUDIT_APPEND_ONLY = """SET LOCAL lock_timeout = '5s';
+
+CREATE FUNCTION audit_log_append_only() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'TRUNCATE'
+       AND current_setting('cadocmgr.allow_audit_truncate', true) = 'on'
+       AND current_database() ~ '^[a-z0-9_]*_test(_[a-z0-9_]+)?$' THEN
+        RETURN NULL;
+    END IF;
+    RAISE EXCEPTION 'audit_log is append-only: % refused', TG_OP
+        USING ERRCODE = 'P0001',
+              HINT = 'Audit rows are never changed or removed.';
+END;
+$$;
+
+CREATE TRIGGER audit_log_no_update_delete BEFORE UPDATE OR DELETE ON audit_log
+    FOR EACH ROW EXECUTE FUNCTION audit_log_append_only();
+CREATE TRIGGER audit_log_no_truncate BEFORE TRUNCATE ON audit_log
+    FOR EACH STATEMENT EXECUTE FUNCTION audit_log_append_only();
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -644,6 +675,7 @@ MIGRATIONS: list[tuple[int, str]] = [
     (14, _MIGRATION_HISTORY_INACCESSIBLE),
     (15, _MIGRATION_HISTORY_RETRY),
     (16, _MIGRATION_HISTORY_ATTEMPTS),
+    (17, _MIGRATION_AUDIT_APPEND_ONLY),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
