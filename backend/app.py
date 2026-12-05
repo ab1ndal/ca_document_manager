@@ -1207,13 +1207,15 @@ def _add_routes(app: FastAPI) -> None:
         client = ctx.runtime.client
         # full, or ACC paused: 503 busy at once; held until the body is sent
         release = attachments.take_download_slot()
+        # as the zip's: the time limit counts from here (the listing can sit out a 429 pause)
+        deadline = time.monotonic() + attachments.FILE_DEADLINE_SECONDS
         try:
             files = client.folder_files(urn)
             file = attachments.find_file(files, body.ref.strip())
             if file is None:
                 raise NotFound()
             shown = _shown_files(store, ctx.pid, rfi_id, files)[files.index(file)]["name"]
-            out = attachments.download_one(client, file)
+            out = attachments.download_one(client, file, deadline=deadline)
             _audit_download(store, ctx.pid, ctx.user.upn, rfi_id, "file", [shown])
             return _file_response(out, "application/octet-stream", shown, release)
         except BaseException:

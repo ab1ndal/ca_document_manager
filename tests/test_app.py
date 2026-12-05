@@ -1527,6 +1527,25 @@ def test_attachments_listing_records_failure_falls_back(env):
         "L2 HSS support.pdf", "Attachment 2.pdf", "Attachment 3.pdf"]
 
 
+def test_attachment_file_has_a_deadline(env, monkeypatch):
+    """One file stops at its server deadline (counted from before the folder listing, as the
+    zip's): 502 acc_error with no ACC text, the download slot given back, nothing audited."""
+    from backend import attachments
+    rfi = _files_env(env)
+    ref = env.http.get(f"{BASE}/rfis/{rfi['id']}/attachments",
+                       headers=AUTH).json()["files"][0]["ref"]
+    monkeypatch.setattr(attachments, "FILE_DEADLINE_SECONDS", -1.0)  # already past
+    audits = len(env.store.list_audit(P, 50))
+    r = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/file", headers=AUTH,
+                      json={"ref": ref})
+    assert r.status_code == 502 and r.json() == {"error": "acc_error", "status": 0}
+    assert len(env.store.list_audit(P, 50)) == audits
+    monkeypatch.setattr(attachments, "FILE_DEADLINE_SECONDS", 100.0)
+    for _ in range(attachments.DOWNLOAD_SLOTS + 1):  # every slot was given back
+        assert env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/file", headers=AUTH,
+                             json={"ref": ref}).status_code == 200
+
+
 def test_attachment_file_name_header_is_safe(env):
     rfi = _files_env(env)
     env.acc.files = [("Plan\r\nX: y é.pdf", b"x")]
