@@ -671,7 +671,7 @@ def _landing(settings: Settings, pid: str, acc: str) -> str:
 def _mirror_into_views(store, pid: str, configs: dict, by: str) -> None:
     """`config:increments` -> the `inc-N` views' query / columns (only what changed; on a
     concurrent edit re-read and retry once). Best effort: the legacy write stands."""
-    from backend.classify import parse_view_increment
+    from backend.conditions.tags import parse_view_increment
     from backend.conditions_legacy import legacy_columns, legacy_view_query
     from backend.errors import StaleView
 

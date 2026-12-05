@@ -53,7 +53,7 @@ from backend.conditions.model import (ALL_IN_SCOPE, CONDITION_VERSION, CONNECTIO
                                       TOO_DEEP, CompileError, ConditionContext, describe,
                                       kind_of, too_deep, validate)
 from backend.conditions.tags import TagSet, find
-from backend.conditions_legacy import legacy_columns
+from backend.conditions.presets import view_columns
 from backend.errors import DuplicateName, Forbidden, NotFound, StaleSettings, StaleView
 from backend.rfi_rules import STATUS_GROUPS
 from backend.store import TOO_MANY_PRIVATE_VIEWS, check_catalog_name, view_columns_ok
@@ -179,7 +179,7 @@ def _view_json(view: dict, ctx: ProjectCtx, cctx: ConditionContext) -> dict:
         "canEditBase": shared and allowed(ctx.access, "edit_settings"),
         "filter": view["filter"], "baseFilter": view.get("base_filter"),
         "filterSummary": _summary(view["filter"], cctx),
-        "query": view.get("query") or "", "columns": legacy_columns(
+        "query": view.get("query") or "", "columns": view_columns(
             view.get("columns"), cctx.catalog if cctx is not None else None),
     }
 

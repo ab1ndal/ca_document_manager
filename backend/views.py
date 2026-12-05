@@ -35,8 +35,9 @@ from backend.conditions.engine import compile as compile_condition
 from backend.conditions.fields import PT, with_value_lists
 from backend.conditions.history import received_value
 from backend.conditions.model import CompileError, ConditionContext
-from backend.classify import classify, collect_evidence, evidence_signature, parse_view_increment
-from backend.conditions_legacy import column_keys
+from backend.classify import classify, collect_evidence, evidence_signature
+from backend.conditions.presets import column_keys
+from backend.conditions.tags import parse_view_increment
 from backend.errors import Conflict, NotFound
 from backend.history import activity_timeline, comment_list, replace_mentions
 from backend.named_fields import increment_field

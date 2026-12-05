@@ -1,0 +1,178 @@
+"""Starter view presets (pure, no I/O): the increment rule as condition data for any tag set,
+the "All RFIs" view and the column helpers every view listing uses.
+
+The increment rule is "a doubt only on a mismatch" (CLAUDE.md "Increments"): an RFI is listed
+in every increment its type, Increment field or title names, and needs review only when they
+disagree or the question alone mentions it. `conditions_legacy` (the UCSF migration source)
+calls these helpers with its `inc` 1-6 tag set, so its output is unchanged.
+"""
+from __future__ import annotations
+
+from backend.acc.fields import BUILTIN_RFI_FIELDS
+from backend.conditions.model import MAX_LEAVES
+from backend.fields import _UUID, UNNAMED_FIELD
+from backend.store import new_view_id, normalize_view_columns
+
+__all__ = ["DEFAULT_FIELDS", "EMPTY_FILTER", "MAX_INCREMENT_VALUES", "TOO_MANY_INCREMENTS",
+           "all_rfis_view", "column_keys", "increment_base_filter", "increment_views",
+           "starter_columns", "view_columns"]
+
+TYPE, TITLE, QUESTION = "rfiTypeId", "title", "question"
+# Leaf labels by field; any other field is the project's Increment field (found by name,
+# `named_fields.increment_field`, and passed in: never a hard-coded id).
+_LABELS = {TYPE: "Type names {word} {m}", TITLE: "Title tag {word} {m}",
+           QUESTION: "Question mentions {word} {m}"}
+_FIELD_LABEL = "Increment field says {word} {m}"
+ALL_RFIS = "All RFIs"
+
+
+def _cond(root: dict) -> dict:
+    return {"v": 1, "kind": "rfi", "root": root}
+
+
+EMPTY_FILTER: dict = _cond({"all": []})
+
+
+def _values(tag_set: dict) -> range:
+    v = tag_set["values"]
+    return range(int(v["from"]), int(v["to"]) + 1)
+
+
+# The include half with an Increment field has 9 + 6 * values leaves (each "shares a value"
+# check is one pair of leaves per value), and a condition holds at most MAX_LEAVES: 6 values.
+MAX_INCREMENT_VALUES = (MAX_LEAVES - 9) // 6
+TOO_MANY_INCREMENTS = f"Up to {MAX_INCREMENT_VALUES} increments."
+
+
+def tag_leaf(tag_set: dict, field: str, match: str, m: int | None = None) -> dict:
+    """A `has_tag` leaf on `field` for the tag set (`match` none / any / clean; `m` a value)."""
+    leaf = {"field": field, "op": "has_tag", "tag": tag_set["id"], "match": match}
+    if m is not None:
+        leaf["values"] = [m]
+        leaf["label"] = _LABELS.get(field, _FIELD_LABEL).format(word=tag_set["word"], m=m)
+    return leaf
+
+
+def review_rule(tag_set: dict, n: int, field: str | None) -> dict:
+    """Any mention of n, except a question-only mention when the title's clean tag and the
+    Increment field `field` (or the type) agree on some value. `field` None: the type is the
+    only reference."""
+    refs = (TYPE,) if field is None else (TYPE, field)
+    settled = [{"all": [tag_leaf(tag_set, TITLE, "clean", m), tag_leaf(tag_set, ref, "any", m)]}
+               for m in _values(tag_set) for ref in refs]
+    return {"any": [*(tag_leaf(tag_set, ref, "any", n) for ref in refs),
+                    tag_leaf(tag_set, TITLE, "any", n),
+                    {"all": [tag_leaf(tag_set, QUESTION, "any", n), {"none": settled}]}]}
+
+
+def shares(tag_set: dict, a: str, b: str) -> list[dict]:
+    """`a` and `b` name a common value (one `all` per value)."""
+    return [{"all": [tag_leaf(tag_set, a, "any", m), tag_leaf(tag_set, b, "any", m)]}
+            for m in _values(tag_set)]
+
+
+def increment_base_filter(n: int, increment_key: str | None, tag_set: dict) -> dict:
+    """The increment rule for value `n` of `tag_set` as a base filter: include unless a
+    mismatch: the Increment field (`increment_key`) names n and shares a value with the title
+    and with the type (each when it names any); or the field is empty and the type names n and
+    shares one with the title; or neither names any and the title names n. Review = any
+    mention of n (question-only rule as `review_rule`). `increment_key` None: no field leaves,
+    the type is the only reference. ValueError when n is outside the tag set's range or the
+    range is wider than MAX_INCREMENT_VALUES (the rule would not fit in one condition)."""
+    if len(_values(tag_set)) > MAX_INCREMENT_VALUES:
+        raise ValueError(TOO_MANY_INCREMENTS)
+    if n not in _values(tag_set):
+        raise ValueError(f"{n} is outside {tag_set['word']} "
+                         f"{tag_set['values']['from']}-{tag_set['values']['to']}")
+    T, D, Ti = TYPE, increment_key, TITLE
+    tag = lambda *a: tag_leaf(tag_set, *a)  # noqa: E731
+    by_type = [tag(T, "any", n), {"any": [tag(Ti, "none"), *shares(tag_set, Ti, T)]}]
+    by_title = [tag(T, "none"), tag(Ti, "any", n)]
+    if D is None:
+        include = {"any": [{"all": by_type}, {"all": by_title}]}
+    else:
+        include = {"any": [
+            {"all": [tag(D, "any", n), {"any": [tag(Ti, "none"), *shares(tag_set, Ti, D)]},
+                     {"any": [tag(T, "none"), *shares(tag_set, T, D)]}]},
+            {"all": [tag(D, "none"), *by_type]},
+            {"all": [tag(D, "none"), *by_title]}]}
+    return {"include": _cond(include), "review": _cond(review_rule(tag_set, n, D))}
+
+
+# ---------------------------------------------------------------- columns
+
+_BUILTINS = {b["key"]: b for b in BUILTIN_RFI_FIELDS}
+
+# The columns of a view with none saved: a copy of the frontend's DEFAULT_FIELDS
+# (frontend/src/lib/fieldDefaults.js; pinned by tests), incl. the locked NYA date columns.
+DEFAULT_FIELDS: tuple[dict, ...] = (
+    {"key": "customIdentifier", "label": "RFI#", "order": 1, "enabled": True, "type": "string"},
+    {"key": "title", "label": "Title", "order": 2, "enabled": True, "type": "string"},
+    {"key": "question", "label": "Question", "order": 3, "enabled": True, "type": "string"},
+    {"key": "receivedByNyaAt", "label": "Received by NYA", "order": 4, "enabled": True,
+     "type": "datetime"},
+    {"key": "respondedByNyaAt", "label": "Responded by NYA", "order": 5, "enabled": True,
+     "type": "datetime"},
+    {"key": "dueDate", "label": "Due (per ACC)", "order": 6, "enabled": True, "type": "date"},
+    {"key": "status", "label": "Status", "order": 7, "enabled": True, "type": "string"},
+)
+
+
+def _field_meta(key: str, catalog) -> tuple[str, str]:
+    """(label, type) for `key` as the field list shows it: the catalog's name, else the
+    built-in's, else the neutral "Unnamed field" (an id is never a label)."""
+    f = catalog.field(key) if catalog is not None else None
+    b = _BUILTINS.get(key)
+    name = (f.name if f is not None else None) or (b["name"] if b else None) or UNNAMED_FIELD
+    type_ = (f.type if f is not None else None) or (b["type"] if b else None) or "string"
+    return name, type_
+
+
+def _is_label(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and not _UUID.match(value.strip())
+
+
+def view_columns(fields: object, catalog=None) -> list[dict]:
+    """ConfigTab's `{key, type, label, order, enabled}` column objects from a saved `fields`
+    list (also view `columns`), normalised as views store them (`normalize_view_columns`:
+    in order, renumbered, one per key, junk skipped, plain keys enabled), with a missing label
+    / type (or a raw id as the label) from `catalog` / the built-ins."""
+    out = []
+    for col in normalize_view_columns(fields):
+        label, type_ = _field_meta(col["key"], catalog)
+        out.append({"key": col["key"], "type": col.get("type") or type_,
+                    "label": col["label"] if _is_label(col.get("label")) else label,
+                    "order": col["order"], "enabled": col["enabled"],
+                    **({"category": col["category"]} if "category" in col else {})})
+    return out
+
+
+def column_keys(columns: object) -> list[str]:
+    """The enabled column keys in order (what a table shows)."""
+    return [c["key"] for c in view_columns(columns) if c["enabled"]]
+
+
+def starter_columns(catalog=None) -> list[dict]:
+    """The columns of a starter view: the defaults, which list both NYA date columns."""
+    return view_columns([dict(f) for f in DEFAULT_FIELDS], catalog)
+
+
+# ---------------------------------------------------------------- starter views
+
+def increment_views(tag_set: dict, increment_key: str | None, columns: list[dict]) -> list[dict]:
+    """One shared view per value of `tag_set` ("INC 1".."INC N"), generated ids (never a fixed
+    `inc-N`: old decisions and visits outlive a deleted view), an empty filter (membership
+    comes only from the base filter, so a later rebuild of the rule is complete)."""
+    word = tag_set["word"]
+    return [{"id": new_view_id(f"{word} {n}"), "name": f"{word} {n}", "visibility": "shared",
+             "filter": _cond({"all": []}),
+             "base_filter": increment_base_filter(n, increment_key, tag_set),
+             "query": "", "columns": [dict(c) for c in columns], "position": i}
+            for i, n in enumerate(_values(tag_set))]
+
+
+def all_rfis_view(columns: list[dict], position: int = 0) -> dict:
+    """The "All RFIs" view: every RFI NYA took part in (empty filter, no review rules)."""
+    return {"id": new_view_id(ALL_RFIS), "name": ALL_RFIS, "visibility": "shared",
+            "filter": _cond({"all": []}), "base_filter": None, "query": "",
+            "columns": [dict(c) for c in columns], "position": position}

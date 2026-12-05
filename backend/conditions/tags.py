@@ -222,3 +222,17 @@ def find_labels(labels: Iterable, tagset: TagSet) -> list[Finding]:
 def findings_key(findings: Iterable[Finding]) -> list:
     """Order-independent plain form of findings, for signatures."""
     return sorted([f.raw, sorted(f.values), f.kind] for f in findings)
+
+
+# --------------------------------------------------------------------------- view names
+
+# A view named "INC n" (the old by-name `?view=` spellings, e.g. "INC3"); moved from classify.
+VIEW_RE = re.compile(r"^\s*INC\s*([1-6])\s*$", re.IGNORECASE)
+
+
+def parse_view_increment(view) -> int | None:
+    """'INC 3' -> 3; anything else (e.g. 'INC 7', 'Custom Search') -> None."""
+    if not isinstance(view, str):
+        return None
+    m = VIEW_RE.match(view)
+    return int(m.group(1)) if m else None
