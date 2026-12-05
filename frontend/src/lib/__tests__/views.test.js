@@ -68,7 +68,7 @@ const view = (id, extra = {}) => ({
   ...extra,
 });
 
-const LISTING = { mode: "conditions", canCreateShared: true, views: [view("inc-1")] };
+const LISTING = { mode: "conditions", canCreateShared: true, views: [view("inc-1")], notices: [] };
 
 describe("normalizeViews", () => {
   it("keeps a well-formed listing", () => {
@@ -81,7 +81,7 @@ describe("normalizeViews", () => {
     expect(normalizeViews({ mode: "conditions" })).toBeNull();
     expect(normalizeViews({ mode: 3, views: [] })).toBeNull();
     const out = normalizeViews({ mode: "legacy", views: [view("a"), { id: "b" }, null, { name: "c" }] });
-    expect(out).toEqual({ mode: "legacy", canCreateShared: false, views: [view("a")] });
+    expect(out).toEqual({ mode: "legacy", canCreateShared: false, views: [view("a")], notices: [] });
   });
 });
 

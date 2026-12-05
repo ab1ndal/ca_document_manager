@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // The "Set up this project" checklist: ticks from the page's data, links open steps to their
-// section, and "Make project active" (the same PATCH the status save uses) only after steps 1-4.
+// section, and "Make project active" (the same PATCH the status save uses) only after steps 1-5.
 import React from "react";
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -33,6 +33,7 @@ function renderChecklist(props = {}) {
       detailReady
       members={[pm]}
       missingNames={2}
+      views={[{ name: "All RFIs" }]}
       onActivated={onActivated}
       onToast={onToast}
       {...props}
@@ -42,15 +43,15 @@ function renderChecklist(props = {}) {
 }
 
 describe("SetupChecklist", () => {
-  it("lists the five steps in order, the last one optional", () => {
+  it("lists the six steps in order, the last one optional", () => {
     renderChecklist();
     const region = screen.getByRole("region", { name: "Set up this project" });
     const items = within(region).getAllByRole("listitem");
-    const titles = ["Connect ACC", "Choose the ACC project", "Add a PM", "First sync done", "Name the fields"];
-    expect(items).toHaveLength(5);
+    const titles = ["Connect ACC", "Choose the ACC project", "Add a PM", "First sync done", "Create the views", "Name the fields"];
+    expect(items).toHaveLength(6);
     items.forEach((li, i) => expect(li.textContent).toContain(titles[i]));
-    expect(items[4].textContent).toMatch(/Optional/);
-    expect(region.textContent).toMatch(/4 of 4 done/);
+    expect(items[5].textContent).toMatch(/Optional/);
+    expect(region.textContent).toMatch(/5 of 5 done/);
   });
 
   it("links an open step to its section", () => {
@@ -63,11 +64,11 @@ describe("SetupChecklist", () => {
     expect(screen.queryByRole("link", { name: /connect acc/i })).toBeNull();
   });
 
-  it("keeps Make project active disabled until steps 1-4 are done", () => {
+  it("keeps Make project active disabled until steps 1-5 are done", () => {
     renderChecklist({ members: [{ email: "s@example.com", role: "staff" }] });
     const button = screen.getByRole("button", { name: "Make project active" });
     expect(button.disabled).toBe(true);
-    expect(document.getElementById(button.getAttribute("aria-describedby")).textContent).toMatch(/Finish steps 1.4 first/);
+    expect(document.getElementById(button.getAttribute("aria-describedby")).textContent).toMatch(/Finish steps 1.5 first/);
   });
 
   it("keeps it disabled while the data is still loading", () => {
@@ -75,7 +76,7 @@ describe("SetupChecklist", () => {
     expect(screen.getByRole("button", { name: "Make project active" }).disabled).toBe(true);
   });
 
-  it("activates with the status PATCH when steps 1-4 are done (unnamed fields don't block)", async () => {
+  it("activates with the status PATCH when steps 1-5 are done (unnamed fields don't block)", async () => {
     const { api, onActivated, onToast } = renderChecklist();
     const button = screen.getByRole("button", { name: "Make project active" });
     expect(button.disabled).toBe(false);
@@ -87,7 +88,7 @@ describe("SetupChecklist", () => {
 
   it("shows a failed activation where it happened", async () => {
     const api = { patch: vi.fn().mockRejectedValue(new Error("boom")) };
-    render(<SetupChecklist api={api} project={project()} detailReady members={[pm]} missingNames={0} onActivated={vi.fn()} onToast={vi.fn()} />);
+    render(<SetupChecklist api={api} project={project()} detailReady members={[pm]} missingNames={0} views={[{ name: "All RFIs" }]} onActivated={vi.fn()} onToast={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "Make project active" }));
     expect(await screen.findByRole("alert")).toBeTruthy();
   });

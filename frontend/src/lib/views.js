@@ -21,7 +21,8 @@ const isView = (v) => isObject(v) && typeof v.id === "string" && v.id && typeof 
 /** GET /views JSON -> {mode, canCreateShared, views}, or null when the shape is wrong. */
 export function normalizeViews(raw) {
   if (!isObject(raw) || typeof raw.mode !== "string" || !Array.isArray(raw.views)) return null;
-  return { mode: raw.mode, canCreateShared: raw.canCreateShared === true, views: raw.views.filter(isView) };
+  const notices = Array.isArray(raw.notices) ? raw.notices.filter((n) => typeof n === "string" && n) : [];
+  return { mode: raw.mode, canCreateShared: raw.canCreateShared === true, views: raw.views.filter(isView), notices };
 }
 
 /** Whether the project serves views (the View picker); a missing listing means no. */

@@ -110,6 +110,8 @@ function Workspace({ api, onLogout }) {
   // the highlight rules
   const [page, setPage] = useState(() => (PAGES.includes(readLocation().page) ? readLocation().page : null));
   const [newProjectOpen, setNewProjectOpen] = useState(false);
+  // One-shot: the setup page's "Edit views" opens the RFI page with the views editor.
+  const [initialEdit, setInitialEdit] = useState(null);
   const projectIdRef = useRef(projectId);
   useEffect(() => {
     projectIdRef.current = projectId;
@@ -288,6 +290,11 @@ function Workspace({ api, onLogout }) {
     setNotice(null); // a notice is shown once, on the page it was raised for
     setPage(next);
   }, []);
+  const editViews = useCallback(() => {
+    setInitialEdit("views");
+    showPage(null);
+  }, [showPage]);
+  const initialEditDone = useCallback(() => setInitialEdit(null), []);
 
   if (loadError) {
     return (
@@ -349,6 +356,7 @@ function Workspace({ api, onLogout }) {
             onShowProjects={showProjects}
             onBack={() => showPage(null)}
             onOpenHighlights={() => showPage(HIGHLIGHTS_PAGE)}
+            onEditViews={editViews}
             onNewProject={openNewProject}
             onProjectChanged={refreshProject}
             detailState={detailState}
@@ -400,6 +408,8 @@ function Workspace({ api, onLogout }) {
           onOpenHighlights={() => showPage(HIGHLIGHTS_PAGE)}
           onNewProject={openNewProject}
           onProjectGone={recheckProjects}
+          initialEdit={initialEdit}
+          onInitialEditDone={initialEditDone}
           onLogout={onLogout}
           initialNotice={notice}
         />

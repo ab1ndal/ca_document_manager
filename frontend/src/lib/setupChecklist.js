@@ -6,7 +6,7 @@ import { can } from "./projects.js";
 import { formatDateTime } from "./dates.js";
 
 export const CHECKLIST_TITLE = "Set up this project";
-export const READY_STEPS_HINT = "Finish steps 1–4 first.";
+export const READY_STEPS_HINT = "Finish steps 1–5 first.";
 export const ACTIVATE_LABEL = "Make project active";
 
 /**
@@ -32,9 +32,10 @@ const step = (key, title, target, state, text, optional = false) => ({ key, titl
  * Inputs: `project` (the detail: connection, platformProject, sync), `detailReady` (the detail
  * has loaded), `members` (array; null while loading; false when it failed to load),
  * `missingNames` (fields holding values with no name; undefined while loading, null when the
- * fields could not be loaded, FIELDS_UNAVAILABLE when the server has no fields list: no step).
+ * fields could not be loaded, FIELDS_UNAVAILABLE when the server has no fields list: no step),
+ * `views` (the shared views from GET /views, array; null while loading; false when it failed).
  */
-export function checklistSteps({ project, detailReady, members, missingNames }) {
+export function checklistSteps({ project, detailReady, members, missingNames, views = null }) {
   const conn = project?.connection || {};
   const account = conn.accountName || conn.accountEmail || "";
   const hasPlatform = !!project?.platformProject;
@@ -83,7 +84,17 @@ export function checklistSteps({ project, detailReady, members, missingNames }) 
       : step("pm", "Add a PM", "people", "todo", "Add at least one person with the PM role.");
   }
 
-  if (missingNames === FIELDS_UNAVAILABLE) return [connect, platform, pm, synced];
+  let viewsStep;
+  if (views === null || views === undefined) viewsStep = step("views", "Create the views", "views", "checking", "Checking…");
+  else if (views === false) viewsStep = step("views", "Create the views", "views", "unknown", "Couldn't check — the views didn't load.");
+  else if (!views.length) viewsStep = step("views", "Create the views", "views", "todo", "Pick a starting set of views for the RFI list.");
+  else {
+    const names = views.map((v) => v?.name).filter(Boolean);
+    const shown = names.slice(0, 2).join(", ") + (names.length > 2 ? "…" : "");
+    viewsStep = step("views", "Create the views", "views", "done", `${plural(views.length, "view")}: ${shown}`);
+  }
+
+  if (missingNames === FIELDS_UNAVAILABLE) return [connect, platform, pm, synced, viewsStep];
 
   let fields;
   if (missingNames === undefined) fields = step("fields", "Name the fields", "fields", "checking", "Checking…", true);
@@ -99,10 +110,10 @@ export function checklistSteps({ project, detailReady, members, missingNames }) 
     );
   } else fields = step("fields", "Name the fields", "fields", "done", "Every field with values has a name.", true);
 
-  return [connect, platform, pm, synced, fields];
+  return [connect, platform, pm, synced, viewsStep, fields];
 }
 
-/** Steps 1-4 (every required step) are done. */
+/** Steps 1-5 (every required step) are done. */
 export function readyToActivate(steps) {
   return steps.filter((s) => !s.optional).every((s) => s.state === "done");
 }

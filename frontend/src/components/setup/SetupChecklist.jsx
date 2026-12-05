@@ -65,14 +65,14 @@ function Step({ n, step }) {
 /**
  * "Set up this project": the steps to a working project, ticked from data the setup page
  * already has, each open step linking to its section. "Make project active" sends the same
- * status PATCH as the Project status section, enabled once steps 1-4 are done (the optional
- * field names never block). `members` / `missingNames`: see `checklistSteps`.
+ * status PATCH as the Project status section, enabled once steps 1-5 are done (the optional
+ * field names never block). `members` / `missingNames` / `views`: see `checklistSteps`.
  */
-export default function SetupChecklist({ api, project, detailReady, members, missingNames, onActivated, onToast }) {
+export default function SetupChecklist({ api, project, detailReady, members, missingNames, views = null, onActivated, onToast }) {
   const hintId = useId();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const steps = checklistSteps({ project, detailReady, members, missingNames });
+  const steps = checklistSteps({ project, detailReady, members, missingNames, views });
   const ready = readyToActivate(steps);
 
   const activate = async () => {
