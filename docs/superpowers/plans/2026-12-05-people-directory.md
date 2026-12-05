@@ -111,7 +111,12 @@ gate is `db.MIGRATIONS[-1][0] == 20` (20 = admin portal audit index). Built befo
 consumed, not created, here: `backend/nya_ball.py` and `Store.conditions_since` (response dashboard;
 Task 9b imports them), `search_audit(firm_only=True)` (admin portal; no `GET /api/firm/audit`).
 Added by this plan on top: the dashboard's `byEngineer` wiring (`people_map`, `directory_labels`,
-`people_tally.counts`, `test_engineer_counts_match_people_tally`) and the admin portal's People tab
+`people_tally.counts`, `test_engineer_counts_match_people_tally`), the rest of the dashboard's
+per-engineer hand-over (Task 9c, converge r4.1: `summary(..., person_column=)`, `person=` + 400
+`invalid_person_column`, `personColumns`, the engineers map via `Store.internal_column_values`, the
+page's "Open RFIs per engineer" table, picker, Excel sheet and "Add a project-wide Person column"
+prompt replacing stage 6's placeholder line, `test_dashboard_invalid_person_column_400`, the
+view-scope part of `test_engineer_breakdown_without_person_column`, the page / export tests) and the admin portal's People tab
 (admin Task 9 People part, `GET /api/admin/members`), and the admin portal's Projects-overview `pms`
 switch (admin Task 4b reads `list_members(pid)` role `pm` at stage 6; this plan switches it to
 `list_directory(pid)` status `active`, role `pm`; Task 9b, converge r1). Retire-legacy is complete, so no legacy branch
@@ -129,7 +134,7 @@ Two different "people" exist. **Do not confuse them.**
 | Member store code | `backend/pg_store.py:244-251` (`_member_view`: `status` = "Active" if signed in else "Invited"), `:774-935` (`list_members`, `_lock_initials` advisory xact lock class `INITIALS_LOCK_CLASS = 3` at `:110`, `_derive_initials` (taken = other **members'** initials only, `:795-812`), `upsert_member`, `set_member_initials`, `fill_member_name`, **`remove_member` = `DELETE FROM project_members` `:895-904`**, `member_role` `:906-935`, `memberships` `:937-945`); fake: `tests/fakes.py:600-700` | | `remove_member` stops deleting (it frees the initials and loses the person today). `_derive_initials` must take every **reserved** initials as taken. |
 | Member routes | `backend/app.py:912-946`: `GET/POST /members`, `PATCH /members/{email}` (initials), `DELETE /members/{email}`; all `manage_members` (route table `tests/test_app.py:220-223`) | | `DELETE` becomes "mark inactive" (kept for an old browser bundle during the deploy). New read route `GET /people` with `view`. |
 | Access | `backend/access.py` (`ACTIONS`, `_FULL = ACTIONS[:6]`), `backend/api_deps.py:97-121` (`project_access`: `store.member_role(pid, oid, emails, name)` then `resolve_access`), `backend/auth.py:79-90` (`is_admin` / `is_principal` from `FIRM_ADMINS` / `FIRM_PRINCIPALS` env) | | `member_role` -> `member_access` returning `(role, left)`; a "left" user gets no project at all (Admins/Principals from env included). |
-| Initials rules | `backend/initials.py` (default from name, unique extension ES -> ESI -> ES2, manual = 1-4 letters A-Z) | | Reused unchanged; companies get a "label is the initials" default. |
+| Initials rules | `backend/initials.py` (default from name, unique extension ES -> ESI -> ES2, manual = 1-4 letters A-Z) | | Reused unchanged for people; companies get a "label is the initials" default and their own 1-8 letter limit (`people_directory.COMPANY_MAX_INITIALS`, converge r4.2), so a one-word label such as "SCHUFF" is its own log code. |
 | Other readers of members | `backend/app_highlights.py:144-159` (`_Authors`: upn -> member name), `backend/projects_cli.py:62-90` (`backfill_member_names`), `backend/local_db.py:57` (`COUNT_TABLES`) | | `list_members` keeps its shape (adds keys only), so these keep working. |
 | Frontend | `frontend/src/components/setup/PeopleSection.jsx` (506 lines; Remove button `:458`, confirm `:477-486`, `remove()` `:263-283`, `StatusBadge` "Active"/"Invited" `:28-34`), `frontend/src/lib/setup.js:96` (`isLastPm`), `:105` (`roleChangeWarnings`) | | "Remove" -> "Mark inactive"; outside people / companies; the sign-in badge "Active" is renamed (it clashes with active/inactive). |
 | Audit | `audit_log` (`backend/db.py:303-307`), written by `PostgresStore._audit` (`backend/pg_store.py:668-672`) and migration 11 (`db.py:500`). No code updates/deletes audit rows except `db.truncate_all` (tests) and the local refresh (`backend/local_db.py`, dev DB only). | | All new writes audited in the same transaction; nothing here updates or deletes `audit_log` (compatible with the migration-17 trigger). Firm-level events use `project_id NULL` (`add_audit(None, ...)` is already supported, see `test_list_audit_newest_first`). |
@@ -224,7 +229,9 @@ Practices checked online (2026-12-05) and applied:
   (as it refuses members, `pg_store.py:644-646`).
 - **Initials:** stored uppercase; unique per project across every kind and all time
   (`directory_initials` PK `(project_id, initials)`); typed initials 1-4 letters A-Z
-  (`initials.check_initials`); automatic ones may hold digits (`unique_initials`). A person's own old
+  (`initials.check_initials`) for members and outside people, 1-8 letters A-Z for companies
+  (`people_directory.check_company_initials`, converge r4.2: the INC 3 log writes a company's
+  initials as its "Engr" code, and the real log names "SCHUFF"); automatic ones may hold digits (`unique_initials`). A person's own old
   initials can be taken back by that person, by no one else.
 - **Statuses** (per project, derived, one word in the API): `active`; `inactive` (off this project,
   `directory_people.inactive_at` set); `former` (left the company, `firm_people.left_at` set; wins over
@@ -302,13 +309,21 @@ Practices checked online (2026-12-05) and applied:
   `store.check_email` rules; company: name required = the label, company/email must be empty;
   member: refused here (members are added through `upsert_member`); raises `PersonInputError(code)`
   with codes `name_required|name_too_long|company_too_long|bad_email|kind_not_allowed|bad_initials`)
-- `default_person_initials(kind, name) -> str`: company whose label is 1-4 letters A-Z after folding
-  ("HDR", "OTIS", "CDC") -> the label itself; otherwise `initials.default_initials(name)`
-  ("Side Plate" -> "SP", "Eleanor Siow" -> "ES")
-- `pick_initials(kind, name, taken: set[str], typed: str | None) -> str`: typed -> `check_initials` and
-  raise `PersonInputError("initials_taken")` when in `taken`; else `unique_initials` seeded with
-  `default_person_initials` (company label first, then the standard extension rules); "" when nothing
-  can be derived -> `PersonInputError("initials_required")`
+- `COMPANY_MAX_INITIALS = 8` (converge r4.2) and `check_company_initials(value) -> str`: trimmed,
+  uppercased, 1-8 letters A-Z, else `ValueError` (same message shape as `initials.check_initials`;
+  `check_person_input` maps it to `bad_initials`). Members and outside people keep
+  `initials.check_initials` (1-4) unchanged.
+- `default_person_initials(kind, name) -> str`: company whose label is **one token** (no whitespace)
+  of 1-`COMPANY_MAX_INITIALS` letters A-Z after folding ("HDR", "OTIS", "CDC", "SCHUFF", "PACIFIC")
+  -> the folded label itself; otherwise `initials.default_initials(name)` ("Side Plate" -> "SP",
+  "Hennebery Eddy Architects" -> "HEA", "Eleanor Siow" -> "ES"). Converge r4.2: the old 1-4 limit
+  turned "SCHUFF" into "S", and the INC 3 log "Engr" (Task 9), the tally chips (Task 9b) and
+  `display_initials` (Task 5) all print the initials.
+- `pick_initials(kind, name, taken: set[str], typed: str | None) -> str`: typed -> `check_initials`
+  (company: `check_company_initials`) and raise `PersonInputError("initials_taken")` when in `taken`;
+  else the company's one-token label when free, otherwise `unique_initials` (the standard default +
+  extension rules, at most 4 characters); "" when nothing can be derived ->
+  `PersonInputError("initials_required")`
 - `status_of(inactive_at, left_at) -> str` (`former` wins)
 - `person_label(p: dict) -> str`: `"Eleanor Siow (ES)"`; company `"HDR"` when the label equals the
   initials, else `"Hennebery Eddy (HBW)"`; member without a name -> `"Invited member"` (never the email)
@@ -339,8 +354,11 @@ Practices checked online (2026-12-05) and applied:
 
 - [ ] **Step 1: Write failing tests** in `tests/test_people_directory.py`:
   `test_company_label_is_default_initials` ("HDR" -> "HDR", "Side Plate" -> "SP", "Hennebery Eddy
-  Architects" -> "HEA"), `test_company_label_over_four_letters_uses_name_rule` ("PACIFIC" -> "P"... then
-  extension), `test_pick_initials_typed_taken_refused`, `test_pick_initials_auto_skips_reserved`
+  Architects" -> "HEA"), `test_company_label_up_to_eight_letters_is_initials` (converge r4.2: "SCHUFF" -> "SCHUFF",
+  "PACIFIC" -> "PACIFIC", "AECOM-SF" -> "AECOMSF"; a 9-letter one-token label "SKANSKAUS" and a
+  multi-word label -> name rule), `test_company_label_taken_falls_back_to_name_rule` ("HDR" taken ->
+  `unique_initials` of the label), `test_check_company_initials` ("schuff" -> "SCHUFF"; 9 letters, a
+  digit, "" refused; outside person typed "SCHUFF" -> `bad_initials`), `test_pick_initials_typed_taken_refused`, `test_pick_initials_auto_skips_reserved`
   (taken {"ES","ESI"} -> "ESIO"), `test_pick_initials_no_letters_requires_typed`,
   `test_check_person_input_rules` (parametrized per code), `test_status_former_wins`,
   `test_person_label_never_shows_email`, `test_assignable_matrix` (3 statuses x allow flag x unnamed),
@@ -357,8 +375,10 @@ Practices checked online (2026-12-05) and applied:
 - [ ] **Step 5: Commit** `feat(people): pure directory rules`.
 
 **What can go wrong**
-- Company label "AECOM-SF" folds to "AECOMSF" (> 4): falls back to name rules -> "A"; tests pin it, the
-  UI lets the PM type better initials (dialog shows the proposal before saving).
+- Company label "AECOM-SF" folds to "AECOMSF" (7 letters, one token): becomes the initials (converge
+  r4.2); the log then shows "AECOMSF" (initials are letters only); the PM can type "AECOM" instead (the
+  dialog shows the proposal before saving). A label over 8 letters or of several words uses the name
+  rule ("Side Plate" -> "SP"); the PM can type up to 8 letters.
 - Initials with digits from `unique_initials` ("ES2") can't be typed back (`check_initials` letters
   only): same contract as members today (`store.py:1866-1871`); the UI never resubmits an unchanged
   value.
@@ -367,8 +387,10 @@ Practices checked online (2026-12-05) and applied:
 - *Splitting a name that holds a separator* ("Smith & Jones" company, "J. Smith"): the whole cell is
   tried as one part first, so a directory entry with that exact label wins over the split; a
   split is only used when the whole cell matches nobody, and every part must then resolve.
-- *A company label longer than four letters in a team cell* ("SCHUFF"): matches by folded name (the
-  company's label), not by initials; covered by the real-shape test.
+- *A company label longer than four letters in a team cell* ("SCHUFF"): matches by its initials,
+  which equal the label (converge r4.2; before, it matched by folded name and the stored initials "S"
+  then replaced "SCHUFF" in the log, the tally and the comparison); covered by the real-shape test and
+  `test_company_label_up_to_eight_letters_is_initials`.
 
 ### Task 2: Migration 21 + directory store (hot files, part 1)
 
@@ -415,7 +437,8 @@ CREATE UNIQUE INDEX directory_people_member ON directory_people (project_id, mem
     WHERE member_user_key IS NOT NULL;
 CREATE TABLE directory_initials (
     project_id  text NOT NULL,
-    initials    text NOT NULL CHECK (initials = upper(initials) AND initials <> ''),
+    initials    text NOT NULL CHECK (initials = upper(initials) AND initials <> ''
+                                     AND char_length(initials) <= 8),  -- companies up to 8 (converge r4.2)
     person_id   text NOT NULL,
     reserved_at timestamptz NOT NULL,
     reserved_by text NOT NULL,
@@ -498,7 +521,8 @@ and companies hold theirs in `directory_people`.)
   by) -> dict` (outside/company only; members -> `PersonConflict("member_fields_in_members")`);
   `StalePerson(current)` on version mismatch; audit `person_updated {before, after}` (changed keys only).
 - `set_directory_initials(pid, person_id, initials, *, expected_version, by) -> dict` (outside/company;
-  members keep using `set_member_initials`): reserved by another person -> `ValueError(INITIALS_TAKEN)`
+  members keep using `set_member_initials`; checked by kind: company `check_company_initials` 1-8,
+  outside person `check_initials` 1-4, converge r4.2): reserved by another person -> `ValueError(INITIALS_TAKEN)`
   carrying the holder's label; own old reservation reused; new value reserved; audit
   `person_initials_set {person, from, to}`.
 - `set_directory_active(pid, person_id, active: bool, *, expected_version, by) -> dict`: sets/clears
@@ -914,6 +938,8 @@ and companies hold theirs in `directory_people`.)
   saves `[Jane, Bob]` without the flag: 200, no `inactive_person_assigned` row),
   `test_staff_cannot_add_inactive_to_team`, `test_display_value_person_list`
   (`"Eleanor Siow (ES); Ana Zhou (AZ)"`; `display_initials` -> `"ES, AZ"`),
+  `test_display_initials_company_label_whole` (converge r4.2: team [CB, YH, HDR company, SCHUFF
+  company] -> `"CB, YH, HDR, SCHUFF"`),
   `test_overlay_person_label_and_status` (map holds exactly the ids on the page),
   `test_overlay_unknown_person_warns_no_id`,
   `test_overlay_person_labels_one_query_per_request`,
@@ -1041,7 +1067,10 @@ Body `{columnIds, versions, valuesHash, confirm: true}` -> **convert**, one tran
    inactive since the preview is still written, status shown in the result);
 3. archive **every** source column (`internal_column_archived` each, as phase 1), then create the
    Person column with the **same name**, project scope (`internal_column_created` with
-   `convertedFrom: [{name, viewName}]`); `name_conflict` passes because every non-archived
+   `convertedFrom: [{name, viewName}]`); the Person column row carries phase 1's `origin`
+   (as `copiedFrom` / `preset` do) = `{convertedFrom: [{column: <source column id>, view: <view
+   id or null>}]}` and the columns list returns it as `convertedFrom: [{columnId, viewName}]`
+   (converge r4.1: the INC 3 log reads the old texts through it, Task 9); `name_conflict` passes because every non-archived
    same-name column was a source and is now archived (step 1 proved the set complete under the
    locks; a concurrent same-name create waits on the project lock phase 1's create takes, or the
    `DuplicateName` it raises here is mapped to the 409 above, never a 500);
@@ -1057,7 +1086,10 @@ Body `{columnIds, versions, valuesHash, confirm: true}` -> **convert**, one tran
    entries + a count).
 Unmatched / ambiguous / conflicting / too-many / empty RFIs get **no** Person value; their texts are
 **not lost**: they stay in the archived Text columns (values are never deleted, readable through the
-archived-column export, Project setup) and in the summary audit. The result body = the preview shape
+archived-column export, Project setup) and in the summary audit, **and the INC 3 log keeps
+showing them** (converge r4.1): until a team is assigned, its "Engr" cell shows the old text with a
+row note and the export warning names the RFI (Task 9 "Unassigned since the convert"), so the
+daily log never silently loses an Engr the Text column held. The result body = the preview shape
 + `column` (the new Person column) and the dialog's done state lists the unmatched and conflicting
 RFIs by number with each view's text and "Open archived Text columns" -> Project setup archived list.
 Limit: 20,000 values over all sources per conversion (else 413 `too_many_values`, never a partial
@@ -1071,7 +1103,8 @@ person…" (opens AddPersonDialog prefilled with the initials; Task 8) and "Prev
 of the non-matched rows (RFI number, each view's text, why). A left-out same-name column (409)
 shows its view and type with "Rename it in that view first". Primary button "Convert" states what
 happens: "Creates the Person column "Engr", writes 212 values, keeps the 17 others in the archived
-Text columns." No partial state: the dialog never offers "convert only matched rows" separately
+Text columns. Until you assign their team, the INC 3 log shows their old text with a note."
+(converge r4.1) No partial state: the dialog never offers "convert only matched rows" separately
 because that is what Convert does, stated up front.
 
 - [ ] **Step 1: Failing tests:** pure `test_plan_conversion_merges_equal_lists`,
@@ -1088,6 +1121,9 @@ because that is what Convert does, stated up front.
   409-mapped `same_name_column_left_out` naming the view, nothing written; a Choice "Engr" in
   another view -> same refusal),
   `test_convert_single_project_scope_text_column` (the one-source case),
+  `test_convert_person_column_records_sources` (converge r4.1: the new column's `origin` lists
+  every source column id with its view; the columns list answers `convertedFrom` with
+  `columnId` + `viewName`),
   `test_convert_stale_values_hash_writes_nothing`, `test_convert_keeps_unmatched_text_in_archived_column`,
   `test_convert_matches_old_reserved_initials`, `test_convert_inactive_match_audited`,
   `test_convert_concurrent_same_name_create_never_500` (Postgres, barrier: a same-name column is
@@ -1259,7 +1295,9 @@ Tests `peopleSection.render.test.jsx` (update), `addPersonDialog.render.test.jsx
 - "Add person" button opens a dialog with a kind switch: **NYA staff member** (today's form: email,
   name, role) · **Outside person** (name, company, email optional) · **Company or group** (label,
   initials). Initials field pre-filled with the server's proposal (computed client-side with the same
-  rules, the server has the last word); editing shows "Reserved for <label>" inline when taken.
+  rules, the server has the last word); the field accepts up to 8 letters for a company, 4 otherwise
+  (converge r4.2; vitest `company initials accept eight letters`, "SCHUFF" proposed for label
+  "SCHUFF"); editing shows "Reserved for <label>" inline when taken.
 - Mark-inactive confirm: "<Name> loses access to this project now. Their name and initials stay on
   every RFI they're assigned to; initials <ES> stay reserved for them. You can make them active again
   any time." Last-active-PM and self warnings as today.
@@ -1301,6 +1339,8 @@ Modify `frontend/src/components/internal/InternalCell.jsx` (grid editor: Person 
 "NYA fields": Person -> `PersonPicker` in a Popover; label via the per-view `internalPeople` map plus
 the detail read's own map) (both phase 1 Task 8; `InternalEditors.jsx` does not exist),
 `frontend/src/components/ExportButton.jsx` and `frontend/src/lib/inc3LogExport.js` (INC 3 log "Engr", see below; test `frontend/src/lib/__tests__/inc3LogExport.test.js`),
+`backend/app_internal.py` + `frontend/src/lib/api.js` (the converted-texts read `GET
+internal-columns/{id}/converted-texts`, converge r4.1; test `tests/test_app_internal.py`),
 `frontend/src/components/columns/InternalColumnDialog.jsx` (phase 1 Task 7: Person type offered;
 scope locked to "Whole project" with the reason shown; needs `edit_settings`),
 `frontend/src/components/RFITable.jsx` (person `valueGetter` = label for sort/filter; cell renderer
@@ -1318,8 +1358,22 @@ path, never a second one: the header "Engr" also matches a **Person** column of 
 columns are project-scope, so at most one per project can carry that name). Per row:
 - Person value only -> its initials in order (`displayInternalInitials`, `"AG, AZ"`; inactive /
   former people keep their initials, no marker: the log holds initials).
-- Response-tag initials only (no Person value, or no Person "Engr" column) -> the server value, as
-  today.
+- **Unassigned since the convert (converge r4.1):** the Person "Engr" column has `convertedFrom`
+  (Task 5b) and the RFI has no Person value but a non-blank old text in a source Text column -> the
+  cell shows the old text (the source of this view first, else every source's text as "INC 2: ES;
+  INC 3: JB"), the row's "Engr" cell note says `Engr: not yet assigned in the app; old text "JB w/
+  XQ"` (plus 8b's disagreement wording when the response tag differs), and the export warning
+  lists these RFI numbers under "Engr not assigned since the convert (old text shown)" until the
+  PM assigns a team. Read: one request per export, `GET /api/projects/{pid}/internal-columns/{id}/
+  converted-texts?view=<v>` (`view`; 400 `not_converted_column` when the column has no
+  `convertedFrom`; reads each source with phase 1's `Store.internal_column_values(pid, col_id)`
+  (the archived export's read; at most the few sources) and answers `{texts: {<rfiId>: [{viewName,
+  text}]}}` only for RFIs with no value in the Person column; the RFI ids are keys only, never
+  shown). The request failing -> cells fall back to the response tag and the warning says "Old Engr
+  texts could not be read; Engr shows the response tag for unassigned RFIs" (loud, never silent).
+  Nothing changes for a Person column made without a convert.
+- Response-tag initials only (no Person value and no old text, or no Person "Engr" column) -> the
+  server value, as today.
 - Both, equal (8b's comparison, reused not restated: sets of trimmed, upper-cased initials split on
   commas / spaces, so a different lead with the same members agrees) -> the assigned value (its
   order, lead first), no note.
@@ -1367,8 +1421,18 @@ the Engr team is the RFI's current team across rounds (spec round 2).
   detail read's `internalPeople`; INC 3 log "Engr" in `inc3LogExport.test.js`: `engr person value
   only` ("AG, AZ"), `engr response tag only` (server value kept), `engr both agree` (no note),
   `engr both differ` (assigned wins; row note and export warning name the RFI number),
-  `engr inactive person keeps initials` (no marker), `engr text column still mapped as in phase 1`
-  (no regression of 8b), `engr no person column` (as today, no note).
+  `engr inactive person keeps initials` (no marker),
+  `engr company label kept whole` (converge r4.2: the "Engr" cell "CB, YH, HDR, SCHUFF" converted
+  (Task 5b) then exported reads "CB, YH, HDR, SCHUFF" unchanged; with response tag "CB" it is 8b's
+  normal comparison, never an "S"), `engr text column still mapped as in phase 1`
+  (no regression of 8b), `engr no person column` (as today, no note);
+  converge r4.1: `engr unmatched after convert keeps old text with note` ("JB w/ XQ" shown, row
+  note, RFI number in the warning), `engr conflicting after convert shows each view's text`
+  ("INC 2: ES; INC 3: JB" outside INC 2 / INC 3, this view's text inside them),
+  `engr old texts request fails is loud` (response tag shown, warning sentence present),
+  `engr assigned after convert drops the old text` (Person value wins, no old-text note); app
+  (`tests/test_app_internal.py`) `test_converted_texts_only_unassigned_rfis`,
+  `test_converted_texts_not_converted_column_400`, `test_converted_texts_needs_view`.
 - [ ] **Step 2: Run** `npx vitest run src/components` -> FAIL. **Step 3: Implement.**
 - [ ] **Step 4: Run** `npx vitest run && npm run lint && npm run build` green.
 - [ ] **Step 5: Commit** `feat(internal-columns): person picker`.
@@ -1391,6 +1455,10 @@ the Engr team is the RFI's current team across rounds (spec round 2).
   Done / Ctrl+Enter saves.
 - *INC 3 log "Engr" disagreement hidden:* never; every differing row is named in the warning and
   its row note (tests above).
+- *Engr silently lost after the Text -> Person convert (converge r4.1):* `columnsForView` drops
+  archived columns, so without the converted-texts read every unmatched / conflicting RFI would fall
+  back to the response tag or a blank cell with no note; the old text, the row note and the warning
+  list stay until a team is assigned (tests above).
 
 ### Task 9b: "Engr" tally strip (per-person awaiting / overdue + one Choice column's counts; replaces the log's header tally)
 
@@ -1553,6 +1621,8 @@ directory.
   dashboard's and stay unchanged (converge r1); `tests/test_people_tally.py`:
   `test_tally_counts_each_team_member`, `test_tally_lead_counted`, `test_tally_unassigned`,
   `test_tally_answered_waiting_apart` (not in `awaiting`), `test_tally_inactive_person_kept_with_marker`,
+  `test_tally_company_label_chip` (converge r4.2: a team holding company "SCHUFF" counts under the
+  label "SCHUFF", never "S"),
   `test_tally_unknown_id_no_id_shown`, `test_choice_counts_option_order_retired_unknown_novalue`,
   `test_choice_counts_no_option_id`; `tests/test_views_group_items.py`:
   `test_group_items_hit_after_rows_request` (rows request then `group_items` -> `built == "hit"`,
@@ -1613,6 +1683,78 @@ directory.
   is on `release/next2`; a public accessor, no change to `_group_result`'s key or behaviour
   (`test_group_items_cache_key_unchanged`).
 
+### Task 9c: Dashboard per-engineer, as handed over by response-dashboard converge r2 (after Task 9b)
+
+Why (converge r4.1): response-dashboard's binding "Stage-6 engineer scope" block (its plan lines
+~102-117, repeated in its Spec "Open RFIs per engineer", Task 4 `summary`, Task 5 route, Tasks 6-7)
+moves **all** of the per-engineer work to this plan and builds none of it. Task 9b covers only the
+backend wiring (`people_map` / `directory_labels` / `people_tally.counts`), the `extra_key` stamp,
+`test_engineer_breakdown_and_stamp_key` and the parity test; without this task the server computes
+`byEngineer` but the page keeps stage 6's "will appear once the people directory is set up" line
+even after a Person column exists (a dormant feature), and several Person columns cannot be picked.
+The dashboard Spec's "Open RFIs per engineer" bullet is the target; this task builds it.
+
+**Files** (names re-grepped at Step 0 on the rebased branch; response-dashboard Task 7 created
+them): `backend/dashboard.py`, `backend/app_dashboard.py` (or wherever `GET /dashboard` lives, grep
+`invalid_weeks`), `frontend/src/lib/dashboard.js` (`buildDashboardSheets`, words),
+`frontend/src/pages/DashboardPage.jsx`, `frontend/src/components/dashboard/` (new
+`EngineerTable.jsx`, or `AssigneeTable.jsx` extended if its shape fits; decide at Step 0, record in
+the commit message), `frontend/src/lib/api.js` (the dashboard call gains `person`); tests
+`tests/test_dashboard.py`, `tests/test_app_dashboard.py`, `frontend/src/lib/__tests__/dashboard.test.js`,
+`frontend/src/pages/__tests__/DashboardPage.test.jsx`. No migration, no hot store file (phase 1's
+`Store.internal_column_values` already exists; Task 9b's stamp step is the only store work).
+**Invoke impeccable + taste skills before writing JSX.**
+
+**Backend:**
+- `DashboardService.summary(..., person_column: str | None = None)`. Person-column lookup = the
+  project's non-archived **project-scope Person** columns (`list_internal_columns`, never by a
+  hard-coded name) ordered by position; `person_column` None -> the first; a given id that is not
+  one of them -> `ValueError("invalid_person_column")` (checked after `invalid_weeks`). None exist
+  -> `byEngineer = {"column": null, "reason": "no_person_column"}` as stage 6, plus `personColumns:
+  []`.
+- The payload gains `personColumns: [{id, name}]` (only when `can_see_people`, as `byEngineer`).
+- Engineers map: one `Store.internal_column_values(pid, column_id)` read **inside** the
+  `DASHBOARD_FACTS`-keyed build (Task 9b's `extra_key = (person_column_id, stamp)`), each value
+  parsed as the people-directory ordered id list (`people_directory` parser; a value that is not an
+  id list -> "Unknown person", WARNING); passed to `summarize`'s existing pure `engineers` /
+  `engineer_column` parameters; labels per request through `directory_labels` (Task 9b).
+- Route: `GET /dashboard?...&person=<column id>` -> `summary(person_column=...)`; 400
+  `{error: "invalid_person_column"}` for an unknown, archived, view-scope or non-Person column.
+
+**Frontend (dashboard page):**
+- "Open RFIs per engineer" table (`can_see_people` users only, as the payload): one row per person
+  (label, initials, "(inactive)" / "(former)" marker in text, awaiting NYA, overdue, due soon,
+  oldest age, lead), "No engineer assigned" row, a total row counting each RFI once; footer "An RFI
+  with two engineers counts for both". Words in `lib/dashboard.js`.
+- Picker: a small select "Person column" only when `personColumns.length > 1`, written to the URL
+  as `person=<id>` through `readDashboardParams` / `writeDashboardParams` (default left out); a 400
+  `invalid_person_column` (column archived meanwhile) -> drop the param and show the notice "That
+  Person column is no longer available; showing <first>", never a blank page.
+- No Person column: PM/Admin (`manage_members` / `edit_settings`) see "Add a project-wide Person
+  column to see open RFIs per engineer" with a link to the "New NYA column" dialog (Task 9: Person
+  type, project scope); Principals see "No project-wide Person column yet." **Stage 6's neutral
+  line "Open RFIs per engineer will appear once the people directory is set up." is removed.**
+- Export: `buildDashboardSheets` adds an "Open RFIs per engineer" sheet (same rows as the table,
+  names not ids; absent without a Person column, the sheet list says why in the header note).
+
+- [ ] **Step 0:** re-grep the dashboard file names, `summarize`'s engineer parameters and
+  `readDashboardParams`; confirm Task 9b's `extra_key` is in place.
+- [ ] **Step 1: Failing tests:** `tests/test_dashboard.py`
+  `test_engineer_breakdown_without_person_column` (the view-scope part handed over: a **view-scope**
+  Person column does not count -> `no_person_column`; stage 6 keeps the plain assertion),
+  `test_engineer_breakdown_picks_person_column` (two project-scope Person columns: default the
+  first by position, `person_column=<second>` uses the second, `personColumns` lists both in
+  order), `test_engineer_breakdown_unknown_value_no_id`; `tests/test_app_dashboard.py`
+  `test_dashboard_invalid_person_column_400` (unknown id, archived Person, view-scope Person, a
+  Text column -> 400 each), `test_dashboard_person_columns_hidden_without_can_see_people`; vitest
+  `dashboard.test.js`: `engineer sheet rows match the table`, `no engineer sheet without person
+  column`, `person param round-trips in the URL`; `DashboardPage.test.jsx`: `engineer table renders
+  sorted with total row`, `picker shown only with several person columns`, `invalid person column
+  falls back with notice`, `add person column prompt for PM only`, `stage 6 placeholder line gone`.
+- [ ] **Step 2: Run** -> FAIL. **Step 3: Implement** (backend, then frontend).
+- [ ] **Step 4: Run** fast suite green; `npx vitest run && npm run lint && npm run build`.
+- [ ] **Step 5: Commit** `feat(dashboard): open RFIs per engineer`.
+
 ### Task 10: Docs, release checks
 
 **Files:** `CLAUDE.md` (Architecture: `people_directory.py`, `app_people.py`, `people_cli.py`; Key
@@ -1632,7 +1774,11 @@ release note (rollback re-grants inactive members until re-deploy; how to un-mar
   INC 3 log: "Engr" initials, a differing response tag named in the warning), check the Engr tally
   strip filters the table and its "NYA status" line counts and filters (a sent-back RFI past its due
   date shows as overdue); convert two view-scope Text "Engr" columns (INC 2 + INC 3) into one
-  (Task 5b; skipped only in its "together" case, see its header);
+  (Task 5b; skipped only in its "together" case, see its header), then export the INC 3 log: an
+  unmatched RFI ("JB w/ XQ") shows its old text with the row note and is named in the warning
+  (converge r4.1); open the response dashboard: "Open RFIs per engineer" table and its Excel sheet,
+  the picker with a second project-scope Person column, the "Add a project-wide Person column"
+  prompt for a PM before any Person column exists, no stage-6 placeholder line (Task 9c);
   with the API stopped mid-check (or `/people` blocked in devtools), the setup page still lists
   members with the "being updated" note.
 - [ ] **Step 4:** Commit `docs(people): CLAUDE.md, TODO, runbook`; merge `feat/people-directory` into
@@ -1663,7 +1809,7 @@ release note (rollback re-grants inactive members until re-deploy; how to un-mar
 | Table cell | - | initials chips in order (lead first) + lead's name when wide, "+2" overflow with full list in the title text; inactive/former muted with "(inactive)" / "(former)" |
 | Export cell | - | "Eleanor Siow (ES); Ana Zhou (AZ)"; company "HDR" |
 | Text column menu (Task 5b; built by default) | - | "Convert to Person column…" (PM/Admin) -> every same-name Text column across views pre-selected and named ("Engr in INC 2, INC 3 and INC 4 become one project-wide column"), preview in sentences, unmatched parts with "Add as outside person…", RFIs with different teams per view listed, Convert button says exactly what is written and what stays in the archived Text columns |
-| INC 3 log export | Engr from the response tag | assigned team's initials ("AG, AZ"), else the response tag; a disagreement: assigned shown, RFI numbers named in the warning and row note |
+| INC 3 log export | Engr from the response tag | assigned team's initials ("AG, AZ"), else the response tag; a disagreement: assigned shown, RFI numbers named in the warning and row note; after a convert, an unassigned RFI shows its old text with a note and is named in the warning (converge r4.1) |
 | Engr tally strip | log header tally in Excel | "AG 12 · 3 overdue", ..., "Unassigned 7", "+ 5 answered, waiting on others"; second line "NYA status: Ready for PM review 4 · ..." (one Choice column, picked per view); click filters the table, pill "Filtered: AG (12) ×" clears; everyone with `view` (Q11) |
 | Setup page, old API | - | members listed from the old route + "People is being updated. Reload in a minute to manage outside people and inactive members." |
 | Errors | - | "ES is already used by Eric Snow (inactive). Initials stay with one person for good." / "Jane Doe was marked inactive. Pick someone else, or ask a PM." / "You can't mark yourself inactive." |
@@ -1772,7 +1918,7 @@ words avoided ("Remove", "Delete") because nothing is deleted; status never conv
   `ball_state`, `is_overdue`, `due_day`) and `Store.conditions_since` (its Tasks 1 / 3b). This plan's
   Task 9b imports them; this plan wires the dashboard's `byEngineer` to `people_tally.counts` (awaiting /
   overdue / answeredWaiting / lead per person; team cells count for each person) and adds the parity test
-  `test_engineer_counts_match_people_tally`. `ViewService.group_items` (Task 9b) is available to the
+  `test_engineer_counts_match_people_tally`. The rest of the hand-over (route `person=` / 400, `personColumns`, page table, picker, sheet, prompt and their tests) is Task 9c (converge r4.1). `ViewService.group_items` (Task 9b) is available to the
   dashboard afterwards.
   Orchestrator: list "Engr tally (people Task 9b)" as the per-engineer item in `docs/TODO.md`.
 - **Shell commands in other plans (round 2):** `rg` is not on PATH in Git Bash and `**` needs
@@ -1959,3 +2105,12 @@ words avoided ("Remove", "Delete") because nothing is deleted; status never conv
 - converge r3: Task 5b convert locked source columns before the project row, reverse of phase 1 create/update/archive (verified release-next2 `pg_store.py:680-685` `_lock_project`, `:1082-1085` `_locked_views`; internal-columns plan :479/:491/:575-576) -> applied (step 1 takes the project lock first, then columns in sorted id order; lock order project -> columns -> directory rows -> value rows; Postgres barrier test `test_convert_concurrent_source_rename_no_deadlock`)
 - converge r3: Task 9b `groupTotal` compared with the project-wide group badge count (verified release-next2 `pg_store.py:2180-2187` `view_group_counts` GROUP BY view_group; `views.py:2128-2130` `counts_by_group`) and "each once" contradicted team-of-two -> applied (`groupTotal` = distinct `group_items` ids = group-1 items + review; test asserts against that, proves != badge in an INC fixture, union-of-rfiIds invariant, team of two under both; "What can go wrong" updated)
 - converge r3: no new user-only questions (Monday section and docs/TODO.md unchanged)
+
+## Hardening log (converge r4.1, 2026-12-05)
+- converge r4.1: after the Text -> Person convert, unmatched / ambiguous / conflicting / too-many RFIs silently lost Engr in the INC 3 log (verified: Task 5b step 3 writes no Person value for them; internal-columns plan :1280 `columnsForView` = non-archived only, :1740 `fetchInc3LogRows` asks only listed keys; Task 9 "Response-tag initials only -> the server value") -> applied (Person column `origin.convertedFrom` source ids, test `test_convert_person_column_records_sources`; Task 9 "Unassigned since the convert" rule: old text + row note + warning list until assigned, read through new `GET internal-columns/{id}/converted-texts` over phase 1's `internal_column_values`, loud fallback on failure; vitest `engr unmatched after convert keeps old text with note` + 3 more, app tests `test_converted_texts_*`; Convert button sentence and Task 10 Step 3 updated; the block-the-convert alternative not taken)
+- converge r4.1: Task 9b took only part of response-dashboard's per-engineer hand-over (verified response-dashboard.md :102-117, :181, :717, :886, :1052-1053; no `internal_column_values` / `invalid_person_column` / `personColumns` / dashboard page file in this plan) -> applied (new Task 9c: `summary(person_column=)`, `person=` + 400 `invalid_person_column`, `personColumns`, engineers map via `internal_column_values` inside the keyed build, "Open RFIs per engineer" table, picker, Excel sheet, PM "Add a project-wide Person column" prompt, stage-6 placeholder removed; tests `test_dashboard_invalid_person_column_400`, view-scope part of `test_engineer_breakdown_without_person_column`, page / export vitest; consistency-pass "For this plan" list, Task 9b note and Task 10 Step 3 updated)
+- converge r4.1: no new user-only questions (Monday section and docs/TODO.md unchanged)
+
+## Hardening log (converge r4.2, 2026-12-05)
+- converge r4.2: companies with a one-word label over 4 letters got name-rule initials ("SCHUFF" -> "S", verified: release-next2 `backend/initials.py:36-41` `default_initials`, `:72-77` `check_initials` 1-`MAX_LENGTH`(4)), and the INC 3 log "Engr", `display_initials` and the tally print initials -> applied (option 1: `COMPANY_MAX_INITIALS = 8` + `check_company_initials`, one-token label of 1-8 letters = default initials, `pick_initials` / `set_directory_initials` / setup dialog check by kind, `directory_initials` CHECK `char_length <= 8`; tests `test_company_label_up_to_eight_letters_is_initials` (replaces `test_company_label_over_four_letters_uses_name_rule`), `test_company_label_taken_falls_back_to_name_rule`, `test_check_company_initials`, `test_display_initials_company_label_whole`, vitest `engr company label kept whole` and `company initials accept eight letters`, `test_tally_company_label_chip`). Part skipped: the "no disagreement against response tag SCHUFF" test, because a response tag cannot carry it (`backend/inc3_log.py:35` `_INITIALS` = 2-3 letters A-Z, one person); the round-trip test checks the exported cell instead
+- converge r4.2: no new user-only questions (Monday section and docs/TODO.md unchanged)

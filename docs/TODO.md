@@ -55,6 +55,9 @@ PD = `.../2026-12-05-people-directory.md`.
 20. Delete `snapshot_cli prove` once it has no axes? **Default:** delete. RL Q6.
 21. Coverage notice "N RFIs NYA took part in aren't in any view"? **Default:** small follow-up after A, not
     built. RL Q11.
+21a. UCSF's Increment field has "INC 8" in ACC but not in `fieldList.json`: after retire-legacy B it shows as a
+    named option (no RFI changes bucket). OK, or fail the G-B1 gate until you review? **Default:** a note, gate
+    passes. RL Q14.
 
 **Internal columns (IC)**
 22. Single click selects an editable NYA cell (double-click / Enter edits) instead of opening the panel?
