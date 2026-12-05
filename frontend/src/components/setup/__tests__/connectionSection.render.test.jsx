@@ -51,7 +51,7 @@ describe("ConnectionSection", () => {
     const onToast = show(base);
     fireEvent.click(await screen.findByRole("button", { name: /copy/i }));
     await waitFor(() => expect(onToast).toHaveBeenCalledWith(
-      "Couldn't copy — the id is selected, press Ctrl+C.", "error"));
+      "Couldn't copy — the client id is selected, press Ctrl+C.", "error"));
     const field = screen.getByDisplayValue(CID);
     expect(document.activeElement).toBe(field);
     expect([field.selectionStart, field.selectionEnd]).toEqual([0, CID.length]);

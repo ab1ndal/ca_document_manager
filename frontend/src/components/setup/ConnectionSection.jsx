@@ -88,7 +88,7 @@ export default function ConnectionSection({ api, project, canConnect: canConnect
   const errorText = describeSyncError(conn?.lastError);
   // older servers send no id: the row is hidden, the reminder text stays
   const clientId = typeof conn?.apsClientId === "string" && conn.apsClientId ? conn.apsClientId : "";
-  const copyId = clientId ? <CopyValue value={clientId} label="App client id to allow in ACC" onToast={onToast} /> : null;
+  const copyId = clientId ? <CopyValue value={clientId} name="Client id" label="App client id to allow in ACC" onToast={onToast} /> : null;
 
   // Archived projects can still be disconnected (clean-up), never connected.
   const actions = canConnectRole && conn ? (

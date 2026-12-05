@@ -57,9 +57,9 @@ const COPIED_MS = 2000;
 /**
  * A value the user hands to someone else (e.g. the app id for ACC): read-only, selectable, with
  * Copy. Without a clipboard (non-secure origin, blocked) the text is selected so Ctrl+C works.
- * `label` names the value for screen readers.
+ * `name` is what the toasts call it ("Client id"), `label` names the field for screen readers.
  */
-export function CopyValue({ value, label, onToast }) {
+export function CopyValue({ value, name, label, onToast }) {
   const field = useRef(null);
   const [copied, setCopied] = useState(false);
 
@@ -78,10 +78,10 @@ export function CopyValue({ value, label, onToast }) {
       if (!navigator.clipboard?.writeText) throw new Error("no clipboard");
       await navigator.clipboard.writeText(value);
       setCopied(true);
-      onToast?.("Client id copied.", "success");
+      onToast?.(`${name} copied.`, "success");
     } catch {
       selectAll();
-      onToast?.("Couldn't copy — the id is selected, press Ctrl+C.", "error");
+      onToast?.(`Couldn't copy — the ${name.toLowerCase()} is selected, press Ctrl+C.`, "error");
     }
   };
 
