@@ -143,6 +143,22 @@ Deploy branch: `main` (PR -> merge = deploy); `v2` is history; v1 only at tag `v
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
+## Unattended build progress (2026-12-05, branch `release/next2`, worktree `.claude/worktrees/release-next2`)
+Not pushed, not merged; nothing touched live. Plans hardened by research + 5-angle review + council +
+adversarial convergence (see each plan's Hardening log).
+- [x] Deps phase 2: fastapi 0.165.2, starlette 1.10.0, pygments 2.21.0 (6 Python advisories cleared).
+- [x] Backend "Later" fixes: full sync anchored to 01-05 PT (no drift), single-file download deadline
+  (100 s), migrate-legacy decision copies audited.
+- [x] Refactors: 3 unused Store methods removed, ACC paging helpers, `useToast` hook.
+- [x] Small batch (TODO #2, #3, UX): one status-group list; migration 17 audit_log append-only
+  (UPDATE/DELETE/TRUNCATE refused; tests bypass via `SET LOCAL`, test DB names must end `_test`);
+  "Mark all seen" Undo; busy-download message with retry time; copyable ACC client id + "Sync problems"
+  row; collapsed filter bar label + count. Not built (need you): For Monday items from SB.
+- [~] Retire legacy mode A-D (gates on local copy of live; live re-check = For Monday #2).
+- [ ] Internal columns phase 1 -> instrumentation -> admin portal -> response dashboard.
+- Note: once migration 17 is in the shared `cadocmgr_test`, older branches' Postgres tests fail
+  (runbook `docs/runbooks/local-db.md`); builders use their own `cadocmgr_test_<x>` DBs.
+
 ## RESUME HERE (2026-12-04 ~23:30 UTC)
 **Live:** `main` = `4d92ff4` (PR #3 `release/next` merged 23:07 UTC: sync pool trim, "Received by NYA"
 + "Responded by NYA" required columns, `conditions_cli add-columns`, local DB, `.env.local` /
