@@ -910,6 +910,86 @@ def test_callers_queued_behind_a_failed_early_refresh_do_not_retry_it():
     assert len(token_calls(http)) == first
 
 
+# ---------------------------------------------------------------- paging helpers
+
+def _pages_http(pages):
+    """FakeHttp answering GET /paged with `pages` in order (each a JSON body)."""
+    return FakeHttp().route("GET", "/paged", sequence(*[(200, p) for p in pages]))
+
+
+def _offset_read(http, **kw):
+    client = make_client(http)
+    return client, list(client._offset_pages("x/paged", limit=2, **kw))
+
+
+def test_offset_pages_requests_and_stop_conditions():
+    stats.reset()
+    # stops when the total is reached; the first request has no offset unless asked
+    http = _pages_http([{"results": [1, 2], "pagination": {"totalResults": 3}},
+                        {"results": [3], "pagination": {"totalResults": 3}}])
+    client, got = _offset_read(http)
+    assert got == [[1, 2], [3]]
+    assert [c["params"] for c in http.calls] == [{"limit": 2}, {"limit": 2, "offset": 2}]
+    http = _pages_http([{"results": [1], "pagination": {"totalResults": 1}}])
+    assert _offset_read(http, offset_first=True)[1] == [[1]]
+    assert http.calls[0]["params"] == {"limit": 2, "offset": 0}
+    # no total, or an empty page, ends it
+    assert _offset_read(_pages_http([{"results": [1]}]))[1] == [[1]]
+    assert _offset_read(_pages_http([{"results": [],
+                                      "pagination": {"totalResults": 9}}]))[1] == [[]]
+    # a nextToken is ignored unless followed
+    http = _pages_http([{"results": [1], "pagination": {"nextToken": "a"}}])
+    assert _offset_read(http)[1] == [[1]]
+    # followed tokens win over the offset; a repeated token stops
+    http = _pages_http([{"results": [1], "pagination": {"nextToken": "a", "totalResults": 1}},
+                        {"results": [2], "pagination": {"nextToken": "b"}},
+                        {"results": [3], "pagination": {"nextToken": "a"}}])
+    client, got = _offset_read(http, follow_token=True)
+    assert got == [[1], [2], [3]]
+    assert [c["params"] for c in http.calls] == [
+        {"limit": 2}, {"limit": 2, "nextToken": "a"}, {"limit": 2, "nextToken": "b"}]
+    # a token on an empty page stops
+    http = _pages_http([{"results": [], "pagination": {"nextToken": "a"}}])
+    assert _offset_read(http, follow_token=True)[1] == [[]]
+    # offsets count the `rows` of each page
+    http = _pages_http([{"results": [{"a": 1}, "junk"], "pagination": {"totalResults": 2}},
+                        {"results": [{"b": 2}], "pagination": {"totalResults": 2}}])
+    rows = lambda p: [r for r in p["results"] if isinstance(r, dict)]  # noqa: E731
+    assert _offset_read(http, rows=rows)[1] == [[{"a": 1}], [{"b": 2}]]
+    assert http.calls[1]["params"] == {"limit": 2, "offset": 1}
+    assert client.truncated_total() == 0
+    stats.reset()
+
+
+def test_offset_pages_max_page_guard():
+    stats.reset()
+    more = {"results": [1, 2], "pagination": {"totalResults": 100}}
+    client, got = _offset_read(_pages_http([more] * 3), max_pages=3)
+    assert len(got) == 3 and client.truncated_total() == 1
+    # done exactly at the cap: not flagged
+    last = {"results": [1, 2], "pagination": {"totalResults": 6}}
+    client, got = _offset_read(_pages_http([last] * 3), max_pages=3)
+    assert len(got) == 3 and client.truncated_total() == 0
+    stats.reset()
+
+
+def test_link_pages_requests_stop_and_guard():
+    stats.reset()
+    nxt = {"data": [1], "links": {"next": {"href": "https://x/next"}}}
+    http = _pages_http([nxt, {"data": [2], "links": {}}])
+    client = make_client(http)
+    assert [p["data"] for p in client._link_pages("x/paged", 5)] == [[1], [2]]
+    assert [c["params"] for c in http.calls] == [None, {"page[number]": 1}]
+    http = _pages_http([{"data": [], "links": {"next": {"href": "https://x/next"}}}])
+    client = make_client(http)
+    assert len(list(client._link_pages("x/paged", 5))) == 1
+    http = _pages_http([nxt] * 2)
+    client = make_client(http)
+    assert len(list(client._link_pages("x/paged", 2))) == 2
+    assert client.truncated_total() == 1
+    stats.reset()
+
+
 # ---------------------------------------------------------------- page caps (truncation)
 
 def _endless_offset(method, url, headers, params, *_):
