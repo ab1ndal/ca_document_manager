@@ -10,6 +10,7 @@ import {
   fileErrorText,
   fileMeta,
   formatBytes,
+  isBusyError,
   listRfiFiles,
   responseFiles,
 } from "../attachments.js";
@@ -151,5 +152,38 @@ describe("response files", () => {
     expect(fileMeta(detail.attachments[2])).toBe("From a response");
     expect(fileMeta(detail.attachments[0])).toBe("");
     expect(fileMeta(detail.attachments[1], { origin: false })).toBe("");
+  });
+});
+
+describe("busy downloads (503 busy)", () => {
+  const busy = (retryAfter) => new ApiError(503, retryAfter === undefined ? { error: "busy" } : { error: "busy", retryAfter });
+
+  it("says when to retry a zip", () => {
+    expect(downloadErrorText(busy(20), "05221")).toBe("Downloads are busy right now. Try RFI 05221 again in about 20 seconds.");
+    expect(downloadErrorText(busy(20), "")).toBe("Downloads are busy right now. Try this RFI's attachments again in about 20 seconds.");
+  });
+
+  it("says when to retry a file", () => {
+    expect(fileErrorText(busy(12.4), "A.pdf")).toBe("Downloads are busy right now. Try A.pdf again in about 12 seconds.");
+    expect(fileErrorText(busy(0.2), "A.pdf")).toBe("Downloads are busy right now. Try A.pdf again in about 1 seconds.".replace("1 seconds", "1 second"));
+  });
+
+  it("falls back to a minute without a number, a few minutes over 90 s", () => {
+    expect(fileErrorText(busy(), "A.pdf")).toBe("Downloads are busy right now. Try A.pdf again in a minute.");
+    expect(fileErrorText(busy("x"), "A.pdf")).toBe("Downloads are busy right now. Try A.pdf again in a minute.");
+    expect(downloadErrorText(busy(120), "05221")).toBe("Downloads are busy right now. Try RFI 05221 again in a few minutes.");
+  });
+
+  it("a 503 that is not busy keeps the generic text", () => {
+    expect(downloadErrorText(new ApiError(503, { error: "db_unavailable" }), "05221")).toBe("Couldn't download 05221.");
+    expect(fileErrorText(new ApiError(503, null), "A.pdf")).toBe("Couldn't download A.pdf. Please try again.");
+  });
+
+  it("isBusyError is true only for 503 + busy", () => {
+    expect(isBusyError(busy(5))).toBe(true);
+    expect(isBusyError(new ApiError(503, {}))).toBe(false);
+    expect(isBusyError(new ApiError(502, { error: "busy" }))).toBe(false);
+    expect(isBusyError(new Error("x"))).toBe(false);
+    expect(isBusyError(null)).toBe(false);
   });
 });

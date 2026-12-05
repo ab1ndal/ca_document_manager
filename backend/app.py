@@ -470,7 +470,9 @@ def _add_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(DownloadTooLarge, handler(413, lambda e: {
         "error": "too_large", "maxFiles": e.max_files, "maxMb": e.max_bytes // (1024 * 1024)}))
     app.add_exception_handler(Busy, lambda request, e: JSONResponse(
-        {"error": "busy"}, status_code=503, headers={"Retry-After": str(e.retry_after)}))
+        # seconds in the body too: Retry-After is not readable cross-origin (CORS)
+        {"error": "busy", "retryAfter": e.retry_after}, status_code=503,
+        headers={"Retry-After": str(e.retry_after)}))
     app.add_exception_handler(IntegrationRequired,
                               handler(409, lambda e: {"error": "integration_required"}))
     app.add_exception_handler(Conflict, handler(409, lambda e: {"error": "conflict",

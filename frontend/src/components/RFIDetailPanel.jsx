@@ -15,6 +15,7 @@ import {
   fetchRfiFile,
   fetchRfiZip,
   fileErrorText,
+  isBusyError,
   fileMeta,
   listRfiFiles,
   responseFiles,
@@ -166,7 +167,7 @@ function LongText({ children }) {
  */
 function useFileDownloads(api, rfiId, onRefreshed) {
   const [busy, setBusy] = useState(null);
-  const [message, setMessage] = useState(null); // {text, tone: "error" | "info"}
+  const [message, setMessage] = useState(null); // {text, tone: "error" | "warning" | "info"}
 
   // `work` may resolve to a note for the user (e.g. the list was refreshed).
   const run = async (key, work, failText) => {
@@ -176,7 +177,7 @@ function useFileDownloads(api, rfiId, onRefreshed) {
       const note = await work();
       if (note) setMessage({ text: note, tone: "info" });
     } catch (e) {
-      setMessage({ text: failText(e), tone: "error" });
+      setMessage({ text: failText(e), tone: isBusyError(e) ? "warning" : "error" });
     } finally {
       setBusy(null);
     }
@@ -194,8 +195,10 @@ function useFileDownloads(api, rfiId, onRefreshed) {
   return { busy, message, run, downloadFile };
 }
 
-function DownloadMessage({ message }) {
+export function DownloadMessage({ message }) {
   if (message?.tone === "error") return <p role="alert" className="text-sm text-rose-700">{message.text}</p>;
+  // temporary (downloads busy): announced politely, amber like the warning toast
+  if (message?.tone === "warning") return <p role="status" className="text-sm text-amber-800">{message.text}</p>;
   if (message?.tone === "info") return <p role="status" className="text-sm text-slate-600">{message.text}</p>;
   return null;
 }

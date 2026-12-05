@@ -3523,7 +3523,8 @@ def test_downloads_busy_when_slots_full_or_acc_paused(env, monkeypatch):
         calls = len(env.acc.calls)
         for r in (env.http.post(zip_path, headers=AUTH),
                   env.http.post(file_req[0], headers=AUTH, json=file_req[1])):
-            assert r.status_code == 503 and r.json() == {"error": "busy"}
+            assert r.status_code == 503
+            assert r.json() == {"error": "busy", "retryAfter": attachments.BUSY_RETRY_SECONDS}
             assert r.headers["retry-after"] == str(attachments.BUSY_RETRY_SECONDS)
         assert len(env.acc.calls) == calls
     finally:
@@ -3533,7 +3534,8 @@ def test_downloads_busy_when_slots_full_or_acc_paused(env, monkeypatch):
     try:
         RATE_PAUSE.extend(time.monotonic() + 30)
         r = env.http.post(zip_path, headers=AUTH)
-        assert r.status_code == 503 and r.json() == {"error": "busy"}
+        assert r.status_code == 503 and r.json()["error"] == "busy"
+        assert 28 <= r.json()["retryAfter"] <= 30
         assert 28 <= int(r.headers["retry-after"]) <= 30
     finally:
         RATE_PAUSE.reset()
