@@ -155,6 +155,10 @@ adversarial convergence (see each plan's Hardening log).
   "Mark all seen" Undo; busy-download message with retry time; copyable ACC client id + "Sync problems"
   row; collapsed filter bar label + count. Not built (need you): For Monday items from SB.
 - [~] Retire legacy mode A-D (gates on local copy of live; live re-check = For Monday #2).
+  A1-A4, B0, B1 done (new projects start in conditions mode; setup "Views" section with starter views;
+  frontend reads only `/fields`). Gates on the local copy: G-B1 same (note: "INC 8" only in catalog),
+  G-B2 covered. **Monday:** starter views capped at 6 increments (each review rule = 9 + 6 x increments
+  conditions, engine max 50); raise the engine cap or keep 6?
 - [ ] Internal columns phase 1 -> instrumentation -> admin portal -> response dashboard.
 - Note: once migration 17 is in the shared `cadocmgr_test`, older branches' Postgres tests fail
   (runbook `docs/runbooks/local-db.md`); builders use their own `cadocmgr_test_<x>` DBs.
