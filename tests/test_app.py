@@ -847,7 +847,9 @@ def test_connection_detail_hidden_from_staff(env, clock):
         assert r.status_code == 200
         assert r.json() == {"connected": True, "accountName": "NYA", "accountEmail": None,
                             "connectedAt": clock().isoformat(), "connectedBy": "system",
-                            "lastSyncAt": None, "lastError": None}
+                            "lastSyncAt": None, "lastError": None,
+                            "apsClientId": env.app.state.settings.aps_client_id}
+        assert r.json()["apsClientId"]  # the id the owner's ACC admin must allow
     env.store.start_sync(P, "incremental")
     env.store.finish_sync(P, "incremental", "ok", {}, [], None, None)
     clock.advance(minutes=1)

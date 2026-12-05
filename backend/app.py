@@ -782,7 +782,10 @@ def _add_routes(app: FastAPI) -> None:
                 "connectedBy": ident.get("connected_by"),
                 "lastSyncAt": _latest(health.get("lastIncrementalSuccessAt"),
                                       health.get("lastFullSuccessAt")),
-                "lastError": public_error(ctx.access, health.get("lastError"))}
+                "lastError": public_error(ctx.access, health.get("lastError")),
+                # the one id shown in the UI: the owner's ACC admin allows this app (public:
+                # it is in every ACC sign-in URL)
+                "apsClientId": request.app.state.settings.aps_client_id}
 
     @app.post("/api/projects/{pid}/connection/connect")
     def connect(request: Request, ctx: ProjectCtx = Depends(project_access("connect"))):

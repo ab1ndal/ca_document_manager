@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { LogIn, RefreshCw, Unplug } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { ConfirmDialog, Facts, Note, Section, StatusDot } from "@/components/setup/parts";
+import { ConfirmDialog, CopyValue, Facts, Note, Section, StatusDot } from "@/components/setup/parts";
 import { API_BASE } from "@/lib/api";
 import { formatDateTime } from "@/lib/dates";
 import { INTEGRATION_REMINDER, RECONNECT_WARNING, describeSetupError, describeSyncError } from "@/lib/setup";
@@ -86,6 +86,9 @@ export default function ConnectionSection({ api, project, canConnect: canConnect
   const connected = !!conn?.connected;
   const hasPlatformProject = !!project.platformProject;
   const errorText = describeSyncError(conn?.lastError);
+  // older servers send no id: the row is hidden, the reminder text stays
+  const clientId = typeof conn?.apsClientId === "string" && conn.apsClientId ? conn.apsClientId : "";
+  const copyId = clientId ? <CopyValue value={clientId} label="App client id to allow in ACC" onToast={onToast} /> : null;
 
   // Archived projects can still be disconnected (clean-up), never connected.
   const actions = canConnectRole && conn ? (
@@ -157,12 +160,36 @@ export default function ConnectionSection({ api, project, canConnect: canConnect
               },
               { label: "Last sync", value: conn.lastSyncAt ? formatDateTime(conn.lastSyncAt) : <span className="text-slate-500">Not synced yet</span> },
               {
-                label: "Last error",
-                value: errorText ? <span className="text-amber-800">{errorText}</span> : <span className="text-slate-500">None</span>,
+                label: "Sync problems",
+                value: errorText ? (
+                  <span className="text-amber-800">{errorText}</span>
+                ) : conn.lastSyncAt ? (
+                  <StatusDot tone="emerald">No problems in the latest syncs</StatusDot>
+                ) : (
+                  <span className="text-slate-500">Waiting for the first sync</span>
+                ),
               },
+              ...(clientId
+                ? [{
+                  label: "App to allow in ACC",
+                  value: (
+                    <div className="flex flex-col gap-1.5">
+                      {copyId}
+                      <span className="text-slate-500">Your ACC account admin adds this under Account Admin → Custom Integrations.</span>
+                    </div>
+                  ),
+                }]
+                : []),
             ]}
           />
-          {canConnect && !connected ? <Note tone="info">{INTEGRATION_REMINDER}</Note> : null}
+          {canConnect && !connected ? (
+            <Note tone="info">
+              <div className="flex flex-col gap-2">
+                <span>{INTEGRATION_REMINDER}</span>
+                {clientId ? copyId : null}
+              </div>
+            </Note>
+          ) : null}
           {canConnectRole && archived ? (
             <p className="text-sm text-slate-500">Archived projects don't sync. Set the status back to Setting up or Active to connect ACC.</p>
           ) : null}
