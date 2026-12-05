@@ -330,19 +330,59 @@ export function useView(api, { projectId, onToast, byId = false } = {}) {
 
   // ------------------------------------------------------------------ seen / sync
 
+  const undoingSeenRef = useRef(false);
+
+  // Undo of "mark all seen": the server puts the mark back only if it is still the one this
+  // toast acknowledged (`mark` = the stored cutoff and the previous mark it answered with).
+  // The New / Updated flags come back from a silent reload, never guessed locally.
+  const undoSeen = useCallback(
+    async (view, mark) => {
+      if (stateRef.current.view !== view) {
+        toast("Go back to that view to undo.", "info");
+        return;
+      }
+      if (undoingSeenRef.current) return; // a second click while the first runs
+      undoingSeenRef.current = true;
+      try {
+        await api.post(`${viewPath(view)}/seen/undo`, { cutoff: mark.cutoff, previous: mark.previous },
+          { timeoutMs: DECISION_TIMEOUT_MS });
+        if (argsRef.current && stateRef.current.view === view) fetchView(argsRef.current, { silent: true });
+        toast("New and updated flags are back.", "info");
+      } catch (e) {
+        if (e instanceof ConflictError && e.body?.error === "seen_moved") {
+          toast("Already marked seen again since — nothing undone.", "info");
+        } else {
+          toast("Couldn't undo — please try again.", "error");
+        }
+      } finally {
+        undoingSeenRef.current = false;
+      }
+    },
+    [api, fetchView, toast]
+  );
+
   const markSeen = useCallback(async () => {
     const s = stateRef.current;
     const cutoff = s.data?.generatedAt;
     if (!s.view || !cutoff || s.fromCache) return;
     const view = s.view;
     dispatch({ type: "seen/success", cutoff });
+    let res;
     try {
-      await api.post(`${viewPath(view)}/seen`, { cutoff }, { timeoutMs: DECISION_TIMEOUT_MS });
+      res = await api.post(`${viewPath(view)}/seen`, { cutoff }, { timeoutMs: DECISION_TIMEOUT_MS });
     } catch {
       toast("Couldn't mark RFIs as seen — they may show as New again.", "error");
       if (argsRef.current && stateRef.current.view === view) fetchView(argsRef.current, { silent: true });
+      return;
     }
-  }, [api, fetchView, toast]);
+    // Undo only when this call really moved the mark (an older server sends no `undoable`)
+    if (res?.undoable === true && typeof res.cutoff === "string" && "previous" in res) {
+      const mark = { cutoff: res.cutoff, previous: res.previous ?? null };
+      toast("Marked all as seen.", "success", {
+        action: { label: "Undo", ariaLabel: "Undo mark all seen", onClick: () => undoSeen(view, mark) },
+      });
+    }
+  }, [api, fetchView, toast, undoSeen]);
 
   const syncNow = useCallback(
     async (mode = "incremental") => {

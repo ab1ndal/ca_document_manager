@@ -5,7 +5,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
 import { useView, LOAD_REFRESH_AFTER_MS, VIEW_TIMEOUT_MS, VIEW_RETRY_TIMEOUT_MS } from "../useView.js";
 import { setViewStore } from "@/lib/viewCache";
-import { ApiError, TimeoutError } from "@/lib/api";
+import { ApiError, ConflictError, TimeoutError } from "@/lib/api";
 
 function deferred() {
   let resolve;
@@ -307,5 +307,106 @@ describe("useView", () => {
     await flush();
     expect(api.get).toHaveBeenCalledTimes(1);
     expect(result.current.error).toBeInstanceOf(ApiError);
+  });
+
+  describe("mark all seen Undo", () => {
+    const SEEN = { ok: true, previous: "2026-12-01T10:00:00+00:00", cutoff: "2026-12-05T09:00:00.123456+00:00", undoable: true };
+
+    async function marked(post) {
+      const onToast = vi.fn();
+      const api = stubApi({ post: async (url, body) => post(url, body) });
+      const hook = renderHook(() => useView(api, { projectId: "p1", onToast }));
+      await act(async () => {
+        await hook.result.current.load("INC 3");
+      });
+      await flush();
+      api.get.mockClear();
+      await act(async () => {
+        await hook.result.current.markSeen();
+      });
+      return { api, onToast, hook };
+    }
+    const seenPosts = (api) => api.post.mock.calls.filter(([url]) => url.endsWith("/seen") || url.endsWith("/seen/undo"));
+    const undoAction = (onToast) => onToast.mock.calls.find(([msg]) => msg === "Marked all as seen.")?.[2]?.action;
+
+    it("mark all seen offers Undo when the server returns previous", async () => {
+      const { onToast } = await marked(async (url) => (url.endsWith("/seen") ? SEEN : { done: true, changed: 0 }));
+      const call = onToast.mock.calls.find(([msg]) => msg === "Marked all as seen.");
+      expect(call[1]).toBe("success");
+      expect(call[2].action).toMatchObject({ label: "Undo", ariaLabel: "Undo mark all seen" });
+    });
+
+    it("undo posts the stored cutoff and previous, then reloads silently", async () => {
+      const { api, onToast } = await marked(async (url) => (url.endsWith("/seen") ? SEEN : url.endsWith("/undo") ? { ok: true } : { done: true, changed: 0 }));
+      await act(async () => {
+        await undoAction(onToast).onClick();
+      });
+      await flush();
+      const [url, body] = seenPosts(api).at(-1);
+      expect(url).toBe("/views/INC%203/seen/undo");
+      expect(body).toEqual({ cutoff: SEEN.cutoff, previous: SEEN.previous });
+      expect(api.get).toHaveBeenCalledTimes(1); // the silent reload
+      expect(onToast).toHaveBeenCalledWith("New and updated flags are back.", "info", undefined);
+    });
+
+    it("a second Undo click while the first runs is ignored", async () => {
+      const pending = deferred();
+      const { api, onToast } = await marked((url) => (url.endsWith("/seen") ? Promise.resolve(SEEN) : url.endsWith("/undo") ? pending.promise : Promise.resolve({ done: true, changed: 0 })));
+      act(() => {
+        undoAction(onToast).onClick();
+        undoAction(onToast).onClick();
+      });
+      expect(seenPosts(api).filter(([url]) => url.endsWith("/undo")).length).toBe(1);
+      pending.resolve({ ok: true });
+      await flush();
+    });
+
+    it("undo after switching views asks to go back", async () => {
+      const { api, onToast, hook } = await marked(async (url) => (url.endsWith("/seen") ? SEEN : { done: true, changed: 0 }));
+      await act(async () => {
+        await hook.result.current.load("INC 4");
+      });
+      await flush();
+      await act(async () => {
+        await undoAction(onToast).onClick();
+      });
+      expect(onToast).toHaveBeenCalledWith("Go back to that view to undo.", "info", undefined);
+      expect(seenPosts(api).filter(([url]) => url.endsWith("/undo")).length).toBe(0);
+    });
+
+    it("undo 409 says nothing was undone", async () => {
+      const { onToast } = await marked(async (url) => {
+        if (url.endsWith("/seen")) return SEEN;
+        if (url.endsWith("/undo")) throw new ConflictError(null, { error: "seen_moved" });
+        return { done: true, changed: 0 };
+      });
+      await act(async () => {
+        await undoAction(onToast).onClick();
+      });
+      expect(onToast).toHaveBeenCalledWith("Already marked seen again since — nothing undone.", "info", undefined);
+    });
+
+    it("other undo errors ask to try again", async () => {
+      const { onToast } = await marked(async (url) => {
+        if (url.endsWith("/seen")) return SEEN;
+        if (url.endsWith("/undo")) throw new ApiError(500, {});
+        return { done: true, changed: 0 };
+      });
+      await act(async () => {
+        await undoAction(onToast).onClick();
+      });
+      expect(onToast).toHaveBeenCalledWith("Couldn't undo — please try again.", "error", undefined);
+    });
+
+    it("older server without previous shows no Undo", async () => {
+      const { onToast } = await marked(async (url) => (url.endsWith("/seen") ? { ok: true } : { done: true, changed: 0 }));
+      expect(undoAction(onToast)).toBeUndefined();
+      expect(onToast).not.toHaveBeenCalledWith("Marked all as seen.", expect.anything(), expect.anything());
+    });
+
+    it("backwards mark (undoable false) shows no Undo", async () => {
+      const { onToast } = await marked(async (url) => (url.endsWith("/seen") ? { ...SEEN, previous: SEEN.cutoff, undoable: false } : { done: true, changed: 0 }));
+      expect(undoAction(onToast)).toBeUndefined();
+    });
   });
 });
