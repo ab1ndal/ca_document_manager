@@ -1,0 +1,1961 @@
+# People Directory + Person Column (internal columns phase 2) Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+Date: 2026-12-05. Status: hardened (round 0, round 1 and round 2 reviewer findings applied, see
+"Hardening log"); not yet through the review council.
+Builds on: `docs/superpowers/specs/2026-12-04-internal-columns-design.md` ("Phase 2") and
+`docs/superpowers/plans/2026-12-04-internal-columns.md` (phase 1; **must be merged first**: this plan
+consumes its `internal_columns.py`, `internal_overlay.py`, `app_internal.py`, store methods and editors).
+
+**Goal:** A per-project people directory (project members automatically, outside people, companies /
+groups) with initials unique per project and reserved forever, per-project active / inactive, a
+firm-level "left the company" flag, "Remove member" replaced by "Mark inactive", a read route for
+pickers, and the **Person** internal-column type ("Engr" = a project-scope Person column) with a
+picker that hides inactive / former people unless a PM/Admin asks for them (audited), exported as
+name + initials. A Person value is an **ordered list** of people (first = lead; the Excel logs name a
+team in 47% of "Engr" cells, e.g. "AG, AZ", "AM, HDR"; recommended default of Q9). The INC 3 log
+export's "Engr" is filled from the Person column (Task 9), and an "Engr" tally strip (Task 9b)
+replaces the log's per-initials Total / Overdue header.
+
+**Architecture:** Three new tables in one expand-only migration (**21**, by build order: 17 = small-batch's
+audit-log trigger, 18 = internal columns phase 1, 19 = instrumentation `sync_runs`, 20 = admin portal
+audit index; retire-legacy has none; checked as next free at build time, see Global Constraints):
+`directory_people` (one row per person in a project's directory, every kind; members linked by
+`member_user_key`, their name/initials stay in `project_members`), `directory_initials` (every initials
+value any person of the project ever held; primary key = the reservation, so "reserved forever" is a
+database guarantee) and `firm_people` (firm-level "left the company", keyed by email; employment status
+lives only in the database, never in git). None is a `view_generation` input. Member access
+(`member_role`) learns "inactive on this project" and "left the company" in the same single query it
+runs today. Person values are JSON arrays of directory ids in `internal_values` (`["a1b2c3d4e5f6",
+"0f9e8d7c6b5a"]`, ordered, first = lead; no schema change: `internal_values.value` is jsonb); the
+phase-1 per-request overlay
+resolves them through one per-response `internalPeople` map (`{id: {label, initials, status}}`), so the table, the detail panel and the Excel export
+never depend on a separately loaded directory and never show an id.
+
+**Tech Stack:** FastAPI, psycopg 3 / Postgres, pytest (+ `tests/fakes.py` InMemoryStore, contract tests
+in `tests/test_store_contract.py`), React 19 + AG Grid + shadcn/ui + ExcelJS, vitest.
+
+---
+
+## Consistency pass 2026-12-05 (binding; supersedes any conflicting order, branch, migration-number or gate text below)
+
+User decisions 2026-12-05: the user is away until Monday and wants unattended work. Legacy mode is
+retired in practice (UCSF, the only project, runs conditions mode; `FIELD_CATALOG_SOURCE` is unset =
+catalog), so retire-legacy Phases A-D are approved to **build now**, including deleting
+`fieldList.json` and the legacy paths. No live database access, no deploy and no merge to `main`
+without the user. Questions only the user can answer go to this plan's open questions (collected in
+`docs/TODO.md` "For Monday") with the default used meanwhile; they never block the build.
+
+- **One integration branch: `release/next2`** (worktree
+  `C:/Users/abindal/Documents/00_Python/CA_document_manager/.claude/worktrees/release-next2`):
+  origin/main + fastapi 0.165.2 / starlette 1.10.0, the scheduler full-sync window fix, the
+  single-file download deadline, the migrate-legacy decision-copy audit, and refactors that
+  **removed** `Store.detail_states`, `Store.rfi_folder_urns`, `Store.scope_without_detail`, added the
+  `acc/client.py` paging helpers `_offset_pages` / `_link_pages`, and moved the toast stacks into
+  `frontend/src/hooks/useToast.js`. Every feature branch is cut from the latest `release/next2` after
+  the previous plan merged into it, and merges back into it. There is no `release/next3` or
+  `release/next4`. Verify file:line against that worktree; cited lines are hints, Step 0 re-greps by
+  symbol name.
+- **Build order (one plan at a time; hot files strictly sequential):**
+  1 small-batch -> 2 retire-legacy (A, then B0/B1/B2, C1/C2, C3, D1, all stacked on `release/next2`)
+  -> 3 internal-columns phase 1 -> 4 instrumentation -> 5 admin portal -> 6 response dashboard ->
+  7 people-directory (plan only; built after Monday) -> Excel-log import (own plan, after
+  people-directory).
+- **Migration numbers, assigned in build order:** 17 small-batch (audit log append-only) ·
+  retire-legacy none · 18 internal-columns · 19 instrumentation `sync_runs` · 20 admin portal audit
+  index · response dashboard none · 21 people-directory. Each still takes the **next free number at
+  build time**: its Step 0 asserts `db.MIGRATIONS[-1][0]` equals the predecessor in this list; on a
+  mismatch the builder stops and reports (never renumbers a migration any database has run;
+  `migrate()` skips recorded versions without comparing DDL). The same commit bumps every
+  `list(range(1, N))` in `tests/test_store_contract.py` (found by grep).
+- **`backend/views.py` order:** retire A2 -> B2 -> C2 -> D1 -> internal-columns Task 4 ->
+  instrumentation Task 2 -> admin portal Task 2 -> response dashboard Task 3 -> people-directory.
+- **Cross-plan interfaces (resolved):**
+  - *Instrumentation* owns `backend/obs.py` (incl. `obs.record_view_build`, the only view-build
+    counter), the `sync_runs` table, `POST /api/client-events`, and creates `backend/app_admin.py`
+    (its Task 6 moves `/api/admin/health` and `/api/admin/metrics` out of `app.py` and adds
+    `/api/admin/sync-runs`). It adds no page of its own. *Admin portal* extends `app_admin.py`, reads
+    `obs.metrics()["views"]`, owns `?page=admin` / `pages/AdminPage.jsx`, the audit search index and
+    `GET /api/admin/responses`. *Response dashboard* owns `GET /api/projects/{pid}/dashboard`,
+    `backend/dashboard*.py`, `?page=dashboard`, and never touches `app_admin.py`.
+  - Admin before dashboard: admin Task 4b (`/api/admin/responses`, reads `DashboardService`) and the
+    Projects-overview headline numbers are built **right after dashboard Task 4** (in stage 6), not in
+    stage 5. Admin Task 6 adds `?page=admin` to `App.jsx` / `ProjectSwitcher.jsx` first; dashboard
+    Task 7 rebases onto it. Instrumentation Task 9 (its sections inside the portal) is built in stage
+    5 right after admin Tasks 6-9; instrumentation Task 8 (`App.jsx` telemetry init) in stage 4.
+  - Dashboard before people-directory: the dashboard creates `backend/nya_ball.py`
+    (`STAMP_TOLERANCE`, `observed_entry`, `with_nya_since`, `ball_state`, `is_overdue`, `due_day`)
+    and `Store.conditions_since` (its Task 1 / 3b); people-directory Task 9b imports them instead of
+    defining them. The dashboard builds the `byEngineer` contract but, until people-directory, only
+    its `{"column": null, "reason": "no_person_column"}` answer can occur (internal-columns phase 1
+    refuses `person` columns); the Person / directory wiring (`people_map`, `directory_labels`,
+    `people_tally.counts`, parity test `test_engineer_counts_match_people_tally`) is a
+    people-directory task. The admin portal's People tab (`GET /api/admin/members`, Task 9 part)
+    reads the directory, so it is built in stage 7 with people-directory (admin Q4 default "wait").
+  - Retire-legacy C2/D1 land before stages 3-6, so no later plan builds: a `legacy_mode` 409
+    branch, a `LegacyMode` error, a `mirror_config` filter, a `migrate-legacy` / `conditions_cli
+    mode` guard or warning, a `catalog_source` cache-key element, a `legacy` arm of
+    `loadFieldSource`, a `fieldList.json` entry, the admin "Increment rules" column, a
+    `notAvailable: "legacy_mode"` answer, or a `legacy` view-build kind. `conditionsShadow` and the
+    highlight shadow are already gone from admin health when instrumentation Task 6 moves the route
+    (it moves what is there; `conditionsMode` stays one release as retire C2 says).
+- **Live and deploy:** none in this build. Retire-legacy's live gates run on the local copy of live
+  (`cadocmgr_dev` via `.env.local`), and each is listed again as a **Monday live re-check** before
+  any merge to `main`. PRs to `main` are user steps after Monday, in build order (default split:
+  `docs/TODO.md` "For Monday" item 1).
+
+**For this plan (stage 7, built after Monday):** branch from the latest `release/next2` (or `main`,
+if stages 1-6 merged by then) after the response dashboard merged. **Migration 21**: the Task 2
+gate is `db.MIGRATIONS[-1][0] == 20` (20 = admin portal audit index). Built before this plan and
+consumed, not created, here: `backend/nya_ball.py` and `Store.conditions_since` (response dashboard;
+Task 9b imports them), `search_audit(firm_only=True)` (admin portal; no `GET /api/firm/audit`).
+Added by this plan on top: the dashboard's `byEngineer` wiring (`people_map`, `directory_labels`,
+`people_tally.counts`, `test_engineer_counts_match_people_tally`) and the admin portal's People tab
+(admin Task 9 People part, `GET /api/admin/members`), and the admin portal's Projects-overview `pms`
+switch (admin Task 4b reads `list_members(pid)` role `pm` at stage 6; this plan switches it to
+`list_directory(pid)` status `active`, role `pm`; Task 9b, converge r1). Retire-legacy is complete, so no legacy branch
+exists or is added. Release cut (Q12): internal-columns phase 1 may already be on `main`, so the
+default is now **"phase 1 first"**: Task 5b (Text -> Person conversion) is built.
+
+## 0. What exists today (verified against the code, 2026-12-05)
+
+Two different "people" exist. **Do not confuse them.**
+
+| Thing | Where | What it is | This plan |
+|---|---|---|---|
+| ACC people | table `people` (`backend/db.py:234-242`, `+company` at `:258`), `PostgresStore.merge_people` / `get_people` (`backend/pg_store.py:1302-1370`), `projects_cli register-existing --seed-people` | ACC user id -> display name (ranked sources seed/attachment/activity/export), used to show ACC "assigned to", ball in court, actors. **A view input** (`_GEN_CONTEXT`, `backend/pg_store.py:288`). | Untouched. Never written or read by the directory. The new table is deliberately **not** named `project_people` (the spec's working name) to keep `grep people` unambiguous **(call)**. |
+| Project members | table `project_members` (`backend/db.py:295-302`: `project_id, user_key` = lowercased email, `entra_oid`, `display_name`, `role pm|staff`, `added_at/by`; `initials` + unique index `(project_id, upper(initials)) WHERE initials IS NOT NULL` from migration 7, `:338-342`) | Who may sign in to a project, with which role. | Kept as the source of members' **name, initials, role, sign-in link**. Gains a directory row each (kind `member`). |
+| Member store code | `backend/pg_store.py:244-251` (`_member_view`: `status` = "Active" if signed in else "Invited"), `:774-935` (`list_members`, `_lock_initials` advisory xact lock class `INITIALS_LOCK_CLASS = 3` at `:110`, `_derive_initials` (taken = other **members'** initials only, `:795-812`), `upsert_member`, `set_member_initials`, `fill_member_name`, **`remove_member` = `DELETE FROM project_members` `:895-904`**, `member_role` `:906-935`, `memberships` `:937-945`); fake: `tests/fakes.py:600-700` | | `remove_member` stops deleting (it frees the initials and loses the person today). `_derive_initials` must take every **reserved** initials as taken. |
+| Member routes | `backend/app.py:912-946`: `GET/POST /members`, `PATCH /members/{email}` (initials), `DELETE /members/{email}`; all `manage_members` (route table `tests/test_app.py:220-223`) | | `DELETE` becomes "mark inactive" (kept for an old browser bundle during the deploy). New read route `GET /people` with `view`. |
+| Access | `backend/access.py` (`ACTIONS`, `_FULL = ACTIONS[:6]`), `backend/api_deps.py:97-121` (`project_access`: `store.member_role(pid, oid, emails, name)` then `resolve_access`), `backend/auth.py:79-90` (`is_admin` / `is_principal` from `FIRM_ADMINS` / `FIRM_PRINCIPALS` env) | | `member_role` -> `member_access` returning `(role, left)`; a "left" user gets no project at all (Admins/Principals from env included). |
+| Initials rules | `backend/initials.py` (default from name, unique extension ES -> ESI -> ES2, manual = 1-4 letters A-Z) | | Reused unchanged; companies get a "label is the initials" default. |
+| Other readers of members | `backend/app_highlights.py:144-159` (`_Authors`: upn -> member name), `backend/projects_cli.py:62-90` (`backfill_member_names`), `backend/local_db.py:57` (`COUNT_TABLES`) | | `list_members` keeps its shape (adds keys only), so these keep working. |
+| Frontend | `frontend/src/components/setup/PeopleSection.jsx` (506 lines; Remove button `:458`, confirm `:477-486`, `remove()` `:263-283`, `StatusBadge` "Active"/"Invited" `:28-34`), `frontend/src/lib/setup.js:96` (`isLastPm`), `:105` (`roleChangeWarnings`) | | "Remove" -> "Mark inactive"; outside people / companies; the sign-in badge "Active" is renamed (it clashes with active/inactive). |
+| Audit | `audit_log` (`backend/db.py:303-307`), written by `PostgresStore._audit` (`backend/pg_store.py:668-672`) and migration 11 (`db.py:500`). No code updates/deletes audit rows except `db.truncate_all` (tests) and the local refresh (`backend/local_db.py`, dev DB only). | | All new writes audited in the same transaction; nothing here updates or deletes `audit_log` (compatible with the migration-17 trigger). Firm-level events use `project_id NULL` (`add_audit(None, ...)` is already supported, see `test_list_audit_newest_first`). |
+| Migrations | 1-16 on `main`; 17 = small-batch, 18 = internal-columns phase 1 (both fixed); migration-list tests in `tests/test_store_contract.py` (find them with `grep -n 'list(range(1, ' tests/test_store_contract.py`; never trust cited line numbers: `release/next2` already moved them from `:3750...` to `:3728...`), lint `tests/test_migrations_lint.py` (after 16: no DROP/RENAME/SET NOT NULL/ADD COLUMN NOT NULL without DEFAULT). `migrate()` skips any version already in `schema_migrations` without comparing DDL (`backend/db.py`, the `if version in done: continue` loop). | | Migration **21**, every full-list range -> `list(range(1, 22))` in the same commit, plus `test_migration_21_objects_exist`. |
+
+**Line numbers in this plan** were read on `main` (`4d92ff4` / `37fc325`). The integration branch
+`release/next2` (11 commits: refactor/when-touched, fix/later-backend, deps phase 2) already changes
+`backend/pg_store.py` (-23 lines: `detail_states`, `rfi_folder_urns`, `scope_without_detail` gone),
+`backend/store.py`, `tests/fakes.py` (`_GENERATION_NEUTRAL` contents and position),
+`tests/test_store_contract.py` (-24 lines), `backend/app.py`, `backend/conditions_cli.py` and
+`frontend/src/pages/MainPage.jsx` (toasts moved to `frontend/src/hooks/useToast.js`), and the
+small-batch and internal-columns branches move them again. Every task's **Step 0** re-greps its
+anchors by symbol name (`def remove_member`, `_NO_PREWARM =`, `_GENERATION_NEUTRAL =`,
+`COUNT_TABLES =`, `DATA_TABLES =`, `PROJECT_DATA_TABLES =`, `MIGRATIONS = [`) on the branch it starts
+from; a cited `file:line` is a hint, never an instruction. Toasts in this plan's frontend tasks use
+`useToast` from `frontend/src/hooks/useToast.js` (`toastMsByKind`: errors `ERROR_TOAST_MS`, a toast
+with an action such as Undo `ACTION_TOAST_MS`, the rest incl. `warning` `TOAST_MS`), never a
+hand-rolled timer.
+
+Practices checked online (2026-12-05) and applied:
+- "Deactivate, don't delete" for people that history references: an explicit status column with
+  `*_at/*_by`, foreign keys kept, every change in an append-only audit table; partial unique indexes
+  where uniqueness should only hold among live rows (here the opposite: initials stay unique across
+  live **and** inactive people, so a plain primary key on the reservation table is right).
+  Sources: [Evil Martians: soft deletion with PostgreSQL](https://evilmartians.com/chronicles/soft-deletion-with-postgresql-but-with-logic-on-the-database),
+  [BEE-19041 Soft deletes and data retention](https://alivedise.github.io/backend-engineering-essentials/distributed-systems/soft-deletes-and-data-retention),
+  [Soft deletes are a schema decision](https://ankit-rana.com/logs/40-soft-deletes-schema-decision/).
+  The same sources raise erasure requests (anonymise in place, keep the row): open question Q5.
+- Picker = WAI-ARIA combobox with a listbox popup: DOM focus stays in the input, the active option via
+  `aria-activedescendant`, options not in the tab order, Enter accepts, Escape closes without erasing
+  the typed text, scroll the active option into view in script, `aria-expanded` / `aria-controls`.
+  Sources: [APG Combobox pattern](https://www.w3.org/WAI/ARIA/apg/patterns/combobox/),
+  [APG list autocomplete example](https://www.w3.org/WAI/ARIA/apg/patterns/combobox/examples/combobox-autocomplete-list/).
+  shadcn's `Command` (cmdk) inside a `Popover` implements this; use it rather than hand-rolling.
+
+## Global Constraints
+
+- **Cross-plan order (consistency pass 2026-12-05; one sequence, also in `docs/TODO.md`):**
+  `release/next2` (already built, unmerged) -> small-batch (17) -> retire-legacy A-D (no migration) ->
+  internal-columns phase 1 (18) -> instrumentation (19) -> admin portal (20) -> response dashboard (no
+  migration) -> **this plan (21; built after Monday)** -> Excel-log import (no migration expected; needs
+  Person, see Cross-plan dependencies). `backend/views.py` and `backend/runtime.py` count as hot across
+  plans (one branch editing them at a time).
+- **Stacked integration branch, no deploy waits (working rule 3):** the plans stack on one integration
+  branch, `release/next2`; this plan's branch `feat/people-directory` is cut from it **after** the
+  response dashboard (stage 6) merged into it (or from `main`, if stages 1-6 are merged by then).
+  Nothing in the build waits for a deploy: the gates below check that branch. PRs to `main` stay
+  separate steps that need the user's OK, in build order (see Task 10 Step 5, a **(you)** step).
+- **Step 0 hard gate (before Task 2, re-checked before every hot-file task):** on the branch this plan
+  is rebased onto, `poetry run python -c "from backend import db; print(db.MIGRATIONS[-1][0])"` prints
+  **20** and `git log --oneline release/next2 | grep -iE "internal|dashboard"` shows phase 1 and the
+  response dashboard merged. Anything else: stop and report to the orchestrator; never pick another
+  number. Then re-grep every anchor this plan cites (see "Line numbers in this plan" above).
+- **Own test database (no superuser, no exported variables):** this plan uses
+  `cadocmgr_test_people`, created once **as the app role** (it has `CREATEDB`,
+  `backend/local_db.py` `CREATE ROLE ... WITH LOGIN CREATEDB`), with the password read from the main
+  checkout's `.env.local` and passed inline only:
+  `PGPASSWORD=<PG_PASSWORD from C:/Users/abindal/Documents/00_Python/CA_document_manager/.env.local>
+  createdb -h localhost -p <PG_PORT> -U cadocmgr_app cadocmgr_test_people` (no `createdb` on PATH:
+  `psql -h localhost -p <PG_PORT> -U cadocmgr_app -d postgres -c "CREATE DATABASE
+  cadocmgr_test_people"`). Plan worktrees under `.claude/worktrees/` have **no** `.env.local` (it is
+  gitignored; without it `PG_HOST` falls back to the Azure default and `tests/pg_guard.py` refuses), so
+  **every** Postgres command names both variables inline, never `export`ed (Bash calls keep no state,
+  and an exported `PG_TEST_DB` makes `pytest -n auto` refuse):
+  `ENV_FILE=C:/Users/abindal/Documents/00_Python/CA_document_manager/.env.local
+  PG_TEST_DB=cadocmgr_test_people poetry run pytest tests/<file>.py` (no `-n`). The fast suite runs as
+  `ENV_FILE=<same path> poetry run pytest -n auto` (under `-n` the env file's `PG_TEST_DB` is ignored,
+  `pg_guard.pg_test_db`). Never written into the shared `.env.local`. If the database cannot be
+  created, Postgres steps wait for the orchestrator's global "one PG run at a time" turn instead.
+- **Order:** phase 1 (internal columns), instrumentation, the admin portal and the response dashboard
+  merged into `release/next2` first (deployed or not). This plan
+  is one release (one PR to `main`): directory + mark-inactive + Person column together **(call)**,
+  because a directory nobody can assign is a dormant feature (user rule "no dormant pushes").
+  Mark-inactive alone could ship earlier as a small fix if the user wants (open question Q1).
+- **Migration 21 (build order; still checked as "next free" at build time).** No "next free number" fallback: `migrate()` skips any version already in
+  `schema_migrations` without comparing DDL, so a renumbered migration that a local or test database
+  already ran would be silently skipped. If a renumber ever happens after a local run: drop and
+  recreate `cadocmgr_test`, `cadocmgr_test_people` and `cadocmgr_dev` (`scripts/local_db_setup.py`,
+  then `scripts/local_db_refresh.py`) before any further run. Expand-only, self-contained; bump every
+  full-list `list(range(1, N))` in `tests/test_store_contract.py` (found by grep) to
+  `list(range(1, 22))` in the same commit; `test_migration_21_objects_exist` proves the objects exist
+  (the list asserts alone cannot catch a skipped migration); `DATA_TABLES` (`backend/db.py`) and
+  `PROJECT_DATA_TABLES` (`backend/store.py`) gain the new project tables; `firm_people` goes in
+  `DATA_TABLES` only (no `project_id`).
+- **Hot files** (`backend/db.py`, `backend/pg_store.py`, `backend/store.py`, `tests/fakes.py`,
+  `tests/test_store_contract.py`): Tasks 2 and 3, Task 5b's store part (convert transaction) and
+  Task 9b's store step (contract test for the dashboard's stamp key; a store method only in its
+  Step 0 fallback), run one after the other in that order, never in parallel with anything touching
+  them (converge r3).
+- **Never delete people:** no code path deletes `directory_people`, `directory_initials`, `firm_people`
+  or (from now on) `project_members` rows. `unregister_existing` refuses while directory rows exist
+  (as it refuses members, `pg_store.py:644-646`).
+- **Initials:** stored uppercase; unique per project across every kind and all time
+  (`directory_initials` PK `(project_id, initials)`); typed initials 1-4 letters A-Z
+  (`initials.check_initials`); automatic ones may hold digits (`unique_initials`). A person's own old
+  initials can be taken back by that person, by no one else.
+- **Statuses** (per project, derived, one word in the API): `active`; `inactive` (off this project,
+  `directory_people.inactive_at` set); `former` (left the company, `firm_people.left_at` set; wins over
+  inactive). Members' sign-in state is a separate key `signIn: "signed_in" | "invited"`.
+- **Assignability:** pickers list `active` people with a name. `inactive` / `former` people are
+  assignable only by users with `manage_members` (Admin, PM, assigned Principal) who sent
+  `allowInactive: true`; every such write is audited `inactive_person_assigned` in the same
+  transaction as `internal_value_set`. A value already holding an inactive person is **shown** (with
+  "(inactive)" / "(former)") and may be cleared by anyone with `edit_internal`. Person values are
+  lists (first = lead): the inactive check applies only to ids **added** by a write; an inactive
+  person already in the stored list may stay in it (or be removed) without the flag, so editing a
+  team never forces a PM.
+- **No ids in UI or export:** person ids, emails of members (to non-managers) and option ids never
+  shown. Unknown/unresolvable person id (should not happen: nothing is deleted) shows
+  "Unknown person" + a visible warning, never the id, never blank.
+- **Privacy:** `GET /people` returns emails only to `manage_members`; the firm list only to Admins;
+  no free-text "reason" field for leaving (HR data stays out of the app) **(call)**.
+- Values / directory tables are **not** `view_generation` inputs; their write routes go in
+  `_NO_PREWARM` (`backend/runtime.py:356-357`) by **appending** alternatives to the regex as it stands
+  after small-batch and internal-columns merged (never restating the whole literal, so their entries
+  such as `views/[^/]+/seen(/undo)?` and the internal-values route survive); the fake store lists the
+  new write methods in `_GENERATION_NEUTRAL` (`tests/fakes.py:1927`).
+- Commit only on a green fast suite (`ENV_FILE=<main checkout>/.env.local poetry run pytest -n
+  auto`); Postgres variants of touched test files on `cadocmgr_test_people` (inline variables as
+  above, no `-n`); frontend tasks invoke the **impeccable** and **taste** skills (user rule). Every
+  "Run ... Postgres" step below means that inline form.
+- **PG run (round 3; every Postgres variant and every `-m timing` run):** `PGRUN="ENV_FILE=C:/Users/abindal/Documents/00_Python/CA_document_manager/.env.local
+  PG_TEST_DB=cadocmgr_test_people"`, written out in full in front of the command (Bash calls keep
+  no state), always with `-rs` and never `-n`: `ENV_FILE=... PG_TEST_DB=cadocmgr_test_people poetry
+  run pytest <files> [-m timing] [-k ...] -rs`. Acceptance: the `-rs` summary lists **no** skipped
+  `db` or `timing` test; a skip (missing env file, `PG_TEST_DB` unset, guard refusal) is a **failed
+  step**, never a pass, because without the prefix the `pg_store` fixture skips quietly
+  (`tests/conftest.py`) and the step only looks green.
+- Review tier: feature release -> one Codex + one Claude whole-branch review in parallel, one fix
+  round; full Postgres suite once, in the background during the review.
+
+## Review Focus (what reviewers must try to break)
+
+1. Initials can never be handed to a second person: concurrent add of two people defaulting to "ES",
+   a member whose initials change ES -> ESI (ES stays theirs), a person marked inactive (still
+   reserved), an old app instance writing member initials during the deploy (Task 2 heal +
+   contract tests `test_initials_reserved_across_kinds_and_time`,
+   `test_concurrent_adds_get_distinct_initials`).
+2. Inactive member loses their **project role** on the very next request (an env Principal then keeps
+   only the firm-level view/export, an env Admin keeps everything: `resolve_access` is unchanged); a
+   "left" user loses **all** access, env Admins/Principals included. No extra query per request (Task 3
+   `test_member_access_single_query`, `test_left_admin_gets_no_projects`,
+   `test_inactive_principal_member_keeps_firm_view_export`, `test_inactive_admin_member_keeps_admin`;
+   firm routes too: every `/api/admin/*` and `/api/firm/*` dependency builds on `require_active_user`,
+   `test_left_firm_user_refused_on_firm_routes`).
+   A member without a directory row (old instance during the deploy) still signs in (Task 3
+   `test_sign_in_derives_initials_for_member_without_directory_row`).
+3. Nobody can lock the firm out: you cannot mark yourself left or inactive; the last active PM warning
+   counts active PMs only (Tasks 3, 4, 8).
+4. Person values never show an id and never disappear: inactive/former shown with a marker, export
+   "Name (INI)", picker hides them unless PM/Admin asks; a Staff user cannot assign an inactive person
+   even with a hand-crafted request (Task 5 `test_staff_cannot_assign_inactive_even_with_flag`).
+5. Old frontend bundle (cached SPA) calling `DELETE /members/{email}` during the deploy marks inactive,
+   never deletes (Task 4 `test_delete_member_route_marks_inactive`).
+
+---
+
+### Task 1: Pure people rules (`backend/people_directory.py`)
+
+**Files:**
+- Create: `backend/people_directory.py`
+- Test: `tests/test_people_directory.py`
+
+**Interfaces (Produces):**
+- `KINDS = ("member", "outside_person", "company")`; `STATUSES = ("active", "inactive", "former")`
+- `MAX_NAME = 200` (same as `MAX_MEMBER_NAME_LENGTH`, `store.py:229`), `MAX_COMPANY = 120`,
+  `MAX_PEOPLE_PER_PROJECT = 2000`
+- `check_person_input(kind: str, *, name, company=None, email=None, initials=None) -> dict`
+  (outside_person: name required, company optional, email optional and validated with
+  `store.check_email` rules; company: name required = the label, company/email must be empty;
+  member: refused here (members are added through `upsert_member`); raises `PersonInputError(code)`
+  with codes `name_required|name_too_long|company_too_long|bad_email|kind_not_allowed|bad_initials`)
+- `default_person_initials(kind, name) -> str`: company whose label is 1-4 letters A-Z after folding
+  ("HDR", "OTIS", "CDC") -> the label itself; otherwise `initials.default_initials(name)`
+  ("Side Plate" -> "SP", "Eleanor Siow" -> "ES")
+- `pick_initials(kind, name, taken: set[str], typed: str | None) -> str`: typed -> `check_initials` and
+  raise `PersonInputError("initials_taken")` when in `taken`; else `unique_initials` seeded with
+  `default_person_initials` (company label first, then the standard extension rules); "" when nothing
+  can be derived -> `PersonInputError("initials_required")`
+- `status_of(inactive_at, left_at) -> str` (`former` wins)
+- `person_label(p: dict) -> str`: `"Eleanor Siow (ES)"`; company `"HDR"` when the label equals the
+  initials, else `"Hennebery Eddy (HBW)"`; member without a name -> `"Invited member"` (never the email)
+- `display_suffix(status) -> str`: `""`, `" (inactive)"`, `" (former)"`
+- `search_key(p) -> str` (casefolded name + initials + company, accents folded) and
+  `sort_key(p)` (status active first, then kind member/outside/company, then name casefold)
+- `assignable(p, *, allow_inactive: bool) -> str | None`: `None` when assignable, else the refusal
+  code `person_inactive|person_former|person_unnamed`
+- `match_person_text(people: list[dict], text: str) -> tuple[str | None, str]`: maps **one part**
+  ("ES", "es ", "Eleanor Siow") to a person id. Order: exact initials match (folded, current
+  initials **or** any `initialsHistory` entry, since reservations are forever and a reservation
+  names exactly one person), else exact folded full-name match, else `None`. Returns
+  `(id, "initials"|"name")` or `(None, "unmatched"|"ambiguous"|"empty")` (two people with the same
+  folded name = ambiguous; never guesses). Status is not considered here (an inactive match is
+  reported as such by the caller).
+- `MAX_PERSONS_PER_VALUE = 8` (the real log's longest team is 4: "CB, YH, HDR, SCHUFF").
+- `match_person_cell(people, text) -> CellMatch(ids: list[str] | None, result, parts: list[tuple[str,
+  str]])`: maps one whole typed / imported **cell** to an ordered person list (round 2: 1,929 of the
+  INC 3 log's 4,136 "Engr" cells name a team). First the whole trimmed cell as one part (so a name
+  such as "J. Smith" or a company label with "&" still matches whole); if that does not resolve,
+  split on `,`, `;`, `/`, `+`, `&`, ` w/ `, ` and `, and `. ` / a `.` between letters
+  ("YH. AM", "YH.AM"; case-insensitive, whitespace collapsed), drop empty parts, match each part.
+  `result = "matched"` only when **every** part resolves (ids in cell order, duplicates dropped,
+  first = lead); otherwise `"unmatched"` / `"ambiguous"` for the **whole** cell (never a partial
+  list) with `parts` = each part and its own result, so the report names the part that failed
+  ("JB w/ XQ: XQ matches nobody"). More than `MAX_PERSONS_PER_VALUE` parts -> `"too_many"`. Empty ->
+  `"empty"`. Used by the Text -> Person conversion (Task 5b) and later by the Excel-log import.
+
+- [ ] **Step 1: Write failing tests** in `tests/test_people_directory.py`:
+  `test_company_label_is_default_initials` ("HDR" -> "HDR", "Side Plate" -> "SP", "Hennebery Eddy
+  Architects" -> "HEA"), `test_company_label_over_four_letters_uses_name_rule` ("PACIFIC" -> "P"... then
+  extension), `test_pick_initials_typed_taken_refused`, `test_pick_initials_auto_skips_reserved`
+  (taken {"ES","ESI"} -> "ESIO"), `test_pick_initials_no_letters_requires_typed`,
+  `test_check_person_input_rules` (parametrized per code), `test_status_former_wins`,
+  `test_person_label_never_shows_email`, `test_assignable_matrix` (3 statuses x allow flag x unnamed),
+  `test_search_key_folds_accents_and_case`, `test_match_person_text` (parametrized: current
+  initials, old reserved initials, full name, case/space folding, same-name ambiguity, empty),
+  `test_match_person_cell_real_log_shapes` (parametrized from the INC 3 log's real cells: "AG, AZ"
+  -> [AG, AZ]; "AM, HDR" -> [AM, HDR company]; "YH. AM" -> [YH, AM]; "CB, YH, HDR, SCHUFF" -> 4
+  ids in order; "JB w/ ES" -> [JB, ES]; "SJ/CB" -> [SJ, CB]; "AG, AG" -> [AG]; "JB w/ XQ" ->
+  unmatched whole cell with parts naming XQ; "J. Smith" (a person named so) -> [that person] whole;
+  9 parts -> too_many; "" -> empty).
+- [ ] **Step 2: Run** `poetry run pytest tests/test_people_directory.py -q` -> FAIL (module missing).
+- [ ] **Step 3: Implement** (pure; imports only `backend.initials` and `backend.store.check_email`).
+- [ ] **Step 4: Run** same -> PASS; `poetry run pytest -n auto` green.
+- [ ] **Step 5: Commit** `feat(people): pure directory rules`.
+
+**What can go wrong**
+- Company label "AECOM-SF" folds to "AECOMSF" (> 4): falls back to name rules -> "A"; tests pin it, the
+  UI lets the PM type better initials (dialog shows the proposal before saving).
+- Initials with digits from `unique_initials` ("ES2") can't be typed back (`check_initials` letters
+  only): same contract as members today (`store.py:1866-1871`); the UI never resubmits an unchanged
+  value.
+- Name folding differs between server and client search: the client mirrors `search_key` in
+  `frontend/src/lib/people.js` with a shared fixture table (Task 7 test uses the same cases).
+- *Splitting a name that holds a separator* ("Smith & Jones" company, "J. Smith"): the whole cell is
+  tried as one part first, so a directory entry with that exact label wins over the split; a
+  split is only used when the whole cell matches nobody, and every part must then resolve.
+- *A company label longer than four letters in a team cell* ("SCHUFF"): matches by folded name (the
+  company's label), not by initials; covered by the real-shape test.
+
+### Task 2: Migration 21 + directory store (hot files, part 1)
+
+**Files:**
+- Step 0 gate first (Global Constraints: `db.MIGRATIONS[-1][0] == 20` on the rebased branch; anchors
+  re-grepped).
+- Modify: `backend/db.py` (new `_MIGRATION_PEOPLE_DIRECTORY` = DDL + `_BACKFILL_DIRECTORY` +
+  `_CHECK_DIRECTORY_BACKFILL`, append `(21, ...)` to `MIGRATIONS`, `DATA_TABLES`:
+  insert `"directory_initials", "directory_people"` **before** `"projects"` (referrers before the
+  referenced table, like `highlight_rules`), `"firm_people"` at the end), `backend/store.py` (protocol methods, `PROJECT_DATA_TABLES`,
+  exceptions `PersonConflict`, `StalePerson`), `backend/pg_store.py`, `tests/fakes.py`
+  (`InMemoryStore` + `_GENERATION_NEUTRAL`), `backend/local_db.py:57` (`COUNT_TABLES` += 
+  `directory_people`, `firm_people`)
+- Test: `tests/test_store_contract.py`
+
+**Migration (expand-only; comment block above it like its neighbours; the comment says why the
+`lock_timeout`: `REFERENCES projects(id)` takes SHARE ROW EXCLUSIVE on `projects`, which waits for
+the old instance's `UPDATE projects` transactions (rescope / involvement hash / settings) and, with
+`statement_timeout = 0` during `migrate`, would otherwise queue every later `projects` write behind
+it with no limit; same rule as migration 17 (and 19 / 20 where they lock), small-batch R0-11):**
+```sql
+SET LOCAL lock_timeout = '5s';
+CREATE TABLE directory_people (
+    project_id      text NOT NULL REFERENCES projects(id),
+    id              text NOT NULL CHECK (id ~ '^[0-9a-f]{12}$'),
+    kind            text NOT NULL CHECK (kind IN ('member', 'outside_person', 'company')),
+    member_user_key text,
+    name            text,
+    company         text,
+    email           text,
+    initials        text CHECK (initials = upper(initials)),
+    inactive_at     timestamptz,
+    inactive_by     text,
+    version         int NOT NULL DEFAULT 1,
+    created_at timestamptz NOT NULL, created_by text NOT NULL,
+    updated_at timestamptz NOT NULL, updated_by text NOT NULL,
+    PRIMARY KEY (project_id, id),
+    CHECK ((kind = 'member') = (member_user_key IS NOT NULL)),
+    CHECK (kind = 'member' OR (name IS NOT NULL AND initials IS NOT NULL)),
+    CHECK (kind <> 'member' OR (name IS NULL AND initials IS NULL AND email IS NULL)),
+    CHECK ((inactive_at IS NULL) = (inactive_by IS NULL))
+);
+CREATE UNIQUE INDEX directory_people_member ON directory_people (project_id, member_user_key)
+    WHERE member_user_key IS NOT NULL;
+CREATE TABLE directory_initials (
+    project_id  text NOT NULL,
+    initials    text NOT NULL CHECK (initials = upper(initials) AND initials <> ''),
+    person_id   text NOT NULL,
+    reserved_at timestamptz NOT NULL,
+    reserved_by text NOT NULL,
+    PRIMARY KEY (project_id, initials),
+    FOREIGN KEY (project_id, person_id) REFERENCES directory_people (project_id, id)
+);
+CREATE TABLE firm_people (
+    email      text PRIMARY KEY CHECK (email = lower(email)),
+    entra_oid  text,
+    left_at    timestamptz,
+    left_by    text,
+    version    int NOT NULL DEFAULT 1,
+    updated_at timestamptz NOT NULL,
+    updated_by text NOT NULL
+);
+CREATE INDEX firm_people_oid ON firm_people (entra_oid) WHERE entra_oid IS NOT NULL;
+```
+Data steps as separate constants (precedent: `_PIN_LEGACY_RECEIVED` / `_BACKFILL_CLOSED_RFIS`,
+`db.py:491-546`, run directly by the migration-12 test), appended to the DDL string:
+```sql
+-- _BACKFILL_DIRECTORY (rerunnable): every member gets its directory row (deterministic id
+-- = db.member_person_id(pid, key) = md5(pid || '/' || key)[:12]; the Python helper and this SQL
+-- must agree, drift-guard test), every member initials a reservation
+INSERT INTO directory_people (project_id, id, kind, member_user_key,
+                              created_at, created_by, updated_at, updated_by)
+SELECT project_id, substr(md5(project_id || '/' || user_key), 1, 12), 'member', user_key,
+       added_at, added_by, now(), 'migration-21'
+FROM project_members
+ON CONFLICT DO NOTHING;
+INSERT INTO directory_initials (project_id, initials, person_id, reserved_at, reserved_by)
+SELECT m.project_id, upper(m.initials), d.id, now(), 'migration-21'
+FROM project_members m JOIN directory_people d
+  ON d.project_id = m.project_id AND d.member_user_key = m.user_key
+WHERE m.initials IS NOT NULL AND m.initials <> ''
+ON CONFLICT DO NOTHING;
+-- _CHECK_DIRECTORY_BACKFILL: ON CONFLICT must never hide a member (md5 prefix collision) or a
+-- reservation held by someone else: fail the migration loudly instead (its transaction rolls back,
+-- DbState retries and logs)
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM project_members m WHERE NOT EXISTS (SELECT 1 FROM directory_people d
+               WHERE d.project_id = m.project_id AND d.member_user_key = m.user_key))
+     OR EXISTS (SELECT 1 FROM project_members m
+               JOIN directory_people d ON d.project_id = m.project_id AND d.member_user_key = m.user_key
+               JOIN directory_initials i ON i.project_id = m.project_id AND i.initials = upper(m.initials)
+               WHERE m.initials IS NOT NULL AND m.initials <> '' AND i.person_id <> d.id)
+  THEN RAISE EXCEPTION 'migration 21: directory backfill incomplete'; END IF;
+END $$;
+```
+(Member names/initials are **not** copied: `project_members` stays their single source **(call)**, so
+every existing member code path, `_Authors` and `projects_cli` keep reading one place. Outside people
+and companies hold theirs in `directory_people`.)
+
+**Interfaces (Produces, Store protocol; every write audited in the same transaction, under
+`_lock_initials` (`pg_store.py:789`) when it touches initials, `version` compare-and-set):**
+- `list_directory(pid) -> list[dict]`: every person, every status, sorted by `people_directory.sort_key`;
+  dict keys `id, kind, name, initials, company, email, memberEmail, role, signIn, status,
+  inactiveAt, inactiveBy, leftAt, version, initialsHistory` (members: `name/initials/role` from
+  `project_members` via join, `memberEmail = user_key`; `status` from `inactive_at` + `firm_people`;
+  `initialsHistory` = the person's other reserved initials, `initialsConflict` (bool, see heal),
+  `memberRowMissing` (bool)). First heals, **under `_lock_initials`** (the GET takes the advisory xact
+  lock only when the cheap check "member without row / member initials without own reservation" finds
+  work, so normal reads stay lock-free): inserts the missing directory row for any member without one
+  (`_ensure_member_rows`, shared with Task 3) and missing reservations for member initials with
+  `ON CONFLICT (project_id, initials) DO NOTHING RETURNING initials`; every expected reservation not
+  returned and not already the member's own is an **initials clash** (an old instance gave a member
+  initials an outside person / company holds; old code checks members only, `pg_store.py:795-812`):
+  logged at WARNING (project, both labels), and both rows carry `initialsConflict: true`, shown on the
+  setup page ("ES is used by two people; change one") - never dropped quietly. A `kind = 'member'`
+  directory row whose `project_members` row is gone (old code's hard `remove_member` during a rollback
+  window) is listed as `name: null`, label "Former member (no name on file)", `status: "inactive"`,
+  `memberRowMissing: true`, with a WARNING log; never dropped from the list (LEFT JOIN, not JOIN).
+- `add_directory_person(pid, kind, *, name, company=None, email=None, initials=None, by,
+  confirm_duplicate=False) -> dict`: kind `outside_person|company`; initials via `pick_initials` with
+  `taken` = every reserved initials of the project (read under the lock); inserts person + reservation;
+  same folded name + company already present -> `PersonConflict("person_exists", existing)` unless
+  `confirm_duplicate`; > `MAX_PEOPLE_PER_PROJECT` -> `PersonConflict("directory_full")`; audit
+  `person_added {kind, name, initials, company}` (no email in audit **(call)**: audit detail is shown to
+  PMs; the email is not needed to explain the change).
+- `update_directory_person(pid, person_id, *, expected_version, name=None, company=None, email=None,
+  by) -> dict` (outside/company only; members -> `PersonConflict("member_fields_in_members")`);
+  `StalePerson(current)` on version mismatch; audit `person_updated {before, after}` (changed keys only).
+- `set_directory_initials(pid, person_id, initials, *, expected_version, by) -> dict` (outside/company;
+  members keep using `set_member_initials`): reserved by another person -> `ValueError(INITIALS_TAKEN)`
+  carrying the holder's label; own old reservation reused; new value reserved; audit
+  `person_initials_set {person, from, to}`.
+- `set_directory_active(pid, person_id, active: bool, *, expected_version, by) -> dict`: sets/clears
+  `inactive_at/by`, bumps version; audit `person_inactivated` / `person_reactivated {person, kind,
+  name/email}`; no-op when already in that state (no audit, returns current).
+- `directory_person(pid, person_id) -> dict | None` (one row; for value validation).
+- `directory_labels(pid, ids: Iterable[str]) -> dict[str, dict]` (`{id: {label, initials, status}}`,
+  one query; used by the overlay).
+- `set_firm_left(email, left: bool, *, expected_version: int | None, by) -> dict` (upsert by email;
+  copies `entra_oid` from any `project_members` row with that `user_key`; audit with
+  `project_id NULL` `firm_person_left` / `firm_person_returned {email}`).
+- `list_firm_people() -> list[dict]` (`email, name (any member display_name), leftAt, leftBy,
+  version, projects: [{id, name}]`).
+
+- [ ] **Step 1: Write failing contract tests** (both stores):
+  `test_migration_21_is_additive` (word scan as the neighbours; `db._BACKFILL_DIRECTORY in sql`,
+  `db._CHECK_DIRECTORY_BACKFILL in sql`, `"directory_people" in PROJECT_DATA_TABLES`,
+  `DATA_TABLES.index("directory_initials") < DATA_TABLES.index("directory_people") <
+  DATA_TABLES.index("projects")`),
+  `test_migration_21_sets_lock_timeout` (shape: `db._MIGRATION_PEOPLE_DIRECTORY.lstrip()` starts
+  with `SET LOCAL lock_timeout = '5s';`, and the `(21, ...)` entry of `db.MIGRATIONS` is that
+  string, so the data steps appended to it run under the same limit),
+  `test_migration_21_objects_exist` (Postgres only: `to_regclass('directory_people')`,
+  `to_regclass('directory_initials')`, `to_regclass('firm_people')`,
+  `to_regclass('directory_people_member')`, `to_regclass('firm_people_oid')` all non-null, and
+  `SELECT 1 FROM schema_migrations WHERE version = 21`; catches a migration skipped because a local
+  database already recorded 21 for something else),
+  `test_migration_21_backfill_directory` (pattern of `_migrate_12`, `test_store_contract.py:3853`:
+  Postgres deletes the directory rows, inserts members with initials, executes `db._BACKFILL_DIRECTORY`
+  then `db._CHECK_DIRECTORY_BACKFILL` directly; the fake gets `_migrate_21()` doing the same; asserts
+  directory row count == member count, reservation count == members with initials, a rerun adds
+  nothing; Postgres-only: a planted foreign reservation on a member's initials makes the check
+  `RAISE`), `test_member_person_id_matches_sql_md5` (drift guard),
+  `test_list_directory_heals_member_without_row`, `test_heal_reports_initials_clash` (member row with
+  initials "ES" inserted behind the store's back while an outside person holds "ES": both listed,
+  both `initialsConflict`, nothing dropped), `test_list_directory_keeps_member_without_member_row`
+  (delete the `project_members` row behind the store's back: still listed as "Former member (no name
+  on file)", inactive), `test_list_audit_firm_rows` (`list_audit(None)` = rows with NULL project),
+  `test_add_outside_person_and_company_default_initials`,
+  `test_initials_reserved_across_kinds_and_time` (member ES; outside "Eric Snow" gets "ESN"/... never ES;
+  member changes ES -> ESI; another person typing ES -> `initials_taken`; the member can take ES back),
+  `test_concurrent_adds_get_distinct_initials` (Postgres: two threads add "Eleanor Siow"/"Eric Song",
+  barrier before commit; both succeed, initials differ),
+  `test_add_duplicate_name_needs_confirm`, `test_update_person_stale_version`,
+  `test_set_directory_active_round_trip_audited`, `test_inactive_person_keeps_initials_reserved`,
+  `test_directory_writes_do_not_move_view_generation` (pattern of
+  `test_view_generation_moves_on_view_input_writes_only`),
+  `test_list_directory_shape_has_no_raw_ids_except_person_id`,
+  `test_set_firm_left_audited_with_null_project`, `test_list_firm_people_lists_projects`,
+  `test_directory_labels_one_query`, `test_unregister_existing_refuses_with_directory_people`;
+  bump every full-list `list(range(1, 21))` to `list(range(1, 22))` (find them with
+  `grep -n 'list(range(1, ' tests/test_store_contract.py`; the `[:9] == list(range(1, 10))` prefix
+  check stays; never edit by cited line number).
+  Scratch-database lock test in `tests/test_migration_21_lock.py` (`with make_scratch_db(20, "m21") as
+  pool:` imported from small-batch's shared `tests/scratch_db.py`, which migrates to 20, names the
+  database from `PG_TEST_DB` + suffix, skips with a reason without CREATEDB and drops it afterwards; no
+  copied fixture, no fixed database name): `test_migration_21_waits_at_most_lock_timeout`:
+  connection A opens a transaction holding `LOCK projects IN ROW EXCLUSIVE MODE`; on B,
+  `with conn.transaction(): conn.execute(db._MIGRATION_PEOPLE_DIRECTORY)` raises
+  `psycopg.errors.LockNotAvailable` within ~6 s; afterwards `to_regclass('directory_people')`,
+  `to_regclass('directory_initials')` and `to_regclass('firm_people')` are all null and
+  `schema_migrations` has no 21 (nothing left behind). Mark `timing` if it proves flaky.
+- [ ] **Step 2: Run** `poetry run pytest tests/test_store_contract.py -k "directory or initials or firm" -n auto -q` -> FAIL.
+- [ ] **Step 3: Implement** migration, protocol (docstrings state the rules above), Postgres store, fake
+  (`_GENERATION_NEUTRAL` += `add_directory_person, update_directory_person, set_directory_initials,
+  set_directory_active, set_firm_left, list_directory, directory_person, directory_labels,
+  list_firm_people`), `unregister_existing` refusal ("project has people"), `PROJECT_DATA_TABLES` +=
+  `directory_initials, directory_people` (in that order), `DATA_TABLES` as in Files (before
+  `projects`; `firm_people` at the end); `list_audit(None, limit)` -> `WHERE project_id IS NULL`.
+- [ ] **Step 4: Run** fast suite green; Postgres: `ENV_FILE=<main checkout>/.env.local
+  PG_TEST_DB=cadocmgr_test_people poetry run pytest tests/test_store_contract.py
+  tests/test_migrations_lint.py tests/test_db.py tests/test_migration_21_lock.py -rs` (no `-n`)
+  green, no `db` test skipped.
+- [ ] **Step 5: Commit** `feat(people): migration 21 and directory store`.
+
+**What can go wrong**
+- *Migration number clash / skipped migration:* number 21, Step 0 gate checks 20 is the
+  last; `test_migration_21_objects_exist` catches a skip on any database that recorded 21 earlier.
+  Recovery: recreate the local databases (Global Constraints).
+- *Deploy blocked by a long `projects` transaction on the old instance:* `lock_timeout = '5s'`; the
+  attempt fails as a whole (its transaction rolls back, no table left), `DbState` logs and retries,
+  the old instance keeps serving, and no `projects` write queues behind the migration for longer
+  than 5 s.
+- *md5 id collision in the backfill* (two members of one project with the same 12-hex prefix): the PK
+  makes the migration fail loudly, inside its own transaction (nothing half-applied, app keeps the
+  old schema and `DbState` retries). Probability ~n²/2^49; accept, and the test asserts the backfill
+  count equals the member count.
+- *Existing duplicate initials across members?* Impossible (unique index from migration 7), so the
+  reservation backfill cannot conflict. Case variants are folded by `upper()` in both.
+- *Old app instance during the deploy* (Azure restarts in place; a request can still hit the old
+  process after the migration ran): it may add a member without a directory row or give initials
+  without a reservation (or initials an outside person holds). `list_directory` heals and reports
+  clashes; every member write path and sign-in (`_derive_initials`, `set_member_initials`,
+  `upsert_member`, Task 3) first ensures the member's directory row, so the reservation FK can never
+  break sign-in. Old code never deletes reservations.
+- *Random ids* (`secrets.token_hex(6)`): retry once on `UniqueViolation` of the PK, then raise
+  (500, logged) - never silently reuse.
+- *Lock order deadlock:* initials lock (advisory, class 3) first, then row locks - the same order the
+  member code uses (`pg_store.py:789-791`); new methods document and follow it; a contract test runs a
+  member initials change and a directory add concurrently.
+- *Statement timeout on big directories:* `list_directory` is one join over <= 2000 rows + one
+  `firm_people` lookup; index on `(project_id, member_user_key)`; speed checked in Task 4.
+- *Local refresh* (`scripts/local_db_refresh.py`) copies `firm_people` into `cadocmgr_dev`: that is the
+  local database on the user's machine, not git - consistent with "employment status not in git".
+  Noted in `docs/runbooks/local-db.md` (Task 10).
+
+### Task 3: Member lifecycle on the directory (hot files, part 2; after Task 2)
+
+**Files:**
+- Modify: `backend/pg_store.py` (`_member_view` `:247`, `upsert_member` `:827`, `_derive_initials`
+  `:795`, `set_member_initials` `:860`, `remove_member` `:895`, `member_role` `:906`, `memberships`
+  `:937`), `backend/store.py` (protocol `:1850-1893`), `tests/fakes.py` (`:600-700`),
+  `backend/api_deps.py:97-121`, `backend/app.py` (`/api/me` `:705`, `/api/projects` `:710`,
+  `require_admin` users), `backend/app_admin.py` (`require_firm_viewer` builds on
+  `require_active_user`), `backend/auth.py` (no change; `User` stays env-based)
+- Test: `tests/test_store_contract.py`, `tests/test_app.py`
+
+**Interfaces:**
+- `list_members` adds keys (never removes): `personId`, `projectStatus` (`active|inactive|former`),
+  `signIn` (`signed_in|invited`); `status` ("Active"/"Invited") kept for the old bundle.
+- `upsert_member`: new member -> also inserts its `directory_people` row (+ reservation when
+  initials are derived) in the same transaction. Existing **inactive** member -> raises
+  `PersonConflict("person_inactive", member)` unless `reactivate=True` (then reactivates, audited
+  `person_reactivated`, and applies the role). Role change of an inactive member refused the same way.
+  Email of a firm-`former` person -> `PersonConflict("person_former")` (Admin must un-mark first).
+- `_ensure_member_rows(conn, pid, key=None)` (caller holds `_lock_initials`): `INSERT INTO
+  directory_people (...member row, id = member_person_id(pid, key)...) SELECT ... FROM project_members
+  ... ON CONFLICT DO NOTHING` for that member (or every member when `key is None`, the heal). Called
+  first by `_derive_initials`, `set_member_initials` and `upsert_member` (existing member), so a member
+  added by an old app instance after migration 21 never hits the `directory_initials` FK.
+- `_derive_initials`: `_ensure_member_rows` first; `taken` = every `directory_initials` of the project
+  held by another person (plus other members' `initials`, for rows not yet healed); writes
+  `project_members.initials` and the reservation.
+- `set_member_initials`: conflict check against `directory_initials` (another person) instead of
+  members only; own old reservation allowed; reserves the new value. `INITIALS_TAKEN` error gains the
+  holder's label for PMs (`ValueError(INITIALS_TAKEN, holder_label)`; the route words it).
+- `remove_member(pid, email, by)` -> **marks inactive** (`set_directory_active(..., False)`), returns
+  True when the member exists (already inactive -> True, nothing written). Audit
+  `person_inactivated` (plus the old `member_removed` action is **not** written any more). The
+  `project_members` row stays.
+- `member_access(pid, oid, emails, display_name="") -> tuple[str | None, bool]` = `(role, left)`:
+  role is `None` when the matched member's directory row is inactive or the person is firm-left;
+  `left` = any `firm_people` row with `left_at` set matches `emails` or `oid`. `left` is computed
+  **independently of the member match** (converge r1): today's `member_role` returns early when no
+  `project_members` row matches (`pg_store.py` `if row is None: return None`), so a non-member env
+  Admin/Principal would never see `left`. **One round trip**: one statement whose outer `SELECT` holds
+  the scalar `EXISTS` left subquery and reads the member through a `LEFT JOIN LATERAL` (the existing
+  member match + `NOT EXISTS` inactive, `LIMIT 1`), so a non-member gets `(None, left)`; the
+  name/oid fill branch keeps its current extra writes. `member_role` stays as a thin wrapper
+  (`member_access(...)[0]`) for other callers.
+- `memberships(oid, emails)` skips inactive memberships; new `firm_left(oid, emails) -> bool`.
+- `api_deps.project_access`: `role, left = store.member_access(...)`; `left` -> `NotFound()` for
+  everyone, env Admins/Principals included **(call: "left the company = no sign-in anywhere")**.
+  Inactive (not left) only removes the **project role**: `resolve_access` is unchanged, so an env
+  Principal marked inactive keeps `Access("principal", False)` = view/export and an env Admin keeps
+  everything. The mark-inactive confirm says so for firm roles ("Still sees this project as a firm
+  Principal").
+- `/api/projects`: `firm_left` -> `{"projects": [], "left": true}`; `/api/me` adds `"left": bool`;
+  `require_admin` refuses a left Admin (403 `left_company`). Firm routes (Task 4) use `require_admin`.
+- **One shared left check (converge r2):** new `api_deps.require_active_user` = `require_user` +
+  `store.firm_left(user.oid, user_emails(user))` -> 403 `left_company`. `require_admin` **and** the admin
+  portal's `require_firm_viewer` (stage 5, `app_admin.py`: `require_user` + `is_admin or is_principal`)
+  both build on it, so a left env Admin / Principal loses `GET /api/admin/overview`,
+  `/api/admin/responses` and every other `/api/admin/*` and `/api/firm/*` route. `auth.User.is_admin` /
+  `is_principal` stay env-only (`auth.py:86-88`); `/api/me` reports `isAdmin: false`,
+  `isPrincipal: false`, `left: true` for a left user so the UI hides the Admin entry. **Step 0 grep**
+  (on the rebased branch): `grep -n "is_admin or\|is_principal\|require_admin\|require_firm_viewer\|Depends(require_user)" backend/*.py`;
+  every firm-level dependency found (any route that grants on `is_admin` / `is_principal` outside
+  `project_access`) is switched to build on `require_active_user`; the list is recorded in the commit
+  message. A firm dependency added later must use it (Review Focus 2).
+- **Sign-in derivation is audited (converge r2):** `member_access`'s name-fill branch (today
+  `member_role`, `pg_store.py:906-935`: `UPDATE ... display_name` then `_derive_initials`, no audit
+  row) writes `member_name_filled` `{email, nameSet: true, initials}` (by = the member's own key) in the
+  same transaction, like `_fill_name`; the reservation it now writes is the primary record, the audit row
+  closes the recovery gap for later deletes. `remove_member` is no longer a delete, and the
+  `person_inactivated` audit detail carries `initials`.
+
+- [ ] **Step 1: Failing tests:** contract `test_remove_member_marks_inactive_keeps_row_and_initials`
+  (replaces `test_remove_member` at `test_store_contract.py:1902`: list_members still lists them with
+  `projectStatus == "inactive"`, audit `person_inactivated`), `test_inactive_member_has_no_role`,
+  `test_former_member_has_no_role_anywhere`, `test_upsert_inactive_member_needs_reactivate`,
+  `test_upsert_former_email_refused`, `test_member_initials_check_uses_reservations`,
+  `test_sign_in_derived_initials_skip_reserved` (outside person holds "ES"; member Eleanor Siow signs in
+  -> "ESI"), `test_sign_in_derives_initials_for_member_without_directory_row` (delete the member's directory row
+  behind the store's back, call `member_access` with a display name: role returned, a reservation
+  written, no FK error), `test_set_member_initials_without_directory_row`,
+  `test_inactive_principal_member_keeps_firm_view_export`, `test_inactive_admin_member_keeps_admin`
+  (both `test_app.py`, env-role users),
+  `test_member_access_single_query` (Postgres: count statements via a psycopg
+  `conn.add_notice_handler`-free approach: wrap the pool's connection `execute` in the test, matched
+  member by oid -> exactly 1 statement), `test_memberships_skip_inactive`,
+  `test_member_access_and_firm_left_do_not_move_view_generation` (fake and Postgres: read
+  `view_generation`, call `member_access` (matched member, no name fill) and `firm_left`, read it
+  again: unchanged; on the fake this fails unless both are in `_GENERATION_NEUTRAL`, because the
+  fake bumps the generation on every public method not listed there and not named `get_*` /
+  `list_*`, and `member_access` runs through `project_access` on **every** request);
+  contract `test_member_access_nonmember_left_returns_none_true` (both stores: no `project_members`
+  row, `firm_people.left_at` set -> `(None, True)`; not left -> `(None, False)`);
+  app `test_left_nonmember_admin_gets_404_on_project_routes` and
+  `test_left_nonmember_principal_gets_404` (env role, no `project_members` row, firm left mark set:
+  `GET /api/projects/{pid}/views` and an Admin write route -> 404);
+  app `test_inactive_member_gets_404_next_request`, `test_left_admin_gets_no_projects`,
+  `test_left_user_me_reports_left`, `test_left_admin_cannot_create_project`;
+  app `test_left_firm_user_refused_on_firm_routes` (converge r2; parametrized over every `/api/admin/*`
+  and `/api/firm/*` route found by iterating `app.routes` (so a new route is covered automatically) x
+  {left env Admin, left env Principal}: each -> 403 `left_company`; the same users not left keep
+  their current status codes), `test_left_admin_me_hides_admin` (`/api/me` -> `isAdmin: false`,
+  `isPrincipal: false`, `left: true`); contract `test_sign_in_name_fill_audits_initials`
+  (`member_access` with a display name for a nameless invited member -> one `member_name_filled` row
+  with the derived initials; a second call writes none).
+- [ ] **Step 2: Run** `poetry run pytest tests/test_store_contract.py tests/test_app.py -k "member or left or inactive" -n auto -q` -> FAIL.
+- [ ] **Step 3: Implement.** In `tests/fakes.py` add `"member_access"` and `"firm_left"` to
+  `_GENERATION_NEUTRAL` next to `"member_role"` and `"memberships"` (find it with
+  `grep -n "_GENERATION_NEUTRAL = " tests/fakes.py`). Update every existing test that asserted
+  deletion (grep `member_removed`, `remove_member`, `test_app.py:1222`).
+- [ ] **Step 4: Run** fast suite green; `ENV_FILE=C:/Users/abindal/Documents/00_Python/CA_document_manager/.env.local
+  PG_TEST_DB=cadocmgr_test_people poetry run pytest tests/test_store_contract.py tests/test_app.py -rs`
+  (no `-n`). Timing, on its own: `ENV_FILE=C:/Users/abindal/Documents/00_Python/CA_document_manager/.env.local
+  PG_TEST_DB=cadocmgr_test_people poetry run pytest tests/test_store_contract.py -m timing -k
+  member_access -rs` (`test_member_access_under_3ms_p95`, 500 members, real index) - `project_access`
+  is on every request. A skipped `db` / `timing` test in either run fails the step (PG run rule).
+- [ ] **Step 5: Commit** `feat(people): mark inactive instead of removing; left-company access`.
+
+**What can go wrong**
+- *Lockout of the whole firm:* an Admin marks themself left -> refused in the route (Task 4,
+  `cannot_mark_self`); a PM marks themself inactive -> refused unless they are an Admin
+  (`cannot_mark_self`); the last active PM: the UI warns (counts `projectStatus == "active"` PMs only),
+  the server allows it (Admins can always manage) - same policy as today's demote.
+- *Env Admin marked left by another Admin* loses everything immediately: intended; the confirm dialog
+  (Task 8) says "They lose access to every project now". Recovery: any other Admin un-marks; if none,
+  the operator removes the row with read-write `psql` (runbook line in Task 10).
+- *A member signed in through an alias email* (`user_emails` returns several): `firm_left` matches any
+  of them and the oid; marking by the member's `user_key` copies `entra_oid`, so a later alias still
+  matches by oid.
+- *Rollback to the previous app version* after this deploy: old code's `remove_member` would DELETE
+  `project_members` again - but the directory row and reservation stay (FK is on `directory_people`, not
+  `project_members`), so initials stay reserved; inactive members would regain access on old code
+  (old `member_role` ignores `inactive_at`). Old code's hard `remove_member` during the rollback window
+  deletes `project_members` rows, leaving member directory rows without a name: after re-deploy
+  `list_directory` shows them as "Former member (no name on file)" (inactive, WARNING), never drops
+  them, and the PM can re-add the email (reactivates the same deterministic directory id). Documented
+  in the release notes: rollback re-grants access to inactive members and may orphan names until
+  re-deploy; acceptable for a short rollback, listed in Q4.
+- *Removed-before-this-release members* (deleted rows, e.g. UCSF's NR, JP) have no row to mark:
+  re-add them through `people_cli import` (Task 6) as inactive members. **The import file is the only
+  reliable source of their initials** (converge r2): a member invited without a name got initials at
+  sign-in (`member_role` fill branch), which wrote no audit row, and `member_removed` never recorded
+  initials, so the audit log often has none. `reserve-from-audit` lists such members as "initials
+  unknown" (exit 1) and never guesses; Task 10 Step 6 (you) supplies them in the file.
+- *Audit action rename* (`member_removed` -> `person_inactivated`): audit list readers in the UI word
+  unknown actions generically? Check `frontend/src/lib/setup.js` audit wording in Task 8; add the new
+  actions.
+
+### Task 4: Directory and firm routes (`backend/app_people.py`)
+
+**Files:**
+- Create: `backend/app_people.py` (`add_people_routes(app)`, same shape as `app_fields.py`)
+- Modify: `backend/app.py` (register; `DELETE /members/{email}` `:941-946` keeps its path, now
+  "mark inactive", returns `{"removed": true, "inactive": true}`; `POST /members` body gains
+  `reactivate: bool = False`; `PersonConflict` -> 409 `{error, person: {label, status}}`),
+  `backend/runtime.py:356-357` (`_NO_PREWARM`: append `|people(/.*)?|members(/.*)?` to the regex as
+  it stands after small-batch + internal-columns; do not restate the literal)
+- Test: `tests/test_app_people.py`, route table in `tests/test_app.py:207-230`
+
+**Routes** (`/api/projects/{pid}/...` unless noted):
+- `GET /people` (`view`) -> `{people: [...], canSeeInactive: bool}`: every person, every status (so
+  values of inactive people can be named everywhere); `email` / `memberEmail` only when the caller has
+  `manage_members`; `role` only for `manage_members`; never `inactiveBy` for others.
+  `Cache-Control: no-store`.
+- `POST /people` (`manage_members`) `{kind, name, company?, email?, initials?, confirmDuplicate?}` ->
+  201 person; 409 `person_exists` (+ existing label) / `initials_taken` (+ holder label) /
+  `directory_full`; 400 `<PersonInputError.code>`.
+- `PATCH /people/{id}` (`manage_members`) `{version, name?, company?, email?, initials?}` -> person;
+  409 `stale_person` + current.
+- `POST /people/{id}/inactive` and `/active` (`manage_members`) `{version}` -> person. Members: same
+  effect as `DELETE /members/{email}` / reactivate; self -> 400 `cannot_mark_self` unless Admin.
+- `GET /api/firm/people` (Admin, `require_admin`) -> `{people: [...]}` (`list_firm_people`).
+- `POST /api/firm/people/left` (Admin) `{email, left: bool, version?}` -> row; self -> 400
+  `cannot_mark_self`; unknown email allowed (pre-marking someone not yet a member) **(call)**.
+- No `GET /api/firm/audit` (converge r1): firm-level events (`firm_person_left` /
+  `firm_person_returned`, `project_id IS NULL`) are read through the admin portal's existing
+  `search_audit(firm_only=True)` route (built at stage 5); the firm people sheet (Task 8) shows its
+  last 20 rows under "Recent changes".
+
+- [ ] **Step 1: Failing tests:** `test_people_route_permissions` (route table rows: GET `view`, writes
+  `manage_members`, firm routes Admin only), `test_people_list_hides_emails_from_staff`,
+  `test_people_list_includes_inactive_and_former_with_status`, `test_add_outside_person_201_audited`,
+  `test_add_company_initials_default_label`, `test_initials_taken_409_names_holder`,
+  `test_patch_person_stale_409`, `test_mark_member_inactive_via_people_route`,
+  `test_delete_member_route_marks_inactive`, `test_cannot_mark_self_inactive_unless_admin`,
+  `test_add_member_inactive_409_then_reactivate`, `test_firm_left_admin_only_and_not_self`,
+  `test_people_writes_do_not_kick_prewarm` (parametrized over **every** new write path: `people`,
+  `people/{id}`, `people/{id}/inactive`, `people/{id}/active`, `members`, `members/{email}`, plus
+  asserting small-batch's `views/v/seen/undo` and the internal-values route still match `_NO_PREWARM`),
+  `test_firm_left_event_in_admin_firm_audit` (a left mark shows in the admin portal's firm-only audit
+  search),
+  `test_people_list_no_store_header`,
+  `test_people_list_300_people_under_50ms` (`timing`).
+- [ ] **Step 2: Run** `poetry run pytest tests/test_app_people.py -q` -> FAIL.
+- [ ] **Step 3: Implement.** Pydantic bodies with explicit max lengths (`Field(max_length=...)`) so
+  oversize input is a 422 before the store.
+- [ ] **Step 4: Run** fast suite green; `ENV_FILE=C:/Users/abindal/Documents/00_Python/CA_document_manager/.env.local
+  PG_TEST_DB=cadocmgr_test_people poetry run pytest tests/test_app_people.py -rs` and the timing test
+  on its own (same prefix, `-m timing -k people_list -rs`); no skipped `db` / `timing` test.
+- [ ] **Step 5: Commit** `feat(people): directory and firm routes`.
+
+**What can go wrong**
+- *Information leak:* Staff seeing member emails or who deactivated whom: shape test per role.
+- *Enumeration of firm staff* via `POST /api/firm/people/left` with arbitrary emails: Admin only.
+- *Prewarm storm:* without the `_NO_PREWARM` entry every people edit would kick the view pre-warm
+  (`runtime.py:362` `PrewarmOnWrite`); tested.
+- *Old bundle:* the old PeopleSection shows "removed" toast but the person is still listed on reload
+  (now with "Inactive"): acceptable and honest; the new bundle ships in the same deploy.
+
+### Task 5: Person column type - backend (consumes phase 1)
+
+**Files:**
+- Modify: `backend/internal_columns.py` (phase 1 Task 1: `AVAILABLE_TYPES` gains `person`;
+  `validate_value(column, value, *, person=None, allow_inactive=False)`; Person columns force
+  `scope == "project"` -> `InvalidColumn("person_project_scope")` otherwise **(call: one owner per
+  RFI, TODO "one owner per RFI even in INC 2 and INC 3")**; **value shape (round 2, Q9 default):** a
+  Person value is a JSON array of 1..`MAX_PERSONS_PER_VALUE` distinct 12-hex directory ids, ordered,
+  first = lead; `[]` and `null` both mean "no value" (cleared as phase 1 clears); a bare string id
+  (an old bundle or a hand-crafted request) is normalised to `[id]`; duplicates ->
+  `InvalidValue("duplicate_person")`, too many -> `InvalidValue("too_many_people")`, a non-hex entry
+  -> `InvalidValue("unknown_person")`; `display_value(column, value, people)` = the labels joined
+  with `"; "` (`"Eleanor Siow (ES); Ana Zhou (AZ)"`), `display_initials(value, people)` = initials
+  joined with `", "` (`"AG, AZ"`, the log's own form); `sort_key` = the lead's label (casefolded),
+  then the count), `backend/internal_overlay.py` (phase 1 Task 4; written against the **hardened**
+  phase-1 contract: `row[key]` = `orjson.Fragment(value_json_text)` never parsed, `row["_internal"] =
+  {key: version}` version only, who/when not in rows). Person support:
+  - `row["nya:<id>"]` stays the stored value (the Fragment of the stored JSON array, e.g.
+    `["a1b2c3d4e5f6","0f9e8d7c6b5a"]`);
+    `_internal` stays `{key: version}`; nothing is added per row.
+  - **How the overlay knows a key is Person (round 3):** the hardened phase-1 overlay makes one
+    store call (`get_internal_values`, `test_overlay_one_store_call`: no `list_internal_columns`
+    read), which in its first draft returned only `(value_json_text, version)`. Chosen fix (stated
+    in both plans; internal-columns Task 2 owns the change while it is unbuilt): the same single
+    statement also selects `c.type`, so `get_internal_values` returns `{(column_id, rfi_id):
+    (value_json_text, version, type)}` (the fake returns its stored column's type). The overlay
+    takes Person keys from that type, never from the view's saved column entries (a hand-edited or
+    pre-phase-2 view entry may carry no or a stale `type`). Step 0 of this task checks the merged
+    phase-1 signature (`grep -n "def get_internal_values" -A 12 backend/pg_store.py`); if it still
+    returns two-tuples, this task's [HOT] step adds `c.type` to the SELECT and the third tuple
+    element in both stores (one statement, `test_overlay_one_store_call` unchanged) plus
+    `test_get_internal_values_returns_column_type` in `tests/test_store_contract.py`.
+  - For **Person keys only** (Person columns are
+    project-scope, so a page has at most a handful), the overlay parses the value texts it is about
+    to embed: `orjson.loads(text)` on each non-null Person value (short JSON arrays; a bare string
+    is read as a one-element list), collects the distinct ids, and makes **one**
+    `store.directory_labels(pid, ids)` call per response. An entry that is not a 12-hex string is
+    treated as an unknown id (WARNING log, project + column, never the value). Non-Person values are never parsed (phase-1 cost unchanged).
+  - One shared helper `people_map(store, pid, ids) -> dict` in `internal_overlay.py` builds the map
+    `{id: {label, initials, status}}`; unknown id -> `{label: "Unknown person", initials: "",
+    status: "unknown"}` + WARNING (project + column). Every carrier below calls it.
+  - **Every response that can carry a person value includes `internalPeople`** (only the ids it
+    carries; `{}` when none; absent keys never mean "no people"):
+    1. the rows response (`_view_rows`, all buckets of the group),
+    2. the decision response (`_current_view`, which phase 1 overlays with the enabled keys),
+    3. the per-RFI detail read `GET /views/{v}/internal-values?rfiId=` (its `fields[].value` for a
+       Person field is the id list),
+    4. the `PUT /views/{v}/internal-values` 200 body (`value` = id list),
+    5. the 409 `conflict` body (`value` = the teammate's id list, so the conflict toast says "Changed
+       to Jane Doe, Eric Snow by Ana Zhou"),
+    6. the archived-column export `GET /internal-columns/{id}/values`: there `display` for a Person
+       column = `"Name (INI)"` per person plus `" (inactive)"` / `" (former)"` (a closed archive may
+       hold people who left; this export is for PM review, so the marker is kept), joined with
+       `"; "`, `value` stays the id list and the
+       response also carries `internalPeople`; the frontend export writes `display`, never `value`.
+  `backend/app_internal.py` (phase 1 Task 5: `PUT /views/{view}/internal-values` body gains
+  `allowInactive: bool = False`; every id in the Person value must be an existing directory id of
+  this project; `people_directory.assignable` is checked only on the ids **added** relative to the
+  stored value (ids already in it are kept or removed freely, whatever their status); an added
+  `inactive|former` id needs `manage_members` **and** `allowInactive`; else 403 `{error:
+  "person_inactive"|"person_former", person: {label}}`; unnamed member -> 400 `person_unnamed`;
+  re-saving the value already stored (same ids, same order) is a no-op (no audit); a reorder is a
+  change (the lead moved); audit `inactive_person_assigned {column, rfi, person, status}` once per
+  added inactive id, in the same transaction as `internal_value_set`).
+- **[HOT] `backend/store.py`, `backend/pg_store.py`, `tests/fakes.py`, `tests/test_store_contract.py`**
+  (phase-1 `set_internal_value` has only `audit: dict` and no person check, so this is a hot-file step,
+  run after Task 3, never in parallel with anything touching those files): `set_internal_value(...,
+  extra_audit: Sequence[dict] = (), person_ids: Sequence[str] | None = None, allow_inactive: bool =
+  False)`. With `person_ids`, inside the value transaction and before the value row lock: `SELECT
+  id, kind, name, inactive_at, member_user_key FROM directory_people WHERE project_id = %s AND id =
+  ANY(%s) ORDER BY id FOR SHARE` (sorted id order, so two writers never lock people in opposite
+  orders; + the `firm_people` left check and the members' `display_name`); any missing ->
+  `UnknownPerson`; the stored value is read under the value row lock and
+  `people_directory.assignable(...)` is checked only for the **added** ids ->
+  `PersonNotAssignable(code, person)` unless `allow_inactive` (the route already checked
+  `manage_members`); the method returns `added_inactive` (ids + status) so the route builds one
+  `inactive_person_assigned` entry each, and each `extra_audit` dict is written with the same
+  connection. `set_directory_active` / `set_firm_left` take `FOR UPDATE` on the row they change, so an
+  inactivation and an assignment serialise. Lock order: column row (`FOR SHARE`) -> directory row
+  (`FOR SHARE`) -> value row (`FOR UPDATE`); `set_directory_active` takes only the directory row, so no
+  cycle. Tests: `test_set_internal_value_person_inactive_refused`,
+  `test_set_internal_value_extra_audit_same_tx` (a refused value write leaves no extra audit row),
+  `test_inactivate_vs_assign_serialise` (Postgres, barrier: assignment holds `FOR SHARE`, the
+  inactivation waits; after it commits a second assignment without `allow_inactive` is refused).
+- (No "who" work here: phase 1 already stores `updated_by_name` and every response's `updatedBy` goes
+  through `who()`, so no email or upn reaches the client.)
+- Test: `tests/test_internal_columns.py`, `tests/test_internal_overlay.py`, `tests/test_app_internal.py`
+
+- [ ] **Step 1: Failing tests:** `test_person_column_project_scope_only`,
+  `test_create_person_column_allowed_now` (replaces phase 1's `test_create_person_type_refused`),
+  `test_person_value_must_be_directory_id_of_project` (another project's id -> 400 `unknown_person`),
+  `test_staff_assigns_active_person`, `test_staff_cannot_assign_inactive_even_with_flag`,
+  `test_pm_assigns_inactive_with_flag_audited`, `test_pm_without_flag_refused`,
+  `test_anyone_can_clear_inactive_value`, `test_resave_same_inactive_value_no_audit`,
+  `test_person_value_is_ordered_list` (`[ES, AZ]` stored and returned in that order; `[AZ, ES]` is
+  a change), `test_bare_string_person_value_normalised_to_list`,
+  `test_person_value_duplicate_and_too_many_refused`,
+  `test_staff_keeps_existing_inactive_person_when_adding_active` (stored `[Jane (inactive)]`, Staff
+  saves `[Jane, Bob]` without the flag: 200, no `inactive_person_assigned` row),
+  `test_staff_cannot_add_inactive_to_team`, `test_display_value_person_list`
+  (`"Eleanor Siow (ES); Ana Zhou (AZ)"`; `display_initials` -> `"ES, AZ"`),
+  `test_overlay_person_label_and_status` (map holds exactly the ids on the page),
+  `test_overlay_unknown_person_warns_no_id`,
+  `test_overlay_person_labels_one_query_per_request`,
+  `test_overlay_parses_person_values_only` (a Notes value containing a 12-hex string is not looked
+  up; the row's Notes Fragment is untouched), `test_overlay_person_row_value_is_id_internal_is_version`
+  (`row[key]` parses to the id, `_internal[key]` is an int),
+  one test per carrier, each asserting the id appears with a matching `internalPeople` entry and no
+  label is missing: `test_rows_response_has_internal_people`,
+  `test_decision_response_has_internal_people`, `test_detail_read_has_internal_people`,
+  `test_put_200_has_internal_people`, `test_put_409_has_internal_people_for_theirs`,
+  `test_archived_values_export_display_is_name_initials_with_status` (and `internalPeople`
+  present; no person id in any `display`),
+  `test_overlay_person_6500_rows_under_25ms` (`timing`, real-size rows, 1 person + 5 other columns).
+- [ ] **Step 2: Run** `poetry run pytest tests/test_internal_columns.py tests/test_internal_overlay.py tests/test_app_internal.py -k person -q` -> FAIL.
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** fast suite green; `ENV_FILE=C:/Users/abindal/Documents/00_Python/CA_document_manager/.env.local
+  PG_TEST_DB=cadocmgr_test_people poetry run pytest tests/test_internal_columns.py
+  tests/test_internal_overlay.py tests/test_app_internal.py tests/test_store_contract.py -rs`, then on
+  its own the same prefix with `tests/test_internal_overlay.py -m timing -k person -rs`; a skipped
+  `db` / `timing` test fails the step (PG run rule).
+- [ ] **Step 5: Commit** `feat(internal-columns): Person column type`.
+
+**What can go wrong**
+- *Race: PM marks Jane inactive while Staff assigns Jane:* the value write re-reads the person inside
+  its transaction (`SELECT ... FOR SHARE` on the directory row) so the two serialise; whichever commits
+  second sees the other's state. Contract test with a barrier.
+- *Directory rename after assignment:* overlay is per request, so the new name shows on the next rows
+  request; cached rows never hold labels (phase-1 overlay contract).
+- *A Person value sent as one string id* (hand-crafted request): normalised to `[id]`.
+- *Two writers editing the same RFI's team:* the phase-1 value CAS (version) makes the second a 409
+  conflict showing the teammate's list; lists are never merged silently.
+- *Excel export of 6,500 rows:* labels come with the rows response (`internalPeople` map), no extra
+  request; export resolves the label through the map (Task 7). Payload: one map entry per distinct
+  person (tens), not 6.5k repeated labels.
+- *Search / filter by person:* `q` does not match internal values (phase-1 non-goal); AG Grid's column
+  filter works on the label via `valueGetter` (Task 7). Stated in the UI help text, not silently.
+
+### Task 5b: Convert Text columns to one Person column (after Task 5; its store part is hot)
+
+**Built by default (converge r1, consistency pass 2026-12-05, Q12 default "phase 1 first").**
+Internal-columns phase 1 (Text columns, 8b's Text-"Engr" rule and the "A Person type is coming"
+help line) is built at stage 3 and may reach `main` before this plan, so production Text "Engr"
+columns can exist and need this conversion. Rule, no judgment call: build Task 5b when
+internal-columns phase 1 reached `main` (or `release/next2` with it was shipped) before this plan;
+skip it only when the user answered Q12 "together" **and** phase 1 is not yet on `main` when this
+plan starts. Task 5 Step 0 records which case applies in the branch's first commit message
+(`release cut: phase 1 first` or `release cut: together`); with no answer on file the default is
+"phase 1 first" = built.
+
+Why: phase 1 ships Text but not Person, and a column's type is fixed. Teams that need "Engr" on day
+one will make a Text column "Engr" holding initials (the Excel habit), and since Staff can only
+create view-scope columns, the realistic day-one setup is **several** view-scope Text "Engr" columns,
+one per INC view (INC 2's and INC 3's logs both have Engr; view-scope names clash only within their
+own view, phase-1 `name_conflict`). Without a conversion those initials stay stranded as free text,
+and a project-scope Person "Engr" could not even take the name while any same-name column lives
+(a project-scope name clashes with every non-archived column). So one conversion takes **every**
+same-name Text column together and merges them into one value per RFI.
+
+Written against the **hardened** phase-1 contract (internal-columns round 1, items 6-7): values
+carry no view id, `internal_values` PK `(project_id, column_id, item_id)`, one value per column per
+RFI; a view-scope column belongs to exactly one view.
+
+**Files:**
+- Modify **[HOT]** `backend/store.py`, `backend/pg_store.py`, `tests/fakes.py`,
+  `tests/test_store_contract.py` (one after the other with Task 5's hot step, never in parallel):
+  `convert_internal_columns_to_person(pid, col_ids: Sequence[str], *, expected_versions: dict[str,
+  int], expected_values_hash: str, matches: dict[str, list[str]], by, by_name) -> dict`
+  (`matches` keyed by `rfi_id` (the item id), value = the ordered person id list from
+  `match_person_cell`).
+- Modify `backend/app_internal.py` (route), `backend/internal_columns.py`:
+  `values_hash(rows)` = sha256 over the sorted `(column_id, item_id, version)` triples of every
+  value row of the source columns (no view id; there is none), and pure
+  `plan_person_conversion(sources: list[dict], values: list[dict], people: list[dict]) -> dict`
+  (per RFI: every source column's text, `match_person_cell` per text, the merged result below);
+  in `tests/fakes.py` the method goes in `_GENERATION_SELF` (not `_GENERATION_NEUTRAL`: it rewrites
+  `views` rows, a view input, and calls `_moved()` itself, like phase 1's
+  `create_internal_column(add_to_view=...)`).
+- Create `frontend/src/components/columns/ConvertToPersonDialog.jsx`; modify
+  `frontend/src/components/ColumnsPanel.jsx` (row menu item "Convert to Person column…" on Text
+  columns, `edit_settings` + `manage_members` only), `frontend/src/lib/api.js`
+  (`convertColumnsToPerson(body)`). **Invoke impeccable + taste skills before writing JSX.**
+- Test: `tests/test_internal_columns.py` (pure plan), `tests/test_app_internal.py`,
+  `tests/test_store_contract.py`, `frontend/src/components/__tests__/convertToPerson.render.test.jsx`.
+
+**Route:** `POST /api/projects/{pid}/internal-columns/convert-to-person` (`edit_settings` **and**
+`manage_members`: inactive matches are assignments of inactive people; no mode check: retire-legacy
+C2 is merged, so there is no legacy mode and no 409 `legacy_mode`). Body `{columnIds: [...], versions: {id: n}, confirm: false}` -> **preview** (writes
+nothing, audits nothing). Source rules (checked on preview and again on convert):
+- every id is a non-archived **Text** column of this project (else 400 `not_text_column`, naming it);
+  all share one folded name (else 400 `names_differ`); at most one is project-scope; view-scope
+  sources are in different views (guaranteed by `name_conflict`).
+- the set must be **complete**: every non-archived column of the project whose folded name equals
+  the target name must be in `columnIds` (else 409 `same_name_column_left_out` with
+  `{column: {name, type, viewName}}` per left-out column, worded "Engr in INC 4 is not part of this
+  conversion; include it or rename it first"). A same-name column of another type (e.g. a Choice
+  "Engr" in INC 5) cannot be converted, so it is named in the same 409 and must be renamed first;
+  this is the `DuplicateName` the create step would otherwise raise, mapped to a worded error
+  before anything is written.
+- the dialog opens with every same-name Text column pre-selected (from the field source's
+  internal list, all views) and says so: "Converts Engr in INC 2, INC 3 and INC 4 into one
+  project-wide Person column. Each RFI keeps one team, shared by every view."
+Preview answer: `{name, sources: [{viewName | "Whole project", values}], valuesHash, counts:
+{matched, matchedInactive, unmatched, ambiguous, conflicting, tooMany, empty}, rows: [{rfiNumber,
+texts: [{viewName, text}], result: "matched"|"unmatched"|"ambiguous"|"conflicting"|"too_many",
+people?: [{label, status}], failedParts?: [{text, result}]}], unmatchedTexts: [{text, count}],
+internalPeople}` (RFI numbers and view names, never ids). Per RFI (`plan_person_conversion`):
+each source text through `match_person_cell` over `list_directory` (every status); the RFI is
+`matched` when every non-empty source text matches **and** all matched lists are equal (same ids,
+same order; "AG, AZ" in INC 2 and "AG, AZ" in INC 3 -> one value); `conflicting` when two source
+columns hold texts that resolve to **different** lists (ES in INC 2, JB in INC 3), never
+auto-picked; `unmatched` / `ambiguous` / `too_many` when any text fails (the whole RFI, never a
+partial list; `failedParts` names the part).
+Body `{columnIds, versions, valuesHash, confirm: true}` -> **convert**, one transaction:
+1. take the project row lock **first** (`self._lock_project(conn, pid)` / `_locked_views`, the lock
+   phase 1's create / update / archive take before their column row), **then** lock every source
+   column `FOR UPDATE` in sorted id order (converge r3: the reverse order deadlocks against a
+   concurrent phase-1 rename / archive of a source column, which holds the project lock and waits on
+   the column row). Lock order for every write in this plan: project row -> column rows (sorted id)
+   -> directory rows -> value rows; any version mismatch -> 409
+   `stale_internal_column` (naming the view); re-check the source rules above (a same-name column
+   created since the preview -> 409 `same_name_column_left_out`); recompute `values_hash` over all
+   sources -> differs from the preview's -> 409 `stale_preview` (someone edited a value; the dialog
+   re-previews), nothing written;
+2. re-run the matching inside the transaction (the directory may have changed; a person marked
+   inactive since the preview is still written, status shown in the result);
+3. archive **every** source column (`internal_column_archived` each, as phase 1), then create the
+   Person column with the **same name**, project scope (`internal_column_created` with
+   `convertedFrom: [{name, viewName}]`); `name_conflict` passes because every non-archived
+   same-name column was a source and is now archived (step 1 proved the set complete under the
+   locks; a concurrent same-name create waits on the project lock phase 1's create takes, or the
+   `DuplicateName` it raises here is mapped to the 409 above, never a 500);
+4. write one value per matched RFI (`internal_value_set`, `source: "convert"`, before = null);
+   each matched inactive / former person also gets `inactive_person_assigned {source: "convert"}`;
+5. in every view (shared and private) whose `columns` list **any** source key `nya:<text id>`,
+   insert `nya:<person id>` right after the first source key it lists, with that key's enabled
+   flag (the archived keys stay, as phase 1 keeps archived keys; shared views audited
+   `view_updated`, versions bumped), so every view shows the new column where its old one was;
+6. one summary audit `internal_column_converted {from: [{name, viewName}], to, name, matched,
+   matchedInactive, unmatched: [{rfiNumber, text}], ambiguous: [...], conflicting: [{rfiNumber,
+   texts: [{viewName, text}]}], tooMany: [...]}` (text capped at 200 chars per entry, at most 500
+   entries + a count).
+Unmatched / ambiguous / conflicting / too-many / empty RFIs get **no** Person value; their texts are
+**not lost**: they stay in the archived Text columns (values are never deleted, readable through the
+archived-column export, Project setup) and in the summary audit. The result body = the preview shape
++ `column` (the new Person column) and the dialog's done state lists the unmatched and conflicting
+RFIs by number with each view's text and "Open archived Text columns" -> Project setup archived list.
+Limit: 20,000 values over all sources per conversion (else 413 `too_many_values`, never a partial
+conversion).
+
+**Dialog (UI):** title "Convert "Engr" to a Person column". Sources line: "Engr in INC 2, INC 3 and
+INC 4 become one project-wide column. Each RFI keeps one team, shared by every view." Step 1
+preview: counts as sentences ("212 RFIs match a team. 14 values match nobody: JB (9), MK (5).
+3 RFIs hold different teams in INC 2 and INC 3."), the unmatched parts each with "Add as outside
+person…" (opens AddPersonDialog prefilled with the initials; Task 8) and "Preview again"; a table
+of the non-matched rows (RFI number, each view's text, why). A left-out same-name column (409)
+shows its view and type with "Rename it in that view first". Primary button "Convert" states what
+happens: "Creates the Person column "Engr", writes 212 values, keeps the 17 others in the archived
+Text columns." No partial state: the dialog never offers "convert only matched rows" separately
+because that is what Convert does, stated up front.
+
+- [ ] **Step 1: Failing tests:** pure `test_plan_conversion_merges_equal_lists`,
+  `test_plan_conversion_cross_column_conflict` (ES in INC 2, JB in INC 3 -> conflicting, both texts
+  listed), `test_plan_conversion_team_cells` ("AG, AZ" -> [AG, AZ]; "JB w/ XQ" -> unmatched with
+  XQ named), `test_values_hash_has_no_view_id` (hash over `(column_id, item_id, version)` only;
+  order of input rows does not change it); store
+  `test_convert_merges_same_name_view_columns` (INC 2 "Engr" + INC 3 "Engr" -> one project-scope
+  Person "Engr"; both Text columns archived; matched values written with audit; each view listing
+  its old key lists the new one right after it; summary audit),
+  `test_convert_cross_column_conflict_listed` (RFI with ES in INC 2 and JB in INC 3: no Person
+  value, both texts still in the archived columns, listed under `conflicting`),
+  `test_convert_refused_when_a_same_name_column_is_left_out` (three "Engr" columns, two sent ->
+  409-mapped `same_name_column_left_out` naming the view, nothing written; a Choice "Engr" in
+  another view -> same refusal),
+  `test_convert_single_project_scope_text_column` (the one-source case),
+  `test_convert_stale_values_hash_writes_nothing`, `test_convert_keeps_unmatched_text_in_archived_column`,
+  `test_convert_matches_old_reserved_initials`, `test_convert_inactive_match_audited`,
+  `test_convert_concurrent_same_name_create_never_500` (Postgres, barrier: a same-name column is
+  created between preview and convert -> 409, nothing written),
+  `test_convert_concurrent_source_rename_no_deadlock` (Postgres, two connections, barrier; converge
+  r3: a phase-1 `update_internal_column` rename and, in a second run, `set_internal_column_archived`
+  of one source column run concurrently with a convert of that name -> each ends in success or a
+  409-mapped error (`stale_internal_column` / `same_name_column_left_out`), never
+  `DeadlockDetected` or a 500; asserts the convert took the project lock before any column lock);
+  app `test_convert_preview_writes_and_audits_nothing`,
+  `test_convert_needs_edit_settings_and_manage_members`, `test_convert_refused_for_non_text`
+  (400 `not_text_column`), `test_convert_names_differ_400`,
+  `test_convert_response_has_no_ids` (no person id, column id or RFI id outside `internalPeople`
+  keys / `column.id`);
+  vitest: every same-name Text column pre-selected and named in the sources sentence, preview
+  sentences, "Add as outside person" prefill, stale preview re-runs, left-out column 409 wording,
+  done state lists unmatched and conflicting RFIs by number with each view's text.
+- [ ] **Step 2: Run** -> FAIL. **Step 3: Implement.**
+- [ ] **Step 4: Run** fast suite green; `ENV_FILE=C:/Users/abindal/Documents/00_Python/CA_document_manager/.env.local
+  PG_TEST_DB=cadocmgr_test_people poetry run pytest tests/test_store_contract.py
+  tests/test_app_internal.py -rs` and on its own the same prefix with `-m timing -k convert -rs`
+  (no skipped `db` / `timing` test); `npx vitest run && npm run lint`.
+- [ ] **Step 5: Commit** `feat(internal-columns): convert Text columns to one Person column`.
+
+**What can go wrong**
+- *A value edited between preview and convert:* `valuesHash` (over every source) -> 409
+  `stale_preview`, nothing written.
+- *A same-name column the dialog did not know about* (created in another tab, or a non-Text one):
+  409 `same_name_column_left_out` naming its view, before and inside the transaction; never a
+  `DuplicateName` 500 and never a half conversion.
+- *Team cells* ("AG, AZ", "AM, HDR", "JB w/ ES"): split by `match_person_cell`, matched only when
+  every part resolves; otherwise the whole RFI is unmatched and listed with the failing part.
+- *Two people with the same name:* `ambiguous`, listed; initials match first so typical "ES" cells
+  never hit this.
+- *Different teams in two views for one RFI:* `conflicting`, no value, both texts kept and listed;
+  the PM sets the team by hand afterwards (one click per RFI from the done list).
+- *Huge column set:* one transaction over at most 20,000 rows (6,500 RFIs typical), audit rows
+  inserted with `executemany`; timing test `test_convert_6500_values_under_3s` (`timing`, Postgres,
+  two sources).
+- *Old app instance during the deploy:* the route is new; old code never reads it.
+
+### Task 6: People CLI (`backend/people_cli.py`)
+
+**Files:** Create `backend/people_cli.py`; Test `tests/test_people_cli.py`.
+**Commands** (run from repo root; local DB unless `ENV_FILE=.env.production PG_ALLOW_REMOTE=1` with the
+user's OK):
+- `python -m backend.people_cli list --project <id> [--all]` (active by default; prints kind, label,
+  status; emails only with `--emails`).
+- `python -m backend.people_cli import --project <id> --file backups/people-<project>.json [--confirm]
+  [--by <upn>]`: file (git-ignored `backups/`) = `{"members": [{email, name, role, initials?, inactive?}],
+  "outside": [{name, company?, email?, initials?, inactive?}], "companies": [{label, initials?,
+  inactive?}], "firmLeft": [email...]}`. Without `--confirm`: prints every row as `add|exists|
+  reactivate?|conflict: initials NR held by ...` and exits 1 on any conflict; with it: one transaction
+  per row (idempotent: existing same-name+kind rows are matched, never duplicated), prints every
+  skipped row, exits 1 when any row was skipped. Members are added as inactive members when
+  `inactive: true` (UCSF NR, JP) - they get directory rows and reserved initials but no access.
+- `python -m backend.people_cli reserve-from-audit --project <id> [--confirm]`: lists initials from
+  `member_added` / `member_initials_set` / `member_name_filled` audit entries of members no longer in
+  `project_members` (deleted before this release) and, with `--confirm`, re-adds them as inactive
+  members with those initials (conflicts printed, exit 1). **Converge r2:** it lists **every** deleted
+  member it finds (emails in `member_added` / `member_removed` / `role_changed` / `member_name_filled`
+  audit rows with no `project_members` row), one line each: `NR <email>: initials JP (from
+  member_initials_set 2026-..)` or `<email>: initials unknown (derived at sign-in, never audited):
+  supply them in the import file`. Exits 1 while any is unknown (even with `--confirm`, after writing
+  the known ones); never guesses initials from the name.
+- `python -m backend.people_cli firm-left --email <e> [--undo] [--confirm] [--by <upn>]`.
+- Exit 2: unknown project / unreadable file.
+
+- [ ] **Step 1: Failing tests** (fake store): `test_import_dry_run_reports_and_writes_nothing`,
+  `test_import_confirm_idempotent`, `test_import_conflict_exit_1_lists_rows`,
+  `test_import_inactive_member_has_no_access`, `test_reserve_from_audit_finds_deleted_members`,
+  `test_reserve_from_audit_reports_sign_in_derived_initials_unknown` (member added by email without a
+  name, then `member_role` fill as before this release (audit row deleted from the fake to model the
+  old path), then deleted: listed as "initials unknown", exit 1, nothing written for it),
+  `test_firm_left_cli_audited`, `test_unknown_project_exit_2`.
+- [ ] **Step 2: Run** `poetry run pytest tests/test_people_cli.py -q` -> FAIL. **Step 3: Implement.**
+- [ ] **Step 4: Run** fast suite green. **Step 5: Commit** `feat(people): people CLI (import, audit reservations, firm-left)`.
+
+**What can go wrong**
+- *Employment status leaking into git:* the file lives in `backups/` (ignored, `.gitignore:219`); the CLI
+  refuses a `--file` path inside a git-tracked folder other than `backups/` (check `git check-ignore`;
+  if git is unavailable, warn) **(call)**.
+- *Running against live by accident:* standard Settings guard (`PG_ALLOW_REMOTE`), and the CLI prints
+  the database host before `--confirm` writes.
+
+### Task 7: Frontend data layer (people)
+
+**Files:**
+- Modify: `frontend/src/lib/api.js` (`listPeople()`, `addPerson(body)`, `updatePerson(id, body)`,
+  `setPersonActive(id, active, version)`, `listFirmPeople()`, `setFirmLeft(email, left, version)`,
+  `setInternalValue` gains `allowInactive`), `frontend/src/lib/cellFormat.js` (person cells:
+  `formatCell` -> each person `label + displaySuffix(status)` joined with `"; "`;
+  `formatCellForExport` -> labels (Name (INI)) joined with `"; "`, no status marker **(call; Q3)**),
+  `frontend/src/lib/internalColumns.js` (phase 1: Person in `validateInternal` (an ordered id list,
+  1..8 distinct, a bare string read as `[id]`); **keep phase 1's two-argument signature** and add an
+  optional third: `displayInternal(column, value, people = undefined)`. Callers keep passing the
+  value they already read from `row[key]` (phase 1: the value lives in the row key; `_internal[key]`
+  is only the version); a Person column resolves each id in `value` through `people` (the per-view
+  `internalPeople` map; missing map or entry -> "Unknown person"), every other type ignores the
+  argument, so `internalFilterText`, the ExportButton formatter, Task 8b's INC 3 log fill, the
+  archived-values export and the shared Python/JS parity fixture (`tests/data/internal_values_cases.json`)
+  keep working unchanged; the callers that can meet a Person column pass `internalPeople`; new
+  `displayInternalInitials(column, value, people)` -> `"AG, AZ"` for the INC 3 log;
+  `internalFilterText` for Person = every label and every initials of the list, so the header filter
+  finds an RFI by any team member, not only the lead), `frontend/src/lib/viewState.js` / `hooks/useView.js`
+  (phase 1: merge each response's `internalPeople` into one per-view map held beside the rows, so
+  the rows, decision, PUT 200, 409 and detail-read answers all resolve; a later map entry for the
+  same id replaces the earlier one)
+- Create: `frontend/src/lib/people.js` (`personLabel`, `displaySuffix`, `searchKey` (mirrors
+  Task 1 with the same fixture table), `sortPeople`, `pickerOptions(people, {showInactive, query})`,
+  `assignable(p, {allowInactive})`), `frontend/src/hooks/usePeople.js` (loads `GET /people` once per
+  project and on demand; in memory only, **not** localStorage (personal data) **(call)**; exposes
+  `{people, canSeeInactive, reload, error, oldServer}`). **Deploy skew** (the SWA frontend usually
+  lands before the API): a **404** from `GET /people` means "old API", never an error: for callers
+  with `manage_members` the hook falls back to the existing `GET /members` list, mapped to directory
+  shape (kind `member`, `status: "active"`, `signIn` from today's `status`, no `personId` actions),
+  and sets `oldServer: true`; for others `people: []`, `oldServer: true`. Any other failure is the
+  normal `error` (Retry). A later successful `reload` clears `oldServer`.)
+- Test: `frontend/src/lib/__tests__/people.test.js`, additions to `cellFormat.test.js`,
+  `internalColumns.test.js`
+- Person cells resolve through the response's `internalPeople` map (Task 5): `personDisplay(id,
+  map)`; in the column def (`fieldColumn` / RFITable) `valueGetter`, `comparator`, `filterValueGetter`
+  and the export formatter all use the **label**, never the id; a missing map entry -> "Unknown person".
+
+- [ ] **Step 1: Failing vitest:** `no directory id appears in export cells or rendered text` (fixture
+  ids planted in rows; scan export cell values and the rendered grid text for them), `person column
+  sorts and filters by label`, `personLabel company equals initials shows label only`,
+  `picker hides inactive and former unless showInactive`, `picker never offers unnamed members`,
+  `search matches initials name company accent-insensitive`, `export person cell is Name (INI) without marker`,
+  `table person cell shows (inactive)`, `unknown person shows Unknown person never id`,
+  `person label resolves after a PUT, a 409 and a decision response` (each merges its
+  `internalPeople` into the view map), `displayInternal reads row[key] not _internal`,
+  `displayInternal keeps the two-argument form for non-person columns` (every case of
+  `tests/data/internal_values_cases.json` still passes with two arguments),
+  `person list displays all labels and filters by any member` ("Eleanor Siow (ES); Ana Zhou (AZ)";
+  header filter "AZ" finds the RFI), `displayInternalInitials gives "AG, AZ"`,
+  `old API (404 on /people) still lists members` (hook: 404 -> `/members` list for a manager,
+  `oldServer: true`, no `error`; Staff -> `[]`, `oldServer: true`), `a 500 on /people is an error
+  with retry`.
+- [ ] **Step 2: Run** `cd frontend && npx vitest run src/lib` -> FAIL. **Step 3: Implement.**
+- [ ] **Step 4: Run** `npx vitest run && npm run lint` green. **Step 5: Commit** `feat(people): frontend data layer`.
+
+**What can go wrong**
+- *Stale directory in the picker* (someone added a person in another tab): the picker's empty state
+  offers "Reload people"; a 403/404 on save with `person_inactive` reloads the directory and says why.
+- *Directory request fails:* the picker shows the error with Retry; table cells still render (labels
+  come with the rows, Task 5), so nothing goes blank.
+- *New bundle, old API (deploy window):* `GET /people` 404 -> `oldServer` fallback above; the
+  picker is not reachable then anyway (an old API lists no Person columns), and the setup page
+  keeps listing members (Task 8).
+
+### Task 8: Project setup - People section (directory, mark inactive, outside people, companies)
+
+**Files:** Modify `frontend/src/components/setup/PeopleSection.jsx`, `frontend/src/lib/setup.js`
+(`isLastPm` counts `projectStatus === "active"` only; `roleChangeWarnings`; error words for
+`person_inactive`, `person_former`, `person_exists`, `initials_taken` (with holder), `cannot_mark_self`,
+`directory_full`, audit action words `person_*`, `firm_person_*`, `inactive_person_assigned`);
+Create `frontend/src/components/setup/AddPersonDialog.jsx`, `frontend/src/components/setup/PersonRowMenu.jsx`;
+Tests `peopleSection.render.test.jsx` (update), `addPersonDialog.render.test.jsx`, `setup.test.js`.
+**Invoke impeccable + taste skills before writing JSX.**
+
+**UI (see the UI/UX pass below for the wording):**
+- One list, three filters as a segmented control: **Active** (default) · **Inactive & former** ·
+  **All**; counts in each. Kind shown as a quiet text tag ("Member · PM", "Outside · Arup", "Company").
+- Member sign-in badge: "Invited" stays; the old green "Active" badge becomes no badge (signed-in is
+  the normal case) **(call: "Active" now means "on this project")**.
+- Row action menu (kebab) replaces the trash icon: "Mark inactive on this project" / "Make active
+  again"; Admins also "Left the company…" / "Back at the company". Members: "Change role" stays inline.
+- "Add person" button opens a dialog with a kind switch: **NYA staff member** (today's form: email,
+  name, role) · **Outside person** (name, company, email optional) · **Company or group** (label,
+  initials). Initials field pre-filled with the server's proposal (computed client-side with the same
+  rules, the server has the last word); editing shows "Reserved for <label>" inline when taken.
+- Mark-inactive confirm: "<Name> loses access to this project now. Their name and initials stay on
+  every RFI they're assigned to; initials <ES> stay reserved for them. You can make them active again
+  any time." Last-active-PM and self warnings as today.
+- Left-the-company confirm (Admin): lists the projects affected; "They can't sign in to any project or
+  be assigned anywhere. History keeps their name."
+- **Old API during the deploy** (`usePeople().oldServer`, Task 7): the section lists the members
+  from `GET /members` (never blank, never an error box), with a quiet note "People is being
+  updated. Reload in a minute to manage outside people and inactive members."; the filters, "Add
+  person" kinds other than staff member, the row menu and every directory write are hidden (the old
+  API has no such routes); today's add-member form and role change keep working against the old
+  routes. No `DELETE /members` from the new bundle (mark inactive needs the new API).
+
+- [ ] **Step 1: Failing tests:** filters + counts; Remove button gone, menu shows Mark inactive;
+  mark-inactive calls `POST /people/{id}/inactive` with version and the row moves to "Inactive &
+  former"; add outside person / company flows; initials taken shows holder; Admin-only firm actions;
+  last-active-PM warning ignores inactive PMs; adding an inactive member's email offers "Make active
+  again" (409 `person_inactive`); `old API (404 on /people) still lists members` (members shown,
+  the "being updated" note, no row menu, no outside/company kinds, no error box).
+- [ ] **Step 2: Run** `npx vitest run src/components/setup src/lib` -> FAIL. **Step 3: Implement.**
+- [ ] **Step 4: Run** `npx vitest run && npm run lint && npm run build` green.
+- [ ] **Step 5: Commit** `feat(people): directory in Project setup; mark inactive replaces remove`.
+
+**What can go wrong**
+- *PM marks the wrong person:* reversible in one click from the "Inactive & former" filter; toast has
+  "Undo" (calls `/active` with the new version).
+- *Long directories (hundreds of outside people):* list virtualised only if > 200 rows; search box on
+  top (same `searchKey`).
+- *Mobile/narrow:* the dialog stacks fields; menu items stay text (no icon-only actions).
+
+### Task 9: Person picker in the table and the detail panel; Person in "New NYA column"
+
+**Files:** Create `frontend/src/components/internal/PersonPicker.jsx`: a `PersonList` body (cmdk
+`Command`) used two ways - **in the grid** rendered directly as the `cellEditorPopup: true` editor body
+(AG Grid positions the popup itself; no Radix `Popover`, no portal, so clicks stay inside the grid's
+popup element and do not end editing first), and **in the detail panel** "NYA fields" wrapped in the
+shadcn `Popover`;
+Modify `frontend/src/components/internal/InternalCell.jsx` (grid editor: Person ->
+`PersonPicker` popup editor) and `frontend/src/components/internal/InternalField.jsx` (detail panel
+"NYA fields": Person -> `PersonPicker` in a Popover; label via the per-view `internalPeople` map plus
+the detail read's own map) (both phase 1 Task 8; `InternalEditors.jsx` does not exist),
+`frontend/src/components/ExportButton.jsx` and `frontend/src/lib/inc3LogExport.js` (INC 3 log "Engr", see below; test `frontend/src/lib/__tests__/inc3LogExport.test.js`),
+`frontend/src/components/columns/InternalColumnDialog.jsx` (phase 1 Task 7: Person type offered;
+scope locked to "Whole project" with the reason shown; needs `edit_settings`),
+`frontend/src/components/RFITable.jsx` (person `valueGetter` = label for sort/filter; cell renderer
+shows initials chip + name, muted with "(inactive)"/"(former)"); Tests `PersonPicker.test.jsx`,
+`internalEditing.render.test.jsx` (extend phase 1's), `rfiDetailPanel.internal.render.test.jsx`
+(extend), `InternalColumnDialog.test.jsx`, export test for the INC 3 note.
+
+**INC 3 log "Engr" (this task owns the Person part; spec Phase 4 + round 2, no interim note):** the
+INC 3 log export (`frontend/src/lib/inc3LogExport.js`, phase-1 Task 8b) fills "Engr" from the
+server's response-tag initials (`backend/inc3_log.py` `engineer_initials(text)`), and phase 1's
+round-2 "team-or-server" rule already lets a same-named **Text** "Engr" NYA column win when
+non-blank (disagreement named). Re-read 8b on the rebased branch (Step 0) and extend **that** code
+path, never a second one: the header "Engr" also matches a **Person** column of the view
+(`columnsForView`, enabled or not) whose name folds equal to "Engr" (the same fold as 8b; Person
+columns are project-scope, so at most one per project can carry that name). Per row:
+- Person value only -> its initials in order (`displayInternalInitials`, `"AG, AZ"`; inactive /
+  former people keep their initials, no marker: the log holds initials).
+- Response-tag initials only (no Person value, or no Person "Engr" column) -> the server value, as
+  today.
+- Both, equal (8b's comparison, reused not restated: sets of trimmed, upper-cased initials split on
+  commas / spaces, so a different lead with the same members agrees) -> the assigned value (its
+  order, lead first), no note.
+- Both, different -> the **assigned** value wins; the row's "Engr" cell note and the export warning
+  use 8b's existing disagreement wording and list ("Engr: team says AG, AZ, the response tag says
+  JB"; the warning names the RFI numbers as 8b does). Never resolved silently.
+- A Text "Engr" keeps phase 1's mapping (8b). A Person and a Text "Engr" are never both live (a
+  project-scope name clashes with every column, `name_conflict`; Task 5b archives the Text sources
+  before creating the Person column), so there is no precedence between them to decide.
+`fetchInc3LogRows` already asks every listed `nya:` key (8b), so the Person value and the view's
+`internalPeople` arrive with the rows; no new request. The old "is not in this log yet" note is
+dropped. Rounds: 8b's round-2 `nya_rounds` note (RFIs NYA answered more than once) is unchanged;
+the Engr team is the RFI's current team across rounds (spec round 2).
+**Invoke impeccable + taste skills before writing JSX.**
+
+**Behaviour:**
+- Opens on double-click / Enter (phase 1 rule); input focused; typing filters by name, initials,
+  company; ↑/↓ moves the active option (`aria-activedescendant`), Enter toggles the highlighted
+  person in the team (`aria-multiselectable="true"` on the listbox, `aria-selected` per option);
+  the chosen team shows above the input as removable initials chips in order (first chip marked
+  "Lead"; "Make lead" on a chip's menu; Backspace on an empty input removes the last chip);
+  **Done** (or Ctrl/Cmd+Enter) saves the list; Escape closes without saving; "Clear team" at the
+  bottom when a value is set. Saving an unchanged list sends nothing. More than 8 -> the option
+  list says "A team holds up to 8 people" and stops adding.
+- Options: initials chip, name, quiet company/kind; people already in the team checked.
+- Grid cell: initials chips in order (lead first), name of the lead after them when the cell is
+  wide enough, "+2" overflow with the full list in the cell's title text; inactive / former chips
+  muted with the text marker (never colour alone).
+- Users with `manage_members` see a switch "Show inactive / former" below the list; when on, inactive
+  and former people appear in a separate group headed "Inactive & former - assigning is recorded";
+  picking one sends `allowInactive: true`. Others never see the switch.
+- Unnamed (invited) members are not listed; PM/Admin see a footnote "N invited members need a name
+  before they can be assigned - Project setup".
+- Save errors: phase-1 rules (409 conflict shows the current person; network error keeps the choice
+  marked "Not saved" with Retry). `person_inactive` (someone deactivated them meanwhile) -> toast
+  "<Name> was marked inactive; pick someone else" and the directory reloads.
+
+- [ ] **Step 1: Failing tests:** keyboard flow (type "es", ↓, Enter adds the highlighted person,
+  type "az", Enter, Done -> save called with `[ES id, AZ id]` in that order, not the old value);
+  mouse click on an option adds it and Done saves (grid editor variant); Backspace removes the last
+  chip; "Make lead" reorders; an unchanged list sends no request; Escape saves nothing; switch hidden for Staff; inactive group appears and sends `allowInactive`; unnamed
+  members excluded with footnote; Person type in the new column dialog forces project scope; read-only
+  users see the label only; ARIA attributes present (`role="combobox"`, `aria-expanded`,
+  `aria-controls`, `aria-activedescendant`); detail panel Person field shows the label from the
+  detail read's `internalPeople`; INC 3 log "Engr" in `inc3LogExport.test.js`: `engr person value
+  only` ("AG, AZ"), `engr response tag only` (server value kept), `engr both agree` (no note),
+  `engr both differ` (assigned wins; row note and export warning name the RFI number),
+  `engr inactive person keeps initials` (no marker), `engr text column still mapped as in phase 1`
+  (no regression of 8b), `engr no person column` (as today, no note).
+- [ ] **Step 2: Run** `npx vitest run src/components` -> FAIL. **Step 3: Implement.**
+- [ ] **Step 4: Run** `npx vitest run && npm run lint && npm run build` green.
+- [ ] **Step 5: Commit** `feat(internal-columns): person picker`.
+
+**What can go wrong**
+- *AG Grid popup editor vs a portalled popover:* AG Grid treats a mousedown outside its popup element
+  as leaving the editor, so a Radix portal would end editing before the pick lands, and Enter would be
+  handled by both cmdk and the grid (`stopEditing` -> `getValue` reading the old value). Hence: cmdk
+  rendered inside the editor popup (no portal); colDef `suppressKeyboardEvent` returns true for
+  Enter/Tab/Escape/ArrowUp/ArrowDown while the editor is open; Enter toggles the highlighted person
+  inside the editor (never ends editing); **Done** / Ctrl+Enter sets the editor's value first, then
+  calls `params.api.stopEditing()` (Escape -> `stopEditing(true)`, cancel). Tests: a mouse click on
+  an option adds that person and Done saves the list; Enter adds the highlighted person (not the
+  old value); Escape saves nothing; Enter on a non-person cell still opens the detail (phase 1
+  behaviour).
+- *Popup clipped by the grid viewport:* AG Grid's popup layer sits above the viewport (set
+  `popupParent` = document body if clipping shows in the browser check, Task 10 Step 3); the
+  detail-panel Popover uses the shadcn portal default.
+- *Accidental assignment by typing then tabbing away:* Tab closes without saving **(call)**; only
+  Done / Ctrl+Enter saves.
+- *INC 3 log "Engr" disagreement hidden:* never; every differing row is named in the warning and
+  its row note (tests above).
+
+### Task 9b: "Engr" tally strip (per-person awaiting / overdue + one Choice column's counts; replaces the log's header tally)
+
+Why: the INC 3 log's header is a per-initials tally (Total / Overdue per AG, AM, AZ, YH, CB, ... plus
+"Blue cells ready for PM review"), which PMs read daily to balance work and every engineer reads for
+their own load. Without a count by person and by review state the PM keeps the Excel header even
+after assigning in the app. Consistency pass 2026-12-05: the response dashboard is built **before**
+this plan and already owns the shared "ball with NYA" helpers (`backend/nya_ball.py`) and
+`Store.conditions_since`; this plan imports them and wires the dashboard's `byEngineer` to the
+directory.
+
+**Files:**
+- **Reuse** `backend/nya_ball.py` (created by the response dashboard, stage 6; the **only** definition
+  of these rules; this plan adds only what is missing, e.g. `nya_answered_since`, and changes no
+  existing semantics): `STAMP_TOLERANCE =
+  timedelta(seconds=1)`; `observed_entry(stamp, first_seen_at, conditions_since) -> datetime | None`
+  (None for no stamp, an insert stamp `<= first_seen_at + STAMP_TOLERANCE`, or a stamp before
+  `conditions_since`; the dashboard spec's `entry_at`, verbatim); `with_nya_since(entry_at,
+  received_at) -> datetime | None` (the later of the two, None-safe); `nya_answered_since(data,
+  since, user_id) -> bool` (`inc3_log.first_response_at(data, since, user_id) is not None`; with
+  `user_id` None -> False); `ball_state(data, *, received_at, became_candidate_at, first_seen_at,
+  conditions_since, user_id) -> "awaiting" | "answered_waiting"` for a group-1 RFI (`awaiting` = no
+  NYA response at/after `with_nya_since(observed_entry(...), received_at)`); `is_overdue(state,
+  due_day, today) -> bool` (`state == "awaiting"` and `due_day < today`, Pacific; due today is not
+  overdue; no due date -> False); `due_day(data) -> date | None` (ACC `dueDate` as a Pacific day, the
+  dashboard's reading).
+- Create `backend/people_tally.py` (pure): `counts(items, values, people, *, today) -> dict` and
+  `choice_counts(items, values, column) -> dict` (below).
+- Modify **[HOT, cross-plan] `backend/views.py`** (run after every other `views.py` task on
+  `release/next2`: internal-columns Task 4 is merged before this plan's branch is cut; nothing else in
+  this plan touches it): new public `ViewService.group_items(view: dict, user, group: str = "1") ->
+  GroupItems | None`, `GroupItems = (items: list[TallyItem], built: str, warnings: list[str])`,
+  `TallyItem = (rfi: StoredRfi, received_at: datetime | None)` (frozen dataclass, slots). It goes
+  through `_group_result` with **the rows route's current arguments, re-grepped at Step 0** (post
+  retire-legacy signature: no `highlight_shadow`, which retire C2 deleted; `[]` filters,
+  `saved_query=False`, same `project` / `group` / `gen` as the rows route; converge r1) with the **same `fields` the UI's
+  rows request for the view uses** (the view's enabled columns after `split_fields`, so the cache key
+  is unchanged and an open table makes this a hit), takes the listed ids of the result (`placed`;
+  included + needs review, never rejected, as the table's group) and returns the `StoredRfi` of each
+  from the `ROW_SNAPSHOTS` entry the result was built from (`self._rows(token)`, no new read) with
+  `received_at` = `ViewService.shown_received(rfi.data, extra, spec)` (the "Received by NYA" the
+  column shows; `extra` / `spec` from the same context `_build_group` used; grep `_received(` for the
+  call site at build time). `built` = `hit | incremental | full` (the existing timing log's word).
+  `None` while the group answer is "Preparing" (a build in flight past `GROUP_BUILD_WAIT_SECONDS`):
+  the route answers 202 `{preparing: true}` and the strip retries with the rows (never counts from
+  another row set). The tally reads `rfi.data["responses"]`, `rfi.data["dueDate"]`,
+  `rfi.became_candidate_at`, `rfi.first_seen_at` from the `StoredRfi` (all on it today: `store.py`
+  `StoredRfi`), never the group's built rows (which carry only the requested fields, so `responses`
+  may be absent).
+- **Reuse** `Store.conditions_since(project_id) -> datetime | None` (built by response-dashboard Task
+  3b; consistency pass 2026-12-05: no hot store step for it here; definition for reference: `at` of the latest `audit_log` row `action = 'conditions_mode_set'` with
+  `detail->>'after' = 'conditions'` and `detail->>'before' <> 'conditions'`, None when none; read-only;
+  in the fake's `_GENERATION_NEUTRAL`).
+- Modify `backend/app_admin.py` (or wherever admin Task 4b builds `GET /api/admin/responses`, grep
+  `pms` at Step 0; converge r1): switch the Projects-overview `pms` read from `list_members(pid)` (role
+  `pm`, stage 6) to `list_directory(pid)` filtered to `status == "active"` and role `pm`; test
+  `test_admin_responses_pms_skip_inactive_pm` (two PMs, one marked inactive -> only the active one's
+  name). Also at Step 0 grep every `list_members(` consumer present on the branch (stages 1-6
+  included) and filter on `projectStatus == "active"` wherever "current members" is meant (list each
+  call site and the decision in the commit message).
+- Modify `backend/dashboard.py` / `backend/dashboard_metrics.py` (consistency pass): wire `byEngineer` to the
+  project-scope Person column (`people_map`, `directory_labels`, `people_tally.counts`), replacing the
+  `no_person_column`-only path the dashboard shipped with; test `test_engineer_counts_match_people_tally`
+  (same RFIs, same per-person totals) in `tests/test_dashboard.py`.
+- **Dashboard cache key for Person values (converge r3; handed here by response-dashboard
+  converge r2, its lines "people-directory Task 9b adds `*extra_key`" and "`Store.internal_values_stamp`
+  moved to people-directory Task 9b"):** `internal_values` and the directory tables are not
+  `view_generation` inputs, so without this the `DASHBOARD_FACTS` entry (key gen + catalog source + PT
+  date) keeps old per-engineer counts after a PM assigns or changes a team until something else moves
+  the generation (a quiet sync does not; no sync 20:00-06:00 PT). Wire
+  `DashboardService.summary(..., extra_key=(person_column_id, stamp))` into the `DASHBOARD_FACTS` key
+  (`()` without a Person column), the engineer map read inside that keyed build. **Stamp source,
+  decided at Step 0:** reuse phase 1's `Store.internal_stamp(project_id)` (internal-columns Task 2:
+  count + sum(xmin) over `internal_values` and `internal_columns`, tombstones included,
+  commit-order independent, already read-only and generation-neutral) when `grep -n "def
+  internal_stamp" backend/store.py backend/pg_store.py tests/fakes.py` finds it in all three: no new
+  store method (coarser than per column: any NYA value edit rebuilds the facts list, every memo row
+  still a hit, so cheap). **Fallback only if absent** (record which in the commit message): [HOT]
+  `Store.internal_values_stamp(project_id, column_id) -> str` in `store.py` / `pg_store.py` /
+  `tests/fakes.py` (`count(*)`, `sum(xmin::text::bigint)` over the column's `internal_values` rows,
+  tombstones included; not `max(updated_at)`, which phase 1 dropped because it misses out-of-order
+  commits), in the fake's `_GENERATION_NEUTRAL`. Directory labels / active status stay resolved per
+  request (never cached), so a mark-inactive needs no key part.
+- Admin portal People tab (consistency pass): `GET /api/admin/members` + `PeopleAcrossProjects.jsx` and
+  their tests, exactly as admin-portal §2.6 / Task 9 specify, as the last step of this plan's
+  frontend work (Task 8 or a Task 8b).
+- Modify `backend/app_internal.py` (route), `frontend/src/pages/MainPage.jsx` (strip above the
+  table), `frontend/src/lib/api.js` (`columnTally(viewId, {person, status})`),
+  `frontend/src/components/RFITable.jsx` (external filter by RFI id set).
+- Create `frontend/src/components/internal/PersonTally.jsx`.
+- Test `tests/test_nya_ball.py`, `tests/test_people_tally.py`, `tests/test_views_group_items.py`,
+  `tests/test_app_internal.py`, `tests/test_store_contract.py`,
+  `frontend/src/components/__tests__/personTally.render.test.jsx`. No migration.
+**Invoke impeccable + taste skills before writing JSX.**
+
+**Rules:**
+- **Who sees it (round 3, Q11 default changed):** everyone with `view` on the project, as in the
+  Excel log where every engineer reads the header tally (their own Total / Overdue included). The
+  user can narrow it (Q11); a narrower answer still shows Staff their **own** chip ("You: 12 · 3
+  overdue", matched by `member_user_key`) and the Unassigned chip.
+- **Columns:** the strip has up to two parts, each with its own column pick remembered per view in
+  localStorage (column id only): **Person** (a non-archived Person column; several -> a small select)
+  and **Status** (one non-archived **Choice** column listable on the view, project or view scope, e.g.
+  the preset's "NYA status"; several -> a small select; default the first Choice column whose folded
+  name is "nya status", else none picked with a "Count a status column" select; nothing else
+  hard-coded). Each part shows only when its column exists, so the Status part works without any
+  Person column.
+- **Rows counted:** the view's **"With NYA now"** group (group 1, `group_items`, the same listed
+  RFIs the table shows for that group; a cache hit when the table is open).
+- **Per RFI state (`nya_ball.ball_state`, round 3):** `awaiting` = NYA has no response at/after
+  `with_nya_since(observed_entry(became_candidate_at, first_seen_at, conditions_since),
+  received_at)`; else `answered_waiting` ("answered, waiting on others": NYA answered this round,
+  still open in ACC). An RFI sent back to NYA (re-entry stamp after NYA's round-1 answer) is
+  `awaiting` again, so it can be overdue. This is exactly the response dashboard's `ball_with_nya`
+  (same module); `conditions_since` = one `Store.conditions_since(pid)` read per request. Responses
+  match the connected account (`identity.user_id`) as the "Responded by NYA" column; no `user_id`
+  -> every RFI `awaiting` and the strip says "No ACC account connected: answers can't be matched,
+  so every RFI counts as waiting." (loud, never silent).
+- **Person part (`people_tally.counts`):** per person in the Person column: `awaiting` (RFIs whose
+  team lists them and whose state is `awaiting`; a team of two counts for both; the footer says so),
+  `overdue` (`nya_ball.is_overdue`), `answeredWaiting` (state `answered_waiting`, shown apart, never
+  in the workload number, as the dashboard), plus `lead` (how many of the awaiting ones they lead).
+  One **Unassigned** entry (no Person value) with the same counts. An id the directory does not know,
+  or a value that is not an id list -> "Unknown person" entry (never the id), WARNING. People sorted
+  by `awaiting` desc, then label; inactive / former people listed with the marker (never dropped
+  while they hold RFIs).
+- **Status part (`people_tally.choice_counts`):** per option of the Choice column, in the column's
+  option order: count of group-1 RFIs holding it (retired options keep their label and show while
+  they hold RFIs, marked "(retired)"); a value that matches no option -> "Unknown option" count
+  (WARNING, never the id); RFIs with no value -> "No status" count. Example line: "NYA status: Ready
+  for PM review 4 · DPOR reviewed, needs follow-up 2 · No status 31". Option labels are data, nothing
+  hard-coded; never an option id in the payload.
+- **Route** `GET /views/{v}/column-tally?person=<id>&status=<id>` (`view`; retire-legacy C2 is
+  merged, every project is in conditions mode, so no mode check and no 409; each given column must be non-archived, listable on this view and of the
+  right type (Person / Choice), else 400 `not_person_column` / `not_choice_column`; at least one
+  given, else 400): `{person?: {column: {name}, people: [{personId, label, initials, status,
+  awaiting, overdue, answeredWaiting, lead, rfiIds, overdueIds}], unassigned: {...}, unknown?:
+  {...}}, status?: {column: {name}, options: [{label, retired, count, rfiIds}], noValue: {count,
+  rfiIds}, unknown?: {count, rfiIds}}, groupTotal, today, warnings, internalPeople}` (`rfiIds` /
+  `overdueIds` only feed the table filter, never shown; `personId` only as the `internalPeople`
+  key). Values read with **one** `get_internal_values` call for the given columns and the group's
+  ids (the overlay's query; `rfi_ids` passed when <= 500, else whole columns). `groupTotal` (converge
+  r3) = the number of distinct RFIs in `group_items` (group 1's `items` + `review` lists of the rows
+  response, i.e. its bucket counts included + needs review), **not** the group badge count
+  (`counts_by_group`, one project-wide `GROUP BY d.view_group`, `pg_store.py` `view_group_counts`,
+  which ignores the view's increment placement and counts rejected RFIs); labels through
+  `people_map`. Not cached (cheap: one query over <= a few thousand ids); not a view input; no
+  prewarm (`_NO_PREWARM` gains `views/[^/]+/column-tally`, append-only).
+- **Strip UI:** one line of compact chips "AG 12 · 3 overdue", "AZ 9", ..., "Unassigned 7 · 2
+  overdue", then a quiet "+ 5 answered, waiting on others" (sum, click filters to them); a second line
+  for the Status part ("NYA status: Ready for PM review 4 · ..."). Overdue in text (never colour
+  alone). Clicking a chip's number filters the table to those RFIs (AG Grid external filter by RFI
+  id set, a visible "Filtered: AG (12) ×" pill clears it); "overdue" filters to the overdue subset;
+  a status count filters the same way ("Filtered: Ready for PM review (4) ×"). The strip refreshes
+  with the rows (same generation) and after an internal value is saved in the view.
+
+- [ ] **Step 1: Failing tests:** `tests/test_nya_ball.py`: only tests for what this plan adds
+  (e.g. `test_nya_answered_since_none_user_false`, `test_nya_answered_since_at_or_after` if
+  `nya_answered_since` is missing at Step 0); the entry / overdue / ball-state tests are the
+  dashboard's and stay unchanged (converge r1); `tests/test_people_tally.py`:
+  `test_tally_counts_each_team_member`, `test_tally_lead_counted`, `test_tally_unassigned`,
+  `test_tally_answered_waiting_apart` (not in `awaiting`), `test_tally_inactive_person_kept_with_marker`,
+  `test_tally_unknown_id_no_id_shown`, `test_choice_counts_option_order_retired_unknown_novalue`,
+  `test_choice_counts_no_option_id`; `tests/test_views_group_items.py`:
+  `test_group_items_hit_after_rows_request` (rows request then `group_items` -> `built == "hit"`,
+  same ids as the group's placed rows, no rejected ids),
+  `test_group_items_returns_snapshot_rfi_with_responses` (requested fields omit `responses`; the
+  item's `rfi.data` still has them), `test_group_items_received_matches_column` (`received_at` ==
+  the row's `receivedByNyaAt`), `test_group_items_cache_key_unchanged` (key equals the rows
+  request's) (no `conditions_since` contract test here: the dashboard's
+  `test_conditions_since_latest_switch_to_conditions` covers it);
+  app `test_column_tally_route_permissions` (Staff with `view` 200),
+  `test_column_tally_wrong_type_400`,
+  `test_column_tally_preparing_202`, `test_column_tally_no_ids_outside_rfiIds_and_people_keys`,
+  `test_column_tally_counts_match_group` (converge r3, fixture with an INC view placing a subset of
+  group 1 and one rejected RFI: `groupTotal` == the number of distinct ids in the rows response's
+  group-1 `items` + `review` lists (and != the group badge count in that fixture, so the test proves
+  the right number); every RFI of `groupTotal` is Unassigned or in at least one person's `rfiIds`;
+  the union of every person's `rfiIds` plus `unassigned.rfiIds` (plus `unknown.rfiIds`) equals the
+  `group_items` ids; a team of two lists the RFI under both people; status counts (incl. No status
+  and Unknown option) sum to `groupTotal`), `test_column_tally_status_without_person_column`;
+  store (contract, both stores; converge r3) `test_internal_stamp_moves_on_person_set_and_clear`
+  (set a Person value, change its team, clear it: the stamp read by the dashboard key — phase 1's
+  `internal_stamp`, or the fallback `internal_values_stamp` named
+  `test_internal_values_stamp_moves_on_set_and_clear` — differs after each write and
+  `view_generation(pid)` is unchanged); dashboard `tests/test_dashboard.py`
+  `test_engineer_breakdown_and_stamp_key` (summary once, assign a person to an open RFI, summary
+  again with the generation unchanged -> `byEngineer` shows the new assignment; a second call with
+  nothing changed is a facts hit);
+  vitest: chips render sorted, a click filters the table and the pill clears it, Staff see the strip,
+  the Status line renders without a Person column, the "answered, waiting on others" sum is apart.
+- [ ] **Step 2: Run** -> FAIL. **Step 3: Implement** (converge r3: one [HOT] store step first, run
+  after Task 5b's store part and before any other hot-file work: the stamp contract test, plus the
+  `internal_values_stamp` method in both stores and `_GENERATION_NEUTRAL` only under the Step 0
+  fallback; then `nya_ball.py` additions only (`nya_answered_since` if missing), `views.py`,
+  `people_tally.py`, route, dashboard `extra_key` + engineer map, admin `pms` switch, frontend).
+- [ ] **Step 4: Run** fast suite green; `ENV_FILE=C:/Users/abindal/Documents/00_Python/CA_document_manager/.env.local
+  PG_TEST_DB=cadocmgr_test_people poetry run pytest tests/test_store_contract.py
+  tests/test_views_group_items.py tests/test_app_internal.py -rs` (no skipped `db` test);
+  `npx vitest run && npm run lint && npm run build`.
+- [ ] **Step 5: Commit** `feat(people): Engr tally and status counts strip`.
+
+**What can go wrong**
+- *Counts differ from the table:* both read the same group result for the same generation;
+  `test_column_tally_counts_match_group`. `groupTotal` is the listed (included + needs review)
+  count, never the project-wide group badge (converge r3).
+- *Dashboard per-engineer counts stale after an assignment (converge r3):* Person values are not a
+  view input; the `DASHBOARD_FACTS` key carries `(person column id, stamp)`;
+  `test_engineer_breakdown_and_stamp_key`.
+- *Overdue differs from the dashboard:* one module (`nya_ball`, the dashboard's), imported here,
+  plus the parity test `test_engineer_counts_match_people_tally` this plan adds.
+- *Sent-back RFIs missing from overdue (round 3):* measured from `with_nya_since`, not the first
+  receipt; the dashboard's `nya_ball` re-entry test (imported module) plus the parity test.
+- *Known limits shared with the dashboard* (a re-assignment back to NYA that never leaves group 1 is
+  not a new start; the stamp is the first sync that saw the entry): stated in the strip's info
+  popover in the dashboard's words.
+- *Large teams double-count:* intended and stated in the footer ("An RFI with two engineers counts
+  for both").
+- *`views.py` collision:* the only `views.py` change in this plan, made after internal-columns Task 4
+  is on `release/next2`; a public accessor, no change to `_group_result`'s key or behaviour
+  (`test_group_items_cache_key_unchanged`).
+
+### Task 10: Docs, release checks
+
+**Files:** `CLAUDE.md` (Architecture: `people_directory.py`, `app_people.py`, `people_cli.py`; Key
+Concepts "People directory": kinds, statuses, reservations, firm-left, Person columns; CLIs list; the
+"`people` = ACC names, `directory_people` = NYA directory" distinction), `docs/TODO.md` (Goal 1 items
+"Internal assignee" and "People active/inactive" -> done once merged; NR/JP import step under "(you)"),
+`docs/runbooks/local-db.md` (`firm_people` copied to the local DB), the spec's status line, a short
+release note (rollback re-grants inactive members until re-deploy; how to un-mark a left Admin with
+`psql`).
+
+- [ ] **Step 1:** Update docs.
+- [ ] **Step 2:** Full Postgres suite in the background (`cadocmgr_test_people`, inline variables, no `-n`) while one Codex + one Claude
+  whole-branch review run in parallel; one fix round (second only for blocker/major).
+- [ ] **Step 3:** Browser check locally (`poetry run python -m backend.main` + `npm run dev`, dev auth):
+  add outside person + company, mark a member inactive and sign in as them (dev auth override), create
+  "Engr" Person column, assign a two-person team (keyboard and mouse, make lead), export (Excel and
+  INC 3 log: "Engr" initials, a differing response tag named in the warning), check the Engr tally
+  strip filters the table and its "NYA status" line counts and filters (a sent-back RFI past its due
+  date shows as overdue); convert two view-scope Text "Engr" columns (INC 2 + INC 3) into one
+  (Task 5b; skipped only in its "together" case, see its header);
+  with the API stopped mid-check (or `/people` blocked in devtools), the setup page still lists
+  members with the "being updated" note.
+- [ ] **Step 4:** Commit `docs(people): CLAUDE.md, TODO, runbook`; merge `feat/people-directory` into
+  the integration branch `release/next2` (no deploy). Stop and report.
+- [ ] **Step 5 (you):** PR to `main` and merge (= Azure deploy) only with the user's OK, after the
+  PRs of stages 1-6 in build order (consistency pass 2026-12-05; phase 1 may already be on `main`). The build never waits for this step.
+- [ ] **Step 6 (you, after deploy):** first `people_cli reserve-from-audit --project ucsf` (dry run):
+  every member it lists as "initials unknown" (members deleted before this release, e.g. NR, JP) gets
+  their initials written into `backups/people-ucsf.json` as an inactive member (the file is the only
+  reliable source); then `people_cli import` dry run for UCSF from
+  `backups/people-ucsf.json` (converted from `backups/people-ucsf.md`), then `--confirm`; then, if a Text "Engr"
+  column was used meanwhile (phase 1 shipped first, the default), run "Convert to Person column"
+  (Task 5b) and add the reported unmatched initials as outside people first.
+
+---
+
+## UI/UX pass (wording and flows; binding for Tasks 8-9)
+
+| Place | Today | New |
+|---|---|---|
+| Member row action | trash icon "Remove <name>" | menu "Mark inactive on this project" |
+| Sign-in badge | green "Active" / grey "Invited" | none / "Invited" (avoid two meanings of "active") |
+| Status badge | - | "Inactive" (grey), "Former staff" (grey, Admin tooltip with date) |
+| Section title | "People" | "People" with filter "Active · Inactive & former · All" |
+| Add button | "Add person" (members only) | "Add person" -> kind switch: NYA staff member / Outside person / Company or group |
+| Picker switch | - | "Show inactive / former" (PM/Admin only); group header "Inactive & former - assigning is recorded" |
+| Picker (team) | - | chips above the input in order, first "Lead", "Make lead", Backspace removes last, Done / Ctrl+Enter saves, Escape cancels, "Clear team" |
+| Table cell | - | initials chips in order (lead first) + lead's name when wide, "+2" overflow with full list in the title text; inactive/former muted with "(inactive)" / "(former)" |
+| Export cell | - | "Eleanor Siow (ES); Ana Zhou (AZ)"; company "HDR" |
+| Text column menu (Task 5b; built by default) | - | "Convert to Person column…" (PM/Admin) -> every same-name Text column across views pre-selected and named ("Engr in INC 2, INC 3 and INC 4 become one project-wide column"), preview in sentences, unmatched parts with "Add as outside person…", RFIs with different teams per view listed, Convert button says exactly what is written and what stays in the archived Text columns |
+| INC 3 log export | Engr from the response tag | assigned team's initials ("AG, AZ"), else the response tag; a disagreement: assigned shown, RFI numbers named in the warning and row note |
+| Engr tally strip | log header tally in Excel | "AG 12 · 3 overdue", ..., "Unassigned 7", "+ 5 answered, waiting on others"; second line "NYA status: Ready for PM review 4 · ..." (one Choice column, picked per view); click filters the table, pill "Filtered: AG (12) ×" clears; everyone with `view` (Q11) |
+| Setup page, old API | - | members listed from the old route + "People is being updated. Reload in a minute to manage outside people and inactive members." |
+| Errors | - | "ES is already used by Eric Snow (inactive). Initials stay with one person for good." / "Jane Doe was marked inactive. Pick someone else, or ask a PM." / "You can't mark yourself inactive." |
+
+Principles applied: sentence case; no ids; reversible actions say how to undo; destructive-sounding
+words avoided ("Remove", "Delete") because nothing is deleted; status never conveyed by colour alone
+(text marker); picker meets the APG combobox keyboard contract; empty states say what to do next
+("No outside people yet. Add consultants or companies you assign RFIs to.").
+
+## Open questions for the user
+
+- **Q1** Ship "Mark inactive" (replacing Remove) early as a small fix, or with the whole directory +
+  Person column release (default: together)?
+- **Q2** Person columns are project-scope only (one owner per RFI). OK, or should INC views be able to
+  carry their own Person column (e.g. "Reviewer" per increment)?
+- **Q3** Excel export: "Eleanor Siow (ES)" in one cell, or initials only (the INC 3 log's "Engr" column
+  holds initials)? Mark inactive/former people in exports or not (default: no marker)?
+- **Q4** "Left the company" also blocks firm Admins/Principals listed in the env settings (default yes).
+  And may PM/Admin still assign a **former** person via "Show inactive / former" (TODO says yes; the
+  earlier note said "no assignment anywhere")? Default: yes, audited.
+- **Q5** Never deleting people vs a privacy/erasure request: if someone asks to be forgotten, anonymise
+  the name in place (keep initials and history) - acceptable as the future answer?
+- **Q6** Initials reserved forever includes typos (a PM types "XQ" then fixes it: "XQ" stays reserved to
+  that person). Acceptable, or allow an Admin to release a reservation never used in any value?
+- **Q7** Excel-log import (spec phase 3) as its own plan right after this one, with a per-log cutover
+  (import, then mark that Excel log read-only)? Until then, should phase 1's release note tell PMs
+  to use NYA columns for **new** RFIs only and keep the Excel log for history? (Recommended default:
+  yes to both; this plan provides `match_person_text` and the "unmatched initials -> no value,
+  listed, Add as outside person" rule the import reuses.)
+- **Q8** Text -> Person conversion writes inactive / former matches (they are historical
+  assignments) with an `inactive_person_assigned` audit. OK, or should inactive matches be left
+  unassigned and listed like unmatched ones? (Recommended default: write them, audited, shown with
+  "(inactive)" in the preview.)
+- **Q9 (round 2, blocker; decide before Task 5)** A Person value holds a **team**: an ordered list of
+  people, first = lead (1,929 of the INC 3 log's 4,136 "Engr" cells name two or more: "AG, AZ",
+  "AM, HDR", up to "CB, YH, HDR, SCHUFF"). Alternative: a fixed pair, "Engr" (lead, one person)
+  plus "Also on it" (several). Recommended default, and what this plan is written for: the ordered
+  list in one column (no schema change; the export writes "AG, AZ" as the log does; the tally
+  counts each listed person).
+- **Q10 (round 2)** The Excel log has one row per **round** (93 RFI numbers appear 2-4 times, e.g.
+  RFI 1392.1 received 2025-09-30 with "CB, YH" and again 2025-11-25 with "CB, YH, HDR, SCHUFF").
+  Recommended default (already the spec's internal-columns round-2 decision): NYA values (the Engr
+  team included) belong to the RFI across every round; the current team is what the app shows and
+  exports; earlier rounds' teams stay in the audit history; the INC 3 log export notes RFIs answered
+  more than once. One export row per round is a logged follow-up. OK for the Engr team too?
+- **Q11 (round 2, default changed round 3)** Engr tally strip visible to everyone with `view`
+  (**default**, as in the Excel log, where every engineer reads the header tally), or PM / Admin /
+  Principal only? Even under the narrower answer, Staff see their own chip ("You: 12 · 3 overdue")
+  and the Unassigned chip.
+- **Q12 (round 3, decide before Task 5; consistency pass 2026-12-05: default now "phase 1 first")**
+  Release cut: internal-columns phase 1 is built now and this plan after Monday, so the default
+  meanwhile is **phase 1 ships before this plan** (Task 5b and internal-columns 8b's Text-"Engr" rule
+  and Person help line are built). Alternative: hold phase 1 and ship it **together** with this plan
+  (the earlier default; phase 1's success case "a PM adds ... Engr" needs the Person column), or phase
+  1 alone first? Under "phase 1 first" (default): this plan's Task 5b (convert same-name Text
+  columns to one Person column: hot store method, preview/convert protocol, view rewrites, dialog)
+  and internal-columns 8b's Text-"Engr" override, disagreement rules and "A Person type is coming"
+  help line are built; under "together" all of those are skipped. Same question as internal-columns
+  open question 3 and the spec's "Release cut (call)".
+
+## Cross-plan dependencies (for the other plan owners / orchestrator)
+
+- Sequence (consistency pass 2026-12-05): `release/next2` -> small-batch (17) -> retire-legacy A-D (no
+  migration) -> internal-columns (18) -> instrumentation (19) -> admin portal (20) -> response dashboard
+  -> people (21) -> Excel-log import (no migration expected). Each migration is checked as next free at
+  build time by its plan's Step 0 (predecessor assert); a mismatch stops the builder, never a renumber.
+- Integration branch `release/next2`: every plan's Step 0 gates check it, never `main`; PRs to `main`
+  are separate **(you)** steps in the same order.
+- Excel-log import (spec phase 3, new plan, orchestrator to schedule in `docs/TODO.md` with a per-log
+  cutover step): reuses `people_directory.match_person_text` and the spec's phase-3 rule (unmatched
+  initials write **no** Person value; listed in the dry run with "Add as outside person" / "Map to"
+  actions), so a Person value is always a directory id.
+- Internal-columns phase 1 (default "phase 1 first", converge r1): the "New NYA column" dialog's Text
+  type help line "Need to assign people? A Person type is coming; Text values can be converted to
+  it." and 8b's Text-"Engr" override / disagreement rules are built (internal-columns plan agrees),
+  and this plan's Task 5b is built. Only under Q12 "together" with phase 1 not yet on `main` are
+  all three skipped.
+- **Internal-columns Task 2 (round 3):** `get_internal_values` selects `c.type` in its one
+  statement and returns `{(column_id, rfi_id): (value_json_text, version, type)}` (fake: its
+  column's type), so the overlay finds Person keys without a `list_internal_columns` read
+  (`test_overlay_one_store_call` unchanged); the overlay ignores the third element in phase 1. If
+  phase 1 is built without it, this plan's Task 5 [HOT] step adds it (Task 5 Step 0 checks).
+- `_NO_PREWARM`: every plan appends alternatives; small-batch's entry should be `views/[^/]+/seen(/undo)?`.
+- Each plan's worktree uses its own `PG_TEST_DB` (`cadocmgr_test_<plan>`), or one global PG turn.
+- Internal-columns phase 1 could add `extra_audit` / `person_id` to `set_internal_value` up front; if it
+  does, this plan's Task 5 [HOT] step shrinks to the person check only.
+- Admin-portal `search_audit(firm_only=True)` is the only firm audit read (this plan builds no
+  `GET /api/firm/audit`; converge r1).
+- **Admin-portal `pms` (converge r1):** admin Task 4b (stage 6) reads `list_members(pid)` role `pm`
+  (or ships `pms` absent with "No PM listed"); this plan's Task 9b switches it to `list_directory`
+  active PMs with `test_admin_responses_pms_skip_inactive_pm`, because after Task 3 `list_members`
+  also returns inactive members.
+- **INC 3 log "Engr" owner (round 2):** Text "Engr" = internal-columns 8b (its round-2
+  "team-or-server" rule); Person "Engr" = this plan's Task 9, extending the same 8b code path. The
+  spec's Phase 4 heading names Task 9.
+- **Rounds (round 2, plan "all"; Q10):** decided in the spec's internal-columns "Hardening round 2"
+  (one row per RFI, values belong to the RFI across rounds, `nya_rounds` note in the INC 3 log
+  export: internal-columns' owner). This plan follows it for the Engr team. Excel-log import plan:
+  duplicate RFI numbers = rounds; take the **latest** round per field (Engr included, through
+  `match_person_cell`) and list every other round in the dry-run report; never pick a row
+  silently.
+- **Excel-log import:** reuses `people_directory.match_person_cell` (team cells), not only
+  `match_person_text`.
+- **Response dashboard (round 3; flipped by the consistency pass 2026-12-05):** the dashboard is built
+  first and owns `backend/nya_ball.py` (`STAMP_TOLERANCE`, `observed_entry`, `with_nya_since`,
+  `ball_state`, `is_overdue`, `due_day`) and `Store.conditions_since` (its Tasks 1 / 3b). This plan's
+  Task 9b imports them; this plan wires the dashboard's `byEngineer` to `people_tally.counts` (awaiting /
+  overdue / answeredWaiting / lead per person; team cells count for each person) and adds the parity test
+  `test_engineer_counts_match_people_tally`. `ViewService.group_items` (Task 9b) is available to the
+  dashboard afterwards.
+  Orchestrator: list "Engr tally (people Task 9b)" as the per-engineer item in `docs/TODO.md`.
+- **Shell commands in other plans (round 2):** `rg` is not on PATH in Git Bash and `**` needs
+  `globstar`; use `grep -rn ... | grep -iE "a|b"` and `grep -rn ... --include=*.test.jsx`, or the
+  Grep tool (retire A1 Steps 1/4, internal-columns Task 3 Step 4; those owners). This plan uses
+  neither.
+
+## Hardening log (round 0)
+
+- FK break on first sign-in (member without directory row) -> **applied**: `_ensure_member_rows` before
+  every reservation (Task 3) + `test_sign_in_derives_initials_for_member_without_directory_row`.
+- `_NO_PREWARM` collisions across plans -> **applied** (people part): append-only regex edits,
+  parametrized route test incl. other plans' routes; small-batch / internal-columns parts noted above.
+- Heal in `list_directory` hides initials clashes -> **applied**: heal under `_lock_initials`,
+  `RETURNING` comparison, WARNING + `initialsConflict` on both rows, `test_heal_reports_initials_clash`.
+- Backfill test unbuildable (`migrate` has no target version) -> **applied**: `_BACKFILL_DIRECTORY` /
+  `_CHECK_DIRECTORY_BACKFILL` constants run directly, as `_migrate_12`.
+- `DATA_TABLES` ordering -> **applied**: `directory_initials`, `directory_people` before `projects`,
+  index-order assertion.
+- Per-row person labels in `_internal` -> **applied**: one `internalPeople` map per response; label used
+  for sort/filter/export; no-id test.
+- Retire-legacy vs internal-columns cache-key order -> **rejected for this plan** (it edits no
+  `_group_result` / `mirror_config` code); the sequence is recorded under Cross-plan dependencies.
+- Task 5 relies on a non-existent `extra_audit` hook -> **applied**: explicit [HOT] store step with
+  `extra_audit`, `person_id`, `FOR SHARE` lock, barrier test.
+- Firm-level audit unreadable -> **applied**: Admin-only `GET /api/firm/audit` (`list_audit(None)`),
+  superseded later by admin-portal `firm_only`.
+- "Inactive" wording vs env Principals/Admins -> **applied**: Review focus 2 and Task 3 reworded; two
+  app tests.
+- Shared wiped `cadocmgr_test` across parallel plans -> **applied**: own `PG_TEST_DB` for this worktree
+  (fallback: global PG turn).
+- No master order with retire-legacy -> **applied** (people part): sequence in Global Constraints; the
+  retire plan's C2 inventory is that plan owner's change.
+- Backfill test on a fully migrated DB (duplicate of the above) -> **applied** with the same split; ON
+  CONFLICT makes it rerunnable and the DO-block check keeps a skipped member loud.
+- Rollback leaves member directory rows without `project_members` -> **applied**: LEFT JOIN, "Former
+  member (no name on file)", WARNING, contract test, rollback note.
+- Radix Popover inside AG Grid popup editor -> **applied**: cmdk directly as the grid editor body,
+  `suppressKeyboardEvent`, set value then `stopEditing()`, click/Enter tests.
+
+## Hardening log (round 1)
+
+- R1-1 (major) floating migration number ("next free number") -> **applied**: 19 fixed, wording
+  removed (Architecture, Global Constraints, Task 2), Step 0 gate `db.MIGRATIONS[-1][0] == 18`,
+  `test_migration_19_objects_exist`, recovery = recreate local DBs; retire-legacy's 20 + its gate and
+  `column_default` check recorded under Cross-plan dependencies for that owner.
+- R1-2 (major) no Excel-log import plan -> **applied (people part)**: sequence slot after this plan,
+  `match_person_text` (Task 1) for it, phase-3 rule fixed in the spec; writing the import plan and the
+  TODO cutover step are the orchestrator's (Cross-plan dependencies, Q7).
+- R1-3 (major) day-one Text "Engr" stranded + INC 3 "Engr" precedence -> **applied**: Task 5b
+  "Convert a Text column to Person" (preview, values-hash CAS, one transaction, unmatched text kept in
+  the archived Text column + summary audit, views re-pointed); phase-1 dialog hint recommended
+  cross-plan; INC 3 rule fixed in spec phase 4 and a loud export note now (Task 9).
+- R1-4 (major) Task 5 written against the pre-hardening overlay -> **applied**: `row[key]` = id
+  Fragment, `_internal` version-only, Person-only parse, one `people_map` helper, `internalPeople` on
+  all six carriers with one test each, `updatedByName` item removed (phase 1 `who()` covers it).
+- R1-5 (minor) migration-number rule inconsistent across plans -> **applied** (same as R1-1).
+- R1-6 (minor) phase-3 unmatched initials vs strict Person ids -> **applied**: spec phase 3 says
+  unmatched initials write no value, listed with "Add as outside person" / "Map to"; Task 5b uses the
+  same rule.
+- R1-7 (major) unmerged `release/next2` ignored -> **applied**: verified (11 commits; pg_store/store/
+  fakes/test_store_contract/app/conditions_cli/MainPage + `useToast.js`); sequence starts at it,
+  Step 0 re-greps anchors by symbol, range lines found by grep, frontend toasts via `useToast`.
+- R1-8 (major) cross-plan gates wait for user deploys -> **applied**: stacked `release/next3`
+  integration branch, gates check it, "merged and deployed first" -> "merged into release/next3";
+  PR/merge to `main` is an explicit (you) step (Task 10 Step 5).
+- R1-9 (major) Tasks 5/7/9 use `_internal[key].value`, `updatedByName`, `InternalEditors.jsx` ->
+  **applied**: Task 7 `displayInternal` reads `row[key]` + per-view `internalPeople` map merged from
+  every response; Task 9 modifies `InternalCell.jsx` / `InternalField.jsx`.
+- R1-10 (major) per-plan PG test DB not set up unattended -> **applied**: verified (`CREATEDB` on the
+  app role, no `.env.local` in plan worktrees, `pg_guard` refuses exported `PG_TEST_DB` with `-n`);
+  `createdb` as `cadocmgr_app` with inline `PGPASSWORD`, every PG command inline
+  `ENV_FILE=<main checkout>/.env.local PG_TEST_DB=cadocmgr_test_people`, never exported (retire A1
+  Step 5 fix belongs to that plan owner).
+- R1-11 (minor) duplicate of R1-1 -> **applied** (same edits).
+
+## Hardening log (round 2)
+
+- R2-1 (major) Task 5b on the pre-round-1 model (`storage_view_id`, `(view_id, rfi_id)` matches) and
+  multi-view "Engr" refused by `name_conflict` -> **applied** (verified: internal-columns plan "values
+  carry no view id", `name_conflict` project-scope rule): Task 5b rewritten: `columnIds` (every
+  same-name non-archived Text column), hash over `(column_id, item_id, version)`, matches by RFI,
+  `conflicting` = different teams across source columns, all sources archived before the create,
+  completeness check -> worded 409 `same_name_column_left_out`, every view re-pointed; tests incl.
+  INC 2 + INC 3 merge and the ES/JB conflict.
+- R2-2 (minor) migration 19 without `lock_timeout` -> **applied**: `SET LOCAL lock_timeout = '5s'`
+  first, shape test + scratch-DB `LockNotAvailable` test (`tests/test_migration_19_lock.py`).
+- R2-3 (minor) deploy skew, new UI vs old API 404 on `/people` -> **applied**: `usePeople`
+  `oldServer` fallback to `/members` (Task 7), setup section keeps listing members with a quiet note
+  (Task 8), vitest cases.
+- R2-4 (blocker) Engr cells name teams (verified: 1,929 of 4,136 filled cells in the INC 3 log's
+  RFIs sheet contain `,`, `/` or ` w/ `) -> **applied with the recommended default, Q9 for the
+  user**: Person value = ordered id list (first = lead), `match_person_cell` splits and matches only
+  when every part resolves, picker multi-select with lead, export "AG, AZ" / "Name (INI); ...",
+  real-shape tests.
+- R2-5 (major, all) one log row per round (verified: 93 duplicate RFI numbers; `inc3_log` returned =
+  first response, text = latest) -> **applied (people part) + Q10**: values belong to the RFI across
+  rounds (already the spec's internal-columns round-2 decision, `nya_rounds` note in the export);
+  per-round rows (follow-up) and the import's latest-round rule routed under Cross-plan
+  dependencies.
+- R2-6 (major) assigned Engr never reaches the INC 3 log export -> **applied**: Task 9 owns the
+  Person part, extending 8b's round-2 team-or-server path (Text "Engr" already mapped there by the
+  internal-columns owner); Person > response tag, disagreement named per RFI in row note + warning;
+  inactive keeps initials; "not in this log yet" note dropped; spec Phase 4 names the owner.
+- R2-7 (major) no per-engineer tally -> **applied**: Task 9b "Engr" tally strip (Total / Overdue per
+  person + Unassigned, dashboard's overdue rule, click filters the table), Q11 for visibility.
+- R2-8 (major) duplicate of R2-1 -> **applied** (same rewrite; test names
+  `test_convert_merges_same_name_view_columns`, `test_convert_cross_column_conflict_listed`,
+  `test_convert_refused_when_a_same_name_column_is_left_out` used).
+- R2-9 (major, all) INC 3 "Engr" has no owner -> **applied** (same as R2-6); the Text "Engr" part is
+  already in internal-columns 8b (round 2); Person and Text "Engr" never coexist, so no precedence
+  between them is needed.
+- R2-10 (major) duplicate of R2-1 -> **applied** (same rewrite).
+- R2-11 (minor) duplicate of R2-2 -> **applied** (same edits).
+- R2-12 (minor) `member_access` / `firm_left` not in the fake's `_GENERATION_NEUTRAL` (verified:
+  `tests/fakes.py` lists `member_role`, `memberships`; others bump) -> **applied**: Task 3 Step 3 +
+  `test_member_access_and_firm_left_do_not_move_view_generation`.
+- R2-13 (minor) `displayInternal` signature break -> **applied**: phase-1 two-argument form kept,
+  optional `people` third argument, parity-fixture test.
+- R2-14 (minor, all) `rg` / `**` shell commands -> **rejected for this plan** (it uses neither,
+  grep-checked); fix recorded for the retire-legacy and internal-columns owners.
+
+## Hardening log (round 3)
+
+- R3-1 (major) tally overdue measured from the first receipt, so sent-back RFIs are never overdue
+  and counts differ from the dashboard -> **applied** (verified: `inc3_log.first_response_at(data,
+  received, ...)` at `backend/inc3_log.py:97`, dashboard `with_nya_since` / `observed_entry`): new
+  pure `backend/nya_ball.py` owned here (dashboard imports it), `Store.conditions_since` moved here,
+  state `awaiting` / `answered_waiting`, `answeredWaiting` counted apart,
+  `test_tally_overdue_after_reentry` + parity tests.
+- R3-2 (major) no count for the PM review queue -> **applied**: Task 9b Status part (one Choice
+  column per view, e.g. "NYA status", option labels as data, retired / unknown / no value counted,
+  click filters), works without a Person column; route generalised to `column-tally`. Shipping it in
+  phase 1 is moot under the Q12 default (one release).
+- R3-3 (minor) Staff can't see the tally Excel already shows them -> **applied**: Q11 default
+  changed to everyone with `view`; a narrower answer still shows Staff their own chip + Unassigned.
+- R3-4 (major) Task 5b / internal-columns 8b exist only for the phase-1-alone cut -> **applied as a
+  user decision**: Q12 (recommended: ship together); Task 5b, its Task 10 checks, the UI row and the
+  cross-plan help line are conditional on "phase 1 alone", stated as that answer's price; spec
+  "Release cut" updated; 8b's Text-Engr part flagged for the internal-columns owner.
+- R3-5 (major) overlay can't tell Person keys under the one-store-call contract -> **applied**
+  (verified: internal-columns Task 2 `get_internal_values` returned `(text, version)`,
+  `test_overlay_one_store_call`): `get_internal_values` also returns `c.type` (edited in the
+  internal-columns plan's interface), Task 5 reads the type from it, Step 0 check + fallback hot
+  step + `test_get_internal_values_returns_column_type`.
+- R3-6 (major) Task 9b needs `views.py` internals no interface provides -> **applied** (verified:
+  `_group_result` `views.py:1956`, `_GroupResult.placed`, `_Snapshot.rows`, `shown_received`):
+  `ViewService.group_items` (hot cross-plan `views.py`, after internal-columns Task 4), returns
+  snapshot `StoredRfi` + shown received date, cache key unchanged, 202 while preparing; four named
+  tests in `tests/test_views_group_items.py`.
+- R3-7 (minor, all) Postgres / timing commands without the inline prefix skip quietly -> **applied**
+  (people part): Global Constraints "PG run" rule (full prefix, `-rs`, a skipped `db` / `timing`
+  test fails the step); Tasks 2, 3, 4, 5, 5b, 9b Step 4 rewritten with the full prefix. The
+  internal-columns commands (Task 4 Step 4, Task 10 Step 3) are that owner's.
+
+## Hardening log (consistency pass, 2026-12-05)
+- consistency pass: build order small-batch -> retire-legacy A-D -> internal-columns -> instrumentation ->
+  admin portal -> response dashboard -> this plan (stage 7, after Monday); migration renumbered 19 -> 21
+  (gate `MIGRATIONS[-1][0] == 20`; 19 = `sync_runs`, 20 = admin audit index; retire has none), every
+  `test_migration_19_*`, `(19, ...)`, `list(range(1, 20))`, `make_scratch_db(18, "m19")` and `'migration-19'`
+  above the hardening logs updated to 21 (nothing has run it yet, so no database holds 19 for it); one
+  integration branch `release/next2`; `nya_ball.py` and `Store.conditions_since` ownership flipped to the
+  dashboard (Task 9b reuses them; no hot store step for `conditions_since`); this plan adds the dashboard's
+  `byEngineer` directory wiring + parity test and the admin portal's People tab; Q12 default now "phase 1
+  first" (Task 5b built).
+
+## Hardening log (converge r1, 2026-12-05)
+- converge r1: left non-member env Admin/Principal kept project-route access (verified `pg_store.py:915` returns None before any left check; `api_deps.py:108-111`) -> applied (member_access computes `left` in the outer SELECT, member via LEFT JOIN LATERAL, one round trip; contract `test_member_access_nonmember_left_returns_none_true`, app `test_left_nonmember_admin_gets_404_on_project_routes`, `test_left_nonmember_principal_gets_404`)
+- converge r1: body contradicted the consistency pass (5b conditional, legacy_mode 409s, gate 18, firm/audit route, highlight_shadow) -> applied (all five fixed in the task bodies; see the items below)
+- converge r1: admin portal `pms` had no stage-7 owner and list_members would list inactive PMs -> applied (Task 9b switches admin `pms` to `list_directory` active PMs, `test_admin_responses_pms_skip_inactive_pm`, Step 0 grep of every `list_members(` consumer; cross-plan bullet; admin plan already reads list_members at stage 6 and names this switch)
+- converge r1: legacy-mode branches in Tasks 5b/9b + `highlight_shadow` (exists today at release-next2 `views.py:1957`, removed by retire C2) -> applied (no mode check, `test_convert_legacy_mode_409` / `test_column_tally_legacy_409` removed, `group_items` uses the rows route's post-retire `_group_result` arguments re-grepped at Step 0)
+- converge r1: Task 5b header said not built under the default -> applied (header rewritten: built by default; skipped only for Q12 "together" with phase 1 not on `main`; Step 0 records `release cut:`; Task 10 Steps 3/6, UI row, cross-plan bullet and Q12 wording updated)
+- converge r1: Task 2 gate `== 18`, copied lock fixture `MIGRATIONS[:18]` -> applied (gate `== 20`; lock test `with make_scratch_db(20, "m21") as pool:` from `tests/scratch_db.py`, fixed DB name and copy fallback removed)
+- converge r1: plan built other plans' work (`GET /api/firm/audit`, `conditions_since` contract test + hot store step) -> applied (route and `test_firm_audit_admin_only` dropped, firm sheet "Recent changes" reads admin `search_audit(firm_only=True)`, test `test_firm_left_event_in_admin_firm_audit`; 9b store step and contract test removed, dashboard's test covers it; `tests/test_nya_ball.py` keeps only `nya_answered_since`-level additions)
+- converge r1: no new user-only questions (Monday section and docs/TODO.md unchanged)
+
+## Hardening log (converge r2, 2026-12-05)
+- converge r2: left env Admin/Principal kept the admin portal's firm routes (`require_firm_viewer` in `app_admin.py`, admin plan :136/:933, env-only `is_admin`/`is_principal` at release-next2 `auth.py:86-88`) -> applied (shared `api_deps.require_active_user` under `require_admin` and `require_firm_viewer`, Task 3 Step 0 grep of every firm dependency, parametrized `test_left_firm_user_refused_on_firm_routes` over all `/api/admin/*` + `/api/firm/*`, `test_left_admin_me_hides_admin`, Review Focus 2 extended)
+- converge r2: `reserve-from-audit` silently missed sign-in-derived initials (verified release-next2 `pg_store.py:906-935` fill branch has no `_audit`; `remove_member` :895-904 audits no initials) -> applied (CLI lists every deleted member with initials source or "initials unknown", exit 1; `test_reserve_from_audit_reports_sign_in_derived_initials_unknown`; Task 3 sign-in fill writes `member_name_filled` with initials + `test_sign_in_name_fill_audits_initials`, `person_inactivated` carries initials; Task 3 "What can go wrong" names the import file as the only reliable source; Task 10 Step 6 runs reserve-from-audit first)
+- converge r2: no new user-only questions (Monday section and docs/TODO.md unchanged; supplying NR/JP initials is a Task 10 Step 6 operator step, not a decision)
+
+## Hardening log (converge r3, 2026-12-05)
+- converge r3: dashboard `extra_key` / stamp handed to Task 9b but never built (verified response-dashboard.md :188, :191, :210-211, :671; no `internal_values_stamp` / `extra_key` in this plan) -> applied (Task 9b bullet wires `DashboardService.summary(..., extra_key=(person column id, stamp))` into `DASHBOARD_FACTS`; stamp = phase 1's `Store.internal_stamp` (count + sum(xmin), commit-order independent) when Step 0 finds it, else [HOT] fallback `internal_values_stamp` in both stores + `_GENERATION_NEUTRAL` (sum(xmin), not max(updated_at)); `test_internal_stamp_moves_on_person_set_and_clear`, `test_engineer_breakdown_and_stamp_key`; Step 3 "no hot store step" and Global Constraints Hot files fixed (Hot files also now name Task 5b's store part, which it already was))
+- converge r3: Task 5b convert locked source columns before the project row, reverse of phase 1 create/update/archive (verified release-next2 `pg_store.py:680-685` `_lock_project`, `:1082-1085` `_locked_views`; internal-columns plan :479/:491/:575-576) -> applied (step 1 takes the project lock first, then columns in sorted id order; lock order project -> columns -> directory rows -> value rows; Postgres barrier test `test_convert_concurrent_source_rename_no_deadlock`)
+- converge r3: Task 9b `groupTotal` compared with the project-wide group badge count (verified release-next2 `pg_store.py:2180-2187` `view_group_counts` GROUP BY view_group; `views.py:2128-2130` `counts_by_group`) and "each once" contradicted team-of-two -> applied (`groupTotal` = distinct `group_items` ids = group-1 items + review; test asserts against that, proves != badge in an INC fixture, union-of-rfiIds invariant, team of two under both; "What can go wrong" updated)
+- converge r3: no new user-only questions (Monday section and docs/TODO.md unchanged)
