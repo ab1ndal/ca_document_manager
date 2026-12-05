@@ -8,8 +8,7 @@
 import { projectKey } from "./viewCache.js";
 
 const CACHE_KIND = "fieldCatalog";
-// The pre-catalog cache of GET /rfis/attributes; still holds that list on servers without
-// GET /fields, and is dropped once a catalog is saved.
+// The retired pre-catalog cache of GET /rfis/attributes: removed on the next load.
 const OLD_CACHE_KIND = "fieldTypes";
 
 // Same shape as the backend's opaque-id check (fields._UUID): a whole-string UUID, any case.
@@ -162,30 +161,8 @@ export function resolveColumns(savedFields, catalog) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Field source: the catalog when the server has GET /fields, else today's picker list
-// (GET /rfis/attributes; servers without the catalog routes). A source is {catalog}, {legacy}
-// or null (nothing loaded and nothing cached: built-ins only, never a raw key).
-
-const isLabel = (s) => typeof s === "string" && s.trim() !== "" && !isOpaqueId(s.trim());
-
-/**
- * Today's /rfis/attributes list -> picker fields ({key, label, type, category, options?}).
- * Entries without a human label (or with an id as their label) are left out.
- */
-export function legacyPickerFields(list) {
-  if (!Array.isArray(list)) return [];
-  return list
-    .filter((a) => isObject(a) && typeof a.key === "string" && a.key && isLabel(a.label))
-    .map((a) => {
-      const out = { key: a.key, label: a.label, type: a.type || inferType(a.key), category: a.category };
-      if (Array.isArray(a.options) && a.options.length) {
-        out.options = a.options
-          .filter((o) => isObject(o) && isLabel(o.label))
-          .map((o) => ({ key: o.key, label: o.label }));
-      }
-      return out;
-    });
-}
+// Field source: the project's catalog (GET /fields). A source is {catalog} or null (nothing
+// loaded and nothing cached: built-ins only, never a raw key).
 
 /**
  * Saved fields with their formatting type filled from a picker list (picker type wins over a
@@ -201,71 +178,36 @@ export function fillFieldTypes(savedFields, picker) {
 
 /** Picker fields of a source. */
 export function sourcePickerFields(source) {
-  if (source?.catalog) return pickerFields(source.catalog);
-  if (source?.legacy) return legacyPickerFields(source.legacy);
-  return [];
+  return source?.catalog ? pickerFields(source.catalog) : [];
 }
 
-/**
- * Columns (table and export alike) of a saved field list under a source. Legacy: every saved
- * field with its saved label (today's behaviour), except one whose header would be an id.
- */
+/** Columns (table and export alike) of a saved field list under a source (null: built-ins only). */
 export function sourceColumns(savedFields, source) {
-  if (source?.catalog) return resolveColumns(savedFields, source.catalog);
-  if (source?.legacy) {
-    return fillFieldTypes(savedFields, legacyPickerFields(source.legacy)).filter((f) =>
-      f.label == null ? !isOpaqueId(f.key) : isLabel(f.label)
-    );
-  }
-  return resolveColumns(savedFields, null);
+  return resolveColumns(savedFields, source?.catalog ?? null);
 }
 
-function readCachedLegacyFields(projectId) {
-  try {
-    const raw = localStorage.getItem(projectKey(projectId, OLD_CACHE_KIND));
-    const parsed = raw ? JSON.parse(raw) : null;
-    return Array.isArray(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function saveCachedLegacyFields(projectId, list) {
-  try {
-    localStorage.setItem(projectKey(projectId, OLD_CACHE_KIND), JSON.stringify(list));
-  } catch {
-    /* storage full or blocked: the in-memory list still applies */
-  }
-}
-
-/** The cached source for first paint: a cached catalog, else a cached legacy list, else null. */
+/** The cached source for first paint: a cached catalog, else null. Drops the retired legacy cache. */
 export function readCachedFieldSource(projectId) {
+  try {
+    localStorage.removeItem(projectKey(projectId, OLD_CACHE_KIND));
+  } catch {
+    /* storage blocked: nothing cached to drop */
+  }
   const catalog = readCachedFieldCatalog(projectId);
-  if (catalog) return { catalog };
-  const legacy = readCachedLegacyFields(projectId);
-  return legacy ? { legacy } : null;
+  return catalog ? { catalog } : null;
 }
 
 /**
- * Fetch the project's fields and cache them: GET /fields, or today's GET /rfis/attributes when
- * the server has no such route (404) or answers with a wrong shape. Other errors (timeout,
- * offline, 5xx) reject so the caller keeps its cached source.
+ * Fetch the project's field catalog (GET /fields) and cache it. Any failure (404, a wrong shape,
+ * another project's catalog, timeout, offline, 5xx) rejects so the caller keeps its cached
+ * source; without one, saved custom columns are skipped.
  * api: the project-scoped wrapper (api.forProject(id)).
  */
 export async function loadFieldSource(api, projectId, opts) {
-  let catalog = null;
-  try {
-    catalog = normalizeCatalog(await api.get("/fields?kind=rfi", opts));
-  } catch (err) {
-    if (err?.status !== 404) throw err;
+  const catalog = normalizeCatalog(await api.get("/fields?kind=rfi", opts));
+  if (!catalog || catalog.projectId !== String(projectId)) {
+    throw new Error("field catalog has an unexpected shape");
   }
-  if (catalog && catalog.projectId === String(projectId)) {
-    saveCachedFieldCatalog(projectId, catalog);
-    return { catalog };
-  }
-  const res = await api.get("/rfis/attributes", opts);
-  const list = Array.isArray(res) ? res : res?.attributes;
-  if (!Array.isArray(list)) throw new Error("field list has an unexpected shape");
-  saveCachedLegacyFields(projectId, list);
-  return { legacy: list };
+  saveCachedFieldCatalog(projectId, catalog);
+  return { catalog };
 }

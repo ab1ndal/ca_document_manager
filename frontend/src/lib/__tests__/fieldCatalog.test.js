@@ -8,7 +8,6 @@ import {
   isOpaqueId,
   inferType,
   fillFieldTypes,
-  legacyPickerFields,
   sourceColumns,
   sourcePickerFields,
   loadFieldSource,
@@ -282,17 +281,6 @@ describe("fillFieldTypes", () => {
 });
 
 describe("field sources", () => {
-  // Today's GET /rfis/attributes list (servers without GET /fields).
-  const legacyList = () => [
-    { key: "customIdentifier", label: "RFI#", type: "string", category: "core" },
-    { key: "createdAt", label: "Created At", type: "datetime", category: "dates" },
-    {
-      key: INC, label: "Increment", type: "string", category: "customAttributes",
-      options: [{ key: OPT1, label: "INC 1" }, { key: OPT2, label: OPT2 }],
-    },
-    { key: SECRET, label: SECRET, type: "string", category: "customAttributes" },
-    { key: ZONE, label: "", category: "customAttributes" },
-  ];
   const saved = () => [
     { key: "customIdentifier", label: "RFI #", order: 1, enabled: true },
     { key: INC, label: "Increment (saved)", order: 2, enabled: true },
@@ -301,27 +289,6 @@ describe("field sources", () => {
     { key: SECRET, label: SECRET, order: 5, enabled: true },
     { key: ZONE, order: 6, enabled: true },
   ];
-  const allStrings = (x) =>
-    x === null || x === undefined ? [] : typeof x === "string" ? [x]
-      : Array.isArray(x) ? x.flatMap(allStrings)
-        : typeof x === "object" ? Object.values(x).flatMap(allStrings) : [];
-
-  it("legacy picker drops entries labelled with an id or not at all", () => {
-    const out = legacyPickerFields(legacyList());
-    expect(out.map((f) => f.key)).toEqual(["customIdentifier", "createdAt", INC]);
-    expect(out[2].options).toEqual([{ key: OPT1, label: "INC 1" }]);
-    expect(legacyPickerFields(null)).toEqual([]);
-  });
-
-  it("legacy columns keep today's behaviour: saved labels, all saved fields, picker types", () => {
-    const out = sourceColumns(saved(), { legacy: legacyList() });
-    expect(out.map((f) => f.key)).toEqual(["customIdentifier", INC, "createdAt", "receivedByNyaAt"]);
-    expect(out[0].label).toBe("RFI #");
-    expect(out[1].label).toBe("Increment (saved)");
-    expect(out[2]).toMatchObject({ label: "Created", type: "datetime" });
-    expect(out[3]).toMatchObject({ label: "Received by NYA", type: "datetime" });
-    for (const f of out) expect(f.label).not.toMatch(UUID_RE);
-  });
 
   it("catalog source resolves like resolveColumns; null source keeps built-ins only", () => {
     const cat = normalizeCatalog(rawCatalog());
@@ -331,6 +298,14 @@ describe("field sources", () => {
     ]);
     expect(sourcePickerFields({ catalog: cat })).toEqual(pickerFields(cat));
     expect(sourcePickerFields(null)).toEqual([]);
+  });
+
+  it("a stale legacy source shape is ignored (built-ins only, no picker)", () => {
+    const legacy = [{ key: INC, label: "Increment", type: "string", category: "customAttributes" }];
+    expect(sourcePickerFields({ legacy })).toEqual([]);
+    expect(sourceColumns(saved(), { legacy }).map((f) => f.key)).toEqual([
+      "customIdentifier", "createdAt", "receivedByNyaAt",
+    ]);
   });
 
   describe("loadFieldSource / readCachedFieldSource", () => {
@@ -352,34 +327,21 @@ describe("field sources", () => {
       expect(readCachedFieldSource("p1").catalog.version).toBe(12);
     });
 
-    it("falls back to GET /rfis/attributes when /fields is missing (404)", async () => {
-      const api = {
-        get: vi.fn(async (path) => {
-          if (path.startsWith("/fields")) throw notFound();
-          return { attributes: legacyList() };
-        }),
-      };
-      const src = await loadFieldSource(api, "p1");
-      expect(api.get.mock.calls.map((c) => c[0])).toEqual(["/fields?kind=rfi", "/rfis/attributes"]);
-      expect(src).toEqual({ legacy: legacyList() });
-      expect(readCachedFieldSource("p1")).toEqual({ legacy: legacyList() });
-      // what the UI renders from it never carries an id
-      for (const s of allStrings([
-        sourcePickerFields(src).map((f) => [f.label, f.options?.map((o) => o.label)]),
-        sourceColumns(saved(), src).map((f) => f.label),
-      ])) {
-        expect(s).not.toMatch(UUID_RE);
-      }
+    it("fieldCatalog: /fields 404 does not call /rfis/attributes", async () => {
+      const api = { get: vi.fn(async () => { throw notFound(); }) };
+      await expect(loadFieldSource(api, "p1")).rejects.toThrow();
+      expect(api.get.mock.calls.map((c) => c[0])).toEqual(["/fields?kind=rfi"]);
     });
 
-    it("falls back when /fields answers with a wrong shape or another project", async () => {
+    it("a wrong shape or another project's catalog rejects (no legacy call)", async () => {
       for (const reply of [{ nope: 1 }, rawCatalog(3, { projectId: "other" })]) {
-        const api = { get: vi.fn(async (path) => (path.startsWith("/fields") ? reply : legacyList())) };
-        expect(await loadFieldSource(api, "p1")).toEqual({ legacy: legacyList() });
+        const api = { get: vi.fn(async () => reply) };
+        await expect(loadFieldSource(api, "p1")).rejects.toThrow();
+        expect(api.get).toHaveBeenCalledTimes(1);
       }
     });
 
-    it("other /fields errors reject and keep the cache (no legacy call)", async () => {
+    it("other /fields errors reject and keep the cache", async () => {
       saveCachedFieldCatalog("p1", rawCatalog(4));
       const api = { get: vi.fn(async () => { throw Object.assign(new Error("x"), { status: 500 }); }) };
       await expect(loadFieldSource(api, "p1")).rejects.toThrow();
@@ -387,23 +349,22 @@ describe("field sources", () => {
       expect(readCachedFieldSource("p1").catalog.version).toBe(4);
     });
 
-    it("a bad legacy reply rejects", async () => {
-      const api = {
-        get: vi.fn(async (path) => {
-          if (path.startsWith("/fields")) throw notFound();
-          return { x: 1 };
-        }),
-      };
-      await expect(loadFieldSource(api, "p1")).rejects.toThrow();
-    });
-
-    it("a saved catalog replaces the cached legacy list; nothing cached -> null", () => {
+    it("fieldCatalog: legacy cache key removed on load", () => {
+      storage.setItem("cadm:p1:fieldTypes", JSON.stringify([{ key: "title", label: "Title" }]));
       expect(readCachedFieldSource("p1")).toBeNull();
-      storage.setItem("cadm:p1:fieldTypes", JSON.stringify(legacyList()));
-      expect(readCachedFieldSource("p1")).toEqual({ legacy: legacyList() });
+      expect(storage._m.has("cadm:p1:fieldTypes")).toBe(false);
       saveCachedFieldCatalog("p1", rawCatalog(2));
       expect(readCachedFieldSource("p1").catalog.version).toBe(2);
-      expect(storage._m.has("cadm:p1:fieldTypes")).toBe(false);
+    });
+
+    it("first visit with /fields failing and no cached catalog: built-ins only, saved custom columns skipped", async () => {
+      const api = { get: vi.fn(async () => { throw Object.assign(new Error("x"), { status: 503 }); }) };
+      await expect(loadFieldSource(api, "p1")).rejects.toThrow();
+      const source = readCachedFieldSource("p1");
+      expect(source).toBeNull();
+      const cols = sourceColumns(saved(), source);
+      expect(cols.map((f) => f.key)).toEqual(["customIdentifier", "createdAt", "receivedByNyaAt"]);
+      for (const f of cols) expect(f.label).not.toMatch(UUID_RE);
     });
   });
 });
