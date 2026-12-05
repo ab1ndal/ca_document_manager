@@ -507,6 +507,22 @@ def test_entry_point_skipped_outside_conditions_mode(monkeypatch):
     assert spy.calls == []
 
 
+def test_prewarm_skips_project_without_views(monkeypatch):
+    """A new project starts in conditions mode with no views: the entry point is empty and a
+    kick builds nothing (no error)."""
+    from tests.fakes import InMemoryStore
+    store = InMemoryStore()
+    store.create_project(P, "New", "acc", "a@nya.com")
+    pw = GroupPrewarmer(debounce=0)
+    svc = ViewService(store, P, prewarm=pw)
+    assert svc.effective_mode() == "conditions"
+    assert svc.entry_groups() == []
+    pw.register(svc)
+    spy = BuildSpy(monkeypatch)
+    assert pw.kick(P) and pw.wait_idle(P)
+    assert spy.calls == []
+
+
 def test_last_requested_default_group_kept_past_max_age(monkeypatch):
     store = _small_store()
     t = [0.0]

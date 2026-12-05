@@ -3215,18 +3215,18 @@ def test_scope_doc_reads_legacy_projects_scope(store):
     assert store.get_config(CND, "scope") is None  # the project row, not app_config
 
 
-def test_conditions_mode_default_legacy_set_and_audit(store, clock, rfi_factory):
+def test_conditions_mode_set_and_audit(store, clock, rfi_factory):
     from backend.store import CONDITIONS_MODES
 
     assert CONDITIONS_MODES == ("legacy", "shadow", "conditions")
     p = store.create_project(CND, "Cond", "acc", "a@nyase.com")
-    assert (p["conditions_mode"], p["scope_version"], p["scope_hash"]) == ("legacy", 0, None)
-    assert store.list_projects()[0]["conditions_mode"] == "legacy"
+    assert (p["conditions_mode"], p["scope_version"], p["scope_hash"]) == ("conditions", 0, None)
+    assert store.list_projects()[0]["conditions_mode"] == "conditions"
     got = store.set_conditions_mode(CND, "shadow", "admin@nyase.com")
     assert got["conditions_mode"] == "shadow" == store.get_project(CND)["conditions_mode"]
     (audit, *_) = store.list_audit(CND)
     assert (audit["action"], audit["by"], audit["detail"]) == (
-        "conditions_mode_set", "admin@nyase.com", {"before": "legacy", "after": "shadow"})
+        "conditions_mode_set", "admin@nyase.com", {"before": "conditions", "after": "shadow"})
     n = len(store.list_audit(CND))
     with pytest.raises(ValueError):
         store.set_conditions_mode(CND, "auto", "admin@nyase.com")
@@ -3234,9 +3234,53 @@ def test_conditions_mode_default_legacy_set_and_audit(store, clock, rfi_factory)
     assert len(store.list_audit(CND)) == n
     with pytest.raises(KeyError):
         store.set_conditions_mode("nope-1", "legacy", "admin@nyase.com")
-    _legacy(store, clock, rfi_factory)  # a registered existing project starts legacy too
+
+
+def test_new_project_starts_in_conditions_mode(store):
+    p = store.create_project(CND, "Cond", "acc", "a@nyase.com")
+    assert p["conditions_mode"] == "conditions"
+    assert store.get_project(CND)["conditions_mode"] == "conditions"
+    assert p["highlight_source"] == "rules"
+
+
+def test_new_project_has_no_views_and_default_rules(store):
+    from backend.conditions import project as cproject
+    from backend.conditions.history import DEFAULT_RECEIVED
+    from backend.store import NYA_SCOPE
+
+    p = store.create_project(CND, "Cond", "acc", "a@nyase.com")
+    assert p["scope"] == {"rfi": NYA_SCOPE}
+    assert store.get_settings_doc(CND, "received:rfi") == {"version": 0, "value": None}
+    assert cproject.received_definition(store, CND) == DEFAULT_RECEIVED
+    assert store.list_views(CND, "rfi", None) == []
+
+
+def test_register_existing_uses_conditions_and_rules(store, clock, rfi_factory):
+    _legacy(store, clock, rfi_factory)
     store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
-    assert store.get_project(LEGACY)["conditions_mode"] == "legacy"
+    p = store.get_project(LEGACY)
+    assert (p["conditions_mode"], p["highlight_source"]) == ("conditions", "rules")
+    store.unregister_existing(LEGACY, "admin@nya.com")  # a re-registration stays conditions
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    p = store.get_project(LEGACY)
+    assert (p["conditions_mode"], p["highlight_source"]) == ("conditions", "rules")
+
+
+def test_new_project_mode_audit_unchanged(store):
+    store.create_project(CND, "Cond", "acc", "a@nyase.com")
+    assert [a["action"] for a in store.list_audit(CND)] == ["project_created"]
+
+
+def test_create_project_names_conditions_mode_in_sql(store):
+    p = store.create_project(CND, "Cond", "acc", "a@nyase.com")
+    assert p["conditions_mode"] == "conditions"
+    if isinstance(store, InMemoryStore):
+        return
+    with store._pool.connection() as conn:
+        default = conn.execute(
+            "SELECT column_default FROM information_schema.columns"
+            " WHERE table_name = 'projects' AND column_name = 'conditions_mode'").fetchone()[0]
+    assert default == "'legacy'::text"  # the column default is unchanged: the INSERT names it
 
 
 def test_received_v2_and_backlog_order(store, rfi_factory):
@@ -4397,7 +4441,7 @@ def test_rules_bad_item_kind(store):
     assert store.list_highlight_rules(HP, "rfi") == [r]
 
 
-def test_new_project_source_rules_existing_legacy(store, clock, rfi_factory):
+def test_new_project_source_rules_existing_rules(store, clock, rfi_factory):
     from backend.store import HIGHLIGHT_SOURCES
 
     assert HIGHLIGHT_SOURCES == ("legacy", "rules")
@@ -4406,7 +4450,7 @@ def test_new_project_source_rules_existing_legacy(store, clock, rfi_factory):
     assert store.list_projects()[0]["highlight_source"] == "rules"
     _legacy(store, clock, rfi_factory)
     store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
-    assert store.get_project(LEGACY)["highlight_source"] == "legacy"
+    assert store.get_project(LEGACY)["highlight_source"] == "rules"
 
 
 def test_set_highlight_source_audit_once(store, clock):

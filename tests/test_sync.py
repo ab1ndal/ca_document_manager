@@ -949,7 +949,7 @@ def test_legacy_mode_search_bodies_unchanged(clock):
     rfis = [fx.make_rfi(), other(), fx.make_rfi(status="closed")]
     store, acc = make_env(clock, rfis)
     # a stored condition scope does not change any search while the mode is legacy
-    set_scope(store, status_in("closed"))
+    set_scope(store, status_in("closed"), mode="legacy")  # new projects start in conditions
     assert store.get_project(PID)["conditions_mode"] == "legacy"
     sync_(acc, store, "full", clock)
     full = [b for b in searches(acc) if "fields" not in b]

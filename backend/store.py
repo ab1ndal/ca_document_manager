@@ -1809,7 +1809,9 @@ class Store(Protocol):
 
     # projects, members, audit (`by` = the acting user's upn; unknown project -> KeyError)
     def create_project(self, project_id: str, name: str, connector: str, by: str) -> dict:
-        """New project in status `setup`, `highlight_source` "rules". Bad id/connector or
+        """New project in status `setup`, `conditions_mode` "conditions" (named in the
+        INSERT; the column default is still 'legacy' until the schema contract),
+        `highlight_source` "rules". Bad id/connector or
         duplicate id -> ValueError."""
         ...
 
@@ -1902,7 +1904,8 @@ class Store(Protocol):
     def register_existing(self, project_id: str, name: str, by: str,
                           seed_people: dict[str, str]) -> dict:
         """One transaction: create the project (status `active`, `connector_settings =
-        {"project_id": project_id}`, `highlight_source` "legacy": today's flags), relabel the
+        {"project_id": project_id}`, `conditions_mode` "conditions", `highlight_source`
+        "rules"), relabel the
         'global' connection rows to `project_id` (tokens and counters untouched), `merge_people(project_id, seed_people, "seed")`, audit
         `project_registered`. Already registered, a bad id/name, or nothing to register (no
         'global' connection and no data rows under the id) -> ValueError. Returns

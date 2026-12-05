@@ -32,7 +32,8 @@ from backend.settings import Settings
 from backend.store import DiscoveredField
 from backend.sync import NO_PICK_CHECK, run_sync
 from tests import fixtures as fx
-from tests.fakes import FakeAcc, InMemoryStore
+from tests.fakes import (FakeAcc, InMemoryStore, force_conditions_mode,
+                         force_highlight_source)
 
 P = fx.PROJECT_ID
 BASE = f"/api/projects/{P}"
@@ -137,6 +138,9 @@ def setup_project(store, *, connect=True):
     if connect:
         store.replace_connection("global", "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
     store.register_existing(P, "Test project", "admin@nya.com", {})
+    # legacy-path tests (INC views by name, flags.json): Phase C/D rebuild or delete them
+    force_conditions_mode(store, P, "legacy")
+    force_highlight_source(store, P, "legacy")
     store.upsert_member(P, USER.upn, "staff", "admin@nya.com")
     store.upsert_member(P, PM.upn, "pm", "admin@nya.com")
 

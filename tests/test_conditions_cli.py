@@ -16,7 +16,7 @@ from backend.conditions_legacy import LEGACY_TAG_SET, legacy_received, legacy_sc
 from backend.fields import increment_options
 from backend.store import Decision, ViewDecision
 from tests import fixtures as fx
-from tests.fakes import FakeAcc, InMemoryStore
+from tests.fakes import FakeAcc, InMemoryStore, force_conditions_mode
 from tests.test_activity import assign, entry
 
 PID = fx.PROJECT_ID
@@ -32,6 +32,7 @@ SAVED = {"INC 3": {"searchTerm": "slab OR INC 3", "fields": ["title", "status"]}
 def store(clock):
     s = InMemoryStore(now=clock)
     s.create_project(PID, "Project", "acc", "a@nya.com")
+    force_conditions_mode(s, PID, "legacy")  # a legacy project to migrate (until Phase C)
     s.replace_connection(PID, "at", "rt", 3600, ME, "NYA")
     s.set_config(PID, "rfi_types", fx.RFI_TYPES)
     s.set_config(PID, "increments", SAVED)

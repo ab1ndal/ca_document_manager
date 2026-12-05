@@ -614,11 +614,13 @@ class PostgresStore:
                     "    OR EXISTS (SELECT 1 FROM acc_identity WHERE id = %(p)s)",
                     {"p": project_id}).fetchone()[0]:
                 raise ValueError(f"project {project_id!r} already has a connection")
-            # highlight_source 'legacy': the existing project keeps today's flags until switched
+            # conditions mode + highlight rules: the only live path (legacy mode is retired)
             conn.execute(
                 "INSERT INTO projects (id, name, connector, connector_settings, scope, status,"
-                " highlight_source, created_at, created_by, updated_at, updated_by)"
-                " VALUES (%s, %s, 'acc', %s, %s, 'active', 'legacy', %s, %s, %s, %s)",
+                " conditions_mode, highlight_source, created_at, created_by, updated_at,"
+                " updated_by)"
+                " VALUES (%s, %s, 'acc', %s, %s, 'active', 'conditions', 'rules',"
+                " %s, %s, %s, %s)",
                 (project_id, name, Jsonb({"project_id": project_id}), Jsonb(default_scope()),
                  now, by, now, by))
             if has_legacy:
@@ -690,9 +692,10 @@ class PostgresStore:
         try:
             with self._tx() as conn:
                 row = conn.execute(
-                    "INSERT INTO projects (id, name, connector, scope, status,"
+                    # conditions_mode named (the column default is still 'legacy')
+                    "INSERT INTO projects (id, name, connector, scope, status, conditions_mode,"
                     " created_at, created_by, updated_at, updated_by)"
-                    " VALUES (%s, %s, %s, %s, 'setup', %s, %s, %s, %s)"
+                    " VALUES (%s, %s, %s, %s, 'setup', 'conditions', %s, %s, %s, %s)"
                     f" RETURNING {_PROJECT_COLS}",
                     (project_id, name, connector, Jsonb(default_scope()), now, by, now, by)
                 ).fetchone()

@@ -463,7 +463,6 @@ class InMemoryStore:
             self.create_project(project_id, name, "acc", by)
             p = self._projects[project_id]
             p["status"], p["connector_settings"] = "active", {"project_id": project_id}
-            p["highlight_source"] = "legacy"  # today's flags until switched
             self._audit.pop()  # registered, not created: one audit entry
             if legacy is not None:
                 self._conns[project_id] = self._conns.pop(LEGACY_CONNECTION_ID)
@@ -541,7 +540,7 @@ class InMemoryStore:
                 "status": "setup", "created_at": now, "created_by": by,
                 "updated_at": now, "updated_by": by,
                 "scope_version": 0, "scope_hash": None, "involvement_hash": None,
-                "conditions_mode": "legacy",
+                "conditions_mode": "conditions",  # named in the INSERT; column default legacy
                 "highlight_source": "rules"}
             self._audit_add(project_id, by, "project_created",
                             {"name": name, "connector": connector})
@@ -1955,6 +1954,33 @@ _GENERATION_ROWS_ONLY = frozenset({"mark_deleted", "decide_view_atomic",
 # Writes that write nothing (and so never move it) when their data argument (index after
 # `self`) is empty, as the Postgres store does.
 _GENERATION_EMPTY_NOOP = {"set_activity_log": 1, "set_rfi_comments": 1, "record_discovered": 2}
+
+
+def force_conditions_mode(store, project_id: str, mode: str) -> None:
+    """Test-only: set a project's `conditions_mode` without the store API or an audit row
+    (new projects start in conditions mode; legacy-path tests set it until Phase C removes
+    them). In memory: the row; Postgres: direct SQL through the test pool."""
+    _force_project_column(store, project_id, "conditions_mode", mode)
+
+
+def force_highlight_source(store, project_id: str, source: str) -> None:
+    """Test-only: as `force_conditions_mode`, for `highlight_source`."""
+    _force_project_column(store, project_id, "highlight_source", source)
+
+
+def _force_project_column(store, project_id, column, value) -> None:
+    assert column in ("conditions_mode", "highlight_source")
+    while not isinstance(store, InMemoryStore) and "_store" in vars(store):
+        store = store._store  # a forwarding test wrapper
+    if isinstance(store, InMemoryStore):
+        with store._lock:
+            store._projects[project_id][column] = value
+            store._moved()
+        return
+    with store._pool.connection() as conn:
+        n = conn.execute(f"UPDATE projects SET {column} = %s WHERE id = %s",
+                         (value, project_id)).rowcount
+    assert n == 1, project_id
 
 
 def _bumps_generation(fn):
