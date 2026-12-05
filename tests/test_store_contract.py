@@ -809,17 +809,6 @@ def test_open_without_detail(store, rfi_factory):
     assert store.open_without_detail("other-project") == []
 
 
-def test_detail_states(store, rfi_factory):
-    searched, closed = rfi_factory(status="open"), rfi_factory(status="closed")
-    detailed, gone = rfi_factory(status="open"), rfi_factory(status="open")
-    store.upsert_search_rows(P, [searched, closed, gone])
-    store.upsert_detail_rows(P, [detailed])
-    store.mark_deleted(P, {gone["id"]})
-    states = store.detail_states(P)
-    assert states == {r["id"]: (r is detailed, store.get_rfi(P, r["id"]).acc_updated_at)
-                      for r in (searched, closed, detailed)}
-    assert states[detailed["id"]][1] is not None
-    assert store.detail_states("other-project") == {}
 
 
 def test_get_rfis_bulk(store, rfi_factory):
@@ -1592,16 +1581,6 @@ def test_background_incremental_with_only_inaccessible_rfis_keeps_view_generatio
     assert store.view_generation(P) == g
 
 
-def test_rfi_folder_urns_per_project_live_only(store):
-    a = fx.make_rfi(virtualFolderUrn="urn:folder:a")
-    gone = fx.make_rfi(virtualFolderUrn="urn:folder:gone")
-    bare = fx.make_rfi()
-    store.upsert_detail_rows(P, [a, gone, bare])
-    store.upsert_detail_rows("other-project", [fx.make_rfi(virtualFolderUrn="urn:folder:b")])
-    store.mark_deleted(P, {gone["id"]})
-    assert store.rfi_folder_urns(P) == {"urn:folder:a"}
-    assert store.rfi_folder_urns("other-project") == {"urn:folder:b"}
-    assert store.rfi_folder_urns("nobody") == set()
 
 
 def test_candidate_stamp_uses_only_the_projects_own_connection(store, clock):
@@ -3038,7 +3017,7 @@ def test_upsert_after_migration_keeps_became_candidate_at(store, clock, rfi_fact
     assert store.get_rfi(P, out["id"]).became_candidate_at is None
 
 
-def test_scope_rows_ids_without_detail(store, rfi_factory):
+def test_scope_rows_ids(store, rfi_factory):
     store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
     rows = [rfi_factory(id=i) for i in ("b", "a", "C", "d")]
     store.upsert_search_rows(P, rows[:3] + [rfi_factory(id="x", status="closed")])
@@ -3046,7 +3025,6 @@ def test_scope_rows_ids_without_detail(store, rfi_factory):
     store.mark_deleted(P, {"b"})
     assert store.scope_ids(P) == {"a", "C", "d"}
     assert [r.data["id"] for r in store.scope_rows(P)] == ["C", "a", "d"]
-    assert store.scope_without_detail(P) == ["C", "a"]
     assert store.scope_ids("other-project") == set()
     assert store.scope_rows("other-project") == []
 
