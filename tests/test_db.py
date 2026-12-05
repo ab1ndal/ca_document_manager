@@ -16,15 +16,24 @@ class _Rows:
     def fetchall(self):
         return self._rows
 
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
 
 class _Conn:
-    def __init__(self, tables):
+    """Answers by query text: the database name, the table lookup, anything else nothing."""
+
+    def __init__(self, tables, dbname="cadocmgr_test"):
         self.tables = tables
+        self.dbname = dbname
         self.executed = []
 
     def execute(self, query, params=None):
         self.executed.append((query, params))
-        if len(self.executed) == 1:
+        text = _text(query)
+        if "current_database()" in text:
+            return _Rows([(self.dbname,)])
+        if "pg_tables" in text:
             return _Rows([(t,) for t in self.tables])
         return _Rows([])
 
@@ -43,13 +52,16 @@ def _text(query) -> str:
 
 
 def test_truncate_all_empties_every_table_in_the_schema_but_migrations():
-    # a newer branch's table (FK -> projects) must be truncated too, in the same statement
+    # a newer branch's table (FK -> projects) must be truncated too, in the same statement;
+    # audit_log's TRUNCATE guard (migration 17) is opened for this transaction only
     conn = _Conn(["projects", "rfis", "highlight_rules", 'odd"name'])
     db.truncate_all(_Pool(conn))
-    (lookup, lookup_params), (truncate, truncate_params) = conn.executed
+    (name, _), (lookup, lookup_params), (allow, allow_params), (truncate, truncate_params) =         conn.executed
+    assert "current_database()" in _text(name)
     lookup = _text(lookup)
     assert "pg_tables" in lookup and "current_schema()" in lookup
     assert "schema_migrations" in lookup or "schema_migrations" in (lookup_params or ())
+    assert _text(allow) == "SET LOCAL cadocmgr.allow_audit_truncate = 'on'" and allow_params is None
     assert truncate_params is None
     assert _text(truncate) == 'TRUNCATE "projects", "rfis", "highlight_rules", "odd""name"'
 
@@ -57,7 +69,23 @@ def test_truncate_all_empties_every_table_in_the_schema_but_migrations():
 def test_truncate_all_with_no_data_tables_runs_nothing():
     conn = _Conn([])
     db.truncate_all(_Pool(conn))
-    assert len(conn.executed) == 1
+    assert len(conn.executed) == 2  # the name check and the lookup; no SET, no TRUNCATE
+
+
+@pytest.mark.parametrize("name", ["cadocmgr_dev", "cadocmgr", "cadocmgr_testing"])
+def test_truncate_all_refused_on_non_test_db(name):
+    conn = _Conn(["projects", "audit_log"], dbname=name)
+    with pytest.raises(RuntimeError, match="not a test database"):
+        db.truncate_all(_Pool(conn))
+    assert len(conn.executed) == 1  # only the current_database() lookup
+
+
+def test_is_test_db_name():
+    for ok in ("cadocmgr_test", "cadocmgr_test_smallbatch", "x_test_m17"):
+        assert db.is_test_db_name(ok), ok
+    for bad in ("cadocmgr", "cadocmgr_dev", "cadocmgr_testing", "test", "Cadocmgr_test",
+                "cadocmgr_test_", "", "cadocmgr_guard_smallbatch"):
+        assert not db.is_test_db_name(bad), bad
 
 
 # ---------------------------------------------------------------------- statement timeout

@@ -2,6 +2,7 @@
 versioned schema migrations."""
 from __future__ import annotations
 
+import re
 import threading
 import time
 import weakref
@@ -691,16 +692,37 @@ def migrate(pool: ConnectionPool) -> list[int]:
     return applied_now
 
 
+# audit_log refuses TRUNCATE (migration 17) unless the transaction set this to 'on' and the
+# database is a test database (only `truncate_all` does).
+AUDIT_TRUNCATE_GUC = "cadocmgr.allow_audit_truncate"
+# Test database names: "<anything>_test" or "<anything>_test_<suffix>" (per-plan test databases).
+# Used by truncate_all (re.fullmatch on current_database()) and, as the same literal, by the
+# migration 17 trigger.
+TEST_DB_PATTERN = "^[a-z0-9_]*_test(_[a-z0-9_]+)?$"
+
+
+def is_test_db_name(name: str) -> bool:
+    return re.fullmatch(TEST_DB_PATTERN, name or "") is not None
+
+
 def truncate_all(pool: ConnectionPool) -> None:
     """Empty every data table (tests only). Keeps schema_migrations.
 
-    Every table in the current schema, not just DATA_TABLES: a test database can carry tables
-    from a newer branch's migration (with foreign keys to ours), and TRUNCATE refuses to empty
-    a referenced table unless its referrers are in the same statement."""
+    Refused (RuntimeError, nothing run but the name lookup) unless the database is a test
+    database (`TEST_DB_PATTERN`). Every table in the current schema, not just DATA_TABLES: a
+    test database can carry tables from a newer branch's migration (with foreign keys to ours),
+    and TRUNCATE refuses to empty a referenced table unless its referrers are in the same
+    statement."""
     with pool.connection() as conn:
+        name = conn.execute("SELECT current_database()").fetchone()[0]
+        if not is_test_db_name(name):
+            raise RuntimeError(f"truncate_all refused: {name!r} is not a test database "
+                               "(name must end in _test or _test_<suffix>)")
         tables = [r[0] for r in conn.execute(
             "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
             " AND tablename <> %s ORDER BY tablename", ("schema_migrations",)).fetchall()]
         if tables:
+            # audit_log refuses TRUNCATE unless this transaction allows it (migration 17)
+            conn.execute(f"SET LOCAL {AUDIT_TRUNCATE_GUC} = 'on'")
             conn.execute(sql.SQL("TRUNCATE {}").format(
                 sql.SQL(", ").join(sql.Identifier(t) for t in tables)))

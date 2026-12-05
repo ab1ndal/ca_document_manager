@@ -13,6 +13,7 @@ from collections.abc import Mapping
 
 from dotenv import dotenv_values
 
+from backend.db import TEST_DB_PATTERN, is_test_db_name
 from backend.settings import DEFAULT_PG_HOST, env_file_path, is_local_host, is_plain_db_name
 
 
@@ -60,6 +61,7 @@ def pg_test_db(environ: Mapping, file_values: Mapping, parallel: bool) -> str | 
         raise PgTestRefused(
             f"PG_TEST_DB equals PG_DB ({test_db!r}): the tests wipe it; use the test database "
             "(cadocmgr_test)")
+    _require_test_name(test_db)
     return test_db
 
 
@@ -73,3 +75,13 @@ def check_resolved(test_db: str, settings) -> None:
     if test_db == settings.pg_db:
         raise PgTestRefused(f"PG_TEST_DB equals the resolved PG_DB ({test_db!r}): the tests "
                             "wipe it")
+    _require_test_name(test_db)
+
+
+def _require_test_name(test_db: str) -> None:
+    """Only a test database name (`*_test` / `*_test_<suffix>`): `db.truncate_all` and the
+    audit_log TRUNCATE guard (migration 17) accept nothing else."""
+    if not is_test_db_name(test_db):
+        raise PgTestRefused(
+            f"PG_TEST_DB {test_db!r} is not a test database name (must match "
+            f"{TEST_DB_PATTERN}, e.g. cadocmgr_test or cadocmgr_test_<suffix>)")

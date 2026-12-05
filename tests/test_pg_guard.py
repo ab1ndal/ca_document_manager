@@ -15,7 +15,7 @@ def test_unset_is_the_fast_suite():
 def test_local_host_runs_the_variants():
     assert pg_test_db({"PG_TEST_DB": "cadocmgr_test", **LOCAL}, {}, False) == "cadocmgr_test"
     for host in ("127.0.0.1", "::1"):
-        assert pg_test_db({"PG_TEST_DB": "t", "PG_HOST": host}, {}, False) == "t"
+        assert pg_test_db({"PG_TEST_DB": "t_test", "PG_HOST": host}, {}, False) == "t_test"
 
 
 def test_env_file_value_used_in_one_process():
@@ -45,9 +45,9 @@ def test_default_host_is_remote_so_refused():
 def test_environment_wins_over_env_file():
     # the shell points at Azure, the file at localhost: the shell wins (as python-dotenv)
     with pytest.raises(PgTestRefused, match="not local"):
-        pg_test_db({"PG_TEST_DB": "t", "PG_HOST": "pg.example.com"}, LOCAL, False)
-    assert pg_test_db({"PG_TEST_DB": "t", "PG_HOST": "localhost"},
-                      {"PG_HOST": "pg.example.com"}, False) == "t"
+        pg_test_db({"PG_TEST_DB": "t_test", "PG_HOST": "pg.example.com"}, LOCAL, False)
+    assert pg_test_db({"PG_TEST_DB": "t_test", "PG_HOST": "localhost"},
+                      {"PG_HOST": "pg.example.com"}, False) == "t_test"
 
 
 def test_test_db_equal_to_app_db_refused():
@@ -112,3 +112,22 @@ def test_check_resolved_settings():
                                                         pg_db="cadocmgr_dev"))
     with pytest.raises(PgTestRefused, match="plain database name"):
         check_resolved("dbname=x host=evil", ok)
+
+
+@pytest.mark.parametrize("name", ["cadocmgr_test", "cadocmgr_test_smallbatch"])
+def test_test_database_names_accepted(name):
+    assert pg_test_db({"PG_TEST_DB": name, **LOCAL}, {}, False) == name
+
+
+@pytest.mark.parametrize("name", ["cadocmgr_devcopy", "mytests", "cadocmgr_testing"])
+def test_non_test_database_names_refused(name):
+    with pytest.raises(PgTestRefused, match="not a test database name"):
+        pg_test_db({"PG_TEST_DB": name, **LOCAL}, {}, False)
+
+
+def test_check_resolved_refuses_a_non_test_name():
+    from types import SimpleNamespace
+    resolved = SimpleNamespace(pg_host="localhost", pg_db="cadocmgr_dev")
+    check_resolved("cadocmgr_test_smallbatch", resolved)
+    with pytest.raises(PgTestRefused, match="not a test database name"):
+        check_resolved("mytests", resolved)
