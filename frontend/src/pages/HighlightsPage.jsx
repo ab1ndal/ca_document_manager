@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
 import { AppTitle } from "@/components/BrandMark";
 import Toaster from "@/components/Toaster";
+import { useToast } from "@/hooks/useToast";
 import { ConfirmDialog, Note, Section } from "@/components/setup/parts";
 import RuleList from "@/components/highlights/RuleList";
 // Loaded on demand: keeps the condition editor out of the list's first paint.
@@ -25,7 +26,6 @@ import { settingsErrorText } from "@/lib/conditionsSetup";
 import { isConditionsMode, readRememberedView, selectedViewFromUrl } from "@/lib/views";
 
 const TIMEOUT_MS = 8000;
-const TOAST_MS = 6000;
 const RULES_PATH = "/highlight-rules";
 const rulePath = (id) => `${RULES_PATH}/${encodeURIComponent(id)}`;
 
@@ -69,8 +69,7 @@ export default function HighlightsPage({
   const [confirm, setConfirm] = useState(null); // {kind: "delete", row} | {kind: "discard", then}
   const [deleting, setDeleting] = useState(false);
   const [announce, setAnnounce] = useState("");
-  const [toasts, setToasts] = useState([]);
-  const toastIdRef = useRef(0);
+  const { toasts, toast, dismissToast } = useToast();
   const nameRef = useRef(null);
   const openerRef = useRef(null);
   const lastOpenerRef = useRef(null); // focus target when a dialog closes over a closed editor
@@ -93,15 +92,6 @@ export default function HighlightsPage({
   const palette = useMemo(() => (Array.isArray(payload?.palette) ? payload.palette : []), [payload]);
   const rows = useMemo(() => ruleRows(payload), [payload]);
 
-  const dismissToast = useCallback((id) => setToasts((t) => t.filter((x) => x.id !== id)), []);
-  const toast = useCallback(
-    (message, kind = "info") => {
-      const id = ++toastIdRef.current;
-      setToasts((t) => [...t.filter((x) => x.message !== message), { id, message, kind }].slice(-4));
-      setTimeout(() => dismissToast(id), TOAST_MS);
-    },
-    [dismissToast]
-  );
 
   /** Re-read the rules; resolves to the fresh payload (null on failure). */
   const reload = useCallback(async () => {
