@@ -11,7 +11,7 @@ import re
 import threading
 import time
 import zipfile
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
@@ -2078,11 +2078,83 @@ def test_scheduler_full_only_in_offhours_window(env, clock):
     assert _tick_and_join(sch, env.coord)["mode"] == "incremental"
 
 
-def test_scheduler_full_overdue_runs_outside_window(env, clock):
+def test_scheduler_full_overdue_waits_for_next_window(env, clock):
     sch = _app_scheduler(env, clock, wait=lambda t: True)
     _tick_and_join(sch, env.coord)  # first full at 04:00 PT
-    clock.advance(hours=49)  # 05:00 PT, > 2x interval overdue (window missed, e.g. host asleep)
+    clock.advance(hours=49)  # 05:00 PT, window missed (e.g. host asleep): never outside 01-05
+    assert _tick_and_join(sch, env.coord)["mode"] == "incremental"
+    clock.advance(hours=20)  # 01:00 PT next night: the missed full sync catches up
     assert _tick_and_join(sch, env.coord)["mode"] == "full"
+
+
+def _full_sch(clock, last_pt=None):
+    """Scheduler whose project A had its last full success at `last_pt` (Pacific wall time)."""
+    from backend.scheduler import FULL_SYNC_TZ
+    rts = _runtimes("A")
+    sch, store = _multi(clock, rts)
+    if last_pt is not None:
+        at = clock()
+        clock.set(last_pt.replace(tzinfo=FULL_SYNC_TZ).astimezone(timezone.utc))
+        store.start_sync("A", "full")
+        store.finish_sync("A", "full", "ok", {}, [], None, None)
+        clock.set(at)
+    return sch
+
+
+def _pt(*a):
+    from backend.scheduler import FULL_SYNC_TZ
+    return datetime(*a, tzinfo=FULL_SYNC_TZ).astimezone(timezone.utc)
+
+
+def test_full_due_anchored_to_window_not_age():
+    """A full sync that finished late (04:30 PT) is due again at 01:00 PT the next night, not
+    24 h later (the start time used to drift later each day and slip past 05 PT)."""
+    from tests.fakes import FakeClock
+    clock = FakeClock(_pt(2026, 12, 4, 1, 0))
+    sch = _full_sch(clock, datetime(2026, 12, 3, 4, 30))
+    assert sch.full_due("A") is True
+    # already ran inside today's window: not due again today
+    sch = _full_sch(clock, datetime(2026, 12, 4, 1, 0))
+    clock.set(_pt(2026, 12, 4, 4, 59))
+    assert sch.full_due("A") is False
+    # outside the window never, however old
+    clock.set(_pt(2026, 12, 9, 5, 0))
+    assert sch.full_due("A") is False
+    clock.set(_pt(2026, 12, 9, 0, 59))
+    assert sch.full_due("A") is False
+    clock.set(_pt(2026, 12, 9, 1, 0))
+    assert sch.full_due("A") is True
+
+
+def test_full_due_dst_safe():
+    from tests.fakes import FakeClock
+    # spring forward 2027-03-14: last full 01:30 PT the night before, 23.5 h old
+    clock = FakeClock(_pt(2027, 3, 14, 1, 0))
+    assert _full_sch(clock, datetime(2027, 3, 13, 1, 30)).full_due("A") is True
+    clock.set(_pt(2027, 3, 14, 4, 59))  # 04:59 PDT, still inside the window
+    assert _full_sch(clock, datetime(2027, 3, 14, 1, 10)).full_due("A") is False
+    # fall back 2026-11-01 (25 h day): 01:30 PDT ran, 01:30 PST (same wall day) is not due
+    clock = FakeClock(datetime(2026, 11, 1, 9, 30, tzinfo=timezone.utc))  # 01:30 PST
+    assert _full_sch(clock, datetime(2026, 11, 1, 1, 10)).full_due("A") is False
+    clock.set(datetime(2026, 11, 2, 9, 0, tzinfo=timezone.utc))  # 01:00 PST next day
+    assert _full_sch(clock, datetime(2026, 11, 1, 1, 10)).full_due("A") is True
+
+
+def test_full_every_counts_whole_days():
+    """FULL_SYNC_EVERY_SECONDS keeps its meaning in whole days: 172800 = every other night."""
+    from tests.fakes import FakeClock
+    clock = FakeClock(_pt(2026, 12, 4, 1, 0))
+    rts = _runtimes("A")
+    store = InMemoryStore(now=clock)
+    sch = Scheduler(lambda: list(rts.values()), store, every=600, full_every=2 * 86400,
+                    now=clock, incremental_hours=None)
+    clock.set(_pt(2026, 12, 3, 4, 30))
+    store.start_sync("A", "full")
+    store.finish_sync("A", "full", "ok", {}, [], None, None)
+    clock.set(_pt(2026, 12, 4, 1, 0))
+    assert sch.full_due("A") is False
+    clock.set(_pt(2026, 12, 5, 1, 0))
+    assert sch.full_due("A") is True
 
 
 def test_scheduler_full_when_older_than_interval(env, clock):

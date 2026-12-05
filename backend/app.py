@@ -9,8 +9,9 @@ sync pool) from
 - the in-process `Scheduler` - per syncable project, without waiting (at most
   `MAX_CONCURRENT_SYNCS` at once, failing projects back off), an incremental every
   `SYNC_EVERY_SECONDS` (default 600, 0 disables) between 06 and 20 PT only (outside, only a
-  user's Sync now / on-open refresh syncs) and a full sync (01-05 PT only) when the last
-  full success is older than `FULL_SYNC_EVERY_SECONDS` (default 86400);
+  user's Sync now / on-open refresh syncs) and a full sync once per Pacific night in the
+  01-05 PT window (never outside it, except a project's first ever; a missed window catches
+  up in the next), every `FULL_SYNC_EVERY_SECONDS` / 86400 nights (default 86400 = nightly);
 - `POST /api/projects/{pid}/sync` and an ACC (re)connect to a different account (full sync).
 
 Each project has a runtime (client, views, sync coordinator) in `app.state.registry`. Every
