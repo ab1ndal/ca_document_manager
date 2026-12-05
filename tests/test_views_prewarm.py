@@ -567,3 +567,41 @@ def test_startup_prewarm_off_by_env(clock, monkeypatch):
         assert getattr(env.app.state, "startup_prewarm", None) is None
     assert env.app.state.registry.prewarm_all() == 0
     assert spy.calls == []
+
+
+@pytest.mark.parametrize("path", [
+    "views/inc-1/seen", "views/inc-1/seen/undo", "views/refresh", "sync", "conditions/try",
+    "conditions/tags/parse", "audit/export"])
+def test_no_prewarm_routes(path):
+    from backend.runtime import _NO_PREWARM
+    assert _NO_PREWARM.match(path)
+
+
+def test_seen_undo_does_not_kick_prewarm(monkeypatch):
+    """A 200 POST to .../seen/undo neither kicks the pre-warm nor forgets the generation."""
+    import asyncio
+
+    from backend import runtime
+
+    kicks: list[str] = []
+    forgot: list[str] = []
+    monkeypatch.setattr(runtime, "forget_generation", forgot.append)
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    async def receive():
+        return {"type": "http.request"}
+
+    async def send(message):
+        pass
+
+    mw = runtime.PrewarmOnWrite(app, kicks.append)
+    for path, kicked in ((f"/api/projects/{P}/views/inc-1/seen/undo", False),
+                         (f"/api/projects/{P}/views/inc-1/seen", False),
+                         (f"/api/projects/{P}/views/inc-1/decisions", True)):
+        asyncio.run(mw({"type": "http", "method": "POST", "path": path}, receive, send))
+        assert (kicks == [P]) is kicked and (forgot == [P]) is kicked, path
+        kicks.clear()
+        forgot.clear()

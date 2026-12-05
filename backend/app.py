@@ -208,6 +208,11 @@ class SeenBody(BaseModel):
     cutoff: str
 
 
+class SeenUndoBody(BaseModel):
+    cutoff: str
+    previous: str | None
+
+
 class IncrementsBody(BaseModel):
     configs: dict[str, Any]
 
@@ -1012,11 +1017,27 @@ def _add_routes(app: FastAPI) -> None:
         try:
             saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user)
             if saved is not None:  # read and checked once: handed on
-                views.mark_seen_view(view, ctx.user, body.cutoff, view=saved)
+                out = views.mark_seen_view(view, ctx.user, body.cutoff, view=saved)
             else:
-                views.mark_seen(view, ctx.user, body.cutoff, project=ctx.project)
+                out = views.mark_seen(view, ctx.user, body.cutoff, project=ctx.project)
         except ValueError as e:
             return _bad_request(str(e))
+        # `cutoff` is the stored mark (Undo echoes it exactly); `undoable`: this call moved it
+        return {"ok": True, **out}
+
+    @app.post("/api/projects/{pid}/views/{view}/seen/undo")
+    def seen_undo(request: Request, view: str, body: SeenUndoBody,
+                  ctx: ProjectCtx = Depends(project_access("view"))):
+        """Undo of "mark all seen" (compare-and-set): 409 seen_moved when the mark changed since
+        (another tab, a second click; nothing written). Same key resolution as `seen`."""
+        try:
+            saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user)
+            restored = ctx.runtime.views.undo_seen(view, ctx.user, body.cutoff, body.previous,
+                                                   project=ctx.project, saved=saved)
+        except ValueError as e:
+            return _bad_request(str(e))
+        if not restored:
+            return _error("seen_moved", 409)
         return {"ok": True}
 
     add_condition_routes(app)  # saved views, Try it, schema, settings (/views/order first)

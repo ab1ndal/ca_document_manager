@@ -1475,12 +1475,26 @@ class InMemoryStore:
         with self._lock:
             return self._visits.get((project_id, user_oid, view))
 
-    def set_last_seen(self, project_id, user_oid, view, cutoff) -> None:
+    def set_last_seen(self, project_id, user_oid, view, cutoff):
         with self._lock:
             key = (project_id, user_oid, view)
             cur = self._visits.get(key)
             if cur is None or cutoff > cur:
                 self._visits[key] = cutoff
+            return cur, self._visits[key]
+
+    def undo_last_seen(self, project_id, user_oid, view, *, cutoff, previous) -> bool:
+        with self._lock:
+            key = (project_id, user_oid, view)
+            if self._visits.get(key) != cutoff:
+                return False
+            if previous is None:
+                del self._visits[key]
+            elif previous < cutoff:
+                self._visits[key] = previous
+            else:
+                return False
+            return True
 
     def copy_visits(self, project_id, mapping) -> int:
         with self._lock:
@@ -1921,7 +1935,8 @@ _GENERATION_NEUTRAL = frozenset({
     "rfi_rows_versioned",
     # writes no view reads
     "set_raw_tokens", "reseal_tokens", "create_oauth_state", "consume_oauth_state",
-    "add_audit", "start_sync", "heartbeat", "finish_sync", "set_last_seen", "copy_visits",
+    "add_audit", "start_sync", "heartbeat", "finish_sync", "set_last_seen", "undo_last_seen",
+    "copy_visits",
     "set_crawl_signatures", "record_shadow",
     # bookkeeping views never read (`history_attempts`); a mark moves it only when it changes
     "history_attempted", "set_history_attempted", "set_history_inaccessible",

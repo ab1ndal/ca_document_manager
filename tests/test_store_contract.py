@@ -1061,6 +1061,105 @@ def test_visits_monotonic(store, clock):
     assert store.get_last_seen("other-project", "oid", "INC 3") is None
 
 
+def test_set_last_seen_returns_previous_and_stored(store, clock):
+    c1 = clock().replace(microsecond=123456)
+    assert store.set_last_seen(P, "oid", "INC 3", c1) == (None, c1)
+    c2 = c1 + timedelta(minutes=5)
+    assert store.set_last_seen(P, "oid", "INC 3", c2) == (c1, c2)
+    c0 = c1 - timedelta(hours=1)  # backwards: nothing moves
+    assert store.set_last_seen(P, "oid", "INC 3", c0) == (c2, c2)
+    assert store.get_last_seen(P, "oid", "INC 3") == c2
+    # the client echoes the ISO string: it must round-trip microsecond-exact
+    assert parse_ts(c2.isoformat()) == store.get_last_seen(P, "oid", "INC 3")
+
+
+def test_undo_last_seen_restores_previous(store, clock):
+    c1 = clock()
+    c2 = c1 + timedelta(minutes=5, microseconds=7)
+    store.set_last_seen(P, "oid", "INC 3", c1)
+    previous, stored = store.set_last_seen(P, "oid", "INC 3", c2)
+    assert store.undo_last_seen(P, "oid", "INC 3", cutoff=stored, previous=previous) is True
+    assert store.get_last_seen(P, "oid", "INC 3") == c1
+    # a second undo with the same values finds a different mark: nothing changes
+    assert store.undo_last_seen(P, "oid", "INC 3", cutoff=stored, previous=previous) is False
+    assert store.get_last_seen(P, "oid", "INC 3") == c1
+
+
+def test_undo_last_seen_without_previous_removes_mark(store, clock):
+    previous, stored = store.set_last_seen(P, "oid", "INC 3", clock())
+    assert previous is None
+    assert store.undo_last_seen(P, "oid", "INC 3", cutoff=stored, previous=None) is True
+    assert store.get_last_seen(P, "oid", "INC 3") is None
+    assert store.undo_last_seen(P, "oid", "INC 3", cutoff=stored, previous=None) is False
+
+
+def test_undo_last_seen_refused_when_mark_moved(store, clock):
+    a = clock()
+    b = a + timedelta(minutes=1)
+    prev_a, stored_a = store.set_last_seen(P, "oid", "INC 3", a)
+    store.set_last_seen(P, "oid", "INC 3", b)  # another tab moved it on
+    assert store.undo_last_seen(P, "oid", "INC 3", cutoff=stored_a, previous=prev_a) is False
+    assert store.get_last_seen(P, "oid", "INC 3") == b
+
+
+def test_undo_last_seen_never_moves_forward(store, clock):
+    a = clock()
+    store.set_last_seen(P, "oid", "INC 3", a)
+    later = a + timedelta(hours=1)
+    assert store.undo_last_seen(P, "oid", "INC 3", cutoff=a, previous=later) is False
+    assert store.undo_last_seen(P, "oid", "INC 3", cutoff=a, previous=a) is False
+    assert store.get_last_seen(P, "oid", "INC 3") == a
+
+
+def test_undo_last_seen_other_user_untouched(store, clock):
+    a = clock()
+    store.set_last_seen(P, "oid", "INC 3", a)
+    store.set_last_seen(P, "oid2", "INC 3", a)
+    store.set_last_seen("other-project", "oid", "INC 3", a)
+    assert store.undo_last_seen(P, "oid", "INC 3", cutoff=a, previous=None) is True
+    assert store.get_last_seen(P, "oid2", "INC 3") == a
+    assert store.get_last_seen("other-project", "oid", "INC 3") == a
+    assert store.get_last_seen(P, "oid", "INC 4") is None
+
+
+@pytest.mark.db
+def test_concurrent_first_marks_never_both_report_none(pg_store, clock):
+    """Two first marks at once: only one may report previous=None; the other's previous is
+    the winner's mark, so its Undo restores that mark instead of deleting the row."""
+    from backend import pg_store as pg_store_mod
+
+    second = pg_store_mod.PostgresStore(pg_store._pool, now=clock, box=pg_store._box)
+    t = clock()
+    cutoffs = [t, t + timedelta(seconds=1)]
+    barrier = threading.Barrier(2)
+    results: list = [None, None]
+    errors: list = []
+
+    def mark(i, store):
+        try:
+            barrier.wait(timeout=10)
+            results[i] = store.set_last_seen(P, "oid", "INC 3", cutoffs[i])
+        except Exception as e:  # noqa: BLE001 - reported below
+            errors.append(e)
+
+    threads = [threading.Thread(target=mark, args=(i, s))
+               for i, s in enumerate((pg_store, second))]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=30)
+    assert not errors
+    nones = [r for r in results if r[0] is None]
+    assert len(nones) == 1
+    winner = nones[0]
+    loser = next(r for r in results if r is not winner)
+    assert loser[0] == winner[1]
+    undoable = loser[1] > loser[0]  # the loser moved the winner's mark on
+    assert pg_store.undo_last_seen(P, "oid", "INC 3", cutoff=loser[1],
+                                   previous=loser[0]) is undoable
+    assert pg_store.get_last_seen(P, "oid", "INC 3") == winner[1]  # never deleted
+
+
 # ====================================================================== locks (both)
 
 def test_sync_lock_basic(store):
@@ -1361,7 +1460,8 @@ def test_view_generation_moves_on_view_input_writes_only(store, clock):
     store.get_rfi_derived(P, [r["id"]]), store.view_rows(P, None), store.sync_health(P)
     assert store.view_generation(P) == g
     # writes views never read never move it
-    store.set_last_seen(P, "oid-1", "inc-3", clock())
+    _, stored = store.set_last_seen(P, "oid-1", "inc-3", clock())
+    assert store.undo_last_seen(P, "oid-1", "inc-3", cutoff=stored, previous=None)
     store.start_sync(P, "incremental")
     store.heartbeat(P, "incremental")
     store.finish_sync(P, "incremental", "ok", {}, [], None, clock())

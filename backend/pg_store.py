@@ -2531,14 +2531,46 @@ class PostgresStore:
                 (project_id, user_oid, view)).fetchone()
         return row[0] if row else None
 
-    def set_last_seen(self, project_id, user_oid, view, cutoff) -> None:
+    def set_last_seen(self, project_id, user_oid, view, cutoff):
+        # Lock-then-insert-or-update, not one CTE: `SELECT ... FOR UPDATE` locks nothing when
+        # the row does not exist, so two concurrent first marks would both report None and the
+        # loser's Undo would delete the winner's mark.
+        key = {"p": project_id, "u": user_oid, "v": view, "c": cutoff}
+        locked = ("SELECT last_seen_at FROM user_visits"
+                  " WHERE project_id = %(p)s AND user_oid = %(u)s AND view = %(v)s FOR UPDATE")
         with self._tx() as conn:
-            conn.execute(
-                "INSERT INTO user_visits (project_id, user_oid, view, last_seen_at)"
-                " VALUES (%s, %s, %s, %s)"
-                " ON CONFLICT (project_id, user_oid, view) DO UPDATE"
-                " SET last_seen_at = GREATEST(user_visits.last_seen_at, excluded.last_seen_at)",
-                (project_id, user_oid, view, cutoff))
+            row = conn.execute(locked, key).fetchone()
+            if row is None:
+                made = conn.execute(
+                    "INSERT INTO user_visits (project_id, user_oid, view, last_seen_at)"
+                    " VALUES (%(p)s, %(u)s, %(v)s, %(c)s)"
+                    " ON CONFLICT (project_id, user_oid, view) DO NOTHING"
+                    " RETURNING last_seen_at", key).fetchone()
+                if made is not None:
+                    return None, made[0]
+                # a concurrent first mark won (ON CONFLICT waited for its commit): its value
+                row = conn.execute(locked, key).fetchone()
+            stored = conn.execute(
+                "UPDATE user_visits SET last_seen_at = GREATEST(last_seen_at, %(c)s)"
+                " WHERE project_id = %(p)s AND user_oid = %(u)s AND view = %(v)s"
+                " RETURNING last_seen_at", key).fetchone()[0]
+        return row[0], stored
+
+    def undo_last_seen(self, project_id, user_oid, view, *, cutoff, previous) -> bool:
+        key = {"p": project_id, "u": user_oid, "v": view, "c": cutoff, "prev": previous}
+        with self._tx() as conn:
+            if previous is None:
+                cur = conn.execute(
+                    "DELETE FROM user_visits WHERE project_id = %(p)s AND user_oid = %(u)s"
+                    " AND view = %(v)s AND last_seen_at = %(c)s", key)
+            elif previous >= cutoff:
+                return False
+            else:
+                cur = conn.execute(
+                    "UPDATE user_visits SET last_seen_at = %(prev)s"
+                    " WHERE project_id = %(p)s AND user_oid = %(u)s AND view = %(v)s"
+                    " AND last_seen_at = %(c)s", key)
+            return cur.rowcount == 1
 
     def copy_visits(self, project_id, mapping) -> int:
         n = 0

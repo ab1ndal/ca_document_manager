@@ -72,6 +72,19 @@ def view_of(env, view_id, headers=AUTH):
 
 # ====================================================================== access matrix
 
+def test_seen_undo_on_others_private_view_404(cenv):
+    vid = new_view(cenv, PM_AUTH, name="PM only").json()["id"]
+    r = cenv.http.post(f"{BASE}/views/{vid}/seen", headers=PM_AUTH,
+                       json={"cutoff": "2026-11-25T12:00:00+00:00"})
+    assert r.status_code == 200 and r.json()["undoable"] is True
+    undo = {"cutoff": r.json()["cutoff"], "previous": None}
+    for headers in (AUTH, ADMIN_AUTH):  # someone else's private view: as unknown
+        assert cenv.http.post(f"{BASE}/views/{vid}/seen/undo", headers=headers,
+                              json=undo).status_code == 404
+    assert cenv.http.post(f"{BASE}/views/{vid}/seen/undo", headers=PM_AUTH,
+                          json=undo).status_code == 200
+
+
 def test_others_private_view_404_even_for_admin(cenv):
     r = new_view(cenv, name="Ursula only")
     assert r.status_code == 201, r.text
@@ -412,7 +425,7 @@ def test_decisions_by_id_need_conditions_mode_and_legacy_names_still_route(env):
     # seen by id works in any mode (keyed by the view id), by name as today
     cutoff = {"cutoff": "2026-11-25T12:00:00+00:00"}
     assert env.http.post(f"{BASE}/views/inc-3/seen", headers=AUTH, json=cutoff).json() == \
-        {"ok": True}
+        {"ok": True, "previous": None, "cutoff": cutoff["cutoff"], "undoable": True}
     assert env.store.get_last_seen(P, "oid-user", "inc-3") is not None
     assert env.http.post(f"{BASE}/views/INC%203/seen", headers=AUTH,
                          json=cutoff).status_code == 200
@@ -1158,5 +1171,10 @@ def test_saved_view_decision_and_seen_read_the_view_once(clock):
     env.store.view_reads = 0
     r = env.http.post(f"{BASE}/views/inc-3/seen", headers=AUTH,
                       json={"cutoff": "2026-11-25T12:00:00+00:00"})
-    assert r.json() == {"ok": True} and env.store.get_last_seen(P, "oid-user", "inc-3")
+    assert r.json()["ok"] is True and env.store.get_last_seen(P, "oid-user", "inc-3")
+    assert env.store.view_reads == 1
+    env.store.view_reads = 0
+    r = env.http.post(f"{BASE}/views/inc-3/seen/undo", headers=AUTH,
+                      json={"cutoff": r.json()["cutoff"], "previous": None})
+    assert r.status_code == 200 and env.store.get_last_seen(P, "oid-user", "inc-3") is None
     assert env.store.view_reads == 1

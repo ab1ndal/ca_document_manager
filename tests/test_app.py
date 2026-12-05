@@ -27,6 +27,7 @@ from backend.app import RefreshCoordinator, Scheduler, create_app
 from backend.auth import User
 from backend.errors import AccAuthExpired, AccError, AuthRequired, ServiceUnavailable
 from backend.projects import ProjectRuntime
+from backend.rfi_columns import parse_ts
 from backend.settings import Settings
 from backend.store import DiscoveredField
 from backend.sync import NO_PICK_CHECK, run_sync
@@ -199,6 +200,8 @@ PROTECTED = [
     ("GET", f"{BASE}/views/INC%203", None, "view"),
     ("POST", f"{BASE}/views/INC%203/decisions", DECISION, "decide"),
     ("POST", f"{BASE}/views/INC%203/seen", {"cutoff": "2026-11-25T12:00:00+00:00"}, "view"),
+    ("POST", f"{BASE}/views/INC%203/seen/undo",
+     {"cutoff": "2026-11-25T12:00:00+00:00", "previous": None}, "view"),
     ("POST", f"{BASE}/views/refresh", None, "view"),
     ("POST", f"{BASE}/sync", None, "view"),
     ("GET", f"{BASE}/rfis/attributes", None, "view"),
@@ -1352,6 +1355,37 @@ def test_decision_conflict_409_with_row(env):
     assert env.store.get_last_seen(P, "oid-user", "INC 3") is not None
     assert env.http.post(f"{BASE}/views/INC%203/seen", headers=AUTH,
                          json={"cutoff": "not a date"}).status_code == 400
+
+
+def test_seen_undo_route(env, clock):
+    url = f"{BASE}/views/INC%203/seen"
+    first = env.http.post(url, headers=AUTH, json={"cutoff": fx.iso(clock())})
+    assert first.status_code == 200
+    one = first.json()
+    assert one["ok"] and one["previous"] is None and one["undoable"] is True
+    clock.advance(minutes=5)
+    two = env.http.post(url, headers=AUTH, json={"cutoff": fx.iso(clock())}).json()
+    assert two["previous"] == one["cutoff"] and two["undoable"] is True
+    # an older tab: nothing moves, no Undo offered
+    stale = env.http.post(url, headers=AUTH, json={"cutoff": one["cutoff"]}).json()
+    assert stale == {"ok": True, "previous": two["cutoff"], "cutoff": two["cutoff"],
+                     "undoable": False}
+
+    undo = {"cutoff": two["cutoff"], "previous": two["previous"]}
+    r = env.http.post(f"{url}/undo", headers=AUTH, json=undo)
+    assert r.status_code == 200 and r.json() == {"ok": True}
+    assert env.store.get_last_seen(P, "oid-user", "INC 3") == parse_ts(one["cutoff"])
+    r = env.http.post(f"{url}/undo", headers=AUTH, json=undo)  # already undone: moved
+    assert r.status_code == 409 and r.json() == {"error": "seen_moved"}
+    for bad in ({"cutoff": "not a date", "previous": None},
+                {"cutoff": one["cutoff"], "previous": "nope"},
+                {"cutoff": one["cutoff"], "previous": two["cutoff"]}):
+        assert env.http.post(f"{url}/undo", headers=AUTH, json=bad).status_code == 400
+    assert env.store.get_last_seen(P, "oid-user", "INC 3") == parse_ts(one["cutoff"])
+    r = env.http.post(f"{url}/undo", headers=AUTH, json={"cutoff": one["cutoff"],
+                                                          "previous": None})
+    assert r.status_code == 200
+    assert env.store.get_last_seen(P, "oid-user", "INC 3") is None
 
 
 def test_acc_disconnected_409(env):

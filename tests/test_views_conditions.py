@@ -374,6 +374,25 @@ def test_by_name_decide_and_seen_alias_in_conditions_mode(store, clock):
     assert store.get_last_seen(P, ALICE.oid, "INC 5") is not None
 
 
+def test_seen_undo_by_saved_view_id_and_by_name_alias(store, clock):
+    migrate(store)
+    s = svc(store)
+    out = s.mark_seen("INC 3", ALICE, "2026-11-02T00:00:00Z")  # by name: keyed inc-3
+    assert out["undoable"] and out["previous"] is None
+    assert s.undo_seen("INC 3", ALICE, out["cutoff"], None) is True
+    assert store.get_last_seen(P, ALICE.oid, "inc-3") is None
+    saved = store.get_view_def(P, "inc-4")
+    out = s.mark_seen_view("inc-4", ALICE, "2026-11-02T00:00:00Z", view=saved)
+    assert store.get_last_seen(P, ALICE.oid, "inc-4") == parse_ts(out["cutoff"])
+    assert s.undo_seen("inc-4", ALICE, out["cutoff"], None, saved=saved) is True
+    assert store.get_last_seen(P, ALICE.oid, "inc-4") is None
+    # legacy mode keys by name, for mark and undo alike
+    legacy = svc(store, "legacy")
+    out = legacy.mark_seen("INC 5", ALICE, "2026-11-02T00:00:00Z")
+    assert legacy.undo_seen("INC 5", ALICE, out["cutoff"], None) is True
+    assert store.get_last_seen(P, ALICE.oid, "INC 5") is None
+
+
 # ====================================================================== shadow
 
 def test_shadow_records_zero_mismatch_when_equal(store):

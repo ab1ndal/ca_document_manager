@@ -2459,23 +2459,56 @@ class ViewService:
         derived = self._derived([rfi], "*")
         return self._row(rfi, meta, self._new_state(rfi, last), "*", ctx, derived), bucket
 
-    def mark_seen(self, view, user, cutoff: Any, *, project: dict | None = None) -> None:
-        """By name; in `conditions` mode visits are keyed by the aliased view's id."""
-        if self.effective_mode(project) == "conditions":
-            self._set_seen(self._alias(view)["id"], user, cutoff)
-            return
-        name, _ = self._resolve(view)
-        self._set_seen(name, user, cutoff)
+    def mark_seen(self, view, user, cutoff: Any, *, project: dict | None = None) -> dict:
+        """By name; in `conditions` mode visits are keyed by the aliased view's id. Returns
+        `_set_seen`'s answer (what Undo needs)."""
+        return self._set_seen(self._seen_key(view, user, project=project), user, cutoff)
 
-    def mark_seen_view(self, view_id, user, cutoff: Any, *, view: dict | None = None) -> None:
+    def mark_seen_view(self, view_id, user, cutoff: Any, *, view: dict | None = None) -> dict:
         """A saved view's "mark all seen", keyed by its id (others' private views NotFound).
         `view`: the definition the route already read and checked (`stored_view`)."""
         if view is None:
             view = self._own_view(view_id, user)
-        self._set_seen(view["id"], user, cutoff)
+        return self._set_seen(self._seen_key(view_id, user, saved=view), user, cutoff)
 
-    def _set_seen(self, key: str, user, cutoff: Any) -> None:
+    def undo_seen(self, view, user, cutoff: Any, previous: Any, *,
+                  project: dict | None = None, saved: dict | None = None) -> bool:
+        """Undo of "mark all seen": the mark goes back to `previous` (None = no mark) only if
+        it is still exactly `cutoff` (the stored value the mark call returned). False = it
+        moved since (nothing written). ValueError: unparsable times or previous >= cutoff."""
+        at = parse_ts(cutoff)
+        if at is None:
+            raise ValueError("cutoff required")
+        before = None
+        if previous is not None:
+            before = parse_ts(previous)
+            if before is None:
+                raise ValueError("previous must be a time or null")
+            if before >= at:
+                raise ValueError("previous must be earlier than cutoff")
+        key = self._seen_key(view, user, project=project, saved=saved)
+        return self.store.undo_last_seen(self.project_id, user.oid, key, cutoff=at,
+                                         previous=before)
+
+    def _seen_key(self, view, user, *, project: dict | None = None,
+                  saved: dict | None = None) -> str:
+        """The visit key of a view: a saved view's id; by name, the aliased view's id in
+        `conditions` mode, else the name. Mark and undo both use it, so they never differ."""
+        if saved is not None:
+            return saved["id"]
+        if self.effective_mode(project) == "conditions":
+            return self._alias(view)["id"]
+        name, _ = self._resolve(view)
+        return name
+
+    def _set_seen(self, key: str, user, cutoff: Any) -> dict:
+        """`cutoff`: the mark actually stored (never moved back), `previous`: the mark before
+        (None = none), `undoable`: this call moved the mark (only then is Undo offered)."""
         cutoff = parse_ts(cutoff)
         if cutoff is None:
             raise ValueError("cutoff required")
-        self.store.set_last_seen(self.project_id, user.oid, key, min(cutoff, self.now()))
+        previous, stored = self.store.set_last_seen(self.project_id, user.oid, key,
+                                                    min(cutoff, self.now()))
+        return {"previous": previous.isoformat() if previous is not None else None,
+                "cutoff": stored.isoformat(),
+                "undoable": previous is None or stored > previous}

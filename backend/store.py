@@ -1595,7 +1595,17 @@ class Store(Protocol):
     # visits
     def get_last_seen(self, project_id: str, user_oid: str, view: str) -> datetime | None: ...
     def set_last_seen(self, project_id: str, user_oid: str, view: str,
-                      cutoff: datetime) -> None: ...
+                      cutoff: datetime) -> tuple[datetime | None, datetime]:
+        """Moves the user's mark forward to `cutoff` (never back). Returns (previous, stored):
+        the mark before this call (None = none) and the mark stored after it
+        (= max(previous, cutoff)). Race-free: concurrent calls never both see previous=None."""
+        ...
+    def undo_last_seen(self, project_id: str, user_oid: str, view: str, *,
+                       cutoff: datetime, previous: datetime | None) -> bool:
+        """Puts the mark back to `previous` only if it is still exactly `cutoff` (nothing moved
+        it since) and `previous` is earlier than `cutoff`; `previous=None` removes the mark.
+        True = restored."""
+        ...
     def copy_visits(self, project_id: str, mapping: dict[str, str]) -> int:
         """Copy every user's visit of view key `old` to `new` for each `old -> new` (the old
         rows stay); an existing `new` row keeps the later time. Returns the rows inserted or
