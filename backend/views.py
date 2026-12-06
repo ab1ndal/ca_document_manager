@@ -21,6 +21,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from backend import highlights, inc3_log
+from backend.internal_columns import parse_key, split_fields
+from backend.internal_overlay import overlay
 from backend.attachments import display_files
 from backend.activity import received_fallback
 from backend.catalog import Catalog, load_catalog
@@ -85,6 +87,11 @@ INC3_LOG_FIELD = "inc3Log"
 # NYA's first response at/after "Received by NYA" (`inc3_log.first_response_at`); a table
 # column only, never a condition field (`acc.fields.VIEW_ONLY_KEYS`)
 RESPONDED_FIELD = "respondedByNyaAt"
+# "Back with NYA since" (`inc3_log.back_with_nya_since`): selectable like the NYA date
+# columns; every row back with NYA also carries the `_backWithNya` marker, whatever `fields`
+BACK_FIELD = "backWithNyaSince"
+# compiled view plans + scope tests of `listed_in_view` (per service, small LRU)
+LISTED_PLANS_MAX = 16
 
 
 class LiveRowsCache:
@@ -380,8 +387,10 @@ class GenerationCache:
     `forget` (or `clear`) may predate that write: its value is returned but never cached
     (per-project epochs, moved by `forget`; `clear` moves every one)."""
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic):
+    def __init__(self, clock: Callable[[], float] = time.monotonic,
+                 read: Callable[[Any, str], str] | None = None):
         self._mu = threading.Lock()
+        self._read = read or (lambda store, project_id: store.view_generation(project_id))
         self._items: dict[tuple, tuple[str, float, Any]] = {}  # (gen, at, store kept alive)
         self._clock = clock
         self._epochs: dict[str, int] = {}  # project -> forgets so far (a few ints per project)
@@ -389,7 +398,7 @@ class GenerationCache:
 
     def get(self, key_store, store, project_id: str, ttl: float) -> str:
         if ttl <= 0:
-            return store.view_generation(project_id)
+            return self._read(store, project_id)
         key = (id(key_store), project_id)
         now = self._clock()
         with self._mu:
@@ -397,7 +406,7 @@ class GenerationCache:
             if got is not None and now - got[1] < ttl:
                 return got[0]
             epoch = (self._cleared, self._epochs.get(project_id, 0))
-        gen = store.view_generation(project_id)
+        gen = self._read(store, project_id)
         with self._mu:
             if epoch == (self._cleared, self._epochs.get(project_id, 0)):
                 self._items[key] = (gen, now, key_store)  # stamped before the read
@@ -416,7 +425,17 @@ class GenerationCache:
 
 
 GENERATIONS = GenerationCache()
+# `Store.internal_stamp` (NYA column values; no view input) the same way: one scan of the
+# project's values is ~20 ms on 6.5k RFIs x 6 columns, read on every rows request with `nya:`
+# keys and every `views/refresh`; forgotten on this process's own internal writes
+# (`forget_internal_stamp`)
+INTERNAL_STAMPS = GenerationCache(read=lambda store, project_id: store.internal_stamp(project_id))
 GENERATION_TTL_SECONDS = 1.0  # ProjectRegistry's services (tests build services without it)
+
+
+def forget_internal_stamp(project_id: str) -> None:
+    """This process wrote NYA columns or values: its next stamp read is fresh."""
+    INTERNAL_STAMPS.forget(project_id)
 
 
 def forget_generation(project_id: str) -> None:
@@ -1160,6 +1179,8 @@ class ViewService:
         self._conditions_catalog: tuple | None = None
         # request contexts per kind: (key with the view generation, context) - `_cached_ctx`
         self._ctx_cache: dict[Any, tuple] = {}
+        # `listed_in_view`: (view id, version, context key) -> (plan, scope test)
+        self._listed_plans: OrderedDict = OrderedDict()
 
     # ------------------------------------------------------------------ helpers
 
@@ -1281,6 +1302,12 @@ class ViewService:
         row.update(meta)
         row["newState"] = new_state
         row["flags"] = ctx["highlights"].row(rfi.data)
+        back = inc3_log.back_with_nya_since(rfi.data, rfi.became_candidate_at,
+                                            rfi.first_seen_at, ctx["user_id"],
+                                            view_group=rfi.view_group)
+        back_iso = back.isoformat() if back is not None else None
+        if self._wants(fields, BACK_FIELD):
+            row[BACK_FIELD] = back_iso
         if derived is not None:
             extra = derived.get(rfi.data.get("id")) or {}
             received = self._received(rfi.data, extra, ctx.get("received"))
@@ -1296,14 +1323,15 @@ class ViewService:
                     row, user_id=ctx["user_id"], received=received,
                     attachment_names=[f["name"] for f in display_files(extra) or []],
                     fields=self._log_fields(ctx))
-        if fields is None:
-            return pick_fields(row, None)
         if fields == "*":
             out = dict(row)
             for k in ROW_META:
                 out.setdefault(k, None)
-            return out
-        return pick_fields(row, fields)
+        else:
+            out = pick_fields(row, fields)
+        if back_iso is not None:
+            out["_backWithNya"] = back_iso  # a marker, not a column: kept whatever `fields`
+        return out
 
     def _log_fields(self, ctx: dict) -> inc3_log.LogFields:
         """The INC 3 log's custom fields (by name), found once per context; a missing or
@@ -1411,6 +1439,11 @@ class ViewService:
         """The project's live rows, current for `token` (`ROW_SNAPSHOTS`), read through this
         service's store, kept under its cache store."""
         return ROW_SNAPSHOTS.get(self.store, self._cache_store, self.project_id, token)
+
+    def internal_stamp(self) -> str:
+        """`Store.internal_stamp`, reused for `generation_ttl` seconds (`INTERNAL_STAMPS`)."""
+        return INTERNAL_STAMPS.get(self._cache_store, self.store, self.project_id,
+                                   self.generation_ttl)
 
     def _generation(self) -> str:
         """`Store.view_generation`, reused for `generation_ttl` seconds (`GENERATIONS`)."""
@@ -1777,7 +1810,9 @@ class ViewService:
         `GROUP_BUILD_WAIT_SECONDS`, then at most one waiter builds it too
         (`GroupResultCache.take_fallback`). `foreground` False (a pre-warm): never waits, and
         skips (None) a key someone else builds or that can't be cached; it is not counted in
-        `FOREGROUND_BUILDS`."""
+        `FOREGROUND_BUILDS`. `nya:` keys of `fields` are dropped first (internal column
+        values are overlaid per request, never built or cached)."""
+        fields, _ = split_fields(fields)
         key = None
         if gen is not None and group is not None:
             key = (id(self._cache_store), self.project_id, view["id"], group,
@@ -1888,7 +1923,7 @@ class ViewService:
         request context and, for a group, the built group (`GROUP_CACHE`) are reused while it
         is unchanged; None = built from the store."""
         t0 = time.perf_counter() if t0 is None else t0
-        fields = self._parse_fields(fields)
+        fields, nya_keys = split_fields(self._parse_fields(fields))
         built, fresh, _ = self._group_result(
             view, user, terms, fields, saved_query=saved_query, project=project, group=group,
             gen=gen)
@@ -1908,15 +1943,25 @@ class ViewService:
             new += state == "new"
             updated += state == "updated"
             out[p.bucket].append({**p.row, "newState": state})
+        internal: dict = {}
+        overlay_ms = 0.0
+        if nya_keys:
+            # the stamp first: an edit committed between the two reads leaves this payload's
+            # stamp different from the next refresh's, so the tab reloads once
+            internal["internalStamp"] = self.internal_stamp()
+            t_ov = time.perf_counter()
+            overlay(self.store, self.project_id, view, out, nya_keys)
+            overlay_ms = (time.perf_counter() - t_ov) * 1000.0
 
         sync = self._sync_warnings(warnings, user, ctx, built.pending)
         base = view.get("base_filter")
         duration_ms = (time.perf_counter() - t0) * 1000.0
         # group cache: hit (cached), incremental (built reusing per-RFI results) or full
         how = ("hit" if not fresh else "incremental" if built.reused else "full")
-        log.info("view %s group %s: %d in scope, %.1f ms (%s: %d evaluated, %d reused)",
+        log.info("view %s group %s: %d in scope, %.1f ms (%s: %d evaluated, %d reused)%s",
                  view["id"], group or "-", built.in_scope, duration_ms, how,
-                 built.evaluated if fresh else 0, built.reused if fresh else built.in_scope)
+                 built.evaluated if fresh else 0, built.reused if fresh else built.in_scope,
+                 f", {len(nya_keys)} internal, {overlay_ms:.1f} ms overlay" if nya_keys else "")
         counts_by_group = built.counts_by_group
         extra = ({} if counts_by_group is None
                  else self._group_payload(group, counts_by_group, notices, gen))
@@ -1933,6 +1978,7 @@ class ViewService:
                        "rejected": len(out["rejected"]), "new": new, "updated": updated},
             "flagDefs": ctx["highlights"].defs,
             **extra,
+            **internal,
             "durationMs": duration_ms,  # for Server-Timing; not part of the view contract
         }
 
@@ -2102,7 +2148,41 @@ class ViewService:
             return None, None
         last = self.store.get_last_seen(self.project_id, user.oid, view_id)
         derived = self._derived([rfi], "*")
-        return self._row(rfi, meta, self._new_state(rfi, last), "*", ctx, derived), bucket
+        row = self._row(rfi, meta, self._new_state(rfi, last), "*", ctx, derived)
+        keys = [k for k in column_keys(plan.view.get("columns")) if parse_key(k)]
+        if keys:  # plain values: both callers encode with jsonable_encoder
+            overlay(self.store, self.project_id, plan.view, {bucket: [row]}, keys, raw=False)
+        return row, bucket
+
+    def listed_in_view(self, view: dict, rfi_id: str) -> bool:
+        """Whether `rfi_id` is in the view's "All" group (the NYA value write rule): live,
+        NYA-marked, grouped, not ignored (void, draft, private), in scope, matching the view
+        filter and placed by its base filter (any bucket, rejected included). Cheap on a warm
+        project: the cached generation and context, the plan compiled once per view version
+        and context, the RFI row and one decision lookup."""
+        rfi = self.store.get_rfi(self.project_id, rfi_id)
+        if (rfi is None or rfi.deleted_at is not None or rfi.nya_first_seen_at is None
+                or rfi.view_group is None or rfi.ignored):
+            return False
+        gen = self._generation()
+        ctx, cctx = self._cached_ctx(gen, "conditions", lambda: self._conditions_ctx())
+        key = (view["id"], view.get("version"), self._ctx_key(gen, "plan"))
+        hit = self._listed_plans.get(key)
+        if hit is None:
+            hit = (self._plan(view, cctx, []), self._scope_test(cctx))
+            self._listed_plans[key] = hit
+            while len(self._listed_plans) > LISTED_PLANS_MAX:
+                self._listed_plans.popitem(last=False)
+        else:
+            self._listed_plans.move_to_end(key)
+        plan, in_scope = hit
+        if not in_scope(rfi.data):
+            return False
+        if plan.filter is not None and not plan.filter.matches(rfi.data):
+            return False
+        d = self.store.get_view_decision(self.project_id, view["id"], rfi_id)
+        bucket, _ = self._place(rfi, plan, {rfi_id: d} if d is not None else {})
+        return bucket is not None
 
     def mark_seen(self, view, user, cutoff: Any, *, project: dict | None = None) -> dict:
         """By name; visits are keyed by the aliased view's id. Returns `_set_seen`'s answer

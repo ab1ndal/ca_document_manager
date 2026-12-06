@@ -220,3 +220,24 @@ def test_log_row_sparse():
     assert L.pt_date(None) is None and L.calendar_date("bad") is None
     assert L.calendar_date("2026-02-30") is None
     assert L.calendar_date("2026-12-04") == date(2026, 12, 4)
+
+
+def test_back_with_nya_since_rules():
+    first = parse_ts("2026-03-01T00:00:00Z")
+    became = parse_ts("2026-03-20T00:00:00Z")
+    data = {"responses": [
+        {"createdBy": NYA, "createdAt": "2026-03-05T18:00:00.000Z", "text": "a"},
+        {"createdBy": NYA, "createdAt": "2026-03-10T18:00:00.000Z", "text": "b"},
+        {"createdBy": "OTHER", "createdAt": "2026-03-25T18:00:00.000Z", "text": "theirs"}]}
+    back = L.back_with_nya_since
+    assert back(data, became, first, NYA, view_group=1) == became
+    assert back(data, first, first, NYA, view_group=1) is None  # first import, not a return
+    assert back(data, None, first, NYA, view_group=1) is None
+    assert back({"responses": []}, became, first, NYA, view_group=1) is None  # never answered
+    late = {"responses": [*data["responses"],
+                          {"createdBy": NYA, "createdAt": "2026-03-21T00:00:00Z", "text": "c"}]}
+    assert back(late, became, first, NYA, view_group=1) is None  # answered this round
+    assert back(data, became, first, "OTHER", view_group=1) is None  # theirs after the return
+    assert back(data, became, first, None, view_group=1) is None
+    for group in (2, 3, None):
+        assert back(data, became, first, NYA, view_group=group) is None

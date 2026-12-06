@@ -317,8 +317,24 @@ _INTERNAL_VALUES_SQL = (
     " FROM internal_columns c JOIN internal_values v"
     " ON v.project_id = c.project_id AND v.column_id = c.id"
     " WHERE c.project_id = %(p)s AND c.item_kind = 'rfi' AND c.id = ANY(%(cols)s)"
+    " AND v.project_id = %(p)s AND v.column_id = ANY(%(cols)s)"  # the PK prefix
     " AND c.archived_at IS NULL"
     " AND (c.scope = 'project' OR (c.view_id = %(view)s AND c.view_created_at = %(created)s))")
+
+# the same for given RFIs (a group of at most `internal_overlay.RFI_IDS_MAX` rows): one PK
+# lookup per (listable column, RFI); OFFSET 0 keeps the planner from flattening the lookups
+# into whole-column scans (measured: ~13 ms vs ~75 ms with `item_id = ANY(...)` for 150 RFIs x
+# 6 columns on 6.5k)
+_INTERNAL_VALUES_BY_ID_SQL = (
+    "WITH c AS MATERIALIZED (SELECT id, type FROM internal_columns"
+    " WHERE project_id = %(p)s AND item_kind = 'rfi' AND id = ANY(%(cols)s)"
+    " AND archived_at IS NULL"
+    " AND (scope = 'project' OR (view_id = %(view)s AND view_created_at = %(created)s)))"
+    " SELECT v.column_id, v.item_id, COALESCE(v.value::text, 'null'), v.version, c.type"
+    " FROM c CROSS JOIN unnest(%(items)s::text[]) AS i(id)"
+    " JOIN LATERAL (SELECT x.column_id, x.item_id, x.value, x.version FROM internal_values x"
+    " WHERE x.project_id = %(p)s AND x.column_id = c.id AND x.item_id = i.id OFFSET 0) v"
+    " ON true")
 
 
 def _icol_row(r) -> dict:
@@ -1362,8 +1378,7 @@ class PostgresStore:
 
     def get_internal_values(self, project_id, column_ids, view_id, view_created_at,
                             rfi_ids=None):
-        sql = _INTERNAL_VALUES_SQL + (" AND v.item_id = ANY(%(items)s)" if rfi_ids is not None
-                                      else "")
+        sql = _INTERNAL_VALUES_SQL if rfi_ids is None else _INTERNAL_VALUES_BY_ID_SQL
         with self._tx() as conn:
             rows = conn.execute(sql, {"p": project_id, "cols": list(column_ids),
                                       "view": view_id, "created": view_created_at,
