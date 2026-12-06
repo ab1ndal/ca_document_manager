@@ -2,7 +2,7 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ChevronDown, Download } from "lucide-react";
-import { exportFileName, highlightedOnly } from "@/lib/exportSheets";
+import { HIGHLIGHTED_EXPORT_LINE, exportFileName, highlightedOnly } from "@/lib/exportSheets";
 import { buildViewWorkbook, fullNotesData } from "@/lib/exportWorkbook";
 import { formatFileStamp } from "@/lib/dates";
 import { exportInc3Log as runInc3LogExport } from "@/lib/inc3LogExport";
@@ -206,7 +206,7 @@ const ExportButton = ({
           <button type="button" className={itemClass} onClick={exportView}>
             Export Excel
             <span className="block text-xs text-slate-500">
-              {filterKeys.length ? "Only the highlighted rows, with Needs review and About" : "This view, with Needs review and About"}
+              {filterKeys.length ? HIGHLIGHTED_EXPORT_LINE : "This view, with Needs review and About"}
             </span>
           </button>
           {shownLayouts === undefined && api && viewId ? (

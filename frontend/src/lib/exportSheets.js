@@ -25,17 +25,21 @@ export function exportFileName(prefix, view, group, stamp, { highlighted = false
 }
 
 /** The highlight filter as the About sheet says it: "Only rows highlighted: A, B". */
-export const highlightedNote = (names) => `Only rows highlighted: ${(names || []).join(", ") || "Highlight"}`;
+export const highlightedNote = (names) =>
+  `Included: only rows highlighted ${(names || []).join(", ") || "Highlight"}. Needs review: every row.`;
+// the export menu's line with a highlight filter on
+export const HIGHLIGHTED_EXPORT_LINE = "Only the highlighted included rows, with all of Needs review and About";
 
 /**
- * The view data narrowed to the rows the table's highlight filter shows (`keys`: the chosen
- * highlight keys; a row with any of them). Both sheets follow it; the About counts are the
- * exported rows. No keys: the data as it is (the whole group).
+ * The view data with its Included rows narrowed to those the table's highlight filter shows
+ * (`keys`: the chosen highlight keys; a row with any of them). Needs review stays whole (every
+ * RFI still to decide is exported; About says so); the About counts are the exported rows. No
+ * keys: the data as it is (the whole group).
  */
 export function highlightedOnly(data, keys) {
   if (!Array.isArray(keys) || !keys.length || !data) return data;
   const items = filterByFlags(data.items || [], keys);
-  const review = filterByFlags(data.review || [], keys);
+  const review = data.review || [];
   const rows = [...items, ...review];
   return {
     ...data,

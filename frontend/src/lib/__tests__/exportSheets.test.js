@@ -195,11 +195,11 @@ describe("highlight-filtered export", () => {
     flagDefs: [{ key: "late", label: "Late", color: "orange", active: true }, { key: "ccd", label: "CCD", color: "teal", active: true }],
   };
 
-  it("keeps only rows with a chosen highlight, in both sheets, with matching counts", () => {
+  it("keeps only included rows with a chosen highlight; Needs review stays whole; counts match", () => {
     const out = highlightedOnly(data, ["late"]);
     expect(out.items.map((r) => r.id)).toEqual(["a"]);
-    expect(out.review.map((r) => r.id)).toEqual(["d"]);
-    expect(out.counts).toEqual({ items: 1, review: 1, new: 1, updated: 1 });
+    expect(out.review.map((r) => r.id)).toEqual(["d", "e"]);
+    expect(out.counts).toEqual({ items: 1, review: 2, new: 1, updated: 1 });
     expect(highlightedOnly(data, ["late", "ccd"]).items.map((r) => r.id)).toEqual(["a", "b"]);
   });
 
@@ -211,7 +211,8 @@ describe("highlight-filtered export", () => {
   it("About says the rows are filtered and by which highlights", () => {
     const about = buildSheets(highlightedOnly(data, ["late"]), [], { view: "INC 3", highlights: ["Late"] }).at(-1).rows;
     expect(about.find((r) => r.item === "Filtered").value).toBe(highlightedNote(["Late"]));
-    expect(highlightedNote(["Late", "CCD"])).toBe("Only rows highlighted: Late, CCD");
+    expect(highlightedNote(["Late", "CCD"])).toBe("Included: only rows highlighted Late, CCD. Needs review: every row.");
+    expect(about.find((r) => r.item === "Needs review").value).toBe("2");
     expect(about.find((r) => r.item === "Included").value).toBe("1");
     const plain = buildSheets(data, [], { view: "INC 3" }).at(-1).rows;
     expect(plain.find((r) => r.item === "Filtered")).toBeUndefined();
