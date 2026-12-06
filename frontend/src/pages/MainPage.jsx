@@ -28,6 +28,7 @@ import {
 import { savedAsToast, upsertInternal } from "@/lib/internalColumnsPanel";
 import { openProblems, rowsWithEdits } from "@/lib/internalEditing";
 import UnsavedChip from "@/components/internal/UnsavedChip";
+import InternalFields from "@/components/internal/InternalFields";
 import { EMPTY_LOOKUPS, normalizeLookups, readCachedLookups, saveCachedLookups } from "@/lib/lookups";
 import { formatDateTime } from "@/lib/dates";
 import { activeFlagDefs, filterByFlags, flagChip, flagCounts, toggleFlag } from "@/lib/flags";
@@ -677,6 +678,11 @@ export default function MainPage({
     [data, shownFlags, v.edits]
   );
   const allowEditInternal = can(project, "edit_internal");
+  // Every NYA column the view lists (shown in the table or not), for the detail panel.
+  const viewNyaColumns = useMemo(() => {
+    const byKey = new Map((fieldSource?.internal || []).map((c) => [c.key, c]));
+    return (selectedView?.columns || []).map((c) => byKey.get(c?.key)).filter((c) => c && !c.archivedAt);
+  }, [fieldSource, selectedView]);
   const handleEditInternal = useCallback(
     (row, column, value) => v.setInternal(row, column, value, { onArchived: reloadFields }),
     [v.setInternal, reloadFields] // eslint-disable-line react-hooks/exhaustive-deps
@@ -1181,6 +1187,28 @@ export default function MainPage({
         onDismissToast={dismissToast}
         focusFallbacks={detailFocusFallbacks}
         notInView={openRfi?.byNumber && data && !openListedRow ? shownView || "" : null}
+        nyaFields={
+          openRfi && viewNyaColumns.length ? (
+            <InternalFields
+              key={`${selectedView?.id}|${openRfi.id}`}
+              api={api}
+              viewId={selectedView?.id}
+              rfiId={openRfi.id}
+              columns={viewNyaColumns}
+              edits={v.edits}
+              canEdit={allowEditInternal && !v.fromCache}
+              notInView={!!(openRfi.byNumber && data && !openListedRow)}
+              onSave={(column, value, baseVersion) =>
+                v.setInternal(openPlacement?.row ?? openListedRow ?? { id: openRfi.id }, column, value, {
+                  baseVersion,
+                  onArchived: reloadFields,
+                })
+              }
+              onRetry={(column) => v.retryInternal(openRfi.id, column, { onArchived: reloadFields })}
+              onDiscard={(column) => v.discardInternal(openRfi.id, column.key)}
+            />
+          ) : null
+        }
       />
       {editorUsed ? (
         <Suspense fallback={null}>

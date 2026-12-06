@@ -511,7 +511,7 @@ function NotInViewBar({ view }) {
 export default function RFIDetailPanel({
   open, rfiId, openSeq = 0, row, list, onNavigate, onClose, api, lookups, canDownload,
   placement, onDecide, canDecide = false, allowDecide = false, pending = {},
-  toasts = [], onDismissToast, focusFallbacks, notInView = null,
+  toasts = [], onDismissToast, focusFallbacks, notInView = null, nyaFields = null,
 }) {
   const detailCache = useDetailCache(api, open);
   const { detail, error, loading, ready, retry } = useRfiDetail(api, open ? rfiId : null, openSeq, detailCache);
@@ -654,6 +654,7 @@ export default function RFIDetailPanel({
               )}
             </Section>
 
+            {nyaFields ? <Section title="NYA fields">{nyaFields}</Section> : null}
             <Section title="People">
               {peopleList.length ? <FieldList rows={peopleList} /> : <Muted>{detail ? "No people recorded." : gap}</Muted>}
             </Section>
