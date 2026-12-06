@@ -144,6 +144,7 @@ export default function MainPage({
   onOpenSetup,
   onOpenHighlights,
   onNewProject,
+  onOpenAdmin,
   onProjectGone,
   onLogout,
   initialNotice,
@@ -777,6 +778,7 @@ export default function MainPage({
           onOpenSetup={onOpenSetup}
           onNewProject={onNewProject}
           isAdmin={!!me?.isAdmin}
+          onOpenAdmin={onOpenAdmin}
         />
       </div>
 

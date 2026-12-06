@@ -347,3 +347,25 @@ export function hoursText(pair) {
 }
 
 export const formatCount = count;
+
+// ------------------------------------------------------------------ coverage
+
+export const COVERAGE_FIELDS = [
+  ["historyUnread", "History not read"],
+  ["goneFromAcc", "Gone from ACC"],
+  ["detailWaiting", "Closed, waiting for a re-read"],
+  ["ungrouped", "Live RFIs in no group"],
+  ["historyInaccessible", "Not visible to the ACC account"],
+];
+
+const NOT_AVAILABLE = { archived: "archived", not_syncable: "not set up to sync" };
+
+/** One line for the table cell: "Not available: archived", "Couldn't read", "–" or the counts. */
+export function coverageText(cov) {
+  if (!cov) return "Couldn't read";
+  if (cov.notAvailable) return `Not available: ${NOT_AVAILABLE[cov.notAvailable] ?? "not set up to sync"}`;
+  if (cov.error) return "Couldn't read";
+  const parts = COVERAGE_FIELDS.filter(([k]) => Number(cov[k]) > 0).map(([k, label]) => `${label} ${cov[k]}`);
+  return parts.length ? parts.join(" · ") : "–";
+}
+

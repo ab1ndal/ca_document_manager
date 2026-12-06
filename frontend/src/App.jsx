@@ -10,6 +10,8 @@ const HighlightsPage = React.lazy(() => import("./pages/HighlightsPage"));
 const loadMainPage = () => import("./pages/MainPage");
 const MainPage = React.lazy(loadMainPage);
 const ProjectSetupPage = React.lazy(() => import("./pages/ProjectSetupPage"));
+// Firm page (Admins, Principals): its own chunk, never in the RFI page bundle.
+const AdminPage = React.lazy(() => import("./pages/AdminPage"));
 import NewProjectDialog from "./components/setup/NewProjectDialog";
 import { Button } from "./components/ui/button";
 import { apiScopes } from "./lib/authConfig";
@@ -31,7 +33,24 @@ const LOAD_TIMEOUT_MS = 8000;
 
 const SETUP_PAGE = "setup";
 const HIGHLIGHTS_PAGE = "highlights"; // every project member (view); editing needs edit_rules
-const PAGES = [SETUP_PAGE, HIGHLIGHTS_PAGE];
+const ADMIN_PAGE = "admin"; // firm Admins and Principals, with or without a selected project
+const OPS_PAGE = "ops"; // a stale link: lands on the admin page's Server tab
+const PAGES = [SETUP_PAGE, HIGHLIGHTS_PAGE, ADMIN_PAGE];
+
+// The admin page's own URL params (tab, activity filters): dropped once the page is left.
+const ADMIN_PARAMS = ["tab", "logProject", "action", "by", "from", "to"];
+function clearAdminLocation() {
+  const url = new URL(window.location.href);
+  if (!ADMIN_PARAMS.some((k) => url.searchParams.has(k))) return;
+  for (const k of ADMIN_PARAMS) url.searchParams.delete(k);
+  window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+}
+
+function initialPage() {
+  const { page } = readLocation();
+  if (page === OPS_PAGE) return ADMIN_PAGE;
+  return PAGES.includes(page) ? page : null;
+}
 const canOpenSetup = (project) => can(project, "manage_members");
 
 const PROJECT_GONE_NOTICE = { message: "This project is no longer available.", kind: "warning" };
@@ -108,7 +127,8 @@ function Workspace({ api, onLogout }) {
   const [notice, setNotice] = useState(readAccNotice); // one-shot toast for the next page
   // `?page=setup` opens project setup (only for projects the user may manage), `?page=highlights`
   // the highlight rules
-  const [page, setPage] = useState(() => (PAGES.includes(readLocation().page) ? readLocation().page : null));
+  const [page, setPage] = useState(initialPage);
+  const [adminTab] = useState(() => (readLocation().page === OPS_PAGE ? "server" : null));
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   // One-shot: the setup page's "Edit views" opens the RFI page with the views editor.
   const [initialEdit, setInitialEdit] = useState(null);
@@ -212,6 +232,10 @@ function Workspace({ api, onLogout }) {
 
   const onSetupPage = page === SETUP_PAGE && canOpenSetup(project);
   const onHighlightsPage = page === HIGHLIGHTS_PAGE && !!project;
+  const isFirm = !!(me?.isAdmin || me?.isPrincipal);
+  const onAdminPage = page === ADMIN_PAGE && isFirm;
+  // not a firm role (or `me` unreadable): back to the project page
+  if (page === ADMIN_PAGE && projects !== null && !isFirm) setPage(null);
   // lost the right to manage this project (own role changed, list reloaded): leave setup for
   // good, so it doesn't reopen if the permission comes back later
   if (page === SETUP_PAGE && project && !onSetupPage) setPage(null);
@@ -220,10 +244,11 @@ function Workspace({ api, onLogout }) {
 
   const listLoaded = projects !== null;
   useEffect(() => {
-    const shown = onSetupPage ? SETUP_PAGE : onHighlightsPage ? HIGHLIGHTS_PAGE : null;
-    if (projectId) writeLocation({ projectId, page: shown });
+    const shown = onAdminPage ? ADMIN_PAGE : onSetupPage ? SETUP_PAGE : onHighlightsPage ? HIGHLIGHTS_PAGE : null;
+    if (!onAdminPage && listLoaded) clearAdminLocation(); // the portal's tab / filters
+    if (projectId || onAdminPage) writeLocation({ projectId, page: shown });
     else if (listLoaded) writeLocation({ projectId: null, page: null }); // the picker
-  }, [projectId, onSetupPage, onHighlightsPage, listLoaded]);
+  }, [projectId, onSetupPage, onHighlightsPage, onAdminPage, listLoaded]);
 
   const selectProject = useCallback(
     (id) => {
@@ -316,6 +341,23 @@ function Workspace({ api, onLogout }) {
   }
   if (projects === null) return <Spinner label="Loading your projects…" />;
 
+  const openAdmin = isFirm ? () => showPage(ADMIN_PAGE) : undefined;
+
+  if (onAdminPage) {
+    return (
+      <React.Suspense fallback={<PageLoading />}>
+        <AdminPage
+          api={api}
+          me={me}
+          initialTab={adminTab}
+          onBack={() => showPage(null)}
+          backLabel={project ? `Back to ${project.name || "the project"}` : "Choose a project"}
+          onLogout={onLogout}
+        />
+      </React.Suspense>
+    );
+  }
+
   const newProjectDialog = me?.isAdmin ? (
     <NewProjectDialog
       api={api}
@@ -335,6 +377,7 @@ function Workspace({ api, onLogout }) {
           notice={notice}
           onChoose={selectProject}
           onNewProject={me?.isAdmin ? openNewProject : undefined}
+          onOpenAdmin={openAdmin}
           onLogout={onLogout}
         />
         {newProjectDialog}
@@ -358,6 +401,7 @@ function Workspace({ api, onLogout }) {
             onOpenHighlights={() => showPage(HIGHLIGHTS_PAGE)}
             onEditViews={editViews}
             onNewProject={openNewProject}
+            onOpenAdmin={openAdmin}
             onProjectChanged={refreshProject}
             detailState={detailState}
             onRetryDetail={retryDetail}
@@ -383,6 +427,7 @@ function Workspace({ api, onLogout }) {
             onSelectProject={selectProject}
             onShowProjects={showProjects}
             onNewProject={openNewProject}
+            onOpenAdmin={openAdmin}
             onBack={() => showPage(null)}
             onProjectGone={recheckProjects}
             onLogout={onLogout}
@@ -407,6 +452,7 @@ function Workspace({ api, onLogout }) {
           onOpenSetup={() => showPage(SETUP_PAGE)}
           onOpenHighlights={() => showPage(HIGHLIGHTS_PAGE)}
           onNewProject={openNewProject}
+          onOpenAdmin={openAdmin}
           onProjectGone={recheckProjects}
           initialEdit={initialEdit}
           onInitialEditDone={initialEditDone}
