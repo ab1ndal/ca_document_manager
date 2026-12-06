@@ -81,6 +81,12 @@ PD = `.../2026-12-05-people-directory.md`.
     examples, switched off (`item_kinds`). **Needs the user:** Task 0 live probe (ACC login, with C3), then
     Task 14 rollout. Plan Q2-Q10 have defaults (one row per submittal; UCSF INC grouping by title tag; NYA
     took part = ball in court / manager / reviewer in any revision; 21-day review due, per project).
+    **Built** (2026-12-06): 21 commits on `feat/submittals` (f5c8211..1cb0334), switched off. Reviewed
+    (Codex + Claude), one fix round. Fast 3593, vitest 1205, PG touched files 1105, timing 1. Migrations
+    **22 + 23** (23 = submittal files attempt time; 22 had run on test DBs). People directory then takes
+    the next free number (24) rather than filling 21 (plan note says "insert 21": decide at PD build).
+    RFI golden-response test proves RFI routes byte-identical. Full PG suite running. Task 0 live probe
+    checklist grew to 20 checks (in the plan). Switch-on only after the deploy swap completes.
     (`docs/superpowers/plans/2026-12-06-submittals-view.md`; user: plan + implement by Monday, mirror the RFI view).
 **Release and live access**
 1. How do stages 1-6 go to `main`? **Default:** PRs in build order from each stage's merge commit on
