@@ -90,6 +90,9 @@ def _responses(data: dict, user_id: str | None) -> list[dict]:
     return sorted(out, key=lambda r: _ts(r.get("createdAt")))
 
 
+nya_responses = _responses  # public: NYA's responses, oldest `createdAt` first
+
+
 def first_response_at(data: dict, received: datetime | None,
                       user_id: str | None) -> datetime | None:
     """First response by `user_id` (NYA) created at/after `received` (any, when `received` is
