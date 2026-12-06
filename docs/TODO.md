@@ -174,12 +174,20 @@ adversarial convergence (see each plan's Hardening log).
   NYA section, inline editing (pending edits, conflict, Retry), detail panel NYA fields, Back with NYA,
   INC 3 log export with team columns, archived columns + log formats in setup, CLAUDE.md. Not done:
   impeccable/taste on the log-formats section; browser check (you).
-- [x] Instrumentation backend (Tasks 1-7, migration 19) and admin portal backend Tasks 1-3 (migration 20
-  audit search indexes + `detail_bytes`) on `feat/admin-portal`; merging into `release/next2` + admin Task 4
-  routes in progress. Left: instrumentation Task 8 (frontend telemetry) + Task 10 docs; admin frontend;
-  admin Task 4b (after dashboard); response dashboard; final release review + full PG suite; PR.
-  **Monday (admin):** health state puts "disconnected" ahead of "error"/"backoff" (plan order could never
-  show disconnected); HEALTH_CACHE sizing hook in project create.
+- [x] Instrumentation (backend + frontend telemetry + ops panels + runbook `docs/runbooks/observability.md`),
+  admin portal (`?page=admin`, API + UI, RFI numbers), response dashboard (`?page=dashboard`, API + UI,
+  validated palette) — all on `release/next2`. Final review (Codex + Claude) done; one fix round done on
+  `fix/final-backend` + frontend fixes on `release/next2`; design pass on `design/pass`.
+- **RESUME (new session, 2026-12-06):** check the merge agent finished: `release/next2` should contain
+  `fix/final-backend` and `design/pass` merges with green fast suite + vitest. If not, merge them (expect
+  conflicts in dashboard files; keep frontend fixes, layer design on top). Full PG suite on 2b0cef4:
+  3487 passed, 1 flaky (`test_bypass_refused_on_a_non_test_database`, passes alone). Nothing pushed.
+  Next: user answers For Monday list -> PR split to `main` (item 1).
+  **Monday (new):** check live `audit_log` row count before deploy — migration 20 builds 4 indexes under
+  an ACCESS EXCLUSIVE lock (fine if small; if large, restructure as CONCURRENTLY in a new migration).
+  Backend gap: dashboard detail rows lack per-RFI codes for earlyResponse / waitingSinceEstimated /
+  earlierAccount and a `receivedReasonCode` ("Show all" falls back to first 50 with a note).
+  Ops panels: no route for recent browser errors; per-project numbers carry ids (not rendered).
 - Orchestration resume: merge order `feat/instrumentation` -> `feat/admin-portal` into `release/next2`;
   builders use own test DBs (`cadocmgr_test_<x>`); never `cadocmgr_test`/`cadocmgr_dev`.
 - Note: once migration 17 is in the shared `cadocmgr_test`, older branches' Postgres tests fail
