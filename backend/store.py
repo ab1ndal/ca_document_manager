@@ -120,6 +120,8 @@ def default_scope() -> dict:
 # Condition builder: which path serves a project's views (`projects.conditions_mode`), and
 # the versioned settings documents (`scope` lives on the project row, the others in
 # app_config as {"version", "value"}) with the audit action of each.
+# The legacy and shadow modes are retired: `conditions` is the only mode written; rows still
+# on a retired value (the column default until the schema contract) are served as conditions.
 CONDITIONS_MODES = ("legacy", "shadow", "conditions")
 SETTINGS_KEYS = ("scope", "received:rfi", "tag_sets:rfi")
 SETTINGS_AUDIT_ACTIONS = {"scope": "scope_updated", "received:rfi": "received_updated",
@@ -128,8 +130,9 @@ ScopeFn = Callable[[dict], bool]
 
 
 def check_conditions_mode(mode) -> None:
-    if mode not in CONDITIONS_MODES:
-        raise ValueError(f"invalid conditions mode {mode!r}")
+    """Only `conditions` may be written (ValueError "legacy mode is retired" otherwise)."""
+    if mode != "conditions":
+        raise ValueError("legacy mode is retired")
 
 
 def check_settings_key(key) -> None:
@@ -276,17 +279,6 @@ class Credentials:
     refresh_token: str = field(repr=False)
     expires_at: datetime
     version: int
-
-
-@dataclass(frozen=True)
-class Decision:
-    rfi_id: str
-    increment: int
-    decision: str | None  # None = cleared (tombstone)
-    signature: str
-    version: int
-    decided_at: datetime
-    decided_by: str  # "<oid>|<upn>"
 
 
 @dataclass(frozen=True)
@@ -892,17 +884,15 @@ def view_audit_detail(view_id: str, before: dict | None, after: dict | None) -> 
 DECISION_AUDIT_ACTION = "decision_set"
 
 
-def decision_audit_detail(table: str, key, rfi_id: str, before: str | None, after: str | None,
-                          mirrored_to=None) -> dict:
+def decision_audit_detail(table: str, key, rfi_id: str, before: str | None,
+                          after: str | None) -> dict:
     """The audit_log detail of one shared decision write (P3: the decision tables keep only
     the last decided_by/at; the audit row keeps every change, written in the same
-    transaction). `table` review_decisions (key = increment) or view_decisions (key = view id);
-    `before`/`after` accepted|rejected|None (None = no decision / cleared); `mirrored_to` the
-    other table's key the same decision was mirrored to, if any."""
+    transaction). `table` view_decisions (key = view id; the retired review_decisions was
+    keyed by increment); `before`/`after` accepted|rejected|None (None = no decision /
+    cleared)."""
     detail: dict = ({"increment": key} if table == "review_decisions" else {"view": key})
     detail.update({"rfi": rfi_id, "from": before, "to": after})
-    if mirrored_to is not None:
-        detail["mirrored_to"] = mirrored_to
     return detail
 
 
@@ -1113,9 +1103,8 @@ def rule_audit_detail(kind: str, before: dict | None, after: dict | None) -> dic
             "before": rule_audit(before), "after": rule_audit(after)}
 
 
-# Shadow-mode counters (app_config key; each record is one atomic read-add-write).
-SHADOW_KEY = "shadow:conditions"
-# app_config keys no view reads (sync bookkeeping, shadow counters): never move
+# app_config keys no view reads (sync bookkeeping, the retired shadow counters' row
+# `shadow:conditions`, kept until the schema contract): never move
 # `view_generation`, so a sync that changed nothing keeps the view caches warm
 # `Store.view_generation` = rows part + GENERATION_SEP + context part
 GENERATION_SEP = "#"
@@ -1132,26 +1121,7 @@ def split_generation(gen: str) -> tuple[str, str]:
 # never a view input
 PREWARM_RECENT_KEY = "view_prewarm_recent"
 VIEW_GENERATION_SKIP_CONFIG = ("rfi_types_at", "locations_at", "open_detail_cursor",
-                               SHADOW_KEY, PREWARM_RECENT_KEY)
-
-
-def empty_shadow() -> dict:
-    return {"checks": 0, "mismatches": 0, "since": None, "last": None}
-
-
-def plan_shadow(current: dict | None, checks, mismatches, last, now: datetime) -> dict:
-    """Counters after one shadow comparison batch: added up; `since` = the first record;
-    `last` replaced only when given. Negative or non-integer counts -> ValueError."""
-    for n in (checks, mismatches):
-        if not isinstance(n, int) or isinstance(n, bool) or n < 0:
-            raise ValueError("shadow counts must be non-negative integers")
-    out = dict(current or empty_shadow())
-    out["checks"] += checks
-    out["mismatches"] += mismatches
-    out["since"] = out["since"] or now.isoformat()
-    if last is not None:
-        out["last"] = last
-    return out
+                               "shadow:conditions", PREWARM_RECENT_KEY)
 
 
 class SyncLock(Protocol):
@@ -1284,33 +1254,17 @@ class Store(Protocol):
     def get_config(self, project_id: str, key: str) -> Any | None: ...
     def set_config(self, project_id: str, key: str, value: Any) -> None: ...
 
-    # decisions
-    def get_decisions(self, project_id: str, increment: int) -> dict[str, Decision]: ...
-    def decide_atomic(self, project_id: str, increment: int, rfi_id: str,
-                      decision: str | None, expected_version: int | None,
-                      expected_signature: str,
-                      evaluate: Callable[[StoredRfi | None], tuple[str | None, bool]],
-                      decided_by: str, *,
-                      mirror: Callable[[StoredRfi | None], tuple[str, str] | None] | None = None
-                      ) -> Decision:
-        """One transaction with the RFI row locked: `evaluate(row)` must return
-        (`expected_signature`, True) and the stored version must equal `expected_version`
-        (None = no row ever), else Conflict and nothing is written. `mirror(row)` (called
-        only then) -> `(view_id, signature)`: the same decision is also upserted into
-        `view_decisions` (its own version + 1); None -> nothing mirrored."""
-        ...
-
     # view decisions (`view_decisions`; no foreign key to `views`: a deleted view keeps them)
     def get_view_decisions(self, project_id: str, view_id: str) -> dict[str, ViewDecision]: ...
     def decide_view_atomic(self, project_id: str, view_id: str, rfi_id: str,
                            decision: str | None, expected_version: int | None,
                            expected_signature: str,
                            evaluate: Callable[[StoredRfi | None], tuple[str | None, bool]],
-                           decided_by: str, *,
-                           mirror: Callable[[StoredRfi | None], tuple[int, str] | None]
-                           | None = None) -> ViewDecision:
-        """As `decide_atomic` on `view_decisions`; `mirror(row)` -> `(increment, legacy
-        signature)` also upserts `review_decisions` (its own version + 1), same transaction."""
+                           decided_by: str) -> ViewDecision:
+        """One transaction with the RFI row locked: `evaluate(row)` must return
+        (`expected_signature`, True) and the stored version must equal `expected_version`
+        (None = no row ever), else Conflict and nothing is written. Writes `view_decisions`
+        only (the retired `review_decisions` is never written)."""
         ...
 
     def replace_view_decisions(self, project_id: str, view_id: str,
@@ -1424,16 +1378,6 @@ class Store(Protocol):
         """Set `highlight_source` (HIGHLIGHT_SOURCES, else ValueError, nothing written) and
         `updated_at`/`updated_by`; audit `highlight_source_set {from, to}` only when it
         changed. Returns the project."""
-        ...
-
-    # condition-builder shadow mode (app_config SHADOW_KEY)
-    def record_shadow(self, project_id: str, checks: int, mismatches: int,
-                      last: dict | None) -> None:
-        """Atomically add a comparison batch (see `plan_shadow`). Unknown project -> KeyError."""
-        ...
-
-    def get_shadow(self, project_id: str) -> dict:
-        """`{"checks", "mismatches", "since" (ISO or None), "last"}` (zeros when none)."""
         ...
 
     # rfis
@@ -1559,8 +1503,9 @@ class Store(Protocol):
 
     # condition-builder project settings
     def set_conditions_mode(self, project_id: str, mode: str, by: str) -> dict:
-        """Set `conditions_mode` (one of CONDITIONS_MODES, else ValueError, nothing written);
-        audit `conditions_mode_set {before, after}`. Returns the project; unknown -> KeyError."""
+        """Set `conditions_mode` to `conditions` (anything else: ValueError "legacy mode is
+        retired", nothing written); audit `conditions_mode_set {before, after}`. Returns the
+        project; unknown -> KeyError."""
         ...
 
     def get_settings_doc(self, project_id: str, key: str) -> dict:
@@ -1816,8 +1761,8 @@ class Store(Protocol):
         changes after any committed write to the project's RFIs, derived rows, decisions,
         views, settings / config (sync bookkeeping keys aside), catalog, labels, people,
         highlight rules, project row or ACC identity, and stays the same after reads and
-        after writes views never read (sync state, visits, tokens, audit, crawl signatures,
-        shadow counters). Process caches of view inputs and results key on it.
+        after writes views never read (sync state, visits, tokens, audit, crawl signatures).
+        Process caches of view inputs and results key on it.
         Format: `<rows part>#<context part>` (`split_generation`): the rows part moves with
         writes to RFI rows, derived rows and view decisions only, the context part with
         every other view input."""

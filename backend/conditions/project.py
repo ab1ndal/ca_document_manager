@@ -12,6 +12,7 @@ import copy
 import hashlib
 import json
 import logging
+import threading
 from datetime import datetime
 
 from backend.acc.fields import VALUE_LIST_KEYS
@@ -22,8 +23,7 @@ from backend.conditions.history import DEFAULT_RECEIVED, compile_received, recei
 from backend.conditions.model import (CONDITION_VERSION, CompileError, ConditionContext,
                                       referenced_fields, referenced_tag_sets)
 from backend.conditions.tags import TagSet
-from backend.store import (NYA_SCOPE, OPEN_STATUSES, ScopeFn, StoredRfi,
-                           check_conditions_mode)
+from backend.store import NYA_SCOPE, OPEN_STATUSES, ScopeFn, StoredRfi
 
 __all__ = ["NYA_SCOPE", "apply_rules", "context", "effective_mode", "ensure_involvement",
            "ensure_scope", "involvement_current", "involvement_predicate", "live_scope_rows",
@@ -163,11 +163,12 @@ def _project(store, project_id: str) -> dict:
     return project
 
 
-def scope_predicate(store, project_id: str, ctx: ConditionContext | None = None
-                    ) -> tuple[ScopeFn, str] | CompileError:
+def scope_predicate(store, project_id: str, ctx: ConditionContext | None = None, *,
+                    project: dict | None = None) -> tuple[ScopeFn, str] | CompileError:
     """The compiled scope and its hash, or a `CompileError` (returned) when it can't be used:
-    the scope is materialised, so it may not depend on today's date or on Received by NYA."""
-    cond = scope_condition(_project(store, project_id))
+    the scope is materialised, so it may not depend on today's date or on Received by NYA.
+    `project`: the row the caller already read (saves a round trip)."""
+    cond = scope_condition(project if project is not None else _project(store, project_id))
     if ctx is None:
         ctx = context(store, project_id)
     compiled = compile(cond, ctx)
@@ -357,13 +358,26 @@ def apply_rules(store, project_id: str, ctx: ConditionContext | None = None, *,
 
 # ---------------------------------------------------------------- mode, tag sets in use
 
-def effective_mode(project: dict, override: str | None = None) -> str:
-    """`override` (an in-process proof / test override, never stored) or the project's stored
-    `conditions_mode` (`legacy` when absent). An unknown override -> ValueError."""
-    if override is not None:
-        check_conditions_mode(override)
-        return override
-    return (project or {}).get("conditions_mode") or "legacy"
+_RETIRED_MODE_LOGGED: set[str] = set()
+_RETIRED_MODE_LOCK = threading.Lock()
+
+
+def effective_mode(project: dict) -> str:
+    """Always `conditions` (the legacy and shadow modes are retired). A project row still on
+    `legacy` / `shadow` (the column default until the schema contract) is served the conditions
+    path, logged at ERROR once per process and project (admin health shows the row's mode;
+    fix: `projects_cli set-conditions-mode`)."""
+    mode = (project or {}).get("conditions_mode") or "legacy"
+    if project and mode != "conditions":
+        pid = str(project.get("id") or "")
+        with _RETIRED_MODE_LOCK:
+            first = pid not in _RETIRED_MODE_LOGGED
+            _RETIRED_MODE_LOGGED.add(pid)
+        if first:
+            logger.error("project %s is in retired conditions mode %r: served in conditions "
+                         "mode; run projects_cli set-conditions-mode --project %s",
+                         pid, mode, pid)
+    return "conditions"
 
 
 def tag_sets_in_use(store, project_id: str) -> set[str]:

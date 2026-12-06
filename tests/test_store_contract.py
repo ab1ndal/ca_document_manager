@@ -16,9 +16,9 @@ import pytest
 from backend.rfi_columns import parse_ts
 from backend.errors import AccAuthExpired, AccError, Conflict
 from backend.secrets_box import PREFIX, SecretBox, TokenCryptoError, generate_key
-from backend.store import OPEN_STATUSES, STALE_SIGNATURE, Decision, StoredRfi
+from backend.store import OPEN_STATUSES, STALE_SIGNATURE, StoredRfi, ViewDecision
 from tests import fixtures as fx
-from tests.fakes import InMemoryStore
+from tests.fakes import InMemoryStore, force_conditions_mode
 
 P = fx.PROJECT_ID
 ME = fx.NYA_USER_ID
@@ -558,44 +558,44 @@ def test_config_scoped(store):
 # ====================================================================== decisions
 
 def test_decision_cas_create_update_clear(store, clock):
-    d1 = store.decide_atomic(P, 3, "r1", "accepted", None, "sig", ok(), "oid|upn")
-    assert d1 == Decision("r1", 3, "accepted", "sig", 1, clock(), "oid|upn")
+    d1 = store.decide_view_atomic(P, "inc-3", "r1", "accepted", None, "sig", ok(), "oid|upn")
+    assert d1 == ViewDecision("r1", "inc-3", "accepted", "sig", 1, clock(), "oid|upn")
     with pytest.raises(Conflict):  # "never existed" is no longer true
-        store.decide_atomic(P, 3, "r1", "rejected", None, "sig", ok(), "oid|upn")
+        store.decide_view_atomic(P, "inc-3", "r1", "rejected", None, "sig", ok(), "oid|upn")
 
     clock.advance(minutes=1)
-    d2 = store.decide_atomic(P, 3, "r1", "rejected", 1, "sig", ok(), "oid2|upn2")
+    d2 = store.decide_view_atomic(P, "inc-3", "r1", "rejected", 1, "sig", ok(), "oid2|upn2")
     assert (d2.decision, d2.version, d2.decided_at, d2.decided_by) == (
         "rejected", 2, clock(), "oid2|upn2")
 
-    d3 = store.decide_atomic(P, 3, "r1", None, 2, "sig", ok(), "oid|upn")
+    d3 = store.decide_view_atomic(P, "inc-3", "r1", None, 2, "sig", ok(), "oid|upn")
     assert (d3.decision, d3.version) == (None, 3)
-    assert store.get_decisions(P, 3) == {"r1": d3}  # tombstone kept
-    assert store.get_decisions(P, 4) == {}
-    assert store.get_decisions("other-project", 3) == {}
+    assert store.get_view_decisions(P, "inc-3") == {"r1": d3}  # tombstone kept
+    assert store.get_view_decisions(P, "inc-4") == {}
+    assert store.get_view_decisions("other-project", "inc-3") == {}
 
-    d4 = store.decide_atomic(P, 4, "r1", "accepted", None, "sig", ok(), "oid|upn")
+    d4 = store.decide_view_atomic(P, "inc-4", "r1", "accepted", None, "sig", ok(), "oid|upn")
     assert d4.version == 1
-    assert store.get_decisions(P, 3) == {"r1": d3}
-    assert store.get_decisions(P, 4) == {"r1": d4}
+    assert store.get_view_decisions(P, "inc-3") == {"r1": d3}
+    assert store.get_view_decisions(P, "inc-4") == {"r1": d4}
 
     with pytest.raises(ValueError):
-        store.decide_atomic(P, 3, "r1", "maybe", 3, "sig", ok(), "oid|upn")
+        store.decide_view_atomic(P, "inc-3", "r1", "maybe", 3, "sig", ok(), "oid|upn")
 
 
 def test_decision_aba_after_clear(store):
-    store.decide_atomic(P, 3, "r1", "accepted", None, "sig", ok(), "a|a")  # v1
-    store.decide_atomic(P, 3, "r1", None, 1, "sig", ok(), "a|a")  # clear -> v2
-    d3 = store.decide_atomic(P, 3, "r1", "accepted", 2, "sig", ok(), "a|a")  # recreate -> v3
+    store.decide_view_atomic(P, "inc-3", "r1", "accepted", None, "sig", ok(), "a|a")  # v1
+    store.decide_view_atomic(P, "inc-3", "r1", None, 1, "sig", ok(), "a|a")  # clear -> v2
+    d3 = store.decide_view_atomic(P, "inc-3", "r1", "accepted", 2, "sig", ok(), "a|a")  # recreate -> v3
     assert d3.version == 3
     with pytest.raises(Conflict):  # a writer still expecting v1
-        store.decide_atomic(P, 3, "r1", "rejected", 1, "sig", ok(), "b|b")
+        store.decide_view_atomic(P, "inc-3", "r1", "rejected", 1, "sig", ok(), "b|b")
     with pytest.raises(Conflict):  # nor "no row ever"
-        store.decide_atomic(P, 3, "r1", "rejected", None, "sig", ok(), "b|b")
-    assert store.get_decisions(P, 3)["r1"] == d3
+        store.decide_view_atomic(P, "inc-3", "r1", "rejected", None, "sig", ok(), "b|b")
+    assert store.get_view_decisions(P, "inc-3")["r1"] == d3
 
 
-def test_decide_atomic_rejects_signature_or_ineligible(store, rfi_factory):
+def test_decide_view_atomic_rejects_signature_or_ineligible(store, rfi_factory):
     r = rfi_factory(status="open")
     store.upsert_detail_rows(P, [r])
     seen = []
@@ -607,32 +607,32 @@ def test_decide_atomic_rejects_signature_or_ineligible(store, rfi_factory):
         return ev
 
     with pytest.raises(Conflict):
-        store.decide_atomic(P, 3, r["id"], "accepted", None, "expected", evaluate(("other", True)),
-                            "a|a")
+        store.decide_view_atomic(P, "inc-3", r["id"], "accepted", None, "expected", evaluate(("other", True)),
+                                 "a|a")
     assert isinstance(seen[-1], StoredRfi) and seen[-1].data["id"] == r["id"]
     with pytest.raises(Conflict):
-        store.decide_atomic(P, 3, r["id"], "accepted", None, "expected",
-                            evaluate(("expected", False)), "a|a")
+        store.decide_view_atomic(P, "inc-3", r["id"], "accepted", None, "expected",
+                                 evaluate(("expected", False)), "a|a")
     with pytest.raises(Conflict):
-        store.decide_atomic(P, 3, "missing", "accepted", None, "expected",
-                            evaluate((None, False)), "a|a")
+        store.decide_view_atomic(P, "inc-3", "missing", "accepted", None, "expected",
+                                 evaluate((None, False)), "a|a")
     assert seen[-1] is None
     n = len(seen)
     with pytest.raises(ValueError):
-        store.decide_atomic(P, 3, r["id"], "bogus", None, "expected",
-                            evaluate(("expected", True)), "a|a")
+        store.decide_view_atomic(P, "inc-3", r["id"], "bogus", None, "expected",
+                                 evaluate(("expected", True)), "a|a")
     assert len(seen) == n  # rejected before evaluating
-    assert store.get_decisions(P, 3) == {}
+    assert store.get_view_decisions(P, "inc-3") == {}
 
-    d = store.decide_atomic(P, 3, r["id"], "accepted", None, "expected",
-                            evaluate(("expected", True)), "a|a")
+    d = store.decide_view_atomic(P, "inc-3", r["id"], "accepted", None, "expected",
+                                 evaluate(("expected", True)), "a|a")
     assert d.version == 1
 
 
 def test_every_decision_write_is_audited_same_tx(store, clock, rfi_factory):
-    """P3: the decision tables keep only the last decided_by/at; every accept / reject / clear
-    (legacy increment or view, mirrored or not) also writes one audit_log row (old -> new) in
-    the same transaction; a refused write (Conflict) writes none."""
+    """P3: the decision table keeps only the last decided_by/at; every accept / reject / clear
+    also writes one audit_log row (old -> new) in the same transaction; a refused write
+    (Conflict) writes none."""
     r = rfi_factory(status="open")
     store.upsert_detail_rows(P, [r])
     rid = r["id"]
@@ -641,22 +641,20 @@ def test_every_decision_write_is_audited_same_tx(store, clock, rfi_factory):
         return [(a["by"], a["detail"]) for a in reversed(store.list_audit(P))
                 if a["action"] == "decision_set"]
 
-    store.decide_atomic(P, 3, rid, "accepted", None, "sig", ok(), "a|a")
-    store.decide_atomic(P, 3, rid, "rejected", 1, "sig", ok(), "b|b")
-    store.decide_atomic(P, 3, rid, None, 2, "sig", ok(), "a|a")
-    store.decide_view_atomic(P, "inc-4", rid, "accepted", None, "v", ok("v"), "c|c",
-                             mirror=lambda row: (4, "legacy-sig"))
+    store.decide_view_atomic(P, "inc-3", rid, "accepted", None, "sig", ok(), "a|a")
+    store.decide_view_atomic(P, "inc-3", rid, "rejected", 1, "sig", ok(), "b|b")
+    store.decide_view_atomic(P, "inc-3", rid, None, 2, "sig", ok(), "a|a")
+    store.decide_view_atomic(P, "inc-4", rid, "accepted", None, "v", ok("v"), "c|c")
     with pytest.raises(Conflict):  # stale version: nothing written, nothing audited
         store.decide_view_atomic(P, "inc-4", rid, "rejected", None, "v", ok("v"), "c|c")
     with pytest.raises(Conflict):  # refused evaluate: nothing audited either
-        store.decide_atomic(P, 3, rid, "accepted", 3, "sig", ok("other"), "a|a")
+        store.decide_view_atomic(P, "inc-3", rid, "accepted", 3, "sig", ok("other"), "a|a")
 
     assert decisions_audit() == [
-        ("a|a", {"increment": 3, "rfi": rid, "from": None, "to": "accepted"}),
-        ("b|b", {"increment": 3, "rfi": rid, "from": "accepted", "to": "rejected"}),
-        ("a|a", {"increment": 3, "rfi": rid, "from": "rejected", "to": None}),
-        ("c|c", {"view": "inc-4", "rfi": rid, "from": None, "to": "accepted",
-                 "mirrored_to": 4}),
+        ("a|a", {"view": "inc-3", "rfi": rid, "from": None, "to": "accepted"}),
+        ("b|b", {"view": "inc-3", "rfi": rid, "from": "accepted", "to": "rejected"}),
+        ("a|a", {"view": "inc-3", "rfi": rid, "from": "rejected", "to": None}),
+        ("c|c", {"view": "inc-4", "rfi": rid, "from": None, "to": "accepted"}),
     ]
     assert all(a["action"] != "decision_set" for a in store.list_audit("other-project"))
 
@@ -1442,7 +1440,6 @@ def test_rfi_data_version_moves_only_on_row_writes(store, clock):
 
 def test_view_generation_moves_on_view_input_writes_only(store, clock):
     from tests.test_views_conditions import BY
-    import backend.conditions_legacy as L
     store.create_project(P, "Proj", "acc", "a@nyase.com")
     store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
     r = fx.make_rfi()
@@ -1477,9 +1474,9 @@ def test_view_generation_moves_on_view_input_writes_only(store, clock):
     store.set_config(P, "rfi_types", {"t": "Type"})
     moved("config")
     v = store.get_settings_doc(P, "tag_sets:rfi")["version"]
-    store.put_settings_doc(P, "tag_sets:rfi", [L.LEGACY_TAG_SET], v, BY)
+    store.put_settings_doc(P, "tag_sets:rfi", [fx.LEGACY_TAG_SET], v, BY)
     moved("settings doc")
-    view = store.create_view(P, "rfi", L.legacy_view(3, None, increment_key=fx.INCREMENT_ATTR), BY)
+    view = store.create_view(P, "rfi", fx.legacy_view(3), BY)
     moved("view")
     store.decide_view_atomic(P, view["id"], r["id"], "accepted", None, "sig",
                              lambda _rfi: ("sig", True), BY)
@@ -2144,7 +2141,8 @@ def _legacy(store, clock, rfi_factory):
     store.set_config(LEGACY, "rfi_types", fx.RFI_TYPES)
     a, b = rfi_factory(status="open"), rfi_factory(status="closed")
     store.upsert_detail_rows(LEGACY, [a, b])
-    store.decide_atomic(LEGACY, 3, a["id"], "accepted", None, "sig", ok(), "oid|u@nya.com")
+    store.decide_view_atomic(LEGACY, "inc-legacy", a["id"], "accepted", None, "sig", ok(),
+                             "oid|u@nya.com")
     store.start_sync(LEGACY, "full")
     store.finish_sync(LEGACY, "full", "ok", {"changed": 2}, [], None, clock())
     store.set_last_seen(LEGACY, "oid-u", "INC 3", clock())
@@ -2166,7 +2164,7 @@ def _dump(store, pid):
     return {
         "config": {k: store.get_config(pid, k) for k in ("increments", "rfi_types")},
         "rfis": {i: store.get_rfi(pid, i) for i in ids},
-        "decisions": {n: store.get_decisions(pid, n) for n in range(1, 7)},
+        "decisions": store.get_view_decisions(pid, "inc-legacy"),
         "sync": {k: store.get_sync_state(pid, k) for k in ("incremental", "full")},
         "visit": store.get_last_seen(pid, "oid-u", "INC 3"),
         "people": store.get_people(pid),
@@ -2229,7 +2227,7 @@ def test_register_existing_changes_no_data_rows(store, clock, rfi_factory):
                            "user_visits", "people", "attachment_crawl", "rfi_derived",
                            "attribute_labels", "catalog_fields", "catalog_options",
                            "catalog_versions", "views", "view_decisions", "highlight_rules"}
-    assert counts["rfis"] == 2 and counts["review_decisions"] == 1
+    assert counts["rfis"] == 2 and counts["view_decisions"] == 1
     assert counts["people"] == 3 and counts["sync_state"] == 1
     # candidates are still stamped with the (relabeled) connected user
     clock.advance(minutes=1)
@@ -3218,22 +3216,50 @@ def test_scope_doc_reads_legacy_projects_scope(store):
 def test_conditions_mode_set_and_audit(store, clock, rfi_factory):
     from backend.store import CONDITIONS_MODES
 
-    assert CONDITIONS_MODES == ("legacy", "shadow", "conditions")
+    assert CONDITIONS_MODES == ("legacy", "shadow", "conditions")  # the column's values
     p = store.create_project(CND, "Cond", "acc", "a@nyase.com")
     assert (p["conditions_mode"], p["scope_version"], p["scope_hash"]) == ("conditions", 0, None)
     assert store.list_projects()[0]["conditions_mode"] == "conditions"
-    got = store.set_conditions_mode(CND, "shadow", "admin@nyase.com")
-    assert got["conditions_mode"] == "shadow" == store.get_project(CND)["conditions_mode"]
+    force_conditions_mode(store, CND, "shadow")  # a row still on a retired mode
+    assert store.get_project(CND)["conditions_mode"] == "shadow"
+    got = store.set_conditions_mode(CND, "conditions", "admin@nyase.com")
+    assert got["conditions_mode"] == "conditions" == store.get_project(CND)["conditions_mode"]
     (audit, *_) = store.list_audit(CND)
     assert (audit["action"], audit["by"], audit["detail"]) == (
-        "conditions_mode_set", "admin@nyase.com", {"before": "conditions", "after": "shadow"})
+        "conditions_mode_set", "admin@nyase.com", {"before": "shadow", "after": "conditions"})
     n = len(store.list_audit(CND))
     with pytest.raises(ValueError):
         store.set_conditions_mode(CND, "auto", "admin@nyase.com")
-    assert store.get_project(CND)["conditions_mode"] == "shadow"
+    assert store.get_project(CND)["conditions_mode"] == "conditions"
     assert len(store.list_audit(CND)) == n
     with pytest.raises(KeyError):
-        store.set_conditions_mode("nope-1", "legacy", "admin@nyase.com")
+        store.set_conditions_mode("nope-1", "conditions", "admin@nyase.com")
+
+
+def test_set_conditions_mode_refuses_legacy(store):
+    """The legacy and shadow modes are retired: the store refuses to set them (nothing
+    written, no audit row), even on a row still on one."""
+    store.create_project(CND, "Cond", "acc", "a@nyase.com")
+    for row_mode in ("conditions", "legacy"):
+        force_conditions_mode(store, CND, row_mode)
+        n = len(store.list_audit(CND))
+        for mode in ("legacy", "shadow"):
+            with pytest.raises(ValueError, match="legacy mode is retired"):
+                store.set_conditions_mode(CND, mode, "admin@nyase.com")
+        assert store.get_project(CND)["conditions_mode"] == row_mode
+        assert len(store.list_audit(CND)) == n
+
+
+def test_legacy_row_reads_back_and_serves_conditions(store):
+    """A row still on `legacy` (made by a direct write: the CHECK allows it until the schema
+    contract) reads back as stored and is served in conditions mode."""
+    from backend.conditions import project as cproject
+    store.create_project(CND, "Cond", "acc", "a@nyase.com")
+    force_conditions_mode(store, CND, "legacy")
+    row = store.get_project(CND)
+    assert row["conditions_mode"] == "legacy"
+    assert next(p for p in store.list_projects() if p["id"] == CND)["conditions_mode"] == "legacy"
+    assert cproject.effective_mode(row) == "conditions"
 
 
 def test_new_project_starts_in_conditions_mode(store):
@@ -3635,65 +3661,6 @@ def test_view_decision_cas_and_conflict(store, clock):
     assert store.get_view_decisions("other-project", "inc-3") == {}
     with pytest.raises(ValueError):
         store.decide_view_atomic(P, "inc-3", "r1", "maybe", 2, "s2", ok("s2"), "o|u")
-    assert store.get_decisions(P, 3) == {}  # no mirror given: the legacy table is untouched
-
-
-def test_decide_mirrors_both_ways_same_tx(store, clock, rfi_factory):
-    from backend.store import ViewDecision
-
-    r = rfi_factory(status="open")
-    store.upsert_detail_rows(P, [r])
-    rid = r["id"]
-    seen = []
-
-    def to_legacy(row):
-        seen.append(row)
-        return (3, "legacy-sig")
-
-    # view decision -> legacy row (its own version + 1)
-    vd = store.decide_view_atomic(P, "inc-3", rid, "accepted", None, "v2", ok("v2"), "o|u",
-                                  mirror=to_legacy)
-    assert isinstance(seen[-1], StoredRfi) and seen[-1].data["id"] == rid
-    assert store.get_decisions(P, 3)[rid] == Decision(rid, 3, "accepted", "legacy-sig", 1,
-                                                      clock(), "o|u")
-    # legacy decision -> view row
-    clock.advance(minutes=1)
-    d = store.decide_atomic(P, 3, rid, "rejected", 1, "legacy-sig", ok("legacy-sig"), "o2|u2",
-                            mirror=lambda row: ("inc-3", "v2b"))
-    assert d.version == 2
-    assert store.get_view_decisions(P, "inc-3")[rid] == ViewDecision(
-        rid, "inc-3", "rejected", "v2b", vd.version + 1, clock(), "o2|u2")
-    # a mirror returning None writes only the primary table
-    store.decide_view_atomic(P, "inc-3", rid, None, 2, "v2b", ok("v2b"), "o|u",
-                             mirror=lambda row: None)
-    assert store.get_decisions(P, 3)[rid].decision == "rejected"
-    assert store.get_view_decisions(P, "inc-3")[rid].decision is None
-    # a refused evaluate (or a stale version) writes neither table, and never calls the mirror
-    before = (store.get_decisions(P, 3), store.get_view_decisions(P, "inc-3"))
-    n = len(seen)
-    with pytest.raises(Conflict):
-        store.decide_view_atomic(P, "inc-3", rid, "accepted", 3, "v2b", ok("other"), "o|u",
-                                 mirror=to_legacy)
-    with pytest.raises(Conflict):
-        store.decide_view_atomic(P, "inc-3", rid, "accepted", 1, "v2b", ok("v2b"), "o|u",
-                                 mirror=to_legacy)
-    with pytest.raises(Conflict):
-        store.decide_atomic(P, 3, rid, "accepted", 2, "legacy-sig", lambda row: ("x", False),
-                            "o|u", mirror=lambda row: ("inc-3", "v2c"))
-    assert len(seen) == n
-    assert (store.get_decisions(P, 3), store.get_view_decisions(P, "inc-3")) == before
-
-    # a failing mirror rolls the primary write back (one transaction)
-    def boom(row):
-        raise RuntimeError("mirror failed")
-
-    with pytest.raises(RuntimeError):
-        store.decide_view_atomic(P, "inc-3", rid, "accepted", 3, "v2b", ok("v2b"), "o|u",
-                                 mirror=boom)
-    with pytest.raises(RuntimeError):
-        store.decide_atomic(P, 3, rid, "accepted", 2, "legacy-sig", ok("legacy-sig"), "o|u",
-                            mirror=boom)
-    assert (store.get_decisions(P, 3), store.get_view_decisions(P, "inc-3")) == before
 
 
 def test_deleted_view_keeps_decisions(store):
@@ -3746,47 +3713,6 @@ def test_copy_visits_keeps_later(store, clock):
     assert store.get_last_seen("other-project", "u1", "inc-3") is None
     assert store.copy_visits(P, {"INC 3": "inc-3"}) == 0  # idempotent
     assert store.copy_visits(P, {}) == 0
-
-
-def test_shadow_counters_accumulate(store, clock):
-    _vproject(store)
-    assert store.get_shadow(VP) == {"checks": 0, "mismatches": 0, "since": None, "last": None}
-    t0 = clock()
-    store.record_shadow(VP, 5, 0, None)
-    clock.advance(hours=1)
-    store.record_shadow(VP, 5, 1, {"view": "inc-3", "rfis": ["101"]})
-    clock.advance(hours=1)
-    store.record_shadow(VP, 5, 0, None)  # no new mismatch: the last one stays
-    assert store.get_shadow(VP) == {"checks": 15, "mismatches": 1, "since": t0.isoformat(),
-                                    "last": {"view": "inc-3", "rfis": ["101"]}}
-    for bad in ((-1, 0), (1, -1), (1.5, 0), (True, 0)):
-        with pytest.raises(ValueError):
-            store.record_shadow(VP, *bad, None)
-    assert store.get_shadow(VP)["checks"] == 15
-    with pytest.raises(KeyError):
-        store.record_shadow("nope-1", 1, 0, None)
-    assert store.get_shadow("nope-1")["checks"] == 0
-
-
-def test_shadow_concurrent_records_all_counted(store):
-    _vproject(store)
-    errors = []
-
-    def run():
-        try:
-            for _ in range(5):
-                store.record_shadow(VP, 1, 1, None)
-        except Exception as e:  # pragma: no cover - reported below
-            errors.append(e)
-
-    threads = [threading.Thread(target=run) for _ in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert errors == []
-    got = store.get_shadow(VP)
-    assert (got["checks"], got["mismatches"]) == (10, 10)
 
 
 def _starter(*names):
@@ -3853,7 +3779,7 @@ def test_create_views_atomic_refuses_used_id(store, clock, used):
 
 def test_starter_after_delete_has_no_old_decisions(store, clock):
     from backend.conditions import presets
-    from backend.conditions_legacy import LEGACY_TAG_SET
+    from tests.fixtures import LEGACY_TAG_SET
     _vproject(store)
     first = store.create_views_atomic(
         VP, "rfi", presets.increment_views(LEGACY_TAG_SET, None, []), "pm")
@@ -3921,7 +3847,7 @@ def test_unregister_drops_views_keeps_view_decisions(store, clock, rfi_factory):
     assert store.list_views(LEGACY, "rfi", "a@nya.com") == []
     assert store.get_view_decisions(LEGACY, "inc-3") == {"r1": d}
     counts = store.project_row_counts(LEGACY)
-    assert (counts["views"], counts["view_decisions"]) == (0, 1)
+    assert (counts["views"], counts["view_decisions"]) == (0, 2)  # with _legacy's decision
     store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
     store.create_view(LEGACY, "rfi", _shared("INC 3", id="inc-3"), "admin@nya.com")
 

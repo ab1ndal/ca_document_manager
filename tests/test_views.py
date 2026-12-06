@@ -6,12 +6,13 @@ from datetime import timedelta
 import pytest
 
 from backend.auth import User
-from backend.classify import collect_evidence, evidence_signature
+from backend.conditions import project as cp
 from backend.errors import Conflict, NotFound
-from backend.fields import ROW_META, increment_options
+from backend.conditions.engine import compile_base
+from backend.fields import ROW_META
 from backend.views import ViewService
 from tests import fixtures as fx
-from tests.fakes import InMemoryStore, force_conditions_mode
+from tests.fakes import InMemoryStore
 
 P = fx.PROJECT_ID
 ALICE = User(oid="oid-alice", upn="alice@nya.com", name="Alice", is_admin=False)
@@ -24,12 +25,24 @@ ID_05819 = fx.RFI_05819["id"]
 ID_00928 = fx.RFI_00928["id"]
 
 
+BY = "test@nya.com"
+
+
 def seed(store, rfis=None, *, types=True, connect=True):
+    """The project with views INC 1-6 as the retired `migrate-legacy` wrote them (the `inc` tag
+    set, the v1 scope and received rule), applied as a sync end does."""
+    if store.get_project(P) is None:
+        store.create_project(P, "Proj", "acc", BY)
+        # today's flags (`flags.json`) until Phase D retires them; a project without a row
+        # used to read them by default
+        store.set_highlight_source(P, "legacy", by=BY)
     if connect:
         store.replace_connection(P, "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
     if types:
         store.set_config(P, "rfi_types", fx.RFI_TYPES)
     store.upsert_detail_rows(P, fx.real_rfis() if rfis is None else rfis)
+    fx.seed_inc_views(store, P, BY)
+    cp.apply_rules(store, P, rederive_limit=None)
     return store
 
 
@@ -55,8 +68,10 @@ def row_of(result, rfi_id):
     return None, None
 
 
-def sig_of(rfi):
-    return evidence_signature(collect_evidence(rfi, fx.RFI_TYPES, increment_options(fx.INCREMENT_ATTR), fx.INCREMENT_ATTR))
+def sig_of(store, rfi, view_id="inc-3"):
+    """The decision signature of `rfi` in the view (its compiled review rules)."""
+    view = store.get_view_def(P, view_id)
+    return compile_base(view["base_filter"], cp.context(store, P)).signature(rfi)
 
 
 # ====================================================================== bucketing
@@ -70,10 +85,10 @@ def test_inc3_buckets_from_fixtures(svc):
     assert res["counts"]["items"] == 2 and res["counts"]["review"] == 2
     assert res["counts"]["rejected"] == 0
     _, r = row_of(res, ID_05887)
-    assert r["matchedBy"].startswith("type") and r["decision"] is None
+    assert "RFI Type" in r["matchedBy"] and r["decision"] is None
     assert r["decisionVersion"] is None and r["decisionStale"] is False
     _, r = row_of(res, ID_05819)
-    assert r["matchedBy"] == "question" and "question only" in r["reason"]
+    assert r["matchedBy"] == "Question" and r["reason"] == "Question mentions INC 3"
     assert "ACC disconnected — ask an admin" not in res["warnings"]
     assert "RFI types not synced yet" not in res["warnings"]
 
@@ -87,7 +102,7 @@ def test_accept_same_signature_items_matchedBy_unchanged(svc):
     assert bucket == "items"
     assert r["matchedBy"] == before["matchedBy"]  # evidence, never "accepted"
     assert r["decision"] == "accepted" and r["decisionStale"] is False
-    d = svc.store.get_decisions(P, 3)[ID_00928]
+    d = svc.store.get_view_decisions(P, "inc-3")[ID_00928]
     assert d.decided_by == "oid-alice|alice@nya.com"
 
 
@@ -132,11 +147,11 @@ class RacingStore(InMemoryStore):
 
     race_rows: list[dict] | None = None
 
-    def decide_atomic(self, *args, **kwargs):
+    def decide_view_atomic(self, *args, **kwargs):
         if self.race_rows:
             self.upsert_detail_rows(P, self.race_rows)
             self.race_rows = None
-        return super().decide_atomic(*args, **kwargs)
+        return super().decide_view_atomic(*args, **kwargs)
 
 
 def test_decide_rejects_when_row_changed_in_same_tx(clock):
@@ -147,10 +162,10 @@ def test_decide_rejects_when_row_changed_in_same_tx(clock):
     store.race_rows = [changed]
     with pytest.raises(Conflict) as exc:
         svc.decide("INC 3", ID_00928, "accepted", None, r["signature"], ALICE)
-    assert ID_00928 not in store.get_decisions(P, 3)
+    assert ID_00928 not in store.get_view_decisions(P, "inc-3")
     cur = exc.value.row
     assert cur is not None and cur["id"] == ID_00928
-    assert cur["signature"] == sig_of(changed) != r["signature"]
+    assert cur["signature"] == sig_of(store, changed) != r["signature"]
     assert cur["title"] == changed["title"]
 
     # version conflict: Bob decides first, Alice still holds expectedVersion=None
@@ -181,7 +196,7 @@ def test_decide_returns_reclassified_row_and_bucket(svc):
     row = out["row"]
     assert row["id"] == ID_05819 and row["signature"] == r["signature"]
     assert row["decision"] == "accepted" and row["decisionVersion"] == 1
-    assert row["decisionStale"] is False and row["matchedBy"] == "question"
+    assert row["decisionStale"] is False and row["matchedBy"] == "Question"
     for k in ROW_META:
         assert k in row
     out2 = svc.decide("INC 3", ID_05819, "rejected", 1, r["signature"], ALICE)
@@ -214,7 +229,7 @@ def test_search_or_quotes(svc):
     res = svc.get_view("INC 3", ALICE, q='"North Penthouse" OR "Box Column"')
     assert res["increment"] == 3
     assert ids(res["items"]) == [ID_05891] and ids(res["review"]) == [ID_00928]
-    assert res["items"][0]["signature"] == sig_of(fx.RFI_05891)
+    assert res["items"][0]["signature"] == sig_of(svc.store, fx.RFI_05891)
     # an OR inside quotes is one literal term
     res = svc.get_view("INC 3", ALICE, q='"Penthouse OR Box"')
     assert res["items"] == [] and res["review"] == [] and res["rejected"] == []
@@ -265,7 +280,7 @@ def test_new_vs_updated_last_24h(clock, memory_store):
     assert res["counts"]["new"] == 2 and res["counts"]["updated"] == 1
 
     # mark seen narrows the window for that user only
-    store.set_last_seen(P, ALICE.oid, "INC 3", clock())
+    store.set_last_seen(P, ALICE.oid, "inc-3", clock())
     assert {r["newState"] for r in svc.get_view("INC 3", ALICE)["items"]} == {None}
     assert {r["newState"] for r in svc.get_view("INC 3", BOB)["items"]} == {None, "new", "updated"}
 
@@ -288,10 +303,10 @@ def test_mark_seen_cutoff_not_click_time(clock, svc, store):
 
     # monotonic: an older cutoff does not move it back
     svc.mark_seen("INC 3", ALICE, clock() - timedelta(days=30))
-    assert store.get_last_seen(P, ALICE.oid, "INC 3").isoformat() == cutoff
+    assert store.get_last_seen(P, ALICE.oid, "inc-3").isoformat() == cutoff
     # clamped to now: a future cutoff cannot hide later changes
     svc.mark_seen("INC 3", ALICE, clock() + timedelta(days=1))
-    assert store.get_last_seen(P, ALICE.oid, "INC 3") == clock()
+    assert store.get_last_seen(P, ALICE.oid, "inc-3") == clock()
 
 
 # ====================================================================== isolation / health
@@ -328,7 +343,7 @@ def test_no_acc_calls(clock, monkeypatch):
 
 
 def test_never_connected_serves_empty_with_warning(memory_store):
-    svc = ViewService(memory_store, P)
+    svc = ViewService(seed(memory_store, [], types=False, connect=False), P)
     res = svc.get_view("INC 3", ALICE)
     assert res["items"] == res["review"] == res["rejected"] == []
     assert "ACC disconnected — ask an admin" in res["warnings"]
@@ -783,7 +798,7 @@ def test_view_rows_mentions_named_without_changing_stored_data(memory_store, fie
             "R @Current Name", "@Embedded Name", "Plain text", None]
         assert "mention-user-id" not in str(row)
         assert "missing-user" not in str(row)
-    get_people.assert_called_once_with(P)
+    get_people.assert_called_once_with(P)  # the condition context's read, reused
     assert store.get_rfi(P, rfi["id"]).data == original
 
 
@@ -819,7 +834,7 @@ def test_view_rows_without_mentions_do_not_load_people(memory_store, monkeypatch
     assert row["officialResponse"] is None
     assert row["suggestedAnswer"] == rfi["suggestedAnswer"]
     assert row["responses"] == rfi["responses"]
-    get_people.assert_not_called()
+    assert get_people.call_count <= 1  # only the condition context's read, none per row
 
 
 def test_rfi_detail_mentions_named_in_text(memory_store):
@@ -848,76 +863,8 @@ NEW_INC_OPT = "99999999-0000-4000-8000-0000000000c2"  # an Increment option the 
 def name_catalog(store, fields=None, options=None):
     if store.get_project(P) is None:
         store.create_project(P, "Views", "acc", "x@nyase.com")
-        force_conditions_mode(store, P, "legacy")  # legacy path until Phase C
     store.set_catalog_names(P, "rfi", "import", fields or {}, options or {}, "test")
     return store.get_catalog(P, "rfi")["version"]
-
-
-def test_increment_options_stay_field_list_only(memory_store):
-    """User decision: Increment options come from the field list until piece 3, whatever the
-    catalog says. A catalog-named option the field list lacks, an unnamed (discovered) option
-    and a renamed field-list option give no new dropdown evidence; the field list's own
-    options still do, under their field-list names."""
-    from backend.store import DiscoveredField
-    unnamed = "99999999-0000-4000-8000-0000000000c3"
-    new_named = fx.make_rfi(customAttributes=[
-        {"id": fx.INCREMENT_ATTR, "values": [NEW_INC_OPT]}])
-    new_unnamed = fx.make_rfi(customAttributes=[
-        {"id": fx.INCREMENT_ATTR, "values": [unnamed]}])
-    listed = fx.make_rfi(customAttributes=[fx.increment_attr(2)])
-    store = seed(memory_store, [new_named, new_unnamed, listed])
-    store.create_project(P, "Views", "acc", "x@nyase.com")
-    force_conditions_mode(store, P, "legacy")  # legacy path until Phase C
-    store.record_discovered(P, "rfi", {fx.INCREMENT_ATTR: DiscoveredField(
-        {"options"}, {unnamed, NEW_INC_OPT, fx.INCREMENT_OPTIONS[2]})}, fx.BASE_TIME)
-    name_catalog(store, {fx.INCREMENT_ATTR: "Increment"},
-                 {fx.INCREMENT_ATTR: {NEW_INC_OPT: "INC 2",
-                                      fx.INCREMENT_OPTIONS[2]: "INC 5"}})
-    for source in ("catalog", "legacy"):
-        svc = ViewService(store, P, catalog_source=source)
-        res = svc.get_view("INC 2", ALICE)
-        shown = {r["id"] for b in ("items", "review", "rejected") for r in res[b]}
-        assert shown == {listed["id"]}, source
-        res5 = svc.get_view("INC 5", ALICE)
-        assert not any(res5[b] for b in ("items", "review", "rejected")), source
-
-
-OTHER_INC_ATTR = "99999999-0000-4000-8000-0000000000d1"  # another project's Increment field
-OTHER_INC3_OPT = "99999999-0000-4000-8000-0000000000d3"
-
-
-def test_increment_field_found_by_name(memory_store):
-    """The Increment field is the catalog's field named "Increment" (folded), whatever its id:
-    another project's id with its catalog option names places the RFI; with no field of that
-    name (or several) the dropdown gives no evidence and the view says so."""
-    from backend.store import DiscoveredField
-    from backend.views import ViewService as VS
-    other = fx.make_rfi(customAttributes=[{"id": OTHER_INC_ATTR, "values": [OTHER_INC3_OPT]}])
-    ucsf = fx.make_rfi(customAttributes=[fx.increment_attr(3)])
-    store = seed(memory_store, [other, ucsf])
-    store.create_project(P, "Views", "acc", "x@nyase.com")
-    force_conditions_mode(store, P, "legacy")  # legacy path until Phase C
-    store.record_discovered(P, "rfi", {
-        OTHER_INC_ATTR: DiscoveredField({"options"}, {OTHER_INC3_OPT}),
-        fx.INCREMENT_ATTR: DiscoveredField({"options"}, {fx.INCREMENT_OPTIONS[3]})},
-        fx.BASE_TIME)
-
-    def shown(names):
-        name_catalog(store, names, {OTHER_INC_ATTR: {OTHER_INC3_OPT: "INC 3"}})
-        res = VS(store, P, catalog_source="catalog").get_view("INC 3", ALICE)
-        return {r["id"] for b in ("items", "review") for r in res[b]}, res["warnings"]
-
-    ids, warnings = shown({OTHER_INC_ATTR: "  increment ", fx.INCREMENT_ATTR: "Old increment"})
-    assert ids == {other["id"]} and not any("Increment field" in w for w in warnings)
-    ids, warnings = shown({OTHER_INC_ATTR: "Phase", fx.INCREMENT_ATTR: "Increment"})
-    assert ids == {ucsf["id"]}  # the field list's own options for UCSF's key
-    ids, warnings = shown({OTHER_INC_ATTR: "Phase", fx.INCREMENT_ATTR: "Stage"})
-    assert ids == set()
-    assert ("The Increment field isn't used to place RFIs: no field named \"Increment\" in "
-            "this project") in warnings
-    ids, warnings = shown({OTHER_INC_ATTR: "Increment", fx.INCREMENT_ATTR: "01 - Increment"})
-    assert ids == set()
-    assert any("several fields are named \"Increment\"" in w for w in warnings)
 
 
 def test_view_catalog_source_catalog_uses_db_names(memory_store):
@@ -982,21 +929,6 @@ def test_legacy_detail_order_is_field_list_then_learned_by_name(memory_store):
                       "01 - Zeta"]
 
 
-def test_legacy_context_equals_field_helpers(memory_store):
-    """Legacy source: cell and flag names are exactly today's `fields` helpers' maps."""
-    from backend.fields import attribute_labels, option_labels
-    store = seed(memory_store)
-    store.merge_attribute_labels(
-        P, {LEARNED_ATTR: "14 - Impact To Ongoing Work", fx.INCREMENT_ATTR: "Learned name"},
-        {LEARNED_ATTR: {REBAR: "Rebar"},
-         fx.INCREMENT_ATTR: {NEW_INC_OPT: "INC 9", fx.INCREMENT_OPTIONS[3]: "Renamed"}})
-    learned = store.get_attribute_labels(P)
-    ctx = ViewService(store, P)._context()
-    assert ctx["option_map"] == option_labels(learned)
-    assert ctx["catalog"].attribute_names() == attribute_labels(learned)
-    assert ctx["options"] == increment_options(fx.INCREMENT_ATTR)
-
-
 def test_catalog_built_once_per_request(memory_store, monkeypatch):
     from backend import views
     calls = []
@@ -1027,8 +959,6 @@ def test_highlight_source_override_not_persisted(memory_store):
     service without the override reads it per request (switching needs no rebuild)."""
     r = impact_rfi()
     store = seed(memory_store, [r])
-    store.create_project(P, "Proj", "acc", "test@nya.com")
-    force_conditions_mode(store, P, "legacy")  # legacy path until Phase C
     store.set_highlight_source(P, "legacy", by="test@nya.com")
     store.merge_attribute_labels(P, {IMPACT: "14 - Impact To Ongoing Work"},
                                  {IMPACT: {REBAR: "Rebar"}})
@@ -1050,12 +980,17 @@ def test_highlight_source_override_not_persisted(memory_store):
 
 
 def test_get_view_reads_the_project_row_once(store, monkeypatch):
-    """The by-name view reads `projects` once per request (mode + highlight source share it):
-    every extra read is a database round trip on each table load."""
+    """A warm by-name view request reads `projects` once (mode + highlight source share it):
+    every extra read is a database round trip on each table load. (A cold group build also
+    reads it for the scope hash; legacy flags with the rules shadow are never cached.)"""
+    store.set_highlight_source(P, "rules", by=BY)
     svc = ViewService(store, P)
+    svc.get_view("INC 3", ALICE)  # warm
     calls = []
-    real = store.get_project
-    monkeypatch.setattr(store, "get_project", lambda pid: calls.append(pid) or real(pid))
+    real = type(store).get_project
+    # patched on the class: an instance patch is part of the fake's generation (a cache miss)
+    monkeypatch.setattr(type(store), "get_project",
+                        lambda self, pid: calls.append(pid) or real(self, pid))
     svc.get_view("INC 3", ALICE)
     assert len(calls) == 1
 
@@ -1071,10 +1006,10 @@ def test_mark_seen_returns_previous_and_undo(clock, svc, store):
     assert second == {"previous": first["cutoff"], "cutoff": clock().isoformat(),
                       "undoable": True}
     assert svc.undo_seen("INC 3", ALICE, second["cutoff"], second["previous"]) is True
-    assert store.get_last_seen(P, ALICE.oid, "INC 3") == parse_ts(first["cutoff"])
+    assert store.get_last_seen(P, ALICE.oid, "inc-3") == parse_ts(first["cutoff"])
     assert svc.undo_seen("INC 3", ALICE, second["cutoff"], second["previous"]) is False
     assert svc.undo_seen("INC 3", ALICE, first["cutoff"], None) is True
-    assert store.get_last_seen(P, ALICE.oid, "INC 3") is None
+    assert store.get_last_seen(P, ALICE.oid, "inc-3") is None
     for cutoff, previous in (("nope", None), (first["cutoff"], "nope"),
                              (first["cutoff"], first["cutoff"]), (None, None)):
         with pytest.raises(ValueError):
@@ -1087,4 +1022,4 @@ def test_backwards_mark_is_not_undoable(clock, svc, store):
     assert stale == {"previous": stored, "cutoff": stored, "undoable": False}
     with pytest.raises(ValueError):  # previous == cutoff: never a valid undo
         svc.undo_seen("INC 3", ALICE, stale["cutoff"], stale["previous"])
-    assert store.get_last_seen(P, ALICE.oid, "INC 3") == clock()
+    assert store.get_last_seen(P, ALICE.oid, "inc-3") == clock()

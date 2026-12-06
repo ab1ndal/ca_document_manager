@@ -25,6 +25,7 @@ from backend import app as app_mod
 from backend.acc.client import authorize_url
 from backend.app import RefreshCoordinator, Scheduler, create_app
 from backend.auth import User
+from backend.conditions import project as cp
 from backend.errors import AccAuthExpired, AccError, AuthRequired, ServiceUnavailable
 from backend.projects import ProjectRuntime
 from backend.rfi_columns import parse_ts
@@ -32,7 +33,7 @@ from backend.settings import Settings
 from backend.store import DiscoveredField
 from backend.sync import NO_PICK_CHECK, run_sync
 from tests import fixtures as fx
-from tests.fakes import (FakeAcc, InMemoryStore, force_conditions_mode,
+from tests.fakes import (FakeAcc, InMemoryStore,
                          force_highlight_source)
 
 P = fx.PROJECT_ID
@@ -131,27 +132,30 @@ def landing(acc: str, pid: str = P) -> str:
     return f"{FRONT}/?project={pid}&page=setup&acc={acc}"
 
 
-def setup_project(store, *, connect=True):
+def setup_project(store, *, connect=True, views=True):
     """P as an existing project registered in place (status active, platform project = P,
     the connection relabeled to it): the shape UCSF has. Members: USER staff, PM pm."""
     store.set_config(P, "rfi_types", fx.RFI_TYPES)
     if connect:
         store.replace_connection("global", "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
     store.register_existing(P, "Test project", "admin@nya.com", {})
-    # legacy-path tests (INC views by name, flags.json): Phase C/D rebuild or delete them
-    force_conditions_mode(store, P, "legacy")
+    # INC 1-6 as views (conditions mode; `views=False`: none yet); flags.json until Phase D
+    if views:
+        fx.seed_inc_views(store, P)
     force_highlight_source(store, P, "legacy")
     store.upsert_member(P, USER.upn, "staff", "admin@nya.com")
     store.upsert_member(P, PM.upn, "pm", "admin@nya.com")
 
 
-def make(clock, *, store=None, rfis=None, connect=True, client_cls=FakeClient, **kw):
+def make(clock, *, store=None, rfis=None, connect=True, client_cls=FakeClient, views=True,
+         **kw):
     store = store if store is not None else InMemoryStore(now=clock)
     rfis = fx.real_rfis() if rfis is None else rfis
     if store.get_project(P) is None:
-        setup_project(store, connect=connect)
+        setup_project(store, connect=connect, views=views)
     if rfis:
         store.upsert_detail_rows(P, rfis)
+        cp.apply_rules(store, P, rederive_limit=None)  # NYA marks, groups, scope (a sync's end)
     clients: dict[str, FakeClient] = {}
 
     def client_factory(settings, sync_store, project_id, platform_id):
@@ -492,11 +496,24 @@ def test_staff_cannot_save_increments(env):
     assert env.http.get(f"{BASE}/config/increments", headers=AUTH).status_code == 200
 
 
-def test_pm_can_save_increments(env):
-    configs = {"INC 1": {"searchTerm": "x", "fields": ["title"]}}
-    r = env.http.post(f"{BASE}/config/increments", headers=PM_AUTH, json={"configs": configs})
-    assert r.status_code == 200
-    assert env.store.get_config(P, "increments") == configs
+def test_config_increments_stubs(env):
+    """Retired with the legacy mode (stale browser tabs until the next release): GET returns
+    the stored document unchanged, POST is always 410 `retired` for a caller who may edit
+    settings (nothing written, the views untouched); staff still get 403."""
+    assert env.http.get(f"{BASE}/config/increments", headers=AUTH).json() == {}
+    stored = {"INC 3": {"searchTerm": "INC 3 OR INC3", "fields": ["title", "question"]},
+              "Custom Search": {"searchTerm": "", "fields": []}}
+    env.store.set_config(P, "increments", stored)
+    assert env.http.get(f"{BASE}/config/increments", headers=AUTH).json() == stored
+    views = env.store.list_views(P, "rfi", None)
+    for body in ({"configs": {"INC 3": {"searchTerm": "x", "fields": ["title"]}}},
+                 {"configs": ["no"]}, {}):
+        r = env.http.post(f"{BASE}/config/increments", headers=PM_AUTH, json=body)
+        assert r.status_code == 410 and r.json() == {"error": "retired"}
+    assert env.store.get_config(P, "increments") == stored
+    assert env.store.list_views(P, "rfi", None) == views
+    r = env.http.post(f"{BASE}/config/increments", headers=AUTH, json={"configs": {}})
+    assert r.status_code == 403
 
 
 def test_full_sync_requires_admin(clock):
@@ -1284,8 +1301,9 @@ def test_view_contract_and_url_encoded_name(env):
     r = env.http.get(f"{BASE}/views/INC%203", headers=AUTH)
     assert r.status_code == 200
     body = r.json()
-    assert set(body) == {"view", "increment", "generatedAt", "items", "review", "rejected",
-                         "warnings", "sync", "counts", "flagDefs"}
+    assert set(body) == {"view", "viewId", "increment", "generatedAt", "items", "review",
+                         "rejected", "hasReview", "warnings", "sync", "counts", "flagDefs",
+                         "group", "groupCounts", "coverage"}
     assert body["view"] == "INC 3" and body["increment"] == 3
     assert set(body["counts"]) == {"items", "review", "rejected", "new", "updated"}
     assert set(body["sync"]) == {"running", "lastIncrementalSuccessAt", "lastFullSuccessAt",
@@ -1351,7 +1369,7 @@ def test_decision_conflict_409_with_row(env):
     out = r.json()
     assert out["bucket"] == "items" and out["row"]["decision"] == "accepted"
     assert out["row"]["decisionVersion"] == 1
-    d = env.store.get_decisions(P, 3)[row["id"]]
+    d = env.store.get_view_decisions(P, "inc-3")[row["id"]]
     assert d.decided_by == "oid-user|user@nya.com"
 
     bad = env.http.post(f"{BASE}/views/INC%203/decisions", headers=AUTH,
@@ -1360,7 +1378,7 @@ def test_decision_conflict_409_with_row(env):
     seen = env.http.post(f"{BASE}/views/INC%203/seen", headers=AUTH,
                          json={"cutoff": view["generatedAt"]})
     assert seen.status_code == 200
-    assert env.store.get_last_seen(P, "oid-user", "INC 3") is not None
+    assert env.store.get_last_seen(P, "oid-user", "inc-3") is not None
     assert env.http.post(f"{BASE}/views/INC%203/seen", headers=AUTH,
                          json={"cutoff": "not a date"}).status_code == 400
 
@@ -1382,18 +1400,18 @@ def test_seen_undo_route(env, clock):
     undo = {"cutoff": two["cutoff"], "previous": two["previous"]}
     r = env.http.post(f"{url}/undo", headers=AUTH, json=undo)
     assert r.status_code == 200 and r.json() == {"ok": True}
-    assert env.store.get_last_seen(P, "oid-user", "INC 3") == parse_ts(one["cutoff"])
+    assert env.store.get_last_seen(P, "oid-user", "inc-3") == parse_ts(one["cutoff"])
     r = env.http.post(f"{url}/undo", headers=AUTH, json=undo)  # already undone: moved
     assert r.status_code == 409 and r.json() == {"error": "seen_moved"}
     for bad in ({"cutoff": "not a date", "previous": None},
                 {"cutoff": one["cutoff"], "previous": "nope"},
                 {"cutoff": one["cutoff"], "previous": two["cutoff"]}):
         assert env.http.post(f"{url}/undo", headers=AUTH, json=bad).status_code == 400
-    assert env.store.get_last_seen(P, "oid-user", "INC 3") == parse_ts(one["cutoff"])
+    assert env.store.get_last_seen(P, "oid-user", "inc-3") == parse_ts(one["cutoff"])
     r = env.http.post(f"{url}/undo", headers=AUTH, json={"cutoff": one["cutoff"],
                                                           "previous": None})
     assert r.status_code == 200
-    assert env.store.get_last_seen(P, "oid-user", "INC 3") is None
+    assert env.store.get_last_seen(P, "oid-user", "inc-3") is None
 
 
 def test_acc_disconnected_409(env):
@@ -1599,18 +1617,7 @@ def test_attachment_file_name_header_is_safe(env):
     assert cd == "attachment; filename=\"Plan__X_ y _.pdf\"; filename*=UTF-8''Plan__X_%20y%20%C3%A9.pdf"
 
 
-def test_increments_config_unwraps_configs(env):
-    assert env.http.get(f"{BASE}/config/increments", headers=AUTH).json() == {}
-    # the map is stored as given: a stale key of the retired "Custom Search" view round-trips
-    # untouched (kept, never deleted; the views just ignore it)
-    configs = {"INC 3": {"searchTerm": "INC 3 OR INC3", "fields": ["title", "question"]},
-               "Custom Search": {"searchTerm": "", "fields": []}}
-    r = env.http.post(f"{BASE}/config/increments", headers=PM_AUTH, json={"configs": configs})
-    assert r.status_code == 200
-    assert env.store.get_config(P, "increments") == configs  # inner map stored
-    assert env.http.get(f"{BASE}/config/increments", headers=AUTH).json() == configs
-    assert env.http.post(f"{BASE}/config/increments", headers=PM_AUTH,
-                         json={"configs": ["no"]}).status_code == 422
+def test_rfi_attributes_route(env):
     attrs = env.http.get(f"{BASE}/rfis/attributes", headers=AUTH).json()
     assert isinstance(attrs["attributes"], list) and attrs["attributes"]
 
@@ -1855,7 +1862,7 @@ def test_db_down_returns_503_and_recovers(clock, exc):
 def test_view_statement_timeout_returns_503_fast(clock, backend, request):
     if backend == "memory":
         class SlowStore(InMemoryStore):
-            def open_candidates(self, project_id, user_id):
+            def get_view_decisions(self, project_id, view_id):
                 raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
 
         env = make(clock, store=SlowStore(now=clock))
@@ -1869,10 +1876,10 @@ def test_view_statement_timeout_returns_503_fast(clock, backend, request):
     from backend.pg_store import PostgresStore
 
     class SlowPg(PostgresStore):
-        def open_candidates(self, project_id, user_id):
+        def get_view_decisions(self, project_id, view_id):
             with self._tx() as conn:
                 conn.execute("SELECT pg_sleep(10)")
-            return []
+            return {}
 
     pool = pg._pool
     store = SlowPg(pool, now=clock, checkout_timeout=0.5, statement_timeout_ms=300,
@@ -3392,9 +3399,10 @@ class ReadSpy(InMemoryStore):
 
 @pytest.mark.parametrize("mode", ["legacy", "conditions"])
 def test_rfi_detail_reads_each_thing_once(clock, mode):
+    """Also for a row still on the retired `legacy` mode (served as conditions)."""
+    from tests.fakes import force_conditions_mode
     env = make(clock, store=ReadSpy(now=clock))
-    if mode == "conditions":
-        env.store.set_conditions_mode(P, "conditions", by="admin@nya.com")
+    force_conditions_mode(env.store, P, mode)
     rfi = fx.make_rfi()
     env.store.upsert_detail_rows(P, [rfi])
     path = f"{BASE}/rfis/{rfi['id']}"

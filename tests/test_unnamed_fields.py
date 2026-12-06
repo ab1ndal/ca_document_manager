@@ -19,7 +19,6 @@ from backend.inc3_log import log_row
 from backend.store import DiscoveredField
 from backend.views import ViewService
 from tests import fixtures as fx
-from tests.fakes import force_conditions_mode
 from tests.test_activity import entry
 from tests.test_views import ALICE, P, row_of, seed
 
@@ -86,7 +85,6 @@ def test_rescan_turns_a_number_field_of_epoch_values_into_a_date_field(memory_st
     on the next rescan (stored RFI data is never changed)."""
     s = memory_store
     s.create_project(P, "Dates", "acc", "x@nyase.com")
-    force_conditions_mode(s, P, "legacy")  # legacy path until Phase C
     s.record_discovered(P, "rfi", {DATE_ATTR: DiscoveredField(kinds={"number"}, options=set())}, T0)
     assert load_catalog(s, P, source="catalog").field(DATE_ATTR).value_kind == "number"
     rfi = fx.make_rfi(customAttributes=[{"id": DATE_ATTR, "values": [OCT_30]}])
@@ -109,7 +107,6 @@ def test_one_large_number_does_not_turn_a_number_field_into_a_date(memory_store)
     a number, so the next ordinary number cannot widen it to text for good."""
     s = memory_store
     s.create_project(P, "Numbers", "acc", "x@nyase.com")
-    force_conditions_mode(s, P, "legacy")  # legacy path until Phase C
     s.record_discovered(P, "rfi", {DATE_ATTR: DiscoveredField(kinds={"number"}, options=set())}, T0)
     assert _sync_batch(s, [2024010112345], T0) == "number"
     assert _sync_batch(s, [42], T0) == "number"
@@ -118,7 +115,6 @@ def test_one_large_number_does_not_turn_a_number_field_into_a_date(memory_store)
 def test_a_number_field_of_midnight_epoch_values_becomes_a_date(memory_store):
     s = memory_store
     s.create_project(P, "Dates", "acc", "x@nyase.com")
-    force_conditions_mode(s, P, "legacy")  # legacy path until Phase C
     s.record_discovered(P, "rfi", {DATE_ATTR: DiscoveredField(kinds={"number"}, options=set())}, T0)
     assert _sync_batch(s, [OCT_30, OCT_30 + 86_400_000], T0) == "date"
 
@@ -145,7 +141,6 @@ def discovered_store(memory_store, rfis):
     s = seed(memory_store, rfis)
     if s.get_project(P) is None:
         s.create_project(P, "Unnamed", "acc", "x@nyase.com")
-        force_conditions_mode(s, P, "legacy")  # legacy path until Phase C
     s.record_discovered(P, "rfi", {
         TEXT_ATTR: DiscoveredField(kinds={"text"}, options=set()),
         OPTION_ATTR: DiscoveredField(kinds={"options"}, options={OPT_A, OPT_B}),

@@ -175,3 +175,47 @@ def test_cli_backfill_unknown_project_refused(team, tmp_path, capsys):
             "--file", _names_file(tmp_path, NAMES)]
     assert projects_cli.main(args) == 2
     assert "refused" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- set-conditions-mode
+
+from tests.fakes import force_conditions_mode  # noqa: E402
+
+
+def _set_mode_check(store, monkeypatch, capsys):
+    """A row forced to `legacy` is set to `conditions` (one audit row); a rerun writes
+    nothing; an unknown project exits 2."""
+    store.create_project("p-legacy", "Legacy", "acc", "admin@nya.com")
+    force_conditions_mode(store, "p-legacy", "legacy")
+    monkeypatch.setattr(projects_cli, "_store_from_env", lambda: (store, None, None))
+
+    def audits():
+        return [a for a in store.list_audit("p-legacy") if a["action"] == "conditions_mode_set"]
+
+    assert projects_cli.main(["set-conditions-mode", "--project", "p-legacy",
+                              "--by", "ops@nya.com"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out == {"projectId": "p-legacy", "mode": "conditions", "before": "legacy",
+                   "changed": True}
+    assert store.get_project("p-legacy")["conditions_mode"] == "conditions"
+    [audit] = audits()
+    assert audit["by"] == "ops@nya.com"
+    assert audit["detail"] == {"before": "legacy", "after": "conditions"}
+
+    assert projects_cli.main(["set-conditions-mode", "--project", "p-legacy"]) == 0
+    assert json.loads(capsys.readouterr().out)["changed"] is False
+    assert len(audits()) == 1
+
+    assert projects_cli.main(["set-conditions-mode", "--project", "nope"]) == 2
+    assert "unknown project" in capsys.readouterr().err
+
+
+def test_projects_cli_sets_conditions_mode(clock, monkeypatch, capsys):
+    _set_mode_check(InMemoryStore(now=clock), monkeypatch, capsys)
+
+
+@pytest.mark.db
+def test_projects_cli_sets_conditions_mode_pg(pg_store, monkeypatch, capsys):
+    """Postgres: the legacy row is made by direct SQL (the CHECK allows it until the schema
+    contract)."""
+    _set_mode_check(pg_store, monkeypatch, capsys)

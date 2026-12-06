@@ -57,7 +57,7 @@ def _write(store):
 
 
 def _svc(store, prewarm):
-    return ViewService(store, P, conditions_mode="conditions", prewarm=prewarm)
+    return ViewService(store, P, prewarm=prewarm)
 
 
 def test_after_a_write_recent_groups_rebuilt_and_next_request_hits(monkeypatch):
@@ -438,7 +438,7 @@ def test_prewarm_reads_through_its_own_store_request_store_untouched(monkeypatch
     inner = _small_store()
     req_store, warm_store = Counting(inner), Counting(inner)
     pw = GroupPrewarmer(debounce=0)
-    svc = ViewService(req_store, P, conditions_mode="conditions", prewarm=pw,
+    svc = ViewService(req_store, P, prewarm=pw,
                       prewarm_store=warm_store)
     svc.get_view_rows("inc-3", ALICE)
     spy = BuildSpy(monkeypatch)
@@ -479,7 +479,7 @@ def test_entry_point_prewarmed_with_no_recent_groups(monkeypatch):
     inner = _small_store()
     req_store, warm_store = Counting(inner), Counting(inner)
     pw = GroupPrewarmer(debounce=0)
-    svc = ViewService(req_store, P, conditions_mode="conditions", prewarm=pw,
+    svc = ViewService(req_store, P, prewarm=pw,
                       prewarm_store=warm_store)
     assert pw.kick(P) is False  # nothing known about the project yet
     pw.register(svc)
@@ -496,15 +496,20 @@ def test_entry_point_prewarmed_with_no_recent_groups(monkeypatch):
     assert req_store.calls["rfi_versions"] == 0
 
 
-def test_entry_point_skipped_outside_conditions_mode(monkeypatch):
+def test_entry_point_of_a_row_on_a_retired_mode_is_prewarmed(monkeypatch):
+    """A project row still on the retired legacy mode is served (and so pre-warmed) as
+    conditions mode, never skipped."""
+    from tests.fakes import force_conditions_mode
     store = _small_store()
+    want = ViewService(store, P).entry_groups()
+    force_conditions_mode(store, P, "legacy")
     pw = GroupPrewarmer(debounce=0)
-    svc = ViewService(store, P, conditions_mode="legacy", prewarm=pw)
-    assert svc.entry_groups() == []
+    svc = ViewService(store, P, prewarm=pw)
+    assert svc.entry_groups() == want and want
     pw.register(svc)
     spy = BuildSpy(monkeypatch)
     assert pw.kick(P) and pw.wait_idle(P)
-    assert spy.calls == []
+    assert spy.calls
 
 
 def test_prewarm_skips_project_without_views(monkeypatch):
@@ -515,7 +520,7 @@ def test_prewarm_skips_project_without_views(monkeypatch):
     store.create_project(P, "New", "acc", "a@nya.com")
     pw = GroupPrewarmer(debounce=0)
     svc = ViewService(store, P, prewarm=pw)
-    assert svc.effective_mode() == "conditions"
+    assert store.get_project(P)["conditions_mode"] == "conditions"
     assert svc.entry_groups() == []
     pw.register(svc)
     spy = BuildSpy(monkeypatch)

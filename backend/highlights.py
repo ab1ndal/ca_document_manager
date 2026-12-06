@@ -189,7 +189,7 @@ def for_view(store, project_id: str, catalog, cond_ctx_factory: Callable[[list],
     returns the condition context to compile the enabled rules' conditions `conds` with; it is
     called only when there is at least one enabled rule (rules source) — on the legacy source
     only for the shadow. `shadow=False`: the legacy source never checks (or counts) the rules
-    (snapshots, and the second build of a conditions-shadow request)."""
+    (snapshots)."""
     if source == "rules":
         enabled = _enabled_in_order(store.list_highlight_rules(project_id, KIND))
         compiled, unreadable = _compile_for_view(project_id, enabled, cond_ctx_factory)

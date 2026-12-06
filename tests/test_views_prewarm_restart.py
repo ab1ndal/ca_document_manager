@@ -31,7 +31,7 @@ class Wall:
 
 
 def _svc(store, pw):
-    return ViewService(store, P, conditions_mode="conditions", prewarm=pw)
+    return ViewService(store, P, prewarm=pw)
 
 
 def _restart(store, **kw):
@@ -238,3 +238,22 @@ def test_writes_are_serialised_no_group_lost(monkeypatch):
     assert pw.wait_saved(P)
     groups = [g["group"] for g in store.get_config(P, PREWARM_RECENT_KEY)["groups"]]
     assert sorted(groups) == ["all", "closed"]
+
+
+def test_prewarm_records_from_previous_version_still_parse(monkeypatch):
+    """Records stored by the version before the legacy mode was retired (with `"shadow": true`
+    and every key it wrote) still parse and are rebuilt after the restart."""
+    rec = {"view": "inc-3", "group": "closed", "fields": ["title", "status"], "admin": False,
+           "upn": "", "savedQuery": True, "shadow": True, "at": 1_800_000_000 - 60,
+           "landing": False}
+    parsed = views_mod._parse_record(rec)
+    assert parsed is not None
+    assert parsed[0:3] == ("inc-3", "closed", ["title", "status"]) and parsed[5] is True
+    store = _small_store()
+    wall = Wall()
+    store.set_config(P, PREWARM_RECENT_KEY, {"v": 1, "groups": [
+        {**rec, "fields": None, "at": wall.t - 60}]})
+    pw, _ = _restart(store, wall=wall)
+    spy = BuildSpy(monkeypatch)
+    assert pw.kick(P) and pw.wait_idle(P)
+    assert spy.calls == ["with_nya", "closed"]

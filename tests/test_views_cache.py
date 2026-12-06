@@ -63,7 +63,7 @@ def _fresh_cache():
 @pytest.mark.parametrize("group", ["with_nya", "closed", "all"])
 def test_warm_group_request_makes_few_store_calls(group):
     store = Counting(_small_store())
-    svc = ViewService(store, P, conditions_mode="conditions")
+    svc = ViewService(store, P)
     cold = svc.get_view_rows("inc-3", ALICE, group=group, notices=True)
     cold_calls = sum(store.calls.values())
     store.calls.clear()
@@ -73,32 +73,20 @@ def test_warm_group_request_makes_few_store_calls(group):
     assert _stable(warm) == _stable(cold)
     # another service instance (another worker of the process) shares the built group
     store.calls.clear()
-    other = ViewService(store, P, conditions_mode="conditions")
+    other = ViewService(store, P)
     assert _stable(other.get_view_rows("inc-3", ALICE, group=group, notices=True)) == \
         _stable(cold)
     assert "view_rows" not in store.calls and "get_view_decisions" not in store.calls
 
 
-def test_warm_legacy_view_reuses_context():
-    store = Counting(_small_store())
-    svc = ViewService(store, P, conditions_mode="legacy")
-    cold = svc.get_view("INC 3", ALICE)
-    n_cold = sum(store.calls.values())
-    store.calls.clear()
-    warm = svc.get_view("INC 3", ALICE)
-    assert sum(store.calls.values()) < n_cold
-    assert "get_attribute_labels" not in store.calls and "get_people" not in store.calls
-    assert _stable(warm) == _stable(cold)
-
-
 def _uncached(store, view_id, user, **kw):
     views_mod.GROUP_CACHE.clear()
-    return ViewService(store, P, conditions_mode="conditions").get_view_rows(view_id, user, **kw)
+    return ViewService(store, P).get_view_rows(view_id, user, **kw)
 
 
 def test_q_and_per_user_state_applied_after_the_cache():
     store = _small_store()
-    svc = ViewService(store, P, conditions_mode="conditions")
+    svc = ViewService(store, P)
     svc.get_view_rows("inc-3", ALICE, group="all")  # warm
     hit = svc.get_view_rows("inc-3", ALICE, group="all", q="Answered OR item 1")
     assert _stable(hit) == _stable(_uncached(store, "inc-3", ALICE, group="all",
@@ -120,7 +108,7 @@ def test_q_and_per_user_state_applied_after_the_cache():
 
 def test_any_write_is_a_miss():
     store = _small_store()
-    svc = ViewService(store, P, conditions_mode="conditions")
+    svc = ViewService(store, P)
     first = svc.get_view_rows("inc-3", ALICE, group="all", fields="*")
     row = next(r for r in first["review"] + first["items"] if "Open item" in r["title"])
     rid = row["id"]
@@ -142,7 +130,7 @@ def test_any_write_is_a_miss():
 @pytest.mark.timing
 def test_closed_group_warm_within_budget_cold_not_slower():
     store = _store(_rows(), widened=True)
-    svc = ViewService(store, P, conditions_mode="conditions")
+    svc = ViewService(store, P)
 
     def timed(fn):
         t = time.perf_counter()
@@ -155,7 +143,7 @@ def test_closed_group_warm_within_budget_cold_not_slower():
         return timed(lambda: svc.get_view_rows("inc-3", ALICE, group="closed", notices=True))
 
     def uncached_run():  # gen None: built from the store (today's path)
-        return timed(lambda: ViewService(store, P, conditions_mode="conditions")._view_rows(
+        return timed(lambda: ViewService(store, P)._view_rows(
             store.get_view_def(P, "inc-3"), ALICE, [], None, project=store.get_project(P),
             group="closed", notices=True))
 
@@ -208,7 +196,7 @@ def test_json_response_same_bytes_as_the_encoder():
 
     from backend.app import json_response
     store = _small_store()
-    payload = ViewService(store, P, conditions_mode="conditions").get_view_rows(
+    payload = ViewService(store, P).get_view_rows(
         "inc-3", ALICE, group="all", fields="*")
     odd = {"at": datetime(2026, 1, 2, tzinfo=timezone.utc), "s": {1}, "t": (1, "x")}
     for body in (payload, odd):
@@ -247,3 +235,22 @@ def test_gc_pause_bounded_under_overlapping_builds():
         assert _gc.isenabled()
     finally:
         _gc.enable() if was else _gc.disable()
+
+
+def test_view_cache_key_without_mode_override():
+    """The retired legacy mode left no override: `ViewService` takes no `conditions_mode`,
+    and the group / row-memo keys hold no mode, so a row still on a retired mode shares the
+    built group with a conditions row of the same data."""
+    store = _small_store()
+    with pytest.raises(TypeError):
+        ViewService(store, P, conditions_mode="legacy")
+    views_mod.GROUP_CACHE.clear()
+    views_mod.ROW_MEMOS.clear()
+    ViewService(store, P).get_view_rows("inc-3", ALICE, group="all")
+    group_keys = list(views_mod.GROUP_CACHE._items)
+    memo_keys = list(views_mod.ROW_MEMOS._items)
+    assert group_keys and memo_keys
+    modes = {"legacy", "shadow", "conditions"}
+    for key in group_keys + memo_keys:
+        assert not modes & {part for part in key if isinstance(part, str)}, key
+    assert not hasattr(ViewService(store, P), "conditions_mode")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import logging
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -240,13 +241,19 @@ def test_live_scope_rows_broken_scope_keeps_stored_rows(memory_store):
 
 # ---------------------------------------------------------------- mode and tag sets in use
 
-def test_effective_mode():
-    assert cp.effective_mode({"conditions_mode": "shadow"}) == "shadow"
-    assert cp.effective_mode({"conditions_mode": "conditions"}) == "conditions"
-    assert cp.effective_mode({}) == "legacy"
-    assert cp.effective_mode({"conditions_mode": "legacy"}, "conditions") == "conditions"
-    with pytest.raises(ValueError):
-        cp.effective_mode({"conditions_mode": "legacy"}, "fast")
+def test_effective_mode_is_always_conditions(caplog):
+    """The legacy and shadow modes are retired: every row is served in conditions mode; a row
+    still on a retired mode is logged at ERROR once per process and project."""
+    cp._RETIRED_MODE_LOGGED.clear()
+    with caplog.at_level(logging.ERROR, logger="backend.conditions.project"):
+        for row in ({"id": "p1", "conditions_mode": "conditions"}, {},
+                    {"id": "p2", "conditions_mode": "shadow"},
+                    {"id": "p2", "conditions_mode": "shadow"},
+                    {"id": "p3", "conditions_mode": "legacy"}):
+            assert cp.effective_mode(row) == "conditions"
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 2 and "p2" in errors[0] and "p3" in errors[1]
+    cp._RETIRED_MODE_LOGGED.clear()
 
 
 def test_tag_sets_in_use(memory_store):

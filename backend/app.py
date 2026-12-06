@@ -90,7 +90,6 @@ from backend.errors import (
     Forbidden,
     NotFound,
 )
-from backend.catalog import load_catalog
 from backend.initials import INITIALS_TAKEN
 from backend.lookups import build_lookups
 from backend.pg_store import PostgresStore
@@ -211,10 +210,6 @@ class SeenBody(BaseModel):
 class SeenUndoBody(BaseModel):
     cutoff: str
     previous: str | None
-
-
-class IncrementsBody(BaseModel):
-    configs: dict[str, Any]
 
 
 class FileBody(BaseModel):
@@ -668,43 +663,6 @@ def _landing(settings: Settings, pid: str, acc: str) -> str:
 
 # ====================================================================== routes
 
-def _mirror_into_views(store, pid: str, configs: dict, by: str) -> None:
-    """`config:increments` -> the `inc-N` views' query / columns (only what changed; on a
-    concurrent edit re-read and retry once). Best effort: the legacy write stands."""
-    from backend.conditions.tags import parse_view_increment
-    from backend.conditions_legacy import legacy_columns, legacy_view_query
-    from backend.errors import StaleView
-
-    catalog = None
-    try:
-        catalog = load_catalog(store, pid)
-    except Exception:  # noqa: BLE001 - labels then come from the field list
-        logger.warning("project %s: catalog unavailable for the view mirror", pid, exc_info=True)
-    for name, cfg in configs.items():
-        n = parse_view_increment(name)
-        if n is None or not isinstance(cfg, dict):
-            continue
-        try:
-            want = {"query": legacy_view_query(cfg.get("searchTerm") or "", n),
-                    "columns": legacy_columns(cfg.get("fields"), catalog)}
-            for attempt in range(2):
-                view = store.get_view_def(pid, f"inc-{n}")
-                if view is None:
-                    break
-                changes = {k: v for k, v in want.items() if view.get(k) != v}
-                if not changes:
-                    break
-                try:
-                    store.update_view(pid, view["id"], changes, view["version"], by)
-                    break
-                except StaleView:
-                    if attempt:
-                        raise
-        except Exception:  # noqa: BLE001 - the config write stands; logged for follow-up
-            logger.warning("project %s: INC %s config not mirrored into its view", pid, n,
-                           exc_info=True)
-
-
 def _add_routes(app: FastAPI) -> None:
     # ------------------------------------------------------------ identity / projects
 
@@ -999,8 +957,8 @@ def _add_routes(app: FastAPI) -> None:
     @app.post("/api/projects/{pid}/views/{view}/decisions")
     def decide(request: Request, view: str, body: DecisionBody,
                ctx: ProjectCtx = Depends(project_access("decide"))):
-        """A saved view's id first (`conditions` mode only, else 409 conditions_not_enabled);
-        anything else is today's by-name route (which aliases in `conditions` mode)."""
+        """A saved view's id first; anything else is the by-name route (aliased to the shared
+        view of that id or name)."""
         views = ctx.runtime.views
         args = (body.rfiId, body.decision, body.expectedVersion, body.signature, ctx.user)
         try:
@@ -1017,7 +975,7 @@ def _add_routes(app: FastAPI) -> None:
     @app.post("/api/projects/{pid}/views/{view}/seen")
     def seen(request: Request, view: str, body: SeenBody,
              ctx: ProjectCtx = Depends(project_access("view"))):
-        """A saved view's id first (any mode, keyed by the id); else by name as today."""
+        """A saved view's id first (keyed by the id); else by name (the aliased view's id)."""
         views = ctx.runtime.views
         try:
             saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user)
@@ -1095,8 +1053,9 @@ def _add_routes(app: FastAPI) -> None:
         projects = [{"id": p["id"], "name": p["name"], "status": p["status"],
                      "syncable": syncable, "connected": bool((ident or {}).get("connected")),
                      "sync": store.sync_health(p["id"]),
+                     # a row still on a retired mode stays visible here (served as
+                     # conditions; fix: projects_cli set-conditions-mode)
                      "conditionsMode": p.get("conditions_mode") or "legacy",
-                     "conditionsShadow": store.get_shadow(p["id"]),
                      "highlightSource": p.get("highlight_source") or highlights.DEFAULT_SOURCE,
                      "highlightShadowChecked": shadow.get(p["id"], {}).get("checked", 0),
                      "highlightShadowMismatches": shadow.get(p["id"], {}).get("mismatches", 0)}
@@ -1145,22 +1104,17 @@ def _add_routes(app: FastAPI) -> None:
         """People, locations and custom-attribute labels; database + field list only."""
         return json_response(build_lookups(request.app.state.store, ctx.pid))
 
+    # The retired increments config (legacy mode): stubs for stale browser tabs, removed in
+    # the next release. GET returns the stored document unchanged; POST is always refused.
     @app.get("/api/projects/{pid}/config/increments")
     def get_increments(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
         return request.app.state.store.get_config(ctx.pid, "increments") or {}
 
     @app.post("/api/projects/{pid}/config/increments")
-    def save_increments(request: Request, body: IncrementsBody,
-                        ctx: ProjectCtx = Depends(project_access("edit_settings"))):
-        """Today's INC config write; in `conditions` mode the views own it (410). Otherwise the
-        same search and columns also go into the `inc-N` views that exist (so a later switch
-        to `conditions` shows what was saved last)."""
-        store = request.app.state.store
-        if (ctx.project or {}).get("conditions_mode") == "conditions":
-            return _error("moved_to_views", 410)
-        store.set_config(ctx.pid, "increments", body.configs)
-        _mirror_into_views(store, ctx.pid, body.configs, ctx.user.upn)
-        return {"status": "success"}
+    def save_increments(ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        """Retired with the legacy mode (the views own search and columns): always 410 for a
+        caller who could save settings (others still 403). Removed in the next release."""
+        return _error("retired", 410)
 
     # ------------------------------------------------------------ files
 

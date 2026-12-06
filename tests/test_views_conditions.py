@@ -1,31 +1,26 @@
-"""ViewService in `conditions` / `shadow` mode: saved views over the scope rows, base-filter
-bucketing with view decisions, the by-name alias, the shadow comparison and the v2 received
-date (in-memory store only; the legacy fixtures migrated with the Task 6 converter)."""
+"""ViewService (conditions mode, the only mode): saved views over the scope rows, base-filter
+bucketing with view decisions, the by-name alias and the v2 received date (in-memory store
+only; the INC views shaped as the retired `migrate-legacy` wrote them, tests/fixtures.py)."""
 from __future__ import annotations
 
 import copy
+import logging
 import re
 from datetime import timedelta
 
 import pytest
 
-from backend import conditions_legacy as L
 from backend import views as views_mod
 from backend.auth import User
-from backend.classify import collect_evidence, evidence_signature
 from backend.conditions import project as cp
 from backend.conditions.history import DEFAULT_RECEIVED
 from backend.conditions.engine import CompiledBase, compile_base
 from backend.errors import Conflict, NotFound
-from backend.fields import increment_options
 from backend.rfi_columns import parse_ts
-from backend.store import GROUP_CLOSED, GROUP_WITH_NYA, VIEW_GROUPS, ViewDecision
+from backend.store import GROUP_CLOSED, GROUP_WITH_NYA, VIEW_GROUPS
 from backend.views import (WARN_BASE_SKIPPED, WARN_FILTER_SKIPPED, WARN_GROUPS_UPDATING,
                            WARN_SCOPE_BROKEN, WARN_SCOPE_UPDATING, ViewService)
-from backend.named_fields import IncrementField
 from tests import fixtures as fx
-
-INC_FIELD = IncrementField(fx.INCREMENT_ATTR, increment_options(fx.INCREMENT_ATTR))
 
 P = fx.PROJECT_ID
 ALICE = User(oid="oid-alice", upn="alice@nya.com", name="Alice", is_admin=False)
@@ -71,33 +66,16 @@ def seed(store, rfis=None):
     return store
 
 
-def migrate(store, configs: dict | None = None):
-    """What `conditions_cli migrate-legacy` writes (Task 14), from the Task 6 converter."""
-    store.put_settings_doc(P, "tag_sets:rfi", [L.LEGACY_TAG_SET], 0, BY)
-    scope_v = store.get_settings_doc(P, "scope")["version"]
-    store.put_settings_doc(P, "scope", {"rfi": L.legacy_scope()}, scope_v, BY)
-    store.put_settings_doc(P, "received:rfi", L.legacy_received(), 0, BY)
+def migrate(store):
+    """The INC 1-6 views as the retired `migrate-legacy` wrote them: the `inc` tag set, the v1
+    scope and received rule, views inc-1..inc-6 (empty filter, the increment preset as base
+    filter), applied as a sync end does (views already there are kept)."""
+    fx.seed_inc_views(store, P, BY)
     ctx = cp.context(store, P)
-    types = store.get_config(P, "rfi_types") or {}
-    for n in range(1, 7):
-        view = store.create_view(P, "rfi", L.legacy_view(n, (configs or {}).get(n), increment_key=fx.INCREMENT_ATTR), BY)
-        base = compile_base(view["base_filter"], ctx)
-        assert isinstance(base, CompiledBase), base
-        rows = []
-        for rid, d in store.get_decisions(P, n).items():
-            rfi = store.get_rfi(P, rid)
-            fresh = rfi is not None and L.legacy_signature_fresh(rfi.data, d.signature, types, INC_FIELD)
-            rows.append(ViewDecision(rfi_id=rid, view_id=f"inc-{n}", decision=d.decision,
-                                     signature=base.signature(rfi.data) if fresh else None,
-                                     version=d.version, decided_at=d.decided_at,
-                                     decided_by=d.decided_by))
-        store.replace_view_decisions(P, f"inc-{n}", rows)
+    for view in store.list_views(P, "rfi", None):
+        assert isinstance(compile_base(view["base_filter"], ctx), CompiledBase)
     cp.apply_rules(store, P, rederive_limit=None)  # as a sync end: scope, marks, groups current
     return store
-
-
-def legacy_sig(rfi):
-    return evidence_signature(collect_evidence(rfi, fx.RFI_TYPES, increment_options(fx.INCREMENT_ATTR), fx.INCREMENT_ATTR))
 
 
 @pytest.fixture
@@ -105,8 +83,8 @@ def store(memory_store):
     return seed(memory_store)
 
 
-def svc(store, mode="conditions", **kw):
-    return ViewService(store, P, conditions_mode=mode, **kw)
+def svc(store, **kw):
+    return ViewService(store, P, **kw)
 
 
 def ids(rows):
@@ -125,36 +103,44 @@ def row_of(result, rfi_id):
     return None, None
 
 
-def legacy_decisions(store):
-    """Accept / reject a few RFIs in legacy mode before migrating."""
-    old = svc(store, "legacy")
-    for n, rid, decision in ((3, ID_00928, "accepted"), (3, ID_05887, "rejected"),
-                             (2, ID_00928, "rejected"), (3, ID_05819, "accepted")):
-        r = row_of(old.get_view(f"INC {n}", ALICE), rid)[1]
-        old.decide(f"INC {n}", rid, decision, None, r["signature"], ALICE)
+# ====================================================================== INC views
+
+# The retired legacy classifier's INC 1-6 buckets of the seeded RFIs (no decisions; RFI 05819's
+# question edited to name INC 3/4), frozen from the legacy view before it was removed; the
+# conditions INC views were proven equal to it.
+LEGACY_BUCKETS = {
+    1: {"items": ["INC 1 - Footing"], "review": []},
+    2: {"items": ["INC 2/3 - Stair landing",
+                  "WP 17-20 - Boundary Vertical Bars and #7 TOW Dowels Clarification"],
+        "review": ["INC2 - ALL - Box Column Corner Welds and Inspection Requirements"]},
+    3: {"items": ["INC 3 - Seq 34 - North Penthouse EOS dimensions",
+                  "NC3 - ALL - MC13x31.8 Increase Due To Lack Of Availability"],
+        "review": ["INC 2/3 - Stair landing",
+                   "INC2 - ALL - Box Column Corner Welds and Inspection Requirements",
+                   "WP 17-20 - Boundary Vertical Bars and #7 TOW Dowels Clarification"]},
+    4: {"items": ["INC 4 - Roof drains"],
+        "review": ["WP 17-20 - Boundary Vertical Bars and #7 TOW Dowels Clarification"]},
+    5: {"items": ["INC 5 - Curtain wall"], "review": ["Embed plates"]},
+    6: {"items": ["Increment 6 canopy steel"], "review": ["Embed plates"]},
+}
 
 
-# ====================================================================== equality with legacy
-
-def test_conditions_buckets_equal_legacy_for_inc_views(store):
-    legacy_decisions(store)
-    # one decision is already stale at migration (signals changed) and stays stale
+def test_inc_views_buckets_equal_frozen_legacy(store):
     store.upsert_detail_rows(P, [{**fx.RFI_05819, "question": "Coordinate with INC3/4 edge."}])
     migrate(store)
-    old, new = svc(store, "legacy"), svc(store)
+    new = svc(store)
+    title = {r["id"]: r["title"] for r in store.list_rfis(P)}
     for n in range(1, 7):
-        a = old.get_view(f"INC {n}", ALICE)
         b = new.get_view_rows(f"inc-{n}", ALICE)
-        assert buckets(a) == buckets(b), n
-        assert {k: a["counts"][k] for k in ("items", "review", "rejected")} == \
-            {k: b["counts"][k] for k in ("items", "review", "rejected")}, n
-        for bucket in ("items", "review", "rejected"):
-            for ra, rb in zip(a[bucket], b[bucket]):
-                assert ra["decisionStale"] == rb["decisionStale"], (n, ra["id"])
-                assert ra["decision"] == rb["decision"], (n, ra["id"])
+        got = {k: sorted(title[i] for i in ids(b[k])) for k in ("items", "review")}
+        assert got == LEGACY_BUCKETS[n], n
+        assert b["rejected"] == []
+        assert {k: b["counts"][k] for k in ("items", "review")} == {
+            k: len(v) for k, v in LEGACY_BUCKETS[n].items()}, n
         assert b["view"] == f"INC {n}" and b["viewId"] == f"inc-{n}"
         assert b["increment"] == n and b["hasReview"] is True
-        assert set(a) <= set(b)  # today's keys plus the new ones
+        # by name (the old route) is the same view
+        assert buckets(new.get_view(f"INC {n}", ALICE)) == buckets(b), n
     assert sum(len(new.get_view_rows(f"inc-{n}", ALICE)["items"]) for n in range(1, 7)) > 5
 
 
@@ -196,7 +182,7 @@ def test_saved_query_and_q_combine(store):
 
 
 def test_alias_by_name_strips_inc_terms(store):
-    migrate(store, {3: {"searchTerm": "", "fields": ["title"]}})
+    migrate(store)
     s = svc(store)
     whole = s.get_view_rows("inc-3", ALICE)
     # by name, "INC3" is today's increment term: stripped, the whole view shows
@@ -316,21 +302,25 @@ def test_decision_fresh_and_stale_v2(store):
     assert e.value.bucket == "review" and e.value.row["id"] == ID_00928
 
 
-def test_decide_view_mirrors_legacy_row(store):
+def test_view_decision_writes_only_view_decisions(store):
+    """A decision is written to the view's decisions only (the retired `review_decisions` gets
+    nothing), with the view's v2 signature, by id and by name alike."""
     migrate(store)
     s = svc(store)
     r = row_of(s.get_view_rows("inc-3", ALICE), ID_05891)[1]
     s.decide_view("inc-3", ID_05891, "rejected", None, r["signature"], ALICE)
-    legacy = store.get_decisions(P, 3)[ID_05891]
-    assert legacy.decision == "rejected"
-    assert legacy.signature == legacy_sig(fx.RFI_05891)
-    # the legacy view agrees after a rollback
-    assert row_of(svc(store, "legacy").get_view("INC 3", ALICE), ID_05891)[0] == "rejected"
-    # only in conditions mode
-    with pytest.raises(ValueError, match="conditions_not_enabled"):
-        svc(store, "legacy").decide_view("inc-3", ID_05891, None, 1, r["signature"], ALICE)
-    with pytest.raises(ValueError, match="conditions_not_enabled"):
-        svc(store, "shadow").decide_view("inc-3", ID_05891, None, 1, r["signature"], ALICE)
+    r = row_of(s.get_view("INC 3", ALICE), ID_05887)[1]
+    s.decide("INC 3", ID_05887, "accepted", None, r["signature"], ALICE)
+    vd = store.get_view_decisions(P, "inc-3")
+    base = compile_base(store.get_view_def(P, "inc-3")["base_filter"], cp.context(store, P))
+    assert vd[ID_05891].decision == "rejected"
+    assert vd[ID_05891].signature == base.signature(fx.RFI_05891)
+    assert vd[ID_05887].decision == "accepted"
+    assert store._decisions == {}  # review_decisions: never written
+    assert not hasattr(store, "get_decisions") and not hasattr(store, "decide_atomic")
+    audits = [a for a in store.list_audit(P) if a["action"] == "decision_set"]
+    assert audits and all("view" in a["detail"] and "mirrored_to" not in a["detail"]
+                          for a in audits)
 
 
 def test_decide_view_needs_a_review_pile(store):
@@ -339,22 +329,6 @@ def test_decide_view_needs_a_review_pile(store):
                                         "filter": cond({"all": []})}, BY)
     with pytest.raises(ValueError, match="no_review"):
         svc(store).decide_view(view["id"], ID_05891, "accepted", None, "x", ALICE)
-
-
-def test_legacy_decide_mirrors_when_views_exist(store):
-    old = svc(store, "legacy")
-    r = row_of(old.get_view("INC 3", ALICE), ID_05887)[1]
-    old.decide("INC 3", ID_05887, "accepted", None, r["signature"], ALICE)
-    assert store.get_view_decisions(P, "inc-3") == {}  # no views yet: nothing mirrored
-    migrate(store)
-    r = row_of(old.get_view("INC 3", ALICE), ID_05891)[1]
-    old.decide("INC 3", ID_05891, "accepted", None, r["signature"], ALICE)
-    vd = store.get_view_decisions(P, "inc-3")[ID_05891]
-    base = compile_base(store.get_view_def(P, "inc-3")["base_filter"], cp.context(store, P))
-    assert vd.decision == "accepted" and vd.signature == base.signature(fx.RFI_05891)
-    # and the conditions view shows it accepted and fresh
-    bucket, row = row_of(svc(store).get_view_rows("inc-3", ALICE), ID_05891)
-    assert bucket == "items" and row["decisionStale"] is False
 
 
 def test_by_name_decide_and_seen_alias_in_conditions_mode(store, clock):
@@ -369,9 +343,6 @@ def test_by_name_decide_and_seen_alias_in_conditions_mode(store, clock):
     assert store.get_last_seen(P, ALICE.oid, "INC 3") is None
     s.mark_seen_view("inc-4", ALICE, "2026-11-02T00:00:00Z")
     assert store.get_last_seen(P, ALICE.oid, "inc-4") == parse_ts("2026-11-02T00:00:00Z")
-    # legacy mode keeps keying visits by name
-    svc(store, "legacy").mark_seen("INC 5", ALICE, "2026-11-02T00:00:00Z")
-    assert store.get_last_seen(P, ALICE.oid, "INC 5") is not None
 
 
 def test_seen_undo_by_saved_view_id_and_by_name_alias(store, clock):
@@ -386,95 +357,6 @@ def test_seen_undo_by_saved_view_id_and_by_name_alias(store, clock):
     assert store.get_last_seen(P, ALICE.oid, "inc-4") == parse_ts(out["cutoff"])
     assert s.undo_seen("inc-4", ALICE, out["cutoff"], None, saved=saved) is True
     assert store.get_last_seen(P, ALICE.oid, "inc-4") is None
-    # legacy mode keys by name, for mark and undo alike
-    legacy = svc(store, "legacy")
-    out = legacy.mark_seen("INC 5", ALICE, "2026-11-02T00:00:00Z")
-    assert legacy.undo_seen("INC 5", ALICE, out["cutoff"], None) is True
-    assert store.get_last_seen(P, ALICE.oid, "INC 5") is None
-
-
-# ====================================================================== shadow
-
-def test_shadow_records_zero_mismatch_when_equal(store):
-    legacy_decisions(store)
-    migrate(store)
-    s = svc(store, "shadow", shadow_sample=lambda: True)
-    legacy = svc(store, "legacy")
-    for n in range(1, 7):
-        assert buckets(s.get_view(f"INC {n}", ALICE)) == buckets(
-            legacy.get_view(f"INC {n}", ALICE))
-    sh = store.get_shadow(P)
-    assert sh["checks"] == 6 and sh["mismatches"] == 0
-    # not sampled -> nothing recorded
-    svc(store, "shadow", shadow_sample=lambda: False).get_view("INC 3", ALICE)
-    assert store.get_shadow(P)["checks"] == 6
-    # legacy mode never compares
-    legacy.get_view("INC 3", ALICE)
-    assert store.get_shadow(P)["checks"] == 6
-
-
-def test_shadow_records_mismatch_with_rfi_numbers(store, caplog):
-    migrate(store)
-    # the stored INC 3 view now includes title tags only (its review pile is gone)
-    store._views[P]["inc-3"]["base_filter"] = {"include": cond(
-        {"field": "title", "op": "has_tag", "tag": "inc", "match": "any", "values": [3]}),
-        "review": None}
-    with caplog.at_level("WARNING"):
-        res = svc(store, "shadow", shadow_sample=lambda: True).get_view("INC 3", ALICE)
-    assert ID_05819 in ids(res["review"])  # legacy still serves
-    sh = store.get_shadow(P)
-    assert sh["checks"] == 1 and sh["mismatches"] == 1
-    last = sh["last"]
-    assert last["view"] == "INC 3" and parse_ts(last["at"]) is not None
-    text = "\n".join(last["lines"])
-    assert "RFI 05819: to review in legacy, not listed with conditions" in text
-    assert "00928" in text and "05891" not in text
-    assert not UUID_RE.search(str(last))  # RFIs are named by number, never by id
-    assert any("shadow" in r.getMessage().lower() for r in caplog.records)
-
-
-def test_shadow_stale_stays_stale_is_not_a_mismatch(store):
-    """A decision already stale at migration (v2 signature None) that the RFI is later edited
-    back to: legacy shows it fresh again, v2 keeps it stale (spec: stale stays stale)."""
-    legacy_decisions(store)
-    original = store.get_rfi(P, ID_00928).data
-    store.upsert_detail_rows(P, [{**original, "title": "INC2/3 - ALL - Box Column Corner Welds"}])
-    migrate(store)
-    assert store.get_view_decisions(P, "inc-3")[ID_00928].signature is None
-    store.upsert_detail_rows(P, [original])  # edited back
-    s = svc(store, "shadow", shadow_sample=lambda: True)
-    legacy_row = row_of(s.get_view("INC 3", ALICE), ID_00928)
-    assert legacy_row[0] == "items" and legacy_row[1]["decisionStale"] is False
-    v2_row = row_of(svc(store).get_view_rows("inc-3", ALICE), ID_00928)
-    assert v2_row[0] == "review" and v2_row[1]["decisionStale"] is True
-    sh = store.get_shadow(P)
-    assert sh["checks"] == 1 and sh["mismatches"] == 0
-
-
-def test_shadow_never_raises(store, monkeypatch, caplog):
-    migrate(store)
-
-    def boom(*_a, **_k):
-        raise RuntimeError("engine exploded")
-
-    monkeypatch.setattr(views_mod, "compile_base", boom)
-    with caplog.at_level("WARNING"):
-        res = svc(store, "shadow", shadow_sample=lambda: True).get_view("INC 3", ALICE)
-    assert ids(res["items"]) == [ID_05891, ID_05887]
-    assert store.get_shadow(P)["checks"] == 0
-    assert any("shadow" in r.getMessage().lower() for r in caplog.records)
-
-    def sample_boom():
-        raise RuntimeError("no dice")
-
-    res = svc(store, "shadow", shadow_sample=sample_boom).get_view("INC 3", ALICE)
-    assert ids(res["items"]) == [ID_05891, ID_05887]
-
-
-def test_shadow_without_views_records_nothing(store):
-    s = svc(store, "shadow", shadow_sample=lambda: True)
-    assert ids(s.get_view("INC 3", ALICE)["items"]) == [ID_05891, ID_05887]
-    assert store.get_shadow(P)["checks"] == 0
 
 
 # ====================================================================== received, mode, cache
@@ -493,18 +375,14 @@ def test_received_v2_only_when_hash_current(store, clock):
     field = ["receivedByNyaAt", "inc3Log"]
 
     def received(s, rid):
-        if s.conditions_mode == "conditions":
-            res = s.get_view_rows("inc-3", ALICE, fields=field)
-        else:
-            res = s.get_view("INC 3", ALICE, fields=field)
+        res = s.get_view_rows("inc-3", ALICE, fields=field)
         return row_of(res, rid)[1]["receivedByNyaAt"]
 
-    new, old = svc(store), svc(store, "legacy")
+    new = svc(store)
     assert received(new, a["id"]) == t_v2.isoformat()
-    assert received(new, b["id"]) == t_legacy.isoformat()  # hash not current: legacy value
-    assert received(old, a["id"]) == t_legacy.isoformat()
+    assert received(new, b["id"]) == t_legacy.isoformat()  # hash not current: v1 value
     assert new.rfi_detail(a["id"])["receivedByNyaAt"] == t_v2.isoformat()
-    assert old.rfi_detail(a["id"])["receivedByNyaAt"] == t_legacy.isoformat()
+    assert new.rfi_detail(b["id"])["receivedByNyaAt"] == t_legacy.isoformat()
     row = row_of(new.get_view_rows("inc-3", ALICE, fields=field), a["id"])[1]
     assert row["inc3Log"] is not None
     # current hash, no history match: the definition's fallback (createdAt), never blank
@@ -512,15 +390,28 @@ def test_received_v2_only_when_hash_current(store, clock):
     assert received(new, a["id"]) == parse_ts(a["createdAt"]).isoformat()
 
 
-def test_effective_mode_override_else_project_column(store):
-    assert ViewService(store, P).effective_mode() == "conditions"  # new projects
-    store.set_conditions_mode(P, "legacy", BY)
-    assert ViewService(store, P).effective_mode() == "legacy"
-    store.set_conditions_mode(P, "conditions", BY)
-    assert ViewService(store, P).effective_mode() == "conditions"  # read per request
-    assert svc(store, "shadow").effective_mode() == "shadow"
-    with pytest.raises(ValueError):
-        svc(store, "bogus").effective_mode()
+def test_effective_mode_legacy_row_serves_conditions_and_logs_error(store, caplog):
+    """A row still on a retired mode (made without `set_conditions_mode`, which refuses it) is
+    served the conditions path; the server logs ERROR once per process and project."""
+    from tests.fakes import force_conditions_mode
+
+    cp._RETIRED_MODE_LOGGED.clear()
+    migrate(store)
+    want = buckets(svc(store).get_view_rows("inc-3", ALICE))
+    force_conditions_mode(store, P, "legacy")
+    with caplog.at_level(logging.ERROR, logger="backend.conditions.project"):
+        s = svc(store)
+        assert buckets(s.get_view_rows("inc-3", ALICE)) == want
+        assert buckets(s.get_view("INC 3", ALICE)) == want
+        svc(store).get_view_rows("inc-4", ALICE, group="all")
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR
+              and "retired conditions mode" in r.getMessage()]
+    assert len(errors) == 1 and P in errors[0].getMessage()
+    assert cp.effective_mode(store.get_project(P)) == "conditions"
+    assert cp.effective_mode({"id": "other", "conditions_mode": "shadow"}) == "conditions"
+    assert cp.effective_mode({"id": P, "conditions_mode": "conditions"}) == "conditions"
+    with pytest.raises(ValueError, match="legacy mode is retired"):
+        store.set_conditions_mode(P, "legacy", BY)
 
 
 def test_conditions_context_cached_per_data_version(store, monkeypatch, clock):
@@ -538,11 +429,9 @@ def test_conditions_context_cached_per_data_version(store, monkeypatch, clock):
     store.start_sync(P, "incremental")
     assert store.upsert_detail_rows(P, [fx.RFI_05891]) == 0
     store.finish_sync(P, "incremental", "ok", {}, [], None, None)
-    s.get_view_rows("inc-3", ALICE)
-    s.conditions_mode = "legacy"  # the same (per-project) service: its mirror reads it too
-    s.decide("INC 3", ID_05891, "accepted", None, legacy_sig(fx.RFI_05891), ALICE)
+    r = row_of(s.get_view_rows("inc-3", ALICE), ID_05891)[1]
+    s.decide("INC 3", ID_05891, "accepted", None, r["signature"], ALICE)
     assert store.get_view_decisions(P, "inc-3")[ID_05891].decision == "accepted"
-    s.conditions_mode = "conditions"
     assert len(calls) == 1
     # a sync that writes a row invalidates it
     clock.advance(minutes=1)
@@ -837,11 +726,10 @@ def test_void_and_private_rfis_are_in_no_group(store, monkeypatch, status):
 
 def test_invalid_group_raises(store):
     migrate(store)
-    for mode in ("conditions", "legacy"):
-        with pytest.raises(ValueError, match="invalid_group"):
-            svc(store, mode).get_view_rows("inc-3", ALICE, group="open")
-        with pytest.raises(ValueError, match="invalid_group"):
-            svc(store, mode).get_view("INC 3", ALICE, group="nope")
+    with pytest.raises(ValueError, match="invalid_group"):
+        svc(store).get_view_rows("inc-3", ALICE, group="open")
+    with pytest.raises(ValueError, match="invalid_group"):
+        svc(store).get_view("INC 3", ALICE, group="nope")
 
 
 def test_rule_switch_marks_no_rows_new(store, clock):
@@ -858,19 +746,6 @@ def test_rule_switch_marks_no_rows_new(store, clock):
     assert rid in all_ids(res)
     assert res["counts"]["new"] == 0
     assert all(r["newState"] is None for r in res["items"])
-
-
-def test_legacy_mode_ignores_group(store):
-    migrate(store)
-    old = svc(store, "legacy")
-    a = old.get_view_rows("inc-3", ALICE)
-    b = old.get_view_rows("inc-3", ALICE, group="closed", notices=True)
-    for res in (a, b):
-        assert "groupCounts" not in res and "group" not in res and "notices" not in res
-    assert buckets(a) == buckets(b)
-    c = old.get_view("INC 3", ALICE, group="closed", notices=True)
-    assert buckets(old.get_view("INC 3", ALICE)) == buckets(c)
-    assert "groupCounts" not in c and "notices" not in c
 
 
 def test_rfi_detail_involvement_source_and_since(store, clock):

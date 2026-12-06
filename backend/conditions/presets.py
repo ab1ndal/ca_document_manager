@@ -3,8 +3,9 @@ the "All RFIs" view and the column helpers every view listing uses.
 
 The increment rule is "a doubt only on a mismatch" (CLAUDE.md "Increments"): an RFI is listed
 in every increment its type, Increment field or title names, and needs review only when they
-disagree or the question alone mentions it. `conditions_legacy` (the UCSF migration source)
-calls these helpers with its `inc` 1-6 tag set, so its output is unchanged.
+disagree or the question alone mentions it. The UCSF views (written by the retired legacy
+migration with the `inc` 1-6 tag set) hold this rule as stored data; tests pin it against the
+frozen legacy oracle (`tests/data/legacy_oracle.json`).
 """
 from __future__ import annotations
 

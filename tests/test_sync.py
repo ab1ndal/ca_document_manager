@@ -15,7 +15,7 @@ from backend.errors import AccAuthExpired, AccError
 from backend.rfi_columns import parse_ts
 from backend.sync import NO_PICK_CHECK, run_sync
 from tests import fixtures as fx
-from tests.fakes import FakeAcc, InMemoryLock, InMemoryStore
+from tests.fakes import FakeAcc, InMemoryLock, InMemoryStore, force_conditions_mode
 
 PID = fx.PROJECT_ID
 CLOSED_RANGE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\.\.9999-12-31T23:59:59Z$")
@@ -923,8 +923,8 @@ def set_scope(store, root, mode=None):
     version = store.get_settings_doc(PID, "scope")["version"]
     store.put_settings_doc(PID, "scope", {"rfi": {"v": CONDITION_VERSION, "kind": "rfi",
                                                   "root": root}}, version, BY)
-    if mode is not None:
-        store.set_conditions_mode(PID, mode, BY)
+    if mode is not None:  # a retired mode only through the test helper (the store refuses it)
+        force_conditions_mode(store, PID, mode)
 
 
 def status_in(*values):
@@ -945,15 +945,20 @@ def is_open_refresh(body):
             and set(flt["status"]) >= set(sync.REFRESH_STATUSES))
 
 
-def test_legacy_mode_search_bodies_unchanged(clock):
-    rfis = [fx.make_rfi(), other(), fx.make_rfi(status="closed")]
+def test_legacy_row_syncs_on_conditions_scope(clock):
+    """A row still on the retired legacy mode syncs as conditions: its scope is used (a full
+    sync reads the detail of every in-scope non-terminal RFI stored without one), and the
+    search bodies are the conditions-mode ones."""
+    answered = fx.make_rfi(status="answered")  # non-terminal, not open: no detail by status
+    rfis = [fx.make_rfi(), other(), answered, fx.make_rfi(status="closed")]
     store, acc = make_env(clock, rfis)
-    # a stored condition scope does not change any search while the mode is legacy
-    set_scope(store, status_in("closed"), mode="legacy")  # new projects start in conditions
+    set_scope(store, {"all": []}, mode="legacy")  # made without the store API (it refuses)
     assert store.get_project(PID)["conditions_mode"] == "legacy"
-    sync_(acc, store, "full", clock)
+    assert sync_(acc, store, "full", clock)["status"] == "ok"
     full = [b for b in searches(acc) if "fields" not in b]
     assert full and all(b["filter"] == {"includeHidden": True} for b in full)
+    assert answered["id"] in detail_ids(acc)
+    assert answered["id"] in store.scope_ids(PID)
 
     clock.advance(minutes=10)
     acc.calls.clear()

@@ -6,6 +6,7 @@ CLI (for the first two, the project id is `ACC_PROJECT_ID`, the existing project
   python -m backend.projects_cli unregister-existing [--by <upn>]
   python -m backend.projects_cli backfill-member-names --project <id> --file <file.json>
       [--by <upn>] [--dry-run]
+  python -m backend.projects_cli set-conditions-mode --project <id> [--by <upn>]
 
 `register-existing` creates the project with the id every stored row already carries,
 relabels today's 'global' ACC connection to it (same tokens, no new sign-in) and stores the
@@ -19,6 +20,11 @@ each listed member of the project, sets the display name only when it is empty a
 every other member who already has a name but none. Nothing is ever overwritten; each change is
 audited `member_name_filled` by `--by`. Emails that are not members are reported and skipped.
 The output lists emails and initials, never names. `--dry-run` reports the same, changing nothing.
+
+`set-conditions-mode` is the escape hatch for a project row still on the retired `legacy` /
+`shadow` mode (served as conditions and logged at ERROR meanwhile): it sets `conditions`
+(audited `conditions_mode_set` by `--by`). A row already on `conditions` is left alone (no
+write, no audit row, exit 0); an unknown project exits 2.
 """
 from __future__ import annotations
 
@@ -90,6 +96,19 @@ def backfill_member_names(store, project_id: str, names: dict[str, str], by: str
             "notMembers": sorted(e for e in names if e not in members)}
 
 
+def set_conditions_mode(store, project_id: str, by: str) -> dict:
+    """Set the project's `conditions_mode` to `conditions` unless it already is (then nothing
+    is written). Unknown project -> KeyError."""
+    project = store.get_project(project_id)
+    if project is None:
+        raise KeyError(project_id)
+    before = project.get("conditions_mode") or "legacy"
+    if before == "conditions":
+        return {"projectId": project_id, "mode": "conditions", "changed": False}
+    store.set_conditions_mode(project_id, "conditions", by)
+    return {"projectId": project_id, "mode": "conditions", "before": before, "changed": True}
+
+
 def plan(store, project_id: str, name: str, seed: dict[str, str]) -> dict:
     """What `register-existing` would do (read only)."""
     ident = store.get_acc_identity(LEGACY_CONNECTION_ID)
@@ -129,6 +148,10 @@ def main(argv: list[str] | None = None) -> int:
                       help="JSON file {email: display name} (kept outside the repo)")
     fill.add_argument("--by", default=DEFAULT_BY, help="who backfills (audit log)")
     fill.add_argument("--dry-run", action="store_true", help="report only; change nothing")
+    mode = sub.add_parser("set-conditions-mode",
+                          help="set a project still on the retired legacy mode to conditions")
+    mode.add_argument("--project", required=True, help="the project id")
+    mode.add_argument("--by", default=DEFAULT_BY, help="who sets it (audit log)")
     args = parser.parse_args(argv)
 
     seed: dict[str, str] = {}
@@ -149,13 +172,18 @@ def main(argv: list[str] | None = None) -> int:
     pool = None
     try:
         store, project_id, pool = _store_from_env()
-        if args.cmd == "backfill-member-names":
+        if args.cmd in ("backfill-member-names", "set-conditions-mode"):
             project_id = args.project
         if not project_id:
             print("ACC_PROJECT_ID is not set", file=sys.stderr)
             return 2
         if args.cmd == "backfill-member-names":
             out = backfill_member_names(store, project_id, names, args.by, args.dry_run)
+        elif args.cmd == "set-conditions-mode":
+            if store.get_project(project_id) is None:
+                print(f"unknown project: {project_id!r}", file=sys.stderr)
+                return 2
+            out = set_conditions_mode(store, project_id, args.by)
         elif args.cmd == "unregister-existing":
             store.unregister_existing(project_id, args.by)
             out = {"projectId": project_id, "unregistered": True}

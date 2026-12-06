@@ -7,14 +7,13 @@ import threading
 
 import pytest
 
-from backend import conditions_legacy as L
 from backend.app_conditions import TRY_TARGETS
 from backend.conditions import project as cp
 from backend.conditions.history import DEFAULT_RECEIVED
 from backend.store import MAX_PRIVATE_VIEWS
 from backend.views import LIVE_ROWS, ROW_SNAPSHOTS
 from tests import fixtures as fx
-from tests.fakes import InMemoryStore
+from tests.fakes import InMemoryStore, force_conditions_mode
 from tests.test_app import (ADMIN_AUTH, AUTH, BASE, OUTSIDER_AUTH, PM_AUTH, PRINCIPAL_AUTH, P,
                             make)
 from tests.test_views_conditions import migrate
@@ -38,15 +37,16 @@ def inc_tag(n, match="clean", field="title") -> dict:
 
 
 def conditions(env, mode="conditions"):
+    """The INC 1-6 views; `mode` other than `conditions`: a row still on a retired mode."""
     migrate(env.store)
-    if mode != "legacy":
-        env.store.set_conditions_mode(P, mode, BY)
+    if mode != "conditions":
+        force_conditions_mode(env.store, P, mode)
     return env
 
 
 @pytest.fixture
 def env(clock):
-    return make(clock)
+    return make(clock, views=False)
 
 
 @pytest.fixture
@@ -211,21 +211,18 @@ def test_unassigned_principal_read_only(cenv):
 # ====================================================================== list / CRUD
 
 def test_views_list_mode_follows_column_not_views(env):
-    out = listed(env)
-    assert (out["mode"], out["views"]) == ("legacy", [])
-    conditions(env, "legacy")  # views now exist, the column still says legacy
-    out = listed(env)
-    assert out["mode"] == "legacy"
-    assert [v["id"] for v in out["views"]] == [f"inc-{n}" for n in range(1, 7)]
-    for mode in ("shadow", "conditions", "legacy"):
-        env.store.set_conditions_mode(P, mode, BY)
-        assert listed(env)["mode"] == mode
-    # conditions mode without any view
-    env.store.set_conditions_mode(P, "conditions", BY)
-    for v in env.store.list_views(P, "rfi", None):
-        env.store.delete_view(P, v["id"], v["version"], BY)
+    """`mode` is the raw column (a row still on a retired mode shows it, so ops sees it); the
+    views are listed whatever it says."""
     out = listed(env)
     assert (out["mode"], out["views"]) == ("conditions", [])
+    conditions(env)
+    out = listed(env)
+    assert out["mode"] == "conditions"
+    assert [v["id"] for v in out["views"]] == [f"inc-{n}" for n in range(1, 7)]
+    for mode in ("shadow", "legacy", "conditions"):
+        force_conditions_mode(env.store, P, mode)
+        out = listed(env)
+        assert out["mode"] == mode and len(out["views"]) == 6
 
 
 def test_views_list_shape(cenv):
@@ -333,35 +330,17 @@ def test_duplicate_view_name_409(cenv):
     assert r.status_code == 409 and r.json() == {"error": "duplicate_name"}
 
 
-def test_put_inc_view_mirrors_config_increments(cenv):
-    cenv.store.set_config(P, "increments", {"INC 2": {"searchTerm": "x", "fields": [
-        {"key": "title", "type": "string", "label": "My title", "order": 1, "enabled": True},
-        {"key": "question", "type": "string", "label": "Question", "order": 2,
-         "enabled": True}]}})
-    cols = [{"key": "dueDate", "label": "Due (per ACC)", "type": "date", "enabled": True,
-             "order": 1},
-            {"key": "title", "label": "Title", "type": "string", "enabled": True, "order": 2},
-            {"key": "status", "label": "Status", "type": "string", "enabled": False,
-             "order": 3}]
+def test_put_inc_view_leaves_config_increments(cenv):
+    """The retired increments config is never written by a view save (no mirror)."""
+    stored = {"INC 2": {"searchTerm": "x", "fields": ["title"]}}
+    cenv.store.set_config(P, "increments", stored)
     r = cenv.http.put(f"{BASE}/views/inc-2", headers=PM_AUTH,
-                      json={"version": 1, "query": "slab OR edge", "columns": cols})
+                      json={"version": 1, "query": "slab OR edge",
+                            "columns": [{"key": "title", "label": "Title", "type": "string",
+                                         "enabled": True, "order": 1}]})
     assert r.status_code == 200, r.text
-    assert r.json()["columns"] == cols
-    # the legacy config gets ConfigTab's object shape (rollback), merged with what it had
-    assert cenv.store.get_config(P, "increments")["INC 2"] == {
-        "searchTerm": "slab OR edge", "fields": [
-            {"key": "dueDate", "type": "date", "label": "Due (per ACC)", "order": 1,
-             "enabled": True},
-            {"key": "title", "type": "string", "label": "My title", "order": 2,
-             "enabled": True},
-            {"key": "status", "type": "string", "label": "Status", "order": 3,
-             "enabled": False},
-            {"key": "question", "type": "string", "label": "Question", "order": 4,
-             "enabled": False}]}
-    # a name-only edit does not touch the config
-    cenv.store.set_config(P, "increments", {})
-    cenv.http.put(f"{BASE}/views/inc-2", headers=PM_AUTH, json={"version": 2, "name": "Inc two"})
-    assert cenv.store.get_config(P, "increments") == {}
+    assert r.json()["query"] == "slab OR edge"
+    assert cenv.store.get_config(P, "increments") == stored
 
 
 def test_delete_keeps_decisions(cenv):
@@ -412,26 +391,26 @@ def test_rows_payload_shape_and_server_timing(cenv):
     assert cenv.http.get(f"{BASE}/views/nope/rows", headers=AUTH).status_code == 404
 
 
-def test_decisions_by_id_need_conditions_mode_and_legacy_names_still_route(env):
+def test_decisions_on_a_legacy_row_are_view_decisions_by_id_and_name(env):
+    """A row still on the retired legacy mode is served in conditions mode: decisions by id
+    and by name both write the view's decisions; seen by id and by name share the view id."""
     conditions(env, "legacy")
-    body = {"rfiId": fx.RFI_05887["id"], "decision": "accepted", "expectedVersion": None,
-            "signature": "s"}
-    r = env.http.post(f"{BASE}/views/inc-3/decisions", headers=AUTH, json=body)
-    assert r.status_code == 409 and r.json() == {"error": "conditions_not_enabled"}
-    # the legacy by-name route works as today
     view = env.http.get(f"{BASE}/views/INC%203", headers=AUTH).json()
     row = next(x for x in view["items"] if x["id"] == fx.RFI_05887["id"])
-    r = env.http.post(f"{BASE}/views/INC%203/decisions", headers=AUTH, json={
-        **body, "expectedVersion": row["decisionVersion"], "signature": row["signature"]})
+    body = {"rfiId": row["id"], "decision": "accepted",
+            "expectedVersion": row["decisionVersion"], "signature": row["signature"]}
+    r = env.http.post(f"{BASE}/views/inc-3/decisions", headers=AUTH, json=body)
     assert r.status_code == 200 and r.json()["row"]["decision"] == "accepted"
-    # seen by id works in any mode (keyed by the view id), by name as today
+    r = env.http.post(f"{BASE}/views/INC%203/decisions", headers=AUTH, json={
+        **body, "decision": "rejected", "expectedVersion": 1})
+    assert r.status_code == 200 and r.json()["row"]["decisionVersion"] == 2
+    assert env.store.get_view_decisions(P, "inc-3")[row["id"]].decision == "rejected"
     cutoff = {"cutoff": "2026-11-25T12:00:00+00:00"}
     assert env.http.post(f"{BASE}/views/inc-3/seen", headers=AUTH, json=cutoff).json() == \
         {"ok": True, "previous": None, "cutoff": cutoff["cutoff"], "undoable": True}
     assert env.store.get_last_seen(P, "oid-user", "inc-3") is not None
-    assert env.http.post(f"{BASE}/views/INC%203/seen", headers=AUTH,
-                         json=cutoff).status_code == 200
-    assert env.store.get_last_seen(P, "oid-user", "INC 3") is not None
+    r = env.http.post(f"{BASE}/views/INC%203/seen", headers=AUTH, json=cutoff)
+    assert r.status_code == 200 and r.json()["undoable"] is False  # the same key
 
 
 def test_decision_errors_are_409(cenv):
@@ -489,14 +468,14 @@ def test_try_targets_no_writes_no_acc(clock):
     env.acc.calls.clear()
     guard.armed = True
     bodies = [
-        {"target": "scope", "condition": L.legacy_scope()},
+        {"target": "scope", "condition": fx.legacy_scope()},
         {"target": "scope", "condition": cond({"field": "status", "op": "in",
                                                "values": ["open"]})},
-        {"target": "base", "baseFilter": L.legacy_base_filter(3, fx.INCREMENT_ATTR)},
+        {"target": "base", "baseFilter": fx.legacy_base_filter(3, fx.INCREMENT_ATTR)},
         {"target": "filter", "condition": title_has("item"), "viewId": "inc-3"},
         {"target": "filter", "condition": title_has("item")},
         {"target": "highlight", "condition": title_has("item"), "viewId": "inc-3"},
-        {"target": "received", "definition": L.legacy_received()},
+        {"target": "received", "definition": fx.legacy_received()},
     ]
     for body in bodies:
         r = env.http.post(f"{BASE}/conditions/try", headers=PM_AUTH, json={"kind": "rfi", **body})
@@ -515,7 +494,7 @@ def test_try_results(cenv):
         return r.json()
 
     scope_now = len(cenv.store.scope_ids(P))
-    same = tryit(target="scope", condition=L.legacy_scope())
+    same = tryit(target="scope", condition=fx.legacy_scope())
     assert (same["count"], same["delta"]) == (scope_now, {"added": 0, "removed": 0})
     narrower = tryit(target="scope", condition=cond({"field": "status", "op": "in",
                                                      "values": ["openRev1"]}))
@@ -524,7 +503,7 @@ def test_try_results(cenv):
     timed = tryit(target="scope", condition=cond({"field": "dueDate", "op": "overdue"}))
     assert timed["count"] == 0 and timed["errors"]
 
-    base = tryit(target="base", baseFilter=L.legacy_base_filter(3, fx.INCREMENT_ATTR))
+    base = tryit(target="base", baseFilter=fx.legacy_base_filter(3, fx.INCREMENT_ATTR))
     rows = cenv.http.get(f"{BASE}/views/inc-3/rows", headers=AUTH).json()
     assert base["counts"] == {"items": rows["counts"]["items"],
                               "review": rows["counts"]["review"]}
@@ -537,7 +516,7 @@ def test_try_results(cenv):
     # the draft replaces the saved filter and query (not stacked on them)
     narrow = new_view(cenv, PM_AUTH, name="Narrow", visibility="shared",
                       filter=title_has("penthouse"), query="seq",
-                      baseFilter=L.legacy_base_filter(3, fx.INCREMENT_ATTR)).json()
+                      baseFilter=fx.legacy_base_filter(3, fx.INCREMENT_ATTR)).json()
     assert cenv.http.get(f"{BASE}/views/{narrow['id']}/rows",
                          headers=AUTH).json()["counts"]["items"] == 1
     broad = tryit(target="filter", condition=title_has("inc", "nc"), viewId=narrow["id"])
@@ -551,7 +530,7 @@ def test_try_results(cenv):
     bad = tryit(target="filter", condition=cond({"field": "title", "op": "contains"}))
     assert bad["count"] == 0 and bad["examples"] == [] and bad["errors"]
 
-    rec = tryit(target="received", definition=L.legacy_received())
+    rec = tryit(target="received", definition=fx.legacy_received())
     assert rec["count"] == 0 and rec["pending"] == scope_now  # nothing crawled yet
     r = cenv.http.post(f"{BASE}/conditions/try", headers=PM_AUTH,
                        json={"kind": "rfi", "target": "nope", "condition": EMPTY})
@@ -566,7 +545,7 @@ def test_try_received_counts_changes_from_stored_entries(cenv):
                 "differences": [{"propertyName": "assignedTo",
                                  "newValue": [{"id": fx.NYA_USER_ID}]}]}]
     cenv.store.set_activity_log(P, {rid: ("sig", None, entries)})
-    by_status = {**L.legacy_received(), "condition": {"all": [
+    by_status = {**fx.legacy_received(), "condition": {"all": [
         {"field": "status", "op": "in", "values": ["open"]}]}}
     out = cenv.http.post(f"{BASE}/conditions/try", headers=PM_AUTH, json={
         "kind": "rfi", "target": "received", "definition": by_status}).json()
@@ -578,12 +557,12 @@ def test_try_received_counts_changes_from_stored_entries(cenv):
 
 def test_try_examples_max_10_and_why_has_no_ids(clock):
     env = conditions(make(clock, rfis=fx.real_rfis() + many_rfis(15)))
-    for body in ({"target": "scope", "condition": L.legacy_scope()},
+    for body in ({"target": "scope", "condition": fx.legacy_scope()},
                  {"target": "filter", "condition": cond({"all": [
                      {"field": "assignedTo", "op": "in", "values": [CONNECTION]},
                      {"field": "rfiTypeId", "op": "in", "values": [fx.TYPE_DEFAULT]},
                      inc_tag(3, "any")]})},
-                 {"target": "base", "baseFilter": L.legacy_base_filter(3, fx.INCREMENT_ATTR)}):
+                 {"target": "base", "baseFilter": fx.legacy_base_filter(3, fx.INCREMENT_ATTR)}):
         out = env.http.post(f"{BASE}/conditions/try", headers=PM_AUTH,
                             json={"kind": "rfi", **body}).json()
         assert out["count"] > 10 and len(out["examples"]) == 10, (body, out)
@@ -723,7 +702,7 @@ def test_settings_put_requires_conditions_mode_and_versions(env):
     r = env.http.put(f"{BASE}/settings/scope", headers=PM_AUTH, json=cur)
     assert r.status_code == 409 and r.json() == {"error": "conditions_not_enabled"}
     assert env.http.put(f"{BASE}/settings/scope", headers=AUTH, json=cur).status_code == 403
-    env.store.set_conditions_mode(P, "conditions", BY)
+    force_conditions_mode(env.store, P, "conditions")
 
     started = []
     env.coord.start_soon = lambda mode, **kw: started.append(mode)
@@ -763,7 +742,7 @@ def test_settings_put_requires_conditions_mode_and_versions(env):
 
     # received: both the bare-root and the full condition form are accepted
     rec = env.http.get(f"{BASE}/settings/received", headers=PM_AUTH).json()
-    assert rec["value"]["condition"]["root"] == L.legacy_received()["condition"]
+    assert rec["value"]["condition"]["root"] == fx.legacy_received()["condition"]
     by_status = {**rec["value"], "condition": {"all": [
         {"field": "status", "op": "in", "values": ["open"]}]}}
     r = env.http.put(f"{BASE}/settings/received", headers=PM_AUTH,
@@ -827,58 +806,46 @@ def test_tag_set_in_use_409(cenv):
 
 # ====================================================================== legacy config / health
 
-def test_config_increments_410_in_conditions_and_mirrors_in_legacy(env):
-    conditions(env, "legacy")
-    configs = {"INC 3": {"searchTerm": "slab OR INC 3", "fields": [
-                   {"key": "status", "type": "string", "label": "Status", "order": 2,
-                    "enabled": True},
-                   {"key": "title", "type": "string", "label": "Title", "order": 1,
-                    "enabled": True},
-                   {"key": "question", "type": "string", "label": "Question", "order": 3,
-                    "enabled": False}]},
-               "INC 9": {"searchTerm": "x"}}
-    r = env.http.post(f"{BASE}/config/increments", headers=PM_AUTH, json={"configs": configs})
-    assert r.status_code == 200
-    assert env.store.get_config(P, "increments") == configs
-    v3 = env.store.get_view_def(P, "inc-3")
-    assert (v3["query"], v3["version"]) == ("slab", 2)
-    assert [(c["key"], c["enabled"], c["order"]) for c in v3["columns"]] == [
-        ("title", True, 1), ("status", True, 2), ("question", False, 3)]
-    assert env.store.get_view_def(P, "inc-2")["version"] == 1
-    # the same again: nothing to change, no version bump
-    env.http.post(f"{BASE}/config/increments", headers=PM_AUTH, json={"configs": configs})
-    assert env.store.get_view_def(P, "inc-3")["version"] == 2
+def test_admin_health_flags_non_conditions_project(env):
+    """A row still on a retired mode keeps showing it (`conditionsMode`), so ops sees it; the
+    retired shadow counters are gone."""
+    def health():
+        r = env.http.get("/api/admin/health", headers=ADMIN_AUTH)
+        assert r.status_code == 200
+        return next(x for x in r.json()["projects"] if x["id"] == P)
 
-    env.store.set_conditions_mode(P, "conditions", BY)
-    r = env.http.post(f"{BASE}/config/increments", headers=PM_AUTH,
-                      json={"configs": {"INC 3": {"searchTerm": "y"}}})
-    assert r.status_code == 410 and r.json() == {"error": "moved_to_views"}
-    assert env.store.get_config(P, "increments") == configs
-
-
-def test_config_increments_mirror_labels_columns_from_the_catalog(env):
-    """A saved field without a label (a custom field) gets its catalog name in the view, and
-    saving the same config again changes nothing (no phantom version bump)."""
-    conditions(env, "legacy")
-    configs = {"INC 3": {"searchTerm": "", "fields": [
-        {"key": fx.INCREMENT_ATTR, "order": 1, "enabled": True},
-        {"key": "title", "type": "string", "label": "Title", "order": 2, "enabled": True}]}}
-    assert env.http.post(f"{BASE}/config/increments", headers=PM_AUTH,
-                         json={"configs": configs}).status_code == 200
-    v3 = env.store.get_view_def(P, "inc-3")
-    assert v3["columns"][0]["label"] == "Increment"  # the catalog's name
-    env.http.post(f"{BASE}/config/increments", headers=PM_AUTH, json={"configs": configs})
-    assert env.store.get_view_def(P, "inc-3")["version"] == v3["version"]
-
-def test_admin_health_shadow(env):
-    conditions(env, "shadow")
-    env.store.record_shadow(P, 5, 1, {"view": "INC 3", "lines": ["x"]})
-    r = env.http.get("/api/admin/health", headers=ADMIN_AUTH)
-    assert r.status_code == 200
-    p = next(x for x in r.json()["projects"] if x["id"] == P)
-    assert p["conditionsMode"] == "shadow"
-    assert (p["conditionsShadow"]["checks"], p["conditionsShadow"]["mismatches"]) == (5, 1)
+    assert health()["conditionsMode"] == "conditions"
+    for mode in ("legacy", "shadow"):
+        conditions(env, mode)
+        p = health()
+        assert p["conditionsMode"] == mode and "conditionsShadow" not in p
     assert env.http.get("/api/admin/health", headers=PM_AUTH).status_code == 403
+
+
+def test_settings_put_on_legacy_row_after_c2(env, prod_catalog):
+    """A legacy row (made without the store API, which refuses it): settings PUT and the
+    starter views are refused 409 `conditions_not_enabled` with nothing written; the views
+    list says `legacy`; a view group is still served through the conditions path."""
+    conditions(env, "legacy")
+    _synced(env)
+    _name_increment_field(env)
+    audit = len(env.store.list_audit(P, limit=10_000))
+    project = env.store.get_project(P)
+    for kind in ("scope", "received"):
+        cur = env.http.get(f"{BASE}/settings/{kind}", headers=PM_AUTH).json()
+        r = env.http.put(f"{BASE}/settings/{kind}", headers=PM_AUTH, json=cur)
+        assert (r.status_code, r.json()) == (409, {"error": "conditions_not_enabled"})
+    names = _shared_names(env)
+    for body in ({"preset": "all"}, INC_BODY):
+        r = _starter(env, body)
+        assert (r.status_code, r.json()) == (409, {"error": "conditions_not_enabled"})
+    assert _shared_names(env) == names
+    assert len(env.store.list_audit(P, limit=10_000)) == audit
+    assert env.store.get_project(P)["scope"] == project["scope"]
+    assert listed(env)["mode"] == "legacy"
+    r = env.http.get(f"{BASE}/views/inc-3/rows?group=all", headers=AUTH)
+    assert r.status_code == 200 and r.json()["group"] == "all"
+    assert fx.RFI_05887["id"] in {x["id"] for b in ("items", "review") for x in r.json()[b]}
 
 
 def test_received_stored_normalized_and_unchanged_save_keeps_hash(cenv):
@@ -896,10 +863,10 @@ def test_received_stored_normalized_and_unchanged_save_keeps_hash(cenv):
     r = cenv.http.put(f"{BASE}/settings/received", headers=PM_AUTH, json=got)
     assert r.status_code == 200, r.text
     stored = cenv.store.get_settings_doc(P, "received:rfi")["value"]
-    assert stored["condition"] == cond(L.legacy_received()["condition"])
+    assert stored["condition"] == cond(fx.legacy_received()["condition"])
     assert current_hash() == before
     # a bare root sent by a client is stored in full too
-    bare = {**got["value"], "condition": L.legacy_received()["condition"]}
+    bare = {**got["value"], "condition": fx.legacy_received()["condition"]}
     r = cenv.http.put(f"{BASE}/settings/received", headers=PM_AUTH,
                       json={"version": r.json()["version"], "value": bare})
     assert r.status_code == 200
@@ -911,7 +878,7 @@ def test_received_stored_normalized_and_unchanged_save_keeps_hash(cenv):
 
 # ====================================================================== final review fixes
 
-def test_legacy_views_list_without_views_reads_no_rfis(env, monkeypatch):
+def test_views_list_without_views_reads_no_rfis(env, monkeypatch):
     calls = []
     for name in ("list_rfis", "rfi_rows_versioned"):  # either reads every RFI
         real = getattr(env.store, name)
@@ -920,9 +887,9 @@ def test_legacy_views_list_without_views_reads_no_rfis(env, monkeypatch):
     LIVE_ROWS.clear()  # a cold cache: a context would read every stored RFI
     ROW_SNAPSHOTS.clear()
     out = listed(env)
-    assert (out["mode"], out["views"]) == ("legacy", [])
+    assert (out["mode"], out["views"]) == ("conditions", [])
     assert calls == []
-    conditions(env, "legacy")  # views exist: their summaries need the context
+    conditions(env)  # views exist: their summaries need the context
     assert listed(env)["views"] and calls
 
 
@@ -1146,13 +1113,6 @@ def test_by_name_route_passes_group(cenv):
     assert plain["group"] == "with_nya" and rid not in _ids(plain) and "notices" not in plain
 
 
-def test_legacy_routes_ignore_group(env):
-    conditions(env, "legacy")
-    a = env.http.get(f"{BASE}/views/INC%203", headers=AUTH).json()
-    b = env.http.get(f"{BASE}/views/INC%203?group=closed", headers=AUTH).json()
-    assert _ids(a) == _ids(b) and "groupCounts" not in b
-
-
 def test_saved_view_decision_and_seen_read_the_view_once(clock):
     class Spy(InMemoryStore):
         view_reads = 0
@@ -1187,7 +1147,6 @@ def test_saved_view_decision_and_seen_read_the_view_once(clock):
 from backend.conditions import presets as PR  # noqa: E402
 from backend.store import DiscoveredField  # noqa: E402
 from backend.views import WARN_BASE_SKIPPED, WARN_FILTER_SKIPPED  # noqa: E402
-from tests.fakes import force_conditions_mode  # noqa: E402
 
 STARTER = f"{BASE}/views/starter"
 INC_BODY = {"preset": "increments", "tagSet": {"word": "INC", "from": 1, "to": 6}}
@@ -1355,15 +1314,6 @@ def test_starter_refuses_when_shared_views_exist(senv, prod_catalog):
     assert senv.store.get_settings_doc(P, "tag_sets:rfi")["version"] == n_tags
 
 
-def test_starter_refuses_in_legacy_mode(env, prod_catalog):
-    _synced(env)
-    _name_increment_field(env)  # env's project is forced to legacy (test_app.setup_project)
-    for body in ({"preset": "all"}, INC_BODY):
-        r = _starter(env, body)
-        assert (r.status_code, r.json()) == (409, {"error": "conditions_not_enabled"})
-    assert _shared_names(env) == []
-
-
 @pytest.mark.parametrize("preset", ["all", "increments"])
 @pytest.mark.parametrize("role,headers,status", [
     ("staff", AUTH, 403), ("unassigned principal", PRINCIPAL_AUTH, 403), ("pm", PM_AUTH, 201),
@@ -1371,7 +1321,7 @@ def test_starter_refuses_in_legacy_mode(env, prod_catalog):
 def test_starter_access(clock, preset, role, headers, status, prod_catalog):
     from backend.access import Access, allowed
     from tests.test_app import PRINCIPAL
-    env = _synced_project_with_increment_field(make(clock))
+    env = _synced_project_with_increment_field(make(clock, views=False))
     if role == "assigned principal":
         env.store.upsert_member(P, PRINCIPAL.upn, "staff", "admin@nya.com")
     if role != "admin":
