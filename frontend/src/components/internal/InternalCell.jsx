@@ -1,7 +1,7 @@
 import React, { useEffect } from "react";
 import { Loader2, Pencil } from "lucide-react";
 import { Badge } from "@/components/Badges";
-import { CONFLICT_MARK, CUT_MARK, NOT_SAVED, cellText, changeTime, earlierTip } from "@/lib/internalEditing";
+import { CONFLICT_MARK, CUT_MARK, CUT_MARK_EDIT, NOT_SAVED, cellText, changeTime, earlierTip } from "@/lib/internalEditing";
 import { formatDate } from "@/lib/dates";
 
 const CLAMP = { 2: "line-clamp-2", 3: "line-clamp-3" };
@@ -49,7 +49,7 @@ export default function InternalCell(props) {
   const shown = cut ? `${text}…` : text;
   const last = context?.lastChange?.[`${data?.id}|${key}`];
   const changed = last?.updatedBy ? `Changed by ${last.updatedBy}${last.updatedAt ? `, ${changeTime(last.updatedAt)}` : ""}` : "";
-  const title = [clamp && text !== "—" ? text : "", cut ? CUT_MARK : "", changed].filter(Boolean).join("\n") || undefined;
+  const title = [clamp && text !== "—" ? text : "", cut ? (editable ? CUT_MARK_EDIT : CUT_MARK) : "", changed].filter(Boolean).join("\n") || undefined;
 
   return (
     <div className="group/nya relative">

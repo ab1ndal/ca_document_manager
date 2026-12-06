@@ -57,6 +57,9 @@ describe("internalColumn", () => {
     expect(internalColumn(field(NOTES), true).headerTooltip).toBe(HEADER_TIP_EDIT);
     expect(internalColumn(field(NOTES), false).headerTooltip).toBe(HEADER_TIP_READ);
     expect(EDIT_HELP).toContain("type, press Enter or double-click to edit");
+    expect(EDIT_HELP).toContain("Click a row (or press Enter) to read the full RFI.");
+    expect(EDIT_HELP).toContain("A shortened note opens with Enter or F2 (typing doesn't edit it).");
+    expect(HEADER_TIP_EDIT).toContain("Enter or F2");
   });
 
   it("header: a pencil and 'editable' for screen readers only when the user can edit", () => {
@@ -129,5 +132,9 @@ describe("InternalCell", () => {
     const html = render(colDef, { id: "r1", "nya:notes": "abc", _internalTrunc: ["nya:notes"], _earlierRound: ["nya:notes"] });
     expect(html).toContain("abc…");
     expect(html).toContain("Earlier round");
+    expect(html).toContain("press Enter or F2 (or double-click) to edit the full text. Typing doesn"); // editable
+    const readOnly = render(colDef, { id: "r1", "nya:notes": "abc", _internalTrunc: ["nya:notes"] }, { context: { canEditInternal: false } });
+    expect(readOnly).toContain("open the RFI to read the full text");
+    expect(readOnly).not.toContain("F2");
   });
 });
