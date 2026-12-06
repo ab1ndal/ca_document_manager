@@ -26,6 +26,9 @@ from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.rfi_columns import extract_columns
 from backend.secrets_box import SecretBox, TokenCryptoError
 from backend.store import (
+    AuditQuery,
+    audit_limit,
+    check_audit_ref_keys,
     DECISION_AUDIT_ACTION,
     DECISIONS,
     FIND_CANDIDATES,
@@ -35,6 +38,12 @@ from backend.store import (
     STALE_SIGNATURE,
     RUNNING_HEARTBEAT_SECONDS,
     STALE_FULL_SECONDS,
+    SYNC_RUN_DETAIL_KEYS,
+    SYNC_RUN_KEEP_DAYS,
+    SYNC_RUN_LIST_KEYS,
+    SYNC_TZ_NAME,
+    clip_sync_run,
+    sync_run_limit,
     incremental_stale,
     SYNC_KINDS,
     TERMINAL_STATUSES,
@@ -748,8 +757,8 @@ class PostgresStore:
 
     def _audit(self, conn, project_id, by, action, detail) -> None:
         conn.execute(
-            "INSERT INTO audit_log (at, by_user, project_id, action, detail)"
-            " VALUES (%s, %s, %s, %s, %s)",
+            "INSERT INTO audit_log (at, by_user, project_id, action, detail, detail_bytes)"
+            " SELECT %s, %s, %s, %s, d, octet_length(d::text) FROM (SELECT %s::jsonb AS d) x",
             (self.now(), by, project_id, action, Jsonb(detail)))
 
     @staticmethod
@@ -1037,6 +1046,122 @@ class PostgresStore:
                 " ORDER BY at DESC, id DESC LIMIT %s", (project_id, limit)).fetchall()
         return [{"at": at.isoformat(), "by": by, "action": action, "detail": detail}
                 for at, by, action, detail in rows]
+
+    # ------------------------------------------------------------ cross-project audit search
+
+    @staticmethod
+    def _audit_where(q: AuditQuery) -> tuple[str, dict]:
+        """WHERE clause (fixed fragments, values as parameters) for `q`."""
+        where, args = [], {}
+        if q.firm_only:
+            where.append("project_id IS NULL")
+        elif q.project_id is not None:
+            where.append("project_id = %(pid)s")
+            args["pid"] = q.project_id
+        if q.actions:
+            where.append("action = ANY(%(actions)s)")
+            args["actions"] = list(q.actions)
+        if q.by is not None:
+            where.append("by_user = %(by)s")
+            args["by"] = q.by
+        if q.since is not None:
+            where.append("at >= %(since)s")
+            args["since"] = q.since
+        if q.until is not None:
+            where.append("at < %(until)s")
+            args["until"] = q.until
+        if q.before is not None:
+            where.append("(at, id) < (%(b_at)s, %(b_id)s)")
+            args["b_at"], args["b_id"] = q.before[0], int(q.before[1])
+        if q.max_id is not None:
+            where.append("id <= %(max_id)s")
+            args["max_id"] = int(q.max_id)
+        return (" WHERE " + " AND ".join(where)) if where else "", args
+
+    def search_audit(self, q, limit) -> list[dict]:
+        where, args = self._audit_where(q)
+        args["limit"] = audit_limit(limit)
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id, at, by_user, project_id, action, detail FROM audit_log" + where
+                + " ORDER BY at DESC, id DESC LIMIT %(limit)s", args).fetchall()
+        return [{"id": i, "at": at, "by": by, "projectId": pid, "action": action,
+                 "detail": detail} for i, at, by, pid, action, detail in rows]
+
+    def count_audit(self, q, cap) -> tuple[int, bool, int | None]:
+        cap = max(0, int(cap))
+        where, args = self._audit_where(q)
+        args["lim"] = cap + 1
+        with self._tx() as conn:
+            n, top = conn.execute(
+                "SELECT count(*), max(id) FROM (SELECT id FROM audit_log" + where
+                + " LIMIT %(lim)s) t", args).fetchone()
+        return min(n, cap), n > cap, top
+
+    def audit_detail_bytes(self, q) -> int:
+        where, args = self._audit_where(q)
+        with self._tx() as conn:
+            (total,) = conn.execute(
+                "SELECT coalesce(sum(coalesce(detail_bytes, octet_length(detail::text))), 0)"
+                " FROM audit_log" + where,
+                args).fetchone()
+        return int(total)
+
+    def audit_export_refs(self, q, limit, ref_keys) -> list[dict]:
+        keys = check_audit_ref_keys(ref_keys)
+        where, args = self._audit_where(q)
+        args["limit"] = audit_limit(limit)
+        args["keys"] = keys
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id, at, project_id, action,"
+                " CASE WHEN jsonb_typeof(detail) = 'object' THEN"
+                "  (SELECT jsonb_object_agg(e.key, e.value) FROM jsonb_each(detail) e"
+                "   WHERE e.key = ANY(%(keys)s)) END"
+                " FROM audit_log" + where
+                + " ORDER BY at DESC, id DESC LIMIT %(limit)s", args).fetchall()
+        return [{"id": i, "at": at, "projectId": pid, "action": action, "refs": refs or {}}
+                for i, at, pid, action, refs in rows]
+
+    # recursive skip scan: one index probe per distinct value (column names are fixed literals)
+    _SKIP_SCAN = ("WITH RECURSIVE t(v) AS ("
+                  " (SELECT {c} FROM audit_log ORDER BY {c} LIMIT 1)"
+                  " UNION ALL"
+                  " SELECT (SELECT {c} FROM audit_log WHERE {c} > t.v ORDER BY {c} LIMIT 1)"
+                  " FROM t WHERE t.v IS NOT NULL)"
+                  " SELECT v FROM t WHERE v IS NOT NULL")
+
+    def _skip_scan(self, column: str) -> list[str]:
+        assert column in ("by_user", "action")
+        with self._tx() as conn:
+            rows = conn.execute(self._SKIP_SCAN.format(c=column)).fetchall()
+        return sorted(v for (v,) in rows)
+
+    def audit_by_values(self) -> list[str]:
+        return self._skip_scan("by_user")
+
+    def audit_actions_seen(self) -> list[str]:
+        return self._skip_scan("action")
+
+    def rfi_numbers(self, project_id, ids) -> dict[str, str | None]:
+        ids = list(dict.fromkeys(ids))
+        if not ids:
+            return {}
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id, custom_identifier FROM rfis WHERE project_id = %s AND id = ANY(%s)",
+                (project_id, ids)).fetchall()
+        return {i: (c or None) for i, c in rows}
+
+    def view_names(self, project_id, ids) -> dict[str, tuple[str, str]]:
+        ids = list(dict.fromkeys(ids))
+        if not ids:
+            return {}
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id, name, visibility FROM views WHERE project_id = %s AND id = ANY(%s)",
+                (project_id, ids)).fetchall()
+        return {i: (name, vis) for i, name, vis in rows}
 
     # ------------------------------------------------------------ config
 
@@ -2861,6 +2986,113 @@ class PostgresStore:
             "lastError": errs[-1]["error"] if errs else None,
             "stale": bool(stale),
         }
+
+    # ------------------------------------------------------------ sync run history
+
+    def begin_sync_run(self, project_id, kind, trigger, app_version) -> int:
+        self._check_kind(kind)
+        now = self.now()
+        with self._tx() as conn:
+            # the caller holds the project's sync lock: an older `running` row is dead
+            conn.execute(
+                "UPDATE sync_runs SET status = 'interrupted', finished_at = %s"
+                " WHERE project_id = %s AND status = 'running'"
+                "   AND kind IN ('incremental', 'full')", (now, project_id))
+            return conn.execute(
+                "INSERT INTO sync_runs (project_id, platform_project_id, kind, trigger, status,"
+                "  started_at, app_version)"
+                " SELECT %(p)s, (SELECT connector_settings->>'project_id' FROM projects"
+                "                WHERE id = %(p)s), %(k)s, %(t)s, 'running', %(now)s, %(v)s"
+                " RETURNING id",
+                {"p": project_id, "k": kind, "t": trigger, "now": now,
+                 "v": app_version}).fetchone()[0]
+
+    def finish_sync_run(self, run_id, status, changed, counts, warnings, error,
+                        durations_ms) -> None:
+        ws, err = clip_sync_run(warnings, error)
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE sync_runs SET status = %s, finished_at = %s, changed = %s,"
+                "  counts = %s, warnings = %s, error = %s, durations_ms = %s WHERE id = %s",
+                (status, self.now(), changed, Jsonb(counts or {}), Jsonb(ws), err,
+                 Jsonb(durations_ms or {}), run_id))
+
+    def set_sync_run_acc(self, run_id, total, by_template) -> None:
+        with self._tx() as conn:
+            conn.execute("UPDATE sync_runs SET acc_calls = %s, acc = %s WHERE id = %s",
+                         (int(total), Jsonb(dict(by_template or {})), run_id))
+
+    # `stopped` (never judged from started_at: a healthy full sync runs many minutes)
+    _SYNC_RUN_SELECT = (
+        "SELECT r.id, r.project_id, r.platform_project_id, r.kind, r.trigger, r.status,"
+        " r.started_at, r.finished_at, r.changed, r.error, r.acc_calls, r.app_version,"
+        " jsonb_array_length(r.warnings),"
+        " (r.status = 'running' AND (ss.status IS DISTINCT FROM 'running'"
+        "   OR ss.heartbeat_at IS NULL"
+        "   OR ss.heartbeat_at < %(now)s - make_interval(secs => %(beat)s)"
+        "   OR r.id <> (SELECT max(x.id) FROM sync_runs x"
+        "               WHERE x.project_id = r.project_id AND x.kind = r.kind)))")
+
+    def list_sync_runs(self, project_ids, kind, limit, before_id) -> list[dict]:
+        where, args = [], {"now": self.now(), "beat": RUNNING_HEARTBEAT_SECONDS,
+                           "limit": sync_run_limit(limit)}
+        if project_ids is not None:
+            where.append("r.project_id = ANY(%(pids)s)")
+            args["pids"] = list(project_ids)
+        if kind is not None:
+            where.append("r.kind = %(kind)s")
+            args["kind"] = kind
+        if before_id is not None:
+            where.append("r.id < %(before)s")
+            args["before"] = int(before_id)
+        with self._tx() as conn:
+            rows = conn.execute(
+                self._SYNC_RUN_SELECT + " FROM sync_runs r LEFT JOIN sync_state ss"
+                " ON ss.project_id = r.project_id AND ss.kind = r.kind"
+                + (" WHERE " + " AND ".join(where) if where else "")
+                + " ORDER BY r.id DESC LIMIT %(limit)s", args).fetchall()
+        return [dict(zip(SYNC_RUN_LIST_KEYS, row)) for row in rows]
+
+    def get_sync_run(self, run_id) -> dict | None:
+        with self._tx() as conn:
+            row = conn.execute(
+                self._SYNC_RUN_SELECT + ", r.counts, r.warnings, r.durations_ms, r.acc"
+                " FROM sync_runs r LEFT JOIN sync_state ss"
+                " ON ss.project_id = r.project_id AND ss.kind = r.kind WHERE r.id = %(id)s",
+                {"now": self.now(), "beat": RUNNING_HEARTBEAT_SECONDS,
+                 "id": int(run_id)}).fetchone()
+        return None if row is None else dict(zip(SYNC_RUN_LIST_KEYS + SYNC_RUN_DETAIL_KEYS,
+                                                 row))
+
+    def sync_run_summary(self, project_ids, since, tz=SYNC_TZ_NAME) -> list[dict]:
+        args = {"since": since, "tz": tz}
+        where = "started_at >= %(since)s"
+        if project_ids is not None:
+            where += " AND project_id = ANY(%(pids)s)"
+            args["pids"] = list(project_ids)
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT project_id, (started_at AT TIME ZONE %(tz)s)::date AS day, kind,"
+                " count(*), count(*) FILTER (WHERE status = 'error'),"
+                " sum(changed) FILTER (WHERE kind = 'full'),"
+                " percentile_disc(0.95) WITHIN GROUP"
+                "   (ORDER BY extract(epoch FROM finished_at - started_at) * 1000)"
+                f" FROM sync_runs WHERE {where} GROUP BY 1, 2, 3 ORDER BY 1, 2, 3",
+                args).fetchall()
+        return [{"project_id": pid, "day": day, "kind": kind, "runs": int(n),
+                 "errors": int(errors), "changed": None if changed is None else int(changed),
+                 "p95_ms": None if p95 is None else round(float(p95), 1)}
+                for pid, day, kind, n, errors, changed, p95 in rows]
+
+    def prune_sync_runs(self, project_id, now) -> int:
+        with self._tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM sync_runs WHERE project_id = %s AND ("
+                " (kind = 'incremental' AND started_at < %s)"
+                " OR (kind = 'full' AND started_at < %s))",
+                (project_id, now - timedelta(days=SYNC_RUN_KEEP_DAYS["incremental"]),
+                 now - timedelta(days=SYNC_RUN_KEEP_DAYS["full"])))
+            return cur.rowcount
 
     # ------------------------------------------------------------ visits
 

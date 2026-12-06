@@ -254,3 +254,106 @@ def test_view_cache_key_without_mode_override():
     for key in group_keys + memo_keys:
         assert not modes & {part for part in key if isinstance(part, str)}, key
     assert not hasattr(ViewService(store, P), "conditions_mode")
+
+
+# ---------------------------------------------------------------- admin portal stats
+
+def _gkey(pid, view="v", gen="g1"):
+    return (1, pid, view, "with_nya", None, True, False, gen)
+
+
+def test_group_cache_counts_hits_misses_evictions():
+    cache = views_mod.GroupResultCache(2)
+    assert cache.get(_gkey("a")) is None
+    cache.put(_gkey("a"), None, "r1")
+    assert cache.get(_gkey("a")) == "r1"
+    cache.put(_gkey("a", "v2"), None, "r2")
+    cache.put(_gkey("a", "v3"), None, "r3")  # evicts v
+    st = cache.stats()
+    assert (st["hits"], st["misses"], st["evictions"]) == (1, 1, 1)
+    assert st["size"] == 2 and st["max"] == 2 and st["building"] == 0
+
+
+def test_group_cache_counts_waits_and_fallbacks():
+    cache = views_mod.GroupResultCache(4)
+    key = _gkey("a")
+    flight, mine = cache.claim(key)
+    assert mine
+    assert cache.claim(key) == (flight, False)
+    assert cache.claim(key) == (flight, False)
+    assert cache.take_fallback(key, flight) is True
+    assert cache.take_fallback(key, flight) is False  # only one fallback
+    st = cache.stats()
+    assert st["waits"] == 2 and st["fallbacks"] == 1 and st["building"] == 1
+    cache.release(key, flight)
+    cache.release(key, flight)
+    assert cache.stats()["building"] == 0
+
+
+def test_group_cache_stats_by_project():
+    cache = views_mod.GroupResultCache(8)
+    for view in ("v1", "v2", "v3"):
+        cache.put(_gkey("a", view), None, view)
+    cache.put(_gkey("b"), None, "x")
+    st = cache.stats()
+    assert st["byProject"] == {"a": 3, "b": 1}
+    st["byProject"]["a"] = 0  # a copy
+    assert cache.stats()["byProject"]["a"] == 3
+
+
+def test_row_memo_stats_context_resets():
+    memos = views_mod.RowMemoCache(4)
+    m1 = memos.get(("k",), ("ctx1",))
+    assert memos.get(("k",), ("ctx1",)) is m1
+    assert memos.stats() == {"size": 1, "max": 4, "contextResets": 0}
+    memos.get(("k",), ("ctx2",))
+    memos.get(("k2",), ("ctx1",))  # a new key is no reset
+    assert memos.stats() == {"size": 2, "max": 4, "contextResets": 1}
+
+
+def test_coverage_counts_reuses_health_cache():
+    views_mod.HEALTH_CACHE.clear()
+    views_mod.GENERATIONS.clear()
+    store = Counting(_small_store())
+    first = views_mod.coverage_counts(store, store, P, generation_ttl=0)
+    assert store.calls["view_health"] == 1
+    assert views_mod.coverage_counts(store, store, P, generation_ttl=0) == first
+    assert store.calls["view_health"] == 1  # same generation: cached
+    # the entry is the one ViewService reads for its managers' notices
+    ViewService(store, P).get_view_rows("inc-3", ADMIN, group="closed", notices=True)
+    assert store.calls["view_health"] == 1
+    assert views_mod.HEALTH_CACHE.stats()["size"] == 1
+    views_mod.HEALTH_CACHE.clear()
+
+
+def test_health_cache_put_drops_older_generation_of_same_project():
+    cache = views_mod._HealthCache()
+    cache.get((1, "a", "genA"), lambda: {"n": 1})
+    cache.get((1, "b", "genA"), lambda: {"n": 2})
+    cache.get((2, "a", "genA"), lambda: {"n": 3})  # another cache store
+    cache.get((1, "a", "genB"), lambda: {"n": 4})
+    keys = set(cache._items)
+    assert keys == {(1, "b", "genA"), (2, "a", "genA"), (1, "a", "genB")}
+    assert cache.get((1, "b", "genA"), lambda: {"n": 99}) == {"n": 2}
+
+
+def test_health_cache_other_projects_survive_overview_sweep():
+    views_mod.HEALTH_CACHE.clear()
+    views_mod.GENERATIONS.clear()
+    old_max = views_mod.HEALTH_CACHE.max_items
+    try:
+        views_mod.HEALTH_CACHE.size_for(21)
+        assert views_mod.HEALTH_CACHE.stats()["max"] == 42
+        views_mod.HEALTH_CACHE.size_for(3)
+        assert views_mod.HEALTH_CACHE.stats()["max"] == 16
+        views_mod.HEALTH_CACHE.size_for(21)
+        managed = Counting(_small_store())
+        views_mod.coverage_counts(managed, managed, P, generation_ttl=0)
+        for i in range(20):  # the overview reads every other project's coverage
+            other = Counting(_small_store())
+            views_mod.coverage_counts(other, other, f"p{i}", generation_ttl=0)
+        views_mod.coverage_counts(managed, managed, P, generation_ttl=0)
+        assert managed.calls["view_health"] == 1  # still a hit
+    finally:
+        views_mod.HEALTH_CACHE.max_items = old_max
+        views_mod.HEALTH_CACHE.clear()

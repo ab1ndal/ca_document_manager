@@ -3946,7 +3946,7 @@ def test_migration_11_attachment_files_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[10] == (11, db._MIGRATION_ATTACHMENT_FILES)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 19))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
     sql = db._MIGRATION_ATTACHMENT_FILES
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "NOT NULL"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3974,7 +3974,7 @@ def test_migration_14_history_inaccessible_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[13] == (14, db._MIGRATION_HISTORY_INACCESSIBLE)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 19))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
     sql = db._MIGRATION_HISTORY_INACCESSIBLE
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3987,7 +3987,7 @@ def test_migration_16_history_attempts_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[15] == (16, db._MIGRATION_HISTORY_ATTEMPTS)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 19))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
     sql = db._MIGRATION_HISTORY_ATTEMPTS
     # older code still running during a deploy keeps writing rfi_derived.history_attempted_at
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER"):
@@ -4006,7 +4006,7 @@ def test_migration_17_audit_append_only_shape():
 
     sql = db._MIGRATION_AUDIT_APPEND_ONLY
     assert db.MIGRATIONS[16] == (17, sql)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 19))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
     assert problems(sql) == []
     for part in ("BEFORE UPDATE OR DELETE ON audit_log", "FOR EACH ROW",
                  "BEFORE TRUNCATE ON audit_log", "FOR EACH STATEMENT",
@@ -4030,7 +4030,7 @@ def test_migration_12_closed_rfis_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[11] == (12, db._MIGRATION_CLOSED_RFIS)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 19))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
     sql = db._MIGRATION_CLOSED_RFIS
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -6109,3 +6109,515 @@ def test_add_internal_columns_one_tx(store, clock, monkeypatch):
     origins = [a["detail"]["origin"] for a in _ic_audits(store, "internal_column_created")[:2]]
     assert {"preset": "inc3-log"} in origins
     assert store.count_internal_values(P) == {}
+
+
+# ====================================================================== sync runs (migration 19)
+
+def _run(store, pid=P, kind="incremental", trigger="scheduled", status="ok", changed=1,
+         **kw):
+    rid = store.begin_sync_run(pid, kind, trigger, "2.0.0-test")
+    if status != "running":
+        store.finish_sync_run(rid, status, changed, kw.get("counts", {"changed": changed}),
+                              kw.get("warnings", []), kw.get("error"),
+                              kw.get("durations", {"total": 10}))
+    return rid
+
+
+def test_sync_run_begin_finish_roundtrip(store, clock):
+    t0 = clock()
+    rid = store.begin_sync_run(P, "full", "manual", "2.0.0+abc")
+    assert isinstance(rid, int)
+    (row,) = store.list_sync_runs([P], None, 50, None)
+    assert (row["id"], row["status"], row["kind"], row["trigger"]) == (rid, "running", "full",
+                                                                       "manual")
+    assert row["started_at"] == t0 and row["finished_at"] is None and row["changed"] is None
+    clock.advance(seconds=30)
+    store.finish_sync_run(rid, "warning", 4, {"changed": 4, "upserted": 9}, ["w1", "w2"], None,
+                          {"total": 30000, "search": 100})
+    store.set_sync_run_acc(rid, 12, {"GET /rfis": 10, "POST /search": 2})
+    got = store.get_sync_run(rid)
+    assert got["status"] == "warning" and got["changed"] == 4 and got["finished_at"] == clock()
+    assert got["counts"] == {"changed": 4, "upserted": 9} and got["warnings"] == ["w1", "w2"]
+    assert got["durations_ms"] == {"total": 30000, "search": 100}
+    assert got["acc_calls"] == 12 and got["acc"] == {"GET /rfis": 10, "POST /search": 2}
+    assert got["app_version"] == "2.0.0+abc" and got["warning_count"] == 2
+    assert got["stopped"] is False
+    assert store.get_sync_run(rid + 1000) is None
+
+
+def test_begin_sync_run_marks_previous_running_interrupted_same_project_only(store, clock):
+    store.create_project("other-1", "Other", "acc", "admin@nya.com")
+    a = _run(store, status="running")
+    b = _run(store, kind="full", status="running")
+    other = _run(store, pid="other-1", status="running")
+    clock.advance(minutes=1)
+    c = _run(store, status="running")
+    rows = {r["id"]: r for r in store.list_sync_runs(None, None, 50, None)}
+    assert rows[a]["status"] == rows[b]["status"] == "interrupted"
+    # `a` already by `b`'s start (any kind of the project), `b` by `c`'s
+    assert rows[a]["finished_at"] == clock() - timedelta(minutes=1)
+    assert rows[b]["finished_at"] == clock()
+    assert rows[other]["status"] == "running" and rows[c]["status"] == "running"
+
+
+def test_sync_run_warnings_and_error_truncated(store, clock):
+    from backend.store import SYNC_RUN_ERROR_LEN, SYNC_RUN_WARNING_LEN
+    rid = _run(store, status="error", warnings=[f"{i}" + "w" * 400 for i in range(30)],
+               error="e" * 2000)
+    got = store.get_sync_run(rid)
+    assert len(got["warnings"]) == 20 and got["warning_count"] == 20
+    assert all(len(w) == SYNC_RUN_WARNING_LEN for w in got["warnings"])
+    assert got["warnings"][0].startswith("0w")
+    assert got["error"] == "e" * SYNC_RUN_ERROR_LEN
+
+
+def test_list_sync_runs_newest_first_keyset_and_filters(store, clock):
+    store.create_project("other-1", "Other", "acc", "admin@nya.com")
+    ids = []
+    for i in range(5):
+        clock.advance(minutes=1)
+        ids.append(_run(store, kind="full" if i % 2 else "incremental"))
+    other = _run(store, pid="other-1")
+    page1 = store.list_sync_runs([P], None, 2, None)
+    assert [r["id"] for r in page1] == [ids[4], ids[3]]
+    page2 = store.list_sync_runs([P], None, 2, page1[-1]["id"])
+    assert [r["id"] for r in page2] == [ids[2], ids[1]]
+    assert [r["id"] for r in store.list_sync_runs([P], "full", 50, None)] == [ids[3], ids[1]]
+    assert [r["id"] for r in store.list_sync_runs(None, None, 50, None)][0] == other
+    assert [r["id"] for r in store.list_sync_runs(["other-1"], None, 50, None)] == [other]
+    assert store.list_sync_runs([], None, 50, None) == []
+    assert len(store.list_sync_runs(None, None, 0, None)) == 1  # clamped to 1..200
+    assert len(store.list_sync_runs(None, None, 10_000, None)) == 6
+
+
+def test_list_sync_runs_returns_display_columns_only(store, clock):
+    from backend.store import SYNC_RUN_LIST_KEYS
+    _run(store, warnings=["x"])
+    (row,) = store.list_sync_runs([P], None, 50, None)
+    assert tuple(row) == SYNC_RUN_LIST_KEYS
+    assert row["warning_count"] == 1
+    for k in ("counts", "warnings", "durations_ms", "acc"):
+        assert k not in row
+
+
+def test_get_sync_run_has_detail_fields(store, clock):
+    from backend.store import SYNC_RUN_DETAIL_KEYS, SYNC_RUN_LIST_KEYS
+    rid = _run(store)
+    assert set(store.get_sync_run(rid)) == set(SYNC_RUN_LIST_KEYS) | set(SYNC_RUN_DETAIL_KEYS)
+
+
+def test_sync_run_summary_daily_counts_errors_changed_and_p95_pacific_days(store, clock):
+    from datetime import datetime, timezone
+    # 2026-11-26 07:30 UTC = 2026-11-25 23:30 PT: counts on the Pacific day 11-25
+    clock.set(datetime(2026, 11, 26, 7, 30, tzinfo=timezone.utc))
+    since = clock() - timedelta(days=1)
+    rid = store.begin_sync_run(P, "full", "scheduled", None)
+    clock.advance(seconds=60)
+    store.finish_sync_run(rid, "ok", 7, {}, [], None, {})
+    rid = store.begin_sync_run(P, "full", "scheduled", None)
+    clock.advance(seconds=120)
+    store.finish_sync_run(rid, "error", None, {}, [], "boom", {})
+    for secs in (1, 2, 3):
+        rid = store.begin_sync_run(P, "incremental", "scheduled", None)
+        clock.advance(seconds=secs)
+        store.finish_sync_run(rid, "ok", 5, {}, [], None, {})
+    clock.set(datetime(2026, 11, 26, 9, 0, tzinfo=timezone.utc))  # 01:00 PT, 11-26
+    store.begin_sync_run(P, "incremental", "on_open", None)  # still running: no duration
+    rows = store.sync_run_summary([P], since)
+    by = {(str(r["day"]), r["kind"]): r for r in rows}
+    full = by[("2026-11-25", "full")]
+    assert (full["runs"], full["errors"], full["changed"], full["p95_ms"]) == (2, 1, 7, 120000.0)
+    inc = by[("2026-11-25", "incremental")]
+    assert (inc["runs"], inc["errors"], inc["changed"], inc["p95_ms"]) == (3, 0, None, 3000.0)
+    late = by[("2026-11-26", "incremental")]
+    assert (late["runs"], late["p95_ms"]) == (1, None)
+    assert set(by) == {("2026-11-25", "full"), ("2026-11-25", "incremental"),
+                       ("2026-11-26", "incremental")}
+    assert store.sync_run_summary(["nobody"], since) == []
+    assert store.sync_run_summary([P], clock() + timedelta(days=1)) == []
+
+
+def test_begin_sync_run_records_platform_project_id(store, clock):
+    pid = _picked(store, "pick-1", "plat-a")
+    rid = store.begin_sync_run(pid, "incremental", "manual", None)
+    assert store.get_sync_run(rid)["platform_project_id"] == "plat-a"
+    rid = store.begin_sync_run("nopick-1", "incremental", "manual", None)  # no project row
+    assert store.get_sync_run(rid)["platform_project_id"] is None
+
+
+def test_list_sync_runs_long_running_with_fresh_heartbeat_not_stopped(store, clock):
+    store.start_sync(P, "full")
+    rid = store.begin_sync_run(P, "full", "scheduled", None)
+    clock.advance(minutes=30)
+    store.heartbeat(P, "full")
+    clock.advance(seconds=10)
+    (row,) = store.list_sync_runs([P], None, 50, None)
+    assert row["id"] == rid and row["status"] == "running" and row["stopped"] is False
+
+
+def test_list_sync_runs_stopped_when_heartbeat_old_or_state_not_running_or_superseded(
+        store, clock):
+    store.start_sync(P, "full")
+    rid = store.begin_sync_run(P, "full", "scheduled", None)
+    clock.advance(seconds=121)
+    assert store.get_sync_run(rid)["stopped"] is True  # heartbeat too old
+    store.heartbeat(P, "full")
+    assert store.get_sync_run(rid)["stopped"] is False
+    store.finish_sync(P, "full", "ok", {}, [], None, clock())
+    assert store.get_sync_run(rid)["stopped"] is True  # state no longer running
+    # no sync_state row at all
+    rid2 = store.begin_sync_run(P, "incremental", "scheduled", None)
+    assert store.list_sync_runs([P], "incremental", 50, None)[0]["stopped"] is True
+    # superseded by a newer run of the kind (a row left running that the sweep missed): the
+    # older running row reads as stopped
+    store.start_sync(P, "incremental")
+    newer = store.begin_sync_run(P, "incremental", "scheduled", None)
+    store.finish_sync_run(rid2, "running", None, {}, [], None, {})  # re-mark it running
+    rows = {r["id"]: r for r in store.list_sync_runs([P], "incremental", 50, None)}
+    assert rows[rid2]["stopped"] is True and rows[newer]["stopped"] is False
+    # finished rows are never stopped
+    assert all(not r["stopped"] for r in store.list_sync_runs([P], "full", 50, None)
+               if r["status"] != "running")
+
+
+def test_sync_runs_not_in_project_data_tables():
+    from backend import db
+    from backend.store import PROJECT_DATA_TABLES
+    assert "sync_runs" not in PROJECT_DATA_TABLES
+    assert "sync_runs" in db.DATA_TABLES
+
+
+def test_unregister_existing_keeps_sync_runs(store, clock, rfi_factory):
+    _legacy(store, clock, rfi_factory)
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    rid = _run(store, pid=LEGACY, kind="full")
+    store.unregister_existing(LEGACY, "admin@nya.com")
+    assert store.get_sync_run(rid) is not None
+    assert [r["id"] for r in store.list_sync_runs([LEGACY], None, 50, None)] == [rid]
+
+
+def test_prune_sync_runs_keeps_full_400_days_incremental_90(store, clock):
+    store.create_project("other-1", "Other", "acc", "admin@nya.com")
+    old_inc = _run(store)
+    old_full = _run(store, kind="full")
+    other = _run(store, pid="other-1")
+    clock.advance(days=91)
+    kept_inc = _run(store)
+    assert store.prune_sync_runs(P, clock()) == 1
+    ids = {r["id"] for r in store.list_sync_runs(None, None, 200, None)}
+    assert ids == {old_full, other, kept_inc}
+    clock.advance(days=310)
+    assert store.prune_sync_runs(P, clock()) == 2
+    assert {r["id"] for r in store.list_sync_runs(None, None, 200, None)} == {other}
+    assert old_inc not in ids
+
+
+def test_sync_run_writes_do_not_move_view_generation(store, clock):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    store.upsert_detail_rows(P, [fx.make_rfi()])
+    g = store.view_generation(P)
+    rid = store.begin_sync_run(P, "full", "scheduled", "v")
+    store.finish_sync_run(rid, "ok", 3, {"changed": 3}, ["w"], None, {"total": 1})
+    store.set_sync_run_acc(rid, 5, {"GET /x": 5})
+    store.list_sync_runs([P], None, 50, None), store.get_sync_run(rid)
+    store.sync_run_summary([P], clock() - timedelta(days=1))
+    clock.advance(days=500)
+    assert store.prune_sync_runs(P, clock()) == 1
+    assert store.view_generation(P) == g
+
+
+def test_sync_runs_do_not_pin_platform_project(store, clock):
+    pid = _picked(store, "pin-1", "plat-a")
+    _run(store, pid=pid, kind="full")
+    store.set_platform_project(pid, "b.hub", "plat-b", "Plat B", "US", "admin@nya.com")
+    assert store.get_project(pid)["connector_settings"]["project_id"] == "plat-b"
+
+
+def test_migrations_list_includes_sync_runs():
+    from backend import db
+    from tests.test_migrations_lint import problems
+    assert db.MIGRATIONS[18] == (19, db._MIGRATION_SYNC_RUNS)
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
+    assert problems(db._MIGRATION_SYNC_RUNS) == []
+    from backend.pg_store import _VIEW_GENERATION_SQL
+    assert "sync_runs" not in _VIEW_GENERATION_SQL
+
+
+@pytest.mark.db
+def test_sync_runs_indexes_exist(pg_store):
+    with pg_store._tx() as conn:
+        rows = dict(conn.execute(
+            "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'sync_runs'"
+        ).fetchall())
+    assert {"sync_runs_project_id", "sync_runs_project_kind_id",
+            "sync_runs_project_kind_started", "sync_runs_running"} <= set(rows)
+    assert "WHERE (status = 'running'::text)" in rows["sync_runs_running"]
+
+
+@pytest.mark.db
+def test_truncate_all_clears_sync_runs(pg_store, clock):
+    from backend import db
+    _run(pg_store)
+    db.truncate_all(pg_store._pool)
+    assert pg_store.list_sync_runs(None, None, 50, None) == []
+
+
+# ====================================================================== audit search (migration 20)
+
+def _aq(**kw):
+    from backend.store import AuditQuery
+    return AuditQuery(**kw)
+
+
+def _audit_rows(store, clock):
+    """Five rows over three minutes: two projects, a firm-wide row, two people; rows 2 and 3
+    share one `at`. Returns their ids in insertion order (oldest first)."""
+    store.add_audit("aud-a", "Ann.Lee@Firm.com", "decision_set", {"rfi": "r1"})
+    clock.advance(minutes=1)
+    store.add_audit("aud-b", "bob@firm.com", "view_created", {"view": "v1"})
+    store.add_audit("aud-a", "bob@firm.com", "decision_set", {"rfi": "r2"})  # same at
+    clock.advance(minutes=1)
+    store.add_audit(None, "system", "project_created", {})
+    clock.advance(minutes=1)
+    store.add_audit("aud-a", "Ann.Lee@Firm.com", "member_added", {"email": "x@firm.com"})
+    rows = store.search_audit(_aq(), 100)
+    return [r["id"] for r in reversed(rows)]
+
+
+def test_search_audit_all_projects_newest_first(store, clock):
+    ids = _audit_rows(store, clock)
+    assert ids == sorted(ids)
+    rows = store.search_audit(_aq(), 100)
+    assert [r["id"] for r in rows] == [ids[4], ids[3], ids[2], ids[1], ids[0]]
+    assert set(rows[0]) == {"id", "at", "by", "projectId", "action", "detail"}
+    assert rows[0]["projectId"] == "aud-a" and rows[0]["detail"] == {"email": "x@firm.com"}
+    assert rows[1]["projectId"] is None and rows[1]["by"] == "system"
+    assert rows[0]["at"] == clock()
+    assert [r["id"] for r in store.search_audit(_aq(), 2)] == [ids[4], ids[3]]
+    assert len(store.search_audit(_aq(), 0)) == 1  # clamped to 1..1000
+
+
+def test_search_audit_filters_project_action_by_dates(store, clock):
+    t0 = clock()
+    ids = _audit_rows(store, clock)
+    got = lambda **kw: [r["id"] for r in store.search_audit(_aq(**kw), 100)]  # noqa: E731
+    assert got(project_id="aud-a") == [ids[4], ids[2], ids[0]]
+    assert got(project_id="aud-a", actions=("decision_set",)) == [ids[2], ids[0]]
+    assert got(actions=("view_created", "project_created")) == [ids[3], ids[1]]
+    assert got(by="bob@firm.com") == [ids[2], ids[1]]
+    assert got(project_id="aud-a", by="bob@firm.com", actions=("decision_set",)) == [ids[2]]
+    one = timedelta(minutes=1)
+    assert got(since=t0 + one) == [ids[4], ids[3], ids[2], ids[1]]  # inclusive
+    assert got(until=t0 + one) == [ids[0]]  # exclusive
+    assert got(since=t0 + one, until=t0 + 2 * one) == [ids[2], ids[1]]
+    assert got(project_id="nope") == []
+
+
+def test_search_audit_by_is_exact_match(store, clock):
+    _audit_rows(store, clock)
+    assert len(store.search_audit(_aq(by="Ann.Lee@Firm.com"), 100)) == 2
+    assert store.search_audit(_aq(by="ann.lee@firm.com"), 100) == []
+    assert store.search_audit(_aq(by="Ann.Lee"), 100) == []
+
+
+def test_search_audit_firm_only_rows(store, clock):
+    ids = _audit_rows(store, clock)
+    assert [r["id"] for r in store.search_audit(_aq(firm_only=True), 100)] == [ids[3]]
+    # firm_only wins over a project filter
+    assert [r["id"] for r in store.search_audit(_aq(firm_only=True, project_id="aud-a"),
+                                                100)] == [ids[3]]
+
+
+def test_search_audit_keyset_cursor_no_gaps_no_dupes(store, clock):
+    ids = _audit_rows(store, clock)
+    for base in ({}, {"project_id": "aud-a"}):
+        everything = [r["id"] for r in store.search_audit(_aq(**base), 100)]
+        seen, before = [], None
+        while True:
+            page = store.search_audit(_aq(before=before, **base), 1)
+            if not page:
+                break
+            seen += [r["id"] for r in page]
+            before = (page[-1]["at"], page[-1]["id"])
+        assert seen == everything
+    # equal at: the id breaks the tie (newer id first), the cursor splits them
+    both = store.search_audit(_aq(), 100)[2:4]
+    assert [r["id"] for r in both] == [ids[2], ids[1]] and both[0]["at"] == both[1]["at"]
+    after = store.search_audit(_aq(before=(both[0]["at"], both[0]["id"])), 100)
+    assert [r["id"] for r in after] == [ids[1], ids[0]]
+
+
+def test_search_audit_max_id_bound(store, clock):
+    ids = _audit_rows(store, clock)
+    assert [r["id"] for r in store.search_audit(_aq(max_id=ids[2]), 100)] == [
+        ids[2], ids[1], ids[0]]
+    assert store.count_audit(_aq(max_id=ids[2]), 100) == (3, False, ids[2])
+
+
+def test_count_audit_matches_search_and_caps(store, clock):
+    ids = _audit_rows(store, clock)
+    n, over, top = store.count_audit(_aq(), 3)
+    assert (n, over) == (3, True) and top in ids
+    assert store.count_audit(_aq(), 5) == (5, False, ids[4])
+    assert store.count_audit(_aq(), 20000) == (5, False, ids[4])
+    q = _aq(project_id="aud-a", actions=("decision_set",))
+    assert store.count_audit(q, 100) == (len(store.search_audit(q, 100)), False, ids[2])
+    assert store.count_audit(_aq(project_id="nope"), 100) == (0, False, None)
+
+
+def test_audit_detail_bytes_sums_matching_rows_only(store, clock):
+    _audit_rows(store, clock)
+    store.add_audit("aud-c", "x@firm.com", "internal_value_set",
+                    {"rfi": "r9", "before": "a" * 10000, "after": {"k": [1, 2, 3], "n": None}})
+    rows = store.search_audit(_aq(), 100)
+    by_json = lambda rs: sum(len(json.dumps(r["detail"]).encode()) for r in rs)  # noqa: E731
+    total = store.audit_detail_bytes(_aq())
+    assert total > 10000
+    assert abs(total - by_json(rows)) <= 0.1 * by_json(rows)
+    small = store.audit_detail_bytes(_aq(project_id="aud-a"))
+    assert 0 < small < total
+    a_rows = [r for r in rows if r["projectId"] == "aud-a"]
+    assert abs(small - by_json(a_rows)) <= 0.1 * by_json(a_rows) + 2
+    capped = store.audit_detail_bytes(_aq(max_id=rows[1]["id"]))  # all but the big row
+    assert capped == total - store.audit_detail_bytes(_aq(project_id="aud-c"))
+    assert store.audit_detail_bytes(_aq(project_id="nope")) == 0
+
+
+@pytest.mark.db
+def test_audit_detail_bytes_is_decoded_size_not_compressed(pg_store):
+    with pg_store._pool.connection() as conn:
+        conn.execute("INSERT INTO audit_log (at, by_user, project_id, action, detail)"
+                     " VALUES (now(), 'x', 'big', 'internal_value_set',"
+                     " jsonb_build_object('note', repeat('a', 10000)))")
+        conn.commit()
+        (packed,) = conn.execute("SELECT pg_column_size(detail) FROM audit_log"
+                                 " WHERE project_id = 'big'").fetchone()
+    assert packed < 1000
+    assert pg_store.audit_detail_bytes(_aq(project_id="big")) >= 10000
+    # rows written by the store carry their decoded size; older rows (NULL) are measured on read
+    pg_store.add_audit("big", "x", "internal_value_set", {"note": "b" * 10000})
+    with pg_store._pool.connection() as conn:
+        rows = conn.execute("SELECT detail_bytes, octet_length(detail::text) FROM audit_log"
+                            " WHERE project_id = 'big' ORDER BY id").fetchall()
+    assert rows[0][0] is None and rows[1][0] == rows[1][1] >= 10000
+    assert pg_store.audit_detail_bytes(_aq(project_id="big")) == rows[0][1] + rows[1][1]
+
+
+def test_audit_export_refs_narrow(store, clock):
+    _audit_rows(store, clock)
+    store.add_audit("aud-a", "x@firm.com", "internal_value_set",
+                    {"rfi": "r9", "column": "c1", "before": "a" * 10000, "after": "b"})
+    keys = ("rfi", "view", "column")
+    refs = store.audit_export_refs(_aq(), 100, keys)
+    full = store.search_audit(_aq(), 100)
+    assert [r["id"] for r in refs] == [r["id"] for r in full]
+    assert [r["at"] for r in refs] == [r["at"] for r in full]
+    assert set(refs[0]) == {"id", "at", "projectId", "action", "refs"}
+    assert refs[0]["refs"] == {"rfi": "r9", "column": "c1"}
+    by_id = {r["id"]: r for r in refs}
+    for f in full:
+        assert by_id[f["id"]]["refs"] == {k: v for k, v in f["detail"].items() if k in keys}
+        assert by_id[f["id"]]["projectId"] == f["projectId"]
+    page = store.audit_export_refs(_aq(project_id="aud-a"), 2, keys)
+    assert [r["id"] for r in page] == [r["id"] for r in store.search_audit(
+        _aq(project_id="aud-a"), 2)]
+    for bad in (["rfi", "x'); DROP TABLE audit_log; --"], ["Rfi"], [""]):
+        with pytest.raises(ValueError):
+            store.audit_export_refs(_aq(), 10, bad)
+
+
+def test_audit_by_values_distinct_sorted(store, clock):
+    assert store.audit_by_values() == []
+    _audit_rows(store, clock)
+    assert store.audit_by_values() == sorted({"Ann.Lee@Firm.com", "bob@firm.com", "system"})
+
+
+def test_audit_actions_seen_distinct_sorted(store, clock):
+    assert store.audit_actions_seen() == []
+    _audit_rows(store, clock)
+    assert store.audit_actions_seen() == ["decision_set", "member_added", "project_created",
+                                          "view_created"]
+
+
+def test_rfi_numbers_missing_ids_absent(store, rfi_factory):
+    a, b = rfi_factory(), rfi_factory()
+    store.upsert_search_rows("num-1", [a, b])
+    store.upsert_search_rows("num-2", [a])
+    got = store.rfi_numbers("num-1", [a["id"], b["id"], "gone"])
+    assert got == {a["id"]: a["customIdentifier"], b["id"]: b["customIdentifier"]}
+    assert store.rfi_numbers("num-3", [a["id"]]) == {}
+    assert store.rfi_numbers("num-1", []) == {}
+
+
+def test_view_names_returns_visibility(store):
+    pid = _vproject(store, "names-1")
+    s = store.create_view(pid, "rfi", _shared("INC 3"), "pm@nyase.com")
+    p = store.create_view(pid, "rfi", _private("Mine", "pm@nyase.com"), "pm@nyase.com")
+    got = store.view_names(pid, [s["id"], p["id"], "deleted-view"])
+    assert got == {s["id"]: ("INC 3", "shared"), p["id"]: ("Mine", "private")}
+    assert got[p["id"]][1] != "shared"
+    assert store.view_names("other-project", [s["id"]]) == {}
+
+
+AUDIT_SEARCH_INDEXES = ("audit_log_at", "audit_log_project_at_id", "audit_log_by_at",
+                        "audit_log_action_at")
+
+
+def _audit_indexes(conn) -> set[str]:
+    return {r[0] for r in conn.execute(
+        "SELECT indexname FROM pg_indexes WHERE tablename = 'audit_log'"
+        " AND indexname = ANY(%s)", (list(AUDIT_SEARCH_INDEXES),)).fetchall()}
+
+
+@pytest.mark.db
+def test_audit_search_indexes_exist(pg_store):
+    with pg_store._pool.connection() as conn:
+        assert _audit_indexes(conn) == set(AUDIT_SEARCH_INDEXES)
+
+
+def test_migration_20_audit_search_shape():
+    from backend import db
+    from tests.test_migrations_lint import problems
+
+    sql = db._MIGRATION_AUDIT_SEARCH
+    assert db.MIGRATIONS[-1] == (20, sql)
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
+    assert problems(sql) == []
+    for name in AUDIT_SEARCH_INDEXES:
+        assert f"CREATE INDEX {name} ON audit_log" in sql
+    assert "ALTER TABLE audit_log ADD COLUMN detail_bytes integer;" in sql
+    from backend.pg_store import _VIEW_GENERATION_SQL
+    assert "audit_log" not in _VIEW_GENERATION_SQL
+
+
+def test_migration_20_sets_lock_timeout():
+    from backend import db
+
+    assert db._MIGRATION_AUDIT_SEARCH.lstrip().startswith("SET LOCAL lock_timeout = '5s';")
+
+
+@pytest.mark.db
+@pytest.mark.timeout(300)  # scratch CREATE/DROP DATABASE checkpoint (slow on Windows after writes)
+def test_migration_20_lock_timeout_fails_fast_and_retries():
+    import psycopg
+
+    from backend import db
+    from tests.scratch_db import make_scratch_db
+
+    with make_scratch_db(19, "m20") as pool:
+        with pool.connection() as holder:
+            holder.execute("INSERT INTO audit_log (at, by_user, project_id, action, detail)"
+                           " VALUES (now(), 'x', 'p', 'held', '{}')")  # open transaction
+            started = time.monotonic()
+            with pytest.raises(psycopg.errors.LockNotAvailable):
+                db.migrate(pool)
+            assert time.monotonic() - started < 10
+            holder.rollback()
+            assert _audit_indexes(holder) == set()
+            assert holder.execute(
+                "SELECT max(version) FROM schema_migrations").fetchone()[0] == 19
+            holder.rollback()
+        assert db.migrate(pool) == [20]
+        with pool.connection() as conn:
+            assert _audit_indexes(conn) == set(AUDIT_SEARCH_INDEXES)

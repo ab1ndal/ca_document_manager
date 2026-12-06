@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from backend.access import ACTIONS, Access, allowed, resolve_access
 from backend.auth import User, current_user
 from backend.errors import Forbidden, NotFound, ServiceUnavailable
+from backend.store import is_syncable
 
 
 # What a request-path database failure raises (mapped to 503 db_unavailable).
@@ -39,6 +40,15 @@ def require_admin(user: User = Depends(require_user)) -> User:
     if not user.is_admin:
         raise Forbidden()
     return user
+
+
+def syncable_health(store) -> list[tuple[dict, dict | None, bool]]:
+    """(project, identity, syncable) for every project: `/api/health` and the admin health."""
+    out = []
+    for p in store.list_projects():
+        ident = store.get_acc_identity(p["id"])
+        out.append((p, ident, is_syncable(p, ident)))
+    return out
 
 
 _ORJSON_OPTIONS = (orjson.OPT_NON_STR_KEYS | orjson.OPT_PASSTHROUGH_DATETIME

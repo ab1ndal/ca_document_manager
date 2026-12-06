@@ -626,3 +626,66 @@ def test_seen_undo_does_not_kick_prewarm(monkeypatch):
         assert (kicks == [P]) is kicked and (forgot == [P]) is kicked, path
         kicks.clear()
         forgot.clear()
+
+
+# ---------------------------------------------------------------- admin portal stats
+
+def test_prewarm_stats_record_pass(monkeypatch):
+    store = _small_store()
+    pw = GroupPrewarmer(debounce=0, wall=lambda: 1234.0)
+    svc = _svc(store, pw)
+    assert pw.stats() == {"enabled": True, "remembered": 0, "landing": {}, "passes": {}}
+    svc.get_view_rows("inc-3", ALICE)  # default group: the landing group
+    svc.get_view_rows("inc-3", ALICE, group="closed")
+    BuildSpy(monkeypatch)
+    _write(store)
+    assert pw.kick(P) and pw.wait_idle(P)
+    st = pw.stats()
+    assert st["enabled"] is True and st["remembered"] == 2 and st["landing"] == {P: True}
+    rec = st["passes"][P]
+    assert rec["at"] == 1234.0 and rec["built"] == 2 and rec["total"] == 2
+    assert rec["ms"] >= 0 and rec["restarted"] == 0 and rec["failures"] == 0
+    assert rec["lastFailure"] is None and rec["lastFailureAt"] is None
+    rec["built"] = 99  # a copy
+    assert pw.stats()["passes"][P]["built"] == 2
+    assert views_mod.cache_stats(pw)["prewarm"]["passes"][P]["built"] == 2
+    assert views_mod.cache_stats(None)["prewarm"] == {"enabled": False}
+    assert set(views_mod.cache_stats()) == {"groups", "rowMemos", "health", "rowSnapshots",
+                                            "prewarm"}
+
+
+def test_prewarm_stats_record_failure_class_only(monkeypatch):
+    store = _small_store()
+    pw = GroupPrewarmer(debounce=0, wall=lambda: 99.0)
+    svc = _svc(store, pw)
+    svc.get_view_rows("inc-3", ALICE)
+    svc.get_view_rows("inc-3", ALICE, group="closed")
+    spy = BuildSpy(monkeypatch)
+    spy.fail = 1
+    _write(store)
+    assert pw.kick(P) and pw.wait_idle(P)
+    rec = pw.stats()["passes"][P]
+    assert rec["failures"] == 1 and rec["lastFailure"] == "RuntimeError"
+    assert rec["lastFailureAt"] == 99.0
+    assert rec["built"] == 1 and rec["total"] == 2
+    assert "boom" not in repr(pw.stats())  # the message is never stored
+
+
+def test_prewarm_stats_restart_counted(monkeypatch):
+    store = _small_store()
+    pw = GroupPrewarmer(debounce=0)
+    svc = _svc(store, pw)
+    svc.get_view_rows("inc-3", ALICE)
+    svc.get_view_rows("inc-3", ALICE, group="closed")
+    spy = BuildSpy(monkeypatch)
+    spy.gate = threading.Event()
+    _write(store)
+    pw.kick(P)
+    assert spy.started.wait(5)
+    _write(store)
+    pw.kick(P)  # a newer write while the first group builds: the pass restarts
+    spy.gate.set()
+    assert pw.wait_idle(P)
+    rec = pw.stats()["passes"][P]
+    assert rec["restarted"] == 1
+    assert rec["total"] == 2  # the pass that ran to the end

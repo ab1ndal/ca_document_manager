@@ -181,3 +181,44 @@ def test_startup_prewarm_lists_projects_through_the_prewarm_store():
     # every project read went through the pre-warm store (the spy delegates to the same data),
     # none straight to the request store: the listed row was reused by get()
     assert len(request_reads) == calls.count("get_project")
+
+
+def test_peek_never_builds():
+    from backend.views import GroupPrewarmer
+    reg, store, calls = make()
+    reg.prewarm = GroupPrewarmer(debounce=0, persist=False)
+    add(store, "p1")
+    assert reg.peek("p1") is None
+    assert reg.peek("nope") is None
+    assert reg._runtimes == {} and reg.prewarm._services == {} and calls == []
+    rt = reg.get("p1")
+    assert reg.peek("p1") is rt
+    reg.invalidate("p1")
+    assert reg.peek("p1") is rt  # no rebuild on peek, even when stale
+    assert len(calls) == 1
+
+
+def test_kick_prewarm_returns_kick_result():
+    from backend.views import GroupPrewarmer
+    reg, store, _ = make()
+    reg.prewarm = GroupPrewarmer(debounce=0, persist=False)
+    add(store, "p1")
+    assert reg.kick_prewarm("p1") is False  # nothing registered
+    reg.get("p1")
+    assert reg.kick_prewarm("p1") is True
+    assert reg.prewarm.wait_idle("p1")
+    reg.prewarm = None  # VIEW_PREWARM=0
+    assert reg.kick_prewarm("p1") is False
+
+
+def test_syncable_sizes_health_cache_for_projects():
+    from backend import views
+    reg, store, _ = make()
+    old = views.HEALTH_CACHE.max_items
+    try:
+        for i in range(12):
+            add(store, f"p{i}")
+        reg.syncable()
+        assert views.HEALTH_CACHE.max_items == 24
+    finally:
+        views.HEALTH_CACHE.max_items = old

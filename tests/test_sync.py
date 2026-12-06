@@ -1553,3 +1553,135 @@ def test_sync_warns_on_unparseable_activity_entries(clock):
     assert ("activity log: 2 entries could not be read (unexpected format) and were left out"
             in res["warnings"])
     assert res["counts"]["activity_rfis"] == 1  # the log itself is still stored
+
+
+# ---------------------------------------------------------------- sync run history (Task 5)
+
+def test_run_sync_records_run_ok_with_counts_and_durations(clock):
+    store, acc = make_env(clock, [fx.make_rfi()])
+    res = sync_(acc, store, "full", clock, trigger="manual")
+    assert res["status"] == "ok" and isinstance(res["runId"], int)
+    run = store.get_sync_run(res["runId"])
+    assert (run["kind"], run["trigger"], run["status"]) == ("full", "manual", "ok")
+    assert run["changed"] == res["changed"] and run["counts"] == res["counts"]
+    assert run["durations_ms"]["total"] == res["durations_ms"]["total"]
+    assert run["finished_at"] is not None and run["app_version"]
+    res2 = sync_(acc, store, "incremental", clock)  # default trigger: cli
+    assert store.get_sync_run(res2["runId"])["trigger"] == "cli"
+
+
+def test_run_sync_records_error_run_with_truncated_error(clock):
+    store, acc = make_env(clock, [fx.make_rfi()])
+
+    class Broken(WrappedAcc):
+        def rfi_types(self):
+            raise RuntimeError("x" * 2000)
+
+    res = sync_(Broken(acc), store, "full", clock)
+    assert res["status"] == "error"
+    run = store.get_sync_run(res["runId"])
+    assert run["status"] == "error" and run["error"] == "x" * sync.MAX_ERROR_LEN
+
+
+def test_run_sync_skip_records_no_run(clock):
+    store, acc = make_env(clock, [fx.make_rfi()])
+    res = sync_(acc, store, "incremental", clock, allow_full_fallback=False)
+    assert (res["status"], res["runId"]) == ("skipped", None)
+    res = run_sync(acc, store, PID, "full", now=clock, expect_platform="plat-x")
+    assert (res["status"], res["runId"]) == ("skipped", None)
+    assert store.list_sync_runs(None, None, 50, None) == []
+
+
+def test_run_sync_continues_when_begin_sync_run_fails(clock, caplog, monkeypatch):
+    import logging
+    store, acc = make_env(clock, [fx.make_rfi()])
+
+    def boom(*a):
+        raise RuntimeError("history down")
+
+    monkeypatch.setattr(store, "begin_sync_run", boom)
+    with caplog.at_level(logging.WARNING, logger="backend.sync"):
+        res = sync_(acc, store, "full", clock)
+    assert res["status"] == "ok" and res["runId"] is None
+    assert any("sync run history: begin failed" in r.getMessage() for r in caplog.records)
+
+
+def test_run_sync_continues_when_finish_sync_run_fails(clock, caplog, monkeypatch):
+    import logging
+    store, acc = make_env(clock, [fx.make_rfi()])
+
+    def boom(*a):
+        raise RuntimeError("history down")
+
+    monkeypatch.setattr(store, "finish_sync_run", boom)
+    with caplog.at_level(logging.WARNING, logger="backend.sync"):
+        res = sync_(acc, store, "full", clock)
+    assert res["status"] == "ok" and isinstance(res["runId"], int)
+    assert store.get_sync_run(res["runId"])["status"] == "running"  # the next begin sweeps it
+    assert any("sync run history: finish failed" in r.getMessage() for r in caplog.records)
+
+
+def test_sync_thread_lines_carry_run_id(clock, caplog):
+    import logging
+    store, acc = make_env(clock, [fx.make_rfi()])
+
+    class Noisy(WrappedAcc):
+        def rfi_types(self):
+            logging.getLogger("backend.sync").info("inside the run")
+            return self.inner.rfi_types()
+
+    with caplog.at_level(logging.INFO):
+        res = sync_(Noisy(acc), store, "full", clock)
+    (rec,) = [r for r in caplog.records if r.getMessage() == "inside the run"]
+    assert rec.run == res["runId"] is not None
+    from backend import obs
+    assert obs.sync_run.get() is None  # reset after the run
+
+
+class StatsAcc(WrappedAcc):
+    """Counts each search as an ACC call (as the real client's http layer does)."""
+
+    def __init__(self, inner, pid):
+        super().__init__(inner)
+        self.pid = pid
+
+    def search_rfis(self, body):
+        from backend.acc import stats as acc_stats
+        acc_stats.record_call(self.pid, "POST", "https://x/construction/rfis/v3/search", 200)
+        return self.inner.search_rfis(body)
+
+
+def test_cli_sync_records_cli_trigger_and_acc_calls(monkeypatch, capsys, clock):
+    pid, store, acc = _cli_project(clock)
+    monkeypatch.setattr(sync, "_build", lambda project_id: (StatsAcc(acc, pid), store, None,
+                                                            "plat-b"))
+    assert sync.main(["--project", pid, "--mode", "full"]) == 0
+    res = json.loads(capsys.readouterr().out.strip())
+    run = store.get_sync_run(res["runId"])
+    assert run["trigger"] == "cli" and run["acc_calls"] >= 1
+    assert run["acc_calls"] == sum(run["acc"].values())
+
+
+def test_cli_full_sync_prunes_old_runs(monkeypatch, capsys, clock):
+    pid, store, acc = _cli_project(clock)
+    old = store.begin_sync_run(pid, "incremental", "scheduled", None)
+    store.finish_sync_run(old, "ok", 0, {}, [], None, {})
+    clock.advance(days=91)
+    monkeypatch.setattr(sync, "_utcnow", clock)
+    monkeypatch.setattr(sync, "_build", lambda project_id: (acc, store, None, "plat-b"))
+    assert sync.main(["--project", pid, "--mode", "full"]) == 0
+    assert store.get_sync_run(old) is None
+
+
+def test_cli_sync_error_path_writes_no_acc_numbers(monkeypatch, capsys, clock):
+    pid, store, acc = _cli_project(clock)
+    calls = []
+    monkeypatch.setattr(store, "set_sync_run_acc", lambda *a: calls.append(a))
+
+    def crash(*a, **k):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(sync, "_build", lambda project_id: (acc, store, None, "plat-b"))
+    monkeypatch.setattr(sync, "run_sync", crash)
+    assert sync.main(["--project", pid, "--mode", "full"]) == 1
+    assert calls == [] and json.loads(capsys.readouterr().out.strip())["runId"] is None

@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from backend import highlights, inc3_log
+from backend import highlights, inc3_log, obs
 from backend.internal_columns import NOTES_PREVIEW, parse_key, split_fields
 from backend.internal_overlay import overlay
 from backend.attachments import display_files
@@ -52,6 +52,9 @@ from backend.store import (GROUP_KEYS, PREWARM_RECENT_KEY, STALE_INCREMENTAL_SEC
                            split_generation)
 
 log = logging.getLogger(__name__)
+
+# a hit / incremental view-group build under this logs at DEBUG (full and slow ones at INFO)
+SLOW_VIEW_BUILD_MS = 2000.0
 
 _STATUS_WORDS = dict(STATUS_OPTIONS)  # ACC status code -> the words the app shows
 
@@ -290,6 +293,11 @@ class RowSnapshotCache:
             # else: changed and gone (deleted) since the listing: dropped
         return _Snapshot(got)
 
+    def stats(self) -> dict:
+        """Projects held (diagnostics; no ids)."""
+        with self._mu:
+            return {"projects": len(self._items), "max": self.max_projects}
+
     def clear(self) -> None:
         with self._mu:
             self._items.clear()
@@ -356,17 +364,25 @@ class RowMemoCache:
         self.max_items = max_items
         self._mu = threading.Lock()
         self._items: OrderedDict[tuple, tuple[_RowMemo, Any]] = OrderedDict()
+        self.context_resets = 0  # a held memo replaced by a context change
 
     def get(self, key: tuple, context: tuple, store=None) -> _RowMemo:
         """`store`: whose id is in `key` (kept alive while its memo is held)."""
         with self._mu:
             got = self._items.get(key)
             if got is None or got[0].context != context:
+                if got is not None:
+                    self.context_resets += 1
                 got = self._items[key] = (_RowMemo(context), store)
             self._items.move_to_end(key)
             while len(self._items) > self.max_items:
                 self._items.popitem(last=False)
             return got[0]
+
+    def stats(self) -> dict:
+        with self._mu:
+            return {"size": len(self._items), "max": self.max_items,
+                    "contextResets": self.context_resets}
 
     def clear(self) -> None:
         with self._mu:
@@ -446,9 +462,15 @@ def forget_generation(project_id: str) -> None:
 
 class _HealthCache:
     """`Store.view_health` per (cache store, project, view generation), the most recent
-    `max_items` (it is a whole-project aggregate; it changes only with the generation)."""
+    `max_items` (it is a whole-project aggregate; it changes only with the generation). Only
+    the latest generation is ever read again, so a put drops the entries of the same (cache
+    store, project) under another generation: at most one entry per (cache store, project).
+    `max_items` is `max(16, 2 x projects)` (`size_for`, set by the registry), so an overview
+    over every project never evicts the entries managers' notices use."""
 
-    def __init__(self, max_items: int = 16):
+    MIN_ITEMS = 16
+
+    def __init__(self, max_items: int = MIN_ITEMS):
         self.max_items = max_items
         self._mu = threading.Lock()
         self._items: OrderedDict[tuple, tuple[dict, Any]] = OrderedDict()
@@ -462,10 +484,23 @@ class _HealthCache:
                 return got[0]
         value = load()
         with self._mu:
+            for old in [k for k in self._items
+                        if k[:2] == key[:2] and k != key]:
+                del self._items[old]  # an older generation of the same project
             self._items[key] = (value, store)
+            self._items.move_to_end(key)
             while len(self._items) > self.max_items:
                 self._items.popitem(last=False)
         return value
+
+    def size_for(self, projects: int) -> None:
+        """Hold `max(16, 2 x projects)` entries."""
+        with self._mu:
+            self.max_items = max(self.MIN_ITEMS, 2 * int(projects))
+
+    def stats(self) -> dict:
+        with self._mu:
+            return {"size": len(self._items), "max": self.max_items}
 
     def clear(self) -> None:
         with self._mu:
@@ -473,6 +508,19 @@ class _HealthCache:
 
 
 HEALTH_CACHE = _HealthCache()
+
+
+def coverage_counts(store, cache_store, project_id: str, *, generation_ttl: float,
+                    gen: str | None = None) -> dict:
+    """`Store.view_health(project_id)` (coverage counts), once per view generation: the entry
+    `ViewService` reads for its notices (`HEALTH_CACHE`, keyed by (id(cache_store), project,
+    generation)), so the admin portal and managers' requests share one read. `gen`: the
+    generation the caller already read (None = `GENERATIONS`, reused `generation_ttl` s);
+    `store`: the store the counts are read through. No ViewService, no runtime build. A copy."""
+    if gen is None:
+        gen = GENERATIONS.get(cache_store, store, project_id, generation_ttl)
+    return dict(HEALTH_CACHE.get((id(cache_store), project_id, gen),
+                                 lambda: store.view_health(project_id), cache_store))
 
 
 @dataclass
@@ -525,6 +573,8 @@ class GroupResultCache:
         self._mu = threading.Lock()
         self._items: OrderedDict[tuple, tuple[Any, _GroupResult]] = OrderedDict()
         self._building: dict[tuple, _Flight] = {}
+        # diagnostics (admin portal), counted under `_mu`
+        self.hits = self.misses = self.waits = self.fallbacks = self.evictions = 0
 
     def claim(self, key: tuple) -> tuple[_Flight, bool]:
         """(flight, True) = the caller builds `key` and must `release` it; (flight, False) =
@@ -532,6 +582,7 @@ class GroupResultCache:
         with self._mu:
             fl = self._building.get(key)
             if fl is not None:
+                self.waits += 1
                 return fl, False
             fl = self._building[key] = _Flight()
             return fl, True
@@ -542,6 +593,7 @@ class GroupResultCache:
         with self._mu:
             if self._building.get(key) is not flight or flight.fallback:
                 return False
+            self.fallbacks += 1
             flight.fallback = True
             flight.builders += 1
             return True
@@ -563,7 +615,9 @@ class GroupResultCache:
         with self._mu:
             got = self._items.get(key)
             if got is None:
+                self.misses += 1
                 return None
+            self.hits += 1
             self._items.move_to_end(key)
             return got[1]
 
@@ -573,9 +627,21 @@ class GroupResultCache:
             self._items.move_to_end(key)
             while len(self._items) > self.max_items:
                 self._items.popitem(last=False)
+                self.evictions += 1
             fl = self._building.get(key)
         if fl is not None:
             fl.done.set()  # waiters take the result now (a fallback may still be running)
+
+    def stats(self) -> dict:
+        """Counters since start, and the groups held per project (key[1]; no view ids)."""
+        with self._mu:
+            by_project: dict[str, int] = {}
+            for key in self._items:
+                by_project[key[1]] = by_project.get(key[1], 0) + 1
+            return {"size": len(self._items), "max": self.max_items, "hits": self.hits,
+                    "misses": self.misses, "waits": self.waits, "fallbacks": self.fallbacks,
+                    "evictions": self.evictions, "building": len(self._building),
+                    "byProject": by_project}
 
     def clear(self) -> None:
         with self._mu:
@@ -810,6 +876,27 @@ class GroupPrewarmer:
         # project -> a persist thread runs; True = write again when it is done
         self._persisting: dict[str, bool] = {}
         self.persist_writes = 0  # tests / diagnostics
+        # project -> its last pass and failure record (`stats`; exception class only)
+        self._pass_stats: dict[str, dict] = {}
+
+    def _pass_record(self, pid: str) -> dict:
+        """Caller holds `_mu`."""
+        rec = self._pass_stats.get(pid)
+        if rec is None:
+            rec = self._pass_stats[pid] = {
+                "at": None, "built": 0, "total": 0, "ms": None, "restarted": 0,
+                "failures": 0, "lastFailureAt": None, "lastFailure": None}
+        return rec
+
+    def stats(self) -> dict:
+        """Diagnostics (admin portal): groups remembered, per project whether it has a
+        landing group, and its last pass (wall time `at`, groups built of `total`, `ms`),
+        passes restarted by a newer write, group failures (exception class name only)."""
+        with self._mu:
+            landing = {pid: pid in self._landing
+                       for pid in {*self._services, *self._landing, *self._pass_stats}}
+            return {"enabled": True, "remembered": len(self._recent), "landing": landing,
+                    "passes": {pid: dict(rec) for pid, rec in self._pass_stats.items()}}
 
     def register(self, service) -> None:
         """The project's current ViewService: its entry point is pre-warmed on a kick even
@@ -1062,6 +1149,7 @@ class GroupPrewarmer:
             with self._mu:
                 if pid in self._kicked:
                     log.info("project %s: view pre-warm restarted by a newer write", pid)
+                    self._pass_record(pid)["restarted"] += 1
                     return  # the next pass (newer generation) supersedes this one
             try:
                 with PREWARM_BUILD_SLOT:  # one pre-warm build at a time, every project
@@ -1072,6 +1160,7 @@ class GroupPrewarmer:
                         if pid in self._kicked:
                             log.info("project %s: view pre-warm restarted by a newer write",
                                      pid)
+                            self._pass_record(pid)["restarted"] += 1
                             return
                     built += bool(r.service.prewarm_group(
                         r.view_id, r.user, r.fields, r.group, saved_query=r.saved_query,
@@ -1082,13 +1171,31 @@ class GroupPrewarmer:
                         del self._recent[k]  # the view is gone (or no longer theirs)
                     if self._landing.get(pid, (None, None))[1] is r:
                         del self._landing[pid]
-            except Exception:  # noqa: BLE001 - one group never stops the others
+            except Exception as e:  # noqa: BLE001 - one group never stops the others
                 log.exception("project %s: pre-warm of view %s (%s) failed", pid, r.view_id,
                               r.group)
+                with self._mu:
+                    rec = self._pass_record(pid)
+                    rec["failures"] += 1
+                    rec["lastFailureAt"] = self.wall()
+                    rec["lastFailure"] = type(e).__name__  # never the message
+        with self._mu:
+            rec = self._pass_record(pid)
+            rec.update(at=self.wall(), built=built, total=len(todo),
+                       ms=round((time.perf_counter() - t0) * 1000.0, 1))
         if todo:
             log.info("project %s: view pre-warm built %d of %d groups in %.0f ms", pid, built,
                      len(todo), (time.perf_counter() - t0) * 1000.0)
             self._persist_soon(pid, todo[0][1].service)  # the one writer per project
+
+
+def cache_stats(prewarm: GroupPrewarmer | None = None) -> dict:
+    """The process-wide view caches' stats (admin portal): built groups, per-RFI memos,
+    coverage counts, row snapshots and the pre-warm (`prewarm`: the registry's, None = off).
+    View-build kinds are not here: `obs.metrics()["views"]` counts them."""
+    return {"groups": GROUP_CACHE.stats(), "rowMemos": ROW_MEMOS.stats(),
+            "health": HEALTH_CACHE.stats(), "rowSnapshots": ROW_SNAPSHOTS.stats(),
+            "prewarm": prewarm.stats() if prewarm is not None else {"enabled": False}}
 
 
 @dataclass
@@ -1635,9 +1742,8 @@ class ViewService:
         if gen is None:
             health = self.store.view_health(self.project_id)
         else:  # a whole-project aggregate: once per generation (`HEALTH_CACHE`)
-            health = HEALTH_CACHE.get(
-                (id(self._cache_store), self.project_id, gen),
-                lambda: self.store.view_health(self.project_id), self._cache_store)
+            health = coverage_counts(self.store, self._cache_store, self.project_id,
+                                     generation_ttl=self.generation_ttl, gen=gen)
         unread = int(health.get("history_unread") or 0)
         if group != DEFAULT_GROUP and unread > 0:
             out["coverage"] = {"historyUnread": unread}
@@ -1911,8 +2017,8 @@ class ViewService:
             view, user, [], svc._parse_fields(fields), saved_query=saved_query,
             project=project, group=group, gen=gen, foreground=False)
         if health:
-            HEALTH_CACHE.get((id(self._cache_store), self.project_id, gen),
-                             lambda: svc.store.view_health(self.project_id), self._cache_store)
+            coverage_counts(svc.store, self._cache_store, self.project_id,
+                            generation_ttl=self.generation_ttl, gen=gen)
         return built
 
     def _view_rows(self, view: dict, user, terms: list[str], fields, *,
@@ -1961,7 +2067,11 @@ class ViewService:
         duration_ms = (time.perf_counter() - t0) * 1000.0
         # group cache: hit (cached), incremental (built reusing per-RFI results) or full
         how = ("hit" if not fresh else "incremental" if built.reused else "full")
-        log.info("view %s group %s: %d in scope, %.1f ms (%s: %d evaluated, %d reused)%s",
+        # the counter carries every build; the line only full or slow ones (log volume)
+        level = (logging.DEBUG if how in ("hit", "incremental")
+                 and duration_ms < SLOW_VIEW_BUILD_MS else logging.INFO)
+        obs.record_view_build(how, duration_ms)
+        log.log(level, "view %s group %s: %d in scope, %.1f ms (%s: %d evaluated, %d reused)%s",
                  view["id"], group or "-", built.in_scope, duration_ms, how,
                  built.evaluated if fresh else 0, built.reused if fresh else built.in_scope,
                  f", {len(nya_keys)} internal, {overlay_ms:.1f} ms overlay" if nya_keys else "")

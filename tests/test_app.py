@@ -203,6 +203,10 @@ PROTECTED = [
     ("GET", "/api/projects", None, "user"),
     ("GET", "/api/admin/health", None, "admin"),
     ("GET", "/api/admin/metrics", None, "admin"),
+    ("GET", "/api/admin/sync-runs", None, "admin"),
+    ("GET", "/api/admin/sync-runs/summary", None, "admin"),
+    ("GET", "/api/admin/sync-runs/1", None, "admin"),
+    ("POST", "/api/client-events", {"events": []}, "user"),
     ("GET", BASE, None, "view"),
     ("POST", f"{BASE}/connection/connect", None, "connect"),
     ("POST", f"{BASE}/connection/disconnect", None, "connect"),
@@ -293,7 +297,8 @@ def _template(path: str) -> str:
             .replace("fields/status/options/open", "fields/{key}/options/{option_id}")
             .replace("fields/status", "fields/{key}")
             .replace("highlight-rules/hr_000001", "highlight-rules/{rule_id}")
-            .replace("internal-columns/hot", "internal-columns/{col_id}"))
+            .replace("internal-columns/hot", "internal-columns/{col_id}")
+            .replace("sync-runs/1", "sync-runs/{run_id}"))
 
 
 def test_requires_bearer_except_oauth_routes(env):
@@ -557,11 +562,73 @@ def test_health_aggregate_has_no_project_ids(env, clock):
     assert r.status_code == 200
     body = r.json()
     assert set(body) == {"running", "lastIncrementalSuccessAt", "lastFullSuccessAt",
-                         "lastError", "stale", "version", "db"}
+                         "lastError", "stale", "version", "db", "ok", "disconnected"}
     assert body["db"] is True and body["lastFullSuccessAt"] == clock().isoformat()
     text = r.text
     for secret in (P, other, "Test project", "Project other-1", "NYA"):
         assert secret not in text
+
+
+def test_health_db_down_reports_stale_and_not_ok(env, clock, monkeypatch):
+    full_sync(env, clock)
+    monkeypatch.setattr(env.app.state.db, "ensure", lambda: False)
+    r = env.http.get("/api/health")
+    assert r.status_code == 200
+    body = r.json()
+    assert (body["stale"], body["ok"], body["db"], body["disconnected"]) == (True, False, False, 0)
+
+
+def test_health_db_check_exception_reports_stale(env, clock, monkeypatch):
+    full_sync(env, clock)
+
+    def boom(pid):
+        raise RuntimeError("db gone")
+
+    monkeypatch.setattr(env.store, "sync_health", boom)
+    r = env.http.get("/api/health")
+    assert r.status_code == 200
+    body = r.json()
+    assert (body["stale"], body["ok"], body["db"]) == (True, False, False)
+
+
+def test_health_ok_true_when_db_up_and_fresh(env, clock):
+    full_sync(env, clock)
+    body = env.http.get("/api/health").json()
+    assert (body["stale"], body["ok"], body["db"], body["disconnected"]) == (False, True, True, 0)
+
+
+def test_health_body_has_no_project_ids(env, clock):
+    full_sync(env, clock)
+    env.store.clear_connection(P, by="system")
+    text = env.http.get("/api/health").text
+    for secret in (P, "Test project", "NYA"):
+        assert secret not in text
+
+
+def test_health_stale_when_active_project_disconnected(env, clock):
+    full_sync(env, clock)
+    env.store.update_project(P, {"status": "active"}, "admin@nya.com")
+    assert env.http.get("/api/health").json()["ok"] is True
+    env.store.clear_connection(P, by="system")  # as a dead refresh token does
+    r = env.http.get("/api/health")
+    body = r.json()
+    assert (body["stale"], body["ok"], body["disconnected"]) == (True, False, 1)
+    assert P not in r.text and "Test project" not in r.text
+
+
+def test_health_setup_project_not_counted(env, clock):
+    full_sync(env, clock)
+    _second_project(env.store, "fresh-1")  # setup, never synced, not connected
+    body = env.http.get("/api/health").json()
+    assert (body["disconnected"], body["stale"], body["ok"]) == (0, False, True)
+
+
+def test_health_archived_project_not_counted(env, clock):
+    full_sync(env, clock)
+    env.store.clear_connection(P, by="system")
+    env.store.update_project(P, {"status": "archived"}, "admin@nya.com")
+    body = env.http.get("/api/health").json()
+    assert (body["disconnected"], body["stale"]) == (0, False)
 
 
 def test_admin_health_requires_admin(env, clock):
@@ -1347,7 +1414,7 @@ def test_view_contract_and_url_encoded_name(env):
 
 def test_server_timing_header(env):
     r = env.http.get(f"{BASE}/views/INC%203", headers=AUTH)
-    assert re.fullmatch(r"view;dur=\d+(\.\d+)?", r.headers["server-timing"])
+    assert re.fullmatch(r"view;dur=\d+(\.\d+)?, total;dur=\d+\.\d", r.headers["server-timing"])
     assert "durationMs" not in r.json()
 
 
@@ -1356,7 +1423,7 @@ def test_large_json_is_gzipped_and_keeps_server_timing(env):
     r = env.http.get(f"{BASE}/views/INC%203", headers={**AUTH, "Accept-Encoding": "gzip"})
     assert r.status_code == 200 and r.headers["content-encoding"] == "gzip"
     assert "accept-encoding" in r.headers["vary"].lower()
-    assert re.fullmatch(r"view;dur=\d+(\.\d+)?", r.headers["server-timing"])
+    assert re.fullmatch(r"view;dur=\d+(\.\d+)?, total;dur=\d+\.\d", r.headers["server-timing"])
     assert len(r.json()["items"]) >= 40  # decoded by the client
     small = env.http.get("/api/health", headers={"Accept-Encoding": "gzip"})
     assert "content-encoding" not in small.headers  # under 1 KB: sent as is
@@ -2304,10 +2371,11 @@ class FakeSync:
     def is_running(self) -> bool:
         return self.running
 
-    def start(self, mode: str):
+    def start(self, mode: str, trigger: str = "manual"):
         if self.start_error is not None:
             raise self.start_error
         self.started.append(mode)
+        self.triggers = [*getattr(self, "triggers", []), trigger]
         self.running = True
         self.job = app_mod.SyncJob(mode)
         return self.job
@@ -3469,6 +3537,26 @@ def test_admin_metrics_requires_admin_and_reports_counters(env, clock):
     assert body["threads"]["limit"] >= 1
 
 
+def test_admin_metrics_includes_percentiles_views_and_client(env, clock):
+    from backend import obs
+    obs.reset()
+    full_sync(env, clock)
+    env.http.get(f"{BASE}/views", headers=AUTH)
+    env.http.get(f"{BASE}/views/INC%203", headers=AUTH)
+    body = env.http.get("/api/admin/metrics", headers=ADMIN_AUTH).json()["process"]
+    (views,) = [x for x in body["routes"] if x["route"] == "/api/projects/{pid}/views"]
+    assert {"p50_ms", "p95_ms", "p99_ms"} <= set(views) and views["hour"]["n"] >= 1
+    assert [p["project"] for p in body["projects"]] == [P]
+    assert isinstance(body["views"], dict)
+    assert set(body["client"]) >= {"errors", "dropped", "view_load"}
+
+
+def test_cors_exposes_server_timing_and_request_id(env):
+    r = env.http.get("/api/health", headers={"Origin": FRONT})
+    exposed = {h.strip().lower() for h in r.headers["access-control-expose-headers"].split(",")}
+    assert {"server-timing", "x-request-id"} <= exposed
+
+
 def test_sync_done_line_has_durations_and_acc_calls(env, clock, caplog):
     import json as _json
     import logging as _logging
@@ -3476,12 +3564,81 @@ def test_sync_done_line_has_durations_and_acc_calls(env, clock, caplog):
     clock.advance(minutes=5)
     with caplog.at_level(_logging.INFO, logger="backend.runtime"):
         env.http.post(f"{BASE}/views/refresh", headers=AUTH)
-    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("sync done ")]
+    lines = [r.data for r in caplog.records if r.getMessage() == "sync done"]
     assert lines
-    rec = _json.loads(lines[-1][len("sync done "):])
+    rec = _json.loads(_json.dumps(lines[-1]))
     assert rec["project"] == P and rec["mode"] == "incremental"
     assert rec["status"] in ("ok", "warning") and "total" in rec["durations_ms"]
     assert isinstance(rec["acc"], dict) and rec["acc_calls"] == sum(rec["acc"].values())
+
+
+class StatsClient(FakeClient):
+    """Each search counts as an ACC call, as the real client's http layer records it."""
+
+    def search_rfis(self, body):
+        from backend.acc import stats as _stats
+        _stats.record_call(self.project_id, "POST", "https://x/construction/rfis/v3/search", 200)
+        return super().search_rfis(body)
+
+
+def test_coordinator_sets_trigger_and_acc_calls_on_run(clock):
+    env = make(clock, client_cls=StatsClient)
+    full_sync(env, clock)
+    clock.advance(minutes=5)
+    assert env.http.post(f"{BASE}/views/refresh", headers=AUTH).json()["done"] is True
+    res = env.coord.last_job.result
+    run = env.store.get_sync_run(res["runId"])
+    assert (run["trigger"], run["kind"]) == ("on_open", "incremental")
+    assert run["acc_calls"] >= 1 and run["acc_calls"] == sum(run["acc"].values())
+    job = env.coord.start("incremental")  # a Sync now / direct start
+    assert job.done.wait(5)
+    assert env.store.get_sync_run(job.result["runId"])["trigger"] == "manual"
+    job = env.coord.start_soon("incremental")  # reconnect default
+    assert job.done.wait(5)
+    assert env.store.get_sync_run(job.result["runId"])["trigger"] == "reconnect"
+
+
+def test_sync_thread_log_lines_carry_run_id(env, clock, caplog):
+    import logging as _logging
+    full_sync(env, clock)
+    clock.advance(minutes=5)
+    with caplog.at_level(_logging.INFO):
+        env.http.post(f"{BASE}/views/refresh", headers=AUTH)
+    run_id = env.coord.last_job.result["runId"]
+    assert isinstance(run_id, int)
+    (done,) = [r for r in caplog.records if r.getMessage() == "sync done"]
+    assert done.run == run_id and done.data["run_id"] == run_id
+    sync_lines = [r for r in caplog.records
+                  if r.name in ("backend.sync", "backend.runtime") and r.threadName != "MainThread"
+                  and r.threadName.startswith("sync-")]
+    assert sync_lines and all(r.run == run_id for r in sync_lines)
+
+
+def test_full_sync_prunes_old_runs_once(env, clock, monkeypatch):
+    old = env.store.begin_sync_run(P, "incremental", "scheduled", None)
+    env.store.finish_sync_run(old, "ok", 0, {}, [], None, {})
+    clock.advance(days=91)
+    calls = []
+    real = env.store.prune_sync_runs
+    monkeypatch.setattr(env.store, "prune_sync_runs",
+                        lambda *a: calls.append(a) or real(*a))
+    job = env.coord.start("full")
+    assert job.done.wait(5) and job.result["status"] in ("ok", "warning")
+    assert calls == [(P, clock())] and env.store.get_sync_run(old) is None
+    job = env.coord.start("incremental")
+    assert job.done.wait(5)
+    assert len(calls) == 1  # incremental runs never prune
+
+
+def test_scheduler_passes_scheduled_trigger(env, clock):
+    full_sync(env, clock)
+    sch = _app_scheduler(env, clock)
+    res = _tick_and_join(sch, env.coord)
+    assert env.store.get_sync_run(res["runId"])["trigger"] == "scheduled"
+    rts = _runtimes("A")
+    sch2, _ = _multi(clock, rts)
+    sch2.tick()
+    assert rts["A"].sync.triggers == ["scheduled"]
 
 
 def test_acc_error_on_a_route_is_logged_without_body(env, caplog):

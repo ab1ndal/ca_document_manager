@@ -12,8 +12,8 @@ from backend.acc.client import AccClient
 from backend.runtime import RefreshCoordinator
 from backend.errors import NotFound
 from backend.store import SYNCABLE_STATUSES, is_syncable  # noqa: F401 - re-exported
-from backend.views import (GENERATION_TTL_SECONDS, GroupPrewarmer, ViewService,
-                           forget_generation)
+from backend.views import (GENERATION_TTL_SECONDS, HEALTH_CACHE, GroupPrewarmer,
+                           ViewService, forget_generation)
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +71,12 @@ class ProjectRegistry:
             self._stale.discard(project_id)
             return rt
 
+    def peek(self, project_id: str) -> ProjectRuntime | None:
+        """The project's runtime if one was built (read-only: never builds, reads nothing,
+        ignores a pending rebuild). None = idle in this process."""
+        with self._lock:
+            return self._runtimes.get(project_id)
+
     def _build(self, project: dict, old: ProjectRuntime | None) -> ProjectRuntime:
         pid = project["id"]
         platform_id = _platform_id(project)
@@ -92,14 +98,16 @@ class ProjectRegistry:
             self.prewarm.register(views)  # its entry point is warmed even with no recents
         return ProjectRuntime(project, client, views, sync)
 
-    def kick_prewarm(self, project_id: str, *, write: bool = False) -> None:
+    def kick_prewarm(self, project_id: str, *, write: bool = False) -> bool:
         """After a sync run or a write route (`write`: debounced longer): rebuild the
         project's entry point and recently requested view groups in the background (never
         blocks, never raises). This process wrote: its next view request reads the
-        generation again."""
+        generation again. `GroupPrewarmer.kick`'s answer: False when pre-warm is off or the
+        project has nothing to warm (no runtime built, nothing requested)."""
         forget_generation(project_id)
-        if self.prewarm is not None:
-            self.prewarm.kick(project_id, write=write)
+        if self.prewarm is None:
+            return False
+        return bool(self.prewarm.kick(project_id, write=write))
 
     def prewarm_all(self) -> int:
         """At startup: pre-warm every syncable project's entry point (in the background, one
@@ -124,7 +132,10 @@ class ProjectRegistry:
         registry's); the listed row is handed to `get`, so no second project read."""
         store = store or self.store
         out = []
-        for p in store.list_projects():
+        projects = store.list_projects()
+        # one coverage-count entry per project and cache store, every project fits
+        HEALTH_CACHE.size_for(len(projects))
+        for p in projects:
             try:
                 if p.get("status") not in SYNCABLE_STATUSES:
                     continue  # skip the identity read for archived projects

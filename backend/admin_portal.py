@@ -1,0 +1,559 @@
+"""Pure helpers of the firm admin portal (`?page=admin`): the settings allow-list, the per-project
+sync health badge, audit-log words (labels, groups, id-free summaries) and the audit CSV rows.
+
+No I/O and no route imports: the routes (`backend/app_admin.py`) read the store, the scheduler and
+the registry and pass plain values in. Times are UTC ISO text plus Pacific text (`... PT`)."""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Iterable, Iterator, Mapping
+from zoneinfo import ZoneInfo
+
+from backend.settings import Settings, is_local_host
+
+PT = ZoneInfo("America/Los_Angeles")
+UTC = timezone.utc
+
+# ------------------------------------------------------------------ time words
+
+
+def _as_dt(value) -> datetime | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        try:
+            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
+def utc_iso(value) -> str | None:
+    """A datetime or ISO text as UTC ISO text (None when missing or unreadable)."""
+    dt = _as_dt(value)
+    return dt.astimezone(UTC).isoformat() if dt else None
+
+
+def pt_text(value) -> str:
+    """`2026-12-05 10:00 PT` ("" when missing or unreadable)."""
+    dt = _as_dt(value)
+    return dt.astimezone(PT).strftime("%Y-%m-%d %H:%M PT") if dt else ""
+
+
+# ------------------------------------------------------------------ settings overview
+
+# output keys, in display order: an allow-list (a new Settings field is never shown until it is
+# added here). Never secrets: no APS client secret, database user/password or token keys.
+SETTINGS_ALLOWED: tuple[str, ...] = (
+    "appVersion", "appEnv", "authMode",
+    "databaseKind", "databaseHost", "databasePort", "databaseName",
+    "frontendOrigins", "apsClientId", "apsRedirectUri",
+    "firmAdmins", "firmPrincipals",
+    "tokenEncryptionKeys", "tokenPlaintextAllowed",
+    "schedulerEnabled", "syncEverySeconds", "fullSyncEverySeconds",
+    "incrementalSyncHoursPt", "fullSyncHoursPt", "maxConcurrentSyncs",
+    "viewPrewarm", "prewarmPoolSize", "groupBuildWaitSeconds",
+    "fieldCatalogSourceIgnored",
+)
+
+
+def _hours(value) -> list[int] | None:
+    return [int(h) for h in value] if value else None
+
+
+def settings_overview(settings: Settings, *, app_version: str, scheduler: dict | None,
+                      prewarm_enabled: bool, prewarm_pool_size: int,
+                      group_build_wait: float, catalog_source_env_set: bool) -> dict:
+    """The effective settings for the Settings tab, exactly the `SETTINGS_ALLOWED` keys.
+    `scheduler` is the running scheduler's snapshot (None = scheduler off,
+    `SYNC_EVERY_SECONDS=0`); `catalog_source_env_set` = the retired `FIELD_CATALOG_SOURCE` is
+    in the environment (ignored by the app; shown as a yes/no only)."""
+    sched = scheduler or {}
+    on = scheduler is not None and bool(sched.get("enabled", True))
+    out = {
+        "appVersion": app_version,
+        "appEnv": settings.app_env,
+        "authMode": settings.auth_mode,
+        "databaseKind": "local" if is_local_host(settings.pg_host) else "azure",
+        "databaseHost": settings.pg_host,
+        "databasePort": settings.pg_port,
+        "databaseName": settings.pg_db,
+        "frontendOrigins": list(settings.frontend_origins),
+        "apsClientId": settings.aps_client_id,
+        "apsRedirectUri": settings.aps_redirect_uri,
+        "firmAdmins": sorted(settings.firm_admins),
+        "firmPrincipals": sorted(settings.firm_principals),
+        "tokenEncryptionKeys": len(settings.token_enc_keys),
+        "tokenPlaintextAllowed": bool(settings.token_plaintext_allowed),
+        "schedulerEnabled": on,
+        "syncEverySeconds": sched.get("every") if on else None,
+        "fullSyncEverySeconds": sched.get("fullEvery") if on else None,
+        "incrementalSyncHoursPt": _hours(sched.get("incrementalHours")) if on else None,
+        "fullSyncHoursPt": _hours(sched.get("fullHours")) if on else None,
+        "maxConcurrentSyncs": sched.get("maxConcurrent") if on else None,
+        "viewPrewarm": bool(prewarm_enabled),
+        "prewarmPoolSize": int(prewarm_pool_size),
+        "groupBuildWaitSeconds": float(group_build_wait),
+        "fieldCatalogSourceIgnored": bool(catalog_source_env_set),
+    }
+    return {k: out[k] for k in SETTINGS_ALLOWED}
+
+
+# ------------------------------------------------------------------ sync health
+
+# row sort order (problems first); `NEEDS_ATTENTION` feeds "2 need attention · 5 up to date"
+HEALTH_ORDER: tuple[str, ...] = ("error", "backoff", "disconnected", "stale", "not_syncable",
+                                 "running", "off_hours", "ok")
+NEEDS_ATTENTION = frozenset({"error", "backoff", "disconnected", "stale"})
+_SYNCABLE_STATUSES = ("setup", "active")
+
+
+def _unsyncable_reason(project: dict, identity: dict | None) -> str | None:
+    """Why the project cannot sync (None = it can): archived | no_platform_project |
+    not_connected | not_identified (tokens but no confirmed account)."""
+    if (project or {}).get("status") not in _SYNCABLE_STATUSES:
+        return "archived"
+    if not ((project.get("connector_settings") or {}).get("project_id")):
+        return "no_platform_project"
+    if not identity or not identity.get("connected"):
+        return "not_connected"
+    if not identity.get("user_id"):
+        return "not_identified"
+    return None
+
+
+def _last_success(health: dict) -> str | None:
+    times = [d for d in (_as_dt(health.get("lastIncrementalSuccessAt")),
+                         _as_dt(health.get("lastFullSuccessAt"))) if d]
+    return max(times).astimezone(UTC).isoformat() if times else None
+
+
+def _in_backoff(sched: dict | None) -> bool:
+    if not sched or sched.get("clearRequested"):
+        return False
+    failures = int(sched.get("failures") or 0)
+    return failures > 0 and (sched.get("result") == "backoff"
+                             or int(sched.get("skipTicks") or 0) > 0)
+
+
+def classify_health(project: dict, identity: dict | None, health: dict, sched: dict | None,
+                    running: bool, *, now: datetime, incremental_hours: tuple[int, int]) -> dict:
+    """The project's Health badge: `{"state", "reason", "frozenSince"}`.
+
+    `health` is `store.sync_health(pid)` (its `stale` is used as is, never recomputed), `sched`
+    the scheduler snapshot's entry for the project (`{"result", "failures", "skipTicks",
+    "clearRequested"}`, None when the scheduler is off or never saw it), `running` the
+    coordinator's job state. First match wins:
+    running; not_syncable "archived"; not_syncable <reason> for a project that never synced;
+    disconnected (connection gone or account not confirmed after at least one success:
+    `frozenSince` = the latest success; checked before error / back-off, whose cause it is);
+    error (`lastError` set: the last run of a kind failed; the route words it, raw text to
+    Admins only); backoff; not_syncable (no platform project after a sync); stale; off_hours
+    (Pacific hour outside `incremental_hours`, otherwise ok); ok.
+    `reason` is a code only for not_syncable, else None."""
+    def out(state, reason=None, frozen=None):
+        return {"state": state, "reason": reason, "frozenSince": frozen}
+
+    health = health or {}
+    if running or health.get("running"):
+        return out("running")
+    reason = _unsyncable_reason(project, identity)
+    last_ok = _last_success(health)
+    if reason == "archived" or (reason is not None and last_ok is None):
+        return out("not_syncable", reason)
+    if reason in ("not_connected", "not_identified"):
+        return out("disconnected", frozen=last_ok)
+    if health.get("lastError"):
+        return out("error")
+    if _in_backoff(sched):
+        return out("backoff")
+    if reason is not None:
+        return out("not_syncable", reason)
+    if health.get("stale"):
+        return out("stale")
+    if incremental_hours is not None:
+        start, end = incremental_hours
+        if not start <= _as_dt(now).astimezone(PT).hour < end:
+            return out("off_hours")
+    return out("ok")
+
+
+def health_sort_key(state: str, name: str) -> tuple:
+    """Rows: problems first (`HEALTH_ORDER`), then by name (case-folded)."""
+    rank = HEALTH_ORDER.index(state) if state in HEALTH_ORDER else len(HEALTH_ORDER)
+    return rank, (name or "").casefold(), name or ""
+
+
+def attention_summary(states: Iterable[str]) -> dict:
+    """`{"needAttention": error + backoff + disconnected + stale, "upToDate": ok}`."""
+    states = list(states)
+    return {"needAttention": sum(1 for s in states if s in NEEDS_ATTENTION),
+            "upToDate": sum(1 for s in states if s == "ok")}
+
+
+# ------------------------------------------------------------------ audit words
+
+AUDIT_LABELS: dict[str, str] = {
+    # Decisions
+    "decision_set": "Decision",
+    # Views and rules
+    "view_created": "View created",
+    "view_updated": "View changed",
+    "view_deleted": "View deleted",
+    "views_reordered": "Views reordered",
+    "views_created_from_starter": "Views created from a starter",
+    "scope_updated": "Scope changed",
+    "received_updated": "Received-by-NYA rule changed",
+    "tag_sets_updated": "Increment tags changed",
+    "increment_rules_rebuilt": "Increment rules rebuilt",
+    "conditions_mode_set": "Increment rules mode changed",
+    "highlight_rule_created": "Highlight rule created",
+    "highlight_rule_updated": "Highlight rule changed",
+    "highlight_rule_enabled": "Highlight rule turned on",
+    "highlight_rule_disabled": "Highlight rule turned off",
+    "highlight_rule_deleted": "Highlight rule deleted",
+    "highlight_rule_reordered": "Highlight rules reordered",
+    "highlight_rules_migrated": "Highlight rules migrated",
+    "highlight_source_set": "Highlight source changed",
+    "log_layouts_set": "Log layouts changed",
+    # Fields
+    "field_updated": "Field changed",
+    "option_updated": "Field option changed",
+    "internal_column_created": "NYA column created",
+    "internal_column_updated": "NYA column changed",
+    "internal_column_archived": "NYA column archived",
+    "internal_column_restored": "NYA column restored",
+    "internal_value_set": "NYA value set",
+    # Members and access
+    "member_added": "Member added",
+    "member_removed": "Member removed",
+    "role_changed": "Role changed",
+    "member_initials_set": "Initials set",
+    "member_name_filled": "Member name filled in",
+    "project_created": "Project created",
+    "project_updated": "Project changed",
+    "project_registered": "Project registered",
+    "project_unregistered": "Project unregistered",
+    # Connection and sync
+    "connected": "ACC connected",
+    "disconnected": "ACC disconnected",
+    "connect_failed": "ACC connection failed",
+    "connection_user_set": "ACC account confirmed",
+    "connection_user_cleared": "ACC account cleared",
+    "platform_project_set": "Platform project picked",
+    "sync_requested": "Full sync started",
+    "sync_backoff_cleared": "Sync pause cleared",
+    # Exports and downloads
+    "rfis_exported": "RFIs exported",
+    "attachments_downloaded": "Attachments downloaded",
+    "internal_values_read": "NYA values read",
+    "audit_exported": "Activity log exported",
+}
+
+AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
+    "Decisions": ("decision_set",),
+    "Views and rules": (
+        "view_created", "view_updated", "view_deleted", "views_reordered",
+        "views_created_from_starter", "scope_updated", "received_updated", "tag_sets_updated",
+        "increment_rules_rebuilt", "conditions_mode_set", "highlight_rule_created",
+        "highlight_rule_updated", "highlight_rule_enabled", "highlight_rule_disabled",
+        "highlight_rule_deleted", "highlight_rule_reordered", "highlight_rules_migrated",
+        "highlight_source_set", "log_layouts_set"),
+    "Fields": (
+        "field_updated", "option_updated", "internal_column_created", "internal_column_updated",
+        "internal_column_archived", "internal_column_restored", "internal_value_set"),
+    "Members and access": (
+        "member_added", "member_removed", "role_changed", "member_initials_set",
+        "member_name_filled"),
+    "Connection and sync": (
+        "connected", "disconnected", "connect_failed", "connection_user_set",
+        "connection_user_cleared", "platform_project_set", "sync_requested",
+        "sync_backoff_cleared"),
+    "Exports and downloads": (
+        "rfis_exported", "attachments_downloaded", "internal_values_read", "audit_exported"),
+    "Other": ("project_created", "project_updated", "project_registered",
+              "project_unregistered"),
+}
+
+# every detail key whose value audit_summary resolves to a name (and nothing else is looked up):
+# rfi / rfiId -> RFI number, view -> view name + visibility, key -> field name (field_updated /
+# option_updated only), option -> option name
+AUDIT_REF_KEYS: tuple[str, ...] = ("rfi", "rfiId", "view", "key", "option")
+_FIELD_KEY_ACTIONS = frozenset({"field_updated", "option_updated"})
+GENERIC_SUMMARY = "Details are in the export"
+FIRM_WIDE = "Firm-wide"
+
+
+def audit_label(action: str) -> str:
+    """The worded label; an unknown action is humanized ("brand_new" -> "Brand new")."""
+    label = AUDIT_LABELS.get(action)
+    if label:
+        return label
+    text = str(action or "").replace("_", " ").strip()
+    return text[:1].upper() + text[1:] if text else "Unknown action"
+
+
+@dataclass(frozen=True)
+class AuditNames:
+    """id -> name maps the route resolves once per page/export (`audit_ids` says which ids).
+    `rfis`: RFI id -> number (`custom_identifier`); `views`: view id -> (name, visibility);
+    `fields`: field key -> name; `options`: option id -> name; `projects`: id -> name."""
+    projects: Mapping[str, str] = field(default_factory=dict)
+    rfis: Mapping[str, str] = field(default_factory=dict)
+    views: Mapping[str, tuple[str, str]] = field(default_factory=dict)
+    fields: Mapping[str, str] = field(default_factory=dict)
+    options: Mapping[str, str] = field(default_factory=dict)
+
+
+def _detail(entry: dict) -> dict:
+    d = entry.get("detail")
+    if d is None:
+        d = entry.get("refs")
+    return d if isinstance(d, dict) else {}
+
+
+def audit_ids(entries: Iterable[dict]) -> dict[str | None, dict[str, set[str]]]:
+    """Per project id (None = firm-wide rows; only projects with something to resolve appear):
+    `{"rfis", "views", "fields", "options"}` id sets to resolve, read only from
+    `AUDIT_REF_KEYS`. Works on full entries (`detail`) and export refs (`refs`) alike."""
+    out: dict = {}
+    for entry in entries:
+        d = _detail(entry)
+        found = {"rfis": set(), "views": set(), "fields": set(), "options": set()}
+        for k in ("rfi", "rfiId"):
+            if isinstance(d.get(k), str) and d[k]:
+                found["rfis"].add(d[k])
+        if isinstance(d.get("view"), str) and d["view"]:
+            found["views"].add(d["view"])
+        if entry.get("action") in _FIELD_KEY_ACTIONS or ("key" in d and "option" in d):
+            if isinstance(d.get("key"), str) and d["key"]:
+                found["fields"].add(d["key"])
+        if isinstance(d.get("option"), str) and d["option"]:
+            found["options"].add(d["option"])
+        if not any(found.values()):
+            continue
+        pid = entry.get("projectId", entry.get("project_id"))
+        slot = out.setdefault(pid, {"rfis": set(), "views": set(), "fields": set(),
+                                    "options": set()})
+        for k, v in found.items():
+            slot[k] |= v
+    return out
+
+
+def _s(value) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _quoted(name) -> str:
+    return f'"{name}"' if _s(name) else "an unnamed item"
+
+
+def _rfi(d: dict, names: AuditNames, key: str = "rfi", fallback: str | None = None) -> str:
+    rid = d.get(key)
+    num = names.rfis.get(rid) if isinstance(rid, str) and rid else None
+    num = num or (fallback if _s(fallback) else None)
+    return f"RFI {num}" if num else "an RFI no longer stored"
+
+
+def _view(d: dict, names: AuditNames) -> str:
+    vid = d.get("view")
+    hit = names.views.get(vid) if isinstance(vid, str) and vid else None
+    if not hit:
+        return "a deleted view"
+    name, visibility = (tuple(hit) + (None, None))[:2]
+    if visibility != "shared":
+        return "a private view"
+    return _s(name) or "an unnamed view"
+
+
+def _side_view(d: dict) -> str:
+    """A view_* entry names the view from its own before/after copy, only when shared."""
+    sides = [v for v in (d.get("after"), d.get("before")) if isinstance(v, dict)]
+    shared = [v for v in sides if v.get("visibility") == "shared"]
+    if not shared:
+        return "a private view"
+    return _quoted(shared[0].get("name"))
+
+
+def _named_change(thing: str, before, after, fallback: str | None = None) -> str:
+    """Renamed / Hid / Showed / Changed <thing> from the {name, hidden} before/after copies."""
+    b = before if isinstance(before, dict) else {}
+    a = after if isinstance(after, dict) else {}
+    old, new = _s(b.get("name")), _s(a.get("name"))
+    if old and new and old != new:
+        return f'Renamed {thing} "{old}" to "{new}"'
+    shown = f'"{new or old}"' if (new or old) else (fallback or f"a {thing}")
+    if "hidden" in a and bool(a.get("hidden")) != bool(b.get("hidden")):
+        return f"{'Hid' if a.get('hidden') else 'Showed'} {thing} {shown}"
+    return f"Changed {thing} {shown}"
+
+
+def _field_name(d: dict, names: AuditNames) -> str:
+    key = d.get("key")
+    name = names.fields.get(key) if isinstance(key, str) and key else None
+    return f'"{name}"' if name else "a field"
+
+
+_ROLES = {"pm": "PM", "staff": "Staff"}
+
+
+def _role(value) -> str:
+    return _ROLES.get(value, _s(value) or "no role")
+
+
+def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C901 - a table
+    if action == "decision_set":
+        where = _view(d, names) if "view" in d else "an increment"
+        verb = {"accepted": "Accepted", "rejected": "Rejected"}.get(d.get("to"))
+        rfi = _rfi(d, names)
+        return f"{verb} {rfi} in {where}" if verb else f"Cleared the decision on {rfi} in {where}"
+    if action in ("view_created", "view_updated", "view_deleted"):
+        verb = {"view_created": "Created", "view_updated": "Changed",
+                "view_deleted": "Deleted"}[action]
+        name = _side_view(d)
+        return f"{verb} {name}" if name == "a private view" else f"{verb} view {name}"
+    if action == "views_reordered":
+        return "Reordered the shared views"
+    if action == "views_created_from_starter":
+        return "Created the starter views"
+    if action in ("scope_updated", "received_updated", "tag_sets_updated",
+                  "conditions_mode_set", "log_layouts_set", "highlight_source_set"):
+        return {"scope_updated": "Changed which RFIs the views list",
+                "received_updated": "Changed when an RFI counts as received by NYA",
+                "tag_sets_updated": "Changed the increment tags",
+                "conditions_mode_set": "Changed how increment rules are served",
+                "log_layouts_set": "Changed the log layouts",
+                "highlight_source_set": "Changed where highlights come from"}[action]
+    if action == "increment_rules_rebuilt":
+        n = d.get("count")
+        return f"Rebuilt the increment rules of {n} views" if isinstance(n, int) \
+            else "Rebuilt the increment rules"
+    if action.startswith("highlight_rule") or action == "highlight_rules_migrated":
+        if action == "highlight_rule_reordered":
+            return "Reordered the highlight rules"
+        if action == "highlight_rules_migrated":
+            n = len(d["after"]) if isinstance(d.get("after"), list) else None
+            return f"Migrated {n} highlight rules" if n is not None \
+                else "Migrated the highlight rules"
+        verb = {"highlight_rule_created": "Created", "highlight_rule_updated": "Changed",
+                "highlight_rule_enabled": "Turned on", "highlight_rule_disabled": "Turned off",
+                "highlight_rule_deleted": "Deleted"}.get(action, "Changed")
+        return f"{verb} highlight rule {_quoted(d.get('name'))}"
+    if action == "field_updated":
+        return _named_change("field", d.get("before"), d.get("after"),
+                             _field_name(d, names))
+    if action == "option_updated":
+        oid = d.get("option")
+        name = names.options.get(oid) if isinstance(oid, str) and oid else None
+        text = _named_change("option", d.get("before"), d.get("after"),
+                             f'"{name}"' if name else "an option")
+        return f"{text} of field {_field_name(d, names)}"
+    if action.startswith("internal_column"):
+        if action == "internal_column_updated":
+            return _named_change("NYA column", d.get("before"), d.get("after"))
+        verb = {"internal_column_created": "Created", "internal_column_archived": "Archived",
+                "internal_column_restored": "Restored"}.get(action, "Changed")
+        return f"{verb} NYA column {_quoted(d.get('name'))}"
+    if action == "internal_value_set":
+        where = f" in {_view(d, names)}" if d.get("view") else ""
+        return (f"Set NYA column {_quoted(d.get('columnName'))} on "
+                f"{_rfi(d, names, fallback=d.get('rfiNumber'))}{where}")
+    if action == "internal_values_read":
+        n = d.get("count")
+        count = f"{n} values" if isinstance(n, int) else "the values"
+        return f"Read {count} of NYA column {_quoted(d.get('columnName'))}"
+    if action in ("member_added", "member_removed", "role_changed", "member_initials_set",
+                  "member_name_filled"):
+        who = _s(d.get("email")) or "a member"
+        if action == "member_added":
+            return f"Added {who} as {_role(d.get('role'))}"
+        if action == "member_removed":
+            return f"Removed {who} ({_role(d.get('role'))})"
+        if action == "role_changed":
+            return f"Changed {who} from {_role(d.get('from'))} to {_role(d.get('to'))}"
+        if action == "member_initials_set":
+            return f"Set the initials of {who} to {_s(d.get('to')) or 'none'}"
+        return f"Filled in the name of {who}"
+    if action == "connected":
+        return f"Connected ACC as {_s(d.get('name')) or 'an unnamed account'}"
+    if action == "disconnected":
+        return ("ACC disconnected: the sign-in expired" if d.get("reason") == "refresh_failed"
+                else "Disconnected ACC")
+    if action == "connect_failed":
+        return "Connecting ACC failed"
+    if action == "connection_user_set":
+        return f"Confirmed the ACC account {_s(d.get('name')) or 'with no name'}"
+    if action == "connection_user_cleared":
+        return "Cleared the ACC account"
+    if action == "platform_project_set":
+        return f"Picked platform project {_quoted(d.get('name'))}"
+    if action in ("project_created", "project_registered"):
+        verb = "Created" if action == "project_created" else "Registered"
+        return f"{verb} project {_quoted(d.get('name'))}"
+    if action == "project_updated":
+        changes = d.get("changes")
+        if isinstance(changes, dict) and changes:
+            return "Changed the project's " + ", ".join(sorted(map(str, changes)))
+        return "Changed the project"
+    if action == "project_unregistered":
+        return "Unregistered the project"
+    if action == "sync_requested":
+        return f"Started a {_s(d.get('mode')) or 'full'} sync"
+    if action == "sync_backoff_cleared":
+        n = d.get("failures")
+        return (f"Cleared the sync pause after {n} failed syncs" if isinstance(n, int)
+                else "Cleared the sync pause")
+    if action == "rfis_exported":
+        kind = {"excel": "Excel", "inc3_log": "the INC 3 log"}.get(d.get("kind"), "a file")
+        n = d.get("rows")
+        return f"Exported {n} RFIs to {kind}" if isinstance(n, int) else f"Exported to {kind}"
+    if action == "attachments_downloaded":
+        n = d.get("files")
+        what = f"{n} attachments" if isinstance(n, int) else "attachments"
+        return f"Downloaded {what} of {_rfi(d, names, key='rfiId')}"
+    if action == "audit_exported":
+        n = d.get("rows")
+        return f"Exported {n} activity log entries" if isinstance(n, int) \
+            else "Exported the activity log"
+    return None
+
+
+def audit_summary(entry: dict, names: AuditNames) -> str:
+    """One line with names, never ids (RFI numbers, view names, field / option names, member
+    emails); unknown actions or unusable details -> "Details are in the export". Never raises."""
+    action = str(entry.get("action") or "")
+    try:
+        text = _summary(action, _detail(entry), names)
+    except Exception:  # noqa: BLE001 - a drifted detail shape never breaks the log page
+        text = None
+    return text or GENERIC_SUMMARY
+
+
+# ------------------------------------------------------------------ CSV export
+
+CSV_HEADER: tuple[str, ...] = ("at_utc", "at_pt", "by", "project", "action", "label",
+                               "summary", "detail_json")
+_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+
+
+def csv_cell(value) -> str:
+    """A CSV cell safe from formula injection: text starting with = + - @ TAB CR gets a `'`."""
+    text = "" if value is None else str(value)
+    return "'" + text if text.startswith(_FORMULA_START) else text
+
+
+def audit_csv_rows(entries: Iterable[dict], names: AuditNames) -> Iterator[list[str]]:
+    """One row per entry in `CSV_HEADER` order; the raw `detail` JSON keeps the ids (the file an
+    Admin asked for is the only place ids appear)."""
+    for entry in entries:
+        pid = entry.get("projectId", entry.get("project_id"))
+        project = (names.projects.get(pid) or "a deleted project") if pid else FIRM_WIDE
+        action = str(entry.get("action") or "")
+        yield [csv_cell(v) for v in (
+            utc_iso(entry.get("at")) or "", pt_text(entry.get("at")), entry.get("by"), project,
+            action, audit_label(action), audit_summary(entry, names),
+            json.dumps(entry.get("detail"), ensure_ascii=False, sort_keys=True, default=str))]
