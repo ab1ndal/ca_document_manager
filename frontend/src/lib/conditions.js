@@ -7,6 +7,7 @@
 
 import { formatDate } from "./dates.js";
 import { isOpaqueId } from "./fieldCatalog.js";
+import { DEFAULT_KIND, normalizeKind } from "./itemKinds.js";
 import { displayFieldName } from "./fieldNames.js";
 
 export const GROUP_WORDS = { all: "All of", any: "Any of", none: "None of" };
@@ -60,8 +61,9 @@ const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const isName = (s) => typeof s === "string" && s.trim() !== "" && !isOpaqueId(s.trim());
 
-export function emptyCondition() {
-  return { v: 1, kind: "rfi", root: { all: [] } };
+/** An empty condition of `kind` (RFIs by default): matches every item. */
+export function emptyCondition(kind = DEFAULT_KIND) {
+  return { v: 1, kind: normalizeKind(kind), root: { all: [] } };
 }
 
 /** {op, children} of a group node, or null for a leaf. */

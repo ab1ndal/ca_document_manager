@@ -1,7 +1,8 @@
 import React, { useEffect } from "react";
 import { Loader2, Pencil } from "lucide-react";
 import { Badge } from "@/components/Badges";
-import { CONFLICT_MARK, CUT_MARK, CUT_MARK_EDIT, NOT_SAVED, cellText, changeTime, earlierTip } from "@/lib/internalEditing";
+import { CONFLICT_MARK, CUT_MARK_EDIT, NOT_SAVED, cellText, changeTime, cutMark, earlierTip } from "@/lib/internalEditing";
+import { useItemKind } from "@/hooks/useItemKind";
 import { formatDate } from "@/lib/dates";
 
 const CLAMP = { 2: "line-clamp-2", 3: "line-clamp-3" };
@@ -30,6 +31,7 @@ export const NyaEditableHeader = (props) => <NyaHeader {...props} editable />;
  * Marks the grid cell aria-readonly when it can't be edited.
  */
 export default function InternalCell(props) {
+  const ui = useItemKind();
   const { value, data, colDef, context, eGridCell, clamp } = props;
   const column = colDef?.context?.internal;
   const key = colDef?.field;
@@ -49,7 +51,7 @@ export default function InternalCell(props) {
   const shown = cut ? `${text}…` : text;
   const last = context?.lastChange?.[`${data?.id}|${key}`];
   const changed = last?.updatedBy ? `Changed by ${last.updatedBy}${last.updatedAt ? `, ${changeTime(last.updatedAt)}` : ""}` : "";
-  const title = [clamp && text !== "—" ? text : "", cut ? (editable ? CUT_MARK_EDIT : CUT_MARK) : "", changed].filter(Boolean).join("\n") || undefined;
+  const title = [clamp && text !== "—" ? text : "", cut ? (editable ? CUT_MARK_EDIT : cutMark(ui.kind)) : "", changed].filter(Boolean).join("\n") || undefined;
 
   return (
     <div className="group/nya relative">
@@ -57,7 +59,7 @@ export default function InternalCell(props) {
         {shown}
       </div>
       {earlier ? (
-        <div className="text-xs text-slate-600" title={earlierTip(data?._backWithNya ? formatDate(data._backWithNya) : "")}>
+        <div className="text-xs text-slate-600" title={earlierTip(data?._backWithNya ? formatDate(data._backWithNya) : "", ui.kind)}>
           Earlier round
         </div>
       ) : null}

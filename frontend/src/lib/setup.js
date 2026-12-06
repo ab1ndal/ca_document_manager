@@ -58,6 +58,77 @@ export const MAX_MEMBER_NAME_LENGTH = 200;
 // client deadline is above that sum plus network (pinned by test_settings_wait_fits_client_deadline).
 export const SUBMITTAL_SETTINGS_TIMEOUT_MS = 120000;
 
+// Document types (setup, Admins): turning Submittals on runs a read check against the source
+// (the connected account and the first list page) before anything is stored.
+export const ITEM_KINDS_TIMEOUT_MS = 60000;
+export const DOCUMENT_TYPE_WORDS = {
+  checking: "Checking ACC access...",
+  on: "Submittals are on. The first read from ACC has started.",
+  onQueued: "Submittals are on. The first read from ACC starts as soon as the running sync ends.",
+  off: "Submittals are off. The submittals already read stay stored.",
+  presetMissing: "Submittals are on, but the starting view could not be created; open Edit views to add one.",
+  companyUnknown:
+    "Only submittals assigned to the connected person are matched; add NYA's company or role in setup.",
+  reading: (source) =>
+    `Reading submittals from ${source || "the source"}. The first read takes a few minutes; the list fills in as it goes.`,
+  ready: "Submittals are read. The RFIs / Submittals switch shows in the header.",
+};
+
+// Refusals of the read check and other answers of PUT /item-kinds, in words (never a code).
+const ITEM_KINDS_CODES = {
+  submittals_unavailable: "This ACC project doesn't support submittals (BIM 360 projects don't).",
+  submittals_forbidden: "The connected ACC account can't read submittals.",
+  submittals_check_failed: "ACC didn't answer the submittals check. Try again in a minute.",
+  not_syncable: "Connect ACC and pick the ACC project first, then turn Submittals on.",
+};
+
+/** A failed Submittals switch in words. */
+export function describeItemKindsError(err) {
+  const code = err?.body?.error;
+  if (code && ITEM_KINDS_CODES[code]) return ITEM_KINDS_CODES[code];
+  return describeSetupError(err, "Couldn't change the document types. Try again.");
+}
+
+// The NYA company / role picker (PM, Admin). A save waits for the submittal sync lock, then
+// re-reads every stored submittal: a client timeout may still have saved.
+export const NYA_PARTIES_WORDS = {
+  syncRunning: "Submittals are being read from ACC right now; your choice was not saved. Try again in a minute.",
+  timeout: "The save may have gone through. Reload the page to check before trying again.",
+  previewTimeout: "Counting what this changes took too long. Try again.",
+  staleOptions: "The list changed since you opened it, so nothing was saved. It is reloaded: check your choice and save again.",
+  staleSettings: "Someone else changed NYA's company or role since you opened it, so nothing was saved. It is reloaded: check and save again.",
+};
+
+const submittals = (n) => `${Number(n ?? 0).toLocaleString("en-US")} ${Number(n) === 1 ? "submittal" : "submittals"}`;
+
+/** The confirmation before a save: what the preview counted. */
+export const nyaPartiesConfirmText = ({ marked = 0, unmarked = 0 } = {}) =>
+  `This marks ${submittals(marked)} as NYA's (${Number(unmarked ?? 0).toLocaleString("en-US")} unmarked). Save?`;
+
+/** After a save: what it changed. */
+export const nyaPartiesSavedText = ({ marked = 0, unmarked = 0 } = {}) =>
+  `Saved. ${submittals(marked)} newly marked as NYA's, ${Number(unmarked ?? 0).toLocaleString("en-US")} unmarked.`;
+
+/** A failed NYA-parties preview or save in words; `saving` = a save (a timeout may have saved). */
+export function describeNyaPartiesError(err, { saving = false } = {}) {
+  const code = err?.body?.error;
+  if (code === "sync_running") return NYA_PARTIES_WORDS.syncRunning;
+  if (code === "stale_options") return NYA_PARTIES_WORDS.staleOptions;
+  if (code === "stale_settings") return NYA_PARTIES_WORDS.staleSettings;
+  if (err instanceof TimeoutError) return saving ? NYA_PARTIES_WORDS.timeout : NYA_PARTIES_WORDS.previewTimeout;
+  return describeSetupError(err, saving ? "Couldn't save NYA's company or role. Try again." : "Couldn't count what this changes. Try again.");
+}
+
+/** The "Seen with … · e.g. …" line under a picker option (names and numbers only). */
+export function partyContext(option) {
+  const seen = Array.isArray(option?.seenWith) ? option.seenWith.filter((x) => typeof x === "string" && x) : [];
+  const examples = Array.isArray(option?.examples) ? option.examples.filter((x) => typeof x === "string" && x) : [];
+  const parts = [];
+  if (seen.length) parts.push(`Seen with ${seen.join(", ")}`);
+  if (examples.length) parts.push(`e.g. ${examples.join(", ")}`);
+  return parts.join(" · ");
+}
+
 /** Initials as stored: trimmed and uppercased. */
 export const normalizeInitials = (value) => String(value ?? "").trim().toUpperCase();
 

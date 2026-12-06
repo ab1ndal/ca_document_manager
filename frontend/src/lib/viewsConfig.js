@@ -2,6 +2,7 @@
 // the checks before saving and how a failed save reads. Every word the tab shows comes from here.
 
 import { clientErrors, emptyCondition } from "./conditions.js";
+import { DEFAULT_KIND, normalizeKind } from "./itemKinds.js";
 import { SHARED_REASON, TRY_IT_FAILED, tryItErrorText } from "./views.js";
 import { saveScopeText } from "./columnsPanel.js";
 import { viewHasColumnsText } from "./internalColumnsPanel.js";
@@ -143,18 +144,18 @@ export function visibilityOptions(listing, view) {
 }
 
 /** Try-it body for a view's filter (null while the editor still has errors). */
-export function tryBody(target, cond, schema, { viewId, requireLeaf = false } = {}) {
+export function tryBody(target, cond, schema, { viewId, requireLeaf = false, kind = DEFAULT_KIND } = {}) {
   if (clientErrors(cond, schema, { requireLeaf }).length) return null;
-  const body = { kind: "rfi", target, condition: cond };
+  const body = { kind: normalizeKind(kind), target, condition: cond };
   if (viewId) body.viewId = viewId;
   return body;
 }
 
 /** Try-it body for the whole base filter (null while either half has errors). */
-export function tryBaseBody(draft, schema, viewId) {
+export function tryBaseBody(draft, schema, viewId, kind = DEFAULT_KIND) {
   if (clientErrors(draft.include, schema, { requireLeaf: true }).length) return null;
   if (draft.usesReview && clientErrors(draft.review, schema, { requireLeaf: true }).length) return null;
-  return { kind: "rfi", target: "base", baseFilter: draftBaseFilter(draft), viewId };
+  return { kind: normalizeKind(kind), target: "base", baseFilter: draftBaseFilter(draft), viewId };
 }
 
 /**

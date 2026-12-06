@@ -23,6 +23,18 @@ import { clearAllCaches, setCacheUser } from "./lib/viewCache";
 import { afterRecheck, startNotice, startProjectId, takeFreshSignIn } from "./lib/projectPicker";
 import { writeRfiParam } from "./lib/findRfi";
 import { clearDashboardParams } from "./lib/dashboard";
+import { ItemKindProvider } from "./hooks/useItemKind";
+import { DEFAULT_KIND } from "./lib/itemKinds";
+import {
+  enabledKinds,
+  kindOffText,
+  needsEnabledKinds,
+  readRememberedKind,
+  rememberKind,
+  requestedKind,
+  resolveKind,
+  writeKindToUrl,
+} from "./lib/kindLocation";
 import {
   can,
   isProjectGoneError,
@@ -143,6 +155,10 @@ function Workspace({ api, onLogout }) {
   useEffect(() => {
     projectIdRef.current = projectId;
   }, [projectId]);
+  // The document kind asked for by the URL (`?kind=`, or an old `?submittal=` link) or by the
+  // header switch; null = the kind remembered for the project, else RFIs. Cleared on a project
+  // switch (a kind belongs to the project it was chosen in).
+  const [kindAsked, setKindAsked] = useState(() => requestedKind(window.location.search));
 
   useEffect(() => {
     const url = new URL(window.location.href);
@@ -250,6 +266,33 @@ function Workspace({ api, onLogout }) {
   const detailState =
     detail?.id === projectId ? "ready" : detailFailed === projectId ? "error" : "loading";
 
+  // The kind shown: RFIs never wait; another kind (asked or remembered) waits for the project's
+  // detail, which says which kinds are on. A detail that failed to load shows RFIs (nothing is
+  // refused: the kinds are unknown).
+  const rememberedKind = projectId ? readRememberedKind(projectId) : null;
+  const kindPending = !!project && detailState === "loading" && needsEnabledKinds(kindAsked, rememberedKind);
+  const kindChoice = useMemo(() => {
+    if (detailState !== "ready") return { kind: DEFAULT_KIND, refused: null };
+    return resolveKind({ requested: kindAsked, remembered: rememberedKind, enabled: enabledKinds(project) });
+  }, [detailState, kindAsked, rememberedKind, project]);
+  const kind = kindPending ? null : kindChoice.kind;
+  // an old link to a kind that is off: said once (the page's first toast); the ask is dropped
+  if (kindChoice.refused && kindAsked !== null) {
+    setKindAsked(null);
+    if (kindChoice.refused !== "unknown") setNotice({ message: kindOffText(kindChoice.refused), kind: "warning" });
+  }
+  useEffect(() => {
+    if (!projectId || !kind) return;
+    if (detailState === "ready") rememberKind(projectId, kind);
+    writeKindToUrl(kind); // RFIs: no ?kind=; an unknown / refused one leaves the URL
+  }, [projectId, kind, detailState]);
+  // The header switch (and setup's "Edit views" of a kind): the new kind's page from its
+  // remembered view, group reset; the old kind's view / group / item links leave the URL.
+  const switchKind = useCallback((next) => {
+    writeKindToUrl(next, { switching: true });
+    setKindAsked(next);
+  }, []);
+
   const listLoaded = projects !== null;
   useEffect(() => {
     initTelemetry({ post: api.postNoContent, build: __BUILD_ID__ });
@@ -270,6 +313,10 @@ function Workspace({ api, onLogout }) {
     (id) => {
       setNotice(null); // a pending notice belongs to the project it was raised for
       writeRfiParam(""); // an ?rfi= link belongs to the project it was opened in
+      if (id !== projectIdRef.current) {
+        setKindAsked(null); // the new project opens on its remembered kind
+        writeKindToUrl(DEFAULT_KIND, { switching: true });
+      }
       setProjectId(id);
       // setup stays open across projects the user may manage, else back to the RFIs; highlights
       // stays open (every member may see them)
@@ -333,10 +380,15 @@ function Workspace({ api, onLogout }) {
     setNotice(null); // a notice is shown once, on the page it was raised for
     setPage(next);
   }, []);
-  const editViews = useCallback(() => {
-    setInitialEdit("views");
-    showPage(null);
-  }, [showPage]);
+  // `viewsKind`: the kind whose views setup's "Edit views" opens (default: the page's).
+  const editViews = useCallback(
+    (viewsKind) => {
+      if (typeof viewsKind === "string" && viewsKind !== kind) switchKind(viewsKind);
+      setInitialEdit("views");
+      showPage(null);
+    },
+    [showPage, switchKind, kind]
+  );
   const initialEditDone = useCallback(() => setInitialEdit(null), []);
   const openDashboard = useCallback(
     (viewId) => {
@@ -414,12 +466,17 @@ function Workspace({ api, onLogout }) {
     );
   }
 
+  if (!kind) return <PageLoading />; // a non-RFI kind waits for the project's kinds
+
   if (onSetupPage) {
     return (
       <>
         <React.Suspense fallback={<PageLoading />}>
+          <ItemKindProvider kind={kind}>
           <ProjectSetupPage
             key={project.id}
+            kind={kind}
+            onSwitchKind={switchKind}
             api={api.forProject(project.id)}
             me={me}
             project={project}
@@ -437,6 +494,7 @@ function Workspace({ api, onLogout }) {
             onLogout={onLogout}
             initialNotice={notice}
           />
+          </ItemKindProvider>
         </React.Suspense>
         {newProjectDialog}
       </>
@@ -447,8 +505,10 @@ function Workspace({ api, onLogout }) {
     return (
       <>
         <React.Suspense fallback={<Spinner label="Loading highlights…" />}>
+          <ItemKindProvider kind={kind}>
           <HighlightsPage
-            key={project.id}
+            key={`${project.id}:${kind}`}
+            kind={kind}
             api={api.forProject(project.id)}
             me={me}
             project={project}
@@ -461,6 +521,7 @@ function Workspace({ api, onLogout }) {
             onProjectGone={recheckProjects}
             onLogout={onLogout}
           />
+          </ItemKindProvider>
         </React.Suspense>
         {newProjectDialog}
       </>
@@ -498,8 +559,12 @@ function Workspace({ api, onLogout }) {
   return (
     <>
       <React.Suspense fallback={<PageLoading />}>
+        <ItemKindProvider kind={kind}>
         <MainPage
-          key={project.id}
+          key={`${project.id}:${kind}`}
+          kind={kind}
+          onSwitchKind={switchKind}
+          onRefreshProject={refreshProject}
           api={api.forProject(project.id)}
           me={me}
           project={project}
@@ -517,6 +582,7 @@ function Workspace({ api, onLogout }) {
           onLogout={onLogout}
           initialNotice={notice}
         />
+        </ItemKindProvider>
       </React.Suspense>
       {newProjectDialog}
     </>

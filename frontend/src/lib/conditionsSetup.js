@@ -4,6 +4,7 @@
 
 import { isOpaqueId } from "./fieldCatalog.js";
 import { describeSetupError } from "./setup.js";
+import { DEFAULT_KIND, normalizeKind } from "./itemKinds.js";
 
 const MAX_WORD_LENGTH = 20;
 const MIN_VALUE = 1;
@@ -96,7 +97,7 @@ const isBareRoot = (v) => isObj(v) && !("root" in v) && GROUP_KEYS.some((k) => A
 /** A stored condition: either `{v, kind, root}` or a bare root group (`{all: [...]}`); null otherwise. */
 function toCondition(v) {
   if (isCondition(v)) return v;
-  return isBareRoot(v) ? { v: 1, kind: "rfi", root: v } : null;
+  return isBareRoot(v) ? { v: 1, kind: DEFAULT_KIND, root: v } : null;
 }
 
 /** Writes `cond` back in the form `stored` had (a bare root stays bare). */
@@ -116,7 +117,7 @@ export function withScopeCondition(value, cond) {
 /** The effective received definition when none is stored (backend history.DEFAULT_RECEIVED). */
 export const DEFAULT_RECEIVED = {
   v: 1,
-  kind: "rfi",
+  kind: DEFAULT_KIND,
   when: "first_true_in_history",
   condition: { all: [{ field: "assignedTo", op: "in", values: [{ ref: "connection" }] }] },
   fallback: ["openedAt", "createdAt"],
@@ -143,10 +144,11 @@ export function fallbackText(fallback, schema) {
  * Request body for POST /conditions/try for a scope or received draft; null while it has checks
  * to pass. Received sends the whole definition (`doc` = the stored one), scope the condition.
  */
-export function setupTryBody(target, cond, hasErrors, doc) {
+export function setupTryBody(target, cond, hasErrors, doc, kind = DEFAULT_KIND) {
   if (hasErrors || !isCondition(cond)) return null;
-  if (target === "received") return { kind: "rfi", target, definition: withReceivedCondition(doc, cond) };
-  return { kind: "rfi", target, condition: cond };
+  const k = normalizeKind(kind);
+  if (target === "received") return { kind: k, target, definition: withReceivedCondition(doc, cond) };
+  return { kind: k, target, condition: cond };
 }
 
 /**

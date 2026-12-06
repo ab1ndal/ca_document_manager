@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Plus } from "lucide-react";
+import { DEFAULT_KIND, kindParam, kindUi } from "@/lib/itemKinds";
 import { Button } from "@/components/ui/button";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
 import { AppTitle } from "@/components/BrandMark";
@@ -27,6 +28,7 @@ import { readRememberedView, selectedViewFromUrl } from "@/lib/views";
 
 const TIMEOUT_MS = 8000;
 const RULES_PATH = "/highlight-rules";
+// (the page's kind: RFIs, or Submittals when "Manage highlights" was opened on them)
 const rulePath = (id) => `${RULES_PATH}/${encodeURIComponent(id)}`;
 
 export const READ_ONLY_NOTE = "You can see these rules but not change them.";
@@ -56,7 +58,10 @@ export default function HighlightsPage({
   onBack,
   onProjectGone,
   onLogout,
+  kind = DEFAULT_KIND,
 }) {
+  const ui = kindUi(kind);
+  const kindQs = kindParam(ui.kind);
   const [payload, setPayload] = useState(null);
   const [loadState, setLoadState] = useState("loading"); // loading | ready | error
   const [loadError, setLoadError] = useState("");
@@ -97,7 +102,7 @@ export default function HighlightsPage({
   /** Re-read the rules; resolves to the fresh payload (null on failure). */
   const reload = useCallback(async () => {
     try {
-      const fresh = await api.get(`${RULES_PATH}?kind=rfi`, { timeoutMs: TIMEOUT_MS });
+      const fresh = await api.get(`${RULES_PATH}?${kindQs}`, { timeoutMs: TIMEOUT_MS });
       if (!alive.current) return null;
       loadedRef.current = true;
       setPayload(fresh);
@@ -117,7 +122,7 @@ export default function HighlightsPage({
       }
       return null;
     }
-  }, [api, onProjectGone, project.id]);
+  }, [api, onProjectGone, project.id, kindQs]);
 
   const firstLoad = useRef(false);
   useEffect(() => {
@@ -131,31 +136,31 @@ export default function HighlightsPage({
     if (!canEdit) return undefined;
     let live = true;
     setSchemaError("");
-    api.get("/conditions/schema?kind=rfi", { timeoutMs: TIMEOUT_MS }).then(
+    api.get(`/conditions/schema?${kindQs}`, { timeoutMs: TIMEOUT_MS }).then(
       (s) => live && setSchema(s),
       (err) => live && setSchemaError(settingsErrorText(err))
     );
     return () => {
       live = false;
     };
-  }, [api, canEdit, schemaTick]);
+  }, [api, canEdit, schemaTick, kindQs]);
 
   useEffect(() => {
     if (!canEdit) return undefined;
     let live = true;
-    api.get("/views?kind=rfi", { timeoutMs: TIMEOUT_MS }).then(
+    api.get(`/views?${kindQs}`, { timeoutMs: TIMEOUT_MS }).then(
       (listing) => {
         if (!live) return;
-        const id = selectedViewFromUrl(listing, window.location.search, readRememberedView(project.id));
+        const id = selectedViewFromUrl(listing, window.location.search, readRememberedView(project.id, ui.kind));
         const view = id ? listing.views.find((v) => v.id === id) : null;
         setTryView(view ? { id: view.id, name: view.name || "" } : null);
       },
-      () => {} // Try it then runs over all RFIs in scope
+      () => {} // Try it then runs over all items in scope
     );
     return () => {
       live = false;
     };
-  }, [api, canEdit, project.id]);
+  }, [api, canEdit, project.id, kindQs, ui.kind]);
 
   useEffect(() => {
     const previous = document.title;
@@ -209,7 +214,7 @@ export default function HighlightsPage({
     const { draft } = editor;
     patchEditor({ saving: true, error: "" });
     try {
-      const body = draftBody(draft);
+      const body = draftBody(draft, ui.kind);
       const rule = draft.id
         ? await api.put(rulePath(draft.id), body, { timeoutMs: TIMEOUT_MS })
         : await api.post(RULES_PATH, body, { timeoutMs: TIMEOUT_MS });
@@ -307,7 +312,7 @@ export default function HighlightsPage({
     setBusyId(moved.id);
     setListNote(null);
     try {
-      const res = await api.put(`${RULES_PATH}/order`, { kind: "rfi", ids }, { timeoutMs: TIMEOUT_MS });
+      const res = await api.put(`${RULES_PATH}/order`, { kind: ui.kind, ids }, { timeoutMs: TIMEOUT_MS });
       if (alive.current && Array.isArray(res?.rules)) setPayload((p) => ({ ...p, rules: res.rules }));
     } catch (err) {
       if (!alive.current) return;
@@ -394,7 +399,7 @@ export default function HighlightsPage({
       <div className="flex flex-wrap items-center justify-end gap-3">
         <Button variant="outline" onClick={() => guard(onBack)}>
           <ArrowLeft aria-hidden="true" />
-          Back to RFIs
+          Back to {ui.nounPlural}
         </Button>
         {me?.name ? <span className="hidden text-sm text-slate-500 md:inline">{me.name}</span> : null}
         <Button variant="outline" onClick={onLogout} className="shadow-sm">
@@ -448,8 +453,8 @@ export default function HighlightsPage({
         <p className="text-sm font-medium text-slate-800">No highlight rules yet.</p>
         <p className="mx-auto mt-1 max-w-md text-sm text-pretty text-slate-500">
           {canEdit
-            ? "A rule picks out RFIs that need attention — for example open RFIs that affect work on site — and marks them with a named color in the table and the export."
-            : "When someone adds a rule, the RFIs it picks out are marked with its name and color in the table and the export."}
+            ? `A rule picks out ${ui.countMany} that need attention — for example open ${ui.countMany} that affect work on site — and marks them with a named color in the table and the export.`
+            : `When someone adds a rule, the ${ui.countMany} it picks out are marked with its name and color in the table and the export.`}
         </p>
       </div>
     );
@@ -491,7 +496,7 @@ export default function HighlightsPage({
 
             <Section
               title="Highlight rules"
-              description="Each rule marks the RFIs it matches with its name and color. When an RFI matches several, the rule higher in the list is shown first."
+              description={`Each rule marks the ${ui.countMany} it matches with its name and color. When ${ui.kind === DEFAULT_KIND ? "an" : "a"} ${ui.countOne} matches several, the rule higher in the list is shown first.`}
               actions={newRuleButton}
             >
               <div className="flex flex-col gap-3">
@@ -563,7 +568,7 @@ export default function HighlightsPage({
         onConfirm={remove}
         focusFallbacks={afterDeleteFocus}
       >
-        <p>RFIs it matches will no longer be highlighted with it. This can't be undone.</p>
+        <p>{ui.nounPlural} it matches will no longer be highlighted with it. This can't be undone.</p>
         {confirm?.kind === "delete" && editor?.draft.id === confirm.row?.id && dirty ? (
           <p className="font-medium text-slate-800">Your unsaved changes to this rule in the editor will be lost too.</p>
         ) : null}

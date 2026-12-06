@@ -12,18 +12,16 @@ import { activeFlagDefs, flagChip, rowFlagDefs, topFlagDef } from "@/lib/flags";
 import { paletteEntry } from "@/lib/highlightPalette";
 import { downloadErrorText, fetchRfiZip, isBusyError, saveBlob } from "@/lib/attachments";
 import { sameInternalValue } from "@/lib/internalColumns";
-import { BACK_PILL, EDIT_HELP, backTip } from "@/lib/internalEditing";
+import { BACK_PILL, backTip, editHelp } from "@/lib/internalEditing";
 import { cutEditable, fromEditor, internalColumn, internalEditable } from "@/components/internal/internalColumnDef";
+import { useItemKind } from "@/hooks/useItemKind";
+import { rowTint } from "@/lib/itemKinds";
 
 ModuleRegistry.registerModules([AllCommunityModule]);
 const STATUS_KEYS = new Set(["status", "previousStatus"]);
 
-// Row tints by RFI status; the legend uses the same Tailwind colours (emerald-50 / amber-50).
-const ROW_TINT = {
-  open: { background: "#ecfdf5" },
-  openrev1: { background: "#fffbeb" },
-  openrev2: { background: "#fffbeb" },
-};
+// Row tints and their legend come from the page's kind (lib/itemKinds.js `statusTint` /
+// `legend`: RFIs by status, submittals by state; the legend uses the same colours).
 
 const fieldType = (field) => String(field?.type || "string").toLowerCase();
 const isDateType = (t) => t === "date" || t === "datetime";
@@ -200,7 +198,6 @@ function displayedRows(gridApi) {
 
 const passesBackFilter = (node) => !!node.data?._backWithNya;
 
-const getRowStyle = (params) => ROW_TINT[String(params.data?.status || "").toLowerCase()];
 
 const escapeHtml = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -272,11 +269,6 @@ function fieldColumn(field, lookups, canEditInternal) {
   return col;
 }
 
-const LEGEND = [
-  { label: "Open", swatch: "border-emerald-300 bg-emerald-50" },
-  { label: "Revision requested (Open Rev. 1/2)", swatch: "border-amber-300 bg-amber-50" },
-];
-
 const RFITable = ({
   data,
   fields,
@@ -285,7 +277,7 @@ const RFITable = ({
   api,
   onToast,
   canDownload = true,
-  emptyMessage = "No RFIs in this list",
+  emptyMessage,
   flagDefs,
   onOpenRfi,
   canEditInternal = false,
@@ -296,6 +288,9 @@ const RFITable = ({
   onEditCut,
   backOnly = false,
 }) => {
+  const ui = useItemKind();
+  const shownEmpty = emptyMessage ?? `No ${ui.countMany} in this list`;
+  const getRowStyle = useMemo(() => (params) => rowTint(ui.kind, params.data), [ui.kind]);
   const [gridApi, setGridApi] = useState(null);
   // "Back with NYA" toolbar filter: an external filter, so header filters keep working with it.
   const backOnlyRef = useRef(backOnly);
@@ -422,18 +417,18 @@ const RFITable = ({
 
   const isBackFilterPresent = useMemo(() => () => backOnlyRef.current, []);
   const overlay = useMemo(
-    () => `<span style="color:#64748b;font-size:14px">${escapeHtml(emptyMessage)}</span>`,
-    [emptyMessage]
+    () => `<span style="color:#64748b;font-size:14px">${escapeHtml(shownEmpty)}</span>`,
+    [shownEmpty]
   );
 
   return (
     <div className="flex h-full flex-col">
       <div className="flex shrink-0 flex-wrap items-center gap-x-5 gap-y-1 border-b border-slate-100 px-4 pb-1.5 text-xs text-slate-600">
         {onOpenRfi ? (
-          <span className="text-slate-500">{editableShown ? EDIT_HELP : "Click a row (or press Enter) to read the full RFI."}</span>
+          <span className="text-slate-500">{editableShown ? editHelp(ui.kind) : `Click a row (or press Enter) to read the full ${ui.countOne}.`}</span>
         ) : null}
         <span className="font-semibold text-slate-700">Row colour</span>
-        {LEGEND.map((l) => (
+        {ui.legend.map((l) => (
           <span key={l.label} className="flex items-center gap-1.5">
             <span className={`h-3 w-3 shrink-0 rounded-full border ${l.swatch}`} aria-hidden="true" />
             {l.label}

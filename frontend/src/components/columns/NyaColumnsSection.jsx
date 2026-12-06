@@ -15,6 +15,8 @@ import {
   presetResultText, showsIn,
 } from "@/lib/internalColumnsPanel";
 import { cn } from "@/lib/utils";
+import { useItemKind } from "@/hooks/useItemKind";
+import { DEFAULT_KIND } from "@/lib/itemKinds";
 
 const TIMEOUT_MS = 15000;
 
@@ -34,6 +36,7 @@ export default function NyaColumnsSection({
   api, view, draft, canSettings, fieldSource, views, disabled = false, editColumn = null, onEditDone,
   onAdopt, onReloadView, onInternal, idPrefix = "nya",
 }) {
+  const kind = useItemKind().kind;
   const rights = useMemo(() => nyaRights({ view, canSettings }), [view, canSettings]);
   const [creating, setCreating] = useState(false);
   const [copying, setCopying] = useState(false);
@@ -79,6 +82,8 @@ export default function NyaColumnsSection({
     const body = {
       ...payload,
       ...(payload.scope === "view" ? { viewId } : {}),
+      // the page's kind (a view column takes its view's, which is the page's); RFIs: today's body
+      ...(kind !== DEFAULT_KIND ? { itemKind: kind } : {}),
       addTo: { viewId, version: view.version, columns: draft },
     };
     try {

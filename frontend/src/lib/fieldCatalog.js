@@ -7,6 +7,7 @@
 
 import { listInternalColumns } from "./api.js";
 import { baseType, columnsForView, internalField, isNyaKey } from "./internalColumns.js";
+import { DEFAULT_KIND, kindCacheName, kindParam } from "./itemKinds.js";
 import { projectKey } from "./viewCache.js";
 import { displayFieldName } from "./fieldNames.js";
 
@@ -94,9 +95,9 @@ export function normalizeCatalog(raw) {
   };
 }
 
-export function readCachedFieldCatalog(projectId) {
+export function readCachedFieldCatalog(projectId, kind = DEFAULT_KIND) {
   try {
-    const raw = localStorage.getItem(projectKey(projectId, CACHE_KIND));
+    const raw = localStorage.getItem(projectKey(projectId, kindCacheName(CACHE_KIND, kind)));
     const catalog = raw ? normalizeCatalog(JSON.parse(raw)) : null;
     return catalog && catalog.projectId === String(projectId) ? catalog : null;
   } catch {
@@ -105,14 +106,14 @@ export function readCachedFieldCatalog(projectId) {
 }
 
 /** Keeps the newer version: a slower, older response never replaces a newer cached catalog. */
-export function saveCachedFieldCatalog(projectId, catalog) {
+export function saveCachedFieldCatalog(projectId, catalog, kind = DEFAULT_KIND) {
   const next = normalizeCatalog(catalog);
   if (!next) return;
   try {
     localStorage.removeItem(projectKey(projectId, OLD_CACHE_KIND));
-    const current = readCachedFieldCatalog(projectId);
+    const current = readCachedFieldCatalog(projectId, kind);
     if (current && current.version > next.version) return;
-    localStorage.setItem(projectKey(projectId, CACHE_KIND), JSON.stringify(next));
+    localStorage.setItem(projectKey(projectId, kindCacheName(CACHE_KIND, kind)), JSON.stringify(next));
   } catch {
     /* storage full or blocked: the in-memory catalog still applies */
   }
@@ -265,9 +266,9 @@ export const catalogMissingText = (n) =>
 export const catalogMissingExportText = (n) =>
   `This export leaves out ${customColumns(n)}: this project's fields couldn't be loaded. Retry on the page, then export again.`;
 
-function readCachedInternal(projectId) {
+function readCachedInternal(projectId, kind) {
   try {
-    const raw = localStorage.getItem(projectKey(projectId, INTERNAL_KIND));
+    const raw = localStorage.getItem(projectKey(projectId, kindCacheName(INTERNAL_KIND, kind)));
     const list = raw ? JSON.parse(raw) : null;
     return Array.isArray(list) ? list.filter((c) => isObject(c) && typeof c.key === "string") : null;
   } catch {
@@ -275,9 +276,9 @@ function readCachedInternal(projectId) {
   }
 }
 
-function saveCachedInternal(projectId, list) {
+function saveCachedInternal(projectId, list, kind) {
   try {
-    localStorage.setItem(projectKey(projectId, INTERNAL_KIND), JSON.stringify(list));
+    localStorage.setItem(projectKey(projectId, kindCacheName(INTERNAL_KIND, kind)), JSON.stringify(list));
   } catch {
     /* storage full or blocked: the in-memory list still applies */
   }
@@ -287,14 +288,14 @@ function saveCachedInternal(projectId, list) {
  * The cached source for first paint: {catalog, internal} (either may be null; internal null =
  * NYA columns not loaded), else null. Drops the retired legacy cache.
  */
-export function readCachedFieldSource(projectId) {
+export function readCachedFieldSource(projectId, kind = DEFAULT_KIND) {
   try {
     localStorage.removeItem(projectKey(projectId, OLD_CACHE_KIND));
   } catch {
     /* storage blocked: nothing cached to drop */
   }
-  const catalog = readCachedFieldCatalog(projectId);
-  const internal = readCachedInternal(projectId);
+  const catalog = readCachedFieldCatalog(projectId, kind);
+  const internal = readCachedInternal(projectId, kind);
   if (!catalog && !internal) return null;
   return { catalog, internal };
 }
@@ -308,24 +309,24 @@ export function readCachedFieldSource(projectId) {
  * NYA columns) is an empty list.
  * api: the project-scoped wrapper (api.forProject(id)).
  */
-export async function loadFieldSource(api, projectId, opts) {
+export async function loadFieldSource(api, projectId, opts, kind = DEFAULT_KIND) {
   const [fields, internal] = await Promise.allSettled([
-    api.get("/fields?kind=rfi", opts),
-    listInternalColumns(api, {}, opts),
+    api.get(`/fields?${kindParam(kind)}`, opts),
+    listInternalColumns(api, { kind }, opts),
   ]);
   let list;
   if (internal.status === "fulfilled") {
     list = internal.value;
-    saveCachedInternal(projectId, list);
+    saveCachedInternal(projectId, list, kind);
   } else {
-    list = readCachedInternal(projectId);
+    list = readCachedInternal(projectId, kind);
   }
   if (fields.status === "rejected") throw fields.reason;
   const catalog = normalizeCatalog(fields.value);
   if (!catalog || catalog.projectId !== String(projectId)) {
     throw new Error("field catalog has an unexpected shape");
   }
-  saveCachedFieldCatalog(projectId, catalog);
+  saveCachedFieldCatalog(projectId, catalog, kind);
   return internal.status === "fulfilled"
     ? { catalog, internal: list }
     : { catalog, internal: list, internalStale: true };

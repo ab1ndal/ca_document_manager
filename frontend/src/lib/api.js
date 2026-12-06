@@ -1,3 +1,4 @@
+import { DEFAULT_KIND, normalizeKind } from "./itemKinds.js";
 
 export const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
 
@@ -212,10 +213,17 @@ export const viewPath = (view) => `/views/${encodeURIComponent(view)}`;
 
 const isNotFound = (e) => e instanceof NotFoundError || e?.status === 404;
 
-/** GET /internal-columns[?all=1] -> columns. 404 (a server without NYA columns) -> []. */
-export async function listInternalColumns(api, { all = false } = {}, opts) {
+/**
+ * GET /internal-columns[?all=1][&kind=] -> columns. 404 (a server without NYA columns) -> [].
+ * RFIs ask today's URL (no kind); another kind adds `kind=`.
+ */
+export async function listInternalColumns(api, { all = false, kind = null } = {}, opts) {
+  const params = new URLSearchParams();
+  if (all) params.set("all", "1");
+  if (kind && normalizeKind(kind) !== DEFAULT_KIND) params.set("kind", normalizeKind(kind));
+  const qs = params.toString();
   try {
-    const out = await api.get(all ? "/internal-columns?all=1" : "/internal-columns", opts);
+    const out = await api.get(qs ? `/internal-columns?${qs}` : "/internal-columns", opts);
     return Array.isArray(out?.columns) ? out.columns : [];
   } catch (e) {
     if (isNotFound(e)) return [];
