@@ -108,6 +108,13 @@ PD = `.../2026-12-05-people-directory.md`.
     `.claude/worktrees/people`, test DB `cadocmgr_test_people`, migration **25**): Tasks 0-10, then Codex +
     Claude review + one fix round. No real Graph calls; CSV path until IT grants `User.Read.All`.
     (`docs/superpowers/plans/2026-12-06-submittals-view.md`; user: plan + implement by Monday, mirror the RFI view).
+- **Answers (user, 2026-12-06):** People Q17 initials **firm-wide**; Q15 **PM may add** not-yet-reviewed people;
+  Q16 Entra-disabled = **flag only** (all = defaults, as built). Submittals Q3 NYA took part = **any NYA role**
+  in any revision (default); Q2 **UCSF INC views** for submittals (default); **Q4 one row per REVISION**
+  (change: rows, NYA values, decisions per revision -> replan + rework after the people build); **Q8 review
+  due = received + 21 BUSINESS days** (change; per-project setting). #47 business days **Mon-Fri, no
+  holidays** (default). **#49 per-engineer numbers (dashboard + Engr tally) visible to everyone on the
+  project** (change; apply after the people build). #40 Admins see full audit of every project (default).
 **Release and live access**
 1. How do stages 1-6 go to `main`? **Default:** PRs in build order from each stage's merge commit on
    `release/next2`: small-batch; retire-legacy A, B, C1+C2, C3 (weekday 06-18 PT), D1; internal-columns;
