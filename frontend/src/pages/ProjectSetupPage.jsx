@@ -343,7 +343,7 @@ export default function ProjectSetupPage({
             <ArchivedColumnsSection key={`archived-${project.id}-${ui.kind}`} kind={ui.kind} api={api} projectId={project.id} onToast={toast} />
           ) : null}
           {can(project, "edit_settings") ? (
-            <LogLayoutsSection key={`log-formats-${project.id}`} api={api} onToast={toast} />
+            <LogLayoutsSection key={`log-formats-${project.id}-${ui.kind}`} kind={ui.kind} api={api} onToast={toast} />
           ) : null}
           {canManageMembers ? (
             <ViewsSection

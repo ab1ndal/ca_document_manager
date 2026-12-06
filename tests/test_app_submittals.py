@@ -528,32 +528,25 @@ def test_column_kind_mismatch_refused(senv):
     assert (r.status_code, r.json()["error"]) == (409, "column_not_in_view")
 
 
-TEST_SUB_LOG = LL.LogLayout(
-    id="test-submittals", name="Submittals log", description="test layout",
-    headers=("Submittal No.", "Addl Notes", "Engr", "Drawing/ Spec Impact"),
-    team={"Addl Notes": {"type": "notes"}, "Drawing/ Spec Impact": {"type": "text"}},
-    overridable={"Engr": {"type": "text"}}, extra=())
-
-
-def test_submittal_preset_beside_rfi_column(senv, monkeypatch):
-    """A Submittals log preset next to UCSF's RFI "Addl Notes" (Task 13 brings the real
-    layout; a stand-in with the clashing names here)."""
-    monkeypatch.setitem(LL.LAYOUTS, TEST_SUB_LOG.id, TEST_SUB_LOG)
-    senv.store.set_config(P, LL.CONFIG_KEY, ["inc3-log", TEST_SUB_LOG.id])
+def test_submittal_preset_beside_rfi_column(senv):
+    """The Submittals log preset next to UCSF's RFI "Addl Notes" (same names, other kind)."""
+    sub_log = LL.SUBMITTAL_LOG
+    senv.store.set_config(P, LL.CONFIG_KEY, ["inc3-log", sub_log.id])
     rfi_notes = create(senv, name="Addl Notes", type="notes")
     assert rfi_notes.status_code == 201
     v = senv.store.get_view_def(P, "sub-inc-3")
     r = senv.http.post(f"{BASE}/views/sub-inc-3/internal-columns/preset", headers=PM_AUTH,
-                       json={"layout": TEST_SUB_LOG.id, "version": v["version"]})
+                       json={"layout": sub_log.id, "version": v["version"]})
     assert r.status_code == 201, r.text
     out = r.json()
     assert out["skipped"] == []
-    assert sorted(c["name"] for c in out["created"]) == ["Addl Notes", "Drawing/ Spec Impact",
-                                                         "Engr"]
+    assert sorted(c["name"] for c in out["created"]) == ["Addl Notes", "Bluebeam Studio",
+                                                         "Drawing/ Spec Impact", "Engr",
+                                                         "INFO/NMA/ ACD"]
     assert all(c["itemKind"] == "submittal" for c in out["created"])
     sub_keys = {c["name"]: c["key"] for c in out["created"]}
     lay = senv.http.get(f"{BASE}/views/sub-inc-3/log-layouts", headers=AUTH).json()
-    sub_lay = next(x for x in lay["layouts"] if x["id"] == TEST_SUB_LOG.id)
+    sub_lay = next(x for x in lay["layouts"] if x["id"] == sub_log.id)
     assert sub_lay["mapping"]["Addl Notes"] == {"key": sub_keys["Addl Notes"]}
     rfi_key = rfi_notes.json()["column"]["key"]
     assert json.dumps({"key": rfi_key}) not in json.dumps(sub_lay)
@@ -583,3 +576,43 @@ def test_rfi_view_never_lists_submittal_column(senv):
     r = senv.http.get(f"{BASE}/views/inc-3/rows?group=all&fields=title,{sub['key']}",
                       headers=AUTH)
     assert r.status_code == 200 and sub["key"] not in r.text
+
+
+# ====================================================================== export audit (Task 13)
+
+def test_export_audit_submittal(senv):
+    body = {"kind": "submittal_log", "view": "INC 3", "group": "all", "rows": 9,
+            "itemKind": "submittal"}
+    r = senv.http.post(f"{BASE}/audit/export", headers=AUTH, json=body)
+    assert r.status_code == 200 and r.json() == {"ok": True}
+    (a,) = audits(senv, "rfis_exported")
+    assert a["detail"] == body
+    r = senv.http.post(f"{BASE}/audit/export", headers=AUTH,
+                       json={"kind": "excel", "view": "All submittals", "rows": 3,
+                             "itemKind": "submittal"})
+    assert r.status_code == 200
+    assert senv.http.post(f"{BASE}/audit/export", headers=AUTH,
+                          json={"kind": "excel", "rows": 1, "itemKind": "bogus"}).status_code == 422
+    from backend import admin_portal as ap
+    names = ap.AuditNames(projects={}, rfis={}, views={}, fields={}, options={})
+    text = ap.audit_summary(a, names)
+    assert text == "Exported 9 submittals to the Submittals log"
+
+
+def test_export_audit_rfi_unchanged(senv):
+    body = {"kind": "excel", "view": "INC 3", "group": "with_nya", "rows": 42}
+    r = senv.http.post(f"{BASE}/audit/export", headers=AUTH, json=body)
+    assert r.status_code == 200
+    (a,) = audits(senv, "rfis_exported")
+    assert a["detail"] == body
+    r = senv.http.post(f"{BASE}/audit/export", headers=AUTH, json={**body, "itemKind": "rfi"})
+    assert r.status_code == 200
+    assert audits(senv, "rfis_exported")[0]["detail"] == body
+
+
+def test_export_audit_submittal_needs_the_kind_on(clock):
+    from tests.test_app import make
+    env = make(clock)
+    r = env.http.post(f"{BASE}/audit/export", headers=AUTH,
+                      json={"kind": "excel", "view": "x", "rows": 1, "itemKind": "submittal"})
+    assert r.status_code == 404 and r.json()["error"] == "kind_not_enabled"

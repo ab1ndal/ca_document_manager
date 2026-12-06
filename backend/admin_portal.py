@@ -222,6 +222,7 @@ AUDIT_LABELS: dict[str, str] = {
     "highlight_rules_migrated": "Highlight rules migrated",
     "highlight_source_set": "Highlight source changed",
     "log_layouts_set": "Log layouts changed",
+    "log_review_days_set": "Log review days changed",
     # Fields
     "field_updated": "Field changed",
     "option_updated": "Field option changed",
@@ -266,7 +267,7 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
         "highlight_rule_updated", "highlight_rule_enabled", "highlight_rule_disabled",
         "highlight_rule_deleted", "highlight_rule_reordered", "highlight_rules_migrated",
         "highlight_source_set", "log_layouts_set", "submittal_scope_updated",
-        "nya_parties_updated"),
+        "nya_parties_updated", "log_review_days_set"),
     "Fields": (
         "field_updated", "option_updated", "internal_column_created", "internal_column_updated",
         "internal_column_archived", "internal_column_restored", "internal_value_set"),
@@ -499,6 +500,8 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
                 "conditions_mode_set": "Changed how increment rules are served",
                 "log_layouts_set": "Changed the log layouts",
                 "highlight_source_set": "Changed where highlights come from"}[action]
+    if action == "log_review_days_set":
+        return "Changed the log review days"
     if action == "submittal_scope_updated":
         return "Changed the submittal scope"
     if action == "nya_parties_updated":
@@ -596,9 +599,11 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
         return (f"Cleared the sync pause after {n} failed syncs" if isinstance(n, int)
                 else "Cleared the sync pause")
     if action == "rfis_exported":
-        kind = {"excel": "Excel", "inc3_log": "the INC 3 log"}.get(d.get("kind"), "a file")
+        kind = {"excel": "Excel", "inc3_log": "the INC 3 log",
+                "submittal_log": "the Submittals log"}.get(d.get("kind"), "a file")
         n = d.get("rows")
-        return f"Exported {n} RFIs to {kind}" if isinstance(n, int) else f"Exported to {kind}"
+        noun = "submittals" if d.get("itemKind") == "submittal" else "RFIs"
+        return f"Exported {n} {noun} to {kind}" if isinstance(n, int) else f"Exported to {kind}"
     if action == "attachments_downloaded":
         n = d.get("files")
         what = f"{n} attachments" if isinstance(n, int) else "attachments"

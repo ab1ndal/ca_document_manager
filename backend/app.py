@@ -220,10 +220,12 @@ class FileBody(BaseModel):
 
 class ExportAuditBody(BaseModel):
     """A client-side export (built in the browser from a view) reported for the audit log."""
-    kind: Literal["excel", "inc3_log", "dashboard"]
+    kind: Literal["excel", "inc3_log", "dashboard", "submittal_log"]
     view: str = Field("", max_length=200)
     group: str | None = Field(None, max_length=40)
     rows: int = Field(0, ge=0, le=1_000_000)
+    # the document kind exported (must be switched on); recorded only when not "rfi"
+    itemKind: Literal["rfi", "submittal"] = "rfi"
 
 
 class SyncBody(BaseModel):
@@ -1089,9 +1091,13 @@ def _add_routes(app: FastAPI) -> None:
     def audit_export(request: Request, body: ExportAuditBody,
                      ctx: ProjectCtx = Depends(project_access("export"))):
         """The browser built an export from a view (Excel workbook or INC 3 log): audited
-        `rfis_exported` (kind, view, group, row count). Nothing else is written."""
-        request.app.state.store.add_audit(ctx.pid, ctx.user.upn, "rfis_exported",
-                                          body.model_dump())
+        `rfis_exported` (kind, view, group, row count; `itemKind` when not RFI, a kind the
+        project has switched on). Nothing else is written."""
+        check_kind(body.itemKind, ctx.project)
+        detail = body.model_dump()
+        if detail["itemKind"] == "rfi":
+            del detail["itemKind"]  # the RFI detail as before kinds
+        request.app.state.store.add_audit(ctx.pid, ctx.user.upn, "rfis_exported", detail)
         return {"ok": True}
 
     # ------------------------------------------------------------ views

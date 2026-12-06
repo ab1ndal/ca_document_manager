@@ -369,6 +369,8 @@ SAMPLES = {
                                "names": ["a.pdf"]},
     "rfis_exported": {"kind": "excel", "view": SENTINEL, "group": "1", "rows": 12},
     "item_kinds_set": {"before": ["rfi"], "after": ["rfi", "submittal"]},
+    "log_review_days_set": {"before": {"inc3-submittals": 21}, "after": {"inc3-submittals": 14},
+                            "itemKind": "submittal"},
     "submittal_scope_updated": {"before": None,
                                 "after": {"v": 1, "kind": "submittal", "root": {"all": []}}},
     "nya_parties_updated": {"before": [["company", SENTINEL]],

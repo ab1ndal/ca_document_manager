@@ -51,12 +51,14 @@ export function unavailableText(err) {
 }
 
 /**
- * Report a browser-built export (kind "excel" | "inc3_log" | "dashboard") for the project's audit log.
+ * Report a browser-built export (kind "excel" | "inc3_log" | "dashboard" | "submittal_log") for
+ * the project's audit log; `itemKind` is sent for a kind other than RFIs (the RFI body as before).
  * Fire and forget: never throws, never delays or blocks the export.
  */
-export function auditExport(api, { kind, view, group = null, rows = 0 }) {
+export function auditExport(api, { kind, view, group = null, rows = 0, itemKind = null }) {
   if (typeof api?.post !== "function") return;
   const body = { kind, view: String(view ?? "").slice(0, 200), group: group || null, rows: Math.max(0, Number(rows) || 0) };
+  if (itemKind && itemKind !== "rfi") body.itemKind = itemKind;
   Promise.resolve()
     .then(() => api.post("/audit/export", body, { timeoutMs: 10000 }))
     .catch(() => {});
@@ -271,8 +273,14 @@ export async function viewLogLayouts(api, viewId, opts) {
   }
 }
 
-export const projectLogLayouts = (api, opts) => api.get("/log-layouts", opts);
-export const setProjectLogLayouts = (api, ids, opts) => api.put("/log-layouts", { layouts: ids }, opts);
+// the project's log formats of one document kind (RFIs: the paths as before kinds)
+const kindQuery = (kind) => (kind && kind !== "rfi" ? `?kind=${encodeURIComponent(kind)}` : "");
+export const projectLogLayouts = (api, opts, kind = null) => api.get(`/log-layouts${kindQuery(kind)}`, opts);
+export const setProjectLogLayouts = (api, ids, opts, kind = null) =>
+  api.put(`/log-layouts${kindQuery(kind)}`, { layouts: ids }, opts);
+/** {reviewDays: {layout id: days}}: the "Due (+N days)" days of the kind's log layouts. */
+export const logReviewDays = (api, kind, opts) => api.get(`/log-review-days${kindQuery(kind)}`, opts);
+export const setLogReviewDays = (api, kind, days, opts) => api.put(`/log-review-days${kindQuery(kind)}`, days, opts);
 
 /** One cell, compare-and-set: {rfiId, columnId, value, expectedVersion} -> {value, version, updatedAt, updatedBy}. */
 export const setInternalValue = (api, viewId, { rfiId, columnId, value, expectedVersion }, opts) =>

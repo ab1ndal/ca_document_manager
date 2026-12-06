@@ -303,6 +303,8 @@ PROTECTED = [
     ("GET", f"{BASE}/log-layouts", None, "view"),
     ("PUT", f"{BASE}/log-layouts", {"layouts": []}, "edit_settings"),
     ("GET", f"{BASE}/views/INC%203/log-layouts", None, "view"),
+    ("GET", f"{BASE}/log-review-days", None, "view"),
+    ("PUT", f"{BASE}/log-review-days", {"x": 1}, "edit_settings"),
     ("PUT", f"{BASE}/item-kinds", {"kinds": ["rfi"]}, "manage_project"),
     ("GET", f"{BASE}/submittals/find?number=1", None, "view"),
     ("GET", f"{BASE}/submittals/sub-x", None, "view"),

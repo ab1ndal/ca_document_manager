@@ -14,7 +14,12 @@ plan Task 5). All routes under `/api/projects/{pid}`, `view` first (`project_acc
 - `PUT /views/{view}/internal-values` (`edit_internal`): one cell, compare-and-set.
 - `POST /views/{view}/internal-columns/copy` / `.../preset`: column definitions from other views
   / a log layout, in one view write.
-- `GET|PUT /log-layouts`, `GET /views/{view}/log-layouts`: the project's log formats.
+- `GET|PUT /log-layouts?kind=`, `GET /views/{view}/log-layouts`: the project's log formats, per
+  document kind (default rfi; the RFI answer is the one from before kinds). The PUT replaces
+  only that kind's ids in the stored plain list (`log_layouts`); a view lists its kind's only.
+- `GET|PUT /log-review-days?kind=`: the "Due (+N days)" days of the kind's layouts
+  (`log_review_days`, `{layout id: 1..90}`; default 21), `edit_settings`, audited
+  `log_review_days_set`.
 
 Item kinds (submittals plan, Task 10): a column belongs to one kind (`itemKind`, default
 "rfi"; a kind the project has not switched on -> 404 `kind_not_enabled`, an unknown one ->
@@ -33,7 +38,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import Depends, FastAPI, Query, Request
+from fastapi import Body, Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
@@ -321,10 +326,22 @@ def _layouts_setting(store, pid: str) -> list[str]:
     return [lay.id for lay in LL.project_layouts(store.get_config(pid, LL.CONFIG_KEY))]
 
 
-def _layouts_json(store, pid: str) -> dict:
+def _layouts_json(store, pid: str, kind: str = "rfi") -> dict:
     on = set(_layouts_setting(store, pid))
     return {"layouts": [{"id": lay.id, "name": lay.name, "description": lay.description,
-                         "enabled": lay.id in on} for lay in LL.LAYOUTS.values()]}
+                         "enabled": lay.id in on} for lay in LL.layouts_of_kind(kind)]}
+
+
+def _review_days_json(store, pid: str, kind: str) -> dict:
+    saved = store.get_config(pid, LL.REVIEW_DAYS_KEY)
+    return {"reviewDays": {lay.id: LL.review_days(saved, lay.id)
+                           for lay in LL.layouts_of_kind(kind)
+                           if lay.review_days_default is not None}}
+
+
+def _kind_detail(detail: dict, kind: str) -> dict:
+    """An audit detail with `itemKind` only when it is not RFI (the RFI detail as before)."""
+    return detail if kind == "rfi" else {**detail, "itemKind": kind}
 
 
 # ====================================================================== routes
@@ -598,6 +615,9 @@ def add_internal_routes(app: FastAPI) -> None:
                        ctx: ProjectCtx = Depends(project_access("view"))):
         store = store_of(request)
         target = _view_target(store, ctx, view)
+        known = LL.LAYOUTS.get(body.layout)
+        if known is not None and known.item_kind != _view_kind(target):
+            return _err("layout_other_kind", 400)
         layout = next((lay for lay in LL.project_layouts(store.get_config(ctx.pid,
                                                                           LL.CONFIG_KEY))
                        if lay.id == body.layout), None)
@@ -610,34 +630,71 @@ def add_internal_routes(app: FastAPI) -> None:
     # ------------------------------------------------------------ log layouts
 
     @app.get(f"{base}/log-layouts")
-    def get_layouts(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
-        return json_response(_layouts_json(store_of(request), ctx.pid))
+    def get_layouts(request: Request, kind: str | None = None,
+                    ctx: ProjectCtx = Depends(project_access("view"))):
+        kind = check_kind(kind, ctx.project)
+        return json_response(_layouts_json(store_of(request), ctx.pid, kind))
 
     @app.put(f"{base}/log-layouts")
-    def put_layouts(request: Request, body: LayoutsBody,
+    def put_layouts(request: Request, body: LayoutsBody, kind: str | None = None,
                     ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        kind = check_kind(kind, ctx.project)
         store = store_of(request)
-        if any(lid not in LL.LAYOUTS for lid in body.layouts):
+        if any(lid not in LL.LAYOUTS or LL.LAYOUTS[lid].item_kind != kind
+               for lid in body.layouts):
             return _err("unknown_layout", 400)
-        after = list(dict.fromkeys(body.layouts))
         before = _layouts_setting(store, ctx.pid)
+        # only this kind's ids change; the stored value stays a plain list of ids
+        after = LL.replace_kind_ids(before, kind, body.layouts)
         if store.get_config(ctx.pid, LL.CONFIG_KEY) != after:
             store.set_config(ctx.pid, LL.CONFIG_KEY, after)
             store.add_audit(ctx.pid, ctx.user.upn, "log_layouts_set",
-                            {"before": before, "after": after})
-        return json_response(_layouts_json(store, ctx.pid))
+                            _kind_detail({"before": before, "after": after}, kind))
+        return json_response(_layouts_json(store, ctx.pid, kind))
+
+    @app.get(f"{base}/log-review-days")
+    def get_review_days(request: Request, kind: str | None = None,
+                        ctx: ProjectCtx = Depends(project_access("view"))):
+        kind = check_kind(kind, ctx.project)
+        return json_response(_review_days_json(store_of(request), ctx.pid, kind))
+
+    @app.put(f"{base}/log-review-days")
+    def put_review_days(request: Request, kind: str | None = None,
+                        body: dict[str, Any] = Body(...),
+                        ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        """`{layout id: days}` (1..90) for the kind's layouts with a "Due (+N days)" column;
+        other layouts' saved days are kept."""
+        kind = check_kind(kind, ctx.project)
+        store = store_of(request)
+        ours = {lay.id for lay in LL.layouts_of_kind(kind)
+                if lay.review_days_default is not None}
+        if not body or any(lid not in ours for lid in body):
+            return _err("unknown_layout", 400)
+        if not all(LL.valid_review_days(v) for v in body.values()):
+            return _err("bad_review_days", 422)
+        saved = store.get_config(ctx.pid, LL.REVIEW_DAYS_KEY)
+        stored = dict(saved) if isinstance(saved, dict) else {}
+        before = _review_days_json(store, ctx.pid, kind)["reviewDays"]
+        if {**stored, **body} != saved:
+            store.set_config(ctx.pid, LL.REVIEW_DAYS_KEY, {**stored, **body})
+            after = _review_days_json(store, ctx.pid, kind)["reviewDays"]
+            store.add_audit(ctx.pid, ctx.user.upn, "log_review_days_set",
+                            _kind_detail({"before": before, "after": after}, kind))
+        return json_response(_review_days_json(store, ctx.pid, kind))
 
     @app.get(f"{base}/views/{{view}}/log-layouts")
     def view_layouts(request: Request, view: str,
                      ctx: ProjectCtx = Depends(project_access("view"))):
         store = store_of(request)
         saved = _visible_view(store, ctx, view)
-        layouts = LL.project_layouts(store.get_config(ctx.pid, LL.CONFIG_KEY))
+        kind = _view_kind(saved)
+        layouts = LL.view_layouts(store.get_config(ctx.pid, LL.CONFIG_KEY), kind)
         if not layouts:
             return json_response({"layouts": []})
         listed = [{"key": c["key"], "name": c["name"]}
                   for c in _listable_on(store, ctx.pid, saved)]
-        kind = _view_kind(saved)
+        days = (store.get_config(ctx.pid, LL.REVIEW_DAYS_KEY)
+                if any(lay.review_days_default is not None for lay in layouts) else None)
         live = store.list_internal_columns(ctx.pid, kind=kind)  # the view's kind only
         out = []
         for lay in layouts:
@@ -650,5 +707,8 @@ def add_internal_routes(app: FastAPI) -> None:
                         "team": [h for h in lay.headers if h in lay.team],
                         "overridable": [h for h in lay.headers if h in lay.overridable],
                         "mapping": match["mapping"], "notInLayout": match["notInLayout"],
-                        "presetColumns": preset})
+                        "presetColumns": preset,
+                        # only a layout with a "Due (+N days)" column (the RFI answer as before)
+                        **({"reviewDays": LL.review_days(days, lay.id)}
+                           if lay.review_days_default is not None else {})})
         return json_response({"layouts": out})
