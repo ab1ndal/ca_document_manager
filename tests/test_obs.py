@@ -292,7 +292,7 @@ def test_snapshot_logger_emits_one_line_with_top_routes(caplog):
 
 
 @pytest.mark.timing
-def test_finish_and_format_cost_under_50us():
+def test_finish_and_format_cost_within_budget():
     import io
     from backend import logfmt
     handler = logging.StreamHandler(io.StringIO())
