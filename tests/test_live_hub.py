@@ -1,6 +1,6 @@
 """The live hub (`backend.live.LiveHub`) on the in-memory store: fan-out of lock / unlock /
 cell / columns / view events to subscriber queues, enrichment batches, the held `unlock{saved}`
-(council C3), caps, the session sweep, the reconnect catch-up and shutdown. Events reach the hub
+(council C3), caps, the session sweep, the listener's down / up state and shutdown. Events reach the hub
 through `MemoryListener` (the fake store's `add_live_listener`), as NOTIFY does on Postgres.
 
 Each test runs its own asyncio loop (`_run`): subscriber queues belong to a loop, and the hub
@@ -598,62 +598,67 @@ def test_session_sweep_skipped_when_session_still_subscribed(make_hub, store, cl
 # ---------------------------------------------------------------- listener reconnect
 
 
-def test_listener_reconnect_catch_up_not_resync(hub, store, clock, monkeypatch):
-    col = _lk_setup(store)
-    cold = _ic_col(store, "Cold")
-    since = clock()
-    _lk_save(store, col, "r1", "x")
-    _lk(store, item="r2", key=LK_B, name="Bo", session=S_B)
+def test_listener_down_ends_streams_and_refuses_new(make_hub):
+    # while the LISTEN connection is down, other processes' events are lost: no stream may
+    # look live (its ticks would move the client's cursor past them)
+    hub = make_hub()
 
     async def body():
-        a = _sub(columns={"hot"})
-        b = _sub(session=S_B, key=LK_B, view="inc-2", columns={cold["id"]})
+        a, b = _sub(), _sub(session=S_B, key=LK_B, view="inc-2")
         hub.subscribe(a)
         hub.subscribe(b)
-        real = store.internal_changes_since
-
-        def changes(pid, cols, since_, limit, preview):
-            if cold["id"] in cols:
-                return None  # over the limit
-            return real(pid, cols, since_, limit, preview)
-
-        monkeypatch.setattr(store, "internal_changes_since", changes)
-        hub.on_reconnect(since)
-        got = await _drain(a, wait=0.3)
-        names = [e.name for e in got]
-        assert names[:2] == ["cells", "locks"], names
-        assert [c["itemId"] for c in got[0].data["cells"]] == ["r1"]
-        assert [(lk["itemId"], lk["name"]) for lk in got[1].data["locks"]] == [("r2", "Bo")]
-        assert "resync" not in names
-        got_b = await _drain(b, wait=0)
-        assert [(e.name, e.data) for e in got_b] == [
-            ("resync", {"reason": "listener_reconnect"})]
-
-        def boom(*a):
-            raise TimeoutError("statement timeout")
-
-        monkeypatch.setattr(store, "internal_changes_since", boom)
-        hub.on_reconnect(since)
+        hub.on_listener_down()
         for s in (a, b):
-            got = await _drain(s, wait=0.3)
-            assert [(e.name, e.data) for e in got] == [
-                ("resync", {"reason": "listener_reconnect"})]
+            (ev,) = await _take(s)
+            assert ev.type == live.BYE and ev.data == {"reason": "listener_down"}
+            assert b"retry: " in ev.frame
+        assert hub.listening is False
+        with pytest.raises(LiveBusy):
+            hub.subscribe(_sub(session=S_A, key=LK_A))
 
     _run(body())
 
 
-def test_reconnect_catch_up_flags_columns_changed_in_gap(hub, store, clock):
-    _lk_setup(store)
-    since = clock()
-    clock.advance(seconds=1)
-    _ic_col(store, "Added later", scope="project")
+def test_listener_reconnect_ends_open_streams_and_accepts_again(make_hub, clock):
+    # catch-up happens through each stream's own reconnect (access, view and columns checked
+    # again, values since its cursor, a lock snapshot read after it subscribed)
+    hub = make_hub(listening=False)
 
     async def body():
-        a = _sub(columns={"hot"})
+        with pytest.raises(LiveBusy):  # not LISTENing yet (startup)
+            hub.subscribe(_sub())
+        hub.on_reconnect(clock())
+        a = _sub()
         hub.subscribe(a)
-        hub.on_reconnect(since)
-        got = await _drain(a, wait=0.3)
-        assert [e.name or e.type for e in got] == ["cells", "locks", live.COLUMNS]
+        await _quiet(a)
+        hub.on_reconnect(clock())  # back after a gap this stream may have missed events in
+        (ev,) = await _take(a)
+        assert ev.type == live.BYE and ev.data == {"reason": "listener_reconnect"}
+        hub.subscribe(_sub(session=S_A, key=LK_A))
+
+    _run(body())
+
+
+def test_cursor_never_past_listener_ok_at(store, clock):
+    ok = {"at": None}
+    hub = live.LiveHub(store, clock=clock, listener_ok_at=lambda: ok["at"])
+    try:
+        assert hub.cursor_now() == clock()
+        ok["at"] = clock() - timedelta(seconds=4)
+        assert hub.cursor_now() == ok["at"]
+        ok["at"] = clock() + timedelta(seconds=4)
+        assert hub.cursor_now() == clock()
+    finally:
+        hub.close()
+
+
+def test_other_users_stream_with_same_session_not_replaced(hub):
+    async def body():
+        mine, theirs = _sub(session=S_A, key=LK_A), _sub(session=S_A, key=LK_B)
+        hub.subscribe(mine)
+        hub.subscribe(theirs)
+        await _quiet(mine)
+        assert hub.stats().subscribers == 2
 
     _run(body())
 
@@ -713,7 +718,7 @@ class _FakeConn:
 def test_pg_listener_reconnects_with_catch_up_and_stops(clock):
     first, second = _FakeConn(["one"]), _FakeConn(["two"])
     conns = [first, second]
-    got, since_seen = [], []
+    got, since_seen, downs = [], [], []
 
     def connect():
         if not conns:
@@ -721,7 +726,9 @@ def test_pg_listener_reconnects_with_catch_up_and_stops(clock):
         return conns.pop(0)
 
     listener = live.PgListener(None, got.append, since_seen.append, pass_seconds=0.05,
-                               backoff=(0.01, 0.05), connect=connect, clock=clock)
+                               backoff=(0.01, 0.05), connect=connect, clock=clock,
+                               on_down=lambda: downs.append(listener.state))
+    started = listener.last_ok_at
     listener.start()
     try:
         assert listener.wait_listening(3)
@@ -734,7 +741,11 @@ def test_pg_listener_reconnects_with_catch_up_and_stops(clock):
             time.sleep(0.01)
         assert got == ["one", "two"]
         assert listener.reconnects == 1
-        assert since_seen == [ok_at - timedelta(seconds=cl.CATCHUP_LOOKBACK_SECONDS)]
+        lookback = timedelta(seconds=cl.CATCHUP_LOOKBACK_SECONDS)
+        # the first LISTEN too (the hub accepts streams from then on), then after the gap
+        assert since_seen[1:] == [ok_at - lookback]
+        assert len(since_seen) == 2 and (started is None or since_seen[0] <= clock())
+        assert downs == ["reconnecting"]  # once, when the LISTENing connection died
         assert first.closed_on == "live-listener"  # closed by its own thread
         assert second.executed[0] == "LISTEN " + cl.CHANNEL
     finally:
@@ -746,7 +757,7 @@ def test_pg_listener_reconnects_with_catch_up_and_stops(clock):
 
 def test_pg_listener_first_connect_failure_catches_up_from_start(clock):
     conns = [None, _FakeConn()]
-    since_seen = []
+    since_seen, downs = [], []
 
     def connect():
         conn = conns.pop(0)
@@ -755,7 +766,8 @@ def test_pg_listener_first_connect_failure_catches_up_from_start(clock):
         return conn
 
     listener = live.PgListener(None, lambda t: None, since_seen.append, pass_seconds=0.05,
-                               backoff=(0.01, 0.05), connect=connect, clock=clock)
+                               backoff=(0.01, 0.05), connect=connect, clock=clock,
+                               on_down=lambda: downs.append(1))
     listener.start()
     started = listener.last_ok_at
     try:
@@ -763,6 +775,7 @@ def test_pg_listener_first_connect_failure_catches_up_from_start(clock):
     finally:
         listener.stop()
     assert since_seen == [started - timedelta(seconds=cl.CATCHUP_LOOKBACK_SECONDS)]
+    assert downs == []  # never LISTENed before the failure: nothing to end
 
 
 def test_memory_listener_stop_silences(store, clock):

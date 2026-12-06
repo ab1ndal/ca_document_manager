@@ -27,7 +27,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
+import weakref
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -53,6 +55,28 @@ PING_SECONDS = cl.PING_SECONDS
 STREAM_TICK_SECONDS = cl.STREAM_TICK_SECONDS
 STREAM_ACCESS_RECHECK_SECONDS = cl.STREAM_ACCESS_RECHECK_SECONDS
 STREAM_MAX_SECONDS: float | None = None  # None: random in 480-720 s (`cl.stream_max_seconds`)
+# A `columns` / view mark reaches every stream of a project or view at once: each stream waits
+# a random 0-this before its recheck, so they never all read at the same moment.
+MARK_RECHECK_JITTER_SECONDS = 1.0
+# Stream reads (hello snapshot, catch-up, access rechecks) run on their own worker threads, at
+# most this many at once, never on the request threads (a reconnect wave or a project-wide
+# `columns` mark queues here, not in front of ordinary requests).
+LIVE_THREADS = 4
+_LIMITERS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, anyio.CapacityLimiter]" = (
+    weakref.WeakKeyDictionary())
+
+
+def _limiter() -> anyio.CapacityLimiter:
+    """The live limiter of the running loop (made in it: anyio binds one to its loop)."""
+    loop = asyncio.get_running_loop()
+    lim = _LIMITERS.get(loop)
+    if lim is None:
+        lim = _LIMITERS[loop] = anyio.CapacityLimiter(LIVE_THREADS)
+    return lim
+
+
+async def _live_thread(fn, *args):
+    return await anyio.to_thread.run_sync(fn, *args, limiter=_limiter())
 
 _SSE_HEADERS = {"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"}
 
@@ -142,8 +166,8 @@ def _recheck(app, store, user: User, pid: str, view_id: str, kind: str):
 
 
 async def live_subscription(request: Request, pid: str, view: str,
-                            session: str | None = Query(None, max_length=128),
-                            since: str | None = Query(None, max_length=128),
+                            session: str | None = Query(None),
+                            since: str | None = Query(None),
                             user: User = Depends(require_user)):
     """Every refusal of the stream, before any response byte (council C1), in order: 401
     (`require_user`), 503 live_off, 400 bad_session, the project's 404 / 403, 404 (view not
@@ -182,10 +206,10 @@ async def _stream(st: _Live) -> AsyncIterator[bytes]:
     clock = hub.now
 
     def opening():
-        now = clock()
+        now = hub.cursor_now()  # never past the listener's last proven-alive pass
         cols = sorted(sub.columns)
         locks = store.list_cell_locks(sub.pid, cols) if cols else []
-        cursor = cl.parse_cursor(st.since, now) if st.since is not None else None
+        cursor = cl.parse_cursor(st.since, clock()) if st.since is not None else None
         if st.since is not None and cursor is None:
             cursor = "too_old"  # unreadable: the client reloads instead of guessing
         cells, changed = None, False
@@ -202,7 +226,7 @@ async def _stream(st: _Live) -> AsyncIterator[bytes]:
         return now, locks, cursor, cells, changed
 
     try:
-        now, locks, cursor, cells, changed = await anyio.to_thread.run_sync(opening)
+        now, locks, cursor, cells, changed = await _live_thread(opening)
         yield cl.frame("hello", {
             "now": cl.format_cursor(now), "session": sub.session,
             "locks": [cl.lock_json(cl.row_payload(r), sub.session, sub.user_hash)
@@ -232,8 +256,8 @@ async def _columns_frame(st: _Live, *, always: bool) -> bytes | None:
     None. A failed read is logged and changes nothing (the next recheck tries again)."""
     sub = st.sub
     try:
-        got = await anyio.to_thread.run_sync(_recheck, st.app, st.hub.store, st.user,
-                                             sub.pid, sub.view_id, sub.kind)
+        got = await _live_thread(_recheck, st.app, st.hub.store, st.user,
+                                 sub.pid, sub.view_id, sub.kind)
     except Exception as e:
         logger.warning("live: access recheck failed for view %s: %s: %s", sub.view_id,
                        type(e).__name__, e)
@@ -274,7 +298,7 @@ async def _loop(st: _Live) -> AsyncIterator[bytes]:
             continue
         if now >= next_tick:
             next_tick = now + STREAM_TICK_SECONDS
-            yield cl.frame("tick", {"now": cl.format_cursor(st.hub.now())})
+            yield cl.frame("tick", {"now": cl.format_cursor(st.hub.cursor_now())})
             last_write = time.monotonic()
             continue
         wait = min(end, next_tick, next_check, last_write + PING_SECONDS) - now
@@ -291,7 +315,11 @@ async def _loop(st: _Live) -> AsyncIterator[bytes]:
             yield ev.frame
             return
         else:  # COLUMNS (a column write) / RECHECK (a view write): access + columns now
-            out = await _columns_frame(st, always=True)
+            if MARK_RECHECK_JITTER_SECONDS > 0:
+                await asyncio.sleep(random.uniform(0, MARK_RECHECK_JITTER_SECONDS))
+            # a view write sends `columns` only when the set or the stamp changed (a rename
+            # changes neither); a column write always (the client reloads its fields)
+            out = await _columns_frame(st, always=ev.type == live.COLUMNS)
             if out is None:
                 continue
             yield out
@@ -315,7 +343,7 @@ def add_live_routes(app: FastAPI) -> None:
 
     @app.get(f"{base}/cell-locks")
     def list_locks(request: Request, view: str,
-                   session: str | None = Query(None, max_length=128),
+                   session: str | None = Query(None),
                    ctx: ProjectCtx = Depends(project_access("view"))):
         _require_live(request)
         if session is not None:
@@ -388,15 +416,17 @@ def add_live_routes(app: FastAPI) -> None:
         current = _current_lock(store, ctx.pid, column["id"], body.itemId)
         if current is None:
             raise NotFound()
-        # one's own lock from another tab ("Edit here") needs only edit_internal
-        if current["holder_key"] != key and not allowed(ctx.access, "edit_settings"):
+        # one's own lock from another tab ("Edit here") needs only edit_internal; the store
+        # judges it again on the row it locks (the lock may change hands in between)
+        may_take_others = allowed(ctx.access, "edit_settings")
+        if current["holder_key"] != key and not may_take_others:
             raise Forbidden()
         audit = ai._audit_target(saved, column, ai._view_kind(saved), body.itemId, number)
         _, row = store.take_over_cell_lock(
             ctx.pid, column_id=column["id"], item_id=body.itemId, by_key=key,
             by_name=ctx.user.name, session_id=session, view_id=saved["id"],
             lease_id=cl.new_lease(), ttl_s=cl.LOCK_TTL_SECONDS,
-            max_per_user=cl.LOCK_MAX_PER_USER, audit=audit)
+            max_per_user=cl.LOCK_MAX_PER_USER, audit=audit, may_take_others=may_take_others)
         if row is None:  # freed in between: the caller simply acquires
             raise NotFound()
         return json_response(cl.lock_answer(row, viewer_session=session, viewer_key=key,

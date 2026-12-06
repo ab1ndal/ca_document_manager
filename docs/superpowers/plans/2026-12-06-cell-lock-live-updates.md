@@ -185,8 +185,8 @@ Nothing in the codebase does presence, locks, SSE, WebSockets or LISTEN today.
 | `unlock` | `{columnId, itemId, lockId, reason:"released"\|"saved"\|"taken_over"\|"session_closed", by?, byYou?, version?}` | release / save / take-over / session sweep (`lockId` of the removed lock; `byYou` = the taker has the old holder's `holder_key`, "Edit here"). `reason:"saved"` carries the saved `version` and is sent by the hub only **after** the `cells` frame holding that (column, item) (council C3). No `expired` event: clients prune by TTL |
 | `columns` | `{columns:[columnId], columnsStamp}` | an internal-column definition change (create, rename, options, archive, restore, copy, preset): project-scope -> every subscriber of the project, view-scope -> only subscribers of that view (angle review S11); any view write (`view` notify) to that view's subscribers after their access + visibility recheck; a column change found by the catch-up; a changed column set at an access recheck |
 | `tick` | `{now}` | every 60 s |
-| `resync` | `{reason:"gap"\|"overflow"\|"listener_reconnect"\|"too_old"}` | the client must quietly reload rows (and adopt the new cursor), after a random 0-10 s delay |
-| `bye` | `{reason:"max_age"\|"access"\|"shutdown"\|"view_gone"\|"replaced"}` + SSE `retry:` (Design table) | the server ends the stream. Best effort: the client treats an abrupt EOF or reset exactly like a `bye` |
+| `resync` | `{reason:"gap"\|"overflow"\|"too_old"}` | the client must quietly reload rows (and adopt the new cursor), after a random 0-10 s delay |
+| `bye` | `{reason:"max_age"\|"access"\|"shutdown"\|"view_gone"\|"replaced"\|"listener_down"\|"listener_reconnect"}` + SSE `retry:` (Design table; the listener ones random 1-8 s) | the server ends the stream. Best effort: the client treats an abrupt EOF or reset exactly like a `bye` |
 
 `Lock = {columnId, itemId, name, you, otherTab, ttlMs, lockId}` (`you` = same session **and** same
 `holder_key` as the viewer; `lockId` = `sha256(lease)[:16]`, never the lease itself; the REST acquire /
@@ -375,7 +375,7 @@ modules never import routes).
 - [ ] **Step 0 (blocking checks):**
   1. Check the migration number as in Global Constraint 1. Put the number you found in the commit message.
   2. `git log --oneline -5` on the integration branch: the submittals plan's hot tasks must be merged. If not, wait (rule 2).
-  3. Find every NYA value and column writer **and every view writer**, by table rather than by today's method names (the submittals plan may add or rename writers): `grep -n "internal_values\|internal_columns\|_UPSERT_ICOL\|_UPSERT_VIEW\|UPDATE views\|INSERT INTO views\|DELETE FROM views" backend/pg_store.py` and the matching mutators in `tests/fakes.py`. Each value writer gets a `cell` notify, each column writer a `columns` notify (with scope and view id), and **every** view writer one `view` notify per written view: `update_view`, `update_views` (also used by `conditions_cli add-columns` / `inc-rule`), `delete_view`, `reorder_views`, `create_view` / `create_views_atomic` (whose `_UPSERT_ICOL` copy is also a column write), and any visibility (shared / private) change. List the methods found (with any per-kind ones the submittals plan added) in the commit body. Also confirm each column writer sets `updated_at` (catch-up relies on it, see `internal_columns_changed_since`).
+  3. Find every NYA value and column writer **and every view writer**, by table rather than by today's method names (the submittals plan may add or rename writers): `grep -n "internal_values\|internal_columns\|_UPSERT_ICOL\|_UPSERT_VIEW\|UPDATE views\|INSERT INTO views\|DELETE FROM views" backend/pg_store.py` and the matching mutators in `tests/fakes.py`. Each value writer gets a `cell` notify, each column writer a `columns` notify (with scope and view id), and **every** view writer one `view` notify per written view: `update_view`, `update_views` (also used by `conditions_cli add-columns` / `inc-rule`), `delete_view`, `create_view` / `create_views_atomic` (whose `_UPSERT_ICOL` copy is also a column write), and any visibility (shared / private) change. List the methods found (with any per-kind ones the submittals plan added) in the commit body. Also confirm each column writer sets `updated_at` (catch-up relies on it, see `internal_columns_changed_since`).
   4. `poetry run python -c "import psycopg, inspect; print(inspect.signature(psycopg.Connection.notifies))"`. Expect `(*, timeout=None, stop_after=None)`.
   5. Confirm the submittals plan's kind-aware pieces exist on the integration branch: `grep -n "def get_submittal_row\|def internal_stamp\|def kind_runtime\|column_not_in_view" backend/*.py`. `internal_stamp` must take `kind`. If any is missing, stop: Tasks 2 and 4 are written against them (council C4).
   6. Postgres connection headroom on the shared server `nya-codesearch-cus` (read-only, with the user's OK for live access): `SHOW max_connections;` and `SELECT count(*), application_name FROM pg_stat_activity GROUP BY 2;`. Per API instance the app then holds request 5 + sync (`sync_pool_size`) + prewarm 2 + **live 2 + listener 1**. Azure Flexible Server reserves connections for itself (a Burstable B1ms allows about 35 user connections; https://learn.microsoft.com/azure/postgresql/configure-maintain/concepts-limits). Record the numbers in the commit body; if the new total leaves under 5 free, stop and ask.
@@ -422,7 +422,7 @@ CREATE INDEX internal_values_project_updated ON internal_values (project_id, upd
    `INSERT ... VALUES (..., now(), now(), now() + make_interval(secs => %(ttl)s)) ON CONFLICT (project_id, column_id, item_id) DO UPDATE SET lease_id = CASE WHEN <same session> THEN cell_locks.lease_id ELSE excluded.lease_id END, holder_key = excluded.holder_key, holder_name = excluded.holder_name, session_id = excluded.session_id, view_id = excluded.view_id, acquired_at = CASE WHEN <same session> THEN cell_locks.acquired_at ELSE excluded.acquired_at END, renewed_at = now(), expires_at = excluded.expires_at WHERE cell_locks.expires_at <= now() OR (<same session> AND cell_locks.acquired_at > now() - make_interval(secs => %(max)s)) RETURNING *, (extract(epoch FROM expires_at - now()) * 1000)::int`.
    `<same session>` means `cell_locks.session_id = excluded.session_id AND cell_locks.holder_key = excluded.holder_key`.
    The max-hold term in the `DO UPDATE ... WHERE` stops a client looping on same-session acquire at max hold, like renew (angle review R9).
-   Before step 2: `SELECT count(*) FROM cell_locks WHERE project_id = %(p)s AND holder_key = %(h)s AND expires_at > now() AND NOT <pk>`; at `max_per_user` or more raise `TooManyLocks` (429 `too_many_locks`; angle review S8).
+   First of all (before step 1): `pg_advisory_xact_lock(5, hashtext(holder_key))`, so one holder's acquires / take-overs run one at a time (session cleanup and the cap can't race; review fix round). Before step 2: `SELECT count(*) FROM cell_locks WHERE holder_key = %(h)s AND expires_at > now() AND NOT <pk>` (every project: the cap is per `holder_key`); at `max_per_user` or more raise `TooManyLocks` (429 `too_many_locks`; angle review S8). A live lock of the same session past the max hold is replaced with a new lease (a reopen after a 410 `max_hold`, before the release landed), never a 423 naming the caller.
 3. If no row comes back, read the current row and raise `CellLocked(current)` (row + ttl). If that read finds no live row (released in between), retry the upsert once, then raise `CellLocked(None)` (angle review R9).
 4. Otherwise send `pg_notify('cadocmgr_live', encode("lock", ...))`. The payload includes `s` (session), `h = holder_hash(holder_key)` and `l = sha256(lease)[:16]` (the `lockId`) for the hub; never the holder key text or the lease (angle review S7). The hub never forwards `s` or `h` to clients.
 
@@ -432,8 +432,8 @@ CREATE INDEX internal_values_project_updated ON internal_values (project_id, upd
 
 `release_cell_lock(project_id, *, column_id, item_id, lease_id, holder_key, reason="released") -> bool`: `DELETE ... WHERE <pk> AND lease_id = %s AND holder_key = %(h)s`. Send an `unlock` notify only if a row was deleted.
 
-`take_over_cell_lock(project_id, *, column_id, item_id, by_key, by_name, session_id, view_id, lease_id, ttl_s, audit) -> (previous | None, new | None)`, one transaction:
-- `SELECT ... FOR UPDATE`. If there is no live row, return `(None, None)` and the route answers 404.
+`take_over_cell_lock(project_id, *, column_id, item_id, by_key, by_name, session_id, view_id, lease_id, ttl_s, audit, may_take_others) -> (previous | None, new | None)`, one transaction:
+- The holder's advisory xact lock (as acquire), then `SELECT ... FOR UPDATE`. If there is no live row, return `(None, None)` and the route answers 404. A live row of another holder and not `may_take_others` (the caller lacks `edit_settings`) -> `Forbidden` (403): the route's own check ran before the row was locked, and the lock may have changed hands since (review fix round).
 - Release the taker session's other lock (the same `DELETE ... WHERE session_id AND holder_key AND NOT <pk>` + `unlock released` notify as acquire step 1; one lock per session, angle review R11) and apply the `max_per_user` count (429).
 - Delete the old row and send `unlock` (`reason "taken_over"`, `b` = by_name, `l` = the old `lockId`, `y` = 1 when the taker's `holder_key` equals the old holder's, which the hub turns into `byYou`).
 - Insert the new lease and send `lock`.
@@ -453,7 +453,7 @@ CREATE INDEX internal_values_project_updated ON internal_values (project_id, upd
 
 Column writers (`create_internal_column`, `update_internal_column`, `set_internal_column_archived`, `add_internal_columns`, plus any per-kind writer Step 0.3 found): `pg_notify(encode("columns", p, scope, view_id))` before commit. The hub sends project-scope changes to every subscriber of the project and view-scope changes only to subscribers of that view (angle review S11).
 
-View writers (every writer Step 0.3 found: `update_view`, `update_views`, `delete_view`, `reorder_views`, `create_view`, `create_views_atomic`, visibility changes): one `pg_notify(encode("view", p, view_id))` per written view, before commit (council C2, angle reviews S2, R3). A view write is not a column write, but it can list an existing project-scope NYA column on a view, make the view private (its view-scope columns become owner-only) or delete it, so open streams of that view must recheck access + visibility and recompute their column set at once (Task 4).
+View writers (every writer Step 0.3 found except `reorder_views`, whose order changes no stream's access, view or columns (review fix round): `update_view`, `update_views`, `delete_view`, `create_view`, `create_views_atomic`, visibility changes): one `pg_notify(encode("view", p, view_id))` per written view, before commit (council C2, angle reviews S2, R3). A view write is not a column write, but it can list an existing project-scope NYA column on a view, make the view private (its view-scope columns become owner-only) or delete it, so open streams of that view must recheck access + visibility and recompute their column set at once (Task 4).
 
 `internal_columns_stamp(project_id, kind="rfi") -> str`: count + sum(xmin) of `internal_columns` of that kind (the `internal_columns` half of `internal_stamp`, filtered by `item_kind` as the submittals plan's per-kind stamp does). Cheap; never a view input.
 
@@ -502,7 +502,7 @@ Fake store:
   - Notifies:
     - `test_live_notify_order_cell_then_unlock`
     - `test_live_notify_columns_on_every_column_write`
-    - `test_live_notify_view_on_view_write`: `update_view`, `update_views`, `delete_view`, `reorder_views`, `create_view` and a visibility change send one `view` notify per written view; a refused (stale version) view write sends none.
+    - `test_live_notify_view_on_view_write`: `update_view`, `update_views`, `delete_view`, `create_view` and a visibility change send one `view` notify per written view, `reorder_views` none; a refused (stale version) view write sends none.
     - `test_live_notify_columns_carries_scope_and_view`.
     - `test_notify_payload_has_no_upn_or_lease` (store level: captured payloads of acquire / take-over / save).
     - `test_internal_cells_and_changes_skip_ignored_items`: a void RFI's NYA value is in neither.
@@ -570,13 +570,13 @@ Fake store:
   - `cell`: add `(c, i)` to the project's pending batch. The worker thread flushes it 50 ms after the first item: one `store.internal_cells(pid, pairs, preview=NOTES_PREVIEW)`, then one `cells` event per subscriber holding only that subscriber's columns, then any held `unlock{saved}` of that batch.
 - Delivery: `sub.loop.call_soon_threadsafe(_put, sub, event)`. `_put` uses `put_nowait`. On `QueueFull` it empties the queue, puts one `resync{overflow}` and counts the overflow.
 - Filtering: `column_id in sub.columns` for cells, locks and unlocks. The stream route replaces `sub.columns` (an atomic attribute swap) after a `columns` event and at every access recheck (Task 4).
-- `resync_all(reason)`, `catch_up_all(since)` (after a listener reconnect: per local subscriber `internal_changes_since(pid, sub.columns, since)` plus a fresh `list_cell_locks` snapshot, sent as a `cells` frame + a `locks` event; `resync{listener_reconnect}` only for subscribers whose read fails or is over `CATCHUP_MAX_CELLS`; angle review O4), `begin_shutdown()` (sends `bye{shutdown}` with a random 1000-8000 ms `retry` to every queue and refuses new subscribers), `stats()` (counts for admin health).
+- `on_listener_down()` / `on_reconnect(since)` (review fix round, replacing `catch_up_all`): while the listener is not LISTENing (startup, or after a drop) the hub refuses new streams (`LiveBusy`) and ends every open one with `bye{listener_down}`; on every LISTEN start it accepts streams again and ends any still open with `bye{listener_reconnect}`. Each client reconnects with its cursor and catches up through the stream route itself (access, view and columns checked again; values since the cursor; a lock snapshot read after it subscribed, so no later lock event is overwritten). `cursor_now()` = now, never past the listener's last proven-alive pass (`hello.now`, `cells.until`, `tick.now`). `begin_shutdown()` (sends `bye{shutdown}` with a random 1000-8000 ms `retry` to every queue and refuses new subscribers), `stats()` (counts for admin health).
 - The worker is one `ThreadPoolExecutor(max_workers=1, thread_name_prefix="live")`, created by the hub and shut down in `close()`.
 
 `PgListener(settings, on_notify, on_reconnect, *, pass_seconds=5, backoff=(1, 30))` runs on a daemon thread:
 - Connect with `db.listen_connection(settings)`, run `LISTEN cadocmgr_live`, then loop: `for n in conn.notifies(timeout=pass_seconds): on_notify(n.payload)`, and between passes check a `threading.Event` (`stop_event`).
 - After each pass, `conn.execute("SELECT 1")` and set `last_ok_at` (Python UTC, the cursor domain). This keeps the connection alive through Azure idle limits and detects a dead socket. Notifications that arrive between passes wait in psycopg's backlog; nothing is lost.
-- On any error: close the connection (on the listener thread), back off within `backoff` with jitter, reconnect, `LISTEN` again, then call `on_reconnect(last_ok_at - CATCHUP_LOOKBACK_SECONDS)` (which runs `hub.catch_up_all(since)`; angle review O4).
+- On any error: close the connection (on the listener thread), call `on_down()` when it was LISTENing, back off within `backoff` with jitter, reconnect, `LISTEN` again, then call `on_reconnect(last_ok_at - CATCHUP_LOOKBACK_SECONDS)` (every LISTEN start, the first one too; review fix round).
 - **No planned reconnect.** An Entra token is checked only at connect, so a LISTEN connection never needs rotating, and a planned rotation would reload every open tab at once.
 - `stop()` only sets `stop_event` (optionally `conn.cancel_safe()` for a faster wake, never `close()` from another thread: psycopg 3.3.9's `close()` frees the libpq connection without the lock `notifies()` holds; angle reviews R6, O11) and joins with a 6 s timeout. The listener thread closes its own connection.
 - State for health: `listening | reconnecting | stopped`, `last_ok_at`, and the time of the last notify.
@@ -602,7 +602,7 @@ Fake store:
   - `test_columns_event_to_all_project_subscribers`
   - `test_session_sweep_after_grace_spares_renewed`
   - `test_session_sweep_skipped_when_session_still_subscribed` (checked at sweep time: unsubscribe then a resubscribe within the grace -> no release)
-  - `test_listener_reconnect_catch_up_not_resync`: `on_reconnect(since)` sends `cells` + a lock snapshot; a failed or over-limit read -> `resync{listener_reconnect}` for that subscriber only.
+  - `test_listener_down_ends_streams_and_refuses_new`, `test_listener_reconnect_ends_open_streams_and_accepts_again`, `test_cursor_never_past_listener_ok_at` (review fix round).
   - `test_begin_shutdown_sends_bye_and_refuses_new`
   - `test_bad_payload_ignored`
   - `test_notes_preview_and_trunc`
@@ -611,7 +611,7 @@ Fake store:
   `tests/test_live_pg.py`:
   - `test_two_hubs_share_events`: two `LiveHub` + two `PgListener` on one test DB. A value written through the store reaches a subscriber of the other hub within 2 s.
   - `test_lock_events_cross_hub`
-  - `test_listener_reconnect_catches_up`: (listener built with `pass_seconds=0.5, backoff=(0.1, 0.5)`) `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'ca-document-manager-live'`, write a value while it is down -> the subscriber gets that value through the reconnect catch-up within 5 s, then live events flow again.
+  - `test_listener_drop_ends_streams_then_accepts_again`: `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'ca-document-manager-live'` -> the subscriber gets `bye{listener_down}`, new streams are refused until the listener is back, then live events flow again (the catch-up itself is the stream route's, tested in `test_app_live.py`).
   - `test_listener_stop_joins_quickly`: `stop()` returns and the thread has joined within 6 s (no close from another thread).
   - `test_listen_connection_app_name`: the connection shows `application_name = 'ca-document-manager-live'` in `pg_stat_activity`.
   - `test_no_event_on_rollback`
@@ -1441,3 +1441,25 @@ pool `max_size=5` + 3 s checkout, `SKIP_LOG_ROUTES`, `SCRUB_TABLES` in `dump_com
 | R13 | minor | `unlock{expired}` has no sender; rows stay forever | resolved-now: `expired` dropped from the event contract (renew's 410 reason stays), purge on acquire |
 | R14 | minor | Caps per process / per stream | resolved-now (with O5): caps stated per instance; one stream per (tab session, project, view) |
 | R15 | minor | Kill switch still builds the listener | resolved-now: no pool / hub worker / listener when off; store notifies keep being sent (documented in Constraint 10: no hot-file flag plumbing; a NOTIFY with no listener is discarded) |
+
+## Review fix round (Codex + Claude review of the built branch)
+
+| Id | Severity | Finding | Resolution |
+|---|---|---|---|
+| X1 / C1 | major | Take-over: "own other tab" check raced with a teammate's acquire | fixed: `take_over_cell_lock(may_take_others)` judges the holder on the row locked FOR UPDATE (Forbidden); contract + route race test |
+| X2 | major | Grid editor saved against the live row, not the one it opened with | fixed: the grid keeps the opening value + version and sends `baseVersion` / `baseValue`; test |
+| X3 | major | `hello.now` moved the cursor before the catch-up arrived | fixed: a hello with `coveredFrom` keeps the old cursor; coverage starts only with the catch-up's `cells` frame; tests |
+| X4 / C6 | major / minor | Listener catch-up replayed with stale access; lock snapshot could overwrite newer events | fixed by design change: no hub catch-up. Listener down -> streams end `bye{listener_down}` and new ones are refused (LiveBusy); every LISTEN start -> `bye{listener_reconnect}` for any still open; each client catches up through the stream route (access re-checked, snapshot after subscribe) |
+| X5 | major | Late HTTP answers overwrote newer live values | fixed: `patchInternal` applies only a newer version (equal only over a cut preview); edit status settles separately; tests |
+| X6 / C8 | major / nit | Session cleanup + cap not serialized; cap per project | fixed: per-holder `pg_advisory_xact_lock(5, hashtext(holder))` first in acquire / take-over; cap counts every project; contract test |
+| X7 | major | Obsolete acquire answer released the reopened editor's shared lease | fixed: release skips a lease the open editor of that cell shares; an acquire waits for that cell's release in flight; tests |
+| X8 | major | A finished save's unqualified `end()` ended another field's editor | fixed: `begin` returns a handle, `end(handle)` ignores older editors; panel fields end only their own; test |
+| X9 | major | Streams stayed "live" while the listener was down; streams before LISTEN | fixed with X4: hub `listening` flag (false until the first LISTEN), `cursor_now()` never past the listener's last proven pass; tests |
+| X10 | minor | Panel users heard no countdown (modal hides the table's status) | fixed: a polite status line inside the panel's NYA fields; test |
+| C2 | major | Failed save kept the lock; retry got 423 "your other tab" | fixed: `saveOptions().onSettled(saved)` (called by `setInternal`) frees a reservation a failed save kept; every re-send carries the tab's session; tests |
+| C3 | major | Saved unlock for an unloaded item reloaded every tab after 5 s | fixed: guard and reload only for a loaded row; test |
+| C4 | major | Live work on request threads, 10 s checkout on 2 connections | fixed: own `CapacityLimiter(4)` per loop for stream reads, live store `checkout_timeout` 2 s, 0-1 s jitter before mark rechecks |
+| C5 | minor | Every view write sent `columns`; reorder notified every view | fixed: RECHECK sends `columns` only on a change; `reorder_views` sends no notify (spec text updated) |
+| C7 | minor | Replacement ignored the user | fixed: only the same user's (session, view) stream is replaced; test |
+| C9 | nit | Same-session reopen after max hold got 423 naming oneself | fixed: a new lease replaces it (old release a no-op); contract test |
+| C10 | nit | Over-long `session` gave 422 (client stops) | fixed: no `max_length` on `session` / `since`; 400 `bad_session`; test |

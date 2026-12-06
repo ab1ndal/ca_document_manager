@@ -169,6 +169,9 @@ REQUEST_STATEMENT_TIMEOUT_MS = 5000  # request pool: statement_timeout of each c
 # sweeps, access rechecks), so a reconnect wave never takes request connections
 LIVE_POOL_SIZE = 2
 LIVE_STATEMENT_TIMEOUT_MS = 5000
+# a live read that can't get one of those 2 connections soon gives up (a recheck is skipped
+# and tried again later, an enrichment becomes a resync) instead of queueing for 10 s
+LIVE_CHECKOUT_TIMEOUT = 2.0
 # the LISTEN thread's pass (a `SELECT 1` keepalive after each); also bounds how long a
 # shutdown waits for that thread (it stops at the end of its pass)
 LIVE_LISTENER_PASS_SECONDS = 2.0
@@ -502,9 +505,16 @@ def _start_live(app: FastAPI, settings: Settings, live_pool, box, now):
     if not settings.live_updates:
         return app.state.live, None
     if live_pool is not None:
-        hub = live.LiveHub(PostgresStore(live_pool, box=box))
+        # streams are refused until the listener LISTENs (and while it is down); cursors
+        # never run past its last proven-alive pass
+        held: dict = {}
+        hub = live.LiveHub(
+            PostgresStore(live_pool, box=box, checkout_timeout=LIVE_CHECKOUT_TIMEOUT),
+            listening=False, listener_ok_at=lambda: held["listener"].last_ok_at)
         listener = live.PgListener(settings, hub.on_notify, hub.on_reconnect,
-                                   pass_seconds=LIVE_LISTENER_PASS_SECONDS)
+                                   pass_seconds=LIVE_LISTENER_PASS_SECONDS,
+                                   on_down=hub.on_listener_down)
+        held["listener"] = listener
     else:
         store = app.state.store
         clock = now or getattr(store, "now", None)

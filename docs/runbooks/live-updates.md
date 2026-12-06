@@ -27,9 +27,11 @@ Git Bash: prefix `az` calls that take resource ids with `MSYS_NO_PATHCONV=1`.
   second. Values are an overlay on the view rows: a lock or a live value never moves
   `view_generation` or empties a view cache.
 - **Catch-up.** A tab that reconnects sends its cursor (`since`); the server replays the NYA values
-  changed since then (30 s lookback) and a full lock snapshot. A gap over 15 min or 2000 cells,
-  an overflowing tab queue (500 events) or a listener reconnect sends `resync`: the tab quietly
-  reloads its rows.
+  changed since then (30 s lookback) and a full lock snapshot. A gap over 15 min or 2000 cells
+  or an overflowing tab queue (500 events) sends `resync`: the tab quietly reloads its rows.
+  While the server's `LISTEN` connection is down, its streams end (`bye{listener_down}`) and new
+  ones are refused (503 `live_busy`); when it is back, tabs reconnect with their cursor and catch
+  up as above.
 
 ## 2. Kill switch
 
@@ -90,7 +92,7 @@ lost / reconnected, enrich or catch-up failures, closed streams' released locks)
 | --- | --- | --- |
 | no `hello` | auth (401/403) or CORS (browser only: the origin is not in `FRONTEND_URL`) | the status and body from `curl -N`; the browser's Network tab |
 | `hello` but no `: ping` every 15 s | a buffering proxy between browser and API | the stream sends `Cache-Control: no-cache, no-transform` and `X-Accel-Buffering: no`; check what sits in front of the app (front door, a VPN proxy) |
-| many `resyncs1h` | the listener keeps reconnecting: Postgres connectivity (network, firewall, server restarts, Entra token) | `listener`, the `live: listener connection lost` log lines, the server's `pg_stat_activity` |
+| tabs often not live / `listener` `reconnecting` | the listener keeps reconnecting: Postgres connectivity (network, firewall, server restarts, Entra token) | `listener`, the `live: listener connection lost` log lines, the server's `pg_stat_activity` |
 | `overflow1h` > 0 | a tab can't read fast enough (slow network or a stalled tab) | usually harmless: the tab reloads once |
 | locks never clear | the stream-close sweep, the stream or the `pagehide` release | `locksActive`; `live: released ... cell lock(s) of a closed stream` lines; a lease runs out after 20 s in any case, so a lock that stays longer is being renewed by an open tab |
 | "X is editing" shows for minutes | an engineer is really editing (max hold 15 min) or a tab is left open on an editor | an Admin / PM can take over |

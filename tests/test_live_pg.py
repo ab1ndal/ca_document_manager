@@ -1,5 +1,5 @@
 """Live updates across processes (`backend.live.PgListener` + `LiveHub`) on the local Postgres
-test database: NOTIFY delivery between two hubs, the listener's reconnect catch-up, stop, the
+test database: NOTIFY delivery between two hubs, the listener's drop and return, stop, the
 LISTEN connection's application name, and nothing on rollback. Postgres only (skipped without
 `PG_TEST_DB`); run without -n."""
 from __future__ import annotations
@@ -46,9 +46,13 @@ def hubs(pg_store, settings, real_now):
 
     def make(**listener_kw):
         listener_kw.setdefault("pass_seconds", 0.5)  # quick teardown (stop ends the pass)
+        held = {}
         hub = live.LiveHub(pg_store, clock=lambda: datetime.now(UTC), flush_window_s=0.05,
-                           sweep_delay_s=0)
-        listener = live.PgListener(settings, hub.on_notify, hub.on_reconnect, **listener_kw)
+                           sweep_delay_s=0, listening=False,
+                           listener_ok_at=lambda: held["listener"].last_ok_at)
+        listener = live.PgListener(settings, hub.on_notify, hub.on_reconnect,
+                                   on_down=hub.on_listener_down, **listener_kw)
+        held["listener"] = listener
         listener.start()
         assert listener.wait_listening(10), listener.status()
         made.append((hub, listener))
@@ -129,10 +133,15 @@ def test_lock_events_cross_hub(pg_store, hubs):
     _run(body())
 
 
-def test_listener_reconnect_catches_up(pg_store, hubs, real_now):
+def test_listener_drop_ends_streams_then_accepts_again(pg_store, hubs, real_now):
+    # a dropped LISTEN connection: open streams end (`bye{listener_down}`; the client
+    # reconnects with its cursor and catches up through the stream route), new ones are
+    # refused until the listener is back, then events flow again
+    from backend.errors import LiveBusy
+
     col = _lk_setup(pg_store)
     real_now.set(datetime.now(UTC))
-    hub, listener = hubs(pass_seconds=0.5, backoff=(0.1, 0.5))
+    hub, listener = hubs(pass_seconds=0.5, backoff=(0.3, 0.5))
 
     async def body():
         sub = _sub()
@@ -142,18 +151,23 @@ def test_listener_reconnect_catches_up(pg_store, hubs, real_now):
             conn.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
                          " WHERE application_name = %s AND datname = current_database()",
                          (APP_NAME,))
-        real_now.set(datetime.now(UTC))
-        await asyncio.to_thread(_lk_save, pg_store, col, "r1", "while-down")
-        ev = await _next(sub, "cells", 5)
-        assert [(c["itemId"], c["value"]) for c in ev.data["cells"]] == [("r1", "while-down")]
+        ev = await _next(sub, "bye", 5)
+        assert ev.data == {"reason": "listener_down"}
+        hub.unsubscribe(sub)
+        if not hub.listening:
+            with pytest.raises(LiveBusy):
+                hub.subscribe(_sub(session=S_B, key=LK_B))
+        assert hub.cursor_now() <= datetime.now(UTC)
         deadline = time.monotonic() + 5
         while listener.reconnects == reconnects and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
         assert listener.reconnects > reconnects and listener.status()["state"] == "listening"
-        # live events flow again
+        assert hub.listening
+        again = _sub()
+        hub.subscribe(again)
         real_now.set(datetime.now(UTC))
         await asyncio.to_thread(_lk_save, pg_store, col, "r2", "after")
-        ev = await _next(sub, "cells", 3)
+        ev = await _next(again, "cells", 3)
         assert [c["itemId"] for c in ev.data["cells"]] == ["r2"]
 
     _run(body())

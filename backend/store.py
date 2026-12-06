@@ -1871,9 +1871,11 @@ class Store(Protocol):
     def take_over_cell_lock(self, project_id: str, *, column_id: str, item_id: str,
                             by_key: str, by_name: str | None, session_id: str,
                             view_id: str | None, lease_id: str, ttl_s: float,
-                            max_per_user: int, audit: dict
+                            max_per_user: int, audit: dict, may_take_others: bool = True
                             ) -> tuple[dict | None, dict | None]:
-        """One transaction: no live lock -> (None, None). Else release the taker session's
+        """One transaction: no live lock -> (None, None). A live lock of another holder and
+        not `may_take_others` -> Forbidden (judged on the row as locked, so a lock that
+        changed hands after the caller looked is never taken without the right). Else release the taker session's
         other lock (`unlock` released), TooManyLocks at `max_per_user`, delete the old row
         (`unlock` r "taken_over", b = by_name, y = 1 when the taker has the old holder's
         key), insert the new lease (`lock`) and, between different people only, audit

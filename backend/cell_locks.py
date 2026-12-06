@@ -67,8 +67,11 @@ PAYLOAD_MAX_BYTES = 1000
 CELL_PREVIEW = NOTES_PREVIEW
 
 UNLOCK_REASONS = ("released", "saved", "taken_over", "session_closed")
-RESYNC_REASONS = ("gap", "overflow", "listener_reconnect", "too_old")
-BYE_REASONS = ("max_age", "access", "shutdown", "view_gone", "replaced")
+RESYNC_REASONS = ("gap", "overflow", "too_old")
+# listener_down / listener_reconnect: the hub's LISTEN connection dropped (or came back after a
+# gap); the client reconnects with its cursor and the stream catches up, access checked again
+BYE_REASONS = ("max_age", "access", "shutdown", "view_gone", "replaced", "listener_down",
+               "listener_reconnect")
 
 _SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 _EVENT_RE = re.compile(r"^[a-z_]+$")

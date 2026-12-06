@@ -2046,7 +2046,9 @@ def test_lifespan_uses_separate_sync_pool(monkeypatch, clock):
         assert by_pool[id(req_pool)] == {"checkout_timeout": 3.0}  # no SET LOCAL per tx
         assert by_pool[id(sync_pool)] == {}  # the sync store is on the sync pool
         assert by_pool[id(warm_pool)] == {}
-        assert by_pool[id(live_pool)] == {}  # the live hub's store is on the live pool
+        # the live hub's store is on the live pool, failing fast when both are busy
+        assert by_pool[id(live_pool)] == {"checkout_timeout": app_mod.LIVE_CHECKOUT_TIMEOUT}
+        assert app.state.live.listening is False  # until the listener LISTENs
         assert len(boxes) == 4 and all(b is boxes[0] for b in boxes) and boxes[0].encrypting
         assert app.state.registry.prewarm_store is not app.state.store
     assert req_pool.closed and sync_pool.closed and warm_pool.closed and live_pool.closed

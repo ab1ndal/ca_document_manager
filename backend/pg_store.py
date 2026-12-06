@@ -20,7 +20,7 @@ from psycopg_pool import ConnectionPool, PoolTimeout
 from backend import cell_locks as cl
 from backend import db, item_kinds
 from backend import internal_columns as ic
-from backend.errors import (AccAuthExpired, CellLocked, Conflict, DuplicateName,
+from backend.errors import (AccAuthExpired, CellLocked, Conflict, DuplicateName, Forbidden,
                             InternalValueConflict, RulesChanged, StaleCatalog,
                             StaleInternalColumn, StaleRule, StaleSettings, StaleView,
                             TooManyLocks, ViewHasInternalColumns)
@@ -143,6 +143,7 @@ BATCH_SIZE = 500
 SYNC_LOCK_CLASS = 1
 INITIALS_LOCK_CLASS = 3  # per-project xact lock serialising member initials changes
 SUBMITTAL_SYNC_LOCK_CLASS = 4  # the submittal sync's session lock (class 3 is never reused)
+CELL_LOCK_HOLDER_CLASS = 5  # per-holder xact lock serialising cell lock acquire / take-over
 # the sync lock class of each document kind (`try_sync_lock(kind=)`)
 _SYNC_LOCK_CLASSES = {"rfi": SYNC_LOCK_CLASS, "submittal": SUBMITTAL_SYNC_LOCK_CLASS}
 # app_config keys of a kind that name platform ids (ACC company / role ids): cleared with the
@@ -400,12 +401,17 @@ _LOCK_PURGE = ("DELETE FROM cell_locks WHERE project_id = %(p)s"
 # one lock per session: this session + holder's other locks (any project)
 _LOCK_SESSION_OTHERS = ("DELETE FROM cell_locks WHERE session_id = %(s)s AND holder_key = %(h)s"
                         f" AND NOT ({_LOCK_PK}) RETURNING {_LOCK_RET}")
-_LOCK_LIVE_COUNT = ("SELECT count(*) FROM cell_locks WHERE project_id = %(p)s"
-                    f" AND holder_key = %(h)s AND expires_at > now() AND NOT ({_LOCK_PK})")
+# the holder's live locks in every project (`LOCK_MAX_PER_USER` is per holder_key), counted
+# under the holder's xact lock (`_LOCK_HOLDER`), so two acquires can't both pass the cap
+_LOCK_LIVE_COUNT = ("SELECT count(*) FROM cell_locks WHERE holder_key = %(h)s"
+                    f" AND expires_at > now() AND NOT ({_LOCK_PK})")
+_LOCK_HOLDER = f"SELECT pg_advisory_xact_lock({CELL_LOCK_HOLDER_CLASS}, hashtext(%(h)s))"
 _LOCK_SAME = "l.session_id = excluded.session_id AND l.holder_key = excluded.holder_key"
 # a live lock of the same session + holder keeps its lease and acquired_at (max hold counts
-# from the first acquire); an expired row, or one past the max hold, starts over
-_LOCK_KEEP = f"{_LOCK_SAME} AND l.expires_at > now()"
+# from the first acquire); an expired row, or one of the same session past the max hold
+# (reopened after a 410 max_hold, before the release landed), starts over with a new lease
+_LOCK_KEEP = (f"{_LOCK_SAME} AND l.expires_at > now()"
+              " AND l.acquired_at > now() - make_interval(secs => %(max)s)")
 _LOCK_UPSERT = (
     f"INSERT INTO cell_locks AS l ({_LOCK_COLS})"
     " VALUES (%(p)s, %(c)s, %(i)s, %(l)s, %(h)s, %(n)s, %(s)s, %(w)s, now(), now(),"
@@ -416,8 +422,7 @@ _LOCK_UPSERT = (
     " session_id = excluded.session_id, view_id = excluded.view_id,"
     f" acquired_at = CASE WHEN {_LOCK_KEEP} THEN l.acquired_at ELSE excluded.acquired_at END,"
     " renewed_at = now(), expires_at = excluded.expires_at"
-    f" WHERE l.expires_at <= now() OR ({_LOCK_SAME}"
-    " AND l.acquired_at > now() - make_interval(secs => %(max)s))"
+    f" WHERE l.expires_at <= now() OR ({_LOCK_SAME})"
     f" RETURNING {_LOCK_RET},"
     " (extract(epoch FROM acquired_at + make_interval(secs => %(max)s) - now()) * 1000)::int")
 _LOCK_LIVE_ROW = f"SELECT {_LOCK_RET} FROM cell_locks WHERE {_LOCK_PK} AND expires_at > now()"
@@ -1775,10 +1780,9 @@ class PostgresStore:
                 cur.executemany(
                     "UPDATE views SET position = %s WHERE project_id = %s AND id = %s",
                     [(i, project_id, vid) for i, vid in enumerate(ids)])
+            # no live `view` notify: an order changes no stream's access, view or columns
             self._audit(conn, project_id, by, "views_reordered",
                         {"before": before, "after": list(ids)})
-            for vid in ids:
-                _notify(conn, cl.view_notify(project_id, vid))
 
     # ------------------------------------------------------------ NYA internal columns
 
@@ -2045,6 +2049,7 @@ class PostgresStore:
              "n": holder_name, "s": session_id, "w": view_id, "ttl": float(ttl_s),
              "max": float(max_hold_s)}
         with self._tx() as conn:
+            conn.execute(_LOCK_HOLDER, q)  # first: session cleanup + cap are per holder
             conn.execute(_LOCK_PURGE, q)
             self._release_session_others(conn, q)
             if conn.execute(_LOCK_LIVE_COUNT, q).fetchone()[0] >= max_per_user:
@@ -2092,15 +2097,19 @@ class PostgresStore:
         return r is not None
 
     def take_over_cell_lock(self, project_id, *, column_id, item_id, by_key, by_name,
-                            session_id, view_id, lease_id, ttl_s, max_per_user, audit):
+                            session_id, view_id, lease_id, ttl_s, max_per_user, audit,
+                            may_take_others=True):
         q = {"p": project_id, "c": column_id, "i": item_id, "l": lease_id, "h": by_key,
              "n": by_name, "s": session_id, "w": view_id, "ttl": float(ttl_s)}
         with self._tx() as conn:
+            conn.execute(_LOCK_HOLDER, q)  # before the row lock, as acquire (no cycle)
             r = conn.execute(f"SELECT {_LOCK_RET}, expires_at > now() FROM cell_locks"
                              f" WHERE {_LOCK_PK} FOR UPDATE", q).fetchone()
             if r is None or not r[-1]:
                 return None, None
             prev = _lock_row(r)
+            if prev["holder_key"] != by_key and not may_take_others:
+                raise Forbidden()  # judged on the locked row: no check-then-act race
             self._release_session_others(conn, q)
             if conn.execute(_LOCK_LIVE_COUNT, q).fetchone()[0] >= max_per_user:
                 raise TooManyLocks()

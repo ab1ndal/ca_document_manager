@@ -1,13 +1,13 @@
 """Live updates in one API process: the `LiveHub` (stream subscribers, fan-out of the
 `cadocmgr_live` NOTIFY events, enrichment of cell events, the held `unlock{saved}`, the
-stream-close lock sweep, the reconnect catch-up, shutdown) and the listeners that feed it:
+stream-close lock sweep, the listener's down / up state, shutdown) and the listeners that feed it:
 `PgListener` (a dedicated LISTEN connection on a daemon thread) and `MemoryListener` (the
 in-memory store's `add_live_listener`, for tests and injected stores).
 
 Plan: docs/superpowers/plans/2026-12-06-cell-lock-live-updates.md (Task 3).
 
 Threads: `on_notify` runs on the listener's thread (Postgres) or the writer's (in memory). It
-only decodes and buckets. Database reads (enrichment, catch-up, sweeps) run on the hub's one
+only decodes and buckets. Database reads (enrichment, sweeps) run on the hub's one
 `live` worker thread, through the store the hub was built with (on Postgres its own small
 `live` pool, never the request pool). Subscriber queues belong to the stream's asyncio loop and
 are reached only through `loop.call_soon_threadsafe` (`_deliver`).
@@ -192,8 +192,15 @@ class LiveHub:
                  flush_window_s: float = cl.ENRICH_WINDOW_SECONDS,
                  sweep_delay_s: float = cl.LOCK_STREAM_CLOSE_GRACE_SECONDS,
                  max_streams: int = cl.LIVE_MAX_STREAMS,
-                 max_sessions_per_user: int = cl.LIVE_MAX_SESSIONS_PER_USER):
+                 max_sessions_per_user: int = cl.LIVE_MAX_SESSIONS_PER_USER,
+                 listening: bool = True,
+                 listener_ok_at: Callable[[], datetime | None] | None = None):
         self.store = store
+        # whether the events of every other process reach this one (a `PgListener` is
+        # LISTENing); while not, `subscribe` refuses (LiveBusy) and no stream is open
+        self._listening = listening
+        # the listener's last proven-alive time: cursors never run past it (`cursor_now`)
+        self._listener_ok_at = listener_ok_at
         self.enabled = enabled
         self._clock = clock or (lambda: datetime.now(UTC))
         self._flush_window = flush_window_s
@@ -217,24 +224,38 @@ class LiveHub:
         self._timers = _Timers(self._submit) if enabled else None
 
     def now(self) -> datetime:
-        """The hub's aware UTC now: the stream cursor domain (`hello.now`, `tick.now`)."""
+        """The hub's aware UTC now (Python time, the `updated_at` domain)."""
         return self._clock()
+
+    def cursor_now(self) -> datetime:
+        """The time a stream's cursor may move to (`hello.now`, `cells.until`, `tick.now`):
+        now, but never past the listener's last proven-alive time, so a reconnect catches up
+        from before any event a dying LISTEN connection lost (the lookback covers the rest)."""
+        now = self._clock()
+        ok_at = self._listener_ok_at() if self._listener_ok_at is not None else None
+        return min(now, ok_at) if ok_at is not None else now
+
+    @property
+    def listening(self) -> bool:
+        return self._listening
 
     # ------------------------------------------------------------ subscribers
 
     def subscribe(self, sub: Subscriber) -> None:
         """Add a stream. An older local stream of the same (session, project, view) ends with
         `bye{replaced}` and frees its slot first. Refused: `LiveOff` (switched off),
-        `LiveBusy` (shutting down, or `max_streams` here), `TooManyStreams` (the user's
-        streams here already span `max_sessions_per_user` distinct sessions)."""
+        `LiveBusy` (shutting down, the listener not LISTENing, or `max_streams` here),
+        `TooManyStreams` (the user's streams here already span `max_sessions_per_user`
+        distinct sessions). Only the same user's stream is replaced."""
         if not self.enabled:
             raise LiveOff()
         replaced: list[Subscriber] = []
         with self._lock:
-            if self._shutting_down or self._closed:
+            if self._shutting_down or self._closed or not self._listening:
                 raise LiveBusy()
             for old in list(self._subs.get(sub.pid, ())):
-                if old.session == sub.session and old.view_id == sub.view_id:
+                if (old.session == sub.session and old.view_id == sub.view_id
+                        and old.user_key == sub.user_key):
                     self._remove(old)
                     replaced.append(old)
             if self._count >= self._max_streams:
@@ -395,7 +416,7 @@ class LiveHub:
 
     def _send_cells(self, pid: str, batch: _Batch) -> None:
         pairs = sorted(batch.pairs)
-        until = cl.format_cursor(self._clock())
+        until = cl.format_cursor(self.cursor_now())
         try:
             found = self.store.internal_cells(pid, pairs, preview=cl.CELL_PREVIEW)
         except Exception as e:
@@ -420,69 +441,36 @@ class LiveHub:
                 ev = frames[key] = _event("cells", {"cells": list(mine), "until": until})
             self._deliver(sub, ev)
 
-    # ------------------------------------------------------------ catch-up, resync
+    # ------------------------------------------------------------ listener state
+
+    def on_listener_down(self) -> None:
+        """The LISTEN connection dropped (listener thread): events of other processes stop
+        arriving. New streams are refused (LiveBusy) and every open one ends with
+        `bye{listener_down}` (a random retry): its client is not live (no coverage) until it
+        reconnects with its cursor, after the listener is back, and catches up there."""
+        with self._lock:
+            self._listening = False
+        self._end_all("listener_down")
 
     def on_reconnect(self, since: datetime) -> None:
-        """The listener is back after a gap: catch every local stream up on the worker."""
-        self._submit(self.catch_up_all, since)
-
-    def catch_up_all(self, since: datetime) -> None:
-        """Per local stream: the NYA values of its columns written since `since` (a `cells`
-        frame) and a fresh lock snapshot (`locks`), plus a `COLUMNS` mark when that kind's
-        columns changed since (a `columns` notify of the gap is lost). A failed or
-        over-`CATCHUP_MAX_CELLS` read -> `resync{listener_reconnect}` for those streams only.
-        One read per (project, column set)."""
+        """The listener LISTENs (first connect, or back after a gap; `since` = where a
+        catch-up would start). Streams are accepted again; any still open (subscribed before
+        the drop was noticed) end with `bye{listener_reconnect}`, so each catches up through
+        its own reconnect: the stream route re-checks access, view and columns, reads the
+        values since its cursor and a fresh lock snapshot (subscribed before that read, so
+        no later lock event is overwritten by it)."""
         with self._lock:
-            subs = [s for group in self._subs.values() for s in group]
-        until = cl.format_cursor(self._clock())
-        reads: dict[tuple[str, frozenset], tuple | None] = {}
-        changed: dict[tuple[str, str], bool] = {}
-        for sub in subs:
-            key = (sub.pid, sub.columns)
-            if key not in reads:
-                reads[key] = self._catch_up_read(sub.pid, sub.columns, since)
-            got = reads[key]
-            if got is None:
-                self._resync(sub, "listener_reconnect")
-                continue
-            cells, locks = got
-            self._deliver(sub, _event("cells", {"cells": cells, "until": until}))
-            self._deliver(sub, _event("locks", {"locks": [
-                cl.lock_json(cl.row_payload(r), sub.session, sub.user_hash) for r in locks]}))
-            ck = (sub.pid, sub.kind)
-            if ck not in changed:
-                try:
-                    changed[ck] = self.store.internal_columns_changed_since(
-                        sub.pid, sub.kind, since)
-                except Exception:
-                    logger.warning("live: catch-up column check failed for project %s",
-                                   sub.pid, exc_info=True)
-                    changed[ck] = True  # unknown: let the stream recompute its columns
-            if changed[ck]:
-                self._deliver(sub, COLUMNS_MARK)
+            self._listening = True
+        self._end_all("listener_reconnect")
 
-    def _catch_up_read(self, pid: str, columns: frozenset, since: datetime):
-        cols = sorted(columns)
-        try:
-            rows = self.store.internal_changes_since(pid, cols, since, cl.CATCHUP_MAX_CELLS,
-                                                     cl.CELL_PREVIEW) if cols else []
-            if rows is None:
-                logger.info("live: catch-up over %d cells for project %s: resync",
-                            cl.CATCHUP_MAX_CELLS, pid)
-                return None
-            locks = self.store.list_cell_locks(pid, cols) if cols else []
-        except Exception as e:
-            logger.warning("live: catch-up read failed for project %s: %s: %s",
-                           pid, type(e).__name__, e)
-            return None
-        cells = [cl.cell_json(r, {"id": r["columnId"], "type": None}, None) for r in rows]
-        return cells, locks
-
-    def resync_all(self, reason: str) -> None:
+    def _end_all(self, reason: str) -> None:
         with self._lock:
             subs = [s for group in self._subs.values() for s in group]
         for sub in subs:
-            self._resync(sub, reason)
+            self._deliver(sub, _event("bye", {"reason": reason},
+                                      retry=cl.shutdown_retry_ms(), type_=BYE))
+
+    # ------------------------------------------------------------ resync
 
     def _resync_where(self, pid: str, keep: Callable[[Subscriber], bool], reason: str) -> None:
         for sub in self._targets(pid, keep):
@@ -603,8 +591,10 @@ class PgListener:
     never pooled: a pool's reset or max lifetime would drop the LISTEN) on a daemon thread.
     Each pass reads notifies for up to `pass_seconds`, then `SELECT 1` (keeps the connection
     alive through idle limits, finds a dead socket) and stamps `last_ok_at` (Python UTC, the
-    cursor domain). Any error: close (on this thread), back off within `backoff` with jitter,
-    reconnect, LISTEN again, then `on_reconnect(last_ok_at - CATCHUP_LOOKBACK_SECONDS)`. No
+    cursor domain). Every LISTEN start (the first one too) calls
+    `on_reconnect(last_ok_at - CATCHUP_LOOKBACK_SECONDS)`; a lost connection after LISTEN calls
+    `on_down()` first. Any error: close (on this thread), back off within `backoff` with
+    jitter, reconnect, LISTEN again. No
     planned reconnect: an Entra token is checked only at connect. `stop()` only sets a flag
     and joins (the pass ends within `pass_seconds`); the thread closes its own connection
     (psycopg's `close()` from another thread races `notifies()`)."""
@@ -613,10 +603,12 @@ class PgListener:
                  on_reconnect: Callable[[datetime], None], *, pass_seconds: float = 5.0,
                  backoff: tuple[float, float] = (1.0, 30.0),
                  connect: Callable[[], Any] | None = None,
-                 clock: Callable[[], datetime] | None = None):
+                 clock: Callable[[], datetime] | None = None,
+                 on_down: Callable[[], None] | None = None):
         self._settings = settings
         self._on_notify = on_notify
         self._on_reconnect = on_reconnect
+        self._on_down = on_down
         self._pass = pass_seconds
         self._backoff = backoff
         self._connect = connect or self._listen_connection
@@ -648,29 +640,30 @@ class PgListener:
 
     def _run(self) -> None:
         delay = self._backoff[0]
-        attempts = 0
+        first = True
         while not self._stop.is_set():
-            attempts += 1
             conn = None
             try:
                 conn = self._connect()
                 with self._conn_lock:
                     self._conn = conn
                 conn.execute("LISTEN " + cl.CHANNEL)
-                if attempts > 1:  # any gap since start(): streams may have missed events
-                    since = (self.last_ok_at or self._clock()) - timedelta(
-                        seconds=cl.CATCHUP_LOOKBACK_SECONDS)
+                # every LISTEN start, the first one too: from start() (or the last proven
+                # pass) to here nothing was delivered; the hub accepts streams from now on
+                since = (self.last_ok_at or self._clock()) - timedelta(
+                    seconds=cl.CATCHUP_LOOKBACK_SECONDS)
+                if not first:
                     self.reconnects += 1
                     logger.info("live: listener reconnected; catching up from %s",
                                 since.isoformat())
-                    try:
-                        self._on_reconnect(since)
-                    except Exception:
-                        logger.exception("live: reconnect catch-up failed to start")
-                attempts = 1
+                first = False
                 self.state = "listening"
                 self.last_ok_at = self._clock()
                 self._listening.set()
+                try:
+                    self._on_reconnect(since)
+                except Exception:
+                    logger.exception("live: reconnect catch-up failed to start")
                 delay = self._backoff[0]
                 while not self._stop.is_set():
                     for n in conn.notifies(timeout=self._pass):
@@ -688,10 +681,16 @@ class PgListener:
             except Exception as e:
                 if self._stop.is_set():
                     break
+                was_listening = self._listening.is_set()
                 self.state = "reconnecting"
                 self._listening.clear()
                 logger.warning("live: listener connection lost (%s: %s); reconnecting in"
                                " ~%.1f s", type(e).__name__, e, delay)
+                if was_listening and self._on_down is not None:
+                    try:
+                        self._on_down()
+                    except Exception:
+                        logger.exception("live: listener-down handler failed")
             finally:
                 self._close(conn)
             if self._stop.is_set():

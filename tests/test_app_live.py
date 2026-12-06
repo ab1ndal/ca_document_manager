@@ -68,6 +68,7 @@ def fast(monkeypatch):
     monkeypatch.setattr(app_live, "STREAM_TICK_SECONDS", 30.0)
     monkeypatch.setattr(app_live, "STREAM_ACCESS_RECHECK_SECONDS", 30.0)
     monkeypatch.setattr(app_live, "STREAM_MAX_SECONDS", 30.0)
+    monkeypatch.setattr(app_live, "MARK_RECHECK_JITTER_SECONDS", 0)
 
 
 # ====================================================================== helpers
@@ -272,6 +273,27 @@ def test_edit_here_by_staff_not_audited(env):
     assert r.status_code == 200 and r.json()["you"] is True
     assert env.store.list_cell_locks(P, ["hot"])[0]["session_id"] == S2
     assert audits(env.store, "cell_lock_taken_over") == []
+
+
+def test_edit_here_race_never_takes_a_teammates_lock(env, monkeypatch):
+    # Staff saw their own lock ("Edit here"); before the take-over ran, that tab saved and Pam
+    # took the cell: the store judges the holder on the row it locks and refuses
+    store = env.store
+    lease = acquire(env).json()["lease"]
+    mine = store.list_cell_locks(P, ["hot"])[0]["holder_key"]
+    real = store.take_over_cell_lock
+
+    def raced(*a, **kw):
+        store.release_cell_lock(P, column_id="hot", item_id=R1, lease_id=lease,
+                                holder_key=mine)
+        assert acquire(env, session=S3, headers=PM_AUTH).status_code == 200
+        return real(*a, **kw)
+
+    monkeypatch.setattr(store, "take_over_cell_lock", raced)
+    r = take_over(env.http, session=S2, headers=AUTH)
+    assert r.status_code == 403 and r.json() == {"error": "forbidden"}
+    assert store.list_cell_locks(P, ["hot"])[0]["holder_key"] == "oid-pm|pm@nya.com"
+    assert audits(store, "cell_lock_taken_over") == []
 
 
 def test_take_over_nothing_to_take_404(env):
@@ -562,8 +584,11 @@ def test_stream_view_not_visible_404(env):
 
 def test_stream_bad_session_400(env):
     with TestClient(env.app) as c:
-        for params in ({"session": "short"}, {}):
+        # an over-long one too: 400 bad_session (the client renews it), never a 422
+        for params in ({"session": "short"}, {}, {"session": "x" * 300}):
             _refused(c.get(stream_url(), headers=AUTH, params=params), 400, "bad_session")
+        r = c.get(lock_url(), headers=AUTH, params={"session": "x" * 300})
+        assert r.status_code == 400 and r.json() == {"error": "bad_session"}
 
 
 def test_stream_refusals_never_event_stream(env):
@@ -844,6 +869,21 @@ def test_view_put_listing_project_column_starts_delivery(env, fast):
             assert put_value(c, "flows", column="cold").status_code == 200
             cells, _ = s.until("cells")
             assert [x["columnId"] for x in cells["cells"]] == ["cold"]
+
+
+def test_view_rename_sends_no_columns_frame(env, fast):
+    with TestClient(env.app) as c:
+        with open_stream(c) as r:
+            s = Live(r)
+            s.until("hello")
+            v = env.store.get_view_def(P, "inc-3")
+            p = c.put(f"{BASE}/views/inc-3", headers=PM_AUTH,
+                      json={"version": v["version"], "name": "INC 3 renamed"})
+            assert p.status_code == 200, p.text
+            assert put_value(c, "after rename").status_code == 200
+            cells, _ = s.until("cells")
+            assert [x["value"] for x in cells["cells"]] == ["after rename"]
+            assert "columns" not in [ev for ev, _ in s.seen]
 
 
 def test_catchup_sends_columns_after_gap(env, fast):

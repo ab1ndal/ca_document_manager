@@ -22,7 +22,8 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 from backend import cell_locks as cl
 from backend import internal_columns as ic
-from backend.errors import (AccAuthExpired, AccError, CellLocked, Conflict, RulesChanged,
+from backend.errors import (AccAuthExpired, AccError, CellLocked, Conflict, Forbidden,
+                            RulesChanged,
                             StaleCatalog, StaleInternalColumn, StaleRule, StaleSettings,
                             StaleView, TooManyLocks, ViewHasInternalColumns)
 from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
@@ -1074,7 +1075,6 @@ class InMemoryStore:
                 self._views[project_id][view_id]["position"] = position
             self._audit_add(project_id, by, "views_reordered",
                             {"before": before, "after": list(ids)})
-        self._emit([cl.view_notify(project_id, vid) for vid in ids])
 
     # ------------------------------------------------------------ NYA internal columns
 
@@ -1348,7 +1348,7 @@ class InMemoryStore:
 
     def _live_count(self, project_id, holder_key, key, skip, now) -> int:
         return sum(1 for k, r in self._cell_locks.items()
-                   if k[0] == project_id and r["holder_key"] == holder_key
+                   if r["holder_key"] == holder_key  # every project (per holder_key)
                    and r["expires_at"] > now and k != key and k not in skip)
 
     def acquire_cell_lock(self, project_id, *, column_id, item_id, lease_id, holder_key,
@@ -1367,8 +1367,7 @@ class InMemoryStore:
                 cur = self._cell_locks.get(key)
                 same = (cur is not None and cur["session_id"] == session_id
                         and cur["holder_key"] == holder_key)
-                if cur is None or cur["expires_at"] <= now or (
-                        same and cur["acquired_at"] > now - timedelta(seconds=max_hold_s)):
+                if cur is None or cur["expires_at"] <= now or same:
                     break
                 current = self._live_lock_row(key)
                 if current is not None:
@@ -1382,7 +1381,9 @@ class InMemoryStore:
                 gone = self._cell_locks.pop(k, None)
                 if gone is not None:
                     events.append(cl.unlock_notify(gone, "released"))
-            keep = same and cur["expires_at"] > now  # a live same-session lock keeps its lease
+            # a live same-session lock keeps its lease, unless past the max hold (new lease)
+            keep = (same and cur["expires_at"] > now
+                    and cur["acquired_at"] > now - timedelta(seconds=max_hold_s))
             row = {"project_id": project_id, "column_id": column_id, "item_id": item_id,
                    "lease_id": cur["lease_id"] if keep else lease_id,
                    "holder_key": holder_key, "holder_name": holder_name,
@@ -1423,7 +1424,8 @@ class InMemoryStore:
         return True
 
     def take_over_cell_lock(self, project_id, *, column_id, item_id, by_key, by_name,
-                            session_id, view_id, lease_id, ttl_s, max_per_user, audit):
+                            session_id, view_id, lease_id, ttl_s, max_per_user, audit,
+                            may_take_others=True):
         key = (project_id, column_id, item_id)
         events: list[str] = []
         with self._lock:
@@ -1431,6 +1433,8 @@ class InMemoryStore:
             prev = self._live_lock_row(key)
             if prev is None:
                 return None, None
+            if prev["holder_key"] != by_key and not may_take_others:
+                raise Forbidden()
             others = self._session_others(project_id, session_id, by_key, key)
             if self._live_count(project_id, by_key, key, set(others), now) >= max_per_user:
                 raise TooManyLocks()

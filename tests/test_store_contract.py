@@ -7940,13 +7940,25 @@ def test_cell_lock_renew_refused_after_max_hold(store, clock):
                                  holder_key=LK_A, ttl_s=20, max_hold_s=900) is not None
 
 
-def test_same_session_reacquire_refused_after_max_hold(store, clock):
+def test_same_session_reacquire_after_max_hold_gets_new_lease(store, clock):
+    # reopened after a 410 max_hold, before the old release landed: a fresh lease, never a
+    # 423 naming the caller
+    _lk_setup(store)
+    row = _lk(store)
+    again = _lk(store, max_hold=0)
+    assert again["holder_key"] == LK_A and again["lease_id"] != row["lease_id"]
+    assert store.release_cell_lock(P, column_id="hot", item_id="r1", lease_id=row["lease_id"],
+                                   holder_key=LK_A) is False  # the late old release: no-op
+    assert [r["lease_id"] for r in store.list_cell_locks(P, ["hot"])] == [again["lease_id"]]
+
+
+def test_same_session_reacquire_past_max_hold_other_session_refused(store, clock):
     from backend.errors import CellLocked
 
     _lk_setup(store)
     row = _lk(store)
     with pytest.raises(CellLocked) as e:
-        _lk(store, max_hold=0)
+        _lk(store, session=S_A2, max_hold=0)
     assert e.value.current["lease_id"] == row["lease_id"]
 
 
@@ -8017,6 +8029,28 @@ def test_take_over_too_many_locks(store, clock):
             r["item_id"] == "r1"] == ["Ann"]
 
 
+def test_take_over_judges_the_holder_on_the_locked_row(store, clock):
+    # the route saw the caller's own lock ("Edit here"); a teammate took the cell meanwhile:
+    # without the right to take others' locks the store refuses on the row it locks
+    from backend.errors import Forbidden
+
+    _lk_setup(store)
+    _lk(store, key=LK_B, name="Bo", session=S_B)
+    with pytest.raises(Forbidden):
+        store.take_over_cell_lock(
+            P, column_id="hot", item_id="r1", by_key=LK_A, by_name="Ann", session_id=S_A2,
+            view_id="inc-3", lease_id="lease-x", ttl_s=20, max_per_user=4, audit={},
+            may_take_others=False)
+    assert [r["holder_name"] for r in store.list_cell_locks(P, ["hot"])] == ["Bo"]
+    assert _ic_audits(store, "cell_lock_taken_over") == []
+    _lk(store, "r2")  # one's own lock: no right needed
+    prev, new = store.take_over_cell_lock(
+        P, column_id="hot", item_id="r2", by_key=LK_A, by_name="Ann", session_id=S_A2,
+        view_id="inc-3", lease_id="lease-y", ttl_s=20, max_per_user=4, audit={},
+        may_take_others=False)
+    assert prev["session_id"] == S_A and new["session_id"] == S_A2
+
+
 def test_edit_here_not_audited(store, clock, live):
     _lk_setup(store)
     _lk(store)
@@ -8070,6 +8104,24 @@ def test_acquire_too_many_locks(store, clock):
         _lk(store, "r5", session="sessionA-0000000005")
     _lk(store, "r4", session="sessionA-0000000004")  # re-acquiring a held one still works
     assert len(store.list_cell_locks(P, ["hot"])) == 4
+
+
+def test_lock_cap_counts_every_project_of_the_holder(store, clock):
+    from backend import cell_locks as cl
+    from backend.errors import TooManyLocks
+
+    _lk_setup(store)
+    for n in range(1, 4):
+        store.acquire_cell_lock("p-other", column_id="c", item_id=f"o{n}",
+                                lease_id=cl.new_lease(), holder_key=LK_A, holder_name="Ann",
+                                session_id=f"sessionO-000000000{n}", view_id=None, ttl_s=20,
+                                max_hold_s=900, max_per_user=4)
+    _lk(store, "r1", session="sessionA-0000000001")
+    with pytest.raises(TooManyLocks):
+        _lk(store, "r2", session="sessionA-0000000002")
+    _lk(store, "r3", key=LK_B, name="Bo", session=S_B)
+    with pytest.raises(TooManyLocks):
+        _lk_take(store, "r3", key=LK_A, name="Ann", session="sessionA-0000000003")
 
 
 def test_expired_locks_purged_on_acquire(store, clock):
@@ -8277,7 +8329,7 @@ def test_live_notify_view_on_view_write(store, clock, live):
     assert _kinds(live.take()) == [("view", "inc-2", None)]
     shared = [v["id"] for v in store.list_views(P, "rfi", None) if v["visibility"] == "shared"]
     store.reorder_views(P, "rfi", list(reversed(shared)), IC_BY)
-    assert sorted(_kinds(live.take())) == sorted(("view", v, None) for v in shared)
+    assert live.take() == []  # an order changes no stream's access, view or columns
     store.delete_view(P, "inc-2", priv["version"], IC_BY)
     assert _kinds(live.take()) == [("view", "inc-2", None)]
     with pytest.raises(StaleView):
