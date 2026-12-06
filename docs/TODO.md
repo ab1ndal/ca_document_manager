@@ -51,7 +51,11 @@ PD = `.../2026-12-05-people-directory.md`.
   before/after **identical, no moves**. PR chain next: 1 small-batch -> 2 A -> 3 B0+B1 -> 4 C1+C2 ->
   5 C3 (needs ACC connect) -> 6 B2+D1 -> 7 internal columns -> 8 ops/admin/dashboard.
   - Release 1/8 merged (GitHub PR #4) and deployed healthy; live at migration 17 (triggers present).
-    PRs 2-4 running as a chain. **Stops before C3**: needs the user's ACC login for the real-sync check.
+    Releases 2/8 (PR #5), 3/8 (#6), 4/8 (#7, C1+C2) merged and deployed healthy (2026-12-05 ~23:30 PT).
+    **Next: 5/8 C3** = `738773c` (needs the user's ACC login for the real-sync check), then 6/8 B2+D1 =
+    `433039a`, 7/8 internal columns = `2620b95` (incl. stage 1-2 review fixes merge 1c3f1a5), 8/8 ops +
+    admin + dashboard = `ef7bca9` + TODO docs. Flaky: `fieldsSection.render.test.jsx:119` failed once in CI
+    (passed on rerun) -> fix.
   - Azure: own workspace `nya-cadocmgr-logs` (centralus, 0.2 GB/day, 30 d); API diagnostics
     `cadocmgr-to-la` repointed there (was `projectfinder-logs`).
   - In progress: `feat/user-answers` (answers 1-39 that build) and the Submittals view plan
