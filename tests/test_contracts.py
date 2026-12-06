@@ -399,34 +399,34 @@ def test_candidate_transition_sets_became_candidate_at(memory_store, clock, rfi_
 
 def test_decision_tombstone_versioning(memory_store):
     ok = lambda row: ("sig1", True)  # noqa: E731
-    d1 = memory_store.decide_atomic(P, 3, "r1", "accepted", None, "sig1", ok, "oid|upn")
+    d1 = memory_store.decide_view_atomic(P, "inc-3", "r1", "accepted", None, "sig1", ok, "oid|upn")
     assert d1.version == 1 and d1.decision == "accepted"
     # stale expected_version None ("no row ever") now conflicts
     with pytest.raises(Conflict):
-        memory_store.decide_atomic(P, 3, "r1", "rejected", None, "sig1", ok, "oid|upn")
-    d2 = memory_store.decide_atomic(P, 3, "r1", None, 1, "sig1", ok, "oid|upn")
+        memory_store.decide_view_atomic(P, "inc-3", "r1", "rejected", None, "sig1", ok, "oid|upn")
+    d2 = memory_store.decide_view_atomic(P, "inc-3", "r1", None, 1, "sig1", ok, "oid|upn")
     assert d2.version == 2 and d2.decision is None
-    assert memory_store.get_decisions(P, 3)["r1"].decision is None  # tombstone kept
+    assert memory_store.get_view_decisions(P, "inc-3")["r1"].decision is None  # tombstone kept
     # ABA: a writer still holding version 1 must fail after the clear
     with pytest.raises(Conflict):
-        memory_store.decide_atomic(P, 3, "r1", "accepted", 1, "sig1", ok, "oid|upn")
-    d3 = memory_store.decide_atomic(P, 3, "r1", "accepted", 2, "sig1", ok, "oid|upn")
+        memory_store.decide_view_atomic(P, "inc-3", "r1", "accepted", 1, "sig1", ok, "oid|upn")
+    d3 = memory_store.decide_view_atomic(P, "inc-3", "r1", "accepted", 2, "sig1", ok, "oid|upn")
     assert d3.version == 3
 
 
 def test_decision_conflicts_on_signature_and_eligibility(memory_store):
     with pytest.raises(Conflict):
-        memory_store.decide_atomic(P, 3, "r1", "accepted", None, "old",
+        memory_store.decide_view_atomic(P, "inc-3", "r1", "accepted", None, "old",
                                    lambda row: ("new", True), "x")
     with pytest.raises(Conflict):
-        memory_store.decide_atomic(P, 3, "r1", "accepted", None, "s",
+        memory_store.decide_view_atomic(P, "inc-3", "r1", "accepted", None, "s",
                                    lambda row: ("s", False), "x")
     called = []
     with pytest.raises(ValueError):
-        memory_store.decide_atomic(P, 3, "r1", "maybe", None, "s",
+        memory_store.decide_view_atomic(P, "inc-3", "r1", "maybe", None, "s",
                                    lambda row: called.append(1) or ("s", True), "x")
     assert called == []
-    assert memory_store.get_decisions(P, 3) == {}
+    assert memory_store.get_view_decisions(P, "inc-3") == {}
 
 
 def test_search_upsert_preserves_custom_attributes(memory_store, rfi_factory):

@@ -3,18 +3,15 @@
 Rows are classified at read time; shared Accept/Reject decisions are applied first
 ("decision-first bucketing"), then the query filter, newState, field picking and sorting.
 
-`legacy` mode (the project's `conditions_mode`, read per request) is today's INC 1-6 code,
-unchanged. `conditions` mode serves saved views: scope rows -> base filter (decision-first on
-the view's decisions) -> view filter -> saved query -> `q`; the old by-name routes alias to the
-shared view of that id or name. `shadow` serves legacy and, sampled, compares it with the
-same-named view's conditions result (counted per project, never raising).
+Every project serves saved views (conditions mode; the legacy and shadow modes are retired):
+scope rows -> base filter (decision-first on the view's decisions) -> view filter -> saved
+query -> `q`; the old by-name routes alias to the shared view of that id or name.
 """
 from __future__ import annotations
 
 import gc
 import logging
 import math
-import random
 import re
 import threading
 import time
@@ -35,12 +32,10 @@ from backend.conditions.engine import compile as compile_condition
 from backend.conditions.fields import PT, with_value_lists
 from backend.conditions.history import received_value
 from backend.conditions.model import CompileError, ConditionContext
-from backend.classify import classify, collect_evidence, evidence_signature
 from backend.conditions.presets import column_keys
 from backend.conditions.tags import parse_view_increment
 from backend.errors import Conflict, NotFound
 from backend.history import activity_timeline, comment_list, replace_mentions
-from backend.named_fields import increment_field
 from backend.fields import (
     ROW_META,
     custom_field_order,
@@ -51,11 +46,10 @@ from backend.fields import (
     search_text,
     strip_increment_terms,
 )
-from backend.rfi_columns import extract_columns, parse_ts
+from backend.rfi_columns import parse_ts
 from backend.acc.fields import STATUS_OPTIONS
 from backend.store import (GROUP_KEYS, PREWARM_RECENT_KEY, STALE_INCREMENTAL_SECONDS,
-                           VIEW_GROUPS, Decision,
-                           StoredRfi, ViewDecision, check_rfi_number, fold_name, is_candidate,
+                           VIEW_GROUPS, StoredRfi, ViewDecision, check_rfi_number, fold_name,
                            split_generation)
 
 log = logging.getLogger(__name__)
@@ -85,13 +79,6 @@ WARN_GROUPS_UPDATING = "RFI groups are being updated for a new received rule"
 WARN_GROUPS_BROKEN = ("The received rule could not be applied — showing the last saved "
                       "groups")
 DEFAULT_GROUP = "with_nya"
-
-SHADOW_RATE = 0.2       # share of legacy view requests compared in `shadow` mode
-SHADOW_MAX_LINES = 20   # differences kept in the shadow record's `last.lines`
-_BUCKET_WORDS = {"items": "included", "review": "to review", "rejected": "rejected",
-                 None: "not listed"}
-_INC_VIEW_ID = re.compile(r"^inc-([1-6])$")
-
 
 NEW_WINDOW = timedelta(hours=24)
 
@@ -1115,10 +1102,6 @@ class _ViewPlan:
     filter: Compiled | None
 
 
-def _default_sample() -> bool:
-    return random.random() < SHADOW_RATE
-
-
 def _group_key(group) -> str:
     """A view group key (`GROUP_KEYS`; None = the default); else ValueError("invalid_group")."""
     if group is None:
@@ -1174,8 +1157,7 @@ def _name_mentions(flat: dict, people: dict) -> None:
 
 class ViewService:
     def __init__(self, store, project_id: str, now: Callable[[], datetime] | None = None, *,
-                 catalog_source: str | None = None, conditions_mode: str | None = None,
-                 shadow_sample: Callable[[], bool] | None = None,
+                 catalog_source: str | None = None,
                  highlight_source: str | None = None, highlight_shadow: bool = True,
                  prewarm: GroupPrewarmer | None = None, prewarm_store=None,
                  generation_ttl: float = 0.0):
@@ -1198,9 +1180,6 @@ class ViewService:
         self.now = now or getattr(store, "now", None) or (lambda: datetime.now(timezone.utc))
         # None = `FIELD_CATALOG_SOURCE`, read per request (switching needs no rebuild)
         self.catalog_source = catalog_source
-        # None = the project's `conditions_mode`, read per request; else an in-process override
-        self.conditions_mode = conditions_mode
-        self.shadow_sample = shadow_sample or _default_sample
         # None = the project's `highlight_source`, read per request; else an in-process override
         self.highlight_source = highlight_source
         # False: the legacy source never compares with (or counts) the project's rules
@@ -1211,23 +1190,7 @@ class ViewService:
         # request contexts per kind: (key with the view generation, context) - `_cached_ctx`
         self._ctx_cache: dict[Any, tuple] = {}
 
-    def effective_mode(self, project: dict | None = None) -> str:
-        """`legacy` | `shadow` | `conditions`: the override, else the project's column.
-        `project`: the row the request already read (None = read it)."""
-        if project is None:
-            project = self.store.get_project(self.project_id)
-        return cproject.effective_mode(project or {}, self.conditions_mode)
-
     # ------------------------------------------------------------------ helpers
-
-    @staticmethod
-    def _resolve(view) -> tuple[str, int]:
-        """Canonical view name and increment; NotFound for anything but INC 1-6 (the retired
-        "Custom Search" view included)."""
-        n = parse_view_increment(view)
-        if n is None:
-            raise NotFound()
-        return f"INC {n}", n
 
     def _catalog(self, store=None) -> Catalog:
         """The project's field catalog; built once per request (`_context` / `rfi_detail`),
@@ -1282,30 +1245,16 @@ class ViewService:
         return cproject.context(self.store, self.project_id, catalog=catalog,
                                 now=self.now().astimezone(PT))
 
-    def _context(self, project: dict | None = None) -> dict:
-        ctx = self._base_context()
-        ctx["highlights"] = self._highlights(ctx["catalog"], project=project)
-        return ctx
-
     def _base_context(self) -> dict:
         identity = self.store.get_acc_identity(self.project_id)
         types = self.store.get_config(self.project_id, "rfi_types") or {}
         catalog = self._catalog()
         # cell text: every option's label ("Unnamed option N" when unnamed, never an id)
         option_map = catalog.option_display_labels()
-        increment = increment_field(catalog)
-        if increment.key is None:
-            log.warning("project %s: %s", self.project_id, increment.warning())
         return {
             "identity": identity,
             "user_id": identity.get("user_id") if identity else None,
             "types": types,
-            # The Increment field is found by name (`named_fields`); user decision: its options
-            # stay field-list-only for a field the field list knows (UCSF), so a catalog name
-            # can never move an RFI between INC buckets
-            "options": increment.options,
-            "increment_key": increment.key,
-            "increment_warning": increment.warning(),
             "locations": self.store.get_locations(self.project_id),
             "option_map": option_map,
             "date_keys": catalog.date_keys(),
@@ -1349,28 +1298,8 @@ class ViewService:
             return "updated"
         return None
 
-    def _bucket(self, rfi: StoredRfi, n: int, ctx: dict,
-                decisions: dict[str, Decision]) -> tuple[str | None, dict]:
-        """Decision-first bucketing. Returns (bucket or None = not shown, meta)."""
-        data = rfi.data
-        ev = collect_evidence(data, ctx["types"], ctx["options"], ctx["increment_key"])
-        sig = evidence_signature(ev)
-        meta = {"signature": sig, "decision": None, "decisionVersion": None,
-                "decisionStale": False}
-        cls = classify(ev, n)
-        meta["matchedBy"] = cls.matched_by if cls else ""
-        meta["reason"] = cls.reason if cls else ""
-        d = decisions.get(data.get("id"))
-        decided = self._decision_first(meta, d, d is not None and d.signature == sig,
-                                       cls is not None)
-        if decided is not None:
-            return decided, meta
-        if cls is None:
-            return None, meta
-        return ("items" if cls.tier == "high" else "review"), meta
-
     @staticmethod
-    def _decision_first(meta: dict, d: Decision | ViewDecision | None, fresh: bool,
+    def _decision_first(meta: dict, d: ViewDecision | None, fresh: bool,
                         matched: bool) -> str | None:
         """Apply a stored decision to `meta`: the bucket it decides (a fresh decision on a
         matching RFI -> items / rejected; else stale -> review), None when there is none."""
@@ -1463,79 +1392,21 @@ class ViewService:
 
     def get_view(self, view, user, q: str = "", fields=None, group: str | None = DEFAULT_GROUP,
                  notices: bool = False) -> dict:
-        """The by-name view route. `conditions` mode: the shared view whose id or name is
-        `view` (an INC-named view drops `q`'s terms for its own increment, as today) with the
-        group `group` (as `get_view_rows`); otherwise today's INC 1-6 view (`group` and
-        `notices` ignored), compared (sampled) with the conditions result in `shadow` mode.
-        Unknown group -> ValueError("invalid_group")."""
+        """The by-name view route: the shared view whose id or name is `view` (an INC-named
+        view drops `q`'s terms for its own increment, as before) with the group `group` (as
+        `get_view_rows`). Unknown group -> ValueError("invalid_group")."""
         t0 = time.perf_counter()
         group = _group_key(group)
         gen = self._generation()  # first: see get_view_rows
         project = self.store.get_project(self.project_id) or {}  # read once per request
-        mode = cproject.effective_mode(project, self.conditions_mode)
-        if mode == "conditions":
-            saved = self._alias(view)
-            terms = parse_query(q)
-            n = parse_view_increment(saved["name"])
-            if n is not None:
-                terms = strip_increment_terms(terms, n)
-            return self._view_rows(saved, user, terms, fields, t0=t0, project=project,
-                                   group=group, notices=notices, gen=gen)
-        name, n = self._resolve(view)
-        result = self._legacy_view(name, n, user, q, fields, t0, project=project, gen=gen)
-        if mode == "shadow" and self._sampled():
-            self._shadow(name, n, result, user, q)
-        return result
-
-    def _legacy_view(self, name: str, n: int, user, q: str, fields, t0: float, *,
-                     project: dict | None = None, gen: str | None = None) -> dict:
-        fields = self._parse_fields(fields)
-        ctx = self._cached_ctx(gen, "legacy", lambda: self._context(project))
-        warnings = self._base_warnings(ctx)
-        if ctx["increment_warning"]:
-            warnings.append(ctx["increment_warning"])
-
-        rfis = (self.store.open_candidates(self.project_id, ctx["user_id"])
-                if ctx["user_id"] else [])
-        decisions = self.store.get_decisions(self.project_id, n)
-        terms = strip_increment_terms(parse_query(q), n)
-        last = self.store.get_last_seen(self.project_id, user.oid, name)
-
-        out: dict[str, list[dict]] = {b: [] for b in BUCKETS}
-        new = updated = pending = 0
-        shown: list[tuple[StoredRfi, str, dict, str | None]] = []
-        for rfi in rfis:
-            if not rfi.has_detail:
-                pending += 1
-            bucket, meta = self._bucket(rfi, n, ctx, decisions)
-            if bucket is None or not matches_query(rfi.data, terms):
-                continue
-            state = self._new_state(rfi, last)
-            new += state == "new"
-            updated += state == "updated"
-            shown.append((rfi, bucket, meta, state))
-        derived = self._derived([s[0] for s in shown], fields)
-        for rfi, bucket, meta, state in shown:
-            out[bucket].append(self._row(rfi, meta, state, fields, ctx, derived))
-        for rows in out.values():
-            rows.sort(key=lambda r: str(r.get("customIdentifier") or ""), reverse=True)
-
-        sync = self._sync_warnings(warnings, user, ctx, pending)
-        duration_ms = (time.perf_counter() - t0) * 1000.0
-        log.info("view %s (legacy): %d candidates, %.1f ms (full: %d evaluated)", name,
-                 len(rfis), duration_ms, len(rfis))
-        return {
-            "view": name,
-            "increment": n,
-            "generatedAt": self.now().isoformat(),
-            **out,
-            "warnings": warnings,
-            "sync": sync,
-            "counts": {"items": len(out["items"]), "review": len(out["review"]),
-                       "rejected": len(out["rejected"]), "new": new, "updated": updated},
-            "flagDefs": ctx["highlights"].defs,
-            "durationMs": duration_ms,  # for Server-Timing; not part of the view contract
-        }
+        cproject.effective_mode(project)  # logs a row still on a retired mode
+        saved = self._alias(view)
+        terms = parse_query(q)
+        n = parse_view_increment(saved["name"])
+        if n is not None:
+            terms = strip_increment_terms(terms, n)
+        return self._view_rows(saved, user, terms, fields, t0=t0, project=project,
+                               group=group, notices=notices, gen=gen)
 
     @staticmethod
     def _base_warnings(ctx: dict) -> list[str]:
@@ -1653,6 +1524,8 @@ class ViewService:
         ctx["highlights"] = self._highlights(ctx["catalog"], cctx, shadow=highlight_shadow,
                                              project=project)
         ctx["received"] = self._received_spec(cctx)
+        # the condition context read the people already: mention names reuse that read
+        ctx["people"] = cctx.people_names
         return ctx, cctx
 
     def _own_view(self, view_id, user) -> dict:
@@ -1741,7 +1614,7 @@ class ViewService:
         stored `view_group` (the marks are never evaluated here) with a warning, counted from
         that same list."""
         want = VIEW_GROUPS.get(group)  # None = all three groups
-        scope = cproject.scope_predicate(self.store, self.project_id, cctx)
+        scope = cproject.scope_predicate(self.store, self.project_id, cctx, project=project)
         scope_ok = (not isinstance(scope, CompileError)
                     and scope[1] == project.get("scope_hash"))
         inv = cproject.involvement_predicate(self.store, self.project_id, cctx)
@@ -1824,22 +1697,21 @@ class ViewService:
 
     def get_view_rows(self, view_id, user, q: str = "", fields=None,
                       group: str | None = DEFAULT_GROUP, notices: bool = False) -> dict:
-        """A saved view's rows (any mode): today's view payload plus `viewId`, `hasReview` and
-        `increment` (N for a view named "INC N", else None). `q` is applied as typed. Others'
-        private views and unknown ids -> NotFound; unknown group -> ValueError("invalid_group").
-        `conditions` mode: only the rows of `group` (GROUP_KEYS, default "With NYA now"),
-        plus `group`, `groupCounts`, `coverage` and (when `notices`) `notices`
-        (`_group_payload`); other modes ignore `group` and `notices`."""
+        """A saved view's rows: the view payload plus `viewId`, `hasReview` and `increment` (N
+        for a view named "INC N", else None). `q` is applied as typed. Others' private views and
+        unknown ids -> NotFound; unknown group -> ValueError("invalid_group"). Only the rows of
+        `group` (GROUP_KEYS, default "With NYA now"), plus `group`, `groupCounts`, `coverage`
+        and (when `notices`) `notices` (`_group_payload`)."""
         t0 = time.perf_counter()
         group = _group_key(group)
         # read first: whatever is read after it is at least as new, so a result cached under
         # it is never older than the generation it is filed under
         gen = self._generation()
         project = self.store.get_project(self.project_id) or {}  # read once per request
+        cproject.effective_mode(project)  # logs a row still on a retired mode
         view = self._own_view(view_id, user)
-        grouped = cproject.effective_mode(project, self.conditions_mode) == "conditions"
         return self._view_rows(view, user, parse_query(q), fields, t0=t0, project=project,
-                               group=group if grouped else None, notices=notices, gen=gen)
+                               group=group, notices=notices, gen=gen)
 
     def _build_group(self, view: dict, user, terms: list[str], fields, ctx: dict,
                      cctx: ConditionContext, *, saved_query: bool, project: dict | None,
@@ -1948,8 +1820,7 @@ class ViewService:
         Discipline / Category values read from every RFI)."""
         key = (id(self._cache_store), self.project_id, view["id"],
                fields if not isinstance(fields, list) else tuple(fields), saved_query,
-               highlight_shadow, self.conditions_mode, self.highlight_source,
-               self.highlight_shadow)
+               highlight_shadow, self.highlight_source, self.highlight_shadow)
         context = (split_generation(gen)[1], self.catalog_source or default_source(),
                    cctx.now_pt.astimezone(PT).date(), ctx["catalog"], cctx.catalog)
         return ROW_MEMOS.get(key, context, self._cache_store)
@@ -1971,8 +1842,8 @@ class ViewService:
             key = (id(self._cache_store), self.project_id, view["id"], group,
                    fields if not isinstance(fields, list) else tuple(fields), saved_query,
                    highlight_shadow, bool(getattr(user, "is_admin", False)),
-                   self._ctx_key(gen, "group"), self.conditions_mode,
-                   self.highlight_source, self.highlight_shadow)
+                   self._ctx_key(gen, "group"), self.highlight_source,
+                   self.highlight_shadow)
         built = GROUP_CACHE.get(key) if key is not None else None
         if built is not None:
             return built, False, True
@@ -2034,8 +1905,6 @@ class ViewService:
         if self._prewarm_view is None:
             sib = ViewService(self.prewarm_store, self.project_id, now=self.now,
                               catalog_source=self.catalog_source,
-                              conditions_mode=self.conditions_mode,
-                              shadow_sample=self.shadow_sample,
                               highlight_source=self.highlight_source,
                               highlight_shadow=self.highlight_shadow)
             sib._cache_store = self._cache_store
@@ -2047,12 +1916,9 @@ class ViewService:
         """The project's entry point as (view id, fields, group): the default group of the
         view the UI opens when none is remembered (its first shared view, as `list_views`
         orders them), with the fields the UI asks it with (the view's enabled columns, None
-        when it has none). [] unless the project is in `conditions` mode (legacy views are
-        never cached) and has a shared view. Read through `prewarm_store`."""
+        when it has none). [] when the project has no shared view. Read through
+        `prewarm_store`."""
         svc = self._prewarm_service()
-        project = svc.store.get_project(self.project_id) or {}
-        if cproject.effective_mode(project, self.conditions_mode) != "conditions":
-            return []
         shared = svc.store.list_views(self.project_id, "rfi", None)
         if not shared:
             return []
@@ -2064,15 +1930,12 @@ class ViewService:
                       health: bool = False) -> bool:
         """Build (and cache) a saved view's group as `get_view_rows` does, without any
         per-user state, at the current view generation, through `prewarm_store`; True if
-        built, False if already cached, being built elsewhere or the project is not in
-        `conditions` mode. `health` (an entry-point group): also the project's coverage
+        built, False if already cached or being built elsewhere. `health` (an entry-point group): also the project's coverage
         counts managers' requests add (`HEALTH_CACHE`). NotFound: the view is gone;
         NotCacheable: the group can't be cached (nothing to pre-warm)."""
         svc = self._prewarm_service()
         gen = svc.store.view_generation(self.project_id)  # first: see get_view_rows
         project = svc.store.get_project(self.project_id) or {}
-        if cproject.effective_mode(project, self.conditions_mode) != "conditions":
-            return False
         view = svc._own_view(view_id, user)
         _, built, cacheable = svc._group_result(
             view, user, [], svc._parse_fields(fields), saved_query=saved_query,
@@ -2090,7 +1953,7 @@ class ViewService:
                    highlight_shadow: bool = True, project: dict | None = None,
                    group: str | None = None, notices: bool = False,
                    gen: str | None = None) -> dict:
-        """`group` None: every scope row (the shadow comparison, non-conditions modes).
+        """`group` None: every scope row.
         `gen` (`Store.view_generation`, read before anything else of the request): the
         request context and, for a group, the built group (`GROUP_CACHE`) are reused while it
         is unchanged; None = built from the store."""
@@ -2145,91 +2008,6 @@ class ViewService:
             "durationMs": duration_ms,  # for Server-Timing; not part of the view contract
         }
 
-    # ------------------------------------------------------------------ shadow comparison
-
-    def _sampled(self) -> bool:
-        try:
-            return bool(self.shadow_sample())
-        except Exception:  # noqa: BLE001 - the shadow never affects the legacy answer
-            log.warning("conditions shadow: sampling failed", exc_info=True)
-            return False
-
-    def _shadow(self, name: str, n: int, result: dict, user, q: str) -> None:
-        """Compare the legacy `result` with the same-named shared view's conditions result
-        (bucket membership and per-row decision freshness, same `q` terms; the saved query is
-        not applied because the legacy result has none) and count it; never raises. No
-        same-named view (not migrated) -> nothing recorded."""
-        try:
-            view = next((v for v in self.store.list_views(self.project_id, "rfi", None)
-                         if fold_name(v["name"]) == fold_name(name)), None)
-            if view is None:
-                return
-            # the legacy build already counted this request's highlight shadow
-            other = self._view_rows(view, user, strip_increment_terms(parse_query(q), n), None,
-                                    saved_query=False, highlight_shadow=False)
-            lines = self._differences(result, other, view["id"])
-            last = None
-            if lines:
-                last = {"view": name, "at": self.now().isoformat(),
-                        "lines": lines[:SHADOW_MAX_LINES]}
-                log.warning("conditions shadow: %s differs in %d RFIs: %s", name, len(lines),
-                            "; ".join(lines[:5]))
-            self.store.record_shadow(self.project_id, 1, 1 if lines else 0, last)
-        except Exception:  # noqa: BLE001 - the shadow never affects the legacy answer
-            log.warning("conditions shadow comparison for %s failed", name, exc_info=True)
-
-    def _differences(self, legacy: dict, cond: dict, view_id: str) -> list[str]:
-        """One line per RFI (named by number, never by id) whose bucket or decision freshness
-        differs. "Stale stays stale" is intended, not a difference: a decision already stale
-        at migration (v2 signature None) that the RFI was later edited back to is fresh in
-        legacy but stays stale (to review) in the view."""
-        def index(res):
-            return {r["id"]: (b, r) for b in BUCKETS for r in res[b]}
-
-        a, b = index(legacy), index(cond)
-        decisions: dict[str, ViewDecision] | None = None
-        lines: list[tuple[str, str]] = []
-        for rid in set(a) | set(b):
-            bucket_a, row_a = a.get(rid, (None, None))
-            bucket_b, row_b = b.get(rid, (None, None))
-            stale_a = bool(row_a and row_a.get("decisionStale"))
-            stale_b = bool(row_b and row_b.get("decisionStale"))
-            if bucket_a == bucket_b and stale_a == stale_b:
-                continue
-            if (row_a and row_b and bucket_a in ("items", "rejected") and bucket_b == "review"
-                    and not stale_a and stale_b and row_a.get("decision") == row_b.get("decision")):
-                if decisions is None:
-                    decisions = self.store.get_view_decisions(self.project_id, view_id)
-                d = decisions.get(rid)
-                if d is not None and d.signature is None:
-                    continue
-            number = str((row_a or row_b).get("customIdentifier") or "").strip()
-            label = f"RFI {number}" if number else "An RFI without a number"
-            if bucket_a != bucket_b:
-                text = (f"{label}: {_BUCKET_WORDS[bucket_a]} in legacy, "
-                        f"{_BUCKET_WORDS[bucket_b]} with conditions")
-            else:
-                text = (f"{label}: decision {'stale' if stale_a else 'current'} in legacy, "
-                        f"{'stale' if stale_b else 'current'} with conditions")
-            lines.append((number, text))
-        lines.sort(key=lambda t: t[0], reverse=True)
-        return [text for _, text in lines]
-
-    def _current(self, name: str, n: int, rfi_id: str, user, ctx: dict
-                 ) -> tuple[dict | None, str | None]:
-        """The current full row (all fields) and bucket for one RFI, or (None, None) if hidden."""
-        rfi = self.store.get_rfi(self.project_id, rfi_id)
-        if rfi is None or not is_candidate(extract_columns(rfi.data), rfi.deleted_at is not None,
-                                           ctx["user_id"]):
-            return None, None
-        decisions = self.store.get_decisions(self.project_id, n)
-        bucket, meta = self._bucket(rfi, n, ctx, decisions)
-        if bucket is None:
-            return None, None
-        last = self.store.get_last_seen(self.project_id, user.oid, name)
-        derived = self._derived([rfi], "*")
-        return self._row(rfi, meta, self._new_state(rfi, last), "*", ctx, derived), bucket
-
     # ------------------------------------------------------------------ one RFI (detail panel)
 
     @staticmethod
@@ -2280,15 +2058,12 @@ class ViewService:
         types = reads.get_config(self.project_id, "rfi_types") or {}
         type_name = str(types.get(data.get("rfiTypeId")) or "").strip() or None
         extra = self.store.get_rfi_derived(self.project_id, [rfi_id]).get(rfi_id) or {}
-        cctx = (self._conditions_context(catalog)
-                if self.effective_mode(project) == "conditions" else None)
-        spec = self._received_spec(cctx) if cctx is not None else None
-        received = self._received(data, extra, spec)
+        cctx = self._conditions_context(catalog)
+        received = self._received(data, extra, self._received_spec(cctx))
         files = display_files(extra)
         history = self.store.get_rfi_history(self.project_id, rfi_id)
         # the condition context read the people already (`store.get_people`)
-        people = (cctx.people_names if cctx is not None
-                  else self.store.get_people(self.project_id))
+        people = cctx.people_names
         _name_mentions(flat, people)
         timeline_ctx = {"people": people, "locations": locations,
                         "types": types, "attr_labels": labels, "option_map": option_map,
@@ -2335,64 +2110,17 @@ class ViewService:
 
     def decide(self, view, rfi_id: str, decision: str | None, expected_version: int | None,
                signature: str, user, *, project: dict | None = None) -> dict:
-        """The by-name decision route. `conditions` mode aliases to the view (`decide_view`);
-        otherwise today's decision, mirrored into the `inc-N` view's decisions (with its v2
-        signature) when the project has that view with a base filter. `project`: the row the
-        request already read (None = read it)."""
-        if self.effective_mode(project) == "conditions":
-            return self._decide_view(self._alias(view), rfi_id, decision, expected_version,
-                                     signature, user)
-        name, n = self._resolve(view)
-        ctx = self._context()
-
-        def evaluate(rfi: StoredRfi | None) -> tuple[str | None, bool]:
-            if rfi is None:
-                return None, decision is None
-            ev = collect_evidence(rfi.data, ctx["types"], ctx["options"],
-                                  ctx["increment_key"])
-            candidate = is_candidate(extract_columns(rfi.data), rfi.deleted_at is not None,
-                                     ctx["user_id"])
-            eligible = (candidate and classify(ev, n) is not None) or decision is None
-            return evidence_signature(ev), eligible
-
-        mirror = self._legacy_mirror(n, ctx)
-        extra = {"mirror": mirror} if mirror is not None else {}
-        try:
-            self.store.decide_atomic(self.project_id, n, rfi_id, decision, expected_version,
-                                     signature, evaluate, f"{user.oid}|{user.upn}", **extra)
-        except Conflict:
-            row, bucket = self._current(name, n, rfi_id, user, ctx)
-            raise Conflict(row, bucket) from None
-        row, bucket = self._current(name, n, rfi_id, user, ctx)
-        return {"row": row, "bucket": bucket}
-
-    def _legacy_mirror(self, n: int, ctx: dict
-                       ) -> Callable[[StoredRfi | None], tuple[str, str] | None] | None:
-        """`row -> ("inc-N", v2 signature)` when the project has view `inc-N` with a usable base
-        filter, else None (nothing mirrored; a legacy decision never fails because of it)."""
-        view_id = f"inc-{n}"
-        try:
-            view = self.store.get_view_def(self.project_id, view_id)
-            if not view or not isinstance(view.get("base_filter"), dict):
-                return None
-            base = compile_base(view["base_filter"], self._conditions_context(ctx["catalog"]))
-        except Exception:  # noqa: BLE001 - the legacy decision stands on its own
-            log.warning("view %s: decision not mirrored", view_id, exc_info=True)
-            return None
-        if isinstance(base, CompileError):
-            log.warning("view %s: decision not mirrored: %s", view_id, "; ".join(base.messages))
-            return None
-        return lambda rfi: None if rfi is None else (view_id, base.signature(rfi.data))
+        """The by-name decision route: aliases to the view (`decide_view`). `project` is
+        unused (kept for the route's call)."""
+        return self._decide_view(self._alias(view), rfi_id, decision, expected_version,
+                                 signature, user)
 
     def decide_view(self, view_id, rfi_id: str, decision: str | None,
                     expected_version: int | None, signature: str, user, *,
                     project: dict | None = None, view: dict | None = None) -> dict:
-        """Accept / Reject (None = clear) on a saved view with a review pile, `conditions` mode
-        only (else ValueError("conditions_not_enabled")); `inc-N` views also write the legacy
-        decision (both signatures until phase F). Conflict(current row, bucket) as `decide`.
-        `view`: the definition the route already read and checked (`stored_view`)."""
-        if self.effective_mode(project) != "conditions":
-            raise ValueError("conditions_not_enabled")
+        """Accept / Reject (None = clear) on a saved view with a review pile; written to the
+        view's decisions only. Conflict(current row, bucket) when the expected version is
+        stale. `view`: the definition the route already read and checked (`stored_view`)."""
         if view is None:
             view = self._own_view(view_id, user)
         return self._decide_view(view, rfi_id, decision, expected_version, signature, user)
@@ -2419,22 +2147,10 @@ class ViewService:
                       and base.bucket(data) is not None)
             return base.signature(data), listed or decision is None
 
-        m = _INC_VIEW_ID.match(view["id"])
-        mirror = None
-        if m is not None:
-            n = int(m.group(1))
-
-            def mirror(rfi: StoredRfi | None) -> tuple[int, str] | None:
-                if rfi is None:
-                    return None
-                ev = collect_evidence(rfi.data, ctx["types"], ctx["options"],
-                                  ctx["increment_key"])
-                return n, evidence_signature(ev)
-
         try:
             self.store.decide_view_atomic(self.project_id, view["id"], rfi_id, decision,
                                           expected_version, signature, evaluate,
-                                          f"{user.oid}|{user.upn}", mirror=mirror)
+                                          f"{user.oid}|{user.upn}")
         except Conflict:
             row, bucket = self._current_view(plan, rfi_id, user, ctx, in_scope)
             raise Conflict(row, bucket) from None
@@ -2461,8 +2177,8 @@ class ViewService:
         return self._row(rfi, meta, self._new_state(rfi, last), "*", ctx, derived), bucket
 
     def mark_seen(self, view, user, cutoff: Any, *, project: dict | None = None) -> dict:
-        """By name; in `conditions` mode visits are keyed by the aliased view's id. Returns
-        `_set_seen`'s answer (what Undo needs)."""
+        """By name; visits are keyed by the aliased view's id. Returns `_set_seen`'s answer
+        (what Undo needs)."""
         return self._set_seen(self._seen_key(view, user, project=project), user, cutoff)
 
     def mark_seen_view(self, view_id, user, cutoff: Any, *, view: dict | None = None) -> dict:
@@ -2493,14 +2209,11 @@ class ViewService:
 
     def _seen_key(self, view, user, *, project: dict | None = None,
                   saved: dict | None = None) -> str:
-        """The visit key of a view: a saved view's id; by name, the aliased view's id in
-        `conditions` mode, else the name. Mark and undo both use it, so they never differ."""
+        """The visit key of a view: a saved view's id; by name, the aliased view's id. Mark and
+        undo both use it, so they never differ."""
         if saved is not None:
             return saved["id"]
-        if self.effective_mode(project) == "conditions":
-            return self._alias(view)["id"]
-        name, _ = self._resolve(view)
-        return name
+        return self._alias(view)["id"]
 
     def _set_seen(self, key: str, user, cutoff: Any) -> dict:
         """`cutoff`: the mark actually stored (never moved back), `previous`: the mark before

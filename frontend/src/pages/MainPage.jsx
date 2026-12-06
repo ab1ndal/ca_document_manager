@@ -16,19 +16,17 @@ import { AppTitle } from "@/components/BrandMark";
 import Toaster from "@/components/Toaster";
 import { toastMsByKind, useToast } from "@/hooks/useToast";
 import { Badge } from "@/components/Badges";
-import { getDefaultIncrementConfig } from "@/lib/fieldDefaults";
 import { loadFieldSource, readCachedFieldSource, sourceColumns, unnamedFieldsWarning } from "@/lib/fieldCatalog";
 import { EMPTY_LOOKUPS, normalizeLookups, readCachedLookups, saveCachedLookups } from "@/lib/lookups";
 import { formatDateTime } from "@/lib/dates";
 import { activeFlagDefs, filterByFlags, flagChip, flagCounts, toggleFlag } from "@/lib/flags";
-import { AuthError, ForbiddenError, NotFoundError, TimeoutError, unavailableText, viewPath } from "@/lib/api";
+import { NotFoundError, TimeoutError, viewPath } from "@/lib/api";
 import { projectKey } from "@/lib/viewCache";
 import { can, isProjectGoneError } from "@/lib/projects";
 import { useView } from "@/hooks/useView";
 import { findPlacement } from "@/lib/rfiDetail";
 import { readRfiParam, writeRfiParam } from "@/lib/findRfi";
 import { REVIEW_HEADING_ID } from "@/lib/focus";
-import { DEFAULT_INCREMENT, toIncrement } from "@/lib/increments";
 import { clientErrors, emptyCondition } from "@/lib/conditions";
 import { describeSetupError } from "@/lib/setup";
 import { exportGroupOf, groupFromUrl, searchWithGroup } from "@/lib/viewGroups";
@@ -36,10 +34,10 @@ import { buildNotices, isDisconnectedWarning } from "@/lib/notices";
 import { readUiFlag, writeUiFlag } from "@/lib/uiPrefs";
 import NoticeLine from "@/components/NoticeLine";
 import { emptyViewsText, showEmptyViews } from "@/lib/emptyViews";
+import { legacyModeNote } from "@/lib/starterViews";
 import { initialEditSheet, withoutEditParam } from "@/lib/editLink";
 import {
   columnKeys,
-  isConditionsMode,
   normalizeViews,
   pickerGroups,
   readCachedViews,
@@ -55,10 +53,11 @@ import {
   viewEmptyMessage,
   viewLoadError,
   viewSummary,
+  viewsLoadFailed,
   withView,
 } from "@/lib/views";
 
-// Conditions mode only: loaded on first Edit / Save as, so legacy pages never download them.
+// Loaded on first Edit / Save as.
 const FiltersSheet = lazy(() => import("@/components/filters/FiltersSheet"));
 const SaveViewDialog = lazy(() => import("@/components/SaveViewDialog"));
 // Loaded on the first "Table columns" click.
@@ -67,10 +66,6 @@ const ColumnsPanel = lazy(() => import("@/components/ColumnsPanel"));
 const CONFIG_TIMEOUT_MS = 8000;
 const PAGE_CANVAS_COLOR = "#f7f9fc"; // document background behind the page (overscroll areas)
 
-const isIncrementView = (name) => /^INC \d+$/.test(name || "");
-
-// /views 404 (a server without saved views): remembered as legacy so the next visit starts there.
-const LEGACY_LISTING = { mode: "legacy", canCreateShared: false, views: [] };
 const SCHEMA_FAILED = "Couldn't load the fields — please try again.";
 
 // Reload a view's rows when any of these change (a Save bumps the version).
@@ -84,46 +79,6 @@ function writeViewToUrl(id) {
 function writeGroupToUrl(key) {
   const { pathname, search, hash } = window.location;
   window.history.replaceState({}, "", `${pathname}${searchWithGroup(search, key)}${hash}`);
-}
-
-const configFor = (configs, inc) => configs?.[inc] || getDefaultIncrementConfig();
-
-const fieldKeysOf = (cfg) =>
-  (cfg.fields || [])
-    .filter((f) => f.enabled)
-    .slice()
-    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
-    .map((f) => f.key);
-
-// Increment configs are cached per project so the first view can load without waiting for them.
-function readCachedConfigs(projectId) {
-  try {
-    const raw = window.localStorage.getItem(projectKey(projectId, "increments"));
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeCachedConfigs(projectId, configs) {
-  try {
-    window.localStorage.setItem(projectKey(projectId, "increments"), JSON.stringify(configs || {}));
-  } catch {
-    /* best-effort */
-  }
-}
-
-function describeLoadError(err, view) {
-  if (!err) return "";
-  if (err instanceof TimeoutError) return `${view} is taking too long to load.`;
-  if (err instanceof AuthError) return "Your sign-in has expired — please sign in again.";
-  if (err instanceof ForbiddenError) return "You don't have access to this project — ask an Admin or your PM.";
-  // Views are only INC 1-6, which the server always knows: a 404 means the
-  // project itself is gone (archived, removed, or no longer visible to this user).
-  if (err instanceof NotFoundError) return "This project is no longer available.";
-  if (err.status === 0) return "Can't reach the server.";
-  if (err.status === 503) return unavailableText(err);
-  return `Couldn't load ${view}.`;
 }
 
 function Banner({ tone = "amber", icon = AlertTriangle, children, action }) {
@@ -191,33 +146,46 @@ export default function MainPage({
 
   const { toasts, toast, dismissToast } = useToast({ initialNotice, durationMs: toastMsByKind });
 
-  // Saved views: the View picker replaces the Increment select only when GET /views says the
-  // project is in conditions mode. Cached listing first; legacy, shadow, 404 or any error ->
-  // today's INC flow.
+  // Saved views, always asked by id: the cached listing first, then GET /views. A failed GET
+  // keeps the cached copy and says so (a 404 / 403 = the project went away, never "no views").
   const [listing, setListing] = useState(() => readCachedViews(projectId));
-  const conditions = isConditionsMode(listing);
+  const [listingErr, setListingErr] = useState(null); // the last GET /views failure, null = fine
+  // A project still marked with the old increment setup: said loudly (its views still load).
+  const modeNote = legacyModeNote(listing);
   // The listing came from the server this visit (not the cached copy): the "No views yet"
   // state waits for it, so a stale cache never flashes it.
   const [listingFresh, setListingFresh] = useState(false);
 
-  const v = useView(api, { projectId, onToast: toast, byId: conditions });
+  const v = useView(api, { projectId, onToast: toast });
   const { load } = v;
 
   const viewsReqRef = useRef(0);
+  // Read through a ref, so a new callback from App never re-fetches the listing.
+  const projectGoneRef = useRef(onProjectGone);
+  useEffect(() => {
+    projectGoneRef.current = onProjectGone;
+  }, [onProjectGone]);
   const reloadViews = useCallback(() => {
     const req = ++viewsReqRef.current;
     api.get("/views?kind=rfi", { timeoutMs: CONFIG_TIMEOUT_MS }).then(
       (raw) => {
-        if (req === viewsReqRef.current) {
-          setListing(normalizeViews(raw));
+        if (req !== viewsReqRef.current) return;
+        const next = normalizeViews(raw);
+        if (next) {
+          setListing(next);
           setListingFresh(true);
+          setListingErr(null);
+        } else {
+          setListingErr(new Error("unexpected views listing"));
         }
       },
       (e) => {
-        if (req === viewsReqRef.current) setListing(e instanceof NotFoundError ? LEGACY_LISTING : null);
+        if (req !== viewsReqRef.current) return;
+        setListingErr(e);
+        if (isProjectGoneError(e)) projectGoneRef.current?.(projectId);
       }
     );
-  }, [api]);
+  }, [api, projectId]);
   useEffect(() => {
     if (!isSetup) reloadViews();
     return () => {
@@ -228,14 +196,13 @@ export default function MainPage({
     if (listing) saveCachedViews(projectId, listing);
   }, [listing, projectId]);
 
-  // 404/403 on a view: the project went away mid-session; App reloads the list and moves on.
-  // In conditions mode a 404 is the view (deleted meanwhile): reload the listing instead; if
-  // the project itself is gone, /views fails too and the INC flow reports it.
+  // 404 on a view: the view was deleted meanwhile, so reload the listing (if the project itself
+  // is gone, /views fails too and the app moves on). 403: the project went away mid-session.
   useEffect(() => {
     if (!isProjectGoneError(v.error)) return;
-    if (conditions && v.error instanceof NotFoundError) reloadViews();
+    if (v.error instanceof NotFoundError) reloadViews();
     else onProjectGone?.(projectId);
-  }, [v.error, onProjectGone, projectId, conditions, reloadViews]);
+  }, [v.error, onProjectGone, projectId, reloadViews]);
 
   const [showSidebar, setShowSidebar] = useState(true);
   // `?edit=views` (or the setup page's "Edit views") opens the views editor once, with edit_rules.
@@ -245,7 +212,6 @@ export default function MainPage({
         search: window.location.search,
         initialEdit,
         canEditRules: can(project, "edit_rules"),
-        conditions: listing ? isConditionsMode(listing) : true,
       }) === "views"
   );
   useEffect(() => {
@@ -308,14 +274,8 @@ export default function MainPage({
     ],
     []
   );
-  const [allConfigs, setAllConfigs] = useState(() => readCachedConfigs(projectId) || {});
-  const [filters, setFilters] = useState(() => ({
-    // Conditions mode: the box starts empty and narrows the view's saved search.
-    searchText: isConditionsMode(readCachedViews(projectId))
-      ? ""
-      : configFor(readCachedConfigs(projectId), DEFAULT_INCREMENT).searchTerm || "",
-    increment: DEFAULT_INCREMENT,
-  }));
+  // The search box starts empty and narrows the view's saved search.
+  const [filters, setFilters] = useState({ searchText: "" });
 
   const filtersRef = useRef(filters);
   const loadedKeyRef = useRef(""); // viewLoadKey of the saved-view rows last asked for
@@ -323,7 +283,6 @@ export default function MainPage({
     filtersRef.current = filters;
   }, [filters]);
 
-  const activeConfig = useMemo(() => configFor(allConfigs, filters.increment), [allConfigs, filters.increment]);
   // The project's field catalog: column names, formatting types (v1-imported configs carry no
   // `type`) and the ConfigTab picker. Cached copy at once, fresh copy in the background.
   const [fieldSource, setFieldSource] = useState(() => readCachedFieldSource(projectId));
@@ -369,18 +328,6 @@ export default function MainPage({
     };
   }, [api, projectId]);
 
-  // Load `inc` with its saved search term and columns.
-  const openIncrement = useCallback(
-    (name, configs) => {
-      const inc = toIncrement(name); // never ask the server for a retired or unknown view
-      const cfg = configFor(configs, inc);
-      const q = cfg.searchTerm || "";
-      setFilters({ increment: inc, searchText: q });
-      load(inc, q, fieldKeysOf(cfg));
-    },
-    [load]
-  );
-
   // The page is light only: drop a leftover dark class and tint the canvas behind the page
   // (overscroll) while it is shown.
   useEffect(() => {
@@ -392,58 +339,29 @@ export default function MainPage({
     };
   }, []);
 
-  // First paint: start the view at once (cached configs if any), then fetch the saved configs
-  // and reload only if they differ from what we used.
-  // A project still in setup has no views yet: nothing to load.
+  // The increments config cache older builds kept: nothing reads it any more.
   useEffect(() => {
-    // Conditions mode loads saved views instead (below); nothing of the INC flow runs.
-    if (isSetup || conditions) return undefined;
-    loadedKeyRef.current = ""; // back from conditions mode: the next view load is a fresh one
+    try {
+      window.localStorage.removeItem(projectKey(projectId, "increments"));
+    } catch {
+      /* storage blocked: nothing to remove */
+    }
+  }, [projectId]);
 
-    // Filters were initialised from the same cache (useState initialiser); setting them again
-    // matters only when the page started in conditions mode (empty search box).
-    const cached = readCachedConfigs(projectId);
-    if (cached) openIncrement(DEFAULT_INCREMENT, cached);
-
-    let cancelled = false;
-    api
-      .get("/config/increments", { timeoutMs: CONFIG_TIMEOUT_MS })
-      .then((configs) => {
-        if (cancelled) return;
-        const fresh = configs || {};
-        writeCachedConfigs(projectId, fresh);
-        setAllConfigs(fresh);
-        const inc = filtersRef.current.increment;
-        if (!cached || JSON.stringify(configFor(cached, inc)) !== JSON.stringify(configFor(fresh, inc))) {
-          openIncrement(inc, fresh);
-        }
-      })
-      .catch(() => {
-        if (!cancelled && !cached) openIncrement(filtersRef.current.increment, {});
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [api, projectId, isSetup, conditions, openIncrement]);
-
-  // ------------------------------------------------------------------ saved views (conditions)
+  // ------------------------------------------------------------------ saved views
 
   const [viewId, setViewId] = useState(null);
-  // The shown group (conditions mode): from the URL's ?show= (links share it), else "With NYA
+  // The shown group: from the URL's ?show= (links share it), else "With NYA
   // now"; per user, never saved into the view nor remembered per view.
   const [group, setGroup] = useState(() => groupFromUrl(window.location.search));
   const groupRef = useRef(group);
   const selectedView = useMemo(
-    () => (conditions && viewId ? listing.views.find((x) => x.id === viewId) ?? null : null),
-    [conditions, listing, viewId]
+    () => (listing && viewId ? listing.views.find((x) => x.id === viewId) ?? null : null),
+    [listing, viewId]
   );
-  const viewGroups = useMemo(() => (conditions ? pickerGroups(listing) : null), [conditions, listing]);
-  // Table and export columns: the view's saved columns, else the increment's fields.
-  const tableFields = useMemo(
-    () => sourceColumns((conditions ? selectedView?.columns : activeConfig.fields) || [], fieldSource),
-    [conditions, selectedView, activeConfig.fields, fieldSource]
-  );
+  const viewGroups = useMemo(() => pickerGroups(listing), [listing]);
+  // Table and export columns: the view's saved columns.
+  const tableFields = useMemo(() => sourceColumns(selectedView?.columns || [], fieldSource), [selectedView, fieldSource]);
 
   // Open the rows of `view` with its saved columns; a switch empties the search box.
   const openView = useCallback(
@@ -470,6 +388,7 @@ export default function MainPage({
   // Pick the view (URL, remembered, first shared, first of mine) whenever the listing changes,
   // and reload its rows when a save changed it.
   const syncSelection = useCallback(() => {
+    if (!listing) return;
     const id = selectedViewFromUrl(listing, window.location.search, viewId ?? readRememberedView(projectId));
     const view = id ? listing.views.find((x) => x.id === id) : null;
     if (!view) {
@@ -481,8 +400,8 @@ export default function MainPage({
     if (viewLoadKey(view, keys) !== loadedKeyRef.current) openView(view, view.id !== viewId);
   }, [listing, viewId, projectId, openView]);
   useEffect(() => {
-    if (conditions && !isSetup) syncSelection();
-  }, [conditions, isSetup, syncSelection]);
+    if (!isSetup) syncSelection();
+  }, [isSetup, syncSelection]);
 
   // Filter edits: one unsaved draft per view (kept when switching away and back).
   const [drafts, setDrafts] = useState({});
@@ -513,7 +432,7 @@ export default function MainPage({
   // The collapsed filter bar: only the search text is an active filter; unsaved view edits
   // are shown apart (a dot), never counted.
   const activeCount = useMemo(() => (filters.searchText.trim() ? 1 : 0), [filters.searchText]);
-  const unsaved = useMemo(() => !!conditions && summary.dirty, [conditions, summary.dirty]);
+  const unsaved = summary.dirty;
   const showFiltersLabel = useMemo(() => {
     const notes = [activeCount ? `${activeCount} active` : "", unsaved ? "unsaved view changes" : ""].filter(Boolean);
     return notes.length ? `Show filters (${notes.join(", ")})` : "Show filters";
@@ -610,32 +529,18 @@ export default function MainPage({
     }
   };
 
-  const handleIncrementChange = (inc) => openIncrement(inc, allConfigs);
-
   const handleSearch = () => {
-    if (conditions) {
-      if (selectedView) openView(selectedView, false);
-      return;
-    }
-    load(filters.increment, filters.searchText, fieldKeysOf(activeConfig));
+    if (selectedView) openView(selectedView, false);
   };
 
-  // "Table columns": the side panel for the view / increment open in the table. A fresh `key`
+  // "Table columns": the side panel for the view open in the table. A fresh `key`
   // per open restarts its draft; it stays mounted after closing (close animation, focus return).
   const [columnsPanel, setColumnsPanel] = useState({ open: false, key: 0 });
   const openColumns = () => setColumnsPanel((p) => ({ open: true, key: p.key + 1 }));
   const closeColumns = useCallback(() => setColumnsPanel((p) => ({ ...p, open: false })), []);
   const columnsButtonRef = useRef(null);
   const columnsFocusFallbacks = useCallback(() => [columnsButtonRef.current], []);
-  // Legacy save: apply the configs and reload the increment with its new columns, keeping
-  // whatever is in the search box.
-  const handleColumnsSavedIncrement = (updatedConfigs) => {
-    setAllConfigs(updatedConfigs);
-    writeCachedConfigs(projectId, updatedConfigs);
-    const inc = filtersRef.current.increment;
-    load(inc, filtersRef.current.searchText, fieldKeysOf(configFor(updatedConfigs, inc)));
-  };
-  // Conditions: the returned view replaces the listed one; its new version reloads the rows.
+  // The returned view replaces the listed one; its new version reloads the rows.
   const handleColumnsSavedView = (view) => setListing((l) => withView(l, view));
   const openFullSettings = () => {
     closeColumns();
@@ -649,29 +554,13 @@ export default function MainPage({
     onOpenSetup();
   };
 
-  const handleConfigSave = (updatedConfigs) => {
-    if (conditions) {
-      // The Views tab saves views itself; take the server's copies.
-      reloadViews();
-      setShowConfig(false);
-      return;
-    }
-    // ConfigTab passes the saved configs; apply them so the table and search term update at once.
-    if (updatedConfigs) {
-      setAllConfigs(updatedConfigs);
-      writeCachedConfigs(projectId, updatedConfigs);
-      openIncrement(filters.increment, updatedConfigs);
-    }
-    setShowConfig(false);
-  };
-
   // ------------------------------------------------------------------ derived view state
 
   const data = v.data;
-  // Conditions mode names the view by its name (v.view is its id, never shown); a view with a
-  // review pile plays the increment's part (review panel, Accept/Reject).
-  const shownView = conditions ? selectedView?.name || data?.view || "" : data?.view || v.view || filters.increment;
-  const isInc = conditions ? !!data?.hasReview : isIncrementView(shownView);
+  // The view is named by its name (v.view is its id, never shown); a view with a review pile
+  // plays the increment's part (review panel, Accept/Reject).
+  const shownView = selectedView?.name || data?.view || "";
+  const isInc = !!data?.hasReview;
   // Accepted RFIs live in the table; list them in the review panel so a decision can be undone.
   const acceptedRows = useMemo(
     () => (isInc ? (data?.items || []).filter((r) => r.decision === "accepted") : []),
@@ -690,12 +579,12 @@ export default function MainPage({
   }, [openRfi, data]);
   const counts = data?.counts || {};
   const warnings = useMemo(() => data?.warnings || [], [data]);
-  // The group switch shows when the server answers with groups (conditions mode); while another
-  // group loads (no rows yet) it keeps the last counts so the control does not jump away.
+  // The group switch shows when the server answers with groups; while another group loads (no
+  // rows yet) it keeps the last counts so the control does not jump away.
   const [shownGroupCounts, setShownGroupCounts] = useState(null);
-  const responseGroupCounts = conditions ? data?.groupCounts ?? null : null;
-  if ((data || !conditions) && responseGroupCounts !== shownGroupCounts) setShownGroupCounts(responseGroupCounts);
-  // Exports follow (and name) the group the rows came from; legacy rows have none.
+  const responseGroupCounts = data?.groupCounts ?? null;
+  if (data && responseGroupCounts !== shownGroupCounts) setShownGroupCounts(responseGroupCounts);
+  // Exports follow (and name) the group the rows came from.
   const exportGroup = exportGroupOf(responseGroupCounts, data, group);
   const historyUnread = Number(data?.coverage?.historyUnread ?? 0);
   const goneFromAcc = Number(data?.notices?.goneFromAcc ?? 0);
@@ -706,15 +595,9 @@ export default function MainPage({
   const newCount = (counts.new ?? 0) + (counts.updated ?? 0);
   const itemCount = counts.items ?? (data?.items || []).length;
   const reviewCount = (data?.review || []).length;
-  const emptyMessage = conditions
-    ? viewEmptyMessage({ hasReview: isInc, reviewCount, q: filters.searchText })
-    : !isInc
-      ? "No RFIs match this search. Try fewer words, or OR between alternatives."
-      : reviewCount
-        ? "No RFIs included yet. Check Needs review above."
-        : "No RFIs in this increment yet.";
-  const errorText = conditions ? viewLoadError(v.error, shownView) : describeLoadError(v.error, v.view || filters.increment);
-  const loadingName = conditions ? shownView || "this view" : v.view || filters.increment;
+  const emptyMessage = viewEmptyMessage({ hasReview: isInc, reviewCount, q: filters.searchText });
+  const errorText = viewLoadError(v.error, shownView);
+  const loadingName = shownView || "this view";
   // Orange flags: chips per active rule (with counts) filter the table to flagged rows.
   const flagDefs = useMemo(() => data?.flagDefs || [], [data]);
   const activeFlags = useMemo(() => activeFlagDefs(flagDefs), [flagDefs]);
@@ -808,14 +691,10 @@ export default function MainPage({
           <div className="h-[calc(100vh-8rem)] relative">
             <ConfigTab
               api={api}
-              initialIncrement={filters.increment}
-              initialConfigs={allConfigs}
               fieldSource={fieldSource}
-              fieldsFailed={fieldsFailed}
               onReloadFields={reloadFields}
-              onSave={handleConfigSave}
               onCancel={() => {
-                if (conditions) reloadViews(); // a view may have been deleted meanwhile
+                reloadViews(); // a view may have been deleted meanwhile
                 setShowConfig(false);
               }}
               viewsListing={listing}
@@ -830,7 +709,7 @@ export default function MainPage({
     );
   }
 
-  if (showEmptyViews({ conditions, fresh: listingFresh, listing })) {
+  if (showEmptyViews({ fresh: listingFresh, listing })) {
     const empty = emptyViewsText({ canManageMembers: canOpenSetup });
     return (
       <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
@@ -843,6 +722,7 @@ export default function MainPage({
               </span>
               <p className="text-base font-medium text-pretty text-slate-800">{empty.title}</p>
               <p className="text-sm text-pretty text-slate-600">{empty.body}</p>
+              {modeNote ? <p className="text-sm text-pretty text-amber-800">{modeNote}</p> : null}
               {empty.button ? (
                 <Button variant="outline" onClick={onOpenSetup}>
                   {empty.button}
@@ -893,33 +773,23 @@ export default function MainPage({
                   <p className="text-xs text-slate-500">Refine RFI results</p>
                 </div>
                 <div className="flex-1 overflow-y-auto p-4">
-                  {conditions ? (
-                    <FiltersPanel
-                      filters={filters}
-                      setFilters={setFilters}
-                      search={handleSearch}
-                      loadingResults={v.loading}
-                      views={viewGroups}
-                      viewId={selectedView?.id ?? null}
-                      onViewChange={handleViewChange}
-                      summary={summary}
-                      canSave={canSave}
-                      saving={saving}
-                      saveErrors={sheet.open ? null : saveErrors}
-                      onEdit={openSheet}
-                      onSave={saveFilter}
-                      onDiscard={discardDraft}
-                      onSaveAs={openSaveAs}
-                    />
-                  ) : (
-                    <FiltersPanel
-                      filters={filters}
-                      setFilters={setFilters}
-                      onIncrementChange={handleIncrementChange}
-                      search={handleSearch}
-                      loadingResults={v.loading}
-                    />
-                  )}
+                  <FiltersPanel
+                    filters={filters}
+                    setFilters={setFilters}
+                    search={handleSearch}
+                    loadingResults={v.loading}
+                    views={viewGroups}
+                    viewId={selectedView?.id ?? null}
+                    onViewChange={handleViewChange}
+                    summary={summary}
+                    canSave={canSave}
+                    saving={saving}
+                    saveErrors={sheet.open ? null : saveErrors}
+                    onEdit={openSheet}
+                    onSave={saveFilter}
+                    onDiscard={discardDraft}
+                    onSaveAs={openSaveAs}
+                  />
                 </div>
               </div>
             ) : (
@@ -958,6 +828,15 @@ export default function MainPage({
                 {formatDateTime(data?.generatedAt) || "an earlier visit"}. Accept/Reject are paused.
               </Banner>
             ) : null}
+            {listingErr ? (
+              <Banner
+                tone="rose"
+                action={<Button size="sm" variant="outline" onClick={reloadViews}>Retry</Button>}
+              >
+                {viewsLoadFailed(listing, listingErr).error}
+              </Banner>
+            ) : null}
+            {modeNote ? <Banner>{modeNote}</Banner> : null}
             {showAccBanner ? (
               <Banner tone="rose">ACC is disconnected — showing the last synced data. An Admin needs to reconnect this project.</Banner>
             ) : null}
@@ -1022,7 +901,7 @@ export default function MainPage({
                         data={data}
                         fields={tableFields}
                         lookups={lookups}
-                        meta={{ view: shownView, q: filters.searchText, viewId: data?.viewId ?? selectedView?.id, byId: conditions }}
+                        meta={{ view: shownView, q: filters.searchText, viewId: data?.viewId ?? selectedView?.id }}
                         group={exportGroup}
                         api={api}
                         onToast={toast}
@@ -1139,11 +1018,9 @@ export default function MainPage({
                   <div className="m-6 flex h-[calc(100%-3rem)] flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-6 py-10 text-center">
                     <p className="text-base font-medium text-slate-700">RFIs will appear here</p>
                     <p className="text-sm text-slate-500">
-                      {conditions
-                        ? viewGroups?.length
-                          ? "Pick a view or run a search from Filters."
-                          : "No views yet — save one from Filters, or ask your PM to share one."
-                        : "Pick an increment or run a search from Filters."}
+                      {viewGroups.length
+                        ? "Pick a view or run a search from Filters."
+                        : "No views yet — save one from Filters, or ask your PM to share one."}
                     </p>
                   </div>
                 )}
@@ -1175,7 +1052,7 @@ export default function MainPage({
         focusFallbacks={detailFocusFallbacks}
         notInView={openRfi?.byNumber && data && !openListedRow ? shownView || "" : null}
       />
-      {conditions && editorUsed ? (
+      {editorUsed ? (
         <Suspense fallback={null}>
           <FiltersSheet
             open={sheet.open}
@@ -1214,15 +1091,12 @@ export default function MainPage({
             key={columnsPanel.key}
             open={columnsPanel.open}
             onClose={closeColumns}
-            conditions={conditions}
             api={api}
-            increment={filters.increment}
-            initialConfigs={allConfigs}
             view={selectedView}
             fieldSource={fieldSource}
             fieldsFailed={fieldsFailed}
             onReloadFields={reloadFields}
-            onSaved={conditions ? handleColumnsSavedView : handleColumnsSavedIncrement}
+            onSaved={handleColumnsSavedView}
             onChanged={handleColumnsSavedView}
             onToast={toast}
             onMore={openFullSettings}

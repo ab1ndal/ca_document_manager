@@ -1,11 +1,11 @@
-// Saved views (GET /views JSON): listing shape, mode gate, picker grouping, Save as rules, the
-// cached listing for first paint, the rows URL and the debounced Try-it runner. The view picker
-// replaces the Increment select only when the project's mode is "conditions".
+// Saved views (GET /views JSON): listing shape, picker grouping, Save as rules, the cached
+// listing for first paint, the rows URL and the debounced Try-it runner. The RFI page always
+// works on saved views, asked by id.
 
-import { AuthError, ForbiddenError, NotFoundError, TimeoutError, isAbortError, unavailableText, viewPath, viewUrl } from "./api.js";
+import { AuthError, ForbiddenError, NotFoundError, TimeoutError, isAbortError, unavailableText, viewPath } from "./api.js";
 import { conditionLines, emptyCondition, nodeGroup } from "./conditions.js";
 import { isOpaqueId } from "./fieldCatalog.js";
-import { can } from "./projects.js";
+import { can, isProjectGoneError } from "./projects.js";
 import { describeSetupError } from "./setup.js";
 import { projectKey } from "./viewCache.js";
 import { count, rfis, viewQuery } from "./viewGroups.js";
@@ -24,9 +24,6 @@ export function normalizeViews(raw) {
   const notices = Array.isArray(raw.notices) ? raw.notices.filter((n) => typeof n === "string" && n) : [];
   return { mode: raw.mode, canCreateShared: raw.canCreateShared === true, views: raw.views.filter(isView), notices };
 }
-
-/** Whether the project serves views (the View picker); a missing listing means no. */
-export const isConditionsMode = (listing) => listing?.mode === "conditions";
 
 const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
 
@@ -72,15 +69,31 @@ export function viewRowsUrl(id, q, fields, group) {
   return `${viewPath(id)}/rows${viewQuery(q, fields, group)}`;
 }
 
-/**
- * The rows URL of a load's args {view, q, fieldKeys, byId, group}: a saved view's rows by id,
- * else today's increment by name. The mode travels with the args, never from the caller's state.
- */
-export const rowsRequestUrl = ({ view, q, fieldKeys, byId, group }) =>
-  byId ? viewRowsUrl(view, q, fieldKeys, group) : viewUrl(view, q, fieldKeys, group);
+/** The rows URL of a load's args {view, q, fieldKeys, group}: the saved view `view` (its id). */
+export const rowsRequestUrl = ({ view, q, fieldKeys, group }) => viewRowsUrl(view, q, fieldKeys, group);
 
-/** Whether two loads' args ask in the same mode (both by id, or both by name). */
-export const sameRequestMode = (a, b) => !!a && !!b && !!a.byId === !!b.byId;
+export const VIEWS_LOAD_FAILED = "Couldn't load this project's views.";
+export const VIEWS_FROM_EARLIER = "Showing the views from an earlier visit.";
+
+/**
+ * The RFI page after GET /views failed: `listing` = the copy it keeps (the cached one, or null;
+ * never a made-up empty listing), `error` in words (saying when the kept copy is shown),
+ * `projectGone` for a 404 / 403 (the project
+ * is archived, removed or no longer visible: the app moves on). A 404 is an error like any
+ * other, never "this project has no saved views".
+ */
+export function viewsLoadFailed(listing, err) {
+  const gone = isProjectGoneError(err);
+  let error = VIEWS_LOAD_FAILED;
+  if (err instanceof TimeoutError) error = "The views are taking too long to load.";
+  else if (err instanceof AuthError) error = "Your sign-in has expired — please sign in again.";
+  else if (err instanceof ForbiddenError) error = "You don't have access to this project — ask an Admin or your PM.";
+  else if (err instanceof NotFoundError) error = "This project is no longer available.";
+  else if (err?.status === 0) error = "Can't reach the server.";
+  else if (err?.status === 503) error = unavailableText(err);
+  if (listing) error = `${error} ${VIEWS_FROM_EARLIER}`;
+  return { listing: listing ?? null, error, projectGone: gone };
+}
 
 /**
  * Try it: `run(body, onResult)` posts `body` to /conditions/try `delayMs` after the last call,
@@ -163,7 +176,7 @@ export function tryItErrorText(err) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Main page (conditions mode): which view is open, the Filters summary, Save and Save as.
+// Main page: which view is open, the Filters summary, Save and Save as.
 
 const SELECTED_KIND = "selectedView";
 const URL_PARAM = "view";

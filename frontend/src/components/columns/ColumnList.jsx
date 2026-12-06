@@ -243,8 +243,8 @@ export function AvailableFields({ columns, fieldSource, fieldsFailed, onAdd, dis
 }
 
 /**
- * The rows plus "Add column" (opens the available fields below the list): the Columns panel
- * and Edit views use it as is; Increment settings shows the fields beside the list instead.
+ * The rows plus "Add column" (opens the available fields below the list), as the Columns panel
+ * and Edit views use it.
  */
 export function ColumnsEditor({ columns, onChange, fieldSource, fieldsFailed, locked, onOpenSetupFields, disabled = false, idPrefix = "col" }) {
   const [adding, setAdding] = useState(false);

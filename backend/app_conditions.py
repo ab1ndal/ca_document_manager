@@ -22,7 +22,7 @@ All routes are under `/api/projects/{pid}` and checked server-side with `project
 Error codes: 400 `bad_request` (malformed body), 403, 404, 409 (`stale_view`,
 `stale_settings`, `sync_running`, `duplicate_name`, `tag_set_in_use`, `conditions_not_enabled`
 and the decision codes `no_review_pile` / `review_rules_unusable`: state conflicts, not bad input),
-410 `moved_to_views`, 422 (`invalid_condition` with plain-language `messages`, `invalid_name`,
+422 (`invalid_condition` with plain-language `messages`, `invalid_name`,
 `invalid_order`, `invalid_tag_set`, `too_many_tag_sets`, `too_many_private_views`). Texts
 never contain ids; ids travel in JSON only.
 """
@@ -111,11 +111,13 @@ def _is_int(value) -> bool:
 
 
 def _mode(store, pid: str, project: dict | None = None) -> str:
-    """The project's `conditions_mode` column (never inferred from views existing).
-    `project`: the row the request already read (`ProjectCtx.project`)."""
+    """The project's raw `conditions_mode` column (never inferred from views existing; not the
+    served mode, which is always `conditions`): a row still on a retired mode is refused for
+    settings writes and the starter, and the view listing reports it. `project`: the row the
+    request already read (`ProjectCtx.project`)."""
     if project is None:
         project = store.get_project(pid)
-    return cproject.effective_mode(project or {})
+    return (project or {}).get("conditions_mode") or "legacy"
 
 
 def _full(cond):
@@ -622,7 +624,7 @@ def add_condition_routes(app: FastAPI) -> None:
             return _bad("unknown item kind")
         store = store_of(request)
         # the condition context (a read of every stored RFI on a miss) only when a view's
-        # summary needs it: a legacy project without views reads no RFI here
+        # summary needs it: a project without views reads no RFI here
         notices: list[str] = []
         views = _views_json(store, ctx, None, notices)
         return _json({"mode": _mode(store, ctx.pid, ctx.project),
@@ -745,8 +747,6 @@ def add_condition_routes(app: FastAPI) -> None:
             return _err("duplicate_name", 409)
         except ValueError as e:
             return _bad(str(e))
-        if "query" in changes or "columns" in changes:
-            _mirror_increments(store, ctx.pid, row)
         return _view_json(row, ctx, cctx)
 
     @app.delete("/api/projects/{pid}/views/{view}")
@@ -995,31 +995,6 @@ def _stale_view(view: dict, ctx: ProjectCtx, cctx: ConditionContext) -> JSONResp
     if view["visibility"] != "shared" and view.get("owner_key") != _me(ctx):
         raise NotFound()
     return _err("stale_view", 409, view=_view_json(view, ctx, cctx))
-
-
-def _mirror_increments(store, pid: str, view: dict) -> None:
-    """An `inc-N` view's query / columns also go to the legacy `config:increments` (rollback
-    until phase F). Best effort after the view write."""
-    from backend.catalog import load_catalog
-    from backend.conditions_legacy import mirror_config
-
-    mirrored = mirror_config(view)
-    if mirrored is None:
-        return
-    try:
-        configs = store.get_config(pid, "increments") or {}
-        configs = dict(configs) if isinstance(configs, dict) else {}
-        try:
-            catalog = load_catalog(store, pid)
-        except Exception:  # noqa: BLE001 - labels then come from the field list
-            logger.warning("view %s: catalog unavailable for the config mirror", view.get("id"),
-                           exc_info=True)
-            catalog = None
-        key, value = mirror_config(view, configs.get(mirrored[0]), catalog)
-        configs[key] = value
-        store.set_config(pid, "increments", configs)
-    except Exception:  # noqa: BLE001 - the view write stands; the mirror is for rollback
-        logger.warning("view %s: config mirror not written", view.get("id"), exc_info=True)
 
 
 def _save_settings(store, ctx: ProjectCtx, name: str, value, expected_version: int

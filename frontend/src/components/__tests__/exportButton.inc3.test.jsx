@@ -23,27 +23,27 @@ const numbers = (items) => buildInc3LogRows(items).map((r) => r.values[1]);
 describe("fetchInc3LogRows", () => {
   it("saved view, group closed: rows endpoint by id carries the group; only that group's rows", async () => {
     const api = mockApi();
-    const items = await fetchInc3LogRows(api, { view: "INC 3", viewId: "inc-3", byId: true, q: "roof", group: "closed" });
+    const items = await fetchInc3LogRows(api, { viewId: "inc-3", q: "roof", group: "closed" });
     const [url, opts] = api.get.mock.calls[0];
     expect(url).toBe("/views/inc-3/rows?q=roof&fields=inc3Log&group=closed");
     expect(opts.timeoutMs).toBeGreaterThan(0);
     expect(numbers(items)).toEqual(["7", "9"]);
   });
 
-  it("group all by name carries the group", async () => {
+  it("group all carries the group", async () => {
     const api = mockApi();
-    const items = await fetchInc3LogRows(api, { view: "INC 3", byId: false, q: "", group: "all" });
-    expect(api.get.mock.calls[0][0]).toBe("/views/INC%203?fields=inc3Log&group=all");
+    const items = await fetchInc3LogRows(api, { viewId: "inc-3", q: "", group: "all" });
+    expect(api.get.mock.calls[0][0]).toBe("/views/inc-3/rows?fields=inc3Log&group=all");
     expect(numbers(items)).toEqual(["7", "9", "101", "102"]);
   });
 
-  it("default group (or none, legacy) leaves the group out", async () => {
+  it("default group (or none) leaves the group out", async () => {
     const api = mockApi();
-    const items = await fetchInc3LogRows(api, { view: "inc-3", viewId: "inc-3", byId: true, group: "with_nya" });
+    const items = await fetchInc3LogRows(api, { viewId: "inc-3", group: "with_nya" });
     expect(api.get.mock.calls[0][0]).toBe("/views/inc-3/rows?fields=inc3Log");
     expect(numbers(items)).toEqual(["101", "102"]);
-    await fetchInc3LogRows(api, { view: "INC 3", group: null });
-    expect(api.get.mock.calls[1][0]).toBe("/views/INC%203?fields=inc3Log");
+    await fetchInc3LogRows(api, { viewId: "inc-3", group: null });
+    expect(api.get.mock.calls[1][0]).toBe("/views/inc-3/rows?fields=inc3Log");
   });
 });
 
@@ -55,7 +55,7 @@ describe("ExportButton INC 3 log export", () => {
     const api = mockApi();
     const save = vi.fn();
     const n = await exportInc3Log({
-      api, data: { view: "INC 3 (shown)" }, meta: { view: "INC 3", viewId: "inc-3", byId: true, q: "" },
+      api, data: { view: "INC 3 (shown)" }, meta: { view: "INC 3", viewId: "inc-3", q: "" },
       group: "closed", loadExcel, save, now,
     });
     expect(n).toBe(2);
@@ -66,11 +66,11 @@ describe("ExportButton INC 3 log export", () => {
     expect(name).toMatch(/^INC3_Log_INC_3_Closed_.+\.xlsx$/);
   });
 
-  it("legacy (no group): by name, no group in the request or the file name", async () => {
+  it("no group: none in the request or the file name", async () => {
     const api = mockApi();
     const save = vi.fn();
-    await exportInc3Log({ api, data: { view: "INC 3" }, meta: { view: "INC 3", byId: false }, group: null, loadExcel, save, now });
-    expect(api.get.mock.calls[0][0]).toBe("/views/INC%203?fields=inc3Log");
+    await exportInc3Log({ api, data: { view: "INC 3" }, meta: { view: "INC 3", viewId: "inc-3" }, group: null, loadExcel, save, now });
+    expect(api.get.mock.calls[0][0]).toBe("/views/inc-3/rows?fields=inc3Log");
     expect(save.mock.calls[0][1]).not.toMatch(/Closed|With_NYA|Open_with|_All_/);
   });
 

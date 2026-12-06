@@ -7,7 +7,6 @@ import time
 
 import pytest
 
-from backend import conditions_legacy as L
 from backend.conditions import project as cp
 from backend.conditions.history import DEFAULT_RECEIVED
 from backend.store import GROUP_WITH_NYA
@@ -43,13 +42,13 @@ def _store(rows: list[dict], *, widened: bool) -> InMemoryStore:
     store.replace_connection(P, "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
     store.set_config(P, "rfi_types", fx.RFI_TYPES)
     store.upsert_detail_rows(P, rows)
-    store.put_settings_doc(P, "tag_sets:rfi", [L.LEGACY_TAG_SET], 0, BY)
+    store.put_settings_doc(P, "tag_sets:rfi", [fx.LEGACY_TAG_SET], 0, BY)
     v = store.get_settings_doc(P, "scope")["version"]
-    store.put_settings_doc(P, "scope", {"rfi": cp.NYA_SCOPE if widened else L.legacy_scope()},
+    store.put_settings_doc(P, "scope", {"rfi": cp.NYA_SCOPE if widened else fx.legacy_scope()},
                            v, BY)
     store.put_settings_doc(P, "received:rfi",
-                           DEFAULT_RECEIVED if widened else L.legacy_received(), 0, BY)
-    store.create_view(P, "rfi", L.legacy_view(3, None, increment_key=fx.INCREMENT_ATTR), BY)
+                           DEFAULT_RECEIVED if widened else fx.legacy_received(), 0, BY)
+    store.create_view(P, "rfi", fx.legacy_view(3), BY)
     entries = [{"model": "rfi", "action": "update", "published": f"2026-01-01T00:{i:02d}:00Z",
                 "user": {"id": fx.OTHER_USER_ID}, "rfi": {"status": "open", "title": "x" * 80}}
                for i in range(LOG_ENTRIES)]
@@ -82,10 +81,10 @@ def grouped_store():
 def test_with_nya_p95_within_budget_of_todays_view(stores, manager):
     """Staff and managers (PM / Admin: `notices`, the coverage counters on every request)."""
     grouped_store, today_store = stores
-    grouped = ViewService(grouped_store, P, conditions_mode="conditions")
-    # today's path: a non-conditions mode serves the saved view over the stored scope rows
-    # (`_scope`), exactly as before groups existed
-    today = ViewService(today_store, P, conditions_mode="shadow")
+    grouped = ViewService(grouped_store, P)
+    # today's path: the saved view over the stored scope rows (`_scope`, no groups), exactly
+    # as before groups existed (served then by the retired non-conditions modes)
+    today = _Ungrouped(ViewService(today_store, P))
     a = grouped.get_view_rows("inc-3", ALICE, notices=manager)
     b = today.get_view_rows("inc-3", ALICE)
     assert a["groupCounts"]["with_nya"] == N_WITH_NYA and "groupCounts" not in b
@@ -103,7 +102,26 @@ def test_with_nya_p95_within_budget_of_todays_view(stores, manager):
         _time(grouped, today, manager, ta, tb)
     finally:
         gc.enable()
+    print(f"p95 {'manager' if manager else 'staff'}: grouped {_p95(ta) * 1000:.1f} ms, "
+          f"narrow baseline {_p95(tb) * 1000:.1f} ms (budget 1.2x)")
     assert _p95(ta) <= 1.2 * _p95(tb), (_p95(ta), _p95(tb))
+
+
+class _Ungrouped:
+    """The narrow baseline: `get_view_rows` without a group (the stored scope rows, never
+    cached), as the retired non-conditions modes served it."""
+
+    def __init__(self, svc: ViewService):
+        self.svc = svc
+
+    def get_view_rows(self, view_id, user):
+        svc = self.svc
+        t0 = time.perf_counter()
+        gen = svc._generation()
+        project = svc.store.get_project(P) or {}
+        view = svc._own_view(view_id, user)
+        return svc._view_rows(view, user, [], None, t0=t0, project=project, group=None,
+                              gen=gen)
 
 
 def _time(grouped, today, manager, ta, tb):
@@ -131,7 +149,7 @@ def test_with_nya_classifies_only_group_1_rows(grouped_store, monkeypatch):
         return real_row(self, rfi, *a, **kw)
     monkeypatch.setattr(ViewService, "_place", place)
     monkeypatch.setattr(ViewService, "_row", row)
-    res = ViewService(grouped_store, P, conditions_mode="conditions").get_view_rows(
+    res = ViewService(grouped_store, P).get_view_rows(
         "inc-3", ALICE)
     assert placed and set(placed) <= group1 and set(built) <= group1
     assert len(placed) == S_WITH_NYA and res["groupCounts"]["closed"] == (
@@ -144,7 +162,7 @@ def test_closed_group_for_a_manager_reads_counters_once(grouped_store, monkeypat
     real = grouped_store.view_health
     monkeypatch.setattr(grouped_store, "view_health",
                         lambda pid: calls.append(pid) or real(pid))
-    res = ViewService(grouped_store, P, conditions_mode="conditions").get_view_rows(
+    res = ViewService(grouped_store, P).get_view_rows(
         "inc-3", ALICE, group="closed", notices=True)
     assert calls == [P]
     assert res["group"] == "closed" and res["coverage"] is None  # every log stored, current

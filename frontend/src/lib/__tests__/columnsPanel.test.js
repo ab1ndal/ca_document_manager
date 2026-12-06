@@ -1,9 +1,8 @@
 import { describe, it, expect } from "vitest";
 import {
   REQUIRED_COLUMN_KEYS, CATEGORY_LABELS, audienceOf, scopeText, panelSubtitle, saveScopeText, savedToastText,
-  lockedKeys, columnRows, availableByCategory, columnsDirty, incrementConfigsToSave, incrementSaveError, GONE_HINT,
+  lockedKeys, columnRows, availableByCategory, columnsDirty, GONE_HINT,
 } from "../columnsPanel.js";
-import { TimeoutError } from "../api.js";
 
 const col = (key, extra = {}) => ({ key, label: key.toUpperCase(), enabled: true, order: 1, type: "string", ...extra });
 const UUID = "0b5a2c1e-1111-2222-3333-444455556666";
@@ -95,26 +94,5 @@ describe("rows", () => {
   it("dirty compares the column list", () => {
     expect(columnsDirty([col("a")], [col("a")])).toBe(false);
     expect(columnsDirty([col("a", { enabled: false })], [col("a")])).toBe(true);
-  });
-});
-
-describe("legacy save", () => {
-  it("writes the draft columns into this increment only, keeping its search term", () => {
-    const server = {
-      "INC 3": { searchTerm: "embed", fields: [col("title")] },
-      "INC 4": { searchTerm: "anchor", fields: [col("status", { type: undefined })] },
-    };
-    const out = incrementConfigsToSave(server, "INC 3", [col("title"), col("dueDate", { type: undefined })], []);
-    expect(out["INC 3"].searchTerm).toBe("embed");
-    expect(out["INC 3"].fields.map((f) => [f.key, f.type])).toEqual([["title", "string"], ["dueDate", "date"]]);
-    expect(out["INC 4"]).toEqual({ searchTerm: "anchor", fields: [col("status", { type: "string" })] });
-  });
-  it("an increment without a saved config starts from an empty search term", () => {
-    const out = incrementConfigsToSave({}, "INC 2", [col("title")], []);
-    expect(out["INC 2"].searchTerm).toBe("");
-  });
-  it("words a failed save as today", () => {
-    expect(incrementSaveError("INC 3", new Error("x"))).toBe("Couldn't save INC 3. Your changes are still here; try again.");
-    expect(incrementSaveError("INC 3", new TimeoutError("slow"))).toMatch(/server took too long/);
   });
 });

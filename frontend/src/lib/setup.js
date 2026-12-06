@@ -27,7 +27,6 @@ export const INTEGRATION_REMINDER =
 export const RECONNECT_WARNING =
   "This project's scope uses the connected account. Signing in as a different account changes which RFIs are included.";
 export const LOCKED_NOTE = "Locked — this project already has synced data.";
-export const NOT_SET_UP = "Not set up yet";
 
 /** null when `id` is a valid new project id, else what to fix. */
 export function validateProjectId(id) {
@@ -179,19 +178,12 @@ export function isTransientError(err) {
   return err.status === 0 || err.status === 429 || err.status >= 500;
 }
 
-/** "Coming later" placeholders on the setup page; the scope one until conditions mode has it. */
-const LATER_SCOPE = { title: "Scope & base filters", text: "Which RFIs belong to the project's log." };
-
 /**
- * The setup page's condition settings (Scope / Received by NYA / Tags) are shown only for a
- * project in conditions mode (`listing` = GET /views; not loaded, failed or any other mode ->
- * hidden, so a legacy project's setup page is unchanged), to people who manage members.
+ * The setup page's condition settings (Scope / Received by NYA / Tags): shown to people who
+ * manage members, whatever mode GET /views reports (every project works on saved views; a
+ * project still marked with the old increment setup gets the Views section's note instead of
+ * hidden settings).
  */
-export function showConditionSettings(listing, canManageMembers) {
-  return !!canManageMembers && listing?.mode === "conditions";
-}
-
-/** The "Coming later" items: the scope placeholder stays until the scope section is shown. */
-export function setupLaterItems(conditionSettingsShown) {
-  return conditionSettingsShown ? [] : [LATER_SCOPE];
+export function showConditionSettings(canManageMembers) {
+  return !!canManageMembers;
 }

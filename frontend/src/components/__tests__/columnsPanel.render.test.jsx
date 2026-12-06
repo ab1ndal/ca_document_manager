@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// The Table columns panel: opens on the view / increment shown in the table, says who a save
+// The Table columns panel: opens on the view shown in the table, says who a save
 // reaches, Show switches, locked required columns, setup-hidden columns kept, saves only the
 // columns, and asks before dropping unsaved changes.
 import React from "react";
@@ -31,7 +31,6 @@ const VIEW = {
   query: "anchor", columns: COLUMNS, filter: { v: 1, kind: "rfi", root: { all: [] } }, baseFilter: null,
 };
 
-const flush = () => act(() => Promise.resolve());
 
 function renderView(over = {}) {
   const api = { put: vi.fn(async (_p, body) => ({ ...VIEW, ...body, version: 5 })), get: vi.fn() };
@@ -116,6 +115,18 @@ describe("ColumnsPanel (conditions)", () => {
     expect(props.onClose).toHaveBeenCalled();
   });
 
+  it("columnsPanel saves through the view PUT only", async () => {
+    const post = vi.fn();
+    const { props } = renderView({ api: { put: vi.fn(async (_p, body) => ({ ...VIEW, ...body, version: 5 })), get: vi.fn(), post } });
+    const { api } = props;
+    fireEvent.click(showSwitch("Status"));
+    await act(async () => fireEvent.click(saveButton()));
+    expect(api.put).toHaveBeenCalledTimes(1);
+    expect(api.put.mock.calls[0][0]).toBe("/views/v1");
+    expect(post).not.toHaveBeenCalled();
+    expect(api.get).not.toHaveBeenCalled(); // no increments config read, before or after
+  });
+
   it("adds a field from the picker as a shown column", () => {
     renderView();
     fireEvent.click(screen.getByRole("button", { name: /Add column/ }));
@@ -151,61 +162,6 @@ describe("ColumnsPanel (conditions)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close columns" }));
     expect(props.onClose).toHaveBeenCalled();
     expect(screen.queryByText("Discard column changes?")).toBeNull();
-  });
-});
-
-describe("ColumnsPanel (legacy increment)", () => {
-  const configs = {
-    "INC 3": { searchTerm: "embed", fields: [col("customIdentifier", "RFI#"), col("status", "Status")] },
-    "INC 4": { searchTerm: "anchor", fields: [col("title", "Title")] },
-  };
-
-  function renderInc(over = {}) {
-    const api = { get: vi.fn(async () => configs), post: vi.fn(async () => ({})) };
-    const props = {
-      open: true, conditions: false, api, increment: "INC 3", initialConfigs: configs, fieldSource: SOURCE,
-      onClose: vi.fn(), onSaved: vi.fn(), onToast: vi.fn(), onMore: vi.fn(), onReloadFields: vi.fn(), ...over,
-    };
-    render(<ColumnsPanel {...props} />);
-    return { api, props };
-  }
-
-  it("opens on the increment in the table, for everyone on the project", async () => {
-    renderInc();
-    await flush();
-    expect(screen.getByText("INC 3 · everyone on the project sees these columns")).toBeTruthy();
-    expect(showSwitch("Status")).toBeTruthy();
-  });
-
-  it("saves this increment's columns, keeping its search term and the other increments", async () => {
-    const { api, props } = renderInc();
-    await flush();
-    fireEvent.click(showSwitch("Status"));
-    await act(async () => fireEvent.click(saveButton()));
-    const [path, body] = api.post.mock.calls[0];
-    expect(path).toBe("/config/increments");
-    expect(body.configs["INC 3"].searchTerm).toBe("embed");
-    expect(body.configs["INC 3"].fields.find((f) => f.key === "status").enabled).toBe(false);
-    expect(body.configs["INC 4"].searchTerm).toBe("anchor");
-    expect(props.onSaved).toHaveBeenCalledWith(body.configs);
-    expect(props.onToast).toHaveBeenCalledWith("Columns saved for INC 3 · everyone on the project", "success");
-  });
-
-  it("pauses saving while the saved settings could not be loaded", async () => {
-    renderInc({ api: { get: vi.fn(async () => { throw new Error("down"); }), post: vi.fn() } });
-    await flush();
-    expect(screen.getByText(/saving is paused/)).toBeTruthy();
-    expect(showSwitch("Status").disabled).toBe(true);
-    expect(saveButton().disabled).toBe(true);
-  });
-
-  it("a failed save keeps the edit and says so", async () => {
-    renderInc({ api: { get: vi.fn(async () => configs), post: vi.fn(async () => { throw new Error("x"); }) } });
-    await flush();
-    fireEvent.click(showSwitch("Status"));
-    await act(async () => fireEvent.click(saveButton()));
-    expect(screen.getByText("Couldn't save INC 3. Your changes are still here; try again.")).toBeTruthy();
-    expect(showSwitch("Status").getAttribute("aria-checked")).toBe("false");
   });
 });
 
@@ -337,64 +293,6 @@ describe("ColumnsPanel stale save without the newer copy", () => {
     fireEvent.click(showSwitch("Status"));
     await act(async () => fireEvent.click(saveButton()));
     expect(screen.getByText(/Couldn't load the newer copy/)).toBeTruthy();
-  });
-});
-
-describe("ColumnsPanel (legacy) loading", () => {
-  const cached = { "INC 3": { searchTerm: "embed", fields: [col("customIdentifier", "RFI#"), col("status", "Status")] } };
-  const fresh = {
-    "INC 3": { searchTerm: "embed", fields: [col("customIdentifier", "RFI#"), col("status", "Status"), col("dueDate", "Due")] },
-    "INC 4": { searchTerm: "anchor", fields: [col("title", "Title")] },
-  };
-
-  function renderLegacy(api, over = {}) {
-    const props = {
-      open: true, conditions: false, api, increment: "INC 3", initialConfigs: cached, fieldSource: SOURCE,
-      onClose: vi.fn(), onSaved: vi.fn(), onToast: vi.fn(), onReloadFields: vi.fn(), ...over,
-    };
-    const utils = render(<ColumnsPanel {...props} />);
-    return { props, ...utils };
-  }
-
-  it("keeps editing off until the saved columns are loaded, then edits the fresh copy", async () => {
-    const get = deferred();
-    const api = { get: vi.fn(() => get.promise), post: vi.fn(async () => ({})) };
-    renderLegacy(api);
-    expect(screen.getByText("Loading the saved columns…")).toBeTruthy();
-    expect(showSwitch("Status").disabled).toBe(true);
-    expect(screen.queryByRole("button", { name: /Add column/ })).toBeNull();
-
-    await act(async () => get.resolve(fresh));
-    expect(screen.queryByText("Loading the saved columns…")).toBeNull();
-    expect(within(screen.getByRole("list", { name: "Columns, in table order" })).getByText("Due")).toBeTruthy();
-    fireEvent.click(showSwitch("Status"));
-    await act(async () => fireEvent.click(saveButton()));
-    const body = api.post.mock.calls[0][1];
-    expect(body.configs["INC 3"].fields.map((f) => f.key)).toEqual(["customIdentifier", "status", "dueDate"]);
-    expect(body.configs["INC 4"].searchTerm).toBe("anchor");
-  });
-
-  it("doesn't read the saved columns while closed, nor again when the increment changes", async () => {
-    const api = { get: vi.fn(async () => fresh), post: vi.fn() };
-    const { props, rerender } = renderLegacy(api, { open: false });
-    await flush();
-    expect(api.get).not.toHaveBeenCalled();
-    rerender(<ColumnsPanel {...props} increment="INC 4" />);
-    await flush();
-    expect(api.get).not.toHaveBeenCalled();
-    rerender(<ColumnsPanel {...props} open />);
-    await flush();
-    expect(api.get).toHaveBeenCalledTimes(1);
-  });
-
-  it("an open panel stays on its increment when the table switches", async () => {
-    const api = { get: vi.fn(async () => fresh), post: vi.fn() };
-    const { props, rerender } = renderLegacy(api);
-    await flush();
-    rerender(<ColumnsPanel {...props} increment="INC 4" />);
-    await flush();
-    expect(api.get).toHaveBeenCalledTimes(1);
-    expect(screen.getByText("INC 3 · everyone on the project sees these columns")).toBeTruthy();
   });
 });
 

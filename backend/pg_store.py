@@ -43,13 +43,11 @@ from backend.store import (
     CATALOG_FIELD_COLS,
     CATALOG_OPTION_COLS,
     SETTINGS_AUDIT_ACTIONS,
-    SHADOW_KEY,
     VIEW_GENERATION_SKIP_CONFIG,
     GENERATION_SEP,
     UNSET,
     VIEW_COLS,
     Credentials,
-    Decision,
     StoredRfi,
     ViewDecision,
     catalog_audit_detail,
@@ -68,7 +66,6 @@ from backend.store import (
     decision_audit_detail,
     clean_people,
     default_scope,
-    empty_shadow,
     legacy_in_scope,
     legacy_involved,
     view_group,
@@ -85,7 +82,6 @@ from backend.store import (
     plan_new_views,
     plan_option_update,
     plan_reorder,
-    plan_shadow,
     plan_view_update,
     sort_views,
     view_audit_detail,
@@ -681,8 +677,8 @@ class PostgresStore:
 
     @staticmethod
     def _lock_project(conn, project_id) -> None:
-        """Lock the project row (serialises the project's settings, views and shadow
-        counters, also a first write that has no row of its own to lock yet)."""
+        """Lock the project row (serialises the project's settings and views, also a first
+        write that has no row of its own to lock yet)."""
         if conn.execute("SELECT 1 FROM projects WHERE id = %s FOR UPDATE",
                         (project_id,)).fetchone() is None:
             raise KeyError(project_id)
@@ -1035,26 +1031,6 @@ class PostgresStore:
             self._audit(conn, project_id, by, SETTINGS_AUDIT_ACTIONS[key],
                         {"before": cur["value"], "after": value})
         return version
-
-    # ------------------------------------------------------------ shadow mode
-
-    def record_shadow(self, project_id, checks, mismatches, last) -> None:
-        with self._tx() as conn:  # bad counts raise inside: rolled back, nothing written
-            # lock the counters' own row (created empty first), not the project row: view
-            # requests record here and must not wait for a rescope holding the project row
-            self._need_project(conn, project_id)
-            conn.execute(
-                "INSERT INTO app_config (project_id, key, value, row_updated_at)"
-                " VALUES (%s, %s, %s, %s) ON CONFLICT (project_id, key) DO NOTHING",
-                (project_id, SHADOW_KEY, Jsonb(empty_shadow()), self.now()))
-            (current,) = conn.execute(
-                "SELECT value FROM app_config WHERE project_id = %s AND key = %s FOR UPDATE",
-                (project_id, SHADOW_KEY)).fetchone()
-            self._put_config(conn, project_id, SHADOW_KEY,
-                             plan_shadow(current, checks, mismatches, last, self.now()))
-
-    def get_shadow(self, project_id) -> dict:
-        return self.get_config(project_id, SHADOW_KEY) or empty_shadow()
 
     # ------------------------------------------------------------ saved views
 
@@ -1904,23 +1880,6 @@ class PostgresStore:
 
     # ------------------------------------------------------------ decisions
 
-    def get_decisions(self, project_id, increment) -> dict[str, Decision]:
-        with self._tx() as conn:
-            rows = conn.execute(
-                "SELECT rfi_id, increment, decision, signature, version, decided_at, decided_by"
-                " FROM review_decisions WHERE project_id = %s AND increment = %s",
-                (project_id, increment)).fetchall()
-        return {r[0]: Decision(*r) for r in rows}
-
-    def decide_atomic(self, project_id, increment, rfi_id, decision, expected_version,
-                      expected_signature, evaluate, decided_by, *, mirror=None) -> Decision:
-        version, now = self._decide("review_decisions", project_id, increment, rfi_id,
-                                    decision, expected_version, expected_signature, evaluate,
-                                    decided_by, mirror, "view_decisions")
-        return Decision(rfi_id=rfi_id, increment=increment, decision=decision,
-                        signature=expected_signature, version=version, decided_at=now,
-                        decided_by=decided_by)
-
     def get_view_decisions(self, project_id, view_id) -> dict[str, ViewDecision]:
         with self._tx() as conn:
             rows = conn.execute(
@@ -1930,11 +1889,10 @@ class PostgresStore:
         return {r[0]: ViewDecision(*r) for r in rows}
 
     def decide_view_atomic(self, project_id, view_id, rfi_id, decision, expected_version,
-                           expected_signature, evaluate, decided_by, *,
-                           mirror=None) -> ViewDecision:
+                           expected_signature, evaluate, decided_by) -> ViewDecision:
         version, now = self._decide("view_decisions", project_id, view_id, rfi_id, decision,
                                     expected_version, expected_signature, evaluate,
-                                    decided_by, mirror, "review_decisions")
+                                    decided_by)
         return ViewDecision(rfi_id=rfi_id, view_id=view_id, decision=decision,
                             signature=expected_signature, version=version, decided_at=now,
                             decided_by=decided_by)
@@ -1948,11 +1906,9 @@ class PostgresStore:
                 f" ON CONFLICT (project_id, {col}, rfi_id) {on_conflict}")
 
     def _decide(self, table, project_id, key, rfi_id, decision, expected_version,
-                expected_signature, evaluate, decided_by, mirror, mirror_table
-                ) -> tuple[int, datetime]:
-        """The shared compare-and-set of `decide_atomic` / `decide_view_atomic` on `table`
-        (keyed by `key`), plus the optional mirror into `mirror_table`, in one transaction.
-        Returns (new version, decided_at)."""
+                expected_signature, evaluate, decided_by) -> tuple[int, datetime]:
+        """The compare-and-set of `decide_view_atomic` on `table` (keyed by `key`), in one
+        transaction. Returns (new version, decided_at)."""
         if decision not in DECISIONS:
             raise ValueError(f"invalid decision {decision!r}")
         now = self.now()
@@ -1988,21 +1944,8 @@ class PostgresStore:
                     f" WHERE project_id = %s AND {col} = %s AND rfi_id = %s",
                     (decision, expected_signature, version, now, decided_by,
                      project_id, key, rfi_id))
-            target = mirror(stored) if mirror is not None else None
-            if target is not None:  # the other table: no compare-and-set, its own version + 1
-                mirror_key, mirror_signature = target
-                conn.execute(
-                    self._insert_decision_sql(
-                        mirror_table,
-                        "DO UPDATE SET decision = excluded.decision,"
-                        " signature = excluded.signature,"
-                        f" version = {mirror_table}.version + 1,"
-                        " decided_at = excluded.decided_at, decided_by = excluded.decided_by"),
-                    (project_id, mirror_key, rfi_id, decision, mirror_signature, 1, now,
-                     decided_by))
             self._audit(conn, project_id, decided_by, DECISION_AUDIT_ACTION, decision_audit_detail(
-                table, key, rfi_id, cur[1] if cur else None, decision,
-                target[0] if target is not None else None))
+                table, key, rfi_id, cur[1] if cur else None, decision))
         return version, now
 
     def replace_view_decisions(self, project_id, view_id, rows) -> int:

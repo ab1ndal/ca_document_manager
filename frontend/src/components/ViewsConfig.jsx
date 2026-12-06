@@ -64,7 +64,7 @@ function ConditionWithTry({ api, label, value, onChange, schema, requireLeaf, em
 }
 
 /**
- * Edit views (conditions mode; ConfigTab's page behind the Columns panel's "More view
+ * Edit views (ConfigTab's page behind the Columns panel's "More view
  * settings"). Lists the views the user may edit, opening on `initialViewId` (the view shown in
  * the table) when it is one of them; each has a name, who sees it, its columns, its filter and
  * saved search text, and (with edit_settings) its base filter: "Include" and an optional "Send

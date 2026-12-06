@@ -170,10 +170,10 @@ describe("emptyViews", () => {
   });
 
   it("emptyViewsText for editors and viewers", () => {
-    expect(showEmptyViews({ conditions: true, fresh: true, listing: { views: [] } })).toBe(true);
-    expect(showEmptyViews({ conditions: true, fresh: false, listing: { views: [] } })).toBe(false);
-    expect(showEmptyViews({ conditions: false, fresh: true, listing: { views: [] } })).toBe(false);
-    expect(showEmptyViews({ conditions: true, fresh: true, listing: { views: [{ id: "a" }] } })).toBe(false);
+    expect(showEmptyViews({ fresh: true, listing: { views: [] } })).toBe(true);
+    expect(showEmptyViews({ fresh: false, listing: { views: [] } })).toBe(false);
+    expect(showEmptyViews({ fresh: true, listing: null })).toBe(false);
+    expect(showEmptyViews({ fresh: true, listing: { views: [{ id: "a" }] } })).toBe(false);
   });
 });
 
@@ -185,7 +185,6 @@ describe("editLink", () => {
 
   it("initialEditSheet ignores edit=views without edit_rules", () => {
     expect(initialEditSheet({ search: "?edit=views", canEditRules: false })).toBe(null);
-    expect(initialEditSheet({ search: "?edit=views", canEditRules: true, conditions: false })).toBe(null);
   });
 
   it("initialEditSheet ignores other values", () => {

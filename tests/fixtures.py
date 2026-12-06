@@ -143,3 +143,156 @@ def make_real_size_rfi(**overrides) -> dict:
                       "virtualFolderUrn": f"urn:adsk.wipprod:fs.folder:co.{n:08d}"})
     rfi.update(overrides)
     return rfi
+
+
+# --------------------------------------------------------------------------- increment rule data
+# The rule data of the retired legacy mode, kept for tests only (no production import): the `inc`
+# 1-6 tag set, the narrow v1 scope and received rule, an `inc-N` view as `migrate-legacy` wrote
+# it, and the RFI grid the increment preset was proven on (oracle values frozen in
+# tests/data/legacy_oracle.json).
+
+LEGACY_TAG_SET: dict = {
+    "id": "inc", "name": "Increment", "word": "INC", "values": {"from": 1, "to": 6},
+    "misspellings": ["Increment", "I NC", "LNC", "1NC", "|NC", "INK", "IMC", "ICN", "NC"]}
+
+INCS = range(1, 7)
+EMPTY_FILTER = {"v": 1, "kind": "rfi", "root": {"all": []}}
+
+
+def _cond(root: dict) -> dict:
+    return {"v": 1, "kind": "rfi", "root": root}
+
+
+def legacy_scope() -> dict:
+    """Open and assigned to the connected account (the v1 scope)."""
+    from backend.store import OPEN_STATUSES
+    return _cond({"all": [
+        {"field": "status", "op": "in", "values": list(OPEN_STATUSES)},
+        {"field": "assignedTo", "op": "in", "values": [{"ref": "connection"}]}]})
+
+
+def legacy_received() -> dict:
+    """First time the RFI was assigned to the connected account (`history.LEGACY_RECEIVED`)."""
+    from backend.conditions import history
+    return copy.deepcopy(history.LEGACY_RECEIVED)
+
+
+def legacy_base_filter(n: int, increment_key: str | None = INCREMENT_ATTR) -> dict:
+    """The increment preset on the `inc` 1-6 tag set (== the retired `legacy_base_filter`,
+    pinned by tests/test_conditions_presets.py)."""
+    from backend.conditions import presets
+    return presets.increment_base_filter(n, increment_key, LEGACY_TAG_SET)
+
+
+def legacy_view(n: int, query: str = "", catalog=None, *,
+                increment_key: str | None = INCREMENT_ATTR, columns=None) -> dict:
+    """View `inc-n` shaped as `migrate-legacy` wrote it: empty filter, the increment preset's
+    base filter on the `inc` tag set, the default columns unless `columns` is given."""
+    from backend.conditions import presets
+    cols = columns if columns is not None else [dict(f) for f in presets.DEFAULT_FIELDS]
+    return {"id": f"inc-{n}", "name": f"INC {n}", "visibility": "shared", "owner_key": None,
+            "filter": copy.deepcopy(EMPTY_FILTER),
+            "base_filter": presets.increment_base_filter(n, increment_key, LEGACY_TAG_SET),
+            "query": query, "columns": presets.view_columns(cols, catalog), "position": n}
+
+
+def seed_inc_views(store, project_id: str, by: str = "test@nya.com") -> None:
+    """The project's INC 1-6 views as the retired `migrate-legacy` wrote them, with the `inc`
+    tag set, the v1 scope and received rule (nothing written when views exist). The caller
+    applies the rules (`conditions.project.apply_rules`) once its rows are stored."""
+    if store.list_views(project_id, "rfi", None):
+        return
+    store.put_settings_doc(project_id, "tag_sets:rfi", [LEGACY_TAG_SET], 0, by)
+    v = store.get_settings_doc(project_id, "scope")["version"]
+    store.put_settings_doc(project_id, "scope", {"rfi": legacy_scope()}, v, by)
+    store.put_settings_doc(project_id, "received:rfi", legacy_received(), 0, by)
+    for n in INCS:
+        store.create_view(project_id, "rfi", legacy_view(n), by)
+
+
+# RFI types: the fixture types, one "INC m - ..." type per increment and names with no INC tag.
+TYPE_BY_INC = {m: f"type-inc{m}" for m in INCS}
+TYPE_PLAIN = "type-plain"
+TYPE_MISSPELLED = "type-nc3"
+GRID_RFI_TYPES = {**RFI_TYPES, **{tid: f"INC {m} - Structural RFI" for m, tid in TYPE_BY_INC.items()},
+                  TYPE_PLAIN: "Galvanized zinc 3 coat", TYPE_MISSPELLED: "NC3 Coordination"}
+
+
+def increment_catalog(types: dict | None = None):
+    """A catalog with the Increment field and its six options named "INC 1".."INC 6"."""
+    from backend.catalog import build_catalog
+    return build_catalog("p1", "rfi", {
+        "version": 1,
+        "fields": [{"field_key": INCREMENT_ATTR, "origin": "custom",
+                    "name_manual": "Increment", "value_kind": "options", "hidden": False}],
+        "options": [{"field_key": INCREMENT_ATTR, "option_id": oid, "name_manual": f"INC {m}",
+                     "hidden": False} for m, oid in INCREMENT_OPTIONS.items()],
+    }, GRID_RFI_TYPES if types is None else types)
+
+
+def increment_context():
+    """A condition context with the increment catalog and the `inc` tag set."""
+    from zoneinfo import ZoneInfo
+    from backend.conditions import ConditionContext
+    from backend.conditions.tags import TagSet
+    return ConditionContext(catalog=increment_catalog(),
+                            tag_sets={"inc": TagSet.from_json(LEGACY_TAG_SET)},
+                            connection_user_id=NYA_USER_ID, people_names={},
+                            now_pt=datetime(2026, 12, 1, 9, tzinfo=ZoneInfo("America/Los_Angeles")))
+
+
+def grid_rfi(type_id=None, dropdown=None, title="Boundary Vertical Bars", question=None) -> dict:
+    data = {"title": title, "question": question, "status": "open",
+            "assignedTo": [{"id": NYA_USER_ID, "type": "user"}],
+            "customAttributes": [increment_attr(dropdown)]}
+    if type_id is not None:
+        data["rfiTypeId"] = type_id
+    return data
+
+
+GRID_TITLES = ["Boundary Vertical Bars",
+               *(f"INC {m} - Seq 34 - North Penthouse" for m in INCS),
+               *(f"NC{m} - ALL - MC13x31.8 Increase" for m in INCS),
+               *(f"INC {a}/{b} - Shared Embed Plates" for a, b in itertools.combinations(INCS, 2))]
+GRID_QUESTIONS = [None, *(f"Coordinate with INC{m} slab edge." for m in INCS)]
+RANGE_TITLES = ["INC 2-4 - Shared plates", "INC 3-5 - Shared plates", "NC2-4 - Typo range",
+                # written-out forms (user decision 2026-12-04)
+                "INCs 3 and 4 - Plates", "Increments 3 & 4 - Plates", "INC 2 - INC 4 - Plates",
+                "INC 3 thru 5 - Plates", "INC 1 - 3 - Plates",
+                # dimensions, not ranges: {2} only (live titles of RFIs 00528, 00494.2)
+                "INC2 - 4' Diameter Pile Rebar Coverage",
+                "INC2 - 3' Diameter Pile Rebar Coverage",
+                'INC 2 - 3/4" Plates', "INC 2 - 4 FT Wall"]
+
+_T3 = TYPE_BY_INC[3]
+# (data, {n: expected bucket}) with the Increment field; increments not listed are None.
+NAMED_CASES = {
+    "agreement via dropdown; question names another increment": (
+        grid_rfi(None, 3, "INC 3 - Seq 34", "See INC 4 slab."), {3: "include"}),
+    "agreement via type; question names another increment": (
+        grid_rfi(_T3, None, "INC 3 - Seq 34", "See INC 4 slab."), {3: "include"}),
+    "title and Increment name several; question names a third": (
+        grid_rfi(None, 3, "INC 2/3 - Shared plates", "Also INC5."), {2: "review", 3: "include"}),
+    "no field: title alone includes; question still reaches the review pile": (
+        grid_rfi(None, None, "INC 3 - Seq 34", "See INC 4 slab."), {3: "include", 4: "review"}),
+    "misspelled title does not settle the question": (
+        grid_rfi(None, 3, "NC3 - Seq 34", "See INC 4 slab."), {3: "include", 4: "review"}),
+    "type disagrees with dropdown": (
+        grid_rfi(_T3, 4, "Boundary Vertical Bars"), {3: "review", 4: "review"}),
+    "type alone": (grid_rfi(_T3, None, "Boundary Vertical Bars"), {3: "include"}),
+    "dropdown without a title tag": (grid_rfi(None, 3, "Boundary"), {3: "include"}),
+    "title INC 3 is one of the field's values (05461)": (
+        grid_rfi(None, [3, 4], "INC 3 - Seq 12 - Slab edge"), {3: "include", 4: "include"}),
+    "title INC 3 is one of the field's values (05221)": (
+        grid_rfi(_T3, [3, 5], "INC3-Level 2 embeds", "Coordinate with INC 6."),
+        {3: "include", 5: "include"}),
+    "title INC 3 is not in the field: a doubt": (
+        grid_rfi(None, [4, 5], "INC 3 - Slab"), {3: "review", 4: "review", 5: "review"}),
+    "title names one the field lacks": (
+        grid_rfi(None, [2, 4], "INC 2/3 - Shared plates"),
+        {2: "include", 3: "review", 4: "include"}),
+    "dash range title meets the field": (
+        grid_rfi(None, [3, 5], "INC 2-4 - Shared plates"),
+        {2: "review", 3: "include", 4: "review", 5: "include"}),
+    "question only": (grid_rfi(None, None, "Boundary", "INC 6 work"), {6: "review"}),
+}

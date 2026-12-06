@@ -20,7 +20,7 @@ import { can } from "@/lib/projects";
 import { goToSection } from "@/lib/focus";
 import { showChecklist } from "@/lib/setupChecklist";
 import { normalizeViews } from "@/lib/views";
-import { NOT_SET_UP, PROJECT_STATUSES, setupLaterItems, showConditionSettings } from "@/lib/setup";
+import { PROJECT_STATUSES, showConditionSettings } from "@/lib/setup";
 
 const VIEWS_TIMEOUT_MS = 8000;
 
@@ -128,8 +128,8 @@ export default function ProjectSetupPage({
   const [notice, setNotice] = useState(initialNotice || null);
   const { toasts, toast, dismissToast } = useToast();
   const [connectionKey, setConnectionKey] = useState(0);
-  // GET /views: the project's filter mode (the condition settings exist only in conditions
-  // mode), the Views section and the checklist's "Create the views" step.
+  // GET /views: the Views section (with the note for a project still on the old increment
+  // setup) and the checklist's "Create the views" step.
   const [viewsListing, setViewsListing] = useState(null); // { projectId, state, listing }
   const canManageMembers = can(project, "manage_members");
   // What the checklist needs from the People and Fields sections, per project (a switch to
@@ -154,7 +154,7 @@ export default function ProjectSetupPage({
         setViewsListing({ projectId, state: listing ? "ready" : "error", listing });
       },
       () => {
-        // unknown mode: the condition settings stay hidden; the Views section says so
+        // the Views section says so
         if (req === viewsReq.current) setViewsListing({ projectId, state: "error", listing: null });
       }
     );
@@ -172,7 +172,7 @@ export default function ProjectSetupPage({
     };
   }, [fetchViews, canManageMembers]);
   const viewsState = viewsListing?.projectId === project.id ? viewsListing : { state: "loading", listing: null };
-  const conditionSettings = showConditionSettings(viewsState.listing, canManageMembers);
+  const conditionSettings = showConditionSettings(canManageMembers);
   // The checklist's "Create the views" step: the shared views (null loading, false failed).
   const sharedViews =
     viewsState.state === "error"
@@ -336,22 +336,6 @@ export default function ProjectSetupPage({
                 </Button>
               }
             />
-          ) : null}
-
-          {setupLaterItems(conditionSettings).length ? (
-            <Section title="Coming later" description="These are set up for each project in a later release.">
-              <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200">
-                {setupLaterItems(conditionSettings).map((item) => (
-                  <li key={item.title} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-3">
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium text-slate-800">{item.title}</p>
-                      <p className="text-xs text-slate-500">{item.text}</p>
-                    </div>
-                    <span className="text-sm text-slate-500">{NOT_SET_UP}</span>
-                  </li>
-                ))}
-              </ul>
-            </Section>
           ) : null}
 
           <ProjectStatusSection

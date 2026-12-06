@@ -238,19 +238,22 @@ describe("isTransientError", () => {
 });
 
 describe("condition settings on the setup page", () => {
-  it("shows them only in conditions mode, to member managers", async () => {
+  it("shows them to member managers, whatever the mode", async () => {
     const { showConditionSettings } = await import("../setup.js");
-    expect(showConditionSettings({ mode: "conditions", views: [] }, true)).toBe(true);
-    expect(showConditionSettings({ mode: "conditions" }, false)).toBe(false);
-    for (const listing of [null, undefined, {}, { mode: "legacy" }, { mode: "shadow" }]) {
-      expect(showConditionSettings(listing, true)).toBe(false);
-    }
+    expect(showConditionSettings(true)).toBe(true);
+    expect(showConditionSettings(false)).toBe(false);
   });
 
-  it("keeps the scope placeholder until the scope section is shown", async () => {
-    const { setupLaterItems } = await import("../setup.js");
-    expect(setupLaterItems(false).map((i) => i.title)).toEqual(["Scope & base filters"]);
-    expect(setupLaterItems(true)).toEqual([]); // highlight rules have their own page
+  it("setup: non-conditions listing shows the switch note", async () => {
+    const { showConditionSettings } = await import("../setup.js");
+    const { LEGACY_MODE_NOTE, legacyModeNote } = await import("../starterViews.js");
+    for (const mode of ["legacy", "shadow"]) {
+      const listing = { mode, canCreateShared: false, views: [] };
+      expect(legacyModeNote(listing)).toBe(LEGACY_MODE_NOTE);
+      expect(showConditionSettings(true)).toBe(true); // settings stay reachable, never hidden
+    }
+    expect(legacyModeNote({ mode: "conditions", views: [] })).toBe(null);
+    expect(legacyModeNote(null)).toBe(null); // not loaded yet: no note
   });
 });
 

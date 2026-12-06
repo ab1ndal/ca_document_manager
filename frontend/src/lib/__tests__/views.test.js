@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   normalizeViews,
-  isConditionsMode,
   groupViews,
   saveAsOptions,
   SHARED_REASON,
@@ -30,7 +29,8 @@ import {
   viewEmptyMessage,
   viewLoadError,
   rowsRequestUrl,
-  sameRequestMode,
+  viewsLoadFailed,
+  VIEWS_LOAD_FAILED,
   columnKeys,
 } from "../views.js";
 import { addColumn, toggleColumn } from "../viewsConfig.js";
@@ -82,16 +82,6 @@ describe("normalizeViews", () => {
     expect(normalizeViews({ mode: 3, views: [] })).toBeNull();
     const out = normalizeViews({ mode: "legacy", views: [view("a"), { id: "b" }, null, { name: "c" }] });
     expect(out).toEqual({ mode: "legacy", canCreateShared: false, views: [view("a")], notices: [] });
-  });
-});
-
-describe("isConditionsMode", () => {
-  it("is true only for a conditions listing", () => {
-    expect(isConditionsMode(null)).toBe(false);
-    expect(isConditionsMode(undefined)).toBe(false);
-    expect(isConditionsMode({ mode: "legacy", views: [] })).toBe(false);
-    expect(isConditionsMode({ mode: "shadow", views: [] })).toBe(false);
-    expect(isConditionsMode(LISTING)).toBe(true);
   });
 });
 
@@ -550,19 +540,48 @@ describe("viewLoadError", () => {
 });
 
 describe("rowsRequestUrl", () => {
-  it("builds the URL from the mode the load was asked in", () => {
-    expect(rowsRequestUrl({ view: "inc-1", q: "roof", fieldKeys: ["title"], byId: true })).toBe(
+  it("asks a saved view's rows by id", () => {
+    expect(rowsRequestUrl({ view: "inc-1", q: "roof", fieldKeys: ["title"] })).toBe(
       "/views/inc-1/rows?q=roof&fields=title"
     );
-    // A by-name load stays by name even if the page has since switched to saved views.
-    expect(rowsRequestUrl({ view: "INC 1", q: "", fieldKeys: [], byId: false })).toBe("/views/INC%201");
-    expect(rowsRequestUrl({ view: "INC 1" })).toBe("/views/INC%201");
+    expect(rowsRequestUrl({ view: "a b" })).toBe("/views/a%20b/rows");
   });
 
-  it("carries the group in both modes", () => {
-    expect(rowsRequestUrl({ view: "inc-1", byId: true, group: "closed" })).toBe("/views/inc-1/rows?group=closed");
-    expect(rowsRequestUrl({ view: "INC 1", byId: false, group: "all" })).toBe("/views/INC%201?group=all");
-    expect(rowsRequestUrl({ view: "inc-1", byId: true, group: "with_nya" })).toBe("/views/inc-1/rows");
+  it("carries the group (the default one left out)", () => {
+    expect(rowsRequestUrl({ view: "inc-1", group: "closed" })).toBe("/views/inc-1/rows?group=closed");
+    expect(rowsRequestUrl({ view: "inc-1", q: "a", fieldKeys: ["x"], group: "all" })).toBe("/views/inc-1/rows?q=a&fields=x&group=all");
+    expect(rowsRequestUrl({ view: "inc-1", group: "open_other" })).toBe("/views/inc-1/rows?group=open_other");
+    expect(rowsRequestUrl({ view: "inc-1", group: "with_nya" })).toBe("/views/inc-1/rows");
+  });
+});
+
+describe("MainPage view-model: /views 404 is an error, not legacy", () => {
+  it("a 404 keeps the cached listing (or none), says the project is gone and moves on", () => {
+    const out = viewsLoadFailed(null, new NotFoundError(null));
+    expect(out).toEqual({ listing: null, error: "This project is no longer available.", projectGone: true });
+    expect(viewsLoadFailed(LISTING, new NotFoundError(null))).toEqual({
+      listing: LISTING,
+      error: "This project is no longer available. Showing the views from an earlier visit.",
+      projectGone: true,
+    });
+    // never a made-up listing in another mode
+    expect(out.listing?.mode).toBeUndefined();
+  });
+
+  it("other failures are errors in words, the cached listing kept", () => {
+    expect(viewsLoadFailed(LISTING, new ApiError(500, null))).toEqual({
+      listing: LISTING,
+      error: `${VIEWS_LOAD_FAILED} Showing the views from an earlier visit.`,
+      projectGone: false,
+    });
+    expect(viewsLoadFailed(null, new Error("unexpected shape")).error).toBe(VIEWS_LOAD_FAILED);
+    expect(viewsLoadFailed(undefined, new TimeoutError(8000))).toEqual({
+      listing: null,
+      error: "The views are taking too long to load.",
+      projectGone: false,
+    });
+    expect(viewsLoadFailed(null, new ForbiddenError(null)).projectGone).toBe(true);
+    expect(viewsLoadFailed(null, new ApiError(0, null)).error).toBe("Can't reach the server.");
   });
 });
 
@@ -576,16 +595,5 @@ describe("columnKeys", () => {
     expect(columnKeys([{ key: "b", enabled: true, order: 2 }, { key: "a", enabled: true, order: 1 }])).toEqual(["a", "b"]);
     expect(columnKeys(null)).toEqual([]);
     expect(columnKeys([null, { enabled: true }])).toEqual([]);
-  });
-});
-
-describe("sameRequestMode", () => {
-  it("is true only when both loads ask by id, or both by name", () => {
-    expect(sameRequestMode({ byId: true }, { byId: true })).toBe(true);
-    expect(sameRequestMode({ byId: false }, {})).toBe(true);
-    // a refresh started for a saved view, the page now shows increments: its reply is ignored
-    expect(sameRequestMode({ view: "inc-1", byId: true }, { view: "INC 1", byId: false })).toBe(false);
-    expect(sameRequestMode(null, { byId: false })).toBe(false);
-    expect(sameRequestMode({ byId: true }, null)).toBe(false);
   });
 });

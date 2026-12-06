@@ -3,10 +3,9 @@
 CLI:
   python -m backend.snapshot_cli take --project <id> --out backups/snapshot-<label>.json
                                       [--catalog-source legacy|catalog]
-                                      [--conditions-mode legacy|conditions]
                                       [--highlight-source legacy|rules]
   python -m backend.snapshot_cli compare <a.json> <b.json>   (exit 0 identical, 1 different)
-  python -m backend.snapshot_cli prove --project <id> --axis catalog|conditions|highlights
+  python -m backend.snapshot_cli prove --project <id> --axis catalog|highlights
                                       (exit 0 identical, 1 different, 2 unknown axis/project)
   python -m backend.snapshot_cli gate <before.json> <after.json>   (exit 0 passed, 1 failed)
   python -m backend.snapshot_cli moves <before.json> <after.json> [--allow FROM->TO ...]
@@ -22,12 +21,11 @@ Format 2 (`{"format": 2, <section>: ...}`) holds one entry per section:
 - `fields`: the catalog's visible fields per category, `[key, name, type, [[option id, name],
   ...]]` (named, non-hidden options), sorted by key: field *order* is compared as a set per
   category (spec decision 13).
-- `scope`: `{"ids": sorted RFI ids}` the views draw from -- legacy: the open candidates
-  assigned to the connection (`candidate_ids`); conditions: the stored `in_scope` rows
+- `scope`: `{"ids": sorted RFI ids}` the views draw from: the stored `in_scope` rows
   (`scope_ids`), or `{"stale": true}` when the stored scope hash is not current (re-scoped at
   the next sync) / `{"broken": true}` when the scope can't be applied.
-- `received`: `{rfi id: iso | None}` "Received by NYA" over the section's scope ids, by the
-  mode's rule (conditions: the v2 value when derived with the current definition, else legacy).
+- `received`: `{rfi id: iso | None}` "Received by NYA" over the section's scope ids (the v2
+  value when derived with the current definition, else the v1 value).
 - `highlights`: per view, `{"defs": [[key, label, color, active], ...]}` (the view's `flagDefs`
   in response order) and `{"rows": {rfi id: [flag keys in row order]}}` for every listed row
   with at least one key. Unlike `views.flags` (sorted) the order is compared: priority is the
@@ -35,11 +33,11 @@ Format 2 (`{"format": 2, <section>: ...}`) holds one entry per section:
 A file without `"format"` is format 1 (just the `views` mapping); `compare` reads either.
 A later piece adds a section by adding its differ to `SECTIONS`.
 
-`take --catalog-source` / `--conditions-mode` / `--highlight-source` build the views from that catalog source /
-conditions mode for this run only (never written to the DB or the environment). `take` reads
+`take --catalog-source` / `--highlight-source` build the views from that catalog source /
+highlight source for this run only (never written to the DB or the environment). `take` reads
 the store through `MemoStore` too (each read once, the stored RFIs in one bulk read; output
 identical to building on the store directly) and prints its elapsed time.
-`prove --axis catalog|conditions` reads the store once (through `MemoStore`: memoized,
+`prove --axis catalog|highlights` reads the store once (through `MemoStore`: memoized,
 read-only), builds the snapshot for each value of the axis (`AXES`) side
 by side at one fixed time and diffs every section; its output names RFIs by number and fields
 and options by name, never by id. A deliberate difference that is not compared (the detail
@@ -47,29 +45,23 @@ panel's custom-field order, which follows the catalog's name order under `catalo
 printed as `note:` lines and never fails the proof. Piece 4 adds axes to `AXES` (and notes to
 `NOTES`).
 
-Axis `conditions` (piece 3; the gate before a project is switched to conditions mode): views by
-name; the legacy side uses each view's saved search term as `q`, the conditions side `q=""` (the
-migrated view's own `query` applies, so a wrong migrated query shows). One difference is
-intended and never counted (spec "stale stays stale"): a decision already stale at migration
-(its view decision has no v2 signature) whose RFI was edited back is fresh in legacy (items /
-rejected) but stays stale (review) with conditions. The snapshot records per view the decided
-rows (`decisions`: {id: [decision, stale]}) and, with conditions, the stale rows whose view
-decision has no v2 signature (`staleAtMigration`: {id: [decided at, RFI updated in ACC]}), only
-when non-empty. Decisions are compared per RFI (value and staleness, so a decision lost or
-changed while the row stays in one bucket is a difference), after the exemption; the
-`staleAtMigration` marks are not compared themselves. A row is exempt only when the RFI was changed in
-ACC after the decision (an untouched RFI with no v2 signature is a migration fault and is
-reported), and every exempt row is printed as a `note:` line. With conditions a view whose
-review rules or filter could not be applied records `degraded` (always a difference), and
-`receivedPending` lists every in-scope RFI whose "Received by NYA" is not derived with the
-current definition (`underived`: history stored, a sync derives it; `unread`: no activity
-history stored yet) -- they fall back to the legacy value; always a difference. Axis
+The snapshot records per view the decided rows (`decisions`: {id: [decision, stale]}) and the
+stale rows whose view decision has no v2 signature (`staleAtMigration`: {id: [decided at, RFI
+updated in ACC]}, written by the retired `migrate-legacy`), only when non-empty. Decisions are
+compared per RFI (value and staleness); a stale-at-migration row whose RFI was changed in ACC
+after the decision is exempt and printed as a `note:` line. A view whose review rules or filter
+could not be applied records `degraded` (always a difference), and `receivedPending` lists
+every in-scope RFI whose "Received by NYA" is not derived with the current definition
+(`underived`: history stored, a sync derives it; `unread`: no activity history stored yet) --
+they fall back to the v1 value; always a difference. (The `conditions` axis, the gate before a
+project left the retired legacy mode, is gone with it: `prove --axis conditions` exits 2.) Axis
+`highlights` (piece 4;Axis
 `highlights` (piece 4; the gate before a project is switched to highlight rules): the legacy
 flags against the project's rules (`highlight_source`), the other axes as the project has them.
 A snapshot never writes: the views are built with the shadow comparison switched off.
 
-Groups (closed RFIs in the views, R8/R9). A conditions-mode snapshot's bucket keys hold the
-default group ("With NYA now"; legacy: today's list) and each view also records `groupIds`
+Groups (closed RFIs in the views, R8/R9). A snapshot's bucket keys hold the default group
+("With NYA now") and each view also records `groupIds`
 (`{"open_other": [ids], "closed": [ids]}`: the ids listed in those groups), `expectedCoreviewer`
 (the open RFIs where the connected ACC user is a co-reviewer and not an assignee that the view's
 scope, filter, review rules and saved query place -- computed from the stored RFIs, never from
@@ -83,24 +75,19 @@ update time | None}` of every RFI in a view's other groups; never compared) and 
 `takenAt` (UTC; never compared). `arrivalEvidence` records history-derived arrival, first
 sync observation and first storage times; `gate` uses only these proven times to excuse an
 unexpected default-group addition after the before snapshot (a note). A key on one side only (an
-older snapshot, or the legacy side) is a `note:` (`one_sided_notes`), never a difference;
+older snapshot) is a `note:` (`one_sided_notes`), never a difference;
 `groupIds`, `involvement` and `coverage` are compared when both sides have them;
 `expectedCoreviewer`, `readsReceived` and `numbers` never (expectations, not results).
-A conditions snapshot view also records `groupBuckets` (`{group: {"review": [ids], "rejected":
+A snapshot view also records `groupBuckets` (`{group: {"review": [ids], "rejected":
 [ids]}}` for each other group; items = its `groupIds` minus these; never compared by `compare`).
 `moves` (`moves()`) lists per view the RFIs whose bucket differs between two snapshots over
 every group, by number (`INC 4, Closed: review -> items (2): RFI 05221, RFI 05461`; a group
 change in the same bucket is no move): the before/after check of an increment rule change
-(`conditions_cli inc-rule`); a move other than the allowed ones (default `review->items`; an
-included RFI to review / rejected / not listed) fails; a snapshot without `groupBuckets`
-(older, or legacy mode) is not comparable (NotComparable, exit 2).
-`prove --axis conditions` explains the rule switch's intended differences as `note:` lines
-(`_explain_conditions`): conditions-only default-group ids the view expects as co-reviewers,
-the extra scope ids when the scope has no extra condition, and "Received by NYA" moves equal to
-the widened received rule's value on the stored history. Anything else (an expected co-reviewer
-not listed, a removed id, any other bucket / flag / count / decision / received difference)
-stays a difference. `gate` (`gate()`) is the rollout check between the snapshot before the
-switch and the one after it.
+(and of any code change that must move no RFI); a move other than the allowed ones (default
+`review->items`; an included RFI to review / rejected / not listed) fails; a snapshot without
+`groupBuckets` (older, or taken in the retired legacy mode) is not comparable (NotComparable,
+exit 2). `gate` (`gate()`) is the rollout check between the snapshot before the rule switch
+and the one after it.
 """
 from __future__ import annotations
 
@@ -116,12 +103,9 @@ from typing import Any, Callable
 from backend.auth import User
 from backend.conditions import project as cproject
 from backend.conditions.fields import RECEIVED_KEY
-from backend.conditions.history import (LEGACY_RECEIVED, compile_received, received_at,
-                                        received_value)
 from backend.conditions.model import CompileError
 from backend.errors import NotFound
 from backend.fields import matches_query, parse_query
-from backend.history import trim_activity
 from backend.store import OPEN_STATUSES, legacy_involved
 from backend.views import WARN_BASE_SKIPPED, WARN_FILTER_SKIPPED, ViewService
 
@@ -159,19 +143,9 @@ def fields_section(catalog) -> dict:
     return {cat: sorted(entries, key=lambda e: e[0]) for cat, entries in out.items()}
 
 
-def _never() -> bool:
-    return False
-
-
-def _scope_section(views_service, mode: str
-                   ) -> tuple[dict, set[str], tuple[dict, str] | None]:
-    """(scope section, the ids `received` covers, the received spec of the mode)."""
+def _scope_section(views_service) -> tuple[dict, set[str], tuple[dict, str]]:
+    """(scope section, the ids `received` covers, the received spec)."""
     store, pid = views_service.store, views_service.project_id
-    if mode != "conditions":
-        identity = store.get_acc_identity(pid)
-        user_id = identity.get("user_id") if identity else None
-        ids = set(store.candidate_ids(pid, user_id)) if user_id else set()
-        return {"ids": sorted(ids)}, ids, None
     cctx = views_service._conditions_context()
     spec = views_service._received_spec(cctx)
     scope = cproject.scope_predicate(store, pid, cctx)
@@ -188,7 +162,7 @@ _ALL = 10_000_000
 
 
 def _received_pending(views_service, ids: set[str], spec) -> dict:
-    """Conditions only: EVERY in-scope RFI whose "Received by NYA" was not derived with the
+    """EVERY in-scope RFI whose "Received by NYA" was not derived with the
     current definition (it shows the legacy value, so `received` would match by construction):
     `underived` = its activity history is stored (the next sync derives it); `unread` = no
     activity history stored yet (the activity crawl reads it first)."""
@@ -298,13 +272,10 @@ class _Groups:
 
 
 def snapshot(views_service, user, project_id: str | None = None) -> dict:
-    """Format-2 snapshot of every view. Legacy: each view's saved increment search term as
-    `q`; conditions mode: `q=""` (the view's own saved `query` applies). A view the mode does
-    not have (not migrated) is left out, so a diff reports it."""
+    """Format-2 snapshot of every view (by name, `q=""`: the view's own saved `query`
+    applies). A view the project does not have is left out, so a diff reports it."""
     store = views_service.store
     project_id = project_id or views_service.project_id
-    mode = views_service.effective_mode()
-    saved = store.get_config(project_id, "increments") or {}
     raw_attrs: dict[str, list[str]] = {}  # rfi id -> custom attribute ids of the stored RFI
 
     def attr_ids(rid: str) -> list[str]:
@@ -316,12 +287,9 @@ def snapshot(views_service, user, project_id: str | None = None) -> dict:
     views: dict[str, dict] = {}
     values: dict[str, dict] = {}
     highlight_section: dict[str, dict] = {}
-    groups = _Groups(views_service) if mode == "conditions" else None
+    groups = _Groups(views_service)
+    q = ""
     for view in VIEWS:
-        cfg = saved.get(view) if isinstance(saved, dict) else None
-        q = (cfg.get("searchTerm") or "") if isinstance(cfg, dict) else ""
-        if mode == "conditions":
-            q = ""
         try:
             res = views_service.get_view(view, user, q=q, fields="*")
         except NotFound:
@@ -346,7 +314,7 @@ def snapshot(views_service, user, project_id: str | None = None) -> dict:
         }
         if decided:
             entry["decisions"] = decided
-        if mode == "conditions" and res.get("viewId"):
+        if res.get("viewId"):
             stale = [r["id"] for r in res["review"] if r.get("decisionStale")]
             vd = store.get_view_decisions(project_id, res["viewId"]) if stale else {}
             migrated: dict[str, list] = {}
@@ -365,74 +333,72 @@ def snapshot(views_service, user, project_id: str | None = None) -> dict:
                         if warn in (res.get("warnings") or [])]
             if degraded:
                 entry["degraded"] = degraded
-        if groups is not None:
-            entry["groupIds"], entry["groupBuckets"] = {}, {}
-            for g in OTHER_GROUPS:
-                gres = views_service.get_view(view, user, q=q, group=g)
-                entry["groupIds"][g] = _row_ids(gres)
-                # ids only; items = groupIds minus these (keeps the file small)
-                entry["groupBuckets"][g] = {b: sorted(r["id"] for r in gres[b])
-                                            for b in ("review", "rejected")}
-            saved_view = views_service._alias(view)
-            entry["expectedCoreviewer"] = groups.expected_coreviewers(saved_view)
-            entry["readsReceived"] = (_reads_received(saved_view.get("filter"))
-                                      or _reads_received(saved_view.get("base_filter")))
+        entry["groupIds"], entry["groupBuckets"] = {}, {}
+        for g in OTHER_GROUPS:
+            gres = views_service.get_view(view, user, q=q, group=g)
+            entry["groupIds"][g] = _row_ids(gres)
+            # ids only; items = groupIds minus these (keeps the file small)
+            entry["groupBuckets"][g] = {b: sorted(r["id"] for r in gres[b])
+                                        for b in ("review", "rejected")}
+        saved_view = views_service._alias(view)
+        entry["expectedCoreviewer"] = groups.expected_coreviewers(saved_view)
+        entry["readsReceived"] = (_reads_received(saved_view.get("filter"))
+                                  or _reads_received(saved_view.get("base_filter")))
         views[view] = entry
         values[view] = cells
         highlight_section[view] = {
             "defs": [[d.get("key"), d.get("label"), d.get("color"), bool(d.get("active"))]
                      for d in res.get("flagDefs") or []],
             "rows": marks}
-    scope, scope_ids, spec = _scope_section(views_service, mode)
+    scope, scope_ids, spec = _scope_section(views_service)
     out = {"format": FORMAT, "views": views, "values": values,
            "fields": fields_section(views_service._catalog()),
            "scope": scope, "received": _received_section(views_service, scope_ids, spec),
            "receivedPending": _received_pending(views_service, scope_ids, spec),
            "highlights": highlight_section,
            "takenAt": _now(store).astimezone(timezone.utc).isoformat()}
-    if groups is not None:
-        default = set().union(*(_listed(v) for v in views.values()))
-        named = set(default)
-        for v in views.values():
-            named |= set(v["expectedCoreviewer"])
-            for ids in v["groupIds"].values():
-                named |= set(ids)
-        out["involvement"] = {rid: groups.involvement(rid) for rid in sorted(default)}
-        out["coverage"] = dict(store.view_health(project_id))
-        # live RFIs in no group because draft, void or private (Revision 2): `gate` notes removals
-        out["ignored"] = sorted(m["id"] for m in store.rfi_marks(project_id)
-                                if m.get("ignored") and not m["deleted"])
-        out["numbers"] = {rid: groups.number(rid) for rid in sorted(named)}
-        # ACC update time of every RFI listed in another group: `gate` excuses a group-1
-        # removal the RFI moved to another group for after an ACC change past `takenAt`
-        grouped = sorted(set().union(*(set(ids) for v in views.values()
-                                       for ids in v["groupIds"].values())))
-        rows = store.get_rfis(project_id, grouped) if grouped else {}
-        out["accUpdated"] = {
-            rid: (at.isoformat() if (r := rows.get(rid)) is not None
-                  and (at := r.acc_updated_at) else None)
-            for rid in grouped}
-        # when NYA first had each listed RFI: `gate` excuses an addition that arrived after
-        # the before snapshot was taken
-        derived = store.get_rfi_derived(project_id, sorted(default)) if default else {}
-        out["firstSeen"] = {
-            rid: (at.isoformat() if (at := (derived.get(rid) or {}).get("nyaFirstSeenAt"))
-                  else None)
-            for rid in sorted(default)}
-        stored = store.get_rfis(project_id, sorted(default)) if default else {}
-        # Raw firstSeen stamps may come from a rule refresh. Only history or an actual
-        # sync observation on a newly stored row proves an arrival inside the window.
-        out["arrivalEvidence"] = {}
-        for rid in sorted(default):
-            d = derived.get(rid) or {}
-            r = stored.get(rid)
-            history_at = (d.get("nyaFirstSeenAt") if d.get("nyaSeenSource") == "history"
-                          else d.get("receivedAtV2"))
-            evidence = {"historyAt": history_at,
-                        "observedAt": r.nya_observed_at if r else None,
-                        "firstStoredAt": r.first_seen_at if r else None}
-            out["arrivalEvidence"][rid] = {
-                key: at.isoformat() if at else None for key, at in evidence.items()}
+    default = set().union(*(_listed(v) for v in views.values()))
+    named = set(default)
+    for v in views.values():
+        named |= set(v["expectedCoreviewer"])
+        for ids in v["groupIds"].values():
+            named |= set(ids)
+    out["involvement"] = {rid: groups.involvement(rid) for rid in sorted(default)}
+    out["coverage"] = dict(store.view_health(project_id))
+    # live RFIs in no group because draft, void or private (Revision 2): `gate` notes removals
+    out["ignored"] = sorted(m["id"] for m in store.rfi_marks(project_id)
+                            if m.get("ignored") and not m["deleted"])
+    out["numbers"] = {rid: groups.number(rid) for rid in sorted(named)}
+    # ACC update time of every RFI listed in another group: `gate` excuses a group-1
+    # removal the RFI moved to another group for after an ACC change past `takenAt`
+    grouped = sorted(set().union(*(set(ids) for v in views.values()
+                                   for ids in v["groupIds"].values())))
+    rows = store.get_rfis(project_id, grouped) if grouped else {}
+    out["accUpdated"] = {
+        rid: (at.isoformat() if (r := rows.get(rid)) is not None
+              and (at := r.acc_updated_at) else None)
+        for rid in grouped}
+    # when NYA first had each listed RFI: `gate` excuses an addition that arrived after
+    # the before snapshot was taken
+    derived = store.get_rfi_derived(project_id, sorted(default)) if default else {}
+    out["firstSeen"] = {
+        rid: (at.isoformat() if (at := (derived.get(rid) or {}).get("nyaFirstSeenAt"))
+              else None)
+        for rid in sorted(default)}
+    stored = store.get_rfis(project_id, sorted(default)) if default else {}
+    # Raw firstSeen stamps may come from a rule refresh. Only history or an actual
+    # sync observation on a newly stored row proves an arrival inside the window.
+    out["arrivalEvidence"] = {}
+    for rid in sorted(default):
+        d = derived.get(rid) or {}
+        r = stored.get(rid)
+        history_at = (d.get("nyaFirstSeenAt") if d.get("nyaSeenSource") == "history"
+                      else d.get("receivedAtV2"))
+        evidence = {"historyAt": history_at,
+                    "observedAt": r.nya_observed_at if r else None,
+                    "firstStoredAt": r.first_seen_at if r else None}
+        out["arrivalEvidence"][rid] = {
+            key: at.isoformat() if at else None for key, at in evidence.items()}
     return out
 
 
@@ -936,21 +902,21 @@ class MemoStore:
 
 # axis -> the two values `prove` builds side by side (first, second); pieces 3/4 add entries
 AXES: dict[str, tuple[str, str]] = {"catalog": ("legacy", "catalog"),
-                                    "conditions": ("legacy", "conditions"),
                                     "highlights": ("legacy", "rules")}
+# axes retired with their legacy side: `prove` refuses them with a plain message (exit 2)
+RETIRED_AXES = {"conditions": "the legacy increment mode is retired; every project serves "
+                              "conditions mode"}
 
 
 def _rebuild(views_service, store=None, **changes) -> ViewService:
-    """The same project's views with `catalog_source` / `conditions_mode` / `highlight_source`
-    (and, given, the store it reads) replaced; both shadow comparisons are always off (the
-    conditions one would write, the highlight one would count and log every differing row; a
-    snapshot does neither)."""
+    """The same project's views with `catalog_source` / `highlight_source` (and, given, the
+    store it reads) replaced; the highlight shadow is always off (it would count and log every
+    differing row; a snapshot does neither)."""
     kw = {"catalog_source": views_service.catalog_source,
-          "conditions_mode": views_service.conditions_mode,
           "highlight_source": views_service.highlight_source, **changes}
     return ViewService(views_service.store if store is None else store,
                        views_service.project_id, now=views_service.now,
-                       shadow_sample=_never, highlight_shadow=False, **kw)
+                       highlight_shadow=False, **kw)
 
 
 def build_for_axis(views_service, axis: str, value: str) -> ViewService:
@@ -959,8 +925,6 @@ def build_for_axis(views_service, axis: str, value: str) -> ViewService:
     not have -> ValueError."""
     if value not in AXES[axis]:
         raise ValueError(f"axis {axis!r} has no value {value!r}")
-    if axis == "conditions":
-        return _rebuild(views_service, conditions_mode=value)
     if axis == "highlights":
         return _rebuild(views_service, highlight_source=value)
     return _rebuild(views_service, catalog_source=value)  # axis "catalog": the catalog source
@@ -1031,98 +995,6 @@ def _now(store) -> datetime:
     return clock() if callable(clock) else datetime.now(timezone.utc)
 
 
-def _strip_rows(snap: dict, view: str, rids: set[str]) -> None:
-    """Drop `rids` from one view of `snap` (buckets, flags, decisions, counts, values,
-    highlight rows), in place."""
-    if not rids:
-        return
-    v = snap["views"][view]
-    for b in BUCKETS:
-        gone = sum(1 for i in v.get(b, []) if i in rids)
-        v[b] = [i for i in v.get(b, []) if i not in rids]
-        if b in (v.get("counts") or {}):
-            v["counts"][b] -= gone
-    for key in ("flags", "decisions"):
-        if isinstance(v.get(key), dict):
-            v[key] = {k: x for k, x in v[key].items() if k not in rids}
-    if isinstance((snap.get("values") or {}).get(view), dict):
-        snap["values"][view] = {k: x for k, x in snap["values"][view].items() if k not in rids}
-    hl = (snap.get("highlights") or {}).get(view)
-    if isinstance(hl, dict) and isinstance(hl.get("rows"), dict):
-        hl["rows"] = {k: x for k, x in hl["rows"].items() if k not in rids}
-
-
-_UNREAD = object()
-
-
-def _widened_received(memo, project_id: str, svc: ViewService
-                      ) -> Callable[[str], Any] | None:
-    """`rid -> iso | None` of "Received by NYA" by the project's received rule recomputed from
-    the stored activity history (as `received-check`; `_UNREAD` without a stored log), or None
-    when the rule is today's assignee-only one (nothing to explain) or can't be used."""
-    defn = cproject.received_definition(memo, project_id)
-    if defn.get("condition") == LEGACY_RECEIVED["condition"]:
-        return None
-    compiled = compile_received(defn, svc._conditions_context())
-    if isinstance(compiled, CompileError):
-        return None
-    logs = memo.received_backlog(project_id, "", _ALL)  # "" matches no stored hash
-
-    def value(rid: str):
-        stored = memo.get_rfi(project_id, rid)
-        if stored is None or rid not in logs:
-            return _UNREAD
-        got = received_value(stored.data, received_at(trim_activity(logs[rid]), compiled),
-                             defn)
-        return got.isoformat() if got else None
-    return value
-
-
-def _explain_conditions(memo, project_id: str, legacy: dict, cond: dict, labels: Labels,
-                        svc: ViewService) -> tuple[dict, list[str], list[str]]:
-    """The rule switch's intended differences between the legacy and the conditions snapshot:
-    (a copy of the conditions snapshot with them removed, difference lines, note lines).
-    Intended: a conditions-only default-group id the view expects as co-reviewer; the extra
-    scope ids when the scope has no extra condition; a received date equal to the widened
-    rule's value on the stored history. An expected co-reviewer not listed is a difference."""
-    cond = json.loads(json.dumps(cond))
-    notes: list[str] = []
-    missing: list[str] = []
-
-    order = _rfi_order(labels)
-
-    va, vb = legacy.get("views") or {}, cond.get("views") or {}
-    for view in sorted(set(va) & set(vb)):
-        if "expectedCoreviewer" not in vb[view]:
-            continue
-        expected = set(vb[view]["expectedCoreviewer"])
-        shown = _listed(vb[view])
-        added = (shown - _listed(va[view])) & expected
-        notes += [f"note: {view}: +{labels.rfi(r)} (co-reviewer, expected addition)"
-                  for r in sorted(added, key=order)]
-        _strip_rows(cond, view, added)
-        missing += [f"  {view}: -{labels.rfi(r)} (co-reviewer expected, not listed)"
-                    for r in sorted(expected - shown, key=order)]
-    sa, sb = legacy.get("scope") or {}, cond.get("scope") or {}
-    root = cproject.scope_condition(memo.get_project(project_id) or {}).get("root")
-    if "ids" in sa and "ids" in sb and root == cproject.NYA_SCOPE["root"]:
-        extra = set(sb["ids"]) - set(sa["ids"])
-        if extra:
-            named = ", ".join(sorted((labels.rfi(i) for i in extra), reverse=True))
-            notes.append(f"note: scope: +{len(extra)} RFIs NYA took part in (the scope has no "
-                         f"extra condition): {named}")
-            sb["ids"] = [i for i in sb["ids"] if i not in extra]
-    ra, rb = legacy.get("received") or {}, cond.get("received") or {}
-    moved = sorted((r for r in set(ra) & set(rb) if ra[r] != rb[r]), key=order)
-    value = _widened_received(memo, project_id, svc) if moved else None
-    for rid in moved if value is not None else ():
-        if value(rid) == rb[rid]:
-            notes.append(f"note: received {labels.rfi(rid)}: {ra[rid]} -> {rb[rid]} (the "
-                         "widened received rule, matches the stored history)")
-            rb[rid] = ra[rid]
-    return cond, (["co-reviewers", *missing] if missing else []), notes
-
-
 def prove(store, project_id: str, axis: str) -> tuple[list[str], list[str]]:
     """(differences, notes) between the project's snapshots built for each value of `axis`,
     from ONE read of `store` (wrapped in `MemoStore`: memoized, read-only) at one fixed time.
@@ -1130,20 +1002,14 @@ def prove(store, project_id: str, axis: str) -> tuple[list[str], list[str]]:
     first, second = AXES[axis]
     memo = MemoStore(store)
     at = _now(store)
-    base = ViewService(memo, project_id, now=lambda: at, shadow_sample=_never,
-                       highlight_shadow=False)
+    base = ViewService(memo, project_id, now=lambda: at, highlight_shadow=False)
     a, b = build_for_axis(base, axis, first), build_for_axis(base, axis, second)
     labels = prove_labels(memo, project_id, [a, b], first, second)
     snap_a, snap_b = snapshot(a, SNAPSHOT_USER), snapshot(b, SNAPSHOT_USER)
-    extra: list[str] = []
-    explained: list[str] = []
-    if axis == "conditions":
-        snap_b, extra, explained = _explain_conditions(memo, project_id, snap_a, snap_b,
-                                                       labels, b)
-    lines = diff(snap_a, snap_b, labels) + extra
+    lines = diff(snap_a, snap_b, labels)
     notes = NOTES[axis](a, b, labels) if axis in NOTES else []
     notes += stale_at_migration_notes(snap_a, snap_b, labels)
-    return lines, notes + explained
+    return lines, notes
 
 
 # ---------------------------------------------------------------- rollout gate (R8)
@@ -1359,7 +1225,7 @@ def _store_from_env():
 
 
 def _take(out_path: str, project_id: str, catalog_source: str | None = None,
-          conditions_mode: str | None = None, highlight_source: str | None = None) -> int:
+          highlight_source: str | None = None) -> int:
     from backend.projects import ProjectRegistry
 
     pool = None
@@ -1377,9 +1243,8 @@ def _take(out_path: str, project_id: str, catalog_source: str | None = None,
         except NotFound:
             print(f"project {project_id!r} not found", file=sys.stderr)
             return 2
-        # this run only: nothing is written (and the shadow comparison is off)
+        # this run only: nothing is written (and the highlight shadow is off)
         changes = {k: v for k, v in (("catalog_source", catalog_source),
-                                     ("conditions_mode", conditions_mode),
                                      ("highlight_source", highlight_source))
                    if v is not None}
         snap = snapshot(_rebuild(views, **changes), SNAPSHOT_USER)
@@ -1438,6 +1303,10 @@ def _moves(before_path: str, after_path: str, allow: list[str] | None) -> int:
 
 
 def _prove(project_id: str, axis: str) -> int:
+    if axis in RETIRED_AXES:
+        print(f"axis {axis!r} is retired: {RETIRED_AXES[axis]} (known: "
+              f"{', '.join(sorted(AXES))})", file=sys.stderr)
+        return 2
     if axis not in AXES:
         print(f"unknown axis {axis!r} (known: {', '.join(sorted(AXES))})", file=sys.stderr)
         return 2
@@ -1503,8 +1372,6 @@ def main(argv: list[str] | None = None) -> int:
     take.add_argument("--out", required=True, help="output JSON, e.g. backups/snapshot-x.json")
     take.add_argument("--catalog-source", choices=AXES["catalog"],
                       help="build the views from this field catalog source (this run only)")
-    take.add_argument("--conditions-mode", choices=AXES["conditions"],
-                      help="build the views in this conditions mode (this run only)")
     take.add_argument("--highlight-source", choices=AXES["highlights"],
                       help="build the highlights from this source (this run only)")
     cmp_ = sub.add_parser("compare", help="diff two snapshots, format 1 or 2 (exit 1 if different)")
@@ -1537,8 +1404,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "moves":
         return _moves(args.before, args.after, args.allow)
     if args.cmd == "take":
-        return _take(args.out, args.project, args.catalog_source, args.conditions_mode,
-                     args.highlight_source)
+        return _take(args.out, args.project, args.catalog_source, args.highlight_source)
     if args.cmd == "prove":
         return _prove(args.project, args.axis)
     return _compare(args.a, args.b)

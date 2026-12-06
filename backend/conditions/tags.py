@@ -1,8 +1,9 @@
 """Generic tag parser (pure, no I/O): finds tags like "INC 3" or "WP 12" in free text.
 
 A tag set (project data) names the tag word, its value range and known misspellings. The grammar
-is `classify.TAG_RE` generalised to any word and value range; `classify` keeps its own copy until
-phase F, and tests/test_conditions_tags.py proves both agree on the classifier suite.
+is the retired legacy classifier's tag pattern generalised to any word and value range;
+tests/test_conditions_tags.py pins it against the classifier suite frozen in
+`tests/data/legacy_oracle.json`.
 """
 from __future__ import annotations
 
@@ -22,7 +23,7 @@ _WS = re.compile(r"\s+")
 
 
 def normalize(text) -> str:
-    """NFKC, unicode dashes -> '-', whitespace runs -> one space (same as `classify.normalize`)."""
+    """NFKC, unicode dashes -> '-', whitespace runs -> one space."""
     if not text:
         return ""
     if isinstance(text, str) and len(text) <= NORMALIZE_CACHE_MAX_LEN:
@@ -226,7 +227,7 @@ def findings_key(findings: Iterable[Finding]) -> list:
 
 # --------------------------------------------------------------------------- view names
 
-# A view named "INC n" (the old by-name `?view=` spellings, e.g. "INC3"); moved from classify.
+# A view named "INC n" (the old by-name `?view=` spellings, e.g. "INC3").
 VIEW_RE = re.compile(r"^\s*INC\s*([1-6])\s*$", re.IGNORECASE)
 
 

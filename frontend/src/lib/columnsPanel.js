@@ -1,10 +1,8 @@
-// The Columns panel (and the column lists of Increment settings / Edit views): which columns a
-// view lists, which are locked, which Project setup hides, what can be added, who a save
-// reaches, and the legacy increment save. Every word the panel shows comes from here.
+// The Columns panel (and the column lists of Edit views): which columns a view lists, which are
+// locked, which Project setup hides, what can be added and who a save reaches. A save goes
+// through the view PUT only. Every word the panel shows comes from here.
 
-import { TimeoutError } from "./api.js";
-import { UNNAMED_FIELD, fieldLabel, fillFieldTypes, isOpaqueId, sourceColumns, sourcePickerFields } from "./fieldCatalog.js";
-import { getDefaultIncrementConfig } from "./fieldDefaults.js";
+import { UNNAMED_FIELD, fieldLabel, isOpaqueId, sourceColumns, sourcePickerFields } from "./fieldCatalog.js";
 
 /** Columns every table keeps: shown with a lock ("Always shown") instead of a Show switch. */
 export const REQUIRED_COLUMN_KEYS = new Set(["customIdentifier", "title", "question", "receivedByNyaAt", "respondedByNyaAt", "dueDate"]);
@@ -32,7 +30,7 @@ const sameJson = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? nul
 
 // ------------------------------------------------------------------ who a save reaches
 
-/** Who sees a view's columns, in words (legacy increments are always shared). */
+/** Who sees a view's columns, in words. */
 export const audienceOf = (visibility) => (visibility === "shared" ? "everyone on the project" : "only you");
 
 /** "INC 3 · everyone on the project". */
@@ -108,24 +106,3 @@ export function availableByCategory(columns, source) {
 }
 
 export const columnsDirty = (draft, saved) => !sameJson(draft, saved);
-
-// ------------------------------------------------------------------ legacy increment save
-
-/**
- * POST /config/increments body's `configs`: the server copy with this increment's columns
- * replaced (its search term as saved) and every increment's field types filled in.
- */
-export function incrementConfigsToSave(serverConfigs, increment, columns, picker) {
-  const current = serverConfigs?.[increment] || getDefaultIncrementConfig();
-  const merged = { ...(serverConfigs || {}), [increment]: { ...current, searchTerm: current.searchTerm ?? "", fields: columns } };
-  return Object.fromEntries(
-    Object.entries(merged).map(([inc, cfg]) => [inc, { ...cfg, fields: fillFieldTypes(cfg?.fields, picker) }])
-  );
-}
-
-/** A failed increment save in words (same as Increment settings). */
-export function incrementSaveError(increment, err) {
-  return err instanceof TimeoutError
-    ? `Couldn't save ${increment}: the server took too long. Your changes are still here; try again.`
-    : `Couldn't save ${increment}. Your changes are still here; try again.`;
-}

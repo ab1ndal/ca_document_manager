@@ -1,28 +1,31 @@
 """Starter view presets (`backend.conditions.presets`): the increment rule for any tag set,
-pinned to the legacy rule on the `inc` 1-6 set and to the classifier without a field."""
+pinned to the retired legacy rule on the `inc` 1-6 set and to the retired classifier without a
+field (their answers frozen in tests/data/legacy_oracle.json)."""
 from __future__ import annotations
 
 import ast
 import itertools
+import json
 import pathlib
 import re
 
 import pytest
 
-from backend import classify
-from backend import conditions_legacy as L
 from backend.conditions import presets
 from backend.conditions.engine import CompiledBase, compile_base
 from backend.conditions.tags import TagSet
 from backend.catalog import build_catalog
 from tests import fixtures as fx
-from tests.test_conditions_legacy import (CTX, GRID_QUESTIONS, GRID_TITLES, NAMED_CASES,
-                                          RANGE_TITLES, TYPE_BY_INC, TYPE_MISSPELLED,
-                                          TYPE_PLAIN, TYPES, rfi)
+from tests.fixtures import (GRID_QUESTIONS, GRID_TITLES, LEGACY_TAG_SET, NAMED_CASES,
+                            RANGE_TITLES, TYPE_BY_INC, TYPE_MISSPELLED, TYPE_PLAIN)
+from tests.fixtures import GRID_RFI_TYPES as TYPES
+from tests.fixtures import grid_rfi as rfi
 
 KEY = fx.INCREMENT_ATTR
 INCS = range(1, 7)
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+ORACLE = json.loads((ROOT / "tests" / "data" / "legacy_oracle.json").read_text(encoding="utf-8"))
+CTX = fx.increment_context()
 
 
 def _ts(word="INC", lo=1, hi=6, id_=None):
@@ -58,7 +61,18 @@ def _leaves(rule: dict) -> list[dict]:
 
 @pytest.mark.parametrize("n", INCS)
 def test_increment_base_filter_equals_legacy_for_inc_1_to_6(n):
-    assert presets.increment_base_filter(n, KEY, L.LEGACY_TAG_SET) == L.legacy_base_filter(n, KEY)
+    frozen = ORACLE["legacy_base_filter"]
+    assert frozen["key"] == KEY
+    assert presets.increment_base_filter(n, KEY, LEGACY_TAG_SET) == frozen["rules"][str(n)]
+
+
+@pytest.mark.parametrize("name", list(NAMED_CASES))
+def test_increment_base_filter_named_cases(name):
+    """The rule with the Increment field on hand-checked cases (title, type, field, question)."""
+    data, expected = NAMED_CASES[name]
+    for n in INCS:
+        got = _base(presets.increment_base_filter(n, KEY, LEGACY_TAG_SET), CTX).bucket(data)
+        assert got == expected.get(n), (name, n)
 
 
 def test_increment_base_filter_uses_tag_set_id_and_range():
@@ -117,18 +131,19 @@ def test_increment_base_filter_fits_one_condition_at_the_cap(key):
 @pytest.mark.parametrize("n", [0, 7, -1])
 def test_increment_base_filter_refuses_n_outside_range(n):
     with pytest.raises(ValueError):
-        presets.increment_base_filter(n, KEY, L.LEGACY_TAG_SET)
+        presets.increment_base_filter(n, KEY, LEGACY_TAG_SET)
 
 
-NO_FIELD_BASES = {n: _base(presets.increment_base_filter(n, None, L.LEGACY_TAG_SET),
-                           _ctx(L.LEGACY_TAG_SET)) for n in INCS}
-TIER_TO_BUCKET = {"high": "include", "review": "review"}
+NO_FIELD_BASES = {n: _base(presets.increment_base_filter(n, None, LEGACY_TAG_SET),
+                           _ctx(LEGACY_TAG_SET)) for n in INCS}
+_FROZEN_BUCKET = {"I": "include", "R": "review", "-": None}
 
 
 def _classify_without_field(data: dict, n: int) -> str | None:
-    ev = classify.collect_evidence(data, TYPES, {}, None)
-    c = classify.classify(ev, n)
-    return TIER_TO_BUCKET[c.tier] if c else None
+    """The retired classifier's bucket without an Increment field (frozen per type, title and
+    question: the field is ignored on both sides)."""
+    key = "|".join([data.get("rfiTypeId") or "", data["title"], data["question"] or ""])
+    return _FROZEN_BUCKET[ORACLE["buckets_without_field"][key][n - 1]]
 
 
 def _no_field_rows() -> list[dict]:
@@ -149,6 +164,7 @@ def test_increment_base_filter_without_field_matches_classify():
                 diffs.append((n, data.get("rfiTypeId"), data["title"], data["question"],
                               want, got))
     assert diffs == [], f"{len(diffs)} differences, first: {diffs[:5]}"
+    assert len(ORACLE["buckets_without_field"]) > 1000
 
 
 def test_increment_views_use_tag_set_word_and_range():
@@ -160,8 +176,8 @@ def test_increment_views_use_tag_set_word_and_range():
 
 
 def test_increment_views_ids_are_generated_never_fixed():
-    a = presets.increment_views(L.LEGACY_TAG_SET, KEY, [])
-    b = presets.increment_views(L.LEGACY_TAG_SET, KEY, [])
+    a = presets.increment_views(LEGACY_TAG_SET, KEY, [])
+    b = presets.increment_views(LEGACY_TAG_SET, KEY, [])
     ids_a, ids_b = {v["id"] for v in a}, {v["id"] for v in b}
     assert not ids_a & ids_b
     assert not ids_a & {f"inc-{n}" for n in INCS}
@@ -171,13 +187,11 @@ def test_increment_views_ids_are_generated_never_fixed():
 
 @pytest.mark.parametrize("key", [KEY, None])
 def test_increment_views_filter_is_empty_like_legacy(key):
-    views = presets.increment_views(L.LEGACY_TAG_SET, key, [])
+    views = presets.increment_views(LEGACY_TAG_SET, key, [])
     for n in INCS:
-        legacy = L.legacy_view(n, None, increment_key=key or KEY)
-        assert views[n - 1]["filter"] == legacy["filter"] == {
-            "v": 1, "kind": "rfi", "root": {"all": []}}
+        assert views[n - 1]["filter"] == {"v": 1, "kind": "rfi", "root": {"all": []}}
         assert views[n - 1]["base_filter"] == presets.increment_base_filter(
-            n, key, L.LEGACY_TAG_SET)
+            n, key, LEGACY_TAG_SET)
 
 
 def test_starter_columns_include_required_nya_dates():
@@ -194,24 +208,41 @@ def test_all_rfis_view_has_no_base_filter():
     assert re.fullmatch(r"all-rfis-[0-9a-f]{6}", v["id"])
 
 
-VIEW_COLUMN_INPUTS = [
-    None, [], "junk",
-    [{"key": "title"}, {"key": KEY, "label": KEY}, {"key": "title", "label": "Dup"}],
-    [{"key": "customIdentifier", "label": "RFI#", "type": "string", "enabled": False},
-     {"key": KEY}, {"key": "dueDate", "label": "  "}, {"bad": 1}],
-    [dict(f) for f in presets.DEFAULT_FIELDS],
-]
+@pytest.mark.parametrize("case", ORACLE["view_columns"],
+                         ids=lambda c: f"{type(c['fields']).__name__}-{c['catalog']}")
+def test_view_columns_equals_legacy_columns(case):
+    """Saved fields with raw-id labels, missing types, duplicates and junk, with a catalog and
+    without: the legacy columns' answer, frozen."""
+    catalog = CTX.catalog if case["catalog"] else None
+    assert presets.view_columns(case["fields"], catalog) == case["out"]
 
 
-@pytest.mark.parametrize("fields", VIEW_COLUMN_INPUTS)
-@pytest.mark.parametrize("with_catalog", [False, True])
-def test_view_columns_equals_legacy_columns(fields, with_catalog):
-    catalog = CTX.catalog if with_catalog else None
-    assert presets.view_columns(fields, catalog) == L.legacy_columns(fields, catalog)
+def test_view_columns_cases_cover_the_defaults():
+    inputs = [c["fields"] for c in ORACLE["view_columns"]]
+    assert [dict(f) for f in presets.DEFAULT_FIELDS] in inputs
+    assert None in inputs and "junk" in inputs and len(inputs) == 12
 
 
 def test_default_fields_pinned():
-    assert presets.DEFAULT_FIELDS is L.DEFAULT_FIELDS
+    assert [dict(f) for f in presets.DEFAULT_FIELDS] == ORACLE["default_fields"]
+
+
+def _frontend_default_fields() -> list[dict]:
+    """DEFAULT_FIELDS as written in frontend/src/lib/fieldDefaults.js."""
+    src = (ROOT / "frontend" / "src" / "lib" / "fieldDefaults.js").read_text(encoding="utf-8")
+    block = src[src.index("DEFAULT_FIELDS = ["):src.index("];")]
+    out = []
+    for obj in re.findall(r"\{([^}]*)\}", block):
+        pairs = dict(re.findall(r'(\w+):\s*("[^"]*"|\d+|true|false)', obj))
+        out.append({k: (v.strip('"') if v.startswith('"') else
+                        v == "true" if v in ("true", "false") else int(v))
+                    for k, v in pairs.items()})
+    assert out
+    return out
+
+
+def test_default_fields_match_the_frontend():
+    assert [dict(f) for f in presets.DEFAULT_FIELDS] == _frontend_default_fields()
 
 
 def _imports(path: pathlib.Path) -> list[tuple[str, list[str]]]:

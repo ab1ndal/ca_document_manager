@@ -20,14 +20,12 @@ import MainPage from "../MainPage.jsx";
 const PERMS = ["view", "export", "decide", "edit_rules", "manage_members", "edit_settings"];
 const project = { id: "p-cols", name: "Main Hospital", status: "active", permissions: PERMS };
 const col = (key, label) => ({ key, label, enabled: true, order: 1, type: "string" });
-const CONFIGS = {
-  "INC 1": { searchTerm: "", fields: [col("title", "Title")] },
-  "INC 4": { searchTerm: "", fields: [col("status", "Status")] },
-};
 const VIEW = (id, name, position) => ({
   id, name, visibility: "shared", position, version: 1, canEdit: true, canEditBase: false,
   query: "", columns: [col("title", "Title")], filter: { v: 1, kind: "rfi", root: { all: [] } }, baseFilter: null,
 });
+
+const ONE_VIEW = { mode: "conditions", canCreateShared: true, views: [VIEW("v1", "INC 1", 0)] };
 
 function stubApi({ listing }) {
   return {
@@ -36,7 +34,6 @@ function stubApi({ listing }) {
         if (!listing) throw new NotFoundError({});
         return listing;
       }
-      if (path === "/config/increments") return CONFIGS;
       if (path.startsWith("/fields")) throw new NotFoundError({});
       if (path === "/lookups") return {};
       return { rfis: [], items: [], review: [], rejected: [], counts: {} };
@@ -88,7 +85,7 @@ describe("MainPage collapsed filter bar", () => {
   });
 
   it("collapsed bar shows the Filters label", async () => {
-    renderPage(stubApi({ listing: null }));
+    renderPage(stubApi({ listing: ONE_VIEW }));
     expect(strip()).toBeNull();
     const toggle = await collapse();
     expect(strip().textContent).toContain("Filters");
@@ -99,7 +96,7 @@ describe("MainPage collapsed filter bar", () => {
   });
 
   it("clicking the strip opens the filters", async () => {
-    renderPage(stubApi({ listing: null }));
+    renderPage(stubApi({ listing: ONE_VIEW }));
     await collapse();
     fireEvent.click(strip());
     expect(await screen.findByRole("button", { name: "Hide filters" })).toBeTruthy();
@@ -107,7 +104,7 @@ describe("MainPage collapsed filter bar", () => {
   });
 
   it("search text shows 1 active on the strip and in the toggle's label", async () => {
-    renderPage(stubApi({ listing: null }));
+    renderPage(stubApi({ listing: ONE_VIEW }));
     fireEvent.change(await screen.findByLabelText("Search"), { target: { value: "pile" } });
     const toggle = await collapse();
     expect(screen.getByTestId("filters-active").textContent).toBe("1");
@@ -116,7 +113,7 @@ describe("MainPage collapsed filter bar", () => {
   });
 
   it("no badge with no active filter", async () => {
-    renderPage(stubApi({ listing: null }));
+    renderPage(stubApi({ listing: ONE_VIEW }));
     fireEvent.change(await screen.findByLabelText("Search"), { target: { value: "   " } });
     await collapse();
     expect(screen.queryByTestId("filters-active")).toBeNull();

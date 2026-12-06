@@ -45,19 +45,15 @@ from backend.store import (
     PLATFORM_PROJECT_LOCKED,
     PROJECT_DATA_TABLES,
     SETTINGS_AUDIT_ACTIONS,
-    SHADOW_KEY,
     UNSET,
     Credentials,
-    Decision,
     StoredRfi,
     ViewDecision,
     check_view_decisions,
     decision_audit_detail,
-    empty_shadow,
     plan_new_view,
     plan_new_views,
     plan_reorder,
-    plan_shadow,
     plan_view_update,
     sort_views,
     view_audit_detail,
@@ -186,7 +182,7 @@ class InMemoryStore:
         # state -> (nonce, project_id, oid, upn, expires, emails)
         self._oauth: dict[str, tuple] = {}
         self._config: dict[tuple[str, str], Any] = {}
-        self._decisions: dict[tuple[str, int, str], Decision] = {}
+        self._decisions: dict[tuple[str, int, str], Any] = {}
         self._rfis: dict[tuple[str, str], _Row] = {}
         self._sync: dict[tuple[str, str], dict] = {}
         self._visits: dict[tuple[str, str, str], datetime] = {}
@@ -731,67 +727,33 @@ class InMemoryStore:
 
     # ------------------------------------------------------------ decisions
 
-    def get_decisions(self, project_id, increment) -> dict[str, Decision]:
-        with self._lock:
-            return {rid: d for (p, inc, rid), d in self._decisions.items()
-                    if p == project_id and inc == increment}
-
-    def decide_atomic(self, project_id, increment, rfi_id, decision, expected_version,
-                      expected_signature, evaluate, decided_by, *, mirror=None) -> Decision:
-        return self._decide(self._decisions, (project_id, increment, rfi_id), decision,
-                            expected_version, expected_signature, evaluate, decided_by,
-                            mirror, self._view_decisions)
-
     def get_view_decisions(self, project_id, view_id) -> dict[str, ViewDecision]:
         with self._lock:
             return {rid: d for (p, v, rid), d in self._view_decisions.items()
                     if p == project_id and v == view_id}
 
     def decide_view_atomic(self, project_id, view_id, rfi_id, decision, expected_version,
-                           expected_signature, evaluate, decided_by, *,
-                           mirror=None) -> ViewDecision:
-        return self._decide(self._view_decisions, (project_id, view_id, rfi_id), decision,
-                            expected_version, expected_signature, evaluate, decided_by,
-                            mirror, self._decisions)
-
-    def _next_decision(self, table, key, decision, signature, by, expected_version=UNSET):
-        """The row replacing `table[key]` (version + 1); with `expected_version` (a CAS, not a
-        mirror) a different stored version -> Conflict."""
-        cur = table.get(key)
-        current = cur.version if cur else None
-        if expected_version is not UNSET and expected_version != current:
-            raise Conflict()
-        fields = dict(rfi_id=key[2], decision=decision, signature=signature,
-                      version=(current or 0) + 1, decided_at=self.now(), decided_by=by)
-        if table is self._decisions:
-            return Decision(increment=key[1], **fields)
-        return ViewDecision(view_id=key[1], **fields)
-
-    def _decide(self, table, key, decision, expected_version, expected_signature, evaluate,
-                decided_by, mirror, mirror_table):
+                           expected_signature, evaluate, decided_by) -> ViewDecision:
         if decision not in DECISIONS:
             raise ValueError(f"invalid decision {decision!r}")
+        key = (project_id, view_id, rfi_id)
+        table = self._view_decisions
         with self._lock:  # == one transaction with the rows locked; written only at the end
-            row = self._rfis.get((key[0], key[2]))
-            stored = self._frozen(key[0], key[2], row) if row else None
+            row = self._rfis.get((project_id, rfi_id))
+            stored = self._frozen(project_id, rfi_id, row) if row else None
             sig, eligible = evaluate(stored)
             if not eligible or sig != expected_signature:
                 raise Conflict()
             old = table.get(key)
-            new = self._next_decision(table, key, decision, expected_signature, decided_by,
-                                      expected_version)
-            writes = [(table, key, new)]
-            target = mirror(stored) if mirror is not None else None
-            if target is not None:
-                mkey = (key[0], target[0], key[2])
-                writes.append((mirror_table, mkey, self._next_decision(
-                    mirror_table, mkey, decision, target[1], decided_by)))
-            for t, k, v in writes:
-                t[k] = v
-            self._audit_add(key[0], decided_by, DECISION_AUDIT_ACTION, decision_audit_detail(
-                "review_decisions" if table is self._decisions else "view_decisions", key[1],
-                key[2], old.decision if old else None, decision,
-                target[0] if target is not None else None))
+            current = old.version if old else None
+            if expected_version != current:
+                raise Conflict()
+            new = ViewDecision(rfi_id=rfi_id, view_id=view_id, decision=decision,
+                               signature=expected_signature, version=(current or 0) + 1,
+                               decided_at=self.now(), decided_by=decided_by)
+            table[key] = new
+            self._audit_add(project_id, decided_by, DECISION_AUDIT_ACTION, decision_audit_detail(
+                "view_decisions", view_id, rfi_id, old.decision if old else None, decision))
             return new
 
     def replace_view_decisions(self, project_id, view_id, rows) -> int:
@@ -1003,19 +965,6 @@ class InMemoryStore:
                 self._audit_add(project_id, by, "highlight_source_set",
                                 {"from": before, "to": source})
             return copy.deepcopy(p)
-
-    # ------------------------------------------------------------ shadow mode
-
-    def record_shadow(self, project_id, checks, mismatches, last) -> None:
-        with self._lock:
-            self._need_project(project_id)
-            key = (project_id, SHADOW_KEY)
-            self._config[key] = plan_shadow(self._config.get(key), checks, mismatches,
-                                            copy.deepcopy(last), self.now())
-
-    def get_shadow(self, project_id) -> dict:
-        with self._lock:
-            return copy.deepcopy(self._config.get((project_id, SHADOW_KEY)) or empty_shadow())
 
     # ------------------------------------------------------------ rfis
 
@@ -1953,7 +1902,7 @@ _GENERATION_NEUTRAL = frozenset({
     "set_raw_tokens", "reseal_tokens", "create_oauth_state", "consume_oauth_state",
     "add_audit", "start_sync", "heartbeat", "finish_sync", "set_last_seen", "undo_last_seen",
     "copy_visits",
-    "set_crawl_signatures", "record_shadow",
+    "set_crawl_signatures",
     # bookkeeping views never read (`history_attempts`); a mark moves it only when it changes
     "history_attempted", "set_history_attempted", "set_history_inaccessible",
 })
@@ -1975,8 +1924,8 @@ _GENERATION_EMPTY_NOOP = {"set_activity_log": 1, "set_rfi_comments": 1, "record_
 
 def force_conditions_mode(store, project_id: str, mode: str) -> None:
     """Test-only: set a project's `conditions_mode` without the store API or an audit row
-    (new projects start in conditions mode; legacy-path tests set it until Phase C removes
-    them). In memory: the row; Postgres: direct SQL through the test pool."""
+    (`set_conditions_mode` refuses the retired `legacy` / `shadow`; a row still on one is made
+    this way). In memory: the row; Postgres: direct SQL through the test pool."""
     _force_project_column(store, project_id, "conditions_mode", mode)
 
 

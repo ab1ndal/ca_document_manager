@@ -9,7 +9,6 @@ import random
 
 import pytest
 
-from backend import conditions_legacy as L
 from backend import views as views_mod
 from backend.conditions import project as cp
 from backend.conditions.history import DEFAULT_RECEIVED
@@ -75,12 +74,12 @@ def _setup(store, rng: random.Random) -> list[dict]:
     store.set_config(P, "rfi_types", fx.RFI_TYPES)
     rows = [_rfi(rng, i) for i in range(30)]
     store.upsert_detail_rows(P, rows)
-    store.put_settings_doc(P, "tag_sets:rfi", [L.LEGACY_TAG_SET], 0, BY)
+    store.put_settings_doc(P, "tag_sets:rfi", [fx.LEGACY_TAG_SET], 0, BY)
     v = store.get_settings_doc(P, "scope")["version"]
     store.put_settings_doc(P, "scope", {"rfi": cp.NYA_SCOPE}, v, BY)
     store.put_settings_doc(P, "received:rfi", DEFAULT_RECEIVED, 0, BY)
     for n in (3, 4):
-        store.create_view(P, "rfi", L.legacy_view(n, None, increment_key=fx.INCREMENT_ATTR), BY)
+        store.create_view(P, "rfi", fx.legacy_view(n), BY)
     store.merge_people(P, {OTHER: "Olga Other", NYA: "NYA"}, "activity")
     cp.apply_rules(store, P, rederive_limit=None)
     return rows
@@ -209,7 +208,7 @@ class Editor:
 
 def _scratch(store, group, fields, user) -> dict:
     """The group built straight from the store: no snapshot, memo or group cache."""
-    fresh = ViewService(store, P, conditions_mode="conditions", highlight_shadow=False)
+    fresh = ViewService(store, P, highlight_shadow=False)
     return fresh._view_rows(store.get_view_def(P, "inc-3"), user, [], fields,
                             project=store.get_project(P), group=group, notices=True)
 
@@ -230,7 +229,7 @@ def test_incremental_builds_equal_scratch_builds(memory_store, monkeypatch, seed
     rng = random.Random(seed)
     store = memory_store
     rows = _setup(store, rng)
-    svc = ViewService(store, P, conditions_mode="conditions", highlight_shadow=False)
+    svc = ViewService(store, P, highlight_shadow=False)
     _check(store, svc, "start")
     edit = Editor(store, svc, rng, rows)
     for i in range(14):
@@ -308,7 +307,7 @@ class _Spy:
 def test_memo_context_change_reevaluates_everything(memory_store):
     store = memory_store
     _setup(store, random.Random(1))
-    svc = ViewService(store, P, conditions_mode="conditions", highlight_shadow=False)
+    svc = ViewService(store, P, highlight_shadow=False)
     view = store.get_view_def(P, "inc-3")
 
     def build():
@@ -397,7 +396,7 @@ def test_row_memo_is_filed_under_the_date_its_results_used(memory_store):
     store = memory_store
     _setup(store, random.Random(5))
     after_midnight = datetime(2026, 12, 4, 0, 0, 5, tzinfo=PT)
-    svc = ViewService(store, P, conditions_mode="conditions", highlight_shadow=False,
+    svc = ViewService(store, P, highlight_shadow=False,
                       now=lambda: after_midnight)
     view = store.get_view_def(P, "inc-3")
     gen = store.view_generation(P)

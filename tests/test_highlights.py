@@ -13,7 +13,6 @@ from backend.auth import User
 from backend.conditions import project as cproject
 from backend.views import ViewService
 from tests import fixtures as fx
-from tests.fakes import force_conditions_mode
 
 P = fx.PROJECT_ID
 BY = "test@nya.com"
@@ -45,12 +44,13 @@ def impact_rfi(*values, title="INC 3 - beam", status="open", **kw):
 
 def seed(store, rfis, *, source="rules", labels=True):
     store.create_project(P, "Proj", "acc", BY)
-    force_conditions_mode(store, P, "legacy")  # INC views by name: legacy path until Phase C
     if source != "rules":
         store.set_highlight_source(P, source, by=BY)
     store.replace_connection(P, "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
     store.set_config(P, "rfi_types", fx.RFI_TYPES)
     store.upsert_detail_rows(P, rfis)
+    fx.seed_inc_views(store, P, BY)
+    cproject.apply_rules(store, P, rederive_limit=None)
     if labels:
         store.merge_attribute_labels(P, {IMPACT: "14 - Impact To Ongoing Work"},
                                      {IMPACT: {REBAR: "Rebar", DECK: "Metal Deck"}})
@@ -212,29 +212,34 @@ def test_new_project_without_rules_has_no_flags(memory_store):
     assert FLAG_WARNING not in res["warnings"]
 
 
-def test_rules_in_conditions_mode_same_as_legacy_mode(memory_store):
+def test_rules_same_in_saved_view_and_by_name_view(memory_store):
     """The saved-view rows carry the same highlights as the by-name INC view."""
     r = impact_rfi(REBAR)
     store = seed(memory_store, [r])
     rule = add_rule(store, "Rebar", cond(impact_in(REBAR)))
     view = store.create_view(P, "rfi", {"name": "Everything", "visibility": "shared",
                                         "filter": cond(), "base_filter": None}, BY)
-    legacy = ViewService(store, P, conditions_mode="legacy").get_view("INC 3", ALICE)
-    saved = ViewService(store, P, conditions_mode="conditions").get_view_rows(view["id"], ALICE)
-    assert saved["flagDefs"] == legacy["flagDefs"]
-    assert flags_by_id(saved)[r["id"]] == flags_by_id(legacy)[r["id"]] == [rule["id"]]
+    by_name = ViewService(store, P).get_view("INC 3", ALICE)
+    saved = ViewService(store, P).get_view_rows(view["id"], ALICE)
+    assert saved["flagDefs"] == by_name["flagDefs"]
+    assert flags_by_id(saved)[r["id"]] == flags_by_id(by_name)[r["id"]] == [rule["id"]]
 
 
 def test_rules_context_skips_value_lists_without_value_list_fields(memory_store, monkeypatch):
-    """No rule on Discipline / Category: no read of every stored RFI for the rules."""
+    """No rule on Discipline / Category: no read of every stored RFI for the rules (the
+    context the rule routes compile / describe them with)."""
     store = seed(memory_store, [impact_rfi(REBAR)])
-    add_rule(store, "Rebar", cond(impact_in(REBAR)))
+    rule = add_rule(store, "Rebar", cond(impact_in(REBAR)))
+    views_mod.LIVE_ROWS.clear()
+    views_mod.ROW_SNAPSHOTS.clear()
 
     def no_full_read(*a, **k):
-        raise AssertionError("list_rfis read for highlight rules")
-    monkeypatch.setattr(store, "list_rfis", no_full_read)
-    res = ViewService(store, P, conditions_mode="legacy").get_view("INC 3", ALICE)
-    assert res["flagDefs"][0]["active"] is True
+        raise AssertionError("every RFI read for highlight rules")
+    for name in ("list_rfis", "rfi_rows_versioned"):
+        monkeypatch.setattr(store, name, no_full_read)
+    ctx = ViewService(store, P).rules_context([rule["condition"]])
+    (compiled,) = highlights.compile_rules([rule], ctx)
+    assert compiled.definition()["active"] is True
 
 
 # ====================================================================== legacy source + shadow
@@ -284,9 +289,7 @@ def test_shadow_skipped_without_rules(memory_store, monkeypatch):
         raise AssertionError("rules evaluated or context built without enabled rules")
     monkeypatch.setattr(highlights, "compile_rules", never)
     monkeypatch.setattr(highlights, "row_highlights", never)
-    monkeypatch.setattr(cproject, "context", never)
-    monkeypatch.setattr(ViewService, "_conditions_context", never)
-    res = ViewService(store, P, conditions_mode="legacy").get_view("INC 3", ALICE)
+    res = ViewService(store, P).get_view("INC 3", ALICE)
     assert res["items"]
     assert highlights.SHADOW.counts().get(P, {"checked": 0})["checked"] == 0
 
@@ -297,8 +300,8 @@ def test_shadow_failure_never_affects_legacy(memory_store, monkeypatch):
     add_rule(store, "Rebar", cond(impact_in(REBAR)))
 
     def boom(*a, **k):
-        raise RuntimeError("store down")
-    monkeypatch.setattr(cproject, "context", boom)
+        raise RuntimeError("rule check failed")
+    monkeypatch.setattr(highlights, "row_highlights", boom)
     res = ViewService(store, P).get_view("INC 3", ALICE)
     assert flags_by_id(res)[r["id"]] == ["impacting_field"]
 
@@ -318,7 +321,7 @@ def test_shadow_logs_a_mismatch_once_per_project_and_rfi(memory_store, caplog):
     other = impact_rfi(DECK, title="INC 3 - other", customIdentifier="00102")
     store = seed(memory_store, [other], source="legacy")
     add_rule(store, "Deck", cond(impact_in(DECK)))
-    svc = ViewService(store, P, conditions_mode="legacy")
+    svc = ViewService(store, P)
     with caplog.at_level(logging.WARNING, logger="backend.highlights"):
         for _ in range(3):
             svc.get_view("INC 3", ALICE)
@@ -339,8 +342,8 @@ def test_shadow_log_set_is_bounded(monkeypatch, caplog):
 
 
 def test_rules_context_failure_all_rules_inactive_view_warns(memory_store, monkeypatch):
-    """The condition context can't be built: every rule inactive, the view still renders and
-    says so (loud, for everyone), never a 500."""
+    """The condition context can't be built: every rule inactive and the evaluation says so
+    (the view warns, loud, for everyone), never an exception."""
     r = impact_rfi(REBAR)
     store = seed(memory_store, [r])
     a = add_rule(store, "Rebar", cond(impact_in(REBAR)))
@@ -348,14 +351,11 @@ def test_rules_context_failure_all_rules_inactive_view_warns(memory_store, monke
 
     def boom(*a, **k):
         raise RuntimeError("catalog read failed")
-    monkeypatch.setattr(ViewService, "rules_context", boom)
-    res = ViewService(store, P, conditions_mode="legacy").get_view("INC 3", ALICE)
-    assert res["flagDefs"] == [
+    ev = highlights.for_view(store, P, None, boom, "rules")
+    assert ev.defs == [
         {"key": a["id"], "label": "Rebar", "color": "red", "active": False},
         {"key": b["id"], "label": "Open", "color": "red", "active": False}]
-    assert flags_by_id(res)[r["id"]] == []
-    assert highlights.WARN_RULES_UNREADABLE in res["warnings"]
-    ev = highlights.for_view(store, P, None, boom, "rules")
+    assert ev.row(r) == [] and ev.unreadable is True
     assert [x.error for x in ev.rules] == [highlights.RULE_UNREADABLE] * 2
 
 
@@ -366,16 +366,12 @@ def test_rules_ok_no_unreadable_warning(memory_store):
     assert highlights.WARN_RULES_UNREADABLE not in res["warnings"]
 
 
-def test_conditions_shadow_does_not_double_count_highlight_checks(memory_store):
-    """A sampled conditions-shadow request builds the view twice (legacy + conditions); the
-    highlight shadow counts each row of the request once."""
+def test_highlight_shadow_counts_each_row_once_per_request(memory_store):
+    """The highlight shadow counts each row of a request once."""
     r = impact_rfi(REBAR)
     store = seed(memory_store, [r], source="legacy")
     add_rule(store, "Rebar", cond(impact_in(REBAR)), rule_id="impacting_field")
-    store.create_view(P, "rfi", {"name": "INC 3", "visibility": "shared", "filter": cond(),
-                                 "base_filter": None}, BY)
-    svc = ViewService(store, P, conditions_mode="shadow", shadow_sample=lambda: True)
-    res = svc.get_view("INC 3", ALICE)
+    res = ViewService(store, P).get_view("INC 3", ALICE)
     assert len(all_rows(res)) == 1
     assert highlights.SHADOW.counts()[P]["checked"] == 1
 

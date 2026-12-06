@@ -1,9 +1,14 @@
-"""Task 2: generic tag parser, proven against the legacy classifier suite."""
+"""Task 2: generic tag parser, proven against the retired classifier's suite (its answers frozen
+in tests/data/legacy_oracle.json)."""
+import json
+import pathlib
+
 import pytest
 
-from backend import classify as C
 from backend.conditions import tags as T
-from tests import test_classify as TC
+
+ORACLE = json.loads((pathlib.Path(__file__).parent / "data" / "legacy_oracle.json")
+                    .read_text(encoding="utf-8"))
 
 INC = T.TagSet(id="inc", name="Increment", word="INC", values_from=1, values_to=6,
                misspellings=("Increment", "I NC", "LNC", "1NC", "|NC", "INK", "IMC", "ICN", "NC"))
@@ -26,43 +31,23 @@ def _kinds(text, tagset=INC) -> set[str]:
 
 # --------------------------------------------------------------------------- classifier suite
 
-def _param_texts(test_fn) -> list[str]:
-    """First argument of every parametrize case of a test in tests/test_classify.py."""
-    [mark] = [m for m in test_fn.pytestmark if m.name == "parametrize"]
-    return [case if isinstance(case, str) else case[0] for case in mark.args[1]]
-
-
-# Every text the classifier suite feeds to text_evidence: its parametrize tables plus the literal
-# strings of its non-parametrized tests.
-CLASSIFY_TEXTS = sorted(set(
-    list(TC.TYPOS)
-    + [f"{t} - Some title" for t in TC.TYPOS]
-    + _param_texts(TC.test_exact_kind)
-    + _param_texts(TC.test_typo_kind)
-    + _param_texts(TC.test_multi_increment_tags)
-    + _param_texts(TC.test_joiner_accepts_any_prefix)
-    + _param_texts(TC.test_inc_dot_and_underscore_are_typo)
-    + _param_texts(TC.test_dash_ranges_are_inclusive)
-    + _param_texts(TC.test_negatives)
-    + _param_texts(TC.test_written_out_tag_forms)
-    + _param_texts(TC.test_written_out_negatives)
-    + ["Acme Inc. 3-inch sleeve", "INC. 3", "vendor_INC3_revA.pdf", "INC.3.1",  # company suffix / filename
-       "INC 3, 4th floor", "INC2-5",                                           # pinned list behaviour
-       "INC2 - WP 17-20 - #7 TOW", "Coordinate with INC3 slab edge.",          # evidence fields
-       "INC 3/4 - Beam", "see INC2 and NC5, 3/4/2026"]                          # signature fixture texts
-))
-
-_KIND = {"exact": "clean", "typo": "misspelled"}
+# Every text the classifier suite fed to its text evidence (its parametrize tables, the typo
+# list with and without a title tail, and literal extras), with the classifier's answer:
+# [(raw, sorted values, kind)] per text.
+CLASSIFY_TEXTS = sorted(t for t in ORACLE["text_evidence"] if t != "INC2/1NC3")
 
 
 @pytest.mark.parametrize("text", CLASSIFY_TEXTS)
-def test_classify_suite_through_generic_parser(text):
-    legacy = [(ev.raw, ev.incs, _KIND[ev.kind]) for ev in C.text_evidence(text, "title")]
-    assert [(f.raw, f.values, f.kind) for f in T.find(text, INC)] == legacy
+def test_tag_parser_matches_frozen_suite(text):
+    frozen = [(raw, frozenset(incs), kind) for raw, incs, kind in ORACLE["text_evidence"][text]]
+    assert [(f.raw, f.values, f.kind) for f in T.find(text, INC)] == frozen
 
 
-def test_classify_suite_is_not_empty():
+def test_frozen_suite_is_not_empty():
     assert len(CLASSIFY_TEXTS) > 80
+    typos = ORACLE["typos"]
+    assert typos and set(typos) <= set(CLASSIFY_TEXTS)
+    assert {f"{t} - Some title" for t in typos} <= set(CLASSIFY_TEXTS)
 
 
 def test_none_and_empty_text():
@@ -71,8 +56,9 @@ def test_none_and_empty_text():
 
 
 def test_digit_inside_repeated_misspelling_is_not_a_value():
-    # Deliberate difference from classify (which also reads the '1' of '1NC' as INC 1).
-    assert C.text_evidence("INC2/1NC3", "title")[0].incs == frozenset({1, 2, 3})
+    # Deliberate difference from the retired classifier (which also read the '1' of '1NC' as
+    # INC 1).
+    assert ORACLE["text_evidence"]["INC2/1NC3"][0][1] == [1, 2, 3]
     [f] = T.find("INC2/1NC3", INC)
     assert f.values == frozenset({2, 3}) and f.kind == "misspelled"
     assert _values("INC2/1NC-3") == {2, 3}
@@ -108,13 +94,10 @@ def test_spec_negatives(text):
     assert T.find(text, INC) == []
 
 
-_KIND_OF = {"exact": "clean", "typo": "misspelled"}
-
-
-@pytest.mark.parametrize("text,values,kind", TC.WRITTEN_FORMS)
+@pytest.mark.parametrize("text,values,kind", ORACLE["written_forms"])
 def test_written_out_forms(text, values, kind):
-    assert _values(text) == values
-    assert _kinds(text) == {_KIND_OF[kind]}
+    assert _values(text) == set(values)
+    assert _kinds(text) == {kind}
 
 
 def test_written_out_forms_other_word():
@@ -210,9 +193,6 @@ def test_digest_changes_with_misspellings():
 
 # --------------------------------------------------------------------------- normalize
 
-def test_classify_shares_normalize():
-    assert C.normalize is T.normalize  # one copy (classify is deleted after the switch)
-
 def test_normalize_remembers_only_short_texts():
     """Titles repeat across builds and are remembered; long question texts (megabytes over
     a project) are normalised without being held by the cache."""
@@ -245,5 +225,3 @@ def test_parse_view_increment_moved():
         assert T.parse_view_increment(name) == n, name
     for name in ("INC 7", "INC 0", "INC 33", "Custom Search", "", None):
         assert T.parse_view_increment(name) is None, name
-    assert C.parse_view_increment is T.parse_view_increment
-    assert C.VIEW_RE is T.VIEW_RE

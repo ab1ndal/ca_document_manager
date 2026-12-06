@@ -23,7 +23,7 @@ import {
 } from "@/lib/highlightRules";
 import { NotFoundError } from "@/lib/api";
 import { settingsErrorText } from "@/lib/conditionsSetup";
-import { isConditionsMode, readRememberedView, selectedViewFromUrl } from "@/lib/views";
+import { readRememberedView, selectedViewFromUrl } from "@/lib/views";
 
 const TIMEOUT_MS = 8000;
 const RULES_PATH = "/highlight-rules";
@@ -144,9 +144,9 @@ export default function HighlightsPage({
     let live = true;
     api.get("/views?kind=rfi", { timeoutMs: TIMEOUT_MS }).then(
       (listing) => {
-        if (!live || !isConditionsMode(listing)) return;
+        if (!live) return;
         const id = selectedViewFromUrl(listing, window.location.search, readRememberedView(project.id));
-        const view = listing.views?.find((v) => v.id === id);
+        const view = id ? listing.views.find((v) => v.id === id) : null;
         setTryView(view ? { id: view.id, name: view.name || "" } : null);
       },
       () => {} // Try it then runs over all RFIs in scope

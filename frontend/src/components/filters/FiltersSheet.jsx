@@ -6,7 +6,7 @@ import ConditionEditor from "@/components/conditions/ConditionEditor";
 import TryItPanel from "@/components/conditions/TryItPanel";
 import { cn } from "@/lib/utils";
 
-// Conditions mode only: MainPage loads this file lazily, so legacy pages never download the
+// MainPage loads this file lazily (first Edit / Save as), so the first paint never downloads the
 // condition editor.
 
 function ErrorLines({ lines, className }) {

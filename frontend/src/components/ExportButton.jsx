@@ -86,8 +86,8 @@ function viewWorkbook(ExcelJS, data, fields, lookups, meta, exportedAt) {
 /**
  * Export menu for the current view: the full Excel workbook ("Included", "Needs review",
  * "About") and the "INC 3 log" sheet (master-sheet columns, derived on the server).
- * data: the view response; meta: {view, q, viewId?, byId?} (a saved view is asked by id).
- * group: the shown group (conditions mode; null on legacy views): both exports follow it and
+ * data: the view response; meta: {view, q, viewId} (`view` = the shown name; rows by `viewId`).
+ * group: the shown group: both exports follow it and
  * name it (file name, and "Show" in About / the INC 3 log's subject).
  * A disclosure (button + list of buttons, Tab moves through them), not an ARIA menu: Escape and
  * choosing an export return focus to the Export button. While an export runs the button stays
