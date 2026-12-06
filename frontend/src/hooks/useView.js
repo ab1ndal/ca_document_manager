@@ -90,6 +90,11 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
   // internalStamp: one quiet reload for an unknown stamp, per view / group.
   const stampReloadedRef = useRef(false);
   const ownWriteRef = useRef(false);
+  // the live stream's coverage of the loaded rows ({coveredSince, covered}, from useLiveView)
+  const liveRef = useRef(null);
+  const setLiveCoverage = useCallback((live) => {
+    liveRef.current = live || null;
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -234,9 +239,19 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
       // Teammates' NYA edits: an opaque stamp, compared only for equality; an unknown stamp
       // (older server, cached copy, our own write) reloads once, never on every refresh.
       const unknown = loadedStamp == null || ownWriteRef.current;
-      const stampMoved =
+      let stampMoved =
         asksNya && !stateRef.current.fromCache &&
         (unknown ? !stampReloadedRef.current : result?.internalStamp != null && result.internalStamp !== loadedStamp);
+      if (
+        asksNya && !stateRef.current.fromCache && loadedStamp != null && result?.internalStamp != null &&
+        result.internalStamp !== loadedStamp &&
+        liveCovers(liveRef.current, stateRef.current.data, argsRef.current?.fieldKeys, result)
+      ) {
+        // the live stream already brought every NYA change since these rows were read
+        dispatch({ type: "live/stamp", stamp: result.internalStamp });
+        ownWriteRef.current = false;
+        stampMoved = false;
+      }
       if (stampMoved) {
         stampReloadedRef.current = true;
         ownWriteRef.current = false;
@@ -266,6 +281,12 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
       fetchView({ view, q, fieldKeys, group }, { afterLoad: refreshIfStale }),
     [fetchView, refreshIfStale]
   );
+
+  /** Reload the open view quietly (live updates: a resync, a column change, a missing value). */
+  const reload = useCallback(() => {
+    if (argsRef.current) return fetchView(argsRef.current, { silent: true });
+    return undefined;
+  }, [fetchView]);
 
   const retry = useCallback(() => {
     if (argsRef.current) return fetchView(argsRef.current, { afterLoad: refresh });
@@ -419,7 +440,7 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
    */
   const setInternal = useCallback(
     async (row, column, raw, opts = {}) => {
-      const { onArchived } = opts;
+      const { onArchived, lease, session } = opts;
       const s = stateRef.current;
       if (!s.view || !row?.id || !column?.key) return null;
       const checked = validateInternal(column, raw);
@@ -459,7 +480,7 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
         const res = await setInternalValue(
           api,
           view,
-          { rfiId: row.id, columnId: column.id ?? key.slice(4), value: checked.value, expectedVersion: expected },
+          { rfiId: row.id, columnId: column.id ?? key.slice(4), value: checked.value, expectedVersion: expected, lease, session },
           { timeoutMs: DECISION_TIMEOUT_MS }
         );
         ownWriteRef.current = true;
@@ -483,6 +504,13 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
           });
           toast(said, "warning");
           writeThrough(view);
+        } else if (kind === "locked") {
+          // someone else is editing the cell: the text is kept (Retry once they finish)
+          dispatch({
+            type: "internal/held", rfiId: row.id, key, value: checked.value, viewGen,
+            reason: "locked", by: e?.holder ?? e?.body?.name ?? null, byYou: false,
+          });
+          toast(said, "warning");
         } else if (kind === "archived") {
           dispatch({ type: "internal/conflict", rfiId: row.id, key, viewGen, attempt, current: null, reason: "column_archived" });
           toast(said, "warning");
@@ -549,6 +577,15 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
     [api]
   );
   const discardInternal = useCallback((rfiId, key) => dispatch({ type: "internal/discard", rfiId, key }), []);
+  /**
+   * Keep an editor's typed text that couldn't be saved (someone else edits the cell, took it
+   * over, or it left the view): an unsaved edit with Retry / Review (`reason` locked |
+   * taken_over | gone, `by` their name, `byYou` = this user's other tab).
+   */
+  const holdInternal = useCallback((row, column, value, reason, by = null, byYou = false) => {
+    if (!row?.id || !column?.key) return;
+    dispatch({ type: "internal/held", rfiId: row.id, key: column.key, value, reason, by, byYou, viewGen: stateRef.current.viewGen });
+  }, []);
 
   // ------------------------------------------------------------------ seen / sync
 
@@ -647,8 +684,33 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
     retryInternal,
     waitForSaves,
     discardInternal,
+    holdInternal,
     loadFullInternal,
     markSeen,
     syncNow,
+    // live updates (useLiveView): the reducer's dispatch, the rows' read time and coverage
+    dispatch,
+    readAt: state.data?.internalReadAt ?? null,
+    setLiveCoverage,
+    reloadQuietly: reload,
   };
+}
+
+/**
+ * Whether the live stream covers every NYA change since the loaded rows were read (council
+ * C2): it has been live since their read time, the column definitions are the ones the rows
+ * were built with (and the refresh answer's, when it says), and every NYA column asked for is
+ * one the stream sends.
+ */
+export function liveCovers(live, data, fieldKeys, result) {
+  if (!live || !data?.internalReadAt || live.coveredSince !== data.internalReadAt) return false;
+  const stamp = live.covered?.columnsStamp;
+  if (stamp == null || stamp !== data.internalColumnsStamp) return false;
+  if (result?.internalColumnsStamp != null && result.internalColumnsStamp !== stamp) return false;
+  const columns = live.covered?.columns;
+  if (!columns) return false;
+  return (fieldKeys || [])
+    .map(String)
+    .filter((k) => k.startsWith("nya:"))
+    .every((k) => columns.has(k.slice(4)));
 }

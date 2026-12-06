@@ -1070,6 +1070,13 @@ Session id: `crypto.randomUUID().replaceAll("-", "")` per tab, kept in `sessionS
 - (b) The editor element isn't found for the input listeners (a custom editor added later). Mitigation: fall back to listening on `document` while editing, filtered by `activeElement` inside the grid. A test covers this.
 - (c) A fast reopen double-acquires. Same-session re-acquire is idempotent on the server.
 
+**Build notes (Task 6, as built; Task 7 wires these names in `MainPage`):**
+- `useView` returns `dispatch`, `readAt` (= `data.internalReadAt`), `setLiveCoverage({coveredSince, covered})` (kept in a ref, read at refresh time; adoption via the exported `liveCovers`), `reloadQuietly()`, `holdInternal(row, column, value, reason, by, byYou)`; `setInternal(..., {lease, session})`; a 423 save becomes `internal/held` (reason `locked`) + the refused toast.
+- `useLiveView({api, projectId, viewId: v.view, session, dispatch, readAt, data, onColumns, onResync, onReload, onUnlock, onBadSession})` -> `{status, statusAt, locks, coveredSince, covered}`. No `readAt` (view without NYA columns) = no stream, status `idle`. The stream stays open across a group switch of the same view. The saved-unlock guard is a lock entry `{saving: true, version, name}` in `locks` (render "X is saving"); none for the tab's own lock.
+- `useEditSession()` -> `[session, renew]` (in `useCellLock.js`); pass `renew` as both `onBadSession` (useLiveView) and `renewSession` (useCellLock).
+- `useCellLock({api, viewId, session, renewSession, liveStatus, locks, onHeld, onLost, onAnnounce, onEditHere, toast, kind})` -> `{begin, end, saveOptions(itemId, columnId), handleUnlock, retryAllowed(itemId, key), editing}`. The grid's edit request must call `saveOptions` and pass its result to `setInternal`; useLiveView's `onUnlock` -> `handleUnlock`; Retry of a `held` edit goes through `retryAllowed` first. `onAnnounce` carries the countdown (20 / 10 / 5 s) and idle-save words for the `sr-only` status span. New word `OTHER_TAB_TOAST` ("You're editing this cell in another tab.", with the "Edit here" action through `onEditHere`).
+- `App.jsx` `getToken({forceRefresh})` passes it to MSAL `acquireTokenSilent` (the stream's 401 path).
+
 ---
 
 ### Task 7: UI — locked cells, idle countdown, take over, live flash, status (impeccable + taste)

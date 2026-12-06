@@ -25,6 +25,7 @@ export const TAKE_OVER_HINT = "Press Enter to take over";
 export const EDIT_HERE_HINT = "Press Enter to edit here";
 export const OTHER_TAB_LINE = "Editing in your other tab";
 export const EDIT_HERE = "Edit here";
+export const OTHER_TAB_TOAST = "You're editing this cell in another tab.";
 export const refusedToast = (name) => `${nameOf(name)} started editing first. Your text is kept: Retry when they finish.`;
 export const countdownText = (seconds) => `Saving in ${seconds} s. Press any key to keep editing.`;
 export const IDLE_SAVED = "Saved. Others can edit this cell now.";
