@@ -101,7 +101,8 @@ PROJECT_UPDATE_KEYS = ("name", "status", "scope")
 PROJECT_DATA_TABLES = ("app_config", "review_decisions", "rfis", "sync_state", "user_visits",
                        "people", "attachment_crawl", "rfi_derived", "attribute_labels",
                        "catalog_fields", "catalog_options", "catalog_versions", "views",
-                       "view_decisions", "highlight_rules")
+                       "view_decisions", "highlight_rules", "internal_columns",
+                       "internal_values")
 # The connection row (`acc_credentials`/`acc_identity`) of the single pre-projects install,
 # until `register_existing` relabels it to the project's id.
 LEGACY_CONNECTION_ID = "global"
@@ -1127,7 +1128,8 @@ def split_generation(gen: str) -> tuple[str, str]:
 # never a view input
 PREWARM_RECENT_KEY = "view_prewarm_recent"
 VIEW_GENERATION_SKIP_CONFIG = ("rfi_types_at", "locations_at", "open_detail_cursor",
-                               "shadow:conditions", PREWARM_RECENT_KEY)
+                               "shadow:conditions", PREWARM_RECENT_KEY,
+                               "log_layouts")
 
 
 class SyncLock(Protocol):
@@ -1292,9 +1294,18 @@ class Store(Protocol):
         ...
 
     def get_view_def(self, project_id: str, view_id: str) -> dict | None: ...
-    def create_view(self, project_id: str, kind: str, view: dict, by: str) -> dict:
+    def create_view(self, project_id: str, kind: str, view: dict, by: str, *,
+                    strip_foreign: bool = False, copy_internal: bool = False) -> dict:
         """See `plan_new_view` (ValueError, DuplicateName, TOO_MANY_PRIVATE_VIEWS). Audit
-        `view_created` `{id, before: None, after}` when shared."""
+        `view_created` `{id, before: None, after}` when shared. NYA column keys: see
+        `internal_columns.plan_view_columns` (unknown -> ValueError("unknown_internal_column"),
+        another view's -> "foreign_internal_column"). `strip_foreign` (Save as) drops another
+        view's keys and returns their names in `row["_dropped_internal"]`; with
+        `copy_internal` (a shared view only, else ValueError("view_not_shared")) each becomes a
+        new, empty view-scope column of the new view at the same position (audited
+        `internal_column_created` with `origin.copiedFrom`), named in
+        `row["_copied_internal"]`; clashes / the limit go to `_dropped_internal`. The `_`
+        keys are never stored."""
         ...
 
     def create_views_atomic(self, project_id: str, kind: str, views: list[dict], by: str, *,
@@ -1324,8 +1335,112 @@ class Store(Protocol):
 
     def delete_view(self, project_id: str, view_id: str, expected_version: int,
                     by: str) -> None:
-        """Unknown view -> KeyError; stale -> StaleView. Its decisions are kept. Audit
-        `view_deleted` `{id, before, after: None}` when shared."""
+        """Unknown view -> KeyError; stale -> StaleView; the view owns non-archived NYA
+        columns -> ViewHasInternalColumns (also `update_view(s)` making a view private).
+        Its decisions are kept. Audit `view_deleted` `{id, before, after: None}` when
+        shared."""
+        ...
+
+    # NYA internal columns (docs/superpowers/specs/2026-12-04-internal-columns-design.md).
+    # Column dicts use the API keys (`internal_columns.COLUMN_API_KEYS` + `key`, `orphaned`);
+    # the *By fields hold the raw "oid|upn" (routes show only the *ByName fields). No method
+    # here moves `view_generation`, except a write that also writes a view (`add_to_view`,
+    # `add_internal_columns`, `create_view(copy_internal=True)`). Writes lock the project row
+    # (value writes only the column row, FOR SHARE) and audit in the same transaction.
+    def list_internal_columns(self, project_id: str, *,
+                              include_archived: bool = False) -> list[dict]:
+        """Ordered by created_at, id. `orphaned`: a live view-scope column whose view (id +
+        created_at) is gone."""
+        ...
+
+    def internal_stamp(self, project_id: str) -> str:
+        """Opaque fingerprint of the project's NYA columns and values (row count + sum of
+        xmin, as `view_generation`): any committed change moves it, whatever its commit
+        order; reads and no-op writes do not."""
+        ...
+
+    def get_view_decision(self, project_id: str, view_id: str,
+                          rfi_id: str) -> ViewDecision | None: ...
+
+    def get_internal_cell(self, project_id: str, column_ids: list[str],
+                          rfi_id: str) -> dict[str, dict]:
+        """{column_id: {value, version, updatedAt, updatedByName}} of one RFI, tombstones
+        (value None) included."""
+        ...
+
+    def create_internal_column(self, project_id: str, column: dict, *, by: str,
+                               by_name: str | None = None,
+                               add_to_view: tuple[str, int, list | None] | None = None
+                               ) -> tuple[dict, dict | None]:
+        """`column` as `internal_columns.check_new_column` returns it. View scope: the view
+        must exist (ValueError("view_missing")) and be shared ("view_not_shared");
+        too_many_columns; DuplicateName. `add_to_view` = (view id, expected version, draft
+        columns or None = the stored ones): the view lists the new column in the same
+        transaction (StaleView / KeyError / the view column checks), audited `view_updated`.
+        -> (column, updated view or None)."""
+        ...
+
+    def update_internal_column(self, project_id: str, col_id: str, *, expected_version: int,
+                               by: str, by_name: str | None = None, name: str | None = None,
+                               options: list | None = None) -> dict:
+        """Unknown -> KeyError; stale -> StaleInternalColumn(current); InvalidColumn;
+        DuplicateName. Audit `internal_column_updated` {column, before, after}."""
+        ...
+
+    def set_internal_column_archived(self, project_id: str, col_id: str, archived: bool, *,
+                                     expected_version: int, by: str,
+                                     by_name: str | None = None) -> dict:
+        """Archive / restore (see `internal_columns.check_restore`: view_missing,
+        view_not_shared, DuplicateName, too_many_columns). Already in that state: unchanged.
+        Audit `internal_column_archived` / `internal_column_restored`."""
+        ...
+
+    def views_owning_internal_columns(self, project_id: str,
+                                      view_ids: list[str]) -> dict[str, list[str]]:
+        """{view id: names of the live columns it owns} for those of `view_ids` owning any."""
+        ...
+
+    def get_internal_values(self, project_id: str, column_ids: list[str], view_id: str,
+                            view_created_at, rfi_ids: list[str] | None = None
+                            ) -> dict[tuple[str, str], tuple[str, int, str]]:
+        """{(column_id, rfi_id): (value as JSON text, version, column type)}, tombstones
+        ("null") included, only for live columns listable on the view (project scope, or
+        owned by `view_id` created at `view_created_at`). One statement."""
+        ...
+
+    def set_internal_value(self, project_id: str, *, column_id: str, rfi_id: str, value,
+                           expected_version: int | None, by: str, by_name: str | None,
+                           audit: dict) -> dict:
+        """One cell, compare-and-set (`internal_columns.plan_value`, re-validated against
+        the column as locked): unknown column -> KeyError; archived ->
+        ValueError("archived"); InvalidValue; InternalValueConflict(current). A value equal
+        to the stored one is a success with no write. Audit `internal_value_set`
+        {**audit, before, after, version}. -> {value, version, updatedAt, updatedBy,
+        updatedByName}."""
+        ...
+
+    def get_internal_value_times(self, project_id: str, column_ids: list[str],
+                                 rfi_ids: list[str]) -> dict[tuple[str, str], datetime]:
+        """updated_at of the non-null values of those columns and RFIs."""
+        ...
+
+    def count_internal_values(self, project_id: str) -> dict[str, int]:
+        """Non-null values per column (columns with none are absent)."""
+        ...
+
+    def internal_column_values(self, project_id: str, col_id: str) -> list[dict]:
+        """Every non-null value of one column: [{rfiId, value, updatedAt, updatedBy,
+        updatedByName}] by rfi id."""
+        ...
+
+    def add_internal_columns(self, project_id: str, definitions: list[dict], *, view_id: str,
+                             expected_version: int, draft_columns: list | None, by: str,
+                             by_name: str | None) -> tuple[list[dict], list[str], dict]:
+        """New view-scope columns of `view_id` ({name, type, options, origin}; options keep
+        their ids) and ONE view write listing them (after `draft_columns`, or the stored
+        columns): view_missing / view_not_shared, StaleView, an invalid definition
+        (InvalidColumn, nothing written), a folded-name clash skipped and named,
+        too_many_columns for the batch. -> (created, skipped names, updated view)."""
         ...
 
     def reorder_views(self, project_id: str, kind: str, ids: list[str], by: str) -> None:

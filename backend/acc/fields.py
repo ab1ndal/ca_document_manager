@@ -121,8 +121,10 @@ VIEW_ONLY_KEYS: frozenset[str] = frozenset({"respondedByNyaAt"})
 
 
 def custom_key_allowed(key: str) -> bool:
-    """A custom attribute key may be stored unless empty, a built-in key or reserved."""
-    return bool(key) and key not in BUILTIN_KEYS and key not in RESERVED_FIELD_KEYS
+    """A custom attribute key may be stored unless empty, a built-in key, reserved or in the
+    NYA internal columns' `nya:` namespace."""
+    return (bool(key) and key not in BUILTIN_KEYS and key not in RESERVED_FIELD_KEYS
+            and not key.startswith("nya:"))
 
 
 _ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}([T ].*)?$")

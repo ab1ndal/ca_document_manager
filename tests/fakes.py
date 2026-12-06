@@ -19,8 +19,10 @@ from typing import Any, Callable, Iterable
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from backend import internal_columns as ic
 from backend.errors import (AccAuthExpired, AccError, Conflict, RulesChanged, StaleCatalog,
-                            StaleRule, StaleSettings, StaleView)
+                            StaleInternalColumn, StaleRule, StaleSettings, StaleView,
+                            ViewHasInternalColumns)
 from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.history import log_is_current
 from backend.rfi_columns import extract_columns, parse_ts
@@ -205,6 +207,10 @@ class InMemoryStore:
         self._views: dict[str, dict[str, dict]] = {}  # pid -> view id -> row (VIEW_COLS)
         self._view_decisions: dict[tuple[str, str, str], ViewDecision] = {}
         self._rules: dict[tuple[str, str], dict[str, dict]] = {}  # (pid, kind) -> id -> rule
+        # NYA internal columns: pid -> id -> column row (API keys); (pid, column, item) -> cell
+        self._internal_cols: dict[str, dict[str, dict]] = {}
+        self._internal_vals: dict[tuple[str, str, str], dict] = {}
+        self._internal_stamp: dict[str, int] = {}  # pid -> bumped by every changing write
         self._generation = 0  # view_generation's context part: moved by write methods
         self._row_generation = 0  # its rows part (RFI rows, derived rows, view decisions)
 
@@ -441,6 +447,8 @@ class InMemoryStore:
                 "view_decisions": sum(1 for k in self._view_decisions if k[0] == project_id),
                 "highlight_rules": sum(len(v) for k, v in self._rules.items()
                                        if k[0] == project_id),
+                "internal_columns": len(self._internal_cols.get(project_id, {})),
+                "internal_values": sum(1 for k in self._internal_vals if k[0] == project_id),
             }
             assert tuple(counts) == PROJECT_DATA_TABLES
             return counts
@@ -478,6 +486,8 @@ class InMemoryStore:
                 raise ValueError(f"project {project_id!r} has members")
             if set(self._projects) != {project_id}:
                 raise ValueError("another project exists")
+            if any(c["archivedAt"] is None for c in self._icol_list(project_id)):
+                raise ValueError(f"project {project_id!r} has NYA columns; archive them first")
             if project_id in self._conns:
                 if LEGACY_CONNECTION_ID in self._conns:
                     raise ValueError("a legacy connection already exists")
@@ -800,14 +810,30 @@ class InMemoryStore:
         if view_audited(before, after):
             self._audit_add(project_id, by, action, view_audit_detail(view_id, before, after))
 
-    def create_view(self, project_id, kind, view, by) -> dict:
+    def create_view(self, project_id, kind, view, by, *, strip_foreign=False,
+                    copy_internal=False) -> dict:
         with self._lock:
             self._need_project(project_id)
+            now = self.now()
             row = plan_new_view(self._project_views(project_id), kind, copy.deepcopy(view),
-                                by, self.now())
+                                by, now)
+            row, dropped, copied, created = ic.plan_created_view(
+                row, self._icol_list(project_id), strip_foreign=strip_foreign,
+                copy_internal=copy_internal, by=by, now=now)
             self._views.setdefault(project_id, {})[row["id"]] = row
             self._audit_view(project_id, by, "view_created", row["id"], None, row)
-            return copy.deepcopy(row)
+            for col, origin in created:
+                self._icols(project_id)[col["id"]] = col
+                self._audit_add(project_id, by, "internal_column_created",
+                                ic.created_audit(col, origin))
+            if created:
+                self._ibump(project_id)
+            out = copy.deepcopy(row)
+            if strip_foreign or copy_internal:
+                out["_dropped_internal"] = dropped
+            if copy_internal:
+                out["_copied_internal"] = copied
+            return out
 
     def create_views_atomic(self, project_id, kind, views, by, *, require_no_shared=True,
                             starter=None) -> list[dict]:
@@ -818,6 +844,8 @@ class InMemoryStore:
             rows = plan_new_views(self._project_views(project_id), kind,
                                   copy.deepcopy(views), by, self.now(),
                                   require_no_shared=require_no_shared, used_ids=used)
+            for row in rows:
+                ic.plan_view_columns(row, self._icol_list(project_id))
             for row in rows:
                 self._views.setdefault(project_id, {})[row["id"]] = row
                 self._audit_view(project_id, by, "view_created", row["id"], None, row)
@@ -830,6 +858,7 @@ class InMemoryStore:
             cur = self._view_for_write(project_id, view_id, expected_version)
             row = plan_view_update(self._project_views(project_id), cur,
                                    copy.deepcopy(changes), by, self.now())
+            row, _ = ic.plan_view_columns(row, self._icol_list(project_id))
             self._views[project_id][view_id] = row
             self._audit_view(project_id, by, "view_updated", view_id, cur, row)
             return copy.deepcopy(row)
@@ -846,6 +875,7 @@ class InMemoryStore:
             for cur, (vid, changes, _) in zip(curs, updates):  # plan all before writing any
                 row = plan_view_update(list(work.values()), cur, copy.deepcopy(changes),
                                        by, now)
+                row, _ = ic.plan_view_columns(row, self._icol_list(project_id))
                 work[vid] = row
                 rows.append(row)
             for cur, row in zip(curs, rows):
@@ -856,6 +886,9 @@ class InMemoryStore:
     def delete_view(self, project_id, view_id, expected_version, by) -> None:
         with self._lock:
             cur = self._view_for_write(project_id, view_id, expected_version)
+            names = ic.owned_live_names(self._icol_list(project_id), cur)
+            if names:
+                raise ViewHasInternalColumns(view_id, names)
             del self._views[project_id][view_id]
             self._audit_view(project_id, by, "view_deleted", view_id, cur, None)
 
@@ -867,6 +900,241 @@ class InMemoryStore:
                 self._views[project_id][view_id]["position"] = position
             self._audit_add(project_id, by, "views_reordered",
                             {"before": before, "after": list(ids)})
+
+    # ------------------------------------------------------------ NYA internal columns
+
+    def _icols(self, project_id) -> dict[str, dict]:
+        return self._internal_cols.setdefault(project_id, {})
+
+    def _icol_list(self, project_id) -> list[dict]:
+        return list(self._internal_cols.get(project_id, {}).values())
+
+    def _ibump(self, project_id) -> None:
+        self._internal_stamp[project_id] = self._internal_stamp.get(project_id, 0) + 1
+
+    def _icol_out(self, project_id, col) -> dict:
+        return ic.column_out(col, self._project_views(project_id))
+
+    def list_internal_columns(self, project_id, *, include_archived=False) -> list[dict]:
+        with self._lock:
+            cols = sorted(self._icol_list(project_id), key=lambda c: (c["createdAt"], c["id"]))
+            return [self._icol_out(project_id, c) for c in cols
+                    if include_archived or c["archivedAt"] is None]
+
+    def internal_stamp(self, project_id) -> str:
+        with self._lock:
+            return str(self._internal_stamp.get(project_id, 0))
+
+    def get_view_decision(self, project_id, view_id, rfi_id):
+        with self._lock:
+            return self._view_decisions.get((project_id, view_id, rfi_id))
+
+    def get_internal_cell(self, project_id, column_ids, rfi_id) -> dict[str, dict]:
+        with self._lock:
+            out = {}
+            for cid in column_ids:
+                v = self._internal_vals.get((project_id, cid, rfi_id))
+                if v is not None:
+                    out[cid] = {"value": copy.deepcopy(v["value"]), "version": v["version"],
+                                "updatedAt": v["updatedAt"], "updatedByName": v["updatedByName"]}
+            return out
+
+    def _ic_scope_view(self, project_id, definition):
+        """The owning view's created_at of a view-scope definition (None for project)."""
+        if definition["scope"] != "view":
+            return None
+        view = self._views.get(project_id, {}).get(definition["viewId"])
+        if view is None:
+            raise ValueError("view_missing")
+        if view["visibility"] != "shared":
+            raise ValueError("view_not_shared")
+        return view["created_at"]
+
+    def _ic_list_on_view(self, project_id, view_id, expected_version, draft, new_cols,
+                         all_cols, by, now):
+        cur = self._view_for_write(project_id, view_id, expected_version)
+        base = draft if draft is not None else cur["columns"]
+        cols = [*copy.deepcopy(base), *(ic.nya_entry(c) for c in new_cols)]
+        row = plan_view_update(self._project_views(project_id), cur, {"columns": cols}, by, now)
+        row, _ = ic.plan_view_columns(row, all_cols)
+        return cur, row
+
+    def _ic_write_view(self, project_id, by, cur, row) -> dict:
+        self._views[project_id][row["id"]] = row
+        self._audit_view(project_id, by, "view_updated", row["id"], cur, row)
+        self._moved()
+        return copy.deepcopy(row)
+
+    def create_internal_column(self, project_id, column, *, by, by_name=None,
+                               add_to_view=None):
+        definition = ic.check_new_column(column)
+        with self._lock:
+            self._need_project(project_id)
+            created_at = self._ic_scope_view(project_id, definition)
+            existing = self._icol_list(project_id)
+            now = self.now()
+            row = ic.plan_column(existing, definition, by=by, by_name=by_name, now=now,
+                                 view_created_at=created_at)
+            plan = None
+            if add_to_view is not None:
+                view_id, version, draft = add_to_view
+                plan = self._ic_list_on_view(project_id, view_id, version, draft, [row],
+                                             [*existing, row], by, now)
+            self._icols(project_id)[row["id"]] = row
+            self._audit_add(project_id, by, "internal_column_created", ic.created_audit(row))
+            self._ibump(project_id)
+            updated = self._ic_write_view(project_id, by, *plan) if plan else None
+            return self._icol_out(project_id, row), updated
+
+    def _icol_for_write(self, project_id, col_id, expected_version) -> dict:
+        self._need_project(project_id)
+        cur = self._internal_cols.get(project_id, {}).get(col_id)
+        if cur is None:
+            raise KeyError(col_id)
+        if cur["version"] != expected_version:
+            raise StaleInternalColumn(self._icol_out(project_id, cur))
+        return cur
+
+    def update_internal_column(self, project_id, col_id, *, expected_version, by,
+                               by_name=None, name=None, options=None) -> dict:
+        with self._lock:
+            cur = self._icol_for_write(project_id, col_id, expected_version)
+            changes = ic.plan_column_update(self._icol_list(project_id), cur, name=name,
+                                            options=options)
+            new = {**copy.deepcopy(cur), **changes, "version": cur["version"] + 1,
+                   "updatedAt": self.now(), "updatedBy": by, "updatedByName": by_name}
+            self._icols(project_id)[col_id] = new
+            self._audit_add(project_id, by, "internal_column_updated", {
+                "column": col_id,
+                "before": {"name": cur["name"], "options": cur["options"]},
+                "after": {"name": new["name"], "options": new["options"]}})
+            self._ibump(project_id)
+            return self._icol_out(project_id, new)
+
+    def set_internal_column_archived(self, project_id, col_id, archived, *, expected_version,
+                                     by, by_name=None) -> dict:
+        with self._lock:
+            cur = self._icol_for_write(project_id, col_id, expected_version)
+            if (cur["archivedAt"] is not None) == bool(archived):
+                return self._icol_out(project_id, cur)
+            if not archived:
+                ic.check_restore(self._icol_list(project_id), cur,
+                                 self._project_views(project_id))
+            now = self.now()
+            new = {**copy.deepcopy(cur), "archivedAt": now if archived else None,
+                   "archivedBy": by if archived else None,
+                   "archivedByName": by_name if archived else None,
+                   "version": cur["version"] + 1, "updatedAt": now, "updatedBy": by,
+                   "updatedByName": by_name}
+            self._icols(project_id)[col_id] = new
+            self._audit_add(project_id, by, "internal_column_archived" if archived
+                            else "internal_column_restored",
+                            {"column": col_id, "name": cur["name"]})
+            self._ibump(project_id)
+            return self._icol_out(project_id, new)
+
+    def views_owning_internal_columns(self, project_id, view_ids) -> dict[str, list[str]]:
+        with self._lock:
+            views = self._views.get(project_id, {})
+            cols = self._icol_list(project_id)
+            out = {}
+            for vid in view_ids:
+                names = ic.owned_live_names(cols, views[vid]) if vid in views else []
+                if names:
+                    out[vid] = names
+            return out
+
+    def get_internal_values(self, project_id, column_ids, view_id, view_created_at,
+                            rfi_ids=None):
+        with self._lock:
+            view = {"id": view_id, "created_at": view_created_at}
+            cols = self._internal_cols.get(project_id, {})
+            listable = {cid: cols[cid] for cid in column_ids
+                        if cid in cols and cols[cid]["archivedAt"] is None
+                        and cols[cid]["itemKind"] == "rfi" and ic.may_list(cols[cid], view)}
+            want = None if rfi_ids is None else set(rfi_ids)
+            return {(cid, item): (jsonlib.dumps(v["value"], ensure_ascii=False), v["version"],
+                                  listable[cid]["type"])
+                    for (p, cid, item), v in self._internal_vals.items()
+                    if p == project_id and cid in listable and (want is None or item in want)}
+
+    def set_internal_value(self, project_id, *, column_id, rfi_id, value, expected_version,
+                           by, by_name, audit) -> dict:
+        with self._lock:
+            col = self._internal_cols.get(project_id, {}).get(column_id)
+            if col is None:
+                raise KeyError(column_id)
+            if col["archivedAt"] is not None:
+                raise ValueError("archived")
+            key = (project_id, column_id, rfi_id)
+            stored = self._internal_vals.get(key)
+            action, normalized = ic.plan_value(col, stored, value, expected_version)
+            if action == "noop":
+                return copy.deepcopy(ic.cell_out(stored))
+            new = {"value": normalized, "version": (stored["version"] if stored else 0) + 1,
+                   "updatedAt": self.now(), "updatedBy": by, "updatedByName": by_name}
+            self._internal_vals[key] = new
+            self._audit_add(project_id, by, "internal_value_set", {
+                **audit, "before": stored["value"] if stored else None, "after": normalized,
+                "version": new["version"]})
+            self._ibump(project_id)
+            return copy.deepcopy(ic.cell_out(new))
+
+    def get_internal_value_times(self, project_id, column_ids, rfi_ids):
+        with self._lock:
+            out = {}
+            for cid in column_ids:
+                for rid in rfi_ids:
+                    v = self._internal_vals.get((project_id, cid, rid))
+                    if v is not None and v["value"] is not None:
+                        out[(cid, rid)] = v["updatedAt"]
+            return out
+
+    def count_internal_values(self, project_id) -> dict[str, int]:
+        with self._lock:
+            out: dict[str, int] = {}
+            for (p, cid, _), v in self._internal_vals.items():
+                if p == project_id and v["value"] is not None:
+                    out[cid] = out.get(cid, 0) + 1
+            return out
+
+    def internal_column_values(self, project_id, col_id) -> list[dict]:
+        with self._lock:
+            rows = [{"rfiId": rid, "value": copy.deepcopy(v["value"]),
+                     "updatedAt": v["updatedAt"], "updatedBy": v["updatedBy"],
+                     "updatedByName": v["updatedByName"]}
+                    for (p, cid, rid), v in self._internal_vals.items()
+                    if p == project_id and cid == col_id and v["value"] is not None]
+            return sorted(rows, key=lambda r: r["rfiId"])
+
+    def add_internal_columns(self, project_id, definitions, *, view_id, expected_version,
+                             draft_columns, by, by_name):
+        with self._lock:
+            self._need_project(project_id)
+            view = self._views.get(project_id, {}).get(view_id)
+            if view is None:
+                raise ValueError("view_missing")
+            if view["visibility"] != "shared":
+                raise ValueError("view_not_shared")
+            if view["version"] != expected_version:
+                raise StaleView(copy.deepcopy(view))
+            existing = self._icol_list(project_id)
+            now = self.now()
+            planned, skipped = ic.plan_added_columns(definitions, view, existing, by=by,
+                                                     by_name=by_name, now=now)
+            if not planned:
+                return [], skipped, copy.deepcopy(view)
+            new_cols = [c for c, _ in planned]
+            cur, row = self._ic_list_on_view(project_id, view_id, expected_version,
+                                             draft_columns, new_cols, [*existing, *new_cols],
+                                             by, now)
+            for col, origin in planned:
+                self._icols(project_id)[col["id"]] = col
+                self._audit_add(project_id, by, "internal_column_created",
+                                ic.created_audit(col, origin))
+            self._ibump(project_id)
+            updated = self._ic_write_view(project_id, by, cur, row)
+            return [self._icol_out(project_id, c) for c in new_cols], skipped, updated
 
     # ------------------------------------------------------------ highlight rules
 
@@ -1905,6 +2173,11 @@ _GENERATION_NEUTRAL = frozenset({
     "set_crawl_signatures",
     # bookkeeping views never read (`history_attempts`); a mark moves it only when it changes
     "history_attempted", "set_history_attempted", "set_history_inaccessible",
+    # NYA internal columns: no view input (`create_internal_column` / `add_internal_columns`
+    # move it themselves when they also write a view)
+    "internal_stamp", "count_internal_values", "internal_column_values",
+    "update_internal_column", "set_internal_column_archived", "set_internal_value",
+    "views_owning_internal_columns",
 })
 # Writes that move it themselves (`_moved`), only when they changed something: a repeated
 # identical write leaves it unchanged, as in Postgres (no new row version).
@@ -1912,7 +2185,7 @@ _GENERATION_SELF = frozenset({
     "set_config", "merge_people", "set_locations", "set_activity_results",
     "set_attachment_names", "set_activity_log", "set_rfi_comments", "mark_history_stale",
     "set_received_v2", "record_discovered", "set_catalog_names", "upsert_search_rows",
-    "upsert_detail_rows",
+    "upsert_detail_rows", "create_internal_column", "add_internal_columns",
 })
 # Writes of RFI rows / view decisions only: they move the rows part, not the context part.
 _GENERATION_ROWS_ONLY = frozenset({"mark_deleted", "decide_view_atomic",
