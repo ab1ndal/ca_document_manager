@@ -1512,14 +1512,15 @@ def _kind_examples(rows: list[dict], why: Callable[[dict], str]) -> list[dict]:
     return [_kind_example(d, why(d)) for d in top]
 
 
-def _kind_rows(store, pid: str) -> list[tuple[Any, dict]]:
-    """Every stored, live, not-ignored submittal with its engine data."""
+def _kind_rows(store, pid: str, cctx: ConditionContext) -> list[tuple[Any, dict]]:
+    """Every stored, live, not-ignored submittal with its engine data (ages such as "days
+    held" counted to the condition context's Pacific date, as a view request does)."""
     from backend.submittal_rows import SubmittalNames, engine_data
 
     ids = list(store.item_versions(pid, SUBMITTAL))
     rows = [r for _, r, _ in store.item_rows_versioned(pid, SUBMITTAL, ids).values()]
     rows = [r for r in rows if r.item.deleted_at is None and not r.item.ignored]
-    names = SubmittalNames.from_store(store, pid)
+    names = SubmittalNames.from_store(store, pid, today=cctx.now_pt.astimezone(PT).date())
     return [(r, engine_data(r, names)) for r in rows]
 
 
@@ -1536,7 +1537,7 @@ def _try_kind(store, ctx: ProjectCtx, body: dict, kind: str, t0: float) -> JSONR
         out = _failed([TOO_DEEP])
     else:
         cctx = _cctx(ctx, store, kind)
-        rows = _kind_rows(store, ctx.pid)
+        rows = _kind_rows(store, ctx.pid, cctx)
         if target != "scope":
             rows = [(r, d) for r, d in rows
                     if r.item.in_scope and r.item.nya_first_seen_at is not None]

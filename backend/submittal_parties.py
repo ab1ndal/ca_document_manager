@@ -147,7 +147,8 @@ def party_options(store, project_id: str, names: NameOf | None = None
     """The NYA-parties picker options from stored `submittal_derived.parties` (list parties
     and stored revisions' task parties): the distinct company / role / user parties, each
     `{key: (kind, id), name, seenWith, examples}`, sorted by (kind, name, id), and the options
-    `version` (first 12 hex digits of sha256 over the sorted keys). Unnamed parties are
+    `version` (first 12 hex digits of sha256 over the keys in option order, so a reorder
+    moves it). Unnamed parties are
     "Unnamed company / role / person N" (numbered by id within the kind). `seenWith`: up to 3
     named users seen in the same party slot; `examples`: up to 2 item numbers, sorted."""
     rows = store.submittal_rederive_rows(project_id)
@@ -180,7 +181,9 @@ def party_options(store, project_id: str, names: NameOf | None = None
                         "seenWith": sorted(entry["with"])[:SEEN_WITH_MAX],
                         "examples": sorted(entry["examples"])[:EXAMPLES_MAX]})
     options.sort(key=lambda o: (o["key"][0], o["name"].casefold(), o["key"][1]))
-    version = hashlib.sha256(json.dumps(sorted([list(o["key"]) for o in options]),
+    # the keys in option order: a ref is an index into this list, so a learned name that
+    # reorders the same parties moves the version (an old ref never names another party)
+    version = hashlib.sha256(json.dumps([list(o["key"]) for o in options],
                                         separators=(",", ":")).encode("utf-8")
                              ).hexdigest()[:12]
     return options, version

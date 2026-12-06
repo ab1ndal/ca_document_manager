@@ -25,7 +25,7 @@ from backend.submittal_rows import SubmittalNames, engine_data
 from backend.sync import NO_PICK_CHECK
 from tests import fixtures as fx
 from tests.test_app import AUTH, BASE, PM_AUTH, P, USER, make
-from tests.test_sync_submittals import FakeSource, rec, rev, task
+from tests.test_sync_submittals import T0, FakeSource, rec, rev, task
 from tests.test_views_conditions import migrate
 
 BY = "admin@nya.com"
@@ -604,3 +604,15 @@ def test_tags_parse_reads_the_kind_tag_sets(senv):
     r = senv.http.post(f"{BASE}/conditions/tags/parse", headers=AUTH,
                        json={"text": "SEQ 4 steel", "tagSet": "seq"})
     assert r.status_code == 422  # not an RFI tag set
+
+
+def test_try_submittal_days_held_counts_to_today(senv):
+    """Try it counts an unanswered item's days held to the context's Pacific date, as the
+    view does (not None)."""
+    seed(senv, [rec("1", ball=[("user", NYA_U)], received=T0)],
+         revisions={"1": (rev(1, [task("user", NYA_U, "in_progress")]),)})
+    r = senv.http.post(f"{BASE}/conditions/try", headers=AUTH, json={
+        "kind": "submittal", "target": "filter",
+        "condition": scond({"field": "daysHeld", "op": "more_than", "value": 0})})
+    assert r.status_code == 200, r.text
+    assert r.json()["count"] == 1, r.json()

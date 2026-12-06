@@ -89,3 +89,21 @@ def test_party_options_never_call_a_source(memory_store, clock):
     assert src.calls == calls
     assert ss.KIND == sp.KIND
     assert PLAT
+
+
+def test_party_options_version_moves_when_options_reorder(memory_store, clock):
+    """A ref is `<index>.<version>`: a learned name that reorders the same parties must move
+    the version, so an old ref never resolves to another party."""
+    store = memory_store
+    env(store)
+    store.merge_people(P, {"u1": "Ann"}, "export")
+    src = FakeSource([rec("1", ball=[("user", "u1"), ("user", "u2")])])
+    sync(src, store, clock)
+    options, version = sp.party_options(store, P)
+    users = [o["key"] for o in options if o["key"][0] == "user"]
+    assert users == [("user", "u1"), ("user", "u2")]  # Ann, Unnamed person 1
+    store.merge_people(P, {"u2": "Aaron"}, "export")
+    options2, version2 = sp.party_options(store, P)
+    assert [o["key"] for o in options2 if o["key"][0] == "user"] == [
+        ("user", "u2"), ("user", "u1")]
+    assert version2 != version

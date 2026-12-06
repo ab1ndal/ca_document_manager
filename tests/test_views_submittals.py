@@ -910,3 +910,19 @@ def test_all_3000_submittals_within_budget(pg_store, clock):
           f"RSS {rss0} -> {rss1} MB")
     assert full < FULL_BUDGET_S
     assert incremental < INCREMENTAL_BUDGET_S
+
+
+# ====================================================================== review fix round
+
+def test_submittal_condition_context_is_its_kind_and_keeps_rfi_live_rows(store, clock):
+    """A submittal service's condition context is the submittal one (its catalog and tag
+    sets) and never fills the RFI live-row cache with submittal rows."""
+    views_mod.LIVE_ROWS.clear()
+    _three_groups(store, clock)
+    sub = svc(store)
+    cctx = sub.condition_context()
+    assert cctx.kind == KIND
+    assert sub.rules_context([]).kind == KIND
+    assert ViewService(store, P).live_rfis() == []
+    with pytest.raises(ValueError):
+        sub.live_rfis()

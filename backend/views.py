@@ -1660,7 +1660,10 @@ class ViewService:
     def _catalog(self, store=None) -> Catalog:
         """The project's field catalog; built once per request (`_context` / `rfi_detail`),
         never per RFI. `store`: read through it instead (`rfi_detail`'s read-once store)."""
-        return load_catalog(store if store is not None else self.store, self.project_id)
+        store = store if store is not None else self.store
+        if self.kind != RFI:  # another kind's own catalog, never the RFI one
+            return load_catalog(store, self.project_id, self.kind)
+        return load_catalog(store, self.project_id)
 
     @staticmethod
     def _detail_order(catalog: Catalog) -> list[str]:
@@ -1684,7 +1687,7 @@ class ViewService:
         conditions): the bare catalog (no read of every RFI) unless one of them uses a
         value-list field (Discipline / Category), then the cached conditions context."""
         catalog = catalog if catalog is not None else self._catalog()
-        if cproject.needs_value_lists(conds):
+        if self.kind != RFI or cproject.needs_value_lists(conds):
             return self._conditions_context(catalog)
         return cproject.context(self.store, self.project_id, catalog=catalog,
                                 now=self.now().astimezone(PT))
@@ -1950,6 +1953,10 @@ class ViewService:
         when RFI rows were actually written (`get_rfi_data_version`; a refresh sync that changed
         nothing keeps it warm) or the project catalog changed."""
         catalog = catalog if catalog is not None else self._catalog()
+        if self.kind != RFI:
+            # another kind: its catalog and tag sets (no value lists, no RFI rows read)
+            return cproject.context(self.store, self.project_id, catalog=catalog,
+                                    now=self.now().astimezone(PT), kind=self.kind)
         version = self.store.get_rfi_data_version(self.project_id)
         owner = self._catalog_owner
         hit = owner._conditions_catalog
@@ -1964,6 +1971,8 @@ class ViewService:
     def _live_at(self, version: str) -> list[dict]:
         # kept under the cache store (read through this service's store): the pre-warm
         # sibling fills the request service's entry, never a second copy of the rows
+        if self.kind != RFI:  # the RFI data version says nothing about another kind's rows
+            raise ValueError("live rows by data version are RFI-only")
         return LIVE_ROWS.get(self._cache_store, self.project_id, version,
                              lambda: self._snapshot(("data", version)).live_data())
 
