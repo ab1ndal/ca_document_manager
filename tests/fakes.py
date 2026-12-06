@@ -2121,6 +2121,28 @@ class InMemoryStore:
                         "detailStale": bool(d[i].get("detail_stale"))}
                     for i in ids if i in d}
 
+    def rfi_received(self, project_id, ids) -> dict[str, dict]:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            return {i: {"receivedAt": d[i]["received"],
+                        "receivedAtV2": d[i].get("received_v2"),
+                        "receivedDefHash": d[i].get("received_def_hash")}
+                    for i in ids if i in d}
+
+    def nya_seen_accounts(self, project_id) -> frozenset[str]:
+        with self._lock:
+            return frozenset(e["nya_seen_account"]
+                             for e in self._derived.get(project_id, {}).values()
+                             if e.get("nya_seen_account") is not None)
+
+    def conditions_since(self, project_id):
+        with self._lock:
+            ats = [a["at"] for a in self._audit
+                   if a["project_id"] == project_id and a["action"] == "conditions_mode_set"
+                   and (a["detail"] or {}).get("after") == "conditions"
+                   and (a["detail"] or {}).get("before") != "conditions"]
+            return max(ats) if ats else None
+
     def set_received_v2(self, project_id, values) -> None:
         with self._lock:
             d = self._derived.setdefault(project_id, {})
@@ -2369,6 +2391,8 @@ _GENERATION_NEUTRAL = frozenset({
     "prune_sync_runs",
     "try_sync_lock", "view_generation", "rfi_versions",
     "rfi_rows_versioned",
+    # response dashboard reads
+    "rfi_received", "nya_seen_accounts", "conditions_since",
     # writes no view reads
     "set_raw_tokens", "reseal_tokens", "create_oauth_state", "consume_oauth_state",
     "add_audit", "start_sync", "heartbeat", "finish_sync", "set_last_seen", "undo_last_seen",

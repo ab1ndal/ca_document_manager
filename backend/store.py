@@ -1910,6 +1910,23 @@ class Store(Protocol):
         that have derived data."""
         ...
 
+    def rfi_received(self, project_id: str, ids: Iterable[str]) -> dict[str, dict]:
+        """rfi_id -> {"receivedAt", "receivedAtV2", "receivedDefHash"} (as `get_rfi_derived`,
+        without the attachment lists) for `ids` that have derived data; {} for no ids.
+        Read-only, not a generation write."""
+        ...
+
+    def nya_seen_accounts(self, project_id: str) -> frozenset[str]:
+        """The distinct ACC accounts the project's NYA marks were made under
+        (`rfi_derived.nya_seen_account`, None left out). Read-only."""
+        ...
+
+    def conditions_since(self, project_id: str) -> datetime | None:
+        """When the project last switched into conditions mode: the latest `audit_log`
+        `conditions_mode_set` row with `after` = conditions and `before` not conditions; None
+        when there is none. Read-only."""
+        ...
+
     # custom attribute labels learned from an ACC RFI export
     def merge_attribute_labels(self, project_id: str, attributes: dict[str, str],
                                options: dict[str, dict[str, str]]) -> dict[str, int]:

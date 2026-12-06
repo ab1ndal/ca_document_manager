@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from backend import highlights, inc3_log, obs
+from backend import highlights, inc3_log, nya_ball, obs
 from backend.internal_columns import NOTES_PREVIEW, parse_key, split_fields
 from backend.internal_overlay import overlay
 from backend.attachments import display_files
@@ -90,7 +90,7 @@ INC3_LOG_FIELD = "inc3Log"
 # NYA's first response at/after "Received by NYA" (`inc3_log.first_response_at`); a table
 # column only, never a condition field (`acc.fields.VIEW_ONLY_KEYS`)
 RESPONDED_FIELD = "respondedByNyaAt"
-# "Back with NYA since" (`inc3_log.back_with_nya_since`): selectable like the NYA date
+# "Back with NYA since" (`nya_ball.back_with_nya_since`): selectable like the NYA date
 # columns; every row back with NYA also carries the `_backWithNya` marker, whatever `fields`
 BACK_FIELD = "backWithNyaSince"
 # compiled view plans + scope tests of `listed_in_view` (per service, small LRU)
@@ -312,7 +312,7 @@ _MISS = object()
 
 class _RowMemo:
     """One saved view's per-RFI build results (`_Placed`, or None = not listed) under one
-    context key (`ViewService._memo_context`): rfi id -> (row key, result). A row key is the
+    context key (`ViewService.memo_context`): rfi id -> (row key, result). A row key is the
     RFI's row version and its decision in the view; the result is reused only while both
     and the context are unchanged. Results are shared, never mutated. Concurrent builds of
     one view share the memo: writes (`put`, `put_many`, `prune`) hold its lock; `get` is
@@ -1207,6 +1207,26 @@ class _ViewPlan:
     filter: Compiled | None
 
 
+@dataclass
+class DashboardInput:
+    """One dashboard build's input (`ViewService.dashboard_members`): the "All" group rows,
+    their versions (None while the scope / received rule is being re-derived: no memo), the
+    view's decisions, plan and saved query (project scope: {}, None, []), the request and
+    condition contexts, the warnings, the view (None: project scope), the generation it was
+    read under and the project-wide rows per stored group (before any view placement)."""
+    rows: list[StoredRfi]
+    versions: dict[str, str] | None
+    decisions: dict
+    plan: _ViewPlan | None
+    saved: list[str]
+    ctx: dict
+    cctx: ConditionContext
+    warnings: list[str]
+    view: dict | None
+    gen: str
+    group_counts: dict[int, int]
+
+
 def _group_key(group) -> str:
     """A view group key (`GROUP_KEYS`; None = the default); else ValueError("invalid_group")."""
     if group is None:
@@ -1336,6 +1356,9 @@ class ViewService:
             "option_map": option_map,
             "date_keys": catalog.date_keys(),
             "catalog": catalog,
+            # when the project last switched into conditions mode: an earlier group-1 stamp
+            # is no observed entry ("Back with NYA", `nya_ball.observed_entry`)
+            "conditions_since": self.store.conditions_since(self.project_id),
         }
 
     @staticmethod
@@ -1409,9 +1432,10 @@ class ViewService:
         row.update(meta)
         row["newState"] = new_state
         row["flags"] = ctx["highlights"].row(rfi.data)
-        back = inc3_log.back_with_nya_since(rfi.data, rfi.became_candidate_at,
-                                            rfi.first_seen_at, ctx["user_id"],
-                                            view_group=rfi.view_group)
+        back = nya_ball.back_with_nya_since(
+            rfi.data, view_group=rfi.view_group, became=rfi.became_candidate_at,
+            first_seen=rfi.first_seen_at, conditions_since=ctx.get("conditions_since"),
+            user_id=ctx["user_id"])
         back_iso = back.isoformat() if back is not None else None
         if self._wants(fields, BACK_FIELD):
             row[BACK_FIELD] = back_iso
@@ -1452,15 +1476,34 @@ class ViewService:
         return found
 
     @staticmethod
-    def _received(data: dict, extra: dict, spec: tuple[dict, str] | None) -> datetime | None:
-        """"Received by NYA": with `spec` (conditions mode: the definition and its hash) the v2
-        value when it was derived with the current definition, else (or when that gives
-        nothing) the legacy value -- the old value shows until re-derived, never a blank."""
+    def received_source(data: dict, extra: dict, spec: tuple[dict, str] | None
+                        ) -> tuple[datetime | None, str | None]:
+        """"Received by NYA" and where it came from. With `spec` (the definition and its
+        hash) and a value derived with the current definition: the v2 history time (reason
+        None), else the definition's own fallback field ("rule_not_in_history"); when that
+        gives nothing, the legacy value: the stored v1 time ("legacy_rule") or opened /
+        created ("rule_not_in_history"). A stale or missing hash: the legacy value
+        ("history_unread") -- the old value shows until re-derived, never a blank. Nothing
+        readable -> (None, None)."""
         if spec is not None and extra.get("receivedDefHash") == spec[1]:
-            got = received_value(data, extra.get("receivedAtV2"), spec[0])
+            v2 = extra.get("receivedAtV2")
+            if v2 is not None:
+                return v2, None
+            got = received_value(data, None, spec[0])
             if got is not None:
-                return got
-        return received_fallback(data, extra.get("receivedAt"))
+                return got, "rule_not_in_history"
+            v1 = extra.get("receivedAt")
+            if v1 is not None:
+                return v1, "legacy_rule"
+            got = received_fallback(data, None)
+            return (got, "rule_not_in_history") if got is not None else (None, None)
+        got = received_fallback(data, extra.get("receivedAt"))
+        return (got, "history_unread") if got is not None else (None, None)
+
+    @staticmethod
+    def _received(data: dict, extra: dict, spec: tuple[dict, str] | None) -> datetime | None:
+        """"Received by NYA" (`received_source` without the reason)."""
+        return ViewService.received_source(data, extra, spec)[0]
 
     shown_received = _received  # public: the "Received by NYA" a view shows (Try it)
 
@@ -1505,17 +1548,25 @@ class ViewService:
     def _sync_warnings(self, warnings: list[str], user, ctx: dict, pending: int) -> dict:
         """Append the sync / pending / flag warnings; returns `sync_health`."""
         sync = self.store.sync_health(self.project_id)
-        # Users are warned only when the changes-only sync is behind (that is what they see);
-        # an overdue full sync stays visible to monitoring via sync.stale.
-        inc_ok = parse_ts(sync.get("lastIncrementalSuccessAt"))
-        if inc_ok is None or self.now() - inc_ok > timedelta(seconds=STALE_INCREMENTAL_SECONDS):
-            warnings.append(WARN_STALE)
+        stale = self.stale_warning(sync)
+        if stale is not None:
+            warnings.append(stale)
         if pending:
             warnings.append(f"details pending for {pending} RFIs")
         if ctx["highlights"].unreadable:
             # anyone could mistake "no highlights" for "nothing matched": say it to everyone
             warnings.append(highlights.WARN_RULES_UNREADABLE)
         return sync
+
+    def stale_warning(self, sync: dict) -> str | None:
+        """`WARN_STALE` when the changes-only sync never succeeded or is older than
+        `STALE_INCREMENTAL_SECONDS` (`sync`: `Store.sync_health`), else None. Users are warned
+        only when the changes-only sync is behind (that is what they see); an overdue full
+        sync stays visible to monitoring via sync.stale."""
+        inc_ok = parse_ts(sync.get("lastIncrementalSuccessAt"))
+        if inc_ok is None or self.now() - inc_ok > timedelta(seconds=STALE_INCREMENTAL_SECONDS):
+            return WARN_STALE
+        return None
 
     # ------------------------------------------------------------------ saved views
 
@@ -1799,6 +1850,55 @@ class ViewService:
         return self._view_rows(view, user, parse_query(q), fields, t0=t0, project=project,
                                group=group, notices=notices, gen=gen, nya_full=nya_full)
 
+    def _select(self, rfi: StoredRfi, plan: _ViewPlan, decisions: dict, saved: list[str],
+                terms: list[str]) -> tuple[str, dict] | None:
+        """One RFI through the view: filter -> base filter (decision-first, `_place`) -> saved
+        query -> `terms`. (bucket, meta) when listed, None when not."""
+        if plan.filter is not None and not plan.filter.matches(rfi.data):
+            return None
+        bucket, meta = self._place(rfi, plan, decisions)
+        if (bucket is None or not matches_query(rfi.data, saved)
+                or not matches_query(rfi.data, terms)):
+            return None
+        return bucket, meta
+
+    def dashboard_view(self, view_id: str | None, user) -> dict | None:
+        """The saved view a dashboard request is scoped to (None: project scope). Others'
+        private views and unknown ids -> NotFound (`_own_view`); cheap, called before any
+        cache lookup."""
+        if view_id is None:
+            return None
+        return self._own_view(view_id, user)
+
+    def dashboard_members(self, view: dict | None, user, gen: str, *,
+                          snapshot: bool = True) -> DashboardInput:
+        """What the dashboard counts, read from the store: the "All" group rows (live, in
+        scope, NYA-marked, not ignored) with their versions and the project-wide group
+        counts, the cached request context, and with a view its compiled plan, decisions and
+        saved query (the per-RFI `_select` is the caller's, for memo misses only). `gen`: the
+        generation the caller read before `dashboard_view` (never read here). Never touches
+        `GROUP_CACHE` or `ROW_MEMOS`. `snapshot` False (the firm builder): rows read directly
+        from the store (no `ROW_SNAPSHOTS` get or put; versions None, so no memo)."""
+        project = self.store.get_project(self.project_id) or {}
+        cproject.effective_mode(project)  # logs a row still on a retired mode
+        ctx, cctx = self._cached_ctx(gen, "conditions", lambda: (
+            self._conditions_ctx(project=project)))
+        warnings = self._base_warnings(ctx)
+        plan = None
+        decisions: dict = {}
+        saved: list[str] = []
+        if view is not None:
+            plan = self._plan(view, cctx, warnings)
+            if plan.base is not None:
+                decisions = self.store.get_view_decisions(self.project_id, view["id"])
+            saved = parse_query(view.get("query"))
+        rows, scope_warnings, counts, versions = self._group_rows(
+            cctx, user, "all", project, gen if snapshot else None)
+        warnings += scope_warnings
+        return DashboardInput(rows=rows, versions=versions, decisions=decisions, plan=plan,
+                              saved=saved, ctx=ctx, cctx=cctx, warnings=warnings, view=view,
+                              gen=gen, group_counts=dict(counts))
+
     def _build_group(self, view: dict, user, terms: list[str], fields, ctx: dict,
                      cctx: ConditionContext, *, saved_query: bool, project: dict | None,
                      group: str | None, gen: str | None = None,
@@ -1847,15 +1947,10 @@ class ViewService:
                 todo.append(i)
         shown: list[tuple[int, str, dict]] = []
         for i in todo:
-            rfi = rfis[i]
             results[i] = None
-            if plan.filter is not None and not plan.filter.matches(rfi.data):
-                continue
-            bucket, meta = self._place(rfi, plan, decisions)
-            if (bucket is None or not matches_query(rfi.data, saved)
-                    or not matches_query(rfi.data, terms)):
-                continue
-            shown.append((i, bucket, meta))
+            got = self._select(rfis[i], plan, decisions, saved, terms)
+            if got is not None:
+                shown.append((i, *got))
         derived = self._derived([rfis[i] for i, _, _ in shown], fields)
         for i, bucket, meta in shown:
             rfi = rfis[i]
@@ -1903,9 +1998,16 @@ class ViewService:
         Discipline / Category values read from every RFI)."""
         key = (id(self._cache_store), self.project_id, view["id"],
                fields if not isinstance(fields, list) else tuple(fields), saved_query)
-        context = (split_generation(gen)[1],
-                   cctx.now_pt.astimezone(PT).date(), ctx["catalog"], cctx.catalog)
-        return ROW_MEMOS.get(key, context, self._cache_store)
+        return ROW_MEMOS.get(key, self.memo_context(gen, ctx, cctx), self._cache_store)
+
+    def memo_context(self, gen: str, ctx: dict, cctx: ConditionContext, *,
+                     dated: bool = True) -> tuple:
+        """A per-RFI memo's context (`_row_memo`; the dashboard's memo starts from it): the
+        generation's context part, the Pacific date of the cached context (None when not
+        `dated`: membership that never depends on the date) and both catalogs."""
+        return (split_generation(gen)[1],
+                cctx.now_pt.astimezone(PT).date() if dated else None,
+                ctx["catalog"], cctx.catalog)
 
     def _group_result(self, view: dict, user, terms: list[str], fields, *, saved_query: bool,
                       project: dict | None, group: str | None,

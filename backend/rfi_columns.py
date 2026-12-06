@@ -15,6 +15,11 @@ def parse_ts(value) -> datetime | None:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+def people_ids(value) -> set[str]:
+    """The ids of an ACC people list (`assignedTo`, `coReviewers`, ...: [{id, type, ...}])."""
+    return {p["id"] for p in value or [] if isinstance(p, dict) and p.get("id")}
+
+
 def extract_columns(rfi: dict) -> dict:
     return {
         "custom_identifier": rfi.get("customIdentifier"),
