@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import NoticeLine from "../NoticeLine.jsx";
 import { buildNotices } from "@/lib/notices";
-import { unlistedText } from "@/lib/viewGroups";
+import { UNLISTED_FAILED_TEXT, unlistedText } from "@/lib/viewGroups";
 
 afterEach(cleanup);
 
@@ -31,5 +31,20 @@ describe("unlisted RFIs notice", () => {
     expect(list.textContent).toContain("RFI 00012");
     fireEvent.click(screen.getByRole("button", { name: "RFI 00040" }));
     expect(onOpenRfi).toHaveBeenCalledWith(unlisted.rfis[1]);
+    expect(list.textContent).not.toContain("more");
+  });
+
+  it("says how many the capped list left out", () => {
+    const [n] = buildNotices({ unlisted: { ...unlisted, count: 205 } });
+    expect([n.text, n.more]).toEqual([unlistedText(205), 203]);
+    render(<NoticeLine notices={[n]} onOpenRfi={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    expect(screen.getByRole("list", { name: unlistedText(205) }).textContent).toContain("and 203 more");
+  });
+
+  it("a failed check is a quiet line, not silence", () => {
+    const [n] = buildNotices({ unlisted: { failed: true } });
+    expect([n.key, n.text, n.attention]).toEqual(["unlistedFailed", UNLISTED_FAILED_TEXT, false]);
+    expect(UNLISTED_FAILED_TEXT).toBe("Couldn't check RFIs outside views");
   });
 });

@@ -1,6 +1,6 @@
 // The view's notices (sync warnings + coverage counts) as one list for the single status line
 // above the results: duplicates dropped, things that need attention first, no ids or codes.
-import { coverageText, detailWaitingText, goneText, ungroupedText, unlistedText } from "@/lib/viewGroups";
+import { UNLISTED_FAILED_TEXT, coverageText, detailWaitingText, goneText, ungroupedText, unlistedText } from "@/lib/viewGroups";
 
 // The server's generic "details pending for N RFIs" sync warning; the detailWaiting notice says
 // the same thing in the words people use, so it wins when both are present.
@@ -15,7 +15,9 @@ const num = (v) => Number(v ?? 0) || 0;
  * @returns {{key: string, text: string, attention: boolean, rfis?: {id, number, title}[]}[]} —
  * `attention` marks a sync warning (data may be out of date, a filter could not apply); the rest
  * is informational. Attention first. `unlisted` (GET /coverage/unlisted, managers only): RFIs NYA
- * took part in that no shared view lists; its notice carries them (`rfis`, listed by number).
+ * took part in that no shared view lists; its notice carries them (`rfis`, listed by number; the
+ * server lists the first 200, `more` = how many it left out). `{failed: true}`: the check failed
+ * (a quiet line, never dropped).
  */
 export function buildNotices({ warnings = [], historyUnread = 0, goneFromAcc = 0, ungrouped = 0, detailWaiting = 0, unlisted = null } = {}) {
   const seen = new Set();
@@ -41,6 +43,8 @@ export function buildNotices({ warnings = [], historyUnread = 0, goneFromAcc = 0
   if (num(ungrouped) > 0) add("ungrouped", ungroupedText(ungrouped));
   if (num(detailWaiting) > 0) add("detailWaiting", detailWaitingText(detailWaiting));
   const missing = Array.isArray(unlisted?.rfis) ? unlisted.rfis.filter((r) => r && r.id) : [];
-  if (num(unlisted?.count) > 0) add("unlisted", unlistedText(num(unlisted.count)), false, { rfis: missing });
+  const total = num(unlisted?.count);
+  if (total > 0) add("unlisted", unlistedText(total), false, { rfis: missing, more: Math.max(0, total - missing.length) });
+  if (unlisted?.failed === true) add("unlistedFailed", UNLISTED_FAILED_TEXT);
   return [...out.filter((x) => x.attention), ...out.filter((x) => !x.attention)];
 }

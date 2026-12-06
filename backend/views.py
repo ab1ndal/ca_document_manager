@@ -10,6 +10,7 @@ query -> `q`; the old by-name routes alias to the shared view of that id or name
 from __future__ import annotations
 
 import gc
+import hashlib
 import logging
 import math
 import re
@@ -466,7 +467,8 @@ class _HealthCache:
     the latest generation is ever read again, so a put drops the entries of the same (cache
     store, project) under another generation: at most one entry per (cache store, project).
     `max_items` is `max(16, 2 x projects)` (`size_for`, set by the registry), so an overview
-    over every project never evicts the entries managers' notices use."""
+    over every project never evicts the entries managers' notices use. One load per key at a
+    time: concurrent callers of a missing key wait for the first one's load."""
 
     MIN_ITEMS = 16
 
@@ -474,15 +476,40 @@ class _HealthCache:
         self.max_items = max_items
         self._mu = threading.Lock()
         self._items: OrderedDict[tuple, tuple[dict, Any]] = OrderedDict()
+        self._loading: dict[tuple, threading.Lock] = {}  # key -> its one load in flight
+        self.loads = 0  # tests / diagnostics
+
+    def _hit(self, key: tuple):
+        """Caller holds `_mu`."""
+        got = self._items.get(key)
+        if got is None:
+            return None
+        self._items.move_to_end(key)
+        return got
 
     def get(self, key: tuple, load: Callable[[], dict], store=None) -> dict:
         """`store`: whose id is in `key` (kept alive while its entry is held)."""
         with self._mu:
-            got = self._items.get(key)
+            got = self._hit(key)
             if got is not None:
-                self._items.move_to_end(key)
                 return got[0]
-        value = load()
+            flight = self._loading.setdefault(key, threading.Lock())
+        with flight:  # single flight: the others wait here, then find the entry
+            with self._mu:
+                got = self._hit(key)
+                if got is not None:
+                    return got[0]
+            try:
+                self.loads += 1
+                value = load()
+                self._put(key, value, store)
+            finally:
+                with self._mu:
+                    if self._loading.get(key) is flight:
+                        del self._loading[key]
+        return value
+
+    def _put(self, key: tuple, value: dict, store) -> None:
         with self._mu:
             for old in [k for k in self._items
                         if k[:2] == key[:2] and k != key]:
@@ -491,7 +518,6 @@ class _HealthCache:
             self._items.move_to_end(key)
             while len(self._items) > self.max_items:
                 self._items.popitem(last=False)
-        return value
 
     def size_for(self, projects: int) -> None:
         """Hold `max(16, 2 x projects)` entries."""
@@ -508,8 +534,22 @@ class _HealthCache:
 
 
 HEALTH_CACHE = _HealthCache()
-# "RFIs in no view" (`ViewService.unlisted_rfis`), per (cache store, project, generation)
+# "RFIs in no view" (`ViewService.unlisted_rfis`), per (cache store, project, generation,
+# Pacific date); sized with HEALTH_CACHE (`ProjectRegistry.syncable`)
 UNLISTED_CACHE = _HealthCache()
+# per project: rfi id -> (row key, listed by some shared view), reused across generations
+# while the context part is unchanged, so a decision or a sync re-evaluates only the changed
+# RFIs (`ViewService._unlisted`); sized with HEALTH_CACHE
+UNLISTED_MEMOS = RowMemoCache(_HealthCache.MIN_ITEMS)
+UNLISTED_LIST_MAX = 200  # RFIs listed by number; `count` is always the exact total
+
+
+def size_coverage_caches(projects: int) -> None:
+    """One coverage entry (counts, unlisted RFIs and their memo) per project and cache store:
+    every project fits (`max(16, 2 x projects)`)."""
+    HEALTH_CACHE.size_for(projects)
+    UNLISTED_CACHE.size_for(projects)
+    UNLISTED_MEMOS.max_items = max(_HealthCache.MIN_ITEMS, 2 * int(projects))
 
 
 def coverage_counts(store, cache_store, project_id: str, *, generation_ttl: float,
@@ -1804,6 +1844,9 @@ class ViewService:
             out["notices"] = {"goneFromAcc": int(health.get("gone_from_acc") or 0),
                               "detailWaiting": int(health.get("detail_waiting") or 0),
                               "ungrouped": int(health.get("ungrouped") or 0)}
+            if gen is not None:  # the client re-reads the RFIs in no view only when it moves
+                out["viewStamp"] = hashlib.sha1(
+                    repr(self._ctx_key(gen, "unlisted")).encode()).hexdigest()[:16]
         return out
 
     def _place(self, rfi: StoredRfi, plan: _ViewPlan,
@@ -1852,19 +1895,24 @@ class ViewService:
         return self._view_rows(view, user, parse_query(q), fields, t0=t0, project=project,
                                group=group, notices=notices, gen=gen, nya_full=nya_full)
 
-    def unlisted_rfis(self) -> dict:
+    def unlisted_rfis(self, gen: str | None = None) -> dict:
         """The RFIs NYA took part in (marked, in scope, not ignored: every group's rows) that
         no shared view lists, in any bucket (included, needs review or rejected), as
-        `{"count": n, "rfis": [{id, number, title}]}` by RFI number. RFIs still waiting for
-        their detail are left out (no view shows them yet). Once per view generation
-        (`UNLISTED_CACHE`, like the coverage counts); never writes."""
-        gen = self._generation()
-        return UNLISTED_CACHE.get((id(self._cache_store), self.project_id, gen),
-                                  lambda: self._unlisted(gen), self._cache_store)
+        `{"count": n, "rfis": [{id, number, title}]}` by RFI number, the first
+        `UNLISTED_LIST_MAX` listed (`count` is exact). RFIs still waiting for their detail are
+        left out (no view shows them yet). Once per view generation and Pacific date
+        (`UNLISTED_CACHE`, like the coverage counts; one computation at a time per key), and
+        then only the RFIs changed since are evaluated again (`UNLISTED_MEMOS`); never
+        writes. `gen`: the generation the caller already read (the pre-warm)."""
+        if gen is None:
+            gen = self._generation()
+        key = (id(self._cache_store), self.project_id, self._ctx_key(gen, "unlisted"))
+        return UNLISTED_CACHE.get(key, lambda: self._unlisted(gen), self._cache_store)
 
     def _unlisted(self, gen: str) -> dict:
+        t0 = time.perf_counter()
         project = self.store.get_project(self.project_id) or {}
-        _, cctx = self._cached_ctx(gen, "conditions", lambda: (
+        ctx, cctx = self._cached_ctx(gen, "conditions", lambda: (
             self._conditions_ctx(project=project)))
         plans = []
         for view in self.store.list_views(self.project_id, "rfi", None):
@@ -1874,19 +1922,62 @@ class ViewService:
             decisions = (self.store.get_view_decisions(self.project_id, view["id"])
                          if plan.base is not None else {})
             plans.append((plan, decisions, parse_query(view.get("query"))))
-        rows, _, _, _ = self._group_rows(cctx, None, "all", project, gen)
+        rows, _, _, versions = self._group_rows(cctx, None, "all", project, gen)
+        # the membership memo: the views, rules and context are in the context part (any
+        # change starts it over); an RFI's row version and its decisions in every view are
+        # its row key (a decision or a sync re-evaluates only the RFIs it touched)
+        memo = (UNLISTED_MEMOS.get((id(self._cache_store), self.project_id),
+                                   self.memo_context(gen, ctx, cctx), self._cache_store)
+                if versions is not None else None)
+        remember = []
+        evaluated = 0
         out = []
         for rfi in rows:
             if not rfi.has_detail:
                 continue
-            if any(self._select(rfi, plan, decisions, saved, []) is not None
-                   for plan, decisions, saved in plans):
+            rid = rfi.data.get("id")
+            listed = _MISS
+            rkey = None
+            if memo is not None and rid and versions.get(rid) is not None:
+                rkey = (versions[rid], tuple(
+                    None if (d := decisions.get(rid)) is None
+                    else (d.decision, d.version, d.signature)
+                    for _, decisions, _ in plans))
+                listed = memo.get(rid, rkey)
+            if listed is _MISS:
+                evaluated += 1
+                listed = any(self._listed(rfi, plan, decisions, saved)
+                             for plan, decisions, saved in plans)
+                if rkey is not None:
+                    remember.append((rid, rkey, listed))
+            if listed:
                 continue
-            out.append({"id": str(rfi.data.get("id") or ""),
+            out.append({"id": str(rid or ""),
                         "number": str(rfi.data.get("customIdentifier") or ""),
                         "title": str(rfi.data.get("title") or "")})
+        if memo is not None:
+            memo.put_many(remember, versions)
         out.sort(key=lambda r: (r["number"] == "", r["number"]))
-        return {"count": len(out), "rfis": out}
+        log.debug("project %s: RFIs in no view: %d of %d, %.1f ms (%d evaluated)",
+                  self.project_id, len(out), len(rows),
+                  (time.perf_counter() - t0) * 1000.0, evaluated)
+        return {"count": len(out), "rfis": out[:UNLISTED_LIST_MAX]}
+
+    def _listed(self, rfi: StoredRfi, plan: _ViewPlan, decisions: dict,
+                saved: list[str]) -> bool:
+        """Whether the view lists `rfi` (any bucket): `_select(...) is not None` without
+        `terms`, minus the explanations and, for an undecided RFI, the evidence signature
+        (membership only: the RFIs-in-no-view check)."""
+        data = rfi.data
+        if plan.filter is not None and not plan.filter.matches(data):
+            return False
+        if plan.base is not None:
+            if data.get("id") in decisions:  # decision-first: as the view places it
+                if self._place(rfi, plan, decisions)[0] is None:
+                    return False
+            elif plan.base.bucket(data) is None:
+                return False
+        return matches_query(data, saved)
 
     def _select(self, rfi: StoredRfi, plan: _ViewPlan, decisions: dict, saved: list[str],
                 terms: list[str]) -> tuple[str, dict] | None:
@@ -2148,7 +2239,8 @@ class ViewService:
         """Build (and cache) a saved view's group as `get_view_rows` does, without any
         per-user state, at the current view generation, through `prewarm_store`; True if
         built, False if already cached or being built elsewhere. `health` (an entry-point group): also the project's coverage
-        counts managers' requests add (`HEALTH_CACHE`). NotFound: the view is gone."""
+        counts managers' requests add (`HEALTH_CACHE`) and the RFIs no shared view lists
+        (`UNLISTED_CACHE`). NotFound: the view is gone."""
         svc = self._prewarm_service()
         gen = svc.store.view_generation(self.project_id)  # first: see get_view_rows
         project = svc.store.get_project(self.project_id) or {}
@@ -2159,6 +2251,7 @@ class ViewService:
         if health:
             coverage_counts(svc.store, self._cache_store, self.project_id,
                             generation_ttl=self.generation_ttl, gen=gen)
+            svc.unlisted_rfis(gen)  # managers' "RFIs in no view" notice, same generation
         return built
 
     def _view_rows(self, view: dict, user, terms: list[str], fields, *,

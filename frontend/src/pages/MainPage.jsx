@@ -789,16 +789,21 @@ export default function MainPage({
   const showAccBanner = project.connection?.connected === false || warnings.some(isDisconnectedWarning);
   // Every other notice on one quiet line, duplicates dropped.
   // Managers (the response carries `notices`): RFIs NYA took part in that no shared view lists,
-  // read after the rows (never in their way) and again when the rows were rebuilt.
+  // read after the rows (never in their way) and again only when the server's view stamp moved
+  // (a sync, a decision, a rule change: `viewStamp`), never on every rows response.
   const [unlisted, setUnlisted] = useState(null);
   const managerNotices = !!data?.notices && !v.fromCache;
-  const rowsStamp = data?.generatedAt ?? null;
+  const rowsStamp = data?.viewStamp ?? null;
   useEffect(() => {
     if (!managerNotices) return undefined;
     let alive = true;
     api.get("/coverage/unlisted", { timeoutMs: UNLISTED_TIMEOUT_MS }).then(
       (res) => alive && setUnlisted(res && typeof res === "object" ? res : null),
-      () => alive && setUnlisted(null) // a coverage hint: the view itself is fine without it
+      (err) => {
+        // a coverage hint: the view itself is fine without it, but a failed check is said
+        console.warn("RFIs outside views: check failed", err);
+        if (alive) setUnlisted({ failed: true });
+      }
     );
     return () => {
       alive = false;

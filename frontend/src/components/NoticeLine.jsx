@@ -58,6 +58,7 @@ export default function NoticeLine({ notices = [], defaultOpen = false, onOpenRf
                       )}
                     </li>
                   ))}
+                  {n.more > 0 ? <li className="px-1 py-0.5 text-slate-500">and {n.more} more</li> : null}
                 </ul>
               ) : null}
             </li>
