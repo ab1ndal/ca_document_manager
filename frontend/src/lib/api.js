@@ -50,7 +50,7 @@ export function unavailableText(err) {
 }
 
 /**
- * Report a browser-built export (kind "excel" | "inc3_log") for the project's audit log.
+ * Report a browser-built export (kind "excel" | "inc3_log" | "dashboard") for the project's audit log.
  * Fire and forget: never throws, never delays or blocks the export.
  */
 export function auditExport(api, { kind, view, group = null, rows = 0 }) {
@@ -194,6 +194,15 @@ export function createApi(getToken) {
 }
 
 /** Project-relative: use with `api.forProject(id)`. */
+/** GET /dashboard path (project-relative): `view` left out for project scope. */
+export function dashboardUrl(viewId, weeks = 26, detail = false) {
+  const p = new URLSearchParams();
+  if (viewId) p.set("view", viewId);
+  p.set("weeks", String(weeks));
+  if (detail) p.set("detail", "1");
+  return `/dashboard?${p.toString()}`;
+}
+
 export const viewPath = (view) => `/views/${encodeURIComponent(view)}`;
 
 // ---------------------------------------------------------------- NYA columns
