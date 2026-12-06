@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { classifySaveError, openProblems, rowsWithEdits, unsavedText } from "../internalEditing.js";
+import { classifySaveError, openProblems, rowsWithEdits, settledProblems, unsavedText } from "../internalEditing.js";
 
 describe("rowsWithEdits", () => {
   const rows = [{ id: "a", "nya:hot": "x" }, { id: "b" }];
@@ -33,5 +33,24 @@ describe("words", () => {
     expect(unsavedText(1)).toBe("1 change not saved");
     expect(unsavedText(2)).toBe("2 changes not saved");
     expect(openProblems({ a: { status: "saving" }, b: { status: "failed" }, c: { status: "conflict" } })).toHaveLength(2);
+  });
+});
+
+describe("settledProblems", () => {
+  it("commits the editor, waits for in-flight saves, then reads the edits", async () => {
+    let edits = { "a|k": { status: "saving" } };
+    const order = [];
+    const commit = () => order.push("commit");
+    const wait = async () => {
+      order.push("wait");
+      await Promise.resolve();
+      edits = { "a|k": { status: "failed" } };
+    };
+    const problems = await settledProblems(commit, wait, () => edits);
+    expect(order).toEqual(["commit", "wait"]);
+    expect(problems).toEqual([{ status: "failed" }]);
+  });
+  it("no problems once the saves settled cleanly", async () => {
+    expect(await settledProblems(null, async () => {}, () => ({}))).toEqual([]);
   });
 });
