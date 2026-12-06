@@ -5,6 +5,7 @@ and the ASGI middlewares (`PrewarmOnWrite`, `CompressResponses`). The scheduler 
 `backend.scheduler`; `backend.app` re-exports all of these."""
 from __future__ import annotations
 
+import json
 import logging
 import math
 import re
@@ -404,6 +405,16 @@ _NO_PREWARM = re.compile(r"^(views/refresh|sync|views/[^/]+/seen(/undo)?|conditi
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
+def _adds_to_view(raw: bytes) -> bool:
+    """A POST /internal-columns body with a non-empty `addTo` (it lists the new column in
+    views); an unreadable body counts as one (the kick is the safe side)."""
+    try:
+        data = json.loads(raw or b"{}")
+    except ValueError:
+        return True
+    return not isinstance(data, dict) or bool(data.get("addTo"))
+
+
 class PrewarmOnWrite:
     """ASGI middleware: after a successful (< 400) write to `/api/projects/{pid}/...` (a
     decision, a view or settings change, ...), `kick(pid)` - the registry's view pre-warm,
@@ -421,18 +432,31 @@ class PrewarmOnWrite:
         if m is None or _NO_PREWARM.match(m.group(2)):
             return await self.app(scope, receive, send)
         status: list[int] = []
+        # POST /internal-columns writes a view only with `addTo`: the body decides
+        body: list[bytes] | None = (
+            [] if m.group(2) == "internal-columns" and scope.get("method") == "POST" else None)
+        app_receive = receive
+        if body is not None:
+            async def app_receive():
+                message = await receive()
+                if message.get("type") == "http.request":
+                    body.append(message.get("body") or b"")
+                return message
+
+        def writes_views() -> bool:
+            return body is None or _adds_to_view(b"".join(body))
 
         async def capture(message):
             if message.get("type") == "http.response.start":
                 status.append(int(message.get("status") or 500))
-                if status[0] < 400:
+                if status[0] < 400 and writes_views():
                     # before the client sees the answer: its next view request must read
                     # the new generation (not one cached for GENERATION_TTL_SECONDS)
                     forget_generation(m.group(1))
             await send(message)
 
-        await self.app(scope, receive, capture)
-        if status and status[0] < 400:
+        await self.app(scope, app_receive, capture)
+        if status and status[0] < 400 and writes_views():
             try:
                 self.kick(m.group(1))
             except Exception:  # noqa: BLE001
