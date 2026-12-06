@@ -78,7 +78,9 @@ from backend.api_deps import (  # noqa: F401 - re-exported: backend.app.X keeps 
     public_error,
     require_admin,
     require_user,
+    syncable_health,
 )
+from backend.app_admin import add_admin_routes
 from backend.auth import TokenValidator, User
 from backend.errors import (
     AccAuthExpired,
@@ -1022,14 +1024,6 @@ def _add_routes(app: FastAPI) -> None:
         job, recent = ctx.runtime.sync.start_unless_recent()
         return {"started": job is not None, **({"recent": True} if recent else {})}
 
-    def _syncable_health(store) -> list[tuple[dict, dict | None, bool]]:
-        """(project, identity, syncable) for every project."""
-        out = []
-        for p in store.list_projects():
-            ident = store.get_acc_identity(p["id"])
-            out.append((p, ident, is_syncable(p, ident)))
-        return out
-
     @app.get("/api/health")
     def health(request: Request):
         """Unauthenticated, so aggregate only: no project ids, names or accounts. `stale` is
@@ -1043,7 +1037,7 @@ def _add_routes(app: FastAPI) -> None:
         disconnected = 0
         if ok:
             try:
-                rows = _syncable_health(st.store)
+                rows = syncable_health(st.store)
                 out = aggregate_health([st.store.sync_health(p["id"])
                                         for p, _, syncable in rows if syncable])
                 disconnected = sum(
@@ -1060,34 +1054,7 @@ def _add_routes(app: FastAPI) -> None:
         return {**out, "disconnected": disconnected, "version": APP_VERSION, "db": ok,
                 "ok": ok and not out["stale"]}
 
-    @app.get("/api/admin/health")
-    def admin_health(request: Request, user: User = Depends(require_admin)):
-        store = request.app.state.store
-        projects = [{"id": p["id"], "name": p["name"], "status": p["status"],
-                     "syncable": syncable, "connected": bool((ident or {}).get("connected")),
-                     "sync": store.sync_health(p["id"]),
-                     # a row still on a retired mode / highlight source stays visible
-                     # here (served as conditions / rules; fix: projects_cli
-                     # set-conditions-mode, highlights_cli set-source rules)
-                     "conditionsMode": p.get("conditions_mode") or "legacy",
-                     "highlightSource": p.get("highlight_source") or "legacy"}
-                    for p, ident, syncable in _syncable_health(store)]
-        return {"version": APP_VERSION, "db": True, "projects": projects}
-
-    @app.get("/api/admin/metrics")
-    async def admin_metrics(request: Request, user: User = Depends(require_admin)):
-        """Counters since process start (no ids, no user names): requests per route, ACC
-        calls per project and path template, DB pool stats, request threads, GC, memory."""
-        limiter = anyio.to_thread.current_default_thread_limiter()
-        pools = {}
-        for name, pool in (getattr(request.app.state, "pools", None) or {}).items():
-            try:
-                pools[name] = pool.get_stats()
-            except Exception as e:  # noqa: BLE001 - metrics never fail the call
-                pools[name] = {"error": type(e).__name__}
-        return {"version": APP_VERSION, "process": obs.metrics(), "acc": acc_stats.snapshot(),
-                "pools": pools,
-                "threads": {"limit": limiter.total_tokens, "busy": limiter.borrowed_tokens}}
+    add_admin_routes(app)  # /api/admin/... (health, metrics, sync runs)
 
     # ------------------------------------------------------------ config / fields
 

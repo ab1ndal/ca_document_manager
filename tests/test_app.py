@@ -203,6 +203,9 @@ PROTECTED = [
     ("GET", "/api/projects", None, "user"),
     ("GET", "/api/admin/health", None, "admin"),
     ("GET", "/api/admin/metrics", None, "admin"),
+    ("GET", "/api/admin/sync-runs", None, "admin"),
+    ("GET", "/api/admin/sync-runs/summary", None, "admin"),
+    ("GET", "/api/admin/sync-runs/1", None, "admin"),
     ("GET", BASE, None, "view"),
     ("POST", f"{BASE}/connection/connect", None, "connect"),
     ("POST", f"{BASE}/connection/disconnect", None, "connect"),
@@ -293,7 +296,8 @@ def _template(path: str) -> str:
             .replace("fields/status/options/open", "fields/{key}/options/{option_id}")
             .replace("fields/status", "fields/{key}")
             .replace("highlight-rules/hr_000001", "highlight-rules/{rule_id}")
-            .replace("internal-columns/hot", "internal-columns/{col_id}"))
+            .replace("internal-columns/hot", "internal-columns/{col_id}")
+            .replace("sync-runs/1", "sync-runs/{run_id}"))
 
 
 def test_requires_bearer_except_oauth_routes(env):

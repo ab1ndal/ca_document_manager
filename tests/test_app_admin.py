@@ -1,0 +1,178 @@
+"""Admin API module (`backend/app_admin.py`): the moved health/metrics routes and the sync run
+history routes (Admins only)."""
+from __future__ import annotations
+
+import inspect
+from datetime import datetime, timezone
+
+import pytest
+
+from backend import app as app_mod
+from tests.test_app import (ADMIN_AUTH, AUTH, PM_AUTH, PRINCIPAL_AUTH, P, _second_project,
+                            full_sync, make)
+
+RUNS = "/api/admin/sync-runs"
+
+
+@pytest.fixture
+def env(clock):
+    return make(clock)
+
+
+def _run(store, pid=P, kind="incremental", status="ok", changed=1, **kw):
+    rid = store.begin_sync_run(pid, kind, kw.get("trigger", "scheduled"), "2.0.0-test")
+    if status != "running":
+        store.finish_sync_run(rid, status, changed, {"changed": changed}, kw.get("warnings", []),
+                              kw.get("error"), {"total": 5})
+        store.set_sync_run_acc(rid, 3, {"GET /x": 3})
+    return rid
+
+
+def test_admin_routes_moved_behave_the_same(env, clock):
+    full_sync(env, clock)
+    for path in ("/api/admin/health", "/api/admin/metrics"):
+        assert env.http.get(path).status_code == 401
+        for headers in (AUTH, PM_AUTH, PRINCIPAL_AUTH):
+            assert env.http.get(path, headers=headers).status_code == 403
+        assert env.http.get(path, headers=ADMIN_AUTH).status_code == 200
+    body = env.http.get("/api/admin/health", headers=ADMIN_AUTH).json()
+    (proj,) = [p for p in body["projects"] if p["id"] == P]
+    assert proj["syncable"] is True and "conditionsMode" in proj and "highlightSource" in proj
+
+
+def test_public_health_still_aggregates_after_move(env, clock):
+    full_sync(env, clock)
+    other = _second_project(env.store, "gone-1", status="active")
+    env.store.start_sync(other, "full")
+    env.store.finish_sync(other, "full", "ok", {}, [], None, clock())
+    body = env.http.get("/api/health").json()
+    assert body["db"] is True and body["disconnected"] == 1 and body["stale"] is True
+    assert body["lastFullSuccessAt"] == clock().isoformat()
+
+
+def test_syncable_health_is_module_level():
+    from backend.api_deps import syncable_health
+    assert callable(syncable_health)
+    assert "def _syncable_health" not in inspect.getsource(app_mod)
+
+
+def test_sync_runs_requires_admin(env):
+    for path in (RUNS, f"{RUNS}/summary", f"{RUNS}/1"):
+        assert env.http.get(path).status_code == 401
+        for headers in (AUTH, PM_AUTH, PRINCIPAL_AUTH):
+            assert env.http.get(path, headers=headers).status_code == 403, path
+
+
+def test_sync_runs_admin_gets_200(env):
+    rid = _run(env.store)
+    for path in (RUNS, f"{RUNS}/summary", f"{RUNS}/{rid}"):
+        assert env.http.get(path, headers=ADMIN_AUTH).status_code == 200, path
+
+
+def test_sync_runs_lists_newest_first_with_project_names_and_next_cursor(env, clock):
+    ids = []
+    for _ in range(3):
+        clock.advance(minutes=1)
+        ids.append(_run(env.store))
+    r = env.http.get(f"{RUNS}?limit=2", headers=ADMIN_AUTH).json()
+    assert [x["id"] for x in r["runs"]] == [ids[2], ids[1]] and r["next"] == ids[1]
+    assert r["runs"][0]["projectName"] == "Test project"
+    assert r["runs"][0]["durationMs"] == 0 and r["runs"][0]["accCalls"] == 3
+    r2 = env.http.get(f"{RUNS}?limit=2&before={r['next']}", headers=ADMIN_AUTH).json()
+    assert [x["id"] for x in r2["runs"]] == [ids[0]] and r2["next"] is None
+    only = env.http.get(f"{RUNS}?project={P}&kind=full", headers=ADMIN_AUTH).json()
+    assert only == {"runs": [], "next": None}
+
+
+def test_sync_runs_list_has_no_jsonb_detail_and_detail_route_has_it(env):
+    rid = _run(env.store, warnings=["w1"])
+    (row,) = env.http.get(RUNS, headers=ADMIN_AUTH).json()["runs"]
+    assert row["warningCount"] == 1
+    for k in ("counts", "warnings", "durationsMs", "acc"):
+        assert k not in row
+    detail = env.http.get(f"{RUNS}/{rid}", headers=ADMIN_AUTH).json()
+    assert detail["warnings"] == ["w1"] and detail["counts"] == {"changed": 1}
+    assert detail["durationsMs"] == {"total": 5} and detail["acc"] == {"GET /x": 3}
+    assert env.http.get(f"{RUNS}/{rid + 99}", headers=ADMIN_AUTH).status_code == 404
+
+
+def test_sync_runs_rejects_unknown_kind_and_project(env):
+    r = env.http.get(f"{RUNS}?kind=bogus", headers=ADMIN_AUTH)
+    assert (r.status_code, r.json()) == (400, {"error": "invalid_kind"})
+    assert env.http.get(f"{RUNS}?project=nope-1", headers=ADMIN_AUTH).status_code == 404
+
+
+def test_sync_runs_summary_daily_changed_for_full_runs(env, clock):
+    _run(env.store, kind="full", changed=7)
+    _run(env.store, kind="incremental", changed=2)
+    _run(env.store, kind="incremental", status="error", changed=None, error="boom")
+    body = env.http.get(f"{RUNS}/summary?days=14", headers=ADMIN_AUTH).json()
+    assert body["days"] == 14 and body["tz"] == "America/Los_Angeles"
+    by_kind = {r["kind"]: r for r in body["rows"]}
+    assert by_kind["full"]["changed"] == 7 and by_kind["full"]["runs"] == 1
+    assert by_kind["incremental"]["runs"] == 2 and by_kind["incremental"]["errors"] == 1
+    assert by_kind["incremental"]["changed"] is None
+    assert by_kind["full"]["projectName"] == "Test project"
+    for bad in (0, 31):
+        assert env.http.get(f"{RUNS}/summary?days={bad}",
+                            headers=ADMIN_AUTH).status_code == 422
+
+
+def test_sync_runs_summary_not_taken_as_run_id(env):
+    assert "rows" in env.http.get(f"{RUNS}/summary", headers=ADMIN_AUTH).json()
+    assert env.http.get(f"{RUNS}/abc", headers=ADMIN_AUTH).status_code == 422
+
+
+def test_sync_runs_marks_running_without_heartbeat_as_stopped(env, clock):
+    env.store.start_sync(P, "full")
+    _run(env.store, kind="full", status="running")
+    clock.advance(seconds=121)
+    (row,) = env.http.get(RUNS, headers=ADMIN_AUTH).json()["runs"]
+    assert row["status"] == "running" and row["stopped"] is True
+
+
+def test_sync_runs_long_full_run_with_fresh_heartbeat_not_stopped(env, clock):
+    env.store.start_sync(P, "full")
+    _run(env.store, kind="full", status="running")
+    clock.advance(minutes=10)
+    env.store.heartbeat(P, "full")
+    (row,) = env.http.get(RUNS, headers=ADMIN_AUTH).json()["runs"]
+    assert row["stopped"] is False and row["durationMs"] is None
+
+
+def test_sync_runs_never_shows_platform_project_ids(env, clock):
+    pid = "pick-1"
+    _second_project(env.store, pid)
+    env.store.set_platform_project(pid, "b.hub", "plat-a", "Tower A", "US", "admin@nya.com")
+    first = _run(env.store, pid=pid)
+    env.store.set_platform_project(pid, "b.hub", "plat-b", "Tower B", "US", "admin@nya.com")
+    second = _run(env.store, pid=pid)
+    r = env.http.get(f"{RUNS}?project={pid}", headers=ADMIN_AUTH)
+    names = {x["id"]: x["platformProjectName"] for x in r.json()["runs"]}
+    assert names == {first: "Earlier platform project", second: "Tower B"}
+    detail = env.http.get(f"{RUNS}/{first}", headers=ADMIN_AUTH).text
+    for raw in ("plat-a", "plat-b"):
+        assert raw not in r.text and raw not in detail
+
+
+def test_sync_runs_reads_never_move_view_generation(env):
+    _run(env.store)
+    g = env.store.view_generation(P)
+    for path in (RUNS, f"{RUNS}/summary", f"{RUNS}/1"):
+        env.http.get(path, headers=ADMIN_AUTH)
+    assert env.store.view_generation(P) == g
+
+
+def _utc(*a):
+    return datetime(*a, tzinfo=timezone.utc)
+
+
+def test_summary_counts_pacific_day(env, clock):
+    clock.set(_utc(2026, 11, 26, 7, 30))  # 23:30 PT on 11-25
+    _run(env.store, kind="full", changed=4)
+    clock.set(_utc(2026, 11, 26, 18, 0))
+    body = env.http.get(f"{RUNS}/summary?days=2", headers=ADMIN_AUTH).json()
+    assert [(r["day"], r["kind"]) for r in body["rows"]] == [("2026-11-25", "full")]
+    assert body["since"].startswith("2026-11-25T00:00:00-08:00")
+    clock.advance(days=2)
+    assert env.http.get(f"{RUNS}/summary?days=1", headers=ADMIN_AUTH).json()["rows"] == []
