@@ -3946,7 +3946,7 @@ def test_migration_11_attachment_files_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[10] == (11, db._MIGRATION_ATTACHMENT_FILES)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24]
     sql = db._MIGRATION_ATTACHMENT_FILES
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "NOT NULL"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3974,7 +3974,7 @@ def test_migration_14_history_inaccessible_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[13] == (14, db._MIGRATION_HISTORY_INACCESSIBLE)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24]
     sql = db._MIGRATION_HISTORY_INACCESSIBLE
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3987,7 +3987,7 @@ def test_migration_16_history_attempts_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[15] == (16, db._MIGRATION_HISTORY_ATTEMPTS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24]
     sql = db._MIGRATION_HISTORY_ATTEMPTS
     # older code still running during a deploy keeps writing rfi_derived.history_attempted_at
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER"):
@@ -4006,7 +4006,7 @@ def test_migration_17_audit_append_only_shape():
 
     sql = db._MIGRATION_AUDIT_APPEND_ONLY
     assert db.MIGRATIONS[16] == (17, sql)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24]
     assert problems(sql) == []
     for part in ("BEFORE UPDATE OR DELETE ON audit_log", "FOR EACH ROW",
                  "BEFORE TRUNCATE ON audit_log", "FOR EACH STATEMENT",
@@ -4030,7 +4030,7 @@ def test_migration_12_closed_rfis_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[11] == (12, db._MIGRATION_CLOSED_RFIS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24]
     sql = db._MIGRATION_CLOSED_RFIS
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -6340,7 +6340,7 @@ def test_migrations_list_includes_sync_runs():
     from backend import db
     from tests.test_migrations_lint import problems
     assert db.MIGRATIONS[18] == (19, db._MIGRATION_SYNC_RUNS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24]
     assert problems(db._MIGRATION_SYNC_RUNS) == []
     from backend.pg_store import _VIEW_GENERATION_SQL
     assert "sync_runs" not in _VIEW_GENERATION_SQL
@@ -6593,7 +6593,7 @@ def test_migration_20_audit_search_shape():
 
     sql = db._MIGRATION_AUDIT_SEARCH
     assert dict(db.MIGRATIONS)[20] == sql
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24]
     assert problems(sql) == []
     for name in AUDIT_SEARCH_INDEXES:
         assert f"CREATE INDEX {name} ON audit_log" in sql
@@ -6629,7 +6629,7 @@ def test_migration_20_lock_timeout_fails_fast_and_retries():
             assert holder.execute(
                 "SELECT max(version) FROM schema_migrations").fetchone()[0] == 19
             holder.rollback()
-        assert db.migrate(pool) == [20, 22, 23]
+        assert db.migrate(pool) == [20, 22, 23, 24]
         with pool.connection() as conn:
             assert _audit_indexes(conn) == set(AUDIT_SEARCH_INDEXES)
 
@@ -6811,7 +6811,7 @@ def test_migration_22_shape():
     sql = dict(db.MIGRATIONS)[22]
     assert sql is db._MIGRATION_SUBMITTALS
     assert sql.startswith("SET LOCAL lock_timeout")
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24]
     assert problems(sql) == []
     assert "REFERENCES" not in sql  # no foreign keys on the new tables
     for t in ("submittals", "submittal_derived", "submittal_crawl", "submittal_lookups",
@@ -7755,3 +7755,806 @@ def test_hide_submittal_builtin_field(store):
                                    expected_version=v, by="pm")
     assert store.get_catalog(CP, "rfi") == rfi_before
     assert store.get_catalog(CP, "submittal")["version"] == v
+
+
+
+# ====================================================================== cell locks + live (24)
+
+LK_A, LK_B = "oid-a|ann@nya.com", "oid-b|bo@nya.com"
+S_A, S_A2, S_B = "sessionA-0000000001", "sessionA-0000000002", "sessionB-0000000001"
+
+
+def _lk_setup(store):
+    _ic_setup(store)
+    return _ic_col(store, "Hot")
+
+
+def _lk(store, item="r1", col="hot", *, key=LK_A, name="Ann", session=S_A, lease=None,
+        ttl=20, max_hold=900, max_per=4, view="inc-3"):
+    from backend import cell_locks as cl
+
+    return store.acquire_cell_lock(P, column_id=col, item_id=item,
+                                   lease_id=lease or cl.new_lease(), holder_key=key,
+                                   holder_name=name, session_id=session, view_id=view,
+                                   ttl_s=ttl, max_hold_s=max_hold, max_per_user=max_per)
+
+
+def _lk_take(store, item="r1", col="hot", *, key=LK_B, name="Bo", session=S_B, max_per=4):
+    from backend import cell_locks as cl
+
+    return store.take_over_cell_lock(
+        P, column_id=col, item_id=item, by_key=key, by_name=name, session_id=session,
+        view_id="inc-3", lease_id=cl.new_lease(), ttl_s=20, max_per_user=max_per,
+        audit={"column": col, "columnName": "Hot", "view": "inc-3", "viewName": "INC 3",
+               "rfi": item, "rfiNumber": "001"})
+
+
+def _lk_save(store, col, item, value, expected=None, *, key=LK_A, name="Ann", lease=None,
+             session=None, ignore=False):
+    return store.set_internal_value(
+        P, column_id=col["id"], rfi_id=item, value=value, expected_version=expected, by=key,
+        by_name=name, audit={"column": col["id"], "rfi": item}, lease_id=lease,
+        session_id=session, ignore_locks=ignore)
+
+
+def _lock_rows(store) -> list[tuple]:
+    """Every stored lock row (expired ones too): (column, item, holder name)."""
+    if hasattr(store, "_pool"):
+        with store._pool.connection() as conn:
+            return sorted(conn.execute("SELECT column_id, item_id, holder_name FROM cell_locks"
+                                       " WHERE project_id = %s", (P,)).fetchall())
+    return sorted((r["column_id"], r["item_id"], r["holder_name"])
+                  for (p, _, _), r in store._cell_locks.items() if p == P)
+
+
+class _Live:
+    """The live events a store sends at commit, decoded (`cell_locks.decode`): a LISTEN
+    connection on Postgres, `add_live_listener` in memory."""
+
+    def __init__(self, store):
+        self._got: list[str] = []
+        self._conn = None
+        if hasattr(store, "_pool"):
+            import psycopg
+
+            pool = store._pool
+            kw = pool.kwargs() if callable(pool.kwargs) else dict(pool.kwargs)
+            self._conn = psycopg.connect(pool.conninfo, autocommit=True, **kw)
+            self._conn.execute("LISTEN cadocmgr_live")
+        else:
+            store.add_live_listener(self._got.append)
+
+    def take(self) -> list[dict]:
+        from backend import cell_locks as cl
+
+        if self._conn is not None:
+            self._got.extend(n.payload for n in self._conn.notifies(timeout=0.3))
+        out, self._got[:] = [cl.decode(t) for t in self._got], []
+        return [e for e in out if e is not None and e["p"] == P]
+
+    def close(self):
+        if self._conn is not None:
+            self._conn.close()
+
+
+@pytest.fixture
+def live(store):
+    got = _Live(store)
+    yield got
+    got.close()
+
+
+def _kinds(events) -> list[tuple]:
+    return [(e["k"], e.get("i") or e.get("w") or e.get("o"), e.get("r")) for e in events]
+
+
+def test_cell_lock_acquire_free(store, clock, live):
+    from backend import cell_locks as cl
+
+    _lk_setup(store)
+    live.take()
+    lease = cl.new_lease()
+    row = _lk(store, lease=lease)
+    assert (row["column_id"], row["item_id"], row["lease_id"]) == ("hot", "r1", lease)
+    assert (row["holder_key"], row["holder_name"], row["session_id"]) == (LK_A, "Ann", S_A)
+    assert row["view_id"] == "inc-3"
+    assert 0 < row["ttl_ms"] <= 20_000 and 0 < row["max_hold_ms"] <= 900_000
+    locks = store.list_cell_locks(P, ["hot"])
+    assert [(r["item_id"], r["lease_id"]) for r in locks] == [("r1", lease)]
+    assert 0 < locks[0]["ttl_ms"] <= 20_000
+    assert store.list_cell_locks(P, ["other"]) == []
+    events = live.take()
+    assert [e["k"] for e in events] == ["lock"]
+    assert events[0] == {"k": "lock", "p": P, "c": "hot", "i": "r1", "l": cl.lock_id(lease),
+                         "s": S_A, "h": cl.holder_hash(LK_A), "t": events[0]["t"], "n": "Ann"}
+
+
+def test_cell_lock_refused_while_live(store, clock):
+    from backend.errors import CellLocked
+
+    _lk_setup(store)
+    mine = _lk(store)
+    with pytest.raises(CellLocked) as e:
+        _lk(store, key=LK_B, name="Bo", session=S_B)
+    assert e.value.current["holder_name"] == "Ann" and e.value.current["ttl_ms"] > 0
+    assert e.value.current["lease_id"] == mine["lease_id"]
+    assert [r["lease_id"] for r in store.list_cell_locks(P, ["hot"])] == [mine["lease_id"]]
+    # the same person in another tab is refused too (one holder per cell)
+    with pytest.raises(CellLocked):
+        _lk(store, session=S_A2)
+
+
+def test_cell_lock_same_session_reacquire_keeps_lease(store, clock):
+    _lk_setup(store)
+    first = _lk(store)
+    again = _lk(store)  # a new lease offered: the held one stays
+    assert again["lease_id"] == first["lease_id"]
+    assert again["acquired_at"] == first["acquired_at"]
+    assert again["ttl_ms"] > 0
+
+
+def test_cell_lock_expired_is_taken(store, clock):
+    _lk_setup(store)
+    _lk(store, ttl=0)  # expires at once
+    assert store.list_cell_locks(P, ["hot"]) == []
+    taken = _lk(store, key=LK_B, name="Bo", session=S_B)
+    assert taken["holder_key"] == LK_B
+    assert [r["holder_name"] for r in store.list_cell_locks(P, ["hot"])] == ["Bo"]
+
+
+def test_cell_lock_one_per_session(store, clock, live):
+    _lk_setup(store)
+    first = _lk(store, "r1")
+    live.take()
+    _lk(store, "r2")
+    assert [r["item_id"] for r in store.list_cell_locks(P, ["hot"])] == ["r2"]
+    events = live.take()
+    assert _kinds(events) == [("unlock", "r1", "released"), ("lock", "r2", None)]
+    from backend import cell_locks as cl
+
+    assert events[0]["l"] == cl.lock_id(first["lease_id"])
+    # another holder's lock in the same session id is not released
+    _lk(store, "r3", key=LK_B, name="Bo")
+    assert sorted(r["item_id"] for r in store.list_cell_locks(P, ["hot"])) == ["r2", "r3"]
+
+
+def test_cell_lock_renew_extends(store, clock, live):
+    _lk_setup(store)
+    row = _lk(store)
+    live.take()
+    ttl = store.renew_cell_lock(P, column_id="hot", item_id="r1", lease_id=row["lease_id"],
+                                holder_key=LK_A, ttl_s=20, max_hold_s=900)
+    assert isinstance(ttl, int) and 0 < ttl <= 20_000
+    assert _kinds(live.take()) == [("lock", "r1", None)]
+    assert store.renew_cell_lock(P, column_id="hot", item_id="r1", lease_id="nope",
+                                 holder_key=LK_A, ttl_s=20, max_hold_s=900) is None
+    assert live.take() == []
+
+
+def test_cell_lock_renew_refused_after_max_hold(store, clock):
+    _lk_setup(store)
+    row = _lk(store)
+    assert store.renew_cell_lock(P, column_id="hot", item_id="r1", lease_id=row["lease_id"],
+                                 holder_key=LK_A, ttl_s=20, max_hold_s=0) is None
+    assert store.renew_cell_lock(P, column_id="hot", item_id="r1", lease_id=row["lease_id"],
+                                 holder_key=LK_A, ttl_s=20, max_hold_s=900) is not None
+
+
+def test_same_session_reacquire_after_max_hold_gets_new_lease(store, clock):
+    # reopened after a 410 max_hold, before the old release landed: a fresh lease, never a
+    # 423 naming the caller
+    _lk_setup(store)
+    row = _lk(store)
+    again = _lk(store, max_hold=0)
+    assert again["holder_key"] == LK_A and again["lease_id"] != row["lease_id"]
+    assert store.release_cell_lock(P, column_id="hot", item_id="r1", lease_id=row["lease_id"],
+                                   holder_key=LK_A) is False  # the late old release: no-op
+    assert [r["lease_id"] for r in store.list_cell_locks(P, ["hot"])] == [again["lease_id"]]
+
+
+def test_same_session_reacquire_past_max_hold_other_session_refused(store, clock):
+    from backend.errors import CellLocked
+
+    _lk_setup(store)
+    row = _lk(store)
+    with pytest.raises(CellLocked) as e:
+        _lk(store, session=S_A2, max_hold=0)
+    assert e.value.current["lease_id"] == row["lease_id"]
+
+
+def test_cell_lock_renew_lost_after_takeover(store, clock):
+    _lk_setup(store)
+    row = _lk(store)
+    _lk_take(store)
+    assert store.renew_cell_lock(P, column_id="hot", item_id="r1", lease_id=row["lease_id"],
+                                 holder_key=LK_A, ttl_s=20, max_hold_s=900) is None
+
+
+def test_cell_lock_release_idempotent(store, clock, live):
+    _lk_setup(store)
+    row = _lk(store)
+    live.take()
+    kw = {"column_id": "hot", "item_id": "r1", "lease_id": row["lease_id"], "holder_key": LK_A}
+    assert store.release_cell_lock(P, **kw) is True
+    assert store.release_cell_lock(P, **kw) is False
+    assert store.release_cell_lock(P, **{**kw, "lease_id": "unknown"}) is False
+    assert _kinds(live.take()) == [("unlock", "r1", "released")]
+    assert store.list_cell_locks(P, ["hot"]) == []
+
+
+def test_cell_lock_take_over_audited(store, clock, live):
+    from backend import cell_locks as cl
+
+    _lk_setup(store)
+    old = _lk(store)
+    live.take()
+    prev, new = _lk_take(store)
+    assert prev["holder_name"] == "Ann" and prev["lease_id"] == old["lease_id"]
+    assert new["holder_key"] == LK_B and new["session_id"] == S_B and new["ttl_ms"] > 0
+    assert [r["holder_name"] for r in store.list_cell_locks(P, ["hot"])] == ["Bo"]
+    events = live.take()
+    assert _kinds(events) == [("unlock", "r1", "taken_over"), ("lock", "r1", None)]
+    assert events[0]["b"] == "Bo" and "y" not in events[0]
+    assert events[0]["l"] == cl.lock_id(old["lease_id"])
+    assert events[0]["h"] == cl.holder_hash(LK_A)
+    audit = _ic_audits(store, "cell_lock_taken_over")
+    assert len(audit) == 1 and audit[0]["by"] == LK_B
+    assert audit[0]["detail"] == {"column": "hot", "columnName": "Hot", "view": "inc-3",
+                                  "viewName": "INC 3", "rfi": "r1", "rfiNumber": "001",
+                                  "from": "Ann", "to": "Bo"}
+    assert _lk_take(store, "r9") == (None, None)  # nothing to take over
+
+
+def test_cell_lock_take_over_releases_takers_other_lock(store, clock, live):
+    _lk_setup(store)
+    _lk(store, "r2", key=LK_B, name="Bo", session=S_B)
+    _lk(store, "r1")
+    live.take()
+    _lk_take(store, "r1")
+    assert [(r["item_id"], r["holder_name"]) for r in store.list_cell_locks(P, ["hot"])] == [
+        ("r1", "Bo")]
+    assert _kinds(live.take()) == [("unlock", "r2", "released"),
+                                   ("unlock", "r1", "taken_over"), ("lock", "r1", None)]
+
+
+def test_take_over_too_many_locks(store, clock):
+    from backend.errors import TooManyLocks
+
+    _lk_setup(store)
+    _lk(store, "r1")
+    _lk(store, "r2", key=LK_B, name="Bo", session="sessionB-0000000009")
+    with pytest.raises(TooManyLocks):
+        _lk_take(store, "r1", max_per=1)
+    assert [r["holder_name"] for r in store.list_cell_locks(P, ["hot"]) if
+            r["item_id"] == "r1"] == ["Ann"]
+
+
+def test_take_over_judges_the_holder_on_the_locked_row(store, clock):
+    # the route saw the caller's own lock ("Edit here"); a teammate took the cell meanwhile:
+    # without the right to take others' locks the store refuses on the row it locks
+    from backend.errors import Forbidden
+
+    _lk_setup(store)
+    _lk(store, key=LK_B, name="Bo", session=S_B)
+    with pytest.raises(Forbidden):
+        store.take_over_cell_lock(
+            P, column_id="hot", item_id="r1", by_key=LK_A, by_name="Ann", session_id=S_A2,
+            view_id="inc-3", lease_id="lease-x", ttl_s=20, max_per_user=4, audit={},
+            may_take_others=False)
+    assert [r["holder_name"] for r in store.list_cell_locks(P, ["hot"])] == ["Bo"]
+    assert _ic_audits(store, "cell_lock_taken_over") == []
+    _lk(store, "r2")  # one's own lock: no right needed
+    prev, new = store.take_over_cell_lock(
+        P, column_id="hot", item_id="r2", by_key=LK_A, by_name="Ann", session_id=S_A2,
+        view_id="inc-3", lease_id="lease-y", ttl_s=20, max_per_user=4, audit={},
+        may_take_others=False)
+    assert prev["session_id"] == S_A and new["session_id"] == S_A2
+
+
+def test_edit_here_not_audited(store, clock, live):
+    _lk_setup(store)
+    _lk(store)
+    live.take()
+    prev, new = _lk_take(store, key=LK_A, name="Ann", session=S_A2)
+    assert prev["session_id"] == S_A and new["session_id"] == S_A2
+    assert _ic_audits(store, "cell_lock_taken_over") == []
+    events = live.take()
+    assert events[0]["r"] == "taken_over" and events[0]["y"] == 1
+
+
+def test_release_session_locks_spares_renewed(store, clock, live):
+    _lk_setup(store)
+    _lk(store, "r1")
+    _lk(store, "r2", key=LK_B, name="Bo", session=S_B)
+    live.take()
+    assert store.release_session_locks(S_A, holder_key=LK_A, grace_s=3600) == []
+    assert len(store.list_cell_locks(P, ["hot"])) == 2
+    clock.advance(seconds=2)
+    time.sleep(0.01)
+    gone = store.release_session_locks(S_A, holder_key=LK_A, grace_s=0)
+    assert [(r["item_id"], r["holder_name"]) for r in gone] == [("r1", "Ann")]
+    assert [r["item_id"] for r in store.list_cell_locks(P, ["hot"])] == ["r2"]
+    assert _kinds(live.take()) == [("unlock", "r1", "session_closed")]
+    assert store.release_session_locks(S_B, holder_key=LK_A, grace_s=0) == []  # not Ann's
+
+
+def test_renew_release_save_refused_with_lease_of_other_user(store, clock):
+    from backend.errors import CellLocked
+
+    col = _lk_setup(store)
+    row = _lk(store)
+    lease = row["lease_id"]
+    assert store.renew_cell_lock(P, column_id="hot", item_id="r1", lease_id=lease,
+                                 holder_key=LK_B, ttl_s=20, max_hold_s=900) is None
+    assert store.release_cell_lock(P, column_id="hot", item_id="r1", lease_id=lease,
+                                   holder_key=LK_B) is False
+    with pytest.raises(CellLocked):
+        _lk_save(store, col, "r1", "x", key=LK_B, name="Bo", lease=lease, session=S_A)
+    assert store.get_internal_cell(P, ["hot"], "r1") == {}
+    assert len(store.list_cell_locks(P, ["hot"])) == 1
+
+
+def test_acquire_too_many_locks(store, clock):
+    from backend.errors import TooManyLocks
+
+    _lk_setup(store)
+    for n in range(1, 5):
+        _lk(store, f"r{n}", session=f"sessionA-000000000{n}")
+    with pytest.raises(TooManyLocks):
+        _lk(store, "r5", session="sessionA-0000000005")
+    _lk(store, "r4", session="sessionA-0000000004")  # re-acquiring a held one still works
+    assert len(store.list_cell_locks(P, ["hot"])) == 4
+
+
+def test_lock_cap_counts_every_project_of_the_holder(store, clock):
+    from backend import cell_locks as cl
+    from backend.errors import TooManyLocks
+
+    _lk_setup(store)
+    for n in range(1, 4):
+        store.acquire_cell_lock("p-other", column_id="c", item_id=f"o{n}",
+                                lease_id=cl.new_lease(), holder_key=LK_A, holder_name="Ann",
+                                session_id=f"sessionO-000000000{n}", view_id=None, ttl_s=20,
+                                max_hold_s=900, max_per_user=4)
+    _lk(store, "r1", session="sessionA-0000000001")
+    with pytest.raises(TooManyLocks):
+        _lk(store, "r2", session="sessionA-0000000002")
+    _lk(store, "r3", key=LK_B, name="Bo", session=S_B)
+    with pytest.raises(TooManyLocks):
+        _lk_take(store, "r3", key=LK_A, name="Ann", session="sessionA-0000000003")
+
+
+def test_expired_locks_purged_on_acquire(store, clock):
+    _lk_setup(store)
+    _lk(store, "r2", key=LK_B, name="Bo", session=S_B, ttl=-60)  # expired, but recently
+    _lk(store, "r1", ttl=-700)  # expired 11+ minutes ago
+    assert _lock_rows(store) == [("hot", "r1", "Ann"), ("hot", "r2", "Bo")]
+    _lk(store, "r3", session=S_A2)
+    assert _lock_rows(store) == [("hot", "r2", "Bo"), ("hot", "r3", "Ann")]
+
+
+def test_acquire_race_released_between_retries_once(memory_store, clock, monkeypatch):
+    from backend.errors import CellLocked
+
+    store = memory_store
+    _lk_setup(store)
+    _lk(store, key=LK_B, name="Bo", session=S_B)
+    real = store._live_lock_row
+    calls = []
+
+    def released_meanwhile(key):  # the holder released between the upsert and the read
+        calls.append(key)
+        store._cell_locks.pop(key, None)
+        return None
+
+    monkeypatch.setattr(store, "_live_lock_row", released_meanwhile)
+    assert _lk(store)["holder_key"] == LK_A  # the retry took it
+    assert len(calls) == 1
+    _lk(store, "r2", key=LK_B, name="Bo", session=S_B)
+    monkeypatch.setattr(store, "_live_lock_row", lambda key: None)  # never readable
+    with pytest.raises(CellLocked) as e:
+        _lk(store, "r2")
+    assert e.value.current is None
+    monkeypatch.setattr(store, "_live_lock_row", real)
+
+
+# --------------------------------------------------------------- value writes and locks
+
+def test_set_value_refused_by_other_lock(store, clock, live):
+    from backend.errors import CellLocked
+
+    col = _lk_setup(store)
+    _lk(store)
+    stamp, n = store.internal_stamp(P), len(_ic_audits(store, "internal_value_set"))
+    live.take()
+    with pytest.raises(CellLocked) as e:
+        _lk_save(store, col, "r1", "x", key=LK_B, name="Bo", session=S_B)
+    assert e.value.current["holder_name"] == "Ann"
+    assert store.get_internal_cell(P, ["hot"], "r1") == {}
+    assert store.internal_stamp(P) == stamp
+    assert len(_ic_audits(store, "internal_value_set")) == n
+    assert live.take() == []
+
+
+def test_set_value_with_lease_releases(store, clock, live):
+    col = _lk_setup(store)
+    row = _lk(store)
+    live.take()
+    out = _lk_save(store, col, "r1", "x", lease=row["lease_id"], session=S_A2)
+    assert out["version"] == 1
+    assert store.list_cell_locks(P, ["hot"]) == []
+    events = live.take()
+    assert _kinds(events) == [("cell", "r1", None), ("unlock", "r1", "saved")]
+
+
+def test_live_notify_order_cell_then_unlock(store, clock, live):
+    col = _lk_setup(store)
+    _ic_set(store, col, "r1", "a")
+    row = _lk(store)
+    live.take()
+    _lk_save(store, col, "r1", "b", 1, lease=row["lease_id"])
+    events = live.take()
+    assert [e["k"] for e in events] == ["cell", "unlock"]
+    assert events[0]["v"] == events[1]["v"] == 2
+
+
+def test_unlock_saved_carries_version(store, clock, live):
+    col = _lk_setup(store)
+    row = _lk(store)
+    _lk_save(store, col, "r1", "x", lease=row["lease_id"])
+    row = _lk(store)
+    live.take()
+    # the no-op path (the value is already stored) releases too, with the current version
+    out = _lk_save(store, col, "r1", "x", None, lease=row["lease_id"])
+    assert out["version"] == 1
+    events = live.take()
+    assert _kinds(events) == [("unlock", "r1", "saved")] and events[0]["v"] == 1
+    assert store.list_cell_locks(P, ["hot"]) == []
+
+
+def test_set_value_without_lock_still_cas(store, clock):
+    from backend.errors import InternalValueConflict
+
+    col = _lk_setup(store)
+    assert _lk_save(store, col, "r1", "a")["version"] == 1
+    with pytest.raises(InternalValueConflict):
+        _lk_save(store, col, "r1", "b", None, key=LK_B, name="Bo")
+    # an expired lock of someone else does not block
+    _lk(store, "r2", key=LK_B, name="Bo", session=S_B, ttl=0)
+    assert _lk_save(store, col, "r2", "a")["version"] == 1
+
+
+def test_set_value_same_session_without_lease_ok(store, clock, live):
+    col = _lk_setup(store)
+    _lk(store)
+    live.take()
+    assert _lk_save(store, col, "r1", "x", session=S_A)["version"] == 1
+    assert store.list_cell_locks(P, ["hot"]) == []
+    assert _kinds(live.take()) == [("cell", "r1", None), ("unlock", "r1", "saved")]
+
+
+def test_set_value_ignore_locks(store, clock, live):
+    col = _lk_setup(store)
+    _lk(store)
+    live.take()
+    assert _lk_save(store, col, "r1", "x", key=LK_B, name="Bo", ignore=True)["version"] == 1
+    assert len(store.list_cell_locks(P, ["hot"])) == 1  # the holder keeps the lock
+    assert _kinds(live.take()) == [("cell", "r1", None)]
+
+
+def test_live_notify_not_on_failed_write(store, clock, live):
+    from backend.errors import CellLocked, InternalValueConflict
+
+    col = _lk_setup(store)
+    _ic_set(store, col, "r1", "a")
+    live.take()
+    with pytest.raises(InternalValueConflict):
+        _ic_set(store, col, "r1", "b", expected=None)
+    _lk(store, "r2", key=LK_B, name="Bo", session=S_B)
+    live.take()
+    with pytest.raises(CellLocked):
+        _lk_save(store, col, "r2", "x")
+    _ic_archive(store, "hot", True, 1)
+    live.take()
+    with pytest.raises(ValueError, match="archived"):
+        _ic_set(store, col, "r3", "x")
+    assert live.take() == []
+
+
+# --------------------------------------------------------------- column and view notifies
+
+def test_live_notify_columns_on_every_column_write(store, clock, live):
+    _ic_setup(store)
+    live.take()
+    col = _ic_col(store, "Hot")
+    assert _kinds(live.take()) == [("columns", "inc-3", None)]
+    _ic_col(store, "Engr", scope="project")
+    assert [(e["k"], e["o"], e.get("w")) for e in live.take()] == [
+        ("columns", "project", None)]
+    store.update_internal_column(P, col["id"], expected_version=1, by=IC_BY, name="Hotter")
+    assert [(e["k"], e["o"], e.get("w")) for e in live.take()] == [
+        ("columns", "view", "inc-3")]
+    _ic_archive(store, col["id"], True, 2)
+    _ic_archive(store, col["id"], False, 3)
+    assert [e["k"] for e in live.take()] == ["columns", "columns"]
+    _ic_archive(store, col["id"], False, 4)  # already live: nothing written
+    assert live.take() == []
+    v2 = store.get_view_def(P, "inc-2")
+    store.add_internal_columns(P, [{"name": "Added", "type": "text", "options": [],
+                                    "origin": {"preset": "inc3-log"}}],
+                               view_id="inc-2", expected_version=v2["version"],
+                               draft_columns=None, by=IC_BY, by_name=IC_NAME)
+    got = [(e["k"], e.get("o"), e.get("w")) for e in live.take()]
+    assert ("columns", "view", "inc-2") in got and ("view", None, "inc-2") in got
+    cols = [{"key": f"nya:{col['id']}", "enabled": True}, {"key": "title", "enabled": True}]
+    new = store.create_view(P, "rfi", _shared("Copy", columns=cols), IC_BY,
+                            strip_foreign=True, copy_internal=True)
+    assert new["_copied_internal"] == ["Hotter"]
+    got = [(e["k"], e.get("o"), e.get("w")) for e in live.take()]
+    assert ("columns", "view", new["id"]) in got and ("view", None, new["id"]) in got
+
+
+def test_live_notify_columns_carries_scope_and_view(store, clock, live):
+    _ic_setup(store)
+    live.take()
+    _, updated = _ic_col(store, "Engr", scope="project",
+                         add_to=("inc-2", store.get_view_def(P, "inc-2")["version"], None))
+    events = live.take()
+    assert {(e["k"], e.get("o"), e.get("w")) for e in events} == {
+        ("columns", "project", None), ("view", None, "inc-2")}
+    assert updated["id"] == "inc-2"
+
+
+def test_live_notify_view_on_view_write(store, clock, live):
+    from backend.errors import StaleView
+
+    views = _ic_setup(store)
+    live.take()
+    store.create_view(P, "rfi", _shared("INC 4", id="inc-4"), IC_BY)
+    assert _kinds(live.take()) == [("view", "inc-4", None)]
+    store.create_views_atomic(P, "rfi", [_shared("INC 5", id="inc-5"),
+                                         _shared("INC 6", id="inc-6")], IC_BY,
+                              require_no_shared=False)
+    assert _kinds(live.take()) == [("view", "inc-5", None), ("view", "inc-6", None)]
+    v3 = store.update_view(P, "inc-3", {"name": "INC 3 b"}, views["inc-3"]["version"], IC_BY)
+    assert _kinds(live.take()) == [("view", "inc-3", None)]
+    with pytest.raises(StaleView):
+        store.update_view(P, "inc-3", {"name": "x"}, views["inc-3"]["version"], IC_BY)
+    assert live.take() == []
+    v2 = store.get_view_def(P, "inc-2")
+    out = store.update_views(P, [("inc-2", {"name": "Two"}, v2["version"]),
+                                 ("inc-3", {"name": "Three"}, v3["version"])], IC_BY)
+    assert _kinds(live.take()) == [("view", "inc-2", None), ("view", "inc-3", None)]
+    priv = store.update_view(P, "inc-2", {"visibility": "private"}, out[0]["version"], IC_BY)
+    assert _kinds(live.take()) == [("view", "inc-2", None)]
+    shared = [v["id"] for v in store.list_views(P, "rfi", None) if v["visibility"] == "shared"]
+    store.reorder_views(P, "rfi", list(reversed(shared)), IC_BY)
+    assert live.take() == []  # an order changes no stream's access, view or columns
+    store.delete_view(P, "inc-2", priv["version"], IC_BY)
+    assert _kinds(live.take()) == [("view", "inc-2", None)]
+    with pytest.raises(StaleView):
+        store.delete_view(P, "inc-3", 1, IC_BY)
+    assert live.take() == []
+
+
+def test_notify_payload_has_no_upn_or_lease_store(store, clock, live):
+    col = _lk_setup(store)
+    live.take()
+    row = _lk(store)
+    _lk_take(store, key=LK_A, name="Ann", session=S_A2)
+    row2 = _lk_take(store)[1]
+    _lk_save(store, col, "r1", "x", key=LK_B, name="Bo", lease=row2["lease_id"])
+    texts = [repr(e) for e in live.take()]
+    assert len(texts) >= 6
+    for secret in (LK_A, LK_B, "ann@nya.com", "bo@nya.com", "oid-a", row["lease_id"],
+                   row2["lease_id"]):
+        assert not any(secret in t for t in texts), secret
+
+
+def test_lock_ops_do_not_move_generation_or_stamp(store, clock):
+    _lk_setup(store)
+    before = (store.view_generation(P), store.internal_stamp(P),
+              store.internal_columns_stamp(P, "rfi"))
+    row = _lk(store)
+    store.renew_cell_lock(P, column_id="hot", item_id="r1", lease_id=row["lease_id"],
+                          holder_key=LK_A, ttl_s=20, max_hold_s=900)
+    _lk_take(store)
+    _lk(store, "r2")
+    store.release_session_locks(S_A, holder_key=LK_A, grace_s=0)
+    _lk(store, "r3")
+    store.release_cell_lock(P, column_id="hot", item_id="r3",
+                            lease_id=store.list_cell_locks(P, ["hot"])[-1]["lease_id"],
+                            holder_key=LK_A)
+    store.list_cell_locks(P, ["hot"])
+    assert (store.view_generation(P), store.internal_stamp(P),
+            store.internal_columns_stamp(P, "rfi")) == before
+
+
+# --------------------------------------------------------------- live reads
+
+def test_internal_cells_bulk_preview(store, clock):
+    _ic_setup(store)
+    hot = _ic_col(store, "Hot")
+    notes = _ic_col(store, "Notes", type_="notes")
+    _ic_set(store, hot, "r1", "A")
+    _ic_set(store, notes, "r1", "x" * 30)
+    _ic_set(store, notes, "r2", "short")
+    _ic_set(store, hot, "r2", "B")
+    _ic_set(store, hot, "r2", None, expected=1)  # a tombstone is a change too
+    got = store.internal_cells(P, [("hot", "r1"), ("notes", "r1"), ("notes", "r2"),
+                                   ("hot", "r2"), ("hot", "r9")], preview=10)
+    assert set(got) == {("hot", "r1"), ("notes", "r1"), ("notes", "r2"), ("hot", "r2")}
+    assert got[("notes", "r1")]["value"] == "x" * 10 and got[("notes", "r1")]["trunc"]
+    assert got[("notes", "r2")]["value"] == "short" and not got[("notes", "r2")]["trunc"]
+    assert got[("hot", "r2")]["value"] is None and got[("hot", "r2")]["version"] == 2
+    cell = got[("hot", "r1")]
+    assert (cell["columnId"], cell["itemId"], cell["value"], cell["version"]) == (
+        "hot", "r1", "A", 1)
+    assert cell["updatedByName"] == IC_NAME and cell["updatedAt"] is not None
+    whole = store.internal_cells(P, [("notes", "r1")], preview=None)
+    assert whole[("notes", "r1")]["value"] == "x" * 30
+    assert store.internal_cells(P, [], preview=10) == {}
+
+
+def test_internal_changes_since_lookback_and_limit(store, clock):
+    _ic_setup(store)
+    hot = _ic_col(store, "Hot")
+    other = _ic_col(store, "Other")
+    _ic_set(store, hot, "r1", "A")
+    clock.advance(seconds=10)
+    t1 = clock()
+    _ic_set(store, hot, "r2", "B")
+    clock.advance(seconds=10)
+    _ic_set(store, hot, "r3", "C")
+    _ic_set(store, other, "r1", "X")
+    got = store.internal_changes_since(P, ["hot"], t1, 10, None)
+    assert [(c["itemId"], c["value"]) for c in got] == [("r2", "B"), ("r3", "C")]
+    assert [c["itemId"] for c in store.internal_changes_since(
+        P, ["hot", "other"], t1 - timedelta(seconds=30), 10, None)] == ["r1", "r2", "r3",
+                                                                        "r1"]
+    assert store.internal_changes_since(P, ["hot"], t1, 1, None) is None
+    assert len(store.internal_changes_since(P, ["hot"], t1, 2, None)) == 2
+    assert store.internal_changes_since(P, ["hot"], clock() + timedelta(seconds=1), 5,
+                                        None) == []
+
+
+def test_internal_cells_and_changes_skip_ignored_items(store, clock, rfi_factory):
+    _ic_setup(store)
+    hot = _ic_col(store, "Hot", scope="project")
+    void = rfi_factory(status="void", title="X void")
+    live_rfi = rfi_factory(status="open", title="X open")
+    private = rfi_factory(status="open", title="X private")
+    store.upsert_search_rows(P, [void, live_rfi, private])
+    store.set_history_inaccessible(P, {private["id"]})
+    t0 = clock()
+    for r in (void, live_rfi, private):
+        _ic_set(store, hot, r["id"], "v")
+    _ic_set(store, hot, "not-stored", "v")  # an item the store doesn't have: kept
+    pairs = [("hot", r["id"]) for r in (void, live_rfi, private)] + [("hot", "not-stored")]
+    assert set(store.internal_cells(P, pairs, preview=None)) == {
+        ("hot", live_rfi["id"]), ("hot", "not-stored")}
+    assert {c["itemId"] for c in store.internal_changes_since(P, ["hot"], t0, 50, None)} == {
+        live_rfi["id"], "not-stored"}
+
+
+def test_internal_columns_stamp_and_changed_since(store, clock, monkeypatch):
+    from backend import internal_columns as ic
+
+    monkeypatch.setattr(ic, "ROUTE_ITEM_KINDS", ("rfi", "submittal"))
+    _ic_setup(store)
+    col = _ic_col(store, "Status", type_="choice", options=[{"label": "A"}])
+    clock.advance(seconds=5)
+
+    def changed(write):
+        stamp, t = store.internal_columns_stamp(P, "rfi"), clock()
+        clock.advance(seconds=1)
+        write()
+        assert store.internal_columns_stamp(P, "rfi") != stamp
+        assert store.internal_columns_changed_since(P, "rfi", t)
+        clock.advance(seconds=5)
+
+    changed(lambda: store.update_internal_column(P, col["id"], expected_version=1, by=IC_BY,
+                                                 name="Status 2"))
+    changed(lambda: store.update_internal_column(
+        P, col["id"], expected_version=2, by=IC_BY,
+        options=[*col["options"], {"label": "B"}]))
+    changed(lambda: _ic_archive(store, col["id"], True, 3))
+    changed(lambda: _ic_archive(store, col["id"], False, 4))
+    stamp, t = store.internal_columns_stamp(P, "rfi"), clock()
+    clock.advance(seconds=1)
+    _ic_set(store, store.list_internal_columns(P)[0], "r1", "o1")  # a value: neither
+    sub_stamp = store.internal_columns_stamp(P, "submittal")
+    store.create_internal_column(P, ic.check_new_column(
+        {"name": "Sub notes", "type": "text", "scope": "project", "itemKind": "submittal"}),
+        by=IC_BY, by_name=IC_NAME)  # the other kind: neither
+    assert store.internal_columns_stamp(P, "rfi") == stamp
+    assert not store.internal_columns_changed_since(P, "rfi", t)
+    assert store.internal_columns_stamp(P, "submittal") != sub_stamp
+    assert store.internal_columns_changed_since(P, "submittal", t)
+
+
+def test_pg_notify_delivered_after_commit_only(pg_store, clock):
+    store = pg_store
+    got = _Live(store)
+    try:
+        payload = '{"k":"view","p":"%s","w":"inc-1"}' % P
+        with store._pool.connection() as conn:
+            with conn.transaction():
+                conn.execute("SELECT pg_notify('cadocmgr_live', %s)", (payload,))
+                assert got.take() == []  # not before commit
+            assert [e["k"] for e in got.take()] == ["view"]
+            tx = conn.transaction()
+            with pytest.raises(RuntimeError):
+                with tx:
+                    conn.execute("SELECT pg_notify('cadocmgr_live', %s)", (payload,))
+                    raise RuntimeError("rolled back")
+        assert got.take() == []  # never on rollback
+    finally:
+        got.close()
+
+
+def test_listen_connection_refuses_pgbouncer_port():
+    from types import SimpleNamespace
+
+    from backend import db
+
+    s = SimpleNamespace(pg_host="localhost", pg_port=6432, pg_db="d", pg_user="u",
+                        pg_password="pw")
+    with pytest.raises(RuntimeError, match="PgBouncer"):
+        db.listen_connection(s)
+
+
+@pytest.mark.parametrize("host", ["localhost", "db.example"])
+def test_listen_connection_auth_both_host_kinds(monkeypatch, host):
+    from types import SimpleNamespace
+
+    import psycopg
+
+    from backend import db
+
+    seen = {}
+
+    def fake_connect(conninfo, **kw):
+        seen["conninfo"], seen["kw"] = conninfo, kw
+        return "conn"
+
+    monkeypatch.setattr(psycopg, "connect", fake_connect)
+    monkeypatch.setattr(db, "_access_token", lambda: "entra-token")
+    local = host == "localhost"
+    s = SimpleNamespace(pg_host=host, pg_port=5432, pg_db="d", pg_user="u",
+                        pg_password="pw" if local else None)
+    assert db.listen_connection(s) == "conn"
+    assert seen["kw"] == {"autocommit": True,
+                          "password": "pw" if local else "entra-token"}
+    assert "application_name=ca-document-manager-live" in seen["conninfo"]
+    assert "statement_timeout" not in seen["conninfo"]
+    # the pools keep their name
+    assert "application_name=ca-document-manager " in db.make_pool(s).conninfo + " "
+
+
+def test_cell_locks_table_not_a_view_input():
+    from backend import db
+    from backend.pg_store import _INTERNAL_STAMP_SQL, _SUB_GENERATION_SQL, _VIEW_GENERATION_SQL
+    from backend.store import PROJECT_DATA_TABLES
+
+    assert "cell_locks" in db.DATA_TABLES and "cell_locks" not in PROJECT_DATA_TABLES
+    for sql in (_VIEW_GENERATION_SQL, _SUB_GENERATION_SQL, _INTERNAL_STAMP_SQL):
+        assert "cell_locks" not in sql
+    assert dict(db.MIGRATIONS)[24] == db._MIGRATION_CELL_LOCKS
+    assert "internal_values (project_id, updated_at)" in db._MIGRATION_CELL_LOCKS
+
+
+def test_cell_lock_health_counts_live_locks_only(store, clock):
+    _lk_setup(store)
+    first = store.cell_lock_health()
+    assert first["locksActive"] == 0
+    _lk(store, "r1")
+    _lk(store, "r2", key=LK_B, name="Bo", session=S_B)
+    _lk(store, "r3", key=LK_B, name="Bo", session="sessionB-0000000002", ttl=0)  # expired
+    health = store.cell_lock_health()
+    assert health["locksActive"] == 2
+    usage = health["notifyQueueUsage"]
+    if hasattr(store, "_pool"):
+        assert isinstance(usage, float) and 0.0 <= usage <= 1.0
+    else:
+        assert usage is None

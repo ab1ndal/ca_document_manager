@@ -106,6 +106,38 @@ def _projects(store) -> dict[str, dict]:
     return {p["id"]: p for p in store.list_projects()}
 
 
+def live_health(app) -> dict:
+    """The live updates part of admin health (docs/runbooks/live-updates.md): this process's
+    hub and listener, plus the lock rows and the NOTIFY queue of the database. A failing read
+    leaves its keys None (logged), never the whole answer."""
+    settings = app.state.settings
+    hub = getattr(app.state, "live", None)
+    listener = getattr(app.state, "live_listener", None)
+    stats = hub.stats() if hub is not None else None
+    status = (listener.status() if listener is not None else None) or {}
+    last = status.get("lastNotifyAt")
+    ago = None
+    if last and hub is not None:
+        ago = round(max(0.0, (hub.now() - datetime.fromisoformat(last)).total_seconds()), 1)
+    try:
+        db = app.state.store.cell_lock_health()
+    except Exception:  # noqa: BLE001 - one part never fails the health answer
+        log.exception("admin health: cell lock counts unavailable")
+        db = {}
+    return {"enabled": bool(getattr(settings, "live_updates", True)
+                            and stats is not None and stats.enabled),
+            "listener": status.get("state") or "stopped",
+            "lastNotifyAgoS": ago,
+            "subscribers": stats.subscribers if stats else 0,
+            "perProject": dict(stats.per_project) if stats else {},
+            "events1h": stats.events_1h if stats else 0,
+            "resyncs1h": stats.resyncs_1h if stats else 0,
+            "overflow1h": stats.overflows_1h if stats else 0,
+            "enrichFailures1h": stats.enrich_failures_1h if stats else 0,
+            "locksActive": db.get("locksActive"),
+            "notifyQueueUsage": db.get("notifyQueueUsage")}
+
+
 def add_admin_routes(app: FastAPI) -> None:
     add_portal_routes(app)  # the admin portal (overview, coverage, actions, audit, ...)
     @app.get("/api/admin/health")
@@ -120,7 +152,8 @@ def add_admin_routes(app: FastAPI) -> None:
                      "conditionsMode": p.get("conditions_mode") or "legacy",
                      "highlightSource": p.get("highlight_source") or "legacy"}
                     for p, ident, syncable in syncable_health(store)]
-        return {"version": APP_VERSION, "db": True, "projects": projects}
+        return {"version": APP_VERSION, "db": True, "projects": projects,
+                "live": live_health(request.app)}
 
     @app.get("/api/admin/metrics")
     async def admin_metrics(request: Request, user: User = Depends(require_admin)):

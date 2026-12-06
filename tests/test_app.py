@@ -300,6 +300,18 @@ PROTECTED = [
      {"sourceIds": ["hot"], "version": 1}, "view"),
     ("POST", f"{BASE}/views/INC%203/internal-columns/preset",
      {"layout": "inc3-log", "version": 1}, "view"),
+    # live updates (backend/app_live.py): without the lifespan the hub is the disabled stub,
+    # so an allowed stream answers 503 live_off (never an endless body here)
+    ("GET", f"{BASE}/views/INC%203/live?session=abcdefghijklmnop0001", None, "view"),
+    ("GET", f"{BASE}/views/INC%203/cell-locks", None, "view"),
+    ("POST", f"{BASE}/views/INC%203/cell-locks",
+     {"itemId": "x", "columnId": "hot", "session": "abcdefghijklmnop0001"}, "edit_internal"),
+    ("POST", f"{BASE}/views/INC%203/cell-locks/renew",
+     {"itemId": "x", "columnId": "hot", "lease": "l"}, "edit_internal"),
+    ("POST", f"{BASE}/views/INC%203/cell-locks/release",
+     {"itemId": "x", "columnId": "hot", "lease": "l"}, "edit_internal"),
+    ("POST", f"{BASE}/views/INC%203/cell-locks/take-over",
+     {"itemId": "x", "columnId": "hot", "session": "abcdefghijklmnop0001"}, "edit_internal"),
     ("GET", f"{BASE}/log-layouts", None, "view"),
     ("PUT", f"{BASE}/log-layouts", {"layouts": []}, "edit_settings"),
     ("GET", f"{BASE}/views/INC%203/log-layouts", None, "view"),
@@ -1952,6 +1964,7 @@ def test_lifespan_starts_when_migrate_fails(monkeypatch, clock):
         return s
 
     DownStore.down = True
+    monkeypatch.setattr(app_mod.live, "PgListener", _NoListener)
     monkeypatch.setattr(app_mod.db, "make_pool", lambda settings, **kw: pool)
     monkeypatch.setattr(app_mod.db, "migrate", migrate)
     monkeypatch.setattr(app_mod, "PostgresStore", make_store)
@@ -1982,6 +1995,19 @@ def test_lifespan_starts_when_migrate_fails(monkeypatch, clock):
         DownStore.down = True
 
 
+class _NoListener:
+    """A PgListener stand-in: no LISTEN connection (the pools here are fakes)."""
+
+    def __init__(self, *a, **kw):
+        self.started = self.stopped = False
+
+    def start(self):
+        self.started = True
+
+    def stop(self, timeout=None):
+        self.stopped = True
+
+
 def test_lifespan_uses_separate_sync_pool(monkeypatch, clock):
     pools: list[tuple[FakePool, dict]] = []
     stores: list = []
@@ -2000,10 +2026,15 @@ def test_lifespan_uses_separate_sync_pool(monkeypatch, clock):
     monkeypatch.setattr(app_mod.db, "make_pool", make_pool)
     monkeypatch.setattr(app_mod.db, "migrate", lambda p: None)
     monkeypatch.setattr(app_mod, "PostgresStore", make_store)
+    monkeypatch.setattr(app_mod.live, "PgListener", _NoListener)
     app = create_app(settings=SETTINGS, validator=FakeValidator(), sync_every=0)
     with TestClient(app):
-        assert len(pools) == 3 and all(p.opened for p, _ in pools)
-        (req_pool, req_kw), (sync_pool, sync_kw), (warm_pool, warm_kw) = pools
+        assert len(pools) == 4 and all(p.opened for p, _ in pools)
+        (req_pool, req_kw), (sync_pool, sync_kw), (warm_pool, warm_kw), (live_pool, live_kw)             = pools
+        # live updates: their own small pool with a statement timeout (never request ones)
+        assert live_kw == {"max_size": app_mod.LIVE_POOL_SIZE, "min_size": 1,
+                           "statement_timeout_ms": app_mod.LIVE_STATEMENT_TIMEOUT_MS}
+        assert app.state.pools["live"] is live_pool and app.state.live.enabled
         assert "max_size" not in req_kw  # requests keep the existing pool (default size)
         # request connections carry the statement timeout from connect; the others none
         assert req_kw["statement_timeout_ms"] == app_mod.REQUEST_STATEMENT_TIMEOUT_MS == 5000
@@ -2015,9 +2046,12 @@ def test_lifespan_uses_separate_sync_pool(monkeypatch, clock):
         assert by_pool[id(req_pool)] == {"checkout_timeout": 3.0}  # no SET LOCAL per tx
         assert by_pool[id(sync_pool)] == {}  # the sync store is on the sync pool
         assert by_pool[id(warm_pool)] == {}
-        assert len(boxes) == 3 and boxes[0] is boxes[1] is boxes[2] and boxes[0].encrypting
+        # the live hub's store is on the live pool, failing fast when both are busy
+        assert by_pool[id(live_pool)] == {"checkout_timeout": app_mod.LIVE_CHECKOUT_TIMEOUT}
+        assert app.state.live.listening is False  # until the listener LISTENs
+        assert len(boxes) == 4 and all(b is boxes[0] for b in boxes) and boxes[0].encrypting
         assert app.state.registry.prewarm_store is not app.state.store
-    assert req_pool.closed and sync_pool.closed and warm_pool.closed
+    assert req_pool.closed and sync_pool.closed and warm_pool.closed and live_pool.closed
 
 
 def test_create_app_refuses_prod_without_token_keys():

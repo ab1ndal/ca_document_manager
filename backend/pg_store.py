@@ -17,11 +17,13 @@ import psycopg
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
+from backend import cell_locks as cl
 from backend import db, item_kinds
 from backend import internal_columns as ic
-from backend.errors import (AccAuthExpired, Conflict, DuplicateName, InternalValueConflict,
-                            RulesChanged, StaleCatalog, StaleInternalColumn, StaleRule,
-                            StaleSettings, StaleView, ViewHasInternalColumns)
+from backend.errors import (AccAuthExpired, CellLocked, Conflict, DuplicateName, Forbidden,
+                            InternalValueConflict, RulesChanged, StaleCatalog,
+                            StaleInternalColumn, StaleRule, StaleSettings, StaleView,
+                            TooManyLocks, ViewHasInternalColumns)
 from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.rfi_columns import extract_columns
 from backend.secrets_box import SecretBox, TokenCryptoError
@@ -141,6 +143,7 @@ BATCH_SIZE = 500
 SYNC_LOCK_CLASS = 1
 INITIALS_LOCK_CLASS = 3  # per-project xact lock serialising member initials changes
 SUBMITTAL_SYNC_LOCK_CLASS = 4  # the submittal sync's session lock (class 3 is never reused)
+CELL_LOCK_HOLDER_CLASS = 5  # per-holder xact lock serialising cell lock acquire / take-over
 # the sync lock class of each document kind (`try_sync_lock(kind=)`)
 _SYNC_LOCK_CLASSES = {"rfi": SYNC_LOCK_CLASS, "submittal": SUBMITTAL_SYNC_LOCK_CLASS}
 # app_config keys of a kind that name platform ids (ACC company / role ids): cleared with the
@@ -380,6 +383,72 @@ _INTERNAL_STAMP_SQL = (
     + _GEN_PART.format(t="internal_columns", w="project_id = %(p)s AND item_kind = %(k)s")
     + ")")
 _ICOL_SQL_COLS = ", ".join(c for c, _ in ic.COLUMN_FIELDS)
+# `internal_columns_stamp`: the internal_columns half of `_INTERNAL_STAMP_SQL`
+_ICOL_STAMP_SQL = "SELECT " + _GEN_PART.format(
+    t="internal_columns", w="project_id = %(p)s AND item_kind = %(k)s")
+
+# ------------------------------------------------------------------ cell locks (migration 24)
+# Expiry is judged by the database's time (now()), never an instance's clock. Lock rows are
+# never a view input and never in `_INTERNAL_STAMP_SQL`.
+_LOCK_KEYS = ("project_id", "column_id", "item_id", "lease_id", "holder_key", "holder_name",
+              "session_id", "view_id", "acquired_at", "renewed_at", "expires_at")
+_LOCK_COLS = ", ".join(_LOCK_KEYS)
+_LOCK_TTL = "(extract(epoch FROM expires_at - now()) * 1000)::int"
+_LOCK_RET = f"{_LOCK_COLS}, {_LOCK_TTL}"
+_LOCK_PK = "project_id = %(p)s AND column_id = %(c)s AND item_id = %(i)s"
+_LOCK_PURGE = ("DELETE FROM cell_locks WHERE project_id = %(p)s"
+               f" AND expires_at < now() - interval '{cl.LOCK_PURGE_AFTER_SECONDS} seconds'")
+# one lock per session: this session + holder's other locks (any project)
+_LOCK_SESSION_OTHERS = ("DELETE FROM cell_locks WHERE session_id = %(s)s AND holder_key = %(h)s"
+                        f" AND NOT ({_LOCK_PK}) RETURNING {_LOCK_RET}")
+# the holder's live locks in every project (`LOCK_MAX_PER_USER` is per holder_key), counted
+# under the holder's xact lock (`_LOCK_HOLDER`), so two acquires can't both pass the cap
+_LOCK_LIVE_COUNT = ("SELECT count(*) FROM cell_locks WHERE holder_key = %(h)s"
+                    f" AND expires_at > now() AND NOT ({_LOCK_PK})")
+_LOCK_HOLDER = f"SELECT pg_advisory_xact_lock({CELL_LOCK_HOLDER_CLASS}, hashtext(%(h)s))"
+_LOCK_SAME = "l.session_id = excluded.session_id AND l.holder_key = excluded.holder_key"
+# a live lock of the same session + holder keeps its lease and acquired_at (max hold counts
+# from the first acquire); an expired row, or one of the same session past the max hold
+# (reopened after a 410 max_hold, before the release landed), starts over with a new lease
+_LOCK_KEEP = (f"{_LOCK_SAME} AND l.expires_at > now()"
+              " AND l.acquired_at > now() - make_interval(secs => %(max)s)")
+_LOCK_UPSERT = (
+    f"INSERT INTO cell_locks AS l ({_LOCK_COLS})"
+    " VALUES (%(p)s, %(c)s, %(i)s, %(l)s, %(h)s, %(n)s, %(s)s, %(w)s, now(), now(),"
+    " now() + make_interval(secs => %(ttl)s))"
+    " ON CONFLICT (project_id, column_id, item_id) DO UPDATE SET"
+    f" lease_id = CASE WHEN {_LOCK_KEEP} THEN l.lease_id ELSE excluded.lease_id END,"
+    " holder_key = excluded.holder_key, holder_name = excluded.holder_name,"
+    " session_id = excluded.session_id, view_id = excluded.view_id,"
+    f" acquired_at = CASE WHEN {_LOCK_KEEP} THEN l.acquired_at ELSE excluded.acquired_at END,"
+    " renewed_at = now(), expires_at = excluded.expires_at"
+    f" WHERE l.expires_at <= now() OR ({_LOCK_SAME})"
+    f" RETURNING {_LOCK_RET},"
+    " (extract(epoch FROM acquired_at + make_interval(secs => %(max)s) - now()) * 1000)::int")
+_LOCK_LIVE_ROW = f"SELECT {_LOCK_RET} FROM cell_locks WHERE {_LOCK_PK} AND expires_at > now()"
+
+
+def _lock_row(r) -> dict:
+    out = dict(zip(_LOCK_KEYS, r))
+    out["ttl_ms"] = int(r[len(_LOCK_KEYS)])
+    return out
+
+
+def _notify(conn, payload: str) -> None:
+    """A live event (`cell_locks.encode` text): delivered to listeners at commit only."""
+    conn.execute("SELECT pg_notify(%s, %s)", (cl.CHANNEL, payload))
+
+
+# `internal_cells` / `internal_changes_since`: a stored cell (Notes as their first n + 1
+# characters, as `_ICOLS_AGG`), items the store ignores left out (`_IGNORED_SQL` /
+# `_SUB_IGNORED`, by the column's kind). Constants only.
+_LIVE_CELL_SELECT = (
+    "SELECT v.column_id, v.item_id, CASE WHEN c.type = 'notes' AND %(n)s::int IS NOT NULL"
+    " THEN to_jsonb(left(v.value #>> '{}', %(n)s::int + 1)) ELSE v.value END,"
+    " v.version, v.updated_at, v.updated_by_name, c.type"
+    " FROM internal_values v JOIN internal_columns c"
+    " ON c.project_id = v.project_id AND c.id = v.column_id"
+    " WHERE v.project_id = %(p)s")
 # full-row upsert of a planned column row (columns are constants, never input)
 _UPSERT_ICOL = (f"INSERT INTO internal_columns (project_id, {_ICOL_SQL_COLS})"
                 f" VALUES (%(pid)s, {', '.join(f'%({c})s' for c, _ in ic.COLUMN_FIELDS)})"
@@ -470,6 +539,30 @@ _SUB_DERIVED_SELECT = ", ".join([*(f"d.{c}" for c in SUBMITTAL_DERIVED_COLS),
 # submittal_rules.is_ignored in SQL (constants, never input)
 _SUB_IGNORED = ("(s.state IN (" + ", ".join(f"'{x}'" for x in sorted(SUBMITTAL_IGNORED_STATES))
                 + ") OR d.inaccessible_at IS NOT NULL)")
+
+_LIVE_NOT_IGNORED = (
+    " AND NOT EXISTS (SELECT 1 FROM rfis r LEFT JOIN rfi_derived d"
+    " ON d.project_id = r.project_id AND d.rfi_id = r.id WHERE c.item_kind = 'rfi'"
+    f" AND r.project_id = v.project_id AND r.id = v.item_id AND {_IGNORED_SQL})"
+    " AND NOT EXISTS (SELECT 1 FROM submittals s LEFT JOIN submittal_derived d"
+    " ON d.project_id = s.project_id AND d.id = s.id WHERE c.item_kind = 'submittal'"
+    f" AND s.project_id = v.project_id AND s.id = v.item_id AND {_SUB_IGNORED})")
+_INTERNAL_CELLS_SQL = (
+    _LIVE_CELL_SELECT
+    + " AND (v.column_id, v.item_id) IN (SELECT * FROM unnest(%(cs)s::text[], %(is)s::text[]))"
+    + _LIVE_NOT_IGNORED)
+_INTERNAL_CHANGES_SQL = (
+    _LIVE_CELL_SELECT + " AND v.column_id = ANY(%(cols)s) AND v.updated_at >= %(since)s"
+    + _LIVE_NOT_IGNORED
+    + ' ORDER BY v.updated_at, v.column_id COLLATE "C", v.item_id COLLATE "C"'
+    " LIMIT %(lim)s")
+
+
+def _live_cell(r, preview: int | None) -> dict:
+    cid, item, value, version, updated_at, by_name, type_ = r
+    value, cut = ic.preview_text(type_, value, preview)
+    return {"columnId": cid, "itemId": item, "value": value, "version": version,
+            "updatedAt": updated_at, "updatedByName": by_name, "trunc": cut}
 
 
 def _sql_iso(col: str) -> str:
@@ -1588,6 +1681,9 @@ class PostgresStore:
                 conn.execute(_UPSERT_ICOL, _icol_params(project_id, col))
                 self._audit(conn, project_id, by, "internal_column_created",
                             ic.created_audit(col, origin))
+            _notify(conn, cl.view_notify(project_id, row["id"]))
+            if created:
+                _notify(conn, cl.columns_notify(project_id, "view", row["id"]))
         out = dict(row)
         if strip_foreign or copy_internal:
             out["_dropped_internal"] = dropped
@@ -1614,6 +1710,7 @@ class PostgresStore:
             for row in rows:
                 conn.execute(_UPSERT_VIEW, _view_params(project_id, row))
                 self._audit_view(conn, project_id, by, "view_created", row["id"], None, row)
+                _notify(conn, cl.view_notify(project_id, row["id"]))
             if starter is not None:
                 self._audit(conn, project_id, by, "views_created_from_starter", starter)
         return rows
@@ -1625,6 +1722,7 @@ class PostgresStore:
             row = self._check_view_internal(conn, project_id, row)
             conn.execute(_UPSERT_VIEW, _view_params(project_id, row))
             self._audit_view(conn, project_id, by, "view_updated", view_id, cur, row)
+            _notify(conn, cl.view_notify(project_id, view_id))
         return row
 
     def update_views(self, project_id, updates, by) -> list[dict]:
@@ -1649,6 +1747,7 @@ class PostgresStore:
                 by_id[view_id] = row
                 conn.execute(_UPSERT_VIEW, _view_params(project_id, row))
                 self._audit_view(conn, project_id, by, "view_updated", view_id, cur, row)
+                _notify(conn, cl.view_notify(project_id, view_id))
                 out.append(row)
         return out
 
@@ -1671,6 +1770,7 @@ class PostgresStore:
             conn.execute("DELETE FROM views WHERE project_id = %s AND id = %s",
                          (project_id, view_id))
             self._audit_view(conn, project_id, by, "view_deleted", view_id, cur, None)
+            _notify(conn, cl.view_notify(project_id, view_id))
 
     def reorder_views(self, project_id, kind, ids, by) -> None:
         with self._tx() as conn:
@@ -1680,6 +1780,7 @@ class PostgresStore:
                 cur.executemany(
                     "UPDATE views SET position = %s WHERE project_id = %s AND id = %s",
                     [(i, project_id, vid) for i, vid in enumerate(ids)])
+            # no live `view` notify: an order changes no stream's access, view or columns
             self._audit(conn, project_id, by, "views_reordered",
                         {"before": before, "after": list(ids)})
 
@@ -1743,6 +1844,7 @@ class PostgresStore:
     def _ic_write_view(self, conn, project_id, by, cur, row) -> dict:
         conn.execute(_UPSERT_VIEW, _view_params(project_id, row))
         self._audit_view(conn, project_id, by, "view_updated", row["id"], cur, row)
+        _notify(conn, cl.view_notify(project_id, row["id"]))
         return row
 
     def create_internal_column(self, project_id, column, *, by, by_name=None,
@@ -1762,6 +1864,7 @@ class PostgresStore:
                                              [*existing, row], by, now)
             conn.execute(_UPSERT_ICOL, _icol_params(project_id, row))
             self._audit(conn, project_id, by, "internal_column_created", ic.created_audit(row))
+            _notify(conn, cl.columns_notify(project_id, row["scope"], row.get("viewId")))
             updated = self._ic_write_view(conn, project_id, by, *plan) if plan else None
         if updated is not None:
             views = [updated if v["id"] == updated["id"] else v for v in views]
@@ -1787,6 +1890,7 @@ class PostgresStore:
             new = {**cur, **changes, "version": cur["version"] + 1, "updatedAt": self.now(),
                    "updatedBy": by, "updatedByName": by_name}
             conn.execute(_UPSERT_ICOL, _icol_params(project_id, new))
+            _notify(conn, cl.columns_notify(project_id, cur["scope"], cur.get("viewId")))
             self._audit(conn, project_id, by, "internal_column_updated", {
                 "column": col_id,
                 "before": {"name": cur["name"], "options": cur["options"]},
@@ -1809,6 +1913,7 @@ class PostgresStore:
                    "version": cur["version"] + 1, "updatedAt": now, "updatedBy": by,
                    "updatedByName": by_name}
             conn.execute(_UPSERT_ICOL, _icol_params(project_id, new))
+            _notify(conn, cl.columns_notify(project_id, cur["scope"], cur.get("viewId")))
             self._audit(conn, project_id, by, "internal_column_archived" if archived
                         else "internal_column_restored", {"column": col_id, "name": cur["name"]})
         return ic.column_out(new, views)
@@ -1845,8 +1950,38 @@ class PostgresStore:
         return {"value": r[0], "version": r[1], "updatedAt": r[2], "updatedBy": r[3],
                 "updatedByName": r[4]}
 
+    @staticmethod
+    def _value_lock(conn, project_id, column_id, item_id, lease_id, session_id, by):
+        """The caller's lock row of the cell (its lease or session + holder `by`; locked FOR
+        UPDATE), None when there is none or only an expired one of someone else; a live one
+        of someone else -> CellLocked."""
+        r = conn.execute(f"SELECT {_LOCK_RET}, expires_at > now() FROM cell_locks"
+                         f" WHERE {_LOCK_PK} FOR UPDATE",
+                         {"p": project_id, "c": column_id, "i": item_id}).fetchone()
+        if r is None:
+            return None
+        row = _lock_row(r)
+        if row["holder_key"] == by and (
+                (lease_id is not None and row["lease_id"] == lease_id)
+                or (session_id is not None and row["session_id"] == session_id)):
+            return row
+        if r[-1]:
+            raise CellLocked(row)
+        return None
+
+    @staticmethod
+    def _lock_saved(conn, mine, version) -> None:
+        """A save by the lock's holder frees the cell (`unlock` saved, after the `cell`)."""
+        if mine is None:
+            return
+        conn.execute(f"DELETE FROM cell_locks WHERE {_LOCK_PK} AND lease_id = %(l)s",
+                     {"p": mine["project_id"], "c": mine["column_id"], "i": mine["item_id"],
+                      "l": mine["lease_id"]})
+        _notify(conn, cl.unlock_notify(mine, "saved", version=version))
+
     def set_internal_value(self, project_id, *, column_id, rfi_id, value, expected_version,
-                           by, by_name, audit) -> dict:
+                           by, by_name, audit, lease_id=None, session_id=None,
+                           ignore_locks=False) -> dict:
         with self._tx() as conn:
             r = conn.execute(f"SELECT {_ICOL_SQL_COLS} FROM internal_columns"
                              " WHERE project_id = %s AND id = %s FOR SHARE",
@@ -1856,9 +1991,12 @@ class PostgresStore:
             col = _icol_row(r)
             if col["archivedAt"] is not None:
                 raise ValueError("archived")
+            mine = None if ignore_locks else self._value_lock(
+                conn, project_id, column_id, rfi_id, lease_id, session_id, by)
             stored = self._icell(conn, project_id, column_id, rfi_id)
             action, normalized = ic.plan_value(col, stored, value, expected_version)
             if action == "noop":
+                self._lock_saved(conn, mine, stored["version"] if stored else None)
                 return ic.cell_out(stored)
             now = self.now()
             params = {"p": project_id, "c": column_id, "i": rfi_id, "now": now, "by": by,
@@ -1875,6 +2013,7 @@ class PostgresStore:
                     stored = self._icell(conn, project_id, column_id, rfi_id)
                     action, normalized = ic.plan_value(col, stored, value, expected_version)
                     if action == "noop":
+                        self._lock_saved(conn, mine, stored["version"])
                         return ic.cell_out(stored)
                     params["v"] = None if normalized is None else Jsonb(normalized)
                     params["exp"] = stored["version"]
@@ -1892,7 +2031,161 @@ class PostgresStore:
             self._audit(conn, project_id, by, "internal_value_set", {
                 **audit, "before": stored["value"] if stored else None, "after": normalized,
                 "version": new["version"]})
+            _notify(conn, cl.cell_notify(project_id, column_id, rfi_id, new["version"]))
+            self._lock_saved(conn, mine, new["version"])
         return ic.cell_out(new)
+
+    # ------------------------------------------------------------ cell locks + live (24)
+
+    @staticmethod
+    def _release_session_others(conn, q) -> None:
+        for r in conn.execute(_LOCK_SESSION_OTHERS, q).fetchall():
+            _notify(conn, cl.unlock_notify(_lock_row(r), "released"))
+
+    def acquire_cell_lock(self, project_id, *, column_id, item_id, lease_id, holder_key,
+                          holder_name, session_id, view_id, ttl_s, max_hold_s,
+                          max_per_user) -> dict:
+        q = {"p": project_id, "c": column_id, "i": item_id, "l": lease_id, "h": holder_key,
+             "n": holder_name, "s": session_id, "w": view_id, "ttl": float(ttl_s),
+             "max": float(max_hold_s)}
+        with self._tx() as conn:
+            conn.execute(_LOCK_HOLDER, q)  # first: session cleanup + cap are per holder
+            conn.execute(_LOCK_PURGE, q)
+            self._release_session_others(conn, q)
+            if conn.execute(_LOCK_LIVE_COUNT, q).fetchone()[0] >= max_per_user:
+                raise TooManyLocks()
+            for _ in range(2):  # a refusal whose holder went in between: one retry
+                r = conn.execute(_LOCK_UPSERT, q).fetchone()
+                if r is not None:
+                    break
+                current = conn.execute(_LOCK_LIVE_ROW, q).fetchone()
+                if current is not None:
+                    raise CellLocked(_lock_row(current))
+            else:
+                raise CellLocked(None)
+            row = _lock_row(r)
+            row["max_hold_ms"] = int(r[-1])
+            _notify(conn, cl.lock_notify(row))
+        return row
+
+    def renew_cell_lock(self, project_id, *, column_id, item_id, lease_id, holder_key,
+                        ttl_s, max_hold_s) -> int | None:
+        q = {"p": project_id, "c": column_id, "i": item_id, "l": lease_id, "h": holder_key,
+             "ttl": float(ttl_s), "max": float(max_hold_s)}
+        with self._tx() as conn:
+            r = conn.execute(
+                "UPDATE cell_locks SET renewed_at = now(),"
+                " expires_at = now() + make_interval(secs => %(ttl)s)"
+                f" WHERE {_LOCK_PK} AND lease_id = %(l)s AND holder_key = %(h)s"
+                " AND expires_at > now()"
+                " AND acquired_at > now() - make_interval(secs => %(max)s)"
+                f" RETURNING {_LOCK_RET}", q).fetchone()
+            if r is None:
+                return None
+            row = _lock_row(r)
+            _notify(conn, cl.lock_notify(row))
+        return row["ttl_ms"]
+
+    def release_cell_lock(self, project_id, *, column_id, item_id, lease_id, holder_key,
+                          reason="released") -> bool:
+        q = {"p": project_id, "c": column_id, "i": item_id, "l": lease_id, "h": holder_key}
+        with self._tx() as conn:
+            r = conn.execute(f"DELETE FROM cell_locks WHERE {_LOCK_PK} AND lease_id = %(l)s"
+                             f" AND holder_key = %(h)s RETURNING {_LOCK_RET}", q).fetchone()
+            if r is not None:
+                _notify(conn, cl.unlock_notify(_lock_row(r), reason))
+        return r is not None
+
+    def take_over_cell_lock(self, project_id, *, column_id, item_id, by_key, by_name,
+                            session_id, view_id, lease_id, ttl_s, max_per_user, audit,
+                            may_take_others=True):
+        q = {"p": project_id, "c": column_id, "i": item_id, "l": lease_id, "h": by_key,
+             "n": by_name, "s": session_id, "w": view_id, "ttl": float(ttl_s)}
+        with self._tx() as conn:
+            conn.execute(_LOCK_HOLDER, q)  # before the row lock, as acquire (no cycle)
+            r = conn.execute(f"SELECT {_LOCK_RET}, expires_at > now() FROM cell_locks"
+                             f" WHERE {_LOCK_PK} FOR UPDATE", q).fetchone()
+            if r is None or not r[-1]:
+                return None, None
+            prev = _lock_row(r)
+            if prev["holder_key"] != by_key and not may_take_others:
+                raise Forbidden()  # judged on the locked row: no check-then-act race
+            self._release_session_others(conn, q)
+            if conn.execute(_LOCK_LIVE_COUNT, q).fetchone()[0] >= max_per_user:
+                raise TooManyLocks()
+            conn.execute(f"DELETE FROM cell_locks WHERE {_LOCK_PK}", q)
+            _notify(conn, cl.unlock_notify(prev, "taken_over", by_name=by_name,
+                                           by_you=prev["holder_key"] == by_key))
+            new = _lock_row(conn.execute(
+                f"INSERT INTO cell_locks ({_LOCK_COLS})"
+                " VALUES (%(p)s, %(c)s, %(i)s, %(l)s, %(h)s, %(n)s, %(s)s, %(w)s, now(),"
+                " now(), now() + make_interval(secs => %(ttl)s))"
+                f" RETURNING {_LOCK_RET}", q).fetchone())
+            _notify(conn, cl.lock_notify(new))
+            if prev["holder_key"] != by_key:  # "Edit here" from one's own tab: no audit
+                self._audit(conn, project_id, by_key, "cell_lock_taken_over",
+                            {**audit, "from": prev["holder_name"], "to": by_name})
+        return prev, new
+
+    def release_session_locks(self, session_id, *, holder_key, grace_s) -> list[dict]:
+        with self._tx() as conn:
+            rows = [_lock_row(r) for r in conn.execute(
+                "DELETE FROM cell_locks WHERE session_id = %s AND holder_key = %s"
+                " AND renewed_at < now() - make_interval(secs => %s)"
+                f" RETURNING {_LOCK_RET}",
+                (session_id, holder_key, float(grace_s))).fetchall()]
+            rows.sort(key=lambda x: (x["project_id"], x["column_id"], x["item_id"]))
+            for row in rows:
+                _notify(conn, cl.unlock_notify(row, "session_closed"))
+        return rows
+
+    def list_cell_locks(self, project_id, column_ids) -> list[dict]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT {_LOCK_RET} FROM cell_locks WHERE project_id = %s"
+                " AND column_id = ANY(%s) AND expires_at > now()"
+                ' ORDER BY column_id COLLATE "C", item_id COLLATE "C"',
+                (project_id, list(column_ids))).fetchall()
+        return [_lock_row(r) for r in rows]
+
+    def cell_lock_health(self) -> dict:
+        with self._tx() as conn:
+            n, usage = conn.execute(
+                "SELECT (SELECT count(*) FROM cell_locks WHERE expires_at > now()),"
+                " pg_notification_queue_usage()").fetchone()
+        return {"locksActive": int(n), "notifyQueueUsage": float(usage)}
+
+    def internal_columns_stamp(self, project_id, kind="rfi") -> str:
+        check_view_kind(kind)
+        with self._tx() as conn:
+            return conn.execute(_ICOL_STAMP_SQL, {"p": project_id, "k": kind}).fetchone()[0]
+
+    def internal_columns_changed_since(self, project_id, kind, since) -> bool:
+        check_view_kind(kind)
+        with self._tx() as conn:
+            return bool(conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM internal_columns WHERE project_id = %s"
+                " AND item_kind = %s AND updated_at >= %s)",
+                (project_id, kind, since)).fetchone()[0])
+
+    def internal_cells(self, project_id, pairs, preview):
+        pairs = list(pairs)
+        if not pairs:
+            return {}
+        with self._tx() as conn:
+            rows = conn.execute(_INTERNAL_CELLS_SQL, {
+                "p": project_id, "cs": [c for c, _ in pairs], "is": [i for _, i in pairs],
+                "n": preview}).fetchall()
+        return {(r[0], r[1]): _live_cell(r, preview) for r in rows}
+
+    def internal_changes_since(self, project_id, column_ids, since, limit, preview):
+        with self._tx() as conn:
+            rows = conn.execute(_INTERNAL_CHANGES_SQL, {
+                "p": project_id, "cols": list(column_ids), "since": since,
+                "lim": int(limit) + 1, "n": preview}).fetchall()
+        if len(rows) > limit:
+            return None
+        return [_live_cell(r, preview) for r in rows]
 
     def get_internal_value_times(self, project_id, column_ids, rfi_ids):
         with self._tx() as conn:
@@ -1944,6 +2237,7 @@ class PostgresStore:
                 conn.execute(_UPSERT_ICOL, _icol_params(project_id, col))
                 self._audit(conn, project_id, by, "internal_column_created",
                             ic.created_audit(col, origin))
+            _notify(conn, cl.columns_notify(project_id, "view", view_id))
             updated = self._ic_write_view(conn, project_id, by, cur, row)
         views = [updated if v["id"] == view_id else v for v in views]
         return [ic.column_out(c, views) for c in new_cols], skipped, updated

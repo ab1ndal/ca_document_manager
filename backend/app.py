@@ -30,6 +30,7 @@ checkout, 5 s statement timeout) and maps to 503 `{"error": "db_unavailable"}`.
 """
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import os
@@ -53,7 +54,7 @@ from fastapi.responses import (
 )
 from pydantic import BaseModel, Field
 
-from backend import attachments, db, item_kinds
+from backend import attachments, db, item_kinds, live
 from backend.access import allowed, permissions, resolve_access
 from backend import obs
 from backend.acc import stats as acc_stats
@@ -69,6 +70,7 @@ from backend.app_fields import (  # noqa: F401 - IMPORT_* re-exported
 )
 from backend.app_highlights import add_highlight_routes
 from backend.app_internal import add_internal_routes
+from backend.app_live import add_live_routes
 from backend.app_submittals import add_submittal_routes
 from backend.api_deps import (  # noqa: F401 - re-exported: backend.app.X keeps working
     DB_ERRORS,
@@ -93,11 +95,16 @@ from backend.errors import (
     AccError,
     AuthRequired,
     AuthUnavailable,
+    BadSession,
     Busy,
     Conflict,
     DownloadTooLarge,
     Forbidden,
+    LiveBusy,
+    LiveOff,
     NotFound,
+    TooManyLocks,
+    TooManyStreams,
     ViewsExist,
 )
 from backend.initials import INITIALS_TAKEN
@@ -158,6 +165,16 @@ REQUEST_CHECKOUT_TIMEOUT = 3.0  # seconds; request-path pool checkout
 # the view pre-warm's own pool: one build at a time process-wide (`views.PREWARM_BUILD_SLOT`)
 PREWARM_POOL_SIZE = 2
 REQUEST_STATEMENT_TIMEOUT_MS = 5000  # request pool: statement_timeout of each connection
+# live updates (backend/live.py): the hub's own pool (enrichment, catch-ups, hello snapshots,
+# sweeps, access rechecks), so a reconnect wave never takes request connections
+LIVE_POOL_SIZE = 2
+LIVE_STATEMENT_TIMEOUT_MS = 5000
+# a live read that can't get one of those 2 connections soon gives up (a recheck is skipped
+# and tried again later, an enrichment becomes a resync) instead of queueing for 10 s
+LIVE_CHECKOUT_TIMEOUT = 2.0
+# the LISTEN thread's pass (a `SELECT 1` keepalive after each); also bounds how long a
+# shutdown waits for that thread (it stops at the end of its pass)
+LIVE_LISTENER_PASS_SECONDS = 2.0
 
 # Request worker threads (anyio's default is 40). One vCPU and little memory: fewer heavy
 # requests at once keep peak memory down; a burst queues instead.
@@ -179,9 +196,10 @@ def _env_seconds(name: str, default: int) -> int:
 
 class RedactOAuthQuery(logging.Filter):
     """uvicorn's access log prints the full path. OAuth codes, states and nonces in
-    /callback and /api/acc/connect/start are one-time secrets: mask their values."""
+    /callback and /api/acc/connect/start are one-time secrets, and a live stream's tab
+    `session` names a lock holder: mask their values."""
 
-    _RE = re.compile(r"\b(code|state|nonce)=[^&\s]*")
+    _RE = re.compile(r"\b(code|state|nonce|session)=[^&\s]*")
 
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.args, tuple) and len(record.args) >= 3:
@@ -387,7 +405,7 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
         access = logging.getLogger("uvicorn.access")
         if not any(isinstance(f, RedactOAuthQuery) for f in access.filters):
             access.addFilter(RedactOAuthQuery())
-        pool = sync_pool = prewarm_pool = None
+        pool = sync_pool = prewarm_pool = live_pool = None
         if app.state.store is None:
             # 3 warm connections: opening one from cold (Entra token + TLS) can exceed the 3 s request
             # checkout timeout during a sync, which would show users a needless 503.
@@ -414,6 +432,12 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
             _wire(app, request_store, PostgresStore(sync_pool, box=box), client_factory, now,
                   prewarm_store=PostgresStore(prewarm_pool, box=box),
                   grow_sync_pool=_grow_pool(sync_pool))
+            if settings.live_updates:
+                live_pool = db.make_pool(settings, max_size=LIVE_POOL_SIZE, min_size=1,
+                                         statement_timeout_ms=LIVE_STATEMENT_TIMEOUT_MS)
+                app.state.pools["live"] = live_pool
+                live_pool.open()
+        hub, listener = _start_live(app, settings, live_pool, box, now)
         scheduler = None
         if every > 0:
             scheduler = Scheduler(app.state.registry.syncable, app.state.sync_store,
@@ -431,7 +455,8 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
             stop_snapshot()
             if scheduler is not None:
                 scheduler.stop()
-            for p in (prewarm_pool, sync_pool, pool):
+            _stop_live(hub, listener)  # streams end, listener + worker stop: before the pools
+            for p in (live_pool, prewarm_pool, sync_pool, pool):
                 if p is not None:
                     p.close()
 
@@ -442,6 +467,9 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
     app.state.scheduler = None
     app.state.db = DbState(None)
     app.state.pools = {}
+    # live updates: a disabled hub (answers live_off) until the lifespan starts the real one
+    app.state.live = live.LiveHub(None, enabled=False)
+    app.state.live_listener = None
     if store is not None:
         _wire(app, store, sync_store if sync_store is not None else store, client_factory, now)
 
@@ -467,6 +495,54 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
     _add_exception_handlers(app)
     _add_routes(app)
     return app
+
+
+def _start_live(app: FastAPI, settings: Settings, live_pool, box, now):
+    """The live hub and its listener (LIVE_UPDATES on): on Postgres a hub on the `live` pool
+    fed by a `PgListener` (its own LISTEN connection); with an injected store a hub on that
+    store fed by its `add_live_listener` (`MemoryListener`). Off: the disabled hub stays,
+    nothing is started. Registers the SIGTERM hook (`main._Server`). -> (hub, listener)."""
+    if not settings.live_updates:
+        return app.state.live, None
+    if live_pool is not None:
+        # streams are refused until the listener LISTENs (and while it is down); cursors
+        # never run past its last proven-alive pass
+        held: dict = {}
+        hub = live.LiveHub(
+            PostgresStore(live_pool, box=box, checkout_timeout=LIVE_CHECKOUT_TIMEOUT),
+            listening=False, listener_ok_at=lambda: held["listener"].last_ok_at)
+        listener = live.PgListener(settings, hub.on_notify, hub.on_reconnect,
+                                   pass_seconds=LIVE_LISTENER_PASS_SECONDS,
+                                   on_down=hub.on_listener_down)
+        held["listener"] = listener
+    else:
+        store = app.state.store
+        clock = now or getattr(store, "now", None)
+        hub = live.LiveHub(store, clock=clock)
+        listener = (live.MemoryListener(store, hub.on_notify, clock=hub.now)
+                    if hasattr(store, "add_live_listener") else None)
+    if listener is not None:
+        listener.start()
+    app.state.live = hub
+    app.state.live_listener = listener
+    loop = asyncio.get_running_loop()
+    live.set_shutdown_hook(lambda: loop.call_soon_threadsafe(hub.begin_shutdown))
+    return hub, listener
+
+
+def _stop_live(hub, listener) -> None:
+    """Shutdown order: open streams end (`bye{shutdown}`), the listener stops (bounded join),
+    the hub's worker stops (bounded); the caller closes the pools after this."""
+    live.set_shutdown_hook(None)
+    if not hub.enabled:
+        return
+    try:
+        hub.begin_shutdown()
+        if listener is not None:
+            listener.stop()
+        hub.close()
+    except Exception:  # noqa: BLE001 - shutdown goes on (the pools still close)
+        logger.exception("live: stopping the hub failed")
 
 
 def _add_exception_handlers(app: FastAPI) -> None:
@@ -505,6 +581,13 @@ def _add_exception_handlers(app: FastAPI) -> None:
         headers={"Retry-After": str(e.retry_after)}))
     app.add_exception_handler(IntegrationRequired,
                               handler(409, lambda e: {"error": "integration_required"}))
+    # live updates and cell locks (backend/app_live.py)
+    app.add_exception_handler(LiveOff, handler(503, lambda e: {"error": "live_off"}))
+    app.add_exception_handler(LiveBusy, handler(503, lambda e: {"error": "live_busy"}))
+    app.add_exception_handler(TooManyStreams,
+                              handler(429, lambda e: {"error": "too_many_streams"}))
+    app.add_exception_handler(TooManyLocks, handler(429, lambda e: {"error": "too_many_locks"}))
+    app.add_exception_handler(BadSession, handler(400, lambda e: {"error": "bad_session"}))
     app.add_exception_handler(Conflict, handler(409, lambda e: {"error": "conflict",
                                                                 "row": e.row,
                                                                 "bucket": e.bucket}))
@@ -1197,6 +1280,7 @@ def _add_routes(app: FastAPI) -> None:
     add_condition_routes(app)  # saved views, Try it, schema, settings (/views/order first)
     add_highlight_routes(app)  # /highlight-rules (/highlight-rules/order first)
     add_internal_routes(app)  # NYA internal columns, values, log layouts
+    add_live_routes(app)  # NYA cell edit locks, the live stream of a view
 
     # ------------------------------------------------------------ sync / health
 

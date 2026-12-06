@@ -648,3 +648,35 @@ def test_refresh_scrub_fails_closed_when_rows_remain(tmp_path):
 def test_scrub_sql_is_schema_qualified():
     assert _text(ldb.delete_sql("acc_credentials")) == 'DELETE FROM "public"."acc_credentials"'
     assert _text(ldb.count_sql("rfis")) == 'SELECT count(*) FROM "public"."rfis"'
+
+
+# ---------------------------------------------------------------------- cell locks (migration 24)
+
+def test_dump_leaves_out_lock_rows():
+    """Lock rows name their holders: never in the dump file (a pattern matching no table is
+    ignored by pg_dump without --strict-names, so this is safe before migration 24)."""
+    live = {"host": "h.example", "port": 5432, "user": "me@x.com", "db": "cadocmgr"}
+    cmd = ldb.dump_command("pg_dump.exe", live, "out.dump")
+    assert "--exclude-table-data=public.cell_locks" in cmd
+    assert "--strict-names" not in cmd
+    assert "cell_locks" not in ldb.SCRUB_TABLES  # those must exist in the copy (asserted)
+    assert ldb.DUMP_EXCLUDE_DATA == (*ldb.SCRUB_TABLES, "cell_locks")
+
+
+def test_refresh_empties_cell_locks_when_present(tmp_path):
+    _write_envs(tmp_path)
+    connect = FakeConnect(tables={"acc_credentials", "oauth_states", "rfis", "cell_locks"})
+    rc, out, connect, _, _ = _refresh(tmp_path, connect=connect)
+    assert rc == 0, out
+    statements = [q for _, q in connect.log]
+    assert 'DELETE FROM "public"."cell_locks"' in statements
+    assert statements.index('DELETE FROM "public"."cell_locks"') > statements.index(
+        'DELETE FROM "public"."oauth_states"')
+    assert connect.conns[1].committed
+
+
+def test_refresh_without_cell_locks_table_is_fine(tmp_path):
+    _write_envs(tmp_path)
+    rc, out, connect, _, _ = _refresh(tmp_path)
+    assert rc == 0, out
+    assert not any("cell_locks" in q and q.startswith("DELETE") for _, q in connect.log)

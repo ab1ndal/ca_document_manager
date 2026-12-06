@@ -312,3 +312,18 @@ def test_finish_and_format_cost_under_50us():
         obs.logger.setLevel(old)
         obs.logger.propagate = True
     assert mean_us < 50, mean_us
+
+
+def test_stream_route_not_in_latency():
+    """Live streams last minutes: never in the route histograms, hour buckets or slow counts;
+    counted under `streams` instead (plan 2026-12-06-cell-lock-live-updates, Task 4)."""
+    obs.reset()
+    route = "/api/projects/{pid}/views/{view}/live"
+    assert route in obs.STREAM_ROUTES
+    obs._finish("GET", route, 200, 600_000.0, "rid-1", None)
+    obs._finish("GET", route, 503, 3.0, "rid-2", None)
+    m = obs.metrics()
+    assert [r for r in m["routes"] if r["route"] == route] == []
+    assert m["streams"] == {"closed": 2, "seconds": 600.0, "errors": 1}
+    obs.reset()
+    assert obs.metrics()["streams"] == {"closed": 0, "seconds": 0.0, "errors": 0}

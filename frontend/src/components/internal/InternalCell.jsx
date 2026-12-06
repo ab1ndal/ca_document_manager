@@ -1,11 +1,15 @@
 import React, { useEffect } from "react";
 import { Loader2, Pencil } from "lucide-react";
 import { Badge } from "@/components/Badges";
-import { CONFLICT_MARK, CUT_MARK_EDIT, NOT_SAVED, cellText, changeTime, cutMark, earlierTip } from "@/lib/internalEditing";
+import { CONFLICT_MARK, CUT_MARK_EDIT, NOT_SAVED, cellText, changeTime, cutMark, earlierTip, heldLine } from "@/lib/internalEditing";
+import { lockOnCell } from "@/lib/cellLocks";
+import LockChip from "@/components/internal/LockChip.jsx";
 import { useItemKind } from "@/hooks/useItemKind";
 import { formatDate } from "@/lib/dates";
 
 const CLAMP = { 2: "line-clamp-2", 3: "line-clamp-3" };
+const LINK =
+  "rounded-sm font-semibold text-sky-700 underline underline-offset-2 hover:text-sky-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600";
 
 /**
  * Header of an NYA column: its name plus an "NYA" badge (sort / filter stay AG Grid's); an
@@ -28,6 +32,9 @@ export const NyaEditableHeader = (props) => <NyaHeader {...props} editable />;
 /**
  * An NYA cell: the shown value (labels, never ids), clamped for text / notes with the full text on
  * hover, and its save state in words: saving, "Not saved" + Retry, "Your change wasn't saved".
+ * A cell someone else is editing shows who (LockChip; take over / "Edit here" by mouse here,
+ * by Enter on the cell). A held edit (typed text kept after a refusal or a take-over) says why,
+ * with Retry and, when there is something to compare, Review (opens the item).
  * Marks the grid cell aria-readonly when it can't be edited.
  */
 export default function InternalCell(props) {
@@ -36,16 +43,18 @@ export default function InternalCell(props) {
   const column = colDef?.context?.internal;
   const key = colDef?.field;
   const cut = Array.isArray(data?._internalTrunc) && data._internalTrunc.includes(key);
+  const lock = data?.id != null && key ? lockOnCell(context, data.id, key) : null;
   // a cut note is editable too: its whole text is read first
   const editable =
     (typeof colDef?.editable === "function" ? !!colDef.editable(props) : !!colDef?.editable) ||
-    (cut && !!context?.canEditInternal && !context?.readOnlyInternal);
+    (cut && !lock && !!context?.canEditInternal && !context?.readOnlyInternal);
 
   useEffect(() => {
     eGridCell?.setAttribute?.("aria-readonly", editable ? "false" : "true");
   }, [eGridCell, editable]);
 
   const status = data?._editState?.[key];
+  const held = status === "held" ? heldLine(context?.edits?.[`${data?.id}|${key}`], !!lock) : null;
   const earlier = Array.isArray(data?._earlierRound) && data._earlierRound.includes(key);
   const text = cellText(column, value);
   const shown = cut ? `${text}…` : text;
@@ -69,12 +78,12 @@ export default function InternalCell(props) {
           Saving…
         </div>
       ) : null}
-      {status === "failed" ? (
-        <div className="flex items-center gap-2 text-xs font-medium text-amber-800">
-          {NOT_SAVED}
+      {status === "failed" || status === "held" ? (
+        <div className="flex flex-wrap items-center gap-x-2 text-xs font-medium text-amber-800">
+          {held ? held.text : NOT_SAVED}
           <button
             type="button"
-            className="rounded-sm font-semibold text-sky-700 underline underline-offset-2 hover:text-sky-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600"
+            className={LINK}
             onClick={(e) => {
               e.stopPropagation();
               context?.onRetryInternal?.(data.id, column);
@@ -82,9 +91,34 @@ export default function InternalCell(props) {
           >
             Retry
           </button>
+          {held?.review && context?.onReviewInternal ? (
+            <button
+              type="button"
+              className={LINK}
+              onClick={(e) => {
+                e.stopPropagation();
+                context.onReviewInternal(data, column);
+              }}
+            >
+              Review
+            </button>
+          ) : null}
         </div>
       ) : null}
       {status === "conflict" ? <div className="text-xs font-medium text-amber-800">{CONFLICT_MARK}</div> : null}
+      {lock && context?.canEditInternal ? (
+        <LockChip
+          lock={lock}
+          canTakeOver={!!context?.canTakeOver}
+          onAction={
+            lock.otherTab
+              ? () => context?.onEditHere?.(data, column)
+              : context?.canTakeOver
+                ? () => context?.onAskTakeOver?.(data, column, lock)
+                : undefined
+          }
+        />
+      ) : null}
       {editable && !status ? (
         <Pencil
           className="pointer-events-none absolute right-0 top-0.5 h-3 w-3 text-slate-500 opacity-0 group-hover/nya:opacity-100 [.ag-cell-focus_&]:opacity-100"

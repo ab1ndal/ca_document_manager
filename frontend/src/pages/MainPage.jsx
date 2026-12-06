@@ -10,6 +10,7 @@ import ReviewPanel from "@/components/ReviewPanel";
 import RFIDetailPanel from "@/components/RFIDetailPanel";
 import SubmittalDetailPanel from "@/components/SubmittalDetailPanel";
 import SyncStatus from "@/components/SyncStatus";
+import LiveStatus from "@/components/LiveStatus";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
 import FindItem from "@/components/FindItem";
 import KindSwitch from "@/components/KindSwitch";
@@ -28,14 +29,17 @@ import {
   unnamedFieldsWarning,
 } from "@/lib/fieldCatalog";
 import { savedAsToast, upsertInternal } from "@/lib/internalColumnsPanel";
-import { backFilterText, fullFailed, openProblems, rowsWithEdits, settledProblems } from "@/lib/internalEditing";
+import { backFilterText, fullFailed, isRetryable, leavePending, openProblems, rowsWithEdits, settledProblems } from "@/lib/internalEditing";
 import LeaveEditsDialog from "@/components/internal/LeaveEditsDialog";
 import UnsavedChip from "@/components/internal/UnsavedChip";
 import InternalFields from "@/components/internal/InternalFields";
 import { EMPTY_LOOKUPS, normalizeLookups, readCachedLookups, saveCachedLookups } from "@/lib/lookups";
 import { formatDateTime } from "@/lib/dates";
 import { activeFlagDefs, filterByFlags, flagChip, flagCounts, flagName, toggleFlag } from "@/lib/flags";
-import { NotFoundError, TimeoutError, viewPath } from "@/lib/api";
+import { NotFoundError, TimeoutError, takeOverCellLock, viewPath } from "@/lib/api";
+import { TAKE_OVER_FAILED } from "@/lib/cellLocks";
+import { useLiveView } from "@/hooks/useLiveView";
+import { useCellLock, useEditSession } from "@/hooks/useCellLock";
 import { projectKey } from "@/lib/viewCache";
 import { can, isProjectGoneError } from "@/lib/projects";
 import { useView } from "@/hooks/useView";
@@ -220,13 +224,7 @@ export default function MainPage({
         ? await settledProblems(stopTableEditing, () => waitForSavesRef.current?.(), () => editsRef.current)
         : openProblems(editsRef.current);
       if (!problems.length) return proceed();
-      setLeavePrompt({
-        count: problems.length,
-        failed: problems.some((e) => e.status === "failed"),
-        target,
-        proceed,
-        problems,
-      });
+      setLeavePrompt({ ...leavePending(problems, target), proceed });
     },
     [stopTableEditing]
   );
@@ -716,6 +714,15 @@ export default function MainPage({
     [isInc, data, openRfi]
   );
   // An RFI opened by its number: its row in this view's results, if the view lists it.
+  // The open item's current row in the view, whatever the bucket (live values arrive there).
+  const openViewRow = useMemo(() => {
+    if (!openRfi || !data) return null;
+    for (const b of ["items", "review", "rejected"]) {
+      const r = (data[b] || []).find((x) => x?.id === openRfi.id);
+      if (r) return r;
+    }
+    return null;
+  }, [openRfi, data]);
   const openListedRow = useMemo(() => {
     if (!openRfi?.byNumber || !data) return null;
     const all = [...(data.items || []), ...(data.review || []), ...(data.rejected || [])];
@@ -812,8 +819,84 @@ export default function MainPage({
     return () => clearTimeout(id);
   }, [tableRows]);
   const handleEditInternal = useCallback(
-    (row, column, value) => v.setInternal(row, column, value, { onArchived: reloadFields }),
+    // `lockOpts` = this tab's reservation of the cell ({lease, session}): the save frees it
+    (row, column, value, lockOpts) => v.setInternal(row, column, value, { onArchived: reloadFields, ...(lockOpts || {}) }),
     [v.setInternal, reloadFields] // eslint-disable-line react-hooks/exhaustive-deps
+  );
+
+  // ------------------------------------------------------------------ live updates
+  // One stream per tab and view (table and detail panel share it): teammates' NYA values and
+  // who is editing which cell. Off (server switch, older server) = today's behaviour, silently.
+  const [editSession, renewEditSession] = useEditSession();
+  const cellLockRef = useRef(null);
+  const { reloadQuietly, setLiveCoverage, holdInternal } = v;
+  const live = useLiveView({
+    api,
+    projectId,
+    viewId: v.view,
+    session: editSession,
+    dispatch: v.dispatch,
+    readAt: v.readAt,
+    data,
+    onColumns: () => {
+      reloadFields();
+      reloadQuietly();
+    },
+    onResync: reloadQuietly,
+    onReload: reloadQuietly,
+    onUnlock: (u) => cellLockRef.current?.handleUnlock(u),
+    onBadSession: renewEditSession,
+  });
+  useEffect(() => {
+    setLiveCoverage({ coveredSince: live.coveredSince, covered: live.covered });
+  }, [setLiveCoverage, live.coveredSince, live.covered]);
+  // the table's one polite status line: countdown, idle save
+  const [announcement, setAnnouncement] = useState(null);
+  const onAnnounce = useCallback((text) => setAnnouncement({ text, at: Date.now() }), []);
+  // "Edit here" (my other tab holds the cell): the table takes it over and opens the editor
+  const takeOverRef = useRef(null);
+  const onEditHere = useCallback((row, column) => void takeOverRef.current?.(row, column), []);
+  const cellLock = useCellLock({
+    api,
+    viewId: v.view,
+    session: editSession,
+    renewSession: renewEditSession,
+    liveStatus: live.status,
+    locks: live.locks,
+    onHeld: holdInternal,
+    onAnnounce,
+    onEditHere,
+    toast,
+    kind,
+  });
+  useEffect(() => {
+    cellLockRef.current = cellLock;
+  });
+  // Take over a cell (people with project settings; anyone from their own other tab) -> true
+  // when it is this tab's now (or nobody held it any more).
+  const takeOverCell = useCallback(
+    async (row, column) => {
+      try {
+        await takeOverCellLock(api, v.view, { itemId: row.id, columnId: column.id ?? column.key.slice(4), session: editSession });
+        return true;
+      } catch (e) {
+        if (e?.status === 404) return true; // nothing to take over: the editor reserves it itself
+        toast(TAKE_OVER_FAILED, "warning");
+        return false;
+      }
+    },
+    [api, v.view, editSession, toast]
+  );
+  // Every re-send carries this tab's session: a reservation a failed save of ours kept is
+  // matched (and freed) by it, never answered as "your other tab is editing".
+  const resend = useCallback(
+    (rfiId, column, opts) => v.retryInternal(rfiId, column, { session: editSession, ...(opts || {}) }),
+    [v, editSession]
+  );
+  // Retry of a held edit waits while someone else still edits the cell (says so instead).
+  const retryCell = useCallback(
+    (rfiId, column, opts) => (cellLock.retryAllowed(rfiId, column.key) ? resend(rfiId, column, opts) : null),
+    [cellLock, resend]
   );
   // Loud, not silent: people who can name fields hear about ACC fields that have none.
   const unnamedWarning = allowSettings ? unnamedFieldsWarning(fieldSource?.catalog) : "";
@@ -1276,7 +1359,8 @@ export default function MainPage({
                     ) : null}
                   </div>
                 ) : null}
-                <div className="min-w-0 sm:ml-auto">
+                <div className="flex min-w-0 flex-wrap items-center gap-x-3 sm:ml-auto">
+                  <LiveStatus status={live.status} />
                   <SyncStatus
                     sync={data?.sync}
                     refreshInfo={v.refreshInfo}
@@ -1317,7 +1401,7 @@ export default function MainPage({
                   <UnsavedChip
                     edits={v.edits}
                     fields={tableFields}
-                    onRetryAll={(list) => list.forEach((e) => v.retryInternal(e.rfiId, e.column))}
+                    onRetryAll={(list) => list.forEach((e) => resend(e.rfiId, e.column))}
                     onDiscardAll={(list) => list.forEach((e) => v.discardInternal(e.rfiId, e.key))}
                     onShow={(edit) => {
                       const grid = tableApiRef.current;
@@ -1363,7 +1447,18 @@ export default function MainPage({
                     readOnlyInternal={!!v.fromCache || v.loading}
                     lastChange={v.lastChange}
                     onEditInternal={handleEditInternal}
-                    onRetryInternal={v.retryInternal}
+                    onRetryInternal={retryCell}
+                    locks={live.locks}
+                    flash={v.flash}
+                    edits={v.edits}
+                    canTakeOver={allowSettings}
+                    cellLock={cellLock}
+                    lockEditing={cellLock.editing}
+                    onTakeOver={takeOverCell}
+                    takeOverRef={takeOverRef}
+                    onFlashExpire={v.expireFlash}
+                    onReviewInternal={(row) => openDetail(row)}
+                    announcement={announcement}
                     flagDefs={flagDefs}
                     fields={tableFields}
                     lookups={lookups}
@@ -1426,14 +1521,23 @@ export default function MainPage({
               canEdit={allowEditInternal && !v.fromCache}
               notInView={!!(openRfi.byNumber && data && !openListedRow)}
               backSince={(openPlacement?.row ?? openListedRow)?._backWithNya ?? null}
-              onSave={(column, value, baseVersion, baseValue) =>
+              onSave={(column, value, baseVersion, baseValue, lockOpts) =>
                 v.setInternal(openPlacement?.row ?? openListedRow ?? { id: openRfi.id }, column, value, {
                   baseVersion,
                   baseValue,
                   onArchived: reloadFields,
+                  ...(lockOpts || {}),
                 })
               }
-              onRetry={(column) => v.retryInternal(openRfi.id, column, { onArchived: reloadFields })}
+              onRetry={(column) => retryCell(openRfi.id, column, { onArchived: reloadFields })}
+              row={openViewRow}
+              lastChange={v.lastChange}
+              locks={live.locks}
+              cellLock={cellLock}
+              canTakeOver={allowSettings}
+              onTakeOver={takeOverCell}
+              lockEditing={cellLock.editing}
+              announcement={announcement}
               onDiscard={(column) => v.discardInternal(openRfi.id, column.key)}
             />
           ) : null
@@ -1503,10 +1607,10 @@ export default function MainPage({
         onStay={() => setLeavePrompt(null)}
         onRetry={() => {
           leavePrompt?.problems
-            .filter((e) => e.status === "failed")
+            .filter((e) => isRetryable(e.status))
             .forEach((e) => {
               const column = tableFields.find((f) => f.key === e.key)?.internal;
-              if (column) v.retryInternal(e.rfiId, column, { onArchived: reloadFields });
+              if (column) resend(e.rfiId, column, { onArchived: reloadFields });
             });
           setLeavePrompt(null);
         }}

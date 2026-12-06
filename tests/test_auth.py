@@ -50,6 +50,14 @@ def test_valid_user(validator):
     assert validator.validate(make_jwt(claims(preferred_username=None, upn="u@x.com"))).upn == "u@x.com"
 
 
+def test_user_carries_token_expiry(validator):
+    """A live stream ends at the bearer token's expiry (`User.exp`, not identity)."""
+    exp = int(time.time()) + 1234
+    u = validator.validate(make_jwt(claims(exp=exp)))
+    assert u.exp == float(exp)
+    assert u == User("oid-1", "a@x.com", "Ann", False, frozenset({"a@x.com"}), False)
+
+
 @pytest.mark.parametrize("over", [
     {"exp": int(time.time()) - 3600},
     {"aud": "other"},

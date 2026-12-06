@@ -1,7 +1,8 @@
 // AG Grid column definition of an NYA column (editors by type, sort and filter on the shown
 // text). Editability reads the grid context, so column defs never depend on edits or cache state.
 import { displayInternal, internalComparator, internalFilterText } from "@/lib/internalColumns";
-import { HEADER_TIP_EDIT, HEADER_TIP_READ } from "@/lib/internalEditing";
+import { HEADER_TIP_EDIT, HEADER_TIP_READ, flashPhase, isRetryable } from "@/lib/internalEditing";
+import { lockOnCell } from "@/lib/cellLocks";
 import { columnHeader } from "@/lib/fieldCatalog";
 import InternalCell, { NyaEditableHeader, NyaHeader } from "@/components/internal/InternalCell.jsx";
 
@@ -9,9 +10,12 @@ const isCut = (params) => {
   const key = params.colDef?.field;
   return Array.isArray(params.data?._internalTrunc) && params.data._internalTrunc.includes(key);
 };
+/** The lock someone else holds on this grid cell (a person, my other tab, a save on its way), or null. */
+export const cellLockOf = (params) =>
+  params?.data?.id != null && params.colDef?.field ? lockOnCell(params.context, params.data.id, params.colDef.field) : null;
 const mayEdit = (params) => {
   const ctx = params.context || {};
-  return !!(ctx.canEditInternal && !ctx.readOnlyInternal && params.colDef?.context?.internal && params.data?.id);
+  return !!(ctx.canEditInternal && !ctx.readOnlyInternal && params.colDef?.context?.internal && params.data?.id) && !cellLockOf(params);
 };
 
 /** Can this NYA cell be edited now? Reads the grid context, so column defs never depend on it. */
@@ -30,15 +34,41 @@ export const fromEditor = (column, v) => {
   return v;
 };
 
-/** Enter or F2 on a cell whose save failed retries it instead of opening an editor. */
+/** Enter or F2 on a cell whose save failed (or is held) retries it instead of opening an editor. */
 function retryKey(params) {
   const e = params.event;
   if (e?.type !== "keydown" || (e.key !== "Enter" && e.key !== "F2")) return false;
   const key = params.colDef?.field;
-  if (params.data?._editState?.[key] !== "failed") return false;
+  if (!isRetryable(params.data?._editState?.[key])) return false;
   params.context?.onRetryInternal?.(params.data.id, params.colDef.context.internal);
   e.preventDefault?.();
   return true;
+}
+
+/**
+ * Enter or F2 on a cell someone else is editing: take over (asks first; `edit_settings`) or, for
+ * my other tab, continue here at once. Never while an editor is open.
+ */
+function lockKey(params) {
+  const e = params.event;
+  if (params.editing || e?.type !== "keydown" || (e.key !== "Enter" && e.key !== "F2")) return false;
+  const ctx = params.context || {};
+  if (!ctx.canEditInternal) return false;
+  const lock = cellLockOf(params);
+  if (!lock || lock.saving) return false;
+  const column = params.colDef.context.internal;
+  if (lock.otherTab) ctx.onEditHere?.(params.data, column);
+  else if (ctx.canTakeOver) ctx.onAskTakeOver?.(params.data, column, lock);
+  else return false; // the cell's key handler says who is editing
+  e.preventDefault?.();
+  return true;
+}
+
+/** The updated mark of a teammate's value (`context.flash`), from its arrival time. */
+function flashClass(params) {
+  const at = params.context?.flash?.[`${params.data?.id}|${params.colDef?.field}`];
+  const phase = flashPhase(at);
+  return phase === "on" ? " nya-flash" : phase === "fade" ? " nya-flash-fade" : "";
 }
 
 /** An NYA column: editors by type, sort and header filter on what the cell shows. */
@@ -62,8 +92,8 @@ export function internalColumn(field, canEditInternal) {
     filterValueGetter: (p) => internalFilterText(column, p.data?.[key]),
     comparator: internalComparator(column),
     cellRenderer: InternalCell,
-    cellClass: (p) => (internalEditable(p) || cutEditable(p) ? "nya-cell nya-editable" : "nya-cell"),
-    suppressKeyboardEvent: retryKey,
+    cellClass: (p) => (internalEditable(p) || cutEditable(p) ? "nya-cell nya-editable" : "nya-cell") + flashClass(p),
+    suppressKeyboardEvent: (p) => retryKey(p) || lockKey(p),
   };
   if (t === "text") return { ...col, cellEditor: "agTextCellEditor", cellEditorParams: { maxLength: 500 }, cellRendererParams: { clamp: 2 } };
   if (t === "notes") {

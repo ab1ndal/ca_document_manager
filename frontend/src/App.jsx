@@ -597,11 +597,16 @@ function App() {
   const [loginError, setLoginError] = useState("");
 
   // Bearer token for the API: silent first, redirect when Entra needs the user.
-  const getToken = useCallback(async () => {
+  // `forceRefresh`: the live stream got a 401 with this token; ask Entra for a new one.
+  const getToken = useCallback(async (opts) => {
     const account = instance.getActiveAccount() ?? instance.getAllAccounts()[0];
     if (!account) throw new AuthError(null);
     try {
-      const result = await instance.acquireTokenSilent({ scopes: apiScopes, account });
+      const result = await instance.acquireTokenSilent({
+        scopes: apiScopes,
+        account,
+        ...(opts?.forceRefresh ? { forceRefresh: true } : {}),
+      });
       return result.accessToken;
     } catch (err) {
       if (err instanceof InteractionRequiredAuthError) {

@@ -1,7 +1,7 @@
 """Microsoft Entra v2 access-token validation and user mapping."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import jwt
 from fastapi import Depends, Request
@@ -22,6 +22,10 @@ class User:
     is_admin: bool = False
     emails: frozenset[str] = frozenset()
     is_principal: bool = False
+    # the bearer token's expiry (`exp`, epoch seconds); None = no token (dev auth). A live
+    # stream ends by then (`bye{max_age}`), so a reconnect re-validates the token. Not part
+    # of the user's identity (equality, hash).
+    exp: float | None = field(default=None, compare=False)
 
 
 def user_emails(claims: dict) -> frozenset[str]:
@@ -86,6 +90,7 @@ class TokenValidator:
             is_admin=bool(emails & self.firm_admins),
             emails=emails,
             is_principal=bool(emails & self.firm_principals),
+            exp=float(claims["exp"]) if isinstance(claims.get("exp"), (int, float)) else None,
         )
 
 

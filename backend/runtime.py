@@ -531,7 +531,9 @@ _NO_PREWARM = re.compile(r"^(views/refresh|sync|views/[^/]+/seen(/undo)?|conditi
                          r"|conditions/tags/parse|audit/export"
                          # NYA columns and values, the log layout setting: no view input
                          r"|views/[^/]+/internal-values|internal-columns/[^/]+(/archive|/restore)?"
-                         r"|log-layouts)$")
+                         r"|log-layouts"
+                         # NYA cell edit locks (a heartbeat every 7 s per editor): no view input
+                         r"|views/[^/]+/cell-locks(/renew|/release|/take-over)?)$")
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 

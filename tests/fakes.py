@@ -20,10 +20,12 @@ from typing import Any, Callable, Iterable
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from backend import cell_locks as cl
 from backend import internal_columns as ic
-from backend.errors import (AccAuthExpired, AccError, Conflict, RulesChanged, StaleCatalog,
-                            StaleInternalColumn, StaleRule, StaleSettings, StaleView,
-                            ViewHasInternalColumns)
+from backend.errors import (AccAuthExpired, AccError, CellLocked, Conflict, Forbidden,
+                            RulesChanged,
+                            StaleCatalog, StaleInternalColumn, StaleRule, StaleSettings,
+                            StaleView, TooManyLocks, ViewHasInternalColumns)
 from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.history import log_is_current
 from backend.rfi_columns import extract_columns, parse_ts
@@ -138,6 +140,18 @@ from backend.store import (
 from backend import submittal_rules
 
 UTC = timezone.utc
+
+
+def _ms(delta: timedelta) -> int:
+    """A duration in whole milliseconds (Postgres: `(extract(epoch ...) * 1000)::int`)."""
+    return int(round(delta.total_seconds() * 1000))
+
+
+def _holds_lock(lock: dict, lease_id, session_id, by) -> bool:
+    """The caller holds this lock: its lease or its session, with the same holder key."""
+    return lock["holder_key"] == by and (
+        (lease_id is not None and lock["lease_id"] == lease_id)
+        or (session_id is not None and lock["session_id"] == session_id))
 
 
 # ====================================================================== clock
@@ -258,6 +272,12 @@ class InMemoryStore:
         self._internal_vals: dict[tuple[str, str, str], dict] = {}
         # (pid, kind) -> bumped by every changing write of that kind's columns / values
         self._internal_stamp: dict[tuple[str, str], int] = {}
+        # (pid, kind) -> bumped by every changing write of that kind's columns only
+        self._icol_stamp: dict[tuple[str, str], int] = {}
+        # NYA cell edit locks (migration 24): (pid, column, item) -> lock row; live event
+        # listeners (`add_live_listener`), called after a write is applied (= at commit)
+        self._cell_locks: dict[tuple[str, str, str], dict] = {}
+        self._live_listeners: list[Callable[[str], None]] = []
         self._generation = 0  # view_generation's context part: moved by write methods
         # submittals (migration 22): (pid, id) -> record / derived (view inputs) / crawl
         # (bookkeeping); (pid, list) -> (data, read_at); (pid, mode) -> sync state;
@@ -970,14 +990,18 @@ class InMemoryStore:
                 self._icols(project_id)[col["id"]] = col
                 self._audit_add(project_id, by, "internal_column_created",
                                 ic.created_audit(col, origin))
+            events = [cl.view_notify(project_id, row["id"])]
             if created:
                 self._ibump(project_id, *(c.get("itemKind") or "rfi" for c, _ in created))
+                self._icbump(project_id, *(c.get("itemKind") or "rfi" for c, _ in created))
+                events.append(cl.columns_notify(project_id, "view", row["id"]))
             out = copy.deepcopy(row)
             if strip_foreign or copy_internal:
                 out["_dropped_internal"] = dropped
             if copy_internal:
                 out["_copied_internal"] = copied
-            return out
+        self._emit(events)
+        return out
 
     def create_views_atomic(self, project_id, kind, views, by, *, require_no_shared=True,
                             starter=None) -> list[dict]:
@@ -995,7 +1019,9 @@ class InMemoryStore:
                 self._audit_view(project_id, by, "view_created", row["id"], None, row)
             if starter is not None:
                 self._audit_add(project_id, by, "views_created_from_starter", starter)
-            return copy.deepcopy(rows)
+            out = copy.deepcopy(rows)
+        self._emit([cl.view_notify(project_id, r["id"]) for r in rows])
+        return out
 
     def update_view(self, project_id, view_id, changes, expected_version, by) -> dict:
         with self._lock:
@@ -1005,7 +1031,9 @@ class InMemoryStore:
             row, _ = ic.plan_view_columns(row, self._icol_list(project_id))
             self._views[project_id][view_id] = row
             self._audit_view(project_id, by, "view_updated", view_id, cur, row)
-            return copy.deepcopy(row)
+            out = copy.deepcopy(row)
+        self._emit([cl.view_notify(project_id, view_id)])
+        return out
 
     def update_views(self, project_id, updates, by) -> list[dict]:
         ids = [u[0] for u in updates]
@@ -1025,7 +1053,9 @@ class InMemoryStore:
             for cur, row in zip(curs, rows):
                 self._views[project_id][row["id"]] = row
                 self._audit_view(project_id, by, "view_updated", row["id"], cur, row)
-            return copy.deepcopy(rows)
+            out = copy.deepcopy(rows)
+        self._emit([cl.view_notify(project_id, r["id"]) for r in rows])
+        return out
 
     def delete_view(self, project_id, view_id, expected_version, by) -> None:
         with self._lock:
@@ -1035,6 +1065,7 @@ class InMemoryStore:
                 raise ViewHasInternalColumns(view_id, names)
             del self._views[project_id][view_id]
             self._audit_view(project_id, by, "view_deleted", view_id, cur, None)
+        self._emit([cl.view_notify(project_id, view_id)])
 
     def reorder_views(self, project_id, kind, ids, by) -> None:
         with self._lock:
@@ -1057,6 +1088,12 @@ class InMemoryStore:
         for kind in set(kinds) or {"rfi"}:
             key = (project_id, kind)
             self._internal_stamp[key] = self._internal_stamp.get(key, 0) + 1
+
+    def _icbump(self, project_id, *kinds) -> None:
+        """A column write: `internal_columns_stamp` (with `_ibump` for `internal_stamp`)."""
+        for kind in set(kinds) or {"rfi"}:
+            key = (project_id, kind)
+            self._icol_stamp[key] = self._icol_stamp.get(key, 0) + 1
 
     def _icol_out(self, project_id, col) -> dict:
         return ic.column_out(col, self._project_views(project_id))
@@ -1110,9 +1147,10 @@ class InMemoryStore:
         row, _ = ic.plan_view_columns(row, all_cols)
         return cur, row
 
-    def _ic_write_view(self, project_id, by, cur, row) -> dict:
+    def _ic_write_view(self, project_id, by, cur, row, events: list) -> dict:
         self._views[project_id][row["id"]] = row
         self._audit_view(project_id, by, "view_updated", row["id"], cur, row)
+        events.append(cl.view_notify(project_id, row["id"]))
         if row["item_kind"] == "rfi":  # other kinds: their own generation (content)
             self._moved()
         return copy.deepcopy(row)
@@ -1135,8 +1173,12 @@ class InMemoryStore:
             self._icols(project_id)[row["id"]] = row
             self._audit_add(project_id, by, "internal_column_created", ic.created_audit(row))
             self._ibump(project_id, row.get("itemKind") or "rfi")
-            updated = self._ic_write_view(project_id, by, *plan) if plan else None
-            return self._icol_out(project_id, row), updated
+            self._icbump(project_id, row.get("itemKind") or "rfi")
+            events = [cl.columns_notify(project_id, row["scope"], row.get("viewId"))]
+            updated = self._ic_write_view(project_id, by, *plan, events) if plan else None
+            out = self._icol_out(project_id, row), updated
+        self._emit(events)
+        return out
 
     def _icol_for_write(self, project_id, col_id, expected_version) -> dict:
         self._need_project(project_id)
@@ -1161,7 +1203,10 @@ class InMemoryStore:
                 "before": {"name": cur["name"], "options": cur["options"]},
                 "after": {"name": new["name"], "options": new["options"]}})
             self._ibump(project_id, cur.get("itemKind") or "rfi")
-            return self._icol_out(project_id, new)
+            self._icbump(project_id, cur.get("itemKind") or "rfi")
+            out = self._icol_out(project_id, new)
+        self._emit([cl.columns_notify(project_id, cur["scope"], cur.get("viewId"))])
+        return out
 
     def set_internal_column_archived(self, project_id, col_id, archived, *, expected_version,
                                      by, by_name=None) -> dict:
@@ -1183,7 +1228,10 @@ class InMemoryStore:
                             else "internal_column_restored",
                             {"column": col_id, "name": cur["name"]})
             self._ibump(project_id, cur.get("itemKind") or "rfi")
-            return self._icol_out(project_id, new)
+            self._icbump(project_id, cur.get("itemKind") or "rfi")
+            out = self._icol_out(project_id, new)
+        self._emit([cl.columns_notify(project_id, cur["scope"], cur.get("viewId"))])
+        return out
 
     def views_owning_internal_columns(self, project_id, view_ids) -> dict[str, list[str]]:
         with self._lock:
@@ -1219,7 +1267,9 @@ class InMemoryStore:
                     for cid, (cells, truncated) in found.items()}
 
     def set_internal_value(self, project_id, *, column_id, rfi_id, value, expected_version,
-                           by, by_name, audit) -> dict:
+                           by, by_name, audit, lease_id=None, session_id=None,
+                           ignore_locks=False) -> dict:
+        events: list[str] = []
         with self._lock:
             col = self._internal_cols.get(project_id, {}).get(column_id)
             if col is None:
@@ -1227,18 +1277,264 @@ class InMemoryStore:
             if col["archivedAt"] is not None:
                 raise ValueError("archived")
             key = (project_id, column_id, rfi_id)
+            mine = None
+            if not ignore_locks:
+                lock = self._cell_locks.get(key)
+                if lock is not None:
+                    if _holds_lock(lock, lease_id, session_id, by):
+                        mine = lock
+                    elif lock["expires_at"] > self.now():
+                        raise CellLocked(self._lock_out(lock))
             stored = self._internal_vals.get(key)
             action, normalized = ic.plan_value(col, stored, value, expected_version)
             if action == "noop":
-                return copy.deepcopy(ic.cell_out(stored))
-            new = {"value": normalized, "version": (stored["version"] if stored else 0) + 1,
-                   "updatedAt": self.now(), "updatedBy": by, "updatedByName": by_name}
-            self._internal_vals[key] = new
-            self._audit_add(project_id, by, "internal_value_set", {
-                **audit, "before": stored["value"] if stored else None, "after": normalized,
-                "version": new["version"]})
-            self._ibump(project_id, col.get("itemKind") or "rfi")
-            return copy.deepcopy(ic.cell_out(new))
+                self._lock_saved(key, mine, stored["version"] if stored else None, events)
+                out = copy.deepcopy(ic.cell_out(stored))
+            else:
+                new = {"value": normalized,
+                       "version": (stored["version"] if stored else 0) + 1,
+                       "updatedAt": self.now(), "updatedBy": by, "updatedByName": by_name}
+                self._internal_vals[key] = new
+                self._audit_add(project_id, by, "internal_value_set", {
+                    **audit, "before": stored["value"] if stored else None,
+                    "after": normalized, "version": new["version"]})
+                self._ibump(project_id, col.get("itemKind") or "rfi")
+                events.append(cl.cell_notify(project_id, column_id, rfi_id, new["version"]))
+                self._lock_saved(key, mine, new["version"], events)
+                out = copy.deepcopy(ic.cell_out(new))
+        self._emit(events)
+        return out
+
+    # ------------------------------------------------------------ cell locks + live (24)
+
+    def add_live_listener(self, cb: Callable[[str], None]) -> None:
+        """Test hook (Postgres: LISTEN `cadocmgr_live`): `cb(payload text)` for every live
+        event, called after the write that sent it was applied (= delivery at commit)."""
+        with self._lock:
+            self._live_listeners.append(cb)
+
+    def _emit(self, events: list[str]) -> None:
+        if not events:
+            return
+        with self._lock:
+            listeners = list(self._live_listeners)
+        for text in events:
+            for cb in listeners:
+                cb(text)
+
+    def _lock_out(self, row: dict) -> dict:
+        out = copy.deepcopy(row)
+        out["ttl_ms"] = _ms(row["expires_at"] - self.now())
+        return out
+
+    def _live_lock_row(self, key) -> dict | None:
+        """The live lock of (pid, column, item) as a row with ttl_ms, else None (a separate
+        method so a test can make it race with a release)."""
+        row = self._cell_locks.get(key)
+        if row is None or row["expires_at"] <= self.now():
+            return None
+        return self._lock_out(row)
+
+    def _lock_saved(self, key, mine, version, events) -> None:
+        """A save by the lock's holder frees the cell (`unlock` saved after the `cell`)."""
+        if mine is not None and self._cell_locks.get(key) is mine:
+            del self._cell_locks[key]
+            events.append(cl.unlock_notify(mine, "saved", version=version))
+
+    def _session_others(self, project_id, session_id, holder_key, key) -> list:
+        return [k for k, r in self._cell_locks.items()
+                if r["session_id"] == session_id and r["holder_key"] == holder_key
+                and k != key]
+
+    def _live_count(self, project_id, holder_key, key, skip, now) -> int:
+        return sum(1 for k, r in self._cell_locks.items()
+                   if r["holder_key"] == holder_key  # every project (per holder_key)
+                   and r["expires_at"] > now and k != key and k not in skip)
+
+    def acquire_cell_lock(self, project_id, *, column_id, item_id, lease_id, holder_key,
+                          holder_name, session_id, view_id, ttl_s, max_hold_s,
+                          max_per_user) -> dict:
+        key = (project_id, column_id, item_id)
+        events: list[str] = []
+        with self._lock:
+            now = self.now()
+            purge = [k for k, r in self._cell_locks.items() if k[0] == project_id
+                     and r["expires_at"] < now - timedelta(seconds=cl.LOCK_PURGE_AFTER_SECONDS)]
+            others = self._session_others(project_id, session_id, holder_key, key)
+            if self._live_count(project_id, holder_key, key, set(others), now) >= max_per_user:
+                raise TooManyLocks()
+            for _ in range(2):  # a refusal whose holder went in between: one retry
+                cur = self._cell_locks.get(key)
+                same = (cur is not None and cur["session_id"] == session_id
+                        and cur["holder_key"] == holder_key)
+                if cur is None or cur["expires_at"] <= now or same:
+                    break
+                current = self._live_lock_row(key)
+                if current is not None:
+                    raise CellLocked(current)
+            else:
+                raise CellLocked(None)
+            for k in purge:
+                if k != key:
+                    self._cell_locks.pop(k, None)
+            for k in others:
+                gone = self._cell_locks.pop(k, None)
+                if gone is not None:
+                    events.append(cl.unlock_notify(gone, "released"))
+            # a live same-session lock keeps its lease, unless past the max hold (new lease)
+            keep = (same and cur["expires_at"] > now
+                    and cur["acquired_at"] > now - timedelta(seconds=max_hold_s))
+            row = {"project_id": project_id, "column_id": column_id, "item_id": item_id,
+                   "lease_id": cur["lease_id"] if keep else lease_id,
+                   "holder_key": holder_key, "holder_name": holder_name,
+                   "session_id": session_id, "view_id": view_id,
+                   "acquired_at": cur["acquired_at"] if keep else now, "renewed_at": now,
+                   "expires_at": now + timedelta(seconds=ttl_s)}
+            self._cell_locks[key] = row
+            out = self._lock_out(row)
+            out["max_hold_ms"] = _ms(row["acquired_at"] + timedelta(seconds=max_hold_s) - now)
+            events.append(cl.lock_notify(out))
+        self._emit(events)
+        return out
+
+    def renew_cell_lock(self, project_id, *, column_id, item_id, lease_id, holder_key,
+                        ttl_s, max_hold_s) -> int | None:
+        key = (project_id, column_id, item_id)
+        with self._lock:
+            now = self.now()
+            row = self._cell_locks.get(key)
+            if (row is None or row["lease_id"] != lease_id or row["holder_key"] != holder_key
+                    or row["expires_at"] <= now
+                    or row["acquired_at"] <= now - timedelta(seconds=max_hold_s)):
+                return None
+            row["renewed_at"], row["expires_at"] = now, now + timedelta(seconds=ttl_s)
+            out = self._lock_out(row)
+        self._emit([cl.lock_notify(out)])
+        return out["ttl_ms"]
+
+    def release_cell_lock(self, project_id, *, column_id, item_id, lease_id, holder_key,
+                          reason="released") -> bool:
+        key = (project_id, column_id, item_id)
+        with self._lock:
+            row = self._cell_locks.get(key)
+            if row is None or row["lease_id"] != lease_id or row["holder_key"] != holder_key:
+                return False
+            del self._cell_locks[key]
+        self._emit([cl.unlock_notify(row, reason)])
+        return True
+
+    def take_over_cell_lock(self, project_id, *, column_id, item_id, by_key, by_name,
+                            session_id, view_id, lease_id, ttl_s, max_per_user, audit,
+                            may_take_others=True):
+        key = (project_id, column_id, item_id)
+        events: list[str] = []
+        with self._lock:
+            now = self.now()
+            prev = self._live_lock_row(key)
+            if prev is None:
+                return None, None
+            if prev["holder_key"] != by_key and not may_take_others:
+                raise Forbidden()
+            others = self._session_others(project_id, session_id, by_key, key)
+            if self._live_count(project_id, by_key, key, set(others), now) >= max_per_user:
+                raise TooManyLocks()
+            for k in others:
+                gone = self._cell_locks.pop(k, None)
+                if gone is not None:
+                    events.append(cl.unlock_notify(gone, "released"))
+            del self._cell_locks[key]
+            events.append(cl.unlock_notify(prev, "taken_over", by_name=by_name,
+                                           by_you=prev["holder_key"] == by_key))
+            row = {"project_id": project_id, "column_id": column_id, "item_id": item_id,
+                   "lease_id": lease_id, "holder_key": by_key, "holder_name": by_name,
+                   "session_id": session_id, "view_id": view_id, "acquired_at": now,
+                   "renewed_at": now, "expires_at": now + timedelta(seconds=ttl_s)}
+            self._cell_locks[key] = row
+            new = self._lock_out(row)
+            events.append(cl.lock_notify(new))
+            if prev["holder_key"] != by_key:
+                self._audit_add(project_id, by_key, "cell_lock_taken_over",
+                                {**audit, "from": prev["holder_name"], "to": by_name})
+        self._emit(events)
+        return prev, new
+
+    def release_session_locks(self, session_id, *, holder_key, grace_s) -> list[dict]:
+        with self._lock:
+            cutoff = self.now() - timedelta(seconds=grace_s)
+            keys = sorted(k for k, r in self._cell_locks.items()
+                          if r["session_id"] == session_id and r["holder_key"] == holder_key
+                          and r["renewed_at"] < cutoff)
+            gone = [self._lock_out(self._cell_locks.pop(k)) for k in keys]
+        self._emit([cl.unlock_notify(r, "session_closed") for r in gone])
+        return gone
+
+    def list_cell_locks(self, project_id, column_ids) -> list[dict]:
+        with self._lock:
+            want, now = set(column_ids), self.now()
+            return [self._lock_out(r) for k, r in sorted(self._cell_locks.items())
+                    if k[0] == project_id and k[1] in want and r["expires_at"] > now]
+
+    def cell_lock_health(self) -> dict:
+        with self._lock:
+            now = self.now()
+            n = sum(1 for r in self._cell_locks.values() if r["expires_at"] > now)
+        return {"locksActive": n, "notifyQueueUsage": None}  # no NOTIFY queue here
+
+    def internal_columns_stamp(self, project_id, kind="rfi") -> str:
+        check_view_kind(kind)
+        with self._lock:
+            return str(self._icol_stamp.get((project_id, kind), 0))
+
+    def internal_columns_changed_since(self, project_id, kind, since) -> bool:
+        check_view_kind(kind)
+        with self._lock:
+            return any(c["itemKind"] == kind and c["updatedAt"] >= since
+                       for c in self._icol_list(project_id))
+
+    def _item_ignored(self, project_id, kind, item_id) -> bool:
+        """`is_ignored` of a stored item of `kind` (an item the store lacks: not ignored)."""
+        if kind == "rfi":
+            row = self._rfis.get((project_id, item_id))
+            return row is not None and self._ignored(
+                row, self._derived.get(project_id, {}).get(item_id, {}))
+        if kind == "submittal":
+            sub = self._subs.get((project_id, item_id))
+            d = self._sub_derived.get((project_id, item_id)) or {}
+            return sub is not None and submittal_rules.is_ignored(
+                sub["state"], d.get("inaccessible_at") is not None)
+        return False
+
+    def _live_cell(self, project_id, col, item_id, v, preview) -> dict:
+        value, cut = ic.preview_text(col["type"], copy.deepcopy(v["value"]), preview)
+        return {"columnId": col["id"], "itemId": item_id, "value": value,
+                "version": v["version"], "updatedAt": v["updatedAt"],
+                "updatedByName": v["updatedByName"], "trunc": cut}
+
+    def internal_cells(self, project_id, pairs, preview):
+        with self._lock:
+            cols = self._internal_cols.get(project_id, {})
+            out = {}
+            for cid, item in pairs:
+                v, col = self._internal_vals.get((project_id, cid, item)), cols.get(cid)
+                if v is None or col is None or self._item_ignored(project_id, col["itemKind"],
+                                                                  item):
+                    continue
+                out[(cid, item)] = self._live_cell(project_id, col, item, v, preview)
+            return out
+
+    def internal_changes_since(self, project_id, column_ids, since, limit, preview):
+        with self._lock:
+            cols = self._internal_cols.get(project_id, {})
+            want = set(column_ids)
+            hits = sorted(((v["updatedAt"], cid, item), v)
+                          for (p, cid, item), v in self._internal_vals.items()
+                          if p == project_id and cid in want and cid in cols
+                          and v["updatedAt"] >= since
+                          and not self._item_ignored(project_id, cols[cid]["itemKind"], item))
+            if len(hits) > limit:
+                return None
+            return [self._live_cell(project_id, cols[cid], item, v, preview)
+                    for (_, cid, item), v in hits]
 
     def get_internal_value_times(self, project_id, column_ids, rfi_ids):
         with self._lock:
@@ -1293,8 +1589,12 @@ class InMemoryStore:
                 self._audit_add(project_id, by, "internal_column_created",
                                 ic.created_audit(col, origin))
             self._ibump(project_id, *(c.get("itemKind") or "rfi" for c in new_cols))
-            updated = self._ic_write_view(project_id, by, cur, row)
-            return [self._icol_out(project_id, c) for c in new_cols], skipped, updated
+            self._icbump(project_id, *(c.get("itemKind") or "rfi" for c in new_cols))
+            events = [cl.columns_notify(project_id, "view", view_id)]
+            updated = self._ic_write_view(project_id, by, cur, row, events)
+            out = [self._icol_out(project_id, c) for c in new_cols], skipped, updated
+        self._emit(events)
+        return out
 
     # ------------------------------------------------------------ highlight rules
 
@@ -3021,6 +3321,11 @@ _GENERATION_NEUTRAL = frozenset({
     "internal_stamp", "count_internal_values", "internal_column_values",
     "update_internal_column", "set_internal_column_archived", "set_internal_value",
     "views_owning_internal_columns",
+    # NYA cell edit locks + live reads (migration 24): never a view input
+    "add_live_listener", "acquire_cell_lock", "renew_cell_lock", "release_cell_lock",
+    "take_over_cell_lock", "release_session_locks", "internal_columns_stamp",
+    "internal_columns_changed_since", "internal_cells", "internal_changes_since",
+    "cell_lock_health",
     # submittals (migration 22): no RFI view input; the submittal generation is Task 3's
     "upsert_submittals", "submittal_rederive_rows", "apply_submittal_derivations",
     "set_submittal_detail", "set_submittal_detail_error", "submittal_detail_unattempted",
