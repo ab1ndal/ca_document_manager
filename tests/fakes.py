@@ -7,6 +7,7 @@ import dataclasses
 import functools
 import hmac
 import json as jsonlib
+import math
 import re
 import secrets
 import threading
@@ -40,6 +41,11 @@ from backend.store import (
     STALE_SIGNATURE,
     RUNNING_HEARTBEAT_SECONDS,
     STALE_FULL_SECONDS,
+    SYNC_RUN_DETAIL_KEYS,
+    SYNC_RUN_KEEP_DAYS,
+    SYNC_RUN_LIST_KEYS,
+    clip_sync_run,
+    sync_run_limit,
     incremental_stale,
     SYNC_KINDS,
     CONNECTION_CHANGED,
@@ -187,6 +193,8 @@ class InMemoryStore:
         self._decisions: dict[tuple[str, int, str], Any] = {}
         self._rfis: dict[tuple[str, str], _Row] = {}
         self._sync: dict[tuple[str, str], dict] = {}
+        self._sync_runs: dict[int, dict] = {}  # sync_runs (migration 19), by id
+        self._sync_run_seq = 0
         self._visits: dict[tuple[str, str, str], datetime] = {}
         self._sync_locks: dict[str, threading.Lock] = {}
         self._people: dict[str, dict[str, tuple[str, int]]] = {}  # pid -> id -> (name, rank)
@@ -1710,6 +1718,111 @@ class InMemoryStore:
                 "stale": bool(stale),
             }
 
+    # ------------------------------------------------------------ sync run history
+
+    def begin_sync_run(self, project_id, kind, trigger, app_version) -> int:
+        self._check_kind(kind)
+        with self._lock:
+            now = self.now()
+            for r in self._sync_runs.values():
+                if (r["project_id"] == project_id and r["status"] == "running"
+                        and r["kind"] in SYNC_KINDS):
+                    r.update(status="interrupted", finished_at=now)
+            self._sync_run_seq += 1
+            p = self._projects.get(project_id) or {}
+            self._sync_runs[self._sync_run_seq] = {
+                "id": self._sync_run_seq, "project_id": project_id,
+                "platform_project_id": (p.get("connector_settings") or {}).get("project_id"),
+                "kind": kind, "trigger": trigger, "status": "running", "started_at": now,
+                "finished_at": None, "changed": None, "counts": {}, "warnings": [],
+                "error": None, "durations_ms": {}, "acc_calls": None, "acc": None,
+                "app_version": app_version}
+            return self._sync_run_seq
+
+    def finish_sync_run(self, run_id, status, changed, counts, warnings, error,
+                        durations_ms) -> None:
+        ws, err = clip_sync_run(warnings, error)
+        with self._lock:
+            r = self._sync_runs.get(run_id)
+            if r is not None:
+                r.update(status=status, finished_at=self.now(), changed=changed,
+                         counts=copy.deepcopy(counts or {}), warnings=ws, error=err,
+                         durations_ms=copy.deepcopy(durations_ms or {}))
+
+    def set_sync_run_acc(self, run_id, total, by_template) -> None:
+        with self._lock:
+            r = self._sync_runs.get(run_id)
+            if r is not None:
+                r.update(acc_calls=int(total), acc=dict(by_template or {}))
+
+    def _sync_run_stopped(self, r, now) -> bool:
+        if r["status"] != "running":
+            return False
+        newest = max(i for i, x in self._sync_runs.items()
+                     if x["project_id"] == r["project_id"] and x["kind"] == r["kind"])
+        st = self._sync.get((r["project_id"], r["kind"])) or {}
+        beat = st.get("heartbeat_at")
+        return (r["id"] != newest or st.get("status") != "running" or beat is None
+                or now - beat > timedelta(seconds=RUNNING_HEARTBEAT_SECONDS))
+
+    def _sync_run_out(self, r, now, detail) -> dict:
+        out = {k: copy.deepcopy(r.get(k)) for k in SYNC_RUN_LIST_KEYS
+               if k not in ("warning_count", "stopped")}
+        out["warning_count"] = len(r["warnings"])
+        out["stopped"] = self._sync_run_stopped(r, now)
+        if detail:
+            out.update({k: copy.deepcopy(r[k]) for k in SYNC_RUN_DETAIL_KEYS})
+        return out
+
+    def list_sync_runs(self, project_ids, kind, limit, before_id) -> list[dict]:
+        limit = sync_run_limit(limit)
+        with self._lock:
+            now = self.now()
+            rows = [r for i, r in sorted(self._sync_runs.items(), reverse=True)
+                    if (project_ids is None or r["project_id"] in project_ids)
+                    and (kind is None or r["kind"] == kind)
+                    and (before_id is None or i < before_id)]
+            return [self._sync_run_out(r, now, False) for r in rows[:limit]]
+
+    def get_sync_run(self, run_id) -> dict | None:
+        with self._lock:
+            r = self._sync_runs.get(run_id)
+            return None if r is None else self._sync_run_out(r, self.now(), True)
+
+    def sync_run_summary(self, project_ids, since, tz="America/Los_Angeles") -> list[dict]:
+        from zoneinfo import ZoneInfo
+        zone = ZoneInfo(tz)
+        groups: dict[tuple, list[dict]] = {}
+        with self._lock:
+            for r in self._sync_runs.values():
+                if r["started_at"] < since:
+                    continue
+                if project_ids is not None and r["project_id"] not in project_ids:
+                    continue
+                key = (r["project_id"], r["started_at"].astimezone(zone).date(), r["kind"])
+                groups.setdefault(key, []).append(dict(r))
+        out = []
+        for (pid, day, kind), rows in sorted(groups.items()):
+            durs = sorted((r["finished_at"] - r["started_at"]).total_seconds() * 1000
+                          for r in rows if r["finished_at"] is not None)
+            p95 = durs[max(0, math.ceil(0.95 * len(durs)) - 1)] if durs else None
+            changed = ([r["changed"] for r in rows if r["changed"] is not None]
+                       if kind == "full" else [])
+            out.append({"project_id": pid, "day": day, "kind": kind, "runs": len(rows),
+                        "errors": sum(1 for r in rows if r["status"] == "error"),
+                        "changed": sum(changed) if changed else None,
+                        "p95_ms": None if p95 is None else round(p95, 1)})
+        return out
+
+    def prune_sync_runs(self, project_id, now) -> int:
+        with self._lock:
+            gone = [i for i, r in self._sync_runs.items()
+                    if r["project_id"] == project_id and r["kind"] in SYNC_RUN_KEEP_DAYS
+                    and r["started_at"] < now - timedelta(days=SYNC_RUN_KEEP_DAYS[r["kind"]])]
+            for i in gone:
+                del self._sync_runs[i]
+            return len(gone)
+
     # ------------------------------------------------------------ visits
 
     def get_last_seen(self, project_id, user_oid, view) -> datetime | None:
@@ -2172,6 +2285,9 @@ _GENERATION_NEUTRAL = frozenset({
     "detail_due", "nonterminal_without_detail", "open_without_detail",
     "candidate_ids", "open_candidates", "find_rfis_by_number", "all_ids",
     "list_live_statuses", "sync_health", "received_backlog", "stale_history_ids",
+    # sync run history (migration 19): ops only, never a view input
+    "begin_sync_run", "finish_sync_run", "set_sync_run_acc", "sync_run_summary",
+    "prune_sync_runs",
     "try_sync_lock", "view_generation", "rfi_versions",
     "rfi_rows_versioned",
     # writes no view reads

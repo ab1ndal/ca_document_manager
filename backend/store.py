@@ -56,6 +56,31 @@ OAUTH_STATE_TTL_SECONDS = 600
 RUNNING_HEARTBEAT_SECONDS = 120
 STALE_INCREMENTAL_SECONDS = 30 * 60
 STALE_FULL_SECONDS = 36 * 3600
+# sync run history (`sync_runs`, migration 19)
+SYNC_RUN_STATUSES = ("running", "ok", "warning", "error", "interrupted")
+SYNC_RUN_MAX_WARNINGS = 20
+SYNC_RUN_WARNING_LEN = 300
+SYNC_RUN_ERROR_LEN = 500  # = sync.MAX_ERROR_LEN
+SYNC_RUN_KEEP_DAYS = {"incremental": 90, "full": 400}
+SYNC_RUN_LIST_MAX = 200
+SYNC_RUN_LIST_KEYS = ("id", "project_id", "platform_project_id", "kind", "trigger", "status",
+                      "started_at", "finished_at", "changed", "error", "acc_calls",
+                      "app_version", "warning_count", "stopped")
+SYNC_RUN_DETAIL_KEYS = ("counts", "warnings", "durations_ms", "acc")
+
+
+def clip_sync_run(warnings, error):
+    """The stored form of a run's warnings and error (bounded row size)."""
+    ws = [str(w)[:SYNC_RUN_WARNING_LEN] for w in list(warnings or [])[:SYNC_RUN_MAX_WARNINGS]]
+    return ws, (None if error is None else str(error)[:SYNC_RUN_ERROR_LEN])
+
+
+def sync_run_limit(limit) -> int:
+    try:
+        n = int(limit)
+    except (TypeError, ValueError):
+        n = 50
+    return max(1, min(SYNC_RUN_LIST_MAX, n))
 # Scheduled incremental syncs run only in these Pacific hours ([start, end) local hour); outside
 # them only a user's Sync now / on-open refresh syncs (the scheduler and health share this).
 INCREMENTAL_SYNC_HOURS = (6, 20)
@@ -1696,6 +1721,46 @@ class Store(Protocol):
                     warnings: list[str], error: str | None,
                     watermark: datetime | None) -> None: ...
     def sync_health(self, project_id: str) -> dict: ...
+
+    # sync run history (migration 19; ops only: never a view input, never pins a pick)
+    def begin_sync_run(self, project_id: str, kind: str, trigger: str,
+                       app_version: str | None) -> int:
+        """Insert a `running` row at now (platform project id from the project's
+        connector_settings) and mark the project's other `running` incremental/full rows
+        `interrupted` (the caller holds the project's sync lock, so they are dead)."""
+        ...
+
+    def finish_sync_run(self, run_id: int, status: str, changed: int | None, counts: dict,
+                        warnings: list[str], error: str | None,
+                        durations_ms: dict) -> None:
+        """Warnings clipped to SYNC_RUN_MAX_WARNINGS x SYNC_RUN_WARNING_LEN, error to
+        SYNC_RUN_ERROR_LEN."""
+        ...
+
+    def set_sync_run_acc(self, run_id: int, total: int, by_template: dict[str, int]) -> None: ...
+
+    def list_sync_runs(self, project_ids: list[str] | None, kind: str | None, limit: int,
+                       before_id: int | None) -> list[dict]:
+        """Newest first (by id; `before_id`: keyset page), limit clamped 1..200. Display
+        columns only (SYNC_RUN_LIST_KEYS) incl. `warning_count` and `stopped` (a `running` row
+        that is not the newest of its (project, kind), or whose sync_state row is not
+        `running` or has no heartbeat within RUNNING_HEARTBEAT_SECONDS)."""
+        ...
+
+    def get_sync_run(self, run_id: int) -> dict | None:
+        """One row: the list keys plus counts, warnings, durations_ms, acc."""
+        ...
+
+    def sync_run_summary(self, project_ids: list[str] | None, since: datetime,
+                         tz: str = SYNC_TZ_NAME) -> list[dict]:
+        """Per (project, local day of `tz`, kind) since `since`: `runs`, `errors`, `changed`
+        (sum over full runs, else None) and `p95_ms` (percentile_disc of finished runs)."""
+        ...
+
+    def prune_sync_runs(self, project_id: str, now: datetime) -> int:
+        """Delete incremental rows older than SYNC_RUN_KEEP_DAYS["incremental"] and full rows
+        older than SYNC_RUN_KEEP_DAYS["full"]; returns the count."""
+        ...
 
     # visits
     def get_last_seen(self, project_id: str, user_oid: str, view: str) -> datetime | None: ...

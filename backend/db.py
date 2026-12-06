@@ -702,6 +702,35 @@ CREATE TABLE internal_values (
 );
 """
 
+# Migration 19: sync run history (one row per incremental/full run that passed the pick check).
+# New table only (expand). Ops history, never a view input, never pins the platform project,
+# kept by unregister_existing like rfis / audit_log. Paged by id (monotonic per project: runs
+# start under the project's sync lock); the partial index serves the interrupt sweep.
+_MIGRATION_SYNC_RUNS = """
+CREATE TABLE sync_runs (
+    id                  bigserial PRIMARY KEY,
+    project_id          text NOT NULL,
+    platform_project_id text,
+    kind                text NOT NULL,
+    trigger             text NOT NULL DEFAULT 'unknown',
+    status              text NOT NULL DEFAULT 'running',
+    started_at          timestamptz NOT NULL,
+    finished_at         timestamptz,
+    changed             int,
+    counts              jsonb NOT NULL DEFAULT '{}',
+    warnings            jsonb NOT NULL DEFAULT '[]',
+    error               text,
+    durations_ms        jsonb NOT NULL DEFAULT '{}',
+    acc_calls           int,
+    acc                 jsonb,
+    app_version         text
+);
+CREATE INDEX sync_runs_project_id ON sync_runs (project_id, id DESC);
+CREATE INDEX sync_runs_project_kind_id ON sync_runs (project_id, kind, id DESC);
+CREATE INDEX sync_runs_project_kind_started ON sync_runs (project_id, kind, started_at);
+CREATE INDEX sync_runs_running ON sync_runs (project_id) WHERE status = 'running';
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -722,6 +751,7 @@ MIGRATIONS: list[tuple[int, str]] = [
     (16, _MIGRATION_HISTORY_ATTEMPTS),
     (17, _MIGRATION_AUDIT_APPEND_ONLY),
     (18, _MIGRATION_INTERNAL_COLUMNS),
+    (19, _MIGRATION_SYNC_RUNS),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
@@ -729,7 +759,7 @@ DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
                "attachment_crawl", "rfi_derived", "attribute_labels", "highlight_rules", "projects",
                "project_members", "audit_log", "catalog_options", "catalog_fields",
                "catalog_versions", "views", "view_decisions", "history_attempts",
-               "internal_columns", "internal_values")
+               "internal_columns", "internal_values", "sync_runs")
 
 
 def migrate(pool: ConnectionPool) -> list[int]:
