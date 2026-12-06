@@ -33,9 +33,6 @@ def seed(store, rfis=None, *, types=True, connect=True):
     set, the v1 scope and received rule), applied as a sync end does."""
     if store.get_project(P) is None:
         store.create_project(P, "Proj", "acc", BY)
-        # today's flags (`flags.json`) until Phase D retires them; a project without a row
-        # used to read them by default
-        store.set_highlight_source(P, "legacy", by=BY)
     if connect:
         store.replace_connection(P, "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
     if types:
@@ -367,8 +364,8 @@ def test_sync_health_warnings(clock, memory_store):
     store.upsert_detail_rows(P, [store.get_rfi(P, pending).data])
     res = svc.get_view("INC 3", ALICE)
     assert res["sync"]["stale"] is False
-    assert res["warnings"] == []  # the flag-label note is for admins only
-    assert svc.get_view("INC 3", ADMIN)["warnings"] == [FLAG_WARNING]
+    assert res["warnings"] == []
+    assert svc.get_view("INC 3", ADMIN)["warnings"] == []  # no legacy flag-label note
     assert res["generatedAt"] == clock().isoformat()
     assert isinstance(res["durationMs"], float)
 
@@ -453,7 +450,7 @@ def test_unknown_view_404(svc):
 
 IMPACT = "743dfa2d-01d5-405c-ac06-56636ca2ec4f"
 REBAR = "00000000-0000-4000-8000-00000000a001"
-FLAG_WARNING = "Orange flags need option labels — import an ACC RFI export"
+FLAG_WARNING = "Orange flags need option labels — import an ACC RFI export"  # retired
 
 
 def impact_rfi(**kw):
@@ -462,44 +459,55 @@ def impact_rfi(**kw):
                        **kw)
 
 
-def test_flags_inactive_until_labels_learned(memory_store):
+def impact_rule(store, *, labels=True) -> dict:
+    """The Impact options field as a sync records it (named when `labels`) and a highlight
+    rule on its Rebar option."""
+    from backend.store import DiscoveredField
+    store.record_discovered(P, "rfi", {IMPACT: DiscoveredField({"options"}, {REBAR})},
+                            fx.BASE_TIME)
+    if labels:
+        store.set_catalog_names(P, "rfi", "import", {IMPACT: "14 - Impact To Ongoing Work"},
+                                {IMPACT: {REBAR: "Rebar"}}, BY)
+    return store.create_highlight_rule(
+        P, "rfi", name="Rebar", color="orange", by=BY,
+        condition={"v": 1, "kind": "rfi",
+                   "root": {"all": [{"field": IMPACT, "op": "in", "values": [REBAR]}]}})
+
+
+def test_rule_flags_without_option_labels_and_on_search(memory_store):
+    """Rows carry the project's rule keys (the retired legacy flags and their admin label
+    warning are gone): a rule on an option id matches before the option has a name."""
     r = impact_rfi()
     store = seed(memory_store, [r])
+    rule = impact_rule(store, labels=False)
     svc = ViewService(store, P)
     res = svc.get_view("INC 3", ADMIN)
-    assert res["warnings"].count(FLAG_WARNING) == 1
-    assert FLAG_WARNING not in svc.get_view("INC 3", ALICE)["warnings"]
-    assert {d["key"]: d["active"] for d in res["flagDefs"]} == {
-        "impacting_field": False, "inc3_field_ccd": False}
-    assert set(res["flagDefs"][0]) == {"key", "label", "color", "active"}
-    assert res["items"][0]["flags"] == []
-
+    assert FLAG_WARNING not in res["warnings"]
+    assert res["flagDefs"] == [{"key": rule["id"], "label": "Rebar", "color": "orange",
+                                "active": True}]
+    (row,) = res["items"]
+    assert row["flags"] == [rule["id"]]
+    searched = svc.get_view("INC 3", ALICE, q="flagged")
+    assert searched["items"][0]["flags"] == [rule["id"]]
     store.set_catalog_names(P, "rfi", "import", {IMPACT: "14 - Impact To Ongoing Work"},
                             {IMPACT: {REBAR: "Rebar"}}, BY)
-    res = svc.get_view("INC 3", ALICE)
-    assert {d["key"]: d["active"] for d in res["flagDefs"]}["impacting_field"] is True
-    (row,) = res["items"]
-    assert row["flags"] == ["impacting_field"]
-    searched = svc.get_view("INC 3", ALICE, q="flagged")
-    assert searched["items"][0]["flags"] == ["impacting_field"]
     # learned option labels are used when flattening
     row = svc.get_view("INC 3", ALICE, fields=[IMPACT])["items"][0]
-    assert row[IMPACT] == "Rebar"
+    assert row[IMPACT] == "Rebar" and row["flags"] == [rule["id"]]
 
 
 def test_flags_on_review_and_rejected_rows(memory_store):
     r = fx.make_rfi(title="Review me", question="See INC 3.",  # question only: a doubt
                     customAttributes=[{"id": IMPACT, "values": [REBAR]}])
     store = seed(memory_store, [r])
-    store.set_catalog_names(P, "rfi", "import", {IMPACT: "14 - Impact To Ongoing Work"},
-                            {IMPACT: {REBAR: "Rebar"}}, BY)
+    rule = impact_rule(store)
     svc = ViewService(store, P)
     res = svc.get_view("INC 3", ALICE)
     (row,) = res["review"]
-    assert row["flags"] == ["impacting_field"]
+    assert row["flags"] == [rule["id"]]
     out = svc.decide("INC 3", r["id"], "rejected", None, row["signature"], ALICE)
-    assert out["row"]["flags"] == ["impacting_field"]
-    assert svc.get_view("INC 3", ALICE)["rejected"][0]["flags"] == ["impacting_field"]
+    assert out["row"]["flags"] == [rule["id"]]
+    assert svc.get_view("INC 3", ALICE)["rejected"][0]["flags"] == [rule["id"]]
 
 
 def test_received_by_nya_field(memory_store):
@@ -935,39 +943,10 @@ def test_catalog_built_once_per_request(memory_store, monkeypatch):
     assert len(calls) == 1
 
 
-def test_highlight_source_override_not_persisted(memory_store):
-    """`highlight_source=` is in-process only: the project's stored source is unchanged and a
-    service without the override reads it per request (switching needs no rebuild)."""
-    r = impact_rfi()
-    store = seed(memory_store, [r])
-    store.set_highlight_source(P, "legacy", by="test@nya.com")
-    from backend.store import DiscoveredField
-    store.record_discovered(P, "rfi", {IMPACT: DiscoveredField({"options"}, {REBAR})},
-                            fx.BASE_TIME)  # seen by a sync: an options field
-    store.set_catalog_names(P, "rfi", "import", {IMPACT: "14 - Impact To Ongoing Work"},
-                            {IMPACT: {REBAR: "Rebar"}}, BY)
-    rule = store.create_highlight_rule(
-        P, "rfi", name="Rebar", color="red", by="test@nya.com",
-        condition={"v": 1, "kind": "rfi",
-                   "root": {"all": [{"field": IMPACT, "op": "in", "values": [REBAR]}]}})
-    plain = ViewService(store, P)
-    assert plain.get_view("INC 3", ALICE)["items"][0]["flags"] == ["impacting_field"]
-    override = ViewService(store, P, highlight_source="rules")
-    res = override.get_view("INC 3", ALICE)
-    assert res["items"][0]["flags"] == [rule["id"]]
-    assert [d["key"] for d in res["flagDefs"]] == [rule["id"]]
-    assert store.get_project(P)["highlight_source"] == "legacy"
-    assert plain.get_view("INC 3", ALICE)["items"][0]["flags"] == ["impacting_field"]
-    # the stored source is read per request: a switch needs no rebuild
-    store.set_highlight_source(P, "rules", by="test@nya.com")
-    assert plain.get_view("INC 3", ALICE)["items"][0]["flags"] == [rule["id"]]
-
-
 def test_get_view_reads_the_project_row_once(store, monkeypatch):
     """A warm by-name view request reads `projects` once (mode + highlight source share it):
     every extra read is a database round trip on each table load. (A cold group build also
-    reads it for the scope hash; legacy flags with the rules shadow are never cached.)"""
-    store.set_highlight_source(P, "rules", by=BY)
+    reads it for the scope hash.)"""
     svc = ViewService(store, P)
     svc.get_view("INC 3", ALICE)  # warm
     calls = []

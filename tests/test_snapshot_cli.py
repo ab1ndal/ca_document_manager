@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import re
 from datetime import datetime, timezone
 
@@ -22,12 +21,10 @@ USER = User("snapshot", "snapshot@localhost", "Snapshot", True)
 
 
 def make_service(memory_store, rfis=None):
-    """The project (created here with today's `flags.json` highlights unless it exists) with
-    its INC 1-6 views, the rows applied and every activity log read (as the backfill leaves
+    """The project (created here unless it exists) with its INC 1-6 views, the rows applied and every activity log read (as the backfill leaves
     it), so "Received by NYA" is derived."""
     if memory_store.get_project(P) is None:
         memory_store.create_project(P, "Test project", "acc", "admin@nya.com")
-        memory_store.set_highlight_source(P, "legacy", by="admin@nya.com")
     memory_store.replace_connection(P, "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
     memory_store.set_config(P, "rfi_types", fx.RFI_TYPES)
     memory_store.upsert_detail_rows(P, fx.real_rfis() if rfis is None else rfis)
@@ -266,7 +263,7 @@ def test_snapshot_through_memo_store_matches_direct(memory_store):
     assert snapshot_cli.snapshot(memo, USER) == direct
 
 
-# ---------------------------------------------------------------- fields, source override, prove
+# ---------------------------------------------------------------- fields
 
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
                      r"[0-9a-fA-F]{12}")
@@ -326,46 +323,6 @@ def test_compare_reports_fields_change(memory_store, tmp_path, capsys):
     out = capsys.readouterr().out
     assert "fields" in out and "'Trade Partner' -> 'Trade'" in out
     assert "values" not in out and "items:" not in out
-
-
-def prove_cli(store, monkeypatch, capsys, axis="highlights", project=P):
-    monkeypatch.setattr(snapshot_cli, "_store_from_env", lambda: (store, None))
-    code = snapshot_cli.main(["prove", "--project", project, "--axis", axis])
-    captured = capsys.readouterr()
-    return code, captured.out, captured.err
-
-
-def test_prove_reads_the_store_once(memory_store, monkeypatch, capsys):
-    store = ucsf_store(memory_store, unnamed=False)
-    before = store.get_catalog(P, "rfi")
-    calls = []
-    real = store.get_catalog
-
-    def counting(*a, **kw):
-        calls.append(a)
-        return real(*a, **kw)
-
-    monkeypatch.setattr(store, "get_catalog", counting)
-    assert prove_cli(store, monkeypatch, capsys)[0] in (0, 1)
-    assert len(calls) == 1  # one store read, shared by both builds
-    assert store.get_catalog(P, "rfi") == before
-
-
-def test_prove_unknown_axis_or_project_exit_2(memory_store, monkeypatch, capsys):
-    store = ucsf_store(memory_store)
-    code, _, err = prove_cli(store, monkeypatch, capsys, axis="bogus")
-    assert code == 2 and "unknown axis" in err
-    code, _, err = prove_cli(store, monkeypatch, capsys, project="nope")
-    assert code == 2 and "not found" in err
-
-
-def test_axes_registry(memory_store):
-    assert snapshot_cli.AXES == {"highlights": ("legacy", "rules")}
-    svc = ViewService(memory_store, P)
-    built = snapshot_cli.build_for_axis(svc, "highlights", "rules")
-    assert built.highlight_source == "rules" and built.store is svc.store
-    with pytest.raises(KeyError):
-        snapshot_cli.build_for_axis(svc, "bogus", "x")
 
 
 # ---------------------------------------------------------------- conditions sections
@@ -435,7 +392,7 @@ def test_snapshot_reports_degraded_view(memory_store, tmp_path, capsys):
 
 
 def store_labels(store):
-    """RFIs named by number (as `prove` names them), never by id."""
+    """RFIs named by number (as `gate` names them), never by id."""
     def rfi(rid):
         return f"RFI {store.get_rfi(P, rid).data['customIdentifier']}"
     return snapshot_cli.Labels(rfi=rfi)
@@ -523,24 +480,17 @@ def test_format1_still_works(memory_store, tmp_path, monkeypatch, capsys):
         *one_sided_notes("second")]
 
 
-def test_snapshot_axes_without_catalog(memory_store, tmp_path, monkeypatch, capsys):
-    """The conditions and catalog axes are retired with their legacy sides: `prove --axis
-    conditions|catalog` exits 2 with a plain message (nothing built), `take
-    --conditions-mode` / `--catalog-source` are no longer options; only highlights remains."""
-    store = ucsf_store(memory_store, unnamed=False)
-    assert set(snapshot_cli.AXES) == {"highlights"}
-    code, out, err = prove_cli(store, monkeypatch, capsys, axis="conditions")
-    assert (code, out) == (2, "")
-    assert err.strip() == ("axis 'conditions' is retired: the legacy increment mode is "
-                           "retired; every project serves conditions mode (known: highlights)")
-    code, out, err = prove_cli(store, monkeypatch, capsys, axis="catalog")
-    assert (code, out) == (2, "")
-    assert err.strip() == ("axis 'catalog' is retired: the legacy field list is retired; every "
-                           "project reads its field catalog (known: highlights)")
-    for axis in ("conditions", "catalog"):
-        with pytest.raises(KeyError):
-            snapshot_cli.build_for_axis(ViewService(store, P), axis, "x")
-    for flag, value in (("--conditions-mode", "conditions"), ("--catalog-source", "catalog")):
+def test_prove_and_the_axis_options_are_gone(memory_store, tmp_path):
+    """`prove` built the views both ways along a legacy axis (increment mode, field list,
+    highlight source); every axis is retired, so the command and `take`'s override options
+    are gone (argparse exit 2, nothing written)."""
+    for gone in ("AXES", "RETIRED_AXES", "prove", "build_for_axis", "_rebuild"):
+        assert not hasattr(snapshot_cli, gone), gone
+    with pytest.raises(SystemExit) as exc:
+        snapshot_cli.main(["prove", "--project", P, "--axis", "highlights"])
+    assert exc.value.code == 2
+    for flag, value in (("--conditions-mode", "conditions"), ("--catalog-source", "catalog"),
+                        ("--highlight-source", "rules")):
         with pytest.raises(SystemExit) as exc:
             snapshot_cli.main(["take", "--project", P, "--out", str(tmp_path / "x.json"),
                                flag, value])
@@ -602,44 +552,42 @@ def test_snapshot_reports_decision_lost_in_same_bucket(memory_store):
     assert not UUID_RE.search("\n".join(lines))
 
 
-# ---------------------------------------------------------------- axis highlights (piece 4)
+# ---------------------------------------------------------------- highlights section (piece 4)
 
-LEGACY_FLAGS = [
-    {"key": "open_one", "label": "Open work", "color": "orange", "status": ["open"],
-     "attributes": {"04 - Increment": ["INC 3"]}},
-    {"key": "open_two", "label": "Open or answered", "color": "red",
-     "status": ["open", "answered"], "attributes": {"04 - Increment": ["INC 3"]}},
-]
+def _hl_cond(*statuses) -> dict:
+    return {"v": 1, "kind": "rfi", "root": {"all": [
+        {"field": "status", "op": "in", "values": list(statuses)},
+        {"field": fx.INCREMENT_ATTR, "op": "in", "values": [INC3_OPTION]}]}}
 
 
-def highlights_store(memory_store, monkeypatch, *, imported=True):
-    """The UCSF fixture with two legacy flags (on the Increment field, which the fixture catalog names, so they convert) and, when
-    `imported`, the same flags as the project's rules (what the legacy import writes)."""
-    from backend import flags as flag_rules
-    from backend import highlights_legacy
-
-    monkeypatch.setattr(flag_rules, "load_rules", lambda: [dict(r) for r in LEGACY_FLAGS])
+def highlights_store(memory_store):
+    """The UCSF fixture with two highlight rules on the Increment field (which the fixture
+    catalog names): "Open work" (open) above "Open or answered" (open, answered)."""
     store = ucsf_store(memory_store)
-    if imported:
-        result = highlights_legacy.convert_legacy(
-            flag_rules.load_rules(), ViewService(store, P)._catalog())
-        assert not result.missing
-        store.replace_highlight_rules(P, "rfi", result.rules, by="t")
+    store.create_highlight_rule(P, "rfi", name="Open work", color="orange", by="t",
+                                condition=_hl_cond("open"), rule_id="open_one")
+    store.create_highlight_rule(P, "rfi", name="Open or answered", color="red", by="t",
+                                condition=_hl_cond("open", "answered"), rule_id="open_two")
     return store
 
 
-def hl_snap(store, source):
-    svc = snapshot_cli.build_for_axis(ViewService(store, P), "highlights", source)
-    return snapshot_cli.snapshot(svc, USER)["highlights"]
+def hl_snap(store):
+    return snapshot_cli.snapshot(ViewService(store, P), USER)["highlights"]
+
+
+def hl_diff(store, before) -> str:
+    """The highlights difference between `before` and the store now (RFIs by number)."""
+    after = snapshot_cli.snapshot(ViewService(store, P), USER)
+    return "\n".join(snapshot_cli.diff(before, after, store_labels(store)))
 
 
 def rule_row(store, rule_id):
     return next(r for r in store.list_highlight_rules(P, "rfi") if r["id"] == rule_id)
 
 
-def test_highlights_section_keeps_order(memory_store, monkeypatch):
-    store = highlights_store(memory_store, monkeypatch)
-    section = hl_snap(store, "legacy")
+def test_highlights_section_keeps_order(memory_store):
+    store = highlights_store(memory_store)
+    section = hl_snap(store)
     assert set(section) == set(snapshot_cli.VIEWS)
     inc3 = section["INC 3"]
     assert inc3["defs"] == [["open_one", "Open work", "orange", True],
@@ -647,76 +595,52 @@ def test_highlights_section_keeps_order(memory_store, monkeypatch):
     assert inc3["rows"]  # some listed row carries a highlight
     assert all(keys in (["open_one", "open_two"], ["open_two"]) for keys in inc3["rows"].values())
     assert any(keys == ["open_one", "open_two"] for keys in inc3["rows"].values())
-    assert hl_snap(store, "rules") == section
     assert "highlights" in snapshot_cli.SECTIONS
-    assert snapshot_cli.AXES["highlights"] == ("legacy", "rules")
 
 
-def test_prove_highlights_identical_after_import(memory_store, monkeypatch, capsys):
-    store = highlights_store(memory_store, monkeypatch)
-    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="highlights")
-    assert code == 0 and out.splitlines()[0] == "identical"
-    assert not UUID_RE.search(out)
-
-
-def test_prove_highlights_detects_order_change(memory_store, monkeypatch, capsys):
-    store = highlights_store(memory_store, monkeypatch)
+def test_compare_highlights_detects_order_change(memory_store):
+    store = highlights_store(memory_store)
+    before = snapshot_cli.snapshot(ViewService(store, P), USER)
+    assert hl_diff(store, before) == ""
     store.reorder_highlight_rules(P, "rfi", ["open_two", "open_one"], by="t")
-    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="highlights")
-    assert code == 1
+    out = hl_diff(store, before)
     assert "highlights" in out and "rule order" in out
     assert "'Open work'" in out and "'Open or answered'" in out
     assert "RFI " in out and not UUID_RE.search(out)
 
 
-def test_prove_highlights_detects_extra_match(memory_store, monkeypatch, capsys):
-    store = highlights_store(memory_store, monkeypatch)
+def test_compare_highlights_detects_extra_match(memory_store):
+    store = highlights_store(memory_store)
+    before = snapshot_cli.snapshot(ViewService(store, P), USER)
     row = rule_row(store, "open_one")
     cond = json.loads(json.dumps(row["condition"]))
     cond["root"] = {"all": [{"field": "status", "op": "in",
                              "values": ["open", "answered", "closed", "draft"]}]}
     store.update_highlight_rule(P, "rfi", "open_one", condition=cond,
                                 expected_version=row["version"], by="t")
-    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="highlights")
-    assert code == 1
+    out = hl_diff(store, before)
     assert "no highlights -> ['Open work']" in out
     assert "RFI " in out and not UUID_RE.search(out)
 
 
-def test_prove_highlights_detects_missing_rule(memory_store, monkeypatch, capsys):
-    store = highlights_store(memory_store, monkeypatch)
+def test_compare_highlights_detects_missing_rule(memory_store):
+    store = highlights_store(memory_store)
+    before = snapshot_cli.snapshot(ViewService(store, P), USER)
     store.delete_highlight_rule(P, "rfi", "open_one", by="t",
                                 expected_version=rule_row(store, "open_one")["version"])
-    code, out, _ = prove_cli(store, monkeypatch, capsys, axis="highlights")
-    assert code == 1 and "rule 'Open work' only in legacy" in out
+    assert "rule 'Open work' only in first snapshot" in hl_diff(store, before)
 
 
-def test_take_highlight_source_not_persisted(memory_store, tmp_path, monkeypatch):
-    store = highlights_store(memory_store, monkeypatch)
+def test_take_writes_nothing(memory_store, tmp_path, monkeypatch):
+    store = highlights_store(memory_store)
     project_before = store.get_project(P)
     rules_before = store.list_highlight_rules(P, "rfi")
     monkeypatch.setattr(snapshot_cli, "_store_from_env", lambda: (store, None))
-
-    def take(*extra):
-        out = tmp_path / f"hl{len(extra)}.json"
-        assert snapshot_cli.main(["take", "--project", P, "--out", str(out), *extra]) == 0
-        return json.loads(out.read_text(encoding="utf-8"))["highlights"]
-
-    legacy = take("--highlight-source", "legacy")
-    assert take("--highlight-source", "rules") == legacy
-    assert take() == legacy
+    out = tmp_path / "hl.json"
+    assert snapshot_cli.main(["take", "--project", P, "--out", str(out)]) == 0
+    assert json.loads(out.read_text(encoding="utf-8"))["highlights"] == hl_snap(store)
     assert store.get_project(P) == project_before
     assert store.list_highlight_rules(P, "rfi") == rules_before
-    with pytest.raises(SystemExit):
-        snapshot_cli.main(["take", "--project", P, "--out", str(tmp_path / "x.json"),
-                           "--highlight-source", "bogus"])
-
-
-def test_highlight_axis_keeps_the_store_and_clock(memory_store):
-    svc = ViewService(memory_store, P)
-    built = snapshot_cli.build_for_axis(svc, "highlights", "rules")
-    assert built.highlight_source == "rules" and built.store is svc.store
-    assert built.now is svc.now and built.highlight_shadow is False
 
 
 def test_diff_highlights_names_rules_and_rfis_and_never_stays_silent():
@@ -741,34 +665,14 @@ def test_diff_highlights_names_rules_and_rfis_and_never_stays_silent():
                                         {"INC 1": {"defs": [], "rows": {}}})
 
 
-def test_compare_old_snapshot_reports_section_only_in_second(memory_store, monkeypatch,
-                                                              tmp_path, capsys):
-    store = highlights_store(memory_store, monkeypatch)
+def test_compare_old_snapshot_reports_section_only_in_second(memory_store, tmp_path, capsys):
+    store = highlights_store(memory_store)
     new = snapshot_cli.snapshot(ViewService(store, P), USER)
     old = {k: v for k, v in new.items() if k != "highlights"}
     a, b = write(tmp_path, "old.json", old), write(tmp_path, "new.json", new)
     assert snapshot_cli.main(["compare", a, b]) == 1
     assert "highlights: only in second snapshot" in capsys.readouterr().out
     assert snapshot_cli.main(["compare", a, a]) == 0
-
-
-def test_prove_and_take_never_run_the_highlight_shadow(memory_store, tmp_path, monkeypatch,
-                                                       capsys, caplog):
-    """A legacy project with (differing) rules: prove / take never compare or count the
-    highlight shadow, and never log a shadow line."""
-    from backend import highlights
-
-    store = highlights_store(memory_store, monkeypatch)
-    store.reorder_highlight_rules(P, "rfi", ["open_two", "open_one"], by="t")  # mismatches
-    store.set_highlight_source(P, "legacy", by="t")
-    highlights.SHADOW.clear()
-    with caplog.at_level(logging.WARNING, logger="backend.highlights"):
-        prove_cli(store, monkeypatch, capsys, axis="highlights")
-        monkeypatch.setattr(snapshot_cli, "_store_from_env", lambda: (store, None))
-        assert snapshot_cli.main(["take", "--project", P, "--out",
-                                  str(tmp_path / "s.json")]) == 0
-    assert P not in highlights.SHADOW.counts()
-    assert not any("highlight shadow" in m for m in caplog.messages)
 
 
 # ---------------------------------------------------------------- groups + rollout gate (R8, R9)
@@ -1304,10 +1208,9 @@ def _take_text(store, monkeypatch, tmp_path, *extra) -> str:
     return out.read_text(encoding="utf-8")
 
 
-def _unwrapped_take_text(store, **changes) -> str:
+def _unwrapped_take_text(store) -> str:
     """Today's `take` before the memo: every view built straight on the store."""
-    views = ViewService(store, P)
-    snap = snapshot_cli.snapshot(snapshot_cli._rebuild(views, **changes), USER)
+    snap = snapshot_cli.snapshot(ViewService(store, P), USER)
     return json.dumps(snap, indent=2, sort_keys=True)
 
 

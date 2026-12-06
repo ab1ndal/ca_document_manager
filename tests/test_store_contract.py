@@ -18,7 +18,7 @@ from backend.errors import AccAuthExpired, AccError, Conflict
 from backend.secrets_box import PREFIX, SecretBox, TokenCryptoError, generate_key
 from backend.store import OPEN_STATUSES, STALE_SIGNATURE, StoredRfi, ViewDecision
 from tests import fixtures as fx
-from tests.fakes import InMemoryStore, force_conditions_mode
+from tests.fakes import InMemoryStore, force_conditions_mode, force_highlight_source
 
 P = fx.PROJECT_ID
 ME = fx.NYA_USER_ID
@@ -4488,23 +4488,32 @@ def test_new_project_source_rules_existing_rules(store, clock, rfi_factory):
 
 
 def test_set_highlight_source_audit_once(store, clock):
+    """A row still on the retired `legacy` source moves to `rules` (audited once)."""
     _hproject(store)
+    force_highlight_source(store, HP, "legacy")
     clock.advance(minutes=1)
-    got = store.set_highlight_source(HP, "legacy", by="admin@nyase.com")
-    assert got["highlight_source"] == "legacy" == store.get_project(HP)["highlight_source"]
+    got = store.set_highlight_source(HP, "rules", by="admin@nyase.com")
+    assert got["highlight_source"] == "rules" == store.get_project(HP)["highlight_source"]
     assert (got["updated_at"], got["updated_by"]) == (clock(), "admin@nyase.com")
     (audit, *_) = store.list_audit(HP)
     assert (audit["action"], audit["by"], audit["detail"]) == (
-        "highlight_source_set", "admin@nyase.com", {"from": "rules", "to": "legacy"})
+        "highlight_source_set", "admin@nyase.com", {"from": "legacy", "to": "rules"})
     n = len(store.list_audit(HP))
-    store.set_highlight_source(HP, "legacy", by="admin@nyase.com")  # unchanged: no audit
-    assert len(store.list_audit(HP)) == n
-    with pytest.raises(ValueError):
-        store.set_highlight_source(HP, "auto", by="admin@nyase.com")
-    assert store.get_project(HP)["highlight_source"] == "legacy"
+    store.set_highlight_source(HP, "rules", by="admin@nyase.com")  # unchanged: no audit
     assert len(store.list_audit(HP)) == n
     with pytest.raises(KeyError):
         store.set_highlight_source("nope-1", "rules", by="admin@nyase.com")
+
+
+def test_set_highlight_source_refuses_legacy(store, clock):
+    """`legacy` (and anything else) is refused: nothing written, no audit."""
+    _hproject(store)
+    n = len(store.list_audit(HP))
+    for source in ("legacy", "auto"):
+        with pytest.raises(ValueError):
+            store.set_highlight_source(HP, source, by="admin@nyase.com")
+    assert store.get_project(HP)["highlight_source"] == "rules"
+    assert len(store.list_audit(HP)) == n
 
 
 def test_unregister_existing_deletes_rules(store, clock, rfi_factory):

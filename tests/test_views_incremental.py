@@ -16,6 +16,7 @@ from backend.conditions.model import CONDITION_VERSION
 from backend.store import VIEW_GROUPS
 from backend.views import ViewService
 from tests import fixtures as fx
+from tests.fakes import force_highlight_source
 from tests.test_views_conditions import ADMIN, ALICE, BY, P
 
 GROUPS = ("with_nya", "open_other", "closed", "all")
@@ -195,8 +196,8 @@ class Editor:
                 P, "rfi", name=f"rule {self.rng.random()}", color="red",
                 condition=_cond({"field": "title", "op": "contains",
                                  "values": [self.rng.choice(["INC", "item", "again"])]}), by=BY)
-        source = self.rng.choice(["rules", "legacy"])
-        self.store.set_highlight_source(P, source, by=BY)
+        if self.rng.random() < 0.5:  # a row on the retired source is served its rules
+            force_highlight_source(self.store, P, self.rng.choice(["rules", "legacy"]))
 
     def step(self):
         getattr(self, self.rng.choice([
@@ -207,7 +208,7 @@ class Editor:
 
 def _scratch(store, group, fields, user) -> dict:
     """The group built straight from the store: no snapshot, memo or group cache."""
-    fresh = ViewService(store, P, highlight_shadow=False)
+    fresh = ViewService(store, P)
     return fresh._view_rows(store.get_view_def(P, "inc-3"), user, [], fields,
                             project=store.get_project(P), group=group, notices=True)
 
@@ -226,7 +227,7 @@ def test_incremental_builds_equal_scratch_builds(memory_store, seed):
     rng = random.Random(seed)
     store = memory_store
     rows = _setup(store, rng)
-    svc = ViewService(store, P, highlight_shadow=False)
+    svc = ViewService(store, P)
     _check(store, svc, "start")
     edit = Editor(store, svc, rng, rows)
     for i in range(14):
@@ -238,7 +239,7 @@ def test_incremental_builds_equal_scratch_builds(memory_store, seed):
     def build():
         views_mod.GROUP_CACHE.clear()
         return svc._group_result(store.get_view_def(P, "inc-3"), ALICE, [], None,
-                                 saved_query=True, highlight_shadow=True,
+                                 saved_query=True,
                                  project=store.get_project(P), group="all",
                                  gen=store.view_generation(P))[0]
     build()
@@ -304,13 +305,13 @@ class _Spy:
 def test_memo_context_change_reevaluates_everything(memory_store):
     store = memory_store
     _setup(store, random.Random(1))
-    svc = ViewService(store, P, highlight_shadow=False)
+    svc = ViewService(store, P)
     view = store.get_view_def(P, "inc-3")
 
     def build():
         views_mod.GROUP_CACHE.clear()
         return svc._group_result(view, ALICE, [], None, saved_query=True,
-                                 highlight_shadow=True, project=store.get_project(P),
+                                 project=store.get_project(P),
                                  group="all", gen=store.view_generation(P))[0]
 
     first = build()
@@ -393,15 +394,14 @@ def test_row_memo_is_filed_under_the_date_its_results_used(memory_store):
     store = memory_store
     _setup(store, random.Random(5))
     after_midnight = datetime(2026, 12, 4, 0, 0, 5, tzinfo=PT)
-    svc = ViewService(store, P, highlight_shadow=False,
-                      now=lambda: after_midnight)
+    svc = ViewService(store, P, now=lambda: after_midnight)
     view = store.get_view_def(P, "inc-3")
     gen = store.view_generation(P)
-    ctx, cctx = svc._conditions_ctx(highlight_shadow=True)
+    ctx, cctx = svc._conditions_ctx()
     day_before = dataclasses.replace(cctx, now_pt=after_midnight - timedelta(seconds=10))
-    old = svc._row_memo(view, None, True, True, gen, ctx, day_before)
+    old = svc._row_memo(view, None, True, gen, ctx, day_before)
     old.put("r1", ("v",), "computed on Dec 3")
-    new = svc._row_memo(view, None, True, True, gen, ctx, cctx)
+    new = svc._row_memo(view, None, True, gen, ctx, cctx)
     assert new.get("r1", ("v",)) is views_mod._MISS
 
 

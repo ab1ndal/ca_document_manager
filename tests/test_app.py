@@ -139,10 +139,9 @@ def setup_project(store, *, connect=True, views=True):
     if connect:
         store.replace_connection("global", "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
     store.register_existing(P, "Test project", "admin@nya.com", {})
-    # INC 1-6 as views (conditions mode; `views=False`: none yet); flags.json until Phase D
+    # INC 1-6 as views (conditions mode; `views=False`: none yet)
     if views:
         fx.seed_inc_views(store, P)
-    force_highlight_source(store, P, "legacy")
     store.upsert_member(P, USER.upn, "staff", "admin@nya.com")
     store.upsert_member(P, PM.upn, "pm", "admin@nya.com")
 
@@ -3198,25 +3197,18 @@ def test_get_reads_every_rfi_only_for_value_list_rules(env, monkeypatch):
     assert r.status_code == 201 and calls == []
 
 
-def test_admin_health_shadow_counts(env):
-    from backend import highlights
-    highlights.SHADOW.clear()
-    try:
-        highlights.SHADOW.record(P, "001", ["a"], ["a"])
-        highlights.SHADOW.record(P, "002", ["a"], ["b"])
-        other = _second_project(env.store, "other-1")
-        body = env.http.get("/api/admin/health", headers=ADMIN_AUTH).json()
-        proj = {p["id"]: p for p in body["projects"]}
-        assert proj[P]["highlightSource"] == "legacy"
-        assert proj[P]["highlightShadowChecked"] == 2
-        assert proj[P]["highlightShadowMismatches"] == 1
-        assert proj[other]["highlightSource"] == "rules"
-        assert proj[other]["highlightShadowChecked"] == 0
-        assert proj[other]["highlightShadowMismatches"] == 0
-        public = env.http.get("/api/health").json()
-        assert not any(k.startswith("highlight") for k in public)
-    finally:
-        highlights.SHADOW.clear()
+def test_admin_health_shows_a_retired_highlight_source(env):
+    """A row still on the retired `legacy` source stays visible to admins (served its rules);
+    the shadow counters are gone."""
+    force_highlight_source(env.store, P, "legacy")
+    other = _second_project(env.store, "other-1")
+    body = env.http.get("/api/admin/health", headers=ADMIN_AUTH).json()
+    proj = {p["id"]: p for p in body["projects"]}
+    assert proj[P]["highlightSource"] == "legacy"
+    assert proj[other]["highlightSource"] == "rules"
+    assert not any(k.startswith("highlightShadow") for p in proj.values() for k in p)
+    public = env.http.get("/api/health").json()
+    assert not any(k.startswith("highlight") for k in public)
 
 
 def test_try_highlight_requires_edit_rules(env):

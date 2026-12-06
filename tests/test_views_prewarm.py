@@ -363,35 +363,23 @@ def test_slow_build_one_fallback_waiters_do_not_stampede(monkeypatch):
     assert len(spy.calls) == 2
 
 
-def _impure(monkeypatch):
-    import dataclasses
+def test_retired_highlight_source_with_rules_is_noted_and_prewarmed(monkeypatch):
+    """Groups that used to be uncacheable (legacy highlights compared with the rules) are
+    cached, noted and pre-warmed like any other now that the shadow is gone."""
+    from tests.fakes import force_highlight_source
 
-    from backend import highlights
-    real = highlights.for_view
-    monkeypatch.setattr(highlights, "for_view", lambda *a, **kw: dataclasses.replace(
-        real(*a, **kw), pure=False))
-
-
-def test_uncacheable_groups_are_never_noted_or_prewarmed(monkeypatch):
     store = _small_store()
-    pw = GroupPrewarmer(debounce=0)
-    svc = _svc(store, pw)
-    _impure(monkeypatch)  # e.g. legacy highlights compared with the rules (side effects)
-    svc.get_view_rows("inc-3", ALICE)
-    assert pw.kick(P) is False and pw.threads_started == 0
-
-
-def test_group_turned_uncacheable_is_dropped_by_the_prewarm(monkeypatch):
-    store = _small_store()
+    force_highlight_source(store, P, "legacy")
+    store.create_highlight_rule(P, "rfi", name="Open", color="red", by="t", condition={
+        "v": 1, "kind": "rfi", "root": {"all": [
+            {"field": "status", "op": "in", "values": ["open"]}]}})
     pw = GroupPrewarmer(debounce=0)
     svc = _svc(store, pw)
     svc.get_view_rows("inc-3", ALICE)
     spy = BuildSpy(monkeypatch)
-    _impure(monkeypatch)
     _write(store)
     assert pw.kick(P) is True and pw.wait_idle(P)
-    assert spy.calls == []  # built nothing it could not cache
-    assert pw.kick(P) is False  # forgotten
+    assert spy.calls == ["with_nya"]
 
 
 def test_prewarm_waits_for_request_builds(monkeypatch):

@@ -2,10 +2,7 @@
 
 CLI:
   python -m backend.snapshot_cli take --project <id> --out backups/snapshot-<label>.json
-                                      [--highlight-source legacy|rules]
   python -m backend.snapshot_cli compare <a.json> <b.json>   (exit 0 identical, 1 different)
-  python -m backend.snapshot_cli prove --project <id> --axis highlights
-                                      (exit 0 identical, 1 different, 2 unknown axis/project)
   python -m backend.snapshot_cli gate <before.json> <after.json>   (exit 0 passed, 1 failed)
   python -m backend.snapshot_cli moves <before.json> <after.json> [--allow FROM->TO ...]
                                       (exit 0 only allowed moves, 1 other moves, 2 bad --allow
@@ -32,12 +29,8 @@ Format 2 (`{"format": 2, <section>: ...}`) holds one entry per section:
 A file without `"format"` is format 1 (just the `views` mapping); `compare` reads either.
 A later piece adds a section by adding its differ to `SECTIONS`.
 
-`take --highlight-source` builds the views from that highlight source for this run only (never written to the DB or the environment). `take` reads
-the store through `MemoStore` too (each read once, the stored RFIs in one bulk read; output
-identical to building on the store directly) and prints its elapsed time.
-`prove --axis highlights` reads the store once (through `MemoStore`: memoized, read-only),
-builds the snapshot for each value of the axis (`AXES`) side by side at one fixed time and diffs
-every section; its output names RFIs by number and fields and options by name, never by id.
+`take` reads the store through `MemoStore` (each read once, the stored RFIs in one bulk read;
+output identical to building on the store directly) and prints its elapsed time.
 
 The snapshot records per view the decided rows (`decisions`: {id: [decision, stale]}) and the
 stale rows whose view decision has no v2 signature (`staleAtMigration`: {id: [decided at, RFI
@@ -47,12 +40,9 @@ after the decision is exempt and printed as a `note:` line. A view whose review 
 could not be applied records `degraded` (always a difference), and `receivedPending` lists
 every in-scope RFI whose "Received by NYA" is not derived with the current definition
 (`underived`: history stored, a sync derives it; `unread`: no activity history stored yet) --
-they fall back to the v1 value; always a difference. (The `conditions` axis, the gate before a
-project left the retired legacy mode, and the `catalog` axis, the gate before the legacy field
-list went, are gone with them: `prove --axis conditions|catalog` exits 2.) Axis `highlights`
-(piece 4; the gate before a project is switched to highlight rules): the legacy
-flags against the project's rules (`highlight_source`), the other axes as the project has them.
-A snapshot never writes: the views are built with the shadow comparison switched off.
+they fall back to the v1 value; always a difference. (`prove`, which built the views both ways
+along a legacy axis -- increment mode, field list, highlight source -- is gone with the last of
+them.) A snapshot never writes.
 
 Groups (closed RFIs in the views, R8/R9). A snapshot's bucket keys hold the default group
 ("With NYA now") and each view also records `groupIds`
@@ -410,7 +400,7 @@ def _same(value: str) -> str:
 @dataclass(frozen=True)
 class Labels:
     """How a diff names its two sides, RFIs and custom attributes. `compare` (files only) prints
-    ids; `prove` passes RFI numbers and field names, so its output carries no ids."""
+    ids; `gate` names RFIs by the snapshots' numbers."""
     first: str = "first snapshot"
     second: str = "second snapshot"
     rfi: Callable[[str], str] = _same
@@ -892,84 +882,9 @@ class MemoStore:
         return read
 
 
-# ---------------------------------------------------------------- axes and prove
-
-# axis -> the two values `prove` builds side by side (first, second)
-AXES: dict[str, tuple[str, str]] = {"highlights": ("legacy", "rules")}
-# axes retired with their legacy side: `prove` refuses them with a plain message (exit 2)
-RETIRED_AXES = {"conditions": "the legacy increment mode is retired; every project serves "
-                              "conditions mode",
-               "catalog": "the legacy field list is retired; every project reads its field "
-                          "catalog"}
-
-
-def _rebuild(views_service, store=None, **changes) -> ViewService:
-    """The same project's views with `highlight_source` (and, given, the
-    store it reads) replaced; the highlight shadow is always off (it would count and log every
-    differing row; a snapshot does neither)."""
-    kw = {"highlight_source": views_service.highlight_source, **changes}
-    return ViewService(views_service.store if store is None else store,
-                       views_service.project_id, now=views_service.now,
-                       highlight_shadow=False, **kw)
-
-
-def build_for_axis(views_service, axis: str, value: str) -> ViewService:
-    """The same project's views with one axis set to `value` (in-process only, never stored);
-    the other axes as `views_service` has them. Unknown axis -> KeyError; a value the axis does
-    not have -> ValueError."""
-    if value not in AXES[axis]:
-        raise ValueError(f"axis {axis!r} has no value {value!r}")
-    return _rebuild(views_service, highlight_source=value)  # the only axis: "highlights"
-
-
-def prove_labels(store, project_id: str, builds: list[ViewService], first: str,
-                 second: str) -> Labels:
-    """Labels naming RFIs by number and custom attributes by the first build's name (else the
-    next build's); anything without one gets a numbered neutral name, never its id."""
-    neutral: dict[tuple[str, str], str] = {}
-
-    def unnamed(kind: str, ident: str) -> str:
-        if (kind, ident) not in neutral:
-            n = sum(1 for k, _ in neutral if k == kind) + 1
-            neutral[(kind, ident)] = f"{kind} ({n})"
-        return neutral[(kind, ident)]
-
-    def rfi(rid: str) -> str:
-        stored = store.get_rfi(project_id, rid)
-        data = stored.data if stored is not None else {}
-        number = str(data.get("customIdentifier") or "").strip()
-        return f"RFI {number}" if number else unnamed("RFI without a number", rid)
-
-    names = [b._catalog().attribute_names() for b in builds]
-
-    def field(key: str) -> str:
-        for n in names:
-            if n.get(key):
-                return n[key]
-        return unnamed("unnamed field", key)
-
-    return Labels(first=first, second=second, rfi=rfi, field=field)
-
-
 def _now(store) -> datetime:
     clock = getattr(store, "now", None)
     return clock() if callable(clock) else datetime.now(timezone.utc)
-
-
-def prove(store, project_id: str, axis: str) -> tuple[list[str], list[str]]:
-    """(differences, notes) between the project's snapshots built for each value of `axis`,
-    from ONE read of `store` (wrapped in `MemoStore`: memoized, read-only) at one fixed time.
-    Unknown axis -> KeyError. No ACC calls."""
-    first, second = AXES[axis]
-    memo = MemoStore(store)
-    at = _now(store)
-    base = ViewService(memo, project_id, now=lambda: at, highlight_shadow=False)
-    a, b = build_for_axis(base, axis, first), build_for_axis(base, axis, second)
-    labels = prove_labels(memo, project_id, [a, b], first, second)
-    snap_a, snap_b = snapshot(a, SNAPSHOT_USER), snapshot(b, SNAPSHOT_USER)
-    lines = diff(snap_a, snap_b, labels)
-    notes = stale_at_migration_notes(snap_a, snap_b, labels)
-    return lines, notes
 
 
 # ---------------------------------------------------------------- rollout gate (R8)
@@ -1184,7 +1099,7 @@ def _store_from_env():
     return open_from_env()
 
 
-def _take(out_path: str, project_id: str, highlight_source: str | None = None) -> int:
+def _take(out_path: str, project_id: str) -> int:
     from backend.projects import ProjectRegistry
 
     pool = None
@@ -1202,9 +1117,9 @@ def _take(out_path: str, project_id: str, highlight_source: str | None = None) -
         except NotFound:
             print(f"project {project_id!r} not found", file=sys.stderr)
             return 2
-        # this run only: nothing is written (and the highlight shadow is off)
-        changes = {"highlight_source": highlight_source} if highlight_source else {}
-        snap = snapshot(_rebuild(views, **changes), SNAPSHOT_USER)
+        # a service of its own (no pre-warm): a snapshot writes nothing
+        snap = snapshot(ViewService(views.store, views.project_id, now=views.now),
+                        SNAPSHOT_USER)
     finally:
         if pool is not None:
             pool.close()
@@ -1259,35 +1174,6 @@ def _moves(before_path: str, after_path: str, allow: list[str] | None) -> int:
     return 1 if failures else 0
 
 
-def _prove(project_id: str, axis: str) -> int:
-    if axis in RETIRED_AXES:
-        print(f"axis {axis!r} is retired: {RETIRED_AXES[axis]} (known: "
-              f"{', '.join(sorted(AXES))})", file=sys.stderr)
-        return 2
-    if axis not in AXES:
-        print(f"unknown axis {axis!r} (known: {', '.join(sorted(AXES))})", file=sys.stderr)
-        return 2
-    pool = None
-    try:
-        store, pool = _store_from_env()
-        if store.get_project(project_id) is None:
-            print(f"project {project_id!r} not found", file=sys.stderr)
-            return 2
-        lines, notes = prove(store, project_id, axis)
-    finally:
-        if pool is not None:
-            pool.close()
-    first, second = AXES[axis]
-    if lines:
-        print(f"different ({first} -> {second}):")
-        print("\n".join(lines))
-    else:
-        print("identical")
-    if notes:
-        print("\n".join(notes))
-    return 1 if lines else 0
-
-
 def _reconcile_log(project_id: str, xlsx: str, sheet: str) -> int:
     from backend import log_reconcile
 
@@ -1327,15 +1213,9 @@ def main(argv: list[str] | None = None) -> int:
     take = sub.add_parser("take", help="write a format-2 snapshot of every view")
     take.add_argument("--project", required=True, help="the project id")
     take.add_argument("--out", required=True, help="output JSON, e.g. backups/snapshot-x.json")
-    take.add_argument("--highlight-source", choices=AXES["highlights"],
-                      help="build the highlights from this source (this run only)")
     cmp_ = sub.add_parser("compare", help="diff two snapshots, format 1 or 2 (exit 1 if different)")
     cmp_.add_argument("a")
     cmp_.add_argument("b")
-    prove_ = sub.add_parser("prove", help="build the views for each value of an axis from one "
-                                          "read of the store and diff them (exit 1 if different)")
-    prove_.add_argument("--project", required=True, help="the project id")
-    prove_.add_argument("--axis", required=True, help=f"one of: {', '.join(sorted(AXES))}")
     gate_ = sub.add_parser("gate", help="rollout gate between the snapshot before the rule "
                                         "switch and the one after it (exit 1 on a failure)")
     gate_.add_argument("before")
@@ -1359,9 +1239,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "moves":
         return _moves(args.before, args.after, args.allow)
     if args.cmd == "take":
-        return _take(args.out, args.project, args.highlight_source)
-    if args.cmd == "prove":
-        return _prove(args.project, args.axis)
+        return _take(args.out, args.project)
     return _compare(args.a, args.b)
 
 
