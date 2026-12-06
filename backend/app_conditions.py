@@ -640,6 +640,12 @@ def add_condition_routes(app: FastAPI) -> None:
 
     # ------------------------------------------------------------ views
 
+    @app.get("/api/projects/{pid}/coverage/unlisted")
+    def unlisted_rfis(ctx: ProjectCtx = Depends(project_access("manage_members"))):
+        """Coverage for those managing the project: the RFIs NYA took part in that no shared
+        view lists (`{count, rfis: [{id, number, title}]}`), once per view generation."""
+        return _json(ctx.runtime.views.unlisted_rfis())
+
     @app.get("/api/projects/{pid}/views")
     def list_views(request: Request, kind: str = KIND,
                    ctx: ProjectCtx = Depends(project_access("view"))):

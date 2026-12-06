@@ -77,6 +77,8 @@ const SaveViewDialog = lazy(() => import("@/components/SaveViewDialog"));
 const ColumnsPanel = lazy(() => import("@/components/ColumnsPanel"));
 
 const CONFIG_TIMEOUT_MS = 8000;
+// "RFIs in no view" runs every shared view over every listed RFI on its first read per change.
+const UNLISTED_TIMEOUT_MS = 30000;
 const PAGE_CANVAS_COLOR = "#f7f9fc"; // document background behind the page (overscroll areas)
 
 const SCHEMA_FAILED = "Couldn't load the fields — please try again.";
@@ -786,9 +788,25 @@ export default function MainPage({
   // ACC disconnected: one red banner with what to do (the server's warning says the same).
   const showAccBanner = project.connection?.connected === false || warnings.some(isDisconnectedWarning);
   // Every other notice on one quiet line, duplicates dropped.
+  // Managers (the response carries `notices`): RFIs NYA took part in that no shared view lists,
+  // read after the rows (never in their way) and again when the rows were rebuilt.
+  const [unlisted, setUnlisted] = useState(null);
+  const managerNotices = !!data?.notices && !v.fromCache;
+  const rowsStamp = data?.generatedAt ?? null;
+  useEffect(() => {
+    if (!managerNotices) return undefined;
+    let alive = true;
+    api.get("/coverage/unlisted", { timeoutMs: UNLISTED_TIMEOUT_MS }).then(
+      (res) => alive && setUnlisted(res && typeof res === "object" ? res : null),
+      () => alive && setUnlisted(null) // a coverage hint: the view itself is fine without it
+    );
+    return () => {
+      alive = false;
+    };
+  }, [api, managerNotices, rowsStamp]);
   const notices = useMemo(
-    () => buildNotices({ warnings, historyUnread, goneFromAcc, ungrouped, detailWaiting }),
-    [warnings, historyUnread, goneFromAcc, ungrouped, detailWaiting]
+    () => buildNotices({ warnings, historyUnread, goneFromAcc, ungrouped, detailWaiting, unlisted: managerNotices ? unlisted : null }),
+    [warnings, historyUnread, goneFromAcc, ungrouped, detailWaiting, unlisted, managerNotices]
   );
 
   const header = (
@@ -1056,7 +1074,7 @@ export default function MainPage({
                 {catalogMissingText(catalogMissing)}
               </Banner>
             ) : null}
-            <NoticeLine notices={notices} />
+            <NoticeLine notices={notices} onOpenRfi={openFound} />
 
             <Card className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
               {/* Thin progress bar: later loads keep the rows visible. */}

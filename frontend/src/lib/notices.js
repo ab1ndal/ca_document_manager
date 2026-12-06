@@ -1,6 +1,6 @@
 // The view's notices (sync warnings + coverage counts) as one list for the single status line
 // above the results: duplicates dropped, things that need attention first, no ids or codes.
-import { coverageText, detailWaitingText, goneText, ungroupedText } from "@/lib/viewGroups";
+import { coverageText, detailWaitingText, goneText, ungroupedText, unlistedText } from "@/lib/viewGroups";
 
 // The server's generic "details pending for N RFIs" sync warning; the detailWaiting notice says
 // the same thing in the words people use, so it wins when both are present.
@@ -12,18 +12,20 @@ export const isDisconnectedWarning = (w) => /disconnected/i.test(String(w || "")
 const num = (v) => Number(v ?? 0) || 0;
 
 /**
- * @returns {{key: string, text: string, attention: boolean}[]} — `attention` marks a sync warning
- * (data may be out of date, a filter could not apply); the rest is informational. Attention first.
+ * @returns {{key: string, text: string, attention: boolean, rfis?: {id, number, title}[]}[]} —
+ * `attention` marks a sync warning (data may be out of date, a filter could not apply); the rest
+ * is informational. Attention first. `unlisted` (GET /coverage/unlisted, managers only): RFIs NYA
+ * took part in that no shared view lists; its notice carries them (`rfis`, listed by number).
  */
-export function buildNotices({ warnings = [], historyUnread = 0, goneFromAcc = 0, ungrouped = 0, detailWaiting = 0 } = {}) {
+export function buildNotices({ warnings = [], historyUnread = 0, goneFromAcc = 0, ungrouped = 0, detailWaiting = 0, unlisted = null } = {}) {
   const seen = new Set();
   const out = [];
-  const add = (key, text, attention = false) => {
+  const add = (key, text, attention = false, extra = null) => {
     const t = String(text || "").trim();
     const fold = t.toLowerCase();
     if (!t || seen.has(fold)) return;
     seen.add(fold);
-    out.push({ key, text: t, attention });
+    out.push({ key, text: t, attention, ...(extra || {}) });
   };
   for (const raw of warnings || []) {
     const w = String(raw || "").trim();
@@ -38,5 +40,7 @@ export function buildNotices({ warnings = [], historyUnread = 0, goneFromAcc = 0
   if (num(goneFromAcc) > 0) add("gone", goneText(goneFromAcc));
   if (num(ungrouped) > 0) add("ungrouped", ungroupedText(ungrouped));
   if (num(detailWaiting) > 0) add("detailWaiting", detailWaitingText(detailWaiting));
+  const missing = Array.isArray(unlisted?.rfis) ? unlisted.rfis.filter((r) => r && r.id) : [];
+  if (num(unlisted?.count) > 0) add("unlisted", unlistedText(num(unlisted.count)), false, { rfis: missing });
   return [...out.filter((x) => x.attention), ...out.filter((x) => !x.attention)];
 }

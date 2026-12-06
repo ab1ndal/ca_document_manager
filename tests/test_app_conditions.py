@@ -1309,6 +1309,32 @@ def test_increment_starter_leaves_no_rfi_unlisted(senv):
     assert plain["id"] not in inc_only and inc2["id"] in inc_only  # All RFIs is what lists it
 
 
+def test_unlisted_rfis_are_the_marked_ones_no_shared_view_lists(senv):
+    """Coverage for PM / Admin: RFIs NYA took part in that no shared view lists, by number;
+    a private view does not count; a shared view that lists them clears the notice."""
+    store = senv.store
+    inc2 = fx.make_rfi(title="INC 2 - Plates", customAttributes=[fx.increment_attr(None)])
+    plain = fx.make_rfi(title="Plain question", customAttributes=[fx.increment_attr(None)])
+    store.upsert_detail_rows(P, [inc2, plain])
+    cp.apply_rules(store, P, rederive_limit=None)
+    assert _starter(senv, {**INC_BODY, "withAll": False}).status_code == 201
+    r = senv.http.get(f"{BASE}/coverage/unlisted", headers=PM_AUTH)
+    assert r.status_code == 200, r.text
+    got = r.json()
+    numbers = [x["number"] for x in got["rfis"]]
+    assert got["count"] == len(numbers) and plain["customIdentifier"] in numbers
+    assert inc2["customIdentifier"] not in numbers
+    assert numbers == sorted(numbers)
+    assert senv.http.get(f"{BASE}/coverage/unlisted", headers=AUTH).status_code == 403  # Staff
+    assert new_view(senv, headers=PM_AUTH).status_code == 201  # private: still unlisted
+    again = senv.http.get(f"{BASE}/coverage/unlisted", headers=ADMIN_AUTH).json()
+    assert plain["customIdentifier"] in [x["number"] for x in again["rfis"]]
+    assert new_view(senv, headers=PM_AUTH, name="Everything",
+                    visibility="shared").status_code == 201
+    assert senv.http.get(f"{BASE}/coverage/unlisted", headers=PM_AUTH).json() == {
+        "count": 0, "rfis": []}
+
+
 def test_increment_starter_without_all_creates_only_increments(senv):
     r = _starter(senv, {**INC_BODY, "withAll": False})
     assert r.status_code == 201, r.text

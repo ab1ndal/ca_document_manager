@@ -508,6 +508,8 @@ class _HealthCache:
 
 
 HEALTH_CACHE = _HealthCache()
+# "RFIs in no view" (`ViewService.unlisted_rfis`), per (cache store, project, generation)
+UNLISTED_CACHE = _HealthCache()
 
 
 def coverage_counts(store, cache_store, project_id: str, *, generation_ttl: float,
@@ -1849,6 +1851,42 @@ class ViewService:
         view = self._own_view(view_id, user)
         return self._view_rows(view, user, parse_query(q), fields, t0=t0, project=project,
                                group=group, notices=notices, gen=gen, nya_full=nya_full)
+
+    def unlisted_rfis(self) -> dict:
+        """The RFIs NYA took part in (marked, in scope, not ignored: every group's rows) that
+        no shared view lists, in any bucket (included, needs review or rejected), as
+        `{"count": n, "rfis": [{id, number, title}]}` by RFI number. RFIs still waiting for
+        their detail are left out (no view shows them yet). Once per view generation
+        (`UNLISTED_CACHE`, like the coverage counts); never writes."""
+        gen = self._generation()
+        return UNLISTED_CACHE.get((id(self._cache_store), self.project_id, gen),
+                                  lambda: self._unlisted(gen), self._cache_store)
+
+    def _unlisted(self, gen: str) -> dict:
+        project = self.store.get_project(self.project_id) or {}
+        _, cctx = self._cached_ctx(gen, "conditions", lambda: (
+            self._conditions_ctx(project=project)))
+        plans = []
+        for view in self.store.list_views(self.project_id, "rfi", None):
+            if view.get("visibility") != "shared":
+                continue
+            plan = self._plan(view, cctx, [])
+            decisions = (self.store.get_view_decisions(self.project_id, view["id"])
+                         if plan.base is not None else {})
+            plans.append((plan, decisions, parse_query(view.get("query"))))
+        rows, _, _, _ = self._group_rows(cctx, None, "all", project, gen)
+        out = []
+        for rfi in rows:
+            if not rfi.has_detail:
+                continue
+            if any(self._select(rfi, plan, decisions, saved, []) is not None
+                   for plan, decisions, saved in plans):
+                continue
+            out.append({"id": str(rfi.data.get("id") or ""),
+                        "number": str(rfi.data.get("customIdentifier") or ""),
+                        "title": str(rfi.data.get("title") or "")})
+        out.sort(key=lambda r: (r["number"] == "", r["number"]))
+        return {"count": len(out), "rfis": out}
 
     def _select(self, rfi: StoredRfi, plan: _ViewPlan, decisions: dict, saved: list[str],
                 terms: list[str]) -> tuple[str, dict] | None:
