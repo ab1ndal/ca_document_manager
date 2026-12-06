@@ -104,6 +104,9 @@ PD = `.../2026-12-05-people-directory.md`.
     answers + submittals (off) + cell lock + TODO docs = `release/next2` HEAD (consider splitting 8 into:
     ops/dashboard `ef7bca9`; answers `f5c8211`; submittals `6902198`; cell lock HEAD). Submittals switch-on
     after Task 0 probe + Task 14.
+  - **People directory building** on defaults (Q13-Q20) on `feat/people-directory` (worktree
+    `.claude/worktrees/people`, test DB `cadocmgr_test_people`, migration **25**): Tasks 0-10, then Codex +
+    Claude review + one fix round. No real Graph calls; CSV path until IT grants `User.Read.All`.
     (`docs/superpowers/plans/2026-12-06-submittals-view.md`; user: plan + implement by Monday, mirror the RFI view).
 **Release and live access**
 1. How do stages 1-6 go to `main`? **Default:** PRs in build order from each stage's merge commit on
