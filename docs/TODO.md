@@ -66,6 +66,12 @@ PD = `.../2026-12-05-people-directory.md`.
     the Included sheet (matches the screen; overrides answer 13 detail). **Monday Qs:** (a) >6 phases with the
     Increment field needs a new engine operator — build? (b) unlisted check 5.8 s cold (UCSF copy: 1 RFI,
     03665) — default: add to pre-warm; (c) Needs review sheet also follows the highlight filter — default yes.
+  - Submittals view plan drafted + hardened (research, 5 angles, 4 council rounds, 73 findings applied; 1072
+    lines, migration 22, Tasks 0-14); final convergence pass running. Task 0 = live read-only ACC probe of
+    the Submittals API: needs ACC tokens (live ones are the server's; using them could race its token
+    refresh) -> do with the user's ACC login together with the C3 check.
+  - Plans running: cell lock + live updates (`2026-12-06-cell-lock-live-updates.md`), people directory
+    revised firm-list-first from Entra.
   - In progress: the Submittals view plan
     (`docs/superpowers/plans/2026-12-06-submittals-view.md`; user: plan + implement by Monday, mirror the RFI view).
 **Release and live access**
