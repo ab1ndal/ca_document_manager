@@ -102,6 +102,7 @@ from backend.store import (
     CONNECTION_CHANGED,
     LEGACY_CONNECTION_ID,
     PLATFORM_PROJECT_LOCKED,
+    SYNCABLE_STATUSES,
     check_project_name,
     error_text,
     is_syncable,
@@ -1046,19 +1047,33 @@ def _add_routes(app: FastAPI) -> None:
 
     @app.get("/api/health")
     def health(request: Request):
-        """Unauthenticated, so aggregate only: no project ids, names or accounts."""
+        """Unauthenticated, so aggregate only: no project ids, names or accounts. `stale` is
+        true when the database is unreachable (freshness cannot be proven) or a project that
+        synced before is no longer syncable (`disconnected`: a dead ACC token, the
+        integration removed, ...); always 200 (the platform health check must not restart
+        the instance for a problem a restart cannot fix)."""
         st = request.app.state
         ok = st.db.ensure()
         out = dict(_EMPTY_HEALTH)
+        disconnected = 0
         if ok:
             try:
+                rows = _syncable_health(st.store)
                 out = aggregate_health([st.store.sync_health(p["id"])
-                                        for p, _, syncable in _syncable_health(st.store)
-                                        if syncable])
+                                        for p, _, syncable in rows if syncable])
+                disconnected = sum(
+                    1 for p, _, syncable in rows
+                    if not syncable and p.get("status") in SYNCABLE_STATUSES
+                    and (st.store.get_sync_state(p["id"], "incremental")
+                         or st.store.get_sync_state(p["id"], "full")))
             except Exception as e:  # noqa: BLE001 - health never errors
                 logger.warning("health: database check failed: %s", e)
                 ok = False
-        return {**out, "version": APP_VERSION, "db": ok}
+                out, disconnected = dict(_EMPTY_HEALTH), 0
+        if not ok or disconnected:
+            out = {**out, "stale": True}
+        return {**out, "disconnected": disconnected, "version": APP_VERSION, "db": ok,
+                "ok": ok and not out["stale"]}
 
     @app.get("/api/admin/health")
     def admin_health(request: Request, user: User = Depends(require_admin)):

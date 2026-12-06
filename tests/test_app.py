@@ -557,11 +557,73 @@ def test_health_aggregate_has_no_project_ids(env, clock):
     assert r.status_code == 200
     body = r.json()
     assert set(body) == {"running", "lastIncrementalSuccessAt", "lastFullSuccessAt",
-                         "lastError", "stale", "version", "db"}
+                         "lastError", "stale", "version", "db", "ok", "disconnected"}
     assert body["db"] is True and body["lastFullSuccessAt"] == clock().isoformat()
     text = r.text
     for secret in (P, other, "Test project", "Project other-1", "NYA"):
         assert secret not in text
+
+
+def test_health_db_down_reports_stale_and_not_ok(env, clock, monkeypatch):
+    full_sync(env, clock)
+    monkeypatch.setattr(env.app.state.db, "ensure", lambda: False)
+    r = env.http.get("/api/health")
+    assert r.status_code == 200
+    body = r.json()
+    assert (body["stale"], body["ok"], body["db"], body["disconnected"]) == (True, False, False, 0)
+
+
+def test_health_db_check_exception_reports_stale(env, clock, monkeypatch):
+    full_sync(env, clock)
+
+    def boom(pid):
+        raise RuntimeError("db gone")
+
+    monkeypatch.setattr(env.store, "sync_health", boom)
+    r = env.http.get("/api/health")
+    assert r.status_code == 200
+    body = r.json()
+    assert (body["stale"], body["ok"], body["db"]) == (True, False, False)
+
+
+def test_health_ok_true_when_db_up_and_fresh(env, clock):
+    full_sync(env, clock)
+    body = env.http.get("/api/health").json()
+    assert (body["stale"], body["ok"], body["db"], body["disconnected"]) == (False, True, True, 0)
+
+
+def test_health_body_has_no_project_ids(env, clock):
+    full_sync(env, clock)
+    env.store.clear_connection(P, by="system")
+    text = env.http.get("/api/health").text
+    for secret in (P, "Test project", "NYA"):
+        assert secret not in text
+
+
+def test_health_stale_when_active_project_disconnected(env, clock):
+    full_sync(env, clock)
+    env.store.update_project(P, {"status": "active"}, "admin@nya.com")
+    assert env.http.get("/api/health").json()["ok"] is True
+    env.store.clear_connection(P, by="system")  # as a dead refresh token does
+    r = env.http.get("/api/health")
+    body = r.json()
+    assert (body["stale"], body["ok"], body["disconnected"]) == (True, False, 1)
+    assert P not in r.text and "Test project" not in r.text
+
+
+def test_health_setup_project_not_counted(env, clock):
+    full_sync(env, clock)
+    _second_project(env.store, "fresh-1")  # setup, never synced, not connected
+    body = env.http.get("/api/health").json()
+    assert (body["disconnected"], body["stale"], body["ok"]) == (0, False, True)
+
+
+def test_health_archived_project_not_counted(env, clock):
+    full_sync(env, clock)
+    env.store.clear_connection(P, by="system")
+    env.store.update_project(P, {"status": "archived"}, "admin@nya.com")
+    body = env.http.get("/api/health").json()
+    assert (body["disconnected"], body["stale"]) == (0, False)
 
 
 def test_admin_health_requires_admin(env, clock):
