@@ -215,6 +215,10 @@ class LiveHub:
             if enabled else None
         self._timers = _Timers(self._submit) if enabled else None
 
+    def now(self) -> datetime:
+        """The hub's aware UTC now: the stream cursor domain (`hello.now`, `tick.now`)."""
+        return self._clock()
+
     # ------------------------------------------------------------ subscribers
 
     def subscribe(self, sub: Subscriber) -> None:

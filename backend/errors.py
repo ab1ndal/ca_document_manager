@@ -221,3 +221,10 @@ class TooManyStreams(Exception):
     def __init__(self):
         super().__init__("too many live streams")
 
+
+class BadSession(Exception):
+    """400 {"error": "bad_session"}: a live stream or cell lock call whose tab `session` is
+    not 16-64 of [A-Za-z0-9_-] (`backend.cell_locks.valid_session`)."""
+
+    def __init__(self):
+        super().__init__("bad session")

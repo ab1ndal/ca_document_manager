@@ -11,7 +11,9 @@ plan Task 5). All routes under `/api/projects/{pid}`, `view` first (`project_acc
 - `GET /internal-columns/{id}/values` (`edit_settings`): every value of one column, audited
   `internal_values_read`.
 - `GET /views/{view}/internal-values?rfiId=`: the detail panel's NYA fields of one RFI.
-- `PUT /views/{view}/internal-values` (`edit_internal`): one cell, compare-and-set.
+- `PUT /views/{view}/internal-values` (`edit_internal`): one cell, compare-and-set. With
+  live updates on, a live NYA cell edit lock of someone else refuses it (423 `locked`, the
+  holder by name); the caller's own lock (`lease`, else `session`) is released by the save.
 - `POST /views/{view}/internal-columns/copy` / `.../preset`: column definitions from other views
   / a log layout, in one view write.
 - `GET|PUT /log-layouts?kind=`, `GET /views/{view}/log-layouts`: the project's log formats, per
@@ -30,6 +32,9 @@ submittal column are written on submittal rows (`rfiId` is read as the item id; 
 be listed by the view, `ViewService.listed_in_view` of the view's kind), and audited with
 `itemKind` / `itemNumber` (RFI rows keep `rfi` / `rfiNumber`).
 
+One target check (`_check_cell_target`) serves the value write, the detail panel read and
+the cell lock routes (`backend.app_live`), so their refusals can't drift apart.
+
 People are named by their stored display name only, else "A teammate" (`who`): never an
 email, oid or `oid|upn`. Every write forgets this process's cached `internal_stamp`. Value
 writes, column edits and the layout setting are no view input (`runtime._NO_PREWARM`)."""
@@ -42,6 +47,7 @@ from fastapi import Body, Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
+from backend import cell_locks as cl
 from backend import internal_columns as ic
 from backend import item_kinds
 from backend import log_layouts as LL
@@ -49,13 +55,14 @@ from backend.access import allowed
 from backend.api_deps import ProjectCtx, check_kind, json_response, project_access
 from backend.app_conditions import _can_edit, _stale_view, _view_json, stored_view
 from backend.conditions.presets import view_columns
-from backend.errors import (DuplicateName, Forbidden, InternalValueConflict, NotFound,
-                            StaleInternalColumn, StaleView)
+from backend.errors import (BadSession, CellLocked, DuplicateName, Forbidden,
+                            InternalValueConflict, NotFound, StaleInternalColumn, StaleView)
 from backend.internal_columns import TEAMMATE, who  # noqa: F401  (re-exported)
 from backend.store import view_columns_ok
 from backend.views import _owner_key, forget_internal_stamp
 
-__all__ = ["add_internal_routes", "who", "TEAMMATE", "MAX_BODY_BYTES"]
+__all__ = ["add_internal_routes", "who", "TEAMMATE", "MAX_BODY_BYTES",
+           "CellTargetRefused"]
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +72,16 @@ _ID = ic.ID_RE.pattern
 
 class BodyTooLarge(Exception):
     """413 {"error": "too_large"}: a request body over MAX_BODY_BYTES (refused unparsed)."""
+
+
+class CellTargetRefused(Exception):
+    """`{"error": code}` with `status`: a cell target `_check_cell_target` refuses
+    (column_archived 409, column_not_in_view 409 / 403, not_in_view 409)."""
+
+    def __init__(self, code: str, status: int):
+        super().__init__(code)
+        self.code = code
+        self.status = status
 
 
 async def _capped(request: Request) -> None:
@@ -113,6 +130,10 @@ class ValueBody(_Body):
     columnId: str = Field(pattern=_ID)
     value: Any = None
     expectedVersion: StrictInt | None = Field(None, ge=1)
+    # the caller's cell edit lock (live updates): its lease, else its tab session; both
+    # optional (old tabs send neither and save while nobody holds the cell)
+    lease: str | None = Field(None, min_length=1, max_length=64)
+    session: str | None = Field(None, max_length=64)
 
 
 class CopyBody(_Body):
@@ -280,6 +301,67 @@ def _view_target(store, ctx: ProjectCtx, view_id: str) -> dict:
     return view
 
 
+def _audit_target(saved: dict, column: dict, kind: str, item_id: str,
+                  number: str | None) -> dict:
+    """The audit detail naming a cell (value writes, lock take-overs): the view only when it
+    is shared (the audit is readable by PMs), the RFI by number, another kind's item by its
+    kind and number (the item id stays under `rfi`, as decisions)."""
+    shared = saved["visibility"] == "shared"
+    audit = {"column": column["id"], "columnName": column["name"],
+             "view": saved["id"] if shared else None,
+             "viewName": saved["name"] if shared else None,
+             "rfi": item_id}
+    if kind == "rfi":
+        audit["rfiNumber"] = number
+    else:
+        audit.update({"itemKind": kind, "itemNumber": number})
+    return audit
+
+
+def _check_cell_target(store, ctx: ProjectCtx, saved: dict, column_id: str | None,
+                       item_id: str) -> tuple[dict | None, str | None]:
+    """The one check of an NYA cell target on a visible view `saved` (`_visible_view`: 404
+    before this), shared by the value write, the detail panel read and the cell lock routes
+    (council C4), in order:
+    - the column (`column_id` None: none, the detail panel) exists (404), is not archived
+      (409 `column_archived`), is of the view's kind (409 `column_not_in_view`), may be
+      listed on the view and is (403 `column_not_in_view`);
+    - the item is stored and live, read per kind (404);
+    - the view lists it (409 `not_in_view`).
+    -> (column, item number). Refusals: NotFound / CellTargetRefused."""
+    kind = _view_kind(saved)
+    column = None
+    if column_id is not None:
+        column = next((c for c in store.list_internal_columns(ctx.pid, include_archived=True)
+                       if c["id"] == column_id), None)
+        if column is None:
+            raise NotFound()
+        if column["archivedAt"] is not None:
+            raise CellTargetRefused("column_archived", 409)
+        if ic.kind_of(column) != kind:  # a column of another kind than the view's
+            raise CellTargetRefused("column_not_in_view", 409)
+        if not ic.may_list(column, saved) or column["key"] not in _listed_keys(saved):
+            raise CellTargetRefused("column_not_in_view", 403)
+    live, number = _item_number(store, ctx.pid, kind, item_id)
+    if not live:
+        raise NotFound()
+    if not _views_of(ctx, kind).listed_in_view(saved, item_id):
+        raise CellTargetRefused("not_in_view", 409)
+    return column, number
+
+
+def _session_of(raw: str | None) -> str | None:
+    """A body's optional tab session: None, or valid (else 400 bad_session)."""
+    if raw is not None and not cl.valid_session(raw):
+        raise BadSession()
+    return raw
+
+
+def live_on(request: Request) -> bool:
+    """LIVE_UPDATES (the kill switch): off -> no stream, no locks, value writes ignore locks."""
+    return bool(getattr(request.app.state.settings, "live_updates", True))
+
+
 def _write_errors(e: Exception, ctx: ProjectCtx) -> JSONResponse:
     """The shared refusals of the column writes."""
     if isinstance(e, ic.InvalidColumn):
@@ -344,6 +426,8 @@ def _kind_detail(detail: dict, kind: str) -> dict:
 def add_internal_routes(app: FastAPI) -> None:
     app.add_exception_handler(BodyTooLarge, lambda request, e: JSONResponse(
         {"error": "too_large"}, status_code=413))
+    app.add_exception_handler(CellTargetRefused, lambda request, e: JSONResponse(
+        {"error": e.code}, status_code=e.status))
 
     def store_of(request: Request):
         return request.app.state.store
@@ -508,14 +592,7 @@ def add_internal_routes(app: FastAPI) -> None:
                       ctx: ProjectCtx = Depends(project_access("view"))):
         store = store_of(request)
         saved = _visible_view(store, ctx, view)
-        kind = _view_kind(saved)
-        if kind == "rfi":
-            if store.get_rfi(ctx.pid, rfi_id) is None:
-                raise NotFound()
-        elif not _item_number(store, ctx.pid, kind, rfi_id)[0]:
-            raise NotFound()
-        if not _views_of(ctx, kind).listed_in_view(saved, rfi_id):  # as put_value
-            return _err("not_in_view", 409)
+        _check_cell_target(store, ctx, saved, None, rfi_id)  # as put_value
         columns = _listable_on(store, ctx.pid, saved)
         cells = (store.get_internal_cell(ctx.pid, [c["id"] for c in columns], rfi_id)
                  if columns else {})
@@ -530,18 +607,9 @@ def add_internal_routes(app: FastAPI) -> None:
     def put_value(request: Request, view: str, body: ValueBody,
                   ctx: ProjectCtx = Depends(project_access("edit_internal"))):
         store = store_of(request)
+        session = _session_of(body.session)
         saved = _visible_view(store, ctx, view)
-        column = next((c for c in store.list_internal_columns(ctx.pid, include_archived=True)
-                       if c["id"] == body.columnId), None)
-        if column is None:
-            raise NotFound()
-        if column["archivedAt"] is not None:
-            return _err("column_archived", 409)
-        kind = _view_kind(saved)
-        if ic.kind_of(column) != kind:  # a column of another kind than the view's
-            return _err("column_not_in_view", 409)
-        if not ic.may_list(column, saved) or column["key"] not in _listed_keys(saved):
-            return _err("column_not_in_view", 403)
+        column, number = _check_cell_target(store, ctx, saved, body.columnId, body.rfiId)
         try:
             ic.validate_value(column, body.value)
         except ic.InvalidValue as e:
@@ -549,31 +617,16 @@ def add_internal_routes(app: FastAPI) -> None:
             kept = (stored.get(column["id"]) or {}).get("value")
             if kept is None or not ic.same_value(body.value, kept):  # a retired choice kept
                 return _err(e.code, 400)
-        if kind == "rfi":
-            rfi = store.get_rfi(ctx.pid, body.rfiId)
-            if rfi is None:
-                raise NotFound()
-            number = (rfi.data or {}).get("customIdentifier")
-        else:
-            live, number = _item_number(store, ctx.pid, kind, body.rfiId)
-            if not live:
-                raise NotFound()
-        if not _views_of(ctx, kind).listed_in_view(saved, body.rfiId):
-            return _err("not_in_view", 409)
-        shared = saved["visibility"] == "shared"
-        audit = {"column": column["id"], "columnName": column["name"],
-                 "view": saved["id"] if shared else None,
-                 "viewName": saved["name"] if shared else None,
-                 "rfi": body.rfiId}
-        if kind == "rfi":
-            audit["rfiNumber"] = number
-        else:  # the item id stays under `rfi` (as decisions); its kind and number named
-            audit.update({"itemKind": kind, "itemNumber": number})
+        audit = _audit_target(saved, column, _view_kind(saved), body.rfiId, number)
         try:
             cell = store.set_internal_value(
                 ctx.pid, column_id=column["id"], rfi_id=body.rfiId, value=body.value,
                 expected_version=body.expectedVersion, by=_by(ctx), by_name=ctx.user.name,
-                audit=audit)
+                audit=audit, lease_id=body.lease, session_id=session,
+                ignore_locks=not live_on(request))
+        except CellLocked as e:  # someone else edits this cell: nothing written
+            return json_response(cl.locked_json(e.current, viewer_session=session,
+                                                viewer_key=_by(ctx)), 423)
         except InternalValueConflict as e:
             return _err("conflict", 409, **_cell_json(e.current))
         except ic.InvalidValue as e:

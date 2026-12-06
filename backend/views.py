@@ -2865,6 +2865,11 @@ class ViewService:
             # the stamp first: an edit committed between the two reads leaves this payload's
             # stamp different from the next refresh's, so the tab reloads once
             internal["internalStamp"] = self.internal_stamp()
+            # live updates: the cursor the stream catches up from (server time, taken before
+            # the values are read) and the column definitions this answer was built with
+            internal["internalReadAt"] = self.now().astimezone(timezone.utc).isoformat()
+            internal["internalColumnsStamp"] = self.store.internal_columns_stamp(
+                self.project_id, self.kind)
             t_ov = time.perf_counter()
             overlay(self.store, self.project_id, view, out, nya_keys,
                     preview=None if nya_full else NOTES_PREVIEW)

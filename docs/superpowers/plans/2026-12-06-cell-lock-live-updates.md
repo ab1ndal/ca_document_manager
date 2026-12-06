@@ -797,6 +797,42 @@ Add `timeout_graceful_shutdown: 10` to `uvicorn_kwargs` as the backstop. This is
 
 **Acceptance:** all tests green. The smoke check passes. The obs metrics exclude streams.
 
+**Build notes (Task 4, 2026-12-06):**
+- `_check_cell_target(store, ctx, saved, column_id, item_id) -> (column, item number)` takes the
+  already visible view (`_visible_view` stays the 404 before it); `column_id=None` is the detail
+  panel (item checks only). Refusals raise `CellTargetRefused(code, status)`, mapped by one
+  handler. `put_value` now validates the value after the target checks (an invalid value on an
+  item the view does not list answers 409 `not_in_view`, not 400); its existing tests are
+  unchanged and green. `_audit_target` builds the value-write and take-over audit detail (view
+  names only for shared views).
+- Lock bodies take `session` as a plain string and answer 400 `bad_session` when it is not
+  16-64 of `[A-Za-z0-9_-]` (the REST table's 400); `ValueBody.session` does the same. Ids keep
+  `ValueBody`'s rules (422 on an oversize `itemId` or a bad `columnId`).
+- The renew 410 `reason` is read after the refused renew: no live row -> `expired`; the same
+  lease + holder -> `max_hold`; any other live row -> `taken_over` with its holder's name.
+- `app.state.live` is a disabled `LiveHub(None, enabled=False)` from `create_app` until the
+  lifespan starts the real one, so the stream answers 503 `live_off` without a lifespan
+  (route tests) and with `LIVE_UPDATES=0`. With an injected store the lifespan feeds the hub
+  from the store's `add_live_listener` (`MemoryListener`).
+- `PgListener` runs with `pass_seconds=2` (`app.LIVE_LISTENER_PASS_SECONDS`): a shutdown waits
+  for the end of the current pass; with the default 5 s the local smoke took 3.7 s to exit,
+  with 2 s 0.6 s. The keepalive `SELECT 1` runs every 2 s per instance.
+- `User.exp` is not part of a user's equality (`field(compare=False)`).
+- `obs`: `SKIP_LOG_ROUTES` routes are now logged for any status >= 400 (before: >= 500), so a
+  410 renew shows; stream ends are counted in `metrics()["streams"]`
+  (`closed`, `seconds`, `errors`).
+- `main`: uvicorn re-raises the captured signal after a graceful shutdown, so on Windows a
+  CTRL_BREAK exit has code 3 (smoke only; App Service sends SIGTERM).
+- The RFI golden file (`tests/golden/rfi_routes.json`) gained `internalReadAt` and
+  `internalColumnsStamp` on the rows answers with NYA fields (regenerated on purpose).
+- Smoke (local, dev auth, `cadocmgr_test_lock_perf`, a copy of `cadocmgr_dev`): `hello` at once,
+  `: ping` every 15 s, a `PUT internal-values` -> `cells` within 0.1 s, acquire -> `lock`,
+  save with the lease -> `cells` then `unlock{saved, version}`; CTRL_BREAK (Windows'
+  SIGTERM) -> `event: bye` (`shutdown`, random retry) and exit in 0.6 s.
+- Open: a take-over by Staff ("Edit here") checks the holder on a read before the store's
+  take-over transaction; a lock that changes hands in between (to another person) would be
+  taken by Staff. The store has no "expected holder" argument (hot file, Task 2).
+
 ---
 
 ### Task 5: Client data layer (`liveStream.js`, `cellLocks.js`, api, reducer)

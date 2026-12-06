@@ -38,8 +38,13 @@ snapshot_logger = logging.getLogger("backend.metrics")
 
 SLOW_REQUEST_MS = 8000.0
 _RID_RE = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
-# polled by the availability test / sent by every browser: still counted, never a line
-SKIP_LOG_ROUTES = frozenset({"/api/health", "/api/client-events"})
+# polled by the availability test / sent by every browser / an editor's lock heartbeat (one
+# per 7 s): still counted, never a line unless slow or failing (status >= 400)
+SKIP_LOG_ROUTES = frozenset({"/api/health", "/api/client-events",
+                             "/api/projects/{pid}/views/{view}/cell-locks/renew"})
+# Live streams (SSE) last minutes by design: kept out of the latency histograms, hour buckets
+# and slow counts; counted as `streams` (closed, total seconds) instead.
+STREAM_ROUTES = frozenset({"/api/projects/{pid}/views/{view}/live"})
 # Streamed file downloads are timed to the last byte: long by nature, never "slow".
 SLOW_EXEMPT_MARK = "/attachments"
 # Methods counted under their own name; any other token (the server accepts any) counts as
@@ -164,6 +169,7 @@ _client: dict = {}
 _client_errors: collections.deque = collections.deque(maxlen=CLIENT_ERROR_RING)
 _gc: dict[str, float] = defaultdict(float)
 _gc_started: dict[int, float] = {}
+_streams: dict[str, float] = {"closed": 0, "seconds": 0.0, "errors": 0}
 _started_at = time.time()
 
 
@@ -248,6 +254,9 @@ def _finish(method: str, route: str, status: int, ms: float, rid: str,
             project: str | None = None) -> None:
     if method not in KNOWN_METHODS:
         method = "OTHER"
+    if route in STREAM_ROUTES:
+        _finish_stream(method, route, status, ms, rid, project)
+        return
     slow = ms >= SLOW_REQUEST_MS and SLOW_EXEMPT_MARK not in route
     error = status >= 500
     slot = _now_slot()
@@ -274,13 +283,36 @@ def _finish(method: str, route: str, status: int, ms: float, rid: str,
                 p["n"] += 1
                 p["errors"] += int(error)
                 p["slow"] += int(slow)
-    if route in SKIP_LOG_ROUTES and not slow and not error:
+    if route in SKIP_LOG_ROUTES and not slow and status < 400:
         return
     data = {"rid": rid, "method": method, "route": route, "status": status, "ms": round(ms, 1)}
     if project is not None:
         data["project"] = project
     logger.log(logging.WARNING if slow or error else logging.INFO, "request",
                extra={"data": data})
+
+
+def _finish_stream(method: str, route: str, status: int, ms: float, rid: str,
+                   project: str | None) -> None:
+    """A live stream ended (or was refused): no histogram, hour bucket or slow count; the
+    stream counters, and one INFO line (WARNING on a 5xx)."""
+    error = status >= 500
+    with _lock:
+        _streams["closed"] += 1
+        _streams["seconds"] += ms / 1000.0
+        _streams["errors"] += int(error)
+    data = {"rid": rid, "method": method, "route": route, "status": status,
+            "ms": round(ms, 1), "stream": True}
+    if project is not None:
+        data["project"] = project
+    logger.log(logging.WARNING if error else logging.INFO, "request", extra={"data": data})
+
+
+def stream_metrics() -> dict:
+    """{closed, seconds, errors} of the live streams since start."""
+    with _lock:
+        return {"closed": int(_streams["closed"]), "seconds": round(_streams["seconds"], 1),
+                "errors": int(_streams["errors"])}
 
 
 # ------------------------------------------------------------------ view builds, browser
@@ -420,7 +452,8 @@ def metrics() -> dict:
     gc_stats = {k: round(v, 1) for k, v in list(_gc.items())}  # see _gc_callback: no lock
     return {"uptime_s": round(time.time() - _started_at), "rss_mb": rss_mb(),
             "threads": threading.active_count(), "routes": routes, "gc": gc_stats,
-            "projects": projects, "views": views, "client": client}
+            "projects": projects, "views": views, "client": client,
+            "streams": stream_metrics()}
 
 
 def snapshot_line() -> dict:
@@ -464,4 +497,5 @@ def reset() -> None:
         _projects.clear()
         _views.clear()
         _client_reset()
+        _streams.update({"closed": 0, "seconds": 0.0, "errors": 0})
     _gc.clear()
