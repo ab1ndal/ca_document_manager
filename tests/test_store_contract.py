@@ -5796,6 +5796,8 @@ def test_migration_18_item_kind_default(pg_store, clock):
 
 
 def test_internal_value_clear_keeps_tombstone_version(store, clock):
+    from backend import internal_columns as ic
+
     from backend.errors import InternalValueConflict
 
     _ic_setup(store)
@@ -5805,7 +5807,7 @@ def test_internal_value_clear_keeps_tombstone_version(store, clock):
     assert cleared["value"] is None and cleared["version"] == 2
     vc = store.get_view_def(P, "inc-3")["created_at"]
     assert store.get_internal_values(P, ["hot"], "inc-3", vc) == {
-        ("hot", "r1"): ("null", 2, "text")}
+        "hot": ic.ColumnValues("text", {"r1": ("null", 2)}, frozenset())}
     with pytest.raises(InternalValueConflict) as e:
         _ic_set(store, hot, "r1", "B", expected=None)
     assert e.value.current["version"] == 2
@@ -5841,6 +5843,8 @@ def test_internal_value_audited_same_transaction(store, clock):
 
 
 def test_internal_values_project_scope_shared_view_scope_separate(store, clock):
+    from backend import internal_columns as ic
+
     views = _ic_setup(store)
     engr = _ic_col(store, "Engr", scope="project")
     n2 = _ic_col(store, "Notes", view="inc-2")
@@ -5851,11 +5855,41 @@ def test_internal_values_project_scope_shared_view_scope_separate(store, clock):
     keys = ["engr", n2["id"], n3["id"]]
     got2 = store.get_internal_values(P, keys, "inc-2", views["inc-2"]["created_at"])
     got3 = store.get_internal_values(P, keys, "inc-3", views["inc-3"]["created_at"])
-    assert got2 == {("engr", "r1"): ('"CB"', 1, "text"), (n2["id"], "r1"): ('"two"', 1, "text")}
-    assert got3 == {("engr", "r1"): ('"CB"', 1, "text"),
-                    (n3["id"], "r1"): ('"three"', 1, "text")}
+    def cv(text):
+        return ic.ColumnValues("text", {"r1": (text, 1)}, frozenset())
+    assert got2 == {"engr": cv('"CB"'), n2["id"]: cv('"two"')}
+    assert got3 == {"engr": cv('"CB"'), n3["id"]: cv('"three"')}
     assert store.get_internal_values(P, keys, "inc-3", views["inc-3"]["created_at"],
                                      ["r9"]) == {}
+    assert store.get_internal_values(P, keys, "inc-3", views["inc-3"]["created_at"],
+                                     ["r1", "r9"]) == got3
+
+
+def test_internal_values_notes_preview(store, clock):
+    from backend import internal_columns as ic
+
+    views = _ic_setup(store)
+    vc = views["inc-3"]["created_at"]
+    notes = _ic_col(store, "Notes", type_="notes")
+    hot = _ic_col(store, "Hot")
+    long_text = 'a "q" \\ é\n' * 30 + "z"  # JSON escapes, a non-ASCII letter
+    _ic_set(store, notes, "r1", long_text)
+    _ic_set(store, notes, "r2", "short")
+    _ic_set(store, notes, "r3", "x")
+    _ic_set(store, notes, "r3", None, expected=1)
+    _ic_set(store, hot, "r1", "t" * 300)
+    keys = [notes["id"], "hot"]
+    for ids in (None, ["r1", "r2", "r3"]):
+        got = store.get_internal_values(P, keys, "inc-3", vc, ids, preview=12)
+        assert got[notes["id"]] == ic.ColumnValues("notes", {
+            "r1": (json.dumps(long_text[:12], ensure_ascii=False), 1), "r2": ('"short"', 1),
+            "r3": ("null", 2)}, frozenset({"r1"}))
+        assert json.loads(got[notes["id"]].cells["r1"][0]) == long_text[:12]
+        assert got["hot"] == ic.ColumnValues("text", {"r1": (json.dumps("t" * 300), 1)},
+                                             frozenset())
+        whole = store.get_internal_values(P, keys, "inc-3", vc, ids)
+        assert json.loads(whole[notes["id"]].cells["r1"][0]) == long_text
+        assert whole[notes["id"]].truncated == frozenset()
 
 
 def test_internal_writes_do_not_move_view_generation(store, clock):

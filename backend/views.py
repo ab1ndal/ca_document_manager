@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from backend import highlights, inc3_log
-from backend.internal_columns import parse_key, split_fields
+from backend.internal_columns import NOTES_PREVIEW, parse_key, split_fields
 from backend.internal_overlay import overlay
 from backend.attachments import display_files
 from backend.activity import received_fallback
@@ -1674,12 +1674,14 @@ class ViewService:
         return ("items" if where == "include" else "review"), meta
 
     def get_view_rows(self, view_id, user, q: str = "", fields=None,
-                      group: str | None = DEFAULT_GROUP, notices: bool = False) -> dict:
+                      group: str | None = DEFAULT_GROUP, notices: bool = False,
+                      nya_full: bool = False) -> dict:
         """A saved view's rows: the view payload plus `viewId`, `hasReview` and `increment` (N
         for a view named "INC N", else None). `q` is applied as typed. Others' private views and
         unknown ids -> NotFound; unknown group -> ValueError("invalid_group"). Only the rows of
         `group` (GROUP_KEYS, default "With NYA now"), plus `group`, `groupCounts`, `coverage`
-        and (when `notices`) `notices` (`_group_payload`)."""
+        and (when `notices`) `notices` (`_group_payload`). `nya_full`: Notes values whole
+        (the export), else cut to a preview (`internal_overlay.overlay`)."""
         t0 = time.perf_counter()
         group = _group_key(group)
         # read first: whatever is read after it is at least as new, so a result cached under
@@ -1689,7 +1691,7 @@ class ViewService:
         cproject.effective_mode(project)  # logs a row still on a retired mode
         view = self._own_view(view_id, user)
         return self._view_rows(view, user, parse_query(q), fields, t0=t0, project=project,
-                               group=group, notices=notices, gen=gen)
+                               group=group, notices=notices, gen=gen, nya_full=nya_full)
 
     def _build_group(self, view: dict, user, terms: list[str], fields, ctx: dict,
                      cctx: ConditionContext, *, saved_query: bool, project: dict | None,
@@ -1917,7 +1919,7 @@ class ViewService:
                    saved_query: bool = True, t0: float | None = None,
                    project: dict | None = None,
                    group: str | None = None, notices: bool = False,
-                   gen: str | None = None) -> dict:
+                   gen: str | None = None, nya_full: bool = False) -> dict:
         """`group` None: every scope row.
         `gen` (`Store.view_generation`, read before anything else of the request): the
         request context and, for a group, the built group (`GROUP_CACHE`) are reused while it
@@ -1950,7 +1952,8 @@ class ViewService:
             # stamp different from the next refresh's, so the tab reloads once
             internal["internalStamp"] = self.internal_stamp()
             t_ov = time.perf_counter()
-            overlay(self.store, self.project_id, view, out, nya_keys)
+            overlay(self.store, self.project_id, view, out, nya_keys,
+                    preview=None if nya_full else NOTES_PREVIEW)
             overlay_ms = (time.perf_counter() - t_ov) * 1000.0
 
         sync = self._sync_warnings(warnings, user, ctx, built.pending)

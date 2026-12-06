@@ -1045,7 +1045,7 @@ class InMemoryStore:
             return out
 
     def get_internal_values(self, project_id, column_ids, view_id, view_created_at,
-                            rfi_ids=None):
+                            rfi_ids=None, *, preview=None):
         with self._lock:
             view = {"id": view_id, "created_at": view_created_at}
             cols = self._internal_cols.get(project_id, {})
@@ -1053,10 +1053,18 @@ class InMemoryStore:
                         if cid in cols and cols[cid]["archivedAt"] is None
                         and cols[cid]["itemKind"] == "rfi" and ic.may_list(cols[cid], view)}
             want = None if rfi_ids is None else set(rfi_ids)
-            return {(cid, item): (jsonlib.dumps(v["value"], ensure_ascii=False), v["version"],
-                                  listable[cid]["type"])
-                    for (p, cid, item), v in self._internal_vals.items()
-                    if p == project_id and cid in listable and (want is None or item in want)}
+            found: dict[str, tuple[dict, set]] = {}
+            for (p, cid, item), v in self._internal_vals.items():
+                if p != project_id or cid not in listable or (want is not None
+                                                              and item not in want):
+                    continue
+                shown, cut = ic.preview_text(listable[cid]["type"], v["value"], preview)
+                cells, truncated = found.setdefault(cid, ({}, set()))
+                cells[item] = (jsonlib.dumps(shown, ensure_ascii=False), v["version"])
+                if cut:
+                    truncated.add(item)
+            return {cid: ic.ColumnValues(listable[cid]["type"], cells, frozenset(truncated))
+                    for cid, (cells, truncated) in found.items()}
 
     def set_internal_value(self, project_id, *, column_id, rfi_id, value, expected_version,
                            by, by_name, audit) -> dict:

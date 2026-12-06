@@ -4,11 +4,9 @@ rows"). Values are no view input: an edit never rebuilds or re-keys a cached gro
 overlay writes only top-level keys of the per-request row copies."""
 from __future__ import annotations
 
-import json
-
 import orjson
 
-from backend.internal_columns import KEY_PREFIX, may_list, parse_key
+from backend.internal_columns import KEY_PREFIX, NOTES_PREVIEW, may_list, parse_key
 from backend.rfi_columns import parse_ts
 
 # a rows request with at most this many rows reads the values of those RFIs only (PK
@@ -24,41 +22,48 @@ def listed_columns(view: dict, columns: list[dict], keys: list[str]) -> list[dic
 
 
 def overlay(store, project_id: str, view: dict, buckets: dict[str, list[dict]],
-            keys: list[str], *, raw: bool = True) -> None:
-    """Set every requested `nya:` key of every row in `buckets` to its stored value (None when
-    there is none, or the column is archived / not listable on `view`) and `row["_internal"]`
-    = {key: version} for keys with a stored row (tombstones too). `raw`: values are embedded
-    as `orjson.Fragment` (the rows route, answered through orjson); else plain Python (answers
-    encoded by `jsonable_encoder`: the decide route and its 409 body). Rows "back with NYA"
-    (`_backWithNya`) also get `_earlierRound`: the keys whose non-null value was written before
-    the return. One store read, plus one when such a row is loaded."""
+            keys: list[str], *, raw: bool = True, preview: int | None = NOTES_PREVIEW) -> None:
+    """Sparse: a row gets a requested `nya:` key only when it has a stored non-null value
+    there (no key = empty: never written, cleared, the column archived or not listable on
+    `view`), and `row["_internal"]` = {key: version} only when it has a stored row for some
+    requested key (tombstones too: their version is the next write's expected version);
+    rows without either carry neither key. `preview`: Notes longer than that many characters
+    are cut to it and their keys listed in `row["_internalTrunc"]` (None: full text). `raw`:
+    values are embedded as `orjson.Fragment` (the rows route, answered through orjson); else
+    plain Python (answers encoded by `jsonable_encoder`: the decide route and its 409 body).
+    Rows "back with NYA" (`_backWithNya`) also get `_earlierRound`: the keys whose non-null
+    value was written before the return. One store read, plus one when such a row is
+    loaded. Writes only top-level keys of the per-request row copies."""
     rows = [r for bucket in buckets.values() for r in bucket]
     col_ids = [cid for cid in (parse_key(k) for k in keys) if cid is not None]
-    for row in rows:
-        for k in keys:
-            row[k] = None
-        row["_internal"] = {}
     if not rows or not col_ids:
         return
     ids = [r.get("id") for r in rows] if len(rows) <= RFI_IDS_MAX else None
     values = store.get_internal_values(project_id, col_ids, view["id"], view.get("created_at"),
-                                       ids)
-    by_rfi: dict[str, list[tuple[str, str, int]]] = {}
-    for (cid, rid), (text, version, _type) in values.items():
-        by_rfi.setdefault(rid, []).append((cid, text, version))
-    flagged: dict[str, dict] = {}
-    for row in rows:
-        cells = by_rfi.get(row.get("id"))
-        if not cells:
-            continue
-        meta = row["_internal"]
-        for cid, text, version in cells:
-            key = KEY_PREFIX + cid
+                                       ids, preview=preview)
+    # requested order, so `_internal` / `_internalTrunc` list keys as the view does
+    cols = [(KEY_PREFIX + cid, values[cid].cells, values[cid].truncated)
+            for cid in dict.fromkeys(col_ids) if cid in values]
+    if not cols:
+        return
+    load = orjson.Fragment if raw else orjson.loads
+    # work in proportion to the stored cells, not rows x columns
+    by_id = {r.get("id"): r for r in rows}
+    metas: dict[str, dict] = {}  # rid -> the row's new `_internal`
+    for key, cells, truncated in cols:
+        for rid, (text, version) in cells.items():
+            row = by_id.get(rid)
+            if row is None:  # a whole-column read: an RFI not in this group
+                continue
+            meta = metas.get(rid)
+            if meta is None:
+                meta = metas[rid] = row["_internal"] = {}
             meta[key] = version
             if text != "null":
-                row[key] = orjson.Fragment(text) if raw else json.loads(text)
-        if row.get("_backWithNya"):
-            flagged[row["id"]] = row
+                row[key] = load(text)
+                if rid in truncated:
+                    row.setdefault("_internalTrunc", []).append(key)
+    flagged = {rid: by_id[rid] for rid in metas if by_id[rid].get("_backWithNya")}
     if not flagged:
         return
     times = store.get_internal_value_times(project_id, col_ids, list(flagged))

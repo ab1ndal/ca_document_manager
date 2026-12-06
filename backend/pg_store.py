@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, NamedTuple
 
+import orjson
 import psycopg
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
@@ -311,30 +312,59 @@ _UPSERT_ICOL = (f"INSERT INTO internal_columns (project_id, {_ICOL_SQL_COLS})"
                 f" VALUES (%(pid)s, {', '.join(f'%({c})s' for c, _ in ic.COLUMN_FIELDS)})"
                 " ON CONFLICT (project_id, id) DO UPDATE SET "
                 + ", ".join(f"{c} = excluded.{c}" for c, _ in ic.COLUMN_FIELDS if c != "id"))
-# the values of the listed columns a view may show (one statement: listable + not archived)
+# The values of the listed columns a view may show: one statement (listable + not archived
+# folded in), ONE row per column (ids, versions and JSON texts each joined into one string;
+# the aggregates of a group see its rows in the same order). Thousands of cells cost a few
+# strings to fetch and split instead of a Python tuple per cell (measured 6.5k RFIs x 6
+# columns: ~60 ms of row fetching alone). JSON text never holds a raw U+001E (jsonb output
+# escapes control characters); an id holding one is caught by the length check.
+# `%(n)s` (NULL = whole): Notes come as their first n + 1 characters, one extraction each
+# (jsonb -> text of whole 2 kB notes was most of the read: ~130 ms for 6.5k); `_icol_values`
+# cuts the ones longer than n.
+_ICOLS_LISTABLE = (
+    "WITH c AS MATERIALIZED (SELECT id, type FROM internal_columns"
+    " WHERE project_id = %(p)s AND item_kind = 'rfi' AND id = ANY(%(cols)s)"
+    " AND archived_at IS NULL"
+    " AND (scope = 'project' OR (view_id = %(view)s AND view_created_at = %(created)s)))")
+_ICOLS_AGG = (
+    "SELECT c.id, c.type, string_agg(v.item_id, chr(30)), string_agg(v.version::text, ','),"
+    " string_agg(COALESCE(CASE WHEN c.type = 'notes' AND %(n)s::int IS NOT NULL"
+    " THEN to_jsonb(left(v.value #>> '{}', %(n)s::int + 1))::text ELSE v.value::text END,"
+    " 'null'), chr(30))")
 _INTERNAL_VALUES_SQL = (
-    "SELECT v.column_id, v.item_id, COALESCE(v.value::text, 'null'), v.version, c.type"
-    " FROM internal_columns c JOIN internal_values v"
-    " ON v.project_id = c.project_id AND v.column_id = c.id"
-    " WHERE c.project_id = %(p)s AND c.item_kind = 'rfi' AND c.id = ANY(%(cols)s)"
-    " AND v.project_id = %(p)s AND v.column_id = ANY(%(cols)s)"  # the PK prefix
-    " AND c.archived_at IS NULL"
-    " AND (c.scope = 'project' OR (c.view_id = %(view)s AND c.view_created_at = %(created)s))")
+    _ICOLS_LISTABLE + " " + _ICOLS_AGG
+    + " FROM c JOIN internal_values v ON v.project_id = %(p)s AND v.column_id = c.id"
+    " GROUP BY c.id, c.type")
 
 # the same for given RFIs (a group of at most `internal_overlay.RFI_IDS_MAX` rows): one PK
 # lookup per (listable column, RFI); OFFSET 0 keeps the planner from flattening the lookups
 # into whole-column scans (measured: ~13 ms vs ~75 ms with `item_id = ANY(...)` for 150 RFIs x
 # 6 columns on 6.5k)
 _INTERNAL_VALUES_BY_ID_SQL = (
-    "WITH c AS MATERIALIZED (SELECT id, type FROM internal_columns"
-    " WHERE project_id = %(p)s AND item_kind = 'rfi' AND id = ANY(%(cols)s)"
-    " AND archived_at IS NULL"
-    " AND (scope = 'project' OR (view_id = %(view)s AND view_created_at = %(created)s)))"
-    " SELECT v.column_id, v.item_id, COALESCE(v.value::text, 'null'), v.version, c.type"
-    " FROM c CROSS JOIN unnest(%(items)s::text[]) AS i(id)"
-    " JOIN LATERAL (SELECT x.column_id, x.item_id, x.value, x.version FROM internal_values x"
+    _ICOLS_LISTABLE + " " + _ICOLS_AGG
+    + " FROM c CROSS JOIN unnest(%(items)s::text[]) AS i(id)"
+    " JOIN LATERAL (SELECT x.item_id, x.value, x.version FROM internal_values x"
     " WHERE x.project_id = %(p)s AND x.column_id = c.id AND x.item_id = i.id OFFSET 0) v"
-    " ON true")
+    " ON true GROUP BY c.id, c.type")
+
+
+def _icol_values(row, preview: int | None) -> tuple[str, ic.ColumnValues]:
+    """One `_INTERNAL_VALUES_SQL` row -> (column id, its cells), Notes over `preview`
+    characters cut (the statement sent at most one character more)."""
+    cid, type_, ids, versions, texts = row
+    ids, texts = ids.split("\x1e"), texts.split("\x1e")
+    versions = list(map(int, versions.split(",")))
+    if not len(ids) == len(texts) == len(versions):
+        raise RuntimeError(f"internal values of column {cid} did not split evenly")
+    cut = set()
+    if type_ == "notes" and preview is not None:
+        for i, text in enumerate(texts):
+            if len(text) > preview + 2:  # a JSON string text is its characters + 2 at least
+                value = orjson.loads(text)
+                if len(value) > preview:
+                    texts[i] = orjson.dumps(value[:preview]).decode()
+                    cut.add(ids[i])
+    return cid, ic.ColumnValues(type_, dict(zip(ids, zip(texts, versions))), frozenset(cut))
 
 
 def _icol_row(r) -> dict:
@@ -1377,13 +1407,13 @@ class PostgresStore:
         return out
 
     def get_internal_values(self, project_id, column_ids, view_id, view_created_at,
-                            rfi_ids=None):
+                            rfi_ids=None, *, preview=None):
         sql = _INTERNAL_VALUES_SQL if rfi_ids is None else _INTERNAL_VALUES_BY_ID_SQL
         with self._tx() as conn:
             rows = conn.execute(sql, {"p": project_id, "cols": list(column_ids),
                                       "view": view_id, "created": view_created_at,
-                                      "items": list(rfi_ids or [])}).fetchall()
-        return {(r[0], r[1]): (r[2], r[3], r[4]) for r in rows}
+                                      "items": list(rfi_ids or []), "n": preview}).fetchall()
+        return dict(_icol_values(r, preview) for r in rows)
 
     @staticmethod
     def _icell(conn, project_id, column_id, rfi_id) -> dict | None:

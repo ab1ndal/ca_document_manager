@@ -1401,11 +1401,13 @@ class Store(Protocol):
         ...
 
     def get_internal_values(self, project_id: str, column_ids: list[str], view_id: str,
-                            view_created_at, rfi_ids: list[str] | None = None
-                            ) -> dict[tuple[str, str], tuple[str, int, str]]:
-        """{(column_id, rfi_id): (value as JSON text, version, column type)}, tombstones
-        ("null") included, only for live columns listable on the view (project scope, or
-        owned by `view_id` created at `view_created_at`). One statement."""
+                            view_created_at, rfi_ids: list[str] | None = None, *,
+                            preview: int | None = None) -> dict[str, Any]:
+        """{column_id: `internal_columns.ColumnValues`} of the live columns listable on the
+        view (project scope, or owned by `view_id` created at `view_created_at`) holding a
+        stored cell (of `rfi_ids` when given): tombstones ("null") included; `preview`: Notes
+        values longer than that many characters come cut (`internal_columns.preview_text`)
+        and named in `truncated`. One statement."""
         ...
 
     def set_internal_value(self, project_id: str, *, column_id: str, rfi_id: str, value,

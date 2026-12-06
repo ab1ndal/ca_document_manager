@@ -785,13 +785,15 @@ def add_condition_routes(app: FastAPI) -> None:
 
     @app.get("/api/projects/{pid}/views/{view}/rows")
     def view_rows(view: str, q: str = "", fields: str | None = None, group: str = "with_nya",
+                  nya_full: bool = Query(False, alias="nyaFull"),
                   ctx: ProjectCtx = Depends(project_access("view"))):
         """`group`: with_nya | open_other | closed | all (conditions mode; else ignored);
-        unknown -> 400 invalid_group. Coverage notices only for those managing the project."""
+        unknown -> 400 invalid_group. Coverage notices only for those managing the project.
+        `nyaFull=true`: NYA Notes values whole (the export), else cut to a preview."""
         try:
             data = ctx.runtime.views.get_view_rows(
                 view, ctx.user, q=q, fields=fields, group=group,
-                notices=allowed(ctx.access, "manage_members"))
+                notices=allowed(ctx.access, "manage_members"), nya_full=nya_full)
         except ValueError as e:
             if str(e) == "invalid_group":
                 return _err("invalid_group", 400)

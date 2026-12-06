@@ -10,7 +10,7 @@ import math
 import re
 import unicodedata
 from datetime import date
-from typing import Any
+from typing import Any, NamedTuple
 
 from backend.store import check_item_kind, fold_name
 
@@ -25,6 +25,27 @@ MAX_NUMBER = 1e15
 MAX_ID_SLUG = 36
 AUDIT_ACTIONS = ("internal_column_created", "internal_column_updated",
                  "internal_column_archived", "internal_column_restored", "internal_value_set")
+# view rows carry Notes values cut to this many characters (`_internalTrunc` names the cut
+# cells); the full text comes from the one-RFI read (`Store.get_internal_cell`)
+NOTES_PREVIEW = 200
+
+
+class ColumnValues(NamedTuple):
+    """The stored cells of one column, as `Store.get_internal_values` reads them."""
+    type: str
+    cells: dict[str, tuple[str, int]]  # rfi id -> (value as JSON text, "null" = cleared; version)
+    truncated: frozenset[str]  # rfi ids whose JSON text is a preview (`NOTES_PREVIEW`)
+
+
+def preview_text(type_: str, value, preview: int | None) -> tuple[Any, bool]:
+    """(the value a view row carries, whether it was cut): Notes longer than `preview`
+    characters are cut to it; anything else, or `preview` None, is kept."""
+    if (preview is not None and type_ == "notes" and isinstance(value, str)
+            and len(value) > preview):
+        return value[:preview], True
+    return value, False
+
+
 _OPTION_ID_RE = re.compile(r"^o([1-9][0-9]{0,8})$")
 _DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 _TEXT_FOLD_RE = re.compile(r"\r\n|[\r\n\t]")
