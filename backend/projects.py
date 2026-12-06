@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from backend.acc.client import AccClient
+from backend.dashboard import DashboardService
 from backend.runtime import RefreshCoordinator
 from backend.errors import NotFound
 from backend.store import SYNCABLE_STATUSES, is_syncable  # noqa: F401 - re-exported
@@ -28,6 +29,9 @@ class ProjectRuntime:
     client: Any
     views: ViewService
     sync: RefreshCoordinator
+    # optional and last: 4-argument test runtimes still build; consumers treat None as
+    # DashboardService(views) (never None from the registry)
+    dashboard: DashboardService | None = None
 
 
 class ProjectRegistry:
@@ -96,7 +100,7 @@ class ProjectRegistry:
             sync.replace_client_if_idle(client, platform_id)
         if self.prewarm is not None:
             self.prewarm.register(views)  # its entry point is warmed even with no recents
-        return ProjectRuntime(project, client, views, sync)
+        return ProjectRuntime(project, client, views, sync, DashboardService(views))
 
     def kick_prewarm(self, project_id: str, *, write: bool = False) -> bool:
         """After a sync run or a write route (`write`: debounced longer): rebuild the

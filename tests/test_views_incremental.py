@@ -32,6 +32,10 @@ def _clear():
     views_mod.LIVE_ROWS.clear()
     views_mod.HEALTH_CACHE.clear()
     views_mod.GENERATIONS.clear()
+    from backend import dashboard
+
+    dashboard.DASHBOARD_FACTS.clear()
+    dashboard.DASHBOARD_MEMOS.clear()
 
 
 @pytest.fixture(params=["memory_store", pytest.param("pg_store", marks=pytest.mark.db)])

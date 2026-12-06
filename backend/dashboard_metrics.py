@@ -11,6 +11,7 @@ import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 
 from backend import inc3_log, nya_ball
 from backend.conditions.fields import PT
@@ -33,9 +34,16 @@ def _ts(value) -> datetime | None:
 
 def _pt_day(at: datetime | None) -> date | None:
     """The Pacific calendar day of a time (the one place UTC becomes a day)."""
-    return at.astimezone(PT).date() if at is not None else None
+    return _pt_day_of(at) if at is not None else None
 
 
+@lru_cache(maxsize=1 << 16)
+def _pt_day_of(at: datetime) -> date:
+    # memoised: a warm dashboard request re-reads every fact's days (~6.5k distinct times)
+    return at.astimezone(PT).date()
+
+
+@lru_cache(maxsize=1 << 16)
 def business_days(start: date, end: date) -> int:
     """Mon-Fri days in (`start`, `end`] (same day = 0; Fri -> Mon = 1; never negative).
     No holidays (phase 1)."""
