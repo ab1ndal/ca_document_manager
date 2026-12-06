@@ -22,7 +22,7 @@ and detail panel of that project within about a second, through Server-Sent Even
 Service instance or several. The existing per-cell version compare-and-set stays as the backstop. The
 view caches never move because of a lock or a live update.
 
-**Architecture (one paragraph):** A new table `cell_locks` (migration **23**, expand-only; see Step 0)
+**Architecture (one paragraph):** A new table `cell_locks` (migration **24**, expand-only; see Global Constraint 1)
 holds one short lease per cell (`project_id, column_id, item_id`). Leases are written by small REST
 routes (acquire / renew / release / take over) that take less than 1 ms of SQL each. Every lock change
 and every NYA value or column write runs `pg_notify('cadocmgr_live', <small JSON>)` **inside its own
@@ -75,7 +75,7 @@ AG Grid 34 (`readOnlyEdit` + `onCellEditRequest`, already used), vitest. No new 
 | Pool auth: `_conninfo_and_auth(settings, options)` -> (conninfo, kwargs or `_connect_kwargs` Entra callable) | `db.py` ~l.81-112 |
 | Server start: `python -m backend.main` -> `uvicorn.run(factory)`, no graceful-shutdown timeout | `main.py`, `docs/deploy/azure.md` l.115 |
 | App Service created with `--http20-enabled true` | `docs/deploy/azure.md` l.159 |
-| Migrations 1-20 applied; 21 reserved (people directory), 22 reserved (submittals) | `db.MIGRATIONS`; plans 2026-12-05-people-directory / 2026-12-06-submittals-view |
+| Migrations 1-20 applied; 21 reserved (people directory); 22 + 23 = submittals (merged into `release/next2` 2026-12-06), so `cell_locks` is **24** | `db.MIGRATIONS`; plans 2026-12-05-people-directory / 2026-12-06-submittals-view |
 | `local_db_refresh` dumps live with `--exclude-table-data` for `SCRUB_TABLES` and asserts those tables exist | `local_db.py` ~l.56, 387, 528 |
 | Request metrics: every request goes through the latency histogram (`obs._finish`); `SLOW_EXEMPT_MARK = "/attachments"` | `obs.py` ~l.44, 247 |
 
@@ -85,15 +85,17 @@ Nothing in the codebase does presence, locks, SSE, WebSockets or LISTEN today.
 
 ## Global Constraints
 
-1. **Migration number (Step 0 of Task 2, blocking):** the assumption is **23**: 21 = people directory,
-   22 = submittals, both reserved and built first. At build time:
+1. **Migration number (Step 0 of Task 2, blocking):** **24** (decided 2026-12-06 at build time: the
+   submittals feature merged into `release/next2` took **22 and 23**, so `db.MIGRATIONS` printed
+   `[1..20, 22, 23]`; 21 stays reserved for the people directory). This plan first assumed 23; every
+   "migration 23" of this feature is now 24. At build time re-check:
    `poetry run python -c "from backend.db import MIGRATIONS; print([v for v,_ in MIGRATIONS])"`.
-   - Prints `[1..22]` -> append `(23, _MIGRATION_CELL_LOCKS)`; list asserts become `list(range(1, 24))`.
-   - Prints `[1..20]` or `[1..20, 22]` (21 and/or 22 not merged yet) -> still use **23**, never 21/22. Asserts
-     become the actual list plus 23 (e.g. `[*range(1, 21), 22, 23]`). Add a note to the missing plan(s)'
-     Task 2: "insert before `(23, ...)` and assert `list(range(1, 24))`". `migrate()` applies missing
-     versions in list order, so a later-merged 21/22 still applies (submittals plan Task 2 Step 0 relies on this too).
-   - Prints anything >= 23 -> stop and take the next free number. Rename every "23" in this plan in the same commit.
+   - Prints `[1..20, 22, 23]` -> append `(24, _MIGRATION_CELL_LOCKS)`; list asserts become the actual list
+     plus 24 (`[*range(1, 21), 22, 23, 24]`). Add a note to the people-directory plan's Task 2: "insert
+     before `(24, ...)` and assert `list(range(1, 25))`". `migrate()` applies missing versions in list
+     order, so a later-merged 21 still applies.
+   - Prints `[1..23]` (21 merged meanwhile) -> append `(24, ...)`; asserts become `list(range(1, 25))`.
+   - Prints anything >= 24 -> stop and take the next free number. Rename every "24" in this plan in the same commit.
    Never edit an applied migration (the test DB counts). Update the migration-list tests in the same commit.
 2. **Expand-only migration:** new table + indexes only (`tests/test_migrations_lint.py`). No change to
    `internal_values` or any other existing table.
@@ -229,7 +231,7 @@ silent overwrite; angle review R10).
 | File | New/mod | Purpose |
 |---|---|---|
 | `backend/cell_locks.py` | new | Pure rules: constants, `Lock` / event builders, payload encode/decode for NOTIFY (< 1 KB; `encode` raises `ValueError("payload_too_large")`, never an `assert`), `lock_json(row, viewer_session, viewer_hash)`, `new_lease()`, `holder_hash(key)`, cursor parse/format. No I/O. |
-| `backend/db.py` | mod (hot) | `_MIGRATION_CELL_LOCKS`, `(23, ...)`, `DATA_TABLES`. `_conninfo_and_auth(..., application_name=)` parameter (default unchanged). `listen_connection(settings)` (dedicated autocommit connection, same auth as the pool, callable or dict kwargs). |
+| `backend/db.py` | mod (hot) | `_MIGRATION_CELL_LOCKS`, `(24, ...)`, `DATA_TABLES`. `_conninfo_and_auth(..., application_name=)` parameter (default unchanged). `listen_connection(settings)` (dedicated autocommit connection, same auth as the pool, callable or dict kwargs). |
 | `backend/store.py` | mod (hot) | Protocol: lock methods, `internal_cells`, `internal_changes_since`, `internal_columns_stamp`, `internal_columns_changed_since`. `CellLocked` in `errors.py`. |
 | `backend/pg_store.py` | mod (hot) | SQL for the above. `pg_notify` inside the value / column / lock / view-write transactions. |
 | `backend/views.py` | mod | `internalReadAt` and `internalColumnsStamp` next to `internal['internalStamp']` (~l.2292), where the rows answer is built. |
@@ -364,7 +366,7 @@ modules never import routes).
 
 ---
 
-### Task 2: Migration 23 + lock store + NOTIFY in writes (hot files; runs alone)
+### Task 2: Migration 24 + lock store + NOTIFY in writes (hot files; runs alone)
 
 **Files:**
 - Modify: `backend/db.py`, `backend/store.py`, `backend/pg_store.py`, `backend/errors.py`, `tests/fakes.py`, `tests/test_store_contract.py`.
@@ -381,7 +383,7 @@ modules never import routes).
 
 **Migration (append only):**
 ```sql
--- Migration 23: NYA cell edit leases (docs/superpowers/plans/2026-12-06-cell-lock-live-updates.md).
+-- Migration 24: NYA cell edit leases (docs/superpowers/plans/2026-12-06-cell-lock-live-updates.md).
 -- New table only (expand). Short-lived: a live row lasts seconds to minutes; expired rows are
 -- purged on the next acquire in the project (older than 10 min) or by the session sweep. Never a
 -- view input, never in internal_stamp, never in PROJECT_DATA_TABLES. holder_key = "oid|upn" (server only).
@@ -405,7 +407,7 @@ CREATE INDEX cell_locks_session ON cell_locks (session_id);
 -- by editing this migration (council C5). New index on an existing table = expand-only.
 CREATE INDEX internal_values_project_updated ON internal_values (project_id, updated_at);
 ```
-- The index is in migration 23 from the start (cheap, expand-only; `CREATE INDEX` on an existing table passes `tests/test_migrations_lint.py`, which Step 5 confirms). It is decided **before** any database runs 23: once Step 2 runs the PG contract tests, `cadocmgr_test` has applied 23 and the migration is frozen (CLAUDE.md rule 1). Global Constraint 2 ("no change to `internal_values`") means no column or constraint change; an added index is allowed.
+- The index is in migration 24 from the start (cheap, expand-only; `CREATE INDEX` on an existing table passes `tests/test_migrations_lint.py`, which Step 5 confirms). It is decided **before** any database runs 24: once Step 2 runs the PG contract tests, `cadocmgr_test` has applied 24 and the migration is frozen (CLAUDE.md rule 1). Global Constraint 2 ("no change to `internal_values`") means no column or constraint change; an added index is allowed.
 - The table is logged on purpose. A few writes per active editor every 7 s is negligible, and an unlogged table would add failover and dump edge cases for no gain.
 - Add `"cell_locks"` to `DATA_TABLES`.
 - Expiry is decided by database time (`now()`), never Python time, so instance clocks don't matter.
@@ -461,7 +463,7 @@ View writers (every writer Step 0.3 found: `update_view`, `update_views`, `delet
 
 `internal_changes_since(project_id, column_ids, since, limit, preview) -> list[cell] | None` (None = more than `limit` rows):
 - SQL: `WHERE project_id = %s AND column_id = ANY(%s) AND updated_at >= %s ORDER BY updated_at LIMIT limit + 1`.
-- It uses the migration-23 index `internal_values (project_id, updated_at)` (with `column_id` as a filter). Step 4 measures it.
+- It uses the migration-24 index `internal_values (project_id, updated_at)` (with `column_id` as a filter). Step 4 measures it.
 - `column_ids` is the stream's (per-kind) covered set, so the replay never crosses kinds. Ignored items are left out as in `internal_cells`.
 - Cursor domain: `internal_values.updated_at` is written from the writer's Python `self.now()` (pg_store ~l.1571), so `hello.now` / `cells.until` / `tick.now` also come from the API's Python UTC clock; the 30 s lookback covers commit delay and clock skew between instances (angle review R8).
 
@@ -519,9 +521,9 @@ Fake store:
   - acquire / renew / release p95 under 5 ms of SQL;
   - `internal_changes_since` over a 15 min window under 15 ms;
   - `set_internal_value` slower by under 2 ms.
-  Put the numbers in the commit body. The `internal_values (project_id, updated_at)` index is already in migration 23. **Migration 23 is frozen from Step 2 on** (the test DB and `cadocmgr_dev` have run it). If a measurement is still over budget, any further index goes into the **next free migration number** (never an edit of 23), with the migration-list asserts updated in the same commit (CLAUDE.md rule 1; council C5).
+  Put the numbers in the commit body. The `internal_values (project_id, updated_at)` index is already in migration 24. **Migration 24 is frozen from Step 2 on** (the test DB and `cadocmgr_dev` have run it). If a measurement is still over budget, any further index goes into the **next free migration number** (never an edit of 24), with the migration-list asserts updated in the same commit (CLAUDE.md rule 1; council C5).
 - [ ] **Step 5:** fast suite green. Then `poetry run pytest tests/test_migrations_lint.py tests/test_store_contract.py` (PG, no `-n`) green.
-- [ ] **Step 6: Commit** `feat(live): migration 23 cell locks, lock store, notify on NYA writes`.
+- [ ] **Step 6: Commit** `feat(live): migration 24 cell locks, lock store, notify on NYA writes`.
 
 **What can go wrong:**
 - (a) A deadlock between `set_internal_value` (column `FOR SHARE`, then lock row `FOR UPDATE`) and acquire (lock rows only). Acquire never touches `internal_columns`, so there is no cycle. Archive locks the project row and then the column, but never a lock row.
@@ -1124,7 +1126,7 @@ Only the over-60 s and `stopped` texts sit in a `role="status"` live region; the
   - The two-browser test script.
 - [ ] `CLAUDE.md`:
   - the env var `LIVE_UPDATES`;
-  - architecture lines for `live.py`, `app_live.py` and `cell_locks.py` (migration 23);
+  - architecture lines for `live.py`, `app_live.py` and `cell_locks.py` (migration 24);
   - a "Key Concepts" paragraph "NYA cell locks + live updates": lease 20 s, heartbeat 7 s, idle 30 s autosave (countdown from 10 s), the save releases, Admin/PM take over, values reach other tables over SSE as an overlay (not a view input), the `live` pool, the kill switch.
 - [ ] `docs/TODO.md`: the item, plus the open questions under "For Monday".
 - [ ] Commit `docs(live): runbook, admin health, local refresh, CLAUDE.md`.
@@ -1243,7 +1245,7 @@ Never shown to users: "lock", "lease", "session", "SSE", "stream", ids, emails, 
   - Its per-kind `internal_stamp(project_id, kind)` is used for stamp adoption (Task 6) with the view's kind; `internal_columns_stamp(pid, kind)` (Task 2) is filtered the same way.
   - Task 4's lock routes, the stream's column set (per-kind `_readable` / `_listable_on`) and `put_value` share `_check_cell_target`, built from its Task 10 code (`get_submittal_row`, `ctx.kind_runtime(kind)`, 409 `column_not_in_view` on a kind mismatch); never the RFI-only `get_rfi` / `ctx.runtime.views` path (council C4).
   - Lock keys already use `item_id`, and a column's `itemKind` makes cells unique.
-  - Migration numbers: 21 = people directory, 22 = submittals, 23 = this plan's `cell_locks` + the `internal_values (project_id, updated_at)` index (Global Constraint 1 is the Step 0 check). Any later index goes into the next free number, never into 23.
+  - Migration numbers: 21 = people directory, 22 + 23 = submittals, 24 = this plan's `cell_locks` + the `internal_values (project_id, updated_at)` index (Global Constraint 1 is the Step 0 check). Any later index goes into the next free number, never into 24.
 - **People directory (2026-12-05, migration 21):** lock names come from `ctx.user.name` (the Entra display name). If the directory adds per-project display names, `holder_name` switches to that name (one line in `app_live.py`).
 - **Internal columns phase 1:** `_NO_PREWARM`, `internal_stamp` and the CAS semantics are unchanged, apart from the 423 branch and releasing the lease on save.
 
@@ -1285,7 +1287,7 @@ Council round 1 (2026-12-06). Six major findings, all applied:
 | C5 | major | Task 2 Step 4 allowed editing migration 23 to add an `internal_values (project_id, updated_at)` index after measuring, but by then Step 2 had run it on `cadocmgr_test` and Step 4 on `cadocmgr_dev`, against CLAUDE.md rule 1. | The index is in migration 23 from the start (expand-only, a new index on an existing table; Global Constraint 2 clarified). Step 4 rewritten: migration 23 is frozen from Step 2 on; any further index goes into the next free number with the list asserts in the same commit. `internal_changes_since` text names the index. |
 | C6 | major | The client's acquire outcomes were undefined for the kill switch and the deploy window: 503 `live_off` showed "Couldn't reserve this cell" (against Constraint 10), and a route-missing 404 from the old API during a deploy had no outcome and looked like a real "item gone" 404, which could cancel every NYA edit during each deploy. | Task 6 acquire-outcome table: `live_off` 503 and FastAPI's `{"detail":"Not Found"}` 404 -> unlocked mode, silent, no further acquires until the stream is `live`; app-body 404 / 409 / 403 -> editor closed, text held (`internal/held` reason `gone`); other 5xx / network / timeout -> unlocked mode with the throttled toast. `lockAnswerKind` helper. Task 5 stream table splits the two 404 bodies. Constraint 10, Rollout step 2 and the UI words updated. Tests: `useCellLock` `live_off`, route-missing 404, `not_in_view`; liveStream 404 split. |
 
-Assumption kept (Step 0 check, Global Constraint 1): migration **23** for `cell_locks` (21 = people directory, 22 = submittals); verified against `db.MIGRATIONS` (1-20 applied on `release/next2` today) at build time.
+Assumption kept (Step 0 check, Global Constraint 1): migration **23** for `cell_locks` (21 = people directory, 22 = submittals); verified against `db.MIGRATIONS` (1-20 applied on `release/next2` today) at build time. **Superseded 2026-12-06 at build time:** submittals took 22 and 23, so `cell_locks` is migration **24** (Global Constraint 1); the hardening rows below that say "23" mean this migration.
 
 ## Hardening log: angle reviews (applied late)
 
