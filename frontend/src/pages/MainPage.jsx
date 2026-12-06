@@ -211,6 +211,14 @@ export default function MainPage({
     },
     [stopTableEditing]
   );
+  // Export: commit the open editor, wait for the saves, then read the rows; unresolved failed /
+  // conflicting changes stop it with a message (the file would hold the old value).
+  const beforeExport = useCallback(async () => {
+    const problems = await settledProblems(stopTableEditing, () => waitForSavesRef.current?.(), () => editsRef.current);
+    if (!problems.length) return null;
+    const n = problems.length;
+    return `${n} NYA ${n === 1 ? "change isn't" : "changes aren't"} saved — retry or discard ${n === 1 ? "it" : "them"} before exporting.`;
+  }, [stopTableEditing]);
   useEffect(() => {
     const onUnload = (e) => {
       const grid = tableApiRef.current;
@@ -1095,7 +1103,7 @@ export default function MainPage({
                         api={api}
                         onToast={toast}
                         fieldsWarning={catalogMissing ? catalogMissingExportText(catalogMissing) : ""}
-                        onBeforeExport={stopTableEditing}
+                        onBeforeExport={beforeExport}
                         nyaColumns={viewNyaColumns}
                       />
                     ) : null}
