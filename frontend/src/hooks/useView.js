@@ -400,12 +400,16 @@ export function useView(api, { projectId, onToast } = {}) {
   );
   /**
    * Save one NYA cell. `column` = the NYA column definition; `opts.baseVersion` = the version the
-   * caller read (detail panel), used when the live row doesn't carry the key (the row wins).
+   * caller's editor started from (detail panel; `null` = no stored cell). The base is the editor's,
+   * never a newer table version a refresh brought in meanwhile (that would skip the conflict
+   * check): an explicit `baseVersion` wins, else the passed row (read when the grid editor
+   * opened), else the live row. A newer version is adopted only by "Use mine" (retryInternal).
    * Pending edits stay in `edits` until the server settles them, whatever reloads happen.
    * Returns the server's answer, or null when not saved.
    */
   const setInternal = useCallback(
-    async (row, column, raw, { baseVersion = null, onArchived } = {}) => {
+    async (row, column, raw, opts = {}) => {
+      const { onArchived } = opts;
       const s = stateRef.current;
       if (!s.view || !row?.id || !column?.key) return null;
       const checked = validateInternal(column, raw);
@@ -417,10 +421,15 @@ export function useView(api, { projectId, onToast } = {}) {
       const viewGen = s.viewGen;
       const view = s.view;
       const live = ["items", "review", "rejected"].flatMap((b) => s.data?.[b] || []).find((r) => r.id === row.id) || row;
-      const base = live._internal && key in live._internal ? live._internal[key] : baseVersion;
+      const own = row._internal && key in row._internal;
+      const from = own ? row : live;
+      const explicit = opts.baseVersion !== undefined;
+      const base = explicit ? opts.baseVersion
+        : from._internal && key in from._internal ? from._internal[key] : null;
+      const baseValue = "baseValue" in opts ? opts.baseValue : from[key];
       dispatch({
         type: "internal/optimistic", rfiId: row.id, key, value: checked.value, viewGen,
-        base: { value: live[key] ?? null, version: base ?? null },
+        base: { value: baseValue ?? null, version: base ?? null },
       });
       try {
         const res = await setInternalValue(

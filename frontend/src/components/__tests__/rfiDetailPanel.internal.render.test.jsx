@@ -55,11 +55,11 @@ describe("NYA fields in the detail panel", () => {
     fireEvent.change(box, { target: { value: "New note" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await flush();
-    expect(onSave.mock.calls[0].slice(1)).toEqual(["New note", 3]);
+    expect(onSave.mock.calls[0].slice(1)).toEqual(["New note", 3, "Full text of the note"]);
     fireEvent.change(screen.getByLabelText("Addl Notes"), { target: { value: "Again" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await flush();
-    expect(onSave.mock.calls[1].slice(1)).toEqual(["Again", 4]);
+    expect(onSave.mock.calls[1].slice(1)).toEqual(["Again", 4, "New note"]);
   });
 
   it("a pending table edit wins over the fetched value; a conflict offers Keep theirs / Use mine", async () => {

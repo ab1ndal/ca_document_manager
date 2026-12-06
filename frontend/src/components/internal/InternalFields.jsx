@@ -63,7 +63,7 @@ function FieldRow({ column, fetched, edit, canEdit, onSave, onRetry, onDiscard }
   const save = async () => {
     setBusy(true);
     try {
-      await onSave(column, fromDraft(column, draft), fetched?.version ?? null);
+      await onSave(column, fromDraft(column, draft), fetched?.version ?? null, stored);
     } finally {
       setBusy(false);
     }
@@ -199,8 +199,8 @@ export default function InternalFields({ api, viewId, rfiId, columns, edits, can
       </div>
     );
   }
-  const save = async (column, value, baseVersion) => {
-    const res = await onSave(column, value, baseVersion);
+  const save = async (column, value, baseVersion, baseValue) => {
+    const res = await onSave(column, value, baseVersion, baseValue);
     if (res) {
       // keep the returned version: a second edit sends it
       setState((s) => ({

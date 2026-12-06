@@ -1284,9 +1284,10 @@ export default function MainPage({
               canEdit={allowEditInternal && !v.fromCache}
               notInView={!!(openRfi.byNumber && data && !openListedRow)}
               backSince={(openPlacement?.row ?? openListedRow)?._backWithNya ?? null}
-              onSave={(column, value, baseVersion) =>
+              onSave={(column, value, baseVersion, baseValue) =>
                 v.setInternal(openPlacement?.row ?? openListedRow ?? { id: openRfi.id }, column, value, {
                   baseVersion,
+                  baseValue,
                   onArchived: reloadFields,
                 })
               }
