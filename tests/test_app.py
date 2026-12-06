@@ -360,7 +360,7 @@ def test_projects_list_member_sees_only_own(env):
     assert r.json() == {"projects": [{"id": P, "name": "Test project", "status": "active",
                                       "role": "staff",
                                       "permissions": ["view", "export", "decide",
-                                                      "edit_rules"]}]}
+                                                      "edit_rules", "edit_internal"]}]}
     assert env.http.get("/api/projects", headers=OUTSIDER_AUTH).json() == {"projects": []}
     principal = env.http.get("/api/projects", headers=PRINCIPAL_AUTH).json()["projects"]
     assert sorted(p["id"] for p in principal) == sorted([P, "other-1"])
@@ -377,7 +377,8 @@ def test_project_detail_shape_and_connection_fields(env):
     body = staff.json()
     assert body["id"] == P and body["name"] == "Test project" and body["status"] == "active"
     assert body["role"] == "staff"
-    assert body["permissions"] == ["view", "export", "decide", "edit_rules"]
+    assert body["permissions"] == ["view", "export", "decide", "edit_rules",
+                                   "edit_internal"]
     assert body["connection"] == {"connected": True}  # no account details without manage_members
     for key in body:
         assert "_" not in key  # camelCase JSON
@@ -406,7 +407,7 @@ def test_principal_unassigned_view_export_only(env):
     env.store.upsert_member(P, PRINCIPAL.upn, "staff", "admin@nya.com")
     assigned = env.http.get(BASE, headers=h).json()
     assert assigned["permissions"] == ["view", "export", "decide", "edit_rules",
-                                       "manage_members", "edit_settings"]
+                                       "manage_members", "edit_settings", "edit_internal"]
 
 
 def test_unknown_project_404(env):
