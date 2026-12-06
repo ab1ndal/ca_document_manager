@@ -55,7 +55,12 @@ def setup_parties(store, project_id: str) -> NyaParties:
 
 def account_parties(store, project_id: str) -> NyaParties:
     """The connected account's own parties as the last sync stored them (empty before one)."""
-    return frozenset(_pairs(store.get_kind_state(project_id, KIND).get("account_parties")))
+    return parties_from_state(store.get_kind_state(project_id, KIND))
+
+
+def parties_from_state(state: dict | None) -> NyaParties:
+    """`account_parties` of a kind state the caller already read (`get_kind_state`)."""
+    return frozenset(_pairs((state or {}).get("account_parties")))
 
 
 def stored_nya_parties(store, project_id: str, *, setup: Iterable | None = None) -> NyaParties:

@@ -11,19 +11,26 @@ kind's unnamed ids, sorted: stable per project). `store.get_companies` is never 
 maps a USER id to a company name). `nya` = `submittal_parties.stored_nya_parties` (stored
 account parties ∪ setup config), never a source.
 
-Task 9 adds `build_row` (the table row) to this module.
+`build_row` (Task 9) is the table row built from the same `SubmittalRow` and names: every
+built-in field (`submittal_fields.BUILTIN_FIELDS`) in display words, party fields as
+`partylist` (`[{name, isNya, ...}]`), never a party, type or response id. `detail` adds the
+review rounds and files for the detail panel.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Iterable, Mapping
 
-from backend import submittal_parties
+from backend import submittal_fields, submittal_parties
 from backend.store import SubmittalRow
-from backend.submittal_rules import NyaParties, matches
+from backend.submittal_rules import STATE_WORDS, NyaParties, matches
 
-__all__ = ["SubmittalNames", "engine_data", "days_held", "nya_due_date"]
+__all__ = ["SubmittalNames", "engine_data", "days_held", "nya_due_date", "build_row",
+           "pick_fields", "detail", "ROW_META", "names_key", "state_word", "party_facts",
+           "row_facts"]
 
 _UNNAMED = {"user": "Unnamed person", "company": "Unnamed company", "role": "Unnamed role"}
 _LIST_PARTY_KEYS = ("ballInCourt", "watchers")
@@ -78,21 +85,28 @@ class SubmittalNames:
         """From stored data: `people` (`get_people`), `lookups` (`get_submittal_lookups`),
         every stored party (list parties and revisions' task parties) for the payload names and
         the stable unnamed numbering."""
+        return cls.from_facts(people=people, lookups=lookups, facts=party_facts(parties),
+                              nya=nya, today=today)
+
+    @classmethod
+    def from_facts(cls, *, people: Mapping[str, str] | None = None,
+                   lookups: Mapping | None = None, facts: Iterable[tuple] = (),
+                   nya: NyaParties = frozenset(), today: date | None = None
+                   ) -> "SubmittalNames":
+        """`build` from party facts (`party_facts`: `(kind, id, payload name or None)`), so a
+        caller can keep each row's facts across builds (`ViewService` keeps them per row
+        version) instead of walking every party again. Several payload names for one party:
+        the first in sort order (stable whatever the row order)."""
         lookups = lookups or {}
         people = {str(k): v for k, v in (people or {}).items() if v}
         companies = _lookup_names(lookups.get("company_names"))
         roles = _lookup_names(lookups.get("role_names"))
         payload: dict[tuple[str, str], str] = {}
         seen: set[tuple[str, str]] = set()
-        for p in parties:
-            if not isinstance(p, dict):
-                continue
-            kind, pid = p.get("kind"), p.get("id")
-            if not kind or not isinstance(pid, str) or not pid:
-                continue
+        for kind, pid, name in sorted(set(facts), key=lambda f: (f[0], f[1], f[2] or "")):
             seen.add((kind, pid))
-            if p.get("name"):
-                payload.setdefault((kind, pid), str(p["name"]).strip())
+            if name:
+                payload.setdefault((kind, pid), name)
         tables = {"user": people, "company": companies, "role": roles}
         unnamed: dict[tuple[str, str], int] = {}
         for kind in ("company", "role", "user"):
@@ -130,6 +144,25 @@ def _stored_parties(rows) -> list[dict]:
 def row_parties(rows: Iterable[SubmittalRow]) -> list[dict]:
     """Every party of `rows` (for `SubmittalNames.build`)."""
     return _stored_parties((r.item, {"parties": r.parties}) for r in rows)
+
+
+def party_facts(parties: Iterable[dict]) -> frozenset[tuple[str, str, str | None]]:
+    """`(kind, id, payload name or None)` of every usable party (a kind and a string id)."""
+    out = set()
+    for p in parties:
+        if not isinstance(p, dict):
+            continue
+        kind, pid = p.get("kind"), p.get("id")
+        if not kind or not isinstance(pid, str) or not pid:
+            continue
+        name = str(p["name"]).strip() if p.get("name") else None
+        out.add((kind, pid, name or None))
+    return frozenset(out)
+
+
+def row_facts(row: SubmittalRow) -> frozenset[tuple[str, str, str | None]]:
+    """`party_facts` of one row (list parties and its stored derived parties)."""
+    return party_facts(row_parties((row,)))
 
 
 def _date(value) -> date | None:
@@ -211,3 +244,198 @@ def engine_data(row: SubmittalRow, names: SubmittalNames) -> dict:
     data["nyaDueDate"] = nya_due_date(row.revisions, current, names.nya)
     data["attachmentsCount"] = int(row.files_count or 0)
     return data
+
+
+# ---------------------------------------------------------------- table rows (Task 9)
+
+# keys every picked row carries (the RFI `fields.ROW_META` with the submittal number / state)
+ROW_META = ("id", "number", "title", "state", "matchedBy", "reason", "signature", "decision",
+            "decisionVersion", "decisionStale", "newState", "flags")
+_PARTYLIST_KEYS = ("ballInCourt", "watchers")
+UNNAMED_TYPE = "Unnamed type"
+UNNAMED_RESPONSE = "Unnamed response"
+_FILE_WORDS = {
+    "submission": "Submission", "for_review": "For review",
+    "review_response": "Review response", "final_response": "Final response",
+    "previous_submission": "Previous submission", "previous_for_review": "Previous for review",
+    "previous_review_response": "Previous review response",
+    "previous_final_response": "Previous final response", "other": "Other",
+}
+_TASK_WORDS = {"not_started": "Not started", "in_progress": "In progress",
+               "completed": "Completed", "unknown": "Other"}
+
+
+def names_key(names: SubmittalNames) -> str:
+    """A stable hash of everything `names` resolves (payload / people / company / role names,
+    the unnamed numbering, NYA's parties): the submittal row-memo context holds it, so a name
+    or NYA-party change re-evaluates every row and nothing else does."""
+    def items(m) -> list:
+        return sorted([str(k), str(v)] for k, v in (m or {}).items())
+    raw = json.dumps([items(names.people), items(names.companies), items(names.roles),
+                      items(names.payload), items(names.unnamed),
+                      sorted([list(p) for p in names.nya])],
+                     separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def state_word(state) -> str:
+    """A neutral state in the app's words ("in_review" -> "In review"; unknown -> "Other")."""
+    return STATE_WORDS.get(str(state or ""), STATE_WORDS["unknown"])
+
+
+def _response_word(key, lookups: Mapping) -> str | None:
+    """The source's own word for a response key; a key without a stored name -> "Unnamed
+    response" (never the key)."""
+    if key in (None, ""):
+        return None
+    got = (lookups.get("responses") or {}).get(key)
+    label = got.get("label") if isinstance(got, dict) else got
+    return label.strip() if isinstance(label, str) and label.strip() else UNNAMED_RESPONSE
+
+
+def _type_word(key, lookups: Mapping) -> str | None:
+    if key in (None, ""):
+        return None
+    got = (lookups.get("types") or {}).get(key)
+    return got.strip() if isinstance(got, str) and got.strip() else UNNAMED_TYPE
+
+
+def _party_list(values, names: SubmittalNames) -> list[dict]:
+    """`[{name, isNya}]` of a list of parties (one entry per distinct name, in order)."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for p in values or []:
+        name = names.party_name(p)
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        out.append({"name": name, "isNya": matches(p, names.nya)})
+    return out
+
+
+def _current_revision(revisions, current: int | None) -> dict | None:
+    revs = [r for r in revisions or [] if isinstance(r, dict)]
+    if not revs:
+        return None
+    if current is None:
+        return max(revs, key=lambda r: r.get("number") if r.get("number") is not None else -1)
+    return next((r for r in revs if r.get("number") == current), None)
+
+
+def _reviewers(row: SubmittalRow, names: SubmittalNames, lookups: Mapping) -> list[dict]:
+    """`[{name, isNya, response, open}]`: the review tasks of the current revision (in step
+    order), else (review rounds not read) the stored reviewer parties of the current
+    revision."""
+    current = row.item.revision
+    out: list[dict] = []
+    rev = _current_revision(row.revisions, current)
+    if rev is not None:
+        for step in rev.get("steps") or []:
+            for t in step.get("tasks") or []:
+                party = t.get("party") or {}
+                name = names.party_name(party)
+                if not name:
+                    continue
+                entry = {"name": name, "isNya": matches(party, names.nya),
+                         "response": _response_word(t.get("response"), lookups),
+                         "open": t.get("status") != "completed"}
+                if entry not in out:
+                    out.append(entry)
+        return out
+    for p in row.parties or []:
+        if p.get("role") != "reviewer" or (current is not None
+                                           and p.get("revision") != current):
+            continue
+        name = names.party_name(p)
+        entry = {"name": name, "isNya": matches(p, names.nya), "response": None,
+                 "open": bool(p.get("open"))}
+        if name and entry not in out:
+            out.append(entry)
+    return out
+
+
+def build_row(row: SubmittalRow, ctx: Mapping, fields="*", *, data: dict | None = None
+              ) -> dict:
+    """The table row of one submittal (see the module doc), from one `SubmittalRow` and the
+    request context (`ctx["names"]`: `SubmittalNames`; `ctx["lookups"]`: the stored lookup
+    lists; `ctx["highlights"]`: the request's highlights, else no flags). `data`: its
+    `engine_data` when the caller has it. `fields`: "*" = every key (meta keys present), a
+    list = those keys + `ROW_META`, None = the default columns + `ROW_META`."""
+    names: SubmittalNames = ctx["names"]
+    lookups = ctx.get("lookups") or {}
+    item = row.item
+    rec = item.data or {}
+    if data is None:
+        data = engine_data(row, names)
+    out: dict = {}
+    for f in submittal_fields.BUILTIN_FIELDS:
+        out[f["key"]] = data.get(f["key"])
+    out["id"] = item.id
+    out["number"] = item.number
+    out["title"] = item.title if item.title is not None else rec.get("title")
+    out["state"] = state_word(item.state)
+    out["revision"] = item.revision
+    out["type"] = _type_word(rec.get("type"), lookups)
+    out["response"] = _response_word(rec.get("response"), lookups)
+    for key in _PARTYLIST_KEYS:
+        out[key] = _party_list(rec.get(key), names)
+    out["reviewers"] = _reviewers(row, names, lookups)
+    highlights = ctx.get("highlights")
+    out["flags"] = highlights.row(data) if highlights is not None else []
+    return pick_fields(out, fields)
+
+
+def pick_fields(row: dict, fields) -> dict:
+    """`fields` "*" -> the whole row with every `ROW_META` key present; a list -> those keys
+    plus `ROW_META`; None -> the default columns plus `ROW_META`."""
+    if fields == "*":
+        out = dict(row)
+        for k in ROW_META:
+            out.setdefault(k, None)
+        return out
+    wanted = list(submittal_fields.DEFAULT_SHOWN if fields is None else fields)
+    out = {k: row.get(k) for k in wanted}
+    for k in ROW_META:
+        out[k] = row.get(k)
+    return out
+
+
+def detail(row: SubmittalRow, ctx: Mapping, files: list | None) -> dict:
+    """The detail panel's payload: the full row, the source's own status word, every
+    revision (oldest first) with its steps and tasks (names, never ids) and the files
+    (`{ref, name, category, revision}`; `ref` is the opaque download reference, never shown).
+    `revisions` / `files` None = not read yet ([] = read, none)."""
+    names: SubmittalNames = ctx["names"]
+    lookups = ctx.get("lookups") or {}
+    revisions = []
+    for rev in sorted((r for r in row.revisions or [] if isinstance(r, dict)),
+                      key=lambda r: r.get("number") if r.get("number") is not None else -1):
+        steps = []
+        for s in rev.get("steps") or []:
+            tasks = [{"name": names.party_name(t.get("party") or {}),
+                      "isNya": matches(t.get("party") or {}, names.nya),
+                      "status": _TASK_WORDS.get(str(t.get("status") or ""), "Other"),
+                      "response": _response_word(t.get("response"), lookups),
+                      "comment": t.get("responseComment"),
+                      "respondedAt": t.get("respondedAt"), "dueDate": t.get("dueDate")}
+                     for t in s.get("tasks") or []]
+            steps.append({"number": s.get("number"),
+                          "status": _TASK_WORDS.get(str(s.get("status") or ""), "Other"),
+                          "startedAt": s.get("startedAt"),
+                          "completedAt": s.get("completedAt"),
+                          "dueDate": s.get("dueDate"), "tasks": tasks})
+        revisions.append({"number": rev.get("number"),
+                          "response": _response_word(rev.get("response"), lookups),
+                          "receivedFromSubmitter": rev.get("receivedFromSubmitter"),
+                          "returnedAt": rev.get("returnedAt"), "steps": steps})
+    return {
+        "submittal": build_row(row, ctx, "*"),
+        "statusLabel": (row.item.data or {}).get("statusLabel") or None,
+        "revisions": revisions if row.revisions is not None else None,
+        "files": ([{"ref": f.get("ref"), "name": f.get("name"),
+                    "category": _FILE_WORDS.get(str(f.get("category") or ""), "Other"),
+                    "revision": f.get("revision")}
+                   for f in files if isinstance(f, dict) and f.get("name")]
+                  if files is not None else None),
+        "hasDetail": row.item.has_detail,
+    }

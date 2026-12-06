@@ -34,9 +34,9 @@ def acc_submittal_source(client):
 
 @dataclass
 class KindRuntime:
-    """One document kind of a project: its view service (None for submittals until the
-    views read them), its one sync coordinator (kept across rebuilds) and its source (new
-    per build, over the runtime's client; None for RFIs, which use the client)."""
+    """One document kind of a project: its view service (`ViewService(kind=...)`), its one
+    sync coordinator (kept across rebuilds) and its source (new per build, over the runtime's
+    client; None for RFIs, which use the client)."""
     kind: str
     views: ViewService | None
     sync: RefreshCoordinator
@@ -149,7 +149,12 @@ class ProjectRegistry:
         kinds = {"rfi": KindRuntime("rfi", views, sync, None)}
         for kind in item_kinds.enabled_kinds(project):
             if kind != "rfi":
-                kinds[kind] = KindRuntime(kind, None,
+                kind_views = ViewService(self.store, pid, now=self.now, prewarm=self.prewarm,
+                                         prewarm_store=self.prewarm_store,
+                                         generation_ttl=GENERATION_TTL_SECONDS, kind=kind)
+                if self.prewarm is not None:
+                    self.prewarm.register(kind_views)  # its entry point too (after RFI's)
+                kinds[kind] = KindRuntime(kind, kind_views,
                                           self._kind_coordinator(pid, kind, client,
                                                                  platform_id),
                                           self.source_factory(client))

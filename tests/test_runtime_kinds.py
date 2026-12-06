@@ -18,7 +18,6 @@ from backend.runtime import (FIRST_CRAWL_SLOTS_N, SUBMITTAL_PROFILE_BY_TRIGGER, 
 from backend.scheduler import Scheduler
 from backend.sources.submittals import SourceError
 from backend.sync import NO_PICK_CHECK
-from tests import fixtures as fx
 from tests.fakes import InMemoryStore
 from tests.test_app import (ADMIN_AUTH, AUTH, BASE, PM_AUTH, P, FakeSync, make)
 from tests.test_sync_submittals import NYA_U, FakeSource, rec
@@ -775,8 +774,13 @@ def test_pg_both_kinds_hold_lock_and_work(pg_store, clock, monkeypatch):
         pool.close()
 
 
-def test_kind_runtime_views_none_until_task_9(clock):
+def test_kind_runtime_has_submittal_views(clock):
+    """Task 9: the submittal KindRuntime carries its own `ViewService(kind="submittal")`."""
+    from backend.views import ViewService
+
     env = enable_env(clock)
     kr = env.app.state.registry.get(P).kinds["submittal"]
-    assert kr.views is None and kr.kind == "submittal" and kr.source is env.src
+    assert isinstance(kr.views, ViewService) and kr.views.kind == "submittal"
+    assert kr.views is not env.app.state.registry.get(P).views
+    assert kr.kind == "submittal" and kr.source is env.src
     assert isinstance(kr.sync, RefreshCoordinator) and kr.sync.kind == "submittal"
