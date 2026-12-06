@@ -6522,9 +6522,18 @@ def test_audit_export_refs_narrow(store, clock):
     page = store.audit_export_refs(_aq(project_id="aud-a"), 2, keys)
     assert [r["id"] for r in page] == [r["id"] for r in store.search_audit(
         _aq(project_id="aud-a"), 2)]
-    for bad in (["rfi", "x'); DROP TABLE audit_log; --"], ["Rfi"], [""]):
+    for bad in (["rfi", "x'); DROP TABLE audit_log; --"], ["rfi-id"], ["rfi1"], [""]):
         with pytest.raises(ValueError):
             store.audit_export_refs(_aq(), 10, bad)
+
+
+def test_audit_export_refs_accepts_portal_ref_keys(store, clock):
+    """The admin portal's name pass keys (camelCase `rfiId` included) are accepted."""
+    from backend.admin_portal import AUDIT_REF_KEYS
+    store.add_audit("aud-a", "x@firm.com", "attachments_downloaded",
+                    {"rfiId": "r7", "files": 2, "names": ["a.pdf"]})
+    refs = store.audit_export_refs(_aq(project_id="aud-a"), 10, AUDIT_REF_KEYS)
+    assert refs[0]["refs"] == {"rfiId": "r7"}
 
 
 def test_audit_by_values_distinct_sorted(store, clock):

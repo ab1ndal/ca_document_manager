@@ -1160,7 +1160,7 @@ VIEW_GENERATION_SKIP_CONFIG = ("rfi_types_at", "locations_at", "open_detail_curs
 # ---------------------------------------------------------------- cross-project audit search
 
 AUDIT_PAGE_MAX = 1000
-AUDIT_REF_KEY_RE = re.compile(r"^[a-z_]+$")
+AUDIT_REF_KEY_RE = re.compile(r"^[A-Za-z_]+$")  # letters and _ only; bound as parameters
 
 
 @dataclass(frozen=True)
@@ -1182,7 +1182,7 @@ def audit_limit(limit: int) -> int:
 
 
 def check_audit_ref_keys(ref_keys: Iterable[str]) -> list[str]:
-    """The detail keys an export name pass may read: ValueError on anything but `^[a-z_]+$`."""
+    """The detail keys an export name pass may read: ValueError on anything but `^[A-Za-z_]+$`."""
     keys = list(dict.fromkeys(ref_keys))
     for k in keys:
         if not isinstance(k, str) or not AUDIT_REF_KEY_RE.match(k):
@@ -2119,7 +2119,7 @@ class Store(Protocol):
                           ref_keys: Iterable[str]) -> list[dict]:
         """As `search_audit` (same rows, same order) but `[{"id", "at", "projectId", "action",
         "refs"}]`: `refs` holds only the detail keys in `ref_keys` that the row has (ValueError
-        on a key not matching `^[a-z_]+$`), never the rest of the detail."""
+        on a key not matching `^[A-Za-z_]+$`), never the rest of the detail."""
         ...
 
     def audit_by_values(self) -> list[str]:
