@@ -518,6 +518,8 @@ def schema_json(store, pid: str, cctx: ConditionContext) -> dict:
         if not ops:
             continue
         entry = {"key": f.key, "name": f.label, "valueKind": kind, "operators": ops}
+        if f.name_source == "manual":
+            entry["nameSource"] = "manual"  # typed by an admin: the UI shows it as typed
         if f.unnamed:
             entry["unnamed"] = True
         if kind in ("status", "options", "location"):

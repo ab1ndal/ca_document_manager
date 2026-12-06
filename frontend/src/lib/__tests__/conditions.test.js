@@ -336,6 +336,17 @@ describe("editor helpers", () => {
     noIds(withCurrent);
   });
 
+  it("names fields in sentence case, keeping an admin's typed name", () => {
+    const schema = {
+      fields: [
+        { key: "bic", name: "Ball In Court", operators: ["in"] },
+        { key: "typed", name: "Zone Of Work", nameSource: "manual", operators: ["in"] },
+      ],
+    };
+    expect(fieldChoices(schema).map((f) => f.name)).toEqual(["Ball in court", "Zone Of Work"]);
+    expect(leafText(leaf("bic", "has_value"), schema)).toBe("Ball in court has any value");
+  });
+
   it("resets the rule when the field changes and picks its first operator", () => {
     const l = leaf("status", "in", { values: ["open"], label: "x" });
     expect(changeField(l, "status", SCHEMA)).toEqual({});

@@ -7,6 +7,7 @@
 
 import { formatDate } from "./dates.js";
 import { isOpaqueId } from "./fieldCatalog.js";
+import { displayFieldName } from "./fieldNames.js";
 
 export const GROUP_WORDS = { all: "All of", any: "Any of", none: "None of" };
 const GROUP_OPS = Object.keys(GROUP_WORDS);
@@ -135,8 +136,8 @@ const schemaField = (key, schema) =>
   (Array.isArray(schema?.fields) ? schema.fields : []).find((f) => f?.key === key) ?? null;
 
 const fieldName = (key, schema) => {
-  const name = schemaField(key, schema)?.name;
-  return isName(name) ? name.trim() : UNNAMED_FIELD;
+  const field = schemaField(key, schema);
+  return isName(field?.name) ? displayFieldName(field.name.trim(), field.nameSource) : UNNAMED_FIELD;
 };
 
 const tagSet = (id, schema) =>
@@ -345,7 +346,7 @@ export function tagSetChoices(schema) {
 export function fieldChoices(schema, currentKey) {
   const list = (Array.isArray(schema?.fields) ? schema.fields : [])
     .filter((f) => f && typeof f.key === "string" && !f.hidden && isName(f.name) && operatorsFor(f.key, schema).length)
-    .map((f) => ({ key: f.key, name: f.name.trim() }));
+    .map((f) => ({ key: f.key, name: displayFieldName(f.name.trim(), f.nameSource) }));
   if (currentKey && !list.some((f) => f.key === currentKey)) {
     list.unshift({ key: currentKey, name: fieldName(currentKey, schema), unavailable: true });
   }

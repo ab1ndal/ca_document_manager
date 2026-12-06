@@ -8,6 +8,7 @@
 import { listInternalColumns } from "./api.js";
 import { baseType, columnsForView, internalField, isNyaKey } from "./internalColumns.js";
 import { projectKey } from "./viewCache.js";
+import { displayFieldName, sentenceCase } from "./fieldNames.js";
 
 const CACHE_KIND = "fieldCatalog";
 const INTERNAL_KIND = "internal-columns";
@@ -45,9 +46,13 @@ const shown = (s) => (typeof s === "string" && s.trim() !== "" && !isOpaqueId(s.
 /** True when a catalog field or option has no name of its own (shown under a neutral label). */
 export const isUnnamed = (x) => x?.unnamed === true || shown(x?.name) === null;
 
-/** What a reader sees for a field: its name, else the server's neutral label, never an id. */
+/**
+ * What a reader sees for a field: its name (sentence case unless an admin typed it), else the
+ * server's neutral label, never an id.
+ */
 export function fieldLabel(f) {
-  return shown(f?.name) ?? shown(f?.label) ?? UNNAMED_FIELD;
+  const name = shown(f?.name);
+  return name !== null ? displayFieldName(name, f?.nameSource) : shown(f?.label) ?? UNNAMED_FIELD;
 }
 
 /** What a reader sees for an option: its name, else the server's neutral label, never an id. */
@@ -155,7 +160,8 @@ export function resolveColumns(savedFields, catalog) {
     const field = byKey.get(f.key);
     if (!field || !isVisible(field)) continue;
     const custom = field.origin === "custom";
-    const label = custom ? fieldLabel(field) : shown(f.label) ?? fieldLabel(field);
+    const saved = shown(f.label);
+    const label = custom || saved === null ? fieldLabel(field) : field.nameSource === "manual" ? saved : sentenceCase(saved);
     const col = { ...f, label, type: field.type || f.type || inferType(f.key) };
     if (custom && isUnnamed(field)) col.unnamed = true;
     else delete col.unnamed;

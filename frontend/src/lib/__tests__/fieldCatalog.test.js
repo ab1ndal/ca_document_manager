@@ -193,7 +193,25 @@ describe("pickerFields", () => {
     expect(inc.options).toEqual([{ key: OPT1, label: "INC 1" }, { key: OPT2, label: "Unnamed option 1" }]);
     expect(out.find((f) => f.key === SECRET)).toMatchObject({ label: "Unnamed field 1", unnamed: true });
     expect(out[0].options).toEqual([{ key: "open", label: "Open" }]);
-    expect(out[1]).toEqual({ key: "dueDate", label: "Due Date", type: "date", category: "dates" });
+    expect(out[1]).toEqual({ key: "dueDate", label: "Due date", type: "date", category: "dates" });
+  });
+
+  it("shows ACC and built-in names in sentence case, an admin's typed name as typed", () => {
+    const cat = normalizeCatalog({
+      projectId: "p1", version: 1, fields: [
+        { key: "a", origin: "custom", name: "Ball In Court", nameSource: "sync" },
+        { key: "b", origin: "custom", name: "Trade Partner", nameSource: "import" },
+        { key: "c", origin: "custom", name: "Zone Of Work", nameSource: "manual" },
+        { key: "assignedTo", origin: "builtin", name: "Assigned To", nameSource: "builtin" },
+      ],
+    });
+    expect(pickerFields(cat).map((f) => f.label)).toEqual(["Ball in court", "Trade partner", "Zone Of Work", "Assigned to"]);
+    const cols = resolveColumns([
+      { key: "assignedTo", label: "Assigned To", order: 1, enabled: true },
+      { key: "a", label: "Old", order: 2, enabled: true },
+      { key: "c", label: "Old", order: 3, enabled: true },
+    ], cat);
+    expect(cols.map((c) => c.label)).toEqual(["Assigned to", "Ball in court", "Zone Of Work"]);
   });
 
   it("no catalog -> no picker fields; no label is ever an id", () => {

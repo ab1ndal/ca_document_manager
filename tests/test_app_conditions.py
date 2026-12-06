@@ -661,6 +661,23 @@ def test_schema_names_and_ids(cenv):
                          headers=AUTH).status_code == 400
 
 
+def test_schema_marks_a_typed_field_name_manual(cenv):
+    """The editor shows ACC names in sentence case but an admin's typed name as typed: the
+    schema says which is which (`nameSource: "manual"` only)."""
+    store = cenv.store
+    store.record_discovered(P, "rfi", {fx.INCREMENT_ATTR: DiscoveredField(
+        {"options"}, set(fx.INCREMENT_OPTIONS.values()))}, fx.BASE_TIME)
+    store.set_catalog_names(P, "rfi", "import", {fx.INCREMENT_ATTR: "Ball In Court"}, {},
+                            "test")
+    field = lambda: {f["key"]: f for f in cenv.http.get(  # noqa: E731
+        f"{BASE}/conditions/schema?kind=rfi", headers=AUTH).json()["fields"]}[fx.INCREMENT_ATTR]
+    assert field()["name"] == "Ball In Court" and "nameSource" not in field()
+    from backend.catalog import load_catalog
+    store.update_catalog_field(P, "rfi", fx.INCREMENT_ATTR, name="Zone Of Work",
+                               expected_version=load_catalog(store, P).version, by="test")
+    assert field()["name"] == "Zone Of Work" and field()["nameSource"] == "manual"
+
+
 def test_tags_parse(cenv):
     def parse(tag_set, text):
         return cenv.http.post(f"{BASE}/conditions/tags/parse", headers=AUTH,

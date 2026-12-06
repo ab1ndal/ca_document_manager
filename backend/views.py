@@ -2206,6 +2206,8 @@ class ViewService:
             out["unnamed"] = True  # the panel marks it: an admin can name it in setup
         if field.type == "date":
             out["type"] = "date"  # "YYYY-MM-DD"; the panel shows the app's date format
+        if field.name_source == "manual":
+            out["nameSource"] = "manual"  # typed by an admin: shown as typed (no sentence case)
         return out
 
     def find_rfis(self, text) -> list[dict]:
