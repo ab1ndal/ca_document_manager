@@ -3,7 +3,10 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 Date: 2026-12-05, **revision 1: 2026-12-06 (firm list first, user decision 2026-12-05)**.
-Status: the hardened parts of rounds 0 - converge r4.2 are kept (Tasks 1, 5, 5b, 7, 9, 9b, 9c and the
+Status (revision 3, 2026-12-06): the review council's round-1 findings are applied in the binding
+"Revision 2" section and round 2's in "Revision 3" (which wins over Revision 2); read both before
+any task. Earlier status: the hardened parts
+of rounds 0 - converge r4.2 are kept (Tasks 1, 5, 5b, 7, 9, 9b, 9c and the
 hardening logs, each with a short binding "Revision deltas" block in front); the firm-list parts
 (Tasks 0, 1b, 2, 2b, 3, 4, 6, 8, 8b, 10, the UI/UX pass, rollout, questions Q13-Q24) are new and not
 yet through the review council. The earlier project-first text is kept in **Appendix S (superseded,
@@ -58,7 +61,8 @@ data step builds the firm list from today's `project_members` (so the app works 
 import) and reserves every existing member's initials. A pure module (`backend/entra_people.py`) turns
 Graph users or the Entra CSV into a refresh plan; a small Graph client (`backend/entra_directory.py`,
 `requests` + the existing `azure-identity` credential, no new dependency) lists users with
-`$select`/`$filter=userType eq 'Member'`/`$top=999` and follows `@odata.nextLink`; a refresher applies
+`$select`/`$top=999` (no `$filter`; guests dropped client-side, R2.3) and follows a validated
+`@odata.nextLink` (R2.8); a refresher applies
 the plan idempotently under a lease row, daily and on an Admin's "Refresh now". Access
 (`member_access`) learns project-inactive, firm-inactive and left in the same single query it runs
 today. Person values stay JSON arrays of per-project directory ids in `internal_values` (no schema
@@ -125,6 +129,668 @@ Task 0 -> 1 -> 1b (parallel-safe with 1: pure, own files) -> 2 [HOT] -> 3 [HOT] 
 step) -> 5b ([HOT] store part) -> 6 -> 7 -> 8 -> 8b -> 9 -> 9b ([HOT] store step first) -> 9c -> 10.
 Task numbers of the kept tasks are unchanged so cross-plan references ("people-directory Task 9b")
 stay valid.
+
+## Revision 2 (2026-12-06, review council round 1): binding deltas (read before every task)
+
+Four reviews (correctness / data model / concurrency; security / access / privacy; UI/UX and
+accessibility; ops / Azure / failure modes) checked revision 1 against `release/next2` `f5c8211`.
+Every blocker and major finding, and the cheap minors, are applied here. **Where this section and a
+task's text differ, this section wins** (each affected task carries a one-line pointer). Finding ids
+(`C` correctness, `S` security, `U` UI/UX, `O` ops) are listed in the Hardening log (revision 2).
+
+### R2.0 Task 0 additions (Step 0 gates)
+
+- **Step 2 (migration ids by name, C20):** besides the version list, run
+  `grep -n "_MIGRATION_CELL_LOCKS\|_MIGRATION_SUBMITTALS" backend/db.py` and record which constant holds
+  22 / 23. Assumption (binding): 21 = this plan (`_MIGRATION_PEOPLE_DIRECTORY`), 22 =
+  `_MIGRATION_SUBMITTALS`, 23 = `_MIGRATION_CELL_LOCKS`; this plan adds **no** lock / presence table.
+  Any other mapping (e.g. a lock / presence table numbered 21 or 22) -> stop and report, never
+  renumber. Checked at revision 2: `db.MIGRATIONS` ends at 20; `migrate()` applies every missing
+  version in list order and `make_scratch_db` cuts the list by index, so inserting 21 before 22 works.
+- **Step 9 (new, read-only, on `cadocmgr_dev` after a fresh `scripts/local_db_refresh.py`; live only with
+  the user's OK and `SET default_transaction_read_only = on`):** the backfill-risk counts, recorded in
+  the commit message:
+  ```sql
+  -- C1/O1: oid-less member rows whose email belongs to a person who signed in on another project
+  SELECT count(*) FROM project_members m
+  WHERE m.entra_oid IS NULL
+    AND EXISTS (SELECT 1 FROM project_members o WHERE o.user_key = m.user_key AND o.entra_oid IS NOT NULL);
+  -- O1(c): one email with two different oids (account re-created)
+  SELECT count(*) FROM (SELECT user_key FROM project_members WHERE entra_oid IS NOT NULL
+                        GROUP BY user_key HAVING count(DISTINCT lower(entra_oid)) > 1) x;
+  -- C14: legacy initials that firm / project reservations cannot hold
+  SELECT count(*) FILTER (WHERE char_length(initials) > 4 OR initials !~ '^[A-Za-z0-9]+$') AS not_firm,
+         count(*) FILTER (WHERE char_length(initials) > 8) AS too_long
+  FROM project_members WHERE initials IS NOT NULL AND initials <> '';
+  ```
+  Non-zero counts are expected and handled by R2.2; they are recorded so the backfill fixtures mirror
+  real shapes (numbers only in the commit message, never emails).
+- **Step 10 (new, O12, read-only):** the migrating role can alter the referenced tables:
+  `SELECT tablename, tableowner FROM pg_tables WHERE tablename IN ('project_members','projects');` then
+  `SELECT pg_has_role(current_user, '<owner from the first query>', 'MEMBER');` on `cadocmgr_dev` (as
+  `cadocmgr_app`) and, with the user's OK, read-only on live (as the owner role:
+  `SELECT pg_has_role('<the app identity's role>', 'cadocmgr_owner', 'MEMBER')`). Migrations 17-20
+  already altered tables, so this is expected to pass; `false` -> stop and report (migration 21 would
+  fail on every attempt, the same outage as C1).
+- **Step 11 (new, O5 / S6, read-only, user's OK):** which identity the API runs as:
+  `MSYS_NO_PATHCONV=1 az webapp identity show -g projectfinder -n nya-cadocmgr-api` (system-assigned
+  `principalId`, any `userAssignedIdentities`) and
+  `MSYS_NO_PATHCONV=1 az webapp config appsettings list -g projectfinder -n nya-cadocmgr-api --query "[?starts_with(name,'AZURE_')].name"`
+  (names only, never values). A user-assigned identity, or any `AZURE_CLIENT_ID` / `AZURE_CLIENT_SECRET`
+  / `AZURE_TENANT_ID` setting -> stop and report (the Graph grant in Task 10 Step 5 and
+  `GraphDirectory`'s credential, R2.8, must name the same identity).
+- `poetry.lock` holds `azure-identity` 1.27.0 (checked at revision 2); no dependency change.
+
+### R2.1 Migration 21 schema additions (Task 2; expand-only, all inside the new tables)
+
+- `firm_people` gains:
+  - `oid_source text CHECK (oid_source IN ('graph', 'csv', 'token', 'member'))` with
+    `CHECK ((entra_oid IS NULL) = (oid_source IS NULL))` (S9: where the object id came from; the
+    backfill writes `member`);
+  - `link_candidate_oid text CHECK (link_candidate_oid = lower(link_candidate_oid))` and
+    `link_blocked boolean NOT NULL DEFAULT false` (S3 / C3a: a possible UPN re-use waiting for an
+    Admin's "Same person / New person", R2.3; never shown).
+- Initials invariants enforced by the database (C13):
+  ```sql
+  CREATE UNIQUE INDEX firm_initials_holder ON firm_initials (firm_person_id, initials);
+  ALTER TABLE firm_people ADD FOREIGN KEY (id, initials)
+      REFERENCES firm_initials (firm_person_id, initials) DEFERRABLE INITIALLY DEFERRED;
+  CREATE UNIQUE INDEX directory_initials_holder ON directory_initials (project_id, person_id, initials);
+  ALTER TABLE directory_people ADD FOREIGN KEY (project_id, id, initials)
+      REFERENCES directory_initials (project_id, person_id, initials) DEFERRABLE INITIALLY DEFERRED;
+  ```
+  (How a clash is stored under these FKs: R3.3.) Deferred because the tables reference each other; NULL initials skip the checks (MATCH SIMPLE). A
+  code bug that shows unreserved initials now fails the commit. The backfill satisfies them: firm
+  initials are copied from `firm_initials`, and every override value is reserved for its own row in
+  the same transaction (members of one project cannot share initials: migration 7's unique index).
+  Contract test `test_initials_fk_refuses_unreserved_value` (Postgres).
+- `firm_directory_sync` keeps its seed `INSERT`, but no code depends on the row existing (R2.4, O2).
+- `DATA_TABLES` (C15; revision 1 misstated it: `project_members` comes **after** `projects` in
+  `db.py:775-780`): **no order requirement** (`truncate_all` empties every table of the schema in one
+  `TRUNCATE` statement; the existing `highlight_rules < projects` assert stays as it is). The five new
+  tables are appended at the end: `..., "sync_runs", <submittals / cell-lock tables if they merged
+  first>, "firm_people", "firm_initials", "firm_directory_sync", "directory_people",
+  "directory_initials")`. `test_migration_21_is_additive` asserts membership only (revision 1's order
+  asserts are dropped).
+
+### R2.2 Migration 21 data steps (Task 2; C1 / O1 blocker, C14)
+
+Replaces the link `UPDATE`, the firm initials filter and the check of the Task 2 text:
+
+```sql
+-- by oid (unchanged)
+UPDATE project_members m SET firm_person_id = f.id
+FROM firm_people f
+WHERE m.firm_person_id IS NULL AND m.entra_oid IS NOT NULL AND f.entra_oid = lower(m.entra_oid);
+-- oid-less member rows by email to ANY firm person with that UPN / email, with or without an oid
+-- (our own invites; the UPN-re-use rule belongs to sign-in and refresh, not to this backfill).
+-- Deterministic pick: a signed-in row first, newest, then id.
+UPDATE project_members m SET firm_person_id = c.id
+FROM project_members m2
+CROSS JOIN LATERAL (
+    SELECT f.id FROM firm_people f
+    WHERE f.upn = m2.user_key OR f.email = m2.user_key
+    ORDER BY (f.entra_oid IS NOT NULL) DESC, f.created_at DESC, f.id
+    LIMIT 1) c
+WHERE m2.project_id = m.project_id AND m2.user_key = m.user_key
+  AND m.entra_oid IS NULL AND m.firm_person_id IS NULL;
+```
+("Signed in to A, invited only to B": row B now links to the firm person made from row A. The
+`LATERAL ... LIMIT 1` makes the choice deterministic; a plain `UPDATE ... FROM` with several matches
+picks an arbitrary one.)
+
+(Reservation / override order of the backfill and clash storage: R3.2 / R3.3.) Firm initials: the inner `SELECT` adds `AND char_length(initials) <= 4 AND initials ~
+'^[A-Za-z0-9]+$'` (C14). Other values stay project-only overrides; the override and reservation inserts
+add `AND char_length(m.initials) <= 8`. A value over 8 characters is neither an override nor reserved
+(counted below); the setup page shows that member under "Initials needed".
+
+**`_CHECK_PEOPLE_BACKFILL` no longer raises (O1b):** a data anomaly must not become an outage
+(`DbState` would retry forever, every authed route answering 503, migrations 22/23 blocked behind it).
+The DO block becomes `RAISE NOTICE 'migration 21: % members not linked, % without directory row, %
+initials not reserved', ...` with the three counts. The same counts are computed live by one read-only
+statement for `/api/admin/health.peopleBackfillGaps {unlinked, noDirectoryRow, initialsNotReserved}`
+(cached 60 s; not a view input); non-zero shows a line on the Admin portal Server tab ("N project
+members aren't linked to the NYA list yet. They're linked when they sign in or when someone opens the
+project's People list."). `_ensure_member_rows` (Task 3, R2.5) heals them on the next read.
+
+Backfill tests (`test_migration_21_check_raises_on_foreign_reservation` is replaced):
+- `test_migration_21_backfill_people` adds **"signed in to A, invited only to B, same email"** (one
+  firm person, both rows linked), **"one email with two oids (account re-created) plus an invited-only
+  row"** (two firm people; the invited row linked to the newer signed-in one), a member with initials
+  of 5-8 characters (project override, no firm initials) and one with 10 (not reserved, counted).
+- `test_migration_21_reports_gaps_without_failing` (Postgres: a planted foreign reservation and an
+  unlinkable row -> the migration commits, the health counts show them).
+- **Gate before merge (O1d; Task 10 Step 3 and Rollout step 1):** run the branch's backend against a
+  freshly refreshed `cadocmgr_dev` (`poetry run python scripts/local_db_refresh.py --yes`, then
+  `poetry run python -m backend.main`), assert `SELECT max(version) FROM schema_migrations` >= 21 and
+  `/api/health` ready, and record the three gap counts.
+
+### R2.3 Identity matching and UPN re-use (Tasks 1b, 2, 3, 4; C2, C3, C10, C11, S3, S9)
+
+- **`find_firm_person` has two modes (C2):**
+  - with an oid (sign-in): oid match first; else UPN / email match **only among rows with no oid** that
+    are not `left`, not `excluded` and not `link_blocked`;
+  - with `oid=""` (old `POST /members`, `projects_cli`, `people_cli import` / `reserve-from-audit`,
+    the heal of an invite written by old code): UPN / email match among **all** rows; several -> prefer
+    `firm_status <> 'left'`, then `entra_state <> 'missing'`; still several -> None + WARNING
+    `ambiguous_firm_match` (counts only).
+  Tests `test_find_firm_person_email_only_matches_row_with_oid`,
+  `test_post_members_signed_in_employee_assigns` (old route, PM, someone who signed in elsewhere ->
+  201, not `not_in_firm_list`), `test_add_firm_person_manual_finds_signed_in_person` (->
+  `person_exists`), `test_heal_links_old_invite_to_signed_in_person` (no second firm person).
+- **`plan_refresh` linking (C3a, S3, C10):** an Entra user without an oid match links by UPN / mail only
+  to a stored row that has no oid **and** is not `left`, not `excluded`, not `link_blocked`:
+  - the only candidate is `left` or `excluded` -> the user goes to `adds` with warning `upn_reused`
+    (the new row is "To review"; Task 8b shows "Same email as an earlier entry (Left NYA / Not NYA
+    staff)"); the old row is never touched;
+  - the candidate qualifies but the Entra user's `createdDateTime` is more than 1 day after the row's
+    `created_at` (both known) -> `ambiguous`, warning `upn_reused_candidate`; the apply writes
+    `link_candidate_oid` on the row (guarded `IS DISTINCT FROM`, no `version` bump) and adds nothing.
+    Task 8b lists it under the chip "Check: same person?" with **Same person** (store
+    `resolve_firm_link(id, "same", *, expected_version, by)`: `entra_oid = link_candidate_oid`,
+    `oid_source 'graph'`, candidate cleared, audit `firm_person_linked {person}`) and **New person**
+    (`link_blocked = true`, candidate cleared, audit `firm_person_link_refused {person}`; the next
+    refresh adds the Entra user as a new "To review" row). Route `POST /api/firm/people/{id}/link
+    {version, decision: "same" | "new"}` (Admin). Without a decision nothing is linked or added for
+    that user (the warning repeats in each run's counts);
+  - one stored row claimed by two Entra users (UPN of one, mail of the other) -> `ambiguous` for all of
+    them, warning `ambiguous_link` (C10).
+  Tests `test_plan_never_links_new_oid_to_left_row`, `test_plan_upn_reuse_after_left_is_ambiguous`
+  (left / excluded row -> `adds` + `upn_reused`), `test_plan_link_refused_when_entra_created_after_row`,
+  `test_plan_row_claimed_twice_is_ambiguous`, `test_resolve_firm_link_same_and_new`.
+- **CSV never links (S9):** a CSV import adds new rows (`oid_source 'csv'`) and updates rows already
+  matched by oid. A CSV user whose UPN / mail matches a stored row without an oid is neither linked nor
+  added (`skipped.matches_unlinked_row`, worded "12 people in the file match people already in the list
+  who haven't signed in yet. They're linked when they sign in or at the next Entra refresh.").
+  `parse_users_csv` refuses a non-GUID object id per row (`skipped.bad_object_id`). A sign-in whose
+  token oid differs from a row with `oid_source 'csv'` and the same UPN, while no row holds the token
+  oid, re-links that row (`oid_source 'token'`, audit `firm_person_relinked {person}`, WARNING); a
+  Graph refresh does the same for a `csv` row whose oid is absent from a **complete** list while a
+  listed user has its UPN (`relinks` in the plan). Rows linked by Graph, token or the backfill are never
+  re-linked. Tests `test_csv_never_links_existing_row`, `test_sign_in_relinks_csv_oid`.
+- **Assignment ids (C3b; key rule superseded by R3.4):** the backfill and the heal keep the deterministic ids (`member_person_id`,
+  `firm_backfill_id`). New assignments use `secrets.token_hex(6)` for the directory id (one retry in a
+  savepoint on a PK clash). `project_members.user_key` = the UPN (else email) unless a row of
+  **another** firm person already holds that key in the project (a former holder of a re-used UPN);
+  then `"oid:" || entra_oid`, or `"fp:" || firm_person_id` while the person has no oid. Test
+  `test_assign_reused_upn_on_project_of_former_holder`.
+- **[Superseded by R3.1 / R3.4]** **Sign-in never matches another person's old invite (C3c, S3):** in `member_access` and `firm_left`,
+  an email-matched `project_members` row or firm row is ignored when its linked firm person has an oid
+  different from the token's; the member match also accepts a row whose `firm_person_id` is the firm
+  person matched by the token's oid (covers `oid:` / `fp:` keys). Still one statement. Tests
+  `test_new_hire_not_refused_by_former_invite_row`, `test_member_access_matches_fp_key`.
+- **Graph query (C11; O7 proposed `or userType eq null`, this wins because it also removes the 400
+  risk):** no `$filter`: `GET /v1.0/users?$select=...&$top=999` (one or two pages for NYA). Guests are
+  filtered only in `from_graph` (`userType == "Guest"` or `#ext#` in the UPN); a null `userType` counts
+  as a member. `GRAPH_FILTER` is removed; tests `test_first_url_has_select_top_no_filter` and a fixture
+  user with `userType: null` kept as a member. Rooms and shared mailboxes still arrive "To review" with
+  suggestions.
+
+### R2.4 Refresh lease, fencing, deadline, loop (Tasks 2, 2b; C6, C7, C9, C12, C17a, O2, O3, O4, O8-O11)
+
+- **Claim is an upsert (O2):** `claim_firm_refresh` = `INSERT INTO firm_directory_sync (id,
+  lease_holder, lease_until, last_trigger, last_started_at) VALUES (1, %s, now() + make_interval(secs
+  => %s), %s, now()) ON CONFLICT (id) DO UPDATE SET lease_holder = EXCLUDED.lease_holder, lease_until =
+  EXCLUDED.lease_until, last_trigger = EXCLUDED.last_trigger, last_started_at = now() WHERE
+  firm_directory_sync.lease_until IS NULL OR firm_directory_sync.lease_until < now() RETURNING 1`.
+  `firm_refresh_state()` treats a missing row as "never ran". Test `test_claim_after_truncate_works`.
+- **Short lease renewed per page (O4b, C7):** `lease_seconds` default 120;
+  `renew_firm_refresh(holder, lease_seconds=120) -> bool` (`UPDATE ... SET lease_until = now() + ...
+  WHERE id = 1 AND lease_holder = %s AND lease_until > now() RETURNING 1`) after every Graph page and
+  just before the apply; False -> stop with `lease_lost`, nothing applied. A run killed by an App
+  Service restart blocks "Refresh now" for at most 2 minutes.
+- **Total deadline (C7, O4a):** `list_users(..., deadline_s=240)`; a sleep or request that would pass
+  the deadline -> `GraphError("graph_timeout")` (banner: "Microsoft Entra didn't answer in time ...",
+  same sentence family as `graph_throttled`). Per-request timeout `(5, 30)` and the 60 s `Retry-After`
+  cap stay.
+- **Fenced apply (C7, O4c):** `apply_firm_refresh(plan, *, holder, source, by)` begins with `SELECT 1
+  FROM firm_directory_sync WHERE id = 1 AND lease_holder = %s AND lease_until > now() FOR UPDATE`; no row
+  -> roll back and return `{"status": "lease_lost"}`; the run then records a `warning` with code
+  `lease_lost` through `record_firm_refresh_outcome(status, error)` (writes `last_*` without the holder
+  check, never touches the lease). The writes themselves live in an internal `_apply_plan(conn, plan,
+  ...)`. `run_csv` uses the same path. Tests `test_apply_refused_after_lease_lost`,
+  `test_lease_renewed_per_page`, `test_graph_deadline_raises_graph_timeout`.
+- **Row order and `version` (C12):** `_apply_plan` and `set_firm_review` lock / update firm rows sorted
+  by `id`. The refresh **never bumps `firm_people.version`**: it writes only Entra-owned fields, Entra
+  state, `entra_seen_at` and `link_candidate_oid`, none of which an Admin edits, so the daily refresh
+  never stales an Admin's open review. Test `test_review_after_refresh_still_succeeds`.
+- **Set-based quiet path (O9):** `entra_seen_at` moves with one `UPDATE firm_people f SET entra_seen_at
+  = now() FROM unnest(%s::text[]) o(oid) WHERE f.entra_oid = o.oid AND (f.entra_seen_at IS NULL OR
+  f.entra_seen_at < %s)` (Pacific midnight); field updates and audit rows use `executemany`. Timing test
+  `test_apply_refresh_quiet_500_users_under_300ms` (`-m timing`, alone, full PG prefix, `-rs`).
+- **Adds (C8, C9; R3.5: the whole `_apply_plan` takes the firm lock first):** the add path takes the firm advisory lock (class 3, `#firm`) first; each add runs
+  in a nested `with conn.transaction():` savepoint so an `id` PK clash retries once without aborting
+  the refresh.
+- **`test_two_appliers_one_set_of_writes` (C6, O3):** two connections run `_apply_plan` (the fence is a
+  separate first step, so the test exercises idempotence directly); the barrier sits **after both have
+  read and planned, before the first write** (never before commit: applier 2 would block on applier
+  1's unique-index entry and never reach the barrier, a Python-side wait Postgres cannot detect). Both
+  commit freely; both connections `SET lock_timeout = '10s'`; barrier and joins time out at 20 s and
+  fail the test. Asserts one row per person and one audit row per change. A second test,
+  `test_two_fenced_appliers_one_applies`, runs the full `apply_firm_refresh` with two holders: exactly
+  one applies, the other returns `lease_lost`.
+- **Loop (C17a, O10):** `FirmRefreshLoop` owns `self._stop = threading.Event()`, waits with
+  `self._stop.wait(every)`; `stop()` sets it and is called in the lifespan `finally` next to
+  `scheduler.stop()`. Each tick first checks `app.state.db.ready` and skips (DEBUG log, no store call)
+  until migrations succeeded, as `_prewarm_at_startup` (`app.py:293`) does. Tests
+  `test_loop_stops_promptly`, `test_loop_skips_until_db_ready`.
+- **CSV confirm re-plans (O11):** with `confirm`, `run_csv` claims the lease, re-plans from the uploaded
+  bytes and the current rows, applies that plan and returns `{preview, applied}`; the UI says when they
+  differ ("The list changed since you checked the file: 2 new instead of 3.").
+- **Staleness alert (O8):** `/api/admin/health.firmDirectory.stale` = true when `source == "graph"` and
+  `lastSuccessAt` is missing or older than 36 h; the People tab banner: "The NYA list hasn't been
+  refreshed from Microsoft Entra since <time>." One structured INFO line per run:
+  `firm_refresh status=<code> trigger=<t> pages=<n> adds=<n> links=<n> updates=<n> missing=<n> ms=<n>`
+  (numbers and codes only). Both documented in `docs/runbooks/observability.md`, added to Task 10's
+  Files.
+
+### R2.5 Locks and races (Tasks 2, 3; C4, C5, C8)
+
+- **One lock helper (C5):** `_lock_people(conn, project_ids: Iterable[str])` takes the firm initials lock
+  (class 3, `#firm`), then the project initials locks in sorted project id order. Every path that reads
+  initials for a decision or writes people goes through it: the sign-in name / initials fill in
+  `member_access`, the `list_directory` heal, `_ensure_member_rows`, `assign_firm_person`,
+  `set_firm_person`, `set_firm_review`, `set_firm_status`, `add_firm_person_manual`,
+  `resolve_firm_link`, `_apply_plan` (R3.5), directory writes, `set_member_initials`, `fill_member_name`, the refresh's add
+  path. `_lock_initials` is called only inside `_lock_people`; grep test
+  `test_lock_initials_only_in_lock_people`. The sign-in fill joins
+  `test_lock_order_no_deadlock_initials_and_assignment` (three threads: sign-in fill, firm initials
+  change, assignment -> all finish, no `DeadlockDetected`).
+- **Assign vs leave out / mark (C4):** under `_lock_people`, `assign_firm_person` runs `SELECT ... FROM
+  firm_people WHERE id = %s FOR UPDATE` and re-checks `review_state` and `firm_status`;
+  `set_firm_review` and `set_firm_status` lock their rows `FOR UPDATE ... ORDER BY id` before checking
+  assignments (the FK check's `FOR KEY SHARE` does not conflict with `FOR NO KEY UPDATE`, so revision 1
+  could commit both). Postgres test `test_leave_out_and_assign_race_one_refused` (barrier, `lock_timeout`
+  10 s, join timeouts).
+- **Creation under the firm lock (C8):** `add_firm_person_manual`, `_ensure_member_rows` creation and the
+  refresh's add path take the firm lock; heal inserts use `ON CONFLICT (entra_oid) WHERE entra_oid IS
+  NOT NULL DO NOTHING` and re-select. Test `test_concurrent_manual_adds_one_row`.
+
+### R2.6 Initials rule relaxed (C18; Global Constraints "Initials", Tasks 2, 3, 5b)
+
+Replaces "New outside / company initials are never a value in `firm_initials`; new firm initials are
+never a value in any project's `directory_initials` held by another person". The invariant stays **one
+person per value per project, reserved forever there**, plus **one firm person per firm initials**:
+- outside person / company initials are checked against that project's `directory_initials` only;
+- new firm initials are checked against `firm_initials` and the `directory_initials` of the projects
+  where the person has a staff row **without** an override (held there by someone else: typed value ->
+  `initials_taken` naming holder and project; derived value -> skipped to the next candidate);
+- assigning a firm person to a project where their firm initials are held by someone else uses the
+  existing project-only override path.
+Test changes: `test_firm_initials_refused_when_held_in_a_project` applies only when the person is on
+that project (new `test_firm_initials_allowed_when_held_in_unrelated_project`);
+`test_firm_and_outside_initials_never_collide_concurrently` keeps the firm person on that project;
+`add_directory_person`'s `taken` = this project's `directory_initials` only. Converted logs (Task 5b):
+outside people keep the initials the log printed unless the project already holds them. The stricter
+firm-wide rule is **Q25** for the user.
+
+### R2.7 Access, "left", privacy (Tasks 2, 3, 4, 7; C16, S1, S2, S4, S5, S8, S10, S11)
+
+- **Left check deny-by-default (S2):** `require_user` itself refuses a firm-`left` user (403
+  `left_company`). To keep one statement per request, on routes whose path starts with
+  `/api/projects/{pid}` the check is deferred to `project_access`, whose `member_access` already returns
+  `left` (kept on `request.state.left`). `require_active_user` is not built. Tests:
+  `test_every_api_route_refuses_left_user` walks `app.routes`: every `/api/*` route except `/api/health`,
+  `/api/acc/connect/start` and `/callback` refuses a left env Admin and a left Staff user (403
+  `left_company`; project routes 404 as Task 4 specifies), `POST /api/client-events` included;
+  `test_every_project_route_has_project_access` (the deferral never skips the check). `/api/me` for a
+  left user is 403 `left_company`; `App.jsx` (Task 7) then shows "Your NYA account no longer has access
+  to this app. Ask an Admin if this is wrong." (replaces revision 1's `/api/me {left: true}` and
+  `/api/projects {left: true}`). The Step 0 grep adds `auth.admin_user\|admin_user(`.
+- **OAuth callback (C16, S2):** `_still_admin` (`app.py:613`) also requires `not
+  store.firm_left(admin_oid, admin_emails)`; test `test_callback_refused_for_admin_marked_left`.
+- **Cross-plan (S2):** the cell-lock plan's SSE re-check (every 60 s) uses `member_access` and closes
+  the stream on `left` or a lost role; submittals routes are project routes (covered by the walk).
+- **Viewer allow-list (S1):** `GET /people` returns to callers **without** `manage_members` only `{id,
+  kind, name, initials, company, status}`, `status` collapsed to `active | inactive | former`
+  (`firm_inactive` -> `inactive`); `manage_members` callers get the full shape. The same collapse applies
+  to `people_map` / `internalPeople` entries for non-managers, and the 403 `person_inactive` body
+  carries `scope` only for `manage_members` callers. Tests `test_people_list_viewer_allowlist`,
+  `test_internal_people_never_firm_inactive_for_viewer`, `test_person_inactive_body_scope_managers_only`.
+  Viewers see "(inactive)" for both; managers see "Inactive at NYA" vs "Inactive on this project".
+- **No personal data in new audit details (S4):** new firm actions store `{person: <firm_people.id>}`
+  plus non-personal fields: `firm_person_imported|linked|relinked|link_refused|added {person}`,
+  `firm_person_entra_updated {person, fields}`, `firm_person_entra_disabled|enabled|missing_in_entra|
+  back_in_entra {person}`, `firm_person_kept|left_out|back_to_review {person, via?}`,
+  `firm_person_assigned_unreviewed {person, project}`, `firm_person_status_set {person, from, to,
+  projects: n}`, `firm_person_renamed {person}` (no from / to), `firm_person_initials_set {person, from,
+  to}` (initials only), `firm_directory_refreshed {source, counts, warnings}`. Project actions written by
+  this plan store `{person: <directory id>, kind, initials?}` (`person_inactivated`, `person_reactivated`,
+  `person_initials_override`, `inactive_person_assigned`) and the new path's `member_added {person, role,
+  initials}` (no email). `admin_portal.py` resolves the **current** label at read time (firm id -> firm
+  name, directory id -> project label, unknown -> "a person no longer listed"), so an override also
+  anonymises the log view and no id reaches the UI. Old rows keep their shape and words. Tests
+  `test_firm_audit_details_hold_no_personal_data` (no name, UPN, email or oid in any new action;
+  replaces `test_apply_refresh_audit_has_no_oid_or_email`),
+  `test_admin_portal_resolves_person_label_at_read_time`.
+- **CSV upload is a capped raw body (S5, O6):** `POST /api/firm/people/import-csv?confirm=0|1` takes
+  the file as the raw body (`Content-Type: text/csv` or `application/vnd.ms-excel`), never multipart; a
+  declared `Content-Length` over 5 MB -> 413 `too_large` before reading; the route reads
+  `request.stream()` into a `bytearray` and stops at 5 MB + 1 byte (413), as `client_events.py:164`
+  does; never `request.form()` / `UploadFile` (Starlette spools file parts over 1 MB to a temporary
+  file); nothing written to disk. The frontend sends `fetch(url, {method: "POST", body: file, headers:
+  {"Content-Type": "text/csv"}})`, and the same file again on confirm. Test
+  `test_firm_import_csv_streams_capped_no_tempfile` (patches `tempfile.SpooledTemporaryFile` and
+  `tempfile.NamedTemporaryFile` to raise; a chunked 6 MB body without Content-Length -> 413).
+- **No Admin lock-out (S8):** `set_firm_status` to `left` or `inactive` refuses the last env Admin who
+  is not left (409 `last_admin`, "Another Admin must stay active."); the self-check uses the exact
+  `member_access` matcher (oid, else email on rows without an oid) against **every** firm row the caller
+  matches (`cannot_mark_self`). For env Admins / Principals the status sheet adds "Also remove them from
+  FIRM_ADMINS (or FIRM_PRINCIPALS) in the app settings." Marking a row without an oid "Left NYA" adds:
+  "They never signed in. If their email is reused, an Admin checks the new person before they can sign
+  in." Tests `test_cannot_mark_last_env_admin_left`, `test_self_check_matches_unlinked_row`.
+- **A PM's assignment does not review (S10; Q15 default changed):** `assign_firm_person` keeps
+  `review_state 'new'` and audits `firm_person_assigned_unreviewed {person, project}`; such people stay
+  in "To review" with "On 1 project (added by <PM name>)". A `new` person gets **no firm initials** on
+  assignment: the derived value is a project-only override reserved in that project; when the Admin
+  keeps them, firm initials are derived, preferring that value when it is free firm-wide. The
+  candidates' second group says "Not reviewed yet. An Admin confirms new people." Tests
+  `test_assign_new_person_stays_new_with_project_initials` (replaces
+  `test_assign_new_person_marks_kept_audited`), `test_keep_prefers_project_initials`.
+- **Local copies (S11):** `backend/local_db.py` `_scrub_and_count` adds, when `firm_people` exists:
+  `UPDATE firm_people SET job_title = NULL, department = NULL, status_by = NULL, status_at = NULL,
+  entra_created_at = NULL, firm_status = CASE WHEN firm_status = 'inactive' THEN 'active' ELSE
+  firm_status END` (`status_at` goes with `status_by` because of the pair CHECK; keeps `left`, so access
+  tests stay real); test in `tests/test_local_db.py`; named in `docs/runbooks/local-db.md` (Task 10).
+
+### R2.8 Graph client hardening (Task 2b, 6, 10; S6, S7, O5, C17b)
+
+- **Credential (S6):** `GraphDirectory`'s default credential is `ManagedIdentityCredential()` when
+  `WEBSITE_HOSTNAME` is set (App Service), else `AzureCliCredential()`; never `DefaultAzureCredential`
+  (a stray `AZURE_CLIENT_ID` / `AZURE_CLIENT_SECRET` setting would make Graph calls as another
+  principal). Postgres keeps its own credential (`db.py`, unchanged). Test
+  `test_graph_credential_managed_identity_on_app_service`. The architecture / Tech Stack lines naming
+  `DefaultAzureCredential` for Graph are superseded.
+- **nextLink validation (S7):** before each page, parse `@odata.nextLink`: scheme `https`, host
+  `graph.microsoft.com`, path prefix `/v1.0/users`; else `GraphError("graph_bad_next_link")`, nothing
+  applied. Every request `allow_redirects=False`. Test `test_next_link_other_host_refused_without_token`
+  (no request reaches the other host). `test_follows_next_link_verbatim` stays for valid links.
+- **Token cache (O5):** the cached token is dropped on a 403 as well as a 401 (one retry with a fresh
+  token, then `graph_forbidden`).
+- **Grant delay (C17b, O5):** Microsoft documents that managed-identity tokens are cached by Azure for
+  up to about 24 hours per resource, and an app restart does not force a new one. After IT grants
+  `User.Read.All`, `graph_forbidden` can persist up to a day; revoking also lags up to a day (the
+  immediate kill switch is `FIRM_DIRECTORY_SOURCE=off`). Banner `graph_forbidden`: "The app can't read
+  Microsoft Entra yet. IT needs to grant it the User.Read.All permission; if they granted it recently,
+  it can take up to a day to work. Until then, upload the users file." Task 10 Step 5, Rollout step 3
+  and Rollback say the same.
+- **`people_cli graph-check` (O5, Task 6):** gets a Graph token with the same credential and prints only
+  whether its `roles` claim contains `User.Read.All` and the token's issue time (Pacific); never the
+  token. Exit 0 yes, 1 no, 2 no credential. Test `test_graph_check_prints_no_token`.
+- **Runbook (S6):** `docs/runbooks/firm-directory.md` states that anyone with SCM / Kudu access or
+  Website Contributor (or higher) on `nya-cadocmgr-api` can mint this token, and how to list them
+  (`MSYS_NO_PATHCONV=1 az role assignment list --scope <app resource id> --include-inherited`).
+
+### R2.9 Frontend deltas (Tasks 7, 8, 8b, 9, 9b; C19, U1-U19)
+
+- **No cmdk (U1, blocker):** `cmdk` is not installed, and its `aria-selected` means "highlighted", so a
+  multi-select team picker cannot meet APG with it. Move the listbox and keyboard logic of
+  `frontend/src/components/conditions/ValuePicker.jsx` (already `role="combobox"`,
+  `aria-activedescendant`, `aria-multiselectable`, `aria-selected={isChosen}`) into a shared
+  `frontend/src/components/ui/ComboList.jsx` (no portal); `ValuePicker` uses it (its tests unchanged);
+  `StaffPicker` (Task 8) and `PersonPicker` (Task 9) use it. Test `aria-selected follows team
+  membership, not the highlight`. Every "cmdk" / "`Command`" in Tasks 8, 9 and the Sources reads
+  `ComboList`.
+- **Dependencies (U2, Task 7):** add `@radix-ui/react-popover`, `@radix-ui/react-dropdown-menu`,
+  `@radix-ui/react-radio-group` through the shadcn generators (`npx shadcn@latest add popover
+  dropdown-menu radio-group`), lockfile committed. The dropdown menu is used only outside the grid editor
+  (setup row menu). **No virtualisation** (Tasks 8, 8b): 2,000 plain rows render fine and keep Ctrl+F;
+  if a longer list is ever needed, pages of 100.
+- **Team chips without a menu (U3):** no menu inside `PersonPicker` (a portalled DropdownMenu ends grid
+  editing). Each chip has two inline buttons: "Make lead" (`aria-label="Make Ana Zhou the lead"`, absent
+  on the first chip) and remove (`aria-label="Remove Ana Zhou from the team"`); the lead chip shows the
+  visible text "Lead". A polite live region inside the editor announces "Ana Zhou added", "Ana Zhou
+  removed", "Ana Zhou is now the lead" (Backspace removal included).
+- **Tab saves (U4; reverses revision 1's call):** Tab saves (as Done) and moves to the next cell, like
+  AG Grid's built-in editors; only Escape cancels. A visible hint under the list: "Enter adds or removes
+  · Ctrl+Enter or Tab saves · Esc cancels".
+- **Keep Retry-from-keyboard (U5):** the Person colDef uses `suppressKeyboardEvent: (p) => retryKey(p)
+  || (p.editing && PERSON_KEYS.has(p.event.key))` (`retryKey` from `internalColumnDef.js`, exported).
+  Test `enter on a failed person cell retries, not opens the editor`.
+- **Cell text for screen readers (U6):** grid chips `aria-hidden`; an `sr-only` span "Team: Eleanor Siow
+  (lead), Ana Zhou, Jay Bell (inactive)" with every name; no content in `title` only. Muted inactive /
+  former text at least `text-slate-600` on the `nya-cell` tint (4.5:1; `slate-400` fails). Test: the
+  sr-only text holds every name and marker.
+- **Firm People table (U7):** the Name cell is a `<Button variant="link">` named "Open Eleanor Siow" (the
+  ProjectsHealth "Details for …" pattern); the row has no click handler; `useReturnFocus` returns focus
+  to that button when the sheet closes; a header checkbox "Select all shown" (tri-state,
+  `aria-checked="mixed"`).
+- **Messages inside the sheet (U8):** `FirmPersonSheet` renders `<Toaster inline>` (as
+  `RFIDetailPanel.jsx` does) for save, error, `cannot_mark_self` and `last_admin`. Test: a sheet error is
+  in a live region inside the dialog.
+- **Status radios stage only (U9):** the radios stage the choice; "Save status" applies it (Left NYA
+  opens the confirm listing the projects). On the signed-in Admin's own row, Inactive and Left are
+  disabled with the visible reason "You can't change your own status".
+- **Bulk "Not NYA staff" applies what it can (U10):** the bar counts only eligible rows ("Not NYA staff
+  7") and says below: "2 selected people are on projects and can't be marked: Eleanor Siow, Ana Zhou.";
+  only the 7 ids are sent; the server 409 stays as a fallback with its words. Test: a mixed selection
+  sends only eligible ids.
+- **Focus after a row leaves the filter (U11):** after mark inactive (Task 8) or Keep / Not NYA staff
+  (Task 8b) moves a row out of view, focus goes to the next row's action control, else the list heading
+  (`tabIndex=-1`); the polite message says where it went ("Eleanor Siow marked inactive. She's under
+  Inactive & former."). Test on `document.activeElement`.
+- **CSV wording (U12):** `missing_columns` -> "The file has no Object ID column. In Microsoft Entra:
+  Users > All users, add the Object ID, Account enabled, Job title and Department columns (Manage view >
+  Edit columns), then Download users." A file without an account-enabled column previews with "This file
+  has no Account enabled column, so disabled accounts can't be flagged." (`CsvResult.warnings` gains
+  `no_account_enabled`, Task 1b).
+- **Tally chips (U13, Task 9b):** each chip is a `<button aria-pressed>` named e.g. "Ana Garcia: 12
+  awaiting, 3 overdue. Show these RFIs", the full name as a visible tooltip on hover and focus; the
+  "Filtered: AG (12) ×" clear button is named "Clear filter Ana Garcia"; after filtering a polite region
+  says "12 RFIs shown".
+- **Staff search status (U14):** a polite status line "8 NYA staff, 2 new in the NYA list"; groups are
+  `role="group"` with `aria-labelledby` (APG grouped listbox), not presentation items.
+- **Words (U15):** the prune state is **"Not NYA staff"** (filter, bulk button "Not NYA staff (9)",
+  action "Bring back to review"); it replaces "Left out" / "Leave out" in the UI (API value stays
+  `excluded`). Cells and the picker show **"(left NYA)"** instead of "(former)", matching the lists:
+  `lib/people.js` `displaySuffix` and Task 1's `display_suffix` change (exports stay without a marker).
+- **Refresh progress (U16):** "Refresh now" uses `aria-disabled` (focus stays) plus a polite status
+  "Reading Microsoft Entra…"; after the 2-minute poll cap: "Still refreshing. The list updates when it
+  finishes; check back in a few minutes." with "Check again".
+- **File names and tab allow-list (U17):** Task 9's file is
+  `frontend/src/components/internal/InternalFields.jsx`. Task 8b adds `"people"` to **both**
+  `ADMIN_TABS` in `frontend/src/lib/admin.js:131` (the allow-list `readAdminLocation` checks) and the
+  label list in `frontend/src/pages/AdminPage.jsx:15`; test `readAdminLocation keeps tab=people for an
+  Admin`.
+- **Setup-page initials (U18, Task 8):** a staff row's initials become a read-only chip (sr-only
+  "Initials ES, NYA-wide"); changes go through "Project-only initials…". Outside people and companies
+  keep the inline `InitialsInput`. Test: no editable initials input on a staff row.
+- **Undo toasts (U19):** mark-inactive and Not-NYA-staff toasts also name the lasting way back ("Make
+  active again under Inactive & former"); `Toaster` pauses its timer while a toast has hover or focus
+  (WCAG 2.2.1); test in `toaster.render.test.jsx`.
+- **Open tabs refresh person labels (C19):** `views/refresh` answers also carry `peopleStamp` (count +
+  sum(xmin) over the project's `directory_people` and all `firm_people`; one read-only statement,
+  generation-neutral, `Store.people_stamp(pid)` in both stores and `_GENERATION_NEUTRAL`, [HOT] step in
+  Task 3); a changed stamp makes the open view reload `GET /people` and re-resolve `internalPeople`
+  labels (no row reload). Tests `test_people_stamp_moves_on_rename_and_status` (contract), `labels update
+  after a people stamp change` (vitest).
+
+### R2.10 Questions changed by revision 2
+
+- **Q5 (rewritten, S4):** audit rows are append-only (migration 17). From this release on, people audit
+  rows store person ids, not names or emails, and the admin portal shows the **current** name, so an
+  erasure request is answered by a name override ("Former employee 12") that also changes what the log
+  shows; initials and history stay. Entra keeps the real name while the account exists there (the
+  override wins in the app). Audit rows written **before** this release keep emails (`member_added
+  {email}` etc.); scrubbing them needs a documented maintenance procedure (temporarily lifting the
+  append-only trigger), run only with your OK. **Default:** accept this.
+- **Q15 (default changed, S10):** a PM may add a not-yet-reviewed person to a project, but that does
+  **not** review them: they stay "To review" for the Admin, with project-only initials until kept.
+- **Q25 (new, C18):** outside people and companies may use initials an NYA person holds on another
+  project (checked per project only; default), or must they avoid every NYA person's initials firm-wide
+  (stricter; converted logs could then print different initials than the Excel log did)?
+- **Q16 note (S3):** an Entra account that reuses a departed person's email is never linked on its own;
+  an Admin answers "Same person / New person" on the NYA people tab.
+
+## Revision 3 (2026-12-06, review council round 2): binding deltas (read before Tasks 2, 3, 4, 8, 8b)
+
+Five major findings of round 2 on revision 2 (code checked on `release/next2` `f5c8211`:
+`_member_view` `pg_store.py:256-260`, `_derive_initials` `pg_store.py:886-903`, the member match
+`pg_store.py:1001-1005`). **Where this section and Revision 2 or a task's text differ, this section
+wins.** Ids R3-1 .. R3-5 are listed in the Hardening log (revision 3). No migration number changes:
+everything below is inside migration 21's new tables (`firm_people`, `directory_people`), so 21 stays
+this plan's and 22 / 23 stay the submittals / cell-lock plans' (R2.0 Step 2 unchanged; any lock /
+presence table takes the first free number after the submittals plan's, checked there); this plan
+still adds no lock / presence table.
+
+### R3.1 The token's object id is authoritative at sign-in (R3-1; replaces R2.3 "Sign-in never matches another person's old invite")
+
+`me` = the firm row with `entra_oid = lower(token oid)` (at most one: unique index). Both
+`member_access` and `firm_left` (still one statement each; `me` is a CTE / scalar subquery):
+- **`me` exists:** "left" = `me.firm_status = 'left'` only; no email branch is evaluated against any
+  other firm row, with or without an oid. The member match accepts a `project_members` row when
+  `lower(entra_oid) = oid`, or `firm_person_id = me.id`, or (email match on `user_key`) **and**
+  `firm_person_id IS NULL` (an invite written by old code during the deploy / rollback window; the
+  heal then links it to `me`). An email-matched row whose `firm_person_id` is another firm person is
+  never matched, whether that person has an oid or not.
+- **no `me`:** the email branches run, but only against firm rows with no oid that are not
+  `link_blocked` (left check) and member rows whose firm person has no oid and is not `link_blocked`,
+  `excluded` or `left` (member match; a `left` match still answers `left = true` through the left
+  check).
+- **`link_blocked` is set** (guarded `IS DISTINCT FROM`, no `version` bump, audit
+  `firm_person_link_refused {person}` also when the refresh sets it) on the old oid-less row when
+  (a) a refresh / CSV apply adds an Entra user with warning `upn_reused` (this replaces R2.3's "the old
+  row is never touched": `link_blocked` is the only field touched), (b) an Admin answers **New person**
+  (R2.3, unchanged). Every email match in the code excludes `link_blocked` rows: `member_access`,
+  `firm_left`, `memberships`, `find_firm_person` (both modes), `plan_refresh` linking, the S8
+  self-check. The same transaction re-keys the blocked person's member rows (R3.4).
+- **oid fill:** the sign-in fill writes the token oid on a `project_members` row only when that row's
+  `firm_person_id` is `me.id`, or (no `me`) the row's firm person has no oid and is not
+  `link_blocked` / `excluded` / `left`, in which case the same transaction also links that firm row
+  (`entra_oid`, `oid_source 'token'`, guarded `entra_oid IS NULL`). Never on a row of another firm
+  person; a `firm_person_id IS NULL` row is first linked by the heal (`_ensure_member_rows` with the
+  token oid), then filled.
+- **S8 wording (R2.7) changes to:** "They never signed in. If their email is reused, the new person can
+  sign in after the next Microsoft Entra refresh lists them as a new person, or after an Admin answers
+  Same person / New person." Until then the new hire gets 403 `left_company` (loud and worded; the
+  People tab's "To review" / "Check: same person?" chips are the Admin's way to clear it; "Refresh
+  now" shortens the wait).
+- Tests (both stores unless marked):
+  `test_new_hire_with_reused_upn_of_left_unsigned_person_not_locked_out_after_refresh` (left oid-less
+  row, new hire signs in -> 403; refresh adds the new hire `upn_reused` and blocks the old row; Admin
+  keeps the new row and assigns it -> sign-in answers the new hire's own role, `left = false`),
+  `test_sign_in_never_binds_oid_to_other_firm_persons_member_row` (former holder not left, member row
+  keyed by the re-used UPN, new hire's token with its own firm row -> no role from that row,
+  `project_members.entra_oid` unchanged), `test_email_match_skips_link_blocked_rows`,
+  `test_member_access_matches_firm_person_id_of_token_oid` (replaces `test_member_access_matches_fp_key`),
+  `test_new_hire_not_refused_by_former_invite_row` (kept).
+
+### R3.2 Effective initials are always reserved (R3-2; extends R2.2, R2.6 and Task 3's heal)
+
+**Invariant (binding):** a staff row's *effective initials* are its override, else its firm person's
+initials **if reserved for that row in its project**. Every staff row either has its effective
+initials reserved for itself in `directory_initials`, or shows **no** initials and is flagged
+(`conflict_initials`, R3.3; listed under "Initials needed"). Two people never show one value in a
+project. `directory_labels`, `list_directory`, `people_map`, cells, exports and the tally read the
+effective value by this rule (a firm value not reserved for the row is never shown there).
+- **Backfill (`_BACKFILL_DIRECTORY`, order binding):** (1) staff rows inserted with `initials NULL`;
+  (2) reservations of the members' own stored initials (non-NULL, <= 8 characters, `ORDER BY
+  upper(m.initials), m.added_at`, `ON CONFLICT DO NOTHING RETURNING`), and the override set **only**
+  from the returned rows whose value differs from the firm initials (R3.3); (3) **then**, for staff
+  rows still without a reservation and without an override, reserve the firm initials `f.initials`
+  (`ON CONFLICT DO NOTHING RETURNING`); (4) rows whose wanted value was not returned get
+  `conflict_initials` = that value. Explicit member values win over firm fallbacks because step 2 runs
+  first. Rows left in step 4 without stored member initials are healed by the first
+  `_ensure_member_rows` of that project (below).
+- **Heal (`_ensure_member_rows`), sign-in fill (`_derive_initials` / `_fill_name`),
+  `assign_firm_person`, `set_firm_person`, `set_firm_review` keep:** under `_lock_people`, for a staff
+  row with no override: reserve the firm initials in the project (`RETURNING`); when they are held by
+  another person and the member row carries **no** stored initials of its own, derive a project-only
+  override with `unique_initials(name, <all of the project's directory_initials>)`, reserve it
+  (`RETURNING`), set the override, audit `person_initials_override {person, kind, initials}`, clear
+  `conflict_initials`; when no value is derivable, set `conflict_initials` and keep the override NULL.
+  `set_firm_person` with a typed value still refuses `initials_taken` per R2.6, and a reservation that
+  is not returned under the lock (a bug) raises before commit, never writes half. Mirroring into
+  `project_members.initials` is guarded `AND NOT EXISTS (another member of the project with that
+  upper(initials))` (migration 7's unique index `(project_id, upper(initials))`); a skipped mirror is
+  a WARNING (counts only) and never fails the write.
+- **Checks count effective initials:** the heal's cheap check treats "staff row without override whose
+  firm initials exist and are not reserved for it, and `conflict_initials IS NULL`" as work, and
+  `peopleBackfillGaps.initialsNotReserved` = staff rows whose effective initials are not reserved for
+  them + rows with `conflict_initials` (never `m.initials`).
+- Tests: `test_migration_21_backfill_people` adds **"invited-only in B, `project_members.initials`
+  NULL, firm initials ES from A, ES held in B by another member Q"** (Q keeps ES; straight after the
+  migration P has `conflict_initials = 'ES'` and shows no initials, after the first heal a derived
+  project-only override; never two ES in B) and **"invited-only in B, NULL initials, ES free in B"**
+  (ES reserved for P's row in B). Contract tests `test_effective_initials_reserved_after_heal` (both
+  stores) and `test_outside_person_cannot_take_staff_effective_initials` (PM adds "Ed Smith" in B ->
+  derived initials skip ES; typed ES -> `initials_taken` naming P).
+
+### R3.3 How an initials clash is stored under the deferred FKs (R3-3; replaces Task 3's "both rows `initialsConflict: true`" mechanics)
+
+- **Migration 21** adds `directory_people.conflict_initials text CHECK (conflict_initials =
+  upper(conflict_initials)) CHECK (kind = 'staff' OR conflict_initials IS NULL)` (new table, so
+  expand-only).
+- **A clash never writes an unreserved override.** Every path sets a staff override only from a
+  reservation `INSERT ... RETURNING` for that row (the backfill: reservation first, then
+  `UPDATE directory_people ... FROM <returned rows>`). When the reservation is held by someone else, the
+  override stays NULL (the C13 FK is satisfied: MATCH SIMPLE skips NULL), the wanted value goes into
+  `conflict_initials`, WARNING (project, counts) once per value. `initialsConflict` in `list_directory`
+  = `conflict_initials IS NOT NULL` for that row, and for the holder = its reserved value equals some
+  other row's `conflict_initials` (one join). The setup page (Task 8) lists the flagged staff row under
+  **"Initials needed"** ("Eleanor Siow's initials AB are used by Ann Brown on this project. Pick
+  project-only initials."); "Project-only initials…" clears `conflict_initials` when it saves.
+- Example (deploy / rollback window): old code's `_derive_initials` gives member M "AB" in
+  `project_members` while outside person Ann Brown holds AB in `directory_initials`. The heal tries to
+  reserve AB for M (not returned), keeps M's override NULL, writes `conflict_initials = 'AB'` and
+  commits; `list_directory`, the sign-in fill and member writes in that project keep working (no
+  deferred-FK failure at COMMIT, no 500 loop). M's member row has stored initials, so the heal does
+  **not** derive for M (a PM picks); R3.2's derivation is only for rows without stored initials.
+- `test_migration_21_reports_gaps_without_failing` now plants a foreign reservation of a member's
+  stored initials: the migration commits, that row has override NULL and `conflict_initials` set, the
+  gap count shows it. New Postgres tests `test_heal_initials_clash_commits_and_flags` (the old-code AB
+  case above; `list_directory` twice, both succeed, both rows flagged) and
+  `test_migration_21_override_clash_commits` (two members' overrides wanting one value: one reserved,
+  the other in `conflict_initials`; the migration commits). `test_heal_reports_initials_clash` asserts
+  the same shape on both stores.
+
+### R3.4 No synthetic member keys reach email readers (R3-4; replaces R2.3 "Assignment ids" key rule)
+
+- **No `oid:` / `fp:` keys.** The new person always gets the plain UPN (else email) as
+  `project_members.user_key`. When that key is held in the project by a member row of **another** firm
+  person (the former holder of a re-used UPN), that row is re-keyed to `former:<its directory id>`
+  (12 hex, no identity data) in the same transaction, under `_lock_people`, audit
+  `member_key_retired {person: <directory id>}`. The same re-key runs when `link_blocked` is set (R3.1)
+  for every member row of the blocked person keyed by the re-used UPN / email. Directory ids are
+  unchanged (the deterministic backfill id is not recomputed from the key). Grep test: no `"oid:"` /
+  `"fp:"` key literal in `backend/`.
+- **`email` keeps meaning an email.** `_member_view` and `list_members` return `email` = the firm
+  person's UPN, else email, else (no firm person) `user_key` when it contains `@`, else `""`; never a
+  `former:` key. New key `addressable: bool` (false for a `former:` row). Old `PATCH` / `DELETE
+  /members/{email}` and `upsert_member` refuse a non-addressable row with 409 `member_not_addressable`
+  ("This person's email now belongs to someone else. Change them in the project's People list.");
+  `lib/setup.js` words the code. Readers of `list_members` (`app_highlights._Authors`,
+  `projects_cli backfill_member_names`, `app_admin` PM list until Task 9b) get emails or `""` only.
+  Old-shape audit details written by this plan carry no keys (R2.7, unchanged).
+- **Sign-in and `memberships` also match through `firm_people`:** token emails -> a firm row with no
+  oid that is not `left` / `excluded` / `link_blocked` -> `project_members.firm_person_id` (with an oid:
+  R3.1's `me`). So a manually added or not-yet-refreshed person whose member key differs from the
+  email they sign in with is still found, and their projects are listed.
+- Tests: `test_list_members_never_returns_synthetic_key`, `test_fp_key_member_signs_in_by_email`
+  (name kept from the council: the member row's key is not the sign-in email, the firm row's email is
+  -> role returned, project in `memberships`), `test_assign_reused_upn_on_project_of_former_holder`
+  (now: former row re-keyed `former:<id>`, new row keyed by the UPN, both directory rows intact),
+  `test_old_patch_member_refuses_not_addressable_row`.
+
+### R3.5 Refresh apply takes the firm lock first (R3-5; extends R2.4 and R2.5)
+
+- `_apply_plan(conn, plan, ...)` calls `_lock_people(conn, [])` (firm advisory lock, class 3, `#firm`)
+  as its **first statement after the lease fence**, before the set-based `entra_seen_at` UPDATE, the
+  field updates, `link_candidate_oid` / `link_blocked` writes, re-keys and adds (R2.4's "the add path
+  takes the firm lock first" now means the whole apply). Lock order everywhere stays: firm lock ->
+  project locks (sorted) -> rows by `id`. The fence row (`firm_directory_sync`) is taken before the firm
+  lock and no path takes the firm lock and then that row (claim / renew / `record_firm_refresh_outcome`
+  never take the firm lock), so no cycle.
+- `_apply_plan` joins R2.5's list of paths through `_lock_people`;
+  `test_lock_initials_only_in_lock_people` also asserts (AST scan) that every function writing
+  `firm_people` (`_apply_plan`, `set_firm_review`, `set_firm_status`, `resolve_firm_link`,
+  `set_firm_person`, `add_firm_person_manual`, `_ensure_member_rows`, the sign-in fill) calls
+  `_lock_people` before its first `firm_people` write.
+- Postgres test `test_refresh_apply_and_bulk_review_no_deadlock`: thread 1 runs `apply_firm_refresh`
+  over 200 rows (updates + adds), thread 2 runs `set_firm_review` (bulk Keep / Not NYA staff) over an
+  overlapping 50 rows, released at a barrier; both connections `SET lock_timeout = '10s'`; barrier and
+  joins time out at 20 s and fail the test; both finish, no `DeadlockDetected`, and the review's
+  versions are not moved by the refresh (R2.4 C12).
 
 ## 0. What exists today (re-verified 2026-12-06 on `release/next2` `f5c8211`)
 
@@ -245,10 +911,8 @@ Facts (sources at the end) and what the plan does with them:
   a foreign key to `project_members` and foreign keys to `projects`); self-contained; every full-list
   `list(range(1, N))` in `tests/test_store_contract.py` bumped in the same commit (found by grep; `N`
   per Task 0); `test_migration_21_objects_exist` proves the objects exist; `DATA_TABLES`
-  (`backend/db.py`) gains the tables with referrers before referenced tables (`directory_initials`,
-  `directory_people` before `projects`; `firm_initials` before `firm_people`; `project_members`
-  already before `projects`, and its new FK to `firm_people` needs `firm_people` **after**
-  `project_members` and `directory_people`); `PROJECT_DATA_TABLES` (`backend/store.py`) gains
+  (`backend/db.py`) gains the five new tables appended at the end, no order requirement (revision 2,
+  R2.1: `truncate_all` empties every table in one statement; revision 1 misstated the current order); `PROJECT_DATA_TABLES` (`backend/store.py`) gains
   `directory_initials`, `directory_people` (firm tables have no `project_id`); `COUNT_TABLES`
   (`backend/local_db.py`) gains `firm_people`, `directory_people`.
 - **Never delete people:** no code path deletes `firm_people`, `firm_initials`, `directory_people`,
@@ -260,8 +924,8 @@ Facts (sources at the end) and what the plan does with them:
   the initials). A project reserves, in `directory_initials` (primary key `(project_id, initials)`),
   every initials value any of its people ever showed there: a staff person's effective initials (firm
   initials, or a project-only override), an outside person's (1-4) and a company's (1-8). New outside /
-  company initials are never a value in `firm_initials`; new firm initials are never a value in any
-  project's `directory_initials` held by another person. A person can take back their own old
+  company initials are checked against that project's `directory_initials` only; new firm initials
+  avoid `firm_initials` and the reservations of projects the person is on (revision 2, R2.6; Q25). A person can take back their own old
   initials; no one else can. Every initials write takes the firm initials lock (class 3, key
   `_lock_key("#firm")`) first, then project initials locks in sorted project id order, then rows.
 - **Statuses** (one word in the API): firm `firm_status` `active | inactive | left`; per project
@@ -274,7 +938,7 @@ Facts (sources at the end) and what the plan does with them:
   `inactive_person_assigned`); the check applies only to ids **added** by a write.
 - **Access:** project role removed when the person is project-inactive or firm-inactive; **all** access
   removed (env Admins / Principals included) when the person is firm `left`; one query per request
-  (`member_access`); every firm-level dependency builds on `require_active_user`.
+  (`member_access`); the left check sits in `require_user` (deny by default; deferred to `project_access` on project routes; revision 2, R2.7).
 - **No ids in UI or export:** no Entra object id, firm person id, directory id or option id is shown;
   emails only to `manage_members` (project) and Admins (firm list). Unknown id -> "Unknown person" +
   WARNING, never the id, never blank.
@@ -318,6 +982,8 @@ Facts (sources at the end) and what the plan does with them:
 ---
 
 ### Task 0: Step 0 gates (branch, migration number, anchors, test database)
+
+> **Revision 2:** binding over this task where they differ: R2.0 (section "Revision 2" above).
 
 **Files:** none changed except the branch's first commit message.
 
@@ -489,6 +1155,8 @@ Facts (sources at the end) and what the plan does with them:
 
 ### Task 1b: Pure Entra mapping and refresh plan (`backend/entra_people.py`)
 
+> **Revision 2:** binding over this task where they differ: R2.3, R2.9 (U12 `no_account_enabled`) (section "Revision 2" above).
+
 Parallel-safe with Task 1 (own files, pure: imports only `backend.people_directory`, `backend.initials`
 and the standard library).
 
@@ -580,6 +1248,8 @@ and the standard library).
   unknown required header fails loudly naming the columns it found.
 
 ### Task 2: Migration 21 + firm store (hot files, part 1)
+
+> **Revision 2:** binding over this task where they differ: R2.1, R2.2, R2.3, R2.4, R2.5, R2.6, R2.7 (section "Revision 2" above).
 
 **Files:**
 - Step 0: re-run Task 0 Step 2 (append or insert-before-22).
@@ -910,6 +1580,8 @@ first whenever initials are read for a decision or written):**
 
 ### Task 3: Project directory, assignment and member lifecycle on the firm list (hot files, part 2; after Task 2)
 
+> **Revision 2:** binding over this task where they differ: R2.3, R2.5, R2.6, R2.7, R2.9 (C19 `people_stamp`) (section "Revision 2" above).
+
 **Files:**
 - Modify: `backend/store.py` (protocol), `backend/pg_store.py` (`_member_view`, `list_members`,
   `upsert_member`, `_derive_initials`, `_fill_name`, `set_member_initials`, `fill_member_name`,
@@ -923,7 +1595,7 @@ project id order -> project row -> column rows -> directory rows -> member rows 
   (or every member of the project, the heal) with no `firm_person_id`: link to `find_firm_person(oid,
   {key})`, else create a firm person (`source 'member'`, `review_state 'kept'`, id
   `firm_backfill_id`); then insert the missing staff directory row (`member_person_id(pid, key)`) and
-  reserve the member's initials (`ON CONFLICT DO NOTHING RETURNING`; a reservation not returned and
+  reserve the member's initials (R3.2 / R3.3 win over the rest of this item; `ON CONFLICT DO NOTHING RETURNING`; a reservation not returned and
   not the member's own = an **initials clash**: WARNING with both labels, both rows `initialsConflict:
   true`, never dropped).
 - `list_directory(pid) -> list[dict]`: heal first (lock taken only when the cheap check "member
@@ -1048,6 +1720,8 @@ project id order -> project row -> column rows -> directory rows -> member rows 
 
 ### Task 2b: Microsoft Graph client, refresher and refresh loop (after Task 3)
 
+> **Revision 2:** binding over this task where they differ: R2.3 (no `$filter`), R2.4, R2.8 (section "Revision 2" above).
+
 **Files:**
 - Create: `backend/entra_directory.py` (`GraphDirectory`, `GraphError`), `backend/firm_refresh.py`
   (`FirmDirectoryRefresher`, `due`, `FirmRefreshLoop`)
@@ -1148,6 +1822,8 @@ naming the variable):
   cover both DST days.
 
 ### Task 4: Routes (`backend/app_people.py`) and access wiring
+
+> **Revision 2:** binding over this task where they differ: R2.3 (`/link` route), R2.7 (section "Revision 2" above).
 
 **Files:**
 - Create: `backend/app_people.py` (`add_people_routes(app)`: project `/people...` routes and firm
@@ -1615,6 +2291,8 @@ because that is what Convert does, stated up front.
 
 ### Task 6: People CLI (`backend/people_cli.py`)
 
+> **Revision 2:** binding over this task where they differ: R2.3 (CSV and email-only lookups), R2.8 (`graph-check`) (section "Revision 2" above).
+
 **Files:** Create `backend/people_cli.py`; Test `tests/test_people_cli.py`.
 Run from the repo root; local database unless `ENV_FILE=.env.production PG_ALLOW_REMOTE=1` with the
 user's OK; the CLI prints the database host before any `--confirm` write.
@@ -1690,6 +2368,8 @@ user's OK; the CLI prints the database host before any `--confirm` write.
 
 ### Task 7: Frontend data layer (people)
 
+> **Revision 2:** binding over this task where they differ: R2.7 (`/api/me` 403 `left_company`, raw CSV body), R2.9 (section "Revision 2" above).
+
 **Files:**
 - Modify: `frontend/src/lib/api.js` (`listPeople()`, `addPerson(body)`, `updatePerson(id, body)`,
   `setPersonActive(id, active, version)`, `listFirmPeople()`, `setFirmLeft(email, left, version)`,
@@ -1756,6 +2436,8 @@ user's OK; the CLI prints the database host before any `--confirm` write.
 
 ### Task 8: Project setup - People section (staff from the NYA list, outside people, companies, mark inactive)
 
+> **Revision 2:** binding over this task where they differ: R2.7 (PM assignment stays unreviewed), R2.9 (section "Revision 2" above).
+
 **Files:** Modify `frontend/src/components/setup/PeopleSection.jsx`, `frontend/src/lib/setup.js`
 (`isLastPm` counts `projectStatus === "active"` PMs only; `roleChangeWarnings`; error words for
 `person_inactive`, `person_firm_inactive`, `person_former`, `person_left_out`, `person_exists`,
@@ -1820,9 +2502,11 @@ Company or group), `frontend/src/components/setup/StaffPicker.jsx` (cmdk combobo
   refresh links them by UPN).
 - *Picker shows a room or a shared mailbox under "New in the NYA list":* only until the Admin's
   one-time prune; the second group is visually quieter and says what adding means.
-- *Long lists:* search box; virtualised only above 200 rows.
+- *Long lists:* search box; no virtualisation (revision 2, R2.9 U2).
 
 ### Task 8b: Admin portal "People" tab (the NYA list)
+
+> **Revision 2:** binding over this task where they differ: R2.3 ("Same person / New person"), R2.4, R2.7, R2.8, R2.9 (section "Revision 2" above).
 
 **Files:** Create `frontend/src/components/admin/FirmPeople.jsx` (list, filters, bulk bar),
 `frontend/src/components/admin/FirmPersonSheet.jsx` (one person: name override, initials, status,
@@ -1901,7 +2585,7 @@ status, which is what that tab was for.
 - *Admin marks the wrong person "Left NYA":* the confirm lists the projects they lose; reversible
   ("Back at NYA"); self refused.
 - *Hundreds of rows on first import:* client-side filtering over one response (2,000 people at most);
-  virtualised table above 200 rows.
+  plain rows, no virtualisation (revision 2, R2.9 U2).
 - *A Principal opening `?page=admin&tab=people` by URL:* the tab is not rendered and the routes 403;
   the page falls back to the Projects overview.
 
@@ -1916,6 +2600,8 @@ status, which is what that tab was for.
 - `oldServer` and every other behaviour unchanged.
 
 ### Task 9: Person picker in the table and the detail panel; Person in "New NYA column"
+
+> **Revision 2:** binding over this task where they differ: R2.9 (ComboList, Tab saves, chip buttons, retryKey, sr-only text) (section "Revision 2" above).
 
 **Files:** Create `frontend/src/components/internal/PersonPicker.jsx`: a `PersonList` body (cmdk
 `Command`) used two ways - **in the grid** rendered directly as the `cellEditorPopup: true` editor body
@@ -2039,8 +2725,8 @@ the Engr team is the RFI's current team across rounds (spec round 2).
 - *Popup clipped by the grid viewport:* AG Grid's popup layer sits above the viewport (set
   `popupParent` = document body if clipping shows in the browser check, Task 10 Step 3); the
   detail-panel Popover uses the shadcn portal default.
-- *Accidental assignment by typing then tabbing away:* Tab closes without saving **(call)**; only
-  Done / Ctrl+Enter saves.
+- *Accidental assignment by typing then tabbing away:* superseded by revision 2 (R2.9 U4): Tab saves
+  like every other NYA column editor; only Escape cancels; the hint line says so.
 - *INC 3 log "Engr" disagreement hidden:* never; every differing row is named in the warning and
   its row note (tests above).
 - *Engr silently lost after the Text -> Person convert (converge r4.1):* `columnsForView` drops
@@ -2064,6 +2750,8 @@ the Engr team is the RFI's current team across rounds (spec round 2).
   a row without one) to their staff directory row, not by `member_user_key` (no such column now).
 
 ### Task 9b: "Engr" tally strip (per-person awaiting / overdue + one Choice column's counts; replaces the log's header tally)
+
+> **Revision 2:** binding over this task where they differ: R2.9 (U13 chip names) (section "Revision 2" above).
 
 Why: the INC 3 log's header is a per-initials tally (Total / Overdue per AG, AM, AZ, YH, CB, ... plus
 "Blue cells ready for PM review"), which PMs read daily to balance work and every engineer reads for
@@ -2367,6 +3055,8 @@ the commit message), `frontend/src/lib/api.js` (the dashboard call gains `person
 
 ### Task 10: Docs, release checks, user / IT steps
 
+> **Revision 2:** binding over this task where they differ: R2.2 (gate), R2.4 (observability runbook), R2.7 (local-db scrub), R2.8 (section "Revision 2" above).
+
 **Files:** `CLAUDE.md` (Architecture: `people_directory.py`, `entra_people.py`, `entra_directory.py`,
 `firm_refresh.py`, `app_people.py`, `people_cli.py`; Environment Variables: `FIRM_DIRECTORY_SOURCE`,
 `FIRM_DIRECTORY_REFRESH_HOUR`, `FIRM_EMAIL_DOMAINS`; CLIs; Key Concepts "People": the NYA list (Entra
@@ -2409,8 +3099,9 @@ how to un-mark a left Admin with `psql` if no other Admin exists), `docs/runbook
      Get-MgServicePrincipalAppRoleAssignment -ServicePrincipalId $mi.Id   # verify: one row, Microsoft Graph, User.Read.All
      ```
      (If the filter finds no identity: the App Service's system-assigned identity must be on; its object
-     id is on the App Service's Identity page. Token caches can take a while to pick up a new role; the
-     app retries hourly.)
+     id is on the App Service's Identity page. Azure caches managed-identity tokens for up to about 24
+     hours, so a new grant can take up to a day to work and a restart does not speed it up; the app
+     retries hourly; `people_cli graph-check` shows whether the token carries the role yet, R2.8.)
   2. With your OK, set the App Service setting `FIRM_DIRECTORY_SOURCE=graph` (and optionally
      `FIRM_EMAIL_DOMAINS`), which restarts the API.
   3. Revoke any time: `Remove-MgServicePrincipalAppRoleAssignment -ServicePrincipalId $mi.Id
@@ -2432,20 +3123,20 @@ how to un-mark a left Admin with `psql` if no other Admin exists), `docs/runbook
 |---|---|---|
 | Admin portal tab | - | "People" (Admins): header "NYA people", source line "From Microsoft Entra · refreshed today 5:02 AM · Refresh now" |
 | First import | - | "Import the NYA list from Microsoft Entra" (graph on) or "Upload users file" (CSV); then the To review filter |
-| Review (prune once) | - | filters "To review · NYA staff · Left NYA · Left out · All"; reasons "No first or last name", "Account disabled", "Email outside <domain>"; bulk "Keep in the NYA list" / "Leave out 9"; "Select suggested (9)"; nothing automatic |
+| Review (prune once) | - | filters "To review · NYA staff · Left NYA · Not NYA staff · All"; reasons "No first or last name", "Account disabled", "Email outside <domain>"; bulk "Keep in the NYA list" / "Not NYA staff 9" (eligible rows only); "Select suggested (9)"; chip "Check: same person?" with "Same person" / "New person"; nothing automatic |
 | New hire later | - | review banner "3 people are new in the NYA list. Review them so PMs can add them to projects."; PMs can still add them (group "New in the NYA list (not reviewed yet)", "Adding them confirms they're NYA staff") |
 | Entra flags | - | "Account disabled", "Not in Entra any more" chips; never a status change by themselves |
 | Firm statuses | - | "Active", "Inactive at NYA", "Left NYA"; confirm for Left lists the projects: "They can't sign in to any project. History keeps their name." |
-| Graph not available | - | "The app can't read Microsoft Entra yet: IT needs to grant it the User.Read.All permission. Until then, upload the users file." |
+| Graph not available | - | "The app can't read Microsoft Entra yet. IT needs to grant it the User.Read.All permission; if they granted it recently, it can take up to a day to work. Until then, upload the users file." |
 | Member row action | trash icon "Remove <name>" | menu "Mark inactive on this project" |
 | Sign-in badge | green "Active" / grey "Invited" | none / "Invited" (avoid two meanings of "active") |
-| Project status words | - | "Inactive on this project", "Inactive at NYA", "Left NYA" (lists); "(inactive)" / "(former)" (cells, picker) |
+| Project status words | - | "Inactive on this project", "Inactive at NYA", "Left NYA" (lists, managers); "(inactive)" / "(left NYA)" (cells, picker); viewers without `manage_members` see "(inactive)" for both inactive kinds |
 | Add button (setup) | "Add person" (email) | "Add people" -> NYA staff (search the NYA list) / Outside person / Company or group |
 | Initials clash on add | - | "ES is used on this project by Eric Snow (outside). Give Eleanor project-only initials:" |
 | Not in the list | - | "Not in the list? Ask an Admin to add them to the NYA list." |
 | Picker switch | - | "Show inactive / former" (PM/Admin only); group "Inactive & former - assigning is recorded" |
-| Picker (team) | - | chips in order, first "Lead", "Make lead", Backspace removes last, Done / Ctrl+Enter saves, Escape cancels, "Clear team" |
-| Table cell | - | initials chips in order + lead's name when wide, "+2" overflow with the full list in the title text; inactive / former muted with "(inactive)" / "(former)" |
+| Picker (team) | - | chips in order, first shows "Lead", inline "Make lead" / remove buttons per chip, Backspace removes last, Done / Ctrl+Enter / Tab saves, Escape cancels, hint "Enter adds or removes · Ctrl+Enter or Tab saves · Esc cancels", "Clear team" |
+| Table cell | - | initials chips in order + lead's name when wide, "+2" overflow; the full team in sr-only text; inactive / left muted (`text-slate-600` or darker) with "(inactive)" / "(left NYA)" |
 | Export cell | - | "Eleanor Siow (ES); Ana Zhou (AZ)"; company "HDR" |
 | Text column menu (Task 5b) | - | "Convert to Person column…" (unchanged; unmatched parts also offer "Find in the NYA list…") |
 | INC 3 log export | Engr from the response tag | unchanged from the earlier pass (team initials, disagreements named, old text after a convert) |
@@ -2464,20 +3155,24 @@ announced politely; every loading state says what it waits for ("Reading Microso
 **Rollout (each step reversible, the app keeps working at every step):**
 1. Build on `feat/people-directory`, merge into `release/next2` (no deploy). Local rehearsal on
    `cadocmgr_dev` (refreshed copy of live) with the CSV path; Graph only if Task 0 Step 7 allowed it.
+   Gate (R2.2): the branch's backend starts on the freshly refreshed copy, `schema_migrations` holds
+   21, and the three backfill gap counts are recorded.
 2. Deploy (user's OK, PR to `main`) with `FIRM_DIRECTORY_SOURCE=off` (default): migration 21 builds the
    NYA list from today's members (all "kept", linked by object id where they signed in), reserves every
    member's initials, and the setup page works exactly as before plus outside people / companies; the
    Admin can already upload the CSV.
 3. IT grants `User.Read.All` to the managed identity (Task 10 Step 5); the user sets
-   `FIRM_DIRECTORY_SOURCE=graph`; an Admin clicks "Refresh now"; existing members link by object id /
-   UPN; everyone else arrives "To review".
+   `FIRM_DIRECTORY_SOURCE=graph`; an Admin clicks "Refresh now" (a `graph_forbidden` banner for up to
+   a day after the grant is expected: token cache, R2.8; `people_cli graph-check` tells); existing
+   members link by object id / UPN; everyone else arrives "To review".
 4. The Admin prunes once. From then on the daily refresh (05:00 PT) only adds "To review" people and
    flags disabled / missing accounts.
 5. UCSF people work (Task 10 Step 6), then Person columns.
 
 **Rollback:**
-- *Turn off Entra reading:* `FIRM_DIRECTORY_SOURCE=off` (no code change), optionally revoke the app role;
-  the stored list stays and works.
+- *Turn off Entra reading:* `FIRM_DIRECTORY_SOURCE=off` (no code change; the immediate kill switch,
+  since a revoked app role can stay in the cached token for up to a day), optionally revoke the app
+  role; the stored list stays and works.
 - *Roll back the app version:* migration 21 is expand-only, the tables stay; old code ignores them.
   Known effects until re-deploy (release note): old `remove_member` deletes `project_members` rows again
   (directory rows and reservations stay, shown as "no name on file" after re-deploy); old
@@ -2592,11 +3287,11 @@ Revision 1 additions (binding over the earlier list below where they differ):
   and this plan inserts 21 before 22 (Task 0). Both plans' hot tasks run one plan at a time. Its
   statement "the people-directory plan claims no new class" stays true.
 - **Per-cell edit lock + live push plan (`2026-12-06-cell-lock-live-updates.md`, TODO answer 25):** its lock / presence table
-  is migration 23 (after submittals' 22); this plan adds none and inserts 21 before them if they merge first (Task 0 Step 2).
+  is migration 23 (after submittals' 22); this plan adds none and inserts 21 before them if they merge first (Task 0 Step 2). Revision 2 (R2.7): its SSE stream's 60 s access re-check calls `member_access` and closes the stream on `left` or a lost role; it never re-checks through `member_role` / env roles alone.
 - **Admin portal:** the People tab of admin §2.6 (`GET /api/admin/members`, `PeopleAcrossProjects.jsx`)
   is superseded by Task 8b's NYA people tab (`?page=admin&tab=people`, firm routes in
   `backend/app_people.py`); `admin_portal.py` gains the new audit words; `require_firm_viewer` builds on
-  `require_active_user` (Task 4). TODO Monday item 42 is answered by this.
+  `require_user`, which refuses left users (revision 2, R2.7). TODO Monday item 42 is answered by this.
 - **Multi-source intake (own plan, TODO "New facts"):** names from Procore, contractor email / PDF and
   Excel logs map to directory people through `match_person_text` / `match_person_cell`; staff are found
   through the project directory (staff assigned from the NYA list). Nothing here is ACC-specific.
@@ -2685,8 +3380,146 @@ Data and UI practices (checked 2026-12-05, still applied):
   https://ankit-rana.com/logs/40-soft-deletes-schema-decision/ (erasure requests -> anonymise in place, Q5).
 - WAI-ARIA combobox / listbox (focus stays in the input, `aria-activedescendant`, Enter accepts, Escape
   closes keeping the text): https://www.w3.org/WAI/ARIA/apg/patterns/combobox/,
-  https://www.w3.org/WAI/ARIA/apg/patterns/combobox/examples/combobox-autocomplete-list/ (shadcn
-  `Command` / cmdk implements it).
+  https://www.w3.org/WAI/ARIA/apg/patterns/combobox/examples/combobox-autocomplete-list/ (built with
+  the shared `ComboList`, revision 2 R2.9; cmdk is not used: its `aria-selected` marks the highlight).
+- Managed identity token caching (up to ~24 h; restart does not refresh): https://learn.microsoft.com/azure/app-service/overview-managed-identity,
+  https://learn.microsoft.com/entra/identity/managed-identities-azure-resources/managed-identity-best-practice-recommendations
+- Credential chains, usage guidance for DefaultAzureCredential (prefer ManagedIdentityCredential once
+  deployed): https://learn.microsoft.com/azure/developer/python/sdk/authentication/credential-chains
+- Download a list of users, improved bulk download (preview) exports the current view's columns:
+  https://learn.microsoft.com/entra/identity/users/users-bulk-download
+
+## Hardening log (revision 3, review council round 2, 2026-12-06)
+
+Code checked on `release/next2` `f5c8211`. Each line: finding -> what was done (R3.x = section of
+"Revision 3" above).
+
+- R3-1 (major) UPN re-use at sign-in against oid-less firm rows: a new hire is locked out by the
+  former holder's `left` row (email branch OR'ed with the oid branch, nothing clears it), or gets the
+  former person's project role and binds their oid onto the former person's member row -> applied
+  (R3.1: the token oid is authoritative, email branches skipped for rows of another firm person;
+  `link_blocked` set on `upn_reused` adds and "New person", excluded from every email match; oid fill
+  only on the token person's rows; S8 wording; the 2 named tests + 2).
+- R3-2 (major) effective initials of staff rows without an override not reserved when the member's
+  initials are NULL ("signed in to A, invited only to B"); an outside person or another member can
+  show the same value in B -> applied (R3.2 invariant; backfill reserves member values first, then
+  firm initials, conflicts flagged; heal / sign-in fill / assign / `set_firm_person` / keep derive a
+  project-only override or flag; the cheap check and `initialsNotReserved` count effective initials;
+  backfill test cases).
+- R3-3 (major) C13 deferred FKs vs "clash flagged, never dropped" and R2.2: an unreserved override fails
+  COMMIT (500 loop on old-code clashes, migration 21 outage on backfill clashes) -> applied (R3.3
+  `conflict_initials` column, override only from `RETURNING`, "Initials needed",
+  `test_heal_initials_clash_commits_and_flags`, `test_migration_21_override_clash_commits`; the
+  gap-report test made consistent with the FK).
+- R3-4 (major) synthetic `oid:` / `fp:` member keys shown as emails by `_member_view` / `list_members`
+  readers, unaddressable by old routes, `fp:` people unmatched at sign-in -> applied (R3.4: the
+  council's alternative: no synthetic key for the new person, the former holder's row re-keyed
+  `former:<directory id>`; `email` stays an email, `addressable` + 409 `member_not_addressable`;
+  sign-in / `memberships` also match through `firm_people`; 4 tests).
+- R3-5 (major) refresh apply could hold firm row locks while waiting for the firm lock an Admin's
+  review holds (deadlock) -> applied (R3.5: `_apply_plan` takes `_lock_people(conn, [])` first; lock
+  test extended; `test_refresh_apply_and_bulk_review_no_deadlock`).
+
+Not applied: none. No new questions for the user. Migration numbers unchanged (21 = this plan; new
+columns stay inside migration 21's new tables).
+
+## Hardening log (revision 2, review council round 1, 2026-12-06)
+
+Code checked on `release/next2` `f5c8211`. Each line: finding -> what was done (R2.x = section of
+"Revision 2" above).
+
+Correctness, data model, concurrency:
+- C1 (blocker) backfill leaves "signed in to A, invited to B" rows unlinked, the check raises, app 503
+  forever -> applied (R2.2: link oid-less rows by email to any firm person, deterministic `LATERAL`;
+  test case added; Step 0 count).
+- C2 (major) `find_firm_person` by email never finds a signed-in person -> applied (R2.3 two modes; 4 tests).
+- C3a/b/c (major) UPN re-use via refresh, assignment ids, old invite rows -> applied (R2.3: no link to
+  left / excluded rows, `upn_reused`; random directory ids and `oid:` / `fp:` keys for new
+  assignments; sign-in ignores rows of another oid's person).
+- C4 (major) assign vs leave out / mark race -> applied (R2.5 `FOR UPDATE` re-checks; barrier test).
+- C5 (major) sign-in fill outside the lock order -> applied (R2.5 `_lock_people`, grep test, sign-in in
+  the deadlock test).
+- C6 (major) two-appliers test hangs -> applied (R2.4 barrier before the first write, timeouts).
+- C7 (major) lease without fencing / renewal -> applied (R2.4 240 s deadline, per-page renewal, fenced
+  apply, `lease_lost`).
+- C8 (minor) duplicate firm people on concurrent creation -> applied (R2.5 firm lock, `ON CONFLICT`).
+- C9 (minor) PK retry aborts the refresh -> applied (R2.4 savepoint).
+- C10 (minor) one row claimed by two users -> applied (R2.3 ambiguous).
+- C11 (minor) `userType` filter drops null-type staff -> applied (R2.3: no server filter; O7's
+  `or userType eq null` variant not taken because dropping the filter also removes the 400 risk).
+- C12 (minor) row lock order, `version` -> applied (R2.4 id order; refresh never bumps `version`; test).
+- C13 (minor) initials not tied to reservations -> applied (R2.1 deferred FKs).
+- C14 (minor) long legacy initials stop the migration -> applied (R2.2 filters, Step 0 count).
+- C15 (minor) `DATA_TABLES` order misstated -> applied (R2.1: no order requirement; exact append).
+- C16 (minor) left Admin can finish an ACC connect -> applied (R2.7 `_still_admin` + test).
+- C17a (minor) refresh loop runs before migration 21 -> applied (R2.4 tick waits for `db.ready`).
+- C17b (minor) managed-identity token cache ~24 h -> applied (R2.8 runbook, banner, rollback).
+- C18 (minor) firm-wide ban on outside initials -> applied (R2.6 per-project check; Q25 for the stricter rule).
+- C19 (minor) open tabs keep old labels -> applied (R2.9 `peopleStamp`).
+- C20 (info) migration ids by name -> applied (R2.0 Step 2 grep).
+
+Security, access, privacy:
+- S1 (major) HR status visible to viewers -> applied (R2.7 allow-list, status collapse in `GET /people`,
+  `people_map`, 403 body; 3 tests).
+- S2 (major) left check opt-in -> applied (R2.7 in `require_user`, deferred to `project_access` on
+  project routes, route-walk tests, callback, SSE cross-plan line, grep pattern).
+- S3 (major) UPN link merges a new hire with a former employee -> applied (R2.3 left / excluded never
+  linked; created-after-row -> "Same person / New person" decision; R2.7 wording for oid-less "Left").
+- S4 (major) erasure impossible with names in append-only audit -> applied (R2.7 person ids only,
+  names resolved at read time; Q5 rewritten in R2.10; test aligned).
+- S5 (major) CSV spooled to disk, cap ineffective -> applied (R2.7 raw streamed body, 413, no tempfile test).
+- S6 (minor) `DefaultAzureCredential` for a directory-wide token -> applied (R2.8
+  `ManagedIdentityCredential` / `AzureCliCredential`; Step 11 identity check; runbook names who can mint).
+- S7 (minor) nextLink followed anywhere -> applied (R2.8 host / path check, no redirects, test).
+- S8 (minor) Admins can lock each other out; self-check bypass -> applied (R2.7 `last_admin`, matcher on
+  every caller row, env-settings warning, 2 tests).
+- S9 (minor) CSV object ids trusted -> applied (R2.3 CSV never links, `oid_source`, token / Graph
+  re-link of csv rows, GUID check).
+- S10 (minor) PM assignment answers the Admin's review -> applied (R2.7 stays `new`, project-only
+  initials until kept; Q15 default changed).
+- S11 (minor) employment data on developer machines -> applied (R2.7 scrub in `local_db.py`, runbook).
+
+UI/UX and accessibility:
+- U1 (blocker) cmdk missing and cannot do multi-select ARIA -> applied (R2.9 shared `ComboList` from
+  `ValuePicker`).
+- U2 (major) Radix parts not installed; virtualisation -> applied (R2.9 dependencies via shadcn; no
+  virtualisation).
+- U3 (major) chip menu would end grid editing -> applied (inline chip buttons, "Lead" text, live region).
+- U4 (major) Tab discards the team -> applied (Tab saves; hint line; revision-1 call reversed).
+- U5 (major) `suppressKeyboardEvent` would drop `retryKey` -> applied (composed function, test).
+- U6 (major) team only in `title` -> applied (sr-only full list, contrast floor).
+- U7 (major) row click only -> applied (Name link button, return focus, select-all).
+- U8 (major) sheet messages hidden by the modal -> applied (`<Toaster inline>` in the sheet).
+- U9 (major) radios act on arrow keys -> applied (stage + "Save status"; own row disabled with reason).
+- U10 (major) bulk leave-out fails whole batch -> applied (eligible ids only, names the rest).
+- U11 (major) focus lost when a row leaves the filter -> applied (next row / heading, message).
+- U12 (major) CSV instructions wrong for the new Entra download -> applied (wording, `no_account_enabled`).
+- U13 (minor) tally chips unnamed -> applied (named `aria-pressed` buttons, clear button name, count).
+- U14 (minor) staff search count -> applied (status line, grouped listbox).
+- U15 (minor) "Left NYA" vs "Left out", "(former)" -> applied ("Not NYA staff", "(left NYA)").
+- U16 (minor) refresh progress -> applied (`aria-disabled`, status, after-cap words).
+- U17 (minor) file name, `ADMIN_TABS` allow-list -> applied (`InternalFields.jsx`; both lists; test).
+- U18 (minor) inline staff initials -> applied (read-only chip; outside / company keep the input).
+- U19 (minor) Undo toast too short -> applied (lasting way back named; pause on hover / focus).
+
+Ops, Azure, failure modes:
+- O1 (blocker) = C1, plus: the check now reports instead of raising (`peopleBackfillGaps`), re-created
+  account case, gate against a refreshed `cadocmgr_dev` before merge -> applied (R2.2).
+- O2 (major) singleton row deleted by `truncate_all` -> applied (R2.4 claim upsert; missing row = never ran).
+- O3 (major) = C6 -> applied.
+- O4 (major) stale plan after lease expiry; killed run blocks 10 min -> applied (R2.4 120 s lease renewed
+  per page, deadline, fenced apply).
+- O5 (major) MI token cache delay; identity check; 403 cache drop; `graph-check` -> applied (R2.0 Step
+  11, R2.8).
+- O6 (minor) = S5 -> applied.
+- O7 (minor) null `userType` -> applied through C11 (no server filter; fixture user).
+- O8 (minor) no stale alert -> applied (R2.4 `stale` flag, banner, one log line, observability runbook).
+- O9 (minor) row-by-row writes -> applied (R2.4 set-based `entra_seen_at`, `executemany`, timing test).
+- O10 (minor) loop cannot stop -> applied (R2.4 own `Event`, `stop()` in the lifespan).
+- O11 (minor) CSV confirm uses a stale preview -> applied (R2.4 re-plan under the lease, both counts).
+- O12 (minor) migrating role must own the tables -> applied (R2.0 Step 10 gate).
+
+Not applied: none. Open for the user: Q5 (rewritten), Q15 (default changed), Q25 (new).
 
 ## Hardening log (revision 1, 2026-12-06)
 
