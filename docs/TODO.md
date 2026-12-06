@@ -94,7 +94,16 @@ PD = `.../2026-12-05-people-directory.md`.
     20 findings all fixed: take-over race, cross-project lock cap via advisory lock, listener outage = end
     streams + client reconnect instead of hub catch-up, save base version, ordered lock calls). Fast 3798,
     vitest 1399, PG touched 1742. **Merged into `release/next2`** (307a97c). `LIVE_UPDATES` default on (0 =
-    off). Full PG suite on 307a97c running. People directory: next free migration is 25.
+    off). People directory: next free migration is 25.
+  - **Release branch state (`release/next2` b6e44d3):** full PG suite 4314 passed (2 timing tests failed only
+    inside the whole suite); fixed: 3,000-submittals test gets a 240 s hang guard, `test_obs` micro-benchmark
+    = best of 5 batches, own handler, 80 us budget (36 us alone, ~56 us after the big test: process-wide
+    slowdown, no leaked threads). Timing set alone: **23 passed**. Fast 3798, vitest 1399.
+  - **Release PRs still to do (user present for C3 + Task 0):** 5/8 C3 `738773c` (ACC login, real-sync
+    check) -> 6/8 B2+D1 `433039a` -> 7/8 internal columns `2620b95` -> 8/8 ops/admin/dashboard + user
+    answers + submittals (off) + cell lock + TODO docs = `release/next2` HEAD (consider splitting 8 into:
+    ops/dashboard `ef7bca9`; answers `f5c8211`; submittals `6902198`; cell lock HEAD). Submittals switch-on
+    after Task 0 probe + Task 14.
     (`docs/superpowers/plans/2026-12-06-submittals-view.md`; user: plan + implement by Monday, mirror the RFI view).
 **Release and live access**
 1. How do stages 1-6 go to `main`? **Default:** PRs in build order from each stage's merge commit on
