@@ -329,24 +329,36 @@ def _merge_ids(into: dict, more: dict) -> None:
 
 def resolve_names(store, ids: dict, projects: dict[str, dict]) -> ap.AuditNames:
     """Names for `admin_portal.audit_ids` output: per project one `rfi_numbers`, one
-    `view_names` and (only when fields / options are referenced) its catalog (`CATALOGS`)."""
-    rfis, views, fields, options = {}, {}, {}, {}
+    `view_names` and (only when fields / options are referenced) its catalog (`CATALOGS`).
+    Ids are project-scoped (two projects both have a view "inc-3"): each project's names are
+    kept apart (`AuditNames.per_project`), resolved per entry's project."""
+    project_names = {p: v.get("name") for p, v in projects.items()}
+    per_project = {}
     for pid, want in ids.items():
         if pid is None:
             continue
+        rfis, views, fields, options, field_options = {}, {}, {}, {}, {}
         if want["rfis"]:
-            rfis.update({k: v for k, v in store.rfi_numbers(pid, want["rfis"]).items() if v})
+            rfis = {k: v for k, v in store.rfi_numbers(pid, want["rfis"]).items() if v}
         if want["views"]:
-            views.update(store.view_names(pid, want["views"]))
+            views = dict(store.view_names(pid, want["views"]))
         if want["fields"] or want["options"]:
+            clash = set()
             for f in CATALOGS.get(store, pid).fields:
                 if f.key in want["fields"]:
                     fields[f.key] = f.label
                 for o in f.options:
                     if o.id in want["options"]:
+                        field_options[(f.key, o.id)] = o.label
+                        if options.get(o.id, o.label) != o.label:
+                            clash.add(o.id)  # same option id under two fields: by key only
                         options[o.id] = o.label
-    return ap.AuditNames(projects={p: v.get("name") for p, v in projects.items()},
-                         rfis=rfis, views=views, fields=fields, options=options)
+            for oid in clash:
+                del options[oid]
+        per_project[pid] = ap.AuditNames(projects=project_names, rfis=rfis, views=views,
+                                         fields=fields, options=options,
+                                         field_options=field_options)
+    return ap.AuditNames(projects=project_names, per_project=per_project)
 
 
 class _FacetsCache:
