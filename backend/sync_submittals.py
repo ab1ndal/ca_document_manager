@@ -185,15 +185,17 @@ class NyaContext:
 
 
 def all_in_scope(_data: dict) -> bool:
-    """The default submittal scope (no `scope:submittal` saved): every item. Task 8 replaces
-    it with `conditions.project.scope_predicate(store, pid, kind="submittal")`."""
+    """The default submittal scope (no `scope:submittal` saved): every item."""
     return True
 
 
 def scope_predicate(store, project_id: str) -> Callable[[dict], bool]:
-    """The project's submittal scope as a predicate over the stored record JSON. All items
-    until Task 8 wires the saved `scope:submittal` condition in."""
-    return all_in_scope
+    """The project's submittal scope (`scope:submittal`, Task 8:
+    `conditions.project.scope_predicate(kind="submittal")`) as a predicate over the stored
+    record JSON; a scope that can't be used keeps the stored flags (logged)."""
+    from backend.conditions import project as cproject
+
+    return cproject.submittal_scope_fn(store, project_id)[0]
 
 
 def _manager_received(revisions_stored: list[dict] | None, record_data: dict,
@@ -321,25 +323,52 @@ def _lookup_lists(lk) -> dict[str, dict]:
 
 # ---------------------------------------------------------------- store-only re-derivation
 
+def _dry_counts(rows: list[SubmittalDerivation], stored: dict[str, tuple]) -> dict:
+    """What `apply_submittal_derivations` would count, without writing (the preview)."""
+    out = {"marked": 0, "unmarked": 0, "regrouped": 0, "rescoped": 0, "unchanged": 0}
+    for r in rows:
+        mark, group, in_scope = stored[r.id]
+        changed = False
+        if r.unmark and mark is not None:
+            out["unmarked"] += 1
+            changed = True
+        elif r.took_part and mark is None:
+            out["marked"] += 1
+            changed = True
+        if group != r.view_group:
+            out["regrouped"] += 1
+            changed = True
+        if bool(in_scope) != bool(r.in_scope):
+            out["rescoped"] += 1
+            changed = True
+        if not changed:
+            out["unchanged"] += 1
+    return out
+
+
 def rederive_submittals(store, project_id: str, *, nya: NyaParties, setup_parties: frozenset,
                         scope_pred: Callable[[dict], bool], now,
-                        removed_setup: frozenset = frozenset()) -> dict:
+                        removed_setup: frozenset = frozenset(), dry_run: bool = False) -> dict:
     """Store only (no source): recompute every stored item's mark, `seen_by`, group,
     Received / Responded and scope flag from its stored list parties and stored revisions'
     tasks, written through `apply_submittal_derivations` (each row only when it differs).
     Marks are never cleared, except for an item whose `nya_seen_by` keys are all `setup` keys
     of `removed_setup` parties and that no current party matches (the setup-party undo).
     The caller holds the submittal sync lock and passes `nya =
-    submittal_parties.stored_nya_parties(...)` (with a new setup value applied, if any)."""
-    clock = _clock(now)
+    submittal_parties.stored_nya_parties(...)` (with a new setup value applied, if any).
+    `dry_run`: the same counts, nothing written (the NYA-parties preview; no lock needed)."""
+    clock = _clock(now if now is not None else (lambda: datetime.now(UTC)))
     setup = frozenset(setup_parties)
     stored_account = submittal_parties.account_parties(store, project_id)
     account = frozenset((set(nya) - set(setup)) | (set(stored_account) & set(nya)))
     ctx = NyaContext(frozenset(nya), account, setup, scope_pred)
     removed = {f"setup:{k}:{i}" for k, i in removed_setup}
     rows = []
+    stored: dict[str, tuple] = {}
     for item, derived in store.submittal_rederive_rows(project_id):
         derived = derived or {}
+        stored[item.id] = (derived.get("nya_first_seen_at"), derived.get("view_group"),
+                           item.in_scope)
         parties = merged_parties(derived.get("parties") or [], derived.get("revisions"),
                                  derived.get("parties") or [])
         marked = derived.get("nya_first_seen_at") is not None
@@ -357,7 +386,10 @@ def rederive_submittals(store, project_id: str, *, nya: NyaParties, setup_partie
     if not rows:
         return {"marked": 0, "unmarked": 0, "regrouped": 0, "rescoped": 0, "unchanged": 0,
                 "items": 0}
-    out = dict(store.apply_submittal_derivations(project_id, rows, now=clock()))
+    if dry_run:
+        out = _dry_counts(rows, stored)
+    else:
+        out = dict(store.apply_submittal_derivations(project_id, rows, now=clock()))
     out["items"] = len(rows)
     return out
 

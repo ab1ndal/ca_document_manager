@@ -236,7 +236,50 @@ def _sorted_options(rows: list[dict]) -> tuple[CatalogOption, ...]:
     return tuple(out)
 
 
-def _builtin_options(key: str, rfi_types: dict[str, str]) -> tuple[CatalogOption, ...]:
+def _option_rows(pairs) -> tuple[CatalogOption, ...]:
+    """`(id, name)` pairs (first id wins) -> sync-named options in natural name order."""
+    rows, seen = [], set()
+    for oid, name in pairs:
+        oid = str(oid or "").strip()
+        if not oid or oid in seen:
+            continue
+        seen.add(oid)
+        rows.append({"option_id": oid, "name_sync": str(name or "").strip() or None})
+    return tuple(CatalogOption(o.id, o.name, "sync" if o.name else None, False, None)
+                 for o in _sorted_options(rows))
+
+
+def _spec_id(name: str) -> str:
+    """The value a submittal stores for a spec section: the identifier part of the source's
+    "identifier - title" name (the whole name when it has no " - ")."""
+    return name.split(" - ", 1)[0].strip() or name
+
+
+def _submittal_options(key: str, lookups: dict) -> tuple[CatalogOption, ...]:
+    """Options of a submittal built-in from the stored lookup lists (`get_submittal_lookups`);
+    ids are the values the record stores, names what the source calls them."""
+    from backend.submittal_rules import STATE_WORDS, STATES
+
+    lookups = lookups or {}
+    if key == "state":  # the neutral words, in the rules' order
+        return tuple(CatalogOption(s, STATE_WORDS[s], "builtin", False, None) for s in STATES)
+    if key == "type":
+        return _option_rows((lookups.get("types") or {}).items())
+    if key == "response":
+        return _option_rows((k, (v or {}).get("label") if isinstance(v, dict) else v)
+                            for k, v in (lookups.get("responses") or {}).items())
+    if key == "specSection":
+        return _option_rows((_spec_id(str(n)), n)
+                            for n in (lookups.get("specs") or {}).values() if n)
+    if key == "package":
+        return _option_rows((n, n) for n in (lookups.get("packages") or {}).values() if n)
+    return ()
+
+
+def _builtin_options(key: str, rfi_types: dict[str, str], *, kind: str = "rfi",
+                     submittal_lookups: dict | None = None) -> tuple[CatalogOption, ...]:
+    if kind == "submittal":
+        return _submittal_options(key, submittal_lookups or {})
     if key == "status":  # the platform's workflow order
         return tuple(CatalogOption(oid, name, "builtin", False, None)
                      for oid, name in STATUS_OPTIONS)
@@ -248,13 +291,24 @@ def _builtin_options(key: str, rfi_types: dict[str, str]) -> tuple[CatalogOption
     return ()
 
 
+def _builtin_fields(item_kind: str) -> tuple[dict, ...]:
+    """The kind's built-in fields (`{key, name, type, category, value_kind}`)."""
+    if item_kind == "submittal":
+        from backend.submittal_fields import BUILTIN_FIELDS
+        return BUILTIN_FIELDS
+    return BUILTIN_RFI_FIELDS
+
+
 def build_catalog(project_id: str, item_kind: ItemKind, rows: dict,
-                  rfi_types: dict[str, str]) -> Catalog:
+                  rfi_types: dict[str, str], *,
+                  submittal_lookups: dict | None = None) -> Catalog:
     """Pure: `rows` in the `Store.get_catalog` shape + the synced RFI type map -> Catalog.
     Built-ins first in connector order (hidden from a stored built-in row), then custom fields
     by display name (natural), unnamed last by first seen, then key; an unnamed one numbered
     by its position among all custom fields by first seen, then key ("Unnamed field 3"; stable
-    when another field is named). A custom field whose values are dates gets type `date`."""
+    when another field is named). A custom field whose values are dates gets type `date`.
+    Built-ins per kind: RFI `acc.fields.BUILTIN_RFI_FIELDS`, submittal
+    `submittal_fields.BUILTIN_FIELDS` with options from `submittal_lookups`."""
     field_rows = rows.get("fields") or []
     builtin_rows = {r["field_key"]: r for r in field_rows if r.get("origin") == "builtin"}
     opts_by_field: dict[str, list[dict]] = {}
@@ -262,13 +316,14 @@ def build_catalog(project_id: str, item_kind: ItemKind, rows: dict,
         opts_by_field.setdefault(o["field_key"], []).append(o)
 
     fields: list[CatalogField] = []
-    for b in BUILTIN_RFI_FIELDS:
+    for b in _builtin_fields(item_kind):
         stored = builtin_rows.get(b["key"]) or {}
         fields.append(CatalogField(
             key=b["key"], origin="builtin", name=b["name"], name_source="builtin",
             type=b["type"], value_kind=b["value_kind"], category=b["category"],
             hidden=bool(stored.get("hidden")),
-            options=_builtin_options(b["key"], rfi_types)))
+            options=_builtin_options(b["key"], rfi_types, kind=item_kind,
+                                     submittal_lookups=submittal_lookups)))
 
     custom = [r for r in field_rows
               if r.get("origin") == "custom" and custom_key_allowed(r.get("field_key") or "")]
@@ -296,7 +351,11 @@ def build_catalog(project_id: str, item_kind: ItemKind, rows: dict,
 # ---------------------------------------------------------------- loading
 
 def load_catalog(store, project_id: str, item_kind: ItemKind = "rfi") -> Catalog:
-    """The project's catalog: one store read (`get_catalog` + the `rfi_types` config)."""
+    """The project's catalog: one store read (`get_catalog` + the `rfi_types` config; for
+    submittals `get_submittal_lookups` instead of the RFI types)."""
+    if item_kind == "submittal":
+        return build_catalog(project_id, item_kind, store.get_catalog(project_id, item_kind),
+                             {}, submittal_lookups=store.get_submittal_lookups(project_id))
     return build_catalog(project_id, item_kind, store.get_catalog(project_id, item_kind),
                          store.get_config(project_id, "rfi_types") or {})
 
@@ -319,6 +378,8 @@ def catalog_usage(store, project_id: str, item_kind: ItemKind = "rfi") -> dict[s
     carry it, the highest RFI numbers and (text fields) sample values. One query reading only
     the RFI numbers and custom attributes (`Store.list_custom_attributes`), one pass over them;
     ids never appear in examples or samples."""
+    if item_kind != "rfi":  # custom fields are RFI-only (submittals: none, Q5)
+        return {}
     kinds = {r["field_key"]: r.get("value_kind")
              for r in store.get_catalog(project_id, item_kind).get("fields") or []}
     rfis = sorted(store.list_custom_attributes(project_id),

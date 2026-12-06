@@ -52,6 +52,12 @@ export function validateEmail(email) {
 const INITIALS_RE = /^[A-Z]{1,4}$/;
 export const MAX_MEMBER_NAME_LENGTH = 200;
 
+// The submittal settings saves (scope, tag sets, NYA parties) and the NYA-parties preview wait
+// up to 60 s for the submittal sync lock, then re-derive within 30 s on the server
+// (backend/app_conditions.py SUBMITTAL_SETTINGS_LOCK_WAIT + REDERIVE_BUDGET_SECONDS): their
+// client deadline is above that sum plus network (pinned by test_settings_wait_fits_client_deadline).
+export const SUBMITTAL_SETTINGS_TIMEOUT_MS = 120000;
+
 /** Initials as stored: trimmed and uppercased. */
 export const normalizeInitials = (value) => String(value ?? "").trim().toUpperCase();
 

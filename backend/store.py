@@ -875,23 +875,35 @@ def _visible_name(name: str | None, hidden: bool) -> str | None:
     return fold_name(name) if name and not hidden else None
 
 
+def _kind_builtins(item_kind: str) -> tuple[tuple[dict, ...], Callable[[dict], str]]:
+    """(the kind's built-in fields, built-in -> stored value kind): RFI today's
+    `BUILTIN_RFI_FIELDS` / `builtin_value_kind`; submittal `submittal_fields.BUILTIN_FIELDS`
+    with their written-out value kinds."""
+    if item_kind == "submittal":
+        from backend.submittal_fields import BUILTIN_FIELDS
+        return BUILTIN_FIELDS, lambda spec: spec["value_kind"]
+    from backend.acc.fields import BUILTIN_RFI_FIELDS, builtin_value_kind
+    return BUILTIN_RFI_FIELDS, lambda spec: builtin_value_kind(spec["key"], spec["type"])
+
+
 def plan_field_update(fields: dict[str, dict], key: str, name, hidden, by: str,
-                      now: datetime) -> tuple[dict | None, dict, dict]:
+                      now: datetime, *, item_kind: str = "rfi"
+                      ) -> tuple[dict | None, dict, dict]:
     """(row to upsert or None when nothing changes, before, after) for
     `update_catalog_field`; before/after are `{name, hidden}`. Unknown custom key ->
     KeyError; a name for a built-in or an invalid name -> ValueError; a duplicate visible
-    name (folded; built-ins included) -> DuplicateName."""
-    from backend.acc.fields import BUILTIN_KEYS, BUILTIN_RFI_FIELDS, builtin_value_kind
+    name (folded; built-ins included) -> DuplicateName. Built-ins are the `item_kind`'s
+    (a submittal built-in can be hidden, never renamed)."""
     from backend.errors import DuplicateName
 
-    builtin_names = {f["key"]: f["name"] for f in BUILTIN_RFI_FIELDS}
+    builtins, value_kind = _kind_builtins(item_kind)
+    builtin_names = {f["key"]: f["name"] for f in builtins}
     row = fields.get(key)
-    if key in BUILTIN_KEYS:
+    if key in builtin_names:
         if name is not UNSET:
             raise ValueError("builtin_name")
-        spec = next(f for f in BUILTIN_RFI_FIELDS if f["key"] == key)
-        base = row or _new_field(key, now, by, "builtin",
-                                 builtin_value_kind(key, spec["type"]))
+        spec = next(f for f in builtins if f["key"] == key)
+        base = row or _new_field(key, now, by, "builtin", value_kind(spec))
         shown = lambda r: builtin_names[key]  # noqa: E731
     else:
         if row is None or row["origin"] != "custom":
@@ -923,10 +935,11 @@ def plan_field_update(fields: dict[str, dict], key: str, name, hidden, by: str,
 
 
 def plan_option_update(fields: dict[str, dict], options: dict[tuple[str, str], dict],
-                       key: str, option_id: str, name, hidden, by: str, now: datetime
-                       ) -> tuple[dict | None, dict, dict]:
-    """As `plan_field_update` for one option of a custom field. Built-in field, unknown
-    field or option -> KeyError; a duplicate visible name among the field's other options ->
+                       key: str, option_id: str, name, hidden, by: str, now: datetime, *,
+                       item_kind: str = "rfi") -> tuple[dict | None, dict, dict]:
+    """As `plan_field_update` for one option of a custom field. Built-in field (of any kind:
+    submittal built-in options come from the lookups and are not editable), unknown field or
+    option -> KeyError; a duplicate visible name among the field's other options ->
     DuplicateName."""
     from backend.errors import DuplicateName
 

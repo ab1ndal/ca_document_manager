@@ -43,6 +43,11 @@ def _pairs(value) -> set[tuple[str, str]]:
     return out
 
 
+def normalize_setup(value) -> NyaParties:
+    """A setup value (`[{kind, id}]` or `[[kind, id]]`) as a party set (bad entries skipped)."""
+    return frozenset(_pairs(value))
+
+
 def setup_parties(store, project_id: str) -> NyaParties:
     """The parties a PM added in setup (config `nya_parties:submittal`)."""
     return frozenset(_pairs(store.get_settings_doc(project_id, CONFIG_KEY).get("value")))

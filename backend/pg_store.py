@@ -2622,7 +2622,8 @@ class PostgresStore:
             if version != expected_version:
                 raise StaleCatalog(version)
             fields, _ = self._catalog_rows(conn, project_id, kind)
-            row, before, after = plan_field_update(fields, key, name, hidden, by, self.now())
+            row, before, after = plan_field_update(fields, key, name, hidden, by, self.now(),
+                                                   item_kind=kind)
             if row is None:
                 return version
             version = self._write_catalog(conn, project_id, kind, [row], [], True)
@@ -2639,7 +2640,7 @@ class PostgresStore:
                 raise StaleCatalog(version)
             fields, options = self._catalog_rows(conn, project_id, kind)
             row, before, after = plan_option_update(fields, options, key, option_id, name,
-                                                    hidden, by, self.now())
+                                                    hidden, by, self.now(), item_kind=kind)
             if row is None:
                 return version
             version = self._write_catalog(conn, project_id, kind, [], [row], True)

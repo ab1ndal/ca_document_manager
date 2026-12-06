@@ -13,8 +13,10 @@ ROW_META = (
 # Mirrors the enabled keys of frontend/src/lib/fieldDefaults.js DEFAULT_FIELDS.
 DEFAULT_FIELD_KEYS = ("customIdentifier", "title", "question", "createdAt", "dueDate", "status")
 
-# String fields searched by matches_query.
-_SEARCH_KEYS = ("title", "question", "customIdentifier")
+# String fields searched by matches_query, per document kind (RFI: today's keys).
+SEARCH_KEYS_BY_KIND = {"rfi": ("title", "question", "customIdentifier"),
+                       "submittal": ("number", "title", "specSection", "specTitle")}
+_SEARCH_KEYS = SEARCH_KEYS_BY_KIND["rfi"]
 
 
 _ORDER_PREFIX = re.compile(r"^\s*\d+\s*[-–—.:)]\s*")
@@ -203,17 +205,20 @@ def parse_query(q) -> list[str]:
     return terms
 
 
-def search_text(row: dict) -> str:
-    """The text the search box (and the "Any text" condition field) looks in: title, question
-    and RFI number, as stored."""
-    return " \n".join(str(row.get(k) or "") for k in _SEARCH_KEYS)
+def search_text(row: dict, kind: str = "rfi") -> str:
+    """The text the search box (and the "Any text" condition field) looks in: RFIs title,
+    question and RFI number; submittals number, title, spec section and spec title; as
+    stored."""
+    keys = _SEARCH_KEYS if kind == "rfi" else SEARCH_KEYS_BY_KIND[kind]
+    return " \n".join(str(row.get(k) or "") for k in keys)
 
 
-def matches_query(row: dict, terms: list[str]) -> bool:
-    """OR semantics, case-insensitive substring over title, question, customIdentifier."""
+def matches_query(row: dict, terms: list[str], kind: str = "rfi") -> bool:
+    """OR semantics, case-insensitive substring over the kind's search keys (RFI: title,
+    question, customIdentifier)."""
     if not terms:
         return True
-    hay = search_text(row).lower()
+    hay = search_text(row, kind).lower()
     return any(t.lower() in hay for t in terms)
 
 

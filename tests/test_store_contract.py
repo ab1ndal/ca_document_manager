@@ -7681,3 +7681,32 @@ def test_submittal_version_moves_on_derived_change(store, clock):
     assert store.item_versions(P, "submittal")["s1"] == v1["s1"]  # a crawl stamp: no change
     store.mark_submittals_deleted(P, {"s2"}, now=clock())
     assert set(store.item_versions(P, "submittal")) == {"s1"}
+
+
+def test_hide_submittal_builtin_field(store):
+    """Submittals plan, Task 8 (the one store change): a submittal built-in can be hidden,
+    never renamed; its options are not editable; the RFI catalog is untouched."""
+    _cat_project(store)
+    rfi_before = store.get_catalog(CP, "rfi")
+    v = store.update_catalog_field(CP, "submittal", "specTitle", hidden=True,
+                                   expected_version=0, by="pm")
+    assert v == 1
+    sub = store.get_catalog(CP, "submittal")
+    (row,) = [f for f in sub["fields"] if f["field_key"] == "specTitle"]
+    assert row["hidden"] is True and row["origin"] == "builtin"
+    assert store.get_catalog(CP, "rfi") == rfi_before
+    with pytest.raises(ValueError):
+        store.update_catalog_field(CP, "submittal", "title", name="Name", expected_version=v,
+                                   by="pm")
+    with pytest.raises(KeyError):  # a key no kind knows
+        store.update_catalog_field(CP, "submittal", "no-such-key", hidden=True,
+                                   expected_version=v, by="pm")
+    with pytest.raises(KeyError):  # built-in options come from the lookups
+        store.update_catalog_option(CP, "submittal", "state", "open", name="X",
+                                    expected_version=v, by="pm")
+    # an RFI-only built-in is not a submittal built-in (and the reverse)
+    with pytest.raises(KeyError):
+        store.update_catalog_field(CP, "submittal", "question", hidden=True,
+                                   expected_version=v, by="pm")
+    assert store.get_catalog(CP, "rfi") == rfi_before
+    assert store.get_catalog(CP, "submittal")["version"] == v

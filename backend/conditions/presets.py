@@ -18,7 +18,8 @@ from backend.store import new_view_id, normalize_view_columns
 
 __all__ = ["DEFAULT_FIELDS", "EMPTY_FILTER", "MAX_INCREMENT_VALUES", "TOO_MANY_INCREMENTS",
            "all_rfis_view", "column_keys", "increment_base_filter", "increment_views",
-           "max_increment_values", "starter_columns", "too_many_increments", "view_columns"]
+           "max_increment_values", "starter_columns", "submittal_increment_base_filter",
+           "submittal_increment_view", "too_many_increments", "view_columns"]
 
 TYPE, TITLE, QUESTION = "rfiTypeId", "title", "question"
 # Leaf labels by field; any other field is the project's Increment field (found by name,
@@ -117,6 +118,50 @@ def increment_base_filter(n: int, increment_key: str | None, tag_set: dict) -> d
             {"all": [tag(D, "none"), *by_type]},
             {"all": [tag(D, "none"), *by_title]}]}
     return {"include": _cond(include), "review": _cond(review_rule(tag_set, n, D))}
+
+
+# ---------------------------------------------------------------- submittal increments
+
+SUB_TITLE, SUB_DESCRIPTION, SUB_SPEC_TITLE = "title", "description", "specTitle"
+_SUB_LABELS = {SUB_TITLE: "Title tag {word} {m}",
+               SUB_DESCRIPTION: "Description mentions {word} {m}",
+               SUB_SPEC_TITLE: "Spec title mentions {word} {m}"}
+SUBMITTAL_VIEW_PREFIX = "sub-"
+
+
+def _sub_tag(tag_set: dict, field: str, match: str, m: int) -> dict:
+    return {"field": field, "op": "has_tag", "tag": tag_set["id"], "match": match,
+            "values": [m], "label": _SUB_LABELS[field].format(word=tag_set["word"], m=m)}
+
+
+def submittal_increment_base_filter(n: int, tag_set: dict) -> dict:
+    """The submittal increment rule for value `n` (Definitions "Submittal base filter";
+    submittals have no Increment field, so text only): include = a clean tag for n in the
+    title; review = a misspelled tag for n in the title (a clean one is included first), or a
+    tag for n in the description / spec title while the title names no n. Submittal-kind
+    conditions on `title` / `description` / `specTitle` only (never the RFI builders).
+    ValueError when n is outside the tag set's range."""
+    if n not in _values(tag_set):
+        raise ValueError(f"{n} is outside {tag_set['word']} "
+                         f"{tag_set['values']['from']}-{tag_set['values']['to']}")
+    title_any = _sub_tag(tag_set, SUB_TITLE, "any", n)
+    elsewhere = {"any": [_sub_tag(tag_set, SUB_DESCRIPTION, "any", n),
+                         _sub_tag(tag_set, SUB_SPEC_TITLE, "any", n)]}
+    return {"include": _cond(_sub_tag(tag_set, SUB_TITLE, "clean", n), kind="submittal"),
+            "review": _cond({"any": [title_any,
+                                     {"all": [elsewhere, {"none": [dict(title_any)]}]}]},
+                            kind="submittal")}
+
+
+def submittal_increment_view(rfi_view: dict, n: int, tag_set: dict, columns: list[dict]
+                             ) -> dict:
+    """The submittal copy of an RFI increment view `inc-N`: id `sub-inc-N` (view ids are
+    unique per project across kinds), the RFI view's name, shared, an empty filter and the
+    submittal increment rule."""
+    return {"id": SUBMITTAL_VIEW_PREFIX + rfi_view["id"], "name": rfi_view["name"],
+            "visibility": "shared", "filter": _cond({"all": []}, kind="submittal"),
+            "base_filter": submittal_increment_base_filter(n, tag_set), "query": "",
+            "columns": [dict(c) for c in columns]}
 
 
 # ---------------------------------------------------------------- columns

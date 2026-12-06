@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Literal, Union
 
+from backend import item_kinds
 from backend.acc.fields import VIEW_ONLY_KEYS
 from backend.catalog import Catalog
 from backend.fields import UNNAMED_FIELD
@@ -37,7 +38,17 @@ PSEUDO_FIELDS: dict[str, tuple[str, str]] = {
     "daysOpen": ("Days open", "number"),
     "anyText": ("Any text (title, question, RFI #)", "text"),
 }
+# Per document kind (submittals: "Days held" and "Received by NYA" are catalog fields of
+# their own, from the derived values; "Days open" is RFI-only).
+PSEUDO_FIELDS_BY_KIND: dict[str, dict[str, tuple[str, str]]] = {
+    "rfi": PSEUDO_FIELDS,
+    "submittal": {"anyText": ("Any text (number, title, spec)", "text")},
+}
+# The key holding the item's state per kind (operator kind "status").
+STATE_KEYS = {"rfi": "status", "submittal": "state"}
 DUE_DATE_KEY = "dueDate"
+CONDITION_OTHER_KIND = "This condition is for a different kind of item"
+UNKNOWN_FIELD = "A field this condition uses doesn't exist for this kind of item"
 
 OPERATORS: dict[str, tuple[str, ...]] = {
     "status": ("in",),
@@ -76,6 +87,7 @@ class ConditionContext:
     connection_user_id: str | None
     people_names: Mapping[str, str]
     now_pt: datetime
+    kind: str = "rfi"  # the document kind the condition reads (`item_kinds.ALL_KINDS`)
 
 
 @dataclass(frozen=True)
@@ -162,7 +174,7 @@ def parse(cond: dict) -> tuple[str, Node] | CompileError:
         return CompileError((_UNREADABLE,))
     if cond.get("v") != CONDITION_VERSION:
         return CompileError((_NEWER,))
-    if cond.get("kind") != "rfi" or "root" not in cond:
+    if cond.get("kind") not in item_kinds.ALL_KINDS or "root" not in cond:
         return CompileError((_UNREADABLE,))
     try:
         root = _parse_node(cond["root"])
@@ -219,20 +231,33 @@ def referenced_fields(cond: dict) -> set[str]:
 
 # ---------------------------------------------------------------- kinds and names
 
+def pseudo_fields(kind: str) -> dict[str, tuple[str, str]]:
+    """The engine pseudo-fields of a document kind (RFI: `PSEUDO_FIELDS`)."""
+    return PSEUDO_FIELDS_BY_KIND.get(kind, PSEUDO_FIELDS)
+
+
+def _catalog_kind(catalog: Catalog) -> str:
+    return getattr(catalog, "item_kind", "rfi") or "rfi"
+
+
 def kind_of(field_key: str, catalog: Catalog) -> str | None:
-    """The operator kind of a field; None when the key is unknown (no data: only
-    `is_empty` and `has_tag` with match "none" hold)."""
-    if field_key == "status":
+    """The operator kind of a field, read from the catalog of its document kind (the state
+    key, `status` for RFIs and `state` for submittals, is "status"); None when the key is
+    unknown (no data: only `is_empty` and `has_tag` with match "none" hold)."""
+    kind = _catalog_kind(catalog)
+    if field_key == STATE_KEYS.get(kind, "status"):
         return "status"
-    if field_key in PSEUDO_FIELDS:
-        return PSEUDO_FIELDS[field_key][1]
+    pseudo = pseudo_fields(kind)
+    if field_key in pseudo:
+        return pseudo[field_key][1]
     f = catalog.field(field_key)
     return f.value_kind if f is not None else None
 
 
 def _field_name(field_key: str, catalog: Catalog) -> str:
-    if field_key in PSEUDO_FIELDS:
-        return PSEUDO_FIELDS[field_key][0]
+    pseudo = pseudo_fields(_catalog_kind(catalog))
+    if field_key in pseudo:
+        return pseudo[field_key][0]
     f = catalog.field(field_key)
     return f.label if f is not None else UNNAMED_FIELD
 
@@ -291,11 +316,14 @@ def _valid_value(kind: str, op: str, v) -> bool:
 
 
 def _leaf_message(leaf: Leaf, ctx: ConditionContext) -> str | None:
-    if leaf.field in VIEW_ONLY_KEYS:  # computed for the table only: no value in conditions
+    if ctx.kind == "rfi" and leaf.field in VIEW_ONLY_KEYS:
+        # computed for the RFI table only: no value in conditions
         return f"{_field_name(leaf.field, ctx.catalog)} can't be used in a condition"
     kind = kind_of(leaf.field, ctx.catalog)
     if kind is None:
-        return None
+        # RFIs: an unknown key holds no data (not an error). Other kinds read an allow-list
+        # (their built-ins and catalog fields): any other key is refused, never probed.
+        return None if ctx.kind == "rfi" else UNKNOWN_FIELD
     name = _field_name(leaf.field, ctx.catalog)
     op = _op_text(leaf.op)
     if leaf.op not in _allowed_ops(leaf.field, kind):
@@ -335,6 +363,8 @@ def validate(cond: dict, ctx: ConditionContext, *, require_leaf: bool = False) -
     parsed = parse(cond)
     if isinstance(parsed, CompileError):
         return list(parsed.messages)
+    if parsed[0] != ctx.kind:
+        return [CONDITION_OTHER_KIND]
     all_leaves = list(leaves(parsed[1]))
     messages = [m for m in (_leaf_message(lf, ctx) for lf in all_leaves) if m]
     if require_leaf and not all_leaves:

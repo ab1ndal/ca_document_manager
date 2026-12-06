@@ -19,6 +19,21 @@ All routes are under `/api/projects/{pid}` and checked server-side with `project
   (R7); an apply error after the write -> 200 with `warning: rules_not_applied` and a follow-up
   sync.
 
+Document kinds (`kind`, query or body, default `rfi`): an unknown kind -> 400 `bad_request`,
+a kind the project has not switched on -> 404 `kind_not_enabled`. Views, Try it, the schema,
+tag parsing and the scope / tag-set settings take any enabled kind; the received definition,
+the starter and the increment-rules rebuild are RFI-only (another kind -> 404). Submittal
+settings (`scope:submittal`, `tag_sets:submittal`, `nya_parties:submittal`) never touch the
+`projects` row: they are saved under the SUBMITTAL sync lock (class 4, never the RFI one),
+waiting up to `SUBMITTAL_SETTINGS_LOCK_WAIT`, then re-derive every stored submittal from stored
+data in the same lock (`conditions.project.apply_rules(kind="submittal")`, never a source).
+`GET /settings/nya-parties?kind=submittal` lists the picker options computed from stored
+parties (names only; an opaque `ref` each); the PUT takes refs (`stale_options` 409 when the
+options changed, 422 for a bad ref) and `/settings/nya-parties/preview` counts what a set
+would mark / unmark without writing. A view's conditions must be of the view's kind (400
+`condition_other_kind`); a submittal view's leaf must name a submittal field (400
+`unknown_field`).
+
 Error codes: 400 `bad_request` (malformed body), 403, 404, 409 (`stale_view`,
 `stale_settings`, `sync_running`, `duplicate_name`, `tag_set_in_use`, `conditions_not_enabled`
 and the decision codes `no_review_pile` / `review_rules_unusable`: state conflicts, not bad input),
@@ -29,6 +44,7 @@ never contain ids; ids travel in JSON only.
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import re
 import time
@@ -39,6 +55,7 @@ from typing import Any, Callable
 from fastapi import Body, Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse, Response
 
+from backend import item_kinds, submittal_parties, sync_core
 from backend.access import allowed
 from backend.acc.fields import STATUS_OPTIONS, VIEW_ONLY_KEYS
 from backend.api_deps import ProjectCtx, json_response, project_access, public_error
@@ -48,10 +65,11 @@ from backend.conditions.engine import compile as compile_condition
 from backend.conditions.fields import PT, RECEIVED_KEY
 from backend.conditions.history import (check_received_definition, compile_received,
                                         received_at)
-from backend.conditions.model import (ALL_IN_SCOPE, CONDITION_VERSION, CONNECTION_PERSON,
-                                      DUE_DATE_KEY, MAX_TAG_SETS, OPERATORS, PSEUDO_FIELDS,
-                                      TOO_DEEP, CompileError, ConditionContext, describe,
-                                      kind_of, too_deep, validate)
+from backend.conditions.model import (ALL_IN_SCOPE, CONDITION_OTHER_KIND, CONDITION_VERSION,
+                                      CONNECTION_PERSON, DUE_DATE_KEY, MAX_TAG_SETS, OPERATORS,
+                                      PSEUDO_FIELDS, TOO_DEEP, UNKNOWN_FIELD, CompileError,
+                                      ConditionContext, describe, kind_of, leaves, parse,
+                                      pseudo_fields, too_deep, validate)
 from backend.conditions.tags import TagSet, find
 from backend.conditions import presets
 from backend.conditions.presets import view_columns
@@ -90,6 +108,23 @@ _SLUG = re.compile(r"[^a-z0-9]+")
 SETTINGS_LOCK_WAIT = 20.0
 SETTINGS_LOCK_RETRY = 0.5
 SETTINGS_LOCK_CHECKOUT = 1.0  # the lock's own connection; not available = busy
+SUBMITTAL = item_kinds.SUBMITTAL
+# settings routes another kind has (the received definition is RFI-only)
+KIND_SETTINGS = ("scope", "tags")
+# a submittal settings save waits this long for the submittal sync lock (the first detail
+# crawl releases it between 25-item batches), then re-derives every stored submittal in the
+# same request within REDERIVE_BUDGET_SECONDS; the client's deadline for these saves
+# (`SUBMITTAL_SETTINGS_TIMEOUT_MS`, frontend lib/setup.js) is above the sum plus network
+SUBMITTAL_SETTINGS_LOCK_WAIT = 60.0
+SUBMITTAL_SETTINGS_LOCK_RETRY = 0.5
+REDERIVE_BUDGET_SECONDS = 30.0
+NYA_PARTIES_KEY = submittal_parties.CONFIG_KEY
+REDERIVE_KEYS = ("marked", "unmarked", "regrouped", "rescoped")
+
+
+def _settings_sleep(seconds: float) -> None:
+    """The submittal settings lock's wait (a seam for tests)."""
+    time.sleep(seconds)
 
 
 # ====================================================================== small helpers
@@ -124,11 +159,35 @@ def _mode(store, pid: str, project: dict | None = None) -> str:
     return (project or {}).get("conditions_mode") or "legacy"
 
 
-def _full(cond):
+def _full(cond, kind: str = KIND):
     """A condition stored or sent as a bare root node -> the full `{v, kind, root}` form."""
     if isinstance(cond, dict) and ("root" in cond or "v" in cond or "kind" in cond):
         return cond
-    return {"v": CONDITION_VERSION, "kind": KIND, "root": cond}
+    return {"v": CONDITION_VERSION, "kind": kind, "root": cond}
+
+
+def _empty_filter(kind: str) -> dict:
+    return EMPTY_FILTER if kind == KIND else {"v": CONDITION_VERSION, "kind": kind,
+                                              "root": {"all": []}}
+
+
+def _kind_of_request(kind, project) -> str | JSONResponse:
+    """The request's document kind: unknown -> 400 `bad_request`; not switched on for the
+    project -> 404 `kind_not_enabled`."""
+    if kind is None:
+        return KIND
+    if not isinstance(kind, str) or kind not in item_kinds.ALL_KINDS:
+        return _bad("unknown item kind")
+    if kind not in item_kinds.enabled_kinds(project or {}):
+        return _err("kind_not_enabled", 404)
+    return kind
+
+
+def _cctx(ctx: ProjectCtx, store, kind: str) -> ConditionContext:
+    """The kind's condition context (RFI: the views service's cached one)."""
+    if kind == KIND:
+        return ctx.runtime.views.condition_context()
+    return cproject.context(store, ctx.pid, kind=kind)
 
 
 def _me(ctx: ProjectCtx) -> str:
@@ -136,11 +195,16 @@ def _me(ctx: ProjectCtx) -> str:
 
 
 def stored_view(store, pid: str, view_id: str, user) -> dict | None:
-    """The saved RFI view `view_id` the user may see; None when no view has that id; NotFound
-    when it is someone else's private view (indistinguishable from unknown)."""
+    """The saved view `view_id` the user may see; None when no view has that id; NotFound
+    when it is someone else's private view (indistinguishable from unknown) or a view of a
+    kind the project has not switched on (never None: the by-name RFI routes must not take
+    it). A view of another enabled kind is returned (`item_kind` says which)."""
     view = store.get_view_def(pid, view_id) if view_id else None
-    if view is None or view.get("item_kind", KIND) != KIND:
+    if view is None:
         return None
+    kind = view.get("item_kind", KIND)
+    if kind != KIND and kind not in item_kinds.enabled_kinds(store.get_project(pid) or {}):
+        raise NotFound()
     if view["visibility"] != "shared" and view.get("owner_key") != _owner_key(user):
         raise NotFound()
     return view
@@ -246,12 +310,15 @@ def _split_fit(flagged: dict[str, tuple[dict, int]]
 
 
 def _views_json(store, ctx: ProjectCtx, cctx: ConditionContext | None,
-                notices: list[str] | None = None) -> list[dict]:
-    """The user's views; `cctx` None -> built here only when there is a view to summarise
-    (the context's value lists read every stored RFI). `notices`: gets the listing notices."""
-    views = store.list_views(ctx.pid, KIND, _me(ctx) or None)
+                notices: list[str] | None = None, kind: str = KIND) -> list[dict]:
+    """The user's views of `kind`; `cctx` None -> built here only when there is a view to
+    summarise (the context's value lists read every stored RFI). `notices`: gets the listing
+    notices."""
+    views = store.list_views(ctx.pid, kind, _me(ctx) or None)
     if views and cctx is None:
-        cctx = ctx.runtime.views.condition_context()
+        cctx = _cctx(ctx, store, kind)
+    if kind != KIND:  # the increment-field upgrade is RFI-only
+        return [_view_json(v, ctx, cctx) for v in views]
     # the flag is for whoever can rebuild the rules (`edit_settings`): nobody else pays for it
     flagged, too_many = _split_fit(_without_field(store, ctx.pid, views, cctx)
                                    if allowed(ctx.access, "edit_settings") else {})
@@ -292,6 +359,32 @@ def _view_changes(body: dict, *, skip_null: tuple[str, ...] = ()) -> dict | JSON
             return _invalid([TOO_DEEP])
         out[store_key] = copy.deepcopy(body[api_key])
     return out
+
+
+def _view_conditions(changes: dict) -> list:
+    conds = [changes.get("filter")]
+    base = changes.get("base_filter")
+    if isinstance(base, dict):
+        conds += [base.get("include"), base.get("review")]
+    return [c for c in conds if isinstance(c, dict)]
+
+
+def _kind_error(changes: dict, kind: str, cctx: ConditionContext) -> JSONResponse | None:
+    """A non-RFI view's conditions must be of its kind (400 `condition_other_kind`) and name
+    only fields of that kind's catalog (400 `unknown_field`, never a silently empty leaf). RFI
+    views keep today's checks (`_condition_messages`)."""
+    if kind == KIND:
+        return None
+    for cond in _view_conditions(changes):
+        if cond.get("kind", kind) != kind:
+            return _err("condition_other_kind", 400, messages=[CONDITION_OTHER_KIND])
+    for cond in _view_conditions(changes):
+        parsed = parse(cond)
+        if isinstance(parsed, CompileError):
+            continue  # unreadable: `_condition_messages` says why (422)
+        if any(kind_of(lf.field, cctx.catalog) is None for lf in leaves(parsed[1])):
+            return _err("unknown_field", 400, messages=[UNKNOWN_FIELD])
+    return None
 
 
 def _condition_messages(changes: dict, cctx: ConditionContext) -> list[str]:
@@ -526,7 +619,46 @@ def _options(field) -> list[dict]:
             for o in field.options if not o.hidden]
 
 
+def _kind_schema(cctx: ConditionContext) -> dict:
+    """The editor schema of a non-RFI kind: its catalog fields (no RFI field, no RFI
+    pseudo-field; "Days held" / "Received by NYA" are fields of its own), its pseudo-fields,
+    its state groups by their neutral words (ignored states marked), tag sets and people."""
+    from backend import submittal_rules
+
+    catalog = cctx.catalog
+    fields: list[dict] = []
+    for f in catalog.visible_fields():
+        kind = kind_of(f.key, catalog)
+        ops = _operators(f.key, kind)
+        if not ops:
+            continue
+        entry = {"key": f.key, "name": f.label, "valueKind": kind, "operators": ops}
+        if kind in ("status", "options", "location"):
+            entry["options"] = _options(f)
+        fields.append(entry)
+    for key, (name, kind) in pseudo_fields(cctx.kind).items():
+        fields.append({"key": key, "name": name, "valueKind": kind,
+                       "operators": _operators(key, kind)})
+    words = submittal_rules.STATE_WORDS
+    status_groups = [{"name": name, "statuses": [
+        {"id": st, "name": words[st],
+         **({"ignored": True} if st in submittal_rules.IGNORED_STATES else {})}
+        for st in states]} for name, states in submittal_rules.STATE_GROUPS]
+    return {
+        "fields": fields,
+        "statusGroups": [g for g in status_groups if g["statuses"]],
+        "tagSets": [{"id": ts.id, "name": ts.name, "from": ts.values_from, "to": ts.values_to}
+                    for ts in sorted(cctx.tag_sets.values(), key=lambda s: s.name.casefold())],
+        "people": sorted(({"id": pid_, "name": name}
+                          for pid_, name in (cctx.people_names or {}).items() if name),
+                         key=lambda p: (p["name"].casefold(), p["id"])),
+        "connection": {"ref": "connection", "name": CONNECTION_PERSON},
+    }
+
+
 def schema_json(store, pid: str, cctx: ConditionContext) -> dict:
+    if cctx.kind != KIND:
+        return _kind_schema(cctx)
     catalog = cctx.catalog
     fields: list[dict] = []
     for f in catalog.visible_fields():
@@ -593,10 +725,25 @@ def _parse_tag_set(raw, taken: set[str]) -> TagSet:
 
 # ====================================================================== settings documents
 
-def _settings_value(name: str, store, pid: str, raw=None, *, stored: bool = False):
+def _settings_key(name: str, kind: str) -> str:
+    if kind == KIND:
+        return SETTINGS_ROUTES[name]
+    return {"scope": f"scope:{kind}", "tags": f"tag_sets:{kind}"}[name]
+
+
+def _settings_value(name: str, store, pid: str, raw=None, *, stored: bool = False,
+                    kind: str = KIND):
     """The effective value of a settings document in its API shape (never null): scope ->
-    `{"rfi": full condition}`, received -> the definition with a full condition, tags -> a
-    list. `stored=True` normalises `raw` (a stored value) instead of reading the store."""
+    `{"rfi": full condition}` (another kind: `{kind: full condition}`), received -> the
+    definition with a full condition, tags -> a list. `stored=True` normalises `raw` (a stored
+    value) instead of reading the store."""
+    if kind != KIND:
+        if name == "scope":
+            value = raw if stored else store.get_settings_doc(pid, f"scope:{kind}")["value"]
+            return {kind: cproject.kind_scope_condition(value, kind)}
+        value = raw if stored else store.get_settings_doc(pid, _settings_key(name, kind))[
+            "value"]
+        return copy.deepcopy(value) if isinstance(value, list) else []
     if name == "scope":
         project = {"scope": raw} if stored else (store.get_project(pid) or {})
         return {"rfi": _full(cproject.scope_condition(project))}
@@ -610,9 +757,34 @@ def _settings_value(name: str, store, pid: str, raw=None, *, stored: bool = Fals
     return copy.deepcopy(value) if isinstance(value, list) else []
 
 
+def _check_kind_scope(value, kind: str, cctx: ConditionContext
+                      ) -> tuple[Any, JSONResponse | None]:
+    """A non-RFI scope: a condition of the kind, materialisable on the stored record (no
+    dates relative to today, no people or NYA's derived values)."""
+    from backend.submittal_fields import DERIVED_KEYS, PARTY_KEYS
+
+    cond = value.get(kind) if isinstance(value, dict) and kind in value else value
+    if not isinstance(cond, dict):
+        return None, _invalid(["The scope must be a condition"])
+    cond = _full(cond, kind)
+    if cond.get("kind") != kind:
+        return None, _invalid([CONDITION_OTHER_KIND])
+    compiled = compile_condition(cond, cctx)
+    if isinstance(compiled, CompileError):
+        return None, _invalid(compiled.messages)
+    if compiled.reads & (DERIVED_KEYS | PARTY_KEYS):
+        return None, _invalid([cproject.SCOPE_RECORD_ONLY])
+    if compiled.time_dependent:
+        return None, _invalid([cproject.SCOPE_NOT_TIMED])
+    return cond, None
+
+
 def _check_settings(name: str, value, t_store, pid: str, cctx: ConditionContext
                     ) -> tuple[Any, JSONResponse | None]:
     """(value to store, None) or (None, error response)."""
+    kind = cctx.kind
+    if name == "scope" and kind != KIND:
+        return _check_kind_scope(value, kind, cctx)
     if name == "scope":
         cond = value.get("rfi") if isinstance(value, dict) and "rfi" in value else value
         if not isinstance(cond, dict):
@@ -643,8 +815,8 @@ def _check_settings(name: str, value, t_store, pid: str, cctx: ConditionContext
     if len({ts.id for ts in sets}) != len(sets):
         return None, _err("invalid_tag_set", 422, messages=["Each tag set needs its own id"])
     kept = {ts.id for ts in sets}
-    current = cproject.load_tag_sets(t_store, pid)
-    in_use = cproject.tag_sets_in_use(t_store, pid)
+    current = cproject.load_tag_sets(t_store, pid, kind=kind)
+    in_use = cproject.tag_sets_in_use(t_store, pid, kind=kind)
     for tid in sorted(set(current) - kept):
         if tid in in_use:
             return None, _err("tag_set_in_use", 409, name=current[tid].name)
@@ -668,28 +840,33 @@ def add_condition_routes(app: FastAPI) -> None:
     @app.get("/api/projects/{pid}/views")
     def list_views(request: Request, kind: str = KIND,
                    ctx: ProjectCtx = Depends(project_access("view"))):
-        if kind != KIND:
-            return _bad("unknown item kind")
+        kind = _kind_of_request(kind, ctx.project)
+        if isinstance(kind, JSONResponse):
+            return kind
         store = store_of(request)
         # the condition context (a read of every stored RFI on a miss) only when a view's
         # summary needs it: a project without views reads no RFI here
         notices: list[str] = []
-        views = _views_json(store, ctx, None, notices)
+        views = _views_json(store, ctx, None, notices, kind)
         return _json({"mode": _mode(store, ctx.pid, ctx.project),
                       "canCreateShared": allowed(ctx.access, "edit_rules"),
                       "views": views, "notices": notices})
 
     # declared before /views/{view}
     @app.post("/api/projects/{pid}/views/starter", status_code=201)
-    def starter_views(request: Request, body: Any = Body(None),
+    def starter_views(request: Request, body: Any = Body(None), kind: str = KIND,
                       ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        if kind != KIND or (isinstance(body, dict) and body.get("kind", KIND) != KIND):
+            raise NotFound()  # RFI-only (submittals: the enable route / seed CLI)
         return _starter(store_of(request), ctx, body)
 
     # declared before /views/{view}
     @app.post("/api/projects/{pid}/views/increment-rules")
-    def increment_rules(request: Request, body: Any = Body(None),
+    def increment_rules(request: Request, body: Any = Body(None), kind: str = KIND,
                         ctx: ProjectCtx = Depends(project_access("edit_settings"))):
         # rewrites shared views' base rules: the same right as PUT /views with baseFilter
+        if kind != KIND or (isinstance(body, dict) and body.get("kind", KIND) != KIND):
+            raise NotFound()  # RFI-only
         return _rebuild_increment_rules(store_of(request), ctx, body)
 
     @app.post("/api/projects/{pid}/views", status_code=201)
@@ -697,6 +874,9 @@ def add_condition_routes(app: FastAPI) -> None:
                     ctx: ProjectCtx = Depends(project_access("view"))):
         if not isinstance(body, dict):
             return _bad("expected a JSON object")
+        kind = _kind_of_request(body.get("kind", KIND), ctx.project)
+        if isinstance(kind, JSONResponse):
+            return kind
         store = store_of(request)
         changes = _view_changes(body, skip_null=("filter", "query", "columns"))
         if isinstance(changes, JSONResponse):
@@ -706,7 +886,9 @@ def add_condition_routes(app: FastAPI) -> None:
         src = None
         if body.get("fromViewId") is not None:
             src = _visible_view(store, ctx.pid, body["fromViewId"], ctx.user)
-        for key, default in (("filter", EMPTY_FILTER), ("query", ""), ("columns", [])):
+            if src.get("item_kind", KIND) != kind:
+                return _bad("the view to copy is of another kind")
+        for key, default in (("filter", _empty_filter(kind)), ("query", ""), ("columns", [])):
             if key not in changes:
                 changes[key] = copy.deepcopy(src[key] if src is not None else default)
         shared = changes["visibility"] == "shared"
@@ -728,12 +910,15 @@ def add_condition_routes(app: FastAPI) -> None:
                 raise Forbidden()
             if not shared:
                 return _err("view_not_shared", 400)
-        cctx = ctx.runtime.views.condition_context()
+        cctx = _cctx(ctx, store, kind)
+        refused = _kind_error(changes, kind, cctx)
+        if refused is not None:
+            return refused
         messages = _condition_messages(changes, cctx)
         if messages:
             return _invalid(messages)
         try:
-            row = store.create_view(ctx.pid, KIND, {**changes, "owner_key": _me(ctx) or None},
+            row = store.create_view(ctx.pid, kind, {**changes, "owner_key": _me(ctx) or None},
                                     ctx.user.upn, strip_foreign=src is not None,
                                     copy_internal=copy_internal)
         except DuplicateName:
@@ -757,15 +942,19 @@ def add_condition_routes(app: FastAPI) -> None:
     @app.put("/api/projects/{pid}/views/order")
     def reorder_views(request: Request, body: Any = Body(None),
                       ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        kind = _kind_of_request(body.get("kind", KIND) if isinstance(body, dict) else KIND,
+                                ctx.project)
+        if isinstance(kind, JSONResponse):
+            return kind
         ids = body.get("ids") if isinstance(body, dict) else None
         if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
             return _err("invalid_order", 422)
         store = store_of(request)
         try:
-            store.reorder_views(ctx.pid, KIND, ids, ctx.user.upn)
+            store.reorder_views(ctx.pid, kind, ids, ctx.user.upn)
         except ValueError:
             return _err("invalid_order", 422)
-        return {"views": _views_json(store, ctx, None)}
+        return {"views": _views_json(store, ctx, None, kind=kind)}
 
     @app.put("/api/projects/{pid}/views/{view}")
     def update_view(request: Request, view: str, body: Any = Body(None),
@@ -796,7 +985,11 @@ def add_condition_routes(app: FastAPI) -> None:
         bad_name = _name_error(changes)
         if bad_name is not None:
             return bad_name
-        cctx = ctx.runtime.views.condition_context()
+        kind = current.get("item_kind", KIND)
+        cctx = _cctx(ctx, store, kind)
+        refused = _kind_error(changes, kind, cctx)
+        if refused is not None:
+            return refused
         messages = _condition_messages(changes, cctx)
         if messages:
             return _invalid(messages)
@@ -832,7 +1025,7 @@ def add_condition_routes(app: FastAPI) -> None:
         try:
             store.delete_view(ctx.pid, current["id"], version, ctx.user.upn)
         except StaleView as e:
-            return _stale_view(e.view, ctx, ctx.runtime.views.condition_context())
+            return _stale_view(e.view, ctx, _cctx(ctx, store, current.get("item_kind", KIND)))
         except KeyError:
             raise NotFound() from None
         except ViewHasInternalColumns as e:
@@ -868,8 +1061,11 @@ def add_condition_routes(app: FastAPI) -> None:
         t0 = time.perf_counter()
         if not isinstance(body, dict):
             return _bad("expected a JSON object")
-        if body.get("kind", KIND) != KIND:
-            return _bad("unknown item kind")
+        kind = _kind_of_request(body.get("kind", KIND), ctx.project)
+        if isinstance(kind, JSONResponse):
+            return kind
+        if kind != KIND:
+            return _try_kind(store_of(request), ctx, body, kind, t0)
         target = body.get("target")
         run = TRY_TARGETS.get(target) if isinstance(target, str) else None
         if run is None:
@@ -893,14 +1089,18 @@ def add_condition_routes(app: FastAPI) -> None:
     @app.get("/api/projects/{pid}/conditions/schema")
     def condition_schema(request: Request, kind: str = KIND,
                          ctx: ProjectCtx = Depends(project_access("view"))):
-        if kind != KIND:
-            return _bad("unknown item kind")
-        return _json(schema_json(store_of(request), ctx.pid,
-                                 ctx.runtime.views.condition_context()))
+        kind = _kind_of_request(kind, ctx.project)
+        if isinstance(kind, JSONResponse):
+            return kind
+        store = store_of(request)
+        return _json(schema_json(store, ctx.pid, _cctx(ctx, store, kind)))
 
     @app.post("/api/projects/{pid}/conditions/tags/parse")
-    def parse_tags(request: Request, body: Any = Body(None),
+    def parse_tags(request: Request, body: Any = Body(None), kind: str = KIND,
                    ctx: ProjectCtx = Depends(project_access("view"))):
+        kind = _kind_of_request(kind, ctx.project)
+        if isinstance(kind, JSONResponse):
+            return kind
         if not isinstance(body, dict):
             return _bad("expected a JSON object")
         text = body.get("text")
@@ -908,7 +1108,7 @@ def add_condition_routes(app: FastAPI) -> None:
             return _bad(f"text must be at most {MAX_PARSE_TEXT} characters")
         raw = body.get("tagSet")
         if isinstance(raw, str):
-            tag_set = cproject.load_tag_sets(store_of(request), ctx.pid).get(raw)
+            tag_set = cproject.load_tag_sets(store_of(request), ctx.pid, kind=kind).get(raw)
             if tag_set is None:
                 return _err("invalid_tag_set", 422, messages=["This tag set no longer exists"])
         else:
@@ -923,6 +1123,7 @@ def add_condition_routes(app: FastAPI) -> None:
 
     for name in SETTINGS_ROUTES:
         _add_settings_routes(app, name)
+    _add_nya_parties_routes(app)
 
 
 # ====================================================================== starter views
@@ -1130,13 +1331,78 @@ def _stale_view(view: dict, ctx: ProjectCtx, cctx: ConditionContext) -> JSONResp
     return _err("stale_view", 409, view=_view_json(view, ctx, cctx))
 
 
-def _save_settings(store, ctx: ProjectCtx, name: str, value, expected_version: int
-                   ) -> dict | JSONResponse:
+def _rederive_counts(out: dict | None) -> dict:
+    return {k: int((out or {}).get(k, 0)) for k in REDERIVE_KEYS}
+
+
+def _save_kind_settings(store, ctx: ProjectCtx, kind: str, key: str, value,
+                        expected_version: int, *, rederive: dict | None = None
+                        ) -> tuple[int, dict, str | None] | JSONResponse:
+    """Write a non-RFI kind's settings document and re-derive its stored items, under the
+    KIND's sync lock (class 4 for submittals; never the RFI lock, so a running RFI sync never
+    blocks it, and a running submittal sync never interleaves with it), waiting up to
+    `SUBMITTAL_SETTINGS_LOCK_WAIT` (busy -> 409 `sync_running`, nothing written). The
+    re-derive is store only (`apply_rules(kind=...)`, NYA's parties from the store). Returns
+    (version, counts, warning) or the error response."""
+    warning = None
+    with sync_core.waiting_sync_lock(store, ctx.pid, lambda sec: _settings_sleep(sec),
+                                     SUBMITTAL_SETTINGS_LOCK_WAIT,
+                                     SUBMITTAL_SETTINGS_LOCK_RETRY, kind=kind,
+                                     checkout_timeout=SETTINGS_LOCK_CHECKOUT) as held:
+        if held is None:
+            return _err("sync_running", 409)
+        try:
+            version = store.put_settings_doc(ctx.pid, key, value, expected_version,
+                                             ctx.user.upn)
+        except StaleSettings as e:
+            return _stale_kind_settings(store, ctx.pid, key, kind, e)
+        except KeyError:
+            raise NotFound() from None
+        try:
+            counts = _rederive_counts(cproject.apply_rules(
+                store, ctx.pid, rederive_limit=None, kind=kind, **(rederive or {})))
+        except Exception:  # noqa: BLE001 - the save stands; the next sync re-derives
+            logger.warning("project %s: %s rules not applied after the %s save", ctx.pid,
+                           kind, key, exc_info=True)
+            counts, warning = _rederive_counts(None), "rules_not_applied"
+    if warning is not None:
+        try:
+            ctx.runtime.kinds[kind].sync.start_soon("incremental", trigger="after_rules")
+        except Exception:  # noqa: BLE001 - the next scheduled sync re-derives
+            logger.warning("project %s: %s sync after the %s save not started", ctx.pid,
+                           kind, key, exc_info=True)
+    return version, counts, warning
+
+
+def _stale_kind_settings(store, pid: str, key: str, kind: str, e: StaleSettings
+                         ) -> JSONResponse:
+    if key == NYA_PARTIES_KEY:
+        return _err("stale_settings", 409, version=e.version)
+    name = "scope" if key.startswith("scope:") else "tags"
+    return _err("stale_settings", 409, version=e.version,
+                value=_settings_value(name, store, pid, e.value, stored=True, kind=kind))
+
+
+def _save_settings(store, ctx: ProjectCtx, name: str, value, expected_version: int,
+                   kind: str = KIND) -> dict | JSONResponse:
     """Write a checked settings document (`_check_settings`) and apply the rules. R7: under
     the project's sync lock (waiting up to SETTINGS_LOCK_WAIT; busy -> 409 `sync_running`),
     write -> re-derive -> regroup -> rescope, so a save never interleaves with a sync (each of
     these settings feeds the rule hashes). Returns the PUT body `{version, value[, warning]}`
-    or the error response (nothing written)."""
+    or the error response (nothing written). Another kind: `_save_kind_settings` (its own
+    lock and re-derive; the counts are in the body)."""
+    if kind != KIND:
+        got = _save_kind_settings(store, ctx, kind, _settings_key(name, kind), value,
+                                  expected_version)
+        if isinstance(got, JSONResponse):
+            return got
+        version, counts, warning = got
+        out = {"version": version,
+               "value": _settings_value(name, store, ctx.pid, value, stored=True, kind=kind),
+               **counts}
+        if warning is not None:
+            out["warning"] = warning
+        return out
     key = SETTINGS_ROUTES[name]
     warning = None
     with waiting_sync_lock(store, ctx.pid, time.sleep, SETTINGS_LOCK_WAIT,
@@ -1170,17 +1436,31 @@ def _save_settings(store, ctx: ProjectCtx, name: str, value, expected_version: i
     return out
 
 
+def _settings_kind(name: str, kind, project) -> str | JSONResponse:
+    got = _kind_of_request(kind, project)
+    if isinstance(got, str) and got != KIND and name not in KIND_SETTINGS:
+        raise NotFound()  # e.g. the received definition: RFI-only
+    return got
+
+
 def _add_settings_routes(app: FastAPI, name: str) -> None:
-    key = SETTINGS_ROUTES[name]
     path = f"/api/projects/{{pid}}/settings/{name}"
 
-    def get_settings(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
+    def get_settings(request: Request, kind: str = KIND,
+                     ctx: ProjectCtx = Depends(project_access("view"))):
+        kind = _settings_kind(name, kind, ctx.project)
+        if isinstance(kind, JSONResponse):
+            return kind
         store = request.app.state.store
-        doc = store.get_settings_doc(ctx.pid, key)
-        return _json({"version": doc["version"], "value": _settings_value(name, store, ctx.pid)})
+        doc = store.get_settings_doc(ctx.pid, _settings_key(name, kind))
+        return _json({"version": doc["version"],
+                      "value": _settings_value(name, store, ctx.pid, kind=kind)})
 
-    def put_settings(request: Request, body: Any = Body(None),
+    def put_settings(request: Request, body: Any = Body(None), kind: str = KIND,
                      ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        kind = _settings_kind(name, kind, ctx.project)
+        if isinstance(kind, JSONResponse):
+            return kind
         if not isinstance(body, dict) or not _is_int(body.get("version")) or "value" not in body:
             return _bad("version and value are required")
         store = request.app.state.store
@@ -1188,14 +1468,250 @@ def _add_settings_routes(app: FastAPI, name: str) -> None:
             return _err("conditions_not_enabled", 409)
         if too_deep(body["value"]):
             return _invalid([TOO_DEEP])
-        cctx = ctx.runtime.views.condition_context()
+        cctx = _cctx(ctx, store, kind)
         value, error = _check_settings(name, copy.deepcopy(body["value"]), store, ctx.pid, cctx)
         if error is not None:
             return error
-        out = _save_settings(store, ctx, name, value, body["version"])
+        out = _save_settings(store, ctx, name, value, body["version"], kind)
         return out if isinstance(out, JSONResponse) else _json(out)
 
     get_settings.__name__ = f"get_settings_{name}"
     put_settings.__name__ = f"put_settings_{name}"
     app.get(path)(get_settings)
     app.put(path)(put_settings)
+
+
+# ====================================================================== other kinds: Try it
+
+KIND_TRY_TARGETS = ("filter", "scope", "base")
+
+
+def _kind_example(data: dict, why: str) -> dict:
+    return {"id": data.get("id"), "number": data.get("number"), "title": data.get("title"),
+            "why": why}
+
+
+def _kind_examples(rows: list[dict], why: Callable[[dict], str]) -> list[dict]:
+    """At most MAX_EXAMPLES rows, highest item number first."""
+    top = sorted(rows, key=lambda d: str(d.get("number") or ""), reverse=True)[:MAX_EXAMPLES]
+    return [_kind_example(d, why(d)) for d in top]
+
+
+def _kind_rows(store, pid: str) -> list[tuple[Any, dict]]:
+    """Every stored, live, not-ignored submittal with its engine data."""
+    from backend.submittal_rows import SubmittalNames, engine_data
+
+    ids = list(store.item_versions(pid, SUBMITTAL))
+    rows = [r for _, r, _ in store.item_rows_versioned(pid, SUBMITTAL, ids).values()]
+    rows = [r for r in rows if r.item.deleted_at is None and not r.item.ignored]
+    names = SubmittalNames.from_store(store, pid)
+    return [(r, engine_data(r, names)) for r in rows]
+
+
+def _try_kind(store, ctx: ProjectCtx, body: dict, kind: str, t0: float) -> JSONResponse:
+    """Try it for a non-RFI kind over its stored items (never a source): `scope` over every
+    live item, `filter` / `base` over the items NYA took part in that are in the saved scope.
+    The received definition is RFI-only (400)."""
+    target = body.get("target")
+    if target not in KIND_TRY_TARGETS:
+        return _bad("unknown target")
+    if target == "scope" and not allowed(ctx.access, "edit_settings"):
+        raise Forbidden()
+    if too_deep(body):
+        out = _failed([TOO_DEEP])
+    else:
+        cctx = _cctx(ctx, store, kind)
+        rows = _kind_rows(store, ctx.pid)
+        if target != "scope":
+            rows = [(r, d) for r, d in rows
+                    if r.item.in_scope and r.item.nya_first_seen_at is not None]
+        data = [d for _, d in rows]
+        if target == "base":
+            out = _try_kind_base(body, kind, cctx, data)
+        else:
+            out = _try_kind_condition(body, kind, cctx, target, rows, data)
+    out["durationMs"] = round((time.perf_counter() - t0) * 1000.0, 1)
+    return _json(out)
+
+
+def _try_kind_condition(body: dict, kind: str, cctx: ConditionContext, target: str,
+                        rows: list, data: list[dict]) -> dict:
+    cond = body.get("condition")
+    cond = _full(cond, kind) if isinstance(cond, dict) else cond
+    if isinstance(cond, dict) and cond.get("kind", kind) != kind:
+        return _failed([CONDITION_OTHER_KIND])
+    if target == "scope":
+        checked, error = _check_kind_scope(cond, kind, cctx)
+        if error is not None:
+            return _failed(json.loads(error.body).get("messages") or [])
+        cond = checked
+    compiled = compile_condition(cond, cctx)
+    if isinstance(compiled, CompileError):
+        return _failed(compiled.messages)
+    matched = [d for d in data if compiled.matches(d)]
+    out = {"count": len(matched),
+           "examples": _kind_examples(matched, lambda d: _reason(compiled, d, ALL_IN_SCOPE)),
+           "errors": []}
+    if target == "scope":
+        saved = {r.item.id for r, _ in rows if r.item.in_scope}
+        ids = {d["id"] for d in matched}
+        out["delta"] = {"added": len(ids - saved), "removed": len(saved - ids)}
+    return out
+
+
+def _try_kind_base(body: dict, kind: str, cctx: ConditionContext, data: list[dict]) -> dict:
+    base_def = body.get("baseFilter")
+    if isinstance(base_def, dict):
+        for cond in (base_def.get("include"), base_def.get("review")):
+            if isinstance(cond, dict) and cond.get("kind", kind) != kind:
+                return _failed([CONDITION_OTHER_KIND])
+    base = compile_base(base_def, cctx)
+    if isinstance(base, CompileError):
+        return _failed(base.messages)
+    where = {d["id"]: base.bucket(d) for d in data}
+    matched = [d for d in data if where[d["id"]] is not None]
+
+    def why(d: dict) -> str:
+        if where[d["id"]] == "include":
+            return f"Included: {_reason(base.include, d, ALL_IN_SCOPE)}"
+        return f"To review: {_reason(base.review, d, ALL_IN_SCOPE)}"
+
+    items = sum(1 for d in matched if where[d["id"]] == "include")
+    return {"count": len(matched), "counts": {"items": items, "review": len(matched) - items},
+            "examples": _kind_examples(matched, why), "errors": []}
+
+
+# ====================================================================== NYA parties
+
+_REF = re.compile(r"^(\d{1,6})\.([0-9a-f]{12})$")
+
+
+def _nya_parties_kind(kind, project) -> str | JSONResponse:
+    """The picker is submittal-only: an unknown kind -> 400, `rfi` -> 404 (the RFI account
+    is NYA), a kind not switched on -> 404 `kind_not_enabled`."""
+    got = _kind_of_request(kind, project)
+    if isinstance(got, str) and got != SUBMITTAL:
+        raise NotFound()
+    return got
+
+
+def _party_names(store, pid: str) -> tuple[list[dict], str, dict]:
+    """(options, options version, (kind, id) -> shown name) from stored data only."""
+    from backend.submittal_rows import SubmittalNames
+
+    names = SubmittalNames.from_store(store, pid)
+    options, version = submittal_parties.party_options(store, pid, names.name)
+    return options, version, {o["key"]: o["name"] for o in options}
+
+
+def _party_name(key: tuple[str, str], shown: dict) -> str:
+    return shown.get(key) or {"company": "Unnamed company", "role": "Unnamed role",
+                              "user": "Unnamed person"}.get(key[0], "Unnamed")
+
+
+def _parties_doc(store, pid: str) -> dict:
+    """The picker: the saved setup parties (names; a `ref` when still an option), the options
+    from stored parties (names, seen-with users, example numbers; never a raw id) and whether
+    the last sync could tell NYA's own company / role."""
+    doc = store.get_settings_doc(pid, NYA_PARTIES_KEY)
+    options, version, shown = _party_names(store, pid)
+    refs = {o["key"]: f"{i}.{version}" for i, o in enumerate(options)}
+    current = sorted(submittal_parties.normalize_setup(doc.get("value")),
+                     key=lambda k: (k[0], _party_name(k, shown).casefold(), k[1]))
+    return {
+        "version": doc["version"],
+        "parties": [{"name": _party_name(k, shown), "ref": refs.get(k)} for k in current],
+        "options": [{"ref": refs[o["key"]], "name": o["name"], "seenWith": o["seenWith"],
+                     "examples": o["examples"]} for o in options],
+        "companyKnown": submittal_parties.stored_company_role_known(store, pid),
+    }
+
+
+def _resolve_refs(store, pid: str, refs):
+    """Picker refs -> (party keys, shown names). A malformed ref or an index out of range ->
+    422; refs of another options version -> 409 `stale_options` (the options changed)."""
+    if not isinstance(refs, list) or not all(isinstance(r, str) for r in refs):
+        return _err("invalid_parties", 422)
+    parsed = [_REF.match(r) for r in refs]
+    if any(m is None for m in parsed):
+        return _err("invalid_parties", 422)
+    options, version, shown = _party_names(store, pid)
+    if any(m.group(2) != version for m in parsed):
+        return _err("stale_options", 409)
+    keys: list[tuple[str, str]] = []
+    for m in parsed:
+        i = int(m.group(1))
+        if i >= len(options):
+            return _err("invalid_parties", 422)
+        if options[i]["key"] not in keys:
+            keys.append(options[i]["key"])
+    return keys, shown
+
+
+def _add_nya_parties_routes(app: FastAPI) -> None:
+    path = "/api/projects/{pid}/settings/nya-parties"
+
+    @app.get(path)
+    def get_nya_parties(request: Request, kind: str = KIND,
+                        ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        kind = _nya_parties_kind(kind, ctx.project)
+        if isinstance(kind, JSONResponse):
+            return kind
+        return _json(_parties_doc(request.app.state.store, ctx.pid))
+
+    @app.get(path + "/preview")
+    def preview_nya_parties(request: Request, kind: str = KIND, refs: str = "",
+                            ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        kind = _nya_parties_kind(kind, ctx.project)
+        if isinstance(kind, JSONResponse):
+            return kind
+        store = request.app.state.store
+        got = _resolve_refs(store, ctx.pid, [r for r in refs.split(",") if r])
+        if isinstance(got, JSONResponse):
+            return got
+        keys, _ = got
+        before = submittal_parties.setup_parties(store, ctx.pid)
+        after = frozenset(keys)
+        counts = cproject.apply_rules(store, ctx.pid, rederive_limit=None, kind=kind,
+                                      setup=[list(k) for k in after],
+                                      removed_setup=before - after, dry_run=True)
+        return _json(_rederive_counts(counts))
+
+    @app.put(path)
+    def put_nya_parties(request: Request, body: Any = Body(None), kind: str = KIND,
+                        ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        kind = _nya_parties_kind(kind, ctx.project)
+        if isinstance(kind, JSONResponse):
+            return kind
+        if not isinstance(body, dict) or not _is_int(body.get("version")):
+            return _bad("version and refs are required")
+        store = request.app.state.store
+        got = _resolve_refs(store, ctx.pid, body.get("refs"))
+        if isinstance(got, JSONResponse):
+            return got
+        keys, shown = got
+        before = submittal_parties.setup_parties(store, ctx.pid)
+        after = frozenset(keys)
+        value = [{"kind": k, "id": i} for k, i in sorted(after)]
+        saved = _save_kind_settings(store, ctx, kind, NYA_PARTIES_KEY, value, body["version"],
+                                    rederive={"removed_setup": before - after})
+        if isinstance(saved, JSONResponse):
+            return saved
+        version, counts, warning = saved
+
+        def named(ks) -> list[str]:
+            return sorted((_party_name(k, shown) for k in ks), key=str.casefold)
+
+        try:
+            store.add_audit(ctx.pid, ctx.user.upn, "nya_parties_updated", {
+                "before": [{"kind": k, "id": i} for k, i in sorted(before)], "after": value,
+                "addedNames": named(after - before), "removedNames": named(before - after),
+                **counts})
+        except Exception:  # noqa: BLE001 - the save stands (the settings write is audited)
+            logger.warning("project %s: nya_parties audit not written", ctx.pid,
+                           exc_info=True)
+        out = {"version": version, "parties": _parties_doc(store, ctx.pid)["parties"],
+               **counts}
+        if warning is not None:
+            out["warning"] = warning
+        return _json(out)

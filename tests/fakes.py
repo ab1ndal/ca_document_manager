@@ -2829,7 +2829,7 @@ class InMemoryStore:
             if cat["version"] != expected_version:
                 raise StaleCatalog(cat["version"])
             row, before, after = plan_field_update(cat["fields"], key, name, hidden, by,
-                                                   self.now())
+                                                   self.now(), item_kind=kind)
             if row is None:
                 self._catalog_write(cat)
                 return cat["version"]
@@ -2846,7 +2846,8 @@ class InMemoryStore:
             if cat["version"] != expected_version:
                 raise StaleCatalog(cat["version"])
             row, before, after = plan_option_update(cat["fields"], cat["options"], key,
-                                                    option_id, name, hidden, by, self.now())
+                                                    option_id, name, hidden, by, self.now(),
+                                                    item_kind=kind)
             if row is None:
                 self._catalog_write(cat)
                 return cat["version"]
