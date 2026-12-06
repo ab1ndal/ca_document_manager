@@ -43,6 +43,13 @@ PD = `.../2026-12-05-people-directory.md`.
 - Merge agent done: `release/next2` has `fix/final-backend` (1b1b8d5) + `design/pass` (ef7bca9); fast 3136
   passed, vitest 1053, lint/build clean, PG files 919 passed. Next: build the "(build)" / "(change)" answers
   above on a branch from `release/next2`, revise PD plan (firm list from Entra), plan cell lock + live push.
+- **Release run (2026-12-05 night, user OK "Checks + merge PRs"; weekend = quiet, weekday window waived):**
+  live checks done read-only: migration 16, 1 project (UCSF, conditions/rules), audit_log 106 rows
+  (migration 20 lock trivial), owner `cadocmgr_owner` (API role member: migration 17 OK),
+  `FIELD_CATALOG_SOURCE` unset. Live backup `backups/cadocmgr-pre-release-2026-12-05.dump` (36.6 MB).
+  Local copy refreshed; G-B1 same (INC 8 note), G-B2 covered, inc-rule nothing to change; retire proof
+  before/after **identical, no moves**. PR chain next: 1 small-batch -> 2 A -> 3 B0+B1 -> 4 C1+C2 ->
+  5 C3 (needs ACC connect) -> 6 B2+D1 -> 7 internal columns -> 8 ops/admin/dashboard.
 **Release and live access**
 1. How do stages 1-6 go to `main`? **Default:** PRs in build order from each stage's merge commit on
    `release/next2`: small-batch; retire-legacy A, B, C1+C2, C3 (weekday 06-18 PT), D1; internal-columns;
