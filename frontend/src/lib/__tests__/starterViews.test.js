@@ -13,11 +13,15 @@ import {
   incrementRulesNotice,
   legacyModeNote,
   rebuiltToast,
+  retryOnSavedTagSet,
+  startingTagSet,
+  tooManyPhasesNotice,
   sharedViewRows,
   starterCards,
   starterRequest,
   tagSetSlug,
   validateStarterForm,
+  phaseValues,
 } from "../starterViews.js";
 import { emptyViewsText, showEmptyViews } from "../emptyViews.js";
 import { initialEditSheet, withoutEditParam } from "../editLink.js";
@@ -33,13 +37,21 @@ describe("starterCards", () => {
   it("offers All RFIs and increment views with their words", () => {
     const [all, inc] = starterCards({ canEditSettings: true, syncDone: true });
     expect([all.title, all.text, all.button]).toEqual(["One list: All RFIs", "One list of every RFI NYA took part in.", "Create this"]);
-    expect(inc.title).toBe("Increment views (INC 1 to N)");
-    expect(inc.text).toBe("One view per increment, with a review pile for RFIs whose increment tags disagree.");
+    expect(inc.title).toBe("Increment views");
+    expect(inc.text).not.toMatch(/\bINC\b/); // INC is one project's word, not a default
     expect(inc.allLabel).toBe('Also create "All RFIs" (every RFI, increment or not)');
     expect(inc.form).toBe("inline");
     const withSets = starterCards({ canEditSettings: true, syncDone: true, tagSets: [{ id: "phase", name: "Phase" }] })[1];
     expect(withSets.form).toBe("select");
-    expect(withSets.tagSetOptions).toEqual([{ value: "phase", label: "Phase" }]);
+    expect(withSets.tagSetOptions).toEqual([{ value: "phase", label: "Phase" }, { value: "", label: "A new tag word…" }]);
+  });
+
+  it("a project with views is offered only Add increment views, and no second All RFIs", () => {
+    const cards = starterCards({ canEditSettings: true, syncDone: true, hasViews: true, hasAllView: true, withAll: false });
+    expect(cards.map((c) => [c.key, c.title, c.button])).toEqual([["increments", "Add increment views", "Add increment views"]]);
+    expect([cards[0].allLabel, cards[0].warning]).toEqual([null, null]);
+    const noAll = starterCards({ canEditSettings: true, syncDone: true, hasViews: true, hasAllView: false })[0];
+    expect(noAll.allLabel).toBe('Also create "All RFIs" (every RFI, increment or not)');
   });
 
   it("starterCards disables the increments card until the first sync", () => {
@@ -54,7 +66,7 @@ describe("starterCards", () => {
   it("starterCards shows the no-increment warning only when All RFIs is unchecked", () => {
     expect(starterCards({ canEditSettings: true, syncDone: true, withAll: true })[1].warning).toBe(null);
     expect(starterCards({ canEditSettings: true, syncDone: true, withAll: false })[1].warning).toBe(WITH_ALL_WARNING);
-    expect(WITH_ALL_WARNING).toBe("RFIs that name no increment won't be in any view.");
+    expect(WITH_ALL_WARNING).toBe("RFIs that name no phase won't be in any view.");
   });
 });
 
@@ -75,6 +87,24 @@ describe("starterRequest", () => {
     });
   });
 
+  it("has no default tag word or range", () => {
+    expect([DEFAULT_FORM.word, DEFAULT_FORM.to]).toEqual(["", ""]);
+  });
+
+  it("sends the phase names only when one was typed; blanks keep the tag", () => {
+    const form = { word: "PH", from: "1", to: "3", names: ["", "Structure"] };
+    expect(starterRequest("increments", form).names).toEqual(["PH 1", "Structure", "PH 3"]);
+    expect("names" in starterRequest("increments", { ...form, names: [" "] })).toBe(false);
+    const saved = [{ id: "zone", word: "Zone", values: { from: 2, to: 3 } }];
+    expect(starterRequest("increments", { tagSetId: "zone", names: ["East"] }, { tagSets: saved }).names).toEqual(["East", "Zone 3"]);
+    expect(phaseValues({ tagSetId: "zone" }, saved)).toEqual([2, 3]);
+    expect(phaseValues({ word: "PH", from: "1", to: "40" })).toEqual([]); // too many to name: the server says
+  });
+
+  it("never asks for a second All RFIs when the project has one", () => {
+    expect(starterRequest("increments", { word: "PH", from: "1", to: "2", withAll: true }, { hasAllView: true }).withAll).toBe(false);
+  });
+
   it("starterRequest sends withAll true by default and false only when unchecked", () => {
     expect(starterRequest("increments", { word: "INC", from: "1", to: "6" }).withAll).toBe(true);
     expect(starterRequest("increments", { ...DEFAULT_FORM, withAll: false }).withAll).toBe(false);
@@ -90,12 +120,14 @@ describe("starterRequest", () => {
   });
 
   it("checks the inline form", () => {
-    expect(validateStarterForm(DEFAULT_FORM)).toEqual([]);
-    expect(validateStarterForm({ word: " ", from: "1", to: "2" })).toEqual(["Enter the tag word, e.g. INC."]);
+    expect(validateStarterForm({ word: "PH", from: "1", to: "6" })).toEqual([]);
+    expect(validateStarterForm({ word: " ", from: "1", to: "2" })).toEqual(["Enter the tag word your team writes in RFI titles, e.g. PH."]);
     expect(validateStarterForm({ word: "INC", from: "4", to: "2" })).toEqual(["From must not be more than To."]);
-    expect(validateStarterForm({ word: "INC", from: "1", to: "10" })).toEqual(["Up to 6 increments."]);
+    expect(validateStarterForm({ word: "INC", from: "1", to: "10" })).toEqual([]); // no cap here: the rule size decides
+    expect(validateStarterForm(DEFAULT_FORM)).toHaveLength(2); // nothing typed yet
+    expect(validateStarterForm({ tagSetId: "phase" }, { hasTagSets: true })).toEqual([]);
     expect(validateStarterForm({ word: "INC", from: "a", to: "2" })).toHaveLength(1);
-    expect(validateStarterForm({ tagSetId: "" }, { hasTagSets: true })).toEqual(["Pick a tag set."]);
+    expect(validateStarterForm({ tagSetId: "" }, { hasTagSets: true })).toHaveLength(2); // "a new tag word": the inline checks
   });
 });
 
@@ -162,6 +194,42 @@ describe("listing helpers", () => {
     expect(incrementRulesNotice(withDecisions, false).recheck).toBe(null);
   });
 
+  it("tooManyPhasesNotice lists views too wide for the Increment field, apart from the upgrade", () => {
+    const wide = {
+      views: [
+        { id: "ph-1-a1b2c3", name: "Foundations", visibility: "shared", position: 0, version: 1, incrementFieldTooMany: true },
+        { id: "z-1-a1b2c3", name: "Zone 1", visibility: "shared", position: 1, version: 1, rulesWithoutIncrementField: true },
+      ],
+      notices: [
+        "1 increment view doesn't use the Increment field yet.",
+        "1 increment view has more phases than a rule with the Increment field can hold (up to 6): they keep placing RFIs by title and type.",
+      ],
+    };
+    expect(tooManyPhasesNotice(wide)).toMatch(/^1 increment view has more phases/);
+    expect(incrementRulesNotice(wide, true).text).toBe("1 increment view doesn't use the Increment field yet.");
+    expect(incrementRulesNotice(wide, true).views).toEqual([{ id: "z-1-a1b2c3", version: 1 }]);
+    expect(tooManyPhasesNotice({ views: wide.views })).toMatch(/1 increment view has more phases/);
+    expect(tooManyPhasesNotice(listing)).toBe(null);
+  });
+
+  it("the tag_set_exists retry uses the saved set only when it holds the typed phases", () => {
+    const body = { preset: "increments", tagSet: { word: "PH", from: 1, to: 3 }, names: ["A", "B", "C"], withAll: false };
+    expect(retryOnSavedTagSet(body, { id: "ph", values: { from: 1, to: 3 } })).toEqual({ preset: "increments", tagSetId: "ph", names: ["A", "B", "C"], withAll: false });
+    expect(retryOnSavedTagSet(body, { id: "ph", values: { from: 1, to: 5 } })).toBe(null); // names would move
+    expect(retryOnSavedTagSet(body, null)).toBe(null);
+  });
+
+  it("startingTagSet: first saved set without views, a new word with views, never switched away", () => {
+    const sets = [{ id: "inc" }, { id: "ph" }];
+    const blank = { ...DEFAULT_FORM };
+    expect(startingTagSet(blank, sets, { hasViews: false, initial: true }).tagSetId).toBe("inc");
+    expect(startingTagSet(blank, sets, { hasViews: true, initial: true }).tagSetId).toBe("");
+    expect(startingTagSet(blank, sets, { hasViews: false })).toBe(blank); // a re-read keeps "new"
+    expect(startingTagSet({ ...blank, word: "PH" }, sets, { initial: true }).tagSetId).toBe("");
+    expect(startingTagSet({ ...blank, tagSetId: "gone", names: ["x"] }, sets, { hasViews: true })).toEqual({ ...blank, tagSetId: "", names: [] });
+    expect(startingTagSet({ ...blank, tagSetId: "ph" }, sets, { initial: true }).tagSetId).toBe("ph");
+  });
+
   it("rebuiltToast names the updated views and the decisions to look at again", () => {
     expect(rebuiltToast(6, 0)).toBe("6 increment views use the Increment field now.");
     expect(rebuiltToast(1, 1)).toBe("1 increment view uses the Increment field now. 1 decision needs a second look.");
@@ -178,6 +246,9 @@ describe("listing helpers", () => {
     expect(createdToast(7)).toBe("Created 7 views.");
     expect(createdToast(1)).toBe("Created 1 view.");
     expect(describeRebuildError(err({ error: "view_changed" }))).toMatch(/changed meanwhile/);
+    const msg = "7 increment views have more phases than a rule with the Increment field can hold (up to 6): they keep placing RFIs by title and type.";
+    expect(describeRebuildError(err({ error: "too_many_increments", message: msg }))).toBe(msg);
+    expect(describeRebuildError(err({ error: "too_many_increments" }))).toMatch(/more phases than/);
   });
 
   it("never shows an id", () => {

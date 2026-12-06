@@ -116,7 +116,8 @@ describe("FieldsSection Show switch", () => {
     const api = { get: vi.fn().mockRejectedValue(new NotFoundError({})), patch: vi.fn() };
     render(<FieldsSection api={api} canEdit onToast={() => {}} onMissingNames={onMissingNames} />);
     await screen.findByText(/isn't available on this server yet/);
-    expect(onMissingNames).toHaveBeenLastCalledWith(FIELDS_UNAVAILABLE);
+    // the report is a passive effect: it may run just after the text is on screen
+    await waitFor(() => expect(onMissingNames).toHaveBeenLastCalledWith(FIELDS_UNAVAILABLE));
     expect(FIELDS_UNAVAILABLE).toBeTruthy();
     expect(onMissingNames).not.toHaveBeenCalledWith(null);
   });

@@ -13,7 +13,8 @@ from backend.dashboard import FIRM_BUILDER, DashboardService
 from backend.runtime import RefreshCoordinator
 from backend.errors import NotFound
 from backend.store import SYNCABLE_STATUSES, is_syncable  # noqa: F401 - re-exported
-from backend.views import (GENERATION_TTL_SECONDS, HEALTH_CACHE, GroupPrewarmer,
+from backend.views import (GENERATION_TTL_SECONDS, HEALTH_CACHE, GroupPrewarmer,  # noqa: F401
+                           size_coverage_caches,
                            ViewService, forget_generation)
 
 logger = logging.getLogger(__name__)
@@ -167,7 +168,7 @@ class ProjectRegistry:
         out = []
         projects = store.list_projects()
         # one coverage-count entry per project and cache store, every project fits
-        HEALTH_CACHE.size_for(len(projects))
+        size_coverage_caches(len(projects))
         for p in projects:
             try:
                 if p.get("status") not in SYNCABLE_STATUSES:

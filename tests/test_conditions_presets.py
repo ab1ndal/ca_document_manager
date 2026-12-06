@@ -117,15 +117,17 @@ def test_increment_base_filter_other_range_sees_inc_7():
 def test_increment_base_filter_fits_one_condition_at_the_cap(key):
     """The widest range a rule fits in (MAX_LEAVES per condition) compiles; one more value is
     refused with a plain message, never a rule that can't compile."""
-    cap = presets.MAX_INCREMENT_VALUES
-    assert cap == 6
+    cap = presets.max_increment_values(key is not None)
+    assert cap == (6 if key else 23)  # no other cap: the 50-condition rule size decides
     widest = _ts("INC", 1, cap)
     for n in range(1, cap + 1):
         _base(presets.increment_base_filter(n, key, widest), _ctx(widest))
-    with pytest.raises(ValueError, match="Up to 6 increments."):
+    too_many = presets.too_many_increments(cap + 1, key is not None)
+    assert f"enough for up to {cap} phases" in too_many
+    with pytest.raises(ValueError, match="phases don't fit"):
         presets.increment_base_filter(1, key, _ts("INC", 1, cap + 1))
-    with pytest.raises(ValueError, match="Up to 6 increments."):
-        presets.increment_views(_ts("INC", 1, 10), key, [])
+    with pytest.raises(ValueError, match="phases don't fit"):
+        presets.increment_views(_ts("INC", 1, 30), key, [])
 
 
 @pytest.mark.parametrize("n", [0, 7, -1])

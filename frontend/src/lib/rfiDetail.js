@@ -118,7 +118,7 @@ export function detailRows(detail) {
   }
   for (const f of detail?.customFields || []) {
     if (!f || isEmpty(f.value)) continue;
-    const label = fieldLabel({ name: f.label }); // never an id; "Unnamed field" if unusable
+    const label = fieldLabel({ name: f.label, nameSource: f.nameSource }); // never an id; "Unnamed field" if unusable
     const value = f.type === "date" ? formatCalendarDate(f.value) : String(f.value);
     const row = { label, value };
     if (f.unnamed || label === UNNAMED_FIELD) Object.assign(row, { unnamed: true, hint: NAME_MISSING_HINT });

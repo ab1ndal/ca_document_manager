@@ -58,7 +58,7 @@ from backend.conditions.presets import view_columns
 from backend.errors import (DuplicateName, Forbidden, NotFound, StaleSettings, StaleView,
                             ViewHasInternalColumns, ViewIdUsed, ViewsExist)
 from backend.named_fields import increment_field
-from backend.rfi_rules import STATUS_GROUPS
+from backend.rfi_rules import IGNORED_STATUSES, STATUS_GROUPS
 from backend.store import (TOO_MANY_PRIVATE_VIEWS, check_catalog_name, plan_new_views,
                            view_columns_ok)
 from backend.sync import waiting_sync_lock
@@ -178,7 +178,7 @@ def _summary(cond, cctx: ConditionContext) -> str:
 
 
 def _view_json(view: dict, ctx: ProjectCtx, cctx: ConditionContext,
-               flagged: bool = False, recheck: int = 0) -> dict:
+               flagged: bool = False, recheck: int = 0, too_many: bool = False) -> dict:
     me = _me(ctx)
     shared = view["visibility"] == "shared"
     return {
@@ -192,6 +192,9 @@ def _view_json(view: dict, ctx: ProjectCtx, cctx: ConditionContext,
         "query": view.get("query") or "", "columns": view_columns(
             view.get("columns"), cctx.catalog if cctx is not None else None),
         "rulesWithoutIncrementField": flagged,
+        # a starter view without the Increment field whose tag set has more phases than the
+        # rule with the field holds: it can't be upgraded (it keeps reading titles and types)
+        "incrementFieldTooMany": too_many,
         # flagged only: the view's Accept/Reject decisions the rebuilt rule puts up for a
         # second look (`_rebuild_increment_rules`)
         "decisionsToRecheck": recheck,
@@ -228,6 +231,20 @@ def _without_field_notice(k: int) -> str:
             else "1 increment view doesn't use the Increment field yet.")
 
 
+def _too_many_notice(k: int) -> str:
+    cap = presets.max_increment_values(True)
+    views = f"{k} increment views have" if k != 1 else "1 increment view has"
+    return (f"{views} more phases than a rule with the Increment field can hold (up to {cap}): "
+            "they keep placing RFIs by title and type.")
+
+
+def _split_fit(flagged: dict[str, tuple[dict, int]]
+               ) -> tuple[dict[str, tuple[dict, int]], set[str]]:
+    """(the flagged views the rule with the field holds, the ids of those it can't)."""
+    fits = {vid: hit for vid, hit in flagged.items() if presets.fits_increment_field(hit[0])}
+    return fits, set(flagged) - set(fits)
+
+
 def _views_json(store, ctx: ProjectCtx, cctx: ConditionContext | None,
                 notices: list[str] | None = None) -> list[dict]:
     """The user's views; `cctx` None -> built here only when there is a view to summarise
@@ -236,13 +253,15 @@ def _views_json(store, ctx: ProjectCtx, cctx: ConditionContext | None,
     if views and cctx is None:
         cctx = ctx.runtime.views.condition_context()
     # the flag is for whoever can rebuild the rules (`edit_settings`): nobody else pays for it
-    flagged = (_without_field(store, ctx.pid, views, cctx)
-               if allowed(ctx.access, "edit_settings") else {})
+    flagged, too_many = _split_fit(_without_field(store, ctx.pid, views, cctx)
+                                   if allowed(ctx.access, "edit_settings") else {})
     if flagged and notices is not None:
         notices.append(_without_field_notice(len(flagged)))
+    if too_many and notices is not None:
+        notices.append(_too_many_notice(len(too_many)))
     recheck = {vid: _decisions_to_recheck(store, ctx.pid, vid) for vid in flagged}
-    return [_view_json(v, ctx, cctx, v["id"] in flagged, recheck.get(v["id"], 0))
-            for v in views]
+    return [_view_json(v, ctx, cctx, v["id"] in flagged, recheck.get(v["id"], 0),
+                       v["id"] in too_many) for v in views]
 
 
 # ====================================================================== view bodies
@@ -518,6 +537,8 @@ def schema_json(store, pid: str, cctx: ConditionContext) -> dict:
         if not ops:
             continue
         entry = {"key": f.key, "name": f.label, "valueKind": kind, "operators": ops}
+        if f.name_source == "manual":
+            entry["nameSource"] = "manual"  # typed by an admin: the UI shows it as typed
         if f.unnamed:
             entry["unnamed"] = True
         if kind in ("status", "options", "location"):
@@ -538,9 +559,11 @@ def schema_json(store, pid: str, cctx: ConditionContext) -> dict:
     grouped = {s for _, ids in STATUS_GROUPS for s in ids}
     groups = [(name, ids) for name, ids in STATUS_GROUPS]
     groups.append(("Other", tuple(s for s in names if s not in grouped)))
-    status_groups = [{"name": name, "statuses": [{"id": s, "name": names[s]}
-                                                 for s in ids if s in names]}
-                     for name, ids in groups]
+    # `ignored`: RFIs with this status are in no view (`rfi_rules.is_ignored`); the editor
+    # says so under the option
+    status_groups = [{"name": name, "statuses": [
+        {"id": s, "name": names[s], **({"ignored": True} if s in IGNORED_STATUSES else {})}
+        for s in ids if s in names]} for name, ids in groups]
     return {
         "fields": fields,
         "statusGroups": [g for g in status_groups if g["statuses"]],
@@ -635,6 +658,12 @@ def add_condition_routes(app: FastAPI) -> None:
         return request.app.state.store
 
     # ------------------------------------------------------------ views
+
+    @app.get("/api/projects/{pid}/coverage/unlisted")
+    def unlisted_rfis(ctx: ProjectCtx = Depends(project_access("manage_members"))):
+        """Coverage for those managing the project: the RFIs NYA took part in that no shared
+        view lists (`{count, rfis: [{id, number, title}]}`), once per view generation."""
+        return _json(ctx.runtime.views.unlisted_rfis())
 
     @app.get("/api/projects/{pid}/views")
     def list_views(request: Request, kind: str = KIND,
@@ -933,9 +962,26 @@ def _starter_tag_set(store, pid: str, body: dict
     return value, True, None
 
 
+def _phase_names(raw, count: int) -> tuple[list[str] | None, JSONResponse | None]:
+    """The admin's phase names (`names`, one per value) or None (default "{word} {n}")."""
+    if raw is None:
+        return None, None
+    if not isinstance(raw, list) or len(raw) != count or not all(
+            isinstance(n, str) and n.strip() for n in raw):
+        return None, _err("invalid_tag_set", 422,
+                          messages=[f"Name each of the {count} phases."])
+    names = [" ".join(n.split()) for n in raw]
+    if len({_fold(n) for n in names}) != len(names):
+        return None, _err("invalid_tag_set", 422, messages=["Give each phase its own name."])
+    return names, None
+
+
 def _starter(store, ctx: ProjectCtx, body) -> JSONResponse:
-    """`POST /views/starter`: the project's first shared views from a preset, in one store
-    transaction (`create_views_atomic`). Every check runs before anything is written."""
+    """`POST /views/starter`: shared views from a preset, in one store transaction
+    (`create_views_atomic`). Every check runs before anything is written. "all": the
+    project's first shared view. "increments": one view per phase of a tag set (the admin's
+    word and range, optional `names`), added after any views the project has; "All RFIs" too
+    (`withAll`) unless the project has a shared view of that name."""
     if not isinstance(body, dict) or body.get("preset") not in ("all", "increments"):
         return _bad("preset must be all or increments")
     with_all = body.get("withAll", True)
@@ -947,7 +993,8 @@ def _starter(store, ctx: ProjectCtx, body) -> JSONResponse:
     increments = body["preset"] == "increments"
     if increments and not _synced(store, ctx.pid):
         return _err("not_synced", 409)
-    if any(v["visibility"] == "shared" for v in store.list_views(ctx.pid, KIND, None)):
+    existing = [v for v in store.list_views(ctx.pid, KIND, None) if v["visibility"] == "shared"]
+    if existing and not increments:
         return _err("views_exist", 409)
     cctx = ctx.runtime.views.condition_context()
     columns = presets.starter_columns(cctx.catalog)
@@ -960,9 +1007,14 @@ def _starter(store, ctx: ProjectCtx, body) -> JSONResponse:
         if error is not None:
             return error
         values = tag_set["values"]
-        if values["to"] - values["from"] + 1 > presets.MAX_INCREMENT_VALUES:
-            return _err("invalid_tag_set", 422, messages=[presets.TOO_MANY_INCREMENTS])
+        count = values["to"] - values["from"] + 1
         field = increment_field(cctx.catalog)
+        if count > presets.max_increment_values(field.key is not None):
+            return _err("invalid_tag_set", 422, messages=[
+                presets.too_many_increments(count, field.key is not None)])
+        names, error = _phase_names(body.get("names"), count)
+        if error is not None:
+            return error
         if field.key is None:
             if not body.get("withoutIncrementField"):
                 return _err("increment_field_missing", 409, message=field.warning())
@@ -976,9 +1028,12 @@ def _starter(store, ctx: ProjectCtx, body) -> JSONResponse:
             # the rules below are checked against the new tag set before it is saved
             check_ctx = replace(cctx, tag_sets={**cctx.tag_sets,
                                                 tag_set["id"]: TagSet.from_json(tag_set)})
-        views = presets.increment_views(tag_set, field.key, columns)
-        if with_all:
+        views = presets.increment_views(tag_set, field.key, columns, names,
+                                        append=bool(existing))
+        if with_all and not any(_fold(v["name"]) == _fold(presets.ALL_RFIS) for v in existing):
             views.append(presets.all_rfis_view(columns, position=len(views)))
+            if existing:
+                del views[-1]["position"]
     else:
         views = [presets.all_rfis_view(columns)]
     messages = [m for v in views for m in _condition_messages(
@@ -988,8 +1043,8 @@ def _starter(store, ctx: ProjectCtx, body) -> JSONResponse:
     new_views = [{**v, "owner_key": None} for v in views]
     try:  # names and "views exist", as create_views_atomic checks them, before any write
         plan_new_views(store.list_views(ctx.pid, KIND, None), KIND, copy.deepcopy(new_views),
-                       ctx.user.upn, datetime.now().astimezone(), require_no_shared=True,
-                       used_ids=set())
+                       ctx.user.upn, datetime.now().astimezone(),
+                       require_no_shared=not existing, used_ids=set())
     except ViewsExist:
         return _err("views_exist", 409)
     except DuplicateName:
@@ -1005,7 +1060,7 @@ def _starter(store, ctx: ProjectCtx, body) -> JSONResponse:
               "tagSet": tag_set["id"] if tag_set else None}
     try:
         rows = store.create_views_atomic(ctx.pid, KIND, new_views, ctx.user.upn,
-                                         starter=detail)
+                                         require_no_shared=not existing, starter=detail)
     except ViewsExist:
         return _err("views_exist", 409)
     except ViewIdUsed:
@@ -1039,23 +1094,34 @@ def _rebuild_increment_rules(store, ctx: ProjectCtx, body) -> JSONResponse:
         views = {v["id"]: v for v in store.list_views(ctx.pid, KIND, None)}
         flagged = _without_field(store, ctx.pid, list(views.values()), cctx)
         updates = []
+        skipped = []  # views whose tag set has more phases than the rule with the field holds
         recheck = 0
         for item in items:
             view = views.get(item["id"])
             if view is None or item["id"] not in flagged or view["version"] != item["version"]:
                 return _err("view_changed", 409)
             ts, n = flagged[item["id"]]
+            try:  # capacity first: one view that can't take the field never blocks the rest
+                rule = presets.increment_base_filter(n, key, ts)
+            except ValueError:
+                skipped.append({"id": view["id"], "name": view["name"]})
+                continue
             recheck += _decisions_to_recheck(store, ctx.pid, item["id"])
-            updates.append((item["id"], {"base_filter": presets.increment_base_filter(
-                n, key, ts)}, item["version"]))
+            updates.append((item["id"], {"base_filter": rule}, item["version"]))
+        if not updates:
+            return _err("too_many_increments", 422, message=_too_many_notice(len(skipped)),
+                        views=skipped)
         try:
             rows = store.update_views(ctx.pid, updates, ctx.user.upn)
         except (StaleView, KeyError, ValueError):
             return _err("view_changed", 409)
         store.add_audit(ctx.pid, ctx.user.upn, "increment_rules_rebuilt",
                         {"count": len(rows), "fieldKey": key, "decisionsToRecheck": recheck})
-    return _json({"views": [_view_json(r, ctx, cctx) for r in rows],
-                  "decisionsToRecheck": recheck})
+    out = {"views": [_view_json(r, ctx, cctx) for r in rows], "decisionsToRecheck": recheck}
+    if skipped:
+        out["skipped"] = skipped
+        out["message"] = _too_many_notice(len(skipped))
+    return _json(out)
 
 
 def _stale_view(view: dict, ctx: ProjectCtx, cctx: ConditionContext) -> JSONResponse:

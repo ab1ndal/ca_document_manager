@@ -28,8 +28,8 @@ from backend import obs
 from backend import views as views_mod
 from backend.acc import stats as acc_stats
 from backend.access import Access
-from backend.api_deps import (iso, json_response, public_error, require_admin, require_user,
-                              syncable_health)
+from backend.api_deps import (ProjectCtx, iso, json_response, project_access, public_error,
+                              require_admin, require_user, syncable_health)
 from backend.auth import User
 from backend.catalog import load_catalog
 from backend.errors import Forbidden, NotFound
@@ -72,6 +72,17 @@ def _run_json(row: dict, projects: dict[str, dict]) -> dict:
             "error": row.get("error"), "accCalls": row.get("acc_calls"),
             "appVersion": row.get("app_version"), "warningCount": row.get("warning_count", 0),
             "stopped": bool(row.get("stopped"))}
+
+
+def _project_run_json(row: dict, access: Access) -> dict:
+    """One run of the project's own sync history: what happened and when, the error through
+    `public_error` (raw ACC text for Admins only), no ACC call detail."""
+    return {"id": row["id"], "kind": row["kind"], "trigger": row["trigger"],
+            "status": row["status"], "startedAt": iso(row["started_at"]),
+            "finishedAt": iso(row.get("finished_at")), "durationMs": _duration_ms(row),
+            "changed": row.get("changed"), "warningCount": row.get("warning_count", 0),
+            "stopped": bool(row.get("stopped")),
+            "error": public_error(access, row.get("error"))}
 
 
 def _projects(store) -> dict[str, dict]:
@@ -124,6 +135,18 @@ def add_admin_routes(app: FastAPI) -> None:
         rows = store.list_sync_runs([project] if project is not None else None, kind, limit,
                                     before)
         return {"runs": [_run_json(r, projects) for r in rows],
+                "next": rows[-1]["id"] if rows and len(rows) == sync_run_limit(limit) else None}
+
+    @app.get("/api/projects/{pid}/sync-runs")
+    def project_sync_runs(request: Request, kind: str | None = None, limit: int = 20,
+                          before: int | None = None,
+                          ctx: ProjectCtx = Depends(project_access("manage_members"))):
+        """The project's own sync history for those managing it (PM, Admin; not Staff):
+        newest first, `next` = the `before` of the next page (null at the end)."""
+        if kind is not None and kind not in SYNC_KINDS:
+            return JSONResponse({"error": "invalid_kind"}, status_code=400)
+        rows = request.app.state.store.list_sync_runs([ctx.pid], kind, limit, before)
+        return {"runs": [_project_run_json(r, ctx.access) for r in rows],
                 "next": rows[-1]["id"] if rows and len(rows) == sync_run_limit(limit) else None}
 
     @app.get("/api/admin/sync-runs/summary")  # declared before /{run_id}

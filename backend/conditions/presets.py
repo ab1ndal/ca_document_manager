@@ -18,7 +18,7 @@ from backend.store import new_view_id, normalize_view_columns
 
 __all__ = ["DEFAULT_FIELDS", "EMPTY_FILTER", "MAX_INCREMENT_VALUES", "TOO_MANY_INCREMENTS",
            "all_rfis_view", "column_keys", "increment_base_filter", "increment_views",
-           "starter_columns", "view_columns"]
+           "max_increment_values", "starter_columns", "too_many_increments", "view_columns"]
 
 TYPE, TITLE, QUESTION = "rfiTypeId", "title", "question"
 # Leaf labels by field; any other field is the project's Increment field (found by name,
@@ -43,8 +43,23 @@ def _values(tag_set: dict) -> range:
 
 # The include half with an Increment field has 9 + 6 * values leaves (each "shares a value"
 # check is one pair of leaves per value), and a condition holds at most MAX_LEAVES: 6 values.
+# Without the field the include half has 4 + 2 * values leaves (review 3 + 2 * values): 23.
+# There is no other cap: the phases are the admin's (any word, any range that fits).
 MAX_INCREMENT_VALUES = (MAX_LEAVES - 9) // 6
 TOO_MANY_INCREMENTS = f"Up to {MAX_INCREMENT_VALUES} increments."
+
+
+def max_increment_values(with_field: bool) -> int:
+    """The most values one increment rule fits (MAX_LEAVES conditions per rule)."""
+    return MAX_INCREMENT_VALUES if with_field else (MAX_LEAVES - 4) // 2
+
+
+def too_many_increments(count: int, with_field: bool) -> str:
+    """The plain message for a range wider than `max_increment_values(with_field)`."""
+    cap = max_increment_values(with_field)
+    how = "when the Increment field is used" if with_field else "without the Increment field"
+    return (f"{count} phases don't fit in one view rule: a rule holds at most {MAX_LEAVES} "
+            f"conditions, enough for up to {cap} phases {how}.")
 
 
 def tag_leaf(tag_set: dict, field: str, match: str, m: int | None = None) -> dict:
@@ -81,9 +96,10 @@ def increment_base_filter(n: int, increment_key: str | None, tag_set: dict) -> d
     shares one with the title; or neither names any and the title names n. Review = any
     mention of n (question-only rule as `review_rule`). `increment_key` None: no field leaves,
     the type is the only reference. ValueError when n is outside the tag set's range or the
-    range is wider than MAX_INCREMENT_VALUES (the rule would not fit in one condition)."""
-    if len(_values(tag_set)) > MAX_INCREMENT_VALUES:
-        raise ValueError(TOO_MANY_INCREMENTS)
+    range is wider than `max_increment_values` (the rule would not fit in one condition)."""
+    count = len(_values(tag_set))
+    if count > max_increment_values(increment_key is not None):
+        raise ValueError(too_many_increments(count, increment_key is not None))
     if n not in _values(tag_set):
         raise ValueError(f"{n} is outside {tag_set['word']} "
                          f"{tag_set['values']['from']}-{tag_set['values']['to']}")
@@ -162,16 +178,28 @@ def starter_columns(catalog=None) -> list[dict]:
 
 # ---------------------------------------------------------------- starter views
 
-def increment_views(tag_set: dict, increment_key: str | None, columns: list[dict]) -> list[dict]:
-    """One shared view per value of `tag_set` ("INC 1".."INC N"), generated ids (never a fixed
-    `inc-N`: old decisions and visits outlive a deleted view), an empty filter (membership
-    comes only from the base filter, so a later rebuild of the rule is complete)."""
+def increment_views(tag_set: dict, increment_key: str | None, columns: list[dict],
+                    names: list[str] | None = None, *, append: bool = False) -> list[dict]:
+    """One shared view per value of `tag_set`, named "{word} {n}" or by `names` (one per
+    value, in order: the admin's phase names), generated ids (never a fixed `inc-N`: old
+    decisions and visits outlive a deleted view), an empty filter (membership comes only from
+    the base filter, so a later rebuild of the rule is complete). `append`: no position (each
+    goes after the project's last shared view), else positions from 0."""
     word = tag_set["word"]
-    return [{"id": new_view_id(f"{word} {n}"), "name": f"{word} {n}", "visibility": "shared",
-             "filter": _cond({"all": []}),
-             "base_filter": increment_base_filter(n, increment_key, tag_set),
-             "query": "", "columns": [dict(c) for c in columns], "position": i}
-            for i, n in enumerate(_values(tag_set))]
+    values = list(_values(tag_set))
+    if names is not None and len(names) != len(values):
+        raise ValueError("one name per phase")
+    out = []
+    for i, n in enumerate(values):
+        name = names[i] if names is not None else f"{word} {n}"
+        view = {"id": new_view_id(name), "name": name, "visibility": "shared",
+                "filter": _cond({"all": []}),
+                "base_filter": increment_base_filter(n, increment_key, tag_set),
+                "query": "", "columns": [dict(c) for c in columns]}
+        if not append:
+            view["position"] = i
+        out.append(view)
+    return out
 
 
 def all_rfis_view(columns: list[dict], position: int = 0) -> dict:
@@ -204,24 +232,48 @@ def inline_tag_set(word: str, lo: int, hi: int) -> dict:
             "misspellings": list(INC_MISSPELLINGS) if inc else []}
 
 
+def fits_increment_field(tag_set: dict) -> bool:
+    """Whether the rule with the Increment field holds every value of `tag_set`."""
+    return len(_values(tag_set)) <= max_increment_values(True)
+
+
+def _review_tags(base: dict) -> set:
+    """The tag set ids a stored base filter's review rule names (a cheap pre-check)."""
+    found = set()
+
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("op") == "has_tag":
+                found.add(node.get("tag"))
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(base.get("review"))
+    return found
+
+
 def preset_increment(view: dict, tag_sets: list[dict]) -> tuple[dict, int] | None:
     """(tag set, n) when `view` is an increment starter view still on the rule without the
-    Increment field: shared, named "{word} {n}" for one of `tag_sets`, an empty filter and a
-    base filter exactly `increment_base_filter(n, None, tag set)` (a hand-edited rule is never
-    matched). Else None."""
+    Increment field: shared, an empty filter and a base filter exactly
+    `increment_base_filter(n, None, tag set)` for some value n of one of `tag_sets` (a
+    hand-edited rule is never matched). Recognised by the rule, never by the view's name (the
+    admin may have named the phase). Else None."""
     if view.get("visibility") != "shared" or view.get("filter") != EMPTY_FILTER:
         return None
     base = view.get("base_filter")
     if not isinstance(base, dict):
         return None
+    named = _review_tags(base)
     for ts in tag_sets:
-        m = re.fullmatch(rf"\s*{re.escape(ts['word'])}\s+(\d+)\s*", str(view.get("name") or ""),
-                         re.IGNORECASE)
-        if m is None:
+        if ts.get("id") not in named:
             continue
-        try:
-            if base == increment_base_filter(int(m.group(1)), None, ts):
-                return ts, int(m.group(1))
-        except ValueError:
-            continue
+        for n in _values(ts):
+            try:
+                if base == increment_base_filter(n, None, ts):
+                    return ts, n
+            except ValueError:
+                break  # wider than any rule holds: no starter view was built from it
     return None

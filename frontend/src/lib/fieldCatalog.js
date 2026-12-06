@@ -8,6 +8,7 @@
 import { listInternalColumns } from "./api.js";
 import { baseType, columnsForView, internalField, isNyaKey } from "./internalColumns.js";
 import { projectKey } from "./viewCache.js";
+import { displayFieldName } from "./fieldNames.js";
 
 const CACHE_KIND = "fieldCatalog";
 const INTERNAL_KIND = "internal-columns";
@@ -45,9 +46,13 @@ const shown = (s) => (typeof s === "string" && s.trim() !== "" && !isOpaqueId(s.
 /** True when a catalog field or option has no name of its own (shown under a neutral label). */
 export const isUnnamed = (x) => x?.unnamed === true || shown(x?.name) === null;
 
-/** What a reader sees for a field: its name, else the server's neutral label, never an id. */
+/**
+ * What a reader sees for a field: its name (sentence case unless an admin typed it), else the
+ * server's neutral label, never an id.
+ */
 export function fieldLabel(f) {
-  return shown(f?.name) ?? shown(f?.label) ?? UNNAMED_FIELD;
+  const name = shown(f?.name);
+  return name !== null ? displayFieldName(name, f?.nameSource) : shown(f?.label) ?? UNNAMED_FIELD;
 }
 
 /** What a reader sees for an option: its name, else the server's neutral label, never an id. */
@@ -137,7 +142,8 @@ export function pickerFields(catalog) {
  * enabled flags; never mutates the input. A saved field the catalog hides (or no longer lists)
  * is left out of the result only, so un-hiding it restores the column.
  * Header: a custom field always shows its catalog label (renames propagate; unnamed ones read
- * "Unnamed field N" and carry `unnamed: true`); a built-in keeps the label the user saved.
+ * "Unnamed field N" and carry `unnamed: true`); a built-in keeps the label the user saved, as
+ * typed (only a saved copy of the catalog's own name is shown in sentence case).
  * Without a catalog, UUID-keyed (custom) fields are skipped.
  */
 export function resolveColumns(savedFields, catalog) {
@@ -155,7 +161,11 @@ export function resolveColumns(savedFields, catalog) {
     const field = byKey.get(f.key);
     if (!field || !isVisible(field)) continue;
     const custom = field.origin === "custom";
-    const label = custom ? fieldLabel(field) : shown(f.label) ?? fieldLabel(field);
+    const saved = shown(f.label);
+    // the catalog's own name is shown in sentence case; a label the user typed (differs from
+    // it) stays exactly as typed, in the table and the export
+    const own = saved !== null && (saved === shown(field.name) || saved === shown(field.label));
+    const label = custom || saved === null || own ? fieldLabel(field) : saved;
     const col = { ...f, label, type: field.type || f.type || inferType(f.key) };
     if (custom && isUnnamed(field)) col.unnamed = true;
     else delete col.unnamed;

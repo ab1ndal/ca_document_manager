@@ -4,9 +4,10 @@ import { AlertTriangle, ChevronDown, ChevronRight, Info } from "lucide-react";
 /**
  * The view's notices on one quiet line: the first notice (attention first) and "Details" to
  * list them all. Informational, not an alarm: neutral colours; a sync warning only tints the icon.
- * `notices` = buildNotices(...) from lib/notices.
+ * `notices` = buildNotices(...) from lib/notices. A notice with `rfis` lists them by number under
+ * it in Details; `onOpenRfi(rfi)` (optional) opens one in the detail panel.
  */
-export default function NoticeLine({ notices = [], defaultOpen = false }) {
+export default function NoticeLine({ notices = [], defaultOpen = false, onOpenRfi }) {
   const [open, setOpen] = useState(defaultOpen);
   const listId = useId();
   if (!notices.length) return null;
@@ -39,6 +40,27 @@ export default function NoticeLine({ notices = [], defaultOpen = false }) {
           {notices.map((n) => (
             <li key={n.key} className={n.attention ? "text-amber-800" : undefined}>
               {n.text}
+              {n.rfis?.length ? (
+                <ul aria-label={n.text} className="mt-0.5 mb-1 flex flex-wrap gap-x-1.5 gap-y-1">
+                  {n.rfis.map((r) => (
+                    <li key={r.id}>
+                      {onOpenRfi ? (
+                        <button
+                          type="button"
+                          onClick={() => onOpenRfi(r)}
+                          title={r.title || undefined}
+                          className="rounded-sm px-1 py-0.5 font-medium tabular-nums text-sky-800 underline decoration-sky-300 underline-offset-2 hover:text-sky-950 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sky-600"
+                        >
+                          RFI {r.number || "without a number"}
+                        </button>
+                      ) : (
+                        <span className="tabular-nums">RFI {r.number || "without a number"}</span>
+                      )}
+                    </li>
+                  ))}
+                  {n.more > 0 ? <li className="px-1 py-0.5 text-slate-500">and {n.more} more</li> : null}
+                </ul>
+              ) : null}
             </li>
           ))}
         </ul>
