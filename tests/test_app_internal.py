@@ -353,6 +353,18 @@ def test_detail_internal_values_lists_disabled_columns(env):
                         headers=AUTH).status_code == 404
 
 
+def test_detail_internal_values_refuses_unknown_or_unlisted_rfi(env):
+    """As the PUT: unknown RFI 404, an RFI the view does not list 409 not_in_view."""
+    col(env)
+    list_on(env, "inc-3", "nya:hot")
+    url = f"{BASE}/views/inc-3/internal-values?rfiId="
+    assert env.http.get(url + "no-such-rfi", headers=AUTH).status_code == 404
+    for rfi in OUTSIDE:
+        r = env.http.get(url + rfi["id"], headers=AUTH)
+        assert r.status_code == 409 and r.json() == {"error": "not_in_view"}, rfi["status"]
+    assert env.http.get(url + R1, headers=AUTH).status_code == 200
+
+
 def test_decide_on_view_with_nya_value_returns_value(env):
     col(env)
     c = col(env, name="Type", type="choice", options=[{"label": "NMA"}])

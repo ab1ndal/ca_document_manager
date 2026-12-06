@@ -47,6 +47,17 @@ describe("NYA fields in the detail panel", () => {
     expect(screen.getByText("Full text of the note")).toBeTruthy();
   });
 
+  it.each([
+    ["409 not_in_view", Object.assign(new Error("c"), { status: 409, body: { error: "not_in_view" } })],
+    ["404", Object.assign(new Error("n"), { status: 404 })],
+  ])("a read refused with %s says where to open it, no Retry", async (_, err) => {
+    const get = vi.fn().mockRejectedValue(err);
+    render(<InternalFields api={{ get }} viewId="v1" rfiId="r1" columns={[NOTES]} edits={{}} canEdit={false} />);
+    await flush();
+    expect(screen.getByText("Open this RFI from a view to see its NYA fields.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
   it("an edit sends the fetched version, a second edit the saved one", async () => {
     const onSave = vi.fn(async (_c, value) => ({ value, version: onSave.mock.calls.length + 3 }));
     render(<InternalFields api={apiWith(answer)} viewId="v1" rfiId="r1" columns={[NOTES]} edits={{}} canEdit onSave={onSave} />);
