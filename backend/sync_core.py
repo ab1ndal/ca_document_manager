@@ -175,7 +175,7 @@ def record_run_extras(store: Store, project_id: str, run_result: dict,
 
 def batch_loop(due: Callable[[], list[str]], run_batch: Callable[[list[str]], dict], *,
                batch: int, yield_seconds: float, lock_factory, sleep: Callable[[float], None],
-               max_batches: int = BATCH_LOOP_MAX) -> dict:
+               max_batches: int = BATCH_LOOP_MAX, with_lock: bool = False) -> dict:
     """A one-off backfill: `batch` due ids at a time, each batch under a lock from
     `lock_factory()` (a context manager yielding the held lock, or None when it never came
     free), pausing `yield_seconds` with the lock released before the next batch so scheduled
@@ -187,7 +187,8 @@ def batch_loop(due: Callable[[], list[str]], run_batch: Callable[[list[str]], di
     ends the loop with that status and error. Returns `{"status": ok|warning|incomplete|
     skipped|error, "batches", "counts", "warnings", "error", "pending"}`: `incomplete` when
     the lock never came free (`error` "locked") or ids are still due at the end (`pending`,
-    a fresh `due()` count)."""
+    a fresh `due()` count). `with_lock`: `run_batch(ids, held)` gets the batch's held lock,
+    to check it is still alive before writing what it read."""
     if batch < 1:
         raise ValueError("batch must be >= 1")
     counts: dict[str, int] = {}
@@ -212,7 +213,7 @@ def batch_loop(due: Callable[[], list[str]], run_batch: Callable[[list[str]], di
         with lock_factory() as held:
             if held is None:
                 return finish("incomplete", "locked")
-            out = run_batch(ids) or {}
+            out = (run_batch(ids, held) if with_lock else run_batch(ids)) or {}
         batches += 1
         tried.update(out.get("tried", ids))
         for k, v in (out.get("counts") or {}).items():

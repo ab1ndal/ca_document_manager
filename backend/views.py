@@ -698,6 +698,32 @@ def size_coverage_caches(projects: int) -> None:
     UNLISTED_MEMOS.max_items = max(_HealthCache.MIN_ITEMS, 2 * int(projects))
 
 
+# Another kind's coverage counts read crawl bookkeeping (detail / file errors, reads and
+# signatures in `submittal_crawl`), which no generation covers: an entry is reused at most this
+# long, so a new failure (or a recovery) shows within it even when no view input changed.
+ITEM_HEALTH_TTL_SECONDS = 30.0
+# (cache, pid, kind) -> (gen, started, entry number)
+_ITEM_HEALTH_STAMPS: dict[tuple, tuple[str, float, int]] = {}
+_ITEM_HEALTH_MU = threading.Lock()
+_ITEM_HEALTH_SERIAL = [0]
+
+
+def _item_health_stamp(cache_store, project_id: str, kind: str, gen: str) -> int:
+    """The number of the current entry of (cache store, project, kind) at `gen`: kept while
+    `gen` is unchanged and the entry is younger than ITEM_HEALTH_TTL_SECONDS, else a new one."""
+    key = (id(cache_store), project_id, kind)
+    now = time.monotonic()
+    with _ITEM_HEALTH_MU:
+        hit = _ITEM_HEALTH_STAMPS.get(key)
+        if hit is not None and hit[0] == gen and now - hit[1] < ITEM_HEALTH_TTL_SECONDS:
+            return hit[2]
+        if len(_ITEM_HEALTH_STAMPS) > 4096:  # bounded: stale keys of rebuilt stores
+            _ITEM_HEALTH_STAMPS.clear()
+        _ITEM_HEALTH_SERIAL[0] += 1
+        _ITEM_HEALTH_STAMPS[key] = (gen, now, _ITEM_HEALTH_SERIAL[0])
+        return _ITEM_HEALTH_SERIAL[0]
+
+
 def coverage_counts(store, cache_store, project_id: str, *, generation_ttl: float,
                     gen: str | None = None, kind: str = RFI) -> dict:
     """`Store.view_health(project_id)` (coverage counts), once per view generation: the entry
@@ -707,13 +733,16 @@ def coverage_counts(store, cache_store, project_id: str, *, generation_ttl: floa
     `store`: the store the counts are read through. No ViewService, no runtime build. A copy.
     Another `kind`: `Store.item_health(project_id, kind)` under the kind's generation, keyed
     by (id(cache_store), (project, kind), generation), so the kinds of one project never
-    replace each other's entry (the cache keeps one generation per first two key parts)."""
+    replace each other's entry (the cache keeps one generation per first two key parts); its
+    entry is also renewed every ITEM_HEALTH_TTL_SECONDS (its crawl inputs are outside the
+    generation)."""
     if gen is None:
         gen = GENERATIONS.get(cache_store, store, project_id, generation_ttl, kind=kind)
     if kind == RFI:
         return dict(HEALTH_CACHE.get((id(cache_store), project_id, gen),
                                      lambda: store.view_health(project_id), cache_store))
-    return dict(HEALTH_CACHE.get((id(cache_store), (project_id, kind), gen),
+    since = _item_health_stamp(cache_store, project_id, kind, gen)
+    return dict(HEALTH_CACHE.get((id(cache_store), (project_id, kind), (gen, since)),
                                  lambda: store.item_health(project_id, kind), cache_store))
 
 

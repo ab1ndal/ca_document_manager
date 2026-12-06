@@ -926,3 +926,18 @@ def test_submittal_condition_context_is_its_kind_and_keeps_rfi_live_rows(store, 
     assert ViewService(store, P).live_rfis() == []
     with pytest.raises(ValueError):
         sub.live_rfis()
+
+
+def test_item_health_follows_crawl_only_writes(store, clock, monkeypatch):
+    """Coverage counts of another kind read crawl bookkeeping that no generation covers: a
+    new detail failure shows once the entry's TTL passed, without any view input change."""
+    _three_groups(store, clock)
+    first = views_mod.coverage_counts(store, store, P, generation_ttl=0, kind=KIND)
+    assert first["detail_failing"] == 0
+    store.set_submittal_detail_error(P, "1", "failed", inaccessible=False, now=clock())
+    # within the TTL the entry is reused (one read per generation and TTL window)
+    assert views_mod.coverage_counts(store, store, P, generation_ttl=0,
+                                     kind=KIND)["detail_failing"] == 0
+    monkeypatch.setattr(views_mod, "ITEM_HEALTH_TTL_SECONDS", 0.0)
+    assert views_mod.coverage_counts(store, store, P, generation_ttl=0,
+                                     kind=KIND)["detail_failing"] == 1

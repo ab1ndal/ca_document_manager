@@ -3762,11 +3762,14 @@ class PostgresStore:
 
     def set_submittal_files(self, project_id, sid, files, sig, *, error=None, now) -> bool:
         with self._tx() as conn:
-            if error is not None:  # earlier files and signature kept
+            if error is not None:  # earlier files and signature kept; the attempt stamped
                 conn.execute(
-                    "INSERT INTO submittal_crawl AS c (project_id, id, files_error)"
-                    " VALUES (%s, %s, %s) ON CONFLICT (project_id, id) DO UPDATE SET"
-                    " files_error = excluded.files_error", (project_id, sid, str(error)))
+                    "INSERT INTO submittal_crawl AS c (project_id, id, files_error,"
+                    "  files_attempted_at) VALUES (%s, %s, %s, %s)"
+                    " ON CONFLICT (project_id, id) DO UPDATE SET"
+                    " files_error = excluded.files_error,"
+                    " files_attempted_at = excluded.files_attempted_at",
+                    (project_id, sid, str(error), now))
                 return False
             changed = conn.execute(
                 "INSERT INTO submittal_derived AS d (project_id, id, files)"
@@ -3776,10 +3779,11 @@ class PostgresStore:
             ).fetchone() is not None
             conn.execute(
                 "INSERT INTO submittal_crawl AS c (project_id, id, files_sig, files_read_at,"
-                "  files_error) VALUES (%s, %s, %s, %s, NULL)"
+                "  files_error, files_attempted_at) VALUES (%s, %s, %s, %s, NULL, %s)"
                 " ON CONFLICT (project_id, id) DO UPDATE SET files_sig = excluded.files_sig,"
-                " files_read_at = excluded.files_read_at, files_error = NULL",
-                (project_id, sid, sig, now))
+                " files_read_at = excluded.files_read_at, files_error = NULL,"
+                " files_attempted_at = excluded.files_attempted_at",
+                (project_id, sid, sig, now, now))
         return changed
 
     def submittal_files_due(self, project_id, *, limit) -> list[str]:
@@ -3791,7 +3795,10 @@ class PostgresStore:
                 f"  OR c.files_sig IS NULL OR NOT (c.files_sig = {_SUB_FILES_BASE}"
                 f"  OR left(c.files_sig, length({_SUB_FILES_BASE}) + 1)"
                 f"     = {_SUB_FILES_BASE} || '|'))"
-                " ORDER BY c.files_read_at IS NOT NULL, c.files_read_at, s.id LIMIT %(n)s",
+                # never tried first, then the oldest attempt (a listing that keeps failing
+                # rotates behind the rest instead of taking the whole cap every run)
+                " ORDER BY c.files_attempted_at NULLS FIRST, c.files_read_at IS NOT NULL,"
+                " c.files_read_at, s.id LIMIT %(n)s",
                 {"p": project_id, "n": max(0, int(limit))}).fetchall()
         return [r[0] for r in rows]
 

@@ -873,6 +873,14 @@ ALTER TABLE highlight_rules VALIDATE CONSTRAINT highlight_rules_item_kind_check;
 ALTER TABLE internal_columns VALIDATE CONSTRAINT internal_columns_item_kind_check;
 """
 
+# Migration 23: the submittal file-listing attempt stamp (review fix round of migration 22's
+# release). `submittal_files_due` rotates on it like the detail crawl on `detail_attempted_at`,
+# so items whose listing keeps failing go behind the ones never tried. Crawl bookkeeping only
+# (`submittal_crawl` is outside every generation).
+_MIGRATION_SUBMITTAL_FILES_ATTEMPTS = """SET LOCAL lock_timeout = '5s';
+ALTER TABLE submittal_crawl ADD COLUMN files_attempted_at timestamptz;
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -897,6 +905,7 @@ MIGRATIONS: list[tuple[int, str]] = [
     (20, _MIGRATION_AUDIT_SEARCH),
     # 21: reserved for the people directory (docs/superpowers/plans/2026-12-05-people-directory.md)
     (22, _MIGRATION_SUBMITTALS),
+    (23, _MIGRATION_SUBMITTAL_FILES_ATTEMPTS),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",

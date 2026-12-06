@@ -506,3 +506,28 @@ def test_linked_parties_needs_a_link():
         ("role", "R1")}
     assert accs.linked_parties({"x": [{"id": user, "companyId": "C2"}]}, user) == {
         ("company", "C2")}
+
+
+# ---------------------------------------------------------------- review fix round
+
+def test_incomplete_item_read_is_a_failure():
+    """A per-item list (attachments, revisions, steps, tasks) whose rows disagree with ACC's
+    total is a failed read (`incomplete_read`), never a partial result stored as complete."""
+    body = fx("attachments.json")
+    short = {**body, "pagination": {**(body.get("pagination") or {}),
+                                     "totalResults": len(body["results"]) + 1}}
+    http = FakeHttp().route("GET", SUB + "items/item-0001/attachments", ok(short))
+    src, _ = make_source(http)
+    with pytest.raises(SourceError) as e:
+        src.files("item-0001")
+    assert e.value.code == "failed" and e.value.reason == "incomplete_read"
+
+
+def test_incomplete_lookup_read_is_counted():
+    """Lookup lists stay lenient (a partial list is better than none) and are counted."""
+    src, _ = make_source(FakeHttp())
+    calls = iter([page([{"id": "r1", "value": "A"}], total=2), page([], total=2)])
+    src._get = lambda path, params=None, missing="not_found": next(calls)
+    rows = src._paged("responses", strict=False)
+    assert rows == [{"id": "r1", "value": "A"}]
+    assert src.count_mismatches["responses"] == 1

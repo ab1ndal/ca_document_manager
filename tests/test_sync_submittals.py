@@ -981,3 +981,136 @@ def test_cli_exit_codes(memory_store, clock, monkeypatch):
             monkeypatch.setattr(ss, "BACKFILL_LOCK_WAIT_SECONDS", 0.0)
             assert ss.main(["--project", P, "--backfill-detail"]) == 1  # incomplete
         assert ss.main(["--project", P, "--backfill-detail"]) == 0
+
+
+# ====================================================================== review fix round
+
+def test_missing_by_id_failure_stays_pending(memory_store, clock):
+    """One missing item whose by-id read fails (503) is pending: `missing_unread:1`."""
+    store = memory_store
+    env(store)
+    src = FakeSource([rec("A"), rec("B")])
+    assert sync(src, store, clock)["status"] == "ok"
+    src.hidden = {"B"}
+    src.by_id = {"B": SourceError("failed", status=503)}
+    res = sync(src, store, clock)
+    assert res["status"] == "warning" and "missing_unread:1" in res["warnings"], res
+    assert store.get_submittal(P, "B").deleted_at is None
+
+
+def test_list_fenced_before_upsert(store, clock):
+    """A reconnect or Submittals switched off while the list is read: nothing listed under
+    the old connection is written."""
+    env(store)
+    src = FakeSource([rec("1", ball=[("user", NYA_U)])])
+    src.list_hook = lambda: store.replace_connection(P, "at2", "rt2", 3600, NYA_U, "NYA")
+    res = sync(src, store, clock)
+    assert (res["status"], res["error"]) == ("error", "fenced"), res
+    assert store.get_submittal(P, "1") is None
+    src.list_hook = lambda: store.set_item_kinds(P, ["rfi"], BY)
+    res = sync(src, store, clock)
+    assert (res["status"], res["error"]) == ("error", "fenced"), res
+    assert store.get_submittal(P, "1") is None
+
+
+def test_long_list_heartbeats(memory_store, clock, monkeypatch):
+    store = memory_store
+    env(store)
+    src = FakeSource(_many(1100))
+    beats: list[int] = []
+    real = store.heartbeat
+    monkeypatch.setattr(store, "heartbeat", lambda *a, **k: beats.append(1) or real(*a, **k))
+    at_page: list[int] = []
+    src.list_hook = lambda: at_page.append(len(beats))
+    assert sync(src, store, clock, detail_cap=0, files_cap=0, open_slice=0)["status"] == "ok"
+    assert len(at_page) == 22
+    assert at_page[-1] - at_page[0] >= 2  # a heartbeat every 10 pages while listing
+
+
+def _stale_listing(src, sids):
+    """The items stay stored open with NYA, but an incremental list returns none of them."""
+    for sid in sids:
+        src.records[sid] = dataclasses.replace(src.records[sid],
+                                               updated_at=T0 - timedelta(days=30))
+
+
+def test_on_open_pass_stops_on_rate_limit(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource([rec(s, ball=[("user", NYA_U)]) for s in "ABC"])
+    assert sync(src, store, clock)["status"] == "ok"
+    clock.advance(days=5)
+    _stale_listing(src, "ABC")
+    src.by_id = {sid: SourceError("rate_limited", status=429) for sid in "ABC"}
+    src.log.clear()
+    res = sync(src, store, clock, mode="incremental", profile="on_open")
+    assert len(src.names("item")) == 1, src.log
+    assert res["status"] == "warning" and ss.OPEN_PASS_RATE_LIMITED in res["warnings"], res
+
+
+def test_on_open_pass_counts_skipped_reads(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource([rec(s, ball=[("user", NYA_U)]) for s in "AB"])
+    assert sync(src, store, clock)["status"] == "ok"
+    clock.advance(days=5)
+    _stale_listing(src, "AB")
+    src.by_id = {"A": SourceError("failed", status=500)}
+    res = sync(src, store, clock, mode="incremental", profile="on_open")
+    assert "open_read_failed:1" in res["warnings"], res
+
+
+def test_backfill_fenced_when_lock_lost(memory_store, clock, monkeypatch):
+    """The backfill checks the lock it holds right before writing a batch's reads: a lock
+    lost while the source was read writes nothing and is not `ok`."""
+    store = memory_store
+    env(store)
+    src = FakeSource(_many(2), revisions={"0000": (rev(1, [task("user", NYA_U)]),),
+                                          "0001": (rev(1, [task("user", NYA_U)]),)})
+    assert sync(src, store, clock, detail_cap=0, files_cap=0, open_slice=0)["status"] == "ok"
+    real = src.revisions
+
+    def losing(sid, *, known=()):
+        store.sync_locks_held[(P, "submittal")].lost = True
+        return real(sid, known=known)
+    monkeypatch.setattr(src, "revisions", losing)
+    res = ss.backfill_submittal_details(src, store, P, expect_platform=PLAT, batch=5,
+                                        yield_seconds=0, now=clock, sleep=lambda s: None)
+    assert (res["status"], res["error"]) == ("error", "fenced"), res
+    assert not derived(store, "0000").get("revisions")
+    assert not marked(store, "0000")
+
+
+def test_incomplete_detail_read_keeps_stored_and_stays_due(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource([rec("1", ball=[("user", OTHER_U)])],
+                     revisions={"1": (rev(1, [task("user", NYA_U)]),)})
+    assert sync(src, store, clock)["status"] == "ok"
+    kept = derived(store, "1").get("revisions")
+    assert kept
+    src.records["1"] = dataclasses.replace(src.records["1"], revision=2,
+                                           updated_at=T0 + timedelta(hours=1))
+    src.revs["1"] = SourceError("failed", reason="incomplete_read")
+    clock.advance(hours=2)
+    res = sync(src, store, clock)
+    assert res["status"] == "warning" and "detail_failed:1" in res["warnings"], res
+    assert derived(store, "1").get("revisions") == kept
+    assert "1" in store.submittal_detail_due(P, limit=10, open_slice=0, now=clock())
+
+
+def test_files_failures_rotate_behind_untried(store, clock):
+    """A file listing that keeps failing records its attempt and goes behind items never
+    tried, so a few failing items never take the whole daytime cap."""
+    from backend import submittal_rules
+    env(store)
+    src = FakeSource(_many(3))
+    assert sync(src, store, clock, detail_cap=0, files_cap=0, open_slice=0)["status"] == "ok"
+    assert store.submittal_files_due(P, limit=3) == ["0000", "0001", "0002"]
+    item = store.get_submittal(P, "0000")
+    sig = submittal_rules.files_sig(item.revision, item.source_updated_at)
+    store.set_submittal_files(P, "0000", [], sig, error="failed", now=clock())
+    assert store.submittal_files_due(P, limit=3) == ["0001", "0002", "0000"]
+    clock.advance(minutes=1)
+    store.set_submittal_files(P, "0001", [], sig, error="failed", now=clock())
+    assert store.submittal_files_due(P, limit=3) == ["0002", "0000", "0001"]

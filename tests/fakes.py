@@ -2243,13 +2243,14 @@ class InMemoryStore:
         key = (project_id, sid)
         with self._lock:
             if error is not None:
-                self._sub_crawl_row(key)["files_error"] = str(error)
+                self._sub_crawl_row(key).update(files_error=str(error), files_attempted_at=now)
                 return False
             d = self._sub_derived_row(key)
             files = copy.deepcopy(list(files or []))
             changed = d["files"] != files
             d["files"] = files
-            self._sub_crawl_row(key).update(files_sig=sig, files_read_at=now, files_error=None)
+            self._sub_crawl_row(key).update(files_sig=sig, files_read_at=now, files_error=None,
+                                            files_attempted_at=now)
             return changed
 
     def submittal_files_due(self, project_id, *, limit) -> list[str]:
@@ -2263,7 +2264,10 @@ class InMemoryStore:
                 if (c.get("files_read_at") is None or c.get("files_error") is not None
                         or not files_sig_current(c.get("files_sig"), s["revision"],
                                                  s["source_updated_at"])):
-                    due.append((c.get("files_read_at") is not None,
+                    # never tried first, then the oldest attempt (as Postgres)
+                    tried = c.get("files_attempted_at")
+                    due.append((tried is not None, tried or far,
+                                c.get("files_read_at") is not None,
                                 c.get("files_read_at") or far, k[1]))
             return [sid for *_, sid in sorted(due)][:max(0, int(limit))]
 

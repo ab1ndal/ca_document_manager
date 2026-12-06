@@ -95,6 +95,9 @@ SUBMITTALS_UNAVAILABLE = "submittals_unavailable"
 SUBMITTALS_FORBIDDEN = "submittals_forbidden"
 DETAIL_FAILING = "detail_failing"
 SEARCH_COUNT_MISMATCH = "search_count_mismatch"
+OPEN_PASS_RATE_LIMITED = "open_pass_rate_limited"  # the on-open by-id pass hit ACC's 429
+LOOKUPS_INCOMPLETE = "lookups_incomplete"  # a lookup list read short of its total
+LIST_HEARTBEAT_PAGES = 10  # list pages between two run heartbeats
 FULL_SYNC_REQUIRED = "full_sync_required"
 PLATFORM_PICK_CHANGED = "platform_project_changed"
 NYA_COMPANY_UNKNOWN = "nya_company_unknown"
@@ -411,8 +414,10 @@ class _Run:
 
     def __init__(self, source, store, project_id: str, kind: str, profile: str, lock,
                  now: Callable[[], datetime], caps: dict[str, int], by_id_cap: int,
-                 call_budget: int | None, open_pass: bool, record: sync_core.RunRecord):
+                 call_budget: int | None, open_pass: bool, record: sync_core.RunRecord,
+                 expect_platform=None):
         self.source = source
+        self.expect_platform = expect_platform
         self.store = store
         self.pid = project_id
         self.kind = kind
@@ -450,8 +455,13 @@ class _Run:
             self.warnings.append(code)
 
     def guard(self) -> None:
+        """Before each batch and right before writing what was read: heartbeat, then
+        `Fenced` on a lost lock, a changed connection, or a changed platform pick / kind
+        switch (nothing read under the old state is written)."""
         self.record.guard(self.lock, lambda: _credentials_version(self.store, self.pid),
                           self.gen)
+        if not _pick_ok(self.store, self.pid, self.expect_platform):
+            raise sync_core.Fenced("platform project or kind changed")
 
     def calls(self) -> int:
         return _calls(self.source) - self.calls0
@@ -475,6 +485,7 @@ class _Run:
         self.spend()
         acct = self.source.account(refresh=self.profile != "on_open")
         self.account = acct
+        self.guard()
         self.store.set_kind_state(self.pid, KIND, account_parties=sorted(acct.parties),
                                   company_role_known=acct.company_role_known)
         setup = submittal_parties.setup_parties(self.store, self.pid)
@@ -505,6 +516,9 @@ class _Run:
             logger.warning("submittal sync %s: lookups failed: %s", self.pid, e)
             self.warn("lookups_failed")
             return {}
+        if sum((getattr(self.source, "count_mismatches", None) or {}).values()):
+            self.warn(LOOKUPS_INCOMPLETE)
+        self.guard()
         if self.store.set_submittal_lookups(self.pid, _lookup_lists(lk), now=self.now()):
             self.count("lookups_changed")
         return dict(lk.party_names)
@@ -546,13 +560,19 @@ class _Run:
                 self.relisted_inaccessible.append(rec.source_id)
         if not rows:
             return
+        self.guard()  # nothing read under an old connection / pick / lock is written
         out = self.store.upsert_submittals(self.pid, rows, now=self.now())
         for k in ("inserted", "updated", "unchanged"):
             self.count(k, out.get(k, 0))
 
     def _paged(self, updated_from: date | None) -> tuple[list[SubmittalRecord], bool]:
+        pages = [0]
+
         def fetch(offset: int):
             self.spend()
+            if pages[0] and pages[0] % LIST_HEARTBEAT_PAGES == 0:
+                self.record.heartbeat()  # a long list never reads as a stopped run
+            pages[0] += 1
             page = self.source.list_items(updated_from=updated_from, offset=offset)
             return list(page.items), page.total
         return page_verified(fetch, page_size=PAGE_SIZE)
@@ -605,6 +625,7 @@ class _Run:
         start = next((i for i, sid in enumerate(ids) if cursor is not None and sid > cursor), 0)
         order = (ids[start:] + ids[:start])[:ON_OPEN_OPEN_PAGES]
         records = []
+        skipped = 0
         try:
             for sid in order:
                 self.spend()
@@ -613,6 +634,10 @@ class _Run:
                 except SourceError as e:
                     if e.code in ("not_supported",):
                         raise
+                    if e.code == "rate_limited":  # every next call would be refused too
+                        self.warn(OPEN_PASS_RATE_LIMITED)
+                        break
+                    skipped += 1
                     continue
                 finally:
                     with _ON_OPEN_MU:
@@ -621,6 +646,9 @@ class _Run:
                     records.append(rec)
         finally:
             self.count("open_read", len(records))
+            if skipped:
+                self.count("open_read_failed", skipped)
+                self.warn(f"open_read_failed:{skipped}")
             self.upsert(records)
 
     def missing_by_id(self) -> None:
@@ -640,8 +668,9 @@ class _Run:
                 if tried is not None and now - tried < INACCESSIBLE_RETRY_EVERY:
                     continue
             candidates.append(sid)
-        read, pending = candidates[:self.by_id_cap], len(candidates) - self.by_id_cap
-        gone, records = [], []
+        read = candidates[:self.by_id_cap]
+        pending = len(candidates) - len(read)
+        gone, records, forbidden = [], [], []
         for n, sid in enumerate(read):
             if n % CRAWL_CHUNK == 0:
                 self.guard()
@@ -649,9 +678,7 @@ class _Run:
                 rec = self.source.item(sid)
             except SourceError as e:
                 if e.code == "forbidden":
-                    self.store.set_submittal_detail_error(self.pid, sid, "forbidden",
-                                                          inaccessible=True, now=self.now())
-                    self.count("inaccessible")
+                    forbidden.append(sid)
                 elif e.code == "not_found":
                     gone.append(sid)
                 else:
@@ -663,6 +690,11 @@ class _Run:
                 records.append(rec)
         self.count("by_id_read", len(read))
         self.count("void", sum(1 for r in records if r.state == "void"))
+        self.guard()  # the reads above are written only under the same lock / connection
+        for sid in forbidden:
+            self.store.set_submittal_detail_error(self.pid, sid, "forbidden",
+                                                  inaccessible=True, now=self.now())
+            self.count("inaccessible")
         self.upsert(records)
         if gone:
             self.count("deleted", self.store.mark_submittals_deleted(self.pid, gone,
@@ -712,8 +744,9 @@ class _Run:
                     trimmed = len(chunk) > left
                     chunk = chunk[:left]
                 futures = [(sid, ex.submit(_files_call, self.source, sid)) for sid in chunk]
-                for sid, fut in futures:
-                    ok, value = fut.result()
+                results = [(sid, *fut.result()) for sid, fut in futures]
+                self.guard()  # written only under the lock / connection they were read with
+                for sid, ok, value in results:
                     item = self.store.get_submittal(self.pid, sid)
                     if item is None:
                         continue
@@ -745,7 +778,7 @@ def _files_call(source, sid: str):
     except AccAuthExpired:
         raise
     except SourceError as e:
-        return False, e.code
+        return False, e.reason or e.code
     except Exception as e:  # noqa: BLE001 - recorded on the item, retried by the next crawl
         return False, error_text(e, limit=200)
 
@@ -760,7 +793,7 @@ def _detail_call(source, sid: str, known):
         if e.code == "forbidden":
             return "forbidden", e.code
         if e.code != "not_found":
-            return "error", e.code
+            return "error", e.reason or e.code
     except Exception as e:  # noqa: BLE001 - recorded on the item, retried
         return "error", error_text(e, limit=200)
     try:  # revisions 404: is the item gone, void, or still there?
@@ -819,8 +852,11 @@ class DetailCrawl:
                     prepared.append((sid, item, derived, ex.submit(
                         _detail_call, self.source, sid,
                         revisions_from_json(derived.get("revisions")))))
-                for sid, item, derived, fut in prepared:
-                    outcome, value = fut.result()
+                results = [(sid, item, derived, *fut.result())
+                           for sid, item, derived, fut in prepared]
+                if results:
+                    self.guard()  # written only under the lock / connection read with
+                for sid, item, derived, outcome, value in results:
                     tried += 1
                     self._write(sid, item, derived, outcome, value, out)
                 if not probed and tried >= min(len(ids), DETAIL_FAIL_PROBE):
@@ -955,7 +991,8 @@ def _run_locked(source, store, project_id, mode, lock, now, trigger, profile, op
                                  trigger=trigger or "cli")
     record.begin()
     run = _Run(source, store, project_id, kind, profile, lock, now, caps, by_id_cap,
-               call_budget if kind == "incremental" else None, open_pass, record)
+               call_budget if kind == "incremental" else None, open_pass, record,
+               expect_platform=expect_platform)
     error: str | None = None
     finished = False
     try:
@@ -1064,7 +1101,7 @@ def backfill_submittal_details(source, store, project_id: str, *, expect_platfor
         return sync_core.waiting_sync_lock(store, project_id, sleep, lock_wait, lock_retry,
                                            kind=KIND)
 
-    def run_batch(ids: list[str]) -> dict:
+    def run_batch(ids: list[str], held) -> dict:
         if not _pick_ok(store, project_id, expect_platform):
             return {"status": "skipped", "error": PLATFORM_PICK_CHANGED, "tried": ids}
         nya = submittal_parties.stored_nya_parties(store, project_id)
@@ -1074,8 +1111,14 @@ def backfill_submittal_details(source, store, project_id: str, *, expect_platfor
         gen = _credentials_version(store, project_id)
 
         def guard():
+            # before each chunk and right before writing its reads: the batch's lock is
+            # still held, the connection and the pick / kind switch unchanged
+            if not held.alive():
+                raise sync_core.Fenced("sync lock lost")
             if _credentials_version(store, project_id) != gen:
                 raise sync_core.Fenced("ACC connection changed")
+            if not _pick_ok(store, project_id, expect_platform):
+                raise sync_core.Fenced("platform project or kind changed")
 
         crawl = DetailCrawl(source, store, project_id, ctx, now, guard=guard)
         try:
@@ -1099,7 +1142,7 @@ def backfill_submittal_details(source, store, project_id: str, *, expect_platfor
     loop = sync_core.batch_loop(
         due, run_batch, batch=batch, yield_seconds=yield_seconds, lock_factory=lock_factory,
         sleep=sleep, max_batches=sync_core.BATCH_LOOP_MAX if max_batches is None
-        else max_batches)
+        else max_batches, with_lock=True)
     status, error = loop["status"], loop.get("error")
     counts = dict(loop.get("counts") or {})
     remaining = set(due())

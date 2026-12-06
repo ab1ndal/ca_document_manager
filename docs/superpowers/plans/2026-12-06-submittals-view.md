@@ -109,6 +109,8 @@ Submittals get parallel tables (`submittals`, `submittal_derived`, …) in expan
 
 ## Data model (migration 22)
 
+- (Review fix round, 2026-12-06) Migration **23** adds `submittal_crawl.files_attempted_at` (stamped on every file-listing attempt, success or error); `submittal_files_due` orders by it (`NULLS FIRST`), so listings that keep failing rotate behind the rest, as the detail crawl does on `detail_attempted_at`. Crawl bookkeeping only (outside every generation). Migration-list asserts read `[*range(1, 21), 22, 23]`.
+
 One migration, `_MIGRATION_SUBMITTALS`, first statement `SET LOCAL lock_timeout = '5s';` (as in migrations 17 and 20, because it alters four existing tables).
 
 ```sql

@@ -82,6 +82,7 @@ logger = logging.getLogger(__name__)
 
 NAME = "acc"
 PAGE_LIMIT = 50  # ACC's max for every Submittals list (never client.PAGE_LIMIT=200)
+INCOMPLETE_READ = "incomplete_read"  # a per-item list read short of its total (SourceError reason)
 ADMIN_PAGE_LIMIT = 200
 PACIFIC = ZoneInfo("America/Los_Angeles")
 
@@ -504,9 +505,13 @@ class AccSubmittalSource:
             raise self._error(e, missing) from None
 
     def _paged(self, path: str, params: dict | None = None, *,
-               missing: str = "not_found") -> list[dict]:
-        """Every row of a Submittals list (limit 50, verified against its total; a mismatch
-        is counted in `count_mismatches` and logged, the rows read are returned)."""
+               missing: str = "not_found", strict: bool = True) -> list[dict]:
+        """Every row of a Submittals list (limit 50, verified against its total). A mismatch
+        is counted in `count_mismatches` and logged; `strict` (every per-item read: revisions,
+        steps, tasks, attachments) then raises `SourceError("failed",
+        reason="incomplete_read")`, so a partial read is never stored as a complete one (the
+        item keeps its stored detail / files and stays due); not strict (the lookup lists)
+        returns the rows read."""
         def fetch(offset: int):
             page = self._get(path, {**(params or {}), "limit": PAGE_LIMIT, "offset": offset},
                              missing=missing)
@@ -519,6 +524,8 @@ class AccSubmittalSource:
             with self._lock:
                 self.count_mismatches[what] += 1
             logger.warning("submittals: %s read count differs from ACC's total", what)
+            if strict:
+                raise SourceError("failed", reason=INCOMPLETE_READ)
         return rows
 
     def _project_path(self) -> str:
@@ -645,16 +652,16 @@ class AccSubmittalSource:
                 category=RESPONSE_CATEGORY.get(str(r.get("categoryId") or "").strip(),
                                                "unmapped"),
                 active=r.get("isActive") is not False)
-            for r in self._paged("responses", missing="not_supported") if r.get("id"))
-        types = {str(r["id"]): _str(r.get("value")) or "" for r in self._paged("item-types")
+            for r in self._paged("responses", missing="not_supported", strict=False) if r.get("id"))
+        types = {str(r["id"]): _str(r.get("value")) or "" for r in self._paged("item-types", strict=False)
                  if r.get("id")}
         specs = {}
-        for r in self._paged("specs"):
+        for r in self._paged("specs", strict=False):
             if r.get("id"):
                 ident, title = _str(r.get("identifier")), _str(r.get("title"))
                 specs[str(r["id"])] = " - ".join(x for x in (ident, title) if x)
         packages = {str(r["id"]): _str(r.get("title")) or _str(r.get("identifier")) or ""
-                    for r in self._paged("packages") if r.get("id")}
+                    for r in self._paged("packages", strict=False) if r.get("id")}
         state_labels = dict(_state_words(self._get("metadata")))
         party_names: dict[str, str] = {f"role:{k}": v for k, v in self._role_names.items()}
         try:
