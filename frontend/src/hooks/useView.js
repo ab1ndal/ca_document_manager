@@ -576,6 +576,7 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
     },
     [api]
   );
+  const expireFlash = useCallback((k) => dispatch({ type: "flash/expire", k }), []);
   const discardInternal = useCallback((rfiId, key) => dispatch({ type: "internal/discard", rfiId, key }), []);
   /**
    * Keep an editor's typed text that couldn't be saved (someone else edits the cell, took it
@@ -675,6 +676,9 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
     pending: state.pending,
     edits: state.edits,
     lastChange: state.lastChange,
+    // teammates' values that just arrived: "<id>|nya:<col>" -> arrival time (the cell's mark)
+    flash: state.flash,
+    expireFlash,
     refreshInfo,
     load,
     retry,

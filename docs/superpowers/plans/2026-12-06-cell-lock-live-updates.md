@@ -1164,6 +1164,15 @@ Only the over-60 s and `stopped` texts sit in a `role="status"` live region; the
 - (b) The chip line makes rows taller and the table jumps once. Accepted: an absolutely positioned chip can't fit the 8px padding and would cover the clamped text. The line is in normal flow like the existing state lines; impeccable judges the jump.
 - (c) Color-only meaning. Mitigation: an icon plus words always.
 
+**Build notes (Task 7, as built):**
+- `MainPage` holds `useEditSession` + `useLiveView` + `useCellLock` and passes `locks`, `flash` (`useView` now returns `flash` and `expireFlash`), `edits`, `canTakeOver` (`edit_settings`), `cellLock`, `lockEditing`, `onTakeOver`, `takeOverRef`, `onFlashExpire`, `onReviewInternal`, `announcement` to `RFITable`, and `row` (the item's current view row), `lastChange`, `locks`, `cellLock`, `canTakeOver`, `onTakeOver`, `lockEditing` to `InternalFields`. `LiveStatus` sits before `SyncStatus`.
+- Focus by RFI: AG Grid fires `cellFocused` asynchronously (after a re-sort), so the focused cell is read by row id in a `useLayoutEffect` on `data` / `flash` (before the grid applies the new rows) and put back in `onModelUpdated`, only when the user didn't move focus meanwhile and no editor is open. An open editor already stays on its row node (AG Grid), tested; no re-open needed. `rowData` replacement is kept (no `applyTransaction`).
+- Take over / "Edit here": the table runs it (`runTakeOver`, exposed to the page through `takeOverRef` for the toast's "Edit here"); the taken cell is "claimed" for 5 s (`context.claimed`, a ref) so the editor can open before the stream's own `lock` event replaces the holder. A take-over 404 counts as success (nothing to take; the editor then reserves).
+- The countdown is silent (`aria-hidden`); the 20 / 10 / 5 s and idle-save words go through the table's one `sr-only` `role="status"` span (`onAnnounce`), so they are said once.
+- The updated mark ring is amber-500 (not 400): amber-400 is under 2:1 on the NYA tint.
+- Panel: the draft keeps its base (`pinned`) from the first dirty change; a newer live value replaces a clean field only; a shortened Notes value is re-read quietly (no loading state).
+- Not done here: Step 5 (two-browser / screen-reader manual check) needs two Entra test accounts; it moves to Task 9.
+
 ---
 
 ### Task 8: Ops, admin health, local refresh, docs

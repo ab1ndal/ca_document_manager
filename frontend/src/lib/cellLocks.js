@@ -45,6 +45,9 @@ export const focusedChangeLine = (columnName, name) => `${columnName || "This ce
 export const LIVE_OK = "Live";
 export const LIVE_DOWN = "Live updates are off for now. Reconnecting…";
 export const LIVE_STOPPED = "Live updates stopped. Reload the page to resume.";
+export const LIVE_TIP = "Teammates' changes to NYA columns show here as they're saved";
+export const LIVE_DOWN_TIP = "Teammates' changes show when you refresh. Your edits still save.";
+export const TAKE_OVER_FAILED = "Couldn't take over this cell. Try again in a moment.";
 
 // ------------------------------------------------------------------ lock state
 
@@ -116,6 +119,18 @@ export function locksReducer(state, action) {
 export function lockFor(locks, itemId, key, now) {
   const l = locks?.[cellKey(itemId, key)];
   return l && l.expiresAt > now ? l : null;
+}
+
+/**
+ * The lock someone else (another person, my other tab, or a save on its way) holds on a grid
+ * cell, or null. The tab's own lock (`you`) never blocks it; `context.claimed` (a ref:
+ * cellKey -> until, ms) holds cells this tab just took over, until the stream's lock event says so.
+ */
+export function lockOnCell(context, itemId, key, now = Date.now()) {
+  const k = cellKey(itemId, key);
+  if (context?.claimed?.current?.[k] > now) return null;
+  const l = lockFor(context?.locks, itemId, key, now);
+  return l && !l.you ? l : null;
 }
 
 /** "active" under 10 s since the last input, "warning" from 10 to 30 s, "expired" from 30 s. */
