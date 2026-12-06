@@ -29,6 +29,9 @@ export const leaveText = (n, target) =>
 /** "1 change not saved" / "2 changes not saved". */
 export const unsavedText = (n) => `${n} ${n === 1 ? "change" : "changes"} not saved`;
 
+/** The bulk discard's confirm title: names how many changes are lost. */
+export const discardTitle = (n) => `Discard ${n} NYA ${n === 1 ? "change" : "changes"}?`;
+
 /** Edits that still need the user: failed or conflict (saving ones settle on their own). */
 export const openProblems = (edits) =>
   Object.values(edits || {}).filter((e) => e.status === "failed" || e.status === "conflict");

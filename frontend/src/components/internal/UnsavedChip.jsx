@@ -1,18 +1,22 @@
-import React from "react";
+import React, { useState } from "react";
 import { AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { openProblems, unsavedText } from "@/lib/internalEditing";
+import { ConfirmDialog } from "@/components/setup/parts";
+import { discardTitle, openProblems, unsavedText } from "@/lib/internalEditing";
 
 /**
  * "2 changes not saved" above the grid while NYA edits failed or conflict, so a failure on
  * another page is never silent: Retry all (failed ones), Show (first one) and Discard all.
- * A polite live region announces the count when it changes.
+ * A polite live region announces the count when it changes. Discard all asks first, naming how
+ * many changes will be lost.
  */
+
 export default function UnsavedChip({ edits, fields, onRetryAll, onShow, onDiscardAll }) {
   const problems = openProblems(edits);
   const columns = new Map((fields || []).filter((f) => f.internal).map((f) => [f.key, f.internal]));
   const list = problems.map((e) => ({ ...e, column: columns.get(e.key) })).filter((e) => e.column);
   const failed = list.filter((e) => e.status === "failed");
+  const [confirming, setConfirming] = useState(null); // the list as it was when asked
   return (
     <div aria-live="polite" className="contents">
       {list.length ? (
@@ -27,11 +31,28 @@ export default function UnsavedChip({ edits, fields, onRetryAll, onShow, onDisca
           <Button size="sm" variant="outline" onClick={() => onShow?.(list[0])}>
             Show
           </Button>
-          <Button size="sm" variant="ghost" onClick={() => onDiscardAll?.(list)}>
+          <Button size="sm" variant="ghost" onClick={() => setConfirming(list)}>
             Discard all
           </Button>
         </div>
       ) : null}
+      <ConfirmDialog
+        open={!!confirming?.length}
+        onOpenChange={(open) => !open && setConfirming(null)}
+        title={discardTitle(confirming?.length ?? 0)}
+        confirmLabel="Discard"
+        destructive
+        onConfirm={() => {
+          const lost = confirming;
+          setConfirming(null);
+          onDiscardAll?.(lost);
+        }}
+      >
+        <p>
+          {confirming?.length === 1 ? "This change was" : `These ${confirming?.length ?? 0} changes were`} never
+          saved. Discarding puts back the values stored for everyone; what was typed is lost.
+        </p>
+      </ConfirmDialog>
     </div>
   );
 }
