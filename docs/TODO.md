@@ -70,8 +70,11 @@ PD = `.../2026-12-05-people-directory.md`.
     lines, migration 22, Tasks 0-14); final convergence pass running. Task 0 = live read-only ACC probe of
     the Submittals API: needs ACC tokens (live ones are the server's; using them could race its token
     refresh) -> do with the user's ACC login together with the C3 check.
-  - Plans running: cell lock + live updates (`2026-12-06-cell-lock-live-updates.md`), people directory
-    revised firm-list-first from Entra.
+  - Plans done (hardened, council applied; build after the user answers their open questions):
+    cell lock + live updates (`2026-12-06-cell-lock-live-updates.md`, migration 23, SSE + LISTEN/NOTIFY;
+    Q9: stream filters by view columns, not listed items — default columns), people directory revised to
+    firm list from Entra (`2026-12-05-people-directory.md`, Q13-Q20: Graph via managed identity +
+    `User.Read.All`, CSV until IT grants; NYA-wide initials; disabled in Entra = flag only).
   - In progress: the Submittals view plan
     (`docs/superpowers/plans/2026-12-06-submittals-view.md`; user: plan + implement by Monday, mirror the RFI view).
 **Release and live access**
