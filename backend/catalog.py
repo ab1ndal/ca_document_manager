@@ -19,7 +19,7 @@ from backend.fields import (_UUID, UNLABELLED_OPTION, attr_values, unnamed_field
                             unnamed_option_label)
 from backend.store import fold_name
 
-ItemKind = Literal["rfi"]
+ItemKind = Literal["rfi", "submittal"]
 NameSource = Literal["manual", "import", "sync", "builtin"]
 ValueKind = Literal["options", "text", "number", "date", "people", "location", "complex",
                     "unknown"]

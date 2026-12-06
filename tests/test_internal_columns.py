@@ -263,3 +263,16 @@ def test_person_type_not_available():
         ic.check_new_column({"name": "Engr", "type": "person", "scope": "project"})
     assert code(e) == "type_not_available"
     assert "person" in ic.TYPES and "person" not in ic.AVAILABLE_TYPES
+
+
+def test_internal_column_route_still_refuses_submittal():
+    """The store knows `submittal` since migration 22; the column route does not yet (Task 10
+    widens `ROUTE_ITEM_KINDS` behind `kind_not_enabled` and deletes this test)."""
+    from backend import store
+
+    assert "submittal" in store.CATALOG_ITEM_KINDS
+    assert ic.ROUTE_ITEM_KINDS == ("rfi",)
+    body = {"name": "Hot", "type": "text", "scope": "project"}
+    for kind in ("submittal", "bogus"):
+        with pytest.raises(ValueError):
+            ic.check_new_column({**body, "itemKind": kind})

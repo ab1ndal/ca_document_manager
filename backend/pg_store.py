@@ -17,7 +17,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
-from backend import db
+from backend import db, item_kinds
 from backend import internal_columns as ic
 from backend.errors import (AccAuthExpired, Conflict, DuplicateName, InternalValueConflict,
                             RulesChanged, StaleCatalog, StaleInternalColumn, StaleRule,
@@ -111,7 +111,25 @@ from backend.store import (
     number_key,
     number_text,
     rank_number_matches,
+    KIND_STATE_COLS,
+    SUBMITTAL_CRAWL_COLS,
+    SUBMITTAL_DERIVED_COLS,
+    SUBMITTAL_SCOPE_KEY,
+    SUBMITTAL_SYNC_EXTRA_COLS,
+    SETTINGS_REQUIRED,
+    StoredSubmittal,
+    SubmittalUpsert,
+    check_kind_state_fields,
+    check_lookup_lists,
+    check_state_kind,
+    check_sync_item_kind,
+    checked_item_kinds,
+    plan_submittal_derivation,
+    rank_submittal_matches,
+    submittal_stored_data,
 )
+from backend.submittal_rules import IGNORED_STATES as SUBMITTAL_IGNORED_STATES
+from backend.submittal_rules import OPEN_STATES as SUBMITTAL_OPEN_STATES
 
 UTC = timezone.utc
 BATCH_SIZE = 500
@@ -332,7 +350,7 @@ _UPSERT_ICOL = (f"INSERT INTO internal_columns (project_id, {_ICOL_SQL_COLS})"
 # cuts the ones longer than n.
 _ICOLS_LISTABLE = (
     "WITH c AS MATERIALIZED (SELECT id, type FROM internal_columns"
-    " WHERE project_id = %(p)s AND item_kind = 'rfi' AND id = ANY(%(cols)s)"
+    " WHERE project_id = %(p)s AND item_kind = %(kind)s AND id = ANY(%(cols)s)"
     " AND archived_at IS NULL"
     " AND (scope = 'project' OR (view_id = %(view)s AND view_created_at = %(created)s)))")
 _ICOLS_AGG = (
@@ -383,6 +401,166 @@ def _icol_row(r) -> dict:
 def _icol_params(project_id: str, row: dict) -> dict:
     return {"pid": project_id, **{c: (Jsonb(row[api]) if c == "options" else row[api])
                                   for c, api in ic.COLUMN_FIELDS}}
+
+
+# ------------------------------------------------------------------ submittals (migration 22)
+_SUB_COL_NAMES = ("s.id", "s.data", "s.number", "s.title", "s.state", "s.revision",
+                  "s.first_seen_at", "s.source_updated_at", "s.deleted_at", "s.has_detail",
+                  "s.in_scope", "d.view_group", "d.nya_first_seen_at", "d.inaccessible_at")
+_SUB_COLS = ", ".join(_SUB_COL_NAMES)
+_SUB_FROM = ("submittals s LEFT JOIN submittal_derived d"
+             " ON d.project_id = s.project_id AND d.id = s.id")
+_SUB_FROM_ALL = (_SUB_FROM + " LEFT JOIN submittal_crawl c"
+                 " ON c.project_id = s.project_id AND c.id = s.id")
+_SUB_DERIVED_SELECT = ", ".join([*(f"d.{c}" for c in SUBMITTAL_DERIVED_COLS),
+                                 *(f"c.{c}" for c in SUBMITTAL_CRAWL_COLS)])
+# submittal_rules.is_ignored in SQL (constants, never input)
+_SUB_IGNORED = ("(s.state IN (" + ", ".join(f"'{x}'" for x in sorted(SUBMITTAL_IGNORED_STATES))
+                + ") OR d.inaccessible_at IS NOT NULL)")
+
+
+def _sql_iso(col: str) -> str:
+    """`datetime.isoformat()` of a UTC timestamptz in SQL (microseconds only when non-zero)."""
+    return (f"(to_char({col} AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS')"
+            f" || CASE WHEN to_char({col}, 'US') <> '000000'"
+            f" THEN '.' || to_char({col}, 'US') ELSE '' END || '+00:00')")
+
+
+# submittal_rules.files_sig(revision, source_updated_at) / detail_sig(..., state) in SQL; equal
+# to the Python strings for the UTC datetimes this store returns (`test_detail_sig_sql_matches_
+# python`). The sync computes its signatures from UTC times.
+_SUB_FILES_BASE = ("(COALESCE(s.revision::text, '-') || '|' || COALESCE("
+                   + _sql_iso("s.source_updated_at") + ", '-'))")
+_SUB_SIG = f"({_SUB_FILES_BASE} || '|' || COALESCE(s.state, '-'))"
+# the record row: written only when its content (raw payload aside) or a column changed, or it
+# was deleted; `xmax = 0` tells an insert from an update
+_SUB_UPSERT = """
+    INSERT INTO submittals AS s (project_id, id, source, number, number_sort, title, state,
+        revision, spec_section, package, due_date, required_on_site_date, source_updated_at,
+        first_seen_at, last_synced_at, deleted_at, has_detail, in_scope, data)
+    SELECT %(pid)s, x.id, x.src, x.num, x.ns, x.title, x.state, x.rev, x.spec, x.pkg, x.due,
+           x.ros, x.upd, %(now)s, %(now)s, NULL, false, x.sc, x.data
+    FROM unnest(%(ids)s::text[], %(src)s::text[], %(num)s::text[], %(ns)s::text[],
+                %(title)s::text[], %(state)s::text[], %(rev)s::int[], %(spec)s::text[],
+                %(pkg)s::text[], %(due)s::date[], %(ros)s::date[], %(upd)s::timestamptz[],
+                %(sc)s::boolean[], %(data)s::jsonb[])
+         AS x(id, src, num, ns, title, state, rev, spec, pkg, due, ros, upd, sc, data)
+    ON CONFLICT (project_id, id) DO UPDATE SET
+        source = excluded.source, number = excluded.number, number_sort = excluded.number_sort,
+        title = excluded.title, state = excluded.state, revision = excluded.revision,
+        spec_section = excluded.spec_section, package = excluded.package,
+        due_date = excluded.due_date, required_on_site_date = excluded.required_on_site_date,
+        source_updated_at = excluded.source_updated_at, in_scope = excluded.in_scope,
+        data = excluded.data, deleted_at = NULL, last_synced_at = excluded.last_synced_at
+    WHERE (s.data #- '{source,raw}', s.source, s.number, s.number_sort, s.title, s.state,
+           s.revision, s.spec_section, s.package, s.due_date, s.required_on_site_date,
+           s.source_updated_at, s.in_scope, s.deleted_at IS NULL)
+          IS DISTINCT FROM
+          (excluded.data #- '{source,raw}', excluded.source, excluded.number,
+           excluded.number_sort, excluded.title, excluded.state, excluded.revision,
+           excluded.spec_section, excluded.package, excluded.due_date,
+           excluded.required_on_site_date, excluded.source_updated_at, excluded.in_scope, true)
+    RETURNING s.id, (s.xmax = 0)
+"""
+# `nya_seen_by` after a write: the sorted union of the stored and the new keys (NULL if none)
+_SUB_SEEN_BY_UNION = (
+    "(SELECT jsonb_agg(v ORDER BY v COLLATE \"C\") FROM ("
+    "SELECT jsonb_array_elements_text(COALESCE(d.nya_seen_by, '[]'::jsonb))"
+    " UNION SELECT jsonb_array_elements_text(COALESCE(excluded.nya_seen_by, '[]'::jsonb))"
+    ") t(v))")
+# the sticky mark: set once (COALESCE), never cleared by a sync
+_SUB_MARK_SET = """
+        nya_first_seen_at = COALESCE(d.nya_first_seen_at, excluded.nya_first_seen_at),
+        nya_seen_source = CASE WHEN d.nya_first_seen_at IS NULL
+            THEN excluded.nya_seen_source ELSE d.nya_seen_source END,
+        nya_seen_account = CASE WHEN d.nya_first_seen_at IS NULL
+            THEN excluded.nya_seen_account ELSE d.nya_seen_account END,
+        nya_observed_at = COALESCE(d.nya_observed_at, excluded.nya_observed_at),
+        nya_seen_by = """ + _SUB_SEEN_BY_UNION
+_SUB_MARK_GUARD = ("d.nya_first_seen_at IS NULL AND excluded.nya_first_seen_at IS NULL, "
+                   + _SUB_SEEN_BY_UNION)
+_SUB_DERIVED_UPSERT = """
+    INSERT INTO submittal_derived AS d (project_id, id, parties, view_group, nya_first_seen_at,
+        nya_seen_source, nya_seen_account, nya_observed_at, nya_seen_by)
+    SELECT %(pid)s, x.id, x.parties, x.g,
+           CASE WHEN x.tp THEN %(now)s::timestamptz END, CASE WHEN x.tp THEN %(src)s::text END,
+           CASE WHEN x.tp THEN %(user)s::text END, CASE WHEN x.tp THEN %(now)s::timestamptz END,
+           x.sb
+    FROM unnest(%(ids)s::text[], %(parties)s::jsonb[], %(g)s::smallint[], %(tp)s::boolean[],
+                %(sb)s::jsonb[]) AS x(id, parties, g, tp, sb)
+    ON CONFLICT (project_id, id) DO UPDATE SET
+        parties = excluded.parties, view_group = excluded.view_group,""" + _SUB_MARK_SET + """
+    WHERE (d.parties, d.view_group, d.nya_first_seen_at IS NULL, d.nya_seen_by)
+          IS DISTINCT FROM (excluded.parties, excluded.view_group, """ + _SUB_MARK_GUARD + """)
+    RETURNING d.id
+"""
+_SUB_DETAIL_UPSERT = """
+    INSERT INTO submittal_derived AS d (project_id, id, parties, revisions, received_at,
+        responded_at, view_group, nya_first_seen_at, nya_seen_source, nya_seen_account,
+        nya_observed_at, nya_seen_by)
+    VALUES (%(pid)s, %(id)s, %(parties)s, %(revs)s, %(rec)s, %(resp)s, %(g)s,
+            CASE WHEN %(tp)s::boolean THEN %(now)s::timestamptz END,
+            CASE WHEN %(tp)s::boolean THEN 'detail' END,
+            CASE WHEN %(tp)s::boolean THEN %(user)s::text END,
+            CASE WHEN %(tp)s::boolean THEN %(now)s::timestamptz END, %(sb)s)
+    ON CONFLICT (project_id, id) DO UPDATE SET
+        parties = excluded.parties, revisions = excluded.revisions,
+        received_at = excluded.received_at, responded_at = excluded.responded_at,
+        view_group = excluded.view_group, inaccessible_at = NULL,""" + _SUB_MARK_SET + """
+    WHERE (d.parties, d.revisions, d.received_at, d.responded_at, d.view_group,
+           d.inaccessible_at IS NULL, d.nya_first_seen_at IS NULL, d.nya_seen_by)
+          IS DISTINCT FROM (excluded.parties, excluded.revisions, excluded.received_at,
+           excluded.responded_at, excluded.view_group, true, """ + _SUB_MARK_GUARD + """)
+    RETURNING 1
+"""
+_SUB_CRAWL_DETAIL = """
+    INSERT INTO submittal_crawl AS c (project_id, id, detail_sig, detail_read_at,
+        detail_attempted_at, detail_error)
+    VALUES (%(pid)s, %(id)s, %(sig)s, %(now)s, %(now)s, NULL)
+    ON CONFLICT (project_id, id) DO UPDATE SET detail_sig = excluded.detail_sig,
+        detail_read_at = excluded.detail_read_at,
+        detail_attempted_at = excluded.detail_attempted_at, detail_error = NULL
+"""
+# the daily "still with NYA" stamp: bookkeeping, at most one write per UTC day
+_SUB_LAST_SEEN = """
+    INSERT INTO submittal_crawl AS c (project_id, id, nya_last_seen_at)
+    SELECT %(pid)s, x.id, %(now)s FROM unnest(%(ids)s::text[]) AS x(id)
+    ON CONFLICT (project_id, id) DO UPDATE SET nya_last_seen_at = excluded.nya_last_seen_at
+    WHERE c.nya_last_seen_at IS NULL
+       OR (c.nya_last_seen_at AT TIME ZONE 'UTC')::date
+          <> (excluded.nya_last_seen_at AT TIME ZONE 'UTC')::date
+"""
+_SUB_DERIVE_WRITE = """
+    INSERT INTO submittal_derived AS d (project_id, id, view_group, nya_first_seen_at,
+        nya_seen_source, nya_seen_account, nya_observed_at, nya_seen_by, received_at,
+        responded_at)
+    VALUES (%(pid)s, %(id)s, %(g)s, %(mark)s, %(src)s, %(acct)s, %(obs)s, %(sb)s, %(rec)s,
+            %(resp)s)
+    ON CONFLICT (project_id, id) DO UPDATE SET view_group = excluded.view_group,
+        nya_first_seen_at = excluded.nya_first_seen_at,
+        nya_seen_source = excluded.nya_seen_source,
+        nya_seen_account = excluded.nya_seen_account,
+        nya_observed_at = excluded.nya_observed_at, nya_seen_by = excluded.nya_seen_by,
+        received_at = excluded.received_at, responded_at = excluded.responded_at
+"""
+_SUB_SYNC_COLS = (*("last_started_at", "last_finished_at", "last_success_at", "heartbeat_at",
+                    "watermark", "status", "counts", "warnings", "error"),
+                  *SUBMITTAL_SYNC_EXTRA_COLS)
+
+
+def _submittal(row) -> StoredSubmittal:
+    return StoredSubmittal(*row)
+
+
+def _sub_derived(row) -> dict:
+    return dict(zip((*SUBMITTAL_DERIVED_COLS, *SUBMITTAL_CRAWL_COLS), row))
+
+
+def _seen_by_param(keys):
+    """`nya_seen_by` as a parameter: a sorted JSON list, SQL NULL when empty."""
+    keys = sorted(set(keys or ()))
+    return Jsonb(keys) if keys else None
+
 
 
 # `rfi_versions`: the row versions of the rfis row and its derived row
@@ -1204,6 +1382,13 @@ class PostgresStore:
 
     @staticmethod
     def _settings_doc(conn, project_id, key, lock: bool) -> dict:
+        if key == SUBMITTAL_SCOPE_KEY:  # item_kind_state, never the projects row
+            row = conn.execute(
+                "SELECT scope_version, scope FROM item_kind_state"
+                " WHERE project_id = %s AND item_kind = 'submittal'"
+                + (" FOR UPDATE" if lock else ""), (project_id,)).fetchone()
+            return {"version": row[0], "value": row[1]} if row else {"version": 0,
+                                                                      "value": None}
         if key == "scope":
             row = conn.execute(
                 "SELECT scope_version, scope FROM projects WHERE id = %s"
@@ -1222,7 +1407,7 @@ class PostgresStore:
 
     def put_settings_doc(self, project_id, key, value, expected_version, by) -> int:
         check_settings_key(key)
-        if key == "scope" and value is None:
+        if key in SETTINGS_REQUIRED and value is None:
             raise ValueError("scope cannot be empty")
         with self._tx() as conn:
             self._lock_project(conn, project_id)
@@ -1233,6 +1418,9 @@ class PostgresStore:
             if key == "scope":
                 conn.execute("UPDATE projects SET scope = %s, scope_version = %s WHERE id = %s",
                              (Jsonb(value), version, project_id))
+            elif key == SUBMITTAL_SCOPE_KEY:
+                self._set_kind_state(conn, project_id, "submittal",
+                                     {"scope": value, "scope_version": version}, by)
             else:
                 self._put_config(conn, project_id, key, {"version": version, "value": value})
             self._audit(conn, project_id, by, SETTINGS_AUDIT_ACTIONS[key],
@@ -1532,12 +1720,13 @@ class PostgresStore:
         return out
 
     def get_internal_values(self, project_id, column_ids, view_id, view_created_at,
-                            rfi_ids=None, *, preview=None):
+                            rfi_ids=None, *, preview=None, kind="rfi"):
         sql = _INTERNAL_VALUES_SQL if rfi_ids is None else _INTERNAL_VALUES_BY_ID_SQL
         with self._tx() as conn:
             rows = conn.execute(sql, {"p": project_id, "cols": list(column_ids),
                                       "view": view_id, "created": view_created_at,
-                                      "items": list(rfi_ids or []), "n": preview}).fetchall()
+                                      "items": list(rfi_ids or []), "n": preview,
+                                      "kind": kind}).fetchall()
         return dict(_icol_values(r, preview) for r in rows)
 
     @staticmethod
@@ -2937,66 +3126,95 @@ class PostgresStore:
         if kind not in SYNC_KINDS:
             raise ValueError(f"invalid sync kind {kind!r}")
 
-    def _sync_row(self, conn, project_id, kind) -> dict | None:
-        row = conn.execute(
-            f"SELECT {', '.join(_SYNC_COLS)} FROM sync_state"
-            " WHERE project_id = %s AND kind = %s", (project_id, kind)).fetchone()
-        return dict(zip(_SYNC_COLS, row)) if row else None
+    @staticmethod
+    def _sync_table(item_kind) -> tuple[str, tuple[str, ...]]:
+        """(state table, its columns) of a document kind (constants, never input)."""
+        check_sync_item_kind(item_kind)
+        if item_kind == "rfi":
+            return "sync_state", _SYNC_COLS
+        return "submittal_sync_state", _SUB_SYNC_COLS
 
-    def get_sync_state(self, project_id, kind) -> dict | None:
+    def _sync_row(self, conn, project_id, kind, *, item_kind="rfi") -> dict | None:
+        table, cols = self._sync_table(item_kind)
+        row = conn.execute(
+            f"SELECT {', '.join(cols)} FROM {table}"
+            " WHERE project_id = %s AND kind = %s", (project_id, kind)).fetchone()
+        return dict(zip(cols, row)) if row else None
+
+    def get_sync_state(self, project_id, kind, *, item_kind="rfi") -> dict | None:
         self._check_kind(kind)
         with self._tx() as conn:
-            return self._sync_row(conn, project_id, kind)
+            return self._sync_row(conn, project_id, kind, item_kind=item_kind)
 
-    def start_sync(self, project_id, kind) -> None:
+    def start_sync(self, project_id, kind, *, item_kind="rfi") -> None:
         self._check_kind(kind)
+        t, _ = self._sync_table(item_kind)
         with self._tx() as conn:
             # a previous run still marked "running" never finished: record it as interrupted
             conn.execute(
-                "INSERT INTO sync_state (project_id, kind, last_started_at, heartbeat_at,"
+                f"INSERT INTO {t} (project_id, kind, last_started_at, heartbeat_at,"
                 "  status, counts, warnings)"
                 " VALUES (%(p)s, %(k)s, %(now)s, %(now)s, 'running', '{}', '[]')"
                 " ON CONFLICT (project_id, kind) DO UPDATE SET"
-                "  error = CASE WHEN sync_state.status = 'running' THEN 'interrupted'"
-                "               ELSE sync_state.error END,"
-                "  last_finished_at = CASE WHEN sync_state.status = 'running' THEN %(now)s"
-                "               ELSE sync_state.last_finished_at END,"
+                f"  error = CASE WHEN {t}.status = 'running' THEN 'interrupted'"
+                f"               ELSE {t}.error END,"
+                f"  last_finished_at = CASE WHEN {t}.status = 'running' THEN %(now)s"
+                f"               ELSE {t}.last_finished_at END,"
                 "  last_started_at = %(now)s, heartbeat_at = %(now)s, status = 'running',"
                 "  counts = '{}', warnings = '[]'",
                 {"p": project_id, "k": kind, "now": self.now()})
 
-    def heartbeat(self, project_id, kind) -> None:
+    def heartbeat(self, project_id, kind, *, item_kind="rfi") -> None:
         self._check_kind(kind)
+        t, _ = self._sync_table(item_kind)
         with self._tx() as conn:
-            conn.execute("UPDATE sync_state SET heartbeat_at = %s"
+            conn.execute(f"UPDATE {t} SET heartbeat_at = %s"
                          " WHERE project_id = %s AND kind = %s", (self.now(), project_id, kind))
 
-    def finish_sync(self, project_id, kind, status, counts, warnings, error, watermark) -> None:
+    def finish_sync(self, project_id, kind, status, counts, warnings, error, watermark, *,
+                    item_kind="rfi") -> None:
         self._check_kind(kind)
+        t, _ = self._sync_table(item_kind)
         now = self.now()
         success = now if status in ("ok", "warning") else None
         with self._tx() as conn:
             conn.execute(
-                "INSERT INTO sync_state (project_id, kind, last_finished_at, last_success_at,"
+                f"INSERT INTO {t} (project_id, kind, last_finished_at, last_success_at,"
                 "  watermark, status, counts, warnings, error)"
                 " VALUES (%(p)s, %(k)s, %(now)s, %(success)s, %(wm)s, %(status)s, %(counts)s,"
                 "  %(warnings)s, %(error)s)"
                 " ON CONFLICT (project_id, kind) DO UPDATE SET"
                 "  last_finished_at = excluded.last_finished_at,"
                 "  last_success_at = COALESCE(excluded.last_success_at,"
-                "                             sync_state.last_success_at),"
-                "  watermark = COALESCE(excluded.watermark, sync_state.watermark),"
+                f"                             {t}.last_success_at),"
+                f"  watermark = COALESCE(excluded.watermark, {t}.watermark),"
                 "  status = excluded.status, counts = excluded.counts,"
                 "  warnings = excluded.warnings, error = excluded.error",
                 {"p": project_id, "k": kind, "now": now, "success": success, "wm": watermark,
                  "status": status, "counts": Jsonb(counts or {}),
                  "warnings": Jsonb(list(warnings or [])), "error": error})
 
-    def sync_health(self, project_id) -> dict:
+    def set_submittal_detail_state(self, project_id, *, detail_complete_at=UNSET,
+                                   uncapped_detail_on=UNSET) -> None:
+        cols = {c: v for c, v in (("detail_complete_at", detail_complete_at),
+                                  ("uncapped_detail_on", uncapped_detail_on))
+                if v is not UNSET}
+        if not cols:
+            return
+        names = sorted(cols)  # constants
+        with self._tx() as conn:
+            conn.execute(
+                f"INSERT INTO submittal_sync_state (project_id, kind, {', '.join(names)})"
+                f" VALUES (%s, 'full', {', '.join(['%s'] * len(names))})"
+                " ON CONFLICT (project_id, kind) DO UPDATE SET "
+                + ", ".join(f"{c} = excluded.{c}" for c in names),
+                (project_id, *(cols[c] for c in names)))
+
+    def sync_health(self, project_id, *, item_kind="rfi") -> dict:
         now = self.now()
         with self._tx() as conn:
-            inc = self._sync_row(conn, project_id, "incremental") or {}
-            full = self._sync_row(conn, project_id, "full") or {}
+            inc = self._sync_row(conn, project_id, "incremental", item_kind=item_kind) or {}
+            full = self._sync_row(conn, project_id, "full", item_kind=item_kind) or {}
         running = any(
             st.get("status") == "running" and st.get("heartbeat_at")
             and now - st["heartbeat_at"] <= timedelta(seconds=RUNNING_HEARTBEAT_SECONDS)
@@ -3007,33 +3225,38 @@ class PostgresStore:
         errs = [st for st in (inc, full) if st.get("error")]
         errs.sort(key=lambda st: st.get("last_finished_at") or st.get("last_started_at")
                   or datetime.min.replace(tzinfo=UTC))
-        return {
+        out = {
             "running": bool(running),
             "lastIncrementalSuccessAt": inc_ok.astimezone(UTC).isoformat() if inc_ok else None,
             "lastFullSuccessAt": full_ok.astimezone(UTC).isoformat() if full_ok else None,
             "lastError": errs[-1]["error"] if errs else None,
             "stale": bool(stale),
         }
+        if item_kind != "rfi":
+            done = full.get("detail_complete_at")
+            out["detailCompleteAt"] = done.astimezone(UTC).isoformat() if done else None
+        return out
 
     # ------------------------------------------------------------ sync run history
 
-    def begin_sync_run(self, project_id, kind, trigger, app_version) -> int:
+    def begin_sync_run(self, project_id, kind, trigger, app_version, *, item_kind="rfi") -> int:
         self._check_kind(kind)
+        check_sync_item_kind(item_kind)
         now = self.now()
         with self._tx() as conn:
-            # the caller holds the project's sync lock: an older `running` row is dead
+            # the caller holds the kind's sync lock: an older `running` row of it is dead
             conn.execute(
                 "UPDATE sync_runs SET status = 'interrupted', finished_at = %s"
-                " WHERE project_id = %s AND status = 'running'"
-                "   AND kind IN ('incremental', 'full')", (now, project_id))
+                " WHERE project_id = %s AND status = 'running' AND item_kind = %s"
+                "   AND kind IN ('incremental', 'full')", (now, project_id, item_kind))
             return conn.execute(
                 "INSERT INTO sync_runs (project_id, platform_project_id, kind, trigger, status,"
-                "  started_at, app_version)"
+                "  started_at, app_version, item_kind)"
                 " SELECT %(p)s, (SELECT connector_settings->>'project_id' FROM projects"
-                "                WHERE id = %(p)s), %(k)s, %(t)s, 'running', %(now)s, %(v)s"
-                " RETURNING id",
+                "                WHERE id = %(p)s), %(k)s, %(t)s, 'running', %(now)s, %(v)s,"
+                "  %(ik)s RETURNING id",
                 {"p": project_id, "k": kind, "t": trigger, "now": now,
-                 "v": app_version}).fetchone()[0]
+                 "v": app_version, "ik": item_kind}).fetchone()[0]
 
     def finish_sync_run(self, run_id, status, changed, counts, warnings, error,
                         durations_ms) -> None:
@@ -3050,7 +3273,8 @@ class PostgresStore:
             conn.execute("UPDATE sync_runs SET acc_calls = %s, acc = %s WHERE id = %s",
                          (int(total), Jsonb(dict(by_template or {})), run_id))
 
-    # `stopped` (never judged from started_at: a healthy full sync runs many minutes)
+    # `stopped` (never judged from started_at: a healthy full sync runs many minutes), against
+    # the run's own kind: its state row and the newest run of (project, item kind, kind)
     _SYNC_RUN_SELECT = (
         "SELECT r.id, r.project_id, r.platform_project_id, r.kind, r.trigger, r.status,"
         " r.started_at, r.finished_at, r.changed, r.error, r.acc_calls, r.app_version,"
@@ -3059,9 +3283,32 @@ class PostgresStore:
         "   OR ss.heartbeat_at IS NULL"
         "   OR ss.heartbeat_at < %(now)s - make_interval(secs => %(beat)s)"
         "   OR r.id <> (SELECT max(x.id) FROM sync_runs x"
-        "               WHERE x.project_id = r.project_id AND x.kind = r.kind)))")
+        "               WHERE x.project_id = r.project_id AND x.item_kind = r.item_kind"
+        "               AND x.kind = r.kind)))")
+    # the state rows a run is judged against, per document kind (None = every kind)
+    _SYNC_RUN_STATE = {
+        "rfi": " FROM sync_runs r LEFT JOIN sync_state ss"
+               " ON ss.project_id = r.project_id AND ss.kind = r.kind",
+        "submittal": " FROM sync_runs r LEFT JOIN submittal_sync_state ss"
+                     " ON ss.project_id = r.project_id AND ss.kind = r.kind",
+        None: " FROM sync_runs r LEFT JOIN ("
+              "SELECT project_id, kind, status, heartbeat_at, 'rfi'::text AS item_kind"
+              " FROM sync_state UNION ALL"
+              " SELECT project_id, kind, status, heartbeat_at, 'submittal'"
+              " FROM submittal_sync_state) ss"
+              " ON ss.project_id = r.project_id AND ss.kind = r.kind"
+              " AND ss.item_kind = r.item_kind",
+    }
 
-    def list_sync_runs(self, project_ids, kind, limit, before_id) -> list[dict]:
+    def _run_from(self, item_kind, where: list[str], args: dict) -> str:
+        if item_kind is not None:
+            check_sync_item_kind(item_kind)
+            where.append("r.item_kind = %(ik)s")
+            args["ik"] = item_kind
+        return self._SYNC_RUN_STATE[item_kind]
+
+    def list_sync_runs(self, project_ids, kind, limit, before_id, *,
+                       item_kind="rfi") -> list[dict]:
         where, args = [], {"now": self.now(), "beat": RUNNING_HEARTBEAT_SECONDS,
                            "limit": sync_run_limit(limit)}
         if project_ids is not None:
@@ -3073,54 +3320,419 @@ class PostgresStore:
         if before_id is not None:
             where.append("r.id < %(before)s")
             args["before"] = int(before_id)
+        source = self._run_from(item_kind, where, args)
+        keys = SYNC_RUN_LIST_KEYS + (("item_kind",) if item_kind is None else ())
         with self._tx() as conn:
             rows = conn.execute(
-                self._SYNC_RUN_SELECT + " FROM sync_runs r LEFT JOIN sync_state ss"
-                " ON ss.project_id = r.project_id AND ss.kind = r.kind"
-                + (" WHERE " + " AND ".join(where) if where else "")
+                self._SYNC_RUN_SELECT + (", r.item_kind" if item_kind is None else "")
+                + source + (" WHERE " + " AND ".join(where) if where else "")
                 + " ORDER BY r.id DESC LIMIT %(limit)s", args).fetchall()
-        return [dict(zip(SYNC_RUN_LIST_KEYS, row)) for row in rows]
+        return [dict(zip(keys, row)) for row in rows]
 
-    def get_sync_run(self, run_id) -> dict | None:
+    def get_sync_run(self, run_id, *, item_kind="rfi") -> dict | None:
+        where, args = ["r.id = %(id)s"], {"now": self.now(), "beat": RUNNING_HEARTBEAT_SECONDS,
+                                          "id": int(run_id)}
+        source = self._run_from(item_kind, where, args)
+        keys = (SYNC_RUN_LIST_KEYS + SYNC_RUN_DETAIL_KEYS
+                + (("item_kind",) if item_kind is None else ()))
         with self._tx() as conn:
             row = conn.execute(
                 self._SYNC_RUN_SELECT + ", r.counts, r.warnings, r.durations_ms, r.acc"
-                " FROM sync_runs r LEFT JOIN sync_state ss"
-                " ON ss.project_id = r.project_id AND ss.kind = r.kind WHERE r.id = %(id)s",
-                {"now": self.now(), "beat": RUNNING_HEARTBEAT_SECONDS,
-                 "id": int(run_id)}).fetchone()
-        return None if row is None else dict(zip(SYNC_RUN_LIST_KEYS + SYNC_RUN_DETAIL_KEYS,
-                                                 row))
+                + (", r.item_kind" if item_kind is None else "")
+                + source + " WHERE " + " AND ".join(where), args).fetchone()
+        return None if row is None else dict(zip(keys, row))
 
-    def sync_run_summary(self, project_ids, since, tz=SYNC_TZ_NAME) -> list[dict]:
+    def sync_run_summary(self, project_ids, since, tz=SYNC_TZ_NAME, *,
+                         item_kind="rfi") -> list[dict]:
         args = {"since": since, "tz": tz}
         where = "started_at >= %(since)s"
         if project_ids is not None:
             where += " AND project_id = ANY(%(pids)s)"
             args["pids"] = list(project_ids)
+        if item_kind is not None:
+            check_sync_item_kind(item_kind)
+            where += " AND item_kind = %(ik)s"
+            args["ik"] = item_kind
         with self._tx() as conn:
             rows = conn.execute(
                 "SELECT project_id, (started_at AT TIME ZONE %(tz)s)::date AS day, kind,"
-                " count(*), count(*) FILTER (WHERE status = 'error'),"
+                " item_kind, count(*), count(*) FILTER (WHERE status = 'error'),"
                 " sum(changed) FILTER (WHERE kind = 'full'),"
                 " percentile_disc(0.95) WITHIN GROUP"
                 "   (ORDER BY extract(epoch FROM finished_at - started_at) * 1000)"
-                f" FROM sync_runs WHERE {where} GROUP BY 1, 2, 3 ORDER BY 1, 2, 3",
+                f" FROM sync_runs WHERE {where} GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4",
                 args).fetchall()
-        return [{"project_id": pid, "day": day, "kind": kind, "runs": int(n),
+        return [{"project_id": pid, "day": day, "kind": kind, "item_kind": ik, "runs": int(n),
                  "errors": int(errors), "changed": None if changed is None else int(changed),
                  "p95_ms": None if p95 is None else round(float(p95), 1)}
-                for pid, day, kind, n, errors, changed, p95 in rows]
+                for pid, day, kind, ik, n, errors, changed, p95 in rows]
 
-    def prune_sync_runs(self, project_id, now) -> int:
+    def prune_sync_runs(self, project_id, now, *, item_kind="rfi") -> int:
+        if item_kind is not None:
+            check_sync_item_kind(item_kind)
         with self._tx() as conn:
             cur = conn.execute(
                 "DELETE FROM sync_runs WHERE project_id = %s AND ("
                 " (kind = 'incremental' AND started_at < %s)"
-                " OR (kind = 'full' AND started_at < %s))",
+                " OR (kind = 'full' AND started_at < %s))"
+                + ("" if item_kind is None else " AND item_kind = %s"),
                 (project_id, now - timedelta(days=SYNC_RUN_KEEP_DAYS["incremental"]),
-                 now - timedelta(days=SYNC_RUN_KEEP_DAYS["full"])))
+                 now - timedelta(days=SYNC_RUN_KEEP_DAYS["full"]),
+                 *(() if item_kind is None else (item_kind,))))
             return cur.rowcount
+
+    # ------------------------------------------------------------ submittals (migration 22)
+
+    def upsert_submittals(self, project_id, rows, *, now) -> dict[str, int]:
+        folded: dict[str, SubmittalUpsert] = {}
+        for r in rows:
+            folded[str(r.id)] = r
+        ids = sorted(folded)  # stable lock order
+        inserted: set[str] = set()
+        updated: set[str] = set()
+        for start in range(0, len(ids), BATCH_SIZE):
+            batch = ids[start:start + BATCH_SIZE]
+            rs = [folded[i] for i in batch]
+            data = [submittal_stored_data(r.data) for r in rs]
+            with self._tx() as conn:
+                done = conn.execute(_SUB_UPSERT, {
+                    "pid": project_id, "now": now, "ids": batch,
+                    "src": [str(((d.get("source") or {}).get("name")) or "acc") for d in data],
+                    "num": [r.number for r in rs], "ns": [r.number_sort for r in rs],
+                    "title": [r.title for r in rs], "state": [r.state for r in rs],
+                    "rev": [r.revision for r in rs], "spec": [r.spec_section for r in rs],
+                    "pkg": [r.package for r in rs], "due": [r.due_date for r in rs],
+                    "ros": [r.required_on_site_date for r in rs],
+                    "upd": [r.source_updated_at for r in rs],
+                    "sc": [bool(r.in_scope) for r in rs], "data": [Jsonb(d) for d in data],
+                }).fetchall()
+                for sid, is_new in done:
+                    (inserted if is_new else updated).add(sid)
+                user = self._identity_user(conn, project_id)
+                derived = conn.execute(_SUB_DERIVED_UPSERT, {
+                    "pid": project_id, "now": now, "user": user, "src": "list", "ids": batch,
+                    "parties": [Jsonb(list(r.parties or [])) for r in rs],
+                    "g": [r.view_group for r in rs], "tp": [bool(r.took_part) for r in rs],
+                    "sb": [_seen_by_param(r.seen_by) for r in rs],
+                }).fetchall()
+                updated |= {r[0] for r in derived}
+                seen = [r.id for r in rs if r.took_part]
+                if seen:
+                    conn.execute(_SUB_LAST_SEEN, {"pid": project_id, "now": now, "ids": seen})
+        updated -= inserted
+        return {"inserted": len(inserted), "updated": len(updated),
+                "unchanged": len(ids) - len(inserted) - len(updated)}
+
+    def submittal_rederive_rows(self, project_id) -> list[tuple[StoredSubmittal, dict]]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT {_SUB_COLS}, {_SUB_DERIVED_SELECT} FROM {_SUB_FROM_ALL}"
+                " WHERE s.project_id = %s AND s.deleted_at IS NULL ORDER BY s.id",
+                (project_id,)).fetchall()
+        n = len(_SUB_COL_NAMES)
+        return [(_submittal(r[:n]), _sub_derived(r[n:])) for r in rows]
+
+    def apply_submittal_derivations(self, project_id, rows, *, now) -> dict[str, int]:
+        out = {"marked": 0, "unmarked": 0, "regrouped": 0, "rescoped": 0, "unchanged": 0}
+        folded = {str(r.id): r for r in rows}
+        ids = sorted(folded)
+        for start in range(0, len(ids), BATCH_SIZE):
+            batch = ids[start:start + BATCH_SIZE]
+            with self._tx() as conn:
+                user = self._identity_user(conn, project_id)
+                cur = {r[0]: r[1:] for r in conn.execute(
+                    "SELECT s.id, s.in_scope, d.id IS NOT NULL, d.view_group,"
+                    " d.nya_first_seen_at, d.nya_seen_source, d.nya_seen_account,"
+                    " d.nya_observed_at, d.nya_seen_by, d.received_at, d.responded_at"
+                    " FROM submittals s LEFT JOIN submittal_derived d"
+                    "  ON d.project_id = s.project_id AND d.id = s.id"
+                    " WHERE s.project_id = %s AND s.id = ANY(%s) ORDER BY s.id"
+                    " FOR UPDATE OF s", (project_id, batch)).fetchall()}
+                for sid in batch:
+                    if sid not in cur:
+                        continue
+                    r = folded[sid]
+                    (in_scope, has_row, group, mark, src, account, observed, seen_by,
+                     received, responded) = cur[sid]
+                    new = plan_submittal_derivation(r, now, user, mark, src, account,
+                                                    observed, seen_by)
+                    written = False
+                    after = (r.view_group, *new, r.received_at, r.responded_at)
+                    before = (group, mark, src, account, observed, seen_by or None, received,
+                              responded)
+                    if not has_row or after != before:
+                        conn.execute(_SUB_DERIVE_WRITE, {
+                            "pid": project_id, "id": sid, "g": r.view_group, "mark": new[0],
+                            "src": new[1], "acct": new[2], "obs": new[3],
+                            "sb": _seen_by_param(new[4]), "rec": r.received_at,
+                            "resp": r.responded_at})
+                        written = True
+                    if bool(in_scope) != bool(r.in_scope):
+                        conn.execute("UPDATE submittals SET in_scope = %s"
+                                     " WHERE project_id = %s AND id = %s",
+                                     (bool(r.in_scope), project_id, sid))
+                        out["rescoped"] += 1
+                        written = True
+                    if mark is None and new[0] is not None:
+                        out["marked"] += 1
+                    elif mark is not None and new[0] is None:
+                        out["unmarked"] += 1
+                    if group != r.view_group:
+                        out["regrouped"] += 1
+                    if not written:
+                        out["unchanged"] += 1
+        return out
+
+    def set_submittal_detail(self, project_id, sid, *, revisions, parties, received_at,
+                             responded_at, took_part, view_group, sig, now,
+                             seen_by=None) -> bool:
+        with self._tx() as conn:
+            if conn.execute("SELECT 1 FROM submittals WHERE project_id = %s AND id = %s"
+                            " FOR UPDATE", (project_id, sid)).fetchone() is None:
+                raise KeyError(sid)
+            changed = conn.execute(
+                "UPDATE submittals SET has_detail = true"
+                " WHERE project_id = %s AND id = %s AND NOT has_detail",
+                (project_id, sid)).rowcount > 0
+            changed |= conn.execute(_SUB_DETAIL_UPSERT, {
+                "pid": project_id, "id": sid, "parties": Jsonb(list(parties or [])),
+                "revs": Jsonb(list(revisions or [])), "rec": received_at, "resp": responded_at,
+                "g": view_group, "tp": bool(took_part), "now": now,
+                "user": self._identity_user(conn, project_id),
+                "sb": _seen_by_param(seen_by)}).fetchone() is not None
+            conn.execute(_SUB_CRAWL_DETAIL, {"pid": project_id, "id": sid, "sig": sig,
+                                             "now": now})
+            if took_part:
+                conn.execute(_SUB_LAST_SEEN, {"pid": project_id, "now": now, "ids": [sid]})
+        return changed
+
+    def set_submittal_detail_error(self, project_id, sid, error, *, inaccessible, now) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO submittal_crawl AS c (project_id, id, detail_attempted_at,"
+                "  detail_error) VALUES (%(pid)s, %(id)s, %(now)s, %(err)s)"
+                " ON CONFLICT (project_id, id) DO UPDATE SET"
+                "  detail_attempted_at = excluded.detail_attempted_at,"
+                "  detail_error = excluded.detail_error",
+                {"pid": project_id, "id": sid, "now": now, "err": str(error)})
+            if inaccessible:
+                # once: re-marking an already marked item writes no view-input column
+                conn.execute(
+                    "INSERT INTO submittal_derived AS d (project_id, id, inaccessible_at)"
+                    " VALUES (%(pid)s, %(id)s, %(now)s)"
+                    " ON CONFLICT (project_id, id) DO UPDATE SET"
+                    "  inaccessible_at = excluded.inaccessible_at, view_group = NULL"
+                    " WHERE d.inaccessible_at IS NULL",
+                    {"pid": project_id, "id": sid, "now": now})
+
+    def submittal_detail_unattempted(self, project_id, *, limit) -> list[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT s.id FROM {_SUB_FROM_ALL} WHERE s.project_id = %s"
+                f" AND s.deleted_at IS NULL AND NOT {_SUB_IGNORED}"
+                " AND c.detail_attempted_at IS NULL ORDER BY s.id LIMIT %s",
+                (project_id, max(0, int(limit)))).fetchall()
+        return [r[0] for r in rows]
+
+    def submittal_detail_due(self, project_id, *, limit, open_slice, now) -> list[str]:
+        live = (f"s.project_id = %(p)s AND s.deleted_at IS NULL AND NOT {_SUB_IGNORED}")
+        with self._tx() as conn:
+            due = [r[0] for r in conn.execute(
+                f"SELECT s.id FROM {_SUB_FROM_ALL} WHERE {live}"
+                f" AND (c.detail_read_at IS NULL OR c.detail_sig IS DISTINCT FROM {_SUB_SIG})"
+                " ORDER BY c.detail_read_at IS NOT NULL, c.detail_attempted_at NULLS FIRST,"
+                " s.id LIMIT %(n)s", {"p": project_id, "n": max(0, int(limit))}).fetchall()]
+            if open_slice and open_slice > 0:
+                due += [r[0] for r in conn.execute(
+                    f"SELECT s.id FROM {_SUB_FROM_ALL} WHERE {live}"
+                    " AND s.state = ANY(%(open)s) AND NOT (s.id = ANY(%(due)s))"
+                    " ORDER BY c.detail_read_at NULLS FIRST, s.id LIMIT %(n)s",
+                    {"p": project_id, "open": sorted(SUBMITTAL_OPEN_STATES), "due": due,
+                     "n": int(open_slice)}).fetchall()]
+        return due
+
+    def submittal_current_sigs(self, project_id) -> dict[str, str]:
+        with self._tx() as conn:
+            rows = conn.execute(f"SELECT s.id, {_SUB_SIG} FROM submittals s"
+                                " WHERE s.project_id = %s AND s.deleted_at IS NULL",
+                                (project_id,)).fetchall()
+        return dict(rows)
+
+    def set_submittal_files(self, project_id, sid, files, sig, *, error=None, now) -> bool:
+        with self._tx() as conn:
+            if error is not None:  # earlier files and signature kept
+                conn.execute(
+                    "INSERT INTO submittal_crawl AS c (project_id, id, files_error)"
+                    " VALUES (%s, %s, %s) ON CONFLICT (project_id, id) DO UPDATE SET"
+                    " files_error = excluded.files_error", (project_id, sid, str(error)))
+                return False
+            changed = conn.execute(
+                "INSERT INTO submittal_derived AS d (project_id, id, files)"
+                " VALUES (%s, %s, %s) ON CONFLICT (project_id, id) DO UPDATE SET"
+                " files = excluded.files WHERE d.files IS DISTINCT FROM excluded.files"
+                " RETURNING 1", (project_id, sid, Jsonb(list(files or [])))
+            ).fetchone() is not None
+            conn.execute(
+                "INSERT INTO submittal_crawl AS c (project_id, id, files_sig, files_read_at,"
+                "  files_error) VALUES (%s, %s, %s, %s, NULL)"
+                " ON CONFLICT (project_id, id) DO UPDATE SET files_sig = excluded.files_sig,"
+                " files_read_at = excluded.files_read_at, files_error = NULL",
+                (project_id, sid, sig, now))
+        return changed
+
+    def submittal_files_due(self, project_id, *, limit) -> list[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT s.id FROM {_SUB_FROM_ALL} WHERE s.project_id = %(p)s"
+                f" AND s.deleted_at IS NULL AND NOT {_SUB_IGNORED}"
+                " AND (c.files_read_at IS NULL OR c.files_error IS NOT NULL"
+                f"  OR c.files_sig IS NULL OR NOT (c.files_sig = {_SUB_FILES_BASE}"
+                f"  OR left(c.files_sig, length({_SUB_FILES_BASE}) + 1)"
+                f"     = {_SUB_FILES_BASE} || '|'))"
+                " ORDER BY c.files_read_at IS NOT NULL, c.files_read_at, s.id LIMIT %(n)s",
+                {"p": project_id, "n": max(0, int(limit))}).fetchall()
+        return [r[0] for r in rows]
+
+    def submittal_live_ids(self, project_id) -> set[str]:
+        with self._tx() as conn:
+            rows = conn.execute("SELECT id FROM submittals WHERE project_id = %s"
+                                " AND deleted_at IS NULL", (project_id,)).fetchall()
+        return {r[0] for r in rows}
+
+    def mark_submittals_deleted(self, project_id, ids, *, now) -> int:
+        ids = sorted({str(i) for i in ids})
+        written = 0
+        for start in range(0, len(ids), BATCH_SIZE):
+            with self._tx() as conn:
+                written += conn.execute(
+                    "UPDATE submittals SET deleted_at = %s WHERE project_id = %s"
+                    " AND id = ANY(%s) AND deleted_at IS NULL",
+                    (now, project_id, ids[start:start + BATCH_SIZE])).rowcount
+        return written
+
+    def get_submittal(self, project_id, sid) -> StoredSubmittal | None:
+        with self._tx() as conn:
+            row = conn.execute(f"SELECT {_SUB_COLS} FROM {_SUB_FROM}"
+                               " WHERE s.project_id = %s AND s.id = %s",
+                               (project_id, sid)).fetchone()
+        return _submittal(row) if row else None
+
+    def get_submittal_derived(self, project_id, sid) -> dict | None:
+        with self._tx() as conn:
+            row = conn.execute(
+                f"SELECT {_SUB_DERIVED_SELECT}, d.id IS NOT NULL OR c.id IS NOT NULL"
+                " FROM (SELECT %(p)s::text AS project_id, %(id)s::text AS id) k"
+                " LEFT JOIN submittal_derived d ON d.project_id = k.project_id AND d.id = k.id"
+                " LEFT JOIN submittal_crawl c ON c.project_id = k.project_id AND c.id = k.id",
+                {"p": project_id, "id": sid}).fetchone()
+        return _sub_derived(row[:-1]) if row[-1] else None
+
+    def find_submittals_by_number(self, project_id, text, *, limit=FIND_LIMIT):
+        q = (text or "").strip().lower()
+        if not q:
+            return []
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT {_SUB_COLS} FROM {_SUB_FROM} WHERE s.project_id = %(p)s"
+                f" AND s.deleted_at IS NULL AND s.number IS NOT NULL AND NOT {_SUB_IGNORED}"
+                " AND (lower(s.number) LIKE %(pref)s ESCAPE '!'"
+                "  OR strpos(lower(COALESCE(s.title, '')), %(q)s) > 0)"
+                " ORDER BY lower(s.number) = %(q)s DESC,"
+                "  lower(s.number) LIKE %(pref)s ESCAPE '!' DESC,"
+                "  s.number COLLATE \"C\", s.id COLLATE \"C\" LIMIT %(n)s",
+                {"p": project_id, "q": q, "pref": _like_prefix(q),
+                 "n": max(FIND_CANDIDATES, 5 * int(limit))}).fetchall()
+        return rank_submittal_matches([_submittal(r) for r in rows], q, limit)
+
+    def submittal_numbers(self, project_id, ids) -> dict[str, str | None]:
+        ids = list(dict.fromkeys(ids))
+        if not ids:
+            return {}
+        with self._tx() as conn:
+            rows = conn.execute("SELECT id, number FROM submittals WHERE project_id = %s"
+                                " AND id = ANY(%s)", (project_id, ids)).fetchall()
+        return {i: (n or None) for i, n in rows}
+
+    def set_submittal_scope(self, project_id, in_scope_ids, *, scope_hash) -> int:
+        ids = sorted({str(i) for i in in_scope_ids})
+        with self._tx() as conn:
+            n = conn.execute(
+                "UPDATE submittals SET in_scope = (id = ANY(%(ids)s))"
+                " WHERE project_id = %(p)s AND in_scope IS DISTINCT FROM (id = ANY(%(ids)s))",
+                {"p": project_id, "ids": ids}).rowcount
+            self._set_kind_state(conn, project_id, "submittal", {"scope_hash": scope_hash})
+        return n
+
+    def get_submittal_lookups(self, project_id) -> dict[str, dict]:
+        with self._tx() as conn:
+            rows = conn.execute("SELECT list, data FROM submittal_lookups"
+                                " WHERE project_id = %s ORDER BY list", (project_id,)).fetchall()
+        return dict(rows)
+
+    def set_submittal_lookups(self, project_id, lists, *, now) -> bool:
+        check_lookup_lists(lists)
+        changed = False
+        with self._tx() as conn:
+            for name in sorted(lists):
+                changed |= conn.execute(
+                    "INSERT INTO submittal_lookups AS l (project_id, list, data, read_at)"
+                    " VALUES (%s, %s, %s, %s) ON CONFLICT (project_id, list) DO UPDATE SET"
+                    " data = excluded.data, read_at = excluded.read_at"
+                    " WHERE l.data IS DISTINCT FROM excluded.data RETURNING 1",
+                    (project_id, name, Jsonb(lists[name] or {}), now)).fetchone() is not None
+        return changed
+
+    def get_kind_state(self, project_id, kind) -> dict:
+        check_state_kind(kind)
+        with self._tx() as conn:
+            row = conn.execute(f"SELECT {', '.join(KIND_STATE_COLS)} FROM item_kind_state"
+                               " WHERE project_id = %s AND item_kind = %s",
+                               (project_id, kind)).fetchone()
+        if row is None:
+            return {c: (0 if c == "scope_version" else None) for c in KIND_STATE_COLS}
+        return dict(zip(KIND_STATE_COLS, row))
+
+    def set_kind_state(self, project_id, kind, **fields) -> bool:
+        check_state_kind(kind)
+        fields = check_kind_state_fields(fields)
+        if not fields:
+            return False
+        with self._tx() as conn:
+            return self._set_kind_state(conn, project_id, kind, fields)
+
+    def _set_kind_state(self, conn, project_id, kind, fields: dict, by: str = "system") -> bool:
+        cols = sorted(fields)  # whitelisted names (KIND_STATE_FIELDS / scope columns)
+        vals = [Jsonb(fields[c]) if c in ("account_parties", "scope") and fields[c] is not None
+                else fields[c] for c in cols]
+        sql = (f"INSERT INTO item_kind_state AS k (project_id, item_kind, {', '.join(cols)},"
+               " updated_at, updated_by)"
+               f" VALUES (%s, %s, {', '.join(['%s'] * len(cols))}, %s, %s)"
+               " ON CONFLICT (project_id, item_kind) DO UPDATE SET "
+               + ", ".join(f"{c} = excluded.{c}" for c in cols)
+               + ", updated_at = excluded.updated_at, updated_by = excluded.updated_by"
+               f" WHERE ROW({', '.join(f'k.{c}' for c in cols)})"
+               f" IS DISTINCT FROM ROW({', '.join(f'excluded.{c}' for c in cols)}) RETURNING 1")
+        return conn.execute(sql, (project_id, kind, *vals, self.now(), by)
+                            ).fetchone() is not None
+
+    def set_item_kinds(self, project_id, kinds, by) -> dict:
+        after = checked_item_kinds(kinds)
+        with self._tx() as conn:
+            row = conn.execute("SELECT item_kinds FROM projects WHERE id = %s FOR UPDATE",
+                               (project_id,)).fetchone()
+            if row is None:
+                raise KeyError(project_id)
+            before = list(row[0] or [item_kinds.RFI])
+            if before == after:
+                row = conn.execute(f"SELECT {_PROJECT_COLS} FROM projects WHERE id = %s",
+                                   (project_id,)).fetchone()
+                return _project(row)
+            row = conn.execute(
+                "UPDATE projects SET item_kinds = %s, updated_at = %s, updated_by = %s"
+                f" WHERE id = %s RETURNING {_PROJECT_COLS}",
+                (Jsonb(after), self.now(), by, project_id)).fetchone()
+            self._audit(conn, project_id, by, "item_kinds_set", {"before": before, "after": after})
+        return _project(row)
 
     # ------------------------------------------------------------ visits
 

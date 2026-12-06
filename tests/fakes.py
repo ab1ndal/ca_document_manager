@@ -109,7 +109,26 @@ from backend.store import (
     rule_audit,
     rule_audit_detail,
     sort_rules,
+    KIND_STATE_COLS,
+    SUBMITTAL_CRAWL_COLS,
+    SUBMITTAL_DERIVED_COLS,
+    SUBMITTAL_SCOPE_KEY,
+    SUBMITTAL_SYNC_EXTRA_COLS,
+    SETTINGS_REQUIRED,
+    StoredSubmittal,
+    check_kind_state_fields,
+    check_lookup_lists,
+    check_state_kind,
+    check_sync_item_kind,
+    checked_item_kinds,
+    files_sig_current,
+    plan_submittal_derivation,
+    rank_submittal_matches,
+    submittal_content,
+    submittal_stored_data,
+    union_seen_by,
 )
+from backend import submittal_rules
 
 UTC = timezone.utc
 
@@ -224,6 +243,15 @@ class InMemoryStore:
         self._internal_vals: dict[tuple[str, str, str], dict] = {}
         self._internal_stamp: dict[str, int] = {}  # pid -> bumped by every changing write
         self._generation = 0  # view_generation's context part: moved by write methods
+        # submittals (migration 22): (pid, id) -> record / derived (view inputs) / crawl
+        # (bookkeeping); (pid, list) -> (data, read_at); (pid, mode) -> sync state;
+        # (pid, kind) -> item_kind_state
+        self._subs: dict[tuple[str, str], dict] = {}
+        self._sub_derived: dict[tuple[str, str], dict] = {}
+        self._sub_crawl: dict[tuple[str, str], dict] = {}
+        self._sub_lookups: dict[tuple[str, str], tuple] = {}
+        self._sub_sync: dict[tuple[str, str], dict] = {}
+        self._kind_state: dict[tuple[str, str], dict] = {}
         self._row_generation = 0  # its rows part (RFI rows, derived rows, view decisions)
 
     # ------------------------------------------------------------ credentials
@@ -1132,13 +1160,13 @@ class InMemoryStore:
             return out
 
     def get_internal_values(self, project_id, column_ids, view_id, view_created_at,
-                            rfi_ids=None, *, preview=None):
+                            rfi_ids=None, *, preview=None, kind="rfi"):
         with self._lock:
             view = {"id": view_id, "created_at": view_created_at}
             cols = self._internal_cols.get(project_id, {})
             listable = {cid: cols[cid] for cid in column_ids
                         if cid in cols and cols[cid]["archivedAt"] is None
-                        and cols[cid]["itemKind"] == "rfi" and ic.may_list(cols[cid], view)}
+                        and cols[cid]["itemKind"] == kind and ic.may_list(cols[cid], view)}
             want = None if rfi_ids is None else set(rfi_ids)
             found: dict[str, tuple[dict, set]] = {}
             for (p, cid, item), v in self._internal_vals.items():
@@ -1643,6 +1671,10 @@ class InMemoryStore:
             return copy.deepcopy(p)
 
     def _settings_doc(self, project_id, key) -> dict:
+        if key == SUBMITTAL_SCOPE_KEY:  # item_kind_state, never the projects row
+            row = self._kind_state.get((project_id, "submittal"))
+            return ({"version": row["scope_version"], "value": copy.deepcopy(row["scope"])}
+                    if row else {"version": 0, "value": None})
         if key == "scope":
             self._need_project(project_id)
             p = self._projects[project_id]
@@ -1657,7 +1689,7 @@ class InMemoryStore:
 
     def put_settings_doc(self, project_id, key, value, expected_version, by) -> int:
         check_settings_key(key)
-        if key == "scope" and value is None:
+        if key in SETTINGS_REQUIRED and value is None:
             raise ValueError("scope cannot be empty")
         with self._lock:
             self._need_project(project_id)
@@ -1668,6 +1700,9 @@ class InMemoryStore:
             if key == "scope":
                 p = self._projects[project_id]
                 p["scope"], p["scope_version"] = copy.deepcopy(value), version
+            elif key == SUBMITTAL_SCOPE_KEY:
+                self._put_kind_state(project_id, "submittal",
+                                     {"scope": value, "scope_version": version}, by)
             else:
                 self._config[(project_id, key)] = {"version": version,
                                                    "value": copy.deepcopy(value)}
@@ -1731,42 +1766,62 @@ class InMemoryStore:
         if kind not in SYNC_KINDS:
             raise ValueError(f"invalid sync kind {kind!r}")
 
-    def get_sync_state(self, project_id, kind) -> dict | None:
+    def _sync_rows(self, item_kind) -> dict:
+        """The kind's sync-state rows (`sync_state` / `submittal_sync_state`)."""
+        check_sync_item_kind(item_kind)
+        return self._sync if item_kind == "rfi" else self._sub_sync
+
+    @staticmethod
+    def _new_sync_row(item_kind) -> dict:
+        row = {"last_started_at": None, "last_finished_at": None, "last_success_at": None,
+               "heartbeat_at": None, "watermark": None, "status": None, "counts": {},
+               "warnings": [], "error": None}
+        if item_kind != "rfi":
+            row.update({c: None for c in SUBMITTAL_SYNC_EXTRA_COLS})
+        return row
+
+    def get_sync_state(self, project_id, kind, *, item_kind="rfi") -> dict | None:
         self._check_kind(kind)
+        rows = self._sync_rows(item_kind)
         with self._lock:
-            st = self._sync.get((project_id, kind))
+            st = rows.get((project_id, kind))
             return copy.deepcopy(st) if st else None
 
-    def start_sync(self, project_id, kind) -> None:
+    def start_sync(self, project_id, kind, *, item_kind="rfi") -> None:
         self._check_kind(kind)
+        rows = self._sync_rows(item_kind)
         with self._lock:
             now = self.now()
-            st = self._sync.get((project_id, kind))
+            st = rows.get((project_id, kind))
             if st is None:
-                st = {"last_started_at": None, "last_finished_at": None, "last_success_at": None,
-                      "heartbeat_at": None, "watermark": None, "status": None, "counts": {},
-                      "warnings": [], "error": None}
-                self._sync[(project_id, kind)] = st
+                st = self._new_sync_row(item_kind)
+                rows[(project_id, kind)] = st
             elif st["status"] == "running":
                 # previous run never finished: record it, and keep the error visible
                 st.update(status="error", error="interrupted", last_finished_at=now)
             st.update(last_started_at=now, heartbeat_at=now, status="running",
                       counts={}, warnings=[])
 
-    def heartbeat(self, project_id, kind) -> None:
+    def heartbeat(self, project_id, kind, *, item_kind="rfi") -> None:
         self._check_kind(kind)
+        rows = self._sync_rows(item_kind)
         with self._lock:
-            st = self._sync.get((project_id, kind))
+            st = rows.get((project_id, kind))
             if st is not None:
                 st["heartbeat_at"] = self.now()
 
-    def finish_sync(self, project_id, kind, status, counts, warnings, error, watermark) -> None:
+    def finish_sync(self, project_id, kind, status, counts, warnings, error, watermark, *,
+                    item_kind="rfi") -> None:
         self._check_kind(kind)
+        rows = self._sync_rows(item_kind)
         with self._lock:
             now = self.now()
-            st = self._sync.setdefault((project_id, kind), {
-                "last_started_at": None, "last_success_at": None, "heartbeat_at": None,
-                "watermark": None})
+            if item_kind == "rfi":
+                st = rows.setdefault((project_id, kind), {
+                    "last_started_at": None, "last_success_at": None, "heartbeat_at": None,
+                    "watermark": None})
+            else:
+                st = rows.setdefault((project_id, kind), self._new_sync_row(item_kind))
             st.update(last_finished_at=now, status=status, counts=copy.deepcopy(counts or {}),
                       warnings=list(warnings or []), error=error)
             if watermark is not None:
@@ -1774,11 +1829,22 @@ class InMemoryStore:
             if status in ("ok", "warning"):
                 st["last_success_at"] = now
 
-    def sync_health(self, project_id) -> dict:
+    def set_submittal_detail_state(self, project_id, *, detail_complete_at=UNSET,
+                                   uncapped_detail_on=UNSET) -> None:
+        with self._lock:
+            st = self._sub_sync.setdefault((project_id, "full"),
+                                           self._new_sync_row("submittal"))
+            if detail_complete_at is not UNSET:
+                st["detail_complete_at"] = detail_complete_at
+            if uncapped_detail_on is not UNSET:
+                st["uncapped_detail_on"] = uncapped_detail_on
+
+    def sync_health(self, project_id, *, item_kind="rfi") -> dict:
+        rows = self._sync_rows(item_kind)
         with self._lock:
             now = self.now()
-            inc = self._sync.get((project_id, "incremental")) or {}
-            full = self._sync.get((project_id, "full")) or {}
+            inc = rows.get((project_id, "incremental")) or {}
+            full = rows.get((project_id, "full")) or {}
             running = any(
                 st.get("status") == "running" and st.get("heartbeat_at")
                 and now - st["heartbeat_at"] <= timedelta(seconds=RUNNING_HEARTBEAT_SECONDS)
@@ -1789,23 +1855,28 @@ class InMemoryStore:
             errs = [st for st in (inc, full) if st.get("error")]
             errs.sort(key=lambda st: st.get("last_finished_at") or st.get("last_started_at")
                       or datetime.min.replace(tzinfo=UTC))
-            return {
+            out = {
                 "running": bool(running),
                 "lastIncrementalSuccessAt": inc_ok.isoformat() if inc_ok else None,
                 "lastFullSuccessAt": full_ok.isoformat() if full_ok else None,
                 "lastError": errs[-1]["error"] if errs else None,
                 "stale": bool(stale),
             }
+            if item_kind != "rfi":
+                done = full.get("detail_complete_at")
+                out["detailCompleteAt"] = done.isoformat() if done else None
+            return out
 
     # ------------------------------------------------------------ sync run history
 
-    def begin_sync_run(self, project_id, kind, trigger, app_version) -> int:
+    def begin_sync_run(self, project_id, kind, trigger, app_version, *, item_kind="rfi") -> int:
         self._check_kind(kind)
+        check_sync_item_kind(item_kind)
         with self._lock:
             now = self.now()
             for r in self._sync_runs.values():
                 if (r["project_id"] == project_id and r["status"] == "running"
-                        and r["kind"] in SYNC_KINDS):
+                        and r["kind"] in SYNC_KINDS and r["item_kind"] == item_kind):
                     r.update(status="interrupted", finished_at=now)
             self._sync_run_seq += 1
             p = self._projects.get(project_id) or {}
@@ -1815,7 +1886,7 @@ class InMemoryStore:
                 "kind": kind, "trigger": trigger, "status": "running", "started_at": now,
                 "finished_at": None, "changed": None, "counts": {}, "warnings": [],
                 "error": None, "durations_ms": {}, "acc_calls": None, "acc": None,
-                "app_version": app_version}
+                "app_version": app_version, "item_kind": item_kind}
             return self._sync_run_seq
 
     def finish_sync_run(self, run_id, status, changed, counts, warnings, error,
@@ -1838,69 +1909,427 @@ class InMemoryStore:
         if r["status"] != "running":
             return False
         newest = max(i for i, x in self._sync_runs.items()
-                     if x["project_id"] == r["project_id"] and x["kind"] == r["kind"])
-        st = self._sync.get((r["project_id"], r["kind"])) or {}
+                     if x["project_id"] == r["project_id"] and x["kind"] == r["kind"]
+                     and x["item_kind"] == r["item_kind"])
+        st = self._sync_rows(r["item_kind"]).get((r["project_id"], r["kind"])) or {}
         beat = st.get("heartbeat_at")
         return (r["id"] != newest or st.get("status") != "running" or beat is None
                 or now - beat > timedelta(seconds=RUNNING_HEARTBEAT_SECONDS))
 
-    def _sync_run_out(self, r, now, detail) -> dict:
+    def _sync_run_out(self, r, now, detail, with_kind=False) -> dict:
         out = {k: copy.deepcopy(r.get(k)) for k in SYNC_RUN_LIST_KEYS
                if k not in ("warning_count", "stopped")}
         out["warning_count"] = len(r["warnings"])
         out["stopped"] = self._sync_run_stopped(r, now)
         if detail:
             out.update({k: copy.deepcopy(r[k]) for k in SYNC_RUN_DETAIL_KEYS})
+        if with_kind:
+            out["item_kind"] = r["item_kind"]
         return out
 
-    def list_sync_runs(self, project_ids, kind, limit, before_id) -> list[dict]:
+    @staticmethod
+    def _run_kind_ok(r, item_kind) -> bool:
+        if item_kind is None:
+            return True
+        check_sync_item_kind(item_kind)
+        return r["item_kind"] == item_kind
+
+    def list_sync_runs(self, project_ids, kind, limit, before_id, *,
+                       item_kind="rfi") -> list[dict]:
         limit = sync_run_limit(limit)
+        if item_kind is not None:
+            check_sync_item_kind(item_kind)
         with self._lock:
             now = self.now()
             rows = [r for i, r in sorted(self._sync_runs.items(), reverse=True)
                     if (project_ids is None or r["project_id"] in project_ids)
                     and (kind is None or r["kind"] == kind)
-                    and (before_id is None or i < before_id)]
-            return [self._sync_run_out(r, now, False) for r in rows[:limit]]
+                    and (before_id is None or i < before_id)
+                    and self._run_kind_ok(r, item_kind)]
+            return [self._sync_run_out(r, now, False, item_kind is None)
+                    for r in rows[:limit]]
 
-    def get_sync_run(self, run_id) -> dict | None:
+    def get_sync_run(self, run_id, *, item_kind="rfi") -> dict | None:
         with self._lock:
             r = self._sync_runs.get(run_id)
-            return None if r is None else self._sync_run_out(r, self.now(), True)
+            if r is None or not self._run_kind_ok(r, item_kind):
+                return None
+            return self._sync_run_out(r, self.now(), True, item_kind is None)
 
-    def sync_run_summary(self, project_ids, since, tz="America/Los_Angeles") -> list[dict]:
+    def sync_run_summary(self, project_ids, since, tz="America/Los_Angeles", *,
+                         item_kind="rfi") -> list[dict]:
         from zoneinfo import ZoneInfo
         zone = ZoneInfo(tz)
         groups: dict[tuple, list[dict]] = {}
         with self._lock:
             for r in self._sync_runs.values():
-                if r["started_at"] < since:
+                if r["started_at"] < since or not self._run_kind_ok(r, item_kind):
                     continue
                 if project_ids is not None and r["project_id"] not in project_ids:
                     continue
-                key = (r["project_id"], r["started_at"].astimezone(zone).date(), r["kind"])
+                key = (r["project_id"], r["started_at"].astimezone(zone).date(), r["kind"],
+                       r["item_kind"])
                 groups.setdefault(key, []).append(dict(r))
         out = []
-        for (pid, day, kind), rows in sorted(groups.items()):
+        for (pid, day, kind, ik), rows in sorted(groups.items()):
             durs = sorted((r["finished_at"] - r["started_at"]).total_seconds() * 1000
                           for r in rows if r["finished_at"] is not None)
             p95 = durs[max(0, math.ceil(0.95 * len(durs)) - 1)] if durs else None
             changed = ([r["changed"] for r in rows if r["changed"] is not None]
                        if kind == "full" else [])
-            out.append({"project_id": pid, "day": day, "kind": kind, "runs": len(rows),
+            out.append({"project_id": pid, "day": day, "kind": kind, "item_kind": ik,
+                        "runs": len(rows),
                         "errors": sum(1 for r in rows if r["status"] == "error"),
                         "changed": sum(changed) if changed else None,
                         "p95_ms": None if p95 is None else round(p95, 1)})
         return out
 
-    def prune_sync_runs(self, project_id, now) -> int:
+    def prune_sync_runs(self, project_id, now, *, item_kind="rfi") -> int:
         with self._lock:
             gone = [i for i, r in self._sync_runs.items()
                     if r["project_id"] == project_id and r["kind"] in SYNC_RUN_KEEP_DAYS
+                    and self._run_kind_ok(r, item_kind)
                     and r["started_at"] < now - timedelta(days=SYNC_RUN_KEEP_DAYS[r["kind"]])]
             for i in gone:
                 del self._sync_runs[i]
             return len(gone)
+
+    # ------------------------------------------------------------ submittals (migration 22)
+    # Same rules as PostgresStore: a row is written only when its compared content differs;
+    # bookkeeping (`_sub_crawl`) is kept apart from the view inputs (`_subs`, `_sub_derived`).
+
+    def _sub_frozen(self, key) -> StoredSubmittal:
+        s, d = self._subs[key], self._sub_derived.get(key) or {}
+        return StoredSubmittal(
+            id=key[1], data=copy.deepcopy(s["data"]), number=s["number"], title=s["title"],
+            state=s["state"], revision=s["revision"], first_seen_at=s["first_seen_at"],
+            source_updated_at=s["source_updated_at"], deleted_at=s["deleted_at"],
+            has_detail=s["has_detail"], in_scope=s["in_scope"],
+            view_group=d.get("view_group"), nya_first_seen_at=d.get("nya_first_seen_at"),
+            inaccessible_at=d.get("inaccessible_at"))
+
+    def _sub_derived_row(self, key) -> dict:
+        return self._sub_derived.setdefault(
+            key, {**{c: None for c in SUBMITTAL_DERIVED_COLS}, "parties": []})
+
+    def _sub_crawl_row(self, key) -> dict:
+        return self._sub_crawl.setdefault(key, {c: None for c in SUBMITTAL_CRAWL_COLS})
+
+    @staticmethod
+    def _sub_content(s: dict) -> tuple:
+        return (submittal_content(s["data"]), s["source"], s["number"], s["number_sort"],
+                s["title"], s["state"], s["revision"], s["spec_section"], s["package"],
+                s["due_date"], s["required_on_site_date"], s["source_updated_at"],
+                s["in_scope"], s["deleted_at"] is None)
+
+    def _sub_mark(self, d: dict, took_part: bool, source: str, user, now, seen_by) -> None:
+        if took_part and d["nya_first_seen_at"] is None:
+            d.update(nya_first_seen_at=now, nya_seen_source=source, nya_seen_account=user)
+            if d["nya_observed_at"] is None:
+                d["nya_observed_at"] = now
+        d["nya_seen_by"] = union_seen_by(d["nya_seen_by"], seen_by)
+
+    def _sub_last_seen(self, key, now) -> None:
+        c = self._sub_crawl_row(key)
+        last = c["nya_last_seen_at"]
+        if last is None or last.astimezone(UTC).date() != now.astimezone(UTC).date():
+            c["nya_last_seen_at"] = now
+
+    def _sub_ignored(self, key) -> bool:
+        return self._sub_frozen(key).ignored
+
+    def _sub_live(self, project_id):
+        return [k for k in sorted(self._subs) if k[0] == project_id
+                and self._subs[k]["deleted_at"] is None]
+
+    def upsert_submittals(self, project_id, rows, *, now) -> dict[str, int]:
+        folded = {str(r.id): r for r in rows}
+        inserted = updated = 0
+        with self._lock:
+            user = self._identity_user(project_id)
+            for sid in sorted(folded):
+                r, key = folded[sid], (project_id, sid)
+                data = submittal_stored_data(r.data)
+                new = {"source": str((data.get("source") or {}).get("name") or "acc"),
+                       "number": r.number, "number_sort": r.number_sort, "title": r.title,
+                       "state": r.state, "revision": r.revision,
+                       "spec_section": r.spec_section, "package": r.package,
+                       "due_date": r.due_date, "required_on_site_date": r.required_on_site_date,
+                       "source_updated_at": r.source_updated_at, "in_scope": bool(r.in_scope),
+                       "data": data, "deleted_at": None}
+                old = self._subs.get(key)
+                wrote = False
+                if old is None:
+                    self._subs[key] = {**new, "first_seen_at": now, "last_synced_at": now,
+                                       "has_detail": False}
+                    inserted += 1
+                elif self._sub_content(old) != self._sub_content({**old, **new}):
+                    old.update(new, last_synced_at=now)
+                    wrote = True
+                d = self._sub_derived.get(key)
+                before = None if d is None else (d["parties"], d["view_group"],
+                                                 d["nya_first_seen_at"] is None,
+                                                 d["nya_seen_by"])
+                d = self._sub_derived_row(key)
+                d.update(parties=copy.deepcopy(list(r.parties or [])), view_group=r.view_group)
+                self._sub_mark(d, r.took_part, "list", user, now, r.seen_by)
+                after = (d["parties"], d["view_group"], d["nya_first_seen_at"] is None,
+                         d["nya_seen_by"])
+                if r.took_part:
+                    self._sub_last_seen(key, now)
+                if old is not None and (wrote or before != after):
+                    updated += 1
+        return {"inserted": inserted, "updated": updated,
+                "unchanged": len(folded) - inserted - updated}
+
+    def submittal_rederive_rows(self, project_id) -> list[tuple[StoredSubmittal, dict]]:
+        with self._lock:
+            return [(self._sub_frozen(k), self._sub_derived_out(k))
+                    for k in self._sub_live(project_id)]
+
+    def _sub_derived_out(self, key) -> dict:
+        return copy.deepcopy({**{c: None for c in SUBMITTAL_DERIVED_COLS},
+                              **(self._sub_derived.get(key) or {}),
+                              **(self._sub_crawl.get(key) or {})})
+
+    def apply_submittal_derivations(self, project_id, rows, *, now) -> dict[str, int]:
+        out = {"marked": 0, "unmarked": 0, "regrouped": 0, "rescoped": 0, "unchanged": 0}
+        with self._lock:
+            user = self._identity_user(project_id)
+            for r in rows:
+                key = (project_id, str(r.id))
+                if key not in self._subs:
+                    continue
+                s = self._subs[key]
+                has_row = key in self._sub_derived
+                d = self._sub_derived_row(key)
+                new = plan_submittal_derivation(
+                    r, now, user, d["nya_first_seen_at"], d["nya_seen_source"],
+                    d["nya_seen_account"], d["nya_observed_at"], d["nya_seen_by"])
+                before = (d["view_group"], d["nya_first_seen_at"], d["nya_seen_source"],
+                          d["nya_seen_account"], d["nya_observed_at"], d["nya_seen_by"] or None,
+                          d["received_at"], d["responded_at"])
+                after = (r.view_group, *new, r.received_at, r.responded_at)
+                written = not has_row or before != after
+                if d["nya_first_seen_at"] is None and new[0] is not None:
+                    out["marked"] += 1
+                elif d["nya_first_seen_at"] is not None and new[0] is None:
+                    out["unmarked"] += 1
+                if d["view_group"] != r.view_group:
+                    out["regrouped"] += 1
+                d.update(view_group=r.view_group, nya_first_seen_at=new[0],
+                         nya_seen_source=new[1], nya_seen_account=new[2],
+                         nya_observed_at=new[3], nya_seen_by=new[4],
+                         received_at=r.received_at, responded_at=r.responded_at)
+                if bool(s["in_scope"]) != bool(r.in_scope):
+                    s["in_scope"] = bool(r.in_scope)
+                    out["rescoped"] += 1
+                    written = True
+                if not written:
+                    out["unchanged"] += 1
+        return out
+
+    def set_submittal_detail(self, project_id, sid, *, revisions, parties, received_at,
+                             responded_at, took_part, view_group, sig, now,
+                             seen_by=None) -> bool:
+        key = (project_id, sid)
+        with self._lock:
+            if key not in self._subs:
+                raise KeyError(sid)
+            s = self._subs[key]
+            changed = not s["has_detail"]
+            s["has_detail"] = True
+            d = self._sub_derived.get(key)
+            before = None if d is None else copy.deepcopy(
+                (d["parties"], d["revisions"], d["received_at"], d["responded_at"],
+                 d["view_group"], d["inaccessible_at"], d["nya_first_seen_at"] is None,
+                 d["nya_seen_by"]))
+            d = self._sub_derived_row(key)
+            d.update(parties=copy.deepcopy(list(parties or [])),
+                     revisions=copy.deepcopy(list(revisions or [])), received_at=received_at,
+                     responded_at=responded_at, view_group=view_group, inaccessible_at=None)
+            self._sub_mark(d, took_part, "detail", self._identity_user(project_id), now,
+                           seen_by)
+            after = (d["parties"], d["revisions"], d["received_at"], d["responded_at"],
+                     d["view_group"], d["inaccessible_at"], d["nya_first_seen_at"] is None,
+                     d["nya_seen_by"])
+            changed |= before != after
+            self._sub_crawl_row(key).update(detail_sig=sig, detail_read_at=now,
+                                            detail_attempted_at=now, detail_error=None)
+            if took_part:
+                self._sub_last_seen(key, now)
+            return changed
+
+    def set_submittal_detail_error(self, project_id, sid, error, *, inaccessible, now) -> None:
+        key = (project_id, sid)
+        with self._lock:
+            self._sub_crawl_row(key).update(detail_attempted_at=now, detail_error=str(error))
+            if inaccessible:
+                d = self._sub_derived_row(key)
+                if d["inaccessible_at"] is None:
+                    d.update(inaccessible_at=now, view_group=None)
+
+    def submittal_detail_unattempted(self, project_id, *, limit) -> list[str]:
+        with self._lock:
+            return [k[1] for k in self._sub_live(project_id) if not self._sub_ignored(k)
+                    and (self._sub_crawl.get(k) or {}).get("detail_attempted_at") is None
+                    ][:max(0, int(limit))]
+
+    def _sub_sig(self, key) -> str:
+        s = self._subs[key]
+        return submittal_rules.detail_sig(s["revision"], s["source_updated_at"], s["state"])
+
+    def submittal_detail_due(self, project_id, *, limit, open_slice, now) -> list[str]:
+        far = datetime.min.replace(tzinfo=UTC)
+        with self._lock:
+            live = [k for k in self._sub_live(project_id) if not self._sub_ignored(k)]
+            crawl = {k: self._sub_crawl.get(k) or {} for k in live}
+            due = [k for k in live if crawl[k].get("detail_read_at") is None
+                   or crawl[k].get("detail_sig") != self._sub_sig(k)]
+            due.sort(key=lambda k: (crawl[k].get("detail_read_at") is not None,
+                                    crawl[k].get("detail_attempted_at") is not None,
+                                    crawl[k].get("detail_attempted_at") or far, k[1]))
+            out = [k[1] for k in due[:max(0, int(limit))]]
+            if open_slice and open_slice > 0:
+                rest = [k for k in live if k[1] not in out
+                        and self._subs[k]["state"] in submittal_rules.OPEN_STATES]
+                rest.sort(key=lambda k: (crawl[k].get("detail_read_at") is not None,
+                                         crawl[k].get("detail_read_at") or far, k[1]))
+                out += [k[1] for k in rest[:int(open_slice)]]
+            return out
+
+    def submittal_current_sigs(self, project_id) -> dict[str, str]:
+        with self._lock:
+            return {k[1]: self._sub_sig(k) for k in self._sub_live(project_id)}
+
+    def set_submittal_files(self, project_id, sid, files, sig, *, error=None, now) -> bool:
+        key = (project_id, sid)
+        with self._lock:
+            if error is not None:
+                self._sub_crawl_row(key)["files_error"] = str(error)
+                return False
+            d = self._sub_derived_row(key)
+            files = copy.deepcopy(list(files or []))
+            changed = d["files"] != files
+            d["files"] = files
+            self._sub_crawl_row(key).update(files_sig=sig, files_read_at=now, files_error=None)
+            return changed
+
+    def submittal_files_due(self, project_id, *, limit) -> list[str]:
+        far = datetime.min.replace(tzinfo=UTC)
+        with self._lock:
+            due = []
+            for k in self._sub_live(project_id):
+                if self._sub_ignored(k):
+                    continue
+                c, s = self._sub_crawl.get(k) or {}, self._subs[k]
+                if (c.get("files_read_at") is None or c.get("files_error") is not None
+                        or not files_sig_current(c.get("files_sig"), s["revision"],
+                                                 s["source_updated_at"])):
+                    due.append((c.get("files_read_at") is not None,
+                                c.get("files_read_at") or far, k[1]))
+            return [sid for *_, sid in sorted(due)][:max(0, int(limit))]
+
+    def submittal_live_ids(self, project_id) -> set[str]:
+        with self._lock:
+            return {k[1] for k in self._sub_live(project_id)}
+
+    def mark_submittals_deleted(self, project_id, ids, *, now) -> int:
+        n = 0
+        with self._lock:
+            for sid in {str(i) for i in ids}:
+                s = self._subs.get((project_id, sid))
+                if s is not None and s["deleted_at"] is None:
+                    s["deleted_at"] = now
+                    n += 1
+        return n
+
+    def get_submittal(self, project_id, sid) -> StoredSubmittal | None:
+        with self._lock:
+            key = (project_id, sid)
+            return self._sub_frozen(key) if key in self._subs else None
+
+    def get_submittal_derived(self, project_id, sid) -> dict | None:
+        key = (project_id, sid)
+        with self._lock:
+            if key not in self._sub_derived and key not in self._sub_crawl:
+                return None
+            return self._sub_derived_out(key)
+
+    def find_submittals_by_number(self, project_id, text, *, limit=FIND_LIMIT):
+        with self._lock:
+            rows = [self._sub_frozen(k) for k in self._sub_live(project_id)]
+        return rank_submittal_matches(rows, text, limit)
+
+    def submittal_numbers(self, project_id, ids) -> dict[str, str | None]:
+        with self._lock:
+            return {i: (self._subs[(project_id, i)]["number"] or None)
+                    for i in dict.fromkeys(ids) if (project_id, i) in self._subs}
+
+    def set_submittal_scope(self, project_id, in_scope_ids, *, scope_hash) -> int:
+        want = {str(i) for i in in_scope_ids}
+        n = 0
+        with self._lock:
+            for k, s in self._subs.items():
+                if k[0] == project_id and s["in_scope"] != (k[1] in want):
+                    s["in_scope"] = k[1] in want
+                    n += 1
+            self._put_kind_state(project_id, "submittal", {"scope_hash": scope_hash})
+        return n
+
+    def get_submittal_lookups(self, project_id) -> dict[str, dict]:
+        with self._lock:
+            return {name: copy.deepcopy(v[0]) for (p, name), v in sorted(self._sub_lookups.items())
+                    if p == project_id}
+
+    def set_submittal_lookups(self, project_id, lists, *, now) -> bool:
+        check_lookup_lists(lists)
+        changed = False
+        with self._lock:
+            for name, data in lists.items():
+                old = self._sub_lookups.get((project_id, name))
+                if old is None or old[0] != (data or {}):
+                    self._sub_lookups[(project_id, name)] = (copy.deepcopy(data or {}), now)
+                    changed = True
+        return changed
+
+    def get_kind_state(self, project_id, kind) -> dict:
+        check_state_kind(kind)
+        with self._lock:
+            row = self._kind_state.get((project_id, kind))
+            if row is None:
+                return {c: (0 if c == "scope_version" else None) for c in KIND_STATE_COLS}
+            return copy.deepcopy(row)
+
+    def _put_kind_state(self, project_id, kind, fields: dict, by: str = "system") -> bool:
+        row = self._kind_state.setdefault(
+            (project_id, kind), {c: (0 if c == "scope_version" else None)
+                                 for c in KIND_STATE_COLS})
+        if all(row.get(c) == v for c, v in fields.items()) and row["updated_at"] is not None:
+            return False
+        row.update(copy.deepcopy(fields), updated_at=self.now(), updated_by=by)
+        return True
+
+    def set_kind_state(self, project_id, kind, **fields) -> bool:
+        check_state_kind(kind)
+        fields = check_kind_state_fields(fields)
+        if not fields:
+            return False
+        with self._lock:
+            return self._put_kind_state(project_id, kind, fields)
+
+    def set_item_kinds(self, project_id, kinds, by) -> dict:
+        after = checked_item_kinds(kinds)
+        with self._lock:
+            self._need_project(project_id)
+            p = self._projects[project_id]
+            before = list(p.get("item_kinds") or ["rfi"])
+            if before != after:
+                p["item_kinds"] = list(after)
+                p["updated_at"], p["updated_by"] = self.now(), by
+                self._audit_add(project_id, by, "item_kinds_set",
+                                {"before": before, "after": after})
+            return copy.deepcopy(p)
 
     # ------------------------------------------------------------ visits
 
@@ -2405,6 +2834,13 @@ _GENERATION_NEUTRAL = frozenset({
     "internal_stamp", "count_internal_values", "internal_column_values",
     "update_internal_column", "set_internal_column_archived", "set_internal_value",
     "views_owning_internal_columns",
+    # submittals (migration 22): no RFI view input; the submittal generation is Task 3's
+    "upsert_submittals", "submittal_rederive_rows", "apply_submittal_derivations",
+    "set_submittal_detail", "set_submittal_detail_error", "submittal_detail_unattempted",
+    "submittal_detail_due", "submittal_current_sigs", "set_submittal_files",
+    "submittal_files_due", "submittal_live_ids", "mark_submittals_deleted",
+    "find_submittals_by_number", "submittal_numbers", "set_submittal_scope",
+    "set_submittal_lookups", "set_kind_state", "set_submittal_detail_state",
 })
 # Writes that move it themselves (`_moved`), only when they changed something: a repeated
 # identical write leaves it unchanged, as in Postgres (no new row version).

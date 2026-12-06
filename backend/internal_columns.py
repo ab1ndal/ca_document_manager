@@ -12,11 +12,15 @@ import unicodedata
 from datetime import date
 from typing import Any, NamedTuple
 
-from backend.store import check_item_kind, fold_name
+from backend.store import fold_name
 
 TYPES = ("text", "notes", "date", "choice", "yesno", "number", "person")
 AVAILABLE_TYPES = TYPES[:-1]
 SCOPES = ("view", "project")
+# The item kinds a column may be created for: its own list, not the store's (which knows every
+# kind since migration 22), so the route keeps refusing `submittal` until submittal views can
+# show NYA columns (widened to every enabled kind behind `kind_not_enabled` then).
+ROUTE_ITEM_KINDS = ("rfi",)
 KEY_PREFIX = "nya:"
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 MAX_NAME, MAX_TEXT, MAX_NOTES = 80, 500, 10_000
@@ -206,7 +210,8 @@ def check_new_column(body: dict) -> dict:
     if not isinstance(body, dict):
         raise InvalidColumn("invalid_type")
     kind = body.get("itemKind") or "rfi"
-    check_item_kind(kind)
+    if kind not in ROUTE_ITEM_KINDS:
+        raise ValueError(f"unknown item kind {kind!r}")
     name = check_name(body.get("name"))
     type_ = body.get("type")
     if type_ not in TYPES:

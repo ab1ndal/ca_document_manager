@@ -373,6 +373,16 @@ Practices checked online (2026-12-05) and applied:
 ### Task 2: Migration 21 + directory store (hot files, part 1)
 
 **Files:**
+- Note from the submittals build (2026-12-06, `feat/submittals` Task 2): if submittals merged
+  first, `db.MIGRATIONS` already ends `..., (20, ...), (22, _MIGRATION_SUBMITTALS)`, so the gate
+  then reads 22 (or the list skips 21). Insert `(21, ...)` **before** `(22, ...)` (never after it)
+  and change every migration-list assert from `[*range(1, 21), 22]` to `list(range(1, 23))`
+  (`grep -n 'range(1, 21), 22' tests/test_store_contract.py`; also
+  `test_migration_20_lock_timeout_fails_fast_and_retries` expects `db.migrate(pool) == [20, 22]`,
+  which becomes `[20, 21, 22]`). Migration 21 touches no submittal table and needs none of 22's
+  objects; `migrate()` applies a missing version in list order, so a database that already ran 22
+  applies 21 next. `DATA_TABLES` already ends with the six submittal tables: `"firm_people"` goes
+  at the end after them.
 - Step 0 gate first (Global Constraints: `db.MIGRATIONS[-1][0] == 20` on the rebased branch; anchors
   re-grepped).
 - Modify: `backend/db.py` (new `_MIGRATION_PEOPLE_DIRECTORY` = DDL + `_BACKFILL_DIRECTORY` +

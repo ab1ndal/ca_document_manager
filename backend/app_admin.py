@@ -347,7 +347,7 @@ def _merge_ids(into: dict, more: dict) -> None:
         slot = into.setdefault(pid, {"rfis": set(), "views": set(), "fields": set(),
                                      "options": set()})
         for k, v in sets.items():
-            slot[k] |= v
+            slot[k] = slot.get(k, set()) | v
 
 
 def resolve_names(store, ids: dict, projects: dict[str, dict]) -> ap.AuditNames:
@@ -360,7 +360,10 @@ def resolve_names(store, ids: dict, projects: dict[str, dict]) -> ap.AuditNames:
     for pid, want in ids.items():
         if pid is None:
             continue
-        rfis, views, fields, options, field_options = {}, {}, {}, {}, {}
+        rfis, views, fields, options, field_options, subs = {}, {}, {}, {}, {}, {}
+        if want.get("submittals"):  # decisions on submittal views (itemKind "submittal")
+            subs = {k: v for k, v in store.submittal_numbers(pid, want["submittals"]).items()
+                    if v}
         if want["rfis"]:
             rfis = {k: v for k, v in store.rfi_numbers(pid, want["rfis"]).items() if v}
         if want["views"]:
@@ -380,7 +383,7 @@ def resolve_names(store, ids: dict, projects: dict[str, dict]) -> ap.AuditNames:
                 del options[oid]
         per_project[pid] = ap.AuditNames(projects=project_names, rfis=rfis, views=views,
                                          fields=fields, options=options,
-                                         field_options=field_options)
+                                         field_options=field_options, submittal_numbers=subs)
     return ap.AuditNames(projects=project_names, per_project=per_project)
 
 
