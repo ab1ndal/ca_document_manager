@@ -87,6 +87,10 @@ PD = `.../2026-12-05-people-directory.md`.
     the next free number (24) rather than filling 21 (plan note says "insert 21": decide at PD build).
     RFI golden-response test proves RFI routes byte-identical. Full PG suite running. Task 0 live probe
     checklist grew to 20 checks (in the plan). Switch-on only after the deploy swap completes.
+    Full PG suite: 4063 passed, 1 flaky (`test_obs` 50 us timing; passes alone; one earlier run hit the
+    60 s hang guard once, not reproduced). **Merged into `release/next2`** (6902198; fast 3593, vitest 1205).
+  - **Cell lock + live updates building** on `feat/cell-lock` (worktree `.claude/worktrees/cell-lock`, test
+    DB `cadocmgr_test_lock`; migration **24**, plan said 23), Tasks 1-8, then Codex + Claude review + fix.
     (`docs/superpowers/plans/2026-12-06-submittals-view.md`; user: plan + implement by Monday, mirror the RFI view).
 **Release and live access**
 1. How do stages 1-6 go to `main`? **Default:** PRs in build order from each stage's merge commit on
