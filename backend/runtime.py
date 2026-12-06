@@ -39,9 +39,18 @@ RECONNECT_SYNC_ATTEMPTS = 30
 # Wait at most this long for the sync lock's own pooled connection: a full sync pool means
 # "cannot start now" (skip), never a long stall of the scheduler tick or a refresh.
 SYNC_LOCK_CHECKOUT_TIMEOUT = 1.0
-# One sync at a time process-wide: the sync pool is 2*N+1 connections on a Postgres server
-# shared with other apps (max 50); a second project's sync waits for the next tick.
-MAX_CONCURRENT_SYNCS = 1
+# Sync slots per document kind, process-wide: one RFI sync and one submittal sync at a time
+# (a submittal run never takes the RFI slot); a second project's sync of a kind waits for the
+# next tick. The sync pool is 2*N+1 connections on a Postgres server shared with other apps
+# (max 50): N = the RFI slots, grown to every kind's slots plus the first-crawl slot once a
+# project reads submittals (`SYNC_POOL_SIZE_ALL_KINDS`, `ProjectRegistry.grow_sync_pool`).
+SYNC_SLOTS: dict[str, int] = {"rfi": 1, "submittal": 1}
+MAX_CONCURRENT_SYNCS = SYNC_SLOTS["rfi"]
+# One uncapped first submittal detail crawl per process (after a project's first full run;
+# held outside the submittal sync slot, its batches take and release the submittal lock).
+FIRST_CRAWL_SLOTS_N = 1
+FIRST_CRAWL_SLOTS = threading.BoundedSemaphore(FIRST_CRAWL_SLOTS_N)
+SYNC_POOL_SIZE_ALL_KINDS = db.sync_pool_size(sum(SYNC_SLOTS.values()) + FIRST_CRAWL_SLOTS_N)
 RECONNECT_SYNC_DELAY = 2.0
 
 
@@ -62,6 +71,13 @@ def _log_sync_done(pid: str, mode: str, res: dict, acc_calls: dict[str, int]) ->
 
 # what started a sync run (`sync_runs.trigger`)
 TRIGGERS = ("scheduled", "on_open", "manual", "reconnect", "after_rules", "cli")
+# the submittal sync profile (`sync_submittals.PROFILES`) of each trigger: scheduled runs
+# are background (open pass, slice, lookups), on-open ones bounded by the call budget,
+# everything a person or a CLI asked for is manual (no budget). Every trigger has one.
+SUBMITTAL_PROFILE_BY_TRIGGER = {"scheduled": "background", "on_open": "on_open",
+                                "manual": "manual", "reconnect": "manual",
+                                "after_rules": "manual", "cli": "manual"}
+assert set(SUBMITTAL_PROFILE_BY_TRIGGER) == set(TRIGGERS), "a trigger without a profile"
 
 
 # ====================================================================== sync coordination
@@ -91,7 +107,21 @@ class RefreshCoordinator:
                  poll_seconds: float = REFRESH_POLL_SECONDS,
                  slots: threading.Semaphore | None = None,
                  platform_id: Any,
-                 on_finished: Callable[[], None] | None = None):
+                 on_finished: Callable[[], None] | None = None,
+                 kind: str = "rfi", run: Callable[..., dict] | None = None,
+                 source_factory: Callable[[Any], Any] | None = None,
+                 first_crawl: Callable[..., dict | None] | None = None):
+        # The document kind this coordinator syncs. RFI: today's calls, unchanged (the
+        # module global `run_sync`, looked up at call time, so tests can patch it). Other
+        # kinds: `run(source, store, pid, mode, *, expect_platform, lock, trigger, profile,
+        # open_pass, now)` (default `sync_submittals.run_submittal_sync`) over the source
+        # `source_factory(client)` builds (rebuilt when the client is swapped), under the
+        # kind's own lock class; after a full run ending ok / warning, `first_crawl`
+        # (default `sync_submittals.first_detail_crawl`) runs outside the job and the slot.
+        self.kind = kind
+        self._run = run
+        self.source_factory = source_factory
+        self._first_crawl = first_crawl
         self.store = store
         # called (never raising) after every sync run, once its lock is released: the view
         # pre-warm (`GroupPrewarmer.kick`) rebuilds recently requested groups in the background
@@ -114,16 +144,30 @@ class RefreshCoordinator:
         self.last_job: SyncJob | None = None  # most recently launched (diagnostics / tests)
         self.last_finished: SyncJob | None = None  # most recently finished (admin snapshot)
         self._retrying: set[str] = set()  # modes with a `start_soon` retry thread waiting
+        # non-RFI kinds: the source over `client`, and the first detail crawl running now
+        # (`{startedAt, batches, read, failing}`; never `_job`) / the last one's outcome
+        self.source = (source_factory(client)
+                       if source_factory is not None and kind != "rfi" else None)
+        self._crawl: dict | None = None
+        self.last_crawl: dict | None = None
 
     def is_running(self) -> bool:
         with self._mu:
             return self._job is not None
 
+    def crawl_state(self) -> dict | None:
+        """The first detail crawl running now (a copy), else None. Always None for RFIs."""
+        with self._mu:
+            return dict(self._crawl) if self._crawl is not None else None
+
     def snapshot(self) -> dict:
         """The running job (mode, start) and the last finished one, with its raw error text
-        (the caller decides who sees it)."""
+        (the caller decides who sees it). Non-RFI kinds add `firstReadRunning` (the first
+        detail crawl) and `firstRead` (its state, or the last one's outcome); the RFI
+        snapshot keeps exactly `{running, mode, since, last}`."""
         with self._mu:
             job, last = self._job, self.last_finished
+            crawl, last_crawl = self._crawl, self.last_crawl
         out: dict[str, Any] = {"running": job is not None,
                                "mode": job.mode if job is not None else None,
                                "since": iso(job.started_at) if job is not None else None,
@@ -133,16 +177,99 @@ class RefreshCoordinator:
             out["last"] = {"mode": res.get("mode") or last.mode, "status": res.get("status"),
                            "changed": res.get("changed"), "error": res.get("error"),
                            "finishedAt": iso(last.finished_at)}
+        if self.kind != "rfi":
+            out["firstReadRunning"] = crawl is not None
+            shown = crawl if crawl is not None else last_crawl
+            out["firstRead"] = dict(shown) if shown is not None else None
         return out
 
     def replace_client_if_idle(self, client, platform_id: Any) -> bool:
-        """Swap the client (and the platform project it was built for) only when no job is
-        running; True if swapped."""
+        """Swap the client (and the platform project it was built for; a non-RFI kind also
+        rebuilds its source from it) only when no job and no first detail crawl is running;
+        True if swapped."""
         with self._mu:
-            if self._job is not None:
+            if self._job is not None or self._crawl is not None:
                 return False
             self.client, self.platform_id = client, platform_id
+            if self.source_factory is not None and self.kind != "rfi":
+                self.source = self.source_factory(client)
             return True
+
+    # ------------------------------------------------------------ per-kind store calls
+
+    def _try_lock(self):
+        """The kind's sync lock: RFI = today's call (no `kind` keyword, so RFI test doubles
+        with today's signature keep working), else the kind's own lock class."""
+        if self.kind == "rfi":
+            return self.store.try_sync_lock(self.pid, timeout=SYNC_LOCK_CHECKOUT_TIMEOUT)
+        return self.store.try_sync_lock(self.pid, timeout=SYNC_LOCK_CHECKOUT_TIMEOUT,
+                                        kind=self.kind)
+
+    def _sync_state(self, mode: str) -> dict | None:
+        """The kind's sync state row: RFI = today's call (no keyword), else `item_kind`."""
+        if self.kind == "rfi":
+            return self.store.get_sync_state(self.pid, mode)
+        return self.store.get_sync_state(self.pid, mode, item_kind=self.kind)
+
+    def _run_kind(self, client, source, platform_id, mode: str, lock,
+                  allow_full_fallback: bool, trigger: str) -> dict:
+        if self.kind == "rfi":
+            run = self._run if self._run is not None else run_sync  # the global, at call time
+            return run(client, self.store, self.pid, mode, lock=lock, now=self.now,
+                       allow_full_fallback=allow_full_fallback, lookups=allow_full_fallback,
+                       expect_platform=platform_id, trigger=trigger)
+        run = self._run
+        if run is None:
+            from backend.sync_submittals import run_submittal_sync as run
+        return run(source, self.store, self.pid, mode, expect_platform=platform_id,
+                   lock=lock, trigger=trigger, profile=SUBMITTAL_PROFILE_BY_TRIGGER[trigger],
+                   open_pass=True, now=self.now)
+
+    def _maybe_first_crawl(self, job: SyncJob, source, platform_id) -> None:
+        """After a full non-RFI run ending ok / warning (lock, slot and `_job` already
+        released): the uncapped first detail crawl (it decides itself whether it is due),
+        one per process at a time (`FIRST_CRAWL_SLOTS`), tracked as `_crawl`. Never
+        raises."""
+        res = job.result or {}
+        if (self.kind == "rfi" or res.get("mode") != "full"
+                or res.get("status") not in ("ok", "warning")):
+            return
+        if not FIRST_CRAWL_SLOTS.acquire(blocking=False):
+            logger.info("first %s detail crawl %s not started: another one runs", self.kind,
+                        self.pid)
+            return
+        crawl = self._first_crawl
+        if crawl is None:
+            from backend.sync_submittals import first_detail_crawl as crawl
+        out: dict | None = None
+        try:
+            with self._mu:
+                self._crawl = {"startedAt": iso(self.now()), "batches": None, "read": None,
+                               "failing": None}
+            out = crawl(source, self.store, self.pid, expect_platform=platform_id,
+                        now=self.now, sleep=self.sleep)
+        except Exception as e:  # noqa: BLE001 - a crawl never fails the coordinator
+            logger.exception("first %s detail crawl %s crashed", self.kind, self.pid)
+            out = {"status": "error", "error": _error_text(e)}
+        finally:
+            with self._mu:
+                started = (self._crawl or {}).get("startedAt")
+                self._crawl = None
+                if out is not None:
+                    counts = out.get("counts") or {}
+                    self.last_crawl = {
+                        "startedAt": started, "finishedAt": iso(self.now()),
+                        "status": out.get("status"), "error": out.get("error"),
+                        "batches": out.get("batches"),
+                        "read": counts.get("detail_read"),
+                        "failing": counts.get("detail_failed"),
+                        "pending": out.get("pending")}
+            FIRST_CRAWL_SLOTS.release()
+        if out is not None and self.on_finished is not None:
+            try:
+                self.on_finished()
+            except Exception:  # noqa: BLE001
+                logger.exception("first %s detail crawl: after-sync hook failed", self.kind)
 
     # ------------------------------------------------------------ running syncs
 
@@ -156,7 +283,7 @@ class RefreshCoordinator:
             logger.info("sync %s %s not started: all sync slots busy", self.pid, mode)
             return None
         try:
-            cm = self.store.try_sync_lock(self.pid, timeout=SYNC_LOCK_CHECKOUT_TIMEOUT)
+            cm = self._try_lock()
             lock = cm.__enter__()
         except BaseException:
             self._release_slot()
@@ -167,15 +294,14 @@ class RefreshCoordinator:
             return None
         job = SyncJob(mode)
         job.started_at = self.now()
-        client, platform_id = self.client, self.platform_id  # one pair for the whole run
+        # one client (and source) + platform project for the whole run
+        client, source, platform_id = self.client, self.source, self.platform_id
 
         def work():
             acc_before = acc_stats.calls_by_project(self.pid)
             try:
-                job.result = run_sync(client, self.store, self.pid, mode, lock=lock,
-                                      now=self.now, allow_full_fallback=allow_full_fallback,
-                                      lookups=allow_full_fallback,
-                                      expect_platform=platform_id, trigger=trigger)
+                job.result = self._run_kind(client, source, platform_id, mode, lock,
+                                            allow_full_fallback, trigger)
             except BaseException as e:  # noqa: BLE001 - e.g. DB down in start/finish_sync
                 logger.exception("sync %s crashed", mode)
                 job.result = {"status": "error", "mode": mode, "changed": 0,
@@ -187,7 +313,8 @@ class RefreshCoordinator:
                 token = obs.sync_run.set(res.get("runId"))
                 try:
                     _log_sync_done(self.pid, mode, res, calls)
-                    record_run_extras(self.store, self.pid, res, calls, self.now)
+                    if self.kind == "rfi":  # other kinds' runs record their own extras
+                        record_run_extras(self.store, self.pid, res, calls, self.now)
                 except Exception:  # noqa: BLE001
                     logger.exception("sync %s: run record failed", mode)
                 finally:
@@ -211,8 +338,11 @@ class RefreshCoordinator:
                     except Exception:  # noqa: BLE001
                         logger.exception("sync %s: after-sync hook failed", mode)
                 job.done.set()
+            # lock, slot and `_job` released: the first detail crawl (non-RFI full runs)
+            self._maybe_first_crawl(job, source, platform_id)
 
-        job.thread = threading.Thread(target=work, daemon=True, name=f"sync-{mode}")
+        name = f"sync-{mode}" if self.kind == "rfi" else f"sync-{self.kind}-{mode}"
+        job.thread = threading.Thread(target=work, daemon=True, name=name)
         self._job = self.last_job = job
         job.thread.start()
         return job
@@ -335,7 +465,7 @@ class RefreshCoordinator:
         return self._from_result(job.result or {})
 
     def _debounced(self) -> dict | None:
-        st = self.store.get_sync_state(self.pid, "incremental")
+        st = self._sync_state("incremental")
         if not st or st.get("last_started_at") is None or st.get("status") == "running":
             return None
         if self.now() - st["last_started_at"] >= self.debounce:
@@ -350,7 +480,7 @@ class RefreshCoordinator:
 
     def _poll(self, deadline: float) -> dict:
         while True:
-            states = [self.store.get_sync_state(self.pid, k) for k in SYNC_KINDS]
+            states = [self._sync_state(k) for k in SYNC_KINDS]
             if not any(self._running(st) for st in states):
                 done = [st for st in states if st and st.get("last_finished_at")]
                 if not done:
@@ -363,7 +493,7 @@ class RefreshCoordinator:
 
     def _synced_at(self) -> str | None:
         try:
-            st = self.store.get_sync_state(self.pid, "incremental") or {}
+            st = self._sync_state("incremental") or {}
         except Exception as e:  # noqa: BLE001 - the reply goes out without a sync time
             logger.warning("refresh %s: last sync time not read: %s", self.pid,
                            type(e).__name__)
@@ -463,7 +593,8 @@ class PrewarmOnWrite:
                 logger.exception("view pre-warm kick failed")
 
 
-_FILE_DOWNLOAD = re.compile(r"^/api/projects/[^/]+/rfis/[^/]+/attachments/(?:zip|file)$")
+_FILE_DOWNLOAD = re.compile(
+    r"^/api/projects/[^/]+/(?:rfis|submittals)/[^/]+/attachments/(?:zip|file)$")
 
 
 class CompressResponses:

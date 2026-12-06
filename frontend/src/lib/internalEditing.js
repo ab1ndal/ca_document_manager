@@ -1,14 +1,18 @@
 // Inline editing of NYA cells: the words and the pure pieces the table, the hook and the page share.
 import { displayInternal, sameInternalValue } from "@/lib/internalColumns";
+import { DEFAULT_KIND, kindUi } from "@/lib/itemKinds";
 
-export const EDIT_HELP =
-  "Click a row (or press Enter) to read the full RFI. NYA columns (tinted, with a pencil) are your team's: click a cell, then type, press Enter or double-click to edit. A shortened note opens with Enter or F2 (typing doesn't edit it).";
+/** The table's help line while NYA cells are editable, in the kind's words. */
+export const editHelp = (kind = DEFAULT_KIND) =>
+  `Click a row (or press Enter) to read the full ${kindUi(kind).countOne}. NYA columns (tinted, with a pencil) are your team's: click a cell, then type, press Enter or double-click to edit. A shortened note opens with Enter or F2 (typing doesn't edit it).`;
+export const EDIT_HELP = editHelp();
 export const HEADER_TIP_EDIT =
   "Your team's column. Click a cell, then type, press Enter or double-click to edit; a shortened note opens with Enter or F2.";
 export const HEADER_TIP_READ = "Your team's column (view only)";
 export const NOT_SAVED = "Not saved";
 export const CONFLICT_MARK = "Your change wasn't saved";
-export const CUT_MARK = "Shortened here; open the RFI to read the full text.";
+export const cutMark = (kind = DEFAULT_KIND) => `Shortened here; open the ${kindUi(kind).countOne} to read the full text.`;
+export const CUT_MARK = cutMark();
 // a shortened note the user may edit: typing doesn't start the editor (the whole text is read first)
 export const CUT_MARK_EDIT = "Shortened here; press Enter or F2 (or double-click) to edit the full text. Typing doesn't edit it.";
 
@@ -17,13 +21,16 @@ export const BACK_PILL = "Back with NYA";
 export const backTip = (date) =>
   `Returned to NYA${date ? ` on ${date}` : ""} after NYA's response; NYA columns may still describe the earlier round`;
 /** Tooltip of an "Earlier round" mark on an NYA cell. */
-export const earlierTip = (date) => `Set before this RFI came back to NYA${date ? ` on ${date}` : ""}`;
+export const earlierTip = (date, kind = DEFAULT_KIND) =>
+  `Set before this ${kindUi(kind).countOne} came back to NYA${date ? ` on ${date}` : ""}`;
 /** The detail panel's line for a row back with NYA. */
 export const backSentence = (date) =>
   `Back with NYA${date ? ` since ${date}` : ""}: values marked Earlier round were set before.`;
 /** The toolbar filter: "Back with NYA (3)". */
 export const backFilterText = (n) => `${BACK_PILL} (${n})`;
-export const FULL_FAILED = "Couldn't load the full text, so the note can't be edited here. Open the RFI to try again.";
+export const fullFailed = (kind = DEFAULT_KIND) =>
+  `Couldn't load the full text, so the note can't be edited here. Open the ${kindUi(kind).countOne} to try again.`;
+export const FULL_FAILED = fullFailed();
 
 /** The leave prompt's sentence: what switching does to the unsaved NYA changes. */
 export const leaveText = (n, target) =>
@@ -89,13 +96,16 @@ export function changeTime(iso, now = new Date()) {
     : d.toLocaleDateString("en-US", { month: "2-digit", day: "2-digit", year: "numeric" });
 }
 
-const ident = (row) => (row?.customIdentifier ? `RFI ${row.customIdentifier}` : "this RFI");
+const ident = (row, kind) => {
+  const ui = kindUi(kind);
+  return row?.[ui.numberKey] ? `${ui.noun} ${row[ui.numberKey]}` : `this ${ui.countOne}`;
+};
 
 /**
  * What a failed save means, by the server's error code (never by error class):
  * {kind: "conflict" | "archived" | "not_in_view" | "invalid" | "failed", toast}.
  */
-export function classifySaveError(err, column, row) {
+export function classifySaveError(err, column, row, kind = DEFAULT_KIND) {
   const code = err?.body?.error;
   const name = column?.name || "this column";
   if (code === "conflict") {
@@ -103,12 +113,12 @@ export function classifySaveError(err, column, row) {
     const at = changeTime(err.body.updatedAt);
     return { kind: "conflict", toast: `${who} changed ${name}${at ? ` at ${at}` : ""}. Your text is kept: Review.` };
   }
-  if (code === "column_archived") return { kind: "archived", toast: `This column was archived; your value for ${ident(row)} is kept.` };
-  if (code === "not_in_view") return { kind: "not_in_view", toast: "This RFI is no longer in this view." };
+  if (code === "column_archived") return { kind: "archived", toast: `This column was archived; your value for ${ident(row, kind)} is kept.` };
+  if (code === "not_in_view") return { kind: "not_in_view", toast: `This ${kindUi(kind).countOne} is no longer in this view.` };
   if (err?.status === 400) {
-    return { kind: "invalid", toast: `Couldn't save ${name} for ${ident(row)}: ${err.body?.message || "the value isn't accepted"}.` };
+    return { kind: "invalid", toast: `Couldn't save ${name} for ${ident(row, kind)}: ${err.body?.message || "the value isn't accepted"}.` };
   }
-  return { kind: "failed", toast: `Couldn't save ${name} for ${ident(row)}.` };
+  return { kind: "failed", toast: `Couldn't save ${name} for ${ident(row, kind)}.` };
 }
 
 /** The server's current value already equals mine (a retry after a commit that looked failed). */

@@ -1,11 +1,11 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useId, useState } from "react";
 import { Flame, PlayCircle, RefreshCw, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { isAbortError } from "@/lib/api";
 import {
-  clearBackoff, describeAdminError, describeClear, describeHealth, describeSyncStart, describeWarm,
-  epochText, fetchProjectStatus, ptText, startSync, warmViews,
+  KIND_SYNC_NAMES, clearBackoff, describeAdminError, describeBackoff, describeClear, describeHealth,
+  describeSyncStart, describeWarm, epochText, fetchProjectStatus, ptText, startSync, warmViews,
 } from "@/lib/admin";
 import { describeSyncError } from "@/lib/setup";
 import { ConfirmDialog, ErrorLine, HealthBadge, Loading } from "./parts";
@@ -32,6 +32,77 @@ function Block({ title, children }) {
   );
 }
 
+function ErrorRow({ raw }) {
+  if (!raw) return null;
+  return (
+    <Row label="Last error">
+      {describeSyncError(raw)}
+      <details className="mt-1 text-xs text-slate-600">
+        <summary className="cursor-pointer">Technical detail</summary>
+        <pre className="mt-1 whitespace-pre-wrap break-words font-mono">{raw}</pre>
+      </details>
+    </Row>
+  );
+}
+
+/** "Running, started …" / "Done …" / the last pass's outcome / "Not started yet". */
+function firstReadText(coord, health) {
+  if (coord?.firstReadRunning) {
+    const since = ptText(coord.firstRead?.startedAt);
+    return since ? `Running, started ${since}` : "Running";
+  }
+  if (health?.detailCompleteAt) return `Done ${ptText(health.detailCompleteAt)}`;
+  const last = coord?.firstRead;
+  if (last?.finishedAt) {
+    const left = Number(last.pending || 0);
+    return `Last pass ${ptText(last.finishedAt)}${left ? ` · ${left} still to read` : ""}`;
+  }
+  return "Not started yet";
+}
+
+/**
+ * Another document kind's sync (submittals): state, back-off, last result and first read,
+ * with its own Clear back-off (the RFI one never touches it).
+ */
+function KindSyncBlock({ kind, info, everySeconds, onClear, busy }) {
+  const headingId = useId();
+  const name = KIND_SYNC_NAMES[kind] ?? "Other items";
+  const health = info?.health || {};
+  const sched = info?.scheduler;
+  const coord = info?.coordinator || {};
+  const last = coord.last;
+  const failures = Number(sched?.failures || 0);
+  return (
+    <section aria-labelledby={headingId} className="border-t border-nya-rule px-6 py-4">
+      <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+        <h3 id={headingId} className="text-sm font-semibold text-slate-900">{name}</h3>
+        <Button size="sm" variant="outline" onClick={onClear} disabled={!!busy}>
+          <RotateCcw aria-hidden="true" />
+          {`Clear ${name.toLowerCase()} back-off…`}
+        </Button>
+      </div>
+      <dl>
+        <Row label="Last incremental">{ptText(health.lastIncrementalSuccessAt)}</Row>
+        <Row label="Last full sync">{ptText(health.lastFullSuccessAt)}</Row>
+        <Row label="Running now">
+          {coord.running ? `${MODE[coord.mode] ?? "Sync"}, since ${ptText(coord.since)}` : "No"}
+        </Row>
+        <Row label="First read">{firstReadText(coord, health)}</Row>
+        {last ? (
+          <Row label="Last run here">
+            {`${MODE[last.mode] ?? "Sync"}: ${RUN_STATUS[last.status] ?? "Ended"}${last.finishedAt ? `, ${ptText(last.finishedAt)}` : ""}${last.changed != null ? ` · ${last.changed} changed` : ""}`}
+          </Row>
+        ) : null}
+        <Row label="Back-off">
+          {failures > 0 ? describeBackoff(failures, sched?.skipTicks, everySeconds) : "Not paused"}
+        </Row>
+        {sched?.clearRequested ? <Row label="Clear">Requested; applies at the next tick</Row> : null}
+        <ErrorRow raw={health.lastError} />
+      </dl>
+    </section>
+  );
+}
+
 const ACTIONS = {
   incremental: {
     title: "Sync this project now?", action: "Sync now",
@@ -44,6 +115,10 @@ const ACTIONS = {
   clear: {
     title: "Clear the back-off?", action: "Clear back-off",
     body: "The scheduler stops waiting and tries this project again at its next tick. Fix the cause first, or it pauses again.",
+  },
+  clearSubmittal: {
+    title: "Clear the submittals back-off?", action: "Clear submittals back-off",
+    body: "The scheduler stops waiting and tries this project's submittal sync again at its next tick. The RFI sync is not affected.",
   },
   warm: {
     title: "Warm the views now?", action: "Warm views",
@@ -81,6 +156,8 @@ export default function ProjectStatusSheet({ api, project, onClose, onChanged, t
         toast(describeSyncStart(await startSync(api, pid, kind), kind), "success");
       } else if (kind === "clear") {
         toast(describeClear(await clearBackoff(api, pid)), "success");
+      } else if (kind === "clearSubmittal") {
+        toast(describeClear(await clearBackoff(api, pid, "submittal")), "success");
       } else {
         const res = await warmViews(api, pid);
         toast(describeWarm(res), res?.kicked ? "success" : "info");
@@ -155,15 +232,7 @@ export default function ProjectStatusSheet({ api, project, onClose, onChanged, t
                   {`${MODE[last.mode] ?? "Sync"}: ${RUN_STATUS[last.status] ?? "Ended"}${last.finishedAt ? `, ${ptText(last.finishedAt)}` : ""}${last.changed != null ? ` · ${last.changed} changed` : ""}`}
                 </Row>
               ) : null}
-              {rawError ? (
-                <Row label="Last error">
-                  {describeSyncError(rawError)}
-                  <details className="mt-1 text-xs text-slate-600">
-                    <summary className="cursor-pointer">Technical detail</summary>
-                    <pre className="mt-1 whitespace-pre-wrap break-words font-mono">{rawError}</pre>
-                  </details>
-                </Row>
-              ) : null}
+              <ErrorRow raw={rawError} />
             </Block>
             <Block title="Scheduler">
               {sched?.error ? (
@@ -178,6 +247,15 @@ export default function ProjectStatusSheet({ api, project, onClose, onChanged, t
                 <Row label="State">Not scheduled on this server yet</Row>
               )}
             </Block>
+            {data.kinds?.submittal ? (
+              <KindSyncBlock
+                kind="submittal"
+                info={data.kinds.submittal}
+                everySeconds={everySeconds}
+                busy={busy}
+                onClear={() => ask("clearSubmittal")}
+              />
+            ) : null}
             <Block title="View warm-up">
               {warm?.error ? (
                 <Row label="State">Couldn't read</Row>

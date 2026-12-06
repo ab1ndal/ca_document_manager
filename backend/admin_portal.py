@@ -209,6 +209,8 @@ AUDIT_LABELS: dict[str, str] = {
     "scope_updated": "Scope changed",
     "received_updated": "Received-by-NYA rule changed",
     "tag_sets_updated": "Increment tags changed",
+    "submittal_scope_updated": "Submittal scope changed",
+    "nya_parties_updated": "NYA submittal parties changed",
     "increment_rules_rebuilt": "Increment rules rebuilt",
     "conditions_mode_set": "Increment rules mode changed",
     "highlight_rule_created": "Highlight rule created",
@@ -220,6 +222,7 @@ AUDIT_LABELS: dict[str, str] = {
     "highlight_rules_migrated": "Highlight rules migrated",
     "highlight_source_set": "Highlight source changed",
     "log_layouts_set": "Log layouts changed",
+    "log_review_days_set": "Log review days changed",
     # Fields
     "field_updated": "Field changed",
     "option_updated": "Field option changed",
@@ -238,6 +241,7 @@ AUDIT_LABELS: dict[str, str] = {
     "project_updated": "Project changed",
     "project_registered": "Project registered",
     "project_unregistered": "Project unregistered",
+    "item_kinds_set": "Document types changed",
     # Connection and sync
     "connected": "ACC connected",
     "disconnected": "ACC disconnected",
@@ -262,7 +266,8 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
         "increment_rules_rebuilt", "conditions_mode_set", "highlight_rule_created",
         "highlight_rule_updated", "highlight_rule_enabled", "highlight_rule_disabled",
         "highlight_rule_deleted", "highlight_rule_reordered", "highlight_rules_migrated",
-        "highlight_source_set", "log_layouts_set"),
+        "highlight_source_set", "log_layouts_set", "submittal_scope_updated",
+        "nya_parties_updated", "log_review_days_set"),
     "Fields": (
         "field_updated", "option_updated", "internal_column_created", "internal_column_updated",
         "internal_column_archived", "internal_column_restored", "internal_value_set"),
@@ -276,13 +281,15 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
     "Exports and downloads": (
         "rfis_exported", "attachments_downloaded", "internal_values_read", "audit_exported"),
     "Other": ("project_created", "project_updated", "project_registered",
-              "project_unregistered"),
+              "project_unregistered", "item_kinds_set"),
 }
 
 # every detail key whose value audit_summary resolves to a name (and nothing else is looked up):
-# rfi / rfiId -> RFI number, view -> view name + visibility, key -> field name (field_updated /
+# rfi / rfiId / itemId -> RFI number (a submittal number when `itemKind` is "submittal":
+# itemKind only says which), view -> view name + visibility, key -> field name (field_updated /
 # option_updated only), option -> option name
-AUDIT_REF_KEYS: tuple[str, ...] = ("rfi", "rfiId", "view", "key", "option")
+AUDIT_REF_KEYS: tuple[str, ...] = ("rfi", "rfiId", "view", "key", "option", "itemKind",
+                                   "itemId")
 _FIELD_KEY_ACTIONS = frozenset({"field_updated", "option_updated"})
 GENERIC_SUMMARY = "Details are in the export"
 FIRM_WIDE = "Firm-wide"
@@ -302,7 +309,8 @@ class AuditNames:
     """id -> name maps the route resolves once per page/export (`audit_ids` says which ids).
     `rfis`: RFI id -> number (`custom_identifier`); `views`: view id -> (name, visibility);
     `fields`: field key -> name; `options`: option id -> name; `projects`: id -> name;
-    `field_options`: (field key, option id) -> name (preferred over `options`).
+    `field_options`: (field key, option id) -> name (preferred over `options`);
+    `submittal_numbers`: submittal id -> number (decisions with `itemKind` "submittal").
     Ids are project-scoped: `per_project` (project id -> its own AuditNames) is used, when
     set, for each entry's project (`for_project`)."""
     projects: Mapping[str, str] = field(default_factory=dict)
@@ -311,6 +319,7 @@ class AuditNames:
     fields: Mapping[str, str] = field(default_factory=dict)
     options: Mapping[str, str] = field(default_factory=dict)
     field_options: Mapping[tuple[str, str], str] = field(default_factory=dict)
+    submittal_numbers: Mapping[str, str] = field(default_factory=dict)
     per_project: Mapping[str | None, "AuditNames"] = field(default_factory=dict)
 
     def for_project(self, pid) -> "AuditNames":
@@ -329,15 +338,19 @@ def _detail(entry: dict) -> dict:
 
 def audit_ids(entries: Iterable[dict]) -> dict[str | None, dict[str, set[str]]]:
     """Per project id (None = firm-wide rows; only projects with something to resolve appear):
-    `{"rfis", "views", "fields", "options"}` id sets to resolve, read only from
+    `{"rfis", "views", "fields", "options"}` id sets to resolve (plus `"submittals"` when an
+    entry's `itemKind` is "submittal": its `rfi` id is a submittal id), read only from
     `AUDIT_REF_KEYS`. Works on full entries (`detail`) and export refs (`refs`) alike."""
     out: dict = {}
     for entry in entries:
         d = _detail(entry)
         found = {"rfis": set(), "views": set(), "fields": set(), "options": set()}
-        for k in ("rfi", "rfiId"):
+        items = "submittals" if d.get("itemKind") == "submittal" else "rfis"
+        if items != "rfis":
+            found[items] = set()
+        for k in ("rfi", "rfiId", "itemId"):
             if isinstance(d.get(k), str) and d[k]:
-                found["rfis"].add(d[k])
+                found[items].add(d[k])
         if isinstance(d.get("view"), str) and d["view"]:
             found["views"].add(d["view"])
         if entry.get("action") in _FIELD_KEY_ACTIONS or ("key" in d and "option" in d):
@@ -351,7 +364,7 @@ def audit_ids(entries: Iterable[dict]) -> dict[str | None, dict[str, set[str]]]:
         slot = out.setdefault(pid, {"rfis": set(), "views": set(), "fields": set(),
                                     "options": set()})
         for k, v in found.items():
-            slot[k] |= v
+            slot[k] = slot.get(k, set()) | v
     return out
 
 
@@ -368,6 +381,54 @@ def _rfi(d: dict, names: AuditNames, key: str = "rfi", fallback: str | None = No
     num = names.rfis.get(rid) if isinstance(rid, str) and rid else None
     num = num or (fallback if _s(fallback) else None)
     return f"RFI {num}" if num else "an RFI no longer stored"
+
+
+def _submittal(d: dict, names: AuditNames, key: str = "rfi",
+               fallback: str | None = None) -> str:
+    sid = d.get(key)
+    num = names.submittal_numbers.get(sid) if isinstance(sid, str) and sid else None
+    num = num or (fallback if _s(fallback) else None)
+    return f"Submittal {num}" if num else "a submittal no longer stored"
+
+
+def _item(d: dict, names: AuditNames, key: str = "rfi", fallback: str | None = None) -> str:
+    """The RFI or (`itemKind` "submittal") the submittal an entry names."""
+    if d.get("itemKind") == "submittal":
+        return _submittal(d, names, key, fallback)
+    return _rfi(d, names, key, fallback)
+
+
+def _kinds(value) -> set[str]:
+    return {k for k in value if isinstance(k, str)} if isinstance(value, list) else set()
+
+
+def _names(value) -> list[str]:
+    return [n for n in value if _s(n)] if isinstance(value, list) else []
+
+
+def _party_keys(value) -> set:
+    """Comparable keys of a stored party list (ids, never printed)."""
+    if not isinstance(value, list):
+        return set()
+    return {tuple(map(str, p)) if isinstance(p, (list, tuple)) else str(p) for p in value
+            if not isinstance(p, dict)} | {
+        (str(p.get("kind")), str(p.get("id"))) for p in value if isinstance(p, dict)}
+
+
+def _nya_parties_summary(d: dict) -> str:
+    added, removed = _names(d.get("addedNames")), _names(d.get("removedNames"))
+    if "addedNames" in d or "removedNames" in d:
+        parts = ([f"added {', '.join(added)}"] if added else []) + (
+            [f"removed {', '.join(removed)}"] if removed else [])
+        text = "Changed NYA's submittal parties" + (": " + ", ".join(parts) if parts else "")
+    else:
+        before, after = _party_keys(d.get("before")), _party_keys(d.get("after"))
+        text = (f"Changed NYA's submittal parties: {len(after - before)} parties added, "
+                f"{len(before - after)} removed")
+    marked, unmarked = d.get("marked"), d.get("unmarked")
+    if isinstance(marked, int) and isinstance(unmarked, int):
+        text += f"; {marked} marked, {unmarked} unmarked"
+    return text
 
 
 def _view(d: dict, names: AuditNames) -> str:
@@ -420,7 +481,7 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
     if action == "decision_set":
         where = _view(d, names) if "view" in d else "an increment"
         verb = {"accepted": "Accepted", "rejected": "Rejected"}.get(d.get("to"))
-        rfi = _rfi(d, names)
+        rfi = _submittal(d, names) if d.get("itemKind") == "submittal" else _rfi(d, names)
         return f"{verb} {rfi} in {where}" if verb else f"Cleared the decision on {rfi} in {where}"
     if action in ("view_created", "view_updated", "view_deleted"):
         verb = {"view_created": "Created", "view_updated": "Changed",
@@ -439,6 +500,19 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
                 "conditions_mode_set": "Changed how increment rules are served",
                 "log_layouts_set": "Changed the log layouts",
                 "highlight_source_set": "Changed where highlights come from"}[action]
+    if action == "log_review_days_set":
+        return "Changed the log review days"
+    if action == "submittal_scope_updated":
+        return "Changed the submittal scope"
+    if action == "nya_parties_updated":
+        return _nya_parties_summary(d)
+    if action == "item_kinds_set":
+        before, after = _kinds(d.get("before")), _kinds(d.get("after"))
+        if "submittal" in after - before:
+            return "Turned on Submittals"
+        if "submittal" in before - after:
+            return "Turned off Submittals"
+        return "Changed the document types"
     if action == "increment_rules_rebuilt":
         n = d.get("count")
         return f"Rebuilt the increment rules of {n} views" if isinstance(n, int) \
@@ -476,8 +550,9 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
         return f"{verb} NYA column {_quoted(d.get('name'))}"
     if action == "internal_value_set":
         where = f" in {_view(d, names)}" if d.get("view") else ""
+        number = d.get("itemNumber") if d.get("itemKind") else d.get("rfiNumber")
         return (f"Set NYA column {_quoted(d.get('columnName'))} on "
-                f"{_rfi(d, names, fallback=d.get('rfiNumber'))}{where}")
+                f"{_item(d, names, fallback=number)}{where}")
     if action == "internal_values_read":
         n = d.get("count")
         count = f"{n} values" if isinstance(n, int) else "the values"
@@ -524,13 +599,16 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
         return (f"Cleared the sync pause after {n} failed syncs" if isinstance(n, int)
                 else "Cleared the sync pause")
     if action == "rfis_exported":
-        kind = {"excel": "Excel", "inc3_log": "the INC 3 log"}.get(d.get("kind"), "a file")
+        kind = {"excel": "Excel", "inc3_log": "the INC 3 log",
+                "submittal_log": "the Submittals log"}.get(d.get("kind"), "a file")
         n = d.get("rows")
-        return f"Exported {n} RFIs to {kind}" if isinstance(n, int) else f"Exported to {kind}"
+        noun = "submittals" if d.get("itemKind") == "submittal" else "RFIs"
+        return f"Exported {n} {noun} to {kind}" if isinstance(n, int) else f"Exported to {kind}"
     if action == "attachments_downloaded":
         n = d.get("files")
         what = f"{n} attachments" if isinstance(n, int) else "attachments"
-        return f"Downloaded {what} of {_rfi(d, names, key='rfiId')}"
+        key = "itemId" if d.get("itemKind") else "rfiId"
+        return f"Downloaded {what} of {_item(d, names, key=key)}"
     if action == "audit_exported":
         n = d.get("rows")
         return f"Exported {n} activity log entries" if isinstance(n, int) \

@@ -6,14 +6,19 @@ import { HIGHLIGHTED_EXPORT_LINE, exportFileName, highlightedOnly } from "@/lib/
 import { buildViewWorkbook, fullNotesData } from "@/lib/exportWorkbook";
 import { formatFileStamp } from "@/lib/dates";
 import { exportInc3Log as runInc3LogExport } from "@/lib/inc3LogExport";
+import { exportSubmittalLog } from "@/lib/submittalLogExport";
+import { useItemKind } from "@/hooks/useItemKind";
+import { DEFAULT_KIND } from "@/lib/itemKinds";
 import { exportGroupLabel } from "@/lib/viewGroups";
 import { auditExport, viewLogLayouts } from "@/lib/api";
 import { downloadXlsx } from "@/lib/download";
 
 const FULL_NOTES_TIMEOUT_MS = 30000;
 const LAYOUTS_TIMEOUT_MS = 8000;
-// the item an older server (no log layouts) still gets: the INC 3 log, team columns blank
+// the item an older server (no log layouts) still gets on RFI views: the INC 3 log, team
+// columns blank (other kinds never had a log export before log layouts)
 const FALLBACK_LAYOUTS = [null];
+const NO_LAYOUTS = [];
 
 const download = downloadXlsx;
 
@@ -43,6 +48,8 @@ const ExportButton = ({
   nyaColumns = null,
   highlightFilter = null,
 }) => {
+  const ui = useItemKind();
+  const isRfi = ui.kind === DEFAULT_KIND;
   const [busy, setBusy] = useState(null); // null | "view" | the log layout's name
   const [open, setOpen] = useState(false);
   // The view's log layouts (one export item each), read when the list opens; null = older
@@ -133,9 +140,9 @@ const ExportButton = ({
       const exportedAt = new Date();
       const sheetMeta = { ...meta, group, ...(filtered ? { highlights: highlightFilter.names || [] } : {}) };
       const wb = buildViewWorkbook(ExcelJS, rows, fields, lookups, sheetMeta, exportedAt);
-      const fileName = exportFileName("RFI_Export", meta?.view, group, formatFileStamp(exportedAt), { highlighted: filtered });
+      const fileName = exportFileName(ui.filePrefix, meta?.view, group, formatFileStamp(exportedAt), { highlighted: filtered });
       download(await wb.xlsx.writeBuffer(), fileName);
-      auditExport(api, { kind: "excel", view: meta?.view, group, rows: (rows?.items?.length || 0) + (rows?.review?.length || 0) });
+      auditExport(api, { kind: "excel", view: meta?.view, group, rows: (rows?.items?.length || 0) + (rows?.review?.length || 0), itemKind: ui.kind });
       if (fieldsWarning) onToast?.(fieldsWarning, "warning"); // loud: columns are missing
     } catch (err) {
       console.error("Excel export failed:", err);
@@ -145,7 +152,8 @@ const ExportButton = ({
     }
   };
 
-  // Rows come from a fresh view request with the server-derived `inc3Log` field (bounded wait).
+  // Rows come from a fresh view request (RFIs: with the server-derived `inc3Log` field;
+  // submittals: the row values the Submittals sheet reads), bounded wait.
   const exportInc3Log = async (layout) => {
     closeToTrigger();
     if (!items.length || !api) return;
@@ -154,6 +162,15 @@ const ExportButton = ({
     try {
       if (!(await ready())) return;
       const data = dataRef.current;
+      if (!isRfi) {
+        const n = await exportSubmittalLog({
+          api, data, meta, group, layout, columns: nyaColumns, loadExcel: () => import("exceljs"), save: download,
+          warn: (message) => onToast?.(message, "warning"),
+        });
+        if (n) auditExport(api, { kind: "submittal_log", view: meta?.view, group, rows: n, itemKind: ui.kind });
+        else onToast?.(`Nothing to export for the ${name} in ${group ? exportGroupLabel(group) : "this view"}.`, "info");
+        return;
+      }
       const n = await runInc3LogExport({
         api, data, meta, group, layout, columns: nyaColumns, loadExcel: () => import("exceljs"), save: download,
         // a field the log reads is missing in this project: say which columns are blank
@@ -221,7 +238,7 @@ const ExportButton = ({
               </button>
             </p>
           ) : (
-            (shownLayouts === null || !api || !viewId ? FALLBACK_LAYOUTS : shownLayouts).map((layout) => (
+            (shownLayouts === null || !api || !viewId ? (isRfi ? FALLBACK_LAYOUTS : NO_LAYOUTS) : shownLayouts).map((layout) => (
               <button
                 key={layout?.id ?? "inc3"}
                 type="button"

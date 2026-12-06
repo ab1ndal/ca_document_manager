@@ -10,6 +10,8 @@ import ConditionEditor from "@/components/conditions/ConditionEditor";
 import TryItPanel from "@/components/conditions/TryItPanel";
 import { ColumnsEditor } from "@/components/columns/ColumnList";
 import { lockedKeys } from "@/lib/columnsPanel";
+import { useItemKind } from "@/hooks/useItemKind";
+import { kindParam } from "@/lib/itemKinds";
 import { normalizeViews } from "@/lib/views";
 import { describeSetupError } from "@/lib/setup";
 import {
@@ -73,6 +75,8 @@ function ConditionWithTry({ api, label, value, onChange, schema, requireLeaf, em
  * `api` is project-scoped. Words come from lib/viewsConfig.js.
  */
 export default function ViewsConfig({ api, initialListing, initialViewId = null, fieldSource, onReloadFields, onCancel, onSaved, onOpenSetupFields }) {
+  const ui = useItemKind();
+  const kind = ui.kind;
   const [listing, setListing] = useState(() => initialListing || null);
   const [loadError, setLoadError] = useState("");
   const [schema, setSchema] = useState(null);
@@ -103,8 +107,8 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
       setLoadError("");
       try {
         const [rawViews, rawSchema] = await Promise.all([
-          withViews ? api.get("/views?kind=rfi", { timeoutMs: TIMEOUT_MS }) : Promise.resolve(null),
-          api.get("/conditions/schema?kind=rfi", { timeoutMs: TIMEOUT_MS }),
+          withViews ? api.get(`/views?${kindParam(kind)}`, { timeoutMs: TIMEOUT_MS }) : Promise.resolve(null),
+          api.get(`/conditions/schema?${kindParam(kind)}`, { timeoutMs: TIMEOUT_MS }),
         ]);
         if (withViews) {
           const next = normalizeViews(rawViews);
@@ -124,7 +128,7 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
         setLoadError(describeSetupError(err, "Couldn't load the views."));
       }
     },
-    [api]
+    [api, kind]
   );
 
   useEffect(() => {
@@ -145,7 +149,7 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
   const set = (patch) => setDraft((d) => ({ ...d, ...patch }));
   // Locks follow the saved copy: a required column saved as hidden keeps its switch.
   const savedColumns = view?.columns;
-  const locked = useMemo(() => lockedKeys(savedColumns), [savedColumns]);
+  const locked = useMemo(() => lockedKeys(savedColumns, kind), [savedColumns, kind]);
   const blockers = view && draft ? saveBlockers(draft, view, schema, opts) : [];
 
   const select = (id) => {
@@ -157,7 +161,7 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
   };
 
   const cancel = () => {
-    if (!dirty || window.confirm("You have unsaved changes. Discard them and go back to the RFI list?")) onCancel();
+    if (!dirty || window.confirm(`You have unsaved changes. Discard them and go back to the ${ui.noun} list?`)) onCancel();
   };
   // Leaving for Project setup → Fields drops unsaved edits too: same check as Cancel.
   const openSetupFields = onOpenSetupFields
@@ -280,28 +284,28 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
                       aria-describedby="view-query-hint"
                     />
                     <p id="view-query-hint" className="text-xs text-slate-600">
-                      Matches title, question and RFI#. Filled into Search when this view is opened.
+                      Matches {ui.searchMatches}. Filled into Search when this view is opened.
                     </p>
                   </div>
                 </Section>
 
-                <Section title="Filter" hint="Which RFIs this view shows, on top of the project scope.">
+                <Section title="Filter" hint={`Which ${ui.countMany} this view shows, on top of the project scope.`}>
                   <ConditionWithTry
                     api={api}
                     label="Filter"
                     value={draft.filter}
                     onChange={(filter) => set({ filter })}
                     schema={schema}
-                    emptyText="No conditions — every RFI in scope is shown."
+                    emptyText={`No conditions — every ${ui.countOne} in scope is shown.`}
                     tryTarget="filter"
-                    tryBodyValue={tryBody("filter", draft.filter, schema, { viewId: view.id })}
+                    tryBodyValue={tryBody("filter", draft.filter, schema, { viewId: view.id, kind })}
                   />
                 </Section>
 
                 {canEditBase && hasBaseFilter(view) ? (
                   <Section
                     title="Base filter"
-                    hint="Which RFIs count as part of this view, before anyone decides on them."
+                    hint={`Which ${ui.countMany} count as part of this view, before anyone decides on them.`}
                   >
                     <div className="space-y-4">
                       <div className="space-y-2">
@@ -319,7 +323,7 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
                         <Checkbox
                           id="view-use-review"
                           checked={draft.usesReview}
-                          onCheckedChange={(on) => set({ usesReview: on === true, review: draft.review ?? emptyCondition() })}
+                          onCheckedChange={(on) => set({ usesReview: on === true, review: draft.review ?? emptyCondition(kind) })}
                         />
                         <Label htmlFor="view-use-review" className="text-sm">Use a review pile</Label>
                       </div>
@@ -336,7 +340,7 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
                           />
                         </div>
                       ) : null}
-                      <TryItPanel api={api} target="base" body={tryBaseBody(draft, schema, view.id)} />
+                      <TryItPanel api={api} target="base" body={tryBaseBody(draft, schema, view.id, kind)} />
                     </div>
                   </Section>
                 ) : null}
@@ -382,13 +386,14 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
 
 // "Back to RFIs" only while nothing is unsaved; otherwise the save bar's Cancel / Save.
 function Header({ onCancel, showBack }) {
+  const ui = useItemKind();
   return (
     <div className="flex flex-wrap items-center justify-between gap-4">
       <div>
         <h2 className="text-2xl font-semibold tracking-tight text-slate-900">Edit views</h2>
         <p className="mt-1 text-sm text-slate-500">Name, who sees it, filter, search text and columns of each view you can edit.</p>
       </div>
-      {showBack ? <Button variant="outline" onClick={onCancel}>Back to RFIs</Button> : null}
+      {showBack ? <Button variant="outline" onClick={onCancel}>Back to {ui.nounPlural}</Button> : null}
     </div>
   );
 }

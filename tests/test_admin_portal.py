@@ -368,6 +368,15 @@ SAMPLES = {
     "attachments_downloaded": {"rfiId": "r-uuid", "kind": "zip", "files": 3,
                                "names": ["a.pdf"]},
     "rfis_exported": {"kind": "excel", "view": SENTINEL, "group": "1", "rows": 12},
+    "item_kinds_set": {"before": ["rfi"], "after": ["rfi", "submittal"]},
+    "log_review_days_set": {"before": {"inc3-submittals": 21}, "after": {"inc3-submittals": 14},
+                            "itemKind": "submittal"},
+    "submittal_scope_updated": {"before": None,
+                                "after": {"v": 1, "kind": "submittal", "root": {"all": []}}},
+    "nya_parties_updated": {"before": [["company", SENTINEL]],
+                            "after": [["company", SENTINEL], ["role", SENTINEL + "2"]],
+                            "addedNames": ["NYA Engineering"], "removedNames": [],
+                            "marked": 3, "unmarked": 0},
 }
 
 
@@ -508,3 +517,88 @@ def test_pt_text():
     assert ap.pt_text(datetime(2026, 7, 1, 19, 30, tzinfo=UTC)) == "2026-07-01 12:30 PT"
     assert ap.pt_text(None) == ""
     assert ap.utc_iso("2026-12-05T10:00:00-08:00") == "2026-12-05T18:00:00+00:00"
+
+
+# ------------------------------------------------------------------ submittals (Task 2)
+
+def test_submittal_audit_actions_labelled():
+    groups = [g for g, acts in ap.AUDIT_GROUPS.items()
+              for a in acts if a in ("item_kinds_set", "submittal_scope_updated",
+                                     "nya_parties_updated")]
+    assert len(groups) == 3
+    for action in ("item_kinds_set", "submittal_scope_updated", "nya_parties_updated"):
+        assert ap.AUDIT_LABELS[action]
+        assert sum(action in acts for acts in ap.AUDIT_GROUPS.values()) == 1
+    on = ap.audit_summary(_e("item_kinds_set", SAMPLES["item_kinds_set"]), NAMES)
+    off = ap.audit_summary(_e("item_kinds_set", {"before": ["rfi", "submittal"],
+                                                 "after": ["rfi"]}), NAMES)
+    assert (on, off) == ("Turned on Submittals", "Turned off Submittals")
+    assert ap.audit_summary(_e("submittal_scope_updated", {}), NAMES) ==         "Changed the submittal scope"
+
+
+def test_nya_parties_summary_names_without_ids():
+    text = ap.audit_summary(_e("nya_parties_updated", SAMPLES["nya_parties_updated"]), NAMES)
+    assert text == "Changed NYA's submittal parties: added NYA Engineering; 3 marked, 0 unmarked"
+    assert SENTINEL not in text
+    bare = ap.audit_summary(_e("nya_parties_updated", {
+        "before": [["company", SENTINEL]], "after": [["role", SENTINEL + "2"]]}), NAMES)
+    assert bare == "Changed NYA's submittal parties: 1 parties added, 1 removed"
+    assert SENTINEL not in bare
+
+
+def test_submittal_decision_summary():
+    names = ap.AuditNames(views={"v-uuid": ("All submittals", "shared")},
+                          rfis={"s-uuid": "RFI-LOOKALIKE"},
+                          submittal_numbers={"s-uuid": "00280"})
+    detail = {"view": "v-uuid", "rfi": "s-uuid", "from": None, "to": "accepted",
+              "itemKind": "submittal"}
+    assert ap.audit_summary(_e("decision_set", detail), names) ==         "Accepted Submittal 00280 in All submittals"
+    gone = ap.audit_summary(_e("decision_set", {**detail, "rfi": "s-gone"}), names)
+    assert gone == "Accepted a submittal no longer stored in All submittals"
+    rfi = ap.audit_summary(_e("decision_set", {"view": "v-uuid", "rfi": "r-uuid", "from": None,
+                                               "to": "accepted"}), NAMES)
+    assert rfi == "Accepted RFI 05221 in INC 3"
+    ids = ap.audit_ids([_e("decision_set", detail), _e("decision_set", SAMPLES["decision_set"])])
+    assert ids["p1"]["submittals"] == {"s-uuid"} and ids["p1"]["rfis"] == {"r-uuid"}
+
+
+def test_resolve_names_submittal_numbers():
+    from backend import app_admin
+
+    class Store:
+        def submittal_numbers(self, pid, ids):
+            return {"s1": "00280", "s2": None}
+
+        def view_names(self, pid, ids):
+            return {}
+
+    entries = [_e("decision_set", {"view": "v", "rfi": "s1", "from": None, "to": "rejected",
+                                   "itemKind": "submittal"})]
+    names = app_admin.resolve_names(Store(), ap.audit_ids(entries), {"p1": {"name": "P"}})
+    assert ap.audit_summary(entries[0], names) == "Rejected Submittal 00280 in a deleted view"
+
+
+# ------------------------------------------------------------------ submittals (Task 10)
+
+def test_submittal_download_and_value_summaries():
+    names = ap.AuditNames(views={"v-uuid": ("All submittals", "shared")},
+                          rfis={"s-uuid": "RFI-LOOKALIKE"},
+                          submittal_numbers={"s-uuid": "00280"})
+    download = {"itemKind": "submittal", "itemId": "s-uuid", "kind": "file", "files": 1,
+                "names": ["Shop.pdf"]}
+    assert ap.audit_summary(_e("attachments_downloaded", download), names) == \
+        "Downloaded 1 attachments of Submittal 00280"
+    gone = ap.audit_summary(_e("attachments_downloaded", {**download, "itemId": "x"}), names)
+    assert gone == "Downloaded 1 attachments of a submittal no longer stored"
+    value = {"column": "engr", "columnName": "Engr", "view": "v-uuid", "viewName": "All",
+             "rfi": "s-uuid", "itemKind": "submittal", "itemNumber": "00280",
+             "before": None, "after": "AB", "version": 1}
+    assert ap.audit_summary(_e("internal_value_set", value), names) == \
+        'Set NYA column "Engr" on Submittal 00280 in All submittals'
+    stale = ap.audit_summary(_e("internal_value_set", {**value, "rfi": "s-gone"}), names)
+    assert stale == 'Set NYA column "Engr" on Submittal 00280 in All submittals'
+    ids = ap.audit_ids([_e("attachments_downloaded", download)])
+    assert ids["p1"]["submittals"] == {"s-uuid"} and ids["p1"]["rfis"] == set()
+    # RFI rows are worded as before
+    assert ap.audit_summary(_e("attachments_downloaded", SAMPLES["attachments_downloaded"]),
+                            NAMES) == "Downloaded 3 attachments of RFI 05221"

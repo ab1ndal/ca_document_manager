@@ -4,6 +4,11 @@ One place that reads a value out of a stored RFI for a condition leaf: built-in 
 attributes (by id), the pseudo-fields `daysOpen` / `anyText` and the injected
 `receivedByNyaAt`; plus people ids, Pacific calendar dates, status groups and option names.
 
+Submittals (`kind="submittal"`) read the dict `submittal_rows.engine_data` builds (record +
+derived values + resolved party names), and only the keys of `submittal_fields.BUILTIN_FIELDS`
+(plus `anyText`): any other key (e.g. `source`) has no value here, and the model refuses it in a
+condition. Party values are names (a `{name, ...}` object reads as its name).
+
 Discipline and Category (`acc.fields.VALUE_LIST_KEYS`) are lists of names with no option ids;
 `with_value_lists` gives the conditions catalog an option per distinct stored value (id = the
 text) so they filter like any dropdown. The project catalog itself is left as it is, so the
@@ -49,11 +54,31 @@ def _present(value) -> bool:
     return value is not None and value != ""
 
 
-def raw_values(data: dict, key: str) -> list:
+def _submittal_values(data: dict, key: str) -> list:
+    from backend.submittal_fields import BUILTIN_KEYS as SUBMITTAL_KEYS
+
+    if key == ANY_TEXT_KEY:
+        return [search_text(data, "submittal")]
+    if key not in SUBMITTAL_KEYS:
+        return []
+    value = data.get(key)
+    out = []
+    for item in value if isinstance(value, list) else [value]:
+        if isinstance(item, dict) and "name" in item:  # a party: its name only
+            item = item.get("name")
+        if _present(item):
+            out.append(item)
+    return out
+
+
+def raw_values(data: dict, key: str, *, kind: str = "rfi") -> list:
     """The stored values of one field, empty ones dropped. Built-ins: `data[key]` as a list
     (list values flattened one level); custom keys: the values of every `customAttributes`
     entry with that id; `anyText`: the search-box text; `receivedByNyaAt`: as injected by the
-    caller. Unknown keys and `daysOpen` (see `days_open`) have none."""
+    caller. Unknown keys and `daysOpen` (see `days_open`) have none. `kind="submittal"`: the
+    `engine_data` dict, its built-in keys only (see the module doc)."""
+    if kind != "rfi":
+        return _submittal_values(data, key)
     if key == ANY_TEXT_KEY:
         return [search_text(data)]
     if key in BUILTIN_KEYS:
@@ -72,10 +97,10 @@ def raw_values(data: dict, key: str) -> list:
     return out
 
 
-def text_values(data: dict, key: str) -> list[str]:
+def text_values(data: dict, key: str, *, kind: str = "rfi") -> list[str]:
     """The field's scalar values as `normalize()`-d text (people, lists of objects dropped)."""
     out = []
-    for v in raw_values(data, key):
+    for v in raw_values(data, key, kind=kind):
         if isinstance(v, (dict, list)):
             continue
         text = normalize(v)
@@ -118,13 +143,13 @@ def pt_date(value, *, date_only: bool = False) -> date | None:
     return _instant_pt_date(value)
 
 
-def date_values(data: dict, key: str, catalog: Catalog) -> list[date]:
+def date_values(data: dict, key: str, catalog: Catalog, *, kind: str = "rfi") -> list[date]:
     """The field's values as calendar dates (unreadable ones dropped); date-only catalog
     fields (`type == "date"`, e.g. the due date) by their stored day."""
     f = catalog.field(key)
     date_only = f is not None and f.type == _DATE_ONLY_TYPE
     out = []
-    for v in raw_values(data, key):
+    for v in raw_values(data, key, kind=kind):
         d = pt_date(v, date_only=date_only)
         if d is not None:
             out.append(d)
@@ -161,7 +186,7 @@ def _option_for(f: CatalogField, value) -> CatalogOption | None:
 
 
 def option_labels_for(data: dict, key: str, catalog: Catalog,
-                      memo: dict | None = None) -> list[str]:
+                      memo: dict | None = None, *, kind: str = "rfi") -> list[str]:
     """The catalog name of the option each stored value matches (`matches_option`: id exactly
     first, then folded name). Unknown or unnamed options contribute nothing. `memo`: a dict
     kept for one `catalog` and `key` (stored value -> name or None), so each distinct value
@@ -170,7 +195,7 @@ def option_labels_for(data: dict, key: str, catalog: Catalog,
     if f is None:
         return []
     out = []
-    for v in raw_values(data, key):
+    for v in raw_values(data, key, kind=kind):
         if memo is not None and isinstance(v, str):
             name = memo.get(v, _MISSING)
             if name is _MISSING:

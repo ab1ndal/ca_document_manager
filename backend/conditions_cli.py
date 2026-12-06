@@ -7,6 +7,7 @@ CLI (run from the repo root):
   python -m backend.conditions_cli rules --project <id> switch --from <file> [--confirm]
       [--by <upn>] [--backup backups/rules-<id>-<UTC stamp>.json]
   python -m backend.conditions_cli add-columns --project <id> [--confirm] [--by <upn>]
+  python -m backend.conditions_cli seed-submittal-views --project <id> [--confirm] [--by <upn>]
 
 The legacy migration commands (`migrate-legacy`, `mode`, `inc-rule`) are retired with the
 legacy mode; a project row still on a retired mode is fixed with
@@ -24,6 +25,14 @@ free -> exit 1, nothing written), saves the current rules to `--backup`, writes 
 the received definition (audited, `--by`), applies them (re-derive every received date,
 regroup, rescope) and prints the counts. Rollback = `switch --from <backup> --confirm` (NYA
 marks stay). Refused (exit 2): unknown project, mode not `conditions`, invalid file.
+
+`seed-submittal-views` (DB only; submittals switched on or not): copies the RFI `inc` tag set
+to the submittal tag sets when they lack it, and creates one shared submittal view `sub-inc-N`
+per RFI view `inc-N` (same name, the submittal increment rule of
+`presets.submittal_increment_base_filter`), plus "All submittals" when no submittal view has
+that name, all in ONE `create_views_atomic` call (all or nothing). Without `--confirm` it only
+prints what it would create. Idempotent (existing ids / the preset are skipped). Exit 2:
+unknown project or no `inc` tag set.
 """
 from __future__ import annotations
 
@@ -31,6 +40,7 @@ import argparse
 import copy
 import json
 import random
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -306,6 +316,72 @@ def add_columns(store, pid: str, *, confirm: bool = False, by: str = ADD_COLUMNS
     return 0, {**out, "changed": True}
 
 
+# ---------------------------------------------------------------- seed-submittal-views
+
+SEED_BY = "conditions_cli"
+INC_TAG_SET = "inc"
+_RFI_INC_VIEW = re.compile(r"^inc-(\d+)$")
+
+
+def _tag_set(value, tag_id: str) -> dict | None:
+    return next((t for t in value or () if isinstance(t, dict) and t.get("id") == tag_id),
+                None)
+
+
+def seed_submittal_views(store, pid: str, *, confirm: bool = False, by: str = SEED_BY
+                         ) -> tuple[int, dict]:
+    """See the module doc. Returns (exit code, summary). Unknown project -> KeyError; no
+    `inc` tag set (RFI or submittal) -> RulesRefused."""
+    from backend import submittal_fields
+    from backend.conditions import presets
+
+    _need_project(store, pid)
+    rfi_tags = store.get_settings_doc(pid, "tag_sets:rfi")
+    sub_tags = store.get_settings_doc(pid, "tag_sets:submittal")
+    tag_set = _tag_set(sub_tags["value"], INC_TAG_SET)
+    copy_tags = tag_set is None
+    if copy_tags:
+        tag_set = _tag_set(rfi_tags["value"], INC_TAG_SET)
+    if tag_set is None:
+        raise RulesRefused("the project has no 'inc' tag set")
+    columns = submittal_fields.default_columns()
+    existing = store.list_all_views(pid, "submittal")
+    taken_ids = {v["id"] for v in existing}
+    rfi_inc = []
+    for v in store.list_all_views(pid, "rfi"):
+        m = _RFI_INC_VIEW.match(v["id"])
+        if m and v.get("visibility") == "shared":
+            rfi_inc.append((int(m.group(1)), v))
+    views: list[dict] = []
+    skipped: list[str] = []
+    for n, v in sorted(rfi_inc, key=lambda x: x[0]):
+        new_id = presets.SUBMITTAL_VIEW_PREFIX + v["id"]
+        if new_id in taken_ids or store.get_view_def(pid, new_id) is not None:
+            skipped.append(new_id)
+            continue
+        try:
+            views.append(presets.submittal_increment_view(v, n, tag_set, columns))
+        except ValueError as e:  # n outside the tag set: named, never a silent skip
+            skipped.append(f"{new_id} ({e})")
+    has_all = any(str(v.get("name") or "").casefold() == presets.ALL_SUBMITTALS.casefold()
+                  for v in existing)
+    if not has_all:
+        views.append(presets.all_submittals_view(columns, position=len(existing) + len(views)))
+    out = {"projectId": pid, "copyTagSet": copy_tags,
+           "create": [f"{v['name']} ({v['id']})" for v in views], "skipped": skipped}
+    if not confirm or (not views and not copy_tags):
+        note = ("nothing to create" if not views and not copy_tags
+                else "not created; add --confirm to create them")
+        return 0, {**out, "changed": False, "note": note}
+    if copy_tags:
+        value = [t for t in sub_tags["value"] or () if isinstance(t, dict)] + [
+            copy.deepcopy(tag_set)]
+        store.put_settings_doc(pid, "tag_sets:submittal", value, sub_tags["version"], by)
+    if views:
+        store.create_views_atomic(pid, "submittal", views, by, require_no_shared=False)
+    return 0, {**out, "changed": True}
+
+
 # ---------------------------------------------------------------- CLI
 
 def _rules_cmd(store, args) -> tuple[int, dict]:
@@ -361,6 +437,14 @@ def main(argv: list[str] | None = None) -> int:
     addc.add_argument("--project", required=True, help="the project id")
     addc.add_argument("--confirm", action="store_true", help="really update the views")
     addc.add_argument("--by", default=ADD_COLUMNS_BY, help="audit name (e.g. your upn)")
+    seed = sub.add_parser(
+        "seed-submittal-views", help="create the submittal views sub-inc-N + All submittals",
+        description="Show (default) or, with --confirm, create one shared submittal view per "
+                    "RFI view inc-N plus 'All submittals', in one transaction. Idempotent. "
+                    "Exit 2: unknown project or no 'inc' tag set.")
+    seed.add_argument("--project", required=True, help="the project id")
+    seed.add_argument("--confirm", action="store_true", help="really create the views")
+    seed.add_argument("--by", default=SEED_BY, help="audit name (e.g. your upn)")
     args = parser.parse_args(argv)
 
     pool = None
@@ -372,6 +456,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if args.cmd == "add-columns":
             code, out = add_columns(store, args.project, confirm=args.confirm, by=args.by)
+        elif args.cmd == "seed-submittal-views":
+            code, out = seed_submittal_views(store, args.project, confirm=args.confirm,
+                                             by=args.by)
         elif args.cmd == "rules":
             code, out = _rules_cmd(store, args)
         else:

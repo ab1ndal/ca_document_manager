@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { AlertTriangle, ChevronRight, FileUp } from "lucide-react";
+import { DEFAULT_KIND, kindParam, normalizeKind } from "@/lib/itemKinds";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
@@ -275,7 +276,8 @@ function ImportPreview({ fileName, preview, busy, onApply, onCancel }) {
  * names" list; the setup checklist) after a successful read; undefined while (re)reading, null
  * when the last read failed, FIELDS_UNAVAILABLE on a server without the fields API.
  */
-export default function FieldsSection({ api, canEdit, onToast, onMissingNames }) {
+export default function FieldsSection({ api, canEdit, onToast, onMissingNames, kind = DEFAULT_KIND }) {
+  const isRfi = normalizeKind(kind) === DEFAULT_KIND;
   const fileRef = useRef(null);
   const [catalog, setCatalog] = useState(null);
   const [loadState, setLoadState] = useState("loading"); // loading | ready | error | unavailable
@@ -300,7 +302,7 @@ export default function FieldsSection({ api, canEdit, onToast, onMissingNames })
     setLoadError("");
     setCheck("loading");
     try {
-      const raw = await api.get(canEdit ? "/fields?kind=rfi&all=1" : "/fields?kind=rfi", { timeoutMs: TIMEOUT_MS });
+      const raw = await api.get(canEdit ? `/fields?${kindParam(kind)}&all=1` : `/fields?${kindParam(kind)}`, { timeoutMs: TIMEOUT_MS });
       const next = normalizeCatalog(raw);
       if (!next) throw new Error("bad catalog");
       adopt(next);
@@ -315,7 +317,7 @@ export default function FieldsSection({ api, canEdit, onToast, onMissingNames })
       setLoadState((s) => (s === "ready" ? s : "error"));
       setLoadError(errorText(err, "Couldn't load this project's fields."));
     }
-  }, [api, canEdit, adopt]);
+  }, [api, canEdit, adopt, kind]);
 
   useEffect(() => {
     load();
@@ -327,7 +329,7 @@ export default function FieldsSection({ api, canEdit, onToast, onMissingNames })
     setPending(option ? `${field.key}\u0000${option.id}` : field.key);
     setRowError("");
     try {
-      const res = await patchCatalog(api, fieldPath(field.key, option?.id), change, versionRef.current, {
+      const res = await patchCatalog(api, fieldPath(field.key, option?.id, kind), change, versionRef.current, {
         timeoutMs: TIMEOUT_MS,
         onStale: adopt,
       });
@@ -418,7 +420,7 @@ export default function FieldsSection({ api, canEdit, onToast, onMissingNames })
       title="Fields"
       description={description}
       actions={
-        canEdit && catalog ? (
+        canEdit && catalog && isRfi ? (
           <>
             <input ref={fileRef} type="file" accept={IMPORT_ACCEPT} className="sr-only" tabIndex={-1} aria-hidden="true" onChange={pickFile} />
             <Button variant="outline" onClick={() => fileRef.current?.click()} disabled={!!upload?.busy}>

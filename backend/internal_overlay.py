@@ -39,8 +39,13 @@ def overlay(store, project_id: str, view: dict, buckets: dict[str, list[dict]],
     if not rows or not col_ids:
         return
     ids = [r.get("id") for r in rows] if len(rows) <= RFI_IDS_MAX else None
-    values = store.get_internal_values(project_id, col_ids, view["id"], view.get("created_at"),
-                                       ids, preview=preview)
+    kind = view.get("item_kind") or "rfi"
+    # RFI views: today's call (no `kind=`); another kind reads only its own columns' cells
+    values = (store.get_internal_values(project_id, col_ids, view["id"], view.get("created_at"),
+                                        ids, preview=preview) if kind == "rfi"
+              else store.get_internal_values(project_id, col_ids, view["id"],
+                                             view.get("created_at"), ids, preview=preview,
+                                             kind=kind))
     # requested order, so `_internal` / `_internalTrunc` list keys as the view does
     cols = [(KEY_PREFIX + cid, values[cid].cells, values[cid].truncated)
             for cid in dict.fromkeys(col_ids) if cid in values]

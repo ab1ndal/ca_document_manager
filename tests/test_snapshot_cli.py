@@ -1238,3 +1238,25 @@ def test_take_reads_each_store_method_once(memory_store, monkeypatch, tmp_path, 
     assert sum(1 for c in log.calls if c[0] == "get_rfi") == 0
     assert len(log.calls) < len(before.calls)
     assert re.search(r"took \d+\.\d s", capsys.readouterr().out)
+
+
+def test_memostore_lets_item_reads_through(memory_store):
+    """Submittals plan Task 9: the kind-addressed reads pass the read-only wrapper; kind "rfi"
+    is served by the memoized RFI read (read once), another kind is read once; writes are
+    still refused."""
+    svc = make_service(memory_store)
+    ids = sorted(memory_store.rfi_versions(P))
+    log = CallLog(memory_store)
+    memo = snapshot_cli.MemoStore(log)
+    got = memo.item_rows_versioned(P, "rfi", ids)
+    assert got == memory_store.rfi_rows_versioned(P, ids) and len(got) == len(ids)
+    assert memo.item_rows_versioned(P, "rfi", ids) is got
+    assert [c[0] for c in log.calls] == ["rfi_rows_versioned"]
+    assert memo.item_versions(P, "rfi") == memory_store.rfi_versions(P)
+    memory_store.set_item_kinds(P, ["rfi", "submittal"], "admin@nya.com")
+    assert memo.item_versions(P, "submittal") == {}
+    memo.item_versions(P, "submittal")
+    assert sum(1 for c in log.calls if c[0] == "item_versions") == 1
+    with pytest.raises(RuntimeError, match="read-only snapshot store"):
+        memo.set_item_kinds(P, ["rfi"], "admin@nya.com")
+    assert svc is not None

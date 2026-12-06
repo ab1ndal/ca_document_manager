@@ -3,8 +3,8 @@ import { ChevronRight, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { isAbortError } from "@/lib/api";
 import {
-  OVERVIEW_POLL_MS, coverageText, describeAcc, describeAdminError, describeHealth, fetchCoverage, fetchOverview,
-  healthSummary, ptText, sortProblemsFirst,
+  KIND_SYNC_NAMES, OVERVIEW_POLL_MS, coverageText, describeAcc, describeAdminError, describeHealth, describeKindSync,
+  fetchCoverage, fetchOverview, healthSummary, ptText, sortProblemsFirst,
 } from "@/lib/admin";
 import { PROJECT_STATUSES } from "@/lib/setup";
 import { ErrorLine, HealthBadge, Loading } from "./parts";
@@ -31,6 +31,22 @@ function lastSync(row) {
   const full = ptText(row.lastFullSuccessAt);
   if (!inc && !full) return "Never synced";
   return inc || `Full sync ${full}`;
+}
+
+const KIND_TONE = { sky: "text-sky-800", amber: "text-amber-800", red: "text-red-700", slate: "text-slate-600" };
+
+/** One line per other document kind of the row ("Submittals: Synced …"); nothing for RFIs only. */
+function KindLines({ row, everySeconds, className = "" }) {
+  const kinds = Object.entries(row.kinds || {});
+  if (!kinds.length) return null;
+  return kinds.map(([kind, info]) => {
+    const d = describeKindSync(info, { everySeconds });
+    return (
+      <span key={kind} className={`block text-xs ${KIND_TONE[d.tone] ?? KIND_TONE.slate} ${className}`}>
+        {`${KIND_SYNC_NAMES[kind] ?? "Other items"}: ${d.label}`}
+      </span>
+    );
+  });
 }
 
 /**
@@ -154,7 +170,10 @@ export default function ProjectsHealth({ api, admin, toast, onOpenSetup }) {
                     {admin ? (
                       <td className="px-4 py-3 text-slate-700" title={row.account?.email || undefined}>{describeAcc(row, { admin })}</td>
                     ) : null}
-                    <td className="px-4 py-3 tabular-nums text-slate-700">{lastSync(row)}</td>
+                    <td className="px-4 py-3 tabular-nums text-slate-700">
+                      {lastSync(row)}
+                      {admin ? <KindLines row={row} everySeconds={every} className="mt-1" /> : null}
+                    </td>
                     <td className="px-4 py-3">
                       <HealthBadge health={h} title={h.detail} />
                       {admin && onOpenSetup && row.health?.state === "disconnected" ? (
@@ -192,6 +211,7 @@ export default function ProjectsHealth({ api, admin, toast, onOpenSetup }) {
                 <p className="mt-2 text-xs text-slate-600">
                   {admin ? `${describeAcc(row, { admin })} · ` : ""}{lastSync(row)}
                 </p>
+                {admin ? <KindLines row={row} everySeconds={every} className="mt-1" /> : null}
                 {admin ? (
                   <div className="mt-2 flex items-center justify-between gap-2 text-xs text-slate-700">
                     <span>{coverageCell(row)}</span>

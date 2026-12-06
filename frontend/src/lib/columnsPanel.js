@@ -4,6 +4,7 @@
 
 import { NYA_COLUMN, UNNAMED_FIELD, fieldLabel, isOpaqueId, sourceColumns, sourcePickerFields } from "./fieldCatalog.js";
 import { isNyaKey } from "./internalColumns.js";
+import { DEFAULT_KIND, kindUi } from "./itemKinds.js";
 
 /** Columns every table keeps: shown with a lock ("Always shown") instead of a Show switch. */
 export const REQUIRED_COLUMN_KEYS = new Set(["customIdentifier", "title", "question", "receivedByNyaAt", "respondedByNyaAt", "dueDate"]);
@@ -51,10 +52,11 @@ export const savedToastText = (scope) => `Columns saved for ${scopeText(scope)}`
 // ------------------------------------------------------------------ rows
 
 /** Required columns shown in `savedColumns`: these get the lock (a required column saved off keeps its switch). */
-export function lockedKeys(savedColumns) {
+export function lockedKeys(savedColumns, kind = DEFAULT_KIND) {
+  const required = kind === DEFAULT_KIND ? REQUIRED_COLUMN_KEYS : new Set(kindUi(kind).requiredColumns);
   return new Set(
     (Array.isArray(savedColumns) ? savedColumns : [])
-      .filter((c) => c && REQUIRED_COLUMN_KEYS.has(c.key) && c.enabled)
+      .filter((c) => c && required.has(c.key) && c.enabled)
       .map((c) => c.key)
   );
 }

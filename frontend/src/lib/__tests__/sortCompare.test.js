@@ -125,3 +125,15 @@ describe("makeTextComparator", () => {
     expect(sortWith(flags, ["b", "", "A"])).toEqual(["A", "b", ""]);
   });
 });
+
+describe("partylist sort (submittal parties)", () => {
+  it("orders by the first name, folded; empty lists last", () => {
+    const field = { key: "reviewers", type: "partylist" };
+    const cmp = makeFieldComparator(field, lookups);
+    const a = [{ name: "zoe Adams", isNya: false }];
+    const b = [{ name: "Ann Lee", isNya: true }, { name: "Bo Chu" }];
+    const none = [];
+    expect(sortWith(cmp, [a, none, b])).toEqual([b, a, none]);
+    expect(sortKey(b, field, lookups)).toBe("ann lee");
+  });
+});

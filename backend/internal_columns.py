@@ -12,11 +12,16 @@ import unicodedata
 from datetime import date
 from typing import Any, NamedTuple
 
-from backend.store import check_item_kind, fold_name
+from backend.item_kinds import ALL_KINDS
+from backend.store import fold_name
 
 TYPES = ("text", "notes", "date", "choice", "yesno", "number", "person")
 AVAILABLE_TYPES = TYPES[:-1]
 SCOPES = ("view", "project")
+# The item kinds a column may be created for (every kind; the route also refuses a kind the
+# project has not switched on: 404 `kind_not_enabled`). A column belongs to one kind: it is
+# listed, named and copied only among that kind's views and columns.
+ROUTE_ITEM_KINDS = ALL_KINDS
 KEY_PREFIX = "nya:"
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 MAX_NAME, MAX_TEXT, MAX_NOTES = 80, 500, 10_000
@@ -135,14 +140,23 @@ def _live(c: dict) -> bool:
     return c.get("archivedAt") is None
 
 
+def kind_of(column_or_view: dict) -> str:
+    """The item kind of a column (`itemKind`) or a view (`item_kind`); absent = "rfi"."""
+    return (column_or_view.get("itemKind") or column_or_view.get("item_kind") or "rfi")
+
+
 def name_conflict(name: str, scope: str, view_id: str | None, columns: list[dict],
-                  exclude_id: str | None = None) -> dict | None:
+                  exclude_id: str | None = None, kind: str | None = None) -> dict | None:
     """The non-archived column (other than `exclude_id`) whose name clashes (folded) with
     `name` in `scope`: a project-scope name with any column; a view-scope name with the same
-    view's columns and with every project-scope column. None when free."""
+    view's columns and with every project-scope column. `kind`: only columns of that item
+    kind count (an RFI "Addl Notes" never blocks a submittal one); None = every kind. None
+    when free."""
     folded = fold_name(name)
     for c in columns:
         if not _live(c) or (exclude_id is not None and c.get("id") == exclude_id):
+            continue
+        if kind is not None and kind_of(c) != kind:
             continue
         if fold_name(c.get("name")) != folded:
             continue
@@ -206,7 +220,8 @@ def check_new_column(body: dict) -> dict:
     if not isinstance(body, dict):
         raise InvalidColumn("invalid_type")
     kind = body.get("itemKind") or "rfi"
-    check_item_kind(kind)
+    if kind not in ROUTE_ITEM_KINDS:
+        raise ValueError(f"unknown item kind {kind!r}")
     name = check_name(body.get("name"))
     type_ = body.get("type")
     if type_ not in TYPES:
@@ -234,26 +249,32 @@ def check_new_column(body: dict) -> dict:
 
 
 def may_list(column: dict, view: dict) -> bool:
-    """A project-scope column, or a view-scope column owned by this very view (same id and
-    created_at: a view recreated under the same id is another view)."""
+    """A column of the view's item kind that is project scope, or view scope owned by this
+    very view (same id and created_at: a view recreated under the same id is another view).
+    A column of another kind is never listable."""
+    if kind_of(column) != kind_of(view):
+        return False
     if column.get("scope") == "project":
         return True
     return (column.get("viewId") == view.get("id")
             and column.get("viewCreatedAt") == view.get("created_at"))
 
 
-def copy_plan(sources: list[dict], view_id: str, columns: list[dict]) -> tuple[list[dict], list[str]]:
-    """New view-scope definitions for `view_id` copying each source's name, type and options
-    (ids, labels, retired flags as they are); no values. A name clashing with `columns` or a
-    copy planned before it is skipped and returned; archived sources are skipped."""
+def copy_plan(sources: list[dict], view_id: str, columns: list[dict], *,
+              kind: str = "rfi") -> tuple[list[dict], list[str]]:
+    """New view-scope definitions for `view_id` (a view of item kind `kind`) copying each
+    source's name, type and options (ids, labels, retired flags as they are); no values (the
+    definitions take the target view's kind when added). A source of another kind, or an
+    archived one, is skipped; a name clashing with `columns`
+    of that kind or a copy planned before it is skipped and returned."""
     planned: list[dict] = []
     skipped: list[str] = []
     for src in sources:
-        if not _live(src):
+        if not _live(src) or kind_of(src) != kind:
             continue
         name = src["name"]
         probe = columns + [{**p, "id": None, "archivedAt": None} for p in planned]
-        if name_conflict(name, "view", view_id, probe) is not None:
+        if name_conflict(name, "view", view_id, probe, kind=kind) is not None:
             skipped.append(name)
             continue
         planned.append({"name": name, "type": src["type"], "scope": "view",
@@ -423,7 +444,7 @@ def plan_column(columns: list[dict], definition: dict, *, by: str, by_name: str 
     if sum(1 for c in columns if _live(c)) >= MAX_COLUMNS:
         raise ValueError("too_many_columns")
     clash = name_conflict(definition["name"], definition["scope"], definition.get("viewId"),
-                          columns)
+                          columns, kind=definition.get("itemKind") or "rfi")
     if clash is not None:
         raise DuplicateName(definition["name"], "internal_column")
     col_id = new_column_id(definition["name"], {c["id"] for c in columns})
@@ -458,7 +479,8 @@ def plan_view_columns(row: dict, columns: list[dict], *,
             col = by_id.get(parse_key(key) or "")
             if col is None:
                 raise ValueError("unknown_internal_column")
-            if col["scope"] == "view" and not owns(row, col):
+            if kind_of(col) != kind_of(row) or (col["scope"] == "view"
+                                                and not owns(row, col)):
                 if not strip_foreign:
                     raise ValueError("foreign_internal_column")
                 dropped.append(col["name"])
@@ -548,17 +570,19 @@ def plan_added_columns(definitions: list[dict], view: dict, columns: list[dict],
     folded-name clash (with live columns or an earlier definition) is skipped and named; the
     batch over MAX_COLUMNS -> ValueError("too_many_columns"). -> ([(column, origin)],
     skipped names)."""
+    kind = kind_of(view)
     normalized = []
     for d in definitions:
         if not isinstance(d, dict):
             raise InvalidColumn("invalid_type")
         n = check_new_column({"name": d.get("name"), "type": d.get("type"), "scope": "view",
-                              "viewId": view["id"], "options": d.get("options") or None})
+                              "viewId": view["id"], "options": d.get("options") or None,
+                              "itemKind": kind})
         normalized.append((n, d.get("origin")))
     work = list(columns)
     planned, skipped = [], []
     for n, origin in normalized:
-        if name_conflict(n["name"], "view", view["id"], work) is not None:
+        if name_conflict(n["name"], "view", view["id"], work, kind=kind) is not None:
             skipped.append(n["name"])
             continue
         col = plan_column(work, n, by=by, by_name=by_name, now=now,
@@ -582,7 +606,7 @@ def plan_column_update(columns: list[dict], cur: dict, *, name=None, options=Non
     if name is not None:
         name = check_name(name)
         if _live(cur) and name_conflict(name, cur["scope"], cur.get("viewId"), columns,
-                                        exclude_id=cur["id"]) is not None:
+                                        exclude_id=cur["id"], kind=kind_of(cur)) is not None:
             raise DuplicateName(name, "internal_column")
         changes["name"] = name
     if options is not None:
@@ -604,7 +628,7 @@ def check_restore(columns: list[dict], cur: dict, views: list[dict]) -> None:
         if view.get("visibility") != "shared":
             raise ValueError("view_not_shared")
     if name_conflict(cur["name"], cur["scope"], cur.get("viewId"), columns,
-                     exclude_id=cur["id"]) is not None:
+                     exclude_id=cur["id"], kind=kind_of(cur)) is not None:
         raise DuplicateName(cur["name"], "internal_column")
     if sum(1 for c in columns if _live(c)) >= MAX_COLUMNS:
         raise ValueError("too_many_columns")

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { DEFAULT_KIND, kindParam, kindUi, normalizeKind } from "@/lib/itemKinds";
 import { viewReducer, initialViewState } from "@/lib/viewState";
 import { saveView, readView } from "@/lib/viewCache";
 import {
@@ -50,10 +51,15 @@ const optimisticBucket = (decision) =>
  *   lists do).
  *
  * `api` is the project-scoped api (`api.forProject(id)`); `projectId` keys the cached copies.
+ * `kind` (default RFIs): the document kind of the page; its refresh and sync go to that kind's
+ * sync (`?kind=`; RFIs: today's URLs) and its toasts use its words.
  * `view` is a saved view's id: rows come from /views/{id}/rows, decisions and seen markers go
  * to /views/{id}/....
  */
-export function useView(api, { projectId, onToast } = {}) {
+export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
+  const ui = kindUi(kind);
+  // RFIs: today's request (no parameter); another kind names itself
+  const kindQs = normalizeKind(kind) === DEFAULT_KIND ? "" : `?${kindParam(kind)}`;
   const [state, dispatch] = useReducer(viewReducer, initialViewState);
   const [slow, setSlow] = useState(false);
   // the first try timed out and the quiet retry runs (shown as "Preparing …")
@@ -210,7 +216,7 @@ export function useView(api, { projectId, onToast } = {}) {
     const p = (async () => {
       let result;
       try {
-        result = await api.post("/views/refresh", undefined, { timeoutMs: REFRESH_TIMEOUT_MS });
+        result = await api.post(`/views/refresh${kindQs}`, undefined, { timeoutMs: REFRESH_TIMEOUT_MS });
       } catch (e) {
         result = {
           done: false,
@@ -247,7 +253,7 @@ export function useView(api, { projectId, onToast } = {}) {
     });
     refreshPromiseRef.current = p;
     return p;
-  }, [api, fetchView]);
+  }, [api, fetchView, kindQs]);
 
   const refreshIfStale = useCallback(() => {
     if (refreshPromiseRef.current) return refreshPromiseRef.current;
@@ -301,12 +307,12 @@ export function useView(api, { projectId, onToast } = {}) {
       // Undo only the decision this toast acknowledged: if someone decided again since (a reload
       // brought a newer version), leave their decision alone and say so.
       if (current && (current.decisionVersion ?? null) !== (settled.decisionVersion ?? null)) {
-        toast("This RFI's decision changed since; nothing was undone.", "info");
+        toast(`This ${ui.countOne}'s decision changed since; nothing was undone.`, "info");
         return;
       }
       decideRef.current?.(current || settled, null);
     },
-    [toast]
+    [toast, ui]
   );
 
   const decide = useCallback(
@@ -334,10 +340,11 @@ export function useView(api, { projectId, onToast } = {}) {
         );
         dispatch({ type: "decide/settled", rfiId: row.id, row: res?.row ?? null, bucket: res?.row ? res.bucket : null, viewGen });
         if (!res?.row) {
-          toast("This RFI no longer belongs in this view — removed from the list.", "info");
+          toast(`This ${ui.countOne} no longer belongs in this view — removed from the list.`, "info");
           return;
         }
-        const ident = row.customIdentifier ? `RFI ${row.customIdentifier}` : "The RFI";
+        const number = row[ui.numberKey];
+        const ident = number ? `${ui.noun} ${number}` : `The ${ui.countOne}`;
         if (decision) {
           const said = decision === "accepted" ? `${ident} accepted.` : `${ident} rejected for everyone.`;
           toast(said, "success", {
@@ -356,7 +363,7 @@ export function useView(api, { projectId, onToast } = {}) {
           // without a bucket: replace in place, then reload quietly.
           const bucket = e.row ? (e.bucket ?? undefined) : null;
           dispatch({ type: "decide/settled", rfiId: row.id, row: e.row, bucket, viewGen });
-          toast("This RFI changed — please re-check", "warning");
+          toast(`This ${ui.countOne} changed — please re-check`, "warning");
           if (bucket === undefined && argsRef.current && stateRef.current.view === view) {
             fetchView(argsRef.current, { silent: true });
           }
@@ -366,13 +373,13 @@ export function useView(api, { projectId, onToast } = {}) {
         dispatch({ type: "decide/settled", rfiId: row.id, row: original, bucket: originalBucket ?? null, viewGen });
         toast(
           e instanceof TimeoutError
-            ? `Saving the decision for ${row.customIdentifier || "this RFI"} timed out — please try again.`
-            : `Couldn't save the decision for ${row.customIdentifier || "this RFI"} — please try again.`,
+            ? `Saving the decision for ${row[ui.numberKey] || `this ${ui.countOne}`} timed out — please try again.`
+            : `Couldn't save the decision for ${row[ui.numberKey] || `this ${ui.countOne}`} — please try again.`,
           "error"
         );
       }
     },
-    [api, fetchView, toast, undoDecision]
+    [api, fetchView, toast, undoDecision, ui]
   );
   useEffect(() => {
     decideRef.current = decide;
@@ -462,7 +469,7 @@ export function useView(api, { projectId, onToast } = {}) {
         writeThrough(view);
         return res ?? {};
       } catch (e) {
-        const { kind, toast: said } = classifySaveError(e, column, live);
+        const { kind, toast: said } = classifySaveError(e, column, live, ui.kind);
         if (latestAttemptRef.current.get(cell) !== attempt) {
           // a newer edit of this cell is queued and decides what is shown; no toast for this one
           if (kind === "conflict") outcome = { conflict: true };
@@ -497,7 +504,7 @@ export function useView(api, { projectId, onToast } = {}) {
         if (latestAttemptRef.current.get(cell) === attempt) latestAttemptRef.current.delete(cell);
       }
     },
-    [api, fetchView, toast, writeThrough]
+    [api, fetchView, toast, writeThrough, ui]
   );
 
   /** Resolves once every NYA cell save in flight (and any queued behind it) has settled. */
@@ -585,7 +592,7 @@ export function useView(api, { projectId, onToast } = {}) {
     try {
       res = await api.post(`${viewPath(view)}/seen`, { cutoff }, { timeoutMs: DECISION_TIMEOUT_MS });
     } catch {
-      toast("Couldn't mark RFIs as seen — they may show as New again.", "error");
+      toast(`Couldn't mark ${ui.countMany} as seen — they may show as New again.`, "error");
       if (argsRef.current && stateRef.current.view === view) fetchView(argsRef.current, { silent: true });
       return;
     }
@@ -596,12 +603,12 @@ export function useView(api, { projectId, onToast } = {}) {
         action: { label: "Undo", ariaLabel: "Undo mark all seen", onClick: () => undoSeen(view, mark) },
       });
     }
-  }, [api, fetchView, toast, undoSeen]);
+  }, [api, fetchView, toast, undoSeen, ui]);
 
   const syncNow = useCallback(
     async (mode = "incremental") => {
       try {
-        const res = await api.post("/sync", { mode }, { timeoutMs: DECISION_TIMEOUT_MS });
+        const res = await api.post(`/sync${kindQs}`, { mode }, { timeoutMs: DECISION_TIMEOUT_MS });
         toast(
           res?.started
             ? mode === "full" ? "Full sync started." : "Sync started."
@@ -617,7 +624,7 @@ export function useView(api, { projectId, onToast } = {}) {
       // Joins the running sync (up to ~12 s) and reloads the view if anything changed.
       if (mode !== "full") refresh();
     },
-    [api, refresh, toast]
+    [api, refresh, toast, kindQs]
   );
 
   return {

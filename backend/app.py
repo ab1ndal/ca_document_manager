@@ -6,8 +6,9 @@ sync pool) from
 
 - `POST /api/projects/{pid}/views/refresh` - an incremental delta fired by the UI after showing DB data
   ("show, then refresh"), capped at 12 s wall time, never raises;
-- the in-process `Scheduler` - per syncable project, without waiting (at most
-  `MAX_CONCURRENT_SYNCS` at once, failing projects back off), an incremental every
+- the in-process `Scheduler` - per syncable project and enabled document kind, without
+  waiting (per kind at most `SYNC_SLOTS[kind]` at once, RFI = `MAX_CONCURRENT_SYNCS`; failing
+  (project, kind) jobs back off), an incremental every
   `SYNC_EVERY_SECONDS` (default 600, 0 disables) between 06 and 20 PT only (outside, only a
   user's Sync now / on-open refresh syncs) and a full sync once per Pacific night in the
   01-05 PT window (never outside it, except a project's first ever; a missed window catches
@@ -52,7 +53,7 @@ from fastapi.responses import (
 )
 from pydantic import BaseModel, Field
 
-from backend import attachments, db
+from backend import attachments, db, item_kinds
 from backend.access import allowed, permissions, resolve_access
 from backend import obs
 from backend.acc import stats as acc_stats
@@ -68,8 +69,11 @@ from backend.app_fields import (  # noqa: F401 - IMPORT_* re-exported
 )
 from backend.app_highlights import add_highlight_routes
 from backend.app_internal import add_internal_routes
+from backend.app_submittals import add_submittal_routes
 from backend.api_deps import (  # noqa: F401 - re-exported: backend.app.X keeps working
     DB_ERRORS,
+    KindRefused,
+    check_kind,
     PUBLIC_ERROR_CODES,
     ProjectCtx,
     _OrjsonResponse,
@@ -94,6 +98,7 @@ from backend.errors import (
     DownloadTooLarge,
     Forbidden,
     NotFound,
+    ViewsExist,
 )
 from backend.initials import INITIALS_TAKEN
 from backend.log_layouts import CONFIG_KEY as LOG_LAYOUTS_KEY
@@ -112,7 +117,10 @@ from backend.store import (
     is_syncable,
 )
 from backend.runtime import (  # noqa: F401 - re-exported: backend.app.X keeps working
+    FIRST_CRAWL_SLOTS_N,
     MAX_CONCURRENT_SYNCS,
+    SYNC_POOL_SIZE_ALL_KINDS,
+    SYNC_SLOTS,
     MIGRATE_RETRY_SECONDS,
     RECONNECT_SYNC_ATTEMPTS,
     RECONNECT_SYNC_DELAY,
@@ -212,14 +220,20 @@ class FileBody(BaseModel):
 
 class ExportAuditBody(BaseModel):
     """A client-side export (built in the browser from a view) reported for the audit log."""
-    kind: Literal["excel", "inc3_log", "dashboard"]
+    kind: Literal["excel", "inc3_log", "dashboard", "submittal_log"]
     view: str = Field("", max_length=200)
     group: str | None = Field(None, max_length=40)
     rows: int = Field(0, ge=0, le=1_000_000)
+    # the document kind exported (must be switched on); recorded only when not "rfi"
+    itemKind: Literal["rfi", "submittal"] = "rfi"
 
 
 class SyncBody(BaseModel):
     mode: Literal["incremental", "full"] = "incremental"
+
+
+class ItemKindsBody(BaseModel):
+    kinds: list[str] = Field(default_factory=list)
 
 
 class CreateProjectBody(BaseModel):
@@ -311,16 +325,35 @@ def _prewarm_at_startup(app: FastAPI) -> threading.Thread | None:
     return t
 
 
-def _wire(app: FastAPI, store, sync_store, client_factory, now, prewarm_store=None) -> None:
+def _grow_pool(pool) -> Callable[[], None]:
+    """The registry's `grow_sync_pool`: the sync pool to `SYNC_POOL_SIZE_ALL_KINDS` (an RFI
+    run, a submittal run and the first crawl at once), done once the first project reading
+    submittals gets its runtime. Until then the pool keeps the RFI-only size."""
+    def grow() -> None:
+        if pool.max_size < SYNC_POOL_SIZE_ALL_KINDS:
+            pool.resize(pool.min_size, SYNC_POOL_SIZE_ALL_KINDS)
+            logger.info("sync pool grown to %d connections (submittal syncs)",
+                        SYNC_POOL_SIZE_ALL_KINDS)
+    return grow
+
+
+def _wire(app: FastAPI, store, sync_store, client_factory, now, prewarm_store=None,
+          grow_sync_pool=None) -> None:
     app.state.store = store
     app.state.sync_store = sync_store
-    # one set of sync slots per app, shared by every project's coordinator: scheduled and
-    # user-triggered syncs together never exceed MAX_CONCURRENT_SYNCS (the sync pool's size)
+    # one set of sync slots per app and kind, shared by every project's coordinator of that
+    # kind: scheduled and user-triggered syncs of a kind together never exceed its
+    # SYNC_SLOTS (RFI: MAX_CONCURRENT_SYNCS); a submittal run never takes the RFI slot
     app.state.sync_slots = threading.BoundedSemaphore(MAX_CONCURRENT_SYNCS)
+    app.state.sync_slots_by_kind = {
+        "rfi": app.state.sync_slots,
+        **{k: threading.BoundedSemaphore(n) for k, n in SYNC_SLOTS.items() if k != "rfi"}}
     app.state.registry = ProjectRegistry(app.state.settings, store, sync_store, now=now,
                                          client_factory=client_factory,
                                          sync_slots=app.state.sync_slots,
-                                         prewarm_store=prewarm_store)
+                                         sync_slots_by_kind=app.state.sync_slots_by_kind,
+                                         prewarm_store=prewarm_store,
+                                         grow_sync_pool=grow_sync_pool)
 
 
 def create_app(settings: Settings | None = None, store=None, client_factory=None,
@@ -363,7 +396,8 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
             pool = db.make_pool(settings, min_size=3,
                                 statement_timeout_ms=REQUEST_STATEMENT_TIMEOUT_MS)
             # Syncs get their own pool so they never starve requests: each running sync holds 2
-            # connections (its sync lock + work), plus one spare.
+            # connections (its sync lock + work), plus one spare. Sized for RFI syncs; grown
+            # to SYNC_POOL_SIZE_ALL_KINDS (7) once a project reads submittals (`_grow_pool`).
             sync_pool = db.make_pool(settings, max_size=db.sync_pool_size(MAX_CONCURRENT_SYNCS),
                                      min_size=1)
             # The view pre-warm (one build at a time, process-wide) gets its own pool too, so
@@ -378,14 +412,15 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
             request_store = PostgresStore(pool, checkout_timeout=REQUEST_CHECKOUT_TIMEOUT,
                                           box=box)
             _wire(app, request_store, PostgresStore(sync_pool, box=box), client_factory, now,
-                  prewarm_store=PostgresStore(prewarm_pool, box=box))
+                  prewarm_store=PostgresStore(prewarm_pool, box=box),
+                  grow_sync_pool=_grow_pool(sync_pool))
         scheduler = None
         if every > 0:
             scheduler = Scheduler(app.state.registry.syncable, app.state.sync_store,
                                   every=every, full_every=full_every,
                                   now=now or getattr(app.state.sync_store, "now", None),
                                   on_tick=app.state.db.ensure,
-                                  max_concurrent=MAX_CONCURRENT_SYNCS)
+                                  max_concurrent=MAX_CONCURRENT_SYNCS, caps=SYNC_SLOTS)
             scheduler.start()
         app.state.scheduler = scheduler
         _prewarm_at_startup(app)
@@ -444,6 +479,8 @@ def _add_exception_handlers(app: FastAPI) -> None:
                                                     {"WWW-Authenticate": "Bearer"}))
     app.add_exception_handler(Forbidden, handler(403, lambda e: {"error": "forbidden"}))
     app.add_exception_handler(NotFound, handler(404, lambda e: {"error": "not_found"}))
+    app.add_exception_handler(KindRefused, lambda request, e: JSONResponse(
+        {"error": e.code}, status_code=e.status))
     def logged(status: int, body: Callable[[Exception], dict]):
         inner = handler(status, body)
 
@@ -552,12 +589,16 @@ def _file_response(fileobj, media_type: str, filename: str,
 
 
 def _audit_download(store, pid: str, by: str, rfi_id: str, kind: str,
-                    names: list[str], failed: int | None = None) -> None:
+                    names: list[str], failed: int | None = None, *,
+                    item_kind: str = "rfi") -> None:
     """Audit `attachments_downloaded` (RFI id, zip/file, count and shown names of the files
     actually delivered, and for a zip the count of listed files left out (`failed`: not
-    fetched or not in time); never a URL or storage id). Best effort: the file is already
-    built, a DB error is only logged."""
-    detail = {"rfiId": rfi_id, "kind": kind, "files": len(names), "names": names}
+    fetched or not in time); never a URL or storage id). Another document kind
+    (`item_kind`) writes `{"itemKind", "itemId"}` instead of `rfiId` (RFI rows unchanged).
+    Best effort: the file is already built, a DB error is only logged."""
+    detail = ({"rfiId": rfi_id} if item_kind == "rfi"
+              else {"itemKind": item_kind, "itemId": rfi_id})
+    detail.update({"kind": kind, "files": len(names), "names": names})
     if failed is not None:
         detail["failed"] = failed
     try:
@@ -573,6 +614,14 @@ def _content_disposition(name: str) -> str:
     return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(safe, safe='')}"
 
 
+def _views_of(ctx: ProjectCtx, kind: str | None):
+    """The ViewService of `kind` (None / "rfi": the project's RFI service, as before; another
+    kind: its own, KindRefused 400 / 404 when unknown / not switched on)."""
+    if kind is None or kind == "rfi":
+        return ctx.runtime.views
+    return ctx.kind_runtime(kind).views
+
+
 def _project_json(p: dict) -> dict:
     """The stored project (snake_case, datetimes) as API JSON (camelCase; no platform ids)."""
     cs = p.get("connector_settings") or {}
@@ -582,6 +631,8 @@ def _project_json(p: dict) -> dict:
         "platformProject": {"name": cs.get("name")} if cs.get("project_id") else None,
         "scope": p.get("scope"),
         "createdAt": _iso(p.get("created_at")), "updatedAt": _iso(p.get("updated_at")),
+        # kind names only (safe for every role): the header switch reads it
+        "itemKinds": list(item_kinds.enabled_kinds(p)),
     }
 
 
@@ -659,6 +710,92 @@ def _landing(settings: Settings, pid: str, acc: str) -> str:
                                                      "acc": acc})
 
 
+# ====================================================================== document kinds
+
+# words a source refusal becomes in the enable route (409; nothing stored)
+_SOURCE_REFUSALS = {"not_supported": "submittals_unavailable",
+                    "forbidden": "submittals_forbidden"}
+SOURCE_DISPLAY_NAMES = {"acc": "ACC"}
+
+
+def _kinds_json(store, ctx: ProjectCtx) -> dict:
+    """Per enabled non-RFI kind: `{detailCompleteAt, sourceName, running, firstReadRunning,
+    lastError}` from the kind's sync health, its coordinator and its source; {} when only
+    RFIs are on. `lastError` through `public_error` (a code word for non-Admins)."""
+    out = {}
+    for kind, kr in (ctx.runtime.kinds or {}).items():
+        if kind == "rfi":
+            continue
+        health = store.sync_health(ctx.pid, item_kind=kind)
+        coord = kr.sync
+        name = getattr(kr.source, "name", None) or getattr(coord.source, "name", None)
+        out[kind] = {
+            "detailCompleteAt": health.get("detailCompleteAt"),
+            "sourceName": SOURCE_DISPLAY_NAMES.get(name, name),
+            "running": bool(health.get("running") or coord.is_running()),
+            "firstReadRunning": coord.crawl_state() is not None,
+            "lastError": public_error(ctx.access, health.get("lastError")),
+        }
+    return out
+
+
+def _ensure_all_submittals(store, pid: str, by: str) -> bool:
+    """The "All submittals" view, created when the project has no shared submittal view
+    (a shared one already there counts as present). False (logged) when it could not be
+    created: the setup UI says so."""
+    from backend import submittal_fields
+    from backend.conditions import presets
+    view = {**presets.all_submittals_view(submittal_fields.default_columns()),
+            "owner_key": None}
+    try:
+        store.create_views_atomic(pid, "submittal", [view], by, require_no_shared=True)
+        return True
+    except ViewsExist:
+        return True
+    except Exception:  # noqa: BLE001 - loud in the log and the response
+        logger.exception("project %s: the All submittals view could not be created", pid)
+        return False
+
+
+def _set_item_kinds(st, ctx: ProjectCtx, kinds: list[str]):
+    """`PUT /item-kinds` (see the route)."""
+    from backend.sources.submittals import SourceError
+
+    if any(k not in item_kinds.ALL_KINDS for k in kinds):
+        return _error("invalid_kind", 400)
+    store, registry = st.store, st.registry
+    wanted = [k for k in item_kinds.ALL_KINDS if k == "rfi" or k in kinds]
+    before = item_kinds.enabled_kinds(ctx.project or ctx.runtime.project)
+    if "submittal" not in wanted or "submittal" in before:
+        project = store.set_item_kinds(ctx.pid, wanted, ctx.user.upn)
+        registry.invalidate(ctx.pid)
+        return {"kinds": list(item_kinds.enabled_kinds(project)), "syncStarted": False}
+    if not is_syncable(ctx.project or ctx.runtime.project, store.get_acc_identity(ctx.pid)):
+        return _error("not_syncable", 409)
+    source = registry.source_factory(ctx.runtime.client)
+    try:  # read check: the account and the first list page, nothing stored
+        account = source.account()
+        source.list_items(updated_from=None, offset=0)
+    except SourceError as e:
+        code = _SOURCE_REFUSALS.get(e.code)
+        if code is None:
+            logger.warning("project %s: submittals read check failed: %s", ctx.pid, e)
+            return _error("submittals_check_failed", 502)
+        return _error(code, 409)
+    project = store.set_item_kinds(ctx.pid, wanted, ctx.user.upn)
+    preset = _ensure_all_submittals(store, ctx.pid, ctx.user.upn)
+    registry.invalidate(ctx.pid)
+    rt = registry.get(ctx.pid)
+    coord = rt.kinds["submittal"].sync
+    job = coord.start_soon("full", trigger="manual")
+    coord.store.add_audit(ctx.pid, ctx.user.upn, "sync_requested",
+                          {"mode": "full", "started": job is not None,
+                           "itemKind": "submittal"})
+    return {"kinds": list(item_kinds.enabled_kinds(project)), "syncStarted": job is not None,
+            "syncQueued": job is None, "companyKnown": bool(account.company_role_known),
+            "presetCreated": preset}
+
+
 # ====================================================================== routes
 
 def _add_routes(app: FastAPI) -> None:
@@ -692,9 +829,22 @@ def _add_routes(app: FastAPI) -> None:
         out = {**_project_json(ctx.runtime.project), "role": ctx.access.role,
                "permissions": permissions(ctx.access), "connection": connection,
                "sync": sync}
+        kinds = _kinds_json(store, ctx)
+        if kinds:  # absent when only RFIs are on
+            out["kinds"] = kinds
         if allowed(ctx.access, "connect"):  # only those who can change the platform project
             out["platformProjectLocked"] = _platform_project_locked(store, ctx.pid)
         return out
+
+    @app.put("/api/projects/{pid}/item-kinds")
+    def put_item_kinds(request: Request, body: ItemKindsBody,
+                       ctx: ProjectCtx = Depends(project_access("manage_project"))):
+        """Switch document kinds on / off (Admins). Switching submittals on first checks the
+        project can sync and the source answers (account + first list page; nothing stored
+        on a refusal), then stores the kinds (audited `item_kinds_set`), ensures the "All
+        submittals" view and starts a full submittal sync on the runtime that stays.
+        Switching off keeps every stored item; the sync and the switch stop."""
+        return _set_item_kinds(request.app.state, ctx, body.kinds)
 
     def _starter_all_view(store, pid: str, by: str) -> bool:
         """A new project's one shared view, "All RFIs" (every RFI NYA took part in; no
@@ -941,31 +1091,43 @@ def _add_routes(app: FastAPI) -> None:
     def audit_export(request: Request, body: ExportAuditBody,
                      ctx: ProjectCtx = Depends(project_access("export"))):
         """The browser built an export from a view (Excel workbook or INC 3 log): audited
-        `rfis_exported` (kind, view, group, row count). Nothing else is written."""
-        request.app.state.store.add_audit(ctx.pid, ctx.user.upn, "rfis_exported",
-                                          body.model_dump())
+        `rfis_exported` (kind, view, group, row count; `itemKind` when not RFI, a kind the
+        project has switched on). Nothing else is written."""
+        check_kind(body.itemKind, ctx.project)
+        detail = body.model_dump()
+        if detail["itemKind"] == "rfi":
+            del detail["itemKind"]  # the RFI detail as before kinds
+        request.app.state.store.add_audit(ctx.pid, ctx.user.upn, "rfis_exported", detail)
         return {"ok": True}
 
     # ------------------------------------------------------------ views
 
     @app.post("/api/projects/{pid}/views/refresh")
-    def views_refresh(ctx: ProjectCtx = Depends(project_access("view"))):
-        out = ctx.runtime.sync.refresh(REFRESH_MAX_WAIT)
+    def views_refresh(kind: str | None = None,
+                      ctx: ProjectCtx = Depends(project_access("view"))):
+        """`?kind=` (default rfi; unknown 400 `invalid_kind`, not enabled 404
+        `kind_not_enabled`): the kind's on-open delta."""
+        kr = ctx.kind_runtime(kind)
+        out = kr.sync.refresh(REFRESH_MAX_WAIT)
         if out.get("error"):
             out = {**out, "error": public_error(ctx.access, out["error"])}
+        views = ctx.runtime.views if kr.kind == "rfi" else kr.views
         try:  # NYA column values: open tabs reload when a teammate's edit moved it
-            out = {**out, "internalStamp": ctx.runtime.views.internal_stamp()}
+            out = {**out, "internalStamp": views.internal_stamp()}
         except Exception:  # noqa: BLE001 - the refresh answer never fails for it
             logger.warning("internal stamp read failed for %s", ctx.pid, exc_info=True)
         return out
 
     @app.get("/api/projects/{pid}/views/{view}")
     def get_view(view: str, q: str = "", fields: str | None = None, group: str = "with_nya",
+                 kind: str | None = None,
                  ctx: ProjectCtx = Depends(project_access("view"))):
-        """`group` as the saved-view rows route (conditions mode alias; else ignored)."""
+        """`group` as the saved-view rows route (conditions mode alias; else ignored).
+        `kind` (default rfi; unknown 400, not enabled 404): the shared views of that kind."""
+        views = _views_of(ctx, kind)
         try:
-            data = ctx.runtime.views.get_view(view, ctx.user, q=q, fields=fields, group=group,
-                                              notices=allowed(ctx.access, "manage_members"))
+            data = views.get_view(view, ctx.user, q=q, fields=fields, group=group,
+                                  notices=allowed(ctx.access, "manage_members"))
         except ValueError as e:
             if str(e) == "invalid_group":
                 return _error("invalid_group", 400)
@@ -977,14 +1139,16 @@ def _add_routes(app: FastAPI) -> None:
         return json_response(data, headers={"Server-Timing": f"view;dur={dur:.1f}"})
 
     @app.post("/api/projects/{pid}/views/{view}/decisions")
-    def decide(request: Request, view: str, body: DecisionBody,
+    def decide(request: Request, view: str, body: DecisionBody, kind: str | None = None,
                ctx: ProjectCtx = Depends(project_access("decide"))):
-        """A saved view's id first; anything else is the by-name route (aliased to the shared
-        view of that id or name)."""
-        views = ctx.runtime.views
+        """A saved view's id first (decided by the service of the view's own kind;
+        `rfiId` is the item id); anything else is the by-name route (aliased to the shared
+        view of that id or name, of `kind`, default rfi)."""
         args = (body.rfiId, body.decision, body.expectedVersion, body.signature, ctx.user)
         try:
             saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user)
+            views = _views_of(ctx, saved.get("item_kind", "rfi") if saved is not None
+                              else kind)
             if saved is not None:  # read and checked once: handed on
                 return jsonable_encoder(views.decide_view(view, *args, project=ctx.project,
                                                           view=saved))
@@ -995,12 +1159,14 @@ def _add_routes(app: FastAPI) -> None:
             return _bad_request(str(e))
 
     @app.post("/api/projects/{pid}/views/{view}/seen")
-    def seen(request: Request, view: str, body: SeenBody,
+    def seen(request: Request, view: str, body: SeenBody, kind: str | None = None,
              ctx: ProjectCtx = Depends(project_access("view"))):
-        """A saved view's id first (keyed by the id); else by name (the aliased view's id)."""
-        views = ctx.runtime.views
+        """A saved view's id first (keyed by the id); else by name (the aliased view's id;
+        shared views of `kind`, default rfi)."""
         try:
             saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user)
+            views = _views_of(ctx, saved.get("item_kind", "rfi") if saved is not None
+                              else kind)
             if saved is not None:  # read and checked once: handed on
                 out = views.mark_seen_view(view, ctx.user, body.cutoff, view=saved)
             else:
@@ -1011,14 +1177,16 @@ def _add_routes(app: FastAPI) -> None:
         return {"ok": True, **out}
 
     @app.post("/api/projects/{pid}/views/{view}/seen/undo")
-    def seen_undo(request: Request, view: str, body: SeenUndoBody,
+    def seen_undo(request: Request, view: str, body: SeenUndoBody, kind: str | None = None,
                   ctx: ProjectCtx = Depends(project_access("view"))):
         """Undo of "mark all seen" (compare-and-set): 409 seen_moved when the mark changed since
         (another tab, a second click; nothing written). Same key resolution as `seen`."""
         try:
             saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user)
-            restored = ctx.runtime.views.undo_seen(view, ctx.user, body.cutoff, body.previous,
-                                                   project=ctx.project, saved=saved)
+            views = _views_of(ctx, saved.get("item_kind", "rfi") if saved is not None
+                              else kind)
+            restored = views.undo_seen(view, ctx.user, body.cutoff, body.previous,
+                                       project=ctx.project, saved=saved)
         except ValueError as e:
             return _bad_request(str(e))
         if not restored:
@@ -1033,21 +1201,25 @@ def _add_routes(app: FastAPI) -> None:
     # ------------------------------------------------------------ sync / health
 
     @app.post("/api/projects/{pid}/sync")
-    def sync_now(body: SyncBody | None = None,
+    def sync_now(body: SyncBody | None = None, kind: str | None = None,
                  ctx: ProjectCtx = Depends(project_access("view"))):
         """Admins (`connect`) start any sync now. Everyone else may start an incremental one,
         debounced like views/refresh: within REFRESH_DEBOUNCE_SECONDS of the last start nothing
-        new runs (`{"started": false, "recent": true}`) and views/refresh serves that result."""
+        new runs (`{"started": false, "recent": true}`) and views/refresh serves that result.
+        `?kind=` as views/refresh (default rfi)."""
         mode = body.mode if body is not None else "incremental"
+        coord = ctx.kind_runtime(kind).sync
         if allowed(ctx.access, "connect"):
-            started = ctx.runtime.sync.start(mode) is not None
+            started = coord.start(mode) is not None
             if mode == "full":  # holds the sync lock for minutes: audited (incremental not)
-                ctx.runtime.sync.store.add_audit(ctx.pid, ctx.user.upn, "sync_requested",
-                                                 {"mode": "full", "started": started})
+                detail = {"mode": "full", "started": started}
+                if coord.kind != "rfi":
+                    detail["itemKind"] = coord.kind
+                coord.store.add_audit(ctx.pid, ctx.user.upn, "sync_requested", detail)
             return {"started": started}
         if mode == "full":
             raise Forbidden()
-        job, recent = ctx.runtime.sync.start_unless_recent()
+        job, recent = coord.start_unless_recent()
         return {"started": job is not None, **({"recent": True} if recent else {})}
 
     @app.get("/api/health")
@@ -1086,6 +1258,8 @@ def _add_routes(app: FastAPI) -> None:
     # ------------------------------------------------------------ config / fields
 
     add_field_routes(app)  # /fields... and /rfis/attributes (before /rfis/{rfi_id})
+    # /submittals/find, /submittals/{sid} and its files (find declared before /{sid})
+    add_submittal_routes(app, audit_download=_audit_download, file_response=_file_response)
 
     # declared before /rfis/{rfi_id}, which would take "find" for an RFI id
     @app.get("/api/projects/{pid}/rfis/find")

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Download, RotateCcw, Archive } from "lucide-react";
+import { DEFAULT_KIND, kindUi, normalizeKind } from "@/lib/itemKinds";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Note, Section } from "@/components/setup/parts";
@@ -39,6 +40,7 @@ const EXPORT_FAILED = "The values couldn't be exported. Try again.";
 export default function ArchivedColumnsSection({
   api,
   projectId,
+  kind = DEFAULT_KIND,
   onToast,
   loadExcel = () => import("exceljs"),
   save = downloadXlsx,
@@ -49,13 +51,13 @@ export default function ArchivedColumnsSection({
 
   const load = useCallback(async () => {
     try {
-      const columns = await listInternalColumns(api, { all: true }, { timeoutMs: 15000 });
+      const columns = await listInternalColumns(api, { all: true, kind }, { timeoutMs: 15000 });
       setState({ status: "ready", columns });
     } catch (err) {
       console.error("Failed to load archived NYA columns:", err);
       setState((s) => ({ ...s, status: "error" }));
     }
-  }, [api]);
+  }, [api, kind]);
 
   useEffect(() => {
     load();
@@ -63,7 +65,7 @@ export default function ArchivedColumnsSection({
 
   const refreshFieldSource = () => {
     // the main page reads its NYA columns from this cache: a restored one shows up there
-    loadFieldSource(api, projectId).catch((err) => console.warn("Field source reload failed:", err));
+    loadFieldSource(api, projectId, undefined, kind).catch((err) => console.warn("Field source reload failed:", err));
   };
 
   const run = async (action, column, fn) => {
@@ -123,7 +125,7 @@ export default function ArchivedColumnsSection({
   return (
     <Section
       id="archived-columns"
-      title="Archived NYA columns"
+      title={normalizeKind(kind) === DEFAULT_KIND ? "Archived NYA columns" : `Archived NYA columns · ${kindUi(kind).countOne} columns`}
       description={RESTORE_HELP}
     >
       {state.status === "loading" ? (

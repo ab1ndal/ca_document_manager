@@ -14,7 +14,21 @@ plan Task 5). All routes under `/api/projects/{pid}`, `view` first (`project_acc
 - `PUT /views/{view}/internal-values` (`edit_internal`): one cell, compare-and-set.
 - `POST /views/{view}/internal-columns/copy` / `.../preset`: column definitions from other views
   / a log layout, in one view write.
-- `GET|PUT /log-layouts`, `GET /views/{view}/log-layouts`: the project's log formats.
+- `GET|PUT /log-layouts?kind=`, `GET /views/{view}/log-layouts`: the project's log formats, per
+  document kind (default rfi; the RFI answer is the one from before kinds). The PUT replaces
+  only that kind's ids in the stored plain list (`log_layouts`); a view lists its kind's only.
+- `GET|PUT /log-review-days?kind=`: the "Due (+N days)" days of the kind's layouts
+  (`log_review_days`, `{layout id: 1..90}`; default 21), `edit_settings`, audited
+  `log_review_days_set`.
+
+Item kinds (submittals plan, Task 10): a column belongs to one kind (`itemKind`, default
+"rfi"; a kind the project has not switched on -> 404 `kind_not_enabled`, an unknown one ->
+400). It is listed, named, copied and written only among that kind's views: the column list
+takes `?kind=` (default rfi), a view-scope column takes its view's kind, and a value write or
+read through a view of another kind than the column's -> 409 `column_not_in_view`. Values of a
+submittal column are written on submittal rows (`rfiId` is read as the item id; the item must
+be listed by the view, `ViewService.listed_in_view` of the view's kind), and audited with
+`itemKind` / `itemNumber` (RFI rows keep `rfi` / `rfiNumber`).
 
 People are named by their stored display name only, else "A teammate" (`who`): never an
 email, oid or `oid|upn`. Every write forgets this process's cached `internal_stamp`. Value
@@ -24,14 +38,15 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import Depends, FastAPI, Query, Request
+from fastapi import Body, Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from backend import internal_columns as ic
+from backend import item_kinds
 from backend import log_layouts as LL
 from backend.access import allowed
-from backend.api_deps import ProjectCtx, json_response, project_access
+from backend.api_deps import ProjectCtx, check_kind, json_response, project_access
 from backend.app_conditions import _can_edit, _stale_view, _view_json, stored_view
 from backend.conditions.presets import view_columns
 from backend.errors import (DuplicateName, Forbidden, InternalValueConflict, NotFound,
@@ -84,6 +99,7 @@ class CreateColumnBody(_Body):
     scope: Any = None
     viewId: str | None = Field(None, max_length=64)
     options: list | None = Field(None, max_length=200)
+    itemKind: Any = None  # default rfi; a view-scope column: its view's kind
     addTo: AddToBody | None = None
 
 
@@ -148,8 +164,39 @@ def _cell_json(cell: dict) -> dict:
             "updatedBy": who(cell.get("updatedByName")) if cell.get("version") else None}
 
 
-def _views_by_id(store, pid: str) -> dict[str, dict]:
-    return {v["id"]: v for v in store.list_all_views(pid, "rfi")}
+def _kinds(ctx: ProjectCtx) -> tuple[str, ...]:
+    """The item kinds the project has switched on (RFIs always)."""
+    return item_kinds.enabled_kinds(ctx.project or ctx.runtime.project)
+
+
+def _views_by_id(store, pid: str, kinds: tuple[str, ...] = ("rfi",)) -> dict[str, dict]:
+    """Every view (any owner) of the given kinds, by id."""
+    out: dict[str, dict] = {}
+    for kind in kinds:
+        out.update({v["id"]: v for v in store.list_all_views(pid, kind)})
+    return out
+
+
+def _views_of(ctx: ProjectCtx, kind: str):
+    """The ViewService of `kind` (RFI: the project's own, as before)."""
+    if kind == "rfi":
+        return ctx.runtime.views
+    return ctx.kind_runtime(kind).views
+
+
+def _view_kind(view: dict) -> str:
+    return view.get("item_kind") or "rfi"
+
+
+def _item_number(store, pid: str, kind: str, item_id: str) -> tuple[bool, str | None]:
+    """(the item is stored and live, its number) of an RFI or another kind's item."""
+    if kind == "rfi":
+        rfi = store.get_rfi(pid, item_id)
+        return rfi is not None, ((rfi.data or {}).get("customIdentifier")
+                                 if rfi is not None else None)
+    row = store.get_submittal_row(pid, item_id)
+    return (row is not None and row.item.deleted_at is None,
+            row.item.number if row is not None else None)
 
 
 def _owning_view(column: dict, views: dict[str, dict]) -> dict | None:
@@ -165,12 +212,12 @@ def _visible_to(view: dict, ctx: ProjectCtx) -> bool:
     return bool(view.get("owner_key")) and view.get("owner_key") == _owner_key(ctx.user)
 
 
-def _readable(store, ctx: ProjectCtx) -> list[dict]:
-    """The live columns the caller can list: project scope, and view scope of a view they
-    see (orphaned ones are listed only by `?all=1`)."""
-    views = _views_by_id(store, ctx.pid)
+def _readable(store, ctx: ProjectCtx, kind: str = "rfi") -> list[dict]:
+    """The live columns of `kind` the caller can list: project scope, and view scope of a
+    view they see (orphaned ones are listed only by `?all=1`)."""
+    views = _views_by_id(store, ctx.pid, _kinds(ctx))
     out = []
-    for c in store.list_internal_columns(ctx.pid):
+    for c in store.list_internal_columns(ctx.pid, kind=kind):
         if c["scope"] == "project":
             out.append(c)
             continue
@@ -192,7 +239,7 @@ def _check_definition_rights(store, ctx: ProjectCtx, column: dict) -> None:
     """View scope with its owning view present: `_can_edit(view)`; owning view gone (or
     recreated) and project scope: `edit_settings`."""
     if column["scope"] == "view":
-        view = _owning_view(column, _views_by_id(store, ctx.pid))
+        view = _owning_view(column, _views_by_id(store, ctx.pid, _kinds(ctx)))
         if view is not None:
             if not _visible_to(view, ctx) or not _can_edit(view, ctx):
                 raise Forbidden()
@@ -207,8 +254,9 @@ def _listed_keys(view: dict) -> list[str]:
 
 
 def _listable_on(store, pid: str, view: dict) -> list[dict]:
-    """The live columns the view lists (enabled or not) and may list, in its order."""
-    by_key = {c["key"]: c for c in store.list_internal_columns(pid)}
+    """The live columns of the view's kind the view lists (enabled or not) and may list, in
+    its order."""
+    by_key = {c["key"]: c for c in store.list_internal_columns(pid, kind=_view_kind(view))}
     out = []
     for key in _listed_keys(view):
         col = by_key.get(key)
@@ -217,8 +265,9 @@ def _listable_on(store, pid: str, view: dict) -> list[dict]:
     return out
 
 
-def _cctx(ctx: ProjectCtx):
-    return ctx.runtime.views.condition_context()
+def _cctx(ctx: ProjectCtx, view: dict | None = None):
+    """The condition context of the view's kind (no view: RFIs)."""
+    return _views_of(ctx, _view_kind(view or {})).condition_context()
 
 
 def _visible_view(store, ctx: ProjectCtx, view_id: str) -> dict:
@@ -243,7 +292,7 @@ def _write_errors(e: Exception, ctx: ProjectCtx) -> JSONResponse:
     if isinstance(e, DuplicateName):
         return _err("duplicate_name", 409, name=e.name)
     if isinstance(e, StaleView):
-        return _stale_view(e.view, ctx, _cctx(ctx))
+        return _stale_view(e.view, ctx, _cctx(ctx, e.view))
     if isinstance(e, StaleInternalColumn):
         return _err("stale_internal_column", 409, column=column_json(e.current))
     if isinstance(e, KeyError):
@@ -270,17 +319,29 @@ def _added(store, ctx: ProjectCtx, view: dict, definitions: list[dict], version:
         return _write_errors(e, ctx)
     forget_internal_stamp(ctx.pid)
     return json_response({"created": [column_json(c) for c in created], "skipped": skipped,
-                          "view": _view_json(updated, ctx, _cctx(ctx))}, 201)
+                          "view": _view_json(updated, ctx, _cctx(ctx, updated))}, 201)
 
 
 def _layouts_setting(store, pid: str) -> list[str]:
     return [lay.id for lay in LL.project_layouts(store.get_config(pid, LL.CONFIG_KEY))]
 
 
-def _layouts_json(store, pid: str) -> dict:
+def _layouts_json(store, pid: str, kind: str = "rfi") -> dict:
     on = set(_layouts_setting(store, pid))
     return {"layouts": [{"id": lay.id, "name": lay.name, "description": lay.description,
-                         "enabled": lay.id in on} for lay in LL.LAYOUTS.values()]}
+                         "enabled": lay.id in on} for lay in LL.layouts_of_kind(kind)]}
+
+
+def _review_days_json(store, pid: str, kind: str) -> dict:
+    saved = store.get_config(pid, LL.REVIEW_DAYS_KEY)
+    return {"reviewDays": {lay.id: LL.review_days(saved, lay.id)
+                           for lay in LL.layouts_of_kind(kind)
+                           if lay.review_days_default is not None}}
+
+
+def _kind_detail(detail: dict, kind: str) -> dict:
+    """An audit detail with `itemKind` only when it is not RFI (the RFI detail as before)."""
+    return detail if kind == "rfi" else {**detail, "itemKind": kind}
 
 
 # ====================================================================== routes
@@ -298,16 +359,20 @@ def add_internal_routes(app: FastAPI) -> None:
 
     @app.get(f"{base}/internal-columns")
     def list_columns(request: Request, all_: bool = Query(False, alias="all"),
+                     kind: str | None = None,
                      ctx: ProjectCtx = Depends(project_access("view"))):
+        """`?kind=` (default rfi; unknown 400, not switched on 404): that kind's columns."""
+        kind = check_kind(kind, ctx.project)
         store = store_of(request)
         if not all_:
-            return json_response({"columns": [column_json(c) for c in _readable(store, ctx)]})
+            return json_response({"columns": [column_json(c)
+                                              for c in _readable(store, ctx, kind)]})
         if not allowed(ctx.access, "edit_settings"):
             raise Forbidden()
-        views = _views_by_id(store, ctx.pid)
+        views = _views_by_id(store, ctx.pid, _kinds(ctx))
         counts = store.count_internal_values(ctx.pid)
         out = []
-        for c in store.list_internal_columns(ctx.pid, include_archived=True):
+        for c in store.list_internal_columns(ctx.pid, include_archived=True, kind=kind):
             view = _owning_view(c, views) if c["scope"] == "view" else None
             if view is not None and not _visible_to(view, ctx):
                 continue  # another user's private view (cannot own columns; defensive)
@@ -320,23 +385,32 @@ def add_internal_routes(app: FastAPI) -> None:
                       ctx: ProjectCtx = Depends(project_access("view"))):
         store = store_of(request)
         raw = body.model_dump(exclude={"addTo"}, exclude_none=True)
+        view = None
+        if raw.get("scope") == "view" and isinstance(raw.get("viewId"), str) and raw["viewId"]:
+            view = _visible_view(store, ctx, raw["viewId"])
+            # a view-scope column takes its view's kind unless it names one
+            raw.setdefault("itemKind", _view_kind(view))
         try:
             definition = ic.check_new_column(raw)
         except ic.InvalidColumn as e:
             return _err(e.code, 400)
         except ValueError:
             return _err("invalid_type", 400)
+        check_kind(definition["itemKind"], ctx.project)
         if definition["scope"] == "view":
-            view = _visible_view(store, ctx, definition["viewId"])
             if view["visibility"] != "shared":
                 return _err("view_not_shared", 400)
             if not _can_edit(view, ctx):
                 raise Forbidden()
+            if _view_kind(view) != definition["itemKind"]:
+                return _err("column_not_in_view", 409)
         elif not allowed(ctx.access, "edit_settings"):
             raise Forbidden()
         add_to = None
         if body.addTo is not None:
             target = _view_target(store, ctx, body.addTo.viewId)
+            if _view_kind(target) != definition["itemKind"]:
+                return _err("column_not_in_view", 409)
             if body.addTo.columns is not None and not view_columns_ok(body.addTo.columns):
                 return _err("bad_request", 400,
                             detail="columns must be a list of fields with a key")
@@ -349,7 +423,7 @@ def add_internal_routes(app: FastAPI) -> None:
         forget_internal_stamp(ctx.pid)
         out: dict = {"column": column_json(column)}
         if updated is not None:
-            out["view"] = _view_json(updated, ctx, _cctx(ctx))
+            out["view"] = _view_json(updated, ctx, _cctx(ctx, updated))
         return json_response(out, 201)
 
     @app.patch(f"{base}/internal-columns/{{col_id}}")
@@ -399,21 +473,33 @@ def add_internal_routes(app: FastAPI) -> None:
                       ctx: ProjectCtx = Depends(project_access("edit_settings"))):
         store = store_of(request)
         column = _column(store, ctx.pid, col_id)
-        view = (_owning_view(column, _views_by_id(store, ctx.pid))
+        view = (_owning_view(column, _views_by_id(store, ctx.pid, _kinds(ctx)))
                 if column["scope"] == "view" else None)
         cells = store.internal_column_values(ctx.pid, col_id)
-        rfis = store.get_rfis(ctx.pid, [c["rfiId"] for c in cells])
         values = []
-        for cell in cells:
-            rfi = rfis.get(cell["rfiId"])
-            data = rfi.data if rfi is not None else {}
-            values.append({"rfiNumber": data.get("customIdentifier") or "",
-                           "title": data.get("title") or "",
-                           "viewName": view["name"] if view is not None else None,
-                           "value": cell["value"],
-                           "display": ic.display_value(column, cell["value"]),
-                           "updatedAt": cell["updatedAt"],
-                           "updatedBy": who(cell.get("updatedByName"))})
+        if ic.kind_of(column) == "rfi":
+            rfis = store.get_rfis(ctx.pid, [c["rfiId"] for c in cells])
+            for cell in cells:
+                rfi = rfis.get(cell["rfiId"])
+                data = rfi.data if rfi is not None else {}
+                values.append({"rfiNumber": data.get("customIdentifier") or "",
+                               "title": data.get("title") or "",
+                               "viewName": view["name"] if view is not None else None,
+                               "value": cell["value"],
+                               "display": ic.display_value(column, cell["value"]),
+                               "updatedAt": cell["updatedAt"],
+                               "updatedBy": who(cell.get("updatedByName"))})
+        else:  # another kind: its own number and title (`itemNumber`), one read
+            heads = store.submittal_heads(ctx.pid, [c["rfiId"] for c in cells])
+            for cell in cells:
+                number, title = heads.get(cell["rfiId"], (None, None))
+                values.append({"itemNumber": number or "",
+                               "title": title or "",
+                               "viewName": view["name"] if view is not None else None,
+                               "value": cell["value"],
+                               "display": ic.display_value(column, cell["value"]),
+                               "updatedAt": cell["updatedAt"],
+                               "updatedBy": who(cell.get("updatedByName"))})
         store.add_audit(ctx.pid, ctx.user.upn, "internal_values_read",
                         {"column": col_id, "columnName": column["name"],
                          "count": len(values)})
@@ -427,9 +513,13 @@ def add_internal_routes(app: FastAPI) -> None:
                       ctx: ProjectCtx = Depends(project_access("view"))):
         store = store_of(request)
         saved = _visible_view(store, ctx, view)
-        if store.get_rfi(ctx.pid, rfi_id) is None:
+        kind = _view_kind(saved)
+        if kind == "rfi":
+            if store.get_rfi(ctx.pid, rfi_id) is None:
+                raise NotFound()
+        elif not _item_number(store, ctx.pid, kind, rfi_id)[0]:
             raise NotFound()
-        if not ctx.runtime.views.listed_in_view(saved, rfi_id):  # as put_value
+        if not _views_of(ctx, kind).listed_in_view(saved, rfi_id):  # as put_value
             return _err("not_in_view", 409)
         columns = _listable_on(store, ctx.pid, saved)
         cells = (store.get_internal_cell(ctx.pid, [c["id"] for c in columns], rfi_id)
@@ -452,6 +542,9 @@ def add_internal_routes(app: FastAPI) -> None:
             raise NotFound()
         if column["archivedAt"] is not None:
             return _err("column_archived", 409)
+        kind = _view_kind(saved)
+        if ic.kind_of(column) != kind:  # a column of another kind than the view's
+            return _err("column_not_in_view", 409)
         if not ic.may_list(column, saved) or column["key"] not in _listed_keys(saved):
             return _err("column_not_in_view", 403)
         try:
@@ -461,16 +554,26 @@ def add_internal_routes(app: FastAPI) -> None:
             kept = (stored.get(column["id"]) or {}).get("value")
             if kept is None or not ic.same_value(body.value, kept):  # a retired choice kept
                 return _err(e.code, 400)
-        rfi = store.get_rfi(ctx.pid, body.rfiId)
-        if rfi is None:
-            raise NotFound()
-        if not ctx.runtime.views.listed_in_view(saved, body.rfiId):
+        if kind == "rfi":
+            rfi = store.get_rfi(ctx.pid, body.rfiId)
+            if rfi is None:
+                raise NotFound()
+            number = (rfi.data or {}).get("customIdentifier")
+        else:
+            live, number = _item_number(store, ctx.pid, kind, body.rfiId)
+            if not live:
+                raise NotFound()
+        if not _views_of(ctx, kind).listed_in_view(saved, body.rfiId):
             return _err("not_in_view", 409)
         shared = saved["visibility"] == "shared"
         audit = {"column": column["id"], "columnName": column["name"],
                  "view": saved["id"] if shared else None,
                  "viewName": saved["name"] if shared else None,
-                 "rfi": body.rfiId, "rfiNumber": (rfi.data or {}).get("customIdentifier")}
+                 "rfi": body.rfiId}
+        if kind == "rfi":
+            audit["rfiNumber"] = number
+        else:  # the item id stays under `rfi` (as decisions); its kind and number named
+            audit.update({"itemKind": kind, "itemNumber": number})
         try:
             cell = store.set_internal_value(
                 ctx.pid, column_id=column["id"], rfi_id=body.rfiId, value=body.value,
@@ -496,7 +599,7 @@ def add_internal_routes(app: FastAPI) -> None:
                      ctx: ProjectCtx = Depends(project_access("view"))):
         store = store_of(request)
         target = _view_target(store, ctx, view)
-        readable = {c["id"]: c for c in _readable(store, ctx)}
+        readable = {c["id"]: c for c in _readable(store, ctx, _view_kind(target))}
         sources = []
         for sid in body.sourceIds:
             src = readable.get(sid)
@@ -513,6 +616,9 @@ def add_internal_routes(app: FastAPI) -> None:
                        ctx: ProjectCtx = Depends(project_access("view"))):
         store = store_of(request)
         target = _view_target(store, ctx, view)
+        known = LL.LAYOUTS.get(body.layout)
+        if known is not None and known.item_kind != _view_kind(target):
+            return _err("layout_other_kind", 400)
         layout = next((lay for lay in LL.project_layouts(store.get_config(ctx.pid,
                                                                           LL.CONFIG_KEY))
                        if lay.id == body.layout), None)
@@ -525,44 +631,85 @@ def add_internal_routes(app: FastAPI) -> None:
     # ------------------------------------------------------------ log layouts
 
     @app.get(f"{base}/log-layouts")
-    def get_layouts(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
-        return json_response(_layouts_json(store_of(request), ctx.pid))
+    def get_layouts(request: Request, kind: str | None = None,
+                    ctx: ProjectCtx = Depends(project_access("view"))):
+        kind = check_kind(kind, ctx.project)
+        return json_response(_layouts_json(store_of(request), ctx.pid, kind))
 
     @app.put(f"{base}/log-layouts")
-    def put_layouts(request: Request, body: LayoutsBody,
+    def put_layouts(request: Request, body: LayoutsBody, kind: str | None = None,
                     ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        kind = check_kind(kind, ctx.project)
         store = store_of(request)
-        if any(lid not in LL.LAYOUTS for lid in body.layouts):
+        if any(lid not in LL.LAYOUTS or LL.LAYOUTS[lid].item_kind != kind
+               for lid in body.layouts):
             return _err("unknown_layout", 400)
-        after = list(dict.fromkeys(body.layouts))
         before = _layouts_setting(store, ctx.pid)
+        # only this kind's ids change; the stored value stays a plain list of ids
+        after = LL.replace_kind_ids(before, kind, body.layouts)
         if store.get_config(ctx.pid, LL.CONFIG_KEY) != after:
             store.set_config(ctx.pid, LL.CONFIG_KEY, after)
             store.add_audit(ctx.pid, ctx.user.upn, "log_layouts_set",
-                            {"before": before, "after": after})
-        return json_response(_layouts_json(store, ctx.pid))
+                            _kind_detail({"before": before, "after": after}, kind))
+        return json_response(_layouts_json(store, ctx.pid, kind))
+
+    @app.get(f"{base}/log-review-days")
+    def get_review_days(request: Request, kind: str | None = None,
+                        ctx: ProjectCtx = Depends(project_access("view"))):
+        kind = check_kind(kind, ctx.project)
+        return json_response(_review_days_json(store_of(request), ctx.pid, kind))
+
+    @app.put(f"{base}/log-review-days")
+    def put_review_days(request: Request, kind: str | None = None,
+                        body: dict[str, Any] = Body(...),
+                        ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        """`{layout id: days}` (1..90) for the kind's layouts with a "Due (+N days)" column;
+        other layouts' saved days are kept."""
+        kind = check_kind(kind, ctx.project)
+        store = store_of(request)
+        ours = {lay.id for lay in LL.layouts_of_kind(kind)
+                if lay.review_days_default is not None}
+        if not body or any(lid not in ours for lid in body):
+            return _err("unknown_layout", 400)
+        if not all(LL.valid_review_days(v) for v in body.values()):
+            return _err("bad_review_days", 422)
+        saved = store.get_config(ctx.pid, LL.REVIEW_DAYS_KEY)
+        stored = dict(saved) if isinstance(saved, dict) else {}
+        before = _review_days_json(store, ctx.pid, kind)["reviewDays"]
+        if {**stored, **body} != saved:
+            store.set_config(ctx.pid, LL.REVIEW_DAYS_KEY, {**stored, **body})
+            after = _review_days_json(store, ctx.pid, kind)["reviewDays"]
+            store.add_audit(ctx.pid, ctx.user.upn, "log_review_days_set",
+                            _kind_detail({"before": before, "after": after}, kind))
+        return json_response(_review_days_json(store, ctx.pid, kind))
 
     @app.get(f"{base}/views/{{view}}/log-layouts")
     def view_layouts(request: Request, view: str,
                      ctx: ProjectCtx = Depends(project_access("view"))):
         store = store_of(request)
         saved = _visible_view(store, ctx, view)
-        layouts = LL.project_layouts(store.get_config(ctx.pid, LL.CONFIG_KEY))
+        kind = _view_kind(saved)
+        layouts = LL.view_layouts(store.get_config(ctx.pid, LL.CONFIG_KEY), kind)
         if not layouts:
             return json_response({"layouts": []})
         listed = [{"key": c["key"], "name": c["name"]}
                   for c in _listable_on(store, ctx.pid, saved)]
-        live = store.list_internal_columns(ctx.pid)
+        days = (store.get_config(ctx.pid, LL.REVIEW_DAYS_KEY)
+                if any(lay.review_days_default is not None for lay in layouts) else None)
+        live = store.list_internal_columns(ctx.pid, kind=kind)  # the view's kind only
         out = []
         for lay in layouts:
             match = LL.match_log_columns(lay, listed)
             preset = [{**c, "onView": ic.name_conflict(c["name"], "view", saved["id"],
-                                                       live) is not None}
+                                                       live, kind=kind) is not None}
                       for c in LL.preset_columns(lay)]
             out.append({"id": lay.id, "name": lay.name, "description": lay.description,
                         "headers": list(lay.headers),
                         "team": [h for h in lay.headers if h in lay.team],
                         "overridable": [h for h in lay.headers if h in lay.overridable],
                         "mapping": match["mapping"], "notInLayout": match["notInLayout"],
-                        "presetColumns": preset})
+                        "presetColumns": preset,
+                        # only a layout with a "Due (+N days)" column (the RFI answer as before)
+                        **({"reviewDays": LL.review_days(days, lay.id)}
+                           if lay.review_days_default is not None else {})})
         return json_response({"layouts": out})

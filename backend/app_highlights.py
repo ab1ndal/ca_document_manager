@@ -2,8 +2,10 @@
 
 All routes are under `/api/projects/{pid}` and checked server-side with `project_access`:
 `GET /highlight-rules` needs `view`; every write needs `edit_rules`. `kind` (query or body)
-defaults to `rfi`; any other kind is 400. A rule id of another project is 404, like an unknown
-one. Try it is piece 3's `POST /conditions/try` with `target: "highlight"` (`edit_rules`).
+defaults to `rfi`; an unknown kind is 400 `bad_request`, a kind the project has not switched on
+404 `kind_not_enabled`. Each kind has its own rules (stored with its `item_kind`, compiled
+against that kind's condition context). A rule id of another project or kind is 404, like an
+unknown one. Try it is piece 3's `POST /conditions/try` with `target: "highlight"` (`edit_rules`).
 
 Writes are validated before the store (name, color, the condition through piece 3's
 `validate(..., require_leaf=True)`, a duplicate name): 422 `{error: "invalid_rule", messages}`;
@@ -26,6 +28,7 @@ from fastapi import Body, Depends, FastAPI, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
 
+from backend import item_kinds
 from backend.access import allowed
 from backend.api_deps import ProjectCtx, iso, project_access
 from backend.conditions.model import CompileError, ConditionContext, describe, validate
@@ -91,8 +94,27 @@ def _color_message(color) -> str | None:
         return COLOR_UNKNOWN
 
 
+def _route_kind(kind, project) -> str | JSONResponse:
+    """The request's kind: unknown -> 400 `bad_request`; not switched on -> 404
+    `kind_not_enabled`."""
+    if not isinstance(kind, str) or kind not in item_kinds.ALL_KINDS:
+        return _bad("unknown item kind")
+    if kind not in item_kinds.enabled_kinds(project or {}):
+        return _json({"error": "kind_not_enabled"}, 404)
+    return kind
+
+
+def _context(ctx: ProjectCtx, kind: str, conds: list) -> ConditionContext:
+    """The kind's condition context for `conds` (RFI: the views service's, which reads every
+    stored RFI only when a rule uses a value-list field)."""
+    if kind == KIND:
+        return ctx.runtime.views.rules_context(conds)
+    from backend.conditions import project as cproject
+    return cproject.context(ctx.runtime.views.store, ctx.pid, kind=kind)
+
+
 def _condition_messages(cond, cctx: ConditionContext) -> list[str]:
-    if isinstance(cond, dict) and "kind" in cond and cond["kind"] != KIND:
+    if isinstance(cond, dict) and "kind" in cond and cond["kind"] != cctx.kind:
         return [CONDITION_OTHER_KIND]
     return validate(cond, cctx, require_leaf=True)
 
@@ -106,14 +128,15 @@ class _Unreadable:
         self.warning = warning
 
 
-def _rules_ctx(views, rules: list[dict], access=None) -> ConditionContext | _Unreadable | None:
+def _rules_ctx(ctx: ProjectCtx, rules: list[dict], access=None, kind: str = KIND
+               ) -> ConditionContext | _Unreadable | None:
     """One condition context for the request's rules (None when there are none). It reads
     every stored RFI only when a rule uses a value-list field (`ViewService.rules_context`).
     A failure -> `_Unreadable` (raw error text only for Admins, as `public_error`)."""
     if not rules:
         return None
     try:
-        return views.rules_context([r.get("condition") for r in rules])
+        return _context(ctx, kind, [r.get("condition") for r in rules])
     except Exception as e:  # noqa: BLE001 - the list loads without summaries, and says so
         logger.warning("highlight rules: no condition context", exc_info=True)
         if access is not None and allowed(access, "connect"):
@@ -174,31 +197,41 @@ def _rule_json(rule: dict, cctx: ConditionContext | _Unreadable, authors: _Autho
     }
 
 
-def _rules_json(store, ctx: ProjectCtx, rules: list[dict]) -> list[dict]:
-    cctx = _rules_ctx(ctx.runtime.views, rules, ctx.access)
+def _rules_json(store, ctx: ProjectCtx, rules: list[dict], kind: str = KIND) -> list[dict]:
+    cctx = _rules_ctx(ctx, rules, ctx.access, kind)
     authors = _Authors(store, ctx.pid)
     return [_rule_json(r, cctx, authors) for r in rules]
 
 
 def _one_json(store, ctx: ProjectCtx, rule: dict | None,
-              cctx: ConditionContext | None = None) -> dict | None:
+              cctx: ConditionContext | None = None, kind: str = KIND) -> dict | None:
     if rule is None:
         return None
     if cctx is None:
-        cctx = _rules_ctx(ctx.runtime.views, [rule], ctx.access)
+        cctx = _rules_ctx(ctx, [rule], ctx.access, kind)
     return _rule_json(rule, cctx, _Authors(store, ctx.pid))
 
 
-def _stale(store, ctx: ProjectCtx, e: StaleRule) -> JSONResponse:
-    return _json({"error": "stale_rule", "rule": _one_json(store, ctx, e.current)}, 409)
+def _stale(store, ctx: ProjectCtx, e: StaleRule, kind: str = KIND) -> JSONResponse:
+    return _json({"error": "stale_rule",
+                  "rule": _one_json(store, ctx, e.current, kind=kind)}, 409)
 
 
-def _find(store, pid: str, rule_id: str) -> dict | None:
-    return next((r for r in store.list_highlight_rules(pid, KIND) if r["id"] == rule_id), None)
+def _find(store, pid: str, rule_id: str, kind: str = KIND) -> dict | None:
+    return next((r for r in store.list_highlight_rules(pid, kind) if r["id"] == rule_id), None)
 
 
-def _check_parts(body: dict, ctx: ProjectCtx, keys) -> tuple[ConditionContext | None,
-                                                            JSONResponse | None]:
+def _find_any(store, pid: str, rule_id: str) -> dict | None:
+    """The rule of any kind (the routes check the rule before the kind, as before)."""
+    for kind in item_kinds.ALL_KINDS:
+        rule = _find(store, pid, rule_id, kind)
+        if rule is not None:
+            return rule
+    return None
+
+
+def _check_parts(body: dict, ctx: ProjectCtx, keys, kind: str = KIND
+                 ) -> tuple[ConditionContext | None, JSONResponse | None]:
     """Validate the rule parts of `body` among `keys` (missing ones are not checked): a
     malformed `enabled` -> 400; name / color / condition -> 422 with every message. Returns the
     condition context built for the condition (None when it was not given)."""
@@ -212,7 +245,7 @@ def _check_parts(body: dict, ctx: ProjectCtx, keys) -> tuple[ConditionContext | 
     cctx = None
     if "condition" in keys:
         cond = body.get("condition")
-        cctx = ctx.runtime.views.rules_context([cond])
+        cctx = _context(ctx, kind, [cond])
         messages += _condition_messages(cond, cctx)
     return cctx, (_invalid(messages) if messages else None)
 
@@ -230,11 +263,12 @@ def add_highlight_routes(app: FastAPI) -> None:
     @app.get("/api/projects/{pid}/highlight-rules")
     def list_highlight_rules(request: Request, kind: str = KIND,
                              ctx: ProjectCtx = Depends(project_access("view"))):
-        if kind != KIND:
-            return _bad("unknown item kind")
+        kind = _route_kind(kind, ctx.project)
+        if isinstance(kind, JSONResponse):
+            return kind
         store = store_of(request)
-        rules = store.list_highlight_rules(ctx.pid, KIND)
-        return _json({"rules": _rules_json(store, ctx, rules),
+        rules = store.list_highlight_rules(ctx.pid, kind)
+        return _json({"rules": _rules_json(store, ctx, rules, kind),
                       "palette": [{"id": cid, "name": name} for cid, name, _ in PALETTE],
                       "canEdit": allowed(ctx.access, "edit_rules")})
 
@@ -243,16 +277,17 @@ def add_highlight_routes(app: FastAPI) -> None:
                               ctx: ProjectCtx = Depends(project_access("edit_rules"))):
         if not isinstance(body, dict):
             return _bad("expected a JSON object")
-        if body.get("kind", KIND) != KIND:
-            return _bad("unknown item kind")
+        kind = _route_kind(body.get("kind", KIND), ctx.project)
+        if isinstance(kind, JSONResponse):
+            return kind
         body = {"enabled": True, **body}
-        cctx, error = _check_parts(body, ctx, UPDATE_KEYS)
+        cctx, error = _check_parts(body, ctx, UPDATE_KEYS, kind)
         if error is not None:
             return error
         store = store_of(request)
         try:
             row = store.create_highlight_rule(
-                ctx.pid, KIND, name=body["name"], color=body["color"],
+                ctx.pid, kind, name=body["name"], color=body["color"],
                 condition=body["condition"], enabled=body["enabled"], by=ctx.user.upn)
         except DuplicateName as e:
             return _duplicate(e)
@@ -260,7 +295,7 @@ def add_highlight_routes(app: FastAPI) -> None:
             return _json({"error": "rule_limit", "limit": e.limit}, 422)
         except ValueError as e:
             return _bad(str(e))
-        return _json(_one_json(store, ctx, row, cctx), 201)
+        return _json(_one_json(store, ctx, row, cctx, kind), 201)
 
     # declared before /highlight-rules/{rule_id}
     @app.put("/api/projects/{pid}/highlight-rules/order")
@@ -268,61 +303,68 @@ def add_highlight_routes(app: FastAPI) -> None:
                                 ctx: ProjectCtx = Depends(project_access("edit_rules"))):
         if not isinstance(body, dict):
             return _bad("expected a JSON object")
-        if body.get("kind", KIND) != KIND:
-            return _bad("unknown item kind")
+        kind = _route_kind(body.get("kind", KIND), ctx.project)
+        if isinstance(kind, JSONResponse):
+            return kind
         ids = body.get("ids")
         # checked here: the store's planner needs hashable ids (a list inside -> TypeError)
         if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
             return _json({"error": "invalid_order"}, 422)
         store = store_of(request)
         try:
-            rules = store.reorder_highlight_rules(ctx.pid, KIND, ids, by=ctx.user.upn)
+            rules = store.reorder_highlight_rules(ctx.pid, kind, ids, by=ctx.user.upn)
         except RulesChanged as e:
             return _json({"error": "rules_changed",
-                          "rules": _rules_json(store, ctx, e.current)}, 409)
-        return _json({"rules": _rules_json(store, ctx, rules)})
+                          "rules": _rules_json(store, ctx, e.current, kind)}, 409)
+        return _json({"rules": _rules_json(store, ctx, rules, kind)})
 
     @app.put("/api/projects/{pid}/highlight-rules/{rule_id}")
     def update_highlight_rule(request: Request, rule_id: str, body: Any = Body(None),
                               ctx: ProjectCtx = Depends(project_access("edit_rules"))):
         store = store_of(request)
-        if _find(store, ctx.pid, rule_id) is None:
+        if _find_any(store, ctx.pid, rule_id) is None:
             raise NotFound()
         if not isinstance(body, dict):
             return _bad("expected a JSON object")
-        if body.get("kind", KIND) != KIND:
-            return _bad("unknown item kind")
+        kind = _route_kind(body.get("kind", KIND), ctx.project)
+        if isinstance(kind, JSONResponse):
+            return kind
+        if _find(store, ctx.pid, rule_id, kind) is None:
+            raise NotFound()  # a rule of another kind
         version = body.get("version")
         if not _is_int(version):
             return _bad("version is required")
         keys = [k for k in UPDATE_KEYS if k in body]
         if not keys:
             return _bad("nothing to change")
-        cctx, error = _check_parts(body, ctx, keys)
+        cctx, error = _check_parts(body, ctx, keys, kind)
         if error is not None:
             return error
         try:
-            row = store.update_highlight_rule(ctx.pid, KIND, rule_id, expected_version=version,
+            row = store.update_highlight_rule(ctx.pid, kind, rule_id, expected_version=version,
                                               by=ctx.user.upn, **{k: body[k] for k in keys})
         except StaleRule as e:
-            return _stale(store, ctx, e)
+            return _stale(store, ctx, e, kind)
         except KeyError:
             raise NotFound() from None
         except DuplicateName as e:
             return _duplicate(e)
         except ValueError as e:
             return _bad(str(e))
-        return _json(_one_json(store, ctx, row, cctx))
+        return _json(_one_json(store, ctx, row, cctx, kind))
 
     @app.delete("/api/projects/{pid}/highlight-rules/{rule_id}")
     def delete_highlight_rule(request: Request, rule_id: str,
                               version: str | None = Query(None), kind: str = KIND,
                               ctx: ProjectCtx = Depends(project_access("edit_rules"))):
         store = store_of(request)
-        if _find(store, ctx.pid, rule_id) is None:  # as PUT: unknown rule first, then kind
+        if _find_any(store, ctx.pid, rule_id) is None:  # as PUT: unknown rule, then kind
             raise NotFound()
-        if kind != KIND:
-            return _bad("unknown item kind")
+        kind = _route_kind(kind, ctx.project)
+        if isinstance(kind, JSONResponse):
+            return kind
+        if _find(store, ctx.pid, rule_id, kind) is None:
+            raise NotFound()
         # parsed here, not by FastAPI, so a bad value gets this API's 400 shape
         text = (version or "").strip()
         if not text:
@@ -331,10 +373,10 @@ def add_highlight_routes(app: FastAPI) -> None:
             return _bad("version must be a whole number")
         version = int(text)
         try:
-            store.delete_highlight_rule(ctx.pid, KIND, rule_id, expected_version=version,
+            store.delete_highlight_rule(ctx.pid, kind, rule_id, expected_version=version,
                                         by=ctx.user.upn)
         except StaleRule as e:
-            return _stale(store, ctx, e)
+            return _stale(store, ctx, e, kind)
         except KeyError:
             raise NotFound() from None
         return Response(status_code=204)

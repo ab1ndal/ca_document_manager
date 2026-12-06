@@ -350,3 +350,149 @@ def test_add_columns_without_views_and_unknown_project(cli, capsys):
     code, out = conditions_cli.add_columns(cli, PID)
     assert code == 0 and out["note"] == "no saved views"
     assert conditions_cli.main(["add-columns", "--project", "nope"]) == 2
+
+
+# ---------------------------------------------------------------- seed-submittal-views (Task 8)
+
+def _seed_cli(*argv):
+    return conditions_cli.main(["seed-submittal-views", "--project", PID, *argv])
+
+
+def _sub_views(store):
+    return {v["id"]: v for v in store.list_all_views(PID, "submittal")}
+
+
+def _decide_and_visit(store):
+    """Decisions and visits on the RFI views (the seed must leave them and never reuse ids)."""
+    rid = fx.real_rfis()[0]["id"]
+    store.decide_view_atomic(PID, "inc-1", rid, "accepted", None, "sig",
+                             lambda stored: ("sig", True), BY)
+    store.set_last_seen(PID, "oid-1", "inc-1", T0)
+
+
+def test_seed_submittal_views_idempotent(cli, capsys):
+    conditions_store(cli)
+    assert _seed_cli() == 0  # dry run: nothing written
+    assert _sub_views(cli) == {}
+    assert not cli.get_settings_doc(PID, "tag_sets:submittal")["value"]
+    capsys.readouterr()
+    assert _seed_cli("--confirm", "--by", "pm@nya.com") == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["changed"] is True and out["copyTagSet"] is True
+    views = _sub_views(cli)
+    assert set(views) == {f"sub-inc-{n}" for n in range(1, 7)} | {
+        next(i for i, v in views.items() if v["name"] == "All submittals")}
+    assert [t["id"] for t in cli.get_settings_doc(PID, "tag_sets:submittal")["value"]] == ["inc"]
+    assert all(v["visibility"] == "shared" and v["item_kind"] == "submittal"
+               for v in views.values())
+    assert views["sub-inc-3"]["name"] == cli.get_view_def(PID, "inc-3")["name"]
+    # a rerun creates nothing
+    assert _seed_cli("--confirm") == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["changed"] is False and out["create"] == []
+    assert _sub_views(cli).keys() == views.keys()
+
+
+def test_seed_submittal_views_no_tag_set_exit_2(cli, capsys):
+    assert _seed_cli("--confirm") == 2
+    assert "inc" in capsys.readouterr().err
+    assert _sub_views(cli) == {}
+    assert conditions_cli.main(["seed-submittal-views", "--project", "nope"]) == 2
+
+
+def test_seed_beside_rfi_inc_views(cli, monkeypatch):
+    from tests import fakes
+
+    conditions_store(cli)
+    _decide_and_visit(cli)
+    rfi_before = cli.list_all_views(PID, "rfi")
+    decisions = cli.get_view_decisions(PID, "inc-1")
+    seen = cli.get_last_seen(PID, "oid-1", "inc-1")
+    calls = []
+    real = fakes.ic.plan_view_columns
+
+    def fail_fourth(row, cols):
+        calls.append(row["id"])
+        if len(calls) == 4:
+            raise ValueError("forced failure")
+        return real(row, cols)
+
+    monkeypatch.setattr(fakes.ic, "plan_view_columns", fail_fourth)
+    with pytest.raises(ValueError):
+        conditions_cli.seed_submittal_views(cli, PID, confirm=True)
+    assert _sub_views(cli) == {}  # all or nothing
+    monkeypatch.setattr(fakes.ic, "plan_view_columns", real)
+    code, out = conditions_cli.seed_submittal_views(cli, PID, confirm=True)
+    assert code == 0 and len(_sub_views(cli)) == 7
+    assert cli.list_all_views(PID, "rfi") == rfi_before
+    assert cli.get_view_decisions(PID, "inc-1") == decisions
+    assert cli.get_last_seen(PID, "oid-1", "inc-1") == seen
+    code, out = conditions_cli.seed_submittal_views(cli, PID, confirm=True)
+    assert code == 0 and out["changed"] is False
+
+
+def _leaf_keys(node):
+    if isinstance(node, dict):
+        if "field" in node:
+            yield node["field"]
+        for key in ("all", "any", "none"):
+            for child in node.get(key) or ():
+                yield from _leaf_keys(child)
+
+
+def _seeded_conditions(store):
+    for v in _sub_views(store).values():
+        yield v, v["filter"]
+        if v.get("base_filter"):
+            yield v, v["base_filter"]["include"]
+            yield v, v["base_filter"]["review"]
+
+
+def test_seeded_conditions_resolve_in_submittal_catalog(cli):
+    from backend.catalog import load_catalog
+    from backend.conditions.model import kind_of
+
+    conditions_store(cli)
+    conditions_cli.seed_submittal_views(cli, PID, confirm=True)
+    catalog = load_catalog(cli, PID, "submittal")
+    n = 0
+    for _, cond in _seeded_conditions(cli):
+        assert cond["kind"] == "submittal"
+        for key in _leaf_keys(cond["root"]):
+            assert kind_of(key, catalog) is not None, key
+            n += 1
+    assert n > 0
+
+
+def _engine_item(id_, title, description="", spec_title=""):
+    return {"id": id_, "number": id_, "title": title, "description": description,
+            "specTitle": spec_title, "state": "open"}
+
+
+def test_seeded_submittal_view_has_review(cli):
+    from backend.conditions.engine import compile as compile_condition
+
+    conditions_store(cli)
+    conditions_cli.seed_submittal_views(cli, PID, confirm=True)
+    view = cli.get_view_def(PID, "sub-inc-3")
+    base = view["base_filter"]
+    assert base["include"] and base["review"]
+    ctx = cp.context(cli, PID, kind="submittal")
+    include = compile_condition(base["include"], ctx)
+    review = compile_condition(base["review"], ctx)
+    titled = _engine_item("A", "INC3 - SEQ 102")
+    described = _engine_item("B", "Steel shop drawings", description="Applies to INC 3")
+    assert include.matches(titled) and not include.matches(described)
+    assert review.matches(described)
+
+
+def test_all_submittals_preset_has_no_review(cli):
+    from backend.conditions.engine import compile as compile_condition
+    from backend.conditions.model import CompileError
+
+    conditions_store(cli)
+    conditions_cli.seed_submittal_views(cli, PID, confirm=True)
+    (preset,) = [v for v in _sub_views(cli).values() if v["name"] == "All submittals"]
+    assert preset["base_filter"] is None
+    compiled = compile_condition(preset["filter"], cp.context(cli, PID, kind="submittal"))
+    assert not isinstance(compiled, CompileError) and compiled.kind == "submittal"

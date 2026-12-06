@@ -748,6 +748,139 @@ CREATE INDEX audit_log_by_at ON audit_log (by_user, at DESC, id DESC);
 CREATE INDEX audit_log_action_at ON audit_log (action, at DESC, id DESC);
 """
 
+# Migration 22: submittals (docs/superpowers/plans/2026-12-06-submittals-view.md, Data model).
+# Parallel tables to the RFI ones, no foreign keys (like rfis / rfi_derived / sync_state:
+# unregister_existing keeps them). `submittal_derived` holds view inputs only; the crawl
+# bookkeeping (signatures, read / attempt stamps, errors, the daily last-seen stamp) lives in
+# `submittal_crawl`, outside every generation, so a stamp never moves a view cache.
+# `submittal_sync_state` has the sync_state columns (every sync-state reader works per kind) plus
+# two submittal-only ones on the `full` row. `item_kind_state` holds a non-RFI kind's scope (its
+# own version: submittal settings never touch the projects row) and the account's parties.
+# `sync_runs.item_kind` tells the kinds' runs apart. The four item_kind checks are widened (a value
+# added: old code keeps writing 'rfi'); NOT VALID + VALIDATE: the ADD takes its lock without a
+# scan, VALIDATE scans under SHARE UPDATE EXCLUSIVE. Number 21 is reserved for the people
+# directory (touches no table here); migrate() applies a missing version in list order.
+# lock_timeout as migration 17: it alters four existing tables.
+_MIGRATION_SUBMITTALS = """SET LOCAL lock_timeout = '5s';
+CREATE TABLE submittals (
+    project_id            text NOT NULL,
+    id                    text NOT NULL,
+    source                text NOT NULL DEFAULT 'acc',
+    number                text,
+    number_sort           text,
+    title                 text,
+    state                 text NOT NULL DEFAULT 'unknown',
+    revision              int,
+    spec_section          text,
+    package               text,
+    due_date              date,
+    required_on_site_date date,
+    source_updated_at     timestamptz,
+    first_seen_at         timestamptz NOT NULL DEFAULT now(),
+    last_synced_at        timestamptz NOT NULL DEFAULT now(),
+    deleted_at            timestamptz,
+    has_detail            boolean NOT NULL DEFAULT false,
+    in_scope              boolean NOT NULL DEFAULT true,
+    data                  jsonb NOT NULL DEFAULT '{}',
+    PRIMARY KEY (project_id, id)
+);
+CREATE INDEX submittals_number ON submittals (project_id, number);
+CREATE TABLE submittal_derived (
+    project_id        text NOT NULL,
+    id                text NOT NULL,
+    parties           jsonb NOT NULL DEFAULT '[]',
+    revisions         jsonb,
+    files             jsonb,
+    received_at       timestamptz,
+    responded_at      timestamptz,
+    nya_first_seen_at timestamptz,
+    nya_seen_source   text,
+    nya_seen_account  text,
+    nya_observed_at   timestamptz,
+    nya_seen_by       jsonb,
+    view_group        smallint,
+    inaccessible_at   timestamptz,
+    PRIMARY KEY (project_id, id)
+);
+CREATE INDEX submittal_derived_group ON submittal_derived (project_id, view_group)
+    WHERE nya_first_seen_at IS NOT NULL;
+CREATE TABLE submittal_crawl (
+    project_id          text NOT NULL,
+    id                  text NOT NULL,
+    detail_sig          text,
+    detail_read_at      timestamptz,
+    detail_attempted_at timestamptz,
+    detail_error        text,
+    files_sig           text,
+    files_read_at       timestamptz,
+    files_error         text,
+    nya_last_seen_at    timestamptz,
+    PRIMARY KEY (project_id, id)
+);
+CREATE TABLE submittal_lookups (
+    project_id text NOT NULL,
+    list       text NOT NULL,
+    data       jsonb NOT NULL DEFAULT '{}',
+    read_at    timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (project_id, list)
+);
+CREATE TABLE submittal_sync_state (
+    project_id         text NOT NULL,
+    kind               text NOT NULL CHECK (kind IN ('incremental', 'full')),
+    last_started_at    timestamptz,
+    last_finished_at   timestamptz,
+    last_success_at    timestamptz,
+    heartbeat_at       timestamptz,
+    watermark          timestamptz,
+    status             text,
+    counts             jsonb NOT NULL DEFAULT '{}',
+    warnings           jsonb NOT NULL DEFAULT '[]',
+    error              text,
+    detail_complete_at timestamptz,
+    uncapped_detail_on date,
+    PRIMARY KEY (project_id, kind)
+);
+CREATE TABLE item_kind_state (
+    project_id         text NOT NULL,
+    item_kind          text NOT NULL,
+    scope              jsonb,
+    scope_version      int NOT NULL DEFAULT 0,
+    scope_hash         text,
+    involvement_hash   text,
+    account_parties    jsonb,
+    company_role_known boolean,
+    updated_at         timestamptz,
+    updated_by         text,
+    PRIMARY KEY (project_id, item_kind)
+);
+ALTER TABLE sync_runs ADD COLUMN item_kind text NOT NULL DEFAULT 'rfi';
+CREATE INDEX sync_runs_running_kind ON sync_runs (project_id, item_kind) WHERE status = 'running';
+CREATE INDEX sync_runs_project_item_kind_id ON sync_runs (project_id, item_kind, kind, id DESC);
+ALTER TABLE catalog_fields DROP CONSTRAINT catalog_fields_item_kind_check,
+    ADD CONSTRAINT catalog_fields_item_kind_check
+        CHECK (item_kind IN ('rfi', 'submittal')) NOT VALID;
+ALTER TABLE views DROP CONSTRAINT views_item_kind_check,
+    ADD CONSTRAINT views_item_kind_check CHECK (item_kind IN ('rfi', 'submittal')) NOT VALID;
+ALTER TABLE highlight_rules DROP CONSTRAINT highlight_rules_item_kind_check,
+    ADD CONSTRAINT highlight_rules_item_kind_check
+        CHECK (item_kind IN ('rfi', 'submittal')) NOT VALID;
+ALTER TABLE internal_columns DROP CONSTRAINT internal_columns_item_kind_check,
+    ADD CONSTRAINT internal_columns_item_kind_check
+        CHECK (item_kind IN ('rfi', 'submittal')) NOT VALID;
+ALTER TABLE catalog_fields VALIDATE CONSTRAINT catalog_fields_item_kind_check;
+ALTER TABLE views VALIDATE CONSTRAINT views_item_kind_check;
+ALTER TABLE highlight_rules VALIDATE CONSTRAINT highlight_rules_item_kind_check;
+ALTER TABLE internal_columns VALIDATE CONSTRAINT internal_columns_item_kind_check;
+"""
+
+# Migration 23: the submittal file-listing attempt stamp (review fix round of migration 22's
+# release). `submittal_files_due` rotates on it like the detail crawl on `detail_attempted_at`,
+# so items whose listing keeps failing go behind the ones never tried. Crawl bookkeeping only
+# (`submittal_crawl` is outside every generation).
+_MIGRATION_SUBMITTAL_FILES_ATTEMPTS = """SET LOCAL lock_timeout = '5s';
+ALTER TABLE submittal_crawl ADD COLUMN files_attempted_at timestamptz;
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -770,6 +903,9 @@ MIGRATIONS: list[tuple[int, str]] = [
     (18, _MIGRATION_INTERNAL_COLUMNS),
     (19, _MIGRATION_SYNC_RUNS),
     (20, _MIGRATION_AUDIT_SEARCH),
+    # 21: reserved for the people directory (docs/superpowers/plans/2026-12-05-people-directory.md)
+    (22, _MIGRATION_SUBMITTALS),
+    (23, _MIGRATION_SUBMITTAL_FILES_ATTEMPTS),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
@@ -777,7 +913,9 @@ DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
                "attachment_crawl", "rfi_derived", "attribute_labels", "highlight_rules", "projects",
                "project_members", "audit_log", "catalog_options", "catalog_fields",
                "catalog_versions", "views", "view_decisions", "history_attempts",
-               "internal_columns", "internal_values", "sync_runs")
+               "internal_columns", "internal_values", "sync_runs", "submittals",
+               "submittal_derived", "submittal_crawl", "submittal_lookups",
+               "submittal_sync_state", "item_kind_state")
 
 
 def migrate(pool: ConnectionPool) -> list[int]:

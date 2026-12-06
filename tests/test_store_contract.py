@@ -3946,7 +3946,7 @@ def test_migration_11_attachment_files_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[10] == (11, db._MIGRATION_ATTACHMENT_FILES)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23]
     sql = db._MIGRATION_ATTACHMENT_FILES
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "NOT NULL"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3974,7 +3974,7 @@ def test_migration_14_history_inaccessible_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[13] == (14, db._MIGRATION_HISTORY_INACCESSIBLE)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23]
     sql = db._MIGRATION_HISTORY_INACCESSIBLE
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3987,7 +3987,7 @@ def test_migration_16_history_attempts_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[15] == (16, db._MIGRATION_HISTORY_ATTEMPTS)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23]
     sql = db._MIGRATION_HISTORY_ATTEMPTS
     # older code still running during a deploy keeps writing rfi_derived.history_attempted_at
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER"):
@@ -4006,7 +4006,7 @@ def test_migration_17_audit_append_only_shape():
 
     sql = db._MIGRATION_AUDIT_APPEND_ONLY
     assert db.MIGRATIONS[16] == (17, sql)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23]
     assert problems(sql) == []
     for part in ("BEFORE UPDATE OR DELETE ON audit_log", "FOR EACH ROW",
                  "BEFORE TRUNCATE ON audit_log", "FOR EACH STATEMENT",
@@ -4030,7 +4030,7 @@ def test_migration_12_closed_rfis_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[11] == (12, db._MIGRATION_CLOSED_RFIS)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23]
     sql = db._MIGRATION_CLOSED_RFIS
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -5792,7 +5792,9 @@ def test_migration_18_item_kind_default(pg_store, clock):
                             ).fetchone()[0] == "rfi"
     with pytest.raises(psycopg.errors.CheckViolation):
         with pg_store._pool.connection() as conn:
-            conn.execute("UPDATE internal_columns SET item_kind = 'submittal' WHERE id = 'hot'")
+            conn.execute("UPDATE internal_columns SET item_kind = 'bogus' WHERE id = 'hot'")
+    with pg_store._pool.connection() as conn:  # migration 22 widened the check
+        conn.execute("UPDATE internal_columns SET item_kind = 'submittal' WHERE id = 'hot'")
 
 
 def test_internal_value_clear_keeps_tombstone_version(store, clock):
@@ -6338,7 +6340,7 @@ def test_migrations_list_includes_sync_runs():
     from backend import db
     from tests.test_migrations_lint import problems
     assert db.MIGRATIONS[18] == (19, db._MIGRATION_SYNC_RUNS)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23]
     assert problems(db._MIGRATION_SYNC_RUNS) == []
     from backend.pg_store import _VIEW_GENERATION_SQL
     assert "sync_runs" not in _VIEW_GENERATION_SQL
@@ -6590,8 +6592,8 @@ def test_migration_20_audit_search_shape():
     from tests.test_migrations_lint import problems
 
     sql = db._MIGRATION_AUDIT_SEARCH
-    assert db.MIGRATIONS[-1] == (20, sql)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
+    assert dict(db.MIGRATIONS)[20] == sql
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23]
     assert problems(sql) == []
     for name in AUDIT_SEARCH_INDEXES:
         assert f"CREATE INDEX {name} ON audit_log" in sql
@@ -6627,7 +6629,7 @@ def test_migration_20_lock_timeout_fails_fast_and_retries():
             assert holder.execute(
                 "SELECT max(version) FROM schema_migrations").fetchone()[0] == 19
             holder.rollback()
-        assert db.migrate(pool) == [20]
+        assert db.migrate(pool) == [20, 22, 23]
         with pool.connection() as conn:
             assert _audit_indexes(conn) == set(AUDIT_SEARCH_INDEXES)
 
@@ -6731,3 +6733,1025 @@ def test_dashboard_reads_leave_view_generation(store, rfi_factory):
     store.nya_seen_accounts(P)
     store.conditions_since(P)
     assert store.view_generation(P) == before
+
+
+# ====================================================================== submittals (migration 22)
+
+SUB_BY = "pm@nya.com"
+
+
+def _sub(sid, *, number=None, title="Doors", state="in_review", revision=0, updated=None,
+         parties=(), took_part=False, group=2, in_scope=True, seen_by=(), raw=None, **extra):
+    """A SubmittalUpsert in the stored shapes (Task 5's record_json / parties_json)."""
+    from datetime import datetime, timezone
+
+    from backend.store import SubmittalUpsert
+
+    updated = updated or datetime(2026, 11, 20, 9, 30, tzinfo=timezone.utc)
+    data = {"id": sid, "number": number, "numberSort": number, "title": title,
+            "state": state, "revision": revision, "specSection": "081113",
+            "package": None, "updatedAt": updated.isoformat(), **extra,
+            "source": {"name": "acc", "raw": dict(raw or {"id": sid})}}
+    return SubmittalUpsert(
+        id=sid, data=data, number=number, number_sort=number, title=title, state=state,
+        revision=revision, spec_section="081113", package=None, due_date=None,
+        required_on_site_date=None, source_updated_at=updated, parties=list(parties),
+        in_scope=in_scope, took_part=took_part, view_group=group, seen_by=list(seen_by))
+
+
+BALL_NYA = {"role": "ball", "kind": "user", "id": ME, "name": "NYA", "revision": 0,
+            "open": True}
+
+
+def _sub_store(store):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    return store
+
+
+def _xmin(store, table, sid):
+    with store._pool.connection() as conn:
+        row = conn.execute(f"SELECT xmin::text FROM {table} WHERE project_id = %s AND id = %s",
+                           (P, sid)).fetchone()
+    return row[0] if row else None
+
+
+@pytest.mark.db
+def test_migration_22_objects_exist(pg_store):
+    import psycopg
+
+    with pg_store._pool.connection() as conn:
+        for t in ("submittals", "submittal_derived", "submittal_crawl", "submittal_lookups",
+                  "submittal_sync_state", "item_kind_state"):
+            assert conn.execute("SELECT to_regclass(%s)", (t,)).fetchone()[0] is not None, t
+        cols = {r[0] for r in conn.execute(
+            "SELECT column_name FROM information_schema.columns"
+            " WHERE table_name = 'submittal_derived'").fetchall()}
+        assert not {c for c in cols if c.startswith("detail_")}
+        assert not cols & {"files_sig", "files_read_at", "files_error", "nya_last_seen_at"}
+        assert conn.execute(
+            "SELECT column_default FROM information_schema.columns"
+            " WHERE table_name = 'sync_runs' AND column_name = 'item_kind'"
+        ).fetchone()[0].startswith("'rfi'")
+    pg_store.create_project(P, "Proj", "acc", "a@nyase.com")
+    with pg_store._pool.connection() as conn:
+        conn.execute("INSERT INTO views (project_id, id, item_kind, name, visibility, filter,"
+                     " created_at, created_by, updated_at, updated_by)"
+                     " VALUES (%s, 'sub-all', 'submittal', 'All submittals', 'shared', '{}',"
+                     " now(), 'x', now(), 'x')", (P,))
+    with pytest.raises(psycopg.errors.CheckViolation):
+        with pg_store._pool.connection() as conn:
+            conn.execute("UPDATE views SET item_kind = 'bogus' WHERE id = 'sub-all'")
+
+
+def test_migration_22_shape():
+    from backend import db
+    from tests.test_migrations_lint import problems
+
+    sql = dict(db.MIGRATIONS)[22]
+    assert sql is db._MIGRATION_SUBMITTALS
+    assert sql.startswith("SET LOCAL lock_timeout")
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23]
+    assert problems(sql) == []
+    assert "REFERENCES" not in sql  # no foreign keys on the new tables
+    for t in ("submittals", "submittal_derived", "submittal_crawl", "submittal_lookups",
+              "submittal_sync_state", "item_kind_state"):
+        assert t in db.DATA_TABLES
+    from backend.pg_store import _VIEW_GENERATION_SQL
+    assert "submittal_crawl" not in _VIEW_GENERATION_SQL
+
+
+def test_migration_23_shape():
+    from backend import db
+    from tests.test_migrations_lint import problems
+
+    sql = dict(db.MIGRATIONS)[23]
+    assert sql is db._MIGRATION_SUBMITTAL_FILES_ATTEMPTS
+    assert sql.startswith("SET LOCAL lock_timeout")
+    assert problems(sql) == []
+    assert "submittal_crawl" in sql and "files_attempted_at" in sql
+
+
+def test_upsert_submittals_counts_and_guard(store, clock):
+    _sub_store(store)
+    rows = [_sub("s1", number="00280"), _sub("s2", number="00281")]
+    assert store.upsert_submittals(P, rows, now=clock()) == {
+        "inserted": 2, "updated": 0, "unchanged": 0}
+    clock.advance(minutes=5)
+    assert store.upsert_submittals(P, rows, now=clock()) == {
+        "inserted": 0, "updated": 0, "unchanged": 2}
+    clock.advance(minutes=5)
+    changed = [_sub("s1", number="00280", title="Doors and frames"), rows[1]]
+    assert store.upsert_submittals(P, changed, now=clock()) == {
+        "inserted": 0, "updated": 1, "unchanged": 1}
+    got = store.get_submittal(P, "s1")
+    assert (got.number, got.title, got.state, got.revision) == ("00280", "Doors and frames",
+                                                                 "in_review", 0)
+    assert got.first_seen_at < clock() and not got.has_detail and got.in_scope
+    assert got.view_group == 2 and got.nya_first_seen_at is None and not got.ignored
+
+
+def test_upsert_unchanged_keeps_submittal_generation(store, clock):
+    _sub_store(store)
+    rows = [_sub("s1", number="00280")]
+    store.upsert_submittals(P, rows, now=clock())
+    g = store.view_generation(P, "submittal")
+    store.upsert_submittals(P, rows, now=clock())
+    assert store.view_generation(P, "submittal") == g
+
+
+def test_raw_only_change_is_unchanged(store, clock):
+    _sub_store(store)
+    store.upsert_submittals(P, [_sub("s1", raw={"id": "s1", "auditDate": "a",
+                                                "permittedActions": ["x"]})], now=clock())
+    out = store.upsert_submittals(P, [_sub("s1", raw={"id": "s1", "auditDate": "b",
+                                                      "permittedActions": ["y"]})], now=clock())
+    assert out["unchanged"] == 1
+    raw = store.get_submittal(P, "s1").data["source"]["raw"]
+    assert "permittedActions" not in raw and raw["auditDate"] == "a"
+
+
+def test_raw_only_change_keeps_submittal_generation(store, clock):
+    _sub_store(store)
+    store.upsert_submittals(P, [_sub("s1", raw={"auditDate": "a"})], now=clock())
+    g = store.view_generation(P, "submittal")
+    store.upsert_submittals(P, [_sub("s1", raw={"auditDate": "b"})], now=clock())
+    assert store.view_generation(P, "submittal") == g
+
+
+def test_unregister_with_submittal_rows(store, clock, rfi_factory):
+    _legacy(store, clock, rfi_factory)
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    store.upsert_submittals(LEGACY, [_sub("s1", number="1")], now=clock())
+    store.set_submittal_detail(LEGACY, "s1", revisions=[], parties=[], received_at=None,
+                               responded_at=None, took_part=False, view_group=2, sig="x",
+                               now=clock())
+    store.set_submittal_lookups(LEGACY, {"responses": {"a": "Approved"}}, now=clock())
+    store.start_sync(LEGACY, "full", item_kind="submittal")
+    store.set_kind_state(LEGACY, "submittal", involvement_hash="h")
+    store.unregister_existing(LEGACY, "admin@nya.com")
+    assert store.get_project(LEGACY) is None
+    assert store.get_submittal(LEGACY, "s1") is not None  # rows outlive an unregister
+
+
+def test_detail_sig_sql_matches_python(store, clock):
+    from datetime import datetime, timezone
+
+    from backend import submittal_rules as sr
+
+    _sub_store(store)
+    t = datetime(2026, 11, 20, 9, 30, 15, 250000, tzinfo=timezone.utc)
+    rows = [_sub("a", revision=2, updated=t), _sub("b", revision=0, updated=t.replace(
+        microsecond=0)), _sub("c", revision=None, updated=t)]
+    store.upsert_submittals(P, rows, now=clock())
+    store.upsert_submittals(P, [dataclasses.replace(_sub("d"), revision=None,
+                                                    source_updated_at=None)], now=clock())
+    sigs = store.submittal_current_sigs(P)
+    for sid in "abcd":
+        s = store.get_submittal(P, sid)
+        assert sigs[sid] == sr.detail_sig(s.revision, s.source_updated_at, s.state), sid
+
+
+def test_nya_mark_is_sticky(store, clock):
+    _sub_store(store)
+    t1 = clock()
+    store.upsert_submittals(P, [_sub("s1", parties=[BALL_NYA], took_part=True, group=1)],
+                            now=t1)
+    clock.advance(hours=1)
+    store.upsert_submittals(P, [_sub("s1", took_part=False, group=2)], now=clock())
+    got = store.get_submittal(P, "s1")
+    assert got.nya_first_seen_at == t1 and got.view_group == 2
+    d = store.get_submittal_derived(P, "s1")
+    assert d["nya_seen_source"] == "list" and d["nya_seen_account"] == ME
+    assert d["nya_observed_at"] == t1 and d["nya_last_seen_at"] == t1
+
+
+def test_detail_sets_mark_and_group(store, clock):
+    _sub_store(store)
+    store.upsert_submittals(P, [_sub("s1")], now=clock())
+    changed = store.set_submittal_detail(
+        P, "s1", revisions=[{"number": 0, "steps": []}], parties=[BALL_NYA],
+        received_at=clock(), responded_at=None, took_part=True, view_group=1, sig="0|x|y",
+        now=clock())
+    assert changed is True
+    got = store.get_submittal(P, "s1")
+    assert got.view_group == 1 and got.has_detail and got.nya_first_seen_at == clock()
+    d = store.get_submittal_derived(P, "s1")
+    assert d["nya_seen_source"] == "detail" and d["received_at"] == clock()
+    assert d["revisions"] == [{"number": 0, "steps": []}] and d["detail_sig"] == "0|x|y"
+    assert d["detail_read_at"] == clock() == d["detail_attempted_at"]
+    clock.advance(minutes=1)
+    assert store.set_submittal_detail(
+        P, "s1", revisions=[{"number": 0, "steps": []}], parties=[BALL_NYA],
+        received_at=got.nya_first_seen_at, responded_at=None, took_part=True, view_group=1,
+        sig="0|x|y", now=clock()) is False
+    assert store.get_submittal_derived(P, "s1")["detail_read_at"] == clock()
+
+
+def test_detail_error_inaccessible_ignored(store, clock):
+    _sub_store(store)
+    store.upsert_submittals(P, [_sub("s1", number="1")], now=clock())
+    store.set_submittal_detail_error(P, "s1", "forbidden", inaccessible=True, now=clock())
+    got = store.get_submittal(P, "s1")
+    assert got.ignored and got.inaccessible_at == clock() and got.view_group is None
+    x = _xmin(store, "submittal_derived", "s1") if hasattr(store, "_pool") else None
+    clock.advance(minutes=1)
+    store.set_submittal_detail_error(P, "s1", "forbidden", inaccessible=True, now=clock())
+    assert store.get_submittal(P, "s1").inaccessible_at == got.inaccessible_at
+    if x is not None:
+        assert _xmin(store, "submittal_derived", "s1") == x
+    assert store.get_submittal_derived(P, "s1")["detail_attempted_at"] == clock()
+    assert store.find_submittals_by_number(P, "1") == []
+
+
+def test_detail_attempt_stamped_on_error(store, clock):
+    _sub_store(store)
+    store.upsert_submittals(P, [_sub("s1"), _sub("s2")], now=clock())
+    assert store.submittal_detail_unattempted(P, limit=10) == ["s1", "s2"]
+    store.set_submittal_detail_error(P, "s1", "failed: 500", inaccessible=False, now=clock())
+    assert store.submittal_detail_unattempted(P, limit=10) == ["s2"]
+    assert "s1" in store.submittal_detail_due(P, limit=10, open_slice=0, now=clock())
+    d = store.get_submittal_derived(P, "s1")
+    assert d["detail_attempted_at"] == clock() and d["detail_error"] == "failed: 500"
+    assert not store.get_submittal(P, "s1").ignored
+
+
+def test_detail_attempt_stamp_keeps_submittal_generation(store, clock):
+    _sub_store(store)
+    store.upsert_submittals(P, [_sub("s1")], now=clock())
+    g = store.view_generation(P, "submittal")
+    store.set_submittal_detail_error(P, "s1", "failed: 500", inaccessible=False, now=clock())
+    assert store.view_generation(P, "submittal") == g
+
+
+def test_crawl_stamps_keep_submittal_generation(store, clock):
+    _sub_store(store)
+    store.upsert_submittals(P, [_sub("s1")], now=clock())
+    detail = dict(revisions=[{"number": 0}], parties=[], received_at=None, responded_at=None,
+                  took_part=False, view_group=2, sig="s")
+    store.set_submittal_detail(P, "s1", **detail, now=clock())
+    store.set_submittal_files(P, "s1", [{"name": "a.pdf"}], "f", now=clock())
+    g, v = store.view_generation(P, "submittal"), store.item_versions(P, "submittal")
+    clock.advance(minutes=1)
+    store.set_submittal_detail(P, "s1", **detail, now=clock())
+    store.set_submittal_detail_error(P, "s1", "failed", inaccessible=False, now=clock())
+    store.set_submittal_files(P, "s1", [{"name": "a.pdf"}], "f", now=clock())
+    assert store.view_generation(P, "submittal") == g
+    assert store.item_versions(P, "submittal") == v
+    assert store.get_submittal_derived(P, "s1")["files_read_at"] == clock()
+
+
+def test_crawl_stamps_keep_view_input_rows(store, clock):
+    """The half of `test_crawl_stamps_keep_submittal_generation` that runs before Task 3:
+    bookkeeping writes leave the view-input rows (submittals, submittal_derived) alone."""
+    _sub_store(store)
+    store.upsert_submittals(P, [_sub("s1")], now=clock())
+    detail = dict(revisions=[{"number": 0}], parties=[], received_at=None, responded_at=None,
+                  took_part=False, view_group=2, sig="s")
+    store.set_submittal_detail(P, "s1", **detail, now=clock())
+    assert store.set_submittal_files(P, "s1", [{"name": "a.pdf"}], "f", now=clock()) is True
+    pg = hasattr(store, "_pool")
+    before = pg and (_xmin(store, "submittals", "s1"), _xmin(store, "submittal_derived", "s1"))
+    clock.advance(minutes=1)
+    assert store.set_submittal_detail(P, "s1", **detail, now=clock()) is False
+    store.set_submittal_detail_error(P, "s1", "failed", inaccessible=False, now=clock())
+    assert store.set_submittal_files(P, "s1", [{"name": "a.pdf"}], "f", now=clock()) is False
+    assert store.set_submittal_files(P, "s1", [], "g", error="failed", now=clock()) is False
+    if pg:
+        assert (_xmin(store, "submittals", "s1"),
+                _xmin(store, "submittal_derived", "s1")) == before
+    d = store.get_submittal_derived(P, "s1")
+    assert d["files"] == [{"name": "a.pdf"}] and d["files_sig"] == "f"
+    assert d["files_error"] == "failed" and d["detail_read_at"] == clock()
+
+
+def test_detail_due_order(store, clock):
+    from datetime import datetime, timezone
+
+    from backend import submittal_rules as sr
+
+    _sub_store(store)
+    t = datetime(2026, 11, 20, tzinfo=timezone.utc)
+    rows = [_sub(f"s{i}", updated=t) for i in range(1, 7)]
+    rows.append(_sub("void1", state="void", group=None))
+    rows.append(_sub("closed1", state="closed", group=3, updated=t))
+    store.upsert_submittals(P, rows, now=clock())
+
+    def read(sid, state="in_review"):
+        store.set_submittal_detail(P, sid, revisions=[], parties=[], received_at=None,
+                                   responded_at=None, took_part=False, view_group=2,
+                                   sig=sr.detail_sig(0, t, state), now=clock())
+        clock.advance(minutes=1)
+
+    for sid in ("s4", "s3", "s5", "s6"):
+        read(sid)
+    read("closed1", "closed")
+    store.upsert_submittals(P, [_sub("s5", updated=t + timedelta(hours=1))], now=clock())
+    # never read (s1, s2), then changed (s5); then the open slice by oldest read (s4, s3)
+    assert store.submittal_detail_due(P, limit=10, open_slice=2, now=clock()) == [
+        "s1", "s2", "s5", "s4", "s3"]
+    assert store.submittal_detail_due(P, limit=2, open_slice=0, now=clock()) == ["s1", "s2"]
+    assert store.submittal_files_due(P, limit=10) == [
+        "closed1", "s1", "s2", "s3", "s4", "s5", "s6"]
+    store.set_submittal_files(P, "s3", [], sr.files_sig(0, t), now=clock())
+    store.set_submittal_files(P, "s4", [], sr.files_sig(0, t, t), now=clock())
+    store.set_submittal_files(P, "s6", [], "old", now=clock())
+    assert "s3" not in store.submittal_files_due(P, limit=10)
+    assert "s4" not in store.submittal_files_due(P, limit=10)  # extended sig, same base
+    assert "s6" in store.submittal_files_due(P, limit=10)
+
+
+def test_find_submittals_by_number(store, clock):
+    _sub_store(store)
+    store.upsert_submittals(P, [
+        _sub("a", number="002801"), _sub("b", number="00280"),
+        _sub("c", number="00280", state="void", group=None),
+        _sub("d", number=None, title="Unnumbered 00280"),
+        _sub("e", number="0999", title="Steel 00280 shop drawings"),
+    ], now=clock())
+    assert [s.id for s in store.find_submittals_by_number(P, "00280")] == ["b", "a", "e"]
+    assert [s.id for s in store.find_submittals_by_number(P, "00280", limit=1)] == ["b"]
+    assert store.find_submittals_by_number(P, "") == []
+    assert store.submittal_numbers(P, ["a", "d", "zz"]) == {"a": "002801", "d": None}
+    heads = store.submittal_heads(P, ["a", "d", "zz"])
+    assert set(heads) == {"a", "d"} and heads["a"][0] == "002801"
+    assert heads["d"] == (None, "Unnumbered 00280")
+    assert store.submittal_heads(P, []) == {}
+
+
+def test_mark_deleted_and_back(store, clock):
+    _sub_store(store)
+    store.upsert_submittals(P, [_sub("s1"), _sub("s2")], now=clock())
+    assert store.mark_submittals_deleted(P, {"s1"}, now=clock()) == 1
+    assert store.mark_submittals_deleted(P, {"s1"}, now=clock()) == 0
+    assert store.get_submittal(P, "s1").deleted_at == clock()
+    assert store.submittal_live_ids(P) == {"s2"}
+    out = store.upsert_submittals(P, [_sub("s1")], now=clock())
+    assert out["updated"] == 1 and store.get_submittal(P, "s1").deleted_at is None
+    assert store.submittal_live_ids(P) == {"s1", "s2"}
+
+
+def _force_icol_kind(store, col_id, kind):
+    if hasattr(store, "_pool"):
+        with store._pool.connection() as conn:
+            conn.execute("UPDATE internal_columns SET item_kind = %s WHERE id = %s",
+                         (kind, col_id))
+    else:
+        store._internal_cols[P][col_id]["itemKind"] = kind
+
+
+def test_internal_columns_listable_per_kind(store, clock):
+    _ic_setup(store)
+    col = _ic_col(store, "Sub notes", scope="project")
+    _force_icol_kind(store, col["id"], "submittal")
+    _ic_set(store, col, "s1", "hi")
+    vc = store.get_view_def(P, "inc-3")["created_at"]
+    assert store.get_internal_values(P, [col["id"]], "inc-3", vc) == {}
+    got = store.get_internal_values(P, [col["id"]], "inc-3", vc, kind="submittal")
+    assert set(got[col["id"]].cells) == {"s1"}
+    got = store.get_internal_values(P, [col["id"]], "inc-3", vc, ["s1"], kind="submittal")
+    assert set(got[col["id"]].cells) == {"s1"}
+
+
+def test_list_internal_columns_by_kind(store, clock):
+    """Submittals plan Task 10: `list_internal_columns(kind=)` keeps one kind's columns
+    (None = every kind, today's callers); a submittal column may share an RFI column's name."""
+    from backend import internal_columns as ic
+
+    _ic_setup(store)
+    rfi_col = _ic_col(store, "Addl Notes", scope="project")
+    clock.advance(seconds=1)
+    sub_col, _ = store.create_internal_column(
+        P, ic.check_new_column({"name": "Addl Notes", "type": "notes", "scope": "project",
+                                "itemKind": "submittal"}), by=IC_BY, by_name=IC_NAME)
+    assert sub_col["itemKind"] == "submittal" and sub_col["id"] != rfi_col["id"]
+    assert [c["id"] for c in store.list_internal_columns(P)] == [rfi_col["id"],
+                                                                 sub_col["id"]]
+    assert [c["id"] for c in store.list_internal_columns(P, kind="rfi")] == [rfi_col["id"]]
+    assert [c["id"] for c in store.list_internal_columns(P, kind="submittal")] == [
+        sub_col["id"]]
+    store.set_internal_column_archived(P, sub_col["id"], True, expected_version=1, by=IC_BY,
+                                       by_name=None)
+    assert store.list_internal_columns(P, kind="submittal") == []
+    assert [c["id"] for c in store.list_internal_columns(
+        P, kind="submittal", include_archived=True)] == [sub_col["id"]]
+    with pytest.raises(ValueError):
+        store.list_internal_columns(P, kind="bogus")
+
+
+def test_sync_runs_item_kind_default(store, clock):
+    rid = _run(store)
+    (row,) = store.list_sync_runs([P], None, 50, None, item_kind=None)
+    assert row["id"] == rid and row["item_kind"] == "rfi"
+    assert "item_kind" not in store.list_sync_runs([P], None, 50, None)[0]
+    assert store.get_sync_run(rid, item_kind=None)["item_kind"] == "rfi"
+
+
+def test_begin_run_interrupts_same_kind_only(store, clock):
+    rfi = store.begin_sync_run(P, "incremental", "scheduled", "v")
+    sub = store.begin_sync_run(P, "incremental", "scheduled", "v", item_kind="submittal")
+    assert store.get_sync_run(rfi)["status"] == "running"
+    assert store.get_sync_run(sub) is None  # an RFI read never sees a submittal run
+    assert store.get_sync_run(sub, item_kind="submittal")["status"] == "running"
+    store.begin_sync_run(P, "incremental", "scheduled", "v")
+    assert store.get_sync_run(rfi)["status"] == "interrupted"
+    assert store.get_sync_run(sub, item_kind="submittal")["status"] == "running"
+
+
+def test_sync_runs_stopped_per_kind(store, clock):
+    store.start_sync(P, "incremental")
+    rfi = store.begin_sync_run(P, "incremental", "scheduled", "v")
+    clock.advance(seconds=5)
+    store.start_sync(P, "incremental", item_kind="submittal")
+    sub = store.begin_sync_run(P, "incremental", "scheduled", "v", item_kind="submittal")
+    rows = {r["id"]: r for r in store.list_sync_runs([P], None, 50, None, item_kind=None)}
+    assert not rows[rfi]["stopped"] and not rows[sub]["stopped"]
+    assert (rows[rfi]["item_kind"], rows[sub]["item_kind"]) == ("rfi", "submittal")
+    assert [r["id"] for r in store.list_sync_runs([P], None, 50, None)] == [rfi]
+    assert [r["id"] for r in store.list_sync_runs(
+        [P], None, 50, None, item_kind="submittal")] == [sub]
+    store.finish_sync_run(sub, "ok", 1, {}, [], None, {})
+    store.finish_sync_run(rfi, "ok", 1, {}, [], None, {})
+    summary = store.sync_run_summary([P], clock() - timedelta(days=1), item_kind=None)
+    assert sorted(r["item_kind"] for r in summary) == ["rfi", "submittal"]
+    (only,) = store.sync_run_summary([P], clock() - timedelta(days=1))
+    assert only["item_kind"] == "rfi" and only["runs"] == 1
+    clock.advance(days=100)
+    assert store.prune_sync_runs(P, clock()) == 1
+    assert store.prune_sync_runs(P, clock(), item_kind="submittal") == 1
+
+
+def test_submittal_sync_state_separate(store, clock):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.start_sync(P, "incremental")
+    store.finish_sync(P, "incremental", "ok", {"n": 1}, [], None, clock())
+    rfi_state = store.get_sync_state(P, "incremental")
+    rfi_health = store.sync_health(P)
+    clock.advance(seconds=1)
+    store.start_sync(P, "incremental", item_kind="submittal")
+    store.heartbeat(P, "incremental", item_kind="submittal")
+    assert store.get_sync_state(P, "incremental") == rfi_state
+    assert store.sync_health(P) == rfi_health
+    sub = store.sync_health(P, item_kind="submittal")
+    assert sub["running"] is True and sub["detailCompleteAt"] is None
+    store.finish_sync(P, "incremental", "error", {}, [], "submittals_unavailable", None,
+                      item_kind="submittal")
+    assert store.get_sync_state(P, "incremental") == rfi_state
+    health = store.sync_health(P)
+    assert not health["running"] and health["lastError"] is None
+    assert "detailCompleteAt" not in health
+    sub = store.sync_health(P, item_kind="submittal")
+    assert sub["lastError"] == "submittals_unavailable" and not sub["running"]
+    st = store.get_sync_state(P, "incremental", item_kind="submittal")
+    assert st["status"] == "error" and st["last_success_at"] is None
+    t = clock()
+    store.set_submittal_detail_state(P, detail_complete_at=t, uncapped_detail_on=t.date())
+    full = store.get_sync_state(P, "full", item_kind="submittal")
+    assert full["detail_complete_at"] == t and full["uncapped_detail_on"] == t.date()
+    assert store.sync_health(P, item_kind="submittal")["detailCompleteAt"] == t.isoformat()
+    assert store.get_sync_state(P, "full") is None
+    # the reverse: an RFI run leaves the submittal state alone
+    sub_state = store.get_sync_state(P, "incremental", item_kind="submittal")
+    store.start_sync(P, "incremental")
+    store.finish_sync(P, "incremental", "error", {}, [], "boom", None)
+    assert store.get_sync_state(P, "incremental", item_kind="submittal") == sub_state
+    with pytest.raises(ValueError):
+        store.get_sync_state(P, "incremental", item_kind="bogus")
+
+
+def test_set_item_kinds_audited(store, clock):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    before = store.get_project(P)["updated_at"]
+    clock.advance(minutes=1)
+    row = store.set_item_kinds(P, ["submittal"], SUB_BY)
+    assert row["item_kinds"] == ["rfi", "submittal"] == store.get_project(P)["item_kinds"]
+    assert store.get_project(P)["updated_at"] > before
+    assert store.get_project(P)["updated_by"] == SUB_BY
+    (audit,) = [a for a in store.list_audit(P) if a["action"] == "item_kinds_set"]
+    assert audit["detail"] == {"before": ["rfi"], "after": ["rfi", "submittal"]}
+    with pytest.raises(ValueError):
+        store.set_item_kinds(P, ["bogus"], SUB_BY)
+    with pytest.raises(ValueError):
+        store.update_project(P, {"item_kinds": ["rfi", "submittal"]}, SUB_BY)
+    assert store.set_item_kinds(P, [], SUB_BY)["item_kinds"] == ["rfi"]
+    with pytest.raises(KeyError):
+        store.set_item_kinds("nobody", ["rfi"], SUB_BY)
+
+
+def test_upsert_writes_mark_and_group_change(store, clock):
+    _sub_store(store)
+    store.upsert_submittals(P, [_sub("s1")], now=clock())
+    clock.advance(minutes=1)
+    out = store.upsert_submittals(P, [_sub("s1", parties=[BALL_NYA], took_part=True, group=1,
+                                           seen_by=["account:user:" + ME])], now=clock())
+    assert out == {"inserted": 0, "updated": 1, "unchanged": 0}
+    got = store.get_submittal(P, "s1")
+    assert got.view_group == 1 and got.nya_first_seen_at == clock()
+    assert store.get_submittal_derived(P, "s1")["nya_seen_by"] == ["account:user:" + ME]
+    out = store.upsert_submittals(P, [_sub("s1", parties=[BALL_NYA], took_part=True, group=1,
+                                           seen_by=["account:user:" + ME])], now=clock())
+    assert out["unchanged"] == 1
+
+
+def test_apply_derivations_sticky_and_unmark(store, clock):
+    from backend.store import SubmittalDerivation
+
+    _sub_store(store)
+    store.upsert_submittals(P, [_sub("s1", parties=[BALL_NYA], took_part=True, group=1),
+                                _sub("s2")], now=clock())
+    rows = dict((s.id, d) for s, d in store.submittal_rederive_rows(P))
+    assert set(rows) == {"s1", "s2"} and rows["s1"]["parties"] == [BALL_NYA]
+    clock.advance(minutes=1)
+    keep = SubmittalDerivation("s1", took_part=False, seen_by=[], view_group=2, in_scope=True,
+                               received_at=None, responded_at=None)
+    assert store.apply_submittal_derivations(P, [keep], now=clock()) == {
+        "marked": 0, "unmarked": 0, "regrouped": 1, "rescoped": 0, "unchanged": 0}
+    assert store.get_submittal(P, "s1").nya_first_seen_at is not None
+    x = _xmin(store, "submittal_derived", "s1") if hasattr(store, "_pool") else None
+    assert store.apply_submittal_derivations(P, [keep], now=clock())["unchanged"] == 1
+    if x is not None:
+        assert _xmin(store, "submittal_derived", "s1") == x
+    gone = dataclasses.replace(keep, unmark=True)
+    assert store.apply_submittal_derivations(P, [gone], now=clock())["unmarked"] == 1
+    assert store.get_submittal(P, "s1").nya_first_seen_at is None
+    mark = SubmittalDerivation("s2", took_part=True, seen_by=["setup:company:c1"],
+                               view_group=1, in_scope=False, received_at=clock(),
+                               responded_at=None)
+    assert store.apply_submittal_derivations(P, [mark], now=clock()) == {
+        "marked": 1, "unmarked": 0, "regrouped": 1, "rescoped": 1, "unchanged": 0}
+    got, d = store.get_submittal(P, "s2"), store.get_submittal_derived(P, "s2")
+    assert got.nya_first_seen_at == clock() and not got.in_scope
+    assert d["nya_seen_by"] == ["setup:company:c1"] and d["received_at"] == clock()
+
+
+def test_settings_submittal_keys(store, clock):
+    from backend.errors import StaleSettings
+
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    rfi_scope = store.get_settings_doc(P, "scope")
+    cond = {"v": 1, "kind": "submittal", "root": {"all": []}}
+    assert store.get_settings_doc(P, "scope:submittal") == {"version": 0, "value": None}
+    assert store.put_settings_doc(P, "scope:submittal", cond, 0, SUB_BY) == 1
+    assert store.get_settings_doc(P, "scope:submittal") == {"version": 1, "value": cond}
+    assert store.get_kind_state(P, "submittal")["scope_version"] == 1
+    assert store.get_settings_doc(P, "scope") == rfi_scope
+    p = store.get_project(P)
+    assert p["scope_version"] == rfi_scope["version"] and p["scope"] == rfi_scope["value"]
+    with pytest.raises(StaleSettings):
+        store.put_settings_doc(P, "scope:submittal", cond, 0, SUB_BY)
+    with pytest.raises(ValueError):
+        store.put_settings_doc(P, "scope:submittal", None, 1, SUB_BY)
+    # an RFI scope save keeps the submittal scope
+    store.put_settings_doc(P, "scope", rfi_scope["value"], rfi_scope["version"], SUB_BY)
+    assert store.get_settings_doc(P, "scope:submittal") == {"version": 1, "value": cond}
+    assert store.put_settings_doc(P, "tag_sets:submittal", {"sets": []}, 0, SUB_BY) == 1
+    assert store.put_settings_doc(P, "nya_parties:submittal", [["company", "c1"]], 0,
+                                  SUB_BY) == 1
+    assert store.get_settings_doc(P, "nya_parties:submittal")["value"] == [["company", "c1"]]
+    actions = [a["action"] for a in store.list_audit(P)]
+    assert {"submittal_scope_updated", "tag_sets_updated", "nya_parties_updated"} <= set(actions)
+
+
+def test_kind_state_account_parties_guarded(store, clock):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    assert store.get_kind_state(P, "submittal")["account_parties"] is None
+    parties = [("user", ME), ("company", "c1")]
+    assert store.set_kind_state(P, "submittal", account_parties=parties,
+                                company_role_known=False) is True
+    st = store.get_kind_state(P, "submittal")
+    assert st["account_parties"] == [{"kind": "company", "id": "c1"}, {"kind": "user", "id": ME}]
+    assert st["company_role_known"] is False
+    assert store.set_kind_state(P, "submittal", account_parties=list(reversed(parties)),
+                                company_role_known=False) is False
+    assert store.set_kind_state(P, "submittal", involvement_hash="h1") is True
+    assert store.set_kind_state(P, "submittal", account_parties=parties[:1]) is True
+    with pytest.raises(ValueError):
+        store.set_kind_state(P, "submittal", bogus=1)
+    with pytest.raises(ValueError):
+        store.set_kind_state(P, "rfi", involvement_hash="h")
+
+
+def test_kind_state_account_parties_keeps_generation(store, clock):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.set_kind_state(P, "submittal", account_parties=[("user", ME)])
+    g = store.view_generation(P, "submittal")
+    store.set_kind_state(P, "submittal", account_parties=[("user", ME)])
+    assert store.view_generation(P, "submittal") == g
+    store.set_kind_state(P, "submittal", account_parties=[("user", OTHER)])
+    assert store.view_generation(P, "submittal") != g
+
+
+def test_submittal_lookups_and_scope(store, clock):
+    _sub_store(store)
+    assert store.get_submittal_lookups(P) == {}
+    assert store.set_submittal_lookups(P, {"responses": {"a": "Approved"}}, now=clock())
+    assert not store.set_submittal_lookups(P, {"responses": {"a": "Approved"}}, now=clock())
+    assert store.get_submittal_lookups(P) == {"responses": {"a": "Approved"}}
+    with pytest.raises(ValueError):
+        store.set_submittal_lookups(P, {"parties": {}}, now=clock())
+    store.upsert_submittals(P, [_sub("s1"), _sub("s2"), _sub("s3")], now=clock())
+    assert store.set_submittal_scope(P, {"s1", "s3"}, scope_hash="h") == 1
+    assert store.set_submittal_scope(P, {"s1", "s3"}, scope_hash="h") == 0
+    assert [store.get_submittal(P, s).in_scope for s in ("s1", "s2", "s3")] == [
+        True, False, True]
+    assert store.get_kind_state(P, "submittal")["scope_hash"] == "h"
+
+
+def test_submittal_writes_keep_rfi_generation_task2(store, clock):
+    """Submittal rows and bookkeeping never move the RFI generation (the settings and
+    decision halves of Review Focus 1 are Task 3's)."""
+    _sub_store(store)
+    g = store.view_generation(P)
+    store.upsert_submittals(P, [_sub("s1", parties=[BALL_NYA], took_part=True, group=1)],
+                            now=clock())
+    store.set_submittal_detail(P, "s1", revisions=[], parties=[], received_at=None,
+                               responded_at=None, took_part=True, view_group=1, sig="s",
+                               now=clock())
+    store.set_submittal_files(P, "s1", [], "f", now=clock())
+    store.set_submittal_detail_error(P, "s1", "x", inaccessible=True, now=clock())
+    store.mark_submittals_deleted(P, {"s1"}, now=clock())
+    store.set_submittal_lookups(P, {"types": {"t": "Shop drawing"}}, now=clock())
+    store.set_kind_state(P, "submittal", involvement_hash="h")
+    store.set_submittal_scope(P, set(), scope_hash="h")
+    store.begin_sync_run(P, "full", "manual", "v", item_kind="submittal")
+    store.start_sync(P, "full", item_kind="submittal")
+    store.set_submittal_detail_state(P, detail_complete_at=clock())
+    assert store.view_generation(P) == g
+
+
+# ---------------------------------------------------------------- kind-addressed reads (Task 3)
+
+SUB_FLT = {"v": 1, "kind": "submittal", "root": {"all": []}}
+SUB_VIEW = "sub-inc-3"
+
+
+def _sub_view(store, vid=SUB_VIEW, name="Submittals INC 3"):
+    return store.create_view(P, "submittal", {"name": name, "id": vid, "visibility": "shared",
+                                              "owner_key": None, "filter": SUB_FLT}, SUB_BY)
+
+
+def _sub_eval(sig_base="base"):
+    """The evaluate of the view service (Task 9 shape): eligible only for a SubmittalRow;
+    the signature ends in the revision suffix."""
+    from backend import submittal_rules as sr
+    from backend.store import SubmittalRow
+
+    def ev(row):
+        if not isinstance(row, SubmittalRow):
+            return None, False
+        return sig_base + sr.signature_suffix(row.item.revision), True
+    return ev
+
+
+def _sub_full(store, sid, clock, *, revision=1, took_part=True, group=1, files=None,
+              number=None, state="in_review"):
+    store.upsert_submittals(P, [_sub(sid, number=number or sid, revision=revision,
+                                     parties=[BALL_NYA] if took_part else [],
+                                     took_part=took_part, group=group, state=state)],
+                            now=clock())
+    store.set_submittal_detail(
+        P, sid, revisions=[{"number": revision, "steps": []}],
+        parties=[BALL_NYA] if took_part else [], received_at=clock(), responded_at=None,
+        took_part=took_part, view_group=group, sig=f"sig-{sid}", now=clock())
+    if files is not None:
+        store.set_submittal_files(P, sid, files, f"f-{sid}", now=clock())
+
+
+def test_rfi_item_reads_delegate(store, rfi_factory):
+    _group_fixture(store, rfi_factory)
+    for g in (1, 2, 3, None):
+        assert store.item_view_rows(P, "rfi", g) == store.view_rows(P, g)
+    assert store.item_group_counts(P, "rfi") == store.view_group_counts(P)
+    assert store.item_versions(P, "rfi") == store.rfi_versions(P)
+    assert store.item_scope_ids(P, "rfi") == store.scope_ids(P)
+    assert store.item_health(P, "rfi") == store.view_health(P)
+    ids = sorted(store.rfi_versions(P))[:2]
+    assert store.item_rows_versioned(P, "rfi", ids) == store.rfi_rows_versioned(P, ids)
+    with pytest.raises(ValueError):
+        store.item_versions(P, "bogus")
+
+
+def test_submittal_writes_keep_rfi_generation(store, clock):
+    """Review Focus 1 and 8: every submittal write leaves the RFI generation unchanged and
+    moves the submittal one."""
+    _sub_store(store)
+    g0 = store.view_generation(P)
+    seen = [store.view_generation(P, "submittal")]
+
+    def moved(label):
+        assert store.view_generation(P) == g0, label
+        s = store.view_generation(P, "submittal")
+        assert s not in seen, label
+        seen.append(s)
+
+    store.upsert_submittals(P, [_sub("s1", number="1", parties=[BALL_NYA], took_part=True,
+                                     group=1)], now=clock())
+    moved("upsert")
+    view = _sub_view(store)
+    moved("create view")
+    store.decide_view_atomic(P, SUB_VIEW, "s1", "accepted", None, "base|rev:0", _sub_eval(),
+                             SUB_BY, kind="submittal")
+    moved("decide")
+    store.update_view(P, SUB_VIEW, {"name": "Submittals INC 3 (MEP)"}, view["version"], SUB_BY)
+    moved("edit view")
+    store.set_submittal_lookups(P, {"responses": {"a": "Approved"}}, now=clock())
+    moved("lookups")
+    store.put_settings_doc(P, "scope:submittal", SUB_FLT, 0, SUB_BY)
+    moved("scope")
+    store.put_settings_doc(P, "tag_sets:submittal", {"sets": []}, 0, SUB_BY)
+    moved("tag sets")
+    store.put_settings_doc(P, "nya_parties:submittal", [["company", "c1"]], 0, SUB_BY)
+    moved("nya parties")
+    store.set_config(P, "anything:submittal", {"x": 1})
+    moved("config")
+    store.create_highlight_rule(P, "submittal", name="Late", color="red",
+                                condition={"v": 1, "kind": "submittal", "root": {"all": []}},
+                                by=SUB_BY)
+    moved("highlight rule")
+
+
+def test_internal_stamp_per_kind(store, clock, monkeypatch):
+    from backend import internal_columns as ic
+
+    monkeypatch.setattr(ic, "ROUTE_ITEM_KINDS", ("rfi", "submittal"))
+    _ic_setup(store)
+    rfi_col = _ic_col(store, "Hot")
+    gens = (store.view_generation(P), store.view_generation(P, "submittal"))
+    rfi_stamp, sub_stamp = store.internal_stamp(P), store.internal_stamp(P, "submittal")
+    col, _ = store.create_internal_column(P, ic.check_new_column(
+        {"name": "Sub notes", "type": "text", "scope": "project", "itemKind": "submittal"}),
+        by=IC_BY, by_name=IC_NAME)
+    assert store.internal_stamp(P) == rfi_stamp
+    assert store.internal_stamp(P, "submittal") != sub_stamp
+    sub_stamp = store.internal_stamp(P, "submittal")
+    store.set_internal_value(P, column_id=col["id"], rfi_id="s1", value="x",
+                             expected_version=None, by=IC_BY, by_name=IC_NAME,
+                             audit={"column": col["id"]})
+    assert store.internal_stamp(P) == rfi_stamp
+    assert store.internal_stamp(P, "submittal") != sub_stamp
+    sub_stamp = store.internal_stamp(P, "submittal")
+    assert (store.view_generation(P), store.view_generation(P, "submittal")) == gens
+    _ic_set(store, rfi_col, "r1", "A")
+    assert store.internal_stamp(P) != rfi_stamp
+    assert store.internal_stamp(P, "submittal") == sub_stamp
+
+
+def test_decide_submittal_view_accept(store, clock):
+    _sub_store(store)
+    _sub_full(store, "s1", clock, revision=2)
+    _sub_view(store)
+    d = store.decide_view_atomic(P, SUB_VIEW, "s1", "accepted", None, "base|rev:2",
+                                 _sub_eval(), SUB_BY, kind="submittal")
+    assert (d.decision, d.version, d.view_id, d.rfi_id) == ("accepted", 1, SUB_VIEW, "s1")
+    assert d.signature.endswith("|rev:2")
+    assert store.get_view_decisions(P, SUB_VIEW) == {"s1": d}
+    seen = []
+
+    def spy(row):
+        seen.append(row)
+        return _sub_eval()(row)
+
+    with pytest.raises(Conflict):  # no RFI row with that id
+        store.decide_view_atomic(P, SUB_VIEW, "s1", "rejected", 1, "base|rev:2", spy, SUB_BY,
+                                 kind="rfi")
+    assert seen == [None]
+    with pytest.raises(ValueError):
+        store.decide_view_atomic(P, SUB_VIEW, "s1", "rejected", 1, "base|rev:2", spy, SUB_BY,
+                                 kind="bogus")
+    row = store.get_submittal_row(P, "s1")
+    assert row.revisions == [{"number": 2, "steps": []}] and row.parties == [BALL_NYA]
+    # the audit row names the kind (Task 10: "Accepted Submittal <number>")
+    [audit] = [e for e in store.list_audit(P, limit=50) if e["action"] == "decision_set"]
+    assert audit["detail"] == {"view": SUB_VIEW, "rfi": "s1", "from": None, "to": "accepted",
+                               "itemKind": "submittal"}
+
+
+def test_decide_submittal_stale_revision_conflict(store, clock):
+    _sub_store(store)
+    _sub_full(store, "s1", clock, revision=1)
+    _sub_view(store)
+    expected = "base|rev:1"  # the signature the client read
+    store.upsert_submittals(P, [_sub("s1", number="s1", revision=2, parties=[BALL_NYA],
+                                     took_part=True, group=1)], now=clock())
+    with pytest.raises(Conflict):
+        store.decide_view_atomic(P, SUB_VIEW, "s1", "accepted", None, expected, _sub_eval(),
+                                 SUB_BY, kind="submittal")
+    assert store.get_view_decisions(P, SUB_VIEW) == {}
+
+
+def test_detail_unread_counts_unmarked(store, clock):
+    _sub_store(store)
+    store.upsert_submittals(P, [_sub("a"), _sub("b"), _sub("c"),
+                                _sub("v", state="void", group=None)], now=clock())
+    h = store.item_health(P, "submittal")
+    assert h == {"detail_unread": 3, "detail_failing": 0, "files_failing": 0, "gone": 0,
+                 "inaccessible": 0}
+    store.set_submittal_detail(P, "a", revisions=[], parties=[], received_at=None,
+                               responded_at=None, took_part=False, view_group=2,
+                               sig=store.submittal_current_sigs(P)["a"], now=clock())
+    assert store.item_health(P, "submittal")["detail_unread"] == 2
+    store.set_submittal_detail(P, "b", revisions=[], parties=[], received_at=None,
+                               responded_at=None, took_part=False, view_group=2,
+                               sig="outdated", now=clock())
+    assert store.item_health(P, "submittal")["detail_unread"] == 2  # read, but not current
+
+
+def test_submittal_health_failing_gone_inaccessible(store, clock):
+    _sub_store(store)
+    for sid in ("m1", "m2", "m3", "m4"):
+        _sub_full(store, sid, clock)
+    store.upsert_submittals(P, [_sub("u1")], now=clock())
+    store.set_submittal_detail_error(P, "m1", "failed: 500", inaccessible=False, now=clock())
+    store.set_submittal_detail_error(P, "u1", "failed: 500", inaccessible=False, now=clock())
+    store.set_submittal_files(P, "m2", [], "x", error="failed", now=clock())
+    store.mark_submittals_deleted(P, {"m3"}, now=clock())
+    store.set_submittal_detail_error(P, "m4", "forbidden", inaccessible=True, now=clock())
+    h = store.item_health(P, "submittal")
+    assert (h["detail_failing"], h["files_failing"], h["gone"], h["inaccessible"]) == (
+        1, 1, 1, 1)
+
+
+def test_rfi_writes_keep_submittal_rows_part(store, clock, rfi_factory):
+    from backend.store import split_generation
+
+    _sub_store(store)
+    store.upsert_submittals(P, [_sub("s1")], now=clock())
+    rows0 = split_generation(store.view_generation(P, "submittal"))[0]
+    r = rfi_factory(status="open")
+    store.upsert_detail_rows(P, [r])
+    store.upsert_search_rows(P, [rfi_factory(status="open")])
+    store.mark_deleted(P, {r["id"]})
+    assert split_generation(store.view_generation(P, "submittal"))[0] == rows0
+
+
+def test_shared_people_moves_both(store, clock):
+    _sub_store(store)
+    g = (store.view_generation(P), store.view_generation(P, "submittal"))
+    assert store.merge_people(P, {"u9": "Pat Doe"}, "export") >= 1
+    assert store.view_generation(P) != g[0]
+    assert store.view_generation(P, "submittal") != g[1]
+
+
+def test_rfi_config_writes_keep_submittal_context(store, clock):
+    from backend.store import split_generation
+
+    _sub_store(store)
+    ctx = split_generation(store.view_generation(P, "submittal"))[1]
+    rfi = store.view_generation(P)
+    store.set_config(P, "rfi_types", {"t1": "Design"})
+    store.set_config(P, "catalog:history_names", {"f": "Name"})
+    store.set_config(P, "increments", {"x": 1})
+    assert store.view_generation(P) != rfi
+    assert split_generation(store.view_generation(P, "submittal"))[1] == ctx
+    store.create_view(P, "rfi", _shared("INC 3", id="inc-3"), SUB_BY)
+    assert split_generation(store.view_generation(P, "submittal"))[1] == ctx
+
+
+def test_orphan_decision_stays_rfi(store, clock):
+    from backend.store import split_generation
+
+    _sub_store(store)
+    _sub_full(store, "s1", clock)
+    _sub_view(store)
+    rows = (split_generation(store.view_generation(P))[0],
+            split_generation(store.view_generation(P, "submittal"))[0])
+    # a decision of a view that does not exist (deleted): RFI rows part, as today
+    store.decide_view_atomic(P, "gone-view", "r1", "accepted", None, "sig", ok(), SUB_BY)
+    assert split_generation(store.view_generation(P))[0] != rows[0]
+    assert split_generation(store.view_generation(P, "submittal"))[0] == rows[1]
+
+
+def test_submittal_group_counts_exclude_ignored_and_unmarked(store, clock):
+    _sub_store(store)
+    _sub_full(store, "w1", clock, group=1)
+    _sub_full(store, "w2", clock, group=1)
+    _sub_full(store, "o1", clock, group=2)
+    _sub_full(store, "c1", clock, group=3, state="closed")
+    _sub_full(store, "x1", clock, group=2)
+    _sub_full(store, "d1", clock, group=1)
+    _sub_full(store, "out", clock, group=1)
+    store.upsert_submittals(P, [_sub("um", group=1)], now=clock())  # never marked
+    store.upsert_submittals(P, [_sub("v1", state="void", group=None, parties=[BALL_NYA],
+                                     took_part=True)], now=clock())
+    store.set_submittal_detail_error(P, "x1", "forbidden", inaccessible=True, now=clock())
+    store.mark_submittals_deleted(P, {"d1"}, now=clock())
+    keep = store.submittal_live_ids(P) - {"out"}
+    store.set_submittal_scope(P, keep, scope_hash="h")
+    assert store.item_group_counts(P, "submittal") == {1: 2, 2: 1, 3: 1}
+    for g in (1, 2, 3):
+        rows = store.item_view_rows(P, "submittal", g)
+        assert len(rows) == store.item_group_counts(P, "submittal")[g]
+    assert [r.item.id for r in store.item_view_rows(P, "submittal", None)] == [
+        "c1", "o1", "w1", "w2"]
+    assert store.item_scope_ids(P, "submittal") == keep
+
+
+def test_item_rows_versioned_submittal_one_read(store, clock, monkeypatch):
+    from backend.store import SubmittalRow
+
+    _sub_store(store)
+    ids = [f"s{i:02d}" for i in range(50)]
+    store.upsert_submittals(P, [_sub(i, number=i, parties=[BALL_NYA], took_part=True,
+                                     group=1, raw={"id": i, "big": "x" * 50}) for i in ids],
+                            now=clock())
+    for i in ids:
+        store.set_submittal_detail(P, i, revisions=[{"number": 0, "steps": [1]}],
+                                   parties=[BALL_NYA], received_at=clock(),
+                                   responded_at=clock(), took_part=True, view_group=1,
+                                   sig="s", now=clock())
+        store.set_submittal_files(P, i, [{"name": f"{i}.pdf"}, {"name": "b.pdf"}], "f",
+                                  now=clock())
+    pg = hasattr(store, "_pool")
+    executed = []
+    if pg:
+        import psycopg
+
+        real = psycopg.Connection.execute
+
+        def counting(self, query, *a, **kw):
+            executed.append(str(query))
+            return real(self, query, *a, **kw)
+
+        monkeypatch.setattr(psycopg.Connection, "execute", counting)
+    got = store.item_rows_versioned(P, "submittal", ids)
+    if pg:
+        monkeypatch.undo()
+        assert len([q for q in executed if "submittal" in q]) == 1
+    assert sorted(got) == ids
+    versions = store.item_versions(P, "submittal")
+    for i in ids:
+        version, row, in_scope = got[i]
+        assert isinstance(row, SubmittalRow) and in_scope is True
+        assert row.item.id == i and row.parties == [BALL_NYA]
+        assert row.revisions == [{"number": 0, "steps": [1]}]
+        assert row.received_at == clock() == row.responded_at
+        assert row.files_count == 2 and row.file_names == (f"{i}.pdf", "b.pdf")
+        assert "raw" not in row.item.data.get("source", {})
+        assert version == versions[i]
+    assert store.item_rows_versioned(P, "submittal", []) == {}
+    assert sorted(store.item_rows_versioned(P, "submittal", None)) == ids
+
+
+def test_get_submittal_row_matches_bulk(store, clock):
+    _sub_store(store)
+    for sid in ("a", "b", "c"):
+        _sub_full(store, sid, clock, files=[{"name": f"{sid}.pdf"}])
+    store.set_submittal_detail(P, "b", revisions=[{"number": 1}], parties=[BALL_NYA],
+                               received_at=clock(), responded_at=clock(), took_part=True,
+                               view_group=1, sig="x", now=clock())
+    for sid in ("a", "b", "c"):
+        one = store.get_submittal_row(P, sid)
+        assert one == store.item_rows_versioned(P, "submittal", [sid])[sid][1]
+        assert "raw" not in one.item.data.get("source", {})
+    assert store.get_submittal_row(P, "missing") is None
+    assert store.get_submittal_row("other-project", "a") is None
+    # the detail route still reads the raw payload
+    assert "raw" in store.get_submittal(P, "a").data["source"]
+
+
+def test_submittal_version_moves_on_derived_change(store, clock):
+    from backend.store import SubmittalDerivation
+
+    _sub_store(store)
+    _sub_full(store, "s1", clock, group=1)
+    _sub_full(store, "s2", clock, group=1)
+    v0 = store.item_versions(P, "submittal")
+    store.apply_submittal_derivations(P, [SubmittalDerivation(
+        "s1", took_part=True, seen_by=[], view_group=2, in_scope=True,
+        received_at=clock(), responded_at=None)], now=clock())
+    v1 = store.item_versions(P, "submittal")
+    assert v1["s1"] != v0["s1"] and v1["s2"] == v0["s2"]
+    clock.advance(days=1)
+    store.set_submittal_detail_error(P, "s1", "failed", inaccessible=False, now=clock())
+    assert store.item_versions(P, "submittal")["s1"] == v1["s1"]  # a crawl stamp: no change
+    store.mark_submittals_deleted(P, {"s2"}, now=clock())
+    assert set(store.item_versions(P, "submittal")) == {"s1"}
+
+
+def test_hide_submittal_builtin_field(store):
+    """Submittals plan, Task 8 (the one store change): a submittal built-in can be hidden,
+    never renamed; its options are not editable; the RFI catalog is untouched."""
+    _cat_project(store)
+    rfi_before = store.get_catalog(CP, "rfi")
+    v = store.update_catalog_field(CP, "submittal", "specTitle", hidden=True,
+                                   expected_version=0, by="pm")
+    assert v == 1
+    sub = store.get_catalog(CP, "submittal")
+    (row,) = [f for f in sub["fields"] if f["field_key"] == "specTitle"]
+    assert row["hidden"] is True and row["origin"] == "builtin"
+    assert store.get_catalog(CP, "rfi") == rfi_before
+    with pytest.raises(ValueError):
+        store.update_catalog_field(CP, "submittal", "title", name="Name", expected_version=v,
+                                   by="pm")
+    with pytest.raises(KeyError):  # a key no kind knows
+        store.update_catalog_field(CP, "submittal", "no-such-key", hidden=True,
+                                   expected_version=v, by="pm")
+    with pytest.raises(KeyError):  # built-in options come from the lookups
+        store.update_catalog_option(CP, "submittal", "state", "open", name="X",
+                                    expected_version=v, by="pm")
+    # an RFI-only built-in is not a submittal built-in (and the reverse)
+    with pytest.raises(KeyError):
+        store.update_catalog_field(CP, "submittal", "question", hidden=True,
+                                   expected_version=v, by="pm")
+    assert store.get_catalog(CP, "rfi") == rfi_before
+    assert store.get_catalog(CP, "submittal")["version"] == v

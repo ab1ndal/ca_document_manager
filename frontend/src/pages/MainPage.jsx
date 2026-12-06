@@ -8,9 +8,11 @@ import ExportButton from "@/components/ExportButton";
 import ConfigTab from "@/components/ConfigTab";
 import ReviewPanel from "@/components/ReviewPanel";
 import RFIDetailPanel from "@/components/RFIDetailPanel";
+import SubmittalDetailPanel from "@/components/SubmittalDetailPanel";
 import SyncStatus from "@/components/SyncStatus";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
-import FindRfi from "@/components/FindRfi";
+import FindItem from "@/components/FindItem";
+import KindSwitch from "@/components/KindSwitch";
 import GroupSwitch from "@/components/GroupSwitch";
 import { AppTitle } from "@/components/BrandMark";
 import Toaster from "@/components/Toaster";
@@ -26,7 +28,7 @@ import {
   unnamedFieldsWarning,
 } from "@/lib/fieldCatalog";
 import { savedAsToast, upsertInternal } from "@/lib/internalColumnsPanel";
-import { FULL_FAILED, backFilterText, openProblems, rowsWithEdits, settledProblems } from "@/lib/internalEditing";
+import { backFilterText, fullFailed, openProblems, rowsWithEdits, settledProblems } from "@/lib/internalEditing";
 import LeaveEditsDialog from "@/components/internal/LeaveEditsDialog";
 import UnsavedChip from "@/components/internal/UnsavedChip";
 import InternalFields from "@/components/internal/InternalFields";
@@ -38,11 +40,13 @@ import { projectKey } from "@/lib/viewCache";
 import { can, isProjectGoneError } from "@/lib/projects";
 import { useView } from "@/hooks/useView";
 import { findPlacement } from "@/lib/rfiDetail";
-import { readRfiParam, writeRfiParam } from "@/lib/findRfi";
+import { readItemParam, writeItemParam } from "@/lib/findItem";
 import { REVIEW_HEADING_ID } from "@/lib/focus";
 import { clientErrors, emptyCondition } from "@/lib/conditions";
 import { describeSetupError } from "@/lib/setup";
-import { exportGroupOf, groupFromUrl, searchWithGroup } from "@/lib/viewGroups";
+import { DEFAULT_GROUP, exportGroupOf, groupFromUrl, searchWithGroup } from "@/lib/viewGroups";
+import { DEFAULT_KIND, kindParam, kindUi } from "@/lib/itemKinds";
+import { firstReadState, kindHref, switchKinds } from "@/lib/kindLocation";
 import { buildNotices, isDisconnectedWarning } from "@/lib/notices";
 import { readUiFlag, writeUiFlag } from "@/lib/uiPrefs";
 import NoticeLine from "@/components/NoticeLine";
@@ -82,6 +86,8 @@ const UNLISTED_TIMEOUT_MS = 30000;
 const PAGE_CANVAS_COLOR = "#f7f9fc"; // document background behind the page (overscroll areas)
 
 const SCHEMA_FAILED = "Couldn't load the fields — please try again.";
+// While another kind's first read runs, its page re-reads the project detail this often.
+const FIRST_READ_POLL_MS = 30000;
 
 // Reload a view's rows when any of these change (a Save bumps the version).
 const viewLoadKey = (view, keys) => `${view.id}|${view.version}|${view.query ?? ""}|${keys.join(",")}`;
@@ -116,9 +122,9 @@ function Banner({ tone = "amber", icon = AlertTriangle, children, action }) {
   );
 }
 
-function SkeletonTable() {
+function SkeletonTable({ label }) {
   return (
-    <div className="flex h-full flex-col gap-3 p-4" aria-busy="true" aria-label="Loading RFIs">
+    <div className="flex h-full flex-col gap-3 p-4" aria-busy="true" aria-label={label}>
       <div className="h-6 w-1/3 animate-pulse rounded bg-slate-100" />
       {Array.from({ length: 8 }).map((_, i) => (
         <div key={i} className="flex gap-3">
@@ -132,9 +138,12 @@ function SkeletonTable() {
 }
 
 /**
- * One project's RFI views. `api` is scoped to the project (`api.forProject(id)`) and App keys
- * this page by project id, so switching projects starts from a clean state.
- * `project`: list entry + detail ({id, name, status, permissions, connection?, sync?}).
+ * One project's views of one document kind (`kind`: RFIs, or Submittals when the project has
+ * them on). `api` is scoped to the project (`api.forProject(id)`) and App keys this page by
+ * project id and kind, so switching either starts from a clean state.
+ * `project`: list entry + detail ({id, name, status, permissions, connection?, sync?, itemKinds?,
+ * kinds?}). `onSwitchKind(kind)`: the header switch; `onRefreshProject()`: re-reads the detail
+ * (polled while another kind's first read runs).
  */
 export default function MainPage({
   api,
@@ -153,8 +162,16 @@ export default function MainPage({
   initialNotice,
   initialEdit = null,
   onInitialEditDone,
+  kind = DEFAULT_KIND,
+  onSwitchKind,
+  onRefreshProject,
 }) {
   const projectId = project.id;
+  const ui = kindUi(kind);
+  const isRfi = ui.kind === DEFAULT_KIND;
+  // the detail panel of the page's kind (one shared shell, a body per kind)
+  const DetailPanel = isRfi ? RFIDetailPanel : SubmittalDetailPanel;
+  const { reading: firstRead, sourceName } = firstReadState(project, ui.kind);
   const isSetup = project.status === "setup";
   const allowDecide = can(project, "decide");
   const allowExport = can(project, "export");
@@ -165,7 +182,7 @@ export default function MainPage({
 
   // Saved views, always asked by id: the cached listing first, then GET /views. A failed GET
   // keeps the cached copy and says so (a 404 / 403 = the project went away, never "no views").
-  const [listing, setListing] = useState(() => readCachedViews(projectId));
+  const [listing, setListing] = useState(() => readCachedViews(projectId, kind));
   const [listingErr, setListingErr] = useState(null); // the last GET /views failure, null = fine
   // A project still marked with the old increment setup: said loudly (its views still load).
   const modeNote = legacyModeNote(listing);
@@ -173,7 +190,7 @@ export default function MainPage({
   // state waits for it, so a stale cache never flashes it.
   const [listingFresh, setListingFresh] = useState(false);
 
-  const v = useView(api, { projectId, onToast: toast });
+  const v = useView(api, { projectId, onToast: toast, kind });
   const tableApiRef = useRef(null);
   const editsRef = useRef(v.edits);
   useEffect(() => {
@@ -243,7 +260,7 @@ export default function MainPage({
   }, [onProjectGone]);
   const reloadViews = useCallback(() => {
     const req = ++viewsReqRef.current;
-    api.get("/views?kind=rfi", { timeoutMs: CONFIG_TIMEOUT_MS }).then(
+    api.get(`/views?${kindParam(kind)}`, { timeoutMs: CONFIG_TIMEOUT_MS }).then(
       (raw) => {
         if (req !== viewsReqRef.current) return;
         const next = normalizeViews(raw);
@@ -262,7 +279,7 @@ export default function MainPage({
         if (isProjectGoneError(e)) projectGoneRef.current?.(projectId);
       }
     );
-  }, [api, projectId]);
+  }, [api, projectId, kind]);
   // The views editor mounts only on a listing read after it was opened: it snapshots the
   // listing it starts with, so a stale cached copy would edit old versions.
   const [editorListingReady, setEditorListingReady] = useState(false);
@@ -284,14 +301,20 @@ export default function MainPage({
   // Read on open and whenever the editor opens or closes (a view may have changed meanwhile);
   // a project still in setup reads it only for the editor ("Edit views" from setup).
   useEffect(() => {
-    if (!isSetup || showConfig) reloadViews();
+    if ((!isSetup && !firstRead) || showConfig) reloadViews();
     return () => {
       viewsReqRef.current += 1; // drop a reply that lands after unmount
     };
-  }, [reloadViews, isSetup, showConfig]);
+  }, [reloadViews, isSetup, showConfig, firstRead]);
   useEffect(() => {
-    if (listing) saveCachedViews(projectId, listing);
-  }, [listing, projectId]);
+    if (listing) saveCachedViews(projectId, listing, kind);
+  }, [listing, projectId, kind]);
+  // Another kind's first read: re-read the project now and then, so the list opens when done.
+  useEffect(() => {
+    if (!firstRead || !onRefreshProject) return undefined;
+    const t = setInterval(() => onRefreshProject(), FIRST_READ_POLL_MS);
+    return () => clearInterval(t);
+  }, [firstRead, onRefreshProject]);
 
   // 404 on a view: the view was deleted meanwhile, so reload the listing (if the project itself
   // is gone, /views fails too and the app moves on). 403: the project went away mid-session.
@@ -326,25 +349,27 @@ export default function MainPage({
   // the number stays in the URL while it is open, so the link can be shared.
   // The link is searched once: cleared when that search answers (no re-search when the box
   // remounts after Table columns); a link that opened nothing leaves the URL.
-  const [initialRfi, setInitialRfi] = useState(() => readRfiParam(window.location.search));
+  // (per kind: `?rfi=` on the RFI page, `?submittal=` on the submittal page)
+  const [initialRfi, setInitialRfi] = useState(() => readItemParam(window.location.search, ui.kind));
   const initialRfiDone = useCallback((opened) => {
     setInitialRfi("");
-    if (!opened) writeRfiParam("");
-  }, []);
+    if (!opened) writeItemParam("", ui.kind);
+  }, [ui.kind]);
   const findProjectGone = useCallback(() => onProjectGone?.(projectId), [onProjectGone, projectId]);
   const openFound = useCallback((found) => {
     if (!found?.id) return;
     openSeqRef.current += 1;
-    const row = { id: found.id, customIdentifier: found.number, title: found.title };
+    const row = { id: found.id, [ui.numberKey]: found.number, title: found.title };
     setOpenRfi({ id: found.id, row, list: [row], seq: openSeqRef.current, byNumber: true });
-    writeRfiParam(found.number);
-  }, []);
+    // a link only for a numbered item (an unnumbered submittal has nothing to link by)
+    writeItemParam(found.number || "", ui.kind);
+  }, [ui.numberKey, ui.kind]);
   const closeDetail = useCallback(() => {
     setOpenRfi(null);
-    writeRfiParam("");
-  }, []);
-  // another project (App keys this page by project) does not inherit the link
-  useEffect(() => () => writeRfiParam(""), []);
+    writeItemParam("", ui.kind);
+  }, [ui.kind]);
+  // another project or kind (App keys this page by both) does not inherit the link
+  useEffect(() => () => writeItemParam("", ui.kind), [ui.kind]);
   const resultsHeadingRef = useRef(null);
   // Needs review starts collapsed (the log gets the height); each person's choice is remembered.
   const [reviewOpen, setReviewOpen] = useState(() => readUiFlag(me?.oid, "reviewOpen", false));
@@ -378,12 +403,12 @@ export default function MainPage({
 
   // The project's field catalog: column names, formatting types (v1-imported configs carry no
   // `type`) and the ConfigTab picker. Cached copy at once, fresh copy in the background.
-  const [fieldSource, setFieldSource] = useState(() => readCachedFieldSource(projectId));
+  const [fieldSource, setFieldSource] = useState(() => readCachedFieldSource(projectId, kind));
   const [fieldsFailed, setFieldsFailed] = useState(false);
   const fieldsReqRef = useRef(0);
   const reloadFields = useCallback(() => {
     const req = ++fieldsReqRef.current;
-    loadFieldSource(api, projectId, { timeoutMs: CONFIG_TIMEOUT_MS })
+    loadFieldSource(api, projectId, { timeoutMs: CONFIG_TIMEOUT_MS }, kind)
       .then((source) => {
         if (req !== fieldsReqRef.current) return;
         setFieldSource(source);
@@ -393,7 +418,7 @@ export default function MainPage({
         // the cached source (or built-ins only) still applies
         if (req === fieldsReqRef.current) setFieldsFailed(true);
       });
-  }, [api, projectId]);
+  }, [api, projectId, kind]);
   useEffect(() => {
     reloadFields();
     return () => {
@@ -401,7 +426,7 @@ export default function MainPage({
     };
   }, [reloadFields]);
   // People / location names: cached copy at once, fresh copy in the background (never blocks).
-  const [lookups, setLookups] = useState(() => readCachedLookups(projectId) || EMPTY_LOOKUPS);
+  const [lookups, setLookups] = useState(() => readCachedLookups(projectId, kind) || EMPTY_LOOKUPS);
   useEffect(() => {
     let cancelled = false;
     api
@@ -413,13 +438,13 @@ export default function MainPage({
         // cells are not rebuilt and force-refreshed on every open.
         const nextText = JSON.stringify(next);
         setLookups((prev) => (JSON.stringify(prev) === nextText ? prev : next));
-        saveCachedLookups(projectId, next);
+        saveCachedLookups(projectId, next, kind);
       })
       .catch(() => {}); // cached names (or "Unknown user") still show
     return () => {
       cancelled = true;
     };
-  }, [api, projectId]);
+  }, [api, projectId, kind]);
 
   // The page is light only: drop a leftover dark class and tint the canvas behind the page
   // (overscroll) while it is shown.
@@ -473,14 +498,14 @@ export default function MainPage({
       const keys = columnKeys(view.columns);
       loadedKeyRef.current = viewLoadKey(view, keys);
       setViewId(view.id);
-      rememberView(projectId, view.id);
+      rememberView(projectId, view.id, kind);
       writeViewToUrl(view.id);
       if (switching) setFilters((f) => ({ ...f, searchText: "" }));
       const q = switching ? "" : filtersRef.current.searchText;
       setSearchedText(q);
       load(view.id, q, keys, groupRef.current);
     },
-    [load, projectId, guardLeave]
+    [load, projectId, guardLeave, kind]
   );
   const openViewRef = useRef(openView);
   openViewRef.current = openView;
@@ -499,7 +524,7 @@ export default function MainPage({
   // and reload its rows when a save changed it.
   const syncSelection = useCallback(() => {
     if (!listing) return;
-    const id = selectedViewFromUrl(listing, window.location.search, viewId ?? readRememberedView(projectId));
+    const id = selectedViewFromUrl(listing, window.location.search, viewId ?? readRememberedView(projectId, kind));
     const view = id ? listing.views.find((x) => x.id === id) : null;
     if (!view) {
       loadedKeyRef.current = "";
@@ -508,10 +533,10 @@ export default function MainPage({
     }
     const keys = columnKeys(view.columns);
     if (viewLoadKey(view, keys) !== loadedKeyRef.current) openView(view, view.id !== viewId);
-  }, [listing, viewId, projectId, openView]);
+  }, [listing, viewId, projectId, openView, kind]);
   useEffect(() => {
-    if (!isSetup) syncSelection();
-  }, [isSetup, syncSelection]);
+    if (!isSetup && !firstRead) syncSelection();
+  }, [isSetup, firstRead, syncSelection]);
 
   // Filter edits: one unsaved draft per view (kept when switching away and back).
   const [drafts, setDrafts] = useState({});
@@ -530,11 +555,11 @@ export default function MainPage({
   const [schemaState, setSchemaState] = useState({ schema: null, error: null });
   const loadSchema = useCallback(() => {
     setSchemaState({ schema: null, error: null });
-    api.get("/conditions/schema?kind=rfi", { timeoutMs: CONFIG_TIMEOUT_MS }).then(
+    api.get(`/conditions/schema?${kindParam(kind)}`, { timeoutMs: CONFIG_TIMEOUT_MS }).then(
       (schema) => setSchemaState({ schema, error: null }),
       (e) => setSchemaState({ schema: null, error: describeSetupError(e, SCHEMA_FAILED) })
     );
-  }, [api]);
+  }, [api, kind]);
   const schema = schemaState.schema;
 
   const summary = useMemo(() => viewSummary(selectedView, { draft, schema }), [selectedView, draft, schema]);
@@ -567,7 +592,7 @@ export default function MainPage({
     if (!schema) loadSchema();
     setSaveErrors(null);
     setSheet({ open: true, before: draft });
-    if (!draft) setDraft(selectedView.id, selectedView.filter ?? emptyCondition());
+    if (!draft) setDraft(selectedView.id, selectedView.filter ?? emptyCondition(kind));
   };
   const cancelSheet = () => {
     if (selectedView) {
@@ -579,8 +604,8 @@ export default function MainPage({
   };
   const tryBody = useMemo(() => {
     if (!schema || !draft || !selectedView || clientErrors(draft, schema).length) return null;
-    return { kind: "rfi", target: "filter", condition: draft, viewId: selectedView.id };
-  }, [schema, draft, selectedView]);
+    return { kind: ui.kind, target: "filter", condition: draft, viewId: selectedView.id };
+  }, [schema, draft, selectedView, ui.kind]);
 
   const saveFilter = async () => {
     if (!selectedView || !draft || saving) return;
@@ -621,7 +646,7 @@ export default function MainPage({
     try {
       const created = await api.post(
         "/views",
-        saveAsBody(source, summary.dirty ? draft : null, { name, visibility, copyInternalColumns }),
+        saveAsBody(source, summary.dirty ? draft : null, { name, visibility, copyInternalColumns, kind }),
         { timeoutMs: CONFIG_TIMEOUT_MS }
       );
       if (source) dropDraft(source.id);
@@ -706,6 +731,10 @@ export default function MainPage({
   // Exports follow (and name) the group the rows came from.
   const exportGroup = exportGroupOf(responseGroupCounts, data, group);
   const historyUnread = Number(data?.coverage?.historyUnread ?? 0);
+  const detailUnread = Number(data?.coverage?.detailUnread ?? 0);
+  const detailFailing = Number(data?.notices?.detailFailing ?? 0);
+  const filesFailing = Number(data?.notices?.filesFailing ?? 0);
+  const companyUnknown = data?.notices?.companyUnknown === true;
   const goneFromAcc = Number(data?.notices?.goneFromAcc ?? 0);
   const detailWaiting = Number(data?.notices?.detailWaiting ?? 0);
   const ungrouped = Number(data?.notices?.ungrouped ?? 0);
@@ -714,8 +743,13 @@ export default function MainPage({
   const newCount = (counts.new ?? 0) + (counts.updated ?? 0);
   const itemCount = counts.items ?? (data?.items || []).length;
   const reviewCount = (data?.review || []).length;
-  const emptyMessage = viewEmptyMessage({ hasReview: isInc, reviewCount, q: searchedText });
+  const emptyMessage = viewEmptyMessage({ hasReview: isInc, reviewCount, q: searchedText, kind });
   const errorText = viewLoadError(v.error, shownView);
+  // Another kind's "With NYA now" with nothing in it: say so, with the way to all of them
+  // ("Show all" is taken by the highlight chips in the same row).
+  const nothingWithNya =
+    !isRfi && !!data && !v.loading && !v.fromCache && !searchedText && (data.group ?? group) === DEFAULT_GROUP &&
+    !(data.items || []).length && !(data.review || []).length && !(data.rejected || []).length;
   const loadingName = shownView || "this view";
   // Orange flags: chips per active rule (with counts) filter the table to flagged rows.
   const flagDefs = useMemo(() => data?.flagDefs || [], [data]);
@@ -751,15 +785,16 @@ export default function MainPage({
     async (row, column) => {
       const ok = await v.loadFullInternal(row.id, column.key);
       if (!ok) {
-        toast(FULL_FAILED, "error");
+        toast(fullFailed(kind), "error");
         return;
       }
       pendingCutRef.current = { rfiId: row.id, key: column.key };
     },
-    [v, toast]
+    [v, toast, kind]
   );
   const [backOnly, setBackOnly] = useState(false);
-  const backCount = useMemo(() => tableRows.filter((r) => r?._backWithNya).length, [tableRows]);
+  // "Back with NYA" is off for submittals in this release (always blank): no chip
+  const backCount = useMemo(() => (isRfi ? tableRows.filter((r) => r?._backWithNya).length : 0), [tableRows, isRfi]);
   useEffect(() => {
     if (!backCount) setBackOnly(false);
   }, [backCount]);
@@ -792,7 +827,8 @@ export default function MainPage({
   // read after the rows (never in their way) and again only when the server's view stamp moved
   // (a sync, a decision, a rule change: `viewStamp`), never on every rows response.
   const [unlisted, setUnlisted] = useState(null);
-  const managerNotices = !!data?.notices && !v.fromCache;
+  // (RFIs only: the "in no view" check reads RFI views)
+  const managerNotices = isRfi && !!data?.notices && !v.fromCache;
   const rowsStamp = data?.viewStamp ?? null;
   useEffect(() => {
     if (!managerNotices) return undefined;
@@ -801,17 +837,31 @@ export default function MainPage({
       (res) => alive && setUnlisted(res && typeof res === "object" ? res : null),
       (err) => {
         // a coverage hint: the view itself is fine without it, but a failed check is said
-        console.warn("RFIs outside views: check failed", err);
+        console.warn(`${ui.nounPlural} outside views: check failed`, err);
         if (alive) setUnlisted({ failed: true });
       }
     );
     return () => {
       alive = false;
     };
-  }, [api, managerNotices, rowsStamp]);
+  }, [api, managerNotices, rowsStamp, ui.nounPlural]);
   const notices = useMemo(
-    () => buildNotices({ warnings, historyUnread, goneFromAcc, ungrouped, detailWaiting, unlisted: managerNotices ? unlisted : null }),
-    [warnings, historyUnread, goneFromAcc, ungrouped, detailWaiting, unlisted, managerNotices]
+    () =>
+      buildNotices({
+        warnings,
+        historyUnread,
+        goneFromAcc,
+        ungrouped,
+        detailWaiting,
+        unlisted: managerNotices ? unlisted : null,
+        kind,
+        sourceName,
+        detailUnread,
+        detailFailing,
+        filesFailing,
+        companyUnknown,
+      }),
+    [warnings, historyUnread, goneFromAcc, ungrouped, detailWaiting, unlisted, managerNotices, kind, sourceName, detailUnread, detailFailing, filesFailing, companyUnknown]
   );
 
   const header = (
@@ -825,16 +875,22 @@ export default function MainPage({
           onChange={onSelectProject}
           onShowAll={onShowProjects}
           onOpenSetup={onOpenSetup}
-          onOpenDashboard={onOpenDashboard ? () => onOpenDashboard(viewId) : undefined}
+          onOpenDashboard={onOpenDashboard && isRfi ? () => onOpenDashboard(viewId) : undefined}
           onNewProject={onNewProject}
           isAdmin={!!me?.isAdmin}
           onOpenAdmin={onOpenAdmin}
         />
       </div>
+      <KindSwitch
+        kinds={switchKinds(project, ui.kind)}
+        value={ui.kind}
+        hrefFor={(k) => kindHref(projectId, k)}
+        onSwitch={onSwitchKind ? (k) => guardLeave(() => onSwitchKind(k)) : undefined}
+      />
 
       <div className="flex flex-wrap items-center justify-end gap-3">
         {!isSetup && !showConfig ? (
-          <FindRfi
+          <FindItem
             api={api}
             onOpen={openFound}
             initialNumber={initialRfi}
@@ -842,7 +898,7 @@ export default function MainPage({
             onProjectGone={findProjectGone}
           />
         ) : null}
-        {allowSettings && !isSetup && !showConfig ? (
+        {allowSettings && !isSetup && !showConfig && !firstRead ? (
           <Button ref={columnsButtonRef} variant="outline" onClick={openColumns} aria-haspopup="dialog">
             <Columns3 className="h-4 w-4" aria-hidden="true" />
             Table columns
@@ -933,6 +989,30 @@ export default function MainPage({
     );
   }
 
+  if (firstRead && !isSetup) {
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
+        <div className="flex w-full flex-col gap-4 px-4 py-4 lg:px-6">
+          {header}
+          <main className="flex min-h-[calc(100vh-8rem)] items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-white/60">
+            <div className="flex max-w-xl flex-col items-center gap-3 px-6 text-center" role="status">
+              <span className="flex h-12 w-12 items-center justify-center rounded-full border border-sky-200 bg-sky-50 text-sky-700">
+                <RefreshCw className="h-6 w-6 animate-spin [animation-duration:2.5s] motion-reduce:animate-none" aria-hidden="true" />
+              </span>
+              <p className="text-base font-medium text-pretty text-slate-800">
+                Reading {ui.countMany} from {sourceName || "the source"}.
+              </p>
+              <p className="text-sm text-pretty text-slate-600">
+                The first read takes a few minutes; the list fills in as it goes.
+              </p>
+            </div>
+          </main>
+        </div>
+        <Toaster toasts={toasts} onDismiss={dismissToast} />
+      </div>
+    );
+  }
+
   if (showEmptyViews({ fresh: listingFresh, listing })) {
     const empty = emptyViewsText({ canManageMembers: canOpenSetup });
     return (
@@ -994,7 +1074,7 @@ export default function MainPage({
               <div className="flex h-full flex-col rounded-2xl border border-slate-200 bg-white shadow-sm">
                 <div className="border-b border-slate-100 px-4 py-3">
                   <h2 className="text-sm font-semibold text-slate-700">Filters</h2>
-                  <p className="text-xs text-slate-500">Refine RFI results</p>
+                  <p className="text-xs text-slate-500">Refine {ui.noun} results</p>
                 </div>
                 <div className="flex-1 overflow-y-auto p-4">
                   <FiltersPanel
@@ -1247,6 +1327,18 @@ export default function MainPage({
                       grid.setFocusedCell(node.rowIndex, edit.key);
                     }}
                   />
+                  {nothingWithNya ? (
+                    <div className="mx-4 mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3 text-sm" role="status">
+                      <span className="font-medium text-slate-700">Nothing with NYA right now.</span>
+                      <button
+                        type="button"
+                        onClick={() => handleGroupChange("all")}
+                        className="font-semibold text-sky-800 underline decoration-sky-800/30 underline-offset-2 hover:decoration-sky-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600"
+                      >
+                        See all {ui.countMany} NYA took part in
+                      </button>
+                    </div>
+                  ) : null}
                   {backCount ? (
                     <div className="mx-4 mb-2 flex items-center">
                       <Button
@@ -1254,7 +1346,7 @@ export default function MainPage({
                         variant={backOnly ? "default" : "outline"}
                         aria-pressed={backOnly}
                         onClick={() => setBackOnly((b) => !b)}
-                        title="Show only RFIs back with NYA for a new round"
+                        title={`Show only ${ui.countMany} back with NYA for a new round`}
                       >
                         {backFilterText(backCount)}
                       </Button>
@@ -1278,15 +1370,15 @@ export default function MainPage({
                     api={api}
                     onToast={toast}
                     canDownload={allowExport}
-                    emptyMessage={shownFlags.length ? "No highlighted RFIs in this view." : emptyMessage}
+                    emptyMessage={shownFlags.length ? `No highlighted ${ui.countMany} in this view.` : emptyMessage}
                     onOpenRfi={openDetail}
                   />
                   </>
                 ) : v.loading ? (
-                  <SkeletonTable />
+                  <SkeletonTable label={`Loading ${ui.nounPlural}`} />
                 ) : (
                   <div className="m-6 flex h-[calc(100%-3rem)] flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-6 py-10 text-center">
-                    <p className="text-base font-medium text-slate-700">RFIs will appear here</p>
+                    <p className="text-base font-medium text-slate-700">{ui.nounPlural} will appear here</p>
                     <p className="text-sm text-slate-500">
                       {viewGroups.length
                         ? "Pick a view or run a search from Filters."
@@ -1300,9 +1392,10 @@ export default function MainPage({
           </main>
         </div>
       </div>
-      <RFIDetailPanel
+      <DetailPanel
         open={!!openRfi}
         rfiId={openRfi?.id}
+        itemId={openRfi?.id}
         openSeq={openRfi?.seq ?? 0}
         row={openPlacement?.row ?? openListedRow ?? openRfi?.row}
         list={openRfi?.list}

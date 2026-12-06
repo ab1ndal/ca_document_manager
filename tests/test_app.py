@@ -275,6 +275,10 @@ PROTECTED = [
     ("PUT", f"{BASE}/settings/received", {"version": 0, "value": None}, "edit_settings"),
     ("GET", f"{BASE}/settings/tags", None, "view"),
     ("PUT", f"{BASE}/settings/tags", {"version": 0, "value": []}, "edit_settings"),
+    ("GET", f"{BASE}/settings/nya-parties?kind=submittal", None, "edit_settings"),
+    ("PUT", f"{BASE}/settings/nya-parties?kind=submittal", {"version": 0, "refs": []},
+     "edit_settings"),
+    ("GET", f"{BASE}/settings/nya-parties/preview?kind=submittal", None, "edit_settings"),
     ("GET", f"{BASE}/highlight-rules", None, "view"),
     ("POST", f"{BASE}/highlight-rules", {"kind": "rfi", "name": "X", "color": "red"}, "edit_rules"),
     ("PUT", f"{BASE}/highlight-rules/order", {"kind": "rfi", "ids": []}, "edit_rules"),
@@ -299,6 +303,14 @@ PROTECTED = [
     ("GET", f"{BASE}/log-layouts", None, "view"),
     ("PUT", f"{BASE}/log-layouts", {"layouts": []}, "edit_settings"),
     ("GET", f"{BASE}/views/INC%203/log-layouts", None, "view"),
+    ("GET", f"{BASE}/log-review-days", None, "view"),
+    ("PUT", f"{BASE}/log-review-days", {"x": 1}, "edit_settings"),
+    ("PUT", f"{BASE}/item-kinds", {"kinds": ["rfi"]}, "manage_project"),
+    ("GET", f"{BASE}/submittals/find?number=1", None, "view"),
+    ("GET", f"{BASE}/submittals/sub-x", None, "view"),
+    ("GET", f"{BASE}/submittals/sub-x/attachments", None, "export"),
+    ("POST", f"{BASE}/submittals/sub-x/attachments/zip", None, "export"),
+    ("POST", f"{BASE}/submittals/sub-x/attachments/file", {"ref": "x"}, "export"),
 ]
 PUBLIC = {"/api/acc/connect/start", "/callback", "/api/health"}
 
@@ -310,6 +322,7 @@ def _template(path: str) -> str:
             .replace("hubs/b.hub-1/", "hubs/{hub_id}/")
             .replace("members/user%40nya.com", "members/{email}")
             .replace(f"rfis/{fx.RFI_05887['id']}", "rfis/{rfi_id}")
+            .replace("submittals/sub-x", "submittals/{sid}")
             .replace("fields/status/options/open", "fields/{key}/options/{option_id}")
             .replace("fields/status", "fields/{key}")
             .replace("highlight-rules/hr_000001", "highlight-rules/{rule_id}")
@@ -2846,6 +2859,8 @@ def test_fields_visible_only_for_staff(env):
     assert all(f["label"] for f in body["fields"]) and all("usage" not in f for f in body["fields"])
     assert _fields(env, query="").status_code == 200  # kind defaults to rfi
     r = _fields(env, query="kind=submittal")
+    assert r.status_code == 404 and r.json()["error"] == "kind_not_enabled"
+    r = _fields(env, query="kind=bogus")
     assert r.status_code == 400 and r.json()["error"] == "bad_request"
 
 
@@ -3142,7 +3157,37 @@ def test_highlight_rules_get_staff_and_unassigned_principal_200(env):
     pr = env.http.get(HL, headers=PRINCIPAL_AUTH)
     assert pr.status_code == 200 and pr.json()["canEdit"] is False
     assert pr.json()["rules"][0]["id"] == rule["id"]
-    assert env.http.get(f"{HL}?kind=submittal", headers=AUTH).status_code == 400
+    r = env.http.get(f"{HL}?kind=submittal", headers=AUTH)
+    assert r.status_code == 404 and r.json()["error"] == "kind_not_enabled"
+    assert env.http.get(f"{HL}?kind=bogus", headers=AUTH).status_code == 400
+
+
+def test_highlight_rules_kind_rule(env):
+    """Highlight rules per kind (submittals plan, Task 8): an unknown kind 400, a kind the
+    project has not switched on 404, an enabled one has its own rules."""
+    rfi_rule = hl_seed(env.store)
+    assert env.http.get(f"{HL}?kind=bogus", headers=AUTH).status_code == 400
+    r = env.http.get(f"{HL}?kind=submittal", headers=AUTH)
+    assert (r.status_code, r.json()["error"]) == (404, "kind_not_enabled")
+    rfi_before = env.http.get(HL, headers=AUTH).json()["rules"]
+    env.store.set_item_kinds(P, ["rfi", "submittal"], "admin@nya.com")
+    cond = {"v": 1, "kind": "submittal",
+            "root": {"field": "state", "op": "in", "values": ["open"]}}
+    r = env.http.post(HL, headers=AUTH, json={**hl_body(name="Open subs", condition=cond),
+                                              "kind": "submittal"})
+    assert r.status_code == 201, r.text
+    sub_rule = r.json()
+    assert sub_rule["warnings"] == [] and sub_rule["summary"]
+    listed = env.http.get(f"{HL}?kind=submittal", headers=AUTH).json()["rules"]
+    assert [x["id"] for x in listed] == [sub_rule["id"]]
+    assert env.http.get(HL, headers=AUTH).json()["rules"] == rfi_before
+    # an RFI condition on the submittal route, and the reverse: refused
+    r = env.http.post(HL, headers=AUTH, json={**hl_body(name="X"), "kind": "submittal"})
+    assert r.status_code == 422
+    # a rule is reached only through its own kind
+    r = env.http.put(f"{HL}/{rfi_rule['id']}", headers=AUTH,
+                     json={"kind": "submittal", "version": 1, "name": "Y"})
+    assert r.status_code == 404
 
 
 def test_highlight_rules_write_unassigned_principal_403(env):
@@ -3230,8 +3275,10 @@ def test_reorder_route_not_shadowed_by_id_route(env):
     for bad in ([["x"]], [{"id": a["id"]}], [1, 2], "abc", None, {"a": 1}):
         r = env.http.put(f"{HL}/order", headers=AUTH, json={"kind": "rfi", "ids": bad})
         assert r.status_code == 422 and r.json()["error"] == "invalid_order", (bad, r.text)
+    r = env.http.put(f"{HL}/order", headers=AUTH, json={"kind": "submittal", "ids": []})
+    assert r.status_code == 404 and r.json()["error"] == "kind_not_enabled"
     assert env.http.put(f"{HL}/order", headers=AUTH,
-                        json={"kind": "submittal", "ids": []}).status_code == 400
+                        json={"kind": "bogus", "ids": []}).status_code == 400
 
 
 def test_invalid_condition_422_messages(env):
@@ -3257,8 +3304,10 @@ def test_invalid_condition_422_messages(env):
     assert env.http.post(HL, headers=AUTH, json=[1]).status_code == 400
     assert env.http.post(HL, headers=AUTH,
                          json={**hl_body(), "enabled": "yes"}).status_code == 400
+    r = env.http.post(HL, headers=AUTH, json={**hl_body(), "kind": "submittal"})
+    assert r.status_code == 404 and r.json()["error"] == "kind_not_enabled"
     assert env.http.post(HL, headers=AUTH,
-                         json={**hl_body(), "kind": "submittal"}).status_code == 400
+                         json={**hl_body(), "kind": "bogus"}).status_code == 400
     assert env.http.put(f"{HL}/{rule['id']}", headers=AUTH,
                         json={"version": 1}).status_code == 400
     assert env.http.put(f"{HL}/{rule['id']}", headers=AUTH,
@@ -3420,8 +3469,13 @@ def test_put_and_delete_enforce_kind(env):
     rule = hl_seed(env.store)
     r = env.http.put(f"{HL}/{rule['id']}", headers=AUTH,
                      json={"kind": "submittal", "version": 1, "name": "Y"})
+    assert r.status_code == 404 and r.json()["error"] == "kind_not_enabled"
+    r = env.http.put(f"{HL}/{rule['id']}", headers=AUTH,
+                     json={"kind": "bogus", "version": 1, "name": "Y"})
     assert r.status_code == 400 and r.json()["error"] == "bad_request"
     r = env.http.delete(f"{HL}/{rule['id']}?version=1&kind=submittal", headers=AUTH)
+    assert r.status_code == 404 and r.json()["error"] == "kind_not_enabled"
+    r = env.http.delete(f"{HL}/{rule['id']}?version=1&kind=bogus", headers=AUTH)
     assert r.status_code == 400 and r.json()["error"] == "bad_request"
     assert hl_rules(env)[0]["name"] == "Seeded"
     ok = env.http.put(f"{HL}/{rule['id']}", headers=AUTH,

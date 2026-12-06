@@ -1,0 +1,251 @@
+{
+  "pagination": {
+    "limit": 50,
+    "offset": 0,
+    "totalResults": 3,
+    "previousUrl": null,
+    "nextUrl": null
+  },
+  "results": [
+    {
+      "id": "item-0001",
+      "identifier": 1111,
+      "customIdentifier": "A-111",
+      "customIdentifierHumanReadable": "0001-A-111",
+      "customIdentifierSort": "0001-A-111",
+      "typeId": "type-shop",
+      "specId": "spec-0953",
+      "specIdentifier": "09-5300",
+      "specTitle": "Acoustical Ceilings",
+      "subsection": "2.1",
+      "title": "Shop Drawings INC 3",
+      "description": "Ceiling grid layout",
+      "priority": "Low",
+      "revision": 1,
+      "stateId": "rev",
+      "statusId": "2",
+      "ballInCourtUsers": [],
+      "ballInCourtCompanies": [
+        "company-nya"
+      ],
+      "ballInCourtRoles": [],
+      "ballInCourtType": "reviewer",
+      "manager": "user-gc-1",
+      "managerType": "1",
+      "subcontractor": "company-sub",
+      "subcontractorType": "2",
+      "watchers": [
+        {
+          "id": "user-watch-1",
+          "userType": "1"
+        },
+        {
+          "id": "role-arch",
+          "userType": "3"
+        }
+      ],
+      "dueDate": "2026-12-20",
+      "requiredOnJobDate": "2027-02-01",
+      "leadTime": 100,
+      "requiredDate": "2026-11-01",
+      "requiredApprovalDate": "2026-12-15",
+      "submitterDueDate": "2026-11-05",
+      "managerDueDate": "2026-11-10",
+      "sentToSubmitter": "2026-10-20T15:00:00Z",
+      "receivedFromSubmitter": "2026-11-04T16:30:00Z",
+      "sentToReview": "2026-11-12T17:00:00Z",
+      "receivedFromReview": null,
+      "publishedDate": null,
+      "responseId": null,
+      "responseComment": null,
+      "respondedAt": null,
+      "respondedBy": null,
+      "submittedBy": "user-sub-1",
+      "sentToReviewBy": "user-gc-1",
+      "publishedBy": null,
+      "packageId": "package-1",
+      "packageIdentifier": "222",
+      "packageTitle": "Ceilings package",
+      "packageSpecIdentifier": "09-5300",
+      "folderUrn": "folder-stripped",
+      "revisionsFoldersUrns": {
+        "0": {
+          "revision": 0,
+          "folderUrn": "folder-stripped"
+        }
+      },
+      "createdAt": "2026-10-01T12:00:00Z",
+      "createdBy": "user-gc-1",
+      "updatedAt": "2026-12-04T18:00:00Z",
+      "updatedBy": "user-gc-1",
+      "permittedActions": [
+        {
+          "id": "Item::update",
+          "fields": {},
+          "mandatoryFields": [],
+          "transitions": []
+        }
+      ]
+    },
+    {
+      "id": "item-0002",
+      "identifier": 1112,
+      "customIdentifier": null,
+      "customIdentifierHumanReadable": "Unspecified",
+      "customIdentifierSort": null,
+      "typeId": "type-shop",
+      "specId": "spec-0953",
+      "specIdentifier": "09-5300",
+      "specTitle": "Acoustical Ceilings",
+      "subsection": "2.1",
+      "title": "Product data",
+      "description": "Ceiling grid layout",
+      "priority": "Low",
+      "revision": 0,
+      "stateId": "sbc-1",
+      "statusId": "1",
+      "ballInCourtUsers": [],
+      "ballInCourtCompanies": [
+        "company-sub"
+      ],
+      "ballInCourtRoles": [],
+      "ballInCourtType": "subcontractor",
+      "manager": "user-gc-1",
+      "managerType": "1",
+      "subcontractor": "company-sub",
+      "subcontractorType": "2",
+      "watchers": [
+        {
+          "id": "user-watch-1",
+          "userType": "1"
+        },
+        {
+          "id": "role-arch",
+          "userType": "3"
+        }
+      ],
+      "dueDate": "2026-12-20",
+      "requiredOnJobDate": "2027-02-01",
+      "leadTime": 100,
+      "requiredDate": "2026-11-01",
+      "requiredApprovalDate": "2026-12-15",
+      "submitterDueDate": "2026-11-05",
+      "managerDueDate": "2026-11-10",
+      "sentToSubmitter": "2026-10-20T15:00:00Z",
+      "receivedFromSubmitter": "2026-11-04T16:30:00Z",
+      "sentToReview": "2026-11-12T17:00:00Z",
+      "receivedFromReview": null,
+      "publishedDate": null,
+      "responseId": null,
+      "responseComment": null,
+      "respondedAt": null,
+      "respondedBy": null,
+      "submittedBy": "user-sub-1",
+      "sentToReviewBy": "user-gc-1",
+      "publishedBy": null,
+      "packageId": "package-1",
+      "packageIdentifier": "222",
+      "packageTitle": "Ceilings package",
+      "packageSpecIdentifier": "09-5300",
+      "folderUrn": "folder-stripped",
+      "revisionsFoldersUrns": {
+        "0": {
+          "revision": 0,
+          "folderUrn": "folder-stripped"
+        }
+      },
+      "createdAt": "2026-10-01T12:00:00Z",
+      "createdBy": "user-gc-1",
+      "updatedAt": "2026-12-04T18:00:00Z",
+      "updatedBy": "user-gc-1",
+      "permittedActions": [
+        {
+          "id": "Item::update",
+          "fields": {},
+          "mandatoryFields": [],
+          "transitions": []
+        }
+      ]
+    },
+    {
+      "id": "item-0003",
+      "identifier": 1113,
+      "customIdentifier": "",
+      "customIdentifierHumanReadable": "033100-Unspecified",
+      "customIdentifierSort": null,
+      "typeId": "type-shop",
+      "specId": "spec-0953",
+      "specIdentifier": "09-5300",
+      "specTitle": "Acoustical Ceilings",
+      "subsection": "2.1",
+      "title": "Mix design",
+      "description": "Ceiling grid layout",
+      "priority": "Low",
+      "revision": 0,
+      "stateId": "sbc-2",
+      "statusId": "3",
+      "ballInCourtUsers": [],
+      "ballInCourtCompanies": [
+        "company-sub"
+      ],
+      "ballInCourtRoles": [],
+      "ballInCourtType": "subcontractor",
+      "manager": "user-gc-1",
+      "managerType": "1",
+      "subcontractor": "company-sub",
+      "subcontractorType": "2",
+      "watchers": [
+        {
+          "id": "user-watch-1",
+          "userType": "1"
+        },
+        {
+          "id": "role-arch",
+          "userType": "3"
+        }
+      ],
+      "dueDate": "2026-12-20",
+      "requiredOnJobDate": "2027-02-01",
+      "leadTime": 100,
+      "requiredDate": "2026-11-01",
+      "requiredApprovalDate": "2026-12-15",
+      "submitterDueDate": "2026-11-05",
+      "managerDueDate": "2026-11-10",
+      "sentToSubmitter": "2026-10-20T15:00:00Z",
+      "receivedFromSubmitter": "2026-11-04T16:30:00Z",
+      "sentToReview": "2026-11-12T17:00:00Z",
+      "receivedFromReview": null,
+      "publishedDate": null,
+      "responseId": null,
+      "responseComment": null,
+      "respondedAt": null,
+      "respondedBy": null,
+      "submittedBy": "user-sub-1",
+      "sentToReviewBy": "user-gc-1",
+      "publishedBy": null,
+      "packageId": "package-1",
+      "packageIdentifier": "222",
+      "packageTitle": "Ceilings package",
+      "packageSpecIdentifier": "09-5300",
+      "folderUrn": "folder-stripped",
+      "revisionsFoldersUrns": {
+        "0": {
+          "revision": 0,
+          "folderUrn": "folder-stripped"
+        }
+      },
+      "createdAt": "2026-10-01T12:00:00Z",
+      "createdBy": "user-gc-1",
+      "updatedAt": "2026-12-04T18:00:00Z",
+      "updatedBy": "user-gc-1",
+      "permittedActions": [
+        {
+          "id": "Item::update",
+          "fields": {},
+          "mandatoryFields": [],
+          "transitions": []
+        }
+      ]
+    }
+  ]
+}

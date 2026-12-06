@@ -15,6 +15,7 @@ from fastapi import Depends, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 
+from backend import item_kinds
 from backend.access import ACTIONS, Access, allowed, resolve_access
 from backend.auth import User, current_user
 from backend.errors import Forbidden, NotFound, ServiceUnavailable
@@ -91,6 +92,28 @@ def json_response(body: Any, status: int = 200,
         return JSONResponse(jsonable_encoder(body), status_code=status, headers=headers)
 
 
+class KindRefused(Exception):
+    """A `?kind=` the route cannot serve: 400 `invalid_kind` (not a known kind) or 404
+    `kind_not_enabled` (known, not switched on for the project). `{"error": code}`."""
+
+    def __init__(self, status: int, code: str):
+        super().__init__(code)
+        self.status = status
+        self.code = code
+
+
+def check_kind(kind: str | None, project: dict | None) -> str:
+    """`kind` (None = "rfi") checked before any cache key or coordinator lookup: unknown ->
+    KindRefused(400, invalid_kind); not enabled for `project` -> KindRefused(404,
+    kind_not_enabled)."""
+    kind = item_kinds.RFI if kind is None else kind
+    if kind not in item_kinds.ALL_KINDS:
+        raise KindRefused(400, "invalid_kind")
+    if kind not in item_kinds.enabled_kinds(project or {}):
+        raise KindRefused(404, "kind_not_enabled")
+    return kind
+
+
 @dataclass(frozen=True)
 class ProjectCtx:
     runtime: Any  # backend.projects.ProjectRuntime
@@ -102,6 +125,16 @@ class ProjectCtx:
     @property
     def pid(self) -> str:
         return self.runtime.project["id"]
+
+    def kind_runtime(self, kind: str | None = None):
+        """The runtime of one document kind (`backend.projects.KindRuntime`); None = RFI.
+        Unknown kind -> KindRefused 400 `invalid_kind`; not enabled -> 404
+        `kind_not_enabled`."""
+        kind = check_kind(kind, self.runtime.project)
+        kr = (self.runtime.kinds or {}).get(kind)
+        if kr is None:  # enabled on the row, runtime not rebuilt yet in this process
+            raise KindRefused(404, "kind_not_enabled")
+        return kr
 
 
 def project_access(action: str) -> Callable[..., ProjectCtx]:
@@ -128,7 +161,10 @@ def project_access(action: str) -> Callable[..., ProjectCtx]:
 
 # Sync/refresh error values that are stable codes (the frontend words them): safe for anyone.
 PUBLIC_ERROR_CODES = frozenset({"acc_disconnected", "fenced", "full_sync_required",
-                                "platform_project_changed", "db_unavailable", "sync_failed"})
+                                "platform_project_changed", "db_unavailable", "sync_failed",
+                                # submittals (a source's codes; never its text)
+                                "submittals_unavailable", "submittals_forbidden",
+                                "detail_failing", "identity_mismatch", "kind_not_enabled"})
 
 
 def public_error(access: Access, error: str | None) -> str | None:

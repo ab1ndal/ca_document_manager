@@ -11,6 +11,7 @@ import { clientErrors } from "@/lib/conditions";
 import { paletteEntry } from "@/lib/highlightPalette";
 import { validateDraft } from "@/lib/highlightRules";
 import { cn } from "@/lib/utils";
+import { useItemKind } from "@/hooks/useItemKind";
 
 /*
  * One rule's editor (the page's side panel): Name, Color, the shared ConditionEditor and
@@ -44,6 +45,7 @@ export default function RuleEditor({
   onCancel,
   nameRef,
 }) {
+  const ui = useItemKind();
   const headingId = useId();
   const nameId = useId();
   const colorLabelId = useId();
@@ -58,7 +60,7 @@ export default function RuleEditor({
   const canSave = !saving && !draftErrors.name && !draftErrors.color && condErrors.length === 0;
   const tryBody =
     schema && condErrors.length === 0
-      ? { kind: "rfi", target: "highlight", condition: draft.condition, ...(tryViewId ? { viewId: tryViewId } : {}) }
+      ? { kind: ui.kind, target: "highlight", condition: draft.condition, ...(tryViewId ? { viewId: tryViewId } : {}) }
       : null;
   const shownName = draft.name.trim() || "New rule";
   const problem = draftErrors.name
@@ -87,7 +89,7 @@ export default function RuleEditor({
           <h3 id={headingId} className="text-base font-semibold tracking-tight text-balance text-slate-900">
             {title}
           </h3>
-          <p className="mt-1 text-sm text-slate-500">RFIs that match get this highlight in the table and the export.</p>
+          <p className="mt-1 text-sm text-slate-500">{ui.nounPlural} that match get this highlight in the table and the export.</p>
         </div>
         <Button type="button" variant="ghost" size="icon" className="h-8 w-8 shrink-0" aria-label="Close the editor" onClick={onCancel} disabled={saving}>
           <X aria-hidden="true" />
@@ -174,7 +176,7 @@ export default function RuleEditor({
       </fieldset>
 
       <div className="flex flex-col gap-2">
-        <h4 className="text-sm font-medium leading-none">Highlight RFIs where</h4>
+        <h4 className="text-sm font-medium leading-none">Highlight {ui.countMany} where</h4>
         {schema ? (
           <ConditionEditor
             value={draft.condition}
@@ -204,8 +206,8 @@ export default function RuleEditor({
         api={api}
         target="highlight"
         body={tryBody}
-        title={tryViewName ? `Try it on "${tryViewName}"` : "Try it on all RFIs in scope"}
-        idleText="Add a condition to see which RFIs this rule highlights."
+        title={tryViewName ? `Try it on "${tryViewName}"` : `Try it on all ${ui.countMany} in scope`}
+        idleText={`Add a condition to see which ${ui.countMany} this rule highlights.`}
       />
 
       {error ? <Note tone="error">{error}</Note> : null}

@@ -807,7 +807,7 @@ def diff(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
 
 READ_PREFIXES = ("get_", "list_", "open_", "sync_", "all_", "candidate_", "scope_",
                  "received_backlog", "view_", "detail_", "rfi_marks", "rfi_versions",
-                 "rfi_rows_versioned", "conditions_since")
+                 "rfi_rows_versioned", "conditions_since", "item_")
 
 
 def _freeze(value: Any) -> Any:
@@ -867,6 +867,37 @@ class MemoStore:
         if missing:
             out.update(self._read("get_rfis", project_id, missing))
         return out
+
+    # kind-addressed reads (`item_*`): kind "rfi" is served by the memoized RFI methods (the
+    # RFI view path calls those; this is a safety net), another kind passes through read-once
+    _RFI_ITEM_READS = {"item_versions": "rfi_versions",
+                       "item_rows_versioned": "rfi_rows_versioned",
+                       "item_view_rows": "view_rows", "item_group_counts": "view_group_counts",
+                       "item_scope_ids": "scope_ids", "item_health": "view_health"}
+
+    def _item(self, name: str, project_id: str, kind: str, *args):
+        if kind == "rfi":
+            return getattr(self, self._RFI_ITEM_READS[name])(project_id, *args)
+        return self._read(name, project_id, kind, *args)
+
+    def item_versions(self, project_id: str, kind: str):
+        return self._item("item_versions", project_id, kind)
+
+    def item_rows_versioned(self, project_id: str, kind: str, ids):
+        return self._item("item_rows_versioned", project_id, kind,
+                          None if ids is None else list(ids))
+
+    def item_view_rows(self, project_id: str, kind: str, group):
+        return self._item("item_view_rows", project_id, kind, group)
+
+    def item_group_counts(self, project_id: str, kind: str):
+        return self._item("item_group_counts", project_id, kind)
+
+    def item_scope_ids(self, project_id: str, kind: str):
+        return self._item("item_scope_ids", project_id, kind)
+
+    def item_health(self, project_id: str, kind: str):
+        return self._item("item_health", project_id, kind)
 
     def __getattr__(self, name: str):
         attr = getattr(self._store, name)

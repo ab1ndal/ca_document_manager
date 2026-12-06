@@ -1,10 +1,23 @@
 // The view's notices (sync warnings + coverage counts) as one list for the single status line
 // above the results: duplicates dropped, things that need attention first, no ids or codes.
-import { UNLISTED_FAILED_TEXT, coverageText, detailWaitingText, goneText, ungroupedText, unlistedText } from "@/lib/viewGroups";
+import {
+  UNLISTED_FAILED_TEXT,
+  companyUnknownText,
+  coverageText,
+  detailFailingText,
+  detailUnreadText,
+  detailWaitingText,
+  filesFailingText,
+  goneFromSourceText,
+  goneText,
+  ungroupedText,
+  unlistedText,
+} from "@/lib/viewGroups";
+import { DEFAULT_KIND, normalizeKind } from "@/lib/itemKinds";
 
 // The server's generic "details pending for N RFIs" sync warning; the detailWaiting notice says
 // the same thing in the words people use, so it wins when both are present.
-const DETAILS_PENDING = /^details pending for [\d,]+ RFIs?$/i;
+const DETAILS_PENDING = /^details pending for [\d,]+ (RFIs?|submittals?)$/i;
 
 // A disconnected project gets its own red banner (with what to do), never a line here.
 export const isDisconnectedWarning = (w) => /disconnected/i.test(String(w || ""));
@@ -18,8 +31,25 @@ const num = (v) => Number(v ?? 0) || 0;
  * took part in that no shared view lists; its notice carries them (`rfis`, listed by number; the
  * server lists the first 200, `more` = how many it left out). `{failed: true}`: the check failed
  * (a quiet line, never dropped).
+ *
+ * Another kind (`kind`, e.g. "submittal"; `sourceName` its source's name) has its own counts:
+ * `detailUnread` (not read in detail yet), `detailFailing`, `filesFailing`, `goneFromAcc` (gone
+ * from the source) and `companyUnknown` (only the connected person is matched).
  */
-export function buildNotices({ warnings = [], historyUnread = 0, goneFromAcc = 0, ungrouped = 0, detailWaiting = 0, unlisted = null } = {}) {
+export function buildNotices({
+  warnings = [],
+  historyUnread = 0,
+  goneFromAcc = 0,
+  ungrouped = 0,
+  detailWaiting = 0,
+  unlisted = null,
+  kind = DEFAULT_KIND,
+  sourceName = null,
+  detailUnread = 0,
+  detailFailing = 0,
+  filesFailing = 0,
+  companyUnknown = false,
+} = {}) {
   const seen = new Set();
   const out = [];
   const add = (key, text, attention = false, extra = null) => {
@@ -37,6 +67,14 @@ export function buildNotices({ warnings = [], historyUnread = 0, goneFromAcc = 0
       continue;
     }
     add(`w:${w}`, w, true);
+  }
+  if (normalizeKind(kind) !== DEFAULT_KIND) {
+    if (num(detailUnread) > 0) add("detailUnread", detailUnreadText(detailUnread, kind));
+    if (num(detailFailing) > 0) add("detailFailing", detailFailingText(detailFailing, kind, sourceName));
+    if (num(filesFailing) > 0) add("filesFailing", filesFailingText(filesFailing, kind));
+    if (num(goneFromAcc) > 0) add("gone", goneFromSourceText(goneFromAcc, kind, sourceName));
+    if (companyUnknown === true) add("companyUnknown", companyUnknownText(kind));
+    return [...out.filter((x) => x.attention), ...out.filter((x) => !x.attention)];
   }
   if (num(historyUnread) > 0) add("coverage", coverageText(historyUnread));
   if (num(goneFromAcc) > 0) add("gone", goneText(goneFromAcc));

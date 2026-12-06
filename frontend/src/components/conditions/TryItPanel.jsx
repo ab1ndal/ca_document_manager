@@ -2,6 +2,8 @@ import React, { useEffect, useId, useMemo, useState } from "react";
 import { AlertCircle, Loader2 } from "lucide-react";
 import { createTryIt, tryItErrorText, tryItText } from "@/lib/views";
 import { cn } from "@/lib/utils";
+import { useItemKind } from "@/hooks/useItemKind";
+import { DEFAULT_KIND } from "@/lib/itemKinds";
 
 /*
  * Try it: what a condition would match, beside its editor. Posts `body` to /conditions/try
@@ -21,9 +23,11 @@ export default function TryItPanel({
   target,
   body,
   title = "Try it",
-  idleText = "Add a condition to see which RFIs it matches.",
+  idleText,
   className,
 }) {
+  const ui = useItemKind();
+  const idle = idleText ?? `Add a condition to see which ${ui.countMany} it matches.`;
   const headingId = useId();
   const tryIt = useMemo(() => (api ? createTryIt(api) : null), [api]);
   const key = body ? JSON.stringify(body) : "";
@@ -42,7 +46,7 @@ export default function TryItPanel({
 
   const hasReply = reply.result != null || reply.error != null;
   const waiting = !!key && reply.key !== key;
-  const text = reply.result ? tryItText(reply.result, target) : null;
+  const text = reply.result ? tryItText(reply.result, target, ui.kind) : null;
   const errorLines = reply.error ? tryItErrorText(reply.error) : null;
 
   return (
@@ -65,7 +69,7 @@ export default function TryItPanel({
 
       <div aria-live="polite" className={cn("flex flex-col gap-3 transition-opacity duration-150", waiting && hasReply && "opacity-55")}>
         {!key ? (
-          <p className="text-sm text-slate-500">{idleText}</p>
+          <p className="text-sm text-slate-500">{idle}</p>
         ) : !hasReply ? null : errorLines ? (
           <ul className="flex flex-col gap-1 text-sm text-rose-800">
             {errorLines.map((line, i) => (
@@ -84,6 +88,7 @@ export default function TryItPanel({
 }
 
 function TryItResult({ text }) {
+  const ui = useItemKind();
   const facts = [text.split, text.delta, text.pending].filter(Boolean);
   return (
     <>
@@ -110,7 +115,7 @@ function TryItResult({ text }) {
             {text.examples.map((e) => (
               <li key={e.key} className="px-3 py-2">
                 <p className="flex min-w-0 gap-2 text-sm">
-                  <span className="shrink-0 font-medium text-slate-900 tabular-nums">{e.number ? `#${e.number}` : "RFI"}</span>
+                  <span className="shrink-0 font-medium text-slate-900 tabular-nums">{e.number ? `#${e.number}` : ui.kind === DEFAULT_KIND ? ui.noun : ui.noNumber}</span>
                   <span className="min-w-0 truncate text-slate-700" title={e.title || undefined}>
                     {e.title || "Untitled"}
                   </span>

@@ -6,6 +6,7 @@
 import { formatDateTime } from "./dates.js";
 import { isOpaqueId } from "./fieldCatalog.js";
 import { describeSetupError } from "./setup.js";
+import { DEFAULT_KIND, normalizeKind } from "./itemKinds.js";
 
 /** The author the server reports for rules migrated from the previous highlight settings. */
 export const MIGRATED_BY = "Set up from the previous highlight settings";
@@ -112,7 +113,6 @@ export function moveRule(ids, from, to) {
 }
 
 const COPY = " (copy)";
-const KIND = "rfi";
 
 /** `name` cut to `max` characters (code points), without spaces left at the cut. */
 const cut = (name, max) => [...name].slice(0, Math.max(0, max)).join("").trimEnd();
@@ -156,15 +156,18 @@ export function duplicateDraft(rule, rules) {
   return { ...draftFor(rule), id: null, version: null, name: duplicateName(rule?.name, rules) };
 }
 
-/** The request body for a draft: POST for a new rule (no id), else PUT with its version. */
-export function draftBody(draft) {
+/**
+ * The request body for a draft: POST for a new rule (no id; of `kind`, RFIs by default), else
+ * PUT with its version.
+ */
+export function draftBody(draft, kind = DEFAULT_KIND) {
   const parts = {
     name: String(draft?.name ?? "").trim(),
     color: draft?.color,
     condition: draft?.condition,
     enabled: draft?.enabled !== false,
   };
-  return draft?.id ? { version: draft.version, ...parts } : { kind: KIND, ...parts };
+  return draft?.id ? { version: draft.version, ...parts } : { kind: normalizeKind(kind), ...parts };
 }
 
 /** What a list row offers: nothing without edit rights; no move past either end. */

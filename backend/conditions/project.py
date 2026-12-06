@@ -5,6 +5,14 @@ context, the scope as a condition, the scope / received-definition hashes, the m
 Everything project-specific is read from the store (`projects.scope`, `projects.scope_hash`,
 `projects.conditions_mode`, the `tag_sets:rfi` / `received:rfi` settings documents, views);
 nothing about a particular project lives in code.
+
+Per document kind (`kind`, default "rfi": every RFI caller is unchanged). Submittals keep their
+scope in the `scope:submittal` settings document (`item_kind_state.scope`, its own version;
+never `projects.scope`), their tag sets in `tag_sets:submittal` and their hashes in
+`item_kind_state`; no saved scope = every item (never the RFI legacy rule). They have no
+received definition (Received by NYA comes from the review steps) and their involvement is the
+stored mark (`nya_first_seen_at`), re-derived from stored parties when NYA's party set or the
+scope changes (`apply_rules(kind="submittal")`, store only, never a source).
 """
 from __future__ import annotations
 
@@ -34,11 +42,16 @@ __all__ = ["NYA_SCOPE", "apply_rules", "context", "effective_mode", "ensure_invo
 logger = logging.getLogger(__name__)
 
 KIND = "rfi"
+SUBMITTAL = "submittal"
 LEGACY_SCOPE_KIND = "assigned_to_connection"
 HASH_VERSION = 1
 
 SCOPE_NOT_TIMED = "The scope can't depend on today's date (dates or days open)"
 SCOPE_NO_RECEIVED = "The scope can't use Received by NYA"
+# A submittal's scope is evaluated on the stored record (the sync and the re-derive): people
+# (names resolved per view) and NYA's derived values are not there.
+SCOPE_RECORD_ONLY = ("The submittal scope can use only the submittal's own fields (not people, "
+                     "NYA's dates or files)")
 REDERIVE_BATCH = 2000
 
 
@@ -51,10 +64,35 @@ def _legacy_scope(statuses) -> dict:
         {"field": "assignedTo", "op": "in", "values": [{"ref": "connection"}]}]}}
 
 
-def scope_condition(project: dict) -> dict:
+def all_items(kind: str) -> dict:
+    """The explicit "every item" condition of a kind."""
+    return {"v": CONDITION_VERSION, "kind": kind, "root": {"all": []}}
+
+
+def kind_scope_condition(value, kind: str) -> dict:
+    """A non-RFI kind's scope from its stored `scope:<kind>` value (a full condition, or
+    `{kind: cond}`); nothing usable stored -> every item (never the RFI legacy rule)."""
+    cond = None
+    if isinstance(value, dict):
+        if isinstance(value.get(kind), dict):
+            cond = value[kind]
+        elif "root" in value:
+            cond = value
+    if not isinstance(cond, dict):
+        return all_items(kind)
+    if "root" not in cond:
+        cond = {"v": CONDITION_VERSION, "kind": kind, "root": cond}
+    return copy.deepcopy(cond)
+
+
+def scope_condition(project: dict, *, kind: str = KIND, value=None) -> dict:
     """The project's scope as a condition: `projects.scope = {"rfi": cond}` -> cond; the legacy
     `{"kind": "assigned_to_connection", "statuses": [...]}` -> `status in statuses AND assignedTo
-    in [connection]`; anything else -> that rule with the open statuses (today's default)."""
+    in [connection]`; anything else -> that rule with the open statuses (today's default).
+    Another kind: from its stored `scope:<kind>` value (`value`, see `kind_scope_condition`;
+    `project` is not read)."""
+    if kind != KIND:
+        return kind_scope_condition(value, kind)
     scope = (project or {}).get("scope")
     if isinstance(scope, dict):
         if isinstance(scope.get(KIND), dict):
@@ -65,10 +103,16 @@ def scope_condition(project: dict) -> dict:
     return _legacy_scope(OPEN_STATUSES)
 
 
-def load_tag_sets(store, project_id: str) -> dict[str, TagSet]:
-    """id -> TagSet from the `tag_sets:rfi` document (absent -> none). An entry that can't be
+def stored_scope(store, project_id: str, kind: str) -> dict:
+    """A non-RFI kind's scope condition as stored (`scope:<kind>`; none -> every item)."""
+    return kind_scope_condition(store.get_settings_doc(project_id, f"scope:{kind}")["value"],
+                                kind)
+
+
+def load_tag_sets(store, project_id: str, *, kind: str = KIND) -> dict[str, TagSet]:
+    """id -> TagSet from the `tag_sets:<kind>` document (absent -> none). An entry that can't be
     read is skipped with a warning (leaves naming it then fail to compile, never crash)."""
-    value = store.get_settings_doc(project_id, "tag_sets:rfi")["value"] or []
+    value = store.get_settings_doc(project_id, f"tag_sets:{kind}")["value"] or []
     out: dict[str, TagSet] = {}
     for raw in value if isinstance(value, list) else []:
         try:
@@ -80,8 +124,11 @@ def load_tag_sets(store, project_id: str) -> dict[str, TagSet]:
     return out
 
 
-def received_definition(store, project_id: str) -> dict:
-    """The `received:rfi` document, or the default definition when none is stored."""
+def received_definition(store, project_id: str, *, kind: str = KIND) -> dict | None:
+    """The `received:rfi` document, or the default definition when none is stored. RFI-only:
+    another kind has none (None; submittals derive Received by NYA from review steps)."""
+    if kind != KIND:
+        return None
     value = store.get_settings_doc(project_id, "received:rfi")["value"]
     return copy.deepcopy(value if value is not None else DEFAULT_RECEIVED)
 
@@ -108,11 +155,20 @@ def needs_value_lists(conds) -> bool:
 
 
 def context(store, project_id: str, *, catalog=None, now: datetime | None = None,
-            only_for=None) -> ConditionContext:
+            only_for=None, kind: str = KIND) -> ConditionContext:
     """The project's condition context; one store read for each part. `catalog` defaults to the
     project catalog with Discipline/Category as option lists of the stored values (a read of
     every stored RFI). `only_for`: the conditions the context will compile; when none of them
-    uses a value-list field the bare catalog is used (same `version`, so hashes are equal)."""
+    uses a value-list field the bare catalog is used (same `version`, so hashes are equal).
+    Another kind: that kind's catalog (no value lists) and tag sets."""
+    if kind != KIND:
+        identity = store.get_acc_identity(project_id)
+        return ConditionContext(
+            catalog=catalog if catalog is not None else load_catalog(store, project_id, kind),
+            tag_sets=load_tag_sets(store, project_id, kind=kind),
+            connection_user_id=(identity or {}).get("user_id") or None,
+            people_names=store.get_people(project_id),
+            now_pt=now if now is not None else datetime.now(PT), kind=kind)
     if catalog is None:
         catalog = load_catalog(store, project_id)
         if only_for is None or needs_value_lists(only_for):
@@ -163,11 +219,33 @@ def _project(store, project_id: str) -> dict:
     return project
 
 
+def _kind_scope_predicate(store, project_id: str, ctx, kind: str
+                          ) -> tuple[ScopeFn, str] | CompileError:
+    from backend.submittal_fields import DERIVED_KEYS, PARTY_KEYS
+
+    cond = stored_scope(store, project_id, kind)
+    if ctx is None:
+        ctx = context(store, project_id, kind=kind)
+    compiled = compile(cond, ctx)
+    if isinstance(compiled, CompileError):
+        return compiled
+    if compiled.reads & (DERIVED_KEYS | PARTY_KEYS):
+        return CompileError((SCOPE_RECORD_ONLY,))
+    if compiled.time_dependent:
+        return CompileError((SCOPE_NOT_TIMED,))
+    return compiled.matches, scope_hash(cond, ctx.tag_sets, ctx.catalog.version,
+                                        ctx.connection_user_id)
+
+
 def scope_predicate(store, project_id: str, ctx: ConditionContext | None = None, *,
-                    project: dict | None = None) -> tuple[ScopeFn, str] | CompileError:
+                    project: dict | None = None, kind: str = KIND
+                    ) -> tuple[ScopeFn, str] | CompileError:
     """The compiled scope and its hash, or a `CompileError` (returned) when it can't be used:
     the scope is materialised, so it may not depend on today's date or on Received by NYA.
-    `project`: the row the caller already read (saves a round trip)."""
+    `project`: the row the caller already read (saves a round trip). Another kind: its
+    `scope:<kind>` condition over the stored record (`SCOPE_RECORD_ONLY`)."""
+    if kind != KIND:
+        return _kind_scope_predicate(store, project_id, ctx, kind)
     cond = scope_condition(project if project is not None else _project(store, project_id))
     if ctx is None:
         ctx = context(store, project_id)
@@ -182,12 +260,15 @@ def scope_predicate(store, project_id: str, ctx: ConditionContext | None = None,
                                         ctx.connection_user_id)
 
 
-def ensure_scope(store, project_id: str, ctx: ConditionContext | None = None) -> int | None:
+def ensure_scope(store, project_id: str, ctx: ConditionContext | None = None, *,
+                 kind: str = KIND) -> int | None:
     """Re-scope the project when its scope hash changed. **The caller holds the project's sync
     lock** (sync end, or a sync started by a scope / tag-set save); this never takes it.
     Returns the rows whose `in_scope` changed, or None when the stored rows are current or the
     scope can't be used (then the stored rows are kept and a warning is logged). Unknown
     project -> KeyError. `ctx`: a context the caller already built (else one is built)."""
+    if kind != KIND:
+        return _ensure_kind_scope(store, project_id, ctx, kind)
     project = _project(store, project_id)
     got = scope_predicate(store, project_id, ctx)
     if isinstance(got, CompileError):
@@ -198,6 +279,20 @@ def ensure_scope(store, project_id: str, ctx: ConditionContext | None = None) ->
     if h == project.get("scope_hash"):
         return None
     return store.rescope(project_id, fn, h)
+
+
+def _ensure_kind_scope(store, project_id: str, ctx, kind: str) -> int | None:
+    _project(store, project_id)
+    got = scope_predicate(store, project_id, ctx, kind=kind)
+    if isinstance(got, CompileError):
+        logger.warning("project %s: %s scope not applied, stored rows kept: %s", project_id,
+                       kind, "; ".join(got.messages))
+        return None
+    fn, h = got
+    if h == store.get_kind_state(project_id, kind).get("scope_hash"):
+        return None
+    ids = {item.id for item, _ in store.submittal_rederive_rows(project_id) if fn(item.data)}
+    return store.set_submittal_scope(project_id, ids, scope_hash=h)
 
 
 def _marked(rows: list[StoredRfi]) -> list[StoredRfi]:
@@ -294,11 +389,21 @@ def rederive_received(store, project_id: str, limit: int | None = REDERIVE_BATCH
 
 # ---------------------------------------------------------------- NYA involvement (mark, group)
 
-def involvement_predicate(store, project_id: str, ctx: ConditionContext | None = None
-                          ) -> tuple[ScopeFn, str] | CompileError:
+def involvement_predicate(store, project_id: str, ctx: ConditionContext | None = None, *,
+                          kind: str = KIND) -> tuple[ScopeFn, str] | CompileError:
     """The received rule on current RFI data (assignee / co-reviewer now; history people
     matching) and its hash (`received_hash`, compared with `projects.involvement_hash`), or a
-    `CompileError` (returned) when the rule can't be used."""
+    `CompileError` (returned) when the rule can't be used. Submittals: involvement is the
+    stored mark (a predicate over a `SubmittalRow` / `StoredSubmittal`) and the hash of NYA's
+    stored party set (`item_kind_state.involvement_hash`)."""
+    if kind != KIND:
+        from backend import submittal_parties
+
+        def marked(row) -> bool:
+            item = getattr(row, "item", row)
+            return getattr(item, "nya_first_seen_at", None) is not None
+        return marked, submittal_parties.party_hash(
+            submittal_parties.stored_nya_parties(store, project_id))
     if ctx is None:
         ctx = context(store, project_id)
     rule = _received_rule(store, project_id, ctx)
@@ -307,23 +412,33 @@ def involvement_predicate(store, project_id: str, ctx: ConditionContext | None =
     return rule[0].matches, rule[1]
 
 
-def involvement_current(store, project_id: str, ctx: ConditionContext | None = None) -> bool:
+def involvement_current(store, project_id: str, ctx: ConditionContext | None = None, *,
+                        kind: str = KIND) -> bool:
     """True when the stored marks / groups were written under the current received rule
     (`projects.involvement_hash`); an unusable rule -> False (stored rows, stale warning).
     Read only: involvement is never evaluated in-process (its history half needs the
-    re-derivation)."""
+    re-derivation). Submittals: NYA's party set is the one last applied."""
+    if kind != KIND:
+        got = involvement_predicate(store, project_id, kind=kind)
+        return got[1] == store.get_kind_state(project_id, kind).get("involvement_hash")
     project = _project(store, project_id)
     got = involvement_predicate(store, project_id, ctx)
     return not isinstance(got, CompileError) and got[1] == project.get("involvement_hash")
 
 
 def ensure_involvement(store, project_id: str, ctx: ConditionContext | None = None, *,
-                       got: tuple[ScopeFn, str] | CompileError | None = None) -> dict | None:
+                       got: tuple[ScopeFn, str] | CompileError | None = None,
+                       kind: str = KIND) -> dict | None:
     """The rule-change pass (`store.refresh_involvement`) when the received rule's hash differs
     from `projects.involvement_hash`. **The caller holds the project's sync lock.** Returns
     `{"marked", "regrouped"}`, or None when current or the rule can't be used (stored marks
     kept, a warning). Unknown project -> KeyError. `got`: the `involvement_predicate` result
     the caller already has (else it is compiled here)."""
+    if kind != KIND:
+        if involvement_current(store, project_id, kind=kind):
+            return None
+        out = apply_rules(store, project_id, rederive_limit=None, kind=kind)
+        return {"marked": out["marked"], "regrouped": out["regrouped"]}
     project = _project(store, project_id)
     if got is None:
         got = involvement_predicate(store, project_id, ctx)
@@ -338,12 +453,15 @@ def ensure_involvement(store, project_id: str, ctx: ConditionContext | None = No
 
 
 def apply_rules(store, project_id: str, ctx: ConditionContext | None = None, *,
-                rederive_limit: int | None) -> dict:
+                rederive_limit: int | None, kind: str = KIND, **kw) -> dict:
     """The rule pipeline (R7), in order: (1) re-derive received dates from stored history:
     every one when the involvement hash is stale (a rule change: the marks' history half is
     complete before the groups), else at most `rederive_limit` (None: every one); (2)
     `ensure_involvement`; (3) `ensure_scope`. **The caller holds the project's sync lock.**
-    Returns `{"received_rederived", "marked", "regrouped", "rescoped"}`."""
+    Returns `{"received_rederived", "marked", "regrouped", "rescoped"}`. Submittals: see
+    `apply_submittal_rules` (`kw` goes there; the caller holds the SUBMITTAL sync lock)."""
+    if kind != KIND:
+        return apply_submittal_rules(store, project_id, ctx, **kw)
     if ctx is None:
         ctx = context(store, project_id)
     got = involvement_predicate(store, project_id, ctx)
@@ -354,6 +472,59 @@ def apply_rules(store, project_id: str, ctx: ConditionContext | None = None, *,
     rescoped = ensure_scope(store, project_id, ctx)
     return {"received_rederived": int(n or 0), "marked": int(inv.get("marked", 0)),
             "regrouped": int(inv.get("regrouped", 0)), "rescoped": int(rescoped or 0)}
+
+
+# ---------------------------------------------------------------- submittal rules
+
+def _stored_scope_fn(store, project_id: str) -> ScopeFn:
+    """The stored `in_scope` flags as a predicate over the record (`data["id"]`): a scope
+    that can't be used keeps them (new items count in)."""
+    out = {item.id for item, _ in store.submittal_rederive_rows(project_id) if not item.in_scope}
+    return lambda data: (data or {}).get("id") not in out
+
+
+def submittal_scope_fn(store, project_id: str, ctx: ConditionContext | None = None
+                       ) -> tuple[ScopeFn, str | None]:
+    """The submittal scope predicate over the stored record and its hash; a scope that can't
+    be used -> the stored flags and None (logged: the stored rows are kept)."""
+    got = scope_predicate(store, project_id, ctx, kind=SUBMITTAL)
+    if isinstance(got, CompileError):
+        logger.warning("project %s: submittal scope not applied, stored flags kept: %s",
+                       project_id, "; ".join(got.messages))
+        return _stored_scope_fn(store, project_id), None
+    return got
+
+
+def apply_submittal_rules(store, project_id: str, ctx: ConditionContext | None = None, *,
+                          setup=None, removed_setup=frozenset(), dry_run: bool = False,
+                          now=None) -> dict:
+    """Store only (never a source): re-derive every stored submittal's mark, group, received /
+    responded dates and scope flag from its stored parties and revisions, with NYA's parties
+    = the stored account parties ∪ the setup parties (`setup`: a new setup value, else the
+    stored config). `removed_setup`: setup parties just removed (their marks are undone where
+    nothing else holds them). Then stores the party-set and scope hashes. `dry_run`: counts
+    only, nothing written. **The caller holds the submittal sync lock** (class 4) unless
+    `dry_run`. Returns `{"marked", "unmarked", "regrouped", "rescoped"}`."""
+    from backend import submittal_parties
+    from backend.sync_submittals import rederive_submittals
+
+    _project(store, project_id)
+    if setup is None:
+        setup_set = submittal_parties.setup_parties(store, project_id)
+        nya = submittal_parties.stored_nya_parties(store, project_id)
+    else:
+        nya = submittal_parties.stored_nya_parties(store, project_id, setup=setup)
+        setup_set = submittal_parties.normalize_setup(setup)
+    fn, h = submittal_scope_fn(store, project_id, ctx)
+    out = rederive_submittals(store, project_id, nya=nya, setup_parties=setup_set,
+                              scope_pred=fn, now=now, removed_setup=frozenset(removed_setup),
+                              dry_run=dry_run)
+    if not dry_run:
+        fields = {"involvement_hash": submittal_parties.party_hash(nya)}
+        if h is not None:
+            fields["scope_hash"] = h
+        store.set_kind_state(project_id, SUBMITTAL, **fields)
+    return {k: int(out.get(k, 0)) for k in ("marked", "unmarked", "regrouped", "rescoped")}
 
 
 # ---------------------------------------------------------------- mode, tag sets in use
@@ -380,12 +551,16 @@ def effective_mode(project: dict) -> str:
     return "conditions"
 
 
-def tag_sets_in_use(store, project_id: str) -> set[str]:
+def tag_sets_in_use(store, project_id: str, *, kind: str = KIND) -> set[str]:
     """Tag set ids referenced by the scope, the received definition and every view's (shared
-    and private, any owner) filter and base filter (include / review)."""
-    conds = [scope_condition(_project(store, project_id)),
-             _received_condition(received_definition(store, project_id))]
-    for view in store.list_all_views(project_id, KIND):
+    and private, any owner) filter and base filter (include / review), of one kind."""
+    if kind != KIND:
+        _project(store, project_id)
+        conds = [stored_scope(store, project_id, kind)]
+    else:
+        conds = [scope_condition(_project(store, project_id)),
+                 _received_condition(received_definition(store, project_id))]
+    for view in store.list_all_views(project_id, kind):
         conds.append(view.get("filter"))
         base = view.get("base_filter")
         if isinstance(base, dict):

@@ -10,6 +10,11 @@ const REFRESH_ERRORS = {
   timeout: "ACC check timed out",
   offline: "Can't reach the server",
   unavailable: "ACC check unavailable",
+  submittals_unavailable: "Submittals can't be read for this ACC project — ask an admin",
+  submittals_forbidden: "The ACC account can't read submittals — ask an admin",
+  detail_failing: "Some submittal details didn't load — it will try again",
+  identity_mismatch: "ACC account changed — ask an admin",
+  kind_not_enabled: "Submittals are turned off for this project",
 };
 
 const UNKNOWN_REFRESH_ERROR = "ACC check failed — it will try again";

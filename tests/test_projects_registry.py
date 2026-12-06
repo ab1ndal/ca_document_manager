@@ -222,3 +222,57 @@ def test_syncable_sizes_health_cache_for_projects():
         assert views.HEALTH_CACHE.max_items == 24
     finally:
         views.HEALTH_CACHE.max_items = old
+
+
+# ---------------------------------------------------------------- document kinds (Task 7)
+
+def test_rebuild_keeps_submittal_coordinator(monkeypatch):
+    """A rebuild (rename) while a submittal run is held open keeps the one coordinator and
+    its old source; once the run ends, the next get() repoints it at the new client."""
+    from backend import sync_submittals as ss
+
+    gate, entered = threading.Event(), threading.Event()
+
+    def held_run(*a, **k):
+        entered.set()
+        gate.wait(5)
+        return {"status": "ok", "mode": "incremental", "changed": 0, "error": None}
+
+    monkeypatch.setattr(ss, "run_submittal_sync", held_run)
+    store = InMemoryStore(FakeClock())
+    reg = ProjectRegistry(object(), store, InMemoryStore(),
+                          client_factory=lambda *a: FakeClient(*a),
+                          source_factory=lambda client: ("source", client))
+    add(store, "p1")
+    store.set_item_kinds("p1", ["rfi", "submittal"], "t")
+    old = reg.get("p1")
+    coord = old.kinds["submittal"].sync
+    assert coord.source == ("source", old.client)
+    job = coord.start("incremental")
+    assert entered.wait(5)
+    try:
+        store.now.advance(seconds=1)
+        store.update_project("p1", {"name": "Renamed"}, "t")
+        new = reg.get("p1")
+        assert new is not old and new.kinds["submittal"].sync is coord
+        assert coord.is_running() and coord.source == ("source", old.client)
+        assert new.kinds["submittal"].source == ("source", new.client)  # new per build
+    finally:
+        gate.set()
+    assert job.done.wait(5)
+    reg.get("p1")  # the deferred swap
+    assert coord.client is new.client and coord.source == ("source", new.client)
+
+
+def test_disabled_kind_keeps_its_coordinator_out_of_the_runtime():
+    store = InMemoryStore(FakeClock())
+    reg = ProjectRegistry(object(), store, InMemoryStore(),
+                          client_factory=lambda *a: FakeClient(*a),
+                          source_factory=lambda client: ("source", client))
+    add(store, "p1")
+    store.set_item_kinds("p1", ["rfi", "submittal"], "t")
+    coord = reg.get("p1").kinds["submittal"].sync
+    store.set_item_kinds("p1", ["rfi"], "t")
+    assert set(reg.get("p1").kinds) == {"rfi"}
+    store.set_item_kinds("p1", ["rfi", "submittal"], "t")
+    assert reg.get("p1").kinds["submittal"].sync is coord  # never two per project and kind
