@@ -38,6 +38,36 @@ export function Section({ id, title, description, actions, children, className }
   );
 }
 
+/**
+ * One block inside a section (e.g. the ACC section's "Connection" and "Project"): a smaller
+ * heading, optional description and actions, no panel of its own. Blocks after the first are
+ * set off by a hairline. `id` makes it a link target (the setup checklist), like `Section`.
+ */
+export function Block({ id, title, description, actions, children, className }) {
+  const headingId = useId();
+  return (
+    <div
+      id={id}
+      tabIndex={id ? -1 : undefined}
+      role="group"
+      aria-labelledby={headingId}
+      className={cn(
+        "scroll-mt-4 focus:outline-none [&+&]:mt-6 [&+&]:border-t [&+&]:border-slate-100 [&+&]:pt-5",
+        className
+      )}
+    >
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-6">
+        <div className="min-w-0 flex-1">
+          <h4 id={headingId} className="text-sm font-semibold text-slate-900">{title}</h4>
+          {description ? <p className="mt-0.5 text-sm text-pretty text-slate-500">{description}</p> : null}
+        </div>
+        {actions ? <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div> : null}
+      </div>
+      {children ? <div className="mt-3">{children}</div> : null}
+    </div>
+  );
+}
+
 /** Label / value rows. `rows`: [{label, value}]; empty values read "—" by default. */
 export function Facts({ rows }) {
   return (

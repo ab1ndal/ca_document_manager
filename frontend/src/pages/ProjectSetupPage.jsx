@@ -30,7 +30,7 @@ const VIEWS_TIMEOUT_MS = 8000;
 function DetailPending({ state, onRetry }) {
   if (state === "error") {
     return (
-      <Section title="ACC connection and project">
+      <Section title="ACC">
         <Note tone="error">
           Couldn't load this project's ACC connection and project.{" "}
           {onRetry ? (
@@ -43,17 +43,13 @@ function DetailPending({ state, onRetry }) {
     );
   }
   return (
-    <>
-      {["ACC connection", "ACC project"].map((title) => (
-        <Section key={title} title={title}>
-          <div className="flex flex-col gap-2.5" aria-busy="true" aria-label={`Loading the ${title}`}>
-            {[0, 1, 2].map((i) => (
-              <div key={i} className="h-4 w-2/3 animate-pulse rounded bg-slate-100 motion-reduce:animate-none" />
-            ))}
-          </div>
-        </Section>
-      ))}
-    </>
+    <Section title="ACC">
+      <div className="flex flex-col gap-2.5" aria-busy="true" aria-label="Loading the ACC connection and project">
+        {[0, 1, 2, 3].map((i) => (
+          <div key={i} className="h-4 w-2/3 animate-pulse rounded bg-slate-100 motion-reduce:animate-none" />
+        ))}
+      </div>
+    </Section>
   );
 }
 
@@ -271,7 +267,7 @@ export default function ProjectSetupPage({
             onToast={toast}
           />
           {detailState === "ready" ? (
-            <>
+            <Section id="acc" title="ACC">
               <ConnectionSection
                 api={api}
                 project={project}
@@ -288,7 +284,7 @@ export default function ProjectSetupPage({
                 onSaved={refreshAll}
                 onToast={toast}
               />
-            </>
+            </Section>
           ) : (
             <DetailPending state={detailState} onRetry={onRetryDetail} />
           )}

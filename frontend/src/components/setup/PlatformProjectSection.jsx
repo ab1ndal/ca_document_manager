@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Facts, Note, Section } from "@/components/setup/parts";
+import { Block, Facts, Note } from "@/components/setup/parts";
 import { INTEGRATION_REMINDER, LOCKED_NOTE, describeSetupError, isPlatformLocked } from "@/lib/setup";
 
 const TIMEOUT_MS = 15000; // ACC listings page through every project of a hub
@@ -153,7 +153,7 @@ export default function PlatformProjectSection({ api, project, canEdit: canEditR
   }
 
   return (
-    <Section id="acc-project" title="ACC project" description={description} actions={actions}>
+    <Block id="acc-project" title="Project" description={description} actions={actions}>
       <div className="flex flex-col gap-4">
         <Facts
           rows={[
@@ -261,6 +261,6 @@ export default function PlatformProjectSection({ api, project, canEdit: canEditR
           <Note tone={problem.tone} onDismiss={() => setProblem(null)}>{problem.text}</Note>
         ) : null}
       </div>
-    </Section>
+    </Block>
   );
 }
