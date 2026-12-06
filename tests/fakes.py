@@ -29,6 +29,13 @@ from backend.history import log_is_current
 from backend.rfi_columns import extract_columns, parse_ts
 from backend.secrets_box import SecretBox, TokenCryptoError, generate_key
 from backend.store import (
+    SUBMITTAL_HEALTH_KEYS,
+    SUBMITTAL_SHARED_CONFIG_KEYS,
+    SubmittalRow,
+    check_view_kind,
+    kind_config_key,
+    submittal_file_names,
+    submittal_view_data,
     AuditQuery,
     audit_limit,
     check_audit_ref_keys,
@@ -241,7 +248,8 @@ class InMemoryStore:
         # NYA internal columns: pid -> id -> column row (API keys); (pid, column, item) -> cell
         self._internal_cols: dict[str, dict[str, dict]] = {}
         self._internal_vals: dict[tuple[str, str, str], dict] = {}
-        self._internal_stamp: dict[str, int] = {}  # pid -> bumped by every changing write
+        # (pid, kind) -> bumped by every changing write of that kind's columns / values
+        self._internal_stamp: dict[tuple[str, str], int] = {}
         self._generation = 0  # view_generation's context part: moved by write methods
         # submittals (migration 22): (pid, id) -> record / derived (view inputs) / crawl
         # (bookkeeping); (pid, list) -> (data, read_at); (pid, mode) -> sync state;
@@ -553,7 +561,7 @@ class InMemoryStore:
             if k in self._config and self._config[k] == value:
                 return  # unchanged: nothing written (Postgres: IS DISTINCT FROM)
             self._config[k] = copy.deepcopy(value)
-            if key not in VIEW_GENERATION_SKIP_CONFIG:
+            if key not in VIEW_GENERATION_SKIP_CONFIG and kind_config_key(key) is None:
                 self._moved()
 
     def _moved(self, rows: bool = False) -> None:
@@ -858,14 +866,20 @@ class InMemoryStore:
                     if p == project_id and v == view_id}
 
     def decide_view_atomic(self, project_id, view_id, rfi_id, decision, expected_version,
-                           expected_signature, evaluate, decided_by) -> ViewDecision:
+                           expected_signature, evaluate, decided_by, *,
+                           kind="rfi") -> ViewDecision:
+        check_view_kind(kind)
         if decision not in DECISIONS:
             raise ValueError(f"invalid decision {decision!r}")
         key = (project_id, view_id, rfi_id)
         table = self._view_decisions
         with self._lock:  # == one transaction with the rows locked; written only at the end
-            row = self._rfis.get((project_id, rfi_id))
-            stored = self._frozen(project_id, rfi_id, row) if row else None
+            if kind == "rfi":
+                row = self._rfis.get((project_id, rfi_id))
+                stored = self._frozen(project_id, rfi_id, row) if row else None
+            else:
+                sub_key = (project_id, rfi_id)
+                stored = self._sub_row_out(sub_key) if sub_key in self._subs else None
             sig, eligible = evaluate(stored)
             if not eligible or sig != expected_signature:
                 raise Conflict()
@@ -942,7 +956,7 @@ class InMemoryStore:
                 self._audit_add(project_id, by, "internal_column_created",
                                 ic.created_audit(col, origin))
             if created:
-                self._ibump(project_id)
+                self._ibump(project_id, *(c.get("itemKind") or "rfi" for c, _ in created))
             out = copy.deepcopy(row)
             if strip_foreign or copy_internal:
                 out["_dropped_internal"] = dropped
@@ -1024,8 +1038,10 @@ class InMemoryStore:
     def _icol_list(self, project_id) -> list[dict]:
         return list(self._internal_cols.get(project_id, {}).values())
 
-    def _ibump(self, project_id) -> None:
-        self._internal_stamp[project_id] = self._internal_stamp.get(project_id, 0) + 1
+    def _ibump(self, project_id, *kinds) -> None:
+        for kind in set(kinds) or {"rfi"}:
+            key = (project_id, kind)
+            self._internal_stamp[key] = self._internal_stamp.get(key, 0) + 1
 
     def _icol_out(self, project_id, col) -> dict:
         return ic.column_out(col, self._project_views(project_id))
@@ -1036,9 +1052,10 @@ class InMemoryStore:
             return [self._icol_out(project_id, c) for c in cols
                     if include_archived or c["archivedAt"] is None]
 
-    def internal_stamp(self, project_id) -> str:
+    def internal_stamp(self, project_id, kind="rfi") -> str:
+        check_view_kind(kind)
         with self._lock:
-            return str(self._internal_stamp.get(project_id, 0))
+            return str(self._internal_stamp.get((project_id, kind), 0))
 
     def get_view_decision(self, project_id, view_id, rfi_id):
         with self._lock:
@@ -1077,7 +1094,8 @@ class InMemoryStore:
     def _ic_write_view(self, project_id, by, cur, row) -> dict:
         self._views[project_id][row["id"]] = row
         self._audit_view(project_id, by, "view_updated", row["id"], cur, row)
-        self._moved()
+        if row["item_kind"] == "rfi":  # other kinds: their own generation (content)
+            self._moved()
         return copy.deepcopy(row)
 
     def create_internal_column(self, project_id, column, *, by, by_name=None,
@@ -1097,7 +1115,7 @@ class InMemoryStore:
                                              [*existing, row], by, now)
             self._icols(project_id)[row["id"]] = row
             self._audit_add(project_id, by, "internal_column_created", ic.created_audit(row))
-            self._ibump(project_id)
+            self._ibump(project_id, row.get("itemKind") or "rfi")
             updated = self._ic_write_view(project_id, by, *plan) if plan else None
             return self._icol_out(project_id, row), updated
 
@@ -1123,7 +1141,7 @@ class InMemoryStore:
                 "column": col_id,
                 "before": {"name": cur["name"], "options": cur["options"]},
                 "after": {"name": new["name"], "options": new["options"]}})
-            self._ibump(project_id)
+            self._ibump(project_id, cur.get("itemKind") or "rfi")
             return self._icol_out(project_id, new)
 
     def set_internal_column_archived(self, project_id, col_id, archived, *, expected_version,
@@ -1145,7 +1163,7 @@ class InMemoryStore:
             self._audit_add(project_id, by, "internal_column_archived" if archived
                             else "internal_column_restored",
                             {"column": col_id, "name": cur["name"]})
-            self._ibump(project_id)
+            self._ibump(project_id, cur.get("itemKind") or "rfi")
             return self._icol_out(project_id, new)
 
     def views_owning_internal_columns(self, project_id, view_ids) -> dict[str, list[str]]:
@@ -1200,7 +1218,7 @@ class InMemoryStore:
             self._audit_add(project_id, by, "internal_value_set", {
                 **audit, "before": stored["value"] if stored else None, "after": normalized,
                 "version": new["version"]})
-            self._ibump(project_id)
+            self._ibump(project_id, col.get("itemKind") or "rfi")
             return copy.deepcopy(ic.cell_out(new))
 
     def get_internal_value_times(self, project_id, column_ids, rfi_ids):
@@ -1255,7 +1273,7 @@ class InMemoryStore:
                 self._icols(project_id)[col["id"]] = col
                 self._audit_add(project_id, by, "internal_column_created",
                                 ic.created_audit(col, origin))
-            self._ibump(project_id)
+            self._ibump(project_id, *(c.get("itemKind") or "rfi" for c in new_cols))
             updated = self._ic_write_view(project_id, by, cur, row)
             return [self._icol_out(project_id, c) for c in new_cols], skipped, updated
 
@@ -2249,6 +2267,109 @@ class InMemoryStore:
             key = (project_id, sid)
             return self._sub_frozen(key) if key in self._subs else None
 
+    def _sub_row_out(self, key) -> SubmittalRow:
+        """Caller holds _lock. The one `SubmittalRow` builder (bulk, single, decision)."""
+        frozen = self._sub_frozen(key)
+        d = self._sub_derived.get(key) or {}
+        count, names = submittal_file_names(d.get("files"))
+        return SubmittalRow(
+            item=dataclasses.replace(frozen, data=submittal_view_data(frozen.data)),
+            parties=copy.deepcopy(list(d.get("parties") or [])),
+            revisions=copy.deepcopy(d.get("revisions")), received_at=d.get("received_at"),
+            responded_at=d.get("responded_at"), files_count=count, file_names=names)
+
+    def _sub_version(self, key) -> str:
+        """Content of the item's record and derived rows (Postgres: their xmin); the crawl
+        bookkeeping is not part of it."""
+        raw = _canon((self._subs[key], self._sub_derived.get(key)))
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+    def get_submittal_row(self, project_id, sid) -> SubmittalRow | None:
+        with self._lock:
+            key = (project_id, sid)
+            return self._sub_row_out(key) if key in self._subs else None
+
+    def item_versions(self, project_id, kind) -> dict[str, str]:
+        check_view_kind(kind)
+        if kind == "rfi":
+            return self.rfi_versions(project_id)
+        with self._lock:
+            return {k[1]: self._sub_version(k) for k in self._sub_live(project_id)}
+
+    def item_rows_versioned(self, project_id, kind, ids) -> dict:
+        check_view_kind(kind)
+        if kind == "rfi":
+            return self.rfi_rows_versioned(project_id, ids)
+        with self._lock:
+            want = None if ids is None else {str(i) for i in ids}
+            return {k[1]: (self._sub_version(k), self._sub_row_out(k),
+                           bool(self._subs[k]["in_scope"]))
+                    for k in self._sub_live(project_id) if want is None or k[1] in want}
+
+    def _sub_listed(self, project_id) -> list:
+        """Caller holds _lock. Live, in-scope, marked, grouped, not ignored keys by id."""
+        out = []
+        for k in self._sub_live(project_id):
+            d = self._sub_derived.get(k) or {}
+            if (self._subs[k]["in_scope"] and d.get("nya_first_seen_at") is not None
+                    and d.get("view_group") is not None and not self._sub_ignored(k)):
+                out.append(k)
+        return sorted(out, key=lambda k: k[1].encode("utf-8"))
+
+    def item_view_rows(self, project_id, kind, group) -> list:
+        check_view_kind(kind)
+        if kind == "rfi":
+            return self.view_rows(project_id, group)
+        with self._lock:
+            return [self._sub_row_out(k) for k in self._sub_listed(project_id)
+                    if group is None or self._sub_derived[k]["view_group"] == group]
+
+    def item_group_counts(self, project_id, kind) -> dict[int, int]:
+        check_view_kind(kind)
+        if kind == "rfi":
+            return self.view_group_counts(project_id)
+        out = dict.fromkeys(VIEW_GROUPS.values(), 0)
+        with self._lock:
+            for k in self._sub_listed(project_id):
+                g = self._sub_derived[k]["view_group"]
+                if g in out:
+                    out[g] += 1
+        return out
+
+    def item_scope_ids(self, project_id, kind) -> set[str]:
+        check_view_kind(kind)
+        if kind == "rfi":
+            return self.scope_ids(project_id)
+        with self._lock:
+            return {k[1] for k in self._sub_live(project_id) if self._subs[k]["in_scope"]}
+
+    def item_health(self, project_id, kind) -> dict:
+        check_view_kind(kind)
+        if kind == "rfi":
+            return self.view_health(project_id)
+        out = dict.fromkeys(SUBMITTAL_HEALTH_KEYS, 0)
+        with self._lock:
+            for k, s in self._subs.items():
+                if k[0] != project_id:
+                    continue
+                d, c = self._sub_derived.get(k) or {}, self._sub_crawl.get(k) or {}
+                live, ignored = s["deleted_at"] is None, self._sub_ignored(k)
+                marked = d.get("nya_first_seen_at") is not None
+                if live and d.get("inaccessible_at") is not None:
+                    out["inaccessible"] += 1
+                if ignored:
+                    continue
+                if not live:
+                    out["gone"] += marked
+                    continue
+                if c.get("detail_read_at") is None or c.get("detail_sig") != self._sub_sig(k):
+                    out["detail_unread"] += 1
+                if marked and c.get("detail_error") is not None:
+                    out["detail_failing"] += 1
+                if marked and c.get("files_error") is not None:
+                    out["files_failing"] += 1
+        return out
+
     def get_submittal_derived(self, project_id, sid) -> dict | None:
         key = (project_id, sid)
         with self._lock:
@@ -2670,7 +2791,7 @@ class InMemoryStore:
             fields, options, n = plan_discovered(cat["fields"], cat["options"], discovered,
                                                  seen_at, self.now())
             self._catalog_write(cat, fields, options, n > 0)
-            if fields or options or n > 0:
+            if (fields or options or n > 0) and kind == "rfi":
                 self._moved()
             return n
 
@@ -2682,7 +2803,7 @@ class InMemoryStore:
             new_fields, new_options, counts = plan_names(
                 cat["fields"], cat["options"], source, fields, options, by, self.now(), clear)
             self._catalog_write(cat, new_fields, new_options, any(counts.values()))
-            if new_fields or new_options or any(counts.values()):
+            if (new_fields or new_options or any(counts.values())) and kind == "rfi":
                 self._moved()
             return counts
 
@@ -2758,15 +2879,46 @@ class InMemoryStore:
 
     # ------------------------------------------------------------ view generation
 
-    def view_generation(self, project_id) -> str:
-        # conservative: one counter for the whole store, moved after every write method
-        # (`_bumps_generation`), so a missed write can only cost a cache miss. A method a
-        # test patched on the instance (monkeypatch) makes it another store: part of the key.
+    def view_generation(self, project_id, kind="rfi") -> str:
+        # RFI: conservative, one counter for the whole store, moved after every write method
+        # (`_bumps_generation`) except other kinds' writes, so a missed write can only cost a
+        # cache miss. Other kinds (Task 3): a digest of that kind's view inputs of the
+        # project (as Postgres: only a changed row moves it). A method a test patched on the
+        # instance (monkeypatch) makes it another store: part of the key.
+        check_view_kind(kind)
         patched = sorted((k, id(v)) for k, v in vars(self).items()
                          if callable(v) and hasattr(type(self), k))
         with self._lock:
-            gen = f"{self._row_generation}{GENERATION_SEP}{self._generation}"
+            if kind == "rfi":
+                gen = f"{self._row_generation}{GENERATION_SEP}{self._generation}"
+            else:
+                gen = self._kind_generation(project_id, kind)
             return f"{gen}:{patched}" if patched else gen
+
+    def _kind_generation(self, project_id, kind) -> str:
+        """Caller holds _lock. `<rows digest>#<context digest>` of a non-RFI kind."""
+        views = {vid: v for vid, v in self._views.get(project_id, {}).items()
+                 if v["item_kind"] == kind}
+        rows = (
+            [(k, self._subs[k], self._sub_derived.get(k))
+             for k in sorted(set(self._subs) | set(self._sub_derived)) if k[0] == project_id],
+            sorted(((v, r), d) for (p, v, r), d in self._view_decisions.items()
+                   if p == project_id and v in views))
+        conn = self._conns.get(project_id) or {}
+        cat = self._catalogs.get((project_id, kind))
+        context = (
+            views, self._rules.get((project_id, kind)),
+            None if cat is None else (cat["version"], cat["fields"], cat["options"]),
+            sorted((n, v[0]) for (p, n), v in self._sub_lookups.items() if p == project_id),
+            self._kind_state.get((project_id, kind)),
+            sorted((key, v) for (p, key), v in self._config.items()
+                   if p == project_id and key not in VIEW_GENERATION_SKIP_CONFIG
+                   and (kind_config_key(key) == kind
+                        or key in SUBMITTAL_SHARED_CONFIG_KEYS)),
+            self._people.get(project_id), self._projects.get(project_id),
+            conn.get("identity"), conn.get("generation"), conn.get("creds") is not None)
+        return (hashlib.sha1(_canon(rows).encode("utf-8")).hexdigest() + GENERATION_SEP
+                + hashlib.sha1(_canon(context).encode("utf-8")).hexdigest())
 
     def _row_version(self, project_id, rid: str, row: _Row) -> str:
         """A content hash of the RFI's row and derived row (Postgres: their xmin): any change
@@ -2841,6 +2993,9 @@ _GENERATION_NEUTRAL = frozenset({
     "submittal_files_due", "submittal_live_ids", "mark_submittals_deleted",
     "find_submittals_by_number", "submittal_numbers", "set_submittal_scope",
     "set_submittal_lookups", "set_kind_state", "set_submittal_detail_state",
+    # kind-addressed reads (Task 3)
+    "item_versions", "item_rows_versioned", "item_view_rows", "item_group_counts",
+    "item_scope_ids", "item_health",
 })
 # Writes that move it themselves (`_moved`), only when they changed something: a repeated
 # identical write leaves it unchanged, as in Postgres (no new row version).
@@ -2885,18 +3040,73 @@ def _force_project_column(store, project_id, column, value) -> None:
     assert n == 1, project_id
 
 
+def _arg(args, kwargs, index, name):
+    return args[index] if len(args) > index else kwargs.get(name)
+
+
+def _view_kind(store, args, kwargs) -> str:
+    view = store._views.get(_arg(args, kwargs, 0, "project_id"), {}).get(
+        _arg(args, kwargs, 1, "view_id"))
+    return view["item_kind"] if view else "rfi"  # a deleted view's decisions stay RFI
+
+
+def _views_kind(store, args, kwargs) -> str:
+    views = store._views.get(_arg(args, kwargs, 0, "project_id"), {})
+    kinds = {views[u[0]]["item_kind"] if u[0] in views else "rfi"
+             for u in (_arg(args, kwargs, 1, "updates") or ())}
+    return kinds.pop() if len(kinds) == 1 else "rfi"
+
+
+def _arg_kind(store, args, kwargs) -> str:
+    kind = _arg(args, kwargs, 1, "kind")
+    return kind if isinstance(kind, str) else "rfi"
+
+
+def _settings_kind(store, args, kwargs) -> str:
+    return kind_config_key(str(_arg(args, kwargs, 1, "key"))) or "rfi"
+
+
+# The item kind a write belongs to (read before it runs): a non-RFI kind's write never moves
+# the RFI counters (Task 3; its own generation is a content digest). Other writes are RFI.
+_WRITE_KIND = {
+    **dict.fromkeys(("create_view", "create_views_atomic", "reorder_views",
+                     "create_highlight_rule", "update_highlight_rule", "delete_highlight_rule",
+                     "reorder_highlight_rules", "replace_highlight_rules",
+                     "update_catalog_field", "update_catalog_option"), _arg_kind),
+    **dict.fromkeys(("update_view", "delete_view", "decide_view_atomic",
+                     "replace_view_decisions"), _view_kind),
+    "update_views": _views_kind,
+    "put_settings_doc": _settings_kind,
+}
+
+
+def _canon(value) -> str:
+    """A repr with dict keys sorted (recursively): equal content, equal text."""
+    if isinstance(value, dict):
+        items = sorted(value.items(), key=lambda kv: repr(kv[0]))
+        return "{" + ", ".join(f"{_canon(k)}: {_canon(v)}" for k, v in items) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_canon(v) for v in value) + "]"
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return _canon(dataclasses.asdict(value))
+    return repr(value)
+
+
 def _bumps_generation(fn):
     empty_at = _GENERATION_EMPTY_NOOP.get(fn.__name__)
     rows_only = fn.__name__ in _GENERATION_ROWS_ONLY
+    write_kind = _WRITE_KIND.get(fn.__name__)
 
     @functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
         if empty_at is not None and len(args) > empty_at and not args[empty_at]:
             return fn(self, *args, **kwargs)
+        kind = write_kind(self, args, kwargs) if write_kind is not None else "rfi"
         try:
             return fn(self, *args, **kwargs)
         finally:
-            self._moved(rows=rows_only)
+            if kind == "rfi":
+                self._moved(rows=rows_only)
     return wrapper
 
 

@@ -520,6 +520,62 @@ def union_seen_by(old, new) -> list[str] | None:
     return sorted(keys) or None
 
 
+@dataclass(frozen=True)
+class SubmittalRow:
+    """One submittal as the view path reads it (`item_rows_versioned`, `item_view_rows`,
+    `get_submittal_row`, the decision's `evaluate`): the record (its `data` without
+    `source.raw`) plus the derived view inputs, from one joined read (no per-row derived
+    read on the view path). `files_count` / `file_names`: the stored files list's length and
+    its entries' names (string names only, in stored order)."""
+    item: StoredSubmittal
+    parties: list[dict]
+    revisions: list[dict] | None
+    received_at: datetime | None
+    responded_at: datetime | None
+    files_count: int
+    file_names: tuple[str, ...]
+
+
+def submittal_view_data(data: dict) -> dict:
+    """The record JSON the view path sees: `source.raw` removed (SQL `data #- '{source,raw}'`;
+    the detail route reads the raw payload through `get_submittal`)."""
+    out = dict(data or {})
+    source = out.get("source")
+    if isinstance(source, dict) and "raw" in source:
+        out["source"] = {k: v for k, v in source.items() if k != "raw"}
+    return out
+
+
+def submittal_file_names(files) -> tuple[int, tuple[str, ...]]:
+    """`(files_count, file_names)` of a stored `submittal_derived.files` list (None = [])."""
+    files = files if isinstance(files, list) else []
+    return len(files), tuple(f["name"] for f in files
+                             if isinstance(f, dict) and isinstance(f.get("name"), str))
+
+
+# `item_health(project_id, "submittal")` keys (counts)
+SUBMITTAL_HEALTH_KEYS = ("detail_unread", "detail_failing", "files_failing", "gone",
+                         "inaccessible")
+# app_config keys without a `:submittal` suffix that are submittal view inputs too (moved
+# into the submittal context part of `view_generation`; none in this release)
+SUBMITTAL_SHARED_CONFIG_KEYS: tuple[str, ...] = ()
+
+
+def check_view_kind(kind) -> None:
+    """A kind the kind-addressed reads (`item_*`, `view_generation`, `internal_stamp`,
+    `decide_view_atomic`) know; else ValueError."""
+    if kind not in item_kinds.ALL_KINDS:
+        raise ValueError(f"unknown item kind {kind!r}")
+
+
+def kind_config_key(key: str) -> str | None:
+    """The non-RFI kind an `app_config` key belongs to (`<name>:<kind>`), else None (RFI)."""
+    for kind in item_kinds.ALL_KINDS:
+        if kind != item_kinds.RFI and key.endswith(":" + kind):
+            return kind
+    return None
+
+
 def checked_item_kinds(kinds) -> list[str]:
     """`set_item_kinds` input -> the stored list (`ALL_KINDS` order, `rfi` always kept);
     an unknown kind or a non-list -> ValueError."""
@@ -1565,12 +1621,16 @@ class Store(Protocol):
     def decide_view_atomic(self, project_id: str, view_id: str, rfi_id: str,
                            decision: str | None, expected_version: int | None,
                            expected_signature: str,
-                           evaluate: Callable[[StoredRfi | None], tuple[str | None, bool]],
-                           decided_by: str) -> ViewDecision:
-        """One transaction with the RFI row locked: `evaluate(row)` must return
-        (`expected_signature`, True) and the stored version must equal `expected_version`
-        (None = no row ever), else Conflict and nothing is written. Writes `view_decisions`
-        only (the retired `review_decisions` is never written)."""
+                           evaluate: Callable[[StoredRfi | SubmittalRow | None],
+                                              tuple[str | None, bool]],
+                           decided_by: str, *, kind: str = "rfi") -> ViewDecision:
+        """One transaction with the item's row locked (`kind` "rfi": the RFI row, as
+        `get_rfi` returns it; "submittal": the `submittals` row, `evaluate` gets the
+        `SubmittalRow` of `get_submittal_row`; None when there is no such row):
+        `evaluate(row)` must return (`expected_signature`, True) and the stored version must
+        equal `expected_version` (None = no row ever), else Conflict and nothing is written.
+        Writes `view_decisions` only (`rfi_id` holds the item id for either kind; the
+        retired `review_decisions` is never written)."""
         ...
 
     def replace_view_decisions(self, project_id: str, view_id: str,
@@ -1651,10 +1711,11 @@ class Store(Protocol):
         created_at) is gone."""
         ...
 
-    def internal_stamp(self, project_id: str) -> str:
-        """Opaque fingerprint of the project's NYA columns and values (row count + sum of
-        xmin, as `view_generation`): any committed change moves it, whatever its commit
-        order; reads and no-op writes do not."""
+    def internal_stamp(self, project_id: str, kind: str = "rfi") -> str:
+        """Opaque fingerprint of the project's NYA columns of `kind` and their values (row
+        count + sum of xmin, as `view_generation`): any committed change moves it, whatever
+        its commit order; reads, no-op writes and the other kinds' columns / values do
+        not."""
         ...
 
     def get_view_decision(self, project_id: str, view_id: str,
@@ -2136,6 +2197,47 @@ class Store(Protocol):
                                 now: datetime) -> int: ...
     def get_submittal(self, project_id: str, sid: str) -> StoredSubmittal | None: ...
 
+    def get_submittal_row(self, project_id: str, sid: str) -> SubmittalRow | None:
+        """The item as `item_rows_versioned` returns it (same join, same `source.raw`
+        stripping, same row builder), deleted or not; None when unknown or another
+        project's. The decision and internal-column paths read through it."""
+        ...
+
+    # kind-addressed view reads (Task 3). For kind "rfi" each returns today's method's result
+    # unchanged (RFI callers keep calling today's names); unknown kind -> ValueError.
+    def item_versions(self, project_id: str, kind: str) -> dict[str, str]:
+        """`rfi_versions` per kind. Submittal: live item id -> version of its `submittals`
+        and `submittal_derived` rows (never `submittal_crawl`: stamps move no version)."""
+        ...
+
+    def item_rows_versioned(self, project_id: str, kind: str, ids
+                            ) -> dict[str, tuple[str, StoredRfi | SubmittalRow, bool]]:
+        """`rfi_rows_versioned` per kind. Submittal: one joined read per chunk returning
+        `SubmittalRow`s (record without `source.raw` + derived values)."""
+        ...
+
+    def item_view_rows(self, project_id: str, kind: str, group: int | None
+                       ) -> list[StoredRfi | SubmittalRow]:
+        """`view_rows` per kind. Submittal: live, in-scope, NYA-marked, not ignored items
+        with `view_group = group` (None = the three groups), ordered by id (byte order)."""
+        ...
+
+    def item_group_counts(self, project_id: str, kind: str) -> dict[int, int]:
+        """`view_group_counts` per kind (`item_view_rows` sizes)."""
+        ...
+
+    def item_scope_ids(self, project_id: str, kind: str) -> set[str]:
+        """`scope_ids` per kind (live in-scope ids)."""
+        ...
+
+    def item_health(self, project_id: str, kind: str) -> dict:
+        """`view_health` per kind. Submittal: `detail_unread` = live, not ignored items
+        without a current detail read (never read, or read under another signature),
+        marked or not; `detail_failing` / `files_failing` = live, marked, not ignored items
+        whose last detail / files read failed; `gone` = marked, not ignored items deleted
+        at the source; `inaccessible` = live items the source refuses (ops only)."""
+        ...
+
     def get_submittal_derived(self, project_id: str, sid: str) -> dict | None:
         """SUBMITTAL_DERIVED_COLS + SUBMITTAL_CRAWL_COLS of the item (None where a row is
         missing); None when the item has no row at all."""
@@ -2382,13 +2484,22 @@ class Store(Protocol):
         stamps `row_updated_at`), and stays the same when a sync wrote nothing."""
         ...
 
-    def view_generation(self, project_id: str) -> str:
-        """An opaque version of everything a view result is built from (one cheap read): it
+    def view_generation(self, project_id: str, kind: str = "rfi") -> str:
+        """An opaque version of everything a `kind` view result is built from (one cheap
+        read). Per kind (Task 3): a write of one kind's items, views, decisions, highlight
+        rules, catalog or `:<kind>` config never moves another kind's value; the shared
+        people, project row and ACC identity move every kind's. Submittal: rows part =
+        `submittals`, `submittal_derived` and the decisions of submittal views; context part
+        = submittal views / highlight rules / catalog, `submittal_lookups`, its
+        `item_kind_state` row, `:submittal` config keys (+ `SUBMITTAL_SHARED_CONFIG_KEYS`)
+        and the shared inputs (`submittal_crawl` and internal columns never). RFI: it
         changes after any committed write to the project's RFIs, derived rows, decisions,
         views, settings / config (sync bookkeeping keys aside), catalog, labels, people,
         highlight rules, project row or ACC identity, and stays the same after reads and
-        after writes views never read (sync state, visits, tokens, audit, crawl signatures).
-        Process caches of view inputs and results key on it.
+        after writes views never read (sync state, visits, tokens, audit, crawl signatures),
+        other kinds' writes and `:<kind>` config keys. A decision of a view that no longer
+        exists stays in the RFI rows part. Process caches of view inputs and results key on
+        it.
         Format: `<rows part>#<context part>` (`split_generation`): the rows part moves with
         writes to RFI rows, derived rows and view decisions only, the context part with
         every other view input."""

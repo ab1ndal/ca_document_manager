@@ -127,7 +127,12 @@ from backend.store import (
     plan_submittal_derivation,
     rank_submittal_matches,
     submittal_stored_data,
+    SUBMITTAL_HEALTH_KEYS,
+    SUBMITTAL_SHARED_CONFIG_KEYS,
+    SubmittalRow,
+    check_view_kind,
 )
+from backend import item_kinds
 from backend.submittal_rules import IGNORED_STATES as SUBMITTAL_IGNORED_STATES
 from backend.submittal_rules import OPEN_STATES as SUBMITTAL_OPEN_STATES
 
@@ -300,19 +305,41 @@ class PgSyncLock:
 # not matter, unlike max(row_updated_at)); reads and row locks (FOR UPDATE) do not.
 _GEN_PART = ("(SELECT count(*) || ':' || COALESCE(sum(xmin::text::bigint), 0)"
              " FROM {t} WHERE {w})")
+# Per kind (Task 3): each kind's generation reads its own items, views, decisions, rules,
+# catalog and `:<kind>` config keys, plus the shared people, project row and ACC identity.
+# A decision of a deleted view (no `views` row) stays in the RFI rows part, as before.
+_RFI_KIND = "item_kind = 'rfi'"
 _GEN_ROWS = (("rfis", "project_id = %(p)s"),
              ("rfi_derived", "project_id = %(p)s"),
-             ("view_decisions", "project_id = %(p)s"))
+             ("view_decisions", "project_id = %(p)s AND view_id NOT IN (SELECT id FROM views"
+                                " WHERE project_id = %(p)s AND item_kind <> 'rfi')"))
 _GEN_CONTEXT = (("review_decisions", "project_id = %(p)s"),
-                ("views", "project_id = %(p)s"),
-                ("highlight_rules", "project_id = %(p)s"),
-                ("catalog_fields", "project_id = %(p)s"),
-                ("catalog_options", "project_id = %(p)s"),
-                ("catalog_versions", "project_id = %(p)s"),
+                ("views", f"project_id = %(p)s AND {_RFI_KIND}"),
+                ("highlight_rules", f"project_id = %(p)s AND {_RFI_KIND}"),
+                ("catalog_fields", f"project_id = %(p)s AND {_RFI_KIND}"),
+                ("catalog_options", f"project_id = %(p)s AND {_RFI_KIND}"),
+                ("catalog_versions", f"project_id = %(p)s AND {_RFI_KIND}"),
                 ("attribute_labels", "project_id = %(p)s"),
                 ("people", "project_id = %(p)s"),
-                ("app_config", "project_id = %(p)s AND key <> ALL(%(skip)s)"),
+                ("app_config", "project_id = %(p)s AND key <> ALL(%(skip)s)"
+                               " AND NOT (key LIKE ANY(%(kinded)s))"),
                 ("projects", "id = %(p)s"))
+_SUB_KIND = "item_kind = 'submittal'"
+_SUB_GEN_ROWS = (("submittals", "project_id = %(p)s"),
+                 ("submittal_derived", "project_id = %(p)s"),
+                 ("view_decisions", "project_id = %(p)s AND view_id IN (SELECT id FROM views"
+                                    f" WHERE project_id = %(p)s AND {_SUB_KIND})"))
+_SUB_GEN_CONTEXT = (("views", f"project_id = %(p)s AND {_SUB_KIND}"),
+                    ("highlight_rules", f"project_id = %(p)s AND {_SUB_KIND}"),
+                    ("catalog_fields", f"project_id = %(p)s AND {_SUB_KIND}"),
+                    ("catalog_options", f"project_id = %(p)s AND {_SUB_KIND}"),
+                    ("catalog_versions", f"project_id = %(p)s AND {_SUB_KIND}"),
+                    ("submittal_lookups", "project_id = %(p)s"),
+                    ("item_kind_state", f"project_id = %(p)s AND {_SUB_KIND}"),
+                    ("people", "project_id = %(p)s"),
+                    ("app_config", "project_id = %(p)s AND key <> ALL(%(skip)s)"
+                                   " AND (key LIKE %(suffix)s OR key = ANY(%(shared)s))"),
+                    ("projects", "id = %(p)s"))
 # The ACC identity by content, not row version: the token refresh (hourly) bumps only its
 # `credentials_version` (tokens are no view input), which must not reset every view cache;
 # any other column change (reconnect, disconnect, identity re-pick) moves it. Connection
@@ -320,19 +347,32 @@ _GEN_CONTEXT = (("review_decisions", "project_id = %(p)s"),
 _GEN_IDENTITY = ("(SELECT count(*) || ':' || COALESCE(md5(string_agg("
                  "(to_jsonb(i) - 'credentials_version')::text, '')), '')"
                  " FROM acc_identity i WHERE id = %(p)s)")
-# rows part (RFI rows, derived rows, view decisions) GENERATION_SEP context part
-_VIEW_GENERATION_SQL = (
-    "SELECT concat_ws('|', " + ", ".join(_GEN_PART.format(t=t, w=w) for t, w in _GEN_ROWS)
-    + f") || '{GENERATION_SEP}' || concat_ws('|', "
-    + ", ".join(_GEN_PART.format(t=t, w=w) for t, w in _GEN_CONTEXT)
-    + ", " + _GEN_IDENTITY
-    + ", (SELECT count(*) FROM acc_credentials WHERE id = %(p)s))")
+
+
+def _generation_sql(rows, context) -> str:
+    """rows part (items, derived rows, view decisions) GENERATION_SEP context part."""
+    return ("SELECT concat_ws('|', " + ", ".join(_GEN_PART.format(t=t, w=w) for t, w in rows)
+            + f") || '{GENERATION_SEP}' || concat_ws('|', "
+            + ", ".join(_GEN_PART.format(t=t, w=w) for t, w in context)
+            + ", " + _GEN_IDENTITY
+            + ", (SELECT count(*) FROM acc_credentials WHERE id = %(p)s))")
+
+
+_VIEW_GENERATION_SQL = _generation_sql(_GEN_ROWS, _GEN_CONTEXT)
+_SUB_GENERATION_SQL = _generation_sql(_SUB_GEN_ROWS, _SUB_GEN_CONTEXT)
+# `:<kind>` config keys of the non-RFI kinds (LIKE patterns; no `_` / `%` in a kind name)
+_KINDED_CONFIG = [f"%:{k}" for k in item_kinds.ALL_KINDS if k != item_kinds.RFI]
 # NYA internal columns: never view inputs. Their own fingerprint (`internal_stamp`) uses the
 # same count + sum(xmin) technique, so a write committing late with an older updated_at still
 # changes it.
-_INTERNAL_STAMP_SQL = ("SELECT concat_ws('|', "
-                       + _GEN_PART.format(t="internal_values", w="project_id = %(p)s") + ", "
-                       + _GEN_PART.format(t="internal_columns", w="project_id = %(p)s") + ")")
+# Per kind (Task 3): columns of the kind, values joined through their column's kind.
+_INTERNAL_STAMP_SQL = (
+    "SELECT concat_ws('|', (SELECT count(*) || ':' || COALESCE(sum(v.xmin::text::bigint), 0)"
+    " FROM internal_values v JOIN internal_columns c"
+    " ON c.project_id = v.project_id AND c.id = v.column_id"
+    " WHERE v.project_id = %(p)s AND c.item_kind = %(k)s), "
+    + _GEN_PART.format(t="internal_columns", w="project_id = %(p)s AND item_kind = %(k)s")
+    + ")")
 _ICOL_SQL_COLS = ", ".join(c for c, _ in ic.COLUMN_FIELDS)
 # full-row upsert of a planned column row (columns are constants, never input)
 _UPSERT_ICOL = (f"INSERT INTO internal_columns (project_id, {_ICOL_SQL_COLS})"
@@ -348,9 +388,11 @@ _UPSERT_ICOL = (f"INSERT INTO internal_columns (project_id, {_ICOL_SQL_COLS})"
 # `%(n)s` (NULL = whole): Notes come as their first n + 1 characters, one extraction each
 # (jsonb -> text of whole 2 kB notes was most of the read: ~130 ms for 6.5k); `_icol_values`
 # cuts the ones longer than n.
+# The kind is a literal per statement (`item_kinds.ALL_KINDS`, constants): the RFI text is
+# today's, so callers and plans of the RFI statement keep their parameters.
 _ICOLS_LISTABLE = (
     "WITH c AS MATERIALIZED (SELECT id, type FROM internal_columns"
-    " WHERE project_id = %(p)s AND item_kind = %(kind)s AND id = ANY(%(cols)s)"
+    " WHERE project_id = %(p)s AND item_kind = 'rfi' AND id = ANY(%(cols)s)"
     " AND archived_at IS NULL"
     " AND (scope = 'project' OR (view_id = %(view)s AND view_created_at = %(created)s)))")
 _ICOLS_AGG = (
@@ -373,6 +415,11 @@ _INTERNAL_VALUES_BY_ID_SQL = (
     " JOIN LATERAL (SELECT x.item_id, x.value, x.version FROM internal_values x"
     " WHERE x.project_id = %(p)s AND x.column_id = c.id AND x.item_id = i.id OFFSET 0) v"
     " ON true GROUP BY c.id, c.type")
+# (all values, given ids) per kind; "rfi" is exactly the two statements above
+_INTERNAL_VALUES_BY_KIND = {
+    k: (_INTERNAL_VALUES_SQL.replace("item_kind = 'rfi'", f"item_kind = '{k}'", 1),
+        _INTERNAL_VALUES_BY_ID_SQL.replace("item_kind = 'rfi'", f"item_kind = '{k}'", 1))
+    for k in item_kinds.ALL_KINDS}
 
 
 def _icol_values(row, preview: int | None) -> tuple[str, ic.ColumnValues]:
@@ -560,6 +607,42 @@ def _seen_by_param(keys):
     """`nya_seen_by` as a parameter: a sorted JSON list, SQL NULL when empty."""
     keys = sorted(set(keys or ()))
     return Jsonb(keys) if keys else None
+
+
+# The view path's submittal row (Task 3): the record without `source.raw` + the derived view
+# inputs, in one joined read (`_sub_row` builds every `SubmittalRow`: bulk, single, decision)
+_SUB_ROW_COLS = ", ".join([
+    *("s.data #- '{source,raw}'" if c == "s.data" else c for c in _SUB_COL_NAMES),
+    "d.parties", "d.revisions", "d.received_at", "d.responded_at",
+    "COALESCE(jsonb_array_length(d.files), 0)",
+    "ARRAY(SELECT f.e->>'name' FROM jsonb_array_elements(COALESCE(d.files, '[]'::jsonb))"
+    " WITH ORDINALITY AS f(e, n) WHERE jsonb_typeof(f.e->'name') = 'string' ORDER BY f.n)"])
+# `submittals` + `submittal_derived` row versions (never `submittal_crawl`)
+_SUB_ROW_VERSION = "s.xmin::text || ':' || COALESCE(d.xmin::text, '0')"
+# the view list: live AND in_scope AND marked AND grouped AND not ignored
+_SUB_VIEW_WHERE = ("s.project_id = %(pid)s AND s.deleted_at IS NULL AND s.in_scope"
+                   " AND d.nya_first_seen_at IS NOT NULL AND d.view_group IS NOT NULL"
+                   f" AND NOT {_SUB_IGNORED}")
+_SUB_HEALTH_SQL = (
+    "SELECT"
+    f"  count(*) FILTER (WHERE s.deleted_at IS NULL AND NOT {_SUB_IGNORED}"
+    f"    AND (c.detail_read_at IS NULL OR c.detail_sig IS DISTINCT FROM {_SUB_SIG})),"
+    "  count(*) FILTER (WHERE s.deleted_at IS NULL AND d.nya_first_seen_at IS NOT NULL"
+    f"    AND NOT {_SUB_IGNORED} AND c.detail_error IS NOT NULL),"
+    "  count(*) FILTER (WHERE s.deleted_at IS NULL AND d.nya_first_seen_at IS NOT NULL"
+    f"    AND NOT {_SUB_IGNORED} AND c.files_error IS NOT NULL),"
+    "  count(*) FILTER (WHERE s.deleted_at IS NOT NULL AND d.nya_first_seen_at IS NOT NULL"
+    f"    AND NOT {_SUB_IGNORED}),"
+    "  count(*) FILTER (WHERE s.deleted_at IS NULL AND d.inaccessible_at IS NOT NULL)"
+    f" FROM {_SUB_FROM_ALL} WHERE s.project_id = %s")
+
+
+def _sub_row(row) -> SubmittalRow:
+    n = len(_SUB_COL_NAMES)
+    parties, revisions, received, responded, count, names = row[n:]
+    return SubmittalRow(item=_submittal(row[:n]), parties=list(parties or []),
+                        revisions=revisions, received_at=received, responded_at=responded,
+                        files_count=int(count), file_names=tuple(names or ()))
 
 
 
@@ -1601,9 +1684,11 @@ class PostgresStore:
         return [ic.column_out(c, views) for c in cols
                 if include_archived or c["archivedAt"] is None]
 
-    def internal_stamp(self, project_id) -> str:
+    def internal_stamp(self, project_id, kind="rfi") -> str:
+        check_view_kind(kind)
         with self._tx() as conn:
-            return conn.execute(_INTERNAL_STAMP_SQL, {"p": project_id}).fetchone()[0]
+            return conn.execute(_INTERNAL_STAMP_SQL, {"p": project_id, "k": kind}
+                                ).fetchone()[0]
 
     def get_view_decision(self, project_id, view_id, rfi_id) -> ViewDecision | None:
         with self._tx() as conn:
@@ -1721,12 +1806,12 @@ class PostgresStore:
 
     def get_internal_values(self, project_id, column_ids, view_id, view_created_at,
                             rfi_ids=None, *, preview=None, kind="rfi"):
-        sql = _INTERNAL_VALUES_SQL if rfi_ids is None else _INTERNAL_VALUES_BY_ID_SQL
+        check_view_kind(kind)
+        sql = _INTERNAL_VALUES_BY_KIND[kind][0 if rfi_ids is None else 1]
         with self._tx() as conn:
             rows = conn.execute(sql, {"p": project_id, "cols": list(column_ids),
                                       "view": view_id, "created": view_created_at,
-                                      "items": list(rfi_ids or []), "n": preview,
-                                      "kind": kind}).fetchall()
+                                      "items": list(rfi_ids or []), "n": preview}).fetchall()
         return dict(_icol_values(r, preview) for r in rows)
 
     @staticmethod
@@ -2553,11 +2638,98 @@ class PostgresStore:
                 (project_id,)).fetchone()
         return f"{int(count)}:{last.isoformat() if last else ''}"
 
-    def view_generation(self, project_id) -> str:
+    def view_generation(self, project_id, kind="rfi") -> str:
+        check_view_kind(kind)
+        args = {"p": project_id, "skip": list(VIEW_GENERATION_SKIP_CONFIG)}
+        if kind == item_kinds.RFI:
+            sql, args["kinded"] = _VIEW_GENERATION_SQL, _KINDED_CONFIG
+        else:
+            sql = _SUB_GENERATION_SQL
+            args.update(suffix=f"%:{kind}", shared=list(SUBMITTAL_SHARED_CONFIG_KEYS))
         with self._tx() as conn:
-            (gen,) = conn.execute(_VIEW_GENERATION_SQL, {
-                "p": project_id, "skip": list(VIEW_GENERATION_SKIP_CONFIG)}).fetchone()
+            (gen,) = conn.execute(sql, args).fetchone()
         return str(gen)
+
+    # ------------------------------------------------------------ kind-addressed reads
+    # For "rfi" each returns today's method's result (RFI callers keep calling those).
+
+    def item_versions(self, project_id, kind) -> dict[str, str]:
+        check_view_kind(kind)
+        if kind == item_kinds.RFI:
+            return self.rfi_versions(project_id)
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT s.id, {_SUB_ROW_VERSION} FROM {_SUB_FROM}"
+                " WHERE s.project_id = %s AND s.deleted_at IS NULL", (project_id,)).fetchall()
+        return {r[0]: r[1] for r in rows}
+
+    def item_rows_versioned(self, project_id, kind, ids) -> dict:
+        check_view_kind(kind)
+        if kind == item_kinds.RFI:
+            return self.rfi_rows_versioned(project_id, ids)
+        sql = (f"SELECT {_SUB_ROW_VERSION}, s.in_scope, {_SUB_ROW_COLS} FROM {_SUB_FROM}"
+               " WHERE s.project_id = %s AND s.deleted_at IS NULL")
+        params: tuple = (project_id,)
+        if ids is not None:
+            ids = sorted({str(i) for i in ids})
+            if not ids:
+                return {}
+            sql += " AND s.id = ANY(%s)"
+            params = (project_id, ids)
+        with self._tx() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        out = {}
+        for r in rows:
+            row = _sub_row(r[2:])
+            out[row.item.id] = (r[0], row, bool(r[1]))
+        return out
+
+    def get_submittal_row(self, project_id, sid) -> SubmittalRow | None:
+        with self._tx() as conn:
+            row = conn.execute(f"SELECT {_SUB_ROW_COLS} FROM {_SUB_FROM}"
+                               " WHERE s.project_id = %s AND s.id = %s",
+                               (project_id, sid)).fetchone()
+        return _sub_row(row) if row else None
+
+    def item_view_rows(self, project_id, kind, group) -> list:
+        check_view_kind(kind)
+        if kind == item_kinds.RFI:
+            return self.view_rows(project_id, group)
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT {_SUB_ROW_COLS} FROM {_SUB_FROM} WHERE {_SUB_VIEW_WHERE}"
+                " AND (%(g)s::smallint IS NULL OR d.view_group = %(g)s::smallint)"
+                " ORDER BY s.id COLLATE \"C\"", {"pid": project_id, "g": group}).fetchall()
+        return [_sub_row(r) for r in rows]
+
+    def item_group_counts(self, project_id, kind) -> dict[int, int]:
+        check_view_kind(kind)
+        if kind == item_kinds.RFI:
+            return self.view_group_counts(project_id)
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT d.view_group, count(*) FROM {_SUB_FROM} WHERE {_SUB_VIEW_WHERE}"
+                " GROUP BY d.view_group", {"pid": project_id}).fetchall()
+        out = dict.fromkeys(VIEW_GROUPS.values(), 0)
+        out.update({int(g): int(n) for g, n in rows if g in out})
+        return out
+
+    def item_scope_ids(self, project_id, kind) -> set[str]:
+        check_view_kind(kind)
+        if kind == item_kinds.RFI:
+            return self.scope_ids(project_id)
+        with self._tx() as conn:
+            rows = conn.execute("SELECT id FROM submittals WHERE project_id = %s"
+                                " AND deleted_at IS NULL AND in_scope", (project_id,)).fetchall()
+        return {r[0] for r in rows}
+
+    def item_health(self, project_id, kind) -> dict:
+        check_view_kind(kind)
+        if kind == item_kinds.RFI:
+            return self.view_health(project_id)
+        with self._tx() as conn:
+            row = conn.execute(_SUB_HEALTH_SQL, (project_id,)).fetchone()
+        return dict(zip(SUBMITTAL_HEALTH_KEYS, (int(n) for n in row)))
 
     def rfi_versions(self, project_id) -> dict[str, str]:
         with self._tx() as conn:
@@ -2606,10 +2778,11 @@ class PostgresStore:
         return {r[0]: ViewDecision(*r) for r in rows}
 
     def decide_view_atomic(self, project_id, view_id, rfi_id, decision, expected_version,
-                           expected_signature, evaluate, decided_by) -> ViewDecision:
+                           expected_signature, evaluate, decided_by, *,
+                           kind="rfi") -> ViewDecision:
         version, now = self._decide("view_decisions", project_id, view_id, rfi_id, decision,
                                     expected_version, expected_signature, evaluate,
-                                    decided_by)
+                                    decided_by, kind=kind)
         return ViewDecision(rfi_id=rfi_id, view_id=view_id, decision=decision,
                             signature=expected_signature, version=version, decided_at=now,
                             decided_by=decided_by)
@@ -2623,19 +2796,27 @@ class PostgresStore:
                 f" ON CONFLICT (project_id, {col}, rfi_id) {on_conflict}")
 
     def _decide(self, table, project_id, key, rfi_id, decision, expected_version,
-                expected_signature, evaluate, decided_by) -> tuple[int, datetime]:
+                expected_signature, evaluate, decided_by, *,
+                kind="rfi") -> tuple[int, datetime]:
         """The compare-and-set of `decide_view_atomic` on `table` (keyed by `key`), in one
-        transaction. Returns (new version, decided_at)."""
+        transaction, with the item row of `kind` locked. Returns (new version, decided_at)."""
+        check_view_kind(kind)
         if decision not in DECISIONS:
             raise ValueError(f"invalid decision {decision!r}")
         now = self.now()
         col = _DECISION_KEY[table]
         with self._tx() as conn:
-            row = conn.execute(
-                f"SELECT {_RFI_COLS} FROM {_RFI_FROM} WHERE r.project_id = %s AND r.id = %s"
-                " FOR UPDATE OF r",
-                (project_id, rfi_id)).fetchone()
-            stored = _rfi(row) if row else None
+            if kind == item_kinds.RFI:
+                row = conn.execute(
+                    f"SELECT {_RFI_COLS} FROM {_RFI_FROM} WHERE r.project_id = %s"
+                    " AND r.id = %s FOR UPDATE OF r",
+                    (project_id, rfi_id)).fetchone()
+                stored = _rfi(row) if row else None
+            else:
+                row = conn.execute(
+                    f"SELECT {_SUB_ROW_COLS} FROM {_SUB_FROM} WHERE s.project_id = %s"
+                    " AND s.id = %s FOR UPDATE OF s", (project_id, rfi_id)).fetchone()
+                stored = _sub_row(row) if row else None
             sig, eligible = evaluate(stored)
             if not eligible or sig != expected_signature:
                 raise Conflict()
