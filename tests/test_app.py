@@ -251,6 +251,7 @@ PROTECTED = [
     ("GET", f"{BASE}/audit", None, "manage_members"),
     ("POST", f"{BASE}/audit/export", {"kind": "excel", "view": "INC 3", "rows": 1}, "export"),
     ("GET", f"{BASE}/fields", None, "view"),
+    ("GET", f"{BASE}/dashboard", None, "view"),
     ("PATCH", f"{BASE}/fields/status", {"hidden": True, "version": 0}, "edit_settings"),
     ("PATCH", f"{BASE}/fields/status/options/open", {"hidden": True, "version": 0}, "edit_settings"),
     ("POST", f"{BASE}/fields/import", None, "edit_settings"),

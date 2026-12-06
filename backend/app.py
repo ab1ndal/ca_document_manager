@@ -58,6 +58,7 @@ from backend import obs
 from backend.acc import stats as acc_stats
 from backend.acc.client import authorize_url, safe_filename
 from backend.app_conditions import VIEW_DECISION_ERRORS, add_condition_routes, stored_view
+from backend.app_dashboard import add_dashboard_routes
 from backend.app_fields import (  # noqa: F401 - IMPORT_* re-exported
     IMPORT_MAX_BYTES,
     IMPORT_MAX_CELLS,
@@ -209,7 +210,7 @@ class FileBody(BaseModel):
 
 class ExportAuditBody(BaseModel):
     """A client-side export (built in the browser from a view) reported for the audit log."""
-    kind: Literal["excel", "inc3_log"]
+    kind: Literal["excel", "inc3_log", "dashboard"]
     view: str = Field("", max_length=200)
     group: str | None = Field(None, max_length=40)
     rows: int = Field(0, ge=0, le=1_000_000)
@@ -1005,6 +1006,7 @@ def _add_routes(app: FastAPI) -> None:
             return _error("seen_moved", 409)
         return {"ok": True}
 
+    add_dashboard_routes(app)  # GET /api/projects/{pid}/dashboard
     add_condition_routes(app)  # saved views, Try it, schema, settings (/views/order first)
     add_highlight_routes(app)  # /highlight-rules (/highlight-rules/order first)
     add_internal_routes(app)  # NYA internal columns, values, log layouts
