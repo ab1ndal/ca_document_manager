@@ -822,7 +822,7 @@ def test_admin_health_flags_non_conditions_project(env):
     assert env.http.get("/api/admin/health", headers=PM_AUTH).status_code == 403
 
 
-def test_settings_put_on_legacy_row_after_c2(env, prod_catalog):
+def test_settings_put_on_legacy_row_after_c2(env):
     """A legacy row (made without the store API, which refuses it): settings PUT and the
     starter views are refused 409 `conditions_not_enabled` with nothing written; the views
     list says `legacy`; a view group is still served through the conditions path."""
@@ -1155,13 +1155,6 @@ MISSING_WARNING = ('The Increment field isn\'t used to place RFIs: no field name
 
 
 @pytest.fixture
-def prod_catalog(monkeypatch):
-    """The production field source (the project catalog), so a field is named only when the
-    test names it (conftest defaults tests to the legacy field list)."""
-    monkeypatch.setenv("FIELD_CATALOG_SOURCE", "catalog")
-
-
-@pytest.fixture
 def fast_lock(monkeypatch):
     import backend.app_conditions as ac
     monkeypatch.setattr(ac, "SETTINGS_LOCK_RETRY", 0.02)
@@ -1229,7 +1222,7 @@ def _rows(env, view_id, group="all"):
     return r.json()
 
 
-def test_starter_all_creates_one_shared_view(env, prod_catalog):
+def test_starter_all_creates_one_shared_view(env):
     _fresh_conditions(env)
     r = _starter(env, {"preset": "all"})
     assert r.status_code == 201, r.text
@@ -1242,7 +1235,7 @@ def test_starter_all_creates_one_shared_view(env, prod_catalog):
     assert actions[:2] == ["views_created_from_starter", "view_created"]
 
 
-def test_starter_increments_with_existing_tag_set(senv, prod_catalog):
+def test_starter_increments_with_existing_tag_set(senv):
     v = senv.store.get_settings_doc(P, "tag_sets:rfi")["version"]
     phase = {"id": "phase", "name": "Phase", "word": "Phase", "values": {"from": 1, "to": 3},
              "misspellings": []}
@@ -1255,7 +1248,7 @@ def test_starter_increments_with_existing_tag_set(senv, prod_catalog):
     assert gone.status_code == 409  # views exist now (checked first)
 
 
-def test_starter_increments_creates_tag_set_then_views(senv, prod_catalog):
+def test_starter_increments_creates_tag_set_then_views(senv):
     r = _starter(senv, INC_BODY)
     assert r.status_code == 201, r.text
     assert _shared_names(senv) == [f"INC {n}" for n in range(1, 7)] + ["All RFIs"]
@@ -1272,7 +1265,7 @@ def test_starter_increments_creates_tag_set_then_views(senv, prod_catalog):
     assert audit[0]["detail"] == {"preset": "increments", "count": 7, "tagSet": "inc"}
 
 
-def test_increment_starter_leaves_no_rfi_unlisted(senv, prod_catalog):
+def test_increment_starter_leaves_no_rfi_unlisted(senv):
     store = senv.store
     inc2 = fx.make_rfi(title="INC 2 - Plates", customAttributes=[fx.increment_attr(None)])
     plain = fx.make_rfi(title="Plain question", customAttributes=[fx.increment_attr(None)])
@@ -1296,13 +1289,13 @@ def test_increment_starter_leaves_no_rfi_unlisted(senv, prod_catalog):
     assert plain["id"] not in inc_only and inc2["id"] in inc_only  # All RFIs is what lists it
 
 
-def test_increment_starter_without_all_creates_only_increments(senv, prod_catalog):
+def test_increment_starter_without_all_creates_only_increments(senv):
     r = _starter(senv, {**INC_BODY, "withAll": False})
     assert r.status_code == 201, r.text
     assert _shared_names(senv) == [f"INC {n}" for n in range(1, 7)]
 
 
-def test_starter_refuses_when_shared_views_exist(senv, prod_catalog):
+def test_starter_refuses_when_shared_views_exist(senv):
     assert _starter(senv, {"preset": "all"}).status_code == 201
     n_audit, n_tags = len(senv.store.list_audit(P)), senv.store.get_settings_doc(
         P, "tag_sets:rfi")["version"]
@@ -1318,7 +1311,7 @@ def test_starter_refuses_when_shared_views_exist(senv, prod_catalog):
 @pytest.mark.parametrize("role,headers,status", [
     ("staff", AUTH, 403), ("unassigned principal", PRINCIPAL_AUTH, 403), ("pm", PM_AUTH, 201),
     ("assigned principal", PRINCIPAL_AUTH, 201), ("admin", ADMIN_AUTH, 201)])
-def test_starter_access(clock, preset, role, headers, status, prod_catalog):
+def test_starter_access(clock, preset, role, headers, status):
     from backend.access import Access, allowed
     from tests.test_app import PRINCIPAL
     env = _synced_project_with_increment_field(make(clock, views=False))
@@ -1347,7 +1340,7 @@ def test_increment_rules_route_triggers_prewarm():
 
 
 @pytest.mark.parametrize("problem", ["missing", "ambiguous"])
-def test_starter_missing_increment_field_notice(env, problem, prod_catalog):
+def test_starter_missing_increment_field_notice(env, problem):
     _fresh_conditions(env)
     _synced(env)
     if problem == "ambiguous":
@@ -1368,7 +1361,7 @@ def test_starter_missing_increment_field_notice(env, problem, prod_catalog):
     assert v3["base_filter"] == PR.increment_base_filter(3, None, ts)
 
 
-def test_starter_increments_refused_before_first_sync(env, prod_catalog):
+def test_starter_increments_refused_before_first_sync(env):
     _fresh_conditions(env)
     _name_increment_field(env)
     n_audit = len(env.store.list_audit(P))
@@ -1380,7 +1373,7 @@ def test_starter_increments_refused_before_first_sync(env, prod_catalog):
     assert _starter(env, INC_BODY).status_code == 201
 
 
-def test_starter_all_needs_no_sync(env, prod_catalog):
+def test_starter_all_needs_no_sync(env):
     _fresh_conditions(env)
     assert _starter(env, {"preset": "all"}).status_code == 201
 
@@ -1394,7 +1387,7 @@ def _type_only_starter(env):
     return {v["name"]: v for v in r.json()["views"]}
 
 
-def test_views_listing_flags_increment_views_built_without_field(env, prod_catalog):
+def test_views_listing_flags_increment_views_built_without_field(env):
     views = _type_only_starter(env)
     out = listed(env, PM_AUTH)
     assert out["notices"] == [] and not any(v["rulesWithoutIncrementField"]
@@ -1415,7 +1408,7 @@ def test_views_listing_flags_increment_views_built_without_field(env, prod_catal
     assert out["notices"] == ["5 increment views don't use the Increment field yet."]
 
 
-def test_increment_rules_rebuild(env, fast_lock, prod_catalog):
+def test_increment_rules_rebuild(env, fast_lock):
     store = env.store
     field_only = fx.make_rfi(title="Plain question", question="",
                              customAttributes=[fx.increment_attr(3)])
@@ -1465,7 +1458,7 @@ def test_increment_rules_rebuild(env, fast_lock, prod_catalog):
 
 @pytest.mark.parametrize("tag_set,want_id", [
     ({"word": "Phase", "from": 1, "to": 4}, "phase"), ({"word": "INC", "from": 2, "to": 7}, "inc")])
-def test_starter_views_compile_for_any_tag_set(senv, tag_set, want_id, prod_catalog):
+def test_starter_views_compile_for_any_tag_set(senv, tag_set, want_id):
     store = senv.store
     t7 = fx.make_rfi(title="INC 7 - Plates", customAttributes=[fx.increment_attr(3)])
     store.upsert_detail_rows(P, [t7])
@@ -1482,7 +1475,7 @@ def test_starter_views_compile_for_any_tag_set(senv, tag_set, want_id, prod_cata
         assert t7["id"] in {x["id"] for x in _rows(senv, inc7["id"])["review"]}
 
 
-def test_starter_refuses_more_increments_than_a_rule_holds(senv, prod_catalog):
+def test_starter_refuses_more_increments_than_a_rule_holds(senv):
     r = _starter(senv, {"preset": "increments", "tagSet": {"word": "INC", "from": 1, "to": 10}})
     assert (r.status_code, r.json()) == (422, {"error": "invalid_tag_set",
                                                "messages": ["Up to 6 increments."]})
@@ -1495,7 +1488,7 @@ def test_starter_refuses_more_increments_than_a_rule_holds(senv, prod_catalog):
      "misspellings": []},
     {"id": "other", "name": "increment", "word": "INC", "values": {"from": 1, "to": 6},
      "misspellings": []}])
-def test_starter_tag_set_exists(senv, saved, prod_catalog):
+def test_starter_tag_set_exists(senv, saved):
     v = senv.store.get_settings_doc(P, "tag_sets:rfi")["version"]
     senv.store.put_settings_doc(P, "tag_sets:rfi", [saved], v, BY)
     r = _starter(senv, INC_BODY)
@@ -1504,7 +1497,7 @@ def test_starter_tag_set_exists(senv, saved, prod_catalog):
     assert _shared_names(senv) == []
 
 
-def test_starter_tag_set_sync_running(senv, fast_lock, prod_catalog):
+def test_starter_tag_set_sync_running(senv, fast_lock):
     with _lock_held(senv.store):
         r = _starter(senv, INC_BODY)
     assert (r.status_code, r.json()) == (409, {"error": "sync_running"})

@@ -24,8 +24,7 @@ from backend import flags as flag_rules
 from backend import highlights, inc3_log
 from backend.attachments import display_files
 from backend.activity import received_fallback
-from backend.catalog import Catalog, default_source, load_catalog
-from backend.catalog_legacy import LEGACY_VERSION
+from backend.catalog import Catalog, load_catalog
 from backend.conditions import project as cproject
 from backend.conditions.engine import Compiled, CompiledBase, compile_base
 from backend.conditions.engine import compile as compile_condition
@@ -38,7 +37,6 @@ from backend.errors import Conflict, NotFound
 from backend.history import activity_timeline, comment_list, replace_mentions
 from backend.fields import (
     ROW_META,
-    custom_field_order,
     flatten_custom_attributes,
     matches_query,
     parse_query,
@@ -1157,7 +1155,6 @@ def _name_mentions(flat: dict, people: dict) -> None:
 
 class ViewService:
     def __init__(self, store, project_id: str, now: Callable[[], datetime] | None = None, *,
-                 catalog_source: str | None = None,
                  highlight_source: str | None = None, highlight_shadow: bool = True,
                  prewarm: GroupPrewarmer | None = None, prewarm_store=None,
                  generation_ttl: float = 0.0):
@@ -1178,8 +1175,6 @@ class ViewService:
         self._catalog_owner: ViewService = self
         self.project_id = project_id
         self.now = now or getattr(store, "now", None) or (lambda: datetime.now(timezone.utc))
-        # None = `FIELD_CATALOG_SOURCE`, read per request (switching needs no rebuild)
-        self.catalog_source = catalog_source
         # None = the project's `highlight_source`, read per request; else an in-process override
         self.highlight_source = highlight_source
         # False: the legacy source never compares with (or counts) the project's rules
@@ -1195,20 +1190,12 @@ class ViewService:
     def _catalog(self, store=None) -> Catalog:
         """The project's field catalog; built once per request (`_context` / `rfi_detail`),
         never per RFI. `store`: read through it instead (`rfi_detail`'s read-once store)."""
-        return load_catalog(store if store is not None else self.store, self.project_id,
-                            source=self.catalog_source)
+        return load_catalog(store if store is not None else self.store, self.project_id)
 
     @staticmethod
     def _detail_order(catalog: Catalog) -> list[str]:
-        """Visible custom field keys in detail-panel order: the catalog's order, except that the
-        legacy source keeps today's order (field-list fields in file order, then learned names
-        by `norm_attr_name`), so UCSF is unchanged until the switch (removed in Task 17)."""
-        keys = [f.key for f in catalog.fields if f.origin == "custom" and f.visible]
-        if catalog.version == LEGACY_VERSION:
-            rank = {k: i for i, k in enumerate(
-                custom_field_order({"attributes": catalog.attribute_names()}))}
-            keys.sort(key=lambda k: rank.get(k, len(rank)))
-        return keys
+        """Visible custom field keys in detail-panel order: the catalog's order."""
+        return [f.key for f in catalog.fields if f.origin == "custom" and f.visible]
 
     def _highlight_source(self, project: dict | None = None) -> str:
         """`legacy` | `rules`: the override, else the project's column (a project without a
@@ -1788,11 +1775,9 @@ class ViewService:
                             evaluated=len(todo), reused=len(rfis) - len(todo))
 
     def _ctx_key(self, gen: str, kind) -> tuple:
-        """What a cached request context depends on besides the store (`gen`): the catalog
-        source (`FIELD_CATALOG_SOURCE` when not overridden) and the Pacific date ("today" of
-        date conditions)."""
-        return (gen, kind, self.catalog_source or default_source(),
-                self.now().astimezone(PT).date())
+        """What a cached request context depends on besides the store (`gen`): the Pacific date
+        ("today" of date conditions)."""
+        return (gen, kind, self.now().astimezone(PT).date())
 
     def _cached_ctx(self, gen: str | None, kind, build: Callable[[], Any]):
         """`build()` (a request context), reused while `gen` and `_ctx_key` are unchanged
@@ -1815,13 +1800,13 @@ class ViewService:
         decision: the view generation's context part (views, settings, rules, catalog,
         people, config, project row, ACC identity: any write to them starts the memo over),
         the Pacific date the results are computed with (`cctx.now_pt`'s, the date of the
-        cached context: never the clock's now, which may be past midnight already), the
-        catalog source, and both catalogs of the request (the conditions one holds
+        cached context: never the clock's now, which may be past midnight already) and both
+        catalogs of the request (the conditions one holds
         Discipline / Category values read from every RFI)."""
         key = (id(self._cache_store), self.project_id, view["id"],
                fields if not isinstance(fields, list) else tuple(fields), saved_query,
                highlight_shadow, self.highlight_source, self.highlight_shadow)
-        context = (split_generation(gen)[1], self.catalog_source or default_source(),
+        context = (split_generation(gen)[1],
                    cctx.now_pt.astimezone(PT).date(), ctx["catalog"], cctx.catalog)
         return ROW_MEMOS.get(key, context, self._cache_store)
 
@@ -1904,7 +1889,6 @@ class ViewService:
             return self
         if self._prewarm_view is None:
             sib = ViewService(self.prewarm_store, self.project_id, now=self.now,
-                              catalog_source=self.catalog_source,
                               highlight_source=self.highlight_source,
                               highlight_shadow=self.highlight_shadow)
             sib._cache_store = self._cache_store

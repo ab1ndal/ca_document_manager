@@ -336,8 +336,9 @@ class _Unset:
 UNSET: Any = _Unset()  # "leave unchanged" for update_catalog_field / update_catalog_option
 CATALOG_ITEM_KINDS = ("rfi",)
 MAX_CATALOG_NAME_LENGTH = 120
-# set_catalog_names source -> the column it writes ("seed" = the legacy seed, a manual name)
-CATALOG_NAME_COLUMNS = {"import": "name_import", "sync": "name_sync", "seed": "name_manual"}
+# set_catalog_names source -> the column it writes (manual names: `update_catalog_field` /
+# `update_catalog_option`, the editor)
+CATALOG_NAME_COLUMNS = {"import": "name_import", "sync": "name_sync"}
 CATALOG_FIELD_COLS = ("field_key", "origin", "name_sync", "name_import", "name_manual",
                       "value_kind", "hidden", "first_seen_at", "last_seen_at", "updated_at",
                       "updated_by")
@@ -1721,7 +1722,7 @@ class Store(Protocol):
     def set_catalog_names(self, project_id: str, kind: str, source: str,
                           fields: dict[str, str], options: dict[str, dict[str, str]],
                           by: str, *, clear: dict | None = None) -> dict[str, int]:
-        """Write only `name_<source>` (`"seed"` writes `name_manual`), creating missing custom
+        """Write only `name_<source>` (`import` | `sync`), creating missing custom
         field/option rows (unseen, `value_kind` unknown); `clear` empties that column of rows
         still holding an expected name (compare-and-clear); see `plan_names`. Returns
         `{"fields": n, "options": n}` changed (written or cleared)."""

@@ -23,6 +23,29 @@ INCREMENT_OPTIONS = {
     5: "e9ac5338-52a9-47f2-86ee-dae7ddaad8f6",
     6: "3fb844c0-d535-4885-a746-b76f666d6da4",
 }
+# UCSF's Increment option id -> name (as the retired fieldList.json named them)
+INCREMENT_OPTIONS_MAP = {oid: f"INC {m}" for m, oid in INCREMENT_OPTIONS.items()}
+
+
+def name_options_field(store, pid: str, key: str, name: str, options: dict[str, str]) -> None:
+    """A custom options field seen by a sync (`record_discovered`) and named in the catalog
+    with its options (import names), as a project's catalog holds it."""
+    from backend.store import DiscoveredField
+    store.record_discovered(pid, "rfi", {key: DiscoveredField({"options"}, set(options))},
+                            BASE_TIME)
+    store.set_catalog_names(pid, "rfi", "import", {key: name}, {key: dict(options)}, "test")
+
+
+def seed_increment_catalog(store, pid: str = PROJECT_ID) -> None:
+    """Name the Increment field and its options in the project's catalog (import names), seen
+    as an options field (as a sync records it), like a project whose catalog knows them
+    (`named_fields.increment_field` reads the catalog)."""
+    from backend.store import DiscoveredField
+    store.record_discovered(pid, "rfi", {INCREMENT_ATTR: DiscoveredField(
+        {"options"}, set(INCREMENT_OPTIONS.values()))}, BASE_TIME)
+    store.set_catalog_names(pid, "rfi", "import", {INCREMENT_ATTR: "Increment"},
+                            {INCREMENT_ATTR: dict(INCREMENT_OPTIONS_MAP)}, "test")
+
 
 TYPE_INC3 = "303cc6f7-56a5-46c1-91db-d953df76e982"
 TYPE_INC2 = "8e8abf76-0000-4000-8000-000000000000"  # real suffix unknown; prefix matches ACC

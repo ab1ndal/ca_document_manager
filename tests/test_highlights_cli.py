@@ -20,7 +20,7 @@ ADMIN = "admin@nya.com"
 
 
 def _name_catalog(store, impact=IMPACT_IDS):
-    store.set_catalog_names(PID, KIND, "seed", {
+    store.set_catalog_names(PID, KIND, "import", {
         IMPACT: "Impact To Ongoing Work", CCD: "CCD Status", INC: "Increment"}, {
         IMPACT: {oid: lab for lab, oid in impact.items()},
         CCD: {oid: lab for lab, oid in CCD_IDS.items()},
@@ -68,7 +68,7 @@ def test_import_writes_two_rules_with_legacy_keys_orange_in_file_order(store):
         ("impacting_field", "Impacting work in field", "orange", True, 0),
         ("inc3_field_ccd", "INC 3 field — requires CCD", "orange", True, 1)]
     assert all(r["created_by"] == "import:flags.json" for r in rules)
-    expected = convert_legacy(load_rules(), load_catalog(store, PID, source="catalog")).rules
+    expected = convert_legacy(load_rules(), load_catalog(store, PID)).rules
     assert [r["condition"] for r in rules] == [r["condition"] for r in expected]
     assert store.get_project(PID)["highlight_source"] == "legacy"  # never the source
 
@@ -85,7 +85,7 @@ def test_import_dry_run_writes_nothing(store):
 def test_import_missing_exit_2_nothing_written(monkeypatch, capsys, clock):
     other = InMemoryStore(now=clock)
     other.create_project(PID, "Project", "acc", ADMIN)
-    other.set_catalog_names(PID, KIND, "seed", {IMPACT: "Impact To Ongoing Work",
+    other.set_catalog_names(PID, KIND, "import", {IMPACT: "Impact To Ongoing Work",
                                                  INC: "Increment"}, {
         IMPACT: {oid: lab for lab, oid in IMPACT_IDS.items() if lab != "Concrete"},
         INC: {oid: lab for lab, oid in INC_IDS.items()}}, "test")

@@ -182,8 +182,7 @@ class Editor:
 
     def catalog(self):
         name = self.rng.choice(["Increment", "Phase", "INC field"])
-        self.store.set_catalog_names(P, "rfi", "seed", {fx.INCREMENT_ATTR: name}, {}, BY)
-        self.store.merge_attribute_labels(P, {fx.INCREMENT_ATTR: name}, {})
+        self.store.set_catalog_names(P, "rfi", "import", {fx.INCREMENT_ATTR: name}, {}, BY)
 
     def people(self):
         self.store.merge_people(P, {OTHER: self.rng.choice(["Olga", "Olga Other", "O. O."])},
@@ -222,10 +221,8 @@ def _check(store, svc, step):
             assert _stable(inc) == _stable(ref), (step, group, fields)
 
 
-@pytest.mark.parametrize("source", ["legacy", "catalog"])
 @pytest.mark.parametrize("seed", range(4))
-def test_incremental_builds_equal_scratch_builds(memory_store, monkeypatch, seed, source):
-    monkeypatch.setenv("FIELD_CATALOG_SOURCE", source)
+def test_incremental_builds_equal_scratch_builds(memory_store, seed):
     rng = random.Random(seed)
     store = memory_store
     rows = _setup(store, rng)

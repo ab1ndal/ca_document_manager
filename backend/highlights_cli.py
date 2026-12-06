@@ -8,7 +8,7 @@ Run it only AFTER the deploy that carries this code: opening the store applies a
 migrations to the database it points at (the `highlight_rules` migration included).
 
 `import-legacy` converts `userInput/flags.json` through the project's field catalog
-(`highlights_legacy.convert_legacy`, catalog source `catalog`) and writes the rules in one
+(`highlights_legacy.convert_legacy`) and writes the rules in one
 `replace_highlight_rules` (audited `highlight_rules_migrated`, by `import:flags.json`): legacy
 keys as ids, file order, color as in the file. It prints the condition JSON of each rule. Any
 attribute or label the catalog can't name, or a rule with no attributes (inactive in legacy) ->
@@ -74,7 +74,7 @@ def import_legacy(store, pid: str, *, dry_run: bool = False, replace: bool = Fal
     exist = bool(store.list_highlight_rules(pid, KIND))
     if exist and not replace and not dry_run:
         raise ValueError("rules_exist")
-    catalog = load_catalog(store, pid, source="catalog")
+    catalog = load_catalog(store, pid)
     result = convert_legacy(flags.load_rules(), catalog)
     if result.missing:
         return {"rules": [], "missing": list(result.missing), "written": False}

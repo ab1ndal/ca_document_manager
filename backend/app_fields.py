@@ -53,8 +53,8 @@ def _truthy(value: Any) -> bool:
 
 
 def _editor_catalog(store, pid: str, kind: str) -> dict:
-    """The catalog source (the data the editor changes), every field and option, with usage."""
-    return catalog_json(load_catalog(store, pid, kind, source="catalog"), all_=True,
+    """The project catalog (the data the editor changes), every field and option, with usage."""
+    return catalog_json(load_catalog(store, pid, kind), all_=True,
                         usage=catalog_usage(store, pid, kind))
 
 
@@ -146,7 +146,7 @@ def add_field_routes(app: FastAPI) -> None:
             return _coded("bad_request", 400, detail="unknown item kind")
         store = request.app.state.store
         if not _truthy(all_):
-            return catalog_json(load_catalog(store, ctx.pid, kind, source="catalog"))
+            return catalog_json(load_catalog(store, ctx.pid, kind))
         if not allowed(ctx.access, "edit_settings"):
             raise Forbidden()
         return _editor_catalog(store, ctx.pid, kind)
@@ -232,7 +232,7 @@ def add_field_routes(app: FastAPI) -> None:
     @app.get("/api/projects/{pid}/rfis/attributes")
     def rfi_attributes(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
         """Legacy alias (until the frontend reads /fields): the visible catalog fields in the
-        old shape, from the default catalog source. Database unavailable -> built-ins only
+        old shape, from the project catalog. Database unavailable -> built-ins only
         (never raw custom keys)."""
         try:
             catalog = load_catalog(request.app.state.store, ctx.pid)

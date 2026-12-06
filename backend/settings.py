@@ -19,6 +19,7 @@ DEFAULT_PG_PORT = 5432
 LOCAL_ENV_FILE = ".env.local"  # the local database and test values (scripts/local_db_setup.py)
 PROD_ENV_FILE = ".env.production"  # the live (Azure) settings, only via ENV_FILE on purpose
 RETIRED_ENV_FILE = ".env"  # no longer read
+RETIRED_CATALOG_SOURCE = "FIELD_CATALOG_SOURCE"  # the legacy field list switch; ignored
 
 log = logging.getLogger(__name__)
 
@@ -138,6 +139,10 @@ class Settings:
     @classmethod
     def from_env(cls, require_entra: bool = True) -> "Settings":
         _load_env_file()
+        if _get(RETIRED_CATALOG_SOURCE) is not None:
+            # loud, never a startup failure: a leftover App Service setting must not take the
+            # API down (every project reads its field catalog)
+            log.warning("%s is retired and ignored", RETIRED_CATALOG_SOURCE)
 
         app_env = (_get("APP_ENV") or "prod").lower()
         if app_env not in ("dev", "prod"):

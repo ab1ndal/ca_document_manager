@@ -41,7 +41,7 @@ def _f(key: str, name: str, type_: str, category: str) -> dict:
             "value_kind": builtin_value_kind(key, type_)}
 
 
-# Today's fieldList.json `groups` minus the custom attributes, same order.
+# The connector's built-in RFI fields, in display order (custom fields come from the catalog).
 BUILTIN_RFI_FIELDS: tuple[dict, ...] = (
     _f("customIdentifier", "RFI#", "string", "core"),
     _f("title", "Title", "string", "core"),

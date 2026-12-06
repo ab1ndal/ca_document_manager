@@ -51,9 +51,10 @@ def seed(store, rfis, *, source="rules", labels=True):
     store.upsert_detail_rows(P, rfis)
     fx.seed_inc_views(store, P, BY)
     cproject.apply_rules(store, P, rederive_limit=None)
+    fx.seed_increment_catalog(store, P)
     if labels:
-        store.merge_attribute_labels(P, {IMPACT: "14 - Impact To Ongoing Work"},
-                                     {IMPACT: {REBAR: "Rebar", DECK: "Metal Deck"}})
+        fx.name_options_field(store, P, IMPACT, "14 - Impact To Ongoing Work",
+                              {REBAR: "Rebar", DECK: "Metal Deck"})
     return store
 
 

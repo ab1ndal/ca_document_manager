@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 
 from backend import flags
-from backend.fields import attribute_labels, option_labels
 from tests import fixtures as fx
 
 IMPACT = "743dfa2d-01d5-405c-ac06-56636ca2ec4f"
@@ -16,6 +15,28 @@ CCD_NONE = "bae46532-8231-48c4-adab-a681504a0956"
 
 LEARNED = {"attributes": {IMPACT: "14 - Impact To Ongoing Work"},
            "options": {IMPACT: {REBAR: "Rebar", STAIRS: "Stairs", PAINT: "Paint"}}}
+
+# the names the catalog gives UCSF's Increment / CCD Status fields (as the retired field list did)
+CATALOG_ATTRS = {INC: "Increment", CCD: "CCD Status"}
+CATALOG_OPTS = {INC: dict(fx.INCREMENT_OPTIONS_MAP), CCD: {
+    "b6670d8d-dd68-40b1-94bd-435989cc6df5": "ACD Approved", CCD_ACD_REQ: "ACD Required",
+    "1caa0e71-0152-467a-8122-3cbb48552585": "ACD Submitted",
+    "1cfea5bf-5549-4ab4-8964-332f53cf3c25": "Actionable - Future CCD Required",
+    "675bb2f1-c2e3-4373-a32b-426973c8d49f": "Multiple CCDs Required",
+    "8d931173-2503-4f2b-b0ee-bef8ed829780": "NMA Issued",
+    "41343baa-4845-4f00-8b45-daa185774f5f": "NMA Required", CCD_NONE: "No CCD Required"}}
+
+
+def attribute_labels(learned):
+    return {**(learned or {}).get("attributes", {}), **CATALOG_ATTRS}
+
+
+def option_labels(learned):
+    out = {k: dict(v) for k, v in ((learned or {}).get("options") or {}).items()}
+    for k, v in CATALOG_OPTS.items():
+        out.setdefault(k, {}).update(v)
+    return out
+
 
 
 def resolved(learned=LEARNED):

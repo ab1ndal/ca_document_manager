@@ -1,18 +1,13 @@
 """The per-project field catalog: one read interface for every consumer.
 
-`load_catalog` turns the store's catalog rows (or, while `FIELD_CATALOG_SOURCE=legacy`, today's
-`fieldList.json` + learned labels via `backend.catalog_legacy`) plus the connector built-ins
-(`backend.acc.fields`) into frozen dataclasses. Fields and options are referenced by key / id;
-names are display only. Option matching (`CatalogField.matches_option`) is the single rule every
-evaluator uses (spec: "Option matching").
-
-Increment options are deliberately not derived here: until piece 3 the classifier keeps reading
-the field list's Increment options (`fields.increment_options`), so a learned or hand-made
-option name can never move an RFI between INC buckets (user decision, UCSF identity).
+`load_catalog` turns the store's catalog rows plus the connector built-ins (`backend.acc.fields`)
+into frozen dataclasses. Fields and options are referenced by key / id; names are display only.
+Option matching (`CatalogField.matches_option`) is the single rule every evaluator uses (spec:
+"Option matching"). The Increment field's options are the catalog's too
+(`named_fields.increment_field`).
 """
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field as dc_field
@@ -29,8 +24,6 @@ NameSource = Literal["manual", "import", "sync", "builtin"]
 ValueKind = Literal["options", "text", "number", "date", "people", "location", "complex",
                     "unknown"]
 
-CATALOG_SOURCES = ("legacy", "catalog")
-_SOURCE_ENV = "FIELD_CATALOG_SOURCE"
 _CUSTOM_TYPE = "string"
 _CUSTOM_DATE_TYPE = "date"  # a custom field whose values are dates (ACC stores midnight UTC)
 _CUSTOM_CATEGORY = "customAttributes"
@@ -302,27 +295,8 @@ def build_catalog(project_id: str, item_kind: ItemKind, rows: dict,
 
 # ---------------------------------------------------------------- loading
 
-def default_source() -> Literal["legacy", "catalog"]:
-    """Where views read field names from: `FIELD_CATALOG_SOURCE` (`catalog` by default;
-    `legacy` = fieldList.json + learned labels, the rollback until Task 17 removes it)."""
-    return _check_source(os.environ.get(_SOURCE_ENV, "catalog"))
-
-
-def _check_source(source: str):
-    if source not in CATALOG_SOURCES:
-        raise ValueError(f"{_SOURCE_ENV} must be one of {', '.join(CATALOG_SOURCES)}, "
-                         f"not {source!r}")
-    return source
-
-
-def load_catalog(store, project_id: str, item_kind: ItemKind = "rfi",
-                 source: str | None = None) -> Catalog:
-    """The project's catalog: one store read (`get_catalog` + the `rfi_types` config) for
-    source `catalog`; the legacy field list + learned labels for source `legacy`."""
-    source = _check_source(source or default_source())
-    if source == "legacy":
-        from backend.catalog_legacy import legacy_catalog  # Task 6; deleted in Task 17
-        return legacy_catalog(store, project_id)
+def load_catalog(store, project_id: str, item_kind: ItemKind = "rfi") -> Catalog:
+    """The project's catalog: one store read (`get_catalog` + the `rfi_types` config)."""
     return build_catalog(project_id, item_kind, store.get_catalog(project_id, item_kind),
                          store.get_config(project_id, "rfi_types") or {})
 

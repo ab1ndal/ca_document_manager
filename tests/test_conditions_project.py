@@ -76,9 +76,7 @@ def test_legacy_scope_shape_reads_as_condition():
     assert cp.scope_condition({"scope": {"rfi": mine}}) == mine
 
 
-@pytest.mark.parametrize("source", ["legacy", "catalog"])
-def test_scope_condition_equals_is_candidate_on_fixtures(memory_store, monkeypatch, source):
-    monkeypatch.setenv("FIELD_CATALOG_SOURCE", source)
+def test_scope_condition_equals_is_candidate_on_fixtures(memory_store):
     store = legacy_project(memory_store)
     rfis = fx.real_rfis()
     rfis += [{**r, "status": s} for r in fx.real_rfis()[:1]

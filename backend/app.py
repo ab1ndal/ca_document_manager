@@ -1101,7 +1101,7 @@ def _add_routes(app: FastAPI) -> None:
 
     @app.get("/api/projects/{pid}/lookups")
     def lookups(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
-        """People, locations and custom-attribute labels; database + field list only."""
+        """People, locations and custom-attribute labels; database + field catalog only."""
         return json_response(build_lookups(request.app.state.store, ctx.pid))
 
     # The retired increments config (legacy mode): stubs for stale browser tabs, removed in

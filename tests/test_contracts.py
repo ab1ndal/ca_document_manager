@@ -643,3 +643,18 @@ def test_make_jwt_round_trip():
     jwk = next(k for k in jwks()["keys"] if k["kid"] == header["kid"])
     pub = jwt.PyJWK(jwk).key
     assert jwt.decode(token, pub, algorithms=["RS256"], audience="a")["sub"] == "x"
+
+
+def test_retired_catalog_source_env_warns(env, monkeypatch, caplog):
+    """`FIELD_CATALOG_SOURCE` is retired: a leftover setting only warns (never a startup
+    failure); unset -> no warning."""
+    monkeypatch.setattr(settings_mod, "load_dotenv", lambda *a, **k: False)
+    env(**BASE_ENV)
+    monkeypatch.delenv("FIELD_CATALOG_SOURCE", raising=False)
+    with caplog.at_level("WARNING", logger="backend.settings"):
+        Settings.from_env()
+    assert "FIELD_CATALOG_SOURCE" not in caplog.text
+    monkeypatch.setenv("FIELD_CATALOG_SOURCE", "legacy")
+    with caplog.at_level("WARNING", logger="backend.settings"):
+        Settings.from_env()
+    assert "FIELD_CATALOG_SOURCE is retired and ignored" in caplog.text

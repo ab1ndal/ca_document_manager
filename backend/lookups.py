@@ -100,16 +100,16 @@ def location_paths(nodes) -> dict[str, str]:
     return out
 
 
-def build_lookups(store, project_id: str, source: str | None = None) -> dict:
+def build_lookups(store, project_id: str) -> dict:
     """`GET /api/lookups` payload; database only (never ACC). People are the stored names only.
     Attribute names and option labels come from the project's field catalog
-    (`backend.catalog.load_catalog`; `source` None = `FIELD_CATALOG_SOURCE`): named fields and
+    (`backend.catalog.load_catalog`): named fields and
     options only, hidden ones included (hidden is display-only).
     `companies` (user id -> company) is kept for later use; the UI does not show it yet."""
     from backend.catalog import load_catalog
 
     people = store.get_people(project_id)
-    catalog = load_catalog(store, project_id, source=source)
+    catalog = load_catalog(store, project_id)
     return {
         "people": people,
         "locations": store.get_locations(project_id),

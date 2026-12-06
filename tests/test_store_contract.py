@@ -2638,14 +2638,13 @@ def test_set_catalog_names_clear_only_when_unchanged(store, clock):
     assert (opt["name_sync"], opt["name_import"]) == (None, "Imp")  # only the sync column
 
 
-def test_set_catalog_names_seed_writes_manual(store):
+def test_set_catalog_names_rejects_seed(store):
+    """The legacy `seed` source (fieldList.json names as manual names) is gone."""
     _cat_project(store)
-    n = store.set_catalog_names(CP, "rfi", "seed", {ATTR: "Increment"}, {ATTR: {OPT1: "INC 1"}},
-                                "seed@nyase.com")
-    assert n == {"fields": 1, "options": 1}
-    assert _fields(store)[ATTR]["name_manual"] == "Increment"
-    assert _fields(store)[ATTR]["name_import"] is None
-    assert _options(store)[(ATTR, OPT1)]["name_manual"] == "INC 1"
+    with pytest.raises(ValueError, match="unknown name source"):
+        store.set_catalog_names(CP, "rfi", "seed", {ATTR: "Increment"},
+                                {ATTR: {OPT1: "INC 1"}}, "seed@nyase.com")
+    assert ATTR not in _fields(store) or _fields(store)[ATTR]["name_manual"] is None
 
 
 def test_set_catalog_names_creates_unseen_rows(store, clock):

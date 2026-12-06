@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-from backend.fields import increment_options, norm_attr_name
+from backend.fields import norm_attr_name
 
 INCREMENT = "Increment"
 TRADE_PARTNER = "Trade Partner"
@@ -58,13 +58,10 @@ class IncrementField:
 
 
 def increment_field(catalog) -> IncrementField:
-    """The Increment field found by name. Its options: the field list's own for that key (user
-    decision: a catalog option name can never move an RFI between INC buckets; UCSF), else the
-    catalog's named options (a project the field list does not know)."""
+    """The Increment field found by name, with the catalog's named options (option id -> name;
+    an option added in ACC is named as the catalog names it). Stored view rules carry option
+    ids, so a renamed option never moves an RFI between increments."""
     found = find_field(catalog, INCREMENT)
     if found.key is None:
         return IncrementField(None, {}, found.problem)
-    options = increment_options(found.key)
-    if not options and catalog is not None:
-        options = dict(catalog.option_labels().get(found.key) or {})
-    return IncrementField(found.key, options)
+    return IncrementField(found.key, dict(catalog.option_labels().get(found.key) or {}))

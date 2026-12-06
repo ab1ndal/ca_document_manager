@@ -3,7 +3,7 @@
 A rule works like an ACC saved filter: the RFI status is in `status` and, for every listed
 custom attribute, the RFI has at least one of the listed option labels. Attribute names match
 with or without ACC's "NN - " ordering prefix; names and option labels come from
-`fieldList.json` plus labels learned from an ACC RFI export. A rule whose attribute (or all of
+the project's field catalog. A rule whose attribute (or all of
 an attribute's labels) cannot be resolved yet is inactive: it flags nothing and the view
 carries one warning.
 
