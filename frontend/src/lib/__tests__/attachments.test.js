@@ -159,19 +159,19 @@ describe("busy downloads (503 busy)", () => {
   const busy = (retryAfter) => new ApiError(503, retryAfter === undefined ? { error: "busy" } : { error: "busy", retryAfter });
 
   it("says when to retry a zip", () => {
-    expect(downloadErrorText(busy(20), "05221")).toBe("Downloads are busy right now. Try RFI 05221 again in about 20 seconds.");
-    expect(downloadErrorText(busy(20), "")).toBe("Downloads are busy right now. Try this RFI's attachments again in about 20 seconds.");
+    expect(downloadErrorText(busy(20), "05221")).toBe("Downloads are busy right now. Try again in about 20 seconds.");
+    expect(downloadErrorText(busy(20), "")).toBe("Downloads are busy right now. Try again in about 20 seconds.");
   });
 
   it("says when to retry a file", () => {
-    expect(fileErrorText(busy(12.4), "A.pdf")).toBe("Downloads are busy right now. Try A.pdf again in about 12 seconds.");
-    expect(fileErrorText(busy(0.2), "A.pdf")).toBe("Downloads are busy right now. Try A.pdf again in about 1 seconds.".replace("1 seconds", "1 second"));
+    expect(fileErrorText(busy(12.4), "A.pdf")).toBe("Downloads are busy right now. Try again in about 12 seconds.");
+    expect(fileErrorText(busy(0.2), "A.pdf")).toBe("Downloads are busy right now. Try again in about 1 second.");
   });
 
   it("falls back to a minute without a number, a few minutes over 90 s", () => {
-    expect(fileErrorText(busy(), "A.pdf")).toBe("Downloads are busy right now. Try A.pdf again in a minute.");
-    expect(fileErrorText(busy("x"), "A.pdf")).toBe("Downloads are busy right now. Try A.pdf again in a minute.");
-    expect(downloadErrorText(busy(120), "05221")).toBe("Downloads are busy right now. Try RFI 05221 again in a few minutes.");
+    expect(fileErrorText(busy(), "A.pdf")).toBe("Downloads are busy right now. Try again in a minute.");
+    expect(fileErrorText(busy("x"), "A.pdf")).toBe("Downloads are busy right now. Try again in a minute.");
+    expect(downloadErrorText(busy(120), "05221")).toBe("Downloads are busy right now. Try again in a few minutes.");
   });
 
   it("a 503 that is not busy keeps the generic text", () => {
