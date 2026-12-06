@@ -5,9 +5,12 @@
 // 2") and marked `unnamed` (user rule: hidden info is read as missing info). Without a catalog,
 // UUID-keyed saved columns are skipped (no label to show for them).
 
+import { listInternalColumns } from "./api.js";
+import { baseType, columnsForView, internalField, isNyaKey } from "./internalColumns.js";
 import { projectKey } from "./viewCache.js";
 
 const CACHE_KIND = "fieldCatalog";
+const INTERNAL_KIND = "internal-columns";
 // The retired pre-catalog cache of GET /rfis/attributes: removed on the next load.
 const OLD_CACHE_KIND = "fieldTypes";
 
@@ -138,7 +141,8 @@ export function pickerFields(catalog) {
  * Without a catalog, UUID-keyed (custom) fields are skipped.
  */
 export function resolveColumns(savedFields, catalog) {
-  const saved = Array.isArray(savedFields) ? savedFields : [];
+  // NYA (`nya:`) columns are resolved by sourceColumns against the project's NYA columns.
+  const saved = (Array.isArray(savedFields) ? savedFields : []).filter((f) => !isNyaKey(f?.key));
   if (!catalog) {
     return saved
       .filter((f) => isObject(f) && !isOpaqueId(f.key))
@@ -176,14 +180,57 @@ export function fillFieldTypes(savedFields, picker) {
     .map((f) => ({ ...f, type: byKey.get(f.key) || f.type || inferType(f.key) }));
 }
 
-/** Picker fields of a source. */
-export function sourcePickerFields(source) {
-  return source?.catalog ? pickerFields(source.catalog) : [];
+/** The neutral header of a saved NYA column whose definition isn't known. */
+export const NYA_COLUMN = "NYA column";
+
+/**
+ * A saved `nya:` column under the internal list (null = not loaded): known and listable on
+ * `viewId` -> the table column (current name, `internal` attached); not loaded -> shown by its
+ * saved label, read-only (`notLoaded`); archived, another view's or unknown -> null (no table
+ * column; Table columns lists it under "Archived NYA columns" and keeps it on save).
+ */
+export function resolveNyaColumn(saved, internal, viewId) {
+  if (!Array.isArray(internal)) {
+    const type = baseType(saved.type) ? saved.type : "nya-text";
+    return { ...saved, label: shown(saved.label) ?? NYA_COLUMN, type, category: "nya", notLoaded: true, readOnly: true };
+  }
+  const column = columnsForView(internal, viewId).find((c) => c.key === saved.key);
+  if (!column) return null;
+  const { label, type, category, internal: def } = internalField(column);
+  const col = { ...saved, label, type, category, internal: def };
+  delete col.notLoaded;
+  delete col.readOnly;
+  return col;
 }
 
-/** Columns (table and export alike) of a saved field list under a source (null: built-ins only). */
-export function sourceColumns(savedFields, source) {
-  return resolveColumns(savedFields, source?.catalog ?? null);
+/** Picker fields of a source: the catalog's, then the NYA columns `viewId` may list. */
+export function sourcePickerFields(source, { viewId = null } = {}) {
+  const acc = source?.catalog ? pickerFields(source.catalog) : [];
+  return [...acc, ...columnsForView(source?.internal, viewId).map(internalField)];
+}
+
+/**
+ * Columns (table and export alike) of a saved field list under a source (null: built-ins only),
+ * in saved order; `nya:` columns resolved against the source's NYA columns for `viewId`.
+ */
+export function sourceColumns(savedFields, source, { viewId = null } = {}) {
+  const saved = Array.isArray(savedFields) ? savedFields : [];
+  const acc = resolveColumns(saved, source?.catalog ?? null);
+  if (!saved.some((f) => isNyaKey(f?.key))) return acc;
+  const accByKey = new Map(acc.map((c) => [c.key, c]));
+  const internal = source?.internal ?? null;
+  const out = [];
+  for (const f of saved) {
+    if (!isObject(f)) continue;
+    if (isNyaKey(f.key)) {
+      const col = resolveNyaColumn(f, internal, viewId);
+      if (col) out.push(col);
+    } else if (accByKey.has(f.key)) {
+      out.push(accByKey.get(f.key));
+      accByKey.delete(f.key);
+    }
+  }
+  return out;
 }
 
 /**
@@ -208,7 +255,28 @@ export const catalogMissingText = (n) =>
 export const catalogMissingExportText = (n) =>
   `This export leaves out ${customColumns(n)}: this project's fields couldn't be loaded. Retry on the page, then export again.`;
 
-/** The cached source for first paint: a cached catalog, else null. Drops the retired legacy cache. */
+function readCachedInternal(projectId) {
+  try {
+    const raw = localStorage.getItem(projectKey(projectId, INTERNAL_KIND));
+    const list = raw ? JSON.parse(raw) : null;
+    return Array.isArray(list) ? list.filter((c) => isObject(c) && typeof c.key === "string") : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedInternal(projectId, list) {
+  try {
+    localStorage.setItem(projectKey(projectId, INTERNAL_KIND), JSON.stringify(list));
+  } catch {
+    /* storage full or blocked: the in-memory list still applies */
+  }
+}
+
+/**
+ * The cached source for first paint: {catalog, internal} (either may be null; internal null =
+ * NYA columns not loaded), else null. Drops the retired legacy cache.
+ */
 export function readCachedFieldSource(projectId) {
   try {
     localStorage.removeItem(projectKey(projectId, OLD_CACHE_KIND));
@@ -216,20 +284,39 @@ export function readCachedFieldSource(projectId) {
     /* storage blocked: nothing cached to drop */
   }
   const catalog = readCachedFieldCatalog(projectId);
-  return catalog ? { catalog } : null;
+  const internal = readCachedInternal(projectId);
+  if (!catalog && !internal) return null;
+  return { catalog, internal };
 }
 
 /**
- * Fetch the project's field catalog (GET /fields) and cache it. Any failure (404, a wrong shape,
- * another project's catalog, timeout, offline, 5xx) rejects so the caller keeps its cached
- * source; without one, saved custom columns are skipped.
+ * Fetch the project's field catalog (GET /fields) and its NYA columns (GET /internal-columns)
+ * side by side, and cache both. A catalog failure (404, a wrong shape, another project's
+ * catalog, timeout, offline, 5xx) rejects so the caller keeps its cached source; without one,
+ * saved custom columns are skipped. An NYA-columns failure never fails the load: the cached list
+ * stays (`internalStale: true`; null when none is cached = not loaded); a 404 (a server without
+ * NYA columns) is an empty list.
  * api: the project-scoped wrapper (api.forProject(id)).
  */
 export async function loadFieldSource(api, projectId, opts) {
-  const catalog = normalizeCatalog(await api.get("/fields?kind=rfi", opts));
+  const [fields, internal] = await Promise.allSettled([
+    api.get("/fields?kind=rfi", opts),
+    listInternalColumns(api, {}, opts),
+  ]);
+  let list;
+  if (internal.status === "fulfilled") {
+    list = internal.value;
+    saveCachedInternal(projectId, list);
+  } else {
+    list = readCachedInternal(projectId);
+  }
+  if (fields.status === "rejected") throw fields.reason;
+  const catalog = normalizeCatalog(fields.value);
   if (!catalog || catalog.projectId !== String(projectId)) {
     throw new Error("field catalog has an unexpected shape");
   }
   saveCachedFieldCatalog(projectId, catalog);
-  return { catalog };
+  return internal.status === "fulfilled"
+    ? { catalog, internal: list }
+    : { catalog, internal: list, internalStale: true };
 }

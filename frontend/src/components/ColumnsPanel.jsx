@@ -63,6 +63,7 @@ function useViewTarget({ api, view, onSaved, onChanged }) {
     setDraft,
     saved,
     canEdit: base?.canEdit === true,
+    viewId: base?.id ?? null,
     ready: !!base,
     save,
   };
@@ -102,7 +103,7 @@ function ErrorLines({ lines }) {
 }
 
 function ColumnsSheet({ open, onClose, target, fieldSource, fieldsFailed, onReloadFields, onToast, onMore, onOpenSetupFields, focusFallbacks }) {
-  const { scope, draft, setDraft, saved, canEdit, ready } = target;
+  const { scope, draft, setDraft, saved, canEdit, ready, viewId } = target;
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState([]);
   const [notice, setNotice] = useState("");
@@ -183,6 +184,7 @@ function ColumnsSheet({ open, onClose, target, fieldSource, fieldsFailed, onRelo
                 columns={draft}
                 onChange={setDraft}
                 fieldSource={fieldSource}
+                viewId={viewId}
                 fieldsFailed={fieldsFailed}
                 locked={locked}
                 onOpenSetupFields={onOpenSetupFields ? () => leave(onOpenSetupFields) : null}

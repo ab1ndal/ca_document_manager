@@ -261,3 +261,81 @@ describe("auditExport", () => {
     expect(() => auditExport(null, { kind: "excel" })).not.toThrow();
   });
 });
+
+describe("NYA column calls", () => {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn());
+  });
+  afterEach(() => vi.unstubAllGlobals());
+  const proj = (impl) => ({ get: vi.fn(impl), post: vi.fn(impl), put: vi.fn(impl), patch: vi.fn(impl) });
+
+  it("listInternalColumns: columns, ?all=1, and 404 (older server) -> []", async () => {
+    const { listInternalColumns, NotFoundError } = await load();
+    const api = proj(async () => ({ columns: [{ id: "hot" }] }));
+    expect(await listInternalColumns(api)).toEqual([{ id: "hot" }]);
+    expect(api.get).toHaveBeenLastCalledWith("/internal-columns", undefined);
+    await listInternalColumns(api, { all: true });
+    expect(api.get).toHaveBeenLastCalledWith("/internal-columns?all=1", undefined);
+    const old = proj(async () => { throw new NotFoundError({}); });
+    expect(await listInternalColumns(old)).toEqual([]);
+    const down = proj(async () => { throw new Error("offline"); });
+    await expect(listInternalColumns(down)).rejects.toThrow("offline");
+  });
+
+  it("setInternalValue maps 409 to ConflictError with current value", async () => {
+    const { createApi, setInternalValue, ConflictError } = await load();
+    fetch.mockResolvedValue(resp(409, { error: "conflict", value: "Theirs", version: 4, updatedAt: "t", updatedBy: "Ann Lee" }));
+    const api = createApi(async () => "t").forProject("p1");
+    const err = await setInternalValue(api, "INC 3", { rfiId: "r1", columnId: "hot", value: "Mine", expectedVersion: 3 }).catch((e) => e);
+    expect(err).toBeInstanceOf(ConflictError);
+    expect(err.body).toMatchObject({ error: "conflict", value: "Theirs", version: 4, updatedBy: "Ann Lee" });
+    const [url, init] = fetch.mock.calls[0];
+    expect(url).toContain("/api/projects/p1/views/INC%203/internal-values");
+    expect(init.method).toBe("PUT");
+    expect(JSON.parse(init.body)).toEqual({ rfiId: "r1", columnId: "hot", value: "Mine", expectedVersion: 3 });
+  });
+
+  it("setInternalValue keeps body.error on 409 column_archived and not_in_view", async () => {
+    const { createApi, setInternalValue } = await load();
+    const api = createApi(async () => "t").forProject("p1");
+    for (const error of ["column_archived", "not_in_view"]) {
+      fetch.mockResolvedValueOnce(resp(409, { error }));
+      const err = await setInternalValue(api, "v", { rfiId: "r", columnId: "c", value: null, expectedVersion: null }).catch((e) => e);
+      expect(err.body.error).toBe(error);
+    }
+  });
+
+  it("the other calls use their paths and bodies", async () => {
+    const m = await load();
+    const api = proj(async () => ({ ok: 1, layouts: [], fields: [] }));
+    await m.internalValuesFor(api, "v 1", "r1");
+    expect(api.get).toHaveBeenLastCalledWith("/views/v%201/internal-values?rfiId=r1", undefined);
+    await m.createInternalColumn(api, { name: "Hot" });
+    expect(api.post).toHaveBeenLastCalledWith("/internal-columns", { name: "Hot" }, undefined);
+    await m.updateInternalColumn(api, "hot", { version: 2, name: "Hot RFIs" });
+    expect(api.patch).toHaveBeenLastCalledWith("/internal-columns/hot", { version: 2, name: "Hot RFIs" }, undefined);
+    await m.archiveInternalColumn(api, "hot", 3);
+    expect(api.post).toHaveBeenLastCalledWith("/internal-columns/hot/archive", { version: 3 }, undefined);
+    await m.restoreInternalColumn(api, "hot", 4);
+    expect(api.post).toHaveBeenLastCalledWith("/internal-columns/hot/restore", { version: 4 }, undefined);
+    await m.internalColumnValues(api, "hot");
+    expect(api.get).toHaveBeenLastCalledWith("/internal-columns/hot/values", undefined);
+    await m.copyInternalColumns(api, "v1", { sourceIds: ["a"], version: 2, columns: [] });
+    expect(api.post).toHaveBeenLastCalledWith("/views/v1/internal-columns/copy", { sourceIds: ["a"], version: 2, columns: [] }, undefined);
+    await m.addPresetColumns(api, "v1", { layout: "inc3-log", version: 2, columns: [] });
+    expect(api.post).toHaveBeenLastCalledWith("/views/v1/internal-columns/preset", { layout: "inc3-log", version: 2, columns: [] }, undefined);
+    await m.projectLogLayouts(api);
+    expect(api.get).toHaveBeenLastCalledWith("/log-layouts", undefined);
+    await m.setProjectLogLayouts(api, ["inc3-log"]);
+    expect(api.put).toHaveBeenLastCalledWith("/log-layouts", { layouts: ["inc3-log"] }, undefined);
+  });
+
+  it("viewLogLayouts: layouts, and null on an older server (404)", async () => {
+    const { viewLogLayouts, NotFoundError } = await load();
+    const api = proj(async () => ({ layouts: [{ id: "inc3-log" }] }));
+    expect(await viewLogLayouts(api, "v1")).toEqual([{ id: "inc3-log" }]);
+    expect(api.get).toHaveBeenLastCalledWith("/views/v1/log-layouts", undefined);
+    const old = proj(async () => { throw new NotFoundError({}); });
+    expect(await viewLogLayouts(old, "v1")).toBeNull();
+  });
+});

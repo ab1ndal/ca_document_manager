@@ -177,3 +177,12 @@ describe("export follows the shown group", () => {
     expect(exportFileName("RFI_Export", "", undefined, "S")).toBe("RFI_Export_view_S.xlsx");
   });
 });
+
+describe("NYA columns in the export sheets", () => {
+  it("sheet columns carry the NYA column definition", () => {
+    const status = { id: "s", key: "nya:s", name: "NYA status", type: "choice", options: [] };
+    const fields = [{ key: "nya:s", label: "NYA status", type: "nya-choice", enabled: true, order: 1, internal: status }];
+    const [included] = buildSheets({ items: [] }, fields, { view: "INC 3" });
+    expect(included.columns[0]).toMatchObject({ key: "nya:s", header: "NYA status", type: "nya-choice", internal: status });
+  });
+});

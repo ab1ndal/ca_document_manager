@@ -2,12 +2,14 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ChevronDown, Download } from "lucide-react";
-import { buildSheets, exportFileName } from "@/lib/exportSheets";
+import { exportFileName } from "@/lib/exportSheets";
+import { buildViewWorkbook, fullNotesData } from "@/lib/exportWorkbook";
 import { formatFileStamp } from "@/lib/dates";
-import { makeExportFormatter } from "@/lib/cellFormat";
 import { exportInc3Log as runInc3LogExport } from "@/lib/inc3LogExport";
 import { exportGroupLabel } from "@/lib/viewGroups";
 import { auditExport } from "@/lib/api";
+
+const FULL_NOTES_TIMEOUT_MS = 30000;
 
 function download(buffer, filename) {
   const blob = new Blob([buffer], {
@@ -21,66 +23,6 @@ function download(buffer, filename) {
   a.click();
   a.remove();
   window.URL.revokeObjectURL(url);
-}
-
-function viewWorkbook(ExcelJS, data, fields, lookups, meta, exportedAt) {
-  const formatCellForExport = makeExportFormatter(lookups);
-  const sheets = buildSheets(data, fields, { ...meta, exportedAt });
-  const wb = new ExcelJS.Workbook();
-  wb.creator = "CA Document Manager";
-  wb.created = exportedAt;
-
-  for (const sheet of sheets) {
-    const ws = wb.addWorksheet(sheet.name, { views: [{ state: "frozen", ySplit: 1 }] });
-    const cells = sheet.rows.map((row) => {
-      const values = {};
-      for (const c of sheet.columns) values[c.key] = formatCellForExport(row?.[c.key], c.type);
-      return values;
-    });
-
-    ws.columns = sheet.columns.map((c) => {
-      let maxLen = String(c.header || "").length;
-      for (const v of cells.slice(0, 50)) {
-        maxLen = Math.max(maxLen, String(v[c.key]).split("\n")[0].length);
-      }
-      return {
-        header: c.header,
-        key: c.key,
-        width: Math.min(Math.max(maxLen + 2, 12), 60),
-        style: { alignment: { wrapText: true, vertical: "top" } },
-      };
-    });
-
-    const headerRow = ws.getRow(1);
-    headerRow.font = { bold: true };
-    headerRow.alignment = { vertical: "middle" };
-    headerRow.height = 20;
-
-    // A column with `fillKey` colours its own cell only, from the row's fill (ARGB) when set.
-    const fillCols = sheet.columns.filter((c) => c.fillKey);
-    cells.forEach((values, i) => {
-      const added = ws.addRow(values);
-      for (const c of fillCols) {
-        const argb = sheet.rows[i]?.[c.fillKey];
-        if (argb && values[c.key]) {
-          added.getCell(c.key).fill = { type: "pattern", pattern: "solid", fgColor: { argb } };
-        }
-      }
-    });
-
-    ws.eachRow((row, rowNumber) => {
-      row.eachCell((cell) => {
-        cell.alignment = { wrapText: true, vertical: "top" };
-      });
-      if (rowNumber > 1) row.height = 18;
-    });
-
-    headerRow.eachCell((cell) => {
-      cell.border = { bottom: { style: "thin", color: { argb: "FFE2E8F0" } } };
-      cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF8FAFC" } };
-    });
-  }
-  return wb;
 }
 
 /**
@@ -136,8 +78,10 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast,
     try {
       // Loaded on demand: keeps ExcelJS out of the initial bundle.
       const { default: ExcelJS } = await import("exceljs");
+      // NYA Notes come cut to a preview in the table: the file gets the whole text.
+      const rows = api ? await fullNotesData(api, data, fields, meta, group, { timeoutMs: FULL_NOTES_TIMEOUT_MS }) : data;
       const exportedAt = new Date();
-      const wb = viewWorkbook(ExcelJS, data, fields, lookups, { ...meta, group }, exportedAt);
+      const wb = buildViewWorkbook(ExcelJS, rows, fields, lookups, { ...meta, group }, exportedAt);
       download(await wb.xlsx.writeBuffer(), exportFileName("RFI_Export", meta?.view, group, formatFileStamp(exportedAt)));
       auditExport(api, { kind: "excel", view: meta?.view, group, rows: items.length + review.length });
       if (fieldsWarning) onToast?.(fieldsWarning, "warning"); // loud: columns are missing

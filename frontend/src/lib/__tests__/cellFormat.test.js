@@ -60,3 +60,18 @@ describe("date custom fields stored as epoch milliseconds", () => {
     expect(makeExportFormatter({})(1793318400000, "date")).toBe("10/30/2026");
   });
 });
+
+describe("NYA column cells", () => {
+  const status = { id: "s", key: "nya:s", name: "NYA status", type: "choice", options: [{ id: "o1", label: "In review", retired: false }, { id: "o2", label: "Old", retired: true }] };
+  it("show labels, Yes/No, MM/DD/YYYY; blank is '-'", () => {
+    expect(formatCell("o1", { key: "nya:s", type: "nya-choice", internal: status }, lookups)).toBe("In review");
+    expect(formatCell("o2", { key: "nya:s", type: "nya-choice", internal: status }, lookups)).toBe("Old (retired)");
+    expect(formatCell(true, { key: "nya:y", type: "nya-yesno", internal: { type: "yesno" } }, lookups)).toBe("Yes");
+    expect(formatCell("2026-03-14", { key: "nya:d", type: "nya-date", internal: { type: "date" } }, lookups)).toBe("03/14/2026");
+    expect(formatCell(undefined, { key: "nya:d", type: "nya-date", internal: { type: "date" } }, lookups)).toBe("-");
+  });
+  it("a choice cell whose column is not loaded says so, never the option id", () => {
+    expect(formatCell("o1", { key: "nya:s", type: "nya-choice", notLoaded: true }, lookups)).toBe("Not loaded");
+    expect(formatCell(false, { key: "nya:y", type: "nya-yesno", notLoaded: true }, lookups)).toBe("No");
+  });
+});

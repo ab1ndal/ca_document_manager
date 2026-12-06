@@ -33,7 +33,13 @@ export function buildSheets(data, fields, meta = {}) {
     .filter((f) => f?.enabled)
     .slice()
     .sort((a, b) => Number(a?.order ?? 0) - Number(b?.order ?? 0));
-  const fieldCols = enabled.map((f) => ({ key: f.key, header: columnHeader(f), type: f.type || "string" }));
+  // NYA columns carry their definition (`internal`): the export writes labels and real dates.
+  const fieldCols = enabled.map((f) => ({
+    key: f.key,
+    header: columnHeader(f),
+    type: f.type || "string",
+    ...(f.internal ? { internal: f.internal } : {}),
+  }));
 
   const stateCol = { key: "newState", header: "New/Updated", type: "string" };
   // Highlights column whenever the view defines rules (names, never rule keys); its cell is

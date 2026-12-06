@@ -96,3 +96,50 @@ describe("rows", () => {
     expect(columnsDirty([col("a", { enabled: false })], [col("a")])).toBe(true);
   });
 });
+
+describe("NYA columns in the panel", () => {
+  const hot = { id: "hot", key: "nya:hot", name: "Hot", type: "text", scope: "view", viewId: "v3", options: [] };
+  const engr = { id: "engr", key: "nya:engr", name: "Engr", type: "text", scope: "project", viewId: null, options: [] };
+  const base = [{ key: "title", name: "Title", origin: "builtin" }];
+  const src = (internal) => ({ ...catalog(base), internal });
+  const cols = [
+    col("title"),
+    col("nya:hot", { label: "Hot" }),
+    col("nya:gone", { label: "Old notes" }),
+    col("nya:x", { label: "" }),
+  ];
+
+  it("nya keys never appear in gone; each in exactly one of listed / archived / notLoaded", () => {
+    const loaded = columnRows(cols, src([hot]), new Set(), { viewId: "v3" });
+    expect(loaded.gone).toEqual([]);
+    expect(loaded.listed.map((r) => r.key)).toEqual(["title", "nya:hot"]);
+    expect(loaded.listed[1]).toMatchObject({ nya: true, label: "Hot" });
+    expect(loaded.archived).toEqual([
+      { key: "nya:gone", label: "Old notes", reason: "archived" },
+      { key: "nya:x", label: "NYA column", reason: "archived" },
+    ]);
+    expect(loaded.notLoaded).toEqual([]);
+
+    const unknown = columnRows(cols, src(null), new Set(), { viewId: "v3" });
+    expect(unknown.gone).toEqual([]);
+    expect(unknown.listed.map((r) => r.key)).toEqual(["title"]);
+    expect(unknown.archived).toEqual([]);
+    expect(unknown.notLoaded.map((r) => [r.key, r.reason])).toEqual([
+      ["nya:hot", "not_loaded"], ["nya:gone", "not_loaded"], ["nya:x", "not_loaded"],
+    ]);
+  });
+
+  it("archived and foreign nya keys are kept on save (columns untouched)", () => {
+    const before = JSON.stringify(cols);
+    columnRows(cols, src([hot]), new Set(), { viewId: "v3" });
+    expect(JSON.stringify(cols)).toBe(before);
+  });
+
+  it("offers this view's NYA columns not yet listed under NYA columns", () => {
+    const groups = availableByCategory([col("title"), col("nya:hot")], src([hot, engr]), { viewId: "v3" });
+    const nya = groups.find((g) => g.category === "nya");
+    expect(nya.label).toBe("NYA columns");
+    expect(nya.fields.map((f) => f.key)).toEqual(["nya:engr"]);
+    expect(CATEGORY_LABELS.nya).toBe("NYA columns");
+  });
+});

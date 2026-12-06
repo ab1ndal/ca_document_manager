@@ -385,7 +385,7 @@ export default function MainPage({
   );
   const viewGroups = useMemo(() => pickerGroups(listing), [listing]);
   // Table and export columns: the view's saved columns.
-  const tableFields = useMemo(() => sourceColumns(selectedView?.columns || [], fieldSource), [selectedView, fieldSource]);
+  const tableFields = useMemo(() => sourceColumns(selectedView?.columns || [], fieldSource, { viewId: selectedView?.id ?? null }), [selectedView, fieldSource]);
 
   // Open the rows of `view` with its saved columns; a switch empties the search box.
   const openView = useCallback(

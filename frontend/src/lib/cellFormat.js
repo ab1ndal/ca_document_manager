@@ -2,6 +2,7 @@
 // so a value reads the same everywhere. Lookup-backed types (userId, userList, list,
 // locationList) use the names from GET /api/lookups; unknown ids stay visible.
 import { formatCalendarDate, formatDate } from "./dates.js";
+import { baseType, displayInternal } from "./internalColumns.js";
 import { formatLookupValue, listLabel, statusLabel, userName } from "./labels.js";
 
 const STATUS_KEYS = new Set(["status", "previousStatus"]);
@@ -19,6 +20,8 @@ export const arrayText = (value) =>
  */
 export function formatCell(value, field, lookups) {
   if (isEmpty(value)) return '-';
+  const nya = baseType(field?.type);
+  if (nya) return displayInternal(field.internal ?? { type: nya }, value) ?? '-';
   const t = fieldType(field);
   if (t === "date") return formatCalendarDate(value);
   if (isDateType(t)) return formatDate(value);

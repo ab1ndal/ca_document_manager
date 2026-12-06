@@ -319,12 +319,13 @@ describe("field sources", () => {
     });
     afterEach(() => vi.unstubAllGlobals());
 
+    const fieldsCalls = (api) => api.get.mock.calls.filter((c) => !c[0].startsWith("/internal-columns"));
     const notFound = () => Object.assign(new Error("API error 404"), { status: 404 });
 
     it("uses GET /fields when the server has it, and caches the catalog", async () => {
       const api = { get: vi.fn(async () => rawCatalog(12)) };
       const src = await loadFieldSource(api, "p1", { timeoutMs: 5 });
-      expect(api.get).toHaveBeenCalledTimes(1);
+      expect(fieldsCalls(api)).toHaveLength(1);
       expect(api.get).toHaveBeenCalledWith("/fields?kind=rfi", { timeoutMs: 5 });
       expect(src.catalog.version).toBe(12);
       expect(readCachedFieldSource("p1").catalog.version).toBe(12);
@@ -333,14 +334,14 @@ describe("field sources", () => {
     it("fieldCatalog: /fields 404 does not call /rfis/attributes", async () => {
       const api = { get: vi.fn(async () => { throw notFound(); }) };
       await expect(loadFieldSource(api, "p1")).rejects.toThrow();
-      expect(api.get.mock.calls.map((c) => c[0])).toEqual(["/fields?kind=rfi"]);
+      expect(fieldsCalls(api).map((c) => c[0])).toEqual(["/fields?kind=rfi"]);
     });
 
     it("a wrong shape or another project's catalog rejects (no legacy call)", async () => {
       for (const reply of [{ nope: 1 }, rawCatalog(3, { projectId: "other" })]) {
         const api = { get: vi.fn(async () => reply) };
         await expect(loadFieldSource(api, "p1")).rejects.toThrow();
-        expect(api.get).toHaveBeenCalledTimes(1);
+        expect(fieldsCalls(api)).toHaveLength(1);
       }
     });
 
@@ -348,7 +349,7 @@ describe("field sources", () => {
       saveCachedFieldCatalog("p1", rawCatalog(4));
       const api = { get: vi.fn(async () => { throw Object.assign(new Error("x"), { status: 500 }); }) };
       await expect(loadFieldSource(api, "p1")).rejects.toThrow();
-      expect(api.get).toHaveBeenCalledTimes(1);
+      expect(fieldsCalls(api)).toHaveLength(1);
       expect(readCachedFieldSource("p1").catalog.version).toBe(4);
     });
 
@@ -441,5 +442,89 @@ describe("columns left out without a catalog", () => {
     expect(catalogMissingExportText(1)).toBe(
       "This export leaves out 1 custom column: this project's fields couldn't be loaded. Retry on the page, then export again."
     );
+  });
+});
+
+describe("NYA columns in the field source", () => {
+  let storage;
+  beforeEach(() => {
+    storage = fakeStorage();
+    vi.stubGlobal("localStorage", storage);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const hot = { id: "hot", key: "nya:hot", name: "Hot", type: "text", scope: "view", viewId: "v3", options: [] };
+  const engr = { id: "engr", key: "nya:engr", name: "Engr", type: "text", scope: "project", viewId: null, options: [] };
+  const other = { id: "o", key: "nya:o", name: "Other", type: "text", scope: "view", viewId: "v2", options: [] };
+  const routes = (fields, internal) => ({
+    get: vi.fn(async (path) => {
+      if (path.startsWith("/fields")) { if (fields instanceof Error) throw fields; return fields; }
+      if (path.startsWith("/internal-columns")) { if (internal instanceof Error) throw internal; return internal; }
+      throw new Error(`unexpected ${path}`);
+    }),
+  });
+
+  it("loads the catalog and the NYA columns, and caches both", async () => {
+    const src = await loadFieldSource(routes(rawCatalog(5), { columns: [hot, engr] }), "p1");
+    expect(src.catalog.version).toBe(5);
+    expect(src.internal.map((c) => c.id)).toEqual(["hot", "engr"]);
+    expect(src.internalStale).toBeFalsy();
+    expect(readCachedFieldSource("p1").internal.map((c) => c.id)).toEqual(["hot", "engr"]);
+  });
+
+  it("internal fetch failure keeps the catalog and the cached internal list", async () => {
+    await loadFieldSource(routes(rawCatalog(5), { columns: [hot] }), "p1");
+    const src = await loadFieldSource(routes(rawCatalog(6), Object.assign(new Error("x"), { status: 500 })), "p1");
+    expect(src.catalog.version).toBe(6);
+    expect(src.internal.map((c) => c.id)).toEqual(["hot"]);
+    expect(src.internalStale).toBe(true);
+  });
+
+  it("internal fetch failure with nothing cached: internal not loaded", async () => {
+    const src = await loadFieldSource(routes(rawCatalog(6), new Error("offline")), "p1");
+    expect(src.internal).toBeNull();
+    expect(src.internalStale).toBe(true);
+  });
+
+  it("older server without internal columns (404) gives an empty list and no warning", async () => {
+    const src = await loadFieldSource(routes(rawCatalog(6), Object.assign(new Error("nf"), { status: 404 })), "p1");
+    expect(src.internal).toEqual([]);
+    expect(src.internalStale).toBeFalsy();
+  });
+
+  it("resolve keeps known nya keys with current names, in saved order", () => {
+    const source = { catalog: normalizeCatalog(rawCatalog()), internal: [hot, engr, other] };
+    const saved = [
+      { key: "nya:engr", label: "Engineer (old name)", enabled: true },
+      { key: "status", label: "Status", enabled: true },
+      { key: "nya:hot", label: "Hot", enabled: false },
+    ];
+    const cols = sourceColumns(saved, source, { viewId: "v3" });
+    expect(cols.map((c) => [c.key, c.label, c.type, c.enabled])).toEqual([
+      ["nya:engr", "Engr", "nya-text", true],
+      ["status", "Status", "string", true],
+      ["nya:hot", "Hot", "nya-text", false],
+    ]);
+    expect(cols[0].internal).toBe(engr);
+  });
+
+  it("archived and foreign nya keys are no table column (the panel lists them)", () => {
+    const source = { catalog: normalizeCatalog(rawCatalog()), internal: [hot] };
+    const saved = [{ key: "nya:o", label: "Other", enabled: true }, { key: "nya:gone", label: "Gone", enabled: true }];
+    expect(sourceColumns(saved, source, { viewId: "v3" })).toEqual([]);
+  });
+
+  it("internal list not loaded: saved nya columns show by saved label, read-only", () => {
+    const saved = [{ key: "nya:status", label: "NYA status", type: "nya-choice", enabled: true }];
+    for (const source of [{ catalog: normalizeCatalog(rawCatalog()), internal: null }, null]) {
+      const [c] = sourceColumns(saved, source, { viewId: "v3" });
+      expect(c).toMatchObject({ key: "nya:status", label: "NYA status", type: "nya-choice", notLoaded: true, readOnly: true });
+    }
+  });
+
+  it("picker offers this view's NYA columns under category nya", () => {
+    const source = { catalog: normalizeCatalog(rawCatalog()), internal: [hot, engr, other] };
+    const nya = sourcePickerFields(source, { viewId: "v3" }).filter((f) => f.category === "nya");
+    expect(nya.map((f) => f.key)).toEqual(["nya:hot", "nya:engr"]);
   });
 });

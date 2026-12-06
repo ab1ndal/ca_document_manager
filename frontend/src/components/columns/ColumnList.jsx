@@ -26,9 +26,12 @@ function NameMissing() {
  * Fields (only for people who may open setup). A move with the arrows keeps focus on the row
  * (the other arrow once it reaches the top or bottom) and is announced politely.
  */
-export function ColumnRows({ columns, onChange, fieldSource, locked, onOpenSetupFields, disabled = false, idPrefix = "col" }) {
+export function ColumnRows({ columns, onChange, fieldSource, viewId = null, locked, onOpenSetupFields, disabled = false, idPrefix = "col" }) {
   const [dragged, setDragged] = useState(null);
-  const { listed, hidden: setupHidden, gone } = useMemo(() => columnRows(columns, fieldSource, locked), [columns, fieldSource, locked]);
+  const { listed, hidden: setupHidden, gone } = useMemo(
+    () => columnRows(columns, fieldSource, locked, { viewId }),
+    [columns, fieldSource, locked, viewId]
+  );
   const hidden = [...setupHidden, ...gone.map((row) => ({ ...row, gone: true }))];
   const arrows = useRef(new Map()); // `${key}:up|down` -> button
   const focusAfterMove = useRef(null); // `${key}:up|down`, focused once the move renders
@@ -191,9 +194,9 @@ const DEFAULT_OPEN = { core: true, customAttributes: true };
  * The fields that can still be added, by category (collapsible); a click adds the field as a
  * shown column at the end. `fieldsFailed`: the catalog could not be loaded (no list yet).
  */
-export function AvailableFields({ columns, fieldSource, fieldsFailed, onAdd, disabled = false, className }) {
+export function AvailableFields({ columns, fieldSource, viewId = null, fieldsFailed, onAdd, disabled = false, className }) {
   const [open, setOpen] = useState(DEFAULT_OPEN);
-  const groups = useMemo(() => availableByCategory(columns, fieldSource), [columns, fieldSource]);
+  const groups = useMemo(() => availableByCategory(columns, fieldSource, { viewId }), [columns, fieldSource, viewId]);
   const anyFields = groups.length > 0;
 
   if (!anyFields) {
@@ -246,7 +249,7 @@ export function AvailableFields({ columns, fieldSource, fieldsFailed, onAdd, dis
  * The rows plus "Add column" (opens the available fields below the list), as the Columns panel
  * and Edit views use it.
  */
-export function ColumnsEditor({ columns, onChange, fieldSource, fieldsFailed, locked, onOpenSetupFields, disabled = false, idPrefix = "col" }) {
+export function ColumnsEditor({ columns, onChange, fieldSource, viewId = null, fieldsFailed, locked, onOpenSetupFields, disabled = false, idPrefix = "col" }) {
   const [adding, setAdding] = useState(false);
   const listId = `${idPrefix}-add`;
   return (
@@ -255,6 +258,7 @@ export function ColumnsEditor({ columns, onChange, fieldSource, fieldsFailed, lo
         columns={columns}
         onChange={onChange}
         fieldSource={fieldSource}
+        viewId={viewId}
         locked={locked}
         onOpenSetupFields={onOpenSetupFields}
         disabled={disabled}
@@ -279,6 +283,7 @@ export function ColumnsEditor({ columns, onChange, fieldSource, fieldsFailed, lo
               <AvailableFields
                 columns={columns}
                 fieldSource={fieldSource}
+                viewId={viewId}
                 fieldsFailed={fieldsFailed}
                 onAdd={(f) => onChange(addColumn(columns, f))}
               />
