@@ -231,6 +231,7 @@ AUDIT_LABELS: dict[str, str] = {
     "internal_column_archived": "NYA column archived",
     "internal_column_restored": "NYA column restored",
     "internal_value_set": "NYA value set",
+    "cell_lock_taken_over": "NYA cell edit taken over",
     # Members and access
     "member_added": "Member added",
     "member_removed": "Member removed",
@@ -270,7 +271,8 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
         "nya_parties_updated", "log_review_days_set"),
     "Fields": (
         "field_updated", "option_updated", "internal_column_created", "internal_column_updated",
-        "internal_column_archived", "internal_column_restored", "internal_value_set"),
+        "internal_column_archived", "internal_column_restored", "internal_value_set",
+        "cell_lock_taken_over"),
     "Members and access": (
         "member_added", "member_removed", "role_changed", "member_initials_set",
         "member_name_filled"),
@@ -553,6 +555,12 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
         number = d.get("itemNumber") if d.get("itemKind") else d.get("rfiNumber")
         return (f"Set NYA column {_quoted(d.get('columnName'))} on "
                 f"{_item(d, names, fallback=number)}{where}")
+    if action == "cell_lock_taken_over":
+        where = f" in {_view(d, names)}" if d.get("view") else ""
+        number = d.get("itemNumber") if d.get("itemKind") else d.get("rfiNumber")
+        taker = f" from {_s(d.get('from'))}" if _s(d.get("from")) else ""
+        return (f"Took over editing NYA column {_quoted(d.get('columnName'))} on "
+                f"{_item(d, names, fallback=number)}{where}{taker}")
     if action == "internal_values_read":
         n = d.get("count")
         count = f"{n} values" if isinstance(n, int) else "the values"

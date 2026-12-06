@@ -167,3 +167,57 @@ class ViewHasInternalColumns(Exception):
         super().__init__(f"view {view_id!r} owns NYA columns: {', '.join(names)}")
         self.view_id = view_id
         self.names = list(names)
+
+
+class CellLocked(Exception):
+    """423 {"error": "locked", "name", "ttlMs", "otherTab"}: someone else holds a live edit
+    lock on the NYA cell (`backend.cell_locks.locked_json`). `current` is the lock row
+    (`column_id`, `item_id`, `lease_id`, `holder_key`, `holder_name`, `session_id`, `ttl_ms`,
+    ...; never sent as is), or None when the lock went away in between. Nothing was written."""
+
+    def __init__(self, current: dict | None):
+        super().__init__("cell locked")
+        self.current = current
+
+
+class LockLost(Exception):
+    """410 {"error": "lock_lost", "name"?, "reason"}: the caller's lease no longer holds the
+    cell (expired, taken over, or past the max hold). `current` is the lock row now holding
+    it, or None."""
+
+    def __init__(self, current: dict | None, reason: str = "expired"):
+        super().__init__(f"lock lost ({reason})")
+        self.current = current
+        self.reason = reason
+
+
+class TooManyLocks(Exception):
+    """429 {"error": "too_many_locks"}: the user already holds `LOCK_MAX_PER_USER` live cell
+    locks (other tabs / sessions). Nothing was written."""
+
+    def __init__(self):
+        super().__init__("too many cell locks")
+
+
+class LiveOff(Exception):
+    """503 {"error": "live_off"}: live updates are switched off (`LIVE_UPDATES=0`)."""
+
+    def __init__(self):
+        super().__init__("live updates off")
+
+
+class LiveBusy(Exception):
+    """503 {"error": "live_busy"}: this instance holds `LIVE_MAX_STREAMS` live streams, or
+    it is shutting down. The client backs off and keeps working without live updates."""
+
+    def __init__(self):
+        super().__init__("live busy")
+
+
+class TooManyStreams(Exception):
+    """429 {"error": "too_many_streams"}: the user already has live streams of
+    `LIVE_MAX_SESSIONS_PER_USER` distinct tab sessions on this instance."""
+
+    def __init__(self):
+        super().__init__("too many live streams")
+

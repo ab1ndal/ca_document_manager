@@ -184,6 +184,39 @@ def row_payload(row: dict) -> dict:
     return out
 
 
+def lock_notify(row: dict) -> str:
+    """The `lock` payload of a stored lock row (acquire, renew, take-over): no lease or key."""
+    return encode("lock", **row_payload(row))
+
+
+def unlock_notify(row: dict, reason: str, *, by_name: str | None = None,
+                  by_you: bool = False, version: int | None = None) -> str:
+    """The `unlock` payload of a removed lock row: its lockId, the old holder's session and
+    hash; `b` (+ `y` = the taker had the old holder's key) for a take-over, `v` = the saved
+    version for a save."""
+    return encode("unlock", p=row["project_id"], c=row["column_id"], i=row["item_id"],
+                  l=lock_id(row["lease_id"]), r=reason, s=row.get("session_id") or "",
+                  h=holder_hash(row["holder_key"]),
+                  b=by_name if reason == "taken_over" else None,
+                  y=1 if reason == "taken_over" and by_you else None,
+                  v=version if reason == "saved" else None)
+
+
+def cell_notify(project_id: str, column_id: str, item_id: str, version: int) -> str:
+    """The `cell` payload of a written NYA value."""
+    return encode("cell", p=project_id, c=column_id, i=item_id, v=version)
+
+
+def columns_notify(project_id: str, scope: str, view_id: str | None) -> str:
+    """The `columns` payload of an NYA column write: project scope, or a view's columns."""
+    return encode("columns", p=project_id, o=scope, w=view_id if scope == "view" else None)
+
+
+def view_notify(project_id: str, view_id: str) -> str:
+    """The `view` payload of a written (created, updated, deleted, reordered) view."""
+    return encode("view", p=project_id, w=view_id)
+
+
 def _mine(payload: dict, viewer_session: str | None, viewer_hash: str | None) -> tuple[bool, bool]:
     """(you, otherTab): you = the viewer's session AND holder; otherTab = the viewer's holder
     in another session."""

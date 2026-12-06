@@ -536,6 +536,15 @@ Fake store:
 
 **Acceptance:** contract tests green on both stores. Generation and stamp are unchanged by lock operations. Measurements are within budget.
 
+**Build notes (Task 2, 2026-12-06):**
+- Migration **24** (`db.MIGRATIONS` was `[1..20, 22, 23]`). The list asserts in `test_store_contract.py` now read `[*range(1, 21), 22, 23, 24]`, and `migrate()` from 19 now returns `[20, 22, 23, 24]`.
+- Acquire: a **live** lock of the same session + holder keeps its lease and `acquired_at`. An expired one (even the same session's) starts over with the new lease and a new `acquired_at` (`CASE WHEN <same> AND l.expires_at > now()`). Otherwise an expired lock past max hold would be re-acquired already past max hold.
+- The payload builders `lock_notify` / `unlock_notify` / `cell_notify` / `columns_notify` / `view_notify` were added to `backend/cell_locks.py`, so both stores send identical text. Unlock payloads carry the old holder's `s` + `h` (the hub needs `h` for `byYou`).
+- The fake store's `add_live_listener(cb)` is test-only (not in the `Store` protocol). The contract tests read Postgres events through a LISTEN connection (`_Live`).
+- Audit label `cell_lock_taken_over` ("NYA cell edit taken over", Fields category, summary "Took over editing NYA column ... from <name>") was added in this task, because `test_every_audit_action_has_a_label` requires it.
+- Step 0.6 (live connection headroom on `nya-codesearch-cus`) was not run: it needs the user's OK for live access. It is still open before Task 9.
+- Step 4 measured on a template copy of `cadocmgr_dev` (`cadocmgr_test_lock_perf`), not on `cadocmgr_dev` itself. Dev is at migration 20, and the measurement would have applied 22-24 and synthetic NYA values to it.
+
 ---
 
 ### Task 3: Live hub and Postgres listener (`backend/live.py`)

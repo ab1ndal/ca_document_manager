@@ -1786,13 +1786,21 @@ class Store(Protocol):
 
     def set_internal_value(self, project_id: str, *, column_id: str, rfi_id: str, value,
                            expected_version: int | None, by: str, by_name: str | None,
-                           audit: dict) -> dict:
+                           audit: dict, lease_id: str | None = None,
+                           session_id: str | None = None,
+                           ignore_locks: bool = False) -> dict:
         """One cell, compare-and-set (`internal_columns.plan_value`, re-validated against
         the column as locked): unknown column -> KeyError; archived ->
         ValueError("archived"); InvalidValue; InternalValueConflict(current). A value equal
         to the stored one is a success with no write. Audit `internal_value_set`
         {**audit, before, after, version}. -> {value, version, updatedAt, updatedBy,
-        updatedByName}."""
+        updatedByName}.
+        Cell locks (migration 24), unless `ignore_locks` (the kill switch): a live lock of
+        someone else (neither `lease_id` + `by` nor `session_id` + `by` match its lease /
+        session + holder key) -> CellLocked(lock row), nothing written. The caller's own lock
+        is deleted with the write (also on the no-op path), sending `unlock` (r "saved",
+        v = the cell's version) after the `cell` notify of a write (v = the new version).
+        No live lock: written as before (the CAS is the guarantee)."""
         ...
 
     def get_internal_value_times(self, project_id: str, column_ids: list[str],
@@ -1822,6 +1830,87 @@ class Store(Protocol):
     def reorder_views(self, project_id: str, kind: str, ids: list[str], by: str) -> None:
         """Positions of the shared views = their index in `ids` (exactly the shared ids, else
         ValueError); versions unchanged. Audit `views_reordered` `{before, after}` (ids)."""
+        ...
+
+    # NYA cell edit locks + live updates (migration 24,
+    # docs/superpowers/plans/2026-12-06-cell-lock-live-updates.md). Lock rows are never a view
+    # input and never in `internal_stamp`. Expiry is judged by the database's time (the
+    # in-memory store: its clock). Every write below sends its live event (`cell_locks.encode`
+    # payload on channel `cell_locks.CHANNEL`) in the same transaction, so it is delivered at
+    # commit only. Also sent by the writes above: `cell` (a value written), `columns` (an NYA
+    # column written: create, update, archive / restore, add, a view's copies; scope + view
+    # id) and `view` (one per written view: create, update(s), delete, reorder). A lock row
+    # dict: {project_id, column_id, item_id, lease_id, holder_key, holder_name, session_id,
+    # view_id, acquired_at, renewed_at, expires_at, ttl_ms}.
+    def acquire_cell_lock(self, project_id: str, *, column_id: str, item_id: str,
+                          lease_id: str, holder_key: str, holder_name: str | None,
+                          session_id: str, view_id: str | None, ttl_s: float,
+                          max_hold_s: float, max_per_user: int) -> dict:
+        """One transaction: purge the project's rows expired over 10 min ago (no event);
+        release this session's other lock of this holder (one lock per session; `unlock`
+        r "released"); `max_per_user` live locks of `holder_key` elsewhere -> TooManyLocks;
+        insert, or take the row when it is expired or the same session + holder's (which
+        keeps its lease and acquired_at, unless past `max_hold_s`). Refused ->
+        CellLocked(current row, or None when it went in between: one retry first).
+        Sends `lock`. -> the row + `ttl_ms` + `max_hold_ms` (hold left)."""
+        ...
+
+    def renew_cell_lock(self, project_id: str, *, column_id: str, item_id: str,
+                        lease_id: str, holder_key: str, ttl_s: float,
+                        max_hold_s: float) -> int | None:
+        """Extend the live lock of this lease + holder (not past `max_hold_s` since it was
+        acquired): its ttl in ms, sending `lock`; None when it is gone, expired, someone
+        else's or past the max hold (nothing written)."""
+        ...
+
+    def release_cell_lock(self, project_id: str, *, column_id: str, item_id: str,
+                          lease_id: str, holder_key: str, reason: str = "released") -> bool:
+        """Delete the lock of this lease + holder; `unlock` only when a row went."""
+        ...
+
+    def take_over_cell_lock(self, project_id: str, *, column_id: str, item_id: str,
+                            by_key: str, by_name: str | None, session_id: str,
+                            view_id: str | None, lease_id: str, ttl_s: float,
+                            max_per_user: int, audit: dict
+                            ) -> tuple[dict | None, dict | None]:
+        """One transaction: no live lock -> (None, None). Else release the taker session's
+        other lock (`unlock` released), TooManyLocks at `max_per_user`, delete the old row
+        (`unlock` r "taken_over", b = by_name, y = 1 when the taker has the old holder's
+        key), insert the new lease (`lock`) and, between different people only, audit
+        `cell_lock_taken_over` {**audit, from, to}. -> (previous row, new row)."""
+        ...
+
+    def release_session_locks(self, session_id: str, *, holder_key: str,
+                              grace_s: float) -> list[dict]:
+        """Delete this session + holder's locks not renewed in the last `grace_s` seconds
+        (database time), each with `unlock` r "session_closed". -> the deleted rows."""
+        ...
+
+    def list_cell_locks(self, project_id: str, column_ids: list[str]) -> list[dict]:
+        """The live locks of those columns (rows with `ttl_ms`)."""
+        ...
+
+    def internal_columns_stamp(self, project_id: str, kind: str = "rfi") -> str:
+        """The `internal_columns` half of `internal_stamp`: moved by any column write of
+        `kind` (create, rename, options, archive, restore), never by a value write."""
+        ...
+
+    def internal_columns_changed_since(self, project_id: str, kind: str, since) -> bool:
+        """Any NYA column of `kind` written (updated_at) at or after `since`."""
+        ...
+
+    def internal_cells(self, project_id: str, pairs: list[tuple[str, str]],
+                       preview: int | None) -> dict[tuple[str, str], dict]:
+        """{(column id, item id): {columnId, itemId, value, version, updatedAt,
+        updatedByName, trunc}} of the stored cells among `pairs` (tombstones included; Notes
+        cut to `preview` as `get_internal_values` does). Items the store ignores (RFIs:
+        `is_ignored`; submittals: their rule) are left out. One statement."""
+        ...
+
+    def internal_changes_since(self, project_id: str, column_ids: list[str], since,
+                               limit: int, preview: int | None) -> list[dict] | None:
+        """The cells of those columns written at or after `since` (`internal_cells` dicts,
+        ignored items left out), oldest first; None when more than `limit`."""
         ...
 
     # highlight rules (`kind` must be in CATALOG_ITEM_KINDS, else ValueError; unknown project

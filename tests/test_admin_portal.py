@@ -363,6 +363,9 @@ SAMPLES = {
                            "viewName": "INC 3", "rfi": "r-uuid", "rfiNumber": "05221",
                            "before": None, "after": "hi", "version": 1},
     "internal_values_read": {"column": SENTINEL, "columnName": "Notes", "count": 4},
+    "cell_lock_taken_over": {"column": SENTINEL, "columnName": "Notes", "view": "v-uuid",
+                             "viewName": "INC 3", "rfi": "r-uuid", "rfiNumber": "05221",
+                             "from": "Ann Lee", "to": "Pat PM"},
     "highlight_rule_created": {"kind": "rfi", "id": SENTINEL, "name": "Late", "before": None,
                                "after": {"id": SENTINEL, "name": "Late"}},
     "attachments_downloaded": {"rfiId": "r-uuid", "kind": "zip", "files": 3,
@@ -602,3 +605,14 @@ def test_submittal_download_and_value_summaries():
     # RFI rows are worded as before
     assert ap.audit_summary(_e("attachments_downloaded", SAMPLES["attachments_downloaded"]),
                             NAMES) == "Downloaded 3 attachments of RFI 05221"
+
+
+def test_cell_lock_taken_over_summary():
+    """Cell locks (migration 24): a take-over between two people reads like a value write."""
+    text = ap.audit_summary(_e("cell_lock_taken_over", SAMPLES["cell_lock_taken_over"]), NAMES)
+    assert text.startswith('Took over editing NYA column "Notes" on RFI 05221')
+    assert text.endswith(" from Ann Lee")
+    assert ap.audit_label("cell_lock_taken_over") == "NYA cell edit taken over"
+    no_view = {k: v for k, v in SAMPLES["cell_lock_taken_over"].items()
+               if k not in ("view", "viewName", "from")}
+    assert ap.audit_summary(_e("cell_lock_taken_over", no_view), NAMES) ==         'Took over editing NYA column "Notes" on RFI 05221'
