@@ -1,0 +1,226 @@
+{
+  "note": "documented-example field coverage (built before the Task 0 probe; check 13 replaces it with UCSF fill rates)",
+  "sampleSize": 50,
+  "keys": {
+    "id": {
+      "filled": 50,
+      "type": "string"
+    },
+    "identifier": {
+      "filled": 50,
+      "type": "number"
+    },
+    "customIdentifier": {
+      "filled": 50,
+      "type": "string"
+    },
+    "customIdentifierHumanReadable": {
+      "filled": 50,
+      "type": "date"
+    },
+    "customIdentifierSort": {
+      "filled": 50,
+      "type": "date"
+    },
+    "typeId": {
+      "filled": 50,
+      "type": "string"
+    },
+    "specId": {
+      "filled": 50,
+      "type": "string"
+    },
+    "specIdentifier": {
+      "filled": 50,
+      "type": "string"
+    },
+    "specTitle": {
+      "filled": 50,
+      "type": "string"
+    },
+    "subsection": {
+      "filled": 50,
+      "type": "string"
+    },
+    "title": {
+      "filled": 50,
+      "type": "string"
+    },
+    "description": {
+      "filled": 50,
+      "type": "string"
+    },
+    "priority": {
+      "filled": 50,
+      "type": "string"
+    },
+    "revision": {
+      "filled": 50,
+      "type": "number"
+    },
+    "stateId": {
+      "filled": 50,
+      "type": "string"
+    },
+    "statusId": {
+      "filled": 50,
+      "type": "string"
+    },
+    "ballInCourtUsers": {
+      "filled": 12,
+      "type": "list"
+    },
+    "ballInCourtCompanies": {
+      "filled": 50,
+      "type": "list"
+    },
+    "ballInCourtRoles": {
+      "filled": 12,
+      "type": "list"
+    },
+    "ballInCourtType": {
+      "filled": 50,
+      "type": "string"
+    },
+    "manager": {
+      "filled": 50,
+      "type": "string"
+    },
+    "managerType": {
+      "filled": 50,
+      "type": "string"
+    },
+    "subcontractor": {
+      "filled": 50,
+      "type": "string"
+    },
+    "subcontractorType": {
+      "filled": 50,
+      "type": "string"
+    },
+    "watchers": {
+      "filled": 50,
+      "type": "list"
+    },
+    "dueDate": {
+      "filled": 50,
+      "type": "date"
+    },
+    "requiredOnJobDate": {
+      "filled": 50,
+      "type": "date"
+    },
+    "leadTime": {
+      "filled": 50,
+      "type": "number"
+    },
+    "requiredDate": {
+      "filled": 50,
+      "type": "date"
+    },
+    "requiredApprovalDate": {
+      "filled": 50,
+      "type": "date"
+    },
+    "submitterDueDate": {
+      "filled": 50,
+      "type": "date"
+    },
+    "managerDueDate": {
+      "filled": 50,
+      "type": "date"
+    },
+    "sentToSubmitter": {
+      "filled": 50,
+      "type": "datetime"
+    },
+    "receivedFromSubmitter": {
+      "filled": 50,
+      "type": "datetime"
+    },
+    "sentToReview": {
+      "filled": 50,
+      "type": "datetime"
+    },
+    "receivedFromReview": {
+      "filled": 12,
+      "type": "datetime"
+    },
+    "publishedDate": {
+      "filled": 12,
+      "type": "datetime"
+    },
+    "responseId": {
+      "filled": 12,
+      "type": "string"
+    },
+    "responseComment": {
+      "filled": 12,
+      "type": "string"
+    },
+    "respondedAt": {
+      "filled": 12,
+      "type": "datetime"
+    },
+    "respondedBy": {
+      "filled": 12,
+      "type": "string"
+    },
+    "submittedBy": {
+      "filled": 50,
+      "type": "date"
+    },
+    "sentToReviewBy": {
+      "filled": 50,
+      "type": "string"
+    },
+    "publishedBy": {
+      "filled": 12,
+      "type": "string"
+    },
+    "packageId": {
+      "filled": 50,
+      "type": "string"
+    },
+    "packageIdentifier": {
+      "filled": 50,
+      "type": "string"
+    },
+    "packageTitle": {
+      "filled": 50,
+      "type": "string"
+    },
+    "packageSpecIdentifier": {
+      "filled": 50,
+      "type": "string"
+    },
+    "folderUrn": {
+      "filled": 50,
+      "type": "string"
+    },
+    "revisionsFoldersUrns": {
+      "filled": 50,
+      "type": "object"
+    },
+    "createdAt": {
+      "filled": 50,
+      "type": "datetime"
+    },
+    "createdBy": {
+      "filled": 50,
+      "type": "string"
+    },
+    "updatedAt": {
+      "filled": 50,
+      "type": "datetime"
+    },
+    "updatedBy": {
+      "filled": 50,
+      "type": "string"
+    },
+    "permittedActions": {
+      "filled": 50,
+      "type": "list"
+    }
+  }
+}

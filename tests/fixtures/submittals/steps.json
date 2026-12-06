@@ -1,0 +1,35 @@
+{
+  "pagination": {
+    "limit": 50,
+    "offset": 0,
+    "totalResults": 1
+  },
+  "results": [
+    {
+      "id": "step-11",
+      "stepNumber": 1,
+      "status": "in-progress",
+      "startedAt": "2026-11-12T17:00:00Z",
+      "completedAt": null,
+      "dueDate": "2026-11-26",
+      "tasks": [
+        {
+          "id": "task-11",
+          "stepId": "step-11",
+          "assignedTo": "company-gc",
+          "assignedToType": "2",
+          "status": "in-progress",
+          "isRequired": true,
+          "responseId": null,
+          "responseComment": null,
+          "startedAt": "2026-11-12T17:00:00Z",
+          "respondedAt": null,
+          "respondedBy": null,
+          "completedAt": null,
+          "completedBy": null,
+          "dueDate": "2026-11-26"
+        }
+      ]
+    }
+  ]
+}

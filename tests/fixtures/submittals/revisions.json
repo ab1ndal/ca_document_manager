@@ -1,0 +1,25 @@
+{
+  "pagination": {
+    "limit": 50,
+    "offset": 0,
+    "totalResults": 2
+  },
+  "results": [
+    {
+      "revision": 0,
+      "receivedFromSubmitter": "2026-10-10T16:00:00Z",
+      "receivedFromReview": "2026-10-25T20:00:00Z",
+      "responseId": "response-rr",
+      "manager": "user-gc-1",
+      "managerType": "1"
+    },
+    {
+      "revision": 1,
+      "receivedFromSubmitter": "2026-11-04T16:30:00Z",
+      "receivedFromReview": null,
+      "responseId": null,
+      "manager": "user-gc-1",
+      "managerType": "1"
+    }
+  ]
+}

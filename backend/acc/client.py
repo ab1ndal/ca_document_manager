@@ -7,6 +7,9 @@
   it first (at most 60 s, through the client's injectable `sleep`), so one rate-limited call
   slows every caller instead of each one hitting the limit on its own. Counted in
   `stats` totals `rate_limited` / `rate_limit_wait_s`.
+- Submittals calls (`submittals_get`) use their own pause, `SUBMITTALS_RATE_PAUSE`: a Submittals
+  429 extends only that one, so RFI and other ACC calls never wait for it (they keep
+  `RATE_PAUSE`).
 - A process-wide BoundedSemaphore(8) is held only around one HTTP send; it is released
   before backoff sleeps and before the token refresh. The token endpoint and the S3 GET
   bypass it.
@@ -135,6 +138,9 @@ class _RatePause:
 
 
 RATE_PAUSE = _RatePause()
+# Submittals endpoints only (`submittals_get`): their 429s never pause RFI / other ACC calls.
+SUBMITTALS_RATE_PAUSE = _RatePause()
+SUBMITTALS_BASE = "construction/submittals/v2/projects"
 
 
 def redact_url(url: str) -> str:
@@ -246,14 +252,17 @@ class AccClient:
         return (min(TIMEOUT[0], left), min(TIMEOUT[1], left))
 
     def _wait_for_rate_pause(self, honored: float, spent: float,
-                             deadline: float | None = None) -> tuple[float, float]:
+                             deadline: float | None = None,
+                             pause: _RatePause | None = None) -> tuple[float, float]:
         """Sleep out the process-wide 429 pause while it ends later than `honored` (a deadline
         this call already slept for), re-reading it after each sleep: a concurrent 429 may have
         extended it meanwhile. `spent` seconds of this attempt's RATE_LIMIT_MAX_DELAY budget are
         already used; never waits past it. A pause ending after the call's `deadline` raises
-        _OutOfTime at once (no point waiting). Returns (deadline now honored, seconds spent)."""
+        _OutOfTime at once (no point waiting). Returns (deadline now honored, seconds spent).
+        `pause`: the pause this call honors (None = the process-wide RATE_PAUSE)."""
+        pause = RATE_PAUSE if pause is None else pause
         while True:
-            until = RATE_PAUSE.until()
+            until = pause.until()
             if until <= honored:
                 return honored, spent
             if deadline is not None and until > self.monotonic() and until >= deadline:
@@ -266,14 +275,16 @@ class AccClient:
             spent += wait
             honored = until
 
-    def _acquire_acc_permit(self, honored: float, deadline: float | None = None) -> float:
+    def _acquire_acc_permit(self, honored: float, deadline: float | None = None,
+                            pause: _RatePause | None = None) -> float:
         """Wait out the 429 pause, then take an ACC_SEMAPHORE permit; if the pause was extended
         while queued for the permit, give it back and wait again (same per-attempt budget).
         With a `deadline`, neither wait goes past it (_OutOfTime). Returns the deadline
-        honored; the caller releases the permit."""
+        honored; the caller releases the permit. `pause` as in `_wait_for_rate_pause`."""
+        pause = RATE_PAUSE if pause is None else pause
         spent = 0.0
         while True:
-            honored, spent = self._wait_for_rate_pause(honored, spent, deadline)
+            honored, spent = self._wait_for_rate_pause(honored, spent, deadline, pause)
             waited = time.perf_counter()
             if deadline is None:
                 ACC_SEMAPHORE.acquire()
@@ -282,7 +293,7 @@ class AccClient:
                 if left <= 0 or not ACC_SEMAPHORE.acquire(timeout=left):
                     raise _OutOfTime()
             stats.record_semaphore_wait((time.perf_counter() - waited) * 1000)
-            until = RATE_PAUSE.until()
+            until = pause.until()
             if (until <= honored or until <= self.monotonic()
                     or spent >= RATE_LIMIT_MAX_DELAY):
                 return honored
@@ -290,14 +301,16 @@ class AccClient:
 
     def _send(self, method: str, url: str, *, headers: dict | None = None, params=None,
               json=None, use_semaphore: bool = True, stream: bool = False,
-              deadline: float | None = None):
+              deadline: float | None = None, pause: _RatePause | None = None):
         """One HTTP attempt loop with retries. Returns the last response; raises AccError when
         every attempt failed without a response. The permit covers one send only. ACC calls
         (`use_semaphore`) first wait out the process-wide 429 pause (re-checked after the wait
         and after taking the permit, at most RATE_LIMIT_MAX_DELAY per attempt); a 429 extends
         it. `deadline` (a `self.monotonic()` time, None = none): no attempt, pause, permit wait
         or backoff runs past it, and each attempt's timeouts fit in the time left; out of time
-        -> AccError(NO_RESPONSE)."""
+        -> AccError(NO_RESPONSE). `pause`: the 429 pause this call waits for and extends
+        (None = the process-wide RATE_PAUSE; Submittals calls pass SUBMITTALS_RATE_PAUSE)."""
+        pause = RATE_PAUSE if pause is None else pause
         last_exc: Exception | None = None
         honored = 0.0  # the 429 pause deadline this call has already waited for
         for attempt in range(MAX_ATTEMPTS):
@@ -306,7 +319,7 @@ class AccClient:
                 raise self._out_of_time(method, url)
             try:
                 if use_semaphore:
-                    honored = self._acquire_acc_permit(honored, deadline)
+                    honored = self._acquire_acc_permit(honored, deadline, pause)
                     try:
                         resp = self.http.request(method, url, headers=headers, params=params,
                                                  json=json, timeout=self._timeout(deadline),
@@ -331,7 +344,7 @@ class AccClient:
                 stats.record_rate_limited()
                 if use_semaphore:  # ACC itself is limiting us: every caller pauses
                     mine = self.monotonic() + delay
-                    RATE_PAUSE.extend(mine)
+                    pause.extend(mine)
                     honored = max(honored, mine)  # this call sleeps `delay` below
             if attempt == MAX_ATTEMPTS - 1:
                 break
@@ -364,20 +377,20 @@ class AccClient:
         return _body(resp)
 
     def request(self, method: str, path: str, *, params=None, json=None,
-                deadline: float | None = None) -> dict:
-        """One ACC call (see `_send`; `deadline` bounds it)."""
+                deadline: float | None = None, pause: _RatePause | None = None) -> dict:
+        """One ACC call (see `_send`; `deadline` bounds it, `pause` picks the 429 pause)."""
         creds = self.store.get_credentials(self.project_id)
         if creds is None:
             raise AccAuthExpired()
         creds = self._refresh_if_expiring(creds)
         url = self._url(path)
         resp = self._send(method, url, headers=self._auth_headers(creds.access_token),
-                          params=params, json=json, deadline=deadline)
+                          params=params, json=json, deadline=deadline, pause=pause)
         if resp.status_code == 401:
             # Outside the semaphore: serialized refresh (no-op if someone else already did).
             creds = self.store.refresh_locked(self.project_id, creds.version, self._refresh)
             resp = self._send(method, url, headers=self._auth_headers(creds.access_token),
-                              params=params, json=json, deadline=deadline)
+                              params=params, json=json, deadline=deadline, pause=pause)
             if resp.status_code == 401:
                 raise AccAuthExpired()
         return self._checked(resp)
@@ -601,6 +614,24 @@ class AccClient:
         for results in self._offset_pages(path, limit=PAGE_LIMIT, offset_first=True):
             nodes.extend(r for r in results if isinstance(r, dict))
         return nodes
+
+    def submittals_get(self, path: str, params: dict | None = None) -> dict:
+        """One GET under `construction/submittals/v2/projects/{platform id}/` (same token,
+        retry and permit machinery), honoring and extending only SUBMITTALS_RATE_PAUSE."""
+        base = f"{SUBMITTALS_BASE}/{_q(self._platform_id())}"
+        return self.request("GET", f"{base}/{path.lstrip('/')}", params=params,
+                            pause=SUBMITTALS_RATE_PAUSE)
+
+    def oss_signed_download(self, bucket: str, object_key: str) -> str:
+        """A one-use pre-signed download URL of an OSS object (`data:read`). The URL is a
+        credential: never log, audit or return it to a client."""
+        signed = self.request(
+            "GET", f"oss/v2/buckets/{_q(bucket)}/objects/{_q(object_key)}/signeds3download",
+            params={"minutesExpiration": 5, "public-resource-fallback": "true"})
+        url = signed.get("url")
+        if not url:
+            raise AccError(502, "signed url missing")
+        return str(url)
 
     def credentials_version(self) -> int:
         """Connection generation (bumped only by replace/clear_connection, not by refresh)."""
