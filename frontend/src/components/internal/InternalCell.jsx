@@ -49,12 +49,12 @@ export default function InternalCell(props) {
         {shown}
       </div>
       {earlier ? (
-        <div className="text-xs text-slate-500" title={earlierTip(data?._backWithNya ? formatDate(data._backWithNya) : "")}>
+        <div className="text-xs text-slate-600" title={earlierTip(data?._backWithNya ? formatDate(data._backWithNya) : "")}>
           Earlier round
         </div>
       ) : null}
       {status === "saving" ? (
-        <div className="flex items-center gap-1 text-xs text-slate-500">
+        <div className="flex items-center gap-1 text-xs text-slate-600">
           <Loader2 className="h-3 w-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
           Saving…
         </div>
@@ -77,7 +77,7 @@ export default function InternalCell(props) {
       {status === "conflict" ? <div className="text-xs font-medium text-amber-800">{CONFLICT_MARK}</div> : null}
       {editable && !status ? (
         <Pencil
-          className="pointer-events-none absolute right-0 top-0.5 h-3 w-3 text-slate-400 opacity-0 group-hover/nya:opacity-100"
+          className="pointer-events-none absolute right-0 top-0.5 h-3 w-3 text-slate-500 opacity-0 group-hover/nya:opacity-100 [.ag-cell-focus_&]:opacity-100"
           aria-hidden="true"
         />
       ) : null}
