@@ -140,6 +140,12 @@ UTC = timezone.utc
 BATCH_SIZE = 500
 SYNC_LOCK_CLASS = 1
 INITIALS_LOCK_CLASS = 3  # per-project xact lock serialising member initials changes
+SUBMITTAL_SYNC_LOCK_CLASS = 4  # the submittal sync's session lock (class 3 is never reused)
+# the sync lock class of each document kind (`try_sync_lock(kind=)`)
+_SYNC_LOCK_CLASSES = {"rfi": SYNC_LOCK_CLASS, "submittal": SUBMITTAL_SYNC_LOCK_CLASS}
+# app_config keys of a kind that name platform ids (ACC company / role ids): cleared with the
+# platform lookups when the platform project changes
+_PLATFORM_KIND_CONFIG_KEYS = ("nya_parties:submittal",)
 _OPEN = list(OPEN_STATUSES)
 # A StoredRfi read: `rfis r` with its derived row's involvement columns (migration 12), so
 # every query reading `_RFI_COLS` selects `FROM {_RFI_FROM}` and qualifies its rfis columns
@@ -1093,22 +1099,32 @@ class PostgresStore:
             old = normalize_platform_project_id((row[0] or {}).get("project_id"))
             changed = old != settings["project_id"]
             if changed:
-                # a running sync (holding the session lock) is about to write rows: locked too
+                # a running sync of any kind (holding its session lock) is about to write
+                # rows: locked too
                 (free,) = conn.execute("SELECT pg_try_advisory_xact_lock(%s, %s)",
                                        (SYNC_LOCK_CLASS, _lock_key(project_id))).fetchone()
+                (sub_free,) = conn.execute(
+                    "SELECT pg_try_advisory_xact_lock(%s, %s)",
+                    (SUBMITTAL_SYNC_LOCK_CLASS, _lock_key(project_id))).fetchone()
                 (has_data,) = conn.execute(
                     "SELECT EXISTS (SELECT 1 FROM rfis WHERE project_id = %(p)s)"
-                    "    OR EXISTS (SELECT 1 FROM sync_state WHERE project_id = %(p)s)",
+                    "    OR EXISTS (SELECT 1 FROM sync_state WHERE project_id = %(p)s)"
+                    "    OR EXISTS (SELECT 1 FROM submittals WHERE project_id = %(p)s)"
+                    "    OR EXISTS (SELECT 1 FROM submittal_sync_state"
+                    "               WHERE project_id = %(p)s)",
                     {"p": project_id}).fetchone()
-                if has_data or not free:
+                if has_data or not free or not sub_free:
                     raise ValueError(PLATFORM_PROJECT_LOCKED)
                 conn.execute("DELETE FROM app_config WHERE project_id = %s AND ("
                              + " OR ".join("starts_with(key, %s)"
                                            for _ in PLATFORM_CONFIG_PREFIXES)
-                             + ")", (project_id, *PLATFORM_CONFIG_PREFIXES))
+                             + " OR key = ANY(%s))",
+                             (project_id, *PLATFORM_CONFIG_PREFIXES,
+                              list(_PLATFORM_KIND_CONFIG_KEYS)))
                 # table names are constants, never input
                 for table in ("people", "attachment_crawl", "rfi_derived", "history_attempts",
-                              "attribute_labels", *_CAT_TABLES):
+                              "attribute_labels", *_CAT_TABLES, "submittal_lookups",
+                              "item_kind_state"):
                     conn.execute(f"DELETE FROM {table} WHERE project_id = %s", (project_id,))
             out = conn.execute(
                 "UPDATE projects SET connector_settings = %s, updated_at = %s, updated_by = %s"
@@ -3993,7 +4009,11 @@ class PostgresStore:
     # ------------------------------------------------------------ locks
 
     @contextmanager
-    def try_sync_lock(self, project_id, *, timeout: float | None = None):
+    def try_sync_lock(self, project_id, *, timeout: float | None = None, kind: str = "rfi"):
+        try:
+            lock_class = _SYNC_LOCK_CLASSES[kind]
+        except (KeyError, TypeError):
+            raise ValueError(f"unknown item kind: {kind!r}") from None
         key = _lock_key(project_id)
         if timeout is None:
             conn = self._pool.getconn()  # dedicated to this lock until released
@@ -4007,7 +4027,7 @@ class PostgresStore:
             db.mark_session_lock(conn)  # the pool reset unlocks it before any reuse
             conn.autocommit = True  # session lock, no idle-in-transaction while held
             (got,) = conn.execute("SELECT pg_try_advisory_lock(%s, %s)",
-                                  (SYNC_LOCK_CLASS, key)).fetchone()
+                                  (lock_class, key)).fetchone()
         except BaseException:
             self._release_conn(conn)
             raise
@@ -4019,7 +4039,7 @@ class PostgresStore:
             yield PgSyncLock(conn)
         finally:
             try:
-                conn.execute("SELECT pg_advisory_unlock(%s, %s)", (SYNC_LOCK_CLASS, key))
+                conn.execute("SELECT pg_advisory_unlock(%s, %s)", (lock_class, key))
             except Exception:
                 conn.close()  # closing the session releases the lock server-side
             self._release_conn(conn)

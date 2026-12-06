@@ -205,6 +205,12 @@ class InMemoryLock:
         return not self.lost
 
 
+# the document kinds with a sync lock (`try_sync_lock(kind=)`, as PostgresStore)
+SYNC_LOCK_KINDS = ("rfi", "submittal")
+# app_config keys of a kind that name platform ids: cleared on a platform project change (as
+# PostgresStore._PLATFORM_KIND_CONFIG_KEYS)
+PLATFORM_KIND_CONFIG_KEYS = ("nya_parties:submittal",)
+
 class InMemoryStore:
     """Full Store protocol in memory. One `threading.Lock` stands in for DB transactions."""
 
@@ -225,7 +231,7 @@ class InMemoryStore:
         self._sync_runs: dict[int, dict] = {}  # sync_runs (migration 19), by id
         self._sync_run_seq = 0
         self._visits: dict[tuple[str, str, str], datetime] = {}
-        self._sync_locks: dict[str, threading.Lock] = {}
+        self._sync_locks: dict[tuple[str, str], threading.Lock] = {}  # (pid, kind) -> mutex
         self._people: dict[str, dict[str, tuple[str, int]]] = {}  # pid -> id -> (name, rank)
         self._locations: dict[str, dict[str, str]] = {}
         self._crawl: dict[str, dict[str, str]] = {}
@@ -234,7 +240,9 @@ class InMemoryStore:
         self._attempts: dict[str, dict[str, Any]] = {}  # pid -> rfi -> history attempted at
         self._attr_names: dict[str, dict[str, str]] = {}
         self._attr_options: dict[str, dict[str, dict[str, str]]] = {}
-        self.sync_locks_held: dict[str, InMemoryLock] = {}
+        # held sync locks by (pid, kind); the RFI lock is also under `pid` (the alias existing
+        # tests read)
+        self.sync_locks_held: dict[Any, InMemoryLock] = {}
         self._projects: dict[str, dict] = {}
         self._members: dict[tuple[str, str], dict] = {}  # (pid, user_key) -> row
         self._audit: list[dict] = []
@@ -632,14 +640,20 @@ class InMemoryStore:
                 (p.get("connector_settings") or {}).get("project_id"))
             changed = old != settings["project_id"]
             if changed:
-                mutex = self._sync_locks.get(project_id)
+                mutexes = [m for (pid, _), m in self._sync_locks.items() if pid == project_id]
                 if (any(k[0] == project_id for k in self._rfis)
                         or any(k[0] == project_id for k in self._sync)
-                        or (mutex is not None and mutex.locked())):
+                        or any(k[0] == project_id for k in self._subs)
+                        or any(k[0] == project_id for k in self._sub_sync)
+                        or any(m.locked() for m in mutexes)):
                     raise ValueError(PLATFORM_PROJECT_LOCKED)
                 for key in [k for k in self._config
-                            if k[0] == project_id and is_platform_config_key(k[1])]:
+                            if k[0] == project_id and (is_platform_config_key(k[1])
+                                                       or k[1] in PLATFORM_KIND_CONFIG_KEYS)]:
                     del self._config[key]
+                for table in (self._sub_lookups, self._kind_state):
+                    for k in [k for k in table if k[0] == project_id]:
+                        del table[k]
                 for table in (self._locations, self._people, self._companies, self._crawl,
                               self._derived, self._attempts, self._attr_names,
                               self._attr_options):
@@ -2863,18 +2877,23 @@ class InMemoryStore:
     # ------------------------------------------------------------ locks
 
     @contextmanager
-    def try_sync_lock(self, project_id, *, timeout=None):
+    def try_sync_lock(self, project_id, *, timeout=None, kind="rfi"):
+        if kind not in SYNC_LOCK_KINDS:
+            raise ValueError(f"unknown item kind: {kind!r}")
         with self._lock:
-            mutex = self._sync_locks.setdefault(project_id, threading.Lock())
+            mutex = self._sync_locks.setdefault((project_id, kind), threading.Lock())
         if not mutex.acquire(blocking=False):
             yield None
             return
         lock = InMemoryLock()
-        self.sync_locks_held[project_id] = lock
+        keys = [(project_id, kind)] + ([project_id] if kind == "rfi" else [])
+        for key in keys:
+            self.sync_locks_held[key] = lock
         try:
             yield lock
         finally:
-            self.sync_locks_held.pop(project_id, None)
+            for key in keys:
+                self.sync_locks_held.pop(key, None)
             mutex.release()
 
     # ------------------------------------------------------------ view generation
