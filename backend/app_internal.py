@@ -489,11 +489,12 @@ def add_internal_routes(app: FastAPI) -> None:
                                "display": ic.display_value(column, cell["value"]),
                                "updatedAt": cell["updatedAt"],
                                "updatedBy": who(cell.get("updatedByName"))})
-        else:  # another kind: its own number and title (`itemNumber`)
+        else:  # another kind: its own number and title (`itemNumber`), one read
+            heads = store.submittal_heads(ctx.pid, [c["rfiId"] for c in cells])
             for cell in cells:
-                item = store.get_submittal(ctx.pid, cell["rfiId"])
-                values.append({"itemNumber": (item.number if item is not None else "") or "",
-                               "title": (item.title if item is not None else "") or "",
+                number, title = heads.get(cell["rfiId"], (None, None))
+                values.append({"itemNumber": number or "",
+                               "title": title or "",
                                "viewName": view["name"] if view is not None else None,
                                "value": cell["value"],
                                "display": ic.display_value(column, cell["value"]),

@@ -2410,6 +2410,12 @@ class InMemoryStore:
             return {i: (self._subs[(project_id, i)]["number"] or None)
                     for i in dict.fromkeys(ids) if (project_id, i) in self._subs}
 
+    def submittal_heads(self, project_id, ids) -> dict[str, tuple[str | None, str | None]]:
+        with self._lock:
+            return {i: (self._subs[(project_id, i)]["number"] or None,
+                        self._subs[(project_id, i)]["title"] or None)
+                    for i in dict.fromkeys(ids) if (project_id, i) in self._subs}
+
     def set_submittal_scope(self, project_id, in_scope_ids, *, scope_hash) -> int:
         want = {str(i) for i in in_scope_ids}
         n = 0

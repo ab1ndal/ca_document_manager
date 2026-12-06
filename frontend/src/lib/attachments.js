@@ -106,7 +106,9 @@ export function formatBytes(n) {
 export function fileMeta(file, { origin = true } = {}) {
   const fromResponse = origin && file?.kind === "response";
   const day = file?.modifiedAt || (fromResponse ? file?.addedAt : null);
-  return [fromResponse ? "From a response" : "", formatBytes(file?.size), day ? formatDate(day) : ""]
+  // a file the source lists but has not received yet (submittals): said first, in words
+  const pending = file?.uploaded === false ? "Not uploaded yet" : "";
+  return [pending, fromResponse ? "From a response" : "", formatBytes(file?.size), day ? formatDate(day) : ""]
     .filter(Boolean)
     .join(" · ");
 }

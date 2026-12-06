@@ -205,4 +205,19 @@ describe("SubmittalDetailPanel", () => {
     await waitFor(() => expect(document.activeElement).toBe(opener));
     opener.remove();
   });
+
+  it("a file not uploaded yet says so, has no download and is not counted in the zip", async () => {
+    const files = [
+      { ref: "f1", name: "mix.pdf", category: "Submission", revision: 1, uploaded: true },
+      { ref: "f2", name: "markup.pdf", category: "Submission", revision: 1, uploaded: true },
+      { ref: "f3", name: "pending.pdf", category: "Submission", revision: 1, uploaded: false },
+    ];
+    panel({ api: apiWith({ detail: { ...DETAIL, files } }) });
+    await flush();
+    expect(screen.getByText("pending.pdf")).toBeTruthy();
+    expect(screen.getByText("Not uploaded yet")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Download pending.pdf" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Download mix.pdf" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Download all 2 \(\.zip\)/ })).toBeTruthy();
+  });
 });

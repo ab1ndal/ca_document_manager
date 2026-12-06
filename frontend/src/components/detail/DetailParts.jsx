@@ -89,7 +89,10 @@ export function DownloadMessage({ message }) {
   return null;
 }
 
-/** A bordered list of files, each with its download (when allowed and the file has a ref). */
+/**
+ * A bordered list of files, each with its download (when allowed, the file has a ref and is
+ * uploaded: `uploaded: false` = listed by the source, not received yet).
+ */
 export function FileList({ files, canDownload, busy, onDownload, origin = true, className = "" }) {
   return (
     <ul className={`divide-y divide-slate-100 rounded-xl border border-slate-200 ${className}`}>
@@ -103,7 +106,7 @@ export function FileList({ files, canDownload, busy, onDownload, origin = true, 
               <p className="break-words text-sm text-slate-800">{f.name}</p>
               {meta ? <p className="text-xs text-slate-500 tabular-nums">{meta}</p> : null}
             </div>
-            {canDownload && f.ref ? (
+            {canDownload && f.ref && f.uploaded !== false ? (
               <Button
                 type="button"
                 variant="ghost"

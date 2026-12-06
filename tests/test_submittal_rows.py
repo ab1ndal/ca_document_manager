@@ -167,7 +167,10 @@ def test_detail_has_rounds_and_files_without_ids():
     # the ref is opaque (by name, never the source's file id; Task 10, harden-3 #8)
     [ref] = attachments.file_refs(["Shop.pdf"])
     assert got["files"] == [{"ref": ref, "name": "Shop.pdf", "category": "For review",
-                             "revision": 2}]
+                             "revision": 2, "uploaded": True}]
+    # a file listed but not uploaded yet says so (the zip leaves it out)
+    pending = detail(row, ctx_for(row), [{**files[0], "uploaded": False}])["files"]
+    assert pending[0]["uploaded"] is False
     assert "urn:file-1" not in json.dumps(got, default=str)
     assert detail(row, ctx_for(row), None)["files"] is None
     unread = srow()

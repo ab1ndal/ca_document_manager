@@ -157,7 +157,8 @@ function Files({ files, itemId, number, canDownload, api }) {
 
   if (files === null || files === undefined) return <Muted>The file list appears here after the next sync.</Muted>;
   if (!groups.length) return <Muted>No files.</Muted>;
-  const total = groups.reduce((n, g) => n + g.files.length, 0);
+  // the zip holds the uploaded files only (the server leaves the others out): count those
+  const total = groups.reduce((n, g) => n + g.files.filter((f) => f.uploaded !== false).length, 0);
   return (
     <div className="space-y-4">
       {groups.map((g) => (

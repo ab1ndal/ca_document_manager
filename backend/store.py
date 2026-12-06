@@ -2266,6 +2266,12 @@ class Store(Protocol):
         """Stored submittal id -> number (None when unnumbered); ids not stored are absent."""
         ...
 
+    def submittal_heads(self, project_id: str, ids: Iterable[str]
+                        ) -> dict[str, tuple[str | None, str | None]]:
+        """Stored submittal id -> (number, title) in one read (None when empty); ids not
+        stored are absent."""
+        ...
+
     def set_submittal_scope(self, project_id: str, in_scope_ids: set[str], *,
                             scope_hash: str) -> int:
         """`submittals.in_scope` = id in `in_scope_ids` (changed rows only; returns their

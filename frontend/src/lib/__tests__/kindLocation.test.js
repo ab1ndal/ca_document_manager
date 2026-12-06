@@ -25,8 +25,14 @@ describe("requestedKind", () => {
     expect(requestedKind("")).toBeNull();
   });
 
+  it("an RFI link (?rfi= without ?kind=) asks for RFIs, whatever kind was remembered", () => {
+    expect(requestedKind("?project=p&rfi=123")).toBe("rfi");
+    expect(resolveKind({ requested: requestedKind("?project=p&rfi=123"), remembered: "submittal", enabled: BOTH }))
+      .toEqual({ kind: "rfi", refused: null });
+  });
+
   it("with both ?rfi= and ?submittal= lets ?kind= decide (RFIs without it)", () => {
-    expect(requestedKind("?rfi=05887&submittal=033100-01")).toBeNull();
+    expect(requestedKind("?rfi=05887&submittal=033100-01")).toBe("rfi");
     expect(requestedKind("?rfi=05887&submittal=033100-01&kind=submittal")).toBe("submittal");
     expect(requestedKind("?rfi=05887&submittal=033100-01&kind=rfi")).toBe("rfi");
   });
@@ -89,6 +95,13 @@ describe("switchKinds", () => {
     expect(switchKinds(project(undefined))).toEqual(["rfi"]);
     expect(switchKinds(project({ submittal: { detailCompleteAt: "x" } }, ["rfi"]))).toEqual(["rfi"]);
     expect(switchKinds(null)).toEqual(["rfi"]);
+  });
+
+  it("always offers the way back while another kind is shown (first read running, no kinds yet)", () => {
+    expect(switchKinds(project({ submittal: { detailCompleteAt: null, sourceName: "ACC" } }), "submittal")).toEqual(BOTH);
+    expect(switchKinds(project(undefined), "submittal")).toEqual(BOTH);
+    expect(switchKinds(project({ submittal: { detailCompleteAt: null } }), "rfi")).toEqual(["rfi"]);
+    expect(switchKinds(project({}, ["rfi"]), "submittal")).toEqual(["rfi"]);
   });
 
   it("lists RFIs always among the enabled kinds", () => {

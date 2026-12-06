@@ -278,7 +278,8 @@ def _stored_name(f: dict) -> str:
 def shown_files(files) -> list[dict]:
     """A stored or freshly listed files list (`submittal_derived.files` entries, or the same
     shape built from `source.files`) as the client sees it: `{ref, name, category,
-    revision}`. `ref` is opaque (`attachments.file_refs` over the stored names: the n-th file
+    revision, uploaded}` (`uploaded` False: listed by the source but not uploaded yet, so not
+    downloadable and left out of the zip). `ref` is opaque (`attachments.file_refs` over the stored names: the n-th file
     of that name), resolved again against a fresh source listing on download; the source's
     own file id / storage URN never leaves the server. `name`: the shown name (never an
     id-only one: "Attachment N")."""
@@ -287,7 +288,7 @@ def shown_files(files) -> list[dict]:
     shown = attachments.shown_names([{"name": n, "file": n} for n in names])
     refs = attachments.file_refs(names)
     return [{"ref": ref, "name": name, "category": file_word(f.get("category")),
-             "revision": f.get("revision")}
+             "revision": f.get("revision"), "uploaded": f.get("uploaded") is not False}
             for f, name, ref in zip(entries, shown, refs)]
 
 

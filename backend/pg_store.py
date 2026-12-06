@@ -3862,6 +3862,16 @@ class PostgresStore:
                                 " AND id = ANY(%s)", (project_id, ids)).fetchall()
         return {i: (n or None) for i, n in rows}
 
+    def submittal_heads(self, project_id, ids) -> dict[str, tuple[str | None, str | None]]:
+        ids = list(dict.fromkeys(ids))
+        if not ids:
+            return {}
+        with self._tx() as conn:
+            rows = conn.execute("SELECT id, number, title FROM submittals"
+                                " WHERE project_id = %s AND id = ANY(%s)",
+                                (project_id, ids)).fetchall()
+        return {i: (n or None, t or None) for i, n, t in rows}
+
     def set_submittal_scope(self, project_id, in_scope_ids, *, scope_hash) -> int:
         ids = sorted({str(i) for i in in_scope_ids})
         with self._tx() as conn:

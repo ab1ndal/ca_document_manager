@@ -186,7 +186,7 @@ def test_submittal_detail_route_no_ids(senv):
     files = senv.http.get(f"{BASE}/submittals/{SID}/attachments", headers=AUTH).json()
     assert [(f["name"], f["category"], f["revision"]) for f in files["files"]] == [
         ("Shop drawings.pdf", "For review", 1), ("Calcs.pdf", "Submission", 1)]
-    assert set(files["files"][0]) == {"ref", "name", "category", "revision"}
+    assert set(files["files"][0]) == {"ref", "name", "category", "revision", "uploaded"}
     found = senv.http.get(f"{BASE}/submittals/find?number=00280", headers=AUTH).json()
     raw_ids = (NYA_U, OTHER_U, "C1", "C-NYA", ATT1, ATT2, "t-user", "t-company", "st-1")
     for payload in (body, files, found):

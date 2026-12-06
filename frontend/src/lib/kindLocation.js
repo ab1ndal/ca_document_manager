@@ -16,15 +16,17 @@ const isKnown = (kind) => typeof kind === "string" && Object.hasOwn(KIND_UI, kin
 
 /**
  * The kind the URL asks for, or null: `?kind=` when present (any value; checked later), else
- * `?submittal=` without `?rfi=` (an old submittal link). With both item params the `?kind=`
- * decides, and without it RFIs.
+ * RFIs for an `?rfi=` link (RFI links carry no `?kind=`, so a remembered kind never hides the
+ * RFI it opens), else `?submittal=` (an old submittal link). With both item params the
+ * `?kind=` decides, and without it RFIs.
  */
 export function requestedKind(search) {
   const params = new URLSearchParams(search || "");
   const asked = params.get(KIND_PARAM);
   if (asked !== null) return asked;
+  if (params.get(KIND_UI.rfi.urlParam)) return DEFAULT_KIND;
   const submittal = KIND_UI.submittal.urlParam;
-  if (params.get(submittal) && !params.get(KIND_UI.rfi.urlParam)) return submittal;
+  if (params.get(submittal)) return submittal;
   return null;
 }
 
@@ -109,12 +111,15 @@ export function writeKindToUrl(kind, { switching = false } = {}) {
 /**
  * The kinds the header switch offers: RFIs plus every switched-on kind whose first full read is
  * done (`kinds.<kind>.detailCompleteAt` in the project detail; a run ending with warnings
- * counts). Fewer than two: no switch.
+ * counts), plus `current` (the kind shown) when switched on, so a page of another kind whose
+ * first read still runs (or whose detail has no `kinds` entry yet) always has the way back to
+ * RFIs. Fewer than two: no switch.
  */
-export function switchKinds(project) {
-  const kinds = project?.kinds && typeof project.kinds === "object" ? project.kinds : null;
-  if (!kinds) return [DEFAULT_KIND];
-  return enabledKinds(project).filter((k) => k === DEFAULT_KIND || !!kinds[k]?.detailCompleteAt);
+export function switchKinds(project, current = DEFAULT_KIND) {
+  const kinds = project?.kinds && typeof project.kinds === "object" ? project.kinds : {};
+  return enabledKinds(project).filter(
+    (k) => k === DEFAULT_KIND || k === current || !!kinds[k]?.detailCompleteAt
+  );
 }
 
 /** A kind's first read state from the project detail: {reading, sourceName}. */

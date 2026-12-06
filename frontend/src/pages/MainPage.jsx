@@ -882,7 +882,7 @@ export default function MainPage({
         />
       </div>
       <KindSwitch
-        kinds={switchKinds(project)}
+        kinds={switchKinds(project, ui.kind)}
         value={ui.kind}
         hrefFor={(k) => kindHref(projectId, k)}
         onSwitch={onSwitchKind ? (k) => guardLeave(() => onSwitchKind(k)) : undefined}

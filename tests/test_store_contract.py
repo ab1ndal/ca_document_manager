@@ -7073,6 +7073,10 @@ def test_find_submittals_by_number(store, clock):
     assert [s.id for s in store.find_submittals_by_number(P, "00280", limit=1)] == ["b"]
     assert store.find_submittals_by_number(P, "") == []
     assert store.submittal_numbers(P, ["a", "d", "zz"]) == {"a": "002801", "d": None}
+    heads = store.submittal_heads(P, ["a", "d", "zz"])
+    assert set(heads) == {"a", "d"} and heads["a"][0] == "002801"
+    assert heads["d"] == (None, "Unnumbered 00280")
+    assert store.submittal_heads(P, []) == {}
 
 
 def test_mark_deleted_and_back(store, clock):
