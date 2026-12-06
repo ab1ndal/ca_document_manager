@@ -2,7 +2,7 @@
 // The server derives each row (`inc3Log` field of GET /api/views/{view}?fields=inc3Log); this
 // module only orders columns and turns "YYYY-MM-DD" dates into real dates for Excel.
 
-import { formatFileStamp } from "./dates.js";
+import { formatDate, formatFileStamp } from "./dates.js";
 import { exportFileName } from "./exportSheets.js";
 import { exportGroupLabel } from "./viewGroups.js";
 import { rowsRequestUrl } from "./views.js";
@@ -63,7 +63,16 @@ export function buildInc3LogRows(rows) {
       if (col === "Days Held") return Number.isFinite(Number(v)) ? Number(v) : null;
       return String(v);
     });
-    out.push({ values, suggested: new Set(Array.isArray(log._suggested) ? log._suggested : []) });
+    const rounds = Number(log._rounds);
+    out.push({
+      values,
+      suggested: new Set(Array.isArray(log._suggested) ? log._suggested : []),
+      // one row per RFI: an RFI NYA answered more than once, or back with NYA for a new round,
+      // says so on its RFI Number cell (never silent)
+      rounds: Number.isFinite(rounds) ? rounds : null,
+      roundsNote: rounds > 1 && log._roundsNote ? String(log._roundsNote) : null,
+      backSince: r._backWithNya ? formatDate(r._backWithNya) : null,
+    });
   }
   const num = (row) => {
     const n = parseFloat(row.values[1] ?? "");
@@ -73,6 +82,49 @@ export function buildInc3LogRows(rows) {
 }
 
 const SUGGESTED_NOTE = "Suggested from the response text — please check.";
+const NUMBER_COLUMN = "RFI Number";
+
+const backNote = (since) =>
+  `Back with NYA since ${since}; a new round is open. Team columns may still describe the earlier round.`;
+
+/** The RFI Number cell's note of a row ("" when it is a plain one-round row). */
+export function roundsCellNote(row) {
+  return [row.roundsNote, row.backSince ? backNote(row.backSince) : null].filter(Boolean).join("\n");
+}
+
+/**
+ * RFIs whose one row stands for several rounds: {answered: [numbers], back: [numbers]}, sorted
+ * by RFI number as the sheet is.
+ */
+export function roundsSummary(rows) {
+  const number = (r) => r.values[INC3_LOG_COLUMNS.indexOf(NUMBER_COLUMN)];
+  return {
+    answered: (rows || []).filter((r) => r.rounds > 1).map(number),
+    back: (rows || []).filter((r) => r.backSince).map(number),
+  };
+}
+
+/** The RFI Number header note ("" when no RFI has more than one round). */
+export function roundsHeaderNote({ answered, back }) {
+  if (!answered.length && !back.length) return "";
+  const parts = ["One row per RFI."];
+  if (answered.length) parts.push(`RFIs NYA answered more than once: ${answered.join(", ")}.`);
+  if (back.length) {
+    parts.push(`Back with NYA (round open): ${back.join(", ")}.`);
+    parts.push("An RFI already back with NYA when the project was first synced is not flagged.");
+  }
+  return parts.join("\n");
+}
+
+/** The success toast's words for the rounds ("" when none). */
+export function roundsToastText({ answered, back }) {
+  const parts = [];
+  if (answered.length) {
+    parts.push(`${answered.length} ${answered.length === 1 ? "RFI was" : "RFIs were"} answered more than once; see the RFI Number note.`);
+  }
+  if (back.length) parts.push(`${back.length} ${back.length === 1 ? "RFI is" : "RFIs are"} back with NYA for a new round.`);
+  return parts.join(" ");
+}
 
 /**
  * Columns the server left blank because the project has no single custom field with the name
@@ -104,7 +156,7 @@ export function blankColumnsMessage(blank) {
  * `group` (conditions mode) is named in the workbook's subject ("Show: Closed"); the RFIs
  * sheet's header row stays the master sheet's so the rows paste as they are.
  */
-export function buildInc3LogWorkbook(ExcelJS, rows, exportedAt, { group, blank } = {}) {
+export function buildInc3LogWorkbook(ExcelJS, rows, exportedAt, { group, blank, rounds } = {}) {
   const wb = new ExcelJS.Workbook();
   wb.creator = "CA Document Manager";
   wb.created = exportedAt;
@@ -120,6 +172,8 @@ export function buildInc3LogWorkbook(ExcelJS, rows, exportedAt, { group, blank }
   INC3_LOG_COLUMNS.forEach((col, i) => {
     if (blank?.has(col)) ws.getRow(1).getCell(i + 1).note = `Left blank: ${blank.get(col)}.`;
   });
+  const header = rounds ? roundsHeaderNote(rounds) : "";
+  if (header) ws.getRow(1).getCell(INC3_LOG_COLUMNS.indexOf(NUMBER_COLUMN) + 1).note = header;
   for (const r of rows) {
     const row = ws.addRow(r.values);
     INC3_LOG_COLUMNS.forEach((col, i) => {
@@ -128,6 +182,13 @@ export function buildInc3LogWorkbook(ExcelJS, rows, exportedAt, { group, blank }
       if (r.suggested.has(col) && r.values[i]) {
         cell.font = { italic: true, color: { argb: "FF9A3412" } };
         cell.note = SUGGESTED_NOTE;
+      }
+      if (col === NUMBER_COLUMN) {
+        const note = roundsCellNote(r);
+        if (note) {
+          cell.font = { bold: true };
+          cell.note = note;
+        }
       }
     });
   }
@@ -152,7 +213,7 @@ export async function fetchInc3LogRows(api, { viewId, q = "", group = null }) {
  * nothing to export, nothing saved). `loadExcel`: resolves to the ExcelJS module. `warn`:
  * called with the message when columns were left blank (a field the log reads is missing).
  */
-export async function exportInc3Log({ api, data, meta, group = null, loadExcel, save, now = () => new Date(), warn }) {
+export async function exportInc3Log({ api, data, meta, group = null, loadExcel, save, now = () => new Date(), warn, notice }) {
   const view = meta?.view || data?.view || "";
   const [items, { default: ExcelJS }] = await Promise.all([
     fetchInc3LogRows(api, { viewId: meta?.viewId, q: meta?.q || "", group }),
@@ -162,8 +223,11 @@ export async function exportInc3Log({ api, data, meta, group = null, loadExcel, 
   if (!rows.length) return 0;
   const exportedAt = now();
   const blank = blankInc3LogColumns(items);
-  const wb = buildInc3LogWorkbook(ExcelJS, rows, exportedAt, { group, blank });
+  const rounds = roundsSummary(rows);
+  const wb = buildInc3LogWorkbook(ExcelJS, rows, exportedAt, { group, blank, rounds });
   save(await wb.xlsx.writeBuffer(), exportFileName("INC3_Log", view, group, formatFileStamp(exportedAt)));
   if (blank.size) warn?.(blankColumnsMessage(blank));
+  const said = roundsToastText(rounds);
+  if (said) notice?.(`INC 3 log exported. ${said}`);
   return rows.length;
 }

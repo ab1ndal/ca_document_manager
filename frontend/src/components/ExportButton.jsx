@@ -103,6 +103,8 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast,
         api, data, meta, group, loadExcel: () => import("exceljs"), save: download,
         // a field the log reads is missing in this project: say which columns are blank
         warn: (message) => onToast?.(message, "warning"),
+        // RFIs answered in several rounds (one row each) are named in the workbook and here
+        notice: (message) => onToast?.(message, "info"),
       });
       if (n) auditExport(api, { kind: "inc3_log", view: meta?.view, group, rows: n });
       if (!n) {

@@ -6,6 +6,9 @@ import {
   blankInc3LogColumns,
   buildInc3LogRows,
   buildInc3LogWorkbook,
+  roundsHeaderNote,
+  roundsSummary,
+  roundsToastText,
   toExcelDate,
 } from "../inc3LogExport.js";
 
@@ -130,5 +133,47 @@ describe("INC 3 log columns left blank (a field the log reads is missing)", () =
     const text = (n) => (typeof n === "string" ? n : (n?.texts || []).map((t) => t.text).join(""));
     expect(text(note("Trade Partner"))).toBe(`Left blank: ${MISSING}.`);
     expect(note("RFI Number")).toBeFalsy();
+  });
+});
+
+describe("INC 3 log rounds (one row per RFI)", () => {
+  const NOTE = "NYA answered this RFI 2 times: RFI Rec'd and Returned are from the first round, Response and Engr from the latest.";
+  const rowsOf = (...items) => buildInc3LogRows(items);
+  const numberCell = (wb, n) => wb.getWorksheet("RFIs").getRow(n).getCell(INC3_LOG_COLUMNS.indexOf("RFI Number") + 1);
+
+  it("a row with _rounds 2 gets the RFI Number note, bold, and is listed in the header note and toast", () => {
+    const rows = rowsOf(
+      { inc3Log: log({ "RFI Number": "1392.1", _rounds: 2, _roundsNote: NOTE }) },
+      { inc3Log: log({ "RFI Number": "316.1", _rounds: 1 }) }
+    );
+    const rounds = roundsSummary(rows);
+    expect(rounds.answered).toEqual(["1392.1"]);
+    const wb = buildInc3LogWorkbook(ExcelJS, rows, new Date("2026-03-20T00:00:00Z"), { rounds });
+    expect(numberCell(wb, 1).note).toContain("RFIs NYA answered more than once: 1392.1");
+    const r1392 = [2, 3].map((n) => numberCell(wb, n)).find((c) => c.value === "1392.1");
+    const r316 = [2, 3].map((n) => numberCell(wb, n)).find((c) => c.value === "316.1");
+    expect(r1392.note).toBe(NOTE);
+    expect(r1392.font).toEqual({ bold: true });
+    expect(r316.note).toBeUndefined();
+    expect(roundsToastText(rounds)).toBe("1 RFI was answered more than once; see the RFI Number note.");
+  });
+
+  it("_rounds 1 or missing: no note, no toast text", () => {
+    const rows = rowsOf({ inc3Log: log({ _rounds: 1 }) }, { inc3Log: log({ "RFI Number": "317" }) });
+    const rounds = roundsSummary(rows);
+    expect(roundsHeaderNote(rounds)).toBe("");
+    expect(roundsToastText(rounds)).toBe("");
+    const wb = buildInc3LogWorkbook(ExcelJS, rows, new Date("2026-03-20T00:00:00Z"), { rounds });
+    expect(numberCell(wb, 1).note).toBeUndefined();
+  });
+
+  it("a back-with-NYA row gets the open-round note and is counted in the header note and toast", () => {
+    const rows = rowsOf({ inc3Log: log({ _rounds: 1 }), _backWithNya: "2026-03-14T18:00:00Z" });
+    const rounds = roundsSummary(rows);
+    expect(rounds.back).toEqual(["316.1"]);
+    const wb = buildInc3LogWorkbook(ExcelJS, rows, new Date("2026-03-20T00:00:00Z"), { rounds });
+    expect(numberCell(wb, 2).note).toContain("Back with NYA since 03/14/2026; a new round is open.");
+    expect(numberCell(wb, 1).note).toContain("Back with NYA (round open): 316.1");
+    expect(roundsToastText(rounds)).toBe("1 RFI is back with NYA for a new round.");
   });
 });
