@@ -942,6 +942,15 @@ Statuses: `connecting | live | reconnecting | hidden | off | stopped` (`hidden` 
 - (b) Reconnect storms after a deploy. Mitigation: jitter, the server's `bye{shutdown}` sets a random 1-8 s `retry`, stream max ages are random (8-12 min), and a `resync` reload waits a random 0-10 s.
 - (c) A third-party SSE client would be one more dependency (`@microsoft/fetch-event-source` has had no release since 2021). Mitigation: our own reader of about 150 lines with full tests.
 
+**Build notes (Task 5, as built; Task 6 uses these names):**
+- The reducer has no `load/done`: loads end with `load/success` / `load/failure`. `load/start` sets `inFlight = reqId`; `live/cell` / `live/cells {cells, at, view?}` apply at once and, while `inFlight` is set, are also kept in `liveBuffer`; `load/success` re-applies the buffer by version, both clear it. `live/cells` is the batch form (one pass over the buckets).
+- `LockedError` carries the holder as `err.holder` (`err.name` is the error class's own field) plus `ttlMs`, `otherTab`; `err.body.name` is kept.
+- `liveUrl(api, viewId, session)` takes the project api (absolute URL through the new `api.url(path)`); scoped apis also gain `getToken` (remembers the last token) and `postNoContent`.
+- `releaseCellLock` is always keepalive + no deadline (`fireAndForget`) + the cached token (`cachedToken`), resolves `true`/`false` and never throws.
+- `openLiveStream` also takes `onBadSession()`, `url` as a function (read per attempt), and test seams `fetchImpl`, `doc`, `random`, `now`; it returns `{close, setCursor, cursor}`. After a 401 it calls `getToken({ forceRefresh: true })` once: the app's `getToken` ignores the argument today, so Task 6 should pass it to MSAL `acquireTokenSilent`.
+- `lockAnswerKind(status, body)` (Task 6's helper) is in `cellLocks.js` already, with its tests.
+- `isRetryable(status)` (failed | held) and `leavePending(problems, target)` in `internalEditing.js`; `UnsavedChip` Retry all, `retryKey` (Enter/F2), `MainPage` leave prompt + its Retry use them. The cell and panel rendering of `held` stays for Task 7.
+
 ---
 
 ### Task 6: Hooks — live view and the cell lock lifecycle

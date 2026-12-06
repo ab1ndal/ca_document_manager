@@ -13,10 +13,18 @@ export const initialViewState = {
   // rfiId -> true while a decision request is in flight
   pending: {},
   // NYA cell edits not settled yet, kept beside the rows so reloads never lose them:
-  // "<rfiId>|<key>" -> {rfiId, key, value, status: "saving"|"failed"|"conflict", base, theirs?, reason?}
+  // "<rfiId>|<key>" -> {rfiId, key, value, status: "saving"|"failed"|"conflict"|"held", base,
+  // theirs?, reason?, by?, byYou?} ("held": refused or taken over while someone else edited the
+  // cell; reason "locked" | "taken_over" | "gone")
   edits: {},
-  // "<rfiId>|<key>" -> {updatedAt, updatedBy} of this tab's last saved write (tooltips)
+  // "<rfiId>|<key>" -> {updatedAt, updatedBy} of the last write seen (this tab's or a live one; tooltips)
   lastChange: {},
+  // "<rfiId>|<key>" -> when a teammate's live value arrived (ms; the "updated" mark)
+  flash: {},
+  // the reqId of the rows load in flight (null: none); live cells arriving meanwhile are kept in
+  // `liveBuffer` and re-applied over the loaded rows, so an older snapshot never hides them
+  inFlight: null,
+  liveBuffer: [],
 };
 
 export const editKey = (rfiId, key) => `${rfiId}|${key}`;
@@ -49,11 +57,11 @@ function patchInternal(data, rfiId, key, value, version, { clearEarlier = false 
   return next;
 }
 
-/** A failed edit whose value the server now holds was saved after all: drop it. */
+/** A failed (or held) edit whose value the server now holds was saved after all: drop it. */
 function dropSavedFailures(edits, data, same) {
   let next = edits;
   for (const [k, e] of Object.entries(edits)) {
-    if (e.status !== "failed") continue;
+    if (e.status !== "failed" && e.status !== "held") continue;
     const row = BUCKETS.flatMap((b) => data?.[b] || []).find((r) => r.id === e.rfiId);
     if (row && same(row[e.key] ?? null, e.value ?? null)) next = withoutKey(next, k);
   }
@@ -120,6 +128,72 @@ function placeRow(data, id, row, bucket) {
   return withCounts({ ...data, ...next });
 }
 
+/**
+ * Teammates' live NYA values ({itemId, key, value, version, updatedAt, updatedBy, trunc}) over
+ * the rows, in one pass over the buckets: a cell lands only when its version is newer than the
+ * row's (replays are harmless). Rows without a newer cell keep their identity. -> {data, applied}.
+ */
+function applyCells(data, cells) {
+  const byRow = new Map();
+  for (const c of cells) {
+    if (!c || c.itemId == null || !c.key || !Number.isFinite(c.version)) continue;
+    if (!byRow.has(c.itemId)) byRow.set(c.itemId, []);
+    byRow.get(c.itemId).push(c);
+  }
+  const applied = [];
+  if (!data || !byRow.size) return { data, applied };
+  let next = data;
+  for (const b of BUCKETS) {
+    const rows = data[b] || [];
+    let changed = false;
+    const out = rows.map((r) => {
+      const mine = byRow.get(r.id);
+      if (!mine) return r;
+      let row = r;
+      for (const c of mine) {
+        if (!(c.version > (row._internal?.[c.key] ?? 0))) continue;
+        if (row === r) row = { ...r };
+        row._internal = { ...(row._internal || {}), [c.key]: c.version };
+        if (c.value === null || c.value === undefined) delete row[c.key];
+        else row[c.key] = c.value;
+        const trunc = Array.isArray(row._internalTrunc) ? row._internalTrunc.filter((k) => k !== c.key) : [];
+        if (c.trunc) trunc.push(c.key);
+        if (c.trunc || Array.isArray(row._internalTrunc)) row._internalTrunc = trunc;
+        if (Array.isArray(row._earlierRound)) row._earlierRound = row._earlierRound.filter((k) => k !== c.key);
+        applied.push(c);
+      }
+      if (row !== r) changed = true;
+      return row;
+    });
+    if (changed) {
+      if (next === data) next = { ...data };
+      next[b] = out;
+    }
+  }
+  return { data: next, applied };
+}
+
+/** live/cell, live/cells: apply over the rows; buffered too while a rows load is in flight. */
+function applyLive(state, cells, at) {
+  const { data, applied } = applyCells(state.data, cells);
+  const buffered = state.inFlight != null;
+  if (!applied.length && !buffered) return state;
+  const next = { ...state, data };
+  if (buffered) next.liveBuffer = [...(state.liveBuffer || []), ...cells];
+  if (applied.length) {
+    const lastChange = { ...state.lastChange };
+    const flash = { ...state.flash };
+    for (const c of applied) {
+      const k = editKey(c.itemId, c.key);
+      lastChange[k] = { updatedAt: c.updatedAt ?? null, updatedBy: c.updatedBy ?? null };
+      flash[k] = at;
+    }
+    next.lastChange = lastChange;
+    next.flash = flash;
+  }
+  return next;
+}
+
 /** An answer for an older save attempt than the edit now held for that cell. */
 function isStale(edit, action) {
   return !!edit && action.attempt != null && edit.attempt != null && edit.attempt !== action.attempt;
@@ -141,25 +215,36 @@ export function viewReducer(state, action) {
         pending: changed ? {} : state.pending,
         edits: changed ? {} : state.edits,
         lastChange: changed ? {} : state.lastChange,
+        flash: changed ? {} : state.flash || {},
+        inFlight: action.reqId,
+        // a reload of the same list keeps what earlier loads buffered (re-applied by version)
+        liveBuffer: changed ? [] : state.liveBuffer || [],
       };
     }
     case "load/cached":
       // Show the last good response for this view at once while the server load runs.
       if (action.reqId !== state.reqId || state.data) return state;
       return { ...state, data: action.data, fromCache: true };
-    case "load/success":
+    case "load/success": {
       if (action.reqId !== state.reqId) return state;
+      // live values that arrived during the load win over the (older) snapshot by version
+      const buffer = state.liveBuffer || [];
+      const data = buffer.length ? applyCells(action.data, buffer).data : action.data;
       return {
         ...state,
         loading: false,
-        data: action.data,
+        data,
         fromCache: !!action.fromCache,
         error: action.error ?? null,
-        edits: action.same ? dropSavedFailures(state.edits, action.data, action.same) : state.edits,
+        edits: action.same ? dropSavedFailures(state.edits, data, action.same) : state.edits,
+        inFlight: null,
+        liveBuffer: [],
       };
+    }
     case "load/failure":
+      // the buffered cells are already on the rows still shown
       if (action.reqId !== state.reqId) return state;
-      return { ...state, loading: false, error: action.error ?? null };
+      return { ...state, loading: false, error: action.error ?? null, inFlight: null, liveBuffer: [] };
     case "decide/optimistic": {
       if (action.viewGen !== state.viewGen || !state.data) return state;
       const pending = { ...state.pending, [action.rfiId]: true };
@@ -243,6 +328,40 @@ export function viewReducer(state, action) {
     }
     case "internal/discard":
       return { ...state, edits: withoutKey(state.edits, editKey(action.rfiId, action.key)) };
+    case "internal/held": {
+      // The typed text of an editor that couldn't save (someone else edits the cell, took it
+      // over, or it is gone from the view): kept as an unsaved edit with Retry / Review.
+      if (action.viewGen != null && action.viewGen !== state.viewGen) return state;
+      const k = editKey(action.rfiId, action.key);
+      const prev = state.edits[k];
+      const row = state.data ? BUCKETS.flatMap((b) => state.data[b] || []).find((r) => r.id === action.rfiId) : null;
+      const base = prev?.base ?? action.base ?? (row ? { value: row[action.key] ?? null, version: row._internal?.[action.key] ?? null } : null);
+      const edit = {
+        ...(prev || {}),
+        rfiId: action.rfiId,
+        key: action.key,
+        value: action.value,
+        status: "held",
+        base,
+        reason: action.reason ?? null,
+        by: action.by ?? null,
+        byYou: !!action.byYou,
+      };
+      return { ...state, edits: { ...state.edits, [k]: edit } };
+    }
+    case "live/cell":
+    case "live/cells": {
+      if (action.view != null && action.view !== state.view) return state;
+      const cells = action.type === "live/cells" ? action.cells || [] : [action];
+      return applyLive(state, cells, action.at ?? Date.now());
+    }
+    case "live/stamp":
+      // the live stream already brought every change this stamp counts: no reload
+      if (!state.data || action.stamp == null || state.data.internalStamp === action.stamp) return state;
+      return { ...state, data: { ...state.data, internalStamp: action.stamp } };
+    case "flash/expire":
+      if (!state.flash || !(action.k in state.flash)) return state;
+      return { ...state, flash: withoutKey(state.flash, action.k) };
     default:
       return state;
   }

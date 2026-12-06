@@ -1,7 +1,7 @@
 // AG Grid column definition of an NYA column (editors by type, sort and filter on the shown
 // text). Editability reads the grid context, so column defs never depend on edits or cache state.
 import { displayInternal, internalComparator, internalFilterText } from "@/lib/internalColumns";
-import { HEADER_TIP_EDIT, HEADER_TIP_READ } from "@/lib/internalEditing";
+import { HEADER_TIP_EDIT, HEADER_TIP_READ, isRetryable } from "@/lib/internalEditing";
 import { columnHeader } from "@/lib/fieldCatalog";
 import InternalCell, { NyaEditableHeader, NyaHeader } from "@/components/internal/InternalCell.jsx";
 
@@ -30,12 +30,12 @@ export const fromEditor = (column, v) => {
   return v;
 };
 
-/** Enter or F2 on a cell whose save failed retries it instead of opening an editor. */
+/** Enter or F2 on a cell whose save failed (or is held) retries it instead of opening an editor. */
 function retryKey(params) {
   const e = params.event;
   if (e?.type !== "keydown" || (e.key !== "Enter" && e.key !== "F2")) return false;
   const key = params.colDef?.field;
-  if (params.data?._editState?.[key] !== "failed") return false;
+  if (!isRetryable(params.data?._editState?.[key])) return false;
   params.context?.onRetryInternal?.(params.data.id, params.colDef.context.internal);
   e.preventDefault?.();
   return true;

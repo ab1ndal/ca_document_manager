@@ -28,7 +28,7 @@ import {
   unnamedFieldsWarning,
 } from "@/lib/fieldCatalog";
 import { savedAsToast, upsertInternal } from "@/lib/internalColumnsPanel";
-import { backFilterText, fullFailed, openProblems, rowsWithEdits, settledProblems } from "@/lib/internalEditing";
+import { backFilterText, fullFailed, isRetryable, leavePending, openProblems, rowsWithEdits, settledProblems } from "@/lib/internalEditing";
 import LeaveEditsDialog from "@/components/internal/LeaveEditsDialog";
 import UnsavedChip from "@/components/internal/UnsavedChip";
 import InternalFields from "@/components/internal/InternalFields";
@@ -220,13 +220,7 @@ export default function MainPage({
         ? await settledProblems(stopTableEditing, () => waitForSavesRef.current?.(), () => editsRef.current)
         : openProblems(editsRef.current);
       if (!problems.length) return proceed();
-      setLeavePrompt({
-        count: problems.length,
-        failed: problems.some((e) => e.status === "failed"),
-        target,
-        proceed,
-        problems,
-      });
+      setLeavePrompt({ ...leavePending(problems, target), proceed });
     },
     [stopTableEditing]
   );
@@ -1503,7 +1497,7 @@ export default function MainPage({
         onStay={() => setLeavePrompt(null)}
         onRetry={() => {
           leavePrompt?.problems
-            .filter((e) => e.status === "failed")
+            .filter((e) => isRetryable(e.status))
             .forEach((e) => {
               const column = tableFields.find((f) => f.key === e.key)?.internal;
               if (column) v.retryInternal(e.rfiId, column, { onArchived: reloadFields });

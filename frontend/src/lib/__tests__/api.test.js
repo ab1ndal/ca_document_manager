@@ -381,3 +381,136 @@ describe("api telemetry hooks", () => {
     expect(warn).not.toHaveBeenCalled();
   });
 });
+
+describe("cell lock calls", () => {
+  const S = "S".repeat(16);
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn());
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("acquire, renew and take over send the right bodies", async () => {
+    const { createApi, acquireCellLock, renewCellLock, takeOverCellLock, cellLocks } = await load();
+    const api = createApi(async () => "t").forProject("p1");
+    fetch.mockResolvedValue(resp(200, { lease: "L", lockId: "id", ttlMs: 20000 }));
+    await acquireCellLock(api, "INC 3", { itemId: "r1", columnId: "hot", session: S });
+    await renewCellLock(api, "INC 3", { itemId: "r1", columnId: "hot", lease: "L" });
+    await takeOverCellLock(api, "INC 3", { itemId: "r1", columnId: "hot", session: S });
+    await cellLocks(api, "INC 3", S);
+    const calls = fetch.mock.calls.map(([url, init]) => [
+      url.replace(/^.*\/api\/projects\/p1/, ""),
+      init.method ?? "GET",
+      init.body ? JSON.parse(init.body) : null,
+    ]);
+    expect(calls).toEqual([
+      ["/views/INC%203/cell-locks", "POST", { itemId: "r1", columnId: "hot", session: S }],
+      ["/views/INC%203/cell-locks/renew", "POST", { itemId: "r1", columnId: "hot", lease: "L" }],
+      ["/views/INC%203/cell-locks/take-over", "POST", { itemId: "r1", columnId: "hot", session: S }],
+      [`/views/INC%203/cell-locks?session=${S}`, "GET", null],
+    ]);
+  });
+
+  it("acquire gives up after 4 s", async () => {
+    vi.useFakeTimers();
+    try {
+      const { createApi, acquireCellLock, TimeoutError } = await load();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url, init) => new Promise((_, reject) => {
+          init.signal.addEventListener("abort", () => reject(Object.assign(new Error("a"), { name: "AbortError" })));
+        }))
+      );
+      const api = createApi(async () => "t").forProject("p1");
+      const p = acquireCellLock(api, "v", { itemId: "r1", columnId: "hot", session: S }).catch((e) => e);
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(await p).toBeInstanceOf(TimeoutError);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("423 is a LockedError with the holder's name", async () => {
+    const { createApi, acquireCellLock, setInternalValue, LockedError, ApiError } = await load();
+    const api = createApi(async () => "t").forProject("p1");
+    fetch.mockResolvedValue(resp(423, { error: "locked", name: "Maria Lopez", ttlMs: 12000, otherTab: false }));
+    const e = await acquireCellLock(api, "v", { itemId: "r1", columnId: "hot", session: S }).catch((x) => x);
+    expect(e).toBeInstanceOf(LockedError);
+    expect(e).toBeInstanceOf(ApiError);
+    expect(e).toMatchObject({ status: 423, name: "LockedError", holder: "Maria Lopez", ttlMs: 12000, otherTab: false });
+    expect(e.body.name).toBe("Maria Lopez");
+    const s = await setInternalValue(api, "v", { rfiId: "r1", columnId: "hot", value: "x", expectedVersion: 1 }).catch((x) => x);
+    expect(s).toBeInstanceOf(LockedError);
+  });
+
+  it("setInternalValue passes lease and session only when given", async () => {
+    const { createApi, setInternalValue } = await load();
+    const api = createApi(async () => "t").forProject("p1");
+    fetch.mockResolvedValue(resp(200, { version: 2 }));
+    await setInternalValue(api, "v", { rfiId: "r1", columnId: "hot", value: "x", expectedVersion: 1, lease: "L", session: S });
+    await setInternalValue(api, "v", { rfiId: "r1", columnId: "hot", value: "x", expectedVersion: 1 });
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ rfiId: "r1", columnId: "hot", value: "x", expectedVersion: 1, lease: "L", session: S });
+    expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ rfiId: "r1", columnId: "hot", value: "x", expectedVersion: 1 });
+  });
+
+  it("release uses keepalive and the last token, without asking for one, and no deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const { createApi, releaseCellLock } = await load();
+      const getToken = vi.fn(async () => "tok1");
+      const api = createApi(getToken).forProject("p1");
+      fetch.mockResolvedValueOnce(resp(200, {}));
+      await api.get("/x"); // the api now holds tok1
+      expect(getToken).toHaveBeenCalledTimes(1);
+      let finish;
+      fetch.mockImplementationOnce(() => new Promise((r) => {
+        finish = r;
+      }));
+      const p = releaseCellLock(api, "v", { itemId: "r1", columnId: "hot", lease: "L" });
+      await Promise.resolve();
+      expect(getToken).toHaveBeenCalledTimes(1);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      const [url, init] = fetch.mock.calls[1];
+      expect(url).toContain("/api/projects/p1/views/v/cell-locks/release");
+      expect(init.keepalive).toBe(true);
+      expect(init.headers.Authorization).toBe("Bearer tok1");
+      expect(JSON.parse(init.body)).toEqual({ itemId: "r1", columnId: "hot", lease: "L" });
+      await vi.advanceTimersByTimeAsync(60000); // pagehide: no timeout race aborts it
+      expect(init.signal?.aborted ?? false).toBe(false);
+      finish({ ok: true, status: 204, json: async () => null });
+      expect(await p).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("release without a known token asks for one; it never throws", async () => {
+    const { createApi, releaseCellLock } = await load();
+    const getToken = vi.fn(async () => "fresh");
+    const api = createApi(getToken).forProject("p1");
+    fetch.mockResolvedValueOnce({ ok: false, status: 500, json: async () => ({}) });
+    expect(await releaseCellLock(api, "v", { itemId: "r1", columnId: "hot", lease: "L" })).toBe(false);
+    expect(getToken).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0][1].headers.Authorization).toBe("Bearer fresh");
+    fetch.mockRejectedValueOnce(new TypeError("offline"));
+    expect(await releaseCellLock(api, "v", { itemId: "r1", columnId: "hot", lease: "L" })).toBe(false);
+  });
+
+  it("liveUrl is absolute and carries the session, never a token", async () => {
+    const { createApi, liveUrl, API_BASE } = await load();
+    const api = createApi(async () => "t").forProject("p 1");
+    expect(liveUrl(api, "INC 3", S)).toBe(`${API_BASE}/api/projects/p%201/views/INC%203/live?session=${S}`);
+  });
+
+  it("getToken is exposed for the stream and remembers the token", async () => {
+    const { createApi, releaseCellLock } = await load();
+    const getToken = vi.fn(async () => "tokS");
+    const api = createApi(getToken).forProject("p1");
+    expect(await api.getToken()).toBe("tokS");
+    fetch.mockResolvedValueOnce({ ok: true, status: 204, json: async () => null });
+    await releaseCellLock(api, "v", { itemId: "r1", columnId: "hot", lease: "L" });
+    expect(getToken).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0][1].headers.Authorization).toBe("Bearer tokS");
+  });
+});

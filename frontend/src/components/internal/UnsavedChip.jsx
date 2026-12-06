@@ -2,10 +2,10 @@ import React, { useState } from "react";
 import { AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/setup/parts";
-import { discardTitle, openProblems, unsavedText } from "@/lib/internalEditing";
+import { discardTitle, isRetryable, openProblems, unsavedText } from "@/lib/internalEditing";
 
 /**
- * "2 changes not saved" above the grid while NYA edits failed or conflict, so a failure on
+ * "2 changes not saved" above the grid while NYA edits failed, are held or conflict, so a failure on
  * another page is never silent: Retry all (failed ones), Show (first one) and Discard all.
  * A polite live region announces the count when it changes. Discard all asks first, naming how
  * many changes will be lost.
@@ -15,7 +15,7 @@ export default function UnsavedChip({ edits, fields, onRetryAll, onShow, onDisca
   const problems = openProblems(edits);
   const columns = new Map((fields || []).filter((f) => f.internal).map((f) => [f.key, f.internal]));
   const list = problems.map((e) => ({ ...e, column: columns.get(e.key) })).filter((e) => e.column);
-  const failed = list.filter((e) => e.status === "failed");
+  const failed = list.filter((e) => isRetryable(e.status));
   const [confirming, setConfirming] = useState(null); // the list as it was when asked
   return (
     <div aria-live="polite" className="contents">

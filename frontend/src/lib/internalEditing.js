@@ -1,6 +1,7 @@
 // Inline editing of NYA cells: the words and the pure pieces the table, the hook and the page share.
 import { displayInternal, sameInternalValue } from "@/lib/internalColumns";
 import { DEFAULT_KIND, kindUi } from "@/lib/itemKinds";
+import { refusedToast } from "@/lib/cellLocks";
 
 /** The table's help line while NYA cells are editable, in the kind's words. */
 export const editHelp = (kind = DEFAULT_KIND) =>
@@ -43,9 +44,23 @@ export const unsavedText = (n) => `${n} ${n === 1 ? "change" : "changes"} not sa
 /** The bulk discard's confirm title: names how many changes are lost. */
 export const discardTitle = (n) => `Discard ${n} NYA ${n === 1 ? "change" : "changes"}?`;
 
-/** Edits that still need the user: failed or conflict (saving ones settle on their own). */
+/**
+ * Edits Retry re-sends: failed saves and held ones (refused or taken over while someone else
+ * was editing the cell; the typed text is kept).
+ */
+export const isRetryable = (status) => status === "failed" || status === "held";
+
+/** Edits that still need the user: failed, held or conflict (saving ones settle on their own). */
 export const openProblems = (edits) =>
-  Object.values(edits || {}).filter((e) => e.status === "failed" || e.status === "conflict");
+  Object.values(edits || {}).filter((e) => isRetryable(e.status) || e.status === "conflict");
+
+/** The leave prompt for these open problems: {count, failed (Retry applies), target, problems}. */
+export const leavePending = (problems, target) => ({
+  count: problems.length,
+  failed: problems.some((e) => isRetryable(e.status)),
+  target,
+  problems,
+});
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 /**
@@ -103,11 +118,13 @@ const ident = (row, kind) => {
 
 /**
  * What a failed save means, by the server's error code (never by error class):
- * {kind: "conflict" | "archived" | "not_in_view" | "invalid" | "failed", toast}.
+ * {kind: "conflict" | "archived" | "not_in_view" | "locked" | "invalid" | "failed", toast}.
+ * "locked" (423): someone else is editing the cell; the toast names them.
  */
 export function classifySaveError(err, column, row, kind = DEFAULT_KIND) {
   const code = err?.body?.error;
   const name = column?.name || "this column";
+  if (code === "locked" || err?.status === 423) return { kind: "locked", toast: refusedToast(err?.body?.name) };
   if (code === "conflict") {
     const who = err.body.updatedBy || "Someone";
     const at = changeTime(err.body.updatedAt);
