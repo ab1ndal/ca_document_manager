@@ -103,6 +103,18 @@ def _check_typed_initials(kind: str, value) -> str:
         raise PersonInputError("bad_initials") from None
 
 
+def check_typed_initials(kind: str, value) -> str:
+    """Typed initials of a `kind` (company 1-8 letters, others 1-4); `bad_initials` else."""
+    return _check_typed_initials(kind, value)
+
+
+def find_duplicate(people: Iterable[dict], name, company) -> dict | None:
+    """The listed person (any kind, any status) with the same folded name and company as a new
+    outside person / company, or None (adding them needs a confirmation)."""
+    key = (_fold(name), _fold(company))
+    return next((p for p in people if (_fold(_name(p)), _fold(p.get("company"))) == key), None)
+
+
 def check_person_input(kind: str, *, name, company=None, email=None, initials=None) -> dict:
     """The cleaned fields of an outside person or company a PM adds; PersonInputError otherwise.
     Staff are refused (`kind_not_allowed`): they are assigned from the firm list. A company's

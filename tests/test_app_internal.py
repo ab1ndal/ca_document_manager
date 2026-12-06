@@ -210,7 +210,7 @@ def test_staff_can_set_value_unassigned_principal_cannot(env):
     assert r.json() == {"value": "Glen", "version": 1, "updatedAt": r.json()["updatedAt"],
                         "updatedBy": "Ursula"}
     assert put(env, "Nope", expected=1, headers=PRINCIPAL_AUTH).status_code == 403
-    env.store.upsert_member(P, PRINCIPAL.upn, "staff", "admin@nya.com")
+    env.store.upsert_member(P, PRINCIPAL.upn, "staff", "admin@nya.com", create_firm_person=True)
     assert put(env, "Pria", expected=1, headers=PRINCIPAL_AUTH).status_code == 200
     a = audits(env, "internal_value_set")[0]["detail"]
     assert (a["column"], a["columnName"], a["view"], a["viewName"]) == (

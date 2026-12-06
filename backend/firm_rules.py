@@ -7,6 +7,7 @@ UPN, email or object id (R2.7 S4): the admin portal resolves the current label w
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 from datetime import datetime, timezone
 from typing import Iterable, Mapping
@@ -241,4 +242,153 @@ AUDIT_ACTIONS = (
     "firm_person_entra_enabled", "firm_person_missing_in_entra", "firm_person_back_in_entra",
     "firm_person_kept", "firm_person_left_out", "firm_person_back_to_review",
     "firm_person_status_set", "firm_person_renamed", "firm_person_initials_set",
-    "firm_directory_refreshed")
+    "firm_directory_refreshed", "firm_person_assigned_unreviewed")
+# Project actions of the directory writers (details `{person: <directory id>, kind, ...}`, no
+# name, email or object id: R2.7 S4).
+PROJECT_AUDIT_ACTIONS = (
+    "person_added", "person_updated", "person_initials_set", "person_initials_override",
+    "person_inactivated", "person_reactivated", "member_key_retired")
+
+
+# --- project directory (Task 3) ------------------------------------------------------------------
+
+# directory_people columns, in the order both stores read them
+DIR_COLS = ("project_id", "id", "kind", "firm_person_id", "name", "company", "email",
+            "initials", "conflict_initials", "inactive_at", "inactive_by", "version",
+            "created_at")
+FORMER_PREFIX = "former:"  # a member key retired from a re-used UPN (R3.4): former:<dir id>
+HEAL_BY = "people-heal"  # `by` of the directory heal's writes (no person did them)
+
+
+def former_key(directory_id: str) -> str:
+    return FORMER_PREFIX + directory_id
+
+
+def addressable(user_key: str | None) -> bool:
+    """False for a retired `former:` member key (its email now belongs to someone else)."""
+    return not str(user_key or "").startswith(FORMER_PREFIX)
+
+
+def member_email(user_key: str | None, firm: Mapping | None) -> str:
+    """What `list_members` calls `email`: the firm person's UPN, else email, else (no firm
+    person) the member key when it is an email; never a `former:` key (R3.4)."""
+    if firm is not None and (firm.get("upn") or firm.get("email")):
+        return firm.get("upn") or firm.get("email")
+    key = str(user_key or "")
+    return key if "@" in key and addressable(key) else ""
+
+
+def wanted_initials(stored: str | None, firm_initials: str | None) -> str | None:
+    """The value a staff row without an override should show (R3.2): its member row's own
+    stored initials when it has some (old code may have written them), else the firm initials."""
+    value = (stored or "").strip().upper()
+    return value or (firm_initials or None)
+
+
+def fits_reservation(value: str | None) -> bool:
+    """Whether `value` can be a project reservation (1-8 letters / digits, uppercase)."""
+    v = value or ""
+    return 1 <= len(v) <= 8 and v.isascii() and v.isalnum() and v == v.upper()
+
+
+def effective_initials(d: Mapping, firm: Mapping | None, firm_reserved: bool) -> str:
+    """A row's shown initials (R3.2): its own (outside / company) or project-only override, else
+    (staff) the firm initials when reserved for this row in its project, else ""."""
+    if d.get("initials"):
+        return d["initials"]
+    if d.get("kind") == "staff" and firm is not None and firm.get("initials") and firm_reserved:
+        return firm["initials"]
+    return ""
+
+
+def directory_status(d: Mapping, firm: Mapping | None, member_missing: bool) -> str:
+    if member_missing:
+        return "inactive"
+    return pd.status_of(d.get("inactive_at"), (firm or {}).get("firm_status"))
+
+
+def directory_view(d: Mapping, firm: Mapping | None, member: Mapping | None, *,
+                   firm_reserved: bool, history: Iterable[str],
+                   holder_conflict: bool) -> dict:
+    """One `list_directory` entry. `d` = a directory_people row, `firm` its firm person (staff),
+    `member` its project_members row (staff; None = the row is gone, old code's hard delete
+    during a rollback window: listed inactive, never dropped), `history` = every value reserved
+    for the person (project reservations, then firm ones), `holder_conflict` = another row of
+    the project wants this row's value (`conflict_initials`)."""
+    staff = d["kind"] == "staff"
+    missing = staff and member is None
+    if missing:
+        LOG.warning("people: staff row without a member row (1 row)")
+    shown = effective_initials(d, firm, firm_reserved)
+    seen, hist = {shown}, []
+    for v in history:
+        if v and v not in seen:
+            seen.add(v)
+            hist.append(v)
+    name = pd.firm_name(firm) if staff and firm is not None else (d.get("name") or "")
+    m = member or {}
+    key = str(m.get("user_key") or "")
+    return {
+        "id": d["id"], "kind": d["kind"], "name": name, "initials": shown,
+        "initialsOverride": bool(staff and d.get("initials")),
+        "company": None if staff else d.get("company"),
+        "email": member_email(None, firm) if staff else (d.get("email") or ""),
+        "memberEmail": key if staff and "@" in key and addressable(key) else "",
+        "role": m.get("role") if staff else None,
+        "signIn": (("signed_in" if m.get("entra_oid") else "invited") if staff else None),
+        "status": directory_status(d, firm, missing),
+        "firmStatus": (firm or {}).get("firm_status") if staff else None,
+        "reviewState": (firm or {}).get("review_state") if staff else None,
+        "inactiveAt": _iso(d.get("inactive_at")), "inactiveBy": d.get("inactive_by") or "",
+        "version": int(d["version"]), "initialsHistory": hist,
+        "initialsConflict": bool(d.get("conflict_initials")) or bool(holder_conflict),
+        "memberRowMissing": missing,
+        "firmPersonId": d.get("firm_person_id") if staff else None,
+    }
+
+
+def directory_sorted(views: Iterable[dict]) -> list[dict]:
+    return sorted(views, key=pd.sort_key)
+
+
+def label_entry(view: Mapping) -> dict:
+    """`directory_labels` entry: the label (name + initials, never an id), the initials and the
+    status word."""
+    return {"label": pd.person_label(view), "initials": view["initials"],
+            "status": view["status"]}
+
+
+def member_view(m: Mapping, firm: Mapping | None, d: Mapping | None, shown: str) -> dict:
+    """`list_members` / `upsert_member` shape: the old keys (`status` "Active" / "Invited" for
+    the old bundle) plus `personId`, `projectStatus`, `firmStatus`, `signIn`, `addressable`.
+    `email` is an email or "" (R3.4); `name` the firm name, else the member's stored name."""
+    signed = bool(m.get("entra_oid"))
+    name = (pd.firm_name(firm) if firm is not None else "") or (m.get("display_name") or "")
+    return {"email": member_email(m.get("user_key"), firm), "name": name,
+            "initials": shown if d is not None else (m.get("initials") or ""),
+            "role": m["role"], "status": "Active" if signed else "Invited",
+            "addedAt": m["added_at"].isoformat(), "addedBy": m["added_by"],
+            "personId": d["id"] if d is not None else None,
+            "projectStatus": directory_status(d, firm, False) if d is not None else "active",
+            "firmStatus": (firm or {}).get("firm_status"),
+            "signIn": "signed_in" if signed else "invited",
+            "addressable": addressable(m.get("user_key"))}
+
+
+def firm_refusal(r: Mapping) -> str | None:
+    """Why firm person `r` cannot be assigned to a project, or None."""
+    if r["review_state"] == "excluded":
+        return "person_left_out"
+    if r["firm_status"] == "left":
+        return "person_former"
+    if r["firm_status"] == "inactive":
+        return "person_firm_inactive"
+    return None
+
+
+def content_stamp(rows: Iterable) -> str:
+    """A stamp of `rows`' content (the in-memory store's `people_stamp`)."""
+    h = hashlib.sha1()
+    for r in rows:
+        h.update(repr(r).encode())
+    return h.hexdigest()[:16]

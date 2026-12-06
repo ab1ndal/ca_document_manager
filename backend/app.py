@@ -119,6 +119,7 @@ from backend.store import (
     CONNECTION_CHANGED,
     LEGACY_CONNECTION_ID,
     PLATFORM_PROJECT_LOCKED,
+    PersonConflict,
     SYNCABLE_STATUSES,
     check_project_name,
     error_text,
@@ -1151,22 +1152,30 @@ def _add_routes(app: FastAPI) -> None:
     @app.post("/api/projects/{pid}/members")
     def add_member(request: Request, body: MemberBody,
                    ctx: ProjectCtx = Depends(project_access("manage_members"))):
+        """Assign someone on the NYA list by email (Task 3 bridge; Task 4 adds the directory
+        routes): not on the list -> 409 `not_in_firm_list`, unless an Admin adds them (a manual
+        firm person); left out / inactive NYA-wide / former -> 409 with that code."""
         try:
-            return request.app.state.store.upsert_member(ctx.pid, body.email, body.role,
-                                                         ctx.user.upn, name=body.name)
+            return request.app.state.store.upsert_member(
+                ctx.pid, body.email, body.role, ctx.user.upn, name=body.name,
+                create_firm_person=ctx.user.is_admin)
+        except PersonConflict as e:
+            return _error(e.code)
         except ValueError as e:
             return _bad_request(str(e))
 
     @app.patch("/api/projects/{pid}/members/{email}")
     def set_member_initials(request: Request, email: str, body: MemberInitialsBody,
                             ctx: ProjectCtx = Depends(project_access("manage_members"))):
-        """Initials typed by a PM/Admin: 1-4 letters A-Z, unique in the project (409
-        `initials_taken`); audited `member_initials_set`."""
+        """Project-only initials typed by a PM/Admin: 1-4 letters A-Z, free in the project and
+        not another NYA person's (409 `initials_taken`); audited `person_initials_override`."""
         try:
             return request.app.state.store.set_member_initials(ctx.pid, email, body.initials,
                                                                ctx.user.upn)
         except KeyError:
             raise NotFound() from None
+        except PersonConflict as e:
+            return _error(e.code)
         except ValueError as e:
             if str(e) == INITIALS_TAKEN:
                 return _error(INITIALS_TAKEN)
@@ -1175,6 +1184,7 @@ def _add_routes(app: FastAPI) -> None:
     @app.delete("/api/projects/{pid}/members/{email}")
     def remove_member(request: Request, email: str,
                       ctx: ProjectCtx = Depends(project_access("manage_members"))):
+        """Marks the person inactive on the project (row, initials and history kept)."""
         if not request.app.state.store.remove_member(ctx.pid, email, ctx.user.upn):
             raise NotFound()
         return {"removed": True}

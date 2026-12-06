@@ -238,6 +238,14 @@ AUDIT_LABELS: dict[str, str] = {
     "role_changed": "Role changed",
     "member_initials_set": "Initials set",
     "member_name_filled": "Member name filled in",
+    # the project directory (Task 3)
+    "person_added": "Person added to the project",
+    "person_updated": "Person changed",
+    "person_initials_set": "Project initials changed",
+    "person_initials_override": "Project-only initials set",
+    "person_inactivated": "Person marked inactive",
+    "person_reactivated": "Person active again",
+    "member_key_retired": "Former holder's sign-in email released",
     "project_created": "Project created",
     "project_updated": "Project changed",
     "project_registered": "Project registered",
@@ -261,6 +269,7 @@ AUDIT_LABELS: dict[str, str] = {
     "firm_person_renamed": "Name changed on the NYA list",
     "firm_person_initials_set": "NYA initials changed",
     "firm_directory_refreshed": "NYA list refreshed",
+    "firm_person_assigned_unreviewed": "Assigned before review on the NYA list",
     # Connection and sync
     "connected": "ACC connected",
     "disconnected": "ACC disconnected",
@@ -275,6 +284,19 @@ AUDIT_LABELS: dict[str, str] = {
     "attachments_downloaded": "Attachments downloaded",
     "internal_values_read": "NYA values read",
     "audit_exported": "Activity log exported",
+}
+
+# The project directory's audit rows carry ids only (`person`, `kind`, `initials`): the summary
+# names the kind, never the id.
+_PERSON_SUMMARY = {
+    "person_added": "Added {who}",
+    "person_updated": "Changed the details of {who}",
+    "person_initials_set": "Changed the initials of {who}",
+    "person_initials_override": "Set project-only initials for {who}",
+    "person_inactivated": "Marked {who} inactive",
+    "person_reactivated": "Made {who} active again",
+    "member_key_retired": "Released the sign-in email of a former member",
+    "firm_person_assigned_unreviewed": "Assigned someone not yet reviewed on the NYA list",
 }
 
 AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
@@ -298,7 +320,10 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
         "firm_person_entra_updated", "firm_person_entra_disabled", "firm_person_entra_enabled",
         "firm_person_missing_in_entra", "firm_person_back_in_entra", "firm_person_kept",
         "firm_person_left_out", "firm_person_back_to_review", "firm_person_status_set",
-        "firm_person_renamed", "firm_person_initials_set", "firm_directory_refreshed"),
+        "firm_person_renamed", "firm_person_initials_set", "firm_directory_refreshed",
+        "firm_person_assigned_unreviewed", "person_added", "person_updated",
+        "person_initials_set", "person_initials_override", "person_inactivated",
+        "person_reactivated", "member_key_retired"),
     "Connection and sync": (
         "connected", "disconnected", "connect_failed", "connection_user_set",
         "connection_user_cleared", "platform_project_set", "sync_requested",
@@ -590,7 +615,7 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
         return f"Read {count} of NYA column {_quoted(d.get('columnName'))}"
     if action in ("member_added", "member_removed", "role_changed", "member_initials_set",
                   "member_name_filled"):
-        who = _s(d.get("email")) or "a member"
+        who = _s(d.get("email")) or "a member"  # newer rows carry a person id only (Task 3)
         if action == "member_added":
             return f"Added {who} as {_role(d.get('role'))}"
         if action == "member_removed":
@@ -600,6 +625,12 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
         if action == "member_initials_set":
             return f"Set the initials of {who} to {_s(d.get('to')) or 'none'}"
         return f"Filled in the name of {who}"
+    if action in _PERSON_SUMMARY:
+        noun = {"company": "a company", "outside_person": "an outside person"}.get(
+            d.get("kind"), "a member")
+        initials = _s(d.get("initials"))
+        text = _PERSON_SUMMARY[action].format(who=noun)
+        return f"{text} ({initials})" if initials and action != "person_updated" else text
     if action == "connected":
         return f"Connected ACC as {_s(d.get('name')) or 'an unnamed account'}"
     if action == "disconnected":

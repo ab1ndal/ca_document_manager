@@ -2726,49 +2726,153 @@ class Store(Protocol):
         project; unknown project -> KeyError."""
         ...
 
+    # Members on the NYA firm list (Task 3, migration 25). A member = a `project_members` row
+    # (the sign-in role) linked to a firm person, whose assignment to the project is a staff
+    # directory row (active / inactive on the project). Members are never deleted. Initials:
+    # a staff row shows its project-only override, else its firm initials when reserved for it
+    # in the project (R3.2); every shown value is reserved for that person in the project
+    # (`directory_initials`), forever. Every people path takes the firm initials lock, then the
+    # project locks (sorted), then rows. Reads first heal a project whose members old code
+    # wrote (no firm person, no staff row, unreserved initials). Nothing here is a view input.
     def list_members(self, project_id: str) -> list[dict]:
-        """`{email, name, initials, role, status ("Active"|"Invited"), addedAt, addedBy}`
-        (no ids; "" for a missing name or initials)."""
+        """Every member row (inactive ones too), by key: `{email (an email or "", never a
+        retired key), name, initials (shown), role, status ("Active"|"Invited"), addedAt,
+        addedBy, personId (staff row id), projectStatus, firmStatus, signIn, addressable}`."""
         ...
 
-    # Initials (see backend/initials.py) are unique per project, case-insensitively. They are
-    # derived automatically only while a member has none, when their name first becomes known
-    # (added with a name, named later, or named by sign-in); existing initials are never
-    # changed automatically. Every derivation/check runs under a per-project lock.
     def upsert_member(self, project_id: str, email: str, role: str, by: str,
-                      name: str = "") -> dict:
-        """Add a member (audit `member_added`, with `initials` when derived from `name`) or
-        change their role (audit `role_changed`). A `name` for an existing member is
-        `fill_member_name` (never overwrites)."""
+                      name: str = "", *, create_firm_person: bool = False) -> dict:
+        """The old routes' add / role change, through the firm list: the member named by
+        `email` (by key, else by their firm UPN / email) -> role change (audit `role_changed
+        {person, from, to}`); else the firm person with that UPN / email -> assigned
+        (`assign_firm_person`, a project-only override derived when their initials are held
+        here); else with `create_firm_person` a manual firm person (Admin path, audited
+        `firm_person_added`) then assigned; else PersonConflict("not_in_firm_list"). An
+        inactive member -> PersonConflict("person_inactive"); a retired key ->
+        PersonConflict("member_not_addressable"). A `name` fills empty names only
+        (`fill_member_name`). Returns the member (`list_members` shape)."""
+        ...
+
+    def assign_firm_person(self, project_id: str, firm_person_id: str, role: str, *, by: str,
+                           initials: str | None = None, reactivate: bool = False) -> dict:
+        """Assign a firm person to the project (one transaction): refused when left out
+        (`person_left_out`), inactive at NYA (`person_firm_inactive`) or left
+        (`person_former`). A not-yet-reviewed person stays so (audit
+        `firm_person_assigned_unreviewed`) with a project-only override, no firm initials; a
+        kept person without firm initials gets them first. `initials` = a typed project-only
+        override (free in the project and not another firm person's firm initials, else
+        InitialsTaken). Firm initials held here by someone else and no override ->
+        InitialsTaken (holder, project). An inactive assignment -> PersonConflict(
+        "person_inactive") unless `reactivate`; an active one -> role change only. Writes the
+        member row (key = UPN, else email; a re-used key held by another person's row is
+        retired to `former:<id>`, audit `member_key_retired`), the staff row and the
+        reservation; audit `member_added {person, role, initials?}` (+
+        `person_initials_override`). Returns the `list_directory` entry."""
         ...
 
     def set_member_initials(self, project_id: str, email: str, initials: str,
                             by: str) -> dict:
-        """Set initials by hand (1-4 letters A-Z, else ValueError). Held by another member ->
-        ValueError(INITIALS_TAKEN). Audit `member_initials_set {email, from, to}` when
-        changed. Unknown project or member -> KeyError. Returns the member.
-        Automatic values may contain a digit (ES2, ME10) and so cannot be typed back here;
-        the UI never resubmits an unchanged value (it short-circuits), so keeping a numbered
-        default needs no call, and replacing it takes letters only."""
+        """The old PATCH: sets the member's project-only override (1-4 letters A-Z, else
+        ValueError; equal to the firm initials clears it). Held in the project by someone else
+        or another firm person's firm initials -> InitialsTaken (a ValueError
+        `initials_taken`, with the holder's label). Audit `person_initials_override` when
+        changed. Unknown project or member -> KeyError. Returns the member."""
         ...
 
     def fill_member_name(self, project_id: str, email: str, name: str, by: str) -> dict:
-        """Set the display name only when empty, then initials (from the stored name) only
-        when empty. `{email, nameSet: bool, initials: newly set or ""}`; audit
-        `member_name_filled` with that detail when anything changed. Unknown member ->
-        KeyError; a too-long name -> ValueError."""
+        """Set the member's name only when empty (and the firm person's when they have none),
+        then initials when the person shows none (firm initials for a kept person). `{email,
+        nameSet: bool, initials: newly shown or ""}`; audit `member_name_filled` with that
+        detail when anything changed. Unknown member -> KeyError; a too-long name ->
+        ValueError."""
         ...
 
-    def remove_member(self, project_id: str, email: str, by: str) -> bool: ...
+    def remove_member(self, project_id: str, email: str, by: str) -> bool:
+        """Marks the member's assignment inactive (`set_directory_active`), never deletes;
+        True when the member exists (already inactive: True, nothing written)."""
+        ...
+
+    def member_access(self, project_id: str, oid: str, emails: Iterable[str],
+                      display_name: str = "") -> tuple[str | None, bool]:
+        """`(role, left)` in one statement (R3.1): `me` = the firm person holding the token's
+        object id (lower-cased); "left" = `me` is left, else (no `me`) an email-matched firm
+        row without an object id, not link-blocked, is left. The member row matches by object
+        id, by `me`, by email while unlinked, or (no `me`) through an email-matched firm
+        person without an object id that is not blocked, left out or left. `role` is None when
+        there is no match, the assignment is inactive, the person is inactive at NYA or left,
+        or `left`. A match that needs it fills (and audits): the link (heal), the object id
+        (only on the member's own firm person, R3.1; a users-file one is re-linked, S9), an
+        empty name and initials."""
+        ...
+
     def member_role(self, project_id: str, oid: str, emails: Iterable[str],
                     display_name: str = "") -> str | None:
-        """Role of the member whose `entra_oid == oid`, else whose email is in `emails`
-        (an email match fills `entra_oid`/`display_name`, and initials when it fills the name
-        and they are empty; not audited)."""
+        """`member_access(...)[0]`."""
         ...
 
     def memberships(self, oid: str, emails: Iterable[str]) -> dict[str, str]:
-        """project id -> role for every project the user is a member of."""
+        """project id -> role for every active assignment (same matching as `member_access`);
+        {} for a left person."""
+        ...
+
+    def firm_left(self, oid: str, emails: Iterable[str]) -> bool:
+        """The "left" answer of `member_access`, without a project."""
+        ...
+
+    # The project directory (Task 3): staff rows (firm people) plus outside people and
+    # companies of the project. Ids are opaque 12-hex strings, never shown.
+    def list_directory(self, project_id: str) -> list[dict]:
+        """Every person of the project, every status, sorted by `people_directory.sort_key`, in
+        the `firm_rules.directory_view` shape: `id, kind, name, initials, initialsOverride,
+        company, email, memberEmail, role, signIn, status, firmStatus, reviewState,
+        inactiveAt, inactiveBy, version, initialsHistory, initialsConflict, memberRowMissing,
+        firmPersonId`. Heals first (lock only when there is work)."""
+        ...
+
+    def directory_person(self, project_id: str, person_id: str) -> dict | None: ...
+
+    def directory_labels(self, project_id: str, ids: Iterable[str]) -> dict[str, dict]:
+        """`{id: {label, initials, status}}` for the listed ids (unknown ones absent); one
+        query."""
+        ...
+
+    def people_stamp(self, project_id: str) -> str:
+        """Moves when a label could change (the project's directory rows and reservations, any
+        firm person); open tabs reload the people when it does (R2.9)."""
+        ...
+
+    def add_directory_person(self, project_id: str, kind: str, *, name: str,
+                             company: str | None = None, email: str | None = None,
+                             initials: str | None = None, by: str,
+                             confirm_duplicate: bool = False) -> dict:
+        """An outside person or company (`people_directory.check_person_input`, PersonInputError
+        on bad input): initials typed (held in the project -> InitialsTaken) or derived over
+        the project's reservations (R2.6); the same folded name + company already listed ->
+        PersonConflict("person_exists", them) unless `confirm_duplicate`; at most
+        `MAX_PEOPLE_PER_PROJECT` -> PersonConflict("directory_full"). Audit `person_added
+        {person, kind, initials}`."""
+        ...
+
+    def update_directory_person(self, project_id: str, person_id: str, *,
+                                expected_version: int | None, by: str, name=None,
+                                company=None, email=None) -> dict:
+        """Outside person / company fields (None = unchanged); staff ->
+        PersonInputError("staff_fields_on_firm_list"); StalePerson on a version mismatch; audit
+        `person_updated {person, kind, fields}` when changed."""
+        ...
+
+    def set_directory_initials(self, project_id: str, person_id: str, initials: str, *,
+                               expected_version: int | None, by: str) -> dict:
+        """Outside person / company: new initials (held by someone else -> InitialsTaken; old
+        values stay theirs), audit `person_initials_set`. Staff: the project-only override
+        ("" or the firm initials clears it), audit `person_initials_override`."""
+        ...
+
+    def set_directory_active(self, project_id: str, person_id: str, active: bool, *,
+                             expected_version: int | None, by: str) -> dict:
+        """Mark inactive / active on the project (any kind); audit `person_inactivated` /
+        `person_reactivated {person, kind, initials}`; no-op when unchanged. Initials stay
+        reserved."""
         ...
 
     # NYA firm list (migration 25; backend/firm_rules.py). Firm rows are never deleted. Every

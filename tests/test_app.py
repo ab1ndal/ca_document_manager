@@ -144,8 +144,8 @@ def setup_project(store, *, connect=True, views=True):
     # INC 1-6 as views (conditions mode; `views=False`: none yet)
     if views:
         fx.seed_inc_views(store, P)
-    store.upsert_member(P, USER.upn, "staff", "admin@nya.com")
-    store.upsert_member(P, PM.upn, "pm", "admin@nya.com")
+    store.upsert_member(P, USER.upn, "staff", "admin@nya.com", create_firm_person=True)
+    store.upsert_member(P, PM.upn, "pm", "admin@nya.com", create_firm_person=True)
 
 
 def make(clock, *, store=None, rfis=None, connect=True, client_cls=FakeClient, views=True,
@@ -412,7 +412,7 @@ def _second_project(store, pid="other-1", *, status=None, members=()):
     if status is not None:
         store.update_project(pid, {"status": status}, "admin@nya.com")
     for email, role in members:
-        store.upsert_member(pid, email, role, "admin@nya.com")
+        store.upsert_member(pid, email, role, "admin@nya.com", create_firm_person=True)
     return pid
 
 
@@ -472,7 +472,7 @@ def test_principal_unassigned_view_export_only(env):
     assert env.http.post(f"{BASE}/config/increments", headers=h,
                          json={"configs": {}}).status_code == 403
     # assigned (a member) -> the PM set
-    env.store.upsert_member(P, PRINCIPAL.upn, "staff", "admin@nya.com")
+    env.store.upsert_member(P, PRINCIPAL.upn, "staff", "admin@nya.com", create_firm_person=True)
     assigned = env.http.get(BASE, headers=h).json()
     assert assigned["permissions"] == ["view", "export", "decide", "edit_rules",
                                        "manage_members", "edit_settings", "edit_internal"]
@@ -529,7 +529,7 @@ def test_role_route_matrix(clock, method, path, body, action, role, headers, acc
     """T5: each route answers 403 exactly when access.allowed(role, its action) is false."""
     env = make(clock)
     if role == "principal_assigned":
-        env.store.upsert_member(P, PRINCIPAL.upn, "staff", "admin@nya.com")
+        env.store.upsert_member(P, PRINCIPAL.upn, "staff", "admin@nya.com", create_firm_person=True)
     r = env.http.request(method, path, json=body, headers=headers)
     if _expect_forbidden(access, action):
         assert r.status_code == 403 and r.json() == {"error": "forbidden"}, (role, r.text)
@@ -1078,7 +1078,7 @@ def test_raw_acc_errors_admin_only(env, clock, who, headers, raw):
     """F4: raw stored ACC error text reaches Admins only (`connect`); every other role gets
     a stable code on project detail, connection detail, views and refresh."""
     if who == "assigned principal":
-        env.store.upsert_member(P, PRINCIPAL.upn, "staff", "admin@nya.com")
+        env.store.upsert_member(P, PRINCIPAL.upn, "staff", "admin@nya.com", create_firm_person=True)
     env.store.start_sync(P, "incremental")
     env.store.finish_sync(P, "incremental", "error", {}, [], RAW_ACC_ERROR, None)
     expected = RAW_ACC_ERROR if raw else "sync_failed"
@@ -1401,16 +1401,25 @@ def test_staff_cannot_add_member(env):
     assert r.status_code == 200
     assert {m["email"]: m["role"] for m in r.json()["members"]} == {USER.upn: "staff",
                                                                     PM.upn: "pm"}
-    assert all(set(m) == {"email", "name", "initials", "role", "status", "addedAt", "addedBy"}
-               for m in r.json()["members"])
+    assert all(set(m) == MEMBER_KEYS for m in r.json()["members"])
+
+
+MEMBER_KEYS = {"email", "name", "initials", "role", "status", "addedAt", "addedBy", "personId",
+               "projectStatus", "firmStatus", "signIn", "addressable"}
 
 
 def test_pm_adds_member_audited(env):
+    """A PM assigns people on the NYA list only (Task 3); removing marks them inactive."""
+    r = env.http.post(f"{BASE}/members", headers=PM_AUTH,
+                      json={"email": "new.person@nya.com", "role": "staff"})
+    assert r.status_code == 409 and r.json() == {"error": "not_in_firm_list"}
+    env.store.add_firm_person_manual(email="new.person@nya.com", name="New Person",
+                                   by="admin@nya.com")
     r = env.http.post(f"{BASE}/members", headers=PM_AUTH,
                       json={"email": " New.Person@NYA.com ", "role": "staff"})
     assert r.status_code == 200
     m = r.json()
-    assert set(m) == {"email", "name", "initials", "role", "status", "addedAt", "addedBy"}
+    assert set(m) == MEMBER_KEYS
     assert (m["email"], m["role"], m["status"], m["addedBy"]) == (
         "new.person@nya.com", "staff", "Invited", "pm@nya.com")
     r = env.http.post(f"{BASE}/members", headers=PM_AUTH,
@@ -1423,37 +1432,40 @@ def test_pm_adds_member_audited(env):
         assert r.json()["detail"]
     r = env.http.delete(f"{BASE}/members/new.person%40nya.com", headers=PM_AUTH)
     assert r.status_code == 200 and r.json() == {"removed": True}
-    r = env.http.delete(f"{BASE}/members/new.person%40nya.com", headers=PM_AUTH)
+    r = env.http.delete(f"{BASE}/members/nobody%40nya.com", headers=PM_AUTH)
     assert r.status_code == 404
+    assert {x["email"]: x["projectStatus"] for x in env.store.list_members(P)}[
+        "new.person@nya.com"] == "inactive"
     r = env.http.get(f"{BASE}/audit", headers=PM_AUTH)
     assert r.status_code == 200
     entries = r.json()["entries"]
     assert [(e["action"], e["by"]) for e in entries[:3]] == [
-        ("member_removed", "pm@nya.com"), ("role_changed", "pm@nya.com"),
+        ("person_inactivated", "pm@nya.com"), ("role_changed", "pm@nya.com"),
         ("member_added", "pm@nya.com")]
-    assert entries[2]["detail"] == {"email": "new.person@nya.com", "role": "staff"}
+    assert entries[2]["detail"] == {"person": m["personId"], "role": "staff", "initials": "NP"}
     assert all(set(e) == {"at", "by", "action", "detail"} for e in entries)
     assert len(env.http.get(f"{BASE}/audit?limit=1", headers=PM_AUTH).json()["entries"]) == 1
     assert env.http.get(f"{BASE}/audit?limit=0", headers=PM_AUTH).status_code == 422
 
 
 def test_member_added_with_name_gets_initials(env):
-    r = env.http.post(f"{BASE}/members", headers=PM_AUTH,
+    """An Admin adding someone not on the NYA list adds them to it (a manual firm person)."""
+    r = env.http.post(f"{BASE}/members", headers=ADMIN_AUTH,
                       json={"email": "es@nya.com", "role": "staff", "name": " Eleanor Siow "})
     assert r.status_code == 200
     assert (r.json()["name"], r.json()["initials"]) == ("Eleanor Siow", "ES")
-    r = env.http.post(f"{BASE}/members", headers=PM_AUTH,
+    r = env.http.post(f"{BASE}/members", headers=ADMIN_AUTH,
                       json={"email": "es2@nya.com", "role": "staff", "name": "Ella Sims"})
     assert r.json()["initials"] == "ESI"
-    r = env.http.post(f"{BASE}/members", headers=PM_AUTH,
+    r = env.http.post(f"{BASE}/members", headers=ADMIN_AUTH,
                       json={"email": "x@nya.com", "role": "staff", "name": "x" * 201})
     assert r.status_code == 400 and r.json()["error"] == "bad_request"
     assert "x@nya.com" not in {m["email"] for m in env.store.list_members(P)}
 
 
 def test_set_member_initials_route(env):
-    env.store.upsert_member(P, "es@nya.com", "staff", "pm@nya.com", name="Eleanor Siow")
-    env.store.upsert_member(P, "yh@nya.com", "staff", "pm@nya.com", name="Yue Hua")
+    env.store.upsert_member(P, "es@nya.com", "staff", "pm@nya.com", name="Eleanor Siow", create_firm_person=True)
+    env.store.upsert_member(P, "yh@nya.com", "staff", "pm@nya.com", name="Yue Hua", create_firm_person=True)
     url = f"{BASE}/members/yh%40nya.com"
     for headers in (AUTH, PRINCIPAL_AUTH):  # needs manage_members
         assert env.http.patch(url, headers=headers, json={"initials": "YY"}).status_code == 403
@@ -1473,8 +1485,10 @@ def test_set_member_initials_route(env):
     assert r.status_code == 404
     assert {m["email"]: m["initials"] for m in env.store.list_members(P)}["yh@nya.com"] == "YHU"
     entry = env.http.get(f"{BASE}/audit", headers=PM_AUTH).json()["entries"][0]
+    yh = {m["email"]: m["personId"] for m in env.store.list_members(P)}["yh@nya.com"]
     assert (entry["action"], entry["by"], entry["detail"]) == (
-        "member_initials_set", "pm@nya.com", {"email": "yh@nya.com", "from": "YH", "to": "YHU"})
+        "person_initials_override", "pm@nya.com",
+        {"person": yh, "kind": "staff", "initials": "YHU"})
 
 
 # ====================================================================== views

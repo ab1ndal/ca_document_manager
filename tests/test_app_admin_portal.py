@@ -275,7 +275,9 @@ def test_audit_search_filters_and_cursor(env, clock):
         cur = nxt["next"]
     assert len(seen) == 5 and len(set(seen)) == 5
     firm = env.http.get(AUD, params={"project": "firm"}, headers=ADMIN_AUTH).json()
-    assert [x["action"] for x in firm["entries"]] == ["audit_exported"]
+    # setup's two members were added to the NYA list too (`firm_person_added`, Task 3)
+    assert [x["action"] for x in firm["entries"]] == [
+        "audit_exported", "firm_person_added", "firm_person_added"]
     assert firm["entries"][0]["project"] is None
 
 

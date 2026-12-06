@@ -1788,6 +1788,46 @@ project id order -> project row -> column rows -> directory rows -> member rows 
 - *Removed-before-this-release members* (UCSF NR, JP): no row to mark; `people_cli reserve-from-audit`
   and `import` (Task 6) re-add them as inactive staff assignments linked to firm people.
 
+**As built (2026-12-06; binding for Tasks 4, 5, 5b, 6, 7, 8):**
+- Pure rules in `backend/firm_rules.py`: `DIR_COLS`, `directory_view` (keys `id, kind, name, initials,
+  initialsOverride, company, email, memberEmail, role, signIn, status, firmStatus, reviewState,
+  inactiveAt, inactiveBy, version, initialsHistory, initialsConflict, memberRowMissing,
+  firmPersonId`), `member_view` (the old keys + `personId, projectStatus, firmStatus, signIn,
+  addressable`), `effective_initials` (R3.2: override, else firm initials reserved for that row in
+  the project, else ""), `member_email` (R3.4: firm UPN, else email, else the key when it is an
+  email and not `former:`), `firm_refusal` (`person_left_out` / `person_former` /
+  `person_firm_inactive`), `content_stamp`, `PROJECT_AUDIT_ACTIONS`. `people_directory.py` adds
+  `check_typed_initials`, `find_duplicate` (folded name + company).
+- Member rows keep the sign-in role; the key is the firm UPN, else its email; a re-used key held by
+  another person's row is retired to `former:<directory id>` (audited `member_key_retired`, also by the
+  refresh's link blocks and `resolve_firm_link('new')`). A new member row never copies the firm object
+  id: `entra_oid` is filled at the person's first sign-in (`signIn: invited` until then).
+- `assign_firm_person` refuses (409 codes) left out / former / NYA-inactive people, an inactive
+  assignment without `reactivate`, and a firm-initials clash in the project (`InitialsTaken`: the UI
+  asks for project-only initials, Task 8). `upsert_member` (the old route) and the heal / sign-in
+  derive a project-only override instead (R3.2). `upsert_member` of an email not on the list raises
+  `PersonConflict("not_in_firm_list")` unless `create_firm_person=True` (Admins: a manual, kept firm
+  person). A `new` (unreviewed) person gets project-only initials and a firm audit
+  `firm_person_assigned_unreviewed {person, project}`; keeping them later prefers those initials.
+- `set_member_initials` sets a project-only override (audited `person_initials_override {person, kind,
+  initials}`; the firm initials clear it), never the firm initials. `remove_member` marks the
+  person inactive (`person_inactivated`; row, initials and history kept; a second call writes nothing).
+  `update_directory_person` on a staff row: `PersonInputError("staff_fields_on_firm_list")` (their
+  name / email live on the NYA list). New audits carry ids only; `member_added` is
+  `{person, role, initials?}`, `role_changed` `{person, from, to}`. Admin portal labels added.
+- The heal (`list_directory`, `directory_person`, sign-in) links old-code invites (to the firm person
+  holding the oid, else UPN/email, else a new `member`-source firm person), adds missing staff rows and
+  settles initials: a clash is stored in `conflict_initials` (never an unreserved override, R3.3), one
+  WARNING per value; a flagged row without stored initials gets a derived project-only override.
+- Sign-in (`member_access`) is one statement in the usual case (a member row already bound to the
+  token's oid whose firm person holds it, `_MEMBER_ACCESS_FAST_SQL`), else the full R3.1 statement
+  (candidates from indexed branches, then the match); measured p95 well under 3 ms at 500 members /
+  2,000 NYA people on the local database (`test_member_access_under_3ms_p95`). Object ids are matched
+  exactly or in upper case in the full statement's index branch (Entra issues lower case).
+- Old `POST/PATCH/DELETE /members` routes bridged (Task 4 replaces them): `PersonConflict` -> 409
+  `{error: code}`; Admins may add someone not on the list. `unregister_existing` refuses while the
+  project has directory people. The fake store mirrors a rollback (`_people_tx`).
+
 ### Task 2b: Microsoft Graph client, refresher and refresh loop (after Task 3)
 
 > **Revision 2:** binding over this task where they differ: R2.3 (no `$filter`), R2.4, R2.8 (section "Revision 2" above).
