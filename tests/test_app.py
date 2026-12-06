@@ -304,6 +304,11 @@ PROTECTED = [
     ("PUT", f"{BASE}/log-layouts", {"layouts": []}, "edit_settings"),
     ("GET", f"{BASE}/views/INC%203/log-layouts", None, "view"),
     ("PUT", f"{BASE}/item-kinds", {"kinds": ["rfi"]}, "manage_project"),
+    ("GET", f"{BASE}/submittals/find?number=1", None, "view"),
+    ("GET", f"{BASE}/submittals/sub-x", None, "view"),
+    ("GET", f"{BASE}/submittals/sub-x/attachments", None, "export"),
+    ("POST", f"{BASE}/submittals/sub-x/attachments/zip", None, "export"),
+    ("POST", f"{BASE}/submittals/sub-x/attachments/file", {"ref": "x"}, "export"),
 ]
 PUBLIC = {"/api/acc/connect/start", "/callback", "/api/health"}
 
@@ -315,6 +320,7 @@ def _template(path: str) -> str:
             .replace("hubs/b.hub-1/", "hubs/{hub_id}/")
             .replace("members/user%40nya.com", "members/{email}")
             .replace(f"rfis/{fx.RFI_05887['id']}", "rfis/{rfi_id}")
+            .replace("submittals/sub-x", "submittals/{sid}")
             .replace("fields/status/options/open", "fields/{key}/options/{option_id}")
             .replace("fields/status", "fields/{key}")
             .replace("highlight-rules/hr_000001", "highlight-rules/{rule_id}")

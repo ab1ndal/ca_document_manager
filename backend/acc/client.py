@@ -801,7 +801,13 @@ class AccClient:
         url = signed.get("url")
         if not url:
             raise AccError(502, "signed url missing")
+        yield from self.iter_signed_url(url, chunk_size, deadline=deadline)
 
+    def iter_signed_url(self, url: str, chunk_size: int = 1024 * 1024, *,
+                        deadline: float | None = None) -> Iterator[bytes]:
+        """The bytes behind a pre-signed download URL (S3 / OSS; unauthenticated, outside the
+        semaphore), streamed in chunks; closing the generator closes the response. The URL is
+        a credential: errors name only its redacted form."""
         # Never put the raw URL or exception text in errors: a pre-signed URL is a credential.
         failed = f"S3 download failed: GET {redact_url(url)}"
         try:

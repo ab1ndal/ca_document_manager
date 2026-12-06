@@ -7098,6 +7098,32 @@ def test_internal_columns_listable_per_kind(store, clock):
     assert set(got[col["id"]].cells) == {"s1"}
 
 
+def test_list_internal_columns_by_kind(store, clock):
+    """Submittals plan Task 10: `list_internal_columns(kind=)` keeps one kind's columns
+    (None = every kind, today's callers); a submittal column may share an RFI column's name."""
+    from backend import internal_columns as ic
+
+    _ic_setup(store)
+    rfi_col = _ic_col(store, "Addl Notes", scope="project")
+    clock.advance(seconds=1)
+    sub_col, _ = store.create_internal_column(
+        P, ic.check_new_column({"name": "Addl Notes", "type": "notes", "scope": "project",
+                                "itemKind": "submittal"}), by=IC_BY, by_name=IC_NAME)
+    assert sub_col["itemKind"] == "submittal" and sub_col["id"] != rfi_col["id"]
+    assert [c["id"] for c in store.list_internal_columns(P)] == [rfi_col["id"],
+                                                                 sub_col["id"]]
+    assert [c["id"] for c in store.list_internal_columns(P, kind="rfi")] == [rfi_col["id"]]
+    assert [c["id"] for c in store.list_internal_columns(P, kind="submittal")] == [
+        sub_col["id"]]
+    store.set_internal_column_archived(P, sub_col["id"], True, expected_version=1, by=IC_BY,
+                                       by_name=None)
+    assert store.list_internal_columns(P, kind="submittal") == []
+    assert [c["id"] for c in store.list_internal_columns(
+        P, kind="submittal", include_archived=True)] == [sub_col["id"]]
+    with pytest.raises(ValueError):
+        store.list_internal_columns(P, kind="bogus")
+
+
 def test_sync_runs_item_kind_default(store, clock):
     rid = _run(store)
     (row,) = store.list_sync_runs([P], None, 50, None, item_kind=None)
@@ -7479,6 +7505,10 @@ def test_decide_submittal_view_accept(store, clock):
                                  kind="bogus")
     row = store.get_submittal_row(P, "s1")
     assert row.revisions == [{"number": 2, "steps": []}] and row.parties == [BALL_NYA]
+    # the audit row names the kind (Task 10: "Accepted Submittal <number>")
+    [audit] = [e for e in store.list_audit(P, limit=50) if e["action"] == "decision_set"]
+    assert audit["detail"] == {"view": SUB_VIEW, "rfi": "s1", "from": None, "to": "accepted",
+                               "itemKind": "submittal"}
 
 
 def test_decide_submittal_stale_revision_conflict(store, clock):

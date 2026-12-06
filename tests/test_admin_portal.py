@@ -574,3 +574,29 @@ def test_resolve_names_submittal_numbers():
                                    "itemKind": "submittal"})]
     names = app_admin.resolve_names(Store(), ap.audit_ids(entries), {"p1": {"name": "P"}})
     assert ap.audit_summary(entries[0], names) == "Rejected Submittal 00280 in a deleted view"
+
+
+# ------------------------------------------------------------------ submittals (Task 10)
+
+def test_submittal_download_and_value_summaries():
+    names = ap.AuditNames(views={"v-uuid": ("All submittals", "shared")},
+                          rfis={"s-uuid": "RFI-LOOKALIKE"},
+                          submittal_numbers={"s-uuid": "00280"})
+    download = {"itemKind": "submittal", "itemId": "s-uuid", "kind": "file", "files": 1,
+                "names": ["Shop.pdf"]}
+    assert ap.audit_summary(_e("attachments_downloaded", download), names) == \
+        "Downloaded 1 attachments of Submittal 00280"
+    gone = ap.audit_summary(_e("attachments_downloaded", {**download, "itemId": "x"}), names)
+    assert gone == "Downloaded 1 attachments of a submittal no longer stored"
+    value = {"column": "engr", "columnName": "Engr", "view": "v-uuid", "viewName": "All",
+             "rfi": "s-uuid", "itemKind": "submittal", "itemNumber": "00280",
+             "before": None, "after": "AB", "version": 1}
+    assert ap.audit_summary(_e("internal_value_set", value), names) == \
+        'Set NYA column "Engr" on Submittal 00280 in All submittals'
+    stale = ap.audit_summary(_e("internal_value_set", {**value, "rfi": "s-gone"}), names)
+    assert stale == 'Set NYA column "Engr" on Submittal 00280 in All submittals'
+    ids = ap.audit_ids([_e("attachments_downloaded", download)])
+    assert ids["p1"]["submittals"] == {"s-uuid"} and ids["p1"]["rfis"] == set()
+    # RFI rows are worded as before
+    assert ap.audit_summary(_e("attachments_downloaded", SAMPLES["attachments_downloaded"]),
+                            NAMES) == "Downloaded 3 attachments of RFI 05221"

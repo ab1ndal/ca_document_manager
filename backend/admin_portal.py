@@ -284,10 +284,11 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
 }
 
 # every detail key whose value audit_summary resolves to a name (and nothing else is looked up):
-# rfi / rfiId -> RFI number (a submittal number when `itemKind` is "submittal": itemKind only
-# says which), view -> view name + visibility, key -> field name (field_updated /
+# rfi / rfiId / itemId -> RFI number (a submittal number when `itemKind` is "submittal":
+# itemKind only says which), view -> view name + visibility, key -> field name (field_updated /
 # option_updated only), option -> option name
-AUDIT_REF_KEYS: tuple[str, ...] = ("rfi", "rfiId", "view", "key", "option", "itemKind")
+AUDIT_REF_KEYS: tuple[str, ...] = ("rfi", "rfiId", "view", "key", "option", "itemKind",
+                                   "itemId")
 _FIELD_KEY_ACTIONS = frozenset({"field_updated", "option_updated"})
 GENERIC_SUMMARY = "Details are in the export"
 FIRM_WIDE = "Firm-wide"
@@ -346,7 +347,7 @@ def audit_ids(entries: Iterable[dict]) -> dict[str | None, dict[str, set[str]]]:
         items = "submittals" if d.get("itemKind") == "submittal" else "rfis"
         if items != "rfis":
             found[items] = set()
-        for k in ("rfi", "rfiId"):
+        for k in ("rfi", "rfiId", "itemId"):
             if isinstance(d.get(k), str) and d[k]:
                 found[items].add(d[k])
         if isinstance(d.get("view"), str) and d["view"]:
@@ -381,10 +382,19 @@ def _rfi(d: dict, names: AuditNames, key: str = "rfi", fallback: str | None = No
     return f"RFI {num}" if num else "an RFI no longer stored"
 
 
-def _submittal(d: dict, names: AuditNames) -> str:
-    sid = d.get("rfi")
+def _submittal(d: dict, names: AuditNames, key: str = "rfi",
+               fallback: str | None = None) -> str:
+    sid = d.get(key)
     num = names.submittal_numbers.get(sid) if isinstance(sid, str) and sid else None
+    num = num or (fallback if _s(fallback) else None)
     return f"Submittal {num}" if num else "a submittal no longer stored"
+
+
+def _item(d: dict, names: AuditNames, key: str = "rfi", fallback: str | None = None) -> str:
+    """The RFI or (`itemKind` "submittal") the submittal an entry names."""
+    if d.get("itemKind") == "submittal":
+        return _submittal(d, names, key, fallback)
+    return _rfi(d, names, key, fallback)
 
 
 def _kinds(value) -> set[str]:
@@ -537,8 +547,9 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
         return f"{verb} NYA column {_quoted(d.get('name'))}"
     if action == "internal_value_set":
         where = f" in {_view(d, names)}" if d.get("view") else ""
+        number = d.get("itemNumber") if d.get("itemKind") else d.get("rfiNumber")
         return (f"Set NYA column {_quoted(d.get('columnName'))} on "
-                f"{_rfi(d, names, fallback=d.get('rfiNumber'))}{where}")
+                f"{_item(d, names, fallback=number)}{where}")
     if action == "internal_values_read":
         n = d.get("count")
         count = f"{n} values" if isinstance(n, int) else "the values"
@@ -591,7 +602,8 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
     if action == "attachments_downloaded":
         n = d.get("files")
         what = f"{n} attachments" if isinstance(n, int) else "attachments"
-        return f"Downloaded {what} of {_rfi(d, names, key='rfiId')}"
+        key = "itemId" if d.get("itemKind") else "rfiId"
+        return f"Downloaded {what} of {_item(d, names, key=key)}"
     if action == "audit_exported":
         n = d.get("rows")
         return f"Exported {n} activity log entries" if isinstance(n, int) \

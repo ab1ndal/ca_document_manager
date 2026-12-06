@@ -215,8 +215,11 @@ def test_sort_key_choice_option_order_not_id():
 def test_check_new_column_item_kind():
     body = {"name": "Hot", "type": "text", "scope": "project"}
     assert ic.check_new_column(body)["itemKind"] == "rfi"
+    # submittals plan Task 10: every kind is accepted here (the route refuses a kind the
+    # project has not switched on: 404 kind_not_enabled); an unknown one still raises
+    assert ic.check_new_column({**body, "itemKind": "submittal"})["itemKind"] == "submittal"
     with pytest.raises(ValueError):
-        ic.check_new_column({**body, "itemKind": "submittal"})
+        ic.check_new_column({**body, "itemKind": "bogus"})
 
 
 def test_check_new_column_normalizes_and_refuses():
@@ -265,14 +268,55 @@ def test_person_type_not_available():
     assert "person" in ic.TYPES and "person" not in ic.AVAILABLE_TYPES
 
 
-def test_internal_column_route_still_refuses_submittal():
-    """The store knows `submittal` since migration 22; the column route does not yet (Task 10
-    widens `ROUTE_ITEM_KINDS` behind `kind_not_enabled` and deletes this test)."""
-    from backend import store
+# ------------------------------------------------------------------ item kinds (submittals Task 10)
 
-    assert "submittal" in store.CATALOG_ITEM_KINDS
-    assert ic.ROUTE_ITEM_KINDS == ("rfi",)
-    body = {"name": "Hot", "type": "text", "scope": "project"}
-    for kind in ("submittal", "bogus"):
-        with pytest.raises(ValueError):
-            ic.check_new_column({**body, "itemKind": kind})
+SUB_VIEW = {"id": "sub-inc-3", "created_at": T0, "item_kind": "submittal"}
+
+
+def test_may_list_requires_the_view_kind():
+    rfi_view = {"id": "inc-3", "created_at": T0}
+    sub_project = col(scope="project", itemKind="submittal")
+    assert ic.may_list(sub_project, SUB_VIEW) and not ic.may_list(sub_project, rfi_view)
+    assert ic.may_list(col(scope="project"), rfi_view)
+    assert not ic.may_list(col(scope="project"), SUB_VIEW)
+    owned = col(scope="view", viewId="sub-inc-3", viewCreatedAt=T0, itemKind="submittal")
+    assert ic.may_list(owned, SUB_VIEW)
+
+
+def test_name_conflict_by_kind():
+    rfi_notes = col(id="addl", name="Addl Notes", scope="project")
+    assert ic.name_conflict("addl notes", "project", None, [rfi_notes]) is rfi_notes
+    assert ic.name_conflict("addl notes", "project", None, [rfi_notes], kind="rfi") is rfi_notes
+    assert ic.name_conflict("Addl Notes", "view", "sub-inc-3", [rfi_notes],
+                            kind="submittal") is None
+    planned = ic.plan_column([rfi_notes], {"name": "Addl Notes", "type": "notes",
+                                           "scope": "project", "viewId": None,
+                                           "itemKind": "submittal"},
+                             by="u", by_name=None, now=T0)
+    assert planned["itemKind"] == "submittal" and planned["id"] != "addl"
+
+
+def test_copy_plan_skips_other_kinds():
+    sources = [col(id="s1", name="Hot", scope="view", viewId="inc-2"),
+               col(id="s2", name="Engr", scope="view", viewId="sub-1", itemKind="submittal")]
+    copies, skipped = ic.copy_plan(sources, "sub-inc-3", [], kind="submittal")
+    assert [c["name"] for c in copies] == ["Engr"] and skipped == []
+
+
+def test_plan_added_columns_take_the_view_kind():
+    rfi_notes = col(id="addl", name="Addl Notes", scope="project")
+    planned, skipped = ic.plan_added_columns(
+        [{"name": "Addl Notes", "type": "notes"}, {"name": "Engr", "type": "text"}],
+        {**SUB_VIEW, "visibility": "shared"}, [rfi_notes], by="u", by_name=None, now=T0)
+    assert skipped == []
+    assert [(c["name"], c["itemKind"]) for c, _ in planned] == [
+        ("Addl Notes", "submittal"), ("Engr", "submittal")]
+
+
+def test_plan_view_columns_refuses_other_kind():
+    rfi_col = col(id="hot", name="Hot", scope="project")
+    row = {**SUB_VIEW, "visibility": "shared", "columns": [{"key": "nya:hot"}]}
+    with pytest.raises(ValueError, match="foreign_internal_column"):
+        ic.plan_view_columns(row, [rfi_col])
+    kept, dropped = ic.plan_view_columns(row, [rfi_col], strip_foreign=True)
+    assert kept["columns"] == [] and dropped == ["Hot"]

@@ -1692,9 +1692,13 @@ class PostgresStore:
                             + (" FOR UPDATE" if lock else ""), (project_id,)).fetchall()
         return [_icol_row(r) for r in rows]
 
-    def list_internal_columns(self, project_id, *, include_archived=False) -> list[dict]:
+    def list_internal_columns(self, project_id, *, include_archived=False,
+                              kind=None) -> list[dict]:
+        if kind is not None:
+            check_view_kind(kind)
         with self._tx() as conn:
-            cols = self._icols(conn, project_id)
+            cols = [c for c in self._icols(conn, project_id)
+                    if kind is None or c["itemKind"] == kind]
             views = (self._views(conn, project_id)
                      if any(c["scope"] == "view" for c in cols) else [])
         return [ic.column_out(c, views) for c in cols
@@ -2860,7 +2864,7 @@ class PostgresStore:
                     (decision, expected_signature, version, now, decided_by,
                      project_id, key, rfi_id))
             self._audit(conn, project_id, decided_by, DECISION_AUDIT_ACTION, decision_audit_detail(
-                table, key, rfi_id, cur[1] if cur else None, decision))
+                table, key, rfi_id, cur[1] if cur else None, decision, kind))
         return version, now
 
     def replace_view_decisions(self, project_id, view_id, rows) -> int:

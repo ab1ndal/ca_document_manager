@@ -24,13 +24,13 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Iterable, Mapping
 
-from backend import submittal_fields, submittal_parties
+from backend import attachments, submittal_fields, submittal_parties
 from backend.store import SubmittalRow
 from backend.submittal_rules import STATE_WORDS, NyaParties, matches
 
 __all__ = ["SubmittalNames", "engine_data", "days_held", "nya_due_date", "build_row",
            "pick_fields", "detail", "ROW_META", "names_key", "state_word", "party_facts",
-           "row_facts"]
+           "row_facts", "shown_files", "file_word"]
 
 _UNNAMED = {"user": "Unnamed person", "company": "Unnamed company", "role": "Unnamed role"}
 _LIST_PARTY_KEYS = ("ballInCourt", "watchers")
@@ -265,6 +265,32 @@ _TASK_WORDS = {"not_started": "Not started", "in_progress": "In progress",
                "completed": "Completed", "unknown": "Other"}
 
 
+def file_word(category) -> str:
+    """A neutral file category in the app's words (unknown -> "Other")."""
+    return _FILE_WORDS.get(str(category or ""), "Other")
+
+
+def _stored_name(f: dict) -> str:
+    name = f.get("name")
+    return name if isinstance(name, str) else ""
+
+
+def shown_files(files) -> list[dict]:
+    """A stored or freshly listed files list (`submittal_derived.files` entries, or the same
+    shape built from `source.files`) as the client sees it: `{ref, name, category,
+    revision}`. `ref` is opaque (`attachments.file_refs` over the stored names: the n-th file
+    of that name), resolved again against a fresh source listing on download; the source's
+    own file id / storage URN never leaves the server. `name`: the shown name (never an
+    id-only one: "Attachment N")."""
+    entries = [f for f in files or [] if isinstance(f, dict)]
+    names = [_stored_name(f) for f in entries]
+    shown = attachments.shown_names([{"name": n, "file": n} for n in names])
+    refs = attachments.file_refs(names)
+    return [{"ref": ref, "name": name, "category": file_word(f.get("category")),
+             "revision": f.get("revision")}
+            for f, name, ref in zip(entries, shown, refs)]
+
+
 def names_key(names: SubmittalNames) -> str:
     """A stable hash of everything `names` resolves (payload / people / company / role names,
     the unnamed numbering, NYA's parties): the submittal row-memo context holds it, so a name
@@ -403,7 +429,8 @@ def pick_fields(row: dict, fields) -> dict:
 def detail(row: SubmittalRow, ctx: Mapping, files: list | None) -> dict:
     """The detail panel's payload: the full row, the source's own status word, every
     revision (oldest first) with its steps and tasks (names, never ids) and the files
-    (`{ref, name, category, revision}`; `ref` is the opaque download reference, never shown).
+    (`shown_files`: `{ref, name, category, revision}`; `ref` is the opaque download
+    reference, never shown, never the source's file id).
     `revisions` / `files` None = not read yet ([] = read, none)."""
     names: SubmittalNames = ctx["names"]
     lookups = ctx.get("lookups") or {}
@@ -432,10 +459,6 @@ def detail(row: SubmittalRow, ctx: Mapping, files: list | None) -> dict:
         "submittal": build_row(row, ctx, "*"),
         "statusLabel": (row.item.data or {}).get("statusLabel") or None,
         "revisions": revisions if row.revisions is not None else None,
-        "files": ([{"ref": f.get("ref"), "name": f.get("name"),
-                    "category": _FILE_WORDS.get(str(f.get("category") or ""), "Other"),
-                    "revision": f.get("revision")}
-                   for f in files if isinstance(f, dict) and f.get("name")]
-                  if files is not None else None),
+        "files": shown_files(files) if files is not None else None,
         "hasDetail": row.item.has_detail,
     }

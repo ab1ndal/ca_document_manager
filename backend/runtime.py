@@ -593,7 +593,8 @@ class PrewarmOnWrite:
                 logger.exception("view pre-warm kick failed")
 
 
-_FILE_DOWNLOAD = re.compile(r"^/api/projects/[^/]+/rfis/[^/]+/attachments/(?:zip|file)$")
+_FILE_DOWNLOAD = re.compile(
+    r"^/api/projects/[^/]+/(?:rfis|submittals)/[^/]+/attachments/(?:zip|file)$")
 
 
 class CompressResponses:

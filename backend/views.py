@@ -114,6 +114,7 @@ WARN_GROUPS_BROKEN = ("The received rule could not be applied — showing the la
 # another kind's groups while NYA's parties changed and the items are not re-derived yet
 WARN_PARTIES_UPDATING = "{noun} groups are being updated for new NYA parties"
 DEFAULT_GROUP = "with_nya"
+_GROUP_KEY_OF = {g: k for k, g in VIEW_GROUPS.items()}  # stored view_group -> its key
 
 NEW_WINDOW = timedelta(hours=24)
 
@@ -2885,9 +2886,10 @@ class ViewService:
     def find_items(self, text) -> list[dict]:
         """This kind's live items by typed number. RFI: `find_rfis`. Another kind: numbered,
         live, not ignored items (`Store.find_submittals_by_number`: exact number, then prefix,
-        then title) as `{id, number, title, state, match}` (state in the app's words, match
-        "exact" | "prefix" | "title"); unnumbered items are never found. Bad text ->
-        ValueError("bad_number")."""
+        then title) as `{id, number, title, state, group, match}` (state in the app's words;
+        group the view group key it is listed under ("with_nya" | "open_other" | "closed"),
+        None when NYA never took part; match "exact" | "prefix" | "title"); unnumbered items
+        are never found. Bad text -> ValueError("bad_number")."""
         if self.kind == RFI:
             return self.find_rfis(text)
         value = str(text or "").strip()
@@ -2900,21 +2902,25 @@ class ViewService:
         for s in self.store.find_submittals_by_number(self.project_id, value):
             num = (s.number or "").lower()
             match = "exact" if num == q else "prefix" if num.startswith(q) else "title"
+            group = (_GROUP_KEY_OF.get(s.view_group)
+                     if s.nya_first_seen_at is not None else None)
             out.append({"id": s.id, "number": s.number or "", "title": s.title or "",
-                        "state": submittal_rows.state_word(s.state), "match": match})
+                        "state": submittal_rows.state_word(s.state), "group": group,
+                        "match": match})
         return out
 
     def item_detail(self, item_id: str, *, project: dict | None = None) -> dict:
         """One stored item of this kind for the detail panel; the store only (never a
-        source). RFI: `rfi_detail`. Another kind: any non-deleted item of the project
-        (unknown, other-project or deleted -> NotFound) as `submittal_rows.detail` (the row,
+        source). RFI: `rfi_detail`. Another kind: any live item of the project (unknown,
+        other-project, deleted or ignored (void, draft, refused by the source) -> NotFound,
+        as they are in no group) as `submittal_rows.detail` (the row,
         every revision with its steps and tasks, the files; names, never ids) plus
         `involvement` (`{"source": "list" | "detail", "since"}` of a NYA-marked item)."""
         if self.kind == RFI:
             return self.rfi_detail(item_id, project=project)
         row = (self.store.get_submittal_row(self.project_id, item_id)
                if isinstance(item_id, str) and item_id else None)
-        if row is None or row.item.deleted_at is not None:
+        if row is None or row.item.deleted_at is not None or row.item.ignored:
             raise NotFound()
         gen = self._generation()
         ctx, _ = self._cached_ctx(gen, "conditions", lambda: (

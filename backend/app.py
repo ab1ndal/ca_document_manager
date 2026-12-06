@@ -69,6 +69,7 @@ from backend.app_fields import (  # noqa: F401 - IMPORT_* re-exported
 )
 from backend.app_highlights import add_highlight_routes
 from backend.app_internal import add_internal_routes
+from backend.app_submittals import add_submittal_routes
 from backend.api_deps import (  # noqa: F401 - re-exported: backend.app.X keeps working
     DB_ERRORS,
     KindRefused,
@@ -586,12 +587,16 @@ def _file_response(fileobj, media_type: str, filename: str,
 
 
 def _audit_download(store, pid: str, by: str, rfi_id: str, kind: str,
-                    names: list[str], failed: int | None = None) -> None:
+                    names: list[str], failed: int | None = None, *,
+                    item_kind: str = "rfi") -> None:
     """Audit `attachments_downloaded` (RFI id, zip/file, count and shown names of the files
     actually delivered, and for a zip the count of listed files left out (`failed`: not
-    fetched or not in time); never a URL or storage id). Best effort: the file is already
-    built, a DB error is only logged."""
-    detail = {"rfiId": rfi_id, "kind": kind, "files": len(names), "names": names}
+    fetched or not in time); never a URL or storage id). Another document kind
+    (`item_kind`) writes `{"itemKind", "itemId"}` instead of `rfiId` (RFI rows unchanged).
+    Best effort: the file is already built, a DB error is only logged."""
+    detail = ({"rfiId": rfi_id} if item_kind == "rfi"
+              else {"itemKind": item_kind, "itemId": rfi_id})
+    detail.update({"kind": kind, "files": len(names), "names": names})
     if failed is not None:
         detail["failed"] = failed
     try:
@@ -605,6 +610,14 @@ def _content_disposition(name: str) -> str:
     safe = attachments.unique_names([name])[0]
     ascii_name = safe.encode("ascii", "replace").decode("ascii").replace("?", "_")
     return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(safe, safe='')}"
+
+
+def _views_of(ctx: ProjectCtx, kind: str | None):
+    """The ViewService of `kind` (None / "rfi": the project's RFI service, as before; another
+    kind: its own, KindRefused 400 / 404 when unknown / not switched on)."""
+    if kind is None or kind == "rfi":
+        return ctx.runtime.views
+    return ctx.kind_runtime(kind).views
 
 
 def _project_json(p: dict) -> dict:
@@ -1092,21 +1105,23 @@ def _add_routes(app: FastAPI) -> None:
         out = kr.sync.refresh(REFRESH_MAX_WAIT)
         if out.get("error"):
             out = {**out, "error": public_error(ctx.access, out["error"])}
-        if kr.kind != "rfi":  # NYA columns of other kinds arrive with their views (Task 10)
-            return out
+        views = ctx.runtime.views if kr.kind == "rfi" else kr.views
         try:  # NYA column values: open tabs reload when a teammate's edit moved it
-            out = {**out, "internalStamp": ctx.runtime.views.internal_stamp()}
+            out = {**out, "internalStamp": views.internal_stamp()}
         except Exception:  # noqa: BLE001 - the refresh answer never fails for it
             logger.warning("internal stamp read failed for %s", ctx.pid, exc_info=True)
         return out
 
     @app.get("/api/projects/{pid}/views/{view}")
     def get_view(view: str, q: str = "", fields: str | None = None, group: str = "with_nya",
+                 kind: str | None = None,
                  ctx: ProjectCtx = Depends(project_access("view"))):
-        """`group` as the saved-view rows route (conditions mode alias; else ignored)."""
+        """`group` as the saved-view rows route (conditions mode alias; else ignored).
+        `kind` (default rfi; unknown 400, not enabled 404): the shared views of that kind."""
+        views = _views_of(ctx, kind)
         try:
-            data = ctx.runtime.views.get_view(view, ctx.user, q=q, fields=fields, group=group,
-                                              notices=allowed(ctx.access, "manage_members"))
+            data = views.get_view(view, ctx.user, q=q, fields=fields, group=group,
+                                  notices=allowed(ctx.access, "manage_members"))
         except ValueError as e:
             if str(e) == "invalid_group":
                 return _error("invalid_group", 400)
@@ -1118,14 +1133,16 @@ def _add_routes(app: FastAPI) -> None:
         return json_response(data, headers={"Server-Timing": f"view;dur={dur:.1f}"})
 
     @app.post("/api/projects/{pid}/views/{view}/decisions")
-    def decide(request: Request, view: str, body: DecisionBody,
+    def decide(request: Request, view: str, body: DecisionBody, kind: str | None = None,
                ctx: ProjectCtx = Depends(project_access("decide"))):
-        """A saved view's id first; anything else is the by-name route (aliased to the shared
-        view of that id or name)."""
-        views = ctx.runtime.views
+        """A saved view's id first (decided by the service of the view's own kind;
+        `rfiId` is the item id); anything else is the by-name route (aliased to the shared
+        view of that id or name, of `kind`, default rfi)."""
         args = (body.rfiId, body.decision, body.expectedVersion, body.signature, ctx.user)
         try:
             saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user)
+            views = _views_of(ctx, saved.get("item_kind", "rfi") if saved is not None
+                              else kind)
             if saved is not None:  # read and checked once: handed on
                 return jsonable_encoder(views.decide_view(view, *args, project=ctx.project,
                                                           view=saved))
@@ -1136,12 +1153,14 @@ def _add_routes(app: FastAPI) -> None:
             return _bad_request(str(e))
 
     @app.post("/api/projects/{pid}/views/{view}/seen")
-    def seen(request: Request, view: str, body: SeenBody,
+    def seen(request: Request, view: str, body: SeenBody, kind: str | None = None,
              ctx: ProjectCtx = Depends(project_access("view"))):
-        """A saved view's id first (keyed by the id); else by name (the aliased view's id)."""
-        views = ctx.runtime.views
+        """A saved view's id first (keyed by the id); else by name (the aliased view's id;
+        shared views of `kind`, default rfi)."""
         try:
             saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user)
+            views = _views_of(ctx, saved.get("item_kind", "rfi") if saved is not None
+                              else kind)
             if saved is not None:  # read and checked once: handed on
                 out = views.mark_seen_view(view, ctx.user, body.cutoff, view=saved)
             else:
@@ -1152,14 +1171,16 @@ def _add_routes(app: FastAPI) -> None:
         return {"ok": True, **out}
 
     @app.post("/api/projects/{pid}/views/{view}/seen/undo")
-    def seen_undo(request: Request, view: str, body: SeenUndoBody,
+    def seen_undo(request: Request, view: str, body: SeenUndoBody, kind: str | None = None,
                   ctx: ProjectCtx = Depends(project_access("view"))):
         """Undo of "mark all seen" (compare-and-set): 409 seen_moved when the mark changed since
         (another tab, a second click; nothing written). Same key resolution as `seen`."""
         try:
             saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user)
-            restored = ctx.runtime.views.undo_seen(view, ctx.user, body.cutoff, body.previous,
-                                                   project=ctx.project, saved=saved)
+            views = _views_of(ctx, saved.get("item_kind", "rfi") if saved is not None
+                              else kind)
+            restored = views.undo_seen(view, ctx.user, body.cutoff, body.previous,
+                                       project=ctx.project, saved=saved)
         except ValueError as e:
             return _bad_request(str(e))
         if not restored:
@@ -1231,6 +1252,8 @@ def _add_routes(app: FastAPI) -> None:
     # ------------------------------------------------------------ config / fields
 
     add_field_routes(app)  # /fields... and /rfis/attributes (before /rfis/{rfi_id})
+    # /submittals/find, /submittals/{sid} and its files (find declared before /{sid})
+    add_submittal_routes(app, audit_download=_audit_download, file_response=_file_response)
 
     # declared before /rfis/{rfi_id}, which would take "find" for an RFI id
     @app.get("/api/projects/{pid}/rfis/find")

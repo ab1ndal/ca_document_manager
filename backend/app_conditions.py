@@ -210,6 +210,20 @@ def stored_view(store, pid: str, view_id: str, user) -> dict | None:
     return view
 
 
+def saved_view_service(store, ctx: ProjectCtx, view_id: str):
+    """The ViewService that serves the saved view `view_id`: the RFI one, unless the project
+    has another kind switched on and the view is of that kind (one view-definition read only
+    then; an RFI-only project reads nothing more than before). A kind switched off answers as
+    an unknown view (the service's own NotFound)."""
+    if item_kinds.enabled_kinds(ctx.project or ctx.runtime.project) == (KIND,):
+        return ctx.runtime.views
+    saved = store.get_view_def(ctx.pid, view_id) if isinstance(view_id, str) and view_id         else None
+    kind = (saved or {}).get("item_kind", KIND)
+    if kind == KIND or kind not in (ctx.runtime.kinds or {}):
+        return ctx.runtime.views
+    return ctx.runtime.kinds[kind].views
+
+
 def _visible_view(store, pid: str, view_id, user) -> dict:
     view = stored_view(store, pid, view_id, user) if isinstance(view_id, str) else None
     if view is None:
@@ -1033,14 +1047,15 @@ def add_condition_routes(app: FastAPI) -> None:
         return Response(status_code=204)
 
     @app.get("/api/projects/{pid}/views/{view}/rows")
-    def view_rows(view: str, q: str = "", fields: str | None = None, group: str = "with_nya",
-                  nya_full: bool = Query(False, alias="nyaFull"),
+    def view_rows(request: Request, view: str, q: str = "", fields: str | None = None,
+                  group: str = "with_nya", nya_full: bool = Query(False, alias="nyaFull"),
                   ctx: ProjectCtx = Depends(project_access("view"))):
         """`group`: with_nya | open_other | closed | all (conditions mode; else ignored);
         unknown -> 400 invalid_group. Coverage notices only for those managing the project.
-        `nyaFull=true`: NYA Notes values whole (the export), else cut to a preview."""
+        `nyaFull=true`: NYA Notes values whole (the export), else cut to a preview. The rows
+        come from the service of the view's own kind (`saved_view_service`)."""
         try:
-            data = ctx.runtime.views.get_view_rows(
+            data = saved_view_service(request.app.state.store, ctx, view).get_view_rows(
                 view, ctx.user, q=q, fields=fields, group=group,
                 notices=allowed(ctx.access, "manage_members"), nya_full=nya_full)
         except ValueError as e:

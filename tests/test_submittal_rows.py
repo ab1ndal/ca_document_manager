@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import date, datetime, timezone
 
+from backend import attachments
 from backend.store import StoredSubmittal, SubmittalRow
 from backend.submittal_rows import (SubmittalNames, build_row, days_held, detail, names_key,
                                     nya_due_date)
@@ -163,8 +164,11 @@ def test_detail_has_rounds_and_files_without_ids():
     assert [r["number"] for r in got["revisions"]] == [1, 2]
     t = got["revisions"][0]["steps"][0]["tasks"][0]
     assert t["name"] == "Unnamed company 1" and t["isNya"] and t["response"] == "Approved"
-    assert got["files"] == [{"ref": "urn:file-1", "name": "Shop.pdf", "category": "For review",
+    # the ref is opaque (by name, never the source's file id; Task 10, harden-3 #8)
+    [ref] = attachments.file_refs(["Shop.pdf"])
+    assert got["files"] == [{"ref": ref, "name": "Shop.pdf", "category": "For review",
                              "revision": 2}]
+    assert "urn:file-1" not in json.dumps(got, default=str)
     assert detail(row, ctx_for(row), None)["files"] is None
     unread = srow()
     assert detail(unread, ctx_for(unread), [])["revisions"] is None

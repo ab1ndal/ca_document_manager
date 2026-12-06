@@ -201,7 +201,7 @@ def test_find_items_and_detail(store, clock):
     s = svc(store)
     [hit] = s.find_items("S-1")
     assert hit == {"id": "1", "number": "S-1", "title": "Steel beams", "state": "In review",
-                   "match": "exact"}
+                   "group": "with_nya", "match": "exact"}
     with pytest.raises(ValueError):
         s.find_items("  ")
     got = s.item_detail("1")

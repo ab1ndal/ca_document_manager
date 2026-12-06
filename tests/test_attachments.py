@@ -439,3 +439,51 @@ def test_rate_pause_left_reads_the_client_pause():
         assert att.rate_pause_left(lambda: 100.0) == 30.0
     finally:
         RATE_PAUSE.reset()
+
+
+# ---------------------------------------------------------------- FileSource seam (submittals Task 10)
+
+def test_url_source_zips_name_url_pairs():
+    """Another kind's files come as (name, url) pairs: each URL is resolved only when its file
+    is fetched and streamed by the caller's `stream`; the client is never used."""
+    urls = {"Shop.pdf": "https://oss.example/1", "Calc.pdf": "https://oss.example/2"}
+    bodies = {"https://oss.example/1": [b"shop"], "https://oss.example/2": [b"calc"]}
+    resolved, streamed = [], []
+
+    def resolve(file):
+        resolved.append(file["name"])
+        return urls[file["name"]]
+
+    def stream(url, *, deadline=None):
+        streamed.append((url, deadline is not None))
+        yield from bodies[url]
+
+    files = [{"name": n, "size": None} for n in urls]
+    report: dict = {}
+    out, _ = att.build_zip(None, files, "S-1", source=att.url_source(resolve, stream),
+                           report=report)
+    with zipfile.ZipFile(out) as zf:
+        assert {n: zf.read(n) for n in zf.namelist()} == {"S-1/Shop.pdf": b"shop",
+                                                          "S-1/Calc.pdf": b"calc"}
+    assert sorted(resolved) == ["Calc.pdf", "Shop.pdf"] and all(d for _, d in streamed)
+    assert report["included"] == [0, 1]
+    one = att.download_one(None, files[0], source=att.url_source(resolve, stream))
+    assert one.read() == b"shop"
+
+
+def test_url_source_resolve_failure_is_a_missing_file():
+    def resolve(file):
+        if file["name"] == "Gone.pdf":
+            raise RuntimeError("refused")
+        return "https://oss.example/ok"
+
+    def stream(url, *, deadline=None):
+        yield b"ok"
+
+    files = [{"name": "Ok.pdf"}, {"name": "Gone.pdf"}]
+    out, _ = att.build_zip(None, files, "S-1", source=att.url_source(resolve, stream))
+    with zipfile.ZipFile(out) as zf:
+        assert "S-1/Ok.pdf" in zf.namelist()
+        assert "Gone.pdf" in zf.read("S-1/missing files.txt").decode()
+    with pytest.raises(RuntimeError):
+        att.download_one(None, files[1], source=att.url_source(resolve, stream))

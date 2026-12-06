@@ -906,7 +906,8 @@ class InMemoryStore:
                                decided_at=self.now(), decided_by=decided_by)
             table[key] = new
             self._audit_add(project_id, decided_by, DECISION_AUDIT_ACTION, decision_audit_detail(
-                "view_decisions", view_id, rfi_id, old.decision if old else None, decision))
+                "view_decisions", view_id, rfi_id, old.decision if old else None, decision,
+                kind))
             return new
 
     def replace_view_decisions(self, project_id, view_id, rows) -> int:
@@ -1060,11 +1061,15 @@ class InMemoryStore:
     def _icol_out(self, project_id, col) -> dict:
         return ic.column_out(col, self._project_views(project_id))
 
-    def list_internal_columns(self, project_id, *, include_archived=False) -> list[dict]:
+    def list_internal_columns(self, project_id, *, include_archived=False,
+                              kind=None) -> list[dict]:
+        if kind is not None:
+            check_view_kind(kind)
         with self._lock:
             cols = sorted(self._icol_list(project_id), key=lambda c: (c["createdAt"], c["id"]))
             return [self._icol_out(project_id, c) for c in cols
-                    if include_archived or c["archivedAt"] is None]
+                    if (include_archived or c["archivedAt"] is None)
+                    and (kind is None or c["itemKind"] == kind)]
 
     def internal_stamp(self, project_id, kind="rfi") -> str:
         check_view_kind(kind)
@@ -1194,7 +1199,7 @@ class InMemoryStore:
     def get_internal_values(self, project_id, column_ids, view_id, view_created_at,
                             rfi_ids=None, *, preview=None, kind="rfi"):
         with self._lock:
-            view = {"id": view_id, "created_at": view_created_at}
+            view = {"id": view_id, "created_at": view_created_at, "item_kind": kind}
             cols = self._internal_cols.get(project_id, {})
             listable = {cid: cols[cid] for cid in column_ids
                         if cid in cols and cols[cid]["archivedAt"] is None

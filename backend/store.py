@@ -1718,10 +1718,11 @@ class Store(Protocol):
     # here moves `view_generation`, except a write that also writes a view (`add_to_view`,
     # `add_internal_columns`, `create_view(copy_internal=True)`). Writes lock the project row
     # (value writes only the column row, FOR SHARE) and audit in the same transaction.
-    def list_internal_columns(self, project_id: str, *,
-                              include_archived: bool = False) -> list[dict]:
+    def list_internal_columns(self, project_id: str, *, include_archived: bool = False,
+                              kind: str | None = None) -> list[dict]:
         """Ordered by created_at, id. `orphaned`: a live view-scope column whose view (id +
-        created_at) is gone."""
+        created_at) is gone. `kind`: only the columns of that item kind (None = every
+        kind)."""
         ...
 
     def internal_stamp(self, project_id: str, kind: str = "rfi") -> str:
