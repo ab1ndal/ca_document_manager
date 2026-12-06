@@ -202,12 +202,14 @@ def test_received_by_nya_injected():
     assert not m(c, {})
 
 
-def test_overdue_excludes_closed_void():
+def test_overdue_excludes_closed_void_rejected():
     c = one("dueDate", "overdue")
     past = "2026-11-30T00:00:00.000Z"
     assert m(c, {"dueDate": past, "status": "open"})
+    assert m(c, {"dueDate": past, "status": "answered"})
     assert not m(c, {"dueDate": past, "status": "closed"})
     assert not m(c, {"dueDate": past, "status": "void"})
+    assert not m(c, {"dueDate": past, "status": "rejected"})  # an ended RFI is never overdue
     assert not m(c, {"dueDate": "2026-12-01T00:00:00.000Z", "status": "open"})
     assert not m(c, {"status": "open"})
 

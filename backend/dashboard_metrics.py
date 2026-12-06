@@ -314,7 +314,8 @@ class _Now:
         return business_days(_pt_day(f.waiting_since), self.today)
 
     def overdue(self, f: RfiFact) -> bool:
-        return f.ball_with_nya and nya_ball.is_overdue("awaiting", f.due_day, self.today)
+        return f.ball_with_nya and nya_ball.is_overdue("awaiting", f.due_day, self.today,
+                                                         f.status)
 
     def due_today(self, f: RfiFact) -> bool:
         return f.ball_with_nya and f.due_day == self.today
