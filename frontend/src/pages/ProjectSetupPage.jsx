@@ -10,6 +10,7 @@ import ConnectionSection from "@/components/setup/ConnectionSection";
 import PlatformProjectSection from "@/components/setup/PlatformProjectSection";
 import PeopleSection from "@/components/setup/PeopleSection";
 import FieldsSection from "@/components/setup/FieldsSection";
+import ArchivedColumnsSection from "@/components/setup/ArchivedColumnsSection";
 import ViewsSection from "@/components/setup/ViewsSection";
 import ProjectStatusSection from "@/components/setup/ProjectStatusSection";
 import SetupChecklist from "@/components/setup/SetupChecklist";
@@ -305,6 +306,9 @@ export default function ProjectSetupPage({
               onToast={toast}
               onMissingNames={reportMissing}
             />
+          ) : null}
+          {can(project, "edit_settings") ? (
+            <ArchivedColumnsSection key={`archived-${project.id}`} api={api} projectId={project.id} onToast={toast} />
           ) : null}
           {canManageMembers ? (
             <ViewsSection

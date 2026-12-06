@@ -8,25 +8,14 @@ import { formatFileStamp } from "@/lib/dates";
 import { exportInc3Log as runInc3LogExport } from "@/lib/inc3LogExport";
 import { exportGroupLabel } from "@/lib/viewGroups";
 import { auditExport, viewLogLayouts } from "@/lib/api";
+import { downloadXlsx } from "@/lib/download";
 
 const FULL_NOTES_TIMEOUT_MS = 30000;
 const LAYOUTS_TIMEOUT_MS = 8000;
 // the item an older server (no log layouts) still gets: the INC 3 log, team columns blank
 const FALLBACK_LAYOUTS = [null];
 
-function download(buffer, filename) {
-  const blob = new Blob([buffer], {
-    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  });
-  const url = window.URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.URL.revokeObjectURL(url);
-}
+const download = downloadXlsx;
 
 /**
  * Export menu for the current view: the full Excel workbook ("Included", "Needs review",
