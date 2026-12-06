@@ -8,7 +8,7 @@
 import { listInternalColumns } from "./api.js";
 import { baseType, columnsForView, internalField, isNyaKey } from "./internalColumns.js";
 import { projectKey } from "./viewCache.js";
-import { displayFieldName, sentenceCase } from "./fieldNames.js";
+import { displayFieldName } from "./fieldNames.js";
 
 const CACHE_KIND = "fieldCatalog";
 const INTERNAL_KIND = "internal-columns";
@@ -142,7 +142,8 @@ export function pickerFields(catalog) {
  * enabled flags; never mutates the input. A saved field the catalog hides (or no longer lists)
  * is left out of the result only, so un-hiding it restores the column.
  * Header: a custom field always shows its catalog label (renames propagate; unnamed ones read
- * "Unnamed field N" and carry `unnamed: true`); a built-in keeps the label the user saved.
+ * "Unnamed field N" and carry `unnamed: true`); a built-in keeps the label the user saved, as
+ * typed (only a saved copy of the catalog's own name is shown in sentence case).
  * Without a catalog, UUID-keyed (custom) fields are skipped.
  */
 export function resolveColumns(savedFields, catalog) {
@@ -161,7 +162,10 @@ export function resolveColumns(savedFields, catalog) {
     if (!field || !isVisible(field)) continue;
     const custom = field.origin === "custom";
     const saved = shown(f.label);
-    const label = custom || saved === null ? fieldLabel(field) : field.nameSource === "manual" ? saved : sentenceCase(saved);
+    // the catalog's own name is shown in sentence case; a label the user typed (differs from
+    // it) stays exactly as typed, in the table and the export
+    const own = saved !== null && (saved === shown(field.name) || saved === shown(field.label));
+    const label = custom || saved === null || own ? fieldLabel(field) : saved;
     const col = { ...f, label, type: field.type || f.type || inferType(f.key) };
     if (custom && isUnnamed(field)) col.unnamed = true;
     else delete col.unnamed;

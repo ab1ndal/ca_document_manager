@@ -214,6 +214,20 @@ describe("pickerFields", () => {
     expect(cols.map((c) => c.label)).toEqual(["Assigned to", "Ball in court", "Zone Of Work"]);
   });
 
+  it("a built-in's label the user typed stays as typed (table and export alike)", () => {
+    const cat = normalizeCatalog({
+      projectId: "p1", version: 1, fields: [
+        { key: "assignedTo", origin: "builtin", name: "Assigned To", nameSource: "builtin" },
+        { key: "dueDate", origin: "builtin", name: "Due Date", nameSource: "builtin" },
+      ],
+    });
+    const cols = resolveColumns([
+      { key: "assignedTo", label: "Ball In Court Person", order: 1, enabled: true },
+      { key: "dueDate", label: "Due Date", order: 2, enabled: true },
+    ], cat);
+    expect(cols.map((c) => c.label)).toEqual(["Ball In Court Person", "Due date"]);
+  });
+
   it("no catalog -> no picker fields; no label is ever an id", () => {
     expect(pickerFields(null)).toEqual([]);
     const labels = pickerFields(normalizeCatalog(rawCatalog())).flatMap((f) => [
