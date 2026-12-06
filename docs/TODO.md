@@ -170,15 +170,16 @@ adversarial convergence (see each plan's Hardening log).
   **Monday:** before deploy, read-only check that the live API's Entra role owns `audit_log` (or is in
   `cadocmgr_owner`) and may CREATE in the schema — migration 17 creates a function + triggers at
   startup; if not, it rolls back and retries (API keeps running without it).
-- [~] Internal columns phase 1: backend Tasks 1-5 + 8b-backend done (migration 18; overlay perf rework,
-  contract in `plans/2026-12-04-internal-columns-build-notes.md`); frontend Tasks 6-7 done; Task 8 (inline
-  editing) in progress on `release/next2`; Task 9 (archived columns in setup) + Task 10 docs left.
-- [~] Instrumentation: backend Tasks 1-7 done on branch `feat/instrumentation` (from 59deda7; migration 19
-  `sync_runs`, JSON logs `LOG_FORMAT`, request ids, percentiles, `/api/admin/sync-runs`, client events).
-  Left: Task 8 frontend telemetry, Task 10 docs (CLAUDE.md, runbook). Monday: Task 0 Log Analytics volume,
-  daily cap (Q1). Not yet merged into `release/next2` (merge after internal-columns Task 8).
-- [~] Admin portal backend on `feat/admin-portal` (stacked on `feat/instrumentation`; migration 20).
-- [ ] Admin portal frontend, response dashboard, final release review (Codex + Claude) + full PG suite, PR.
+- [x] Internal columns phase 1 (Tasks 1-10) on `release/next2`: migration 18, overlay, API, Table columns
+  NYA section, inline editing (pending edits, conflict, Retry), detail panel NYA fields, Back with NYA,
+  INC 3 log export with team columns, archived columns + log formats in setup, CLAUDE.md. Not done:
+  impeccable/taste on the log-formats section; browser check (you).
+- [x] Instrumentation backend (Tasks 1-7, migration 19) and admin portal backend Tasks 1-3 (migration 20
+  audit search indexes + `detail_bytes`) on `feat/admin-portal`; merging into `release/next2` + admin Task 4
+  routes in progress. Left: instrumentation Task 8 (frontend telemetry) + Task 10 docs; admin frontend;
+  admin Task 4b (after dashboard); response dashboard; final release review + full PG suite; PR.
+  **Monday (admin):** health state puts "disconnected" ahead of "error"/"backoff" (plan order could never
+  show disconnected); HEALTH_CACHE sizing hook in project create.
 - Orchestration resume: merge order `feat/instrumentation` -> `feat/admin-portal` into `release/next2`;
   builders use own test DBs (`cadocmgr_test_<x>`); never `cadocmgr_test`/`cadocmgr_dev`.
 - Note: once migration 17 is in the shared `cadocmgr_test`, older branches' Postgres tests fail
