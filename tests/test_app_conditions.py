@@ -232,8 +232,9 @@ def test_views_list_shape(cenv):
     v = out["views"][2]
     assert set(v) == {"id", "name", "visibility", "mine", "hasReview", "position", "version",
                       "canEdit", "canEditBase", "filter", "baseFilter", "filterSummary",
-                      "query", "columns", "rulesWithoutIncrementField"}
-    assert v["rulesWithoutIncrementField"] is False
+                      "query", "columns", "rulesWithoutIncrementField",
+                      "decisionsToRecheck"}
+    assert v["rulesWithoutIncrementField"] is False and v["decisionsToRecheck"] == 0
     assert (v["id"], v["name"], v["hasReview"], v["mine"]) == ("inc-3", "INC 3", True, False)
     assert v["filterSummary"] == "All RFIs in scope"
     mine = new_view(cenv, name="Fire", filter=title_has("fire")).json()
@@ -1361,6 +1362,29 @@ def test_starter_missing_increment_field_notice(env, problem):
     assert v3["base_filter"] == PR.increment_base_filter(3, None, ts)
 
 
+@pytest.mark.parametrize("failure", ["rule", "name"])
+def test_failed_starter_writes_no_tag_set(env, monkeypatch, failure):
+    """Every check (rules compile, names, views exist) runs before the new tag set is saved:
+    a refused starter leaves no tag set, no view and no audit."""
+    import backend.app_conditions as AC
+    _fresh_conditions(env)
+    _synced(env)
+    _name_increment_field(env)
+    if failure == "rule":
+        monkeypatch.setattr(AC, "_condition_messages", lambda changes, cctx: ["Broken rule"])
+        want = 422
+    else:
+        real = PR.increment_views
+        monkeypatch.setattr(AC.presets, "increment_views", lambda *a: [
+            {**v, "name": "INC 1"} for v in real(*a)])
+        want = 409
+    n_audit = len(env.store.list_audit(P))
+    r = _starter(env, INC_BODY)
+    assert r.status_code == want, r.text
+    assert env.store.get_settings_doc(P, "tag_sets:rfi")["value"] is None
+    assert _shared_names(env) == [] and len(env.store.list_audit(P)) == n_audit
+
+
 def test_starter_increments_refused_before_first_sync(env):
     _fresh_conditions(env)
     _name_increment_field(env)
@@ -1408,6 +1432,22 @@ def test_views_listing_flags_increment_views_built_without_field(env):
     assert out["notices"] == ["5 increment views don't use the Increment field yet."]
 
 
+def test_views_listing_flags_only_for_edit_settings(env, monkeypatch):
+    """The flag (a tag-set read + a preset match per view) is computed only for callers who
+    can rebuild the rules; Staff (edit_rules, no edit_settings) never pay for it."""
+    _type_only_starter(env)
+    _name_increment_field(env)
+    import backend.app_conditions as AC
+    calls = []
+    real = AC._without_field
+    monkeypatch.setattr(AC, "_without_field", lambda *a, **k: calls.append(1) or real(*a, **k))
+    out = listed(env, AUTH)
+    assert calls == [] and out["notices"] == []
+    assert not any(v["rulesWithoutIncrementField"] for v in out["views"])
+    out = listed(env, PM_AUTH)
+    assert calls == [1] and len(out["notices"]) == 1
+
+
 def test_increment_rules_rebuild(env, fast_lock):
     store = env.store
     field_only = fx.make_rfi(title="Plain question", question="",
@@ -1421,6 +1461,9 @@ def test_increment_rules_rebuild(env, fast_lock):
                              lambda row: ("s", True), "o|u")
     _name_increment_field(env)
     flagged = [v for v in listed(env, PM_AUTH)["views"] if v["rulesWithoutIncrementField"]]
+    # the rebuilt rule reads the Increment field: every decision in these views is re-checked
+    assert {v["name"]: v["decisionsToRecheck"] for v in flagged} == {
+        **{f"INC {n}": 0 for n in (1, 2, 4, 5, 6)}, "INC 3": 1}
     body = {"views": [{"id": v["id"], "version": v["version"]} for v in flagged]}
     # refusals first: nothing written
     stale = {"views": [{**body["views"][0], "version": 99}, *body["views"][1:]]}
@@ -1431,6 +1474,9 @@ def test_increment_rules_rebuild(env, fast_lock):
     assert (r.status_code, r.json()) == (409, {"error": "view_changed"})
     r = env.http.post(f"{BASE}/views/increment-rules", headers=PRINCIPAL_AUTH, json=body)
     assert r.status_code == 403
+    # Staff edit rules but never a shared view's base rules (PUT /views refuses that too)
+    r = env.http.post(f"{BASE}/views/increment-rules", headers=AUTH, json=body)
+    assert r.status_code == 403
     with _lock_held(store):
         r = env.http.post(f"{BASE}/views/increment-rules", headers=PM_AUTH, json=body)
         assert (r.status_code, r.json()) == (409, {"error": "sync_running"})
@@ -1438,6 +1484,7 @@ def test_increment_rules_rebuild(env, fast_lock):
     n_audit = len(store.list_audit(P))
     r = env.http.post(f"{BASE}/views/increment-rules", headers=PM_AUTH, json=body)
     assert r.status_code == 200, r.text
+    assert r.json()["decisionsToRecheck"] == 1
     ts = store.get_settings_doc(P, "tag_sets:rfi")["value"][0]
     for n, vid in inc_ids.items():
         row = store.get_view_def(P, vid)
@@ -1446,7 +1493,8 @@ def test_increment_rules_rebuild(env, fast_lock):
     actions = [a["action"] for a in store.list_audit(P)[:len(store.list_audit(P)) - n_audit]]
     assert actions.count("view_updated") == 6 and actions[0] == "increment_rules_rebuilt"
     rebuilt = next(a for a in store.list_audit(P) if a["action"] == "increment_rules_rebuilt")
-    assert rebuilt["detail"] == {"count": 6, "fieldKey": fx.INCREMENT_ATTR}
+    assert rebuilt["detail"] == {"count": 6, "fieldKey": fx.INCREMENT_ATTR,
+                                 "decisionsToRecheck": 1}
     assert "kept-rfi" in store.get_view_decisions(P, inc_ids[3])
     out = listed(env, PM_AUTH)
     assert out["notices"] == [] and not any(v["rulesWithoutIncrementField"]

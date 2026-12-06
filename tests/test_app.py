@@ -241,7 +241,7 @@ PROTECTED = [
     ("POST", f"{BASE}/views", {"name": "Mine", "visibility": "private"}, "view"),
     ("PUT", f"{BASE}/views/order", {"ids": []}, "edit_settings"),
     ("POST", f"{BASE}/views/starter", {"preset": "all"}, "edit_settings"),
-    ("POST", f"{BASE}/views/increment-rules", {"views": []}, "edit_rules"),
+    ("POST", f"{BASE}/views/increment-rules", {"views": []}, "edit_settings"),
     ("PUT", f"{BASE}/views/INC%203", {"version": 1, "name": "X"}, "view"),
     ("DELETE", f"{BASE}/views/INC%203?version=1", None, "view"),
     ("GET", f"{BASE}/views/INC%203/rows", None, "view"),
