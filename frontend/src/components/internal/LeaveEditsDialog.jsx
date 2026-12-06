@@ -18,7 +18,7 @@ export default function LeaveEditsDialog({ pending, onRetry, onDiscard, onStay }
           <DialogDescription>{leaveText(count, pending?.target)}</DialogDescription>
         </DialogHeader>
         <DialogFooter className="gap-2 sm:gap-0">
-          <Button variant="ghost" onClick={onDiscard} className="text-rose-700 hover:bg-rose-50 hover:text-rose-800">
+          <Button variant="ghost" onClick={onDiscard} className="text-rose-700 hover:bg-rose-50 hover:text-rose-800 sm:mr-auto">
             Discard and switch
           </Button>
           {pending?.failed ? (

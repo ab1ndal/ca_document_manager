@@ -5,7 +5,7 @@ import { openProblems, unsavedText } from "@/lib/internalEditing";
 
 /**
  * "2 changes not saved" above the grid while NYA edits failed or conflict, so a failure on
- * another page is never silent: Retry all (failed ones), Show (first one) and Discard.
+ * another page is never silent: Retry all (failed ones), Show (first one) and Discard all.
  * A polite live region announces the count when it changes.
  */
 export default function UnsavedChip({ edits, fields, onRetryAll, onShow, onDiscardAll }) {
@@ -28,7 +28,7 @@ export default function UnsavedChip({ edits, fields, onRetryAll, onShow, onDisca
             Show
           </Button>
           <Button size="sm" variant="ghost" onClick={() => onDiscardAll?.(list)}>
-            Discard
+            Discard all
           </Button>
         </div>
       ) : null}
