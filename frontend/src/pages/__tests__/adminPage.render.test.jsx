@@ -330,3 +330,102 @@ describe("reconnect link", () => {
     expect(onOpenProjectSetup).toHaveBeenCalledWith(P1);
   });
 });
+
+describe("server tab operations sections", () => {
+  const RUN = { id: 41, projectId: P1, projectName: "Zeta Hospital", platformProjectName: "UCSF ACC", kind: "full", trigger: "scheduled",
+    status: "error", startedAt: "2026-12-05T09:00:00+00:00", finishedAt: "2026-12-05T09:02:00+00:00", durationMs: 120000, changed: 12,
+    error: "GET https://acc/rfis 500 Internal Server Error: a long message that has to wrap and is never cut", accCalls: 30, warningCount: 1, stopped: false };
+  const opsRoutes = () => {
+    const r = baseRoutes();
+    r["GET /api/admin/server"] = {
+      ...r["GET /api/admin/server"],
+      process: {
+        uptime_s: 3600, rss_mb: 200, threads: 12,
+        routes: [
+          { method: "GET", route: "/api/projects/{pid}/views/{vid}/rows", n: 50, errors: 1, p50_ms: 80, p95_ms: 400, p99_ms: 900, hour: { n: 5, errors: 0, p50_ms: 70, p95_ms: 120, p99_ms: 150 } },
+          { method: "POST", route: "/api/projects/{pid}/sync", n: 4, errors: 0, p50_ms: 30, p95_ms: 60, p99_ms: 70, hour: { n: 2, errors: 1, p50_ms: 900, p95_ms: 2500, p99_ms: 2600 } },
+          { method: "GET", route: "/api/me", n: 9, errors: 0, p50_ms: 5, p95_ms: 9, p99_ms: 11, hour: { n: 0, errors: 0, p50_ms: null, p95_ms: null, p99_ms: null } },
+        ],
+        projects: [{ project: P1, n: 54, errors: 1, slow: 0 }],
+        views: { hit: { n: 40, p50_ms: 3, p95_ms: 8 }, incremental: { n: 6, p50_ms: 90, p95_ms: 200 }, full: { n: 2, p50_ms: 1400, p95_ms: 2100 } },
+        client: { errors: 7, errors_hour: 3, dropped: 1, view_load: { n: 20, p50_ms: 600, p95_ms: 1800, p99_ms: 2500, retried: 2, outcomes: { ok: 18, timeout: 2 } }, projects: [{ project: P1, n: 20, p50_ms: 600, p95_ms: 1800 }] },
+      },
+    };
+    r["GET /api/admin/sync-runs/summary"] = { days: 3, since: "2026-12-03T00:00:00-08:00", tz: "America/Los_Angeles", rows: [
+      { projectId: P1, projectName: "Zeta Hospital", day: "2026-12-05", kind: "full", runs: 1, errors: 0, changed: 140, p95Ms: 90000 },
+      { projectId: P1, projectName: "Zeta Hospital", day: "2026-12-03", kind: "full", runs: 1, errors: 0, changed: 4, p95Ms: 60000 },
+      { projectId: P1, projectName: "Zeta Hospital", day: "2026-12-04", kind: "incremental", runs: 9, errors: 0, changed: null, p95Ms: 3000 },
+    ] };
+    r["GET /api/admin/sync-runs/"] = { ...RUN, counts: { changed: 12, rfis: 800 }, warnings: ["records read failed for 2 RFIs"], durationsMs: { search: 4000, details: 90000 }, acc: { "GET rfis/search": 20 } };
+    r["GET /api/admin/sync-runs"] = (path) => Promise.resolve(path.includes("before=")
+      ? { runs: [{ ...RUN, id: 7, status: "ok", error: null, changed: 1, startedAt: "2026-12-04T09:00:00+00:00" }], next: null }
+      : { runs: [RUN, { ...RUN, id: 40, kind: "incremental", status: "running", stopped: true, error: null, durationMs: null }], next: 40 });
+    return r;
+  };
+  const openServer = async (routes = opsRoutes()) => {
+    window.history.replaceState({}, "", "/?page=admin&tab=server");
+    const api = makeApi(routes);
+    const utils = render(<AdminPage api={api} me={ADMIN} onBack={() => {}} />);
+    await screen.findByText(/Since the server started at/);
+    return { api, ...utils };
+  };
+
+  it("requests sorted by p95 with a last hour / since start toggle; server total and view build labelled apart", async () => {
+    await openServer();
+    const table = screen.getByRole("table", { name: "Requests per route" });
+    const routes = () => within(table).getAllByRole("rowheader").map((h) => h.textContent);
+    expect(routes()).toEqual(["POST /api/projects/{pid}/sync", "GET /api/projects/{pid}/views/{vid}/rows"]);
+    expect(screen.getByText(/Server total \(incl\. compression\)/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("radio", { name: "Since start" }));
+    const t2 = screen.getByRole("table", { name: "Requests per route" });
+    expect(within(t2).getAllByRole("rowheader").map((h) => h.textContent)[0]).toBe("GET /api/projects/{pid}/views/{vid}/rows");
+    expect(within(t2).getAllByRole("rowheader")).toHaveLength(3);
+    const views = screen.getByRole("table", { name: "View builds" });
+    expect(within(views).getByText("Cached")).toBeTruthy();
+    expect(within(views).getByText("Full rebuild")).toBeTruthy();
+    expect(within(views).getByText("1.4 s")).toBeTruthy();
+  });
+
+  it("browser: errors in the last hour and view-load percentiles", async () => {
+    await openServer();
+    expect(screen.getByText("Errors, last hour").nextSibling.textContent).toBe("3");
+    expect(screen.getByText("View load p95").nextSibling.textContent).toBe("1.8 s");
+  });
+
+  it("recent syncs: stopped worded, kind filter refetches, load more pages with before, a row expands via the detail request", async () => {
+    const { api, container } = await openServer();
+    const table = await screen.findByRole("table", { name: "Recent syncs" });
+    expect(within(table).getByText("Stopped (no heartbeat)")).toBeTruthy();
+    expect(within(table).getAllByText("2 min 0 s").length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole("button", { name: "Load more syncs" }));
+    await screen.findByText("Done");
+    expect(api.calls.some((c) => c.path.includes("/api/admin/sync-runs?") && c.path.includes("before=40"))).toBe(true);
+    expect(screen.getByText("No more syncs.")).toBeTruthy();
+    fireEvent.click(within(table).getAllByRole("button", { name: /Show details/ })[0]);
+    expect(await screen.findByText("records read failed for 2 RFIs")).toBeTruthy();
+    expect(screen.getByText(/a long message that has to wrap and is never cut/)).toBeTruthy();
+    expect(api.calls.some((c) => c.path === "/api/admin/sync-runs/41")).toBe(true);
+    fireEvent.change(screen.getByLabelText("Kind"), { target: { value: "full" } });
+    await waitFor(() => expect(api.calls.some((c) => c.path.includes("kind=full"))).toBe(true));
+    noIds(container);
+  });
+
+  it("14-day summary: a day without a full sync reads No full sync, never 0; over 100 is marked", async () => {
+    await openServer();
+    const table = await screen.findByRole("table", { name: "Full syncs per day" });
+    expect(within(table).getAllByText("No full sync")).toHaveLength(1);
+    expect(within(table).getByText("140").closest("td").textContent).toMatch(/over 100/);
+    expect(within(table).getByText("4").closest("td").textContent).not.toMatch(/over 100/);
+  });
+
+  it("a failed sync-runs read is loud with Retry", async () => {
+    const routes = opsRoutes();
+    let fail = true;
+    routes["GET /api/admin/sync-runs"] = () => (fail ? Promise.reject(new Error("boom")) : Promise.resolve({ runs: [], next: null }));
+    await openServer(routes);
+    const alert = await screen.findByText(/Couldn't load the recent syncs/);
+    fail = false;
+    fireEvent.click(within(alert.closest("[role=alert]")).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("No syncs recorded yet.")).toBeTruthy();
+  });
+});

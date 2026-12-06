@@ -78,6 +78,21 @@ export function Section({ title, note, actions, children, className }) {
   );
 }
 
+/** One labelled number in a `<dl>` grid. */
+export function Stat({ label, value }) {
+  return (
+    <div className="flex flex-col gap-0.5">
+      <dt className="text-xs text-slate-600">{label}</dt>
+      <dd className="text-sm font-medium tabular-nums text-slate-900">{value ?? "–"}</dd>
+    </div>
+  );
+}
+
+/** A part of an answer the server couldn't read (the rest still shows). */
+export function Unreadable() {
+  return <p className="px-4 py-4 text-sm text-red-900">Couldn't read this part.</p>;
+}
+
 /** A small wide-table frame: scrolls sideways, first column sticky. */
 export function StatTable({ caption, columns, rows, empty = "Nothing yet." }) {
   if (!rows?.length) return <p className="px-4 py-4 text-sm text-slate-600">{empty}</p>;

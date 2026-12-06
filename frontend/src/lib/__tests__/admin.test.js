@@ -125,3 +125,66 @@ describe("admin data layer", () => {
     expect(epochText(null)).toBe("");
   });
 });
+
+describe("operations helpers", () => {
+  it("formatDuration: ms under a second, else seconds with one decimal, then minutes", async () => {
+    const { formatDuration } = await import("../admin.js");
+    expect(formatDuration(412.4)).toBe("412 ms");
+    expect(formatDuration(1234)).toBe("1.2 s");
+    expect(formatDuration(95000)).toBe("1 min 35 s");
+    expect(formatDuration(0)).toBe("0 ms");
+    expect(formatDuration(null)).toBe("–");
+  });
+
+  it("relativeAge: just now / minutes / hours / days", async () => {
+    const { relativeAge } = await import("../admin.js");
+    const now = new Date("2026-12-05T18:00:00Z");
+    expect(relativeAge("2026-12-05T17:59:40Z", now)).toBe("just now");
+    expect(relativeAge("2026-12-05T17:48:00Z", now)).toBe("12 min ago");
+    expect(relativeAge("2026-12-05T15:00:00Z", now)).toBe("3 h ago");
+    expect(relativeAge("2026-12-03T18:00:00Z", now)).toBe("2 d ago");
+    expect(relativeAge(null, now)).toBe("");
+  });
+
+  it("routesByP95 sorts by the chosen window and drops routes with none in the last hour", async () => {
+    const { routesByP95 } = await import("../admin.js");
+    const routes = [
+      { method: "GET", route: "/a", n: 9, p95_ms: 50, hour: { n: 0, p95_ms: null } },
+      { method: "GET", route: "/b", n: 3, p95_ms: 900, hour: { n: 2, p95_ms: 10 } },
+      { method: "POST", route: "/c", n: 4, p95_ms: 100, hour: { n: 1, p95_ms: 300 } },
+    ];
+    expect(routesByP95(routes, "start").map((r) => r.route)).toEqual(["/b", "/c", "/a"]);
+    const hour = routesByP95(routes, "hour");
+    expect(hour.map((r) => r.route)).toEqual(["/c", "/b"]);
+    expect(hour[0]).toMatchObject({ n: 1, p95_ms: 300 });
+  });
+
+  it("syncRunStatus words every status; a stopped run reads Stopped (no heartbeat)", async () => {
+    const { syncRunStatus } = await import("../admin.js");
+    expect(syncRunStatus({ status: "ok" })).toBe("Done");
+    expect(syncRunStatus({ status: "warning" })).toBe("Done with warnings");
+    expect(syncRunStatus({ status: "error" })).toBe("Failed");
+    expect(syncRunStatus({ status: "running" })).toBe("Running");
+    expect(syncRunStatus({ status: "running", stopped: true })).toBe("Stopped (no heartbeat)");
+    expect(syncRunStatus({ status: "weird" })).toBe("Other");
+  });
+
+  it("fullSyncDays: one row per Pacific day, newest first, a day without a full run is null (never 0)", async () => {
+    const { fullSyncDays } = await import("../admin.js");
+    const summary = {
+      days: 3, since: "2026-12-03T00:00:00-08:00",
+      rows: [
+        { projectId: "p1", projectName: "Zeta", day: "2026-12-05", kind: "full", runs: 1, errors: 0, changed: 140 },
+        { projectId: "p1", projectName: "Zeta", day: "2026-12-04", kind: "incremental", runs: 9, errors: 0, changed: null },
+        { projectId: "p2", projectName: "Alpha", day: "2026-12-03", kind: "full", runs: 2, errors: 1, changed: 0 },
+      ],
+    };
+    const { projects, days } = fullSyncDays(summary);
+    expect(projects.map((p) => p.name)).toEqual(["Alpha", "Zeta"]);
+    expect(days.map((d) => d.day)).toEqual(["2026-12-05", "2026-12-04", "2026-12-03"]);
+    expect(days[0].cells.p1).toMatchObject({ changed: 140, runs: 1 });
+    expect(days[1].cells.p1).toBeNull();
+    expect(days[2].cells.p2).toMatchObject({ changed: 0, errors: 1 });
+    expect(days[2].cells.p1).toBeNull();
+  });
+});

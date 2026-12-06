@@ -369,3 +369,78 @@ export function coverageText(cov) {
   return parts.length ? parts.join(" · ") : "–";
 }
 
+
+// ---------------------------------------------------------------- operations (Server tab)
+
+export const fetchSyncRuns = (api, { project = null, kind = null, before = null } = {}, { signal } = {}) => {
+  const q = new URLSearchParams();
+  if (project) q.set("project", project);
+  if (kind) q.set("kind", kind);
+  if (before != null) q.set("before", String(before));
+  const s = q.toString();
+  return api.get(`/api/admin/sync-runs${s ? `?${s}` : ""}`, { signal });
+};
+export const fetchSyncRun = (api, id, { signal } = {}) =>
+  api.get(`/api/admin/sync-runs/${encodeURIComponent(id)}`, { signal });
+export const fetchSyncSummary = (api, { signal } = {}) => api.get("/api/admin/sync-runs/summary", { signal });
+
+/** "412 ms" / "1.2 s" / "1 min 35 s"; "–" when unknown. */
+export function formatDuration(ms) {
+  if (ms === null || ms === undefined || !Number.isFinite(Number(ms))) return "–";
+  const v = Math.max(0, Number(ms));
+  if (v < 1000) return `${Math.round(v)} ms`;
+  if (v < 60000) return `${(v / 1000).toFixed(1)} s`;
+  const s = Math.round(v / 1000);
+  return `${Math.floor(s / 60)} min ${s % 60} s`;
+}
+
+/** "just now" / "12 min ago" / "3 h ago" / "2 d ago" (pair with `ptText` in a `title`). */
+export function relativeAge(value, now = new Date()) {
+  if (!value) return "";
+  const t = new Date(value).getTime();
+  if (!Number.isFinite(t)) return "";
+  const s = Math.max(0, Math.round((now.getTime() - t) / 1000));
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return `${Math.floor(s / 86400)} d ago`;
+}
+
+/** Request routes for one window (`hour` = the last hour, `start` = since the server started),
+ * slowest p95 first; in the hour window a route without a request then is left out. */
+export function routesByP95(routes = [], window = "hour") {
+  const rows = window === "hour"
+    ? routes.filter((r) => r.hour?.n).map((r) => ({ ...r, ...r.hour }))
+    : routes.map((r) => ({ ...r }));
+  return rows.sort((a, b) => (b.p95_ms ?? -1) - (a.p95_ms ?? -1));
+}
+
+const RUN_STATUS = { ok: "Done", warning: "Done with warnings", error: "Failed", running: "Running", skipped: "Skipped" };
+/** A sync run's status in words; a run whose heartbeat stopped never reads "Running". */
+export const syncRunStatus = (run) => (run?.stopped ? "Stopped (no heartbeat)" : RUN_STATUS[run?.status] ?? "Other");
+
+const addDays = (ymd, n) => {
+  const d = new Date(`${ymd}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+};
+
+/** The 14-day summary as one row per Pacific day (newest first) with each project's full-sync
+ * cell, or null for a day without a full run (shown "No full sync", never 0). */
+export function fullSyncDays(summary) {
+  const rows = summary?.rows || [];
+  const names = new Map();
+  for (const r of rows) if (!names.has(r.projectId)) names.set(r.projectId, r.projectName || "Unnamed project");
+  const projects = [...names].map(([id, name]) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name));
+  const first = String(summary?.since || "").slice(0, 10);
+  const count = Number(summary?.days) || 0;
+  const full = new Map(rows.filter((r) => r.kind === "full").map((r) => [`${r.projectId} ${r.day}`, r]));
+  const days = [];
+  if (/^\d{4}-\d{2}-\d{2}$/.test(first)) {
+    for (let i = count - 1; i >= 0; i -= 1) {
+      const day = addDays(first, i);
+      days.push({ day, cells: Object.fromEntries(projects.map((p) => [p.id, full.get(`${p.id} ${day}`) ?? null])) });
+    }
+  }
+  return { projects, days };
+}

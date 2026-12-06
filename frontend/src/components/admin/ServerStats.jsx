@@ -3,7 +3,9 @@ import { RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { isAbortError } from "@/lib/api";
 import { describeAdminError, epochText, fetchServer, formatUptime, ptText } from "@/lib/admin";
-import { ErrorLine, Loading, Section, StatTable } from "./parts";
+import { ErrorLine, Loading, Section, Stat, StatTable, Unreadable } from "./parts";
+import { BrowserSection, RequestsSection, ViewBuildsSection } from "./ServerTraffic";
+import RecentSyncs from "./RecentSyncs";
 
 const POOL_NAMES = { request: "Requests", sync: "Syncs", prewarm: "Warm-up" };
 const failed = (part) => !part || part.error;
@@ -12,18 +14,6 @@ const RESULT = {
   capped: "Waiting (too many syncs at once)", error: "Couldn't start", off_hours: "Outside sync hours",
 };
 
-function Stat({ label, value }) {
-  return (
-    <div className="flex flex-col gap-0.5">
-      <dt className="text-xs text-slate-600">{label}</dt>
-      <dd className="text-sm font-medium tabular-nums text-slate-900">{value ?? "–"}</dd>
-    </div>
-  );
-}
-
-function Unreadable() {
-  return <p className="px-4 py-4 text-sm text-red-900">Couldn't read this part.</p>;
-}
 
 /**
  * Server tab: this instance's in-memory counters (reset on restart). Read on demand only:
@@ -101,6 +91,11 @@ export default function ServerStats({ api }) {
           empty="No pools reported."
         />
       </Section>
+
+      <RequestsSection process={d.process} />
+      <ViewBuildsSection process={d.process} />
+      <BrowserSection process={d.process} />
+      <RecentSyncs api={api} refreshKey={attempt} />
 
       <Section title="ACC calls" note="Per project and path, since the server started">
         {failed(d.acc) ? <Unreadable /> : (
