@@ -1133,6 +1133,15 @@ Facts (sources at the end) and what the plan does with them:
 - [ ] **Step 4: Run** same -> PASS; `poetry run pytest -n auto` green.
 - [ ] **Step 5: Commit** `feat(people): pure directory rules`.
 
+**As built (2026-12-06):** `check_person_input` returns `{kind, name, company, email, initials}`
+(`initials` None = derive later); a company with a company or email field is refused with the new
+code **`field_not_allowed`** (Task 4 / `lib/setup.js` word it); an unknown kind (incl. the old
+`member`) -> `kind_not_allowed`. `person_label` of a named outside person / company without
+initials is the bare name; an unnamed non-staff row -> "Unnamed person". `firm_name` reads both the
+API keys (`nameOverride`, `displayName`, `givenName`) and the row keys (`name_override`, ...).
+`match_person_cell` returns `CellMatch(ids, result, parts)`; `too_many` lists the parts with result
+`""`; when a split part is unmatched and another ambiguous, the cell is `unmatched`.
+
 **What can go wrong**
 - Company label "AECOM-SF" folds to "AECOMSF" (7 letters, one token): becomes the initials (converge
   r4.2); the log then shows "AECOMSF" (initials are letters only); the PM can type "AECOM" instead (the
@@ -1213,6 +1222,30 @@ and the standard library).
     never flag the whole firm);
   - guests and rows `from_graph` refused are counted in `skipped` by reason, never added.
 - `plan_counts(plan) -> dict` (for logs, audit and the UI: numbers only, never names).
+
+**As built (2026-12-06; binding for Tasks 2, 2b, 6, 8b; folds in R2.3, R3.1(a), R2.9 U12):**
+- No `GRAPH_FILTER` (R2.3). `plan_refresh(existing, users, *, complete, domains=frozenset(),
+  source="graph" | "csv", fields: frozenset | None = None, skipped: Mapping | None = None)`; no
+  `now` (nothing in the plan depends on the clock: the UPN re-use check compares the Entra
+  `createdDateTime` with the row's `created_at`). `run_csv` passes `source="csv"`,
+  `fields=CsvResult.fields` (a CSV without a column never blanks it) and `complete=False`; the
+  Graph path passes `ListResult.skipped` as `skipped`.
+- `FirmRow` adds `firm_status`, `review_state`, `link_blocked`, `oid_source`, `created_at`,
+  `link_candidate_oid` (defaults `active`, `new`, False, None, None, None).
+- `RefreshPlan` adds `relinks: [(row id, EntraUser)]` (Graph + complete only, `oid_source 'csv'` rows),
+  `states: {row id: new entra_state}` (every state write, incl. the quiet `unknown -> enabled` of a
+  linked backfill row; `disabled` / `enabled` / `missing` / `back` stay the audited events),
+  `link_candidates: [(row id, oid)]` (`upn_reused_candidate`: write `link_candidate_oid`),
+  `blocks: [(old row id, new user's oid)]` (`upn_reused`: set `link_blocked` on the old row, R3.1(a)),
+  `suggestions: {added oid: code}`, `seen_oids` (sorted oids of matched + added users, for the
+  set-based `entra_seen_at` update). `updates` keys are `FirmRow` names (`mail` = `firm_people.email`).
+- `CsvFormatError(code, columns, found)`: `columns` = the missing required columns in the admin
+  center's words ("Object ID", "User principal name"), `found` = the header it has; codes
+  `missing_columns | too_large | bad_encoding` (not UTF-8: loud, never guessed). `CsvResult` adds
+  `warnings` (`no_account_enabled`) and `fields`; `skipped` reasons `bad_object_id | no_upn | guest |
+  duplicate` with the file's line number. Alias `createddatetime -> created_at` added.
+- `plan_counts` keys: `adds, links, relinks, updates, disabled, enabled, missing, back, ambiguous,
+  linkCandidates, blocks, suggestions, skipped {reason: n}`.
 
 - [ ] **Step 1: Failing tests** (`tests/test_entra_people.py`): `test_from_graph_lowercases_and_caps`,
   `test_from_graph_refuses_guest_and_missing_id`, `test_csv_parses_download_users_headers` (fixture

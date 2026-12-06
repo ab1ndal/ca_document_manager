@@ -1,0 +1,9 @@
+﻿version:v1.0
+objectId,userPrincipalName,displayName,surname,mail,givenName,objectType,userType,jobTitle,department,accountEnabled,telephoneNumber,streetAddress,city
+0a1b2c3d-0000-4000-8000-000000000001,Ada.Example@Example-Test.com,Ada Example,Example,Ada.Example@Example-Test.com,Ada,User,Member,Engineer,Structures,True,+1 555 0100,1 Test Street,Testville
+0a1b2c3d-0000-4000-8000-000000000002,room3@example-test.com,Conference Room 3,,room3@example-test.com,,User,Member,,,True,,,
+0a1b2c3d-0000-4000-8000-000000000003,ada_other.com#EXT#@exampletest.onmicrosoft.com,Ada Other,Other,ada@other.com,Ada,User,Guest,,,True,,,
+0a1b2c3d-0000-4000-8000-000000000004,ben.disabled@example-test.com,Ben Disabled,Disabled,,Ben,User,Member,Drafter,,False,+1 555 0101,2 Test Street,Testville
+not-a-guid,bad.id@example-test.com,Bad Id,Id,,Bad,User,Member,,,True,,,
+0a1b2c3d-0000-4000-8000-000000000001,dup@example-test.com,Dup Row,Row,,Dup,User,Member,,,True,,,
+0a1b2c3d-0000-4000-8000-000000000006,,No Upn,Upn,,No,User,Member,,,True,,,
