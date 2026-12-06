@@ -56,7 +56,8 @@ from pydantic import BaseModel, Field
 
 from backend import attachments, db, item_kinds, live
 from backend.access import allowed, permissions, resolve_access
-from backend import obs
+from backend import firm_refresh, obs
+from backend.entra_directory import GraphDirectory
 from backend.acc import stats as acc_stats
 from backend.acc.client import authorize_url, safe_filename
 from backend.app_conditions import VIEW_DECISION_ERRORS, add_condition_routes, stored_view
@@ -372,6 +373,10 @@ def _wire(app: FastAPI, store, sync_store, client_factory, now, prewarm_store=No
                                          sync_slots_by_kind=app.state.sync_slots_by_kind,
                                          prewarm_store=prewarm_store,
                                          grow_sync_pool=grow_sync_pool)
+    # the NYA list's Entra / CSV refresh: on the sync store (its own pool, never a request
+    # connection); Graph is read only with FIRM_DIRECTORY_SOURCE=graph (or the CLI)
+    app.state.firm_refresher = firm_refresh.FirmDirectoryRefresher(
+        sync_store, GraphDirectory, app.state.settings, now=now)
 
 
 def create_app(settings: Settings | None = None, store=None, client_factory=None,
@@ -447,6 +452,11 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
                                   max_concurrent=MAX_CONCURRENT_SYNCS, caps=SYNC_SLOTS)
             scheduler.start()
         app.state.scheduler = scheduler
+        # the daily NYA list refresh from Entra (FIRM_DIRECTORY_SOURCE=graph only; independent
+        # of SYNC_EVERY_SECONDS); each tick waits for the migrations
+        firm_loop = firm_refresh.start_loop(app.state.firm_refresher, app.state.sync_store,
+                                            settings, ready=lambda: app.state.db.ready)
+        app.state.firm_refresh_loop = firm_loop
         _prewarm_at_startup(app)
         stop_snapshot = obs.start_snapshot_logger()
         try:
@@ -455,6 +465,8 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
             stop_snapshot()
             if scheduler is not None:
                 scheduler.stop()
+            if firm_loop is not None:
+                firm_loop.stop()
             _stop_live(hub, listener)  # streams end, listener + worker stop: before the pools
             for p in (live_pool, prewarm_pool, sync_pool, pool):
                 if p is not None:
@@ -465,6 +477,8 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
     app.state.validator = validator
     app.state.store = None
     app.state.scheduler = None
+    app.state.firm_refresher = None
+    app.state.firm_refresh_loop = None
     app.state.db = DbState(None)
     app.state.pools = {}
     # live updates: a disabled hub (answers live_off) until the lifespan starts the real one

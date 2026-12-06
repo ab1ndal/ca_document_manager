@@ -24,7 +24,7 @@ from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from backend import admin_portal as ap
-from backend import item_kinds, obs
+from backend import firm_refresh, item_kinds, obs
 from backend import views as views_mod
 from backend.acc import stats as acc_stats
 from backend.access import Access
@@ -138,6 +138,20 @@ def live_health(app) -> dict:
             "notifyQueueUsage": db.get("notifyQueueUsage")}
 
 
+def firm_directory_health(app) -> dict:
+    """`firmDirectory` of admin health: the NYA list's Entra refresh (codes and numbers only;
+    `stale` = Graph on and no success for 36 h). A failing read -> `{source, error}`."""
+    source = getattr(app.state.settings, "firm_directory_source", "off")
+    store = app.state.store
+    try:
+        state = store.firm_refresh_state()
+    except Exception:  # noqa: BLE001 - one part never fails the health answer
+        log.exception("admin health: firm refresh state unavailable")
+        return {"source": source, "error": "unavailable"}
+    now = store.now() if hasattr(store, "now") else datetime.now(ZoneInfo("UTC"))
+    return firm_refresh.health(state, source=source, now=now)
+
+
 def add_admin_routes(app: FastAPI) -> None:
     add_portal_routes(app)  # the admin portal (overview, coverage, actions, audit, ...)
     @app.get("/api/admin/health")
@@ -153,7 +167,8 @@ def add_admin_routes(app: FastAPI) -> None:
                      "highlightSource": p.get("highlight_source") or "legacy"}
                     for p, ident, syncable in syncable_health(store)]
         return {"version": APP_VERSION, "db": True, "projects": projects,
-                "live": live_health(request.app)}
+                "live": live_health(request.app),
+                "firmDirectory": firm_directory_health(request.app)}
 
     @app.get("/api/admin/metrics")
     async def admin_metrics(request: Request, user: User = Depends(require_admin)):

@@ -1891,6 +1891,47 @@ naming the variable):
 - *Clock / DST:* `due` uses `zoneinfo("America/Los_Angeles")` (the scheduler's convention); tests
   cover both DST days.
 
+**As built (2026-12-06; binding for Tasks 4, 6, 8b, 10):**
+- `GraphDirectory(credential=None, *, session, base, timeout=(5, 30), sleep, clock, wall=time.time,
+  credential_factory=default_credential)`: `wall` times the token cache (`expires_on` is epoch
+  seconds), `credential_factory` builds the R2.8 credential lazily (`default_credential(environ)`:
+  `ManagedIdentityCredential` with `WEBSITE_HOSTNAME`, else `AzureCliCredential`). Any credential
+  failure (creation or `get_token`) -> `graph_no_credential`. `list_users(*, priority, max_pages=100,
+  deadline_s=240, on_page=None)`: `on_page(pages_read)` runs after every page (the refresher renews
+  the lease there; what it raises stops the read). A 3xx (no redirects followed), a non-JSON body or
+  one without a `value` list -> `graph_failed`. nextLink: `https`, the base's host, path
+  `/v1.0/users` or below, no credentials / fragment / `..` segment. `ListResult.skipped` = the
+  `from_graph` reasons (`guest`, `no_id`, `no_upn`). The deadline also caps each request's timeouts.
+- `FirmDirectoryRefresher(store, directory_factory, settings, *, now=None, holder=None, clock,
+  deadline_s=240)`: the holder is new per run unless given (tests). The app builds it on the
+  **sync store** (its own pool, never a request connection) with `directory_factory=GraphDirectory`
+  as `app.state.firm_refresher` (always, also with the source `off`: CSV and the CLI use it).
+  `run()` with `FIRM_DIRECTORY_SOURCE=off` and a trigger other than `cli` -> `{status: "skipped",
+  reason: "graph_off"}` (no claim, no Graph call). Result `counts` = `plan_counts(plan)` +
+  `written` (the store's written counts) + `pages`; the same dict is the run's `lastCounts`. A
+  `finish_firm_refresh` that finds the lease gone after a successful apply records the outcome
+  through `record_firm_refresh_outcome` (the writes stand). Lease lost (renew False during the read
+  or just before the apply, or the fenced apply answering `lease_lost`) -> `{status: "warning",
+  error: "lease_lost"}`, recorded, nothing applied.
+- `run_csv(data, *, by, confirm)`: `CsvFormatError` propagates (Task 4 maps it to 400 with its
+  `code`, `columns`, `found`). Preview = `{counts, warnings (plan + file, sorted), adds: [names],
+  disabled: [names], skippedLines: [{line, reason}], ignoredColumns}` (each list at most 50; names
+  only, never ids or emails). `confirm` -> `{status, preview (re-planned), applied (written counts),
+  warnings, error}` or `{status: "skipped", reason: "running"}`; claims with trigger `csv`
+  (`lastTrigger` = `csv`).
+- `due`: the hourly back-off applies whenever `lastError` is set (an `error`, or a `warning` with
+  `lease_lost`), so a lost lease never retries every 15 minutes.
+- `FirmRefreshLoop(refresher, store, settings, *, every=900, ready=lambda: True, now=None)` (the
+  `wait` argument dropped: the loop waits on its own stop event, R2.4); `firm_refresh.start_loop(...)`
+  returns it started, or None unless the source is `graph`. Lifespan: `app.state.firm_refresh_loop`
+  (None when off), `ready=lambda: app.state.db.ready`, stopped next to `scheduler.stop()`.
+- `/api/admin/health.firmDirectory` = `firm_refresh.health(state, source, now)`: `{source, running,
+  lastStatus, lastError, lastSuccessAt, lastFinishedAt, counts, stale}`; a failing state read ->
+  `{source, error: "unavailable"}` (the rest of the answer stays).
+- Tests: `tests/test_entra_directory.py` (29), `tests/test_firm_refresh.py` (48 + 12 Postgres
+  variants: the refresher against `pg_store` for the apply / skip / failure / CSV paths),
+  `tests/test_settings.py` (2).
+
 ### Task 4: Routes (`backend/app_people.py`) and access wiring
 
 > **Revision 2:** binding over this task where they differ: R2.3 (`/link` route), R2.7 (section "Revision 2" above).
