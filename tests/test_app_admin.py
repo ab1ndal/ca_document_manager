@@ -264,3 +264,73 @@ def test_admin_overview_without_submittals_has_no_kinds(env):
     assert "kinds" not in row
     status = env.http.get(f"/api/admin/projects/{P}/status", headers=ADMIN_AUTH).json()
     assert "kinds" not in status and "kinds" not in status["coordinator"]
+
+
+# ====================================================================== live (cell locks)
+
+@pytest.fixture
+def lenv(clock):
+    """test_app_live's env: conditions mode, the NYA column "Hot" listed on INC 3."""
+    from tests import fixtures as fx
+    from tests.test_app_internal import VOID, col, conditions, list_on
+
+    e = conditions(make(clock, views=False, rfis=[*fx.real_rfis(), VOID]))
+    col(e)
+    list_on(e, "inc-3", "nya:hot")
+    return e
+
+
+def _live_health(http) -> dict:
+    r = http.get("/api/admin/health", headers=ADMIN_AUTH)
+    assert r.status_code == 200, r.text
+    return r.json()["live"]
+
+
+def test_admin_health_live_without_hub(env):
+    """No lifespan: the disabled hub. Every key is there, the counts are zero."""
+    body = _live_health(env.http)
+    assert body == {"enabled": False, "listener": "stopped", "lastNotifyAgoS": None,
+                    "subscribers": 0, "perProject": {}, "events1h": 0, "resyncs1h": 0,
+                    "overflow1h": 0, "enrichFailures1h": 0, "locksActive": 0,
+                    "notifyQueueUsage": None}
+
+
+def test_admin_health_live_counts_streams_locks_and_events(lenv, clock, monkeypatch):
+    from fastapi.testclient import TestClient
+    from tests.test_app_live import Live, acquire, open_stream
+
+    from backend import app_live
+    monkeypatch.setattr(app_live, "PING_SECONDS", 0.05)
+    with TestClient(lenv.app) as c:
+        with open_stream(c) as r:
+            s = Live(r)
+            s.until("hello")
+            assert acquire(c).status_code == 200
+            s.until("lock")
+            clock.advance(seconds=3)
+            body = _live_health(c)
+    assert body["enabled"] is True and body["listener"] == "listening"
+    assert body["subscribers"] == 1 and body["perProject"] == {P: 1}
+    assert body["locksActive"] == 1 and body["events1h"] >= 1
+    assert body["lastNotifyAgoS"] == 3
+    assert body["resyncs1h"] == 0 and body["overflow1h"] == 0
+    assert body["notifyQueueUsage"] is None  # Postgres only
+
+
+def test_admin_health_live_part_failure_is_contained(env, monkeypatch):
+    """A failing lock count never fails the health answer."""
+    def boom():
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(env.store, "cell_lock_health", boom)
+    body = _live_health(env.http)
+    assert body["locksActive"] is None and body["notifyQueueUsage"] is None
+    assert body["subscribers"] == 0
+
+
+def test_admin_health_live_kill_switch(env):
+    import dataclasses
+
+    from tests.test_app import SETTINGS
+    env.app.state.settings = dataclasses.replace(SETTINGS, live_updates=False)
+    assert _live_health(env.http)["enabled"] is False

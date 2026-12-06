@@ -1890,6 +1890,11 @@ class Store(Protocol):
         """The live locks of those columns (rows with `ttl_ms`)."""
         ...
 
+    def cell_lock_health(self) -> dict:
+        """Ops only (admin health): {locksActive: live locks of every project,
+        notifyQueueUsage: `pg_notification_queue_usage()` (0..1) on Postgres, else None}."""
+        ...
+
     def internal_columns_stamp(self, project_id: str, kind: str = "rfi") -> str:
         """The `internal_columns` half of `internal_stamp`: moved by any column write of
         `kind` (create, rename, options, archive, restore), never by a value write."""

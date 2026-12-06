@@ -119,6 +119,9 @@ check may keep using the same path (it never restarts on a stale answer because 
 Before acting on an alert open the admin Projects tab: it names the project and the state
 (`error`, `backoff`, `disconnected`, `stale`). A back-off can be cleared there once the cause is fixed.
 
+`GET /api/admin/health` (Admins) also has a `live` part (stream and listener state of the
+instance that answered, live lock rows, the NOTIFY queue): see `docs/runbooks/live-updates.md`.
+
 ## 4. Browser reports
 
 `POST /api/client-events` keeps browser errors and view-load timings in memory only (per

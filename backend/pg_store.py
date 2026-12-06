@@ -2139,6 +2139,13 @@ class PostgresStore:
                 (project_id, list(column_ids))).fetchall()
         return [_lock_row(r) for r in rows]
 
+    def cell_lock_health(self) -> dict:
+        with self._tx() as conn:
+            n, usage = conn.execute(
+                "SELECT (SELECT count(*) FROM cell_locks WHERE expires_at > now()),"
+                " pg_notification_queue_usage()").fetchone()
+        return {"locksActive": int(n), "notifyQueueUsage": float(usage)}
+
     def internal_columns_stamp(self, project_id, kind="rfi") -> str:
         check_view_kind(kind)
         with self._tx() as conn:

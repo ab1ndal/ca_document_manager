@@ -8490,3 +8490,19 @@ def test_cell_locks_table_not_a_view_input():
         assert "cell_locks" not in sql
     assert dict(db.MIGRATIONS)[24] == db._MIGRATION_CELL_LOCKS
     assert "internal_values (project_id, updated_at)" in db._MIGRATION_CELL_LOCKS
+
+
+def test_cell_lock_health_counts_live_locks_only(store, clock):
+    _lk_setup(store)
+    first = store.cell_lock_health()
+    assert first["locksActive"] == 0
+    _lk(store, "r1")
+    _lk(store, "r2", key=LK_B, name="Bo", session=S_B)
+    _lk(store, "r3", key=LK_B, name="Bo", session="sessionB-0000000002", ttl=0)  # expired
+    health = store.cell_lock_health()
+    assert health["locksActive"] == 2
+    usage = health["notifyQueueUsage"]
+    if hasattr(store, "_pool"):
+        assert isinstance(usage, float) and 0.0 <= usage <= 1.0
+    else:
+        assert usage is None

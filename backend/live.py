@@ -92,6 +92,7 @@ class HubStats:
     shutting_down: bool
     subscribers: int
     projects: int
+    per_project: dict[str, int]
     events_1h: int
     resyncs_1h: int
     overflows_1h: int
@@ -579,6 +580,7 @@ class LiveHub:
         with self._lock:
             return HubStats(enabled=self.enabled, shutting_down=self._shutting_down,
                             subscribers=self._count, projects=len(self._subs),
+                            per_project={p: len(s) for p, s in self._subs.items()},
                             events_1h=self._events.total(), resyncs_1h=self._resyncs.total(),
                             overflows_1h=self._overflows.total(),
                             enrich_failures_1h=self._enrich_failures.total())
@@ -732,10 +734,13 @@ class MemoryListener:
     """The in-memory store's live events (`add_live_listener`), called after each write is
     applied, as NOTIFY delivers at commit. For tests and apps built with an injected store."""
 
-    def __init__(self, store, on_notify: Callable[[str], None]):
+    def __init__(self, store, on_notify: Callable[[str], None],
+                 clock: Callable[[], datetime] | None = None):
         self._store = store
         self._on_notify = on_notify
+        self._clock = clock or (lambda: datetime.now(UTC))
         self.state = "stopped"
+        self.last_notify_at: datetime | None = None
         self._registered = False
 
     def start(self) -> None:
@@ -746,13 +751,17 @@ class MemoryListener:
 
     def _forward(self, text: str) -> None:
         if self.state == "listening":
+            self.last_notify_at = self._clock()
             self._on_notify(text)
 
     def stop(self, timeout: float = 0) -> None:
         self.state = "stopped"
 
     def status(self) -> dict:
-        return {"state": self.state, "lastOkAt": None, "lastNotifyAt": None, "reconnects": 0}
+        return {"state": self.state, "lastOkAt": None,
+                "lastNotifyAt": (self.last_notify_at.isoformat()
+                                 if self.last_notify_at else None),
+                "reconnects": 0}
 
 
 # ====================================================================== shutdown hook

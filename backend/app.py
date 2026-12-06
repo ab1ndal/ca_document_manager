@@ -509,7 +509,7 @@ def _start_live(app: FastAPI, settings: Settings, live_pool, box, now):
         store = app.state.store
         clock = now or getattr(store, "now", None)
         hub = live.LiveHub(store, clock=clock)
-        listener = (live.MemoryListener(store, hub.on_notify)
+        listener = (live.MemoryListener(store, hub.on_notify, clock=hub.now)
                     if hasattr(store, "add_live_listener") else None)
     if listener is not None:
         listener.start()

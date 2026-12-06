@@ -1470,6 +1470,12 @@ class InMemoryStore:
             return [self._lock_out(r) for k, r in sorted(self._cell_locks.items())
                     if k[0] == project_id and k[1] in want and r["expires_at"] > now]
 
+    def cell_lock_health(self) -> dict:
+        with self._lock:
+            now = self.now()
+            n = sum(1 for r in self._cell_locks.values() if r["expires_at"] > now)
+        return {"locksActive": n, "notifyQueueUsage": None}  # no NOTIFY queue here
+
     def internal_columns_stamp(self, project_id, kind="rfi") -> str:
         check_view_kind(kind)
         with self._lock:
@@ -3315,6 +3321,7 @@ _GENERATION_NEUTRAL = frozenset({
     "add_live_listener", "acquire_cell_lock", "renew_cell_lock", "release_cell_lock",
     "take_over_cell_lock", "release_session_locks", "internal_columns_stamp",
     "internal_columns_changed_since", "internal_cells", "internal_changes_since",
+    "cell_lock_health",
     # submittals (migration 22): no RFI view input; the submittal generation is Task 3's
     "upsert_submittals", "submittal_rederive_rows", "apply_submittal_derivations",
     "set_submittal_detail", "set_submittal_detail_error", "submittal_detail_unattempted",

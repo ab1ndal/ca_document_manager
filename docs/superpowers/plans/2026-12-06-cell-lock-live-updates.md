@@ -1179,9 +1179,9 @@ Only the over-60 s and `stopped` texts sit in a `role="status"` live region; the
 
 **Files:** `backend/app_admin.py` (+ `tests/test_app_admin.py`), `backend/local_db.py` (+ its test), `docs/runbooks/live-updates.md` (new), `CLAUDE.md`, `docs/TODO.md`.
 
-- [ ] Admin health gets `live`: `{enabled, listener: "listening"|"reconnecting"|"stopped", lastNotifyAgoS, subscribers, perProject: {pid: n}, events1h, resyncs1h, overflow1h, enrichFailures1h, locksActive, notifyQueueUsage}`. `locksActive` = `SELECT count(*) FROM cell_locks WHERE expires_at > now()`; `notifyQueueUsage` = `SELECT pg_notification_queue_usage()`, Pg only (None on the fake). Test with the fake store.
-- [ ] `local_db.py`: `DUMP_EXCLUDE_DATA = SCRUB_TABLES + ("cell_locks",)`, used by `dump_command` for `--exclude-table-data`, so lock rows (holder upns) never reach the dump file; `pg_dump` ignores a pattern that matches nothing (no `--strict-names`), so this is safe before live has migration 23 (angle review S6). After the restore and scrub, also run `DELETE FROM public.cell_locks` when `SELECT to_regclass('public.cell_locks')` is not null. Don't add it to `SCRUB_TABLES`: that list must exist in the live copy (asserted). Tests: `dump_command` contains `--exclude-table-data=public.cell_locks`; table present -> emptied; table absent -> no error.
-- [ ] `docs/runbooks/live-updates.md`:
+- [x] Admin health gets `live`: `{enabled, listener: "listening"|"reconnecting"|"stopped", lastNotifyAgoS, subscribers, perProject: {pid: n}, events1h, resyncs1h, overflow1h, enrichFailures1h, locksActive, notifyQueueUsage}`. `locksActive` = `SELECT count(*) FROM cell_locks WHERE expires_at > now()`; `notifyQueueUsage` = `SELECT pg_notification_queue_usage()`, Pg only (None on the fake). Test with the fake store.
+- [x] `local_db.py`: `DUMP_EXCLUDE_DATA = SCRUB_TABLES + ("cell_locks",)`, used by `dump_command` for `--exclude-table-data`, so lock rows (holder upns) never reach the dump file; `pg_dump` ignores a pattern that matches nothing (no `--strict-names`), so this is safe before live has migration 24 (angle review S6). After the restore and scrub, also run `DELETE FROM public.cell_locks` when `SELECT to_regclass('public.cell_locks')` is not null. Don't add it to `SCRUB_TABLES`: that list must exist in the live copy (asserted). Tests: `dump_command` contains `--exclude-table-data=public.cell_locks`; table present -> emptied; table absent -> no error.
+- [x] `docs/runbooks/live-updates.md`:
   - what it does;
   - the kill switch `LIVE_UPDATES=0` (App Service setting, restart about 1 min; clients fall back silently);
   - a `curl -N` check with a bearer token (`az account get-access-token --resource <api audience>` or one taken from the browser);
@@ -1194,12 +1194,21 @@ Only the over-60 s and `stopped` texts sit in a `role="status"` live region; the
   - Scale-out: the live feature needs no configuration for scale-out (ARR affinity isn't needed; each instance holds a 2-connection `live` pool + 1 listener connection, and stream caps are per instance). Scale-out itself is still blocked by the scheduler / prewarm note in `docs/deploy/azure.md` (~l.302) (angle review O16).
   - The `bye{shutdown}` behavior found by the Task 9 restart check, and the chosen `timeout_graceful_shutdown`.
   - The two-browser test script.
-- [ ] `CLAUDE.md`:
+- [x] `CLAUDE.md`:
   - the env var `LIVE_UPDATES`;
   - architecture lines for `live.py`, `app_live.py` and `cell_locks.py` (migration 24);
   - a "Key Concepts" paragraph "NYA cell locks + live updates": lease 20 s, heartbeat 7 s, idle 30 s autosave (countdown from 10 s), the save releases, Admin/PM take over, values reach other tables over SSE as an overlay (not a view input), the `live` pool, the kill switch.
-- [ ] `docs/TODO.md`: the item, plus the open questions under "For Monday".
-- [ ] Commit `docs(live): runbook, admin health, local refresh, CLAUDE.md`.
+- [x] `docs/TODO.md`: the item, plus the open questions under "For Monday".
+- [x] Commit `docs(live): runbook, admin health, local refresh, CLAUDE.md`.
+
+**Build notes (Task 8, as built):**
+- Admin health `live` is built by `app_admin.live_health(app)`; the lock count and the NOTIFY queue come from one new
+  store read, `Store.cell_lock_health()` (firm-wide; generation-neutral; contract-tested on both stores). A failing
+  read leaves `locksActive` / `notifyQueueUsage` null (logged). `HubStats` gained `per_project`; `MemoryListener`
+  now stamps `lastNotifyAt` (hub clock), so `lastNotifyAgoS` is testable without Postgres.
+- `local_db`: `DUMP_EXCLUDE_DATA` + `CLEARED_IF_PRESENT = ("cell_locks",)` (deleted with the scrub, same commit).
+- Runbook section 7 (`bye{shutdown}` on App Service) records "not yet measured": it is filled by Task 9's Azure
+  restart check. `docs/runbooks/local-db.md` and `observability.md` point at the new behavior.
 
 ---
 
@@ -1288,7 +1297,7 @@ Never shown to users: "lock", "lease", "session", "SSE", "stream", ids, emails, 
    - Tabs opened before the release keep working. Their saves without a lock are accepted while nobody holds the cell. They see the generic "Couldn't save … Retry" only when they run into a live lock.
    - A new frontend against the old API (a short window during the deploy) gets 404 with FastAPI's default body (`{"detail":"Not Found"}`) from the live and lock routes. That is treated like `off`: no error is shown, edits go on in unlocked mode, and the stream retries after 10 min. A 404 with the app's error body (`{"error": ...}`) is a real "gone" and is not confused with it (Task 6 acquire outcomes; council C6).
 3. `LIVE_UPDATES` unset means on (memory "no dormant pushes": merge only switched on).
-4. **Fast rollback:** set `LIVE_UPDATES=0` in the App Service settings (restart about 1 min). The stream and lock routes answer 503 `live_off`, saves ignore locks, and clients silently fall back to today's refresh path. Migration 23 stays (expand-only, harmless).
+4. **Fast rollback:** set `LIVE_UPDATES=0` in the App Service settings (restart about 1 min). The stream and lock routes answer 503 `live_off`, saves ignore locks, and clients silently fall back to today's refresh path. Migration 24 stays (expand-only, harmless).
 5. **Full rollback:** revert the PR. The `cell_locks` table stays unused; the old code never reads it.
 6. Monday live re-checks: Task 9 "Azure checks".
 
