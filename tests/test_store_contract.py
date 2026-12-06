@@ -6630,3 +6630,104 @@ def test_migration_20_lock_timeout_fails_fast_and_retries():
         assert db.migrate(pool) == [20]
         with pool.connection() as conn:
             assert _audit_indexes(conn) == set(AUDIT_SEARCH_INDEXES)
+
+
+# ====================================================================== dashboard reads
+
+def _received_seeded(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    a, b = rfi_factory(), rfi_factory()
+    store.upsert_detail_rows(P, [a, b])
+    t = parse_ts("2026-10-01T10:00:00Z")
+    store.set_activity_results(P, {a["id"]: ("sig", t)})
+    store.set_received_v2(P, {a["id"]: (t + timedelta(hours=1), "h1")})
+    return a["id"], b["id"]
+
+
+def test_rfi_received_matches_get_rfi_derived(store, rfi_factory):
+    a, b = _received_seeded(store, rfi_factory)
+    keys = ("receivedAt", "receivedAtV2", "receivedDefHash")
+    full = store.get_rfi_derived(P, [a, b])
+    got = store.rfi_received(P, [a, b, "no-such-rfi"])
+    assert set(got) == set(full) and a in got
+    for rid in got:
+        assert got[rid] == {k: full[rid][k] for k in keys}
+    assert got[a]["receivedDefHash"] == "h1"
+    assert got[a]["receivedAt"] is not None and got[a]["receivedAtV2"] is not None
+
+
+def test_rfi_received_empty_ids(store, rfi_factory):
+    _received_seeded(store, rfi_factory)
+    assert store.rfi_received(P, []) == {}
+
+
+def test_rfi_received_other_project_not_returned(store, rfi_factory):
+    a, _ = _received_seeded(store, rfi_factory)
+    assert store.rfi_received("other-project", [a]) == {}
+
+
+def test_nya_seen_accounts_after_reconnect(store, clock, rfi_factory):
+    assert store.nya_seen_accounts(P) == frozenset()
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    first = rfi_factory(assignedTo=[{"id": ME}])
+    store.upsert_detail_rows(P, [first])
+    clock.advance(minutes=1)
+    store.replace_connection(P, "at2", "rt2", 3600, OTHER, "Other")
+    second = rfi_factory(assignedTo=[{"id": OTHER}])
+    store.upsert_detail_rows(P, [second])
+    derived = store.get_rfi_derived(P, [first["id"], second["id"]])
+    assert derived[first["id"]]["nyaSeenAccount"] == ME
+    assert derived[second["id"]]["nyaSeenAccount"] == OTHER
+    assert store.nya_seen_accounts(P) == frozenset({ME, OTHER})
+    store.replace_connection("other-project", "at", "rt", 3600, "someone", "X")
+    store.upsert_detail_rows("other-project", [rfi_factory(assignedTo=[{"id": "someone"}])])
+    assert store.nya_seen_accounts(P) == frozenset({ME, OTHER})
+
+
+def test_conditions_since_latest_switch_to_conditions(store, clock):
+    a, b = "cs-a", "cs-b"
+    store.create_project(a, "A", "acc", "t@nya.com")
+    store.create_project(b, "B", "acc", "t@nya.com")
+    assert store.conditions_since(a) is None
+
+    def switch(pid, before, after):
+        clock.advance(minutes=1)
+        store.add_audit(pid, "t@nya.com", "conditions_mode_set",
+                        {"before": before, "after": after})
+        return clock()
+
+    switch(a, "legacy", "shadow")
+    first = switch(a, "shadow", "conditions")
+    assert store.conditions_since(a) == first
+    switch(a, "conditions", "legacy")
+    second = switch(a, "legacy", "conditions")
+    switch(a, "conditions", "conditions")  # a re-set is no switch
+    clock.advance(minutes=1)
+    store.add_audit(a, "t@nya.com", "settings_put", {"before": "x", "after": "conditions"})
+    last_b = switch(b, "legacy", "conditions")  # another project's switch
+    assert store.conditions_since(a) == second
+    assert store.conditions_since(b) == last_b
+
+
+def test_insert_stamp_equals_first_seen_at(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    mine = rfi_factory(status="open", assignedTo=[{"id": ME}])
+    other = rfi_factory(status="open", assignedTo=[{"id": OTHER}])
+    store.upsert_detail_rows(P, [mine, other])
+    got = store.get_rfi(P, mine["id"])
+    assert got.view_group == 1 and got.became_candidate_at == got.first_seen_at
+    assert store.get_rfi(P, other["id"]).became_candidate_at is None
+    clock.advance(minutes=10)
+    store.upsert_detail_rows(P, [{**other, "assignedTo": [{"id": ME}]}])
+    moved = store.get_rfi(P, other["id"])
+    assert moved.view_group == 1
+    assert moved.became_candidate_at > moved.first_seen_at + timedelta(seconds=1)
+
+
+def test_dashboard_reads_leave_view_generation(store, rfi_factory):
+    a, b = _received_seeded(store, rfi_factory)
+    before = store.view_generation(P)
+    store.rfi_received(P, [a, b])
+    store.nya_seen_accounts(P)
+    store.conditions_since(P)
+    assert store.view_generation(P) == before

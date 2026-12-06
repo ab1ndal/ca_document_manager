@@ -2103,6 +2103,34 @@ class PostgresStore:
                        "nyaSeenAccount": r[9], "viewGroup": r[10], "detailStale": bool(r[11])}
                 for r in rows}
 
+    def rfi_received(self, project_id, ids) -> dict[str, dict]:
+        ids = list(ids)
+        if not ids:
+            return {}
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT rfi_id, received_at, received_at_v2, received_def_hash FROM rfi_derived"
+                " WHERE project_id = %s AND rfi_id = ANY(%s)", (project_id, ids)).fetchall()
+        return {r[0]: {"receivedAt": r[1], "receivedAtV2": r[2], "receivedDefHash": r[3]}
+                for r in rows}
+
+    def nya_seen_accounts(self, project_id) -> frozenset[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT nya_seen_account FROM rfi_derived"
+                " WHERE project_id = %s AND nya_seen_account IS NOT NULL",
+                (project_id,)).fetchall()
+        return frozenset(r[0] for r in rows)
+
+    def conditions_since(self, project_id):
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT max(at) FROM audit_log WHERE project_id = %s"
+                " AND action = 'conditions_mode_set' AND detail->>'after' = 'conditions'"
+                " AND detail->>'before' IS DISTINCT FROM 'conditions'",
+                (project_id,)).fetchone()
+        return row[0] if row else None
+
     # The history half (Store protocol): a received date marks the RFI; the earliest sighting
     # wins (time, source 'history', the identity account); last seen only moves forward; a
     # None date never clears anything.
