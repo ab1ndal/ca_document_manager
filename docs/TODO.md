@@ -61,7 +61,9 @@ PD = `.../2026-12-05-people-directory.md`.
   - `feat/user-answers` built (c60fc4e..6fd1d12, 10 commits: sentence case, Draft/Void hint, terminal not
     overdue, export highlighted only, one ACC section, auto "All RFIs" + Add increment views anywhere with
     admin-named phases, unlisted-RFIs notice, PM sync history, table zones, flaky test). Fast 3157, vitest
-    1100, PG touched files 884. Codex + Claude review running. **Monday Qs:** (a) >6 phases with the
+    1100, PG touched files 884. Reviewed (Codex + Claude), one fix round (d5432a0..a6e0f5a), merged into
+    `release/next2` (f5c8211; fast 3168). Ships in the last release PR. Export: highlight filter narrows only
+    the Included sheet (matches the screen; overrides answer 13 detail). **Monday Qs:** (a) >6 phases with the
     Increment field needs a new engine operator — build? (b) unlisted check 5.8 s cold (UCSF copy: 1 RFI,
     03665) — default: add to pre-warm; (c) Needs review sheet also follows the highlight filter — default yes.
   - In progress: the Submittals view plan
