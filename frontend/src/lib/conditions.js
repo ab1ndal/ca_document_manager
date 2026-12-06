@@ -403,6 +403,9 @@ const tagValueName = (set, n) => `${set && isName(set.name) ? `${set.name.trim()
  * What the value picker offers for a rule: [{key, value, name, group?}]. Statuses by group,
  * people with the connected ACC account first, named non-hidden options, tag values.
  */
+/** Under a status whose RFIs are in no view (draft, void: the schema's `ignored`). */
+export const IGNORED_STATUS_HINT = "Not listed in views";
+
 export function valueChoices(leaf, schema) {
   if (leaf?.op === "has_tag") {
     const set = tagSet(leaf.tag, schema);
@@ -417,7 +420,13 @@ export function valueChoices(leaf, schema) {
     return (schema?.statusGroups ?? []).flatMap((g) =>
       (g?.statuses ?? [])
         .filter((s) => isName(s?.name))
-        .map((s) => ({ key: valueKey(s.id), value: s.id, name: s.name.trim(), group: isName(g?.name) ? g.name.trim() : undefined }))
+        .map((s) => ({
+          key: valueKey(s.id),
+          value: s.id,
+          name: s.name.trim(),
+          group: isName(g?.name) ? g.name.trim() : undefined,
+          ...(s.ignored ? { hint: IGNORED_STATUS_HINT } : {}),
+        }))
     );
   }
   if (field.valueKind === "people") {

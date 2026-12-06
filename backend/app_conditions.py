@@ -58,7 +58,7 @@ from backend.conditions.presets import view_columns
 from backend.errors import (DuplicateName, Forbidden, NotFound, StaleSettings, StaleView,
                             ViewHasInternalColumns, ViewIdUsed, ViewsExist)
 from backend.named_fields import increment_field
-from backend.rfi_rules import STATUS_GROUPS
+from backend.rfi_rules import IGNORED_STATUSES, STATUS_GROUPS
 from backend.store import (TOO_MANY_PRIVATE_VIEWS, check_catalog_name, plan_new_views,
                            view_columns_ok)
 from backend.sync import waiting_sync_lock
@@ -540,9 +540,11 @@ def schema_json(store, pid: str, cctx: ConditionContext) -> dict:
     grouped = {s for _, ids in STATUS_GROUPS for s in ids}
     groups = [(name, ids) for name, ids in STATUS_GROUPS]
     groups.append(("Other", tuple(s for s in names if s not in grouped)))
-    status_groups = [{"name": name, "statuses": [{"id": s, "name": names[s]}
-                                                 for s in ids if s in names]}
-                     for name, ids in groups]
+    # `ignored`: RFIs with this status are in no view (`rfi_rules.is_ignored`); the editor
+    # says so under the option
+    status_groups = [{"name": name, "statuses": [
+        {"id": s, "name": names[s], **({"ignored": True} if s in IGNORED_STATUSES else {})}
+        for s in ids if s in names]} for name, ids in groups]
     return {
         "fields": fields,
         "statusGroups": [g for g in status_groups if g["statuses"]],

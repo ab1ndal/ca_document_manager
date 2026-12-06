@@ -5,7 +5,7 @@ import { cn } from "@/lib/utils";
 
 /**
  * Searchable picker by name (ARIA combobox + listbox). `choices`: [{key, name, group?,
- * unavailable?}] from the conditions view-model; keys are list keys only, never shown.
+ * unavailable?, hint?}] from the conditions view-model (`hint`: a note under the name); keys are list keys only, never shown.
  * `selected`: chosen keys. `onPick(choice)` is called for every pick; a single picker closes
  * after it, a `multiple` one stays open so several values can be ticked in a row.
  * Keyboard: type to search, Up/Down to move, Enter to pick, Escape to close.
@@ -164,7 +164,14 @@ export default function ValuePicker({
                 )}
               >
                 <Check aria-hidden="true" className={cn("h-3.5 w-3.5 shrink-0 text-sky-700", !isChosen && "invisible")} />
-                <span className="min-w-0 truncate">{choice.name}</span>
+                {choice.hint ? (
+                  <span className="min-w-0">
+                    <span className="block truncate">{choice.name}</span>
+                    <span className="block text-xs text-slate-500">{choice.hint}</span>
+                  </span>
+                ) : (
+                  <span className="min-w-0 truncate">{choice.name}</span>
+                )}
               </li>
             </React.Fragment>
           );

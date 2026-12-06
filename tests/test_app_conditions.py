@@ -653,6 +653,8 @@ def test_schema_names_and_ids(cenv):
     assert [g["name"] for g in s["statusGroups"]] == [
         "Open", "Answered", "Closed", "Void", "Draft", "Submitted", "Rejected"]
     assert all(x["name"] for g in s["statusGroups"] for x in g["statuses"])
+    ignored = {x["id"] for g in s["statusGroups"] for x in g["statuses"] if x.get("ignored")}
+    assert ignored == {"draft", "void"}  # the editor says "Not listed in views" under them
     assert s["tagSets"] == [{"id": "inc", "name": "Increment", "from": 1, "to": 6}]
     assert {"id": fx.NYA_USER_ID, "name": "NYA"} in s["people"] or s["people"] == [] or \
         all(p["name"] for p in s["people"])
