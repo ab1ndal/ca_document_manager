@@ -174,6 +174,7 @@ export default function MainPage({
         if (next) {
           setListing(next);
           setListingFresh(true);
+          setEditorListingReady(true);
           setListingErr(null);
         } else {
           setListingErr(new Error("unexpected views listing"));
@@ -186,12 +187,32 @@ export default function MainPage({
       }
     );
   }, [api, projectId]);
+  // The views editor mounts only on a listing read after it was opened: it snapshots the
+  // listing it starts with, so a stale cached copy would edit old versions.
+  const [editorListingReady, setEditorListingReady] = useState(false);
+  const [showConfig, setShowConfigState] = useState(
+    () =>
+      initialEditSheet({
+        search: window.location.search,
+        initialEdit,
+        canEditRules: can(project, "edit_rules"),
+      }) === "views"
+  );
+  const setShowConfig = useCallback((open) => {
+    if (open) {
+      setEditorListingReady(false);
+      setListingErr(null); // an older failure must not stand for the read starting now
+    }
+    setShowConfigState(open);
+  }, []);
+  // Read on open and whenever the editor opens or closes (a view may have changed meanwhile);
+  // a project still in setup reads it only for the editor ("Edit views" from setup).
   useEffect(() => {
-    if (!isSetup) reloadViews();
+    if (!isSetup || showConfig) reloadViews();
     return () => {
       viewsReqRef.current += 1; // drop a reply that lands after unmount
     };
-  }, [reloadViews, isSetup]);
+  }, [reloadViews, isSetup, showConfig]);
   useEffect(() => {
     if (listing) saveCachedViews(projectId, listing);
   }, [listing, projectId]);
@@ -205,15 +226,8 @@ export default function MainPage({
   }, [v.error, onProjectGone, projectId, reloadViews]);
 
   const [showSidebar, setShowSidebar] = useState(true);
-  // `?edit=views` (or the setup page's "Edit views") opens the views editor once, with edit_rules.
-  const [showConfig, setShowConfig] = useState(
-    () =>
-      initialEditSheet({
-        search: window.location.search,
-        initialEdit,
-        canEditRules: can(project, "edit_rules"),
-      }) === "views"
-  );
+  // `?edit=views` (or the setup page's "Edit views") opens the views editor once, with
+  // edit_rules (`showConfig` above); the link leaves the URL.
   useEffect(() => {
     const { pathname, search, hash } = window.location;
     const url = `${pathname}${search}${hash}`;
@@ -661,6 +675,57 @@ export default function MainPage({
     </header>
   );
 
+  if (showConfig) {
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
+        <div className="flex w-full flex-col gap-4 px-4 py-4 lg:px-6">
+          {header}
+          <div className="h-[calc(100vh-8rem)] relative">
+            {editorListingReady ? (
+              <ConfigTab
+                api={api}
+                fieldSource={fieldSource}
+                onReloadFields={reloadFields}
+                onCancel={() => setShowConfig(false)} // closing re-reads the listing
+                viewsListing={listing}
+                initialViewId={selectedView?.id ?? null}
+                onOpenSetupFields={canOpenSetup ? openSetupFields : null}
+                onViewsSaved={(view) => setListing((l) => withView(l, view))}
+              />
+            ) : listingErr ? (
+              <Banner
+                tone="rose"
+                action={
+                  <div className="flex gap-2">
+                    <Button size="sm" variant="outline" onClick={reloadViews}>
+                      Retry
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => setShowConfig(false)}>
+                      Back
+                    </Button>
+                  </div>
+                }
+              >
+                Couldn&apos;t load the views to edit.
+              </Banner>
+            ) : (
+              <div
+                className="flex h-full flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-6"
+                aria-busy="true"
+                aria-label="Loading the views"
+              >
+                {[0, 1, 2].map((i) => (
+                  <div key={i} className="h-5 w-1/2 animate-pulse rounded bg-slate-100 motion-reduce:animate-none" />
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+        <Toaster toasts={toasts} onDismiss={dismissToast} />
+      </div>
+    );
+  }
+
   if (isSetup) {
     return (
       <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
@@ -681,32 +746,6 @@ export default function MainPage({
               ) : null}
             </div>
           </main>
-        </div>
-        <Toaster toasts={toasts} onDismiss={dismissToast} />
-      </div>
-    );
-  }
-
-  if (showConfig) {
-    return (
-      <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
-        <div className="flex w-full flex-col gap-4 px-4 py-4 lg:px-6">
-          {header}
-          <div className="h-[calc(100vh-8rem)] relative">
-            <ConfigTab
-              api={api}
-              fieldSource={fieldSource}
-              onReloadFields={reloadFields}
-              onCancel={() => {
-                reloadViews(); // a view may have been deleted meanwhile
-                setShowConfig(false);
-              }}
-              viewsListing={listing}
-              initialViewId={selectedView?.id ?? null}
-              onOpenSetupFields={canOpenSetup ? openSetupFields : null}
-              onViewsSaved={(view) => setListing((l) => withView(l, view))}
-            />
-          </div>
         </div>
         <Toaster toasts={toasts} onDismiss={dismissToast} />
       </div>
