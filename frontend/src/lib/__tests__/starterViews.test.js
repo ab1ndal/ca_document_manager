@@ -13,6 +13,8 @@ import {
   incrementRulesNotice,
   legacyModeNote,
   rebuiltToast,
+  retryOnSavedTagSet,
+  startingTagSet,
   tooManyPhasesNotice,
   sharedViewRows,
   starterCards,
@@ -208,6 +210,24 @@ describe("listing helpers", () => {
     expect(incrementRulesNotice(wide, true).views).toEqual([{ id: "z-1-a1b2c3", version: 1 }]);
     expect(tooManyPhasesNotice({ views: wide.views })).toMatch(/1 increment view has more phases/);
     expect(tooManyPhasesNotice(listing)).toBe(null);
+  });
+
+  it("the tag_set_exists retry uses the saved set only when it holds the typed phases", () => {
+    const body = { preset: "increments", tagSet: { word: "PH", from: 1, to: 3 }, names: ["A", "B", "C"], withAll: false };
+    expect(retryOnSavedTagSet(body, { id: "ph", values: { from: 1, to: 3 } })).toEqual({ preset: "increments", tagSetId: "ph", names: ["A", "B", "C"], withAll: false });
+    expect(retryOnSavedTagSet(body, { id: "ph", values: { from: 1, to: 5 } })).toBe(null); // names would move
+    expect(retryOnSavedTagSet(body, null)).toBe(null);
+  });
+
+  it("startingTagSet: first saved set without views, a new word with views, never switched away", () => {
+    const sets = [{ id: "inc" }, { id: "ph" }];
+    const blank = { ...DEFAULT_FORM };
+    expect(startingTagSet(blank, sets, { hasViews: false, initial: true }).tagSetId).toBe("inc");
+    expect(startingTagSet(blank, sets, { hasViews: true, initial: true }).tagSetId).toBe("");
+    expect(startingTagSet(blank, sets, { hasViews: false })).toBe(blank); // a re-read keeps "new"
+    expect(startingTagSet({ ...blank, word: "PH" }, sets, { initial: true }).tagSetId).toBe("");
+    expect(startingTagSet({ ...blank, tagSetId: "gone", names: ["x"] }, sets, { hasViews: true })).toEqual({ ...blank, tagSetId: "", names: [] });
+    expect(startingTagSet({ ...blank, tagSetId: "ph" }, sets, { initial: true }).tagSetId).toBe("ph");
   });
 
   it("rebuiltToast names the updated views and the decisions to look at again", () => {

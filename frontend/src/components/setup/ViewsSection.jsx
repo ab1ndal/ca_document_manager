@@ -20,6 +20,8 @@ import {
   phaseValues,
   phaseWord,
   rebuiltToast,
+  retryOnSavedTagSet,
+  startingTagSet,
   tooManyPhasesNotice,
   sharedViewRows,
   starterCards,
@@ -208,17 +210,22 @@ export default function ViewsSection({ api, project, listingState, canEditSettin
   const [errors, setErrors] = useState({}); // card key -> {message, action, actionLabel}
   const [rebuild, setRebuild] = useState({ busy: false, error: "" });
 
-  const loadTagSets = useCallback(async () => {
-    const doc = await api.get("/settings/tags", { timeoutMs: TIMEOUT_MS });
-    const sets = Array.isArray(doc?.value) ? doc.value.filter((t) => t && typeof t.id === "string") : [];
-    setTagSets(sets);
-    setForm((f) => (sets.length && !sets.some((t) => t.id === f.tagSetId) ? { ...f, tagSetId: sets[0].id } : f));
-    return sets;
-  }, [api]);
+  const hasViews = rows.length > 0;
+  const loadTagSets = useCallback(
+    async ({ initial = false } = {}) => {
+      const doc = await api.get("/settings/tags", { timeoutMs: TIMEOUT_MS });
+      const sets = Array.isArray(doc?.value) ? doc.value.filter((t) => t && typeof t.id === "string") : [];
+      setTagSets(sets);
+      setForm((f) => startingTagSet(f, sets, { hasViews, initial }));
+      return sets;
+    },
+    [api, hasViews]
+  );
 
   useEffect(() => {
     if (!showStarters || !canEditSettings) return;
-    loadTagSets().catch(() => setTagSets([])); // unknown: offer the inline form; the server checks
+    // unknown: offer the inline form; the server checks
+    loadTagSets({ initial: true }).catch(() => setTagSets([]));
   }, [showStarters, canEditSettings, loadTagSets]);
 
   const cards = starterCards({
@@ -226,7 +233,7 @@ export default function ViewsSection({ api, project, listingState, canEditSettin
     tagSets: tagSets || [],
     syncDone: firstSyncDone(project),
     withAll: form.withAll,
-    hasViews: rows.length > 0,
+    hasViews,
     hasAllView,
   });
 
@@ -244,16 +251,19 @@ export default function ViewsSection({ api, project, listingState, canEditSettin
     const send = (body) => api.post("/views/starter", body, { timeoutMs: TIMEOUT_MS });
     try {
       let res;
+      const body = starterRequest(card, form, { withoutIncrementField, tagSets: tagSets || [], hasAllView });
       try {
-        res = await send(starterRequest(card, form, { withoutIncrementField, tagSets: tagSets || [], hasAllView }));
+        res = await send(body);
       } catch (err) {
-        // A tag set with this word was saved meanwhile: re-read the sets and use it, once.
+        // A tag set with this word was saved meanwhile: re-read the sets and use it, once, when
+        // it holds the typed phases (the names stay with their phases; the form is not switched).
         if (err?.body?.error !== "tag_set_exists" || form.tagSetId) throw err;
         const sets = await loadTagSets();
         const slug = tagSetSlug(form.word);
         const match = sets.find((t) => t.id === slug) || sets.find((t) => String(t.word || "").trim().toLowerCase() === String(form.word || "").trim().toLowerCase());
-        if (!match) throw err;
-        res = await send(starterRequest(card, { ...form, tagSetId: match.id }, { withoutIncrementField, tagSets: sets, hasAllView }));
+        const again = retryOnSavedTagSet(body, match);
+        if (!again) throw err;
+        res = await send(again);
       }
       const n = Array.isArray(res?.views) ? res.views.length : 0;
       onToast(createdToast(n), "success");

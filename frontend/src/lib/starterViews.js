@@ -129,6 +129,35 @@ export function starterRequest(card, form = {}, { withoutIncrementField = false,
   return body;
 }
 
+/**
+ * The retry after `tag_set_exists` (a tag set with the typed word was saved meanwhile): the same
+ * request on the saved set `match`, only when it holds the very phases typed (same from / to),
+ * so every typed phase name stays with its phase number. null otherwise (the error stands and
+ * the admin picks the set from the list).
+ */
+export function retryOnSavedTagSet(body, match) {
+  const typed = body?.tagSet;
+  if (!typed || !match?.id || match.values?.from !== typed.from || match.values?.to !== typed.to) return null;
+  const out = { ...body, tagSetId: match.id };
+  delete out.tagSet;
+  return out;
+}
+
+/**
+ * The tag set the increments form starts on once the saved sets are read: a chosen set that is
+ * gone falls back; a project without views starts on its first saved set, one with views on "A
+ * new tag word" (`NEW_TAG_SET`, always a valid choice; never switched away from once chosen).
+ */
+export function startingTagSet(form, sets, { hasViews = false, initial = false } = {}) {
+  const ids = (sets || []).map((t) => t.id);
+  const first = !hasViews && ids.length ? ids[0] : NEW_TAG_SET;
+  if (form.tagSetId !== NEW_TAG_SET && !ids.includes(form.tagSetId)) return { ...form, tagSetId: first, names: [] };
+  if (initial && form.tagSetId === NEW_TAG_SET && first !== NEW_TAG_SET && !String(form.word ?? "").trim()) {
+    return { ...form, tagSetId: first };
+  }
+  return form;
+}
+
 const STARTER_MESSAGES = {
   views_exist: "Views were just created by someone else.",
   view_id_used: "Couldn't create the views. Try again.",
