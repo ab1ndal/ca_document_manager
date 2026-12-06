@@ -122,9 +122,9 @@ def test_set_platform_project_change_keeps_audit_rows(pg_store):
 
 
 def test_scratch_tests_do_not_leak_migrations(pg_store):
-    assert db.MIGRATIONS[-1][0] == 17
+    latest = db.MIGRATIONS[-1][0]
     with pg_store._pool.connection() as conn:
-        assert conn.execute("SELECT max(version) FROM schema_migrations").fetchone()[0] == 17
+        assert conn.execute("SELECT max(version) FROM schema_migrations").fetchone()[0] == latest
 
 
 # ---------------------------------------------------------------- scratch databases
