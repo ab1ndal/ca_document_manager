@@ -621,7 +621,7 @@ export default function MainPage({
   const newCount = (counts.new ?? 0) + (counts.updated ?? 0);
   const itemCount = counts.items ?? (data?.items || []).length;
   const reviewCount = (data?.review || []).length;
-  const emptyMessage = viewEmptyMessage({ hasReview: isInc, reviewCount, q: filters.searchText });
+  const emptyMessage = viewEmptyMessage({ hasReview: isInc, reviewCount, q: searchedText });
   const errorText = viewLoadError(v.error, shownView);
   const loadingName = shownView || "this view";
   // Orange flags: chips per active rule (with counts) filter the table to flagged rows.
@@ -959,7 +959,7 @@ export default function MainPage({
                         data={data}
                         fields={tableFields}
                         lookups={lookups}
-                        meta={{ view: shownView, q: filters.searchText, viewId: data?.viewId ?? selectedView?.id }}
+                        meta={{ view: shownView, q: searchedText, viewId: data?.viewId ?? selectedView?.id }}
                         group={exportGroup}
                         api={api}
                         onToast={toast}
