@@ -1,6 +1,6 @@
 import { formatDateTime } from "./dates.js";
 import { columnHeader } from "./fieldCatalog.js";
-import { flagName, rowFlagDefs, topFlagDef } from "./flags.js";
+import { filterByFlags, flagName, rowFlagDefs, topFlagDef } from "./flags.js";
 import { paletteEntry } from "./highlightPalette.js";
 import { reasonLabel, statusLabel } from "./labels.js";
 import { describeSyncError } from "./setup.js";
@@ -10,11 +10,45 @@ const safeName = (s) => String(s || "view").replace(/[^A-Za-z0-9_-]+/g, "_");
 
 /**
  * "<prefix>_<view>_<group>_<stamp>.xlsx": the shown group's slug when there is one (conditions
- * mode), else "<prefix>_<view>_<stamp>.xlsx" as before groups.
+ * mode), else "<prefix>_<view>_<stamp>.xlsx" as before groups. `highlighted`: only the
+ * highlighted rows were exported ("..._Highlighted_<stamp>.xlsx").
  */
-export function exportFileName(prefix, view, group, stamp) {
-  const parts = [prefix, safeName(view), ...(group ? [exportGroupSlug(group)] : []), stamp];
+export function exportFileName(prefix, view, group, stamp, { highlighted = false } = {}) {
+  const parts = [
+    prefix,
+    safeName(view),
+    ...(group ? [exportGroupSlug(group)] : []),
+    ...(highlighted ? ["Highlighted"] : []),
+    stamp,
+  ];
   return `${parts.join("_")}.xlsx`;
+}
+
+/** The highlight filter as the About sheet says it: "Only rows highlighted: A, B". */
+export const highlightedNote = (names) => `Only rows highlighted: ${(names || []).join(", ") || "Highlight"}`;
+
+/**
+ * The view data narrowed to the rows the table's highlight filter shows (`keys`: the chosen
+ * highlight keys; a row with any of them). Both sheets follow it; the About counts are the
+ * exported rows. No keys: the data as it is (the whole group).
+ */
+export function highlightedOnly(data, keys) {
+  if (!Array.isArray(keys) || !keys.length || !data) return data;
+  const items = filterByFlags(data.items || [], keys);
+  const review = filterByFlags(data.review || [], keys);
+  const rows = [...items, ...review];
+  return {
+    ...data,
+    items,
+    review,
+    counts: {
+      ...(data.counts || {}),
+      items: items.length,
+      review: review.length,
+      new: rows.filter((r) => r?.newState === "new").length,
+      updated: rows.filter((r) => r?.newState === "updated").length,
+    },
+  };
 }
 
 const highlightFill = (row, defs) => {
@@ -25,8 +59,9 @@ const highlightFill = (row, defs) => {
 /**
  * Build worksheet descriptions for the Excel export.
  * data: view response; fields: [{key,label,type,enabled,order}];
- * meta: {view, q, exportedAt, group}; `group` names the shown group in About ("Show: <label>"),
- * absent when the response has no groups. Each sheet: {name, columns:[{header,key,type}], rows}.
+ * meta: {view, q, exportedAt, group, highlights?}; `group` names the shown group in About
+ * ("Show: <label>"), absent when the response has no groups; `highlights` (names): the rows were
+ * narrowed to these highlights (About "Filtered"). Each sheet: {name, columns:[{header,key,type}], rows}.
  */
 export function buildSheets(data, fields, meta = {}) {
   const enabled = (fields || [])
@@ -80,6 +115,7 @@ export function buildSheets(data, fields, meta = {}) {
   const about = [
     ["View", meta.view ?? data?.view ?? ""],
     ...(meta.group ? [["Show", exportGroupLabel(meta.group)]] : []),
+    ...(Array.isArray(meta.highlights) ? [["Filtered", highlightedNote(meta.highlights)]] : []),
     ["Search", meta.q ?? ""],
     ["Exported at", formatDateTime(meta.exportedAt ?? new Date())],
     ["Data generated at", formatDateTime(data?.generatedAt)],

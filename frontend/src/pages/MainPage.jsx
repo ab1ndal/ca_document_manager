@@ -32,7 +32,7 @@ import UnsavedChip from "@/components/internal/UnsavedChip";
 import InternalFields from "@/components/internal/InternalFields";
 import { EMPTY_LOOKUPS, normalizeLookups, readCachedLookups, saveCachedLookups } from "@/lib/lookups";
 import { formatDateTime } from "@/lib/dates";
-import { activeFlagDefs, filterByFlags, flagChip, flagCounts, toggleFlag } from "@/lib/flags";
+import { activeFlagDefs, filterByFlags, flagChip, flagCounts, flagName, toggleFlag } from "@/lib/flags";
 import { NotFoundError, TimeoutError, viewPath } from "@/lib/api";
 import { projectKey } from "@/lib/viewCache";
 import { can, isProjectGoneError } from "@/lib/projects";
@@ -723,6 +723,14 @@ export default function MainPage({
     () => selectedFlags.filter((k) => activeFlags.some((d) => d.key === k)),
     [selectedFlags, activeFlags]
   );
+  // The Excel export follows the highlight filter: only the highlighted rows, named in the file.
+  const exportHighlightFilter = useMemo(
+    () =>
+      shownFlags.length
+        ? { keys: shownFlags, names: activeFlags.filter((d) => shownFlags.includes(d.key)).map(flagName) }
+        : null,
+    [shownFlags, activeFlags]
+  );
   // Pending NYA edits shown in their rows; only edited row objects change (one row re-renders).
   const tableRows = useMemo(
     () => rowsWithEdits(filterByFlags(data?.items || [], shownFlags), v.edits),
@@ -1105,6 +1113,7 @@ export default function MainPage({
                         fieldsWarning={catalogMissing ? catalogMissingExportText(catalogMissing) : ""}
                         onBeforeExport={beforeExport}
                         nyaColumns={viewNyaColumns}
+                        highlightFilter={exportHighlightFilter}
                       />
                     ) : null}
                   </div>

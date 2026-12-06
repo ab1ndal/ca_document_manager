@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { buildSheets, exportFileName } from "../exportSheets.js";
+import { buildSheets, exportFileName, highlightedNote, highlightedOnly } from "../exportSheets.js";
 import { normalizeCatalog, resolveColumns } from "../fieldCatalog.js";
 
 describe("buildSheets with catalog-resolved columns", () => {
@@ -184,5 +184,41 @@ describe("NYA columns in the export sheets", () => {
     const fields = [{ key: "nya:s", label: "NYA status", type: "nya-choice", enabled: true, order: 1, internal: status }];
     const [included] = buildSheets({ items: [] }, fields, { view: "INC 3" });
     expect(included.columns[0]).toMatchObject({ key: "nya:s", header: "NYA status", type: "nya-choice", internal: status });
+  });
+});
+
+describe("highlight-filtered export", () => {
+  const data = {
+    items: [{ id: "a", flags: ["late"], newState: "new" }, { id: "b", flags: ["ccd"] }, { id: "c" }],
+    review: [{ id: "d", flags: ["late"], newState: "updated" }, { id: "e" }],
+    counts: { items: 3, review: 2, new: 5, updated: 7 },
+    flagDefs: [{ key: "late", label: "Late", color: "orange", active: true }, { key: "ccd", label: "CCD", color: "teal", active: true }],
+  };
+
+  it("keeps only rows with a chosen highlight, in both sheets, with matching counts", () => {
+    const out = highlightedOnly(data, ["late"]);
+    expect(out.items.map((r) => r.id)).toEqual(["a"]);
+    expect(out.review.map((r) => r.id)).toEqual(["d"]);
+    expect(out.counts).toEqual({ items: 1, review: 1, new: 1, updated: 1 });
+    expect(highlightedOnly(data, ["late", "ccd"]).items.map((r) => r.id)).toEqual(["a", "b"]);
+  });
+
+  it("no chosen highlight: the whole group, unchanged", () => {
+    expect(highlightedOnly(data, [])).toBe(data);
+    expect(highlightedOnly(data, null)).toBe(data);
+  });
+
+  it("About says the rows are filtered and by which highlights", () => {
+    const about = buildSheets(highlightedOnly(data, ["late"]), [], { view: "INC 3", highlights: ["Late"] }).at(-1).rows;
+    expect(about.find((r) => r.item === "Filtered").value).toBe(highlightedNote(["Late"]));
+    expect(highlightedNote(["Late", "CCD"])).toBe("Only rows highlighted: Late, CCD");
+    expect(about.find((r) => r.item === "Included").value).toBe("1");
+    const plain = buildSheets(data, [], { view: "INC 3" }).at(-1).rows;
+    expect(plain.find((r) => r.item === "Filtered")).toBeUndefined();
+  });
+
+  it("the file name says Highlighted", () => {
+    expect(exportFileName("RFI_Export", "INC 3", "all", "S", { highlighted: true })).toBe("RFI_Export_INC_3_All_Highlighted_S.xlsx");
+    expect(exportFileName("RFI_Export", "INC 3", "all", "S", { highlighted: false })).toBe("RFI_Export_INC_3_All_S.xlsx");
   });
 });

@@ -2,7 +2,7 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ChevronDown, Download } from "lucide-react";
-import { exportFileName } from "@/lib/exportSheets";
+import { exportFileName, highlightedOnly } from "@/lib/exportSheets";
 import { buildViewWorkbook, fullNotesData } from "@/lib/exportWorkbook";
 import { formatFileStamp } from "@/lib/dates";
 import { exportInc3Log as runInc3LogExport } from "@/lib/inc3LogExport";
@@ -27,8 +27,22 @@ const download = downloadXlsx;
  * choosing an export return focus to the Export button. While an export runs the button stays
  * focusable (aria-disabled), so focus is never dropped to the page. `fieldsWarning`: said (a
  * warning toast) after the Excel export when columns had to be left out (no field catalog).
+ * `highlightFilter` ({keys, names} or null): the table shows only highlighted rows; the Excel
+ * export then writes only those (both sheets) and says so in About and in the file name.
  */
-const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast, fieldsWarning = "", onBeforeExport, nyaColumns = null }) => {
+const ExportButton = ({
+  data,
+  fields,
+  lookups,
+  meta,
+  group = null,
+  api,
+  onToast,
+  fieldsWarning = "",
+  onBeforeExport,
+  nyaColumns = null,
+  highlightFilter = null,
+}) => {
   const [busy, setBusy] = useState(null); // null | "view" | the log layout's name
   const [open, setOpen] = useState(false);
   // The view's log layouts (one export item each), read when the list opens; null = older
@@ -76,6 +90,7 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast,
   const items = data?.items || [];
   const review = data?.review || [];
   const enabled = items.length > 0 || review.length > 0;
+  const filterKeys = Array.isArray(highlightFilter?.keys) ? highlightFilter.keys : [];
 
   useEffect(() => {
     if (!open) return undefined;
@@ -112,11 +127,15 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast,
       // Loaded on demand: keeps ExcelJS out of the initial bundle.
       const { default: ExcelJS } = await import("exceljs");
       // NYA Notes come cut to a preview in the table: the file gets the whole text.
-      const rows = api ? await fullNotesData(api, data, fields, meta, group, { timeoutMs: FULL_NOTES_TIMEOUT_MS }) : data;
+      const full = api ? await fullNotesData(api, data, fields, meta, group, { timeoutMs: FULL_NOTES_TIMEOUT_MS }) : data;
+      const filtered = filterKeys.length > 0;
+      const rows = filtered ? highlightedOnly(full, filterKeys) : full;
       const exportedAt = new Date();
-      const wb = buildViewWorkbook(ExcelJS, rows, fields, lookups, { ...meta, group }, exportedAt);
-      download(await wb.xlsx.writeBuffer(), exportFileName("RFI_Export", meta?.view, group, formatFileStamp(exportedAt)));
-      auditExport(api, { kind: "excel", view: meta?.view, group, rows: (data?.items?.length || 0) + (data?.review?.length || 0) });
+      const sheetMeta = { ...meta, group, ...(filtered ? { highlights: highlightFilter.names || [] } : {}) };
+      const wb = buildViewWorkbook(ExcelJS, rows, fields, lookups, sheetMeta, exportedAt);
+      const fileName = exportFileName("RFI_Export", meta?.view, group, formatFileStamp(exportedAt), { highlighted: filtered });
+      download(await wb.xlsx.writeBuffer(), fileName);
+      auditExport(api, { kind: "excel", view: meta?.view, group, rows: (rows?.items?.length || 0) + (rows?.review?.length || 0) });
       if (fieldsWarning) onToast?.(fieldsWarning, "warning"); // loud: columns are missing
     } catch (err) {
       console.error("Excel export failed:", err);
@@ -186,7 +205,9 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast,
         <div id={listId} className="absolute right-0 z-20 mt-1 w-64 rounded-xl border border-slate-200 bg-white p-1 shadow-lg">
           <button type="button" className={itemClass} onClick={exportView}>
             Export Excel
-            <span className="block text-xs text-slate-500">This view, with Needs review and About</span>
+            <span className="block text-xs text-slate-500">
+              {filterKeys.length ? "Only the highlighted rows, with Needs review and About" : "This view, with Needs review and About"}
+            </span>
           </button>
           {shownLayouts === undefined && api && viewId ? (
             <p className="px-3 py-2 text-sm text-slate-500" role="status">
