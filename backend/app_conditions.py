@@ -1094,7 +1094,7 @@ def _save_settings(store, ctx: ProjectCtx, name: str, value, expected_version: i
             warning = "rules_not_applied"
     if warning is not None:
         try:
-            ctx.runtime.sync.start_soon("incremental")
+            ctx.runtime.sync.start_soon("incremental", trigger="after_rules")
         except Exception:  # noqa: BLE001 - the next scheduled sync applies them
             logger.warning("project %s: sync after %s save not started", ctx.pid, name,
                            exc_info=True)

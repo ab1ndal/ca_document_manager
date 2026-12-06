@@ -131,27 +131,12 @@ from backend.scheduler import (  # noqa: F401 - re-exported
     FULL_SYNC_TZ,
     Scheduler,
 )
+from backend.version import _BUILD_FILE, _SHA_RE, APP_VERSION, _app_version  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
 UTC = timezone.utc
-_BUILD_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "BUILD")
-_SHA_RE = re.compile(r"[0-9a-f]{7,40}")
 
-
-def _app_version(build_file=_BUILD_FILE) -> str:
-    """`APP_VERSION` (default 2.0.0-dev) plus `+<commit[:12]>` when the deploy package carries
-    `backend/BUILD` (written by CI): /api/health then tells which build is serving."""
-    base = os.environ.get("APP_VERSION", "2.0.0-dev")
-    try:
-        with open(build_file, encoding="utf-8") as f:
-            sha = f.read().strip().lower()
-    except OSError:
-        return base
-    return f"{base}+{sha[:12]}" if _SHA_RE.fullmatch(sha) else base
-
-
-APP_VERSION = _app_version()
 NONCE_COOKIE = "acc_oauth_nonce"
 NONCE_MAX_AGE = 600
 

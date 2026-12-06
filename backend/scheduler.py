@@ -123,8 +123,9 @@ class Scheduler:
         ps.job = None
         res = job.result or {}
         status = res.get("status")
-        logger.info("scheduled %s sync for %s: %s, changed=%s", res.get("mode"), pid, status,
-                    res.get("changed"))
+        # DEBUG: the `sync done` line (runtime) already says all of this
+        logger.debug("scheduled %s sync for %s: %s, changed=%s", res.get("mode"), pid, status,
+                     res.get("changed"))
         if status == "error":
             self._failed(ps)
         elif status in ("ok", "warning"):
@@ -177,7 +178,7 @@ class Scheduler:
                 else:
                     out[pid] = "off_hours"  # only a user's Sync now / on-open refresh syncs
                     continue
-                job = rt.sync.start(mode)
+                job = rt.sync.start(mode, trigger="scheduled")
                 if job is None:  # lock held elsewhere / no free slot / lock checkout timed out
                     logger.info("scheduled %s sync for %s not started now", mode, pid)
                     out[pid] = "running"

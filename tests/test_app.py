@@ -2366,10 +2366,11 @@ class FakeSync:
     def is_running(self) -> bool:
         return self.running
 
-    def start(self, mode: str):
+    def start(self, mode: str, trigger: str = "manual"):
         if self.start_error is not None:
             raise self.start_error
         self.started.append(mode)
+        self.triggers = [*getattr(self, "triggers", []), trigger]
         self.running = True
         self.job = app_mod.SyncJob(mode)
         return self.job
@@ -3564,6 +3565,75 @@ def test_sync_done_line_has_durations_and_acc_calls(env, clock, caplog):
     assert rec["project"] == P and rec["mode"] == "incremental"
     assert rec["status"] in ("ok", "warning") and "total" in rec["durations_ms"]
     assert isinstance(rec["acc"], dict) and rec["acc_calls"] == sum(rec["acc"].values())
+
+
+class StatsClient(FakeClient):
+    """Each search counts as an ACC call, as the real client's http layer records it."""
+
+    def search_rfis(self, body):
+        from backend.acc import stats as _stats
+        _stats.record_call(self.project_id, "POST", "https://x/construction/rfis/v3/search", 200)
+        return super().search_rfis(body)
+
+
+def test_coordinator_sets_trigger_and_acc_calls_on_run(clock):
+    env = make(clock, client_cls=StatsClient)
+    full_sync(env, clock)
+    clock.advance(minutes=5)
+    assert env.http.post(f"{BASE}/views/refresh", headers=AUTH).json()["done"] is True
+    res = env.coord.last_job.result
+    run = env.store.get_sync_run(res["runId"])
+    assert (run["trigger"], run["kind"]) == ("on_open", "incremental")
+    assert run["acc_calls"] >= 1 and run["acc_calls"] == sum(run["acc"].values())
+    job = env.coord.start("incremental")  # a Sync now / direct start
+    assert job.done.wait(5)
+    assert env.store.get_sync_run(job.result["runId"])["trigger"] == "manual"
+    job = env.coord.start_soon("incremental")  # reconnect default
+    assert job.done.wait(5)
+    assert env.store.get_sync_run(job.result["runId"])["trigger"] == "reconnect"
+
+
+def test_sync_thread_log_lines_carry_run_id(env, clock, caplog):
+    import logging as _logging
+    full_sync(env, clock)
+    clock.advance(minutes=5)
+    with caplog.at_level(_logging.INFO):
+        env.http.post(f"{BASE}/views/refresh", headers=AUTH)
+    run_id = env.coord.last_job.result["runId"]
+    assert isinstance(run_id, int)
+    (done,) = [r for r in caplog.records if r.getMessage() == "sync done"]
+    assert done.run == run_id and done.data["run_id"] == run_id
+    sync_lines = [r for r in caplog.records
+                  if r.name in ("backend.sync", "backend.runtime") and r.threadName != "MainThread"
+                  and r.threadName.startswith("sync-")]
+    assert sync_lines and all(r.run == run_id for r in sync_lines)
+
+
+def test_full_sync_prunes_old_runs_once(env, clock, monkeypatch):
+    old = env.store.begin_sync_run(P, "incremental", "scheduled", None)
+    env.store.finish_sync_run(old, "ok", 0, {}, [], None, {})
+    clock.advance(days=91)
+    calls = []
+    real = env.store.prune_sync_runs
+    monkeypatch.setattr(env.store, "prune_sync_runs",
+                        lambda *a: calls.append(a) or real(*a))
+    job = env.coord.start("full")
+    assert job.done.wait(5) and job.result["status"] in ("ok", "warning")
+    assert calls == [(P, clock())] and env.store.get_sync_run(old) is None
+    job = env.coord.start("incremental")
+    assert job.done.wait(5)
+    assert len(calls) == 1  # incremental runs never prune
+
+
+def test_scheduler_passes_scheduled_trigger(env, clock):
+    full_sync(env, clock)
+    sch = _app_scheduler(env, clock)
+    res = _tick_and_join(sch, env.coord)
+    assert env.store.get_sync_run(res["runId"])["trigger"] == "scheduled"
+    rts = _runtimes("A")
+    sch2, _ = _multi(clock, rts)
+    sch2.tick()
+    assert rts["A"].sync.triggers == ["scheduled"]
 
 
 def test_acc_error_on_a_route_is_logged_without_body(env, caplog):
