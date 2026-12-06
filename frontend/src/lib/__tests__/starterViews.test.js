@@ -13,6 +13,7 @@ import {
   incrementRulesNotice,
   legacyModeNote,
   rebuiltToast,
+  tooManyPhasesNotice,
   sharedViewRows,
   starterCards,
   starterRequest,
@@ -191,6 +192,24 @@ describe("listing helpers", () => {
     expect(incrementRulesNotice(withDecisions, false).recheck).toBe(null);
   });
 
+  it("tooManyPhasesNotice lists views too wide for the Increment field, apart from the upgrade", () => {
+    const wide = {
+      views: [
+        { id: "ph-1-a1b2c3", name: "Foundations", visibility: "shared", position: 0, version: 1, incrementFieldTooMany: true },
+        { id: "z-1-a1b2c3", name: "Zone 1", visibility: "shared", position: 1, version: 1, rulesWithoutIncrementField: true },
+      ],
+      notices: [
+        "1 increment view doesn't use the Increment field yet.",
+        "1 increment view has more phases than a rule with the Increment field can hold (up to 6): they keep placing RFIs by title and type.",
+      ],
+    };
+    expect(tooManyPhasesNotice(wide)).toMatch(/^1 increment view has more phases/);
+    expect(incrementRulesNotice(wide, true).text).toBe("1 increment view doesn't use the Increment field yet.");
+    expect(incrementRulesNotice(wide, true).views).toEqual([{ id: "z-1-a1b2c3", version: 1 }]);
+    expect(tooManyPhasesNotice({ views: wide.views })).toMatch(/1 increment view has more phases/);
+    expect(tooManyPhasesNotice(listing)).toBe(null);
+  });
+
   it("rebuiltToast names the updated views and the decisions to look at again", () => {
     expect(rebuiltToast(6, 0)).toBe("6 increment views use the Increment field now.");
     expect(rebuiltToast(1, 1)).toBe("1 increment view uses the Increment field now. 1 decision needs a second look.");
@@ -207,6 +226,9 @@ describe("listing helpers", () => {
     expect(createdToast(7)).toBe("Created 7 views.");
     expect(createdToast(1)).toBe("Created 1 view.");
     expect(describeRebuildError(err({ error: "view_changed" }))).toMatch(/changed meanwhile/);
+    const msg = "7 increment views have more phases than a rule with the Increment field can hold (up to 6): they keep placing RFIs by title and type.";
+    expect(describeRebuildError(err({ error: "too_many_increments", message: msg }))).toBe(msg);
+    expect(describeRebuildError(err({ error: "too_many_increments" }))).toMatch(/more phases than/);
   });
 
   it("never shows an id", () => {

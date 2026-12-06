@@ -233,8 +233,9 @@ def test_views_list_shape(cenv):
     assert set(v) == {"id", "name", "visibility", "mine", "hasReview", "position", "version",
                       "canEdit", "canEditBase", "filter", "baseFilter", "filterSummary",
                       "query", "columns", "rulesWithoutIncrementField",
-                      "decisionsToRecheck"}
+                      "decisionsToRecheck", "incrementFieldTooMany"}
     assert v["rulesWithoutIncrementField"] is False and v["decisionsToRecheck"] == 0
+    assert v["incrementFieldTooMany"] is False
     assert (v["id"], v["name"], v["hasReview"], v["mine"]) == ("inc-3", "INC 3", True, False)
     assert v["filterSummary"] == "All RFIs in scope"
     mine = new_view(cenv, name="Fire", filter=title_has("fire")).json()
@@ -1585,6 +1586,63 @@ def test_increment_rules_rebuild(env, fast_lock):
     group = _rows(env, inc_ids[3])
     assert field_only["id"] in {r["id"] for r in group["items"]}
     assert all(field_only["id"] not in _ids(_rows(env, inc_ids[n])) for n in (1, 2, 4, 5, 6))
+
+
+def test_increment_rules_rebuild_recognises_admin_named_phases(env, fast_lock):
+    """A starter view is recognised by its rule, not its name: phases the admin named are
+    offered the Increment field upgrade and rebuilt like "PH 1"."""
+    _fresh_conditions(env)
+    _synced(env)
+    r = _starter(env, {"preset": "increments", "tagSet": {"word": "PH", "from": 1, "to": 3},
+                       "names": ["Foundations", "Structure", "Envelope"],
+                       "withoutIncrementField": True, "withAll": False})
+    assert r.status_code == 201, r.text
+    _name_increment_field(env)
+    flagged = [v for v in listed(env, PM_AUTH)["views"] if v["rulesWithoutIncrementField"]]
+    assert {v["name"] for v in flagged} == {"Foundations", "Structure", "Envelope"}
+    body = {"views": [{"id": v["id"], "version": v["version"]} for v in flagged]}
+    r = env.http.post(f"{BASE}/views/increment-rules", headers=PM_AUTH, json=body)
+    assert r.status_code == 200, r.text
+    assert "skipped" not in r.json()
+    ts = env.store.get_settings_doc(P, "tag_sets:rfi")["value"][0]
+    row = env.store.get_view_def(P, next(v["id"] for v in flagged if v["name"] == "Structure"))
+    assert row["base_filter"] == PR.increment_base_filter(2, fx.INCREMENT_ATTR, ts)
+
+
+def test_increment_rules_rebuild_with_more_phases_than_the_field_rule_holds(env, fast_lock):
+    """7 phases fit without the Increment field (23) but not with it (6): those views are
+    listed as too many (not offered the upgrade), a rebuild asked for them is a 422
+    `too_many_increments` (never a 500), and they never block views that fit."""
+    _fresh_conditions(env)
+    _synced(env)
+    wide = _starter(env, {"preset": "increments", "tagSet": {"word": "PH", "from": 1, "to": 7},
+                          "withoutIncrementField": True, "withAll": False})
+    assert wide.status_code == 201, wide.text
+    small = _starter(env, {"preset": "increments", "tagSet": {"word": "Zone", "from": 1, "to": 2},
+                           "withoutIncrementField": True, "withAll": False})
+    assert small.status_code == 201, small.text
+    _name_increment_field(env)
+    out = listed(env, PM_AUTH)
+    marks = {v["name"]: (v["rulesWithoutIncrementField"], v["incrementFieldTooMany"])
+             for v in out["views"]}
+    assert marks == {**{f"PH {n}": (False, True) for n in range(1, 8)},
+                     "Zone 1": (True, False), "Zone 2": (True, False)}
+    assert out["notices"] == [
+        "2 increment views don't use the Increment field yet.",
+        "7 increment views have more phases than a rule with the Increment field can hold "
+        "(up to 6): they keep placing RFIs by title and type."]
+    views = {v["name"]: v for v in out["views"]}
+    ask = lambda names: {"views": [{"id": views[n]["id"], "version": views[n]["version"]}  # noqa: E731
+                                   for n in names]}
+    r = env.http.post(f"{BASE}/views/increment-rules", headers=PM_AUTH, json=ask(["PH 7"]))
+    assert r.status_code == 422 and r.json()["error"] == "too_many_increments", r.text
+    assert r.json()["views"] == [{"id": views["PH 7"]["id"], "name": "PH 7"}]
+    r = env.http.post(f"{BASE}/views/increment-rules", headers=PM_AUTH,
+                      json=ask(["PH 1", "Zone 1", "Zone 2"]))
+    assert r.status_code == 200, r.text
+    assert [v["name"] for v in r.json()["views"]] == ["Zone 1", "Zone 2"]
+    assert r.json()["skipped"] == [{"id": views["PH 1"]["id"], "name": "PH 1"}]
+    assert env.store.get_view_def(P, views["PH 1"]["id"])["version"] == views["PH 1"]["version"]
 
 
 @pytest.mark.parametrize("tag_set,want_id", [

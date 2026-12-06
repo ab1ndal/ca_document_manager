@@ -178,7 +178,7 @@ export function sharedViewRows(listing) {
 export function incrementRulesNotice(listing, canEditSettings) {
   const flagged = (Array.isArray(listing?.views) ? listing.views : []).filter((v) => v.rulesWithoutIncrementField === true);
   if (!flagged.length) return null;
-  const text = (Array.isArray(listing?.notices) && listing.notices.find((n) => typeof n === "string" && n))
+  const text = (Array.isArray(listing?.notices) && listing.notices.find((n) => typeof n === "string" && /use the Increment field yet/.test(n)))
     || `${flagged.length} increment ${flagged.length === 1 ? "view doesn't" : "views don't"} use the Increment field yet.`;
   const decisions = flagged.reduce((sum, v) => sum + (Number.isInteger(v.decisionsToRecheck) ? v.decisionsToRecheck : 0), 0);
   return {
@@ -189,6 +189,17 @@ export function incrementRulesNotice(listing, canEditSettings) {
       ? `The rules change, so ${decisions} Accept/Reject ${decisions === 1 ? "decision" : "decisions"} in these views will need a second look.`
       : null,
   };
+}
+
+/**
+ * The listing's note for increment views whose tag set has more phases than a rule with the
+ * Increment field holds (`incrementFieldTooMany`): they can't be upgraded. null when none.
+ */
+export function tooManyPhasesNotice(listing) {
+  const views = (Array.isArray(listing?.views) ? listing.views : []).filter((v) => v.incrementFieldTooMany === true);
+  if (!views.length) return null;
+  const said = Array.isArray(listing?.notices) && listing.notices.find((n) => typeof n === "string" && /more phases than/.test(n));
+  return said || `${views.length} increment ${views.length === 1 ? "view has" : "views have"} more phases than a rule with the Increment field can hold: they keep placing RFIs by title and type.`;
 }
 
 /** The toast after POST /views/increment-rules: `n` views updated, `decisions` to look at again. */
@@ -205,6 +216,9 @@ const REBUILD_MESSAGES = {
 /** Words for a failed POST /views/increment-rules. */
 export function describeRebuildError(err) {
   const code = err?.body?.error;
+  if (code === "too_many_increments") {
+    return typeof err.body.message === "string" && err.body.message ? err.body.message : "These views have more phases than a rule with the Increment field can hold.";
+  }
   return REBUILD_MESSAGES[code] || describeSetupError(err, "Couldn't update the views — please try again.");
 }
 

@@ -178,7 +178,7 @@ def _summary(cond, cctx: ConditionContext) -> str:
 
 
 def _view_json(view: dict, ctx: ProjectCtx, cctx: ConditionContext,
-               flagged: bool = False, recheck: int = 0) -> dict:
+               flagged: bool = False, recheck: int = 0, too_many: bool = False) -> dict:
     me = _me(ctx)
     shared = view["visibility"] == "shared"
     return {
@@ -192,6 +192,9 @@ def _view_json(view: dict, ctx: ProjectCtx, cctx: ConditionContext,
         "query": view.get("query") or "", "columns": view_columns(
             view.get("columns"), cctx.catalog if cctx is not None else None),
         "rulesWithoutIncrementField": flagged,
+        # a starter view without the Increment field whose tag set has more phases than the
+        # rule with the field holds: it can't be upgraded (it keeps reading titles and types)
+        "incrementFieldTooMany": too_many,
         # flagged only: the view's Accept/Reject decisions the rebuilt rule puts up for a
         # second look (`_rebuild_increment_rules`)
         "decisionsToRecheck": recheck,
@@ -228,6 +231,20 @@ def _without_field_notice(k: int) -> str:
             else "1 increment view doesn't use the Increment field yet.")
 
 
+def _too_many_notice(k: int) -> str:
+    cap = presets.max_increment_values(True)
+    views = f"{k} increment views have" if k != 1 else "1 increment view has"
+    return (f"{views} more phases than a rule with the Increment field can hold (up to {cap}): "
+            "they keep placing RFIs by title and type.")
+
+
+def _split_fit(flagged: dict[str, tuple[dict, int]]
+               ) -> tuple[dict[str, tuple[dict, int]], set[str]]:
+    """(the flagged views the rule with the field holds, the ids of those it can't)."""
+    fits = {vid: hit for vid, hit in flagged.items() if presets.fits_increment_field(hit[0])}
+    return fits, set(flagged) - set(fits)
+
+
 def _views_json(store, ctx: ProjectCtx, cctx: ConditionContext | None,
                 notices: list[str] | None = None) -> list[dict]:
     """The user's views; `cctx` None -> built here only when there is a view to summarise
@@ -236,13 +253,15 @@ def _views_json(store, ctx: ProjectCtx, cctx: ConditionContext | None,
     if views and cctx is None:
         cctx = ctx.runtime.views.condition_context()
     # the flag is for whoever can rebuild the rules (`edit_settings`): nobody else pays for it
-    flagged = (_without_field(store, ctx.pid, views, cctx)
-               if allowed(ctx.access, "edit_settings") else {})
+    flagged, too_many = _split_fit(_without_field(store, ctx.pid, views, cctx)
+                                   if allowed(ctx.access, "edit_settings") else {})
     if flagged and notices is not None:
         notices.append(_without_field_notice(len(flagged)))
+    if too_many and notices is not None:
+        notices.append(_too_many_notice(len(too_many)))
     recheck = {vid: _decisions_to_recheck(store, ctx.pid, vid) for vid in flagged}
-    return [_view_json(v, ctx, cctx, v["id"] in flagged, recheck.get(v["id"], 0))
-            for v in views]
+    return [_view_json(v, ctx, cctx, v["id"] in flagged, recheck.get(v["id"], 0),
+                       v["id"] in too_many) for v in views]
 
 
 # ====================================================================== view bodies
@@ -1075,23 +1094,34 @@ def _rebuild_increment_rules(store, ctx: ProjectCtx, body) -> JSONResponse:
         views = {v["id"]: v for v in store.list_views(ctx.pid, KIND, None)}
         flagged = _without_field(store, ctx.pid, list(views.values()), cctx)
         updates = []
+        skipped = []  # views whose tag set has more phases than the rule with the field holds
         recheck = 0
         for item in items:
             view = views.get(item["id"])
             if view is None or item["id"] not in flagged or view["version"] != item["version"]:
                 return _err("view_changed", 409)
             ts, n = flagged[item["id"]]
+            try:  # capacity first: one view that can't take the field never blocks the rest
+                rule = presets.increment_base_filter(n, key, ts)
+            except ValueError:
+                skipped.append({"id": view["id"], "name": view["name"]})
+                continue
             recheck += _decisions_to_recheck(store, ctx.pid, item["id"])
-            updates.append((item["id"], {"base_filter": presets.increment_base_filter(
-                n, key, ts)}, item["version"]))
+            updates.append((item["id"], {"base_filter": rule}, item["version"]))
+        if not updates:
+            return _err("too_many_increments", 422, message=_too_many_notice(len(skipped)),
+                        views=skipped)
         try:
             rows = store.update_views(ctx.pid, updates, ctx.user.upn)
         except (StaleView, KeyError, ValueError):
             return _err("view_changed", 409)
         store.add_audit(ctx.pid, ctx.user.upn, "increment_rules_rebuilt",
                         {"count": len(rows), "fieldKey": key, "decisionsToRecheck": recheck})
-    return _json({"views": [_view_json(r, ctx, cctx) for r in rows],
-                  "decisionsToRecheck": recheck})
+    out = {"views": [_view_json(r, ctx, cctx) for r in rows], "decisionsToRecheck": recheck}
+    if skipped:
+        out["skipped"] = skipped
+        out["message"] = _too_many_notice(len(skipped))
+    return _json(out)
 
 
 def _stale_view(view: dict, ctx: ProjectCtx, cctx: ConditionContext) -> JSONResponse:

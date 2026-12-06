@@ -232,24 +232,48 @@ def inline_tag_set(word: str, lo: int, hi: int) -> dict:
             "misspellings": list(INC_MISSPELLINGS) if inc else []}
 
 
+def fits_increment_field(tag_set: dict) -> bool:
+    """Whether the rule with the Increment field holds every value of `tag_set`."""
+    return len(_values(tag_set)) <= max_increment_values(True)
+
+
+def _review_tags(base: dict) -> set:
+    """The tag set ids a stored base filter's review rule names (a cheap pre-check)."""
+    found = set()
+
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("op") == "has_tag":
+                found.add(node.get("tag"))
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(base.get("review"))
+    return found
+
+
 def preset_increment(view: dict, tag_sets: list[dict]) -> tuple[dict, int] | None:
     """(tag set, n) when `view` is an increment starter view still on the rule without the
-    Increment field: shared, named "{word} {n}" for one of `tag_sets`, an empty filter and a
-    base filter exactly `increment_base_filter(n, None, tag set)` (a hand-edited rule is never
-    matched). Else None."""
+    Increment field: shared, an empty filter and a base filter exactly
+    `increment_base_filter(n, None, tag set)` for some value n of one of `tag_sets` (a
+    hand-edited rule is never matched). Recognised by the rule, never by the view's name (the
+    admin may have named the phase). Else None."""
     if view.get("visibility") != "shared" or view.get("filter") != EMPTY_FILTER:
         return None
     base = view.get("base_filter")
     if not isinstance(base, dict):
         return None
+    named = _review_tags(base)
     for ts in tag_sets:
-        m = re.fullmatch(rf"\s*{re.escape(ts['word'])}\s+(\d+)\s*", str(view.get("name") or ""),
-                         re.IGNORECASE)
-        if m is None:
+        if ts.get("id") not in named:
             continue
-        try:
-            if base == increment_base_filter(int(m.group(1)), None, ts):
-                return ts, int(m.group(1))
-        except ValueError:
-            continue
+        for n in _values(ts):
+            try:
+                if base == increment_base_filter(n, None, ts):
+                    return ts, n
+            except ValueError:
+                break  # wider than any rule holds: no starter view was built from it
     return None

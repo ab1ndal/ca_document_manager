@@ -20,6 +20,7 @@ import {
   phaseValues,
   phaseWord,
   rebuiltToast,
+  tooManyPhasesNotice,
   sharedViewRows,
   starterCards,
   starterRequest,
@@ -271,13 +272,17 @@ export default function ViewsSection({ api, project, listingState, canEditSettin
   };
 
   const notice = incrementRulesNotice(listing, canEditSettings);
+  const tooMany = tooManyPhasesNotice(listing);
   const rebuildRules = async () => {
     if (!notice || rebuild.busy) return;
     setRebuild({ busy: true, error: "" });
     try {
       const res = await api.post("/views/increment-rules", { views: notice.views }, { timeoutMs: TIMEOUT_MS });
       const n = Array.isArray(res?.views) ? res.views.length : notice.views.length;
-      onToast(rebuiltToast(n, res?.decisionsToRecheck), "success");
+      const done = rebuiltToast(n, res?.decisionsToRecheck);
+      // views whose tag set has too many phases for the field were left as they were
+      if (res?.message) onToast(`${done} ${res.message}`, "warning");
+      else onToast(done, "success");
       setRebuild({ busy: false, error: "" });
       await onChanged();
     } catch (err) {
@@ -328,6 +333,7 @@ export default function ViewsSection({ api, project, listingState, canEditSettin
               ) : null}
             </Note>
           ) : null}
+          {tooMany ? <Note tone="info">{tooMany}</Note> : null}
           <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200">
             {rows.map((v) => (
               <li key={v.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-2.5">
