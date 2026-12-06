@@ -1,0 +1,983 @@
+"""The submittal sync (`backend.sync_submittals`, plan Task 6): InMemoryStore (and the Postgres
+store for the `store`-fixture tests, no -n) + a FakeSubmittalSource defined here. Never live
+ACC. RFI state, runs and locks are never touched by a submittal run."""
+from __future__ import annotations
+
+import dataclasses
+import threading
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
+
+import pytest
+
+from backend import submittal_fields, sync_submittals as ss
+from backend.sources.submittals import (ItemPage, Party, ReviewStep, ReviewTask, Revision,
+                                        SourceAccount, SourceError, SubmittalFile,
+                                        SubmittalLookups, record_json)
+from tests import fixtures as fx
+
+UTC = timezone.utc
+P = "sub-1"
+HUB, PLAT = "b.hub-1", "plat-a"
+BY = "admin@nya.com"
+NYA_U = fx.NYA_USER_ID
+NYA_C = "C-NYA"
+OTHER_U = "U-OTHER"
+T0 = datetime(2026, 11, 20, 9, 30, tzinfo=UTC)
+
+
+@pytest.fixture(params=["memory_store", pytest.param("pg_store", marks=pytest.mark.db)])
+def store(request):
+    return request.getfixturevalue(request.param)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_cursor(monkeypatch):
+    monkeypatch.setattr(ss, "_ON_OPEN_CURSOR", {})
+
+
+# ---------------------------------------------------------------- the fake source
+
+def rec(sid: str, *, state="in_review", revision=1, ball=(), updated=T0, number="auto",
+        title=None, manager=None, status_label="auto", unmapped=(), received=None):
+    """A SubmittalRecord. `ball`: (kind, id[, name]) tuples."""
+    parties = tuple(Party(b[0], b[1], b[2] if len(b) > 2 else None) for b in ball)
+    return dataclasses.replace(
+        ss._EMPTY_RECORD, source="fake", source_id=sid,
+        number=f"S-{sid}" if number == "auto" else number, number_sort=sid,
+        title=title or f"Item {sid}", state=state,
+        status_label=(state.title() if status_label == "auto" else status_label),
+        revision=revision, updated_at=updated, ball_in_court=parties,
+        manager=Party(*manager) if manager else None, received_from_submitter=received,
+        unmapped_filled=tuple(unmapped), raw={"id": sid})
+
+
+def task(kind, pid, status="completed", *, responded=None):
+    return ReviewTask(source_id=f"t-{kind}-{pid}", party=Party(kind, pid), status=status,
+                      required=True, response_key=None, response_comment=None,
+                      started_at=T0, responded_at=responded, completed_at=None, due_date=None)
+
+
+def rev(n, tasks=(), *, started=True, step_status="in_progress"):
+    step = ReviewStep(source_id=f"st-{n}", number=1, status=step_status,
+                      started_at=T0 if started else None, completed_at=None, due_date=None,
+                      tasks=tuple(tasks))
+    return Revision(number=n, steps=(step,), received_from_submitter=None, returned_at=None,
+                    response_key=None, manager=None)
+
+
+class FakeSource:
+    name = "fake"
+
+    def __init__(self, records=(), revisions=None, files=None, *, parties=None,
+                 company_known=True, notes=()):
+        self.records = {r.source_id: r for r in records}
+        self.revs = dict(revisions or {})
+        self.file_map = dict(files or {})
+        self.by_id: dict = {}
+        self.hidden: set[str] = set()
+        self.total_extra = 0
+        self.acct = SourceAccount(NYA_U, frozenset(parties or {("user", NYA_U)}),
+                                  company_known, tuple(notes))
+        self.cached = None
+        self.lk = SubmittalLookups(party_names={f"company:{NYA_C}": "NYA",
+                                                "company:C1": "Company One"})
+        self.calls = 0
+        self.log: list[tuple] = []
+        self.mu = threading.Lock()
+        self.list_hook = None
+        self.list_error = None
+        self.account_error = None
+        self.workers = 2
+
+    def _call(self, name, arg=None):
+        with self.mu:
+            self.calls += 1
+            self.log.append((name, arg))
+
+    def names(self, what):
+        return [a for n, a in self.log if n == what]
+
+    def list_items(self, *, updated_from, offset):
+        self._call("list", updated_from)
+        if self.list_hook:
+            self.list_hook()
+        if self.list_error:
+            raise self.list_error
+        rows = [r for sid, r in sorted(self.records.items())
+                if sid not in self.hidden and r.state != "void"
+                and (updated_from is None or (r.updated_at and r.updated_at.date()
+                                              >= updated_from))]
+        page = rows[offset:offset + 50]
+        nxt = offset + len(page)
+        return ItemPage(tuple(page), len(rows) + self.total_extra,
+                        nxt if nxt < len(rows) else None)
+
+    def item(self, sid):
+        self._call("item", sid)
+        if sid in self.by_id:
+            v = self.by_id[sid]
+            if isinstance(v, Exception):
+                raise v
+            return v
+        return self.records.get(sid)
+
+    def revisions(self, sid, *, known=()):
+        self._call("revisions", sid)
+        v = self.revs.get(sid, ())
+        if isinstance(v, Exception):
+            raise v
+        return v
+
+    def files(self, sid):
+        self._call("files", sid)
+        v = self.file_map.get(sid, ())
+        if isinstance(v, Exception):
+            raise v
+        return v
+
+    def lookups(self):
+        self._call("lookups")
+        return self.lk
+
+    def account(self, *, refresh=True):
+        if not refresh and self.cached is not None:
+            return self.cached
+        self._call("account")
+        if self.account_error:
+            raise self.account_error
+        self.cached = self.acct
+        return self.acct
+
+    def download_url(self, source_id, ref):  # pragma: no cover - not used by the sync
+        raise SourceError("not_found")
+
+    def crawl_workers(self, now):
+        return self.workers
+
+
+# ---------------------------------------------------------------- helpers
+
+def env(store, pid=P):
+    store.create_project(pid, "Subs", "acc", BY)
+    store.set_platform_project(pid, HUB, PLAT, "Plat", "US", BY)
+    store.replace_connection(pid, "at", "rt", 3600, NYA_U, "NYA")
+    store.set_item_kinds(pid, ["rfi", "submittal"], BY)
+    return pid
+
+
+def sync(source, store, clock, mode="full", **kw):
+    kw.setdefault("expect_platform", PLAT)
+    return ss.run_submittal_sync(source, store, P, mode, now=clock, **kw)
+
+
+def derived(store, sid):
+    return store.get_submittal_derived(P, sid) or {}
+
+
+def marked(store, sid):
+    return derived(store, sid).get("nya_first_seen_at") is not None
+
+
+def group(store, sid):
+    return derived(store, sid).get("view_group")
+
+
+def sub_state(store, mode="full"):
+    return store.get_sync_state(P, mode, item_kind="submittal") or {}
+
+
+# ====================================================================== full sync
+
+def test_full_sync_inserts_and_marks(store, clock):
+    env(store)
+    src = FakeSource(
+        [rec("1", ball=[("user", NYA_U)]), rec("2", ball=[("user", OTHER_U)]),
+         rec("3", ball=[("user", OTHER_U)])],
+        revisions={"2": (rev(1, [task("company", NYA_C)]),)},
+        parties={("user", NYA_U), ("company", NYA_C)})
+    res = sync(src, store, clock)
+    assert res["status"] == "ok", res
+    assert res["mode"] == "full" and res["counts"]["inserted"] == 3
+    assert marked(store, "1") and group(store, "1") == 1
+    assert derived(store, "1")["nya_seen_source"] == "list"
+    assert marked(store, "2") and group(store, "2") == 2  # reviewed (done): open, with others
+    assert derived(store, "2")["nya_seen_source"] == "detail"
+    assert not marked(store, "3")
+    assert store.item_group_counts(P, "submittal") == {1: 1, 2: 1, 3: 0}
+    # the RFI state and runs are untouched
+    assert store.get_sync_state(P, "full") is None
+    assert store.list_sync_runs([P], None, 50, None) == []
+    assert [r["item_kind"] for r in store.list_sync_runs([P], None, 50, None,
+                                                         item_kind=None)] == ["submittal"]
+
+
+def test_company_ball_in_court_sets_mark(store, clock):
+    env(store)
+    src = FakeSource([rec("1", ball=[("company", NYA_C)]), rec("2", ball=[("role", "R9")])],
+                     parties={("user", NYA_U), ("company", NYA_C)})
+    assert sync(src, store, clock)["status"] == "ok"
+    assert marked(store, "1") and group(store, "1") == 1
+    assert derived(store, "1")["nya_seen_by"] == [f"account:company:{NYA_C}"]
+    assert not marked(store, "2")
+
+
+def test_missing_from_list_read_by_id(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource([rec(s, ball=[("user", NYA_U)]) for s in "ABCDE"])
+    assert sync(src, store, clock)["status"] == "ok"
+    src.hidden = {"B", "C"}
+    src.by_id = {"B": rec("B", state="void"), "C": None}
+    clock.advance(hours=1)
+    res = sync(src, store, clock)
+    assert res["status"] == "ok", res
+    b, c = store.get_submittal(P, "B"), store.get_submittal(P, "C")
+    assert b.state == "void" and b.ignored and b.deleted_at is None
+    assert c.deleted_at is not None
+    assert res["counts"]["deleted"] == 1 and res["counts"]["void"] == 1
+    # over the cap: nothing read, nothing deleted, a warning with the count
+    src.hidden = {"B", "C", "D", "E"}
+    src.log.clear()
+    res = sync(src, store, clock, by_id_cap=0)
+    assert res["status"] == "warning" and "missing_unread:2" in res["warnings"]
+    assert store.get_submittal(P, "D").deleted_at is None
+    assert src.names("item") == []
+    # stored void items missing from the list are never read by id
+    voids = [rec(f"v{i:03d}") for i in range(150)]
+    src2 = FakeSource(voids)
+    store2_pid = "sub-2"
+    env(store, store2_pid)
+    assert ss.run_submittal_sync(src2, store, store2_pid, "full", expect_platform=PLAT,
+                                 now=clock)["status"] == "ok"
+    for r in voids:
+        src2.records[r.source_id] = dataclasses.replace(r, state="void")
+    assert ss.run_submittal_sync(src2, store, store2_pid, "full", expect_platform=PLAT,
+                                 now=clock, by_id_cap=200)["status"] == "ok"
+    assert all(store.get_submittal(store2_pid, r.source_id).state == "void" for r in voids)
+    src2.log.clear()
+    res = ss.run_submittal_sync(src2, store, store2_pid, "full", expect_platform=PLAT,
+                                now=clock)
+    assert res["status"] == "ok" and not any(w.startswith("missing_unread")
+                                             for w in res["warnings"])
+    assert src2.names("item") == []
+
+
+def test_incremental_without_watermark_runs_full(store, clock):
+    env(store)
+    src = FakeSource([rec("1")])
+    res = sync(src, store, clock, mode="incremental")
+    assert res["status"] == "ok" and res["mode"] == "full"
+    assert src.names("list") == [None]
+    assert sub_state(store, "incremental")["watermark"] == T0
+    # on open never runs a full one
+    store2 = "sub-3"
+    env(store, store2)
+    res = ss.run_submittal_sync(src, store, store2, "incremental", expect_platform=PLAT,
+                                now=clock, profile="on_open")
+    assert (res["status"], res["error"]) == ("skipped", ss.FULL_SYNC_REQUIRED)
+
+
+def test_count_mismatch_no_deletes(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource([rec("A"), rec("B")])
+    assert sync(src, store, clock)["status"] == "ok"
+    src.hidden = {"B"}
+    src.total_extra = 1
+    src.log.clear()
+    res = sync(src, store, clock)
+    assert res["status"] == "warning" and ss.SEARCH_COUNT_MISMATCH in res["warnings"]
+    assert store.get_submittal(P, "B").deleted_at is None
+    assert src.names("item") == []
+    assert sub_state(store)["last_success_at"] is not None
+
+
+def test_incremental_window_and_watermark(memory_store, clock):
+    store = memory_store
+    env(store)
+    wm = datetime(2026, 12, 4, 3, 0, tzinfo=UTC)
+    src = FakeSource([rec("1", updated=wm), rec("2", updated=wm - timedelta(days=9))])
+    assert sync(src, store, clock)["status"] == "ok"
+    assert sub_state(store, "incremental")["watermark"] == wm
+    src.log.clear()
+    res = sync(src, store, clock, mode="incremental", profile="manual")
+    assert res["status"] == "ok" and res["mode"] == "incremental"
+    assert src.names("list")[0] == date(2026, 12, 3)
+    src.list_error = RuntimeError("boom")
+    res = sync(src, store, clock, mode="incremental", profile="manual")
+    assert res["status"] == "error"
+    assert sub_state(store, "incremental")["watermark"] == wm
+
+
+def test_unchanged_sync_keeps_generation(store, clock):
+    env(store)
+    src = FakeSource([rec("1", ball=[("user", NYA_U)]), rec("2")],
+                     revisions={"2": (rev(1, [task("user", NYA_U)]),)},
+                     files={"1": (SubmittalFile("f1", "a.pdf", "submission", 1, True, False,
+                                                T0),)})
+    assert sync(src, store, clock)["status"] == "ok"
+    gen = store.view_generation(P, "submittal")
+    versions = store.item_versions(P, "submittal")
+    clock.advance(minutes=10)
+    res = sync(src, store, clock)
+    assert res["status"] == "ok" and res["counts"].get("changed", 0) == 0, res
+    assert store.view_generation(P, "submittal") == gen
+    assert store.item_versions(P, "submittal") == versions
+
+
+# ====================================================================== open pass + slice
+
+def _open_pass_env(store, clock):
+    env(store)
+    old = T0 - timedelta(days=30)
+    x = rec("X", ball=[("user", OTHER_U)], updated=old, manager=("user", NYA_U))
+    y = rec("Y", updated=T0)
+    src = FakeSource([x, y])
+    assert sync(src, store, clock)["status"] == "ok"
+    assert marked(store, "X") and group(store, "X") == 2
+    return src, x
+
+
+def test_open_pass_follows_ball_without_updated_at(store, clock):
+    src, x = _open_pass_env(store, clock)
+    src.records["X"] = dataclasses.replace(x, ball_in_court=(Party("user", NYA_U),))
+    res = sync(src, store, clock, mode="incremental", profile="background")
+    assert res["status"] == "ok", res
+    assert group(store, "X") == 1
+    # back to others, then on open within the budget
+    src.records["X"] = x
+    assert sync(src, store, clock, mode="incremental", profile="background")["status"] == "ok"
+    assert group(store, "X") == 2
+    src.records["X"] = dataclasses.replace(x, ball_in_court=(Party("user", NYA_U),))
+    before = src.calls
+    res = sync(src, store, clock, mode="incremental", profile="on_open")
+    assert res["status"] == "ok", res
+    assert group(store, "X") == 1
+    assert src.calls - before <= ss.ON_OPEN_CALL_BUDGET
+    # a quiet open pass moves nothing
+    gen = store.view_generation(P, "submittal")
+    assert sync(src, store, clock, mode="incremental", profile="background")["status"] == "ok"
+    assert store.view_generation(P, "submittal") == gen
+
+
+def test_open_slice_rereads_detail_when_task_changes(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource([rec("X", ball=[("user", OTHER_U)]), rec("Y", ball=[("user", NYA_U)])],
+                     revisions={"X": (rev(1, [task("user", OTHER_U, "in_progress")]),)})
+    assert sync(src, store, clock)["status"] == "ok"
+    assert not marked(store, "X")
+    src.revs["X"] = (rev(1, [task("user", NYA_U, "in_progress")]),)
+    res = sync(src, store, clock, mode="incremental", profile="background")
+    assert res["status"] == "ok"
+    assert marked(store, "X") and group(store, "X") == 1
+
+
+# ====================================================================== kinds side by side
+
+def test_concurrent_kinds_both_ok(memory_store, clock):
+    from backend.sync import NO_PICK_CHECK, run_sync
+    from tests.fakes import FakeAcc
+
+    store = memory_store
+    env(store)
+    entered, release = threading.Event(), threading.Event()
+
+    def hook():
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+
+    src = FakeSource([rec("1", ball=[("user", NYA_U)])])
+    src.list_hook = hook
+    out = {}
+    t = threading.Thread(target=lambda: out.update(sub=sync(src, store, clock)))
+    t.start()
+    assert entered.wait(10)
+    acc = FakeAcc([fx.make_rfi()], types=fx.RFI_TYPES, now=clock)
+    rfi = run_sync(acc, store, P, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    release.set()
+    t.join(10)
+    assert rfi["status"] == "ok" and out["sub"]["status"] == "ok"
+    runs = store.list_sync_runs([P], None, 50, None, item_kind=None)
+    assert {(r["item_kind"], r["status"]) for r in runs} == {("rfi", "ok"),
+                                                              ("submittal", "ok")}
+    assert all(not r.get("stopped") for r in runs)
+    assert [r["id"] for r in store.list_sync_runs([P], None, 50, None)] == [rfi["runId"]]
+    assert store.get_sync_state(P, "full")["status"] == "ok"
+    assert sub_state(store)["status"] == "ok"
+
+
+def test_lock_busy_skips(store, clock):
+    env(store)
+    src = FakeSource([rec("1")])
+    with store.try_sync_lock(P, kind="submittal") as held:
+        assert held is not None
+        res = sync(src, store, clock)
+        assert res["status"] == "skipped" and src.calls == 0
+    with store.try_sync_lock(P) as rfi:  # the RFI lock was never taken
+        assert rfi is not None
+    assert sub_state(store) == {}
+
+
+def test_lock_passed_in_is_used(memory_store, clock, monkeypatch):
+    store = memory_store
+    env(store)
+    src = FakeSource([rec("1")])
+    with store.try_sync_lock(P, kind="submittal") as held:
+        calls = []
+        real = store.try_sync_lock
+        monkeypatch.setattr(store, "try_sync_lock",
+                            lambda *a, **k: calls.append(k) or real(*a, **k))
+        res = sync(src, store, clock, lock=held, trigger="scheduled")
+        assert res["status"] == "ok" and calls == []
+        monkeypatch.setattr(store, "try_sync_lock", real)
+        assert sync(src, store, clock)["status"] == "skipped"
+    runs = store.list_sync_runs([P], None, 50, None, item_kind="submittal")
+    assert runs[-1]["trigger"] == "scheduled"
+
+
+def test_disabled_kind_or_changed_pick_skips(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource([rec("1")])
+    res = sync(src, store, clock, expect_platform="plat-b")
+    assert (res["status"], res["error"]) == ("skipped", ss.PLATFORM_PICK_CHANGED)
+    store.set_item_kinds(P, ["rfi"], BY)
+    res = sync(src, store, clock)
+    assert (res["status"], res["error"]) == ("skipped", ss.PLATFORM_PICK_CHANGED)
+    assert src.calls == 0 and sub_state(store) == {}
+
+
+# ====================================================================== warnings + errors
+
+def test_company_unknown_warns(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource([rec("1")], company_known=False, notes=("nya_company_unknown",
+                                                             "admin_users_forbidden"))
+    res = sync(src, store, clock)
+    assert res["status"] == "warning"
+    assert res["warnings"].count(ss.NYA_COMPANY_UNKNOWN) == 1
+    assert "admin_users_forbidden" in res["warnings"]
+    store.put_settings_doc(P, "nya_parties:submittal", [["company", "C1"]], 0, BY)
+    res = sync(src, store, clock)
+    assert ss.NYA_COMPANY_UNKNOWN not in res["warnings"]
+
+
+def test_unknown_state_warns(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource([rec("1", state="unknown", status_label="Weird", ball=[("user", NYA_U)]),
+                      rec("2", state="unknown", status_label="Weird")])
+    res = sync(src, store, clock)
+    assert res["status"] == "warning"
+    assert res["warnings"].count("unknown_state:Weird") == 1
+    assert store.get_submittal(P, "1").state == "unknown"
+    assert group(store, "1") == 2  # never dropped: open, with others
+
+
+def test_unmapped_source_field_warns(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource([rec("1", unmapped=("brandNewField",)),
+                      rec("2", unmapped=("brandNewField",))])
+    res = sync(src, store, clock)
+    assert res["status"] == "warning"
+    assert res["warnings"].count("unmapped_source_field:brandNewField") == 1
+    assert store.get_submittal(P, "1") is not None
+
+
+def test_detail_403_marks_inaccessible_once(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource([rec("1", ball=[("user", NYA_U)])],
+                     revisions={"1": SourceError("forbidden", status=403)})
+    assert sync(src, store, clock)["status"] == "ok"
+    first = store.get_submittal(P, "1").inaccessible_at
+    assert first is not None and store.get_submittal(P, "1").ignored
+    assert group(store, "1") is None
+    clock.advance(hours=1)
+    res = sync(src, store, clock)
+    assert res["status"] == "ok" and res["counts"].get("detail_failed", 0) == 0
+    assert store.get_submittal(P, "1").inaccessible_at == first
+    src.revs["1"] = ()  # readable again: the mark is cleared by the next read
+    assert sync(src, store, clock)["status"] == "ok"
+    assert store.get_submittal(P, "1").inaccessible_at is None and group(store, "1") == 1
+
+
+def test_detail_failing_stops(memory_store, clock):
+    store = memory_store
+    env(store)
+    items = [rec(f"{i:02d}") for i in range(20)]
+    src = FakeSource(items, revisions={r.source_id: SourceError("failed", status=500)
+                                       for r in items})
+    res = sync(src, store, clock)
+    assert (res["status"], res["error"]) == ("error", ss.DETAIL_FAILING)
+    assert sub_state(store, "incremental").get("watermark") is None
+    assert sub_state(store)["last_success_at"] is None
+
+
+def test_error_status_words(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource([rec("1")])
+    src.account_error = SourceError("not_supported", status=404)
+    res = sync(src, store, clock)
+    assert (res["status"], res["error"]) == ("error", ss.SUBMITTALS_UNAVAILABLE)
+    src.account_error = SourceError("forbidden", status=403)
+    res = sync(src, store, clock)
+    assert (res["status"], res["error"]) == ("error", ss.SUBMITTALS_FORBIDDEN)
+    runs = store.list_sync_runs([P], None, 50, None, item_kind="submittal")
+    assert {r["status"] for r in runs} <= {"ok", "warning", "error", "skipped", "incomplete"}
+    assert not {"partial", "failed"} & {r["status"] for r in runs}
+
+
+def test_first_full_warning_counts_as_success(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource([rec("A"), rec("B")], company_known=False)
+    src.total_extra = 3
+    res = sync(src, store, clock)
+    assert res["status"] == "warning"
+    assert {ss.SEARCH_COUNT_MISMATCH, ss.NYA_COMPANY_UNKNOWN} <= set(res["warnings"])
+    assert sub_state(store)["last_success_at"] is not None
+    assert store.get_submittal(P, "A").deleted_at is None
+
+
+# ====================================================================== detail crawls
+
+def test_revisions_404_checks_by_id(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource([rec("A"), rec("B")],
+                     revisions={"A": SourceError("not_found", status=404),
+                                "B": SourceError("not_found", status=404)})
+    src.by_id = {"A": None, "B": rec("B", state="void")}
+    res = sync(src, store, clock)
+    assert res["status"] == "ok", res
+    assert store.get_submittal(P, "A").deleted_at is not None
+    assert store.get_submittal(P, "B").state == "void"
+    assert res["counts"].get("detail_failed", 0) == 0
+
+
+def test_past_revision_reviewer_marks(store, clock):
+    env(store)
+    src = FakeSource([rec("1", revision=1, ball=[("user", OTHER_U)])],
+                     revisions={"1": (rev(0, [task("company", NYA_C)]),
+                                      rev(1, [task("user", OTHER_U, "in_progress")]))},
+                     parties={("user", NYA_U), ("company", NYA_C)})
+    assert sync(src, store, clock)["status"] == "ok"
+    d = derived(store, "1")
+    assert d["nya_first_seen_at"] is not None and d["nya_seen_source"] == "detail"
+    assert d["view_group"] == 2
+    src.records["1"] = rec("1", revision=1, state="closed", ball=[])
+    assert sync(src, store, clock)["status"] == "ok"
+    assert group(store, "1") == 3
+
+
+def test_received_responded_only_for_marked(memory_store, clock):
+    store = memory_store
+    env(store)
+    responded = T0 + timedelta(days=2)
+    src = FakeSource([rec("1"), rec("2")],
+                     revisions={"1": (rev(1, [task("user", NYA_U, responded=responded)]),),
+                                "2": (rev(1, [task("user", OTHER_U, responded=responded)]),)})
+    assert sync(src, store, clock)["status"] == "ok"
+    assert derived(store, "1")["received_at"] == T0
+    assert derived(store, "1")["responded_at"] == responded
+    assert derived(store, "2")["received_at"] is None
+
+
+def test_crawl_workers_never_touch_store(memory_store, clock):
+    store = memory_store
+    env(store)
+    items = [rec(f"{i:02d}") for i in range(20)]
+    src = FakeSource(items, revisions={r.source_id: (rev(1, [task("user", NYA_U)]),)
+                                       for r in items},
+                     files={r.source_id: (SubmittalFile("f", "a.pdf", "submission", 1, True,
+                                                        False, T0),) for r in items})
+    src.workers = 3
+    main = threading.get_ident()
+    seen = set()
+
+    class Recorder:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            attr = getattr(self._inner, name)
+            if not callable(attr):
+                return attr
+
+            def call(*a, **k):
+                seen.add((name, threading.get_ident()))
+                return attr(*a, **k)
+            return call
+
+    worker_threads = set()
+    real_rev = src.revisions
+
+    def revisions(sid, *, known=()):
+        worker_threads.add(threading.get_ident())
+        return real_rev(sid, known=known)
+    src.revisions = revisions
+    res = ss.run_submittal_sync(src, Recorder(store), P, "full", expect_platform=PLAT,
+                                now=clock)
+    assert res["status"] == "ok" and res["counts"]["detail_read"] == 20
+    assert main not in worker_threads  # the source was called from workers
+    assert {t for _, t in seen} == {main}
+
+
+def test_quiet_background_incremental_keeps_caches(store, clock):
+    env(store)
+    items = [rec(f"{i}", ball=[("user", NYA_U)] if i % 2 else [("user", OTHER_U)])
+             for i in range(6)]
+    src = FakeSource(items, revisions={r.source_id: (rev(1, [task("user", NYA_U,
+                                                                  "in_progress")]),)
+                                       for r in items},
+                     files={r.source_id: (SubmittalFile("f", "a.pdf", "submission", 1, True,
+                                                        False, T0),) for r in items})
+    assert sync(src, store, clock)["status"] == "ok"
+    assert sync(src, store, clock, mode="incremental", profile="background")["status"] == "ok"
+    gen = store.view_generation(P, "submittal")
+    versions = store.item_versions(P, "submittal")
+    clock.advance(minutes=10)
+    res = sync(src, store, clock, mode="incremental", profile="background")
+    assert res["status"] == "ok"
+    assert res["counts"].get("detail_read", 0) > 0  # the slice re-read them
+    assert store.view_generation(P, "submittal") == gen
+    assert store.item_versions(P, "submittal") == versions
+
+
+# ====================================================================== caps + profiles
+
+def _many(n, **kw):
+    return [rec(f"{i:04d}", **kw) for i in range(n)]
+
+
+def test_incremental_caps_before_first_read(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource(_many(300))
+    assert sync(src, store, clock, detail_cap=0, files_cap=0, open_slice=0)["status"] == "ok"
+    assert src.names("revisions") == []
+    assert store.get_sync_state(P, "full", item_kind="submittal")["detail_complete_at"] is None
+    for profile, most in (("background", 24 + 40), ("manual", 24), ("on_open", 24)):
+        src.log.clear()
+        res = sync(src, store, clock, mode="incremental", profile=profile)
+        assert res["status"] == "ok", (profile, res)
+        assert 0 < len(src.names("revisions")) <= most, profile
+        assert len(src.names("files")) <= 24
+        if profile != "background":
+            assert len(src.names("revisions")) <= 24
+
+
+def test_manual_profile_no_budget(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource(_many(300))
+    assert sync(src, store, clock, detail_cap=0, files_cap=0, open_slice=0)["status"] == "ok"
+    src.log.clear()
+    before = src.calls
+    res = sync(src, store, clock, mode="incremental", profile="manual")
+    assert res["status"] == "ok" and "budget_stopped" not in res["counts"]
+    assert src.calls - before > ss.ON_OPEN_CALL_BUDGET
+    assert src.names("lookups") and src.names("account")
+    assert len(src.names("list")) >= 12  # window + the whole open pass
+
+
+def test_on_open_call_budget(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource(_many(300))
+    assert sync(src, store, clock, detail_cap=0, files_cap=0, open_slice=0)["status"] == "ok"
+    src.log.clear()
+    before = src.calls
+    res = sync(src, store, clock, mode="incremental", profile="on_open")
+    assert res["status"] == "ok", res
+    assert res["counts"].get("budget_stopped") == 1
+    assert src.calls - before <= ss.ON_OPEN_CALL_BUDGET
+    assert src.names("lookups") == [] and src.names("account") == []
+
+
+# ====================================================================== backfill + first crawl
+
+def test_backfill_detail_batches_and_resumes(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource(_many(5))
+    assert sync(src, store, clock, detail_cap=0, files_cap=0, open_slice=0)["status"] == "ok"
+    sleeps = []
+    res = ss.backfill_submittal_details(src, store, P, expect_platform=PLAT, batch=2,
+                                        yield_seconds=7, max_batches=1, now=clock,
+                                        sleep=sleeps.append)
+    assert res["status"] == "incomplete" and res["pending"] == 3
+    assert len(src.names("revisions")) == 2 and sleeps == []
+    res = ss.backfill_submittal_details(src, store, P, expect_platform=PLAT, batch=2,
+                                        yield_seconds=7, now=clock, sleep=sleeps.append)
+    assert res["status"] == "ok" and res["pending"] == 0 and res["batches"] == 2
+    assert sleeps == [7]
+    assert len(src.names("revisions")) == 5
+    assert sub_state(store)["detail_complete_at"] is not None
+
+
+def test_first_full_sync_reads_all_detail(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource(_many(700))
+    res = sync(src, store, clock)
+    assert res["status"] == "ok"
+    first = len(src.names("revisions"))
+    assert 600 <= first <= 600 + 40  # the cap (+ the open slice)
+    assert sub_state(store)["detail_complete_at"] is None
+    free_during_yield = []
+
+    def sleep(_s):
+        with store.try_sync_lock(P, kind="submittal") as held:
+            free_during_yield.append(held is not None)
+
+    src.log.clear()
+    out = ss.first_detail_crawl(src, store, P, expect_platform=PLAT, now=clock, sleep=sleep)
+    batches = -(-(700 - first) // 25)
+    assert out["status"] == "ok" and out["batches"] == batches
+    assert len(src.names("revisions")) == 700 - first
+    assert free_during_yield == [True] * (batches - 1)
+    assert sub_state(store)["detail_complete_at"] is not None
+    src.log.clear()
+    clock.advance(days=1)
+    assert sync(src, store, clock)["status"] == "ok"
+    assert len(src.names("revisions")) <= 40  # the slice only
+    assert ss.first_detail_crawl(src, store, P, expect_platform=PLAT, now=clock) is None
+
+
+def test_uncapped_detail_once_per_day(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource(_many(30))
+    assert sync(src, store, clock, detail_cap=0, files_cap=0, open_slice=0)["status"] == "ok"
+    with store.try_sync_lock(P, kind="submittal"):
+        out = ss.first_detail_crawl(src, store, P, expect_platform=PLAT, now=clock,
+                                    sleep=lambda s: None, lock_wait=0)
+    assert out["status"] == "incomplete"
+    st = sub_state(store)
+    assert st["detail_complete_at"] is None
+    assert st["uncapped_detail_on"] == ss.pacific_date(clock())
+    assert ss.first_detail_crawl(src, store, P, expect_platform=PLAT, now=clock) is None
+    clock.advance(days=1)
+    out = ss.first_detail_crawl(src, store, P, expect_platform=PLAT, now=clock,
+                                sleep=lambda s: None)
+    assert out["status"] == "ok"
+    assert sub_state(store)["detail_complete_at"] is not None
+
+
+def test_failing_item_still_completes_first_read(memory_store, clock):
+    store = memory_store
+    env(store)
+    items = _many(29) + [rec("bad", ball=[("user", NYA_U)])]
+    src = FakeSource(items, revisions={"bad": SourceError("failed", status=500)})
+    assert sync(src, store, clock, detail_cap=0, files_cap=0, open_slice=0)["status"] == "ok"
+    out = ss.first_detail_crawl(src, store, P, expect_platform=PLAT, now=clock,
+                                sleep=lambda s: None)
+    assert out["status"] == "warning", out
+    assert "detail_failing_items:1" in out["warnings"]
+    assert ss._exit_code(out) == 0
+    assert sub_state(store)["detail_complete_at"] is not None
+    assert store.item_health(P, "submittal")["detail_failing"] == 1
+    assert "bad" in store.submittal_detail_due(P, limit=100, open_slice=0, now=clock())
+
+
+# ====================================================================== parties + names
+
+def test_sync_stores_account_parties(store, clock, monkeypatch):
+    env(store)
+    src = FakeSource([rec("1", ball=[("company", "C1")])],
+                     parties={("user", NYA_U), ("company", "C1")})
+    assert sync(src, store, clock)["status"] == "ok"
+    state = store.get_kind_state(P, "submittal")
+    assert state["account_parties"] == [{"kind": "company", "id": "C1"},
+                                        {"kind": "user", "id": NYA_U}]
+    assert state["company_role_known"] is True
+    gen = store.view_generation(P, "submittal")
+    results = []
+    real = store.set_kind_state
+
+    def spy(*a, **k):
+        out = real(*a, **k)
+        results.append((k, out))
+        return out
+    monkeypatch.setattr(store, "set_kind_state", spy)
+    assert sync(src, store, clock)["status"] == "ok"
+    assert results and all(out is False for _, out in results)
+    monkeypatch.delattr(store, "set_kind_state")
+    assert store.view_generation(P, "submittal") == gen
+
+
+def test_party_hash_change_rederives_at_sync_start(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource([rec("1", ball=[("company", "C1")])])
+    res = sync(src, store, clock)
+    assert not marked(store, "1")
+    src.acct = dataclasses.replace(src.acct, parties=frozenset({("user", NYA_U),
+                                                                ("company", "C1")}))
+    src.hidden = {"1"}  # not listed: only the re-derivation can mark it
+    res = sync(src, store, clock, mode="incremental", profile="manual", open_pass=False)
+    assert res["counts"].get("rederived", 0) > 0
+    assert marked(store, "1") and group(store, "1") == 1
+    res = sync(src, store, clock, mode="incremental", profile="manual", open_pass=False)
+    assert "rederived" not in res["counts"]
+
+
+def test_rederive_marks_closed_item_from_stored_revisions(store, clock):
+    env(store)
+    src = FakeSource([rec("1", state="closed", ball=[])],
+                     revisions={"1": (rev(1, [task("company", "C1")]),)})
+    assert sync(src, store, clock)["status"] == "ok"
+    assert not marked(store, "1")
+    nya = frozenset({("user", NYA_U), ("company", "C1")})
+    out = ss.rederive_submittals(store, P, nya=nya, setup_parties=frozenset({("company", "C1")}),
+                                 scope_pred=ss.all_in_scope, now=clock)
+    assert out["marked"] == 1
+    assert marked(store, "1") and group(store, "1") == 3
+    assert derived(store, "1")["nya_seen_by"] == ["setup:company:C1"]
+    # removing the setup party unmarks only what it alone marked
+    out = ss.rederive_submittals(store, P, nya=frozenset({("user", NYA_U)}),
+                                 setup_parties=frozenset(), scope_pred=ss.all_in_scope,
+                                 now=clock, removed_setup=frozenset({("company", "C1")}))
+    assert out["unmarked"] == 1 and not marked(store, "1")
+
+
+def test_company_name_learned_from_users():
+    def ball(cid, *users):
+        return [{"role": "ball", "kind": "company", "id": cid}] + [
+            {"role": "ball", "kind": "user", "id": u} for u in users]
+    people = {"u1": "HBW", "u2": "HBW", "u3": "Acme"}
+    one = {"a": ball("C1", "u1")}
+    companies, _, warnings = ss.build_party_names(one, people, {}, {})
+    assert "C1" not in companies and "unnamed_companies:1" in warnings
+    two = {"a": ball("C1", "u1"), "b": ball("C1", "u2")}
+    companies, _, warnings = ss.build_party_names(two, people, {}, {})
+    assert companies["C1"] == {"name": "HBW", "source": "learned"}
+    assert not warnings
+    three = {**two, "c": ball("C1", "u3")}
+    companies, _, warnings = ss.build_party_names(three, people, {}, {})
+    assert "C1" not in companies
+    assert "company_name_conflict:1" in warnings
+
+
+def test_company_payload_name_wins():
+    parties = {"a": [{"role": "ball", "kind": "company", "id": "C1", "name": "Payload Co"},
+                     {"role": "ball", "kind": "user", "id": "u1"}],
+               "b": [{"role": "ball", "kind": "company", "id": "C1"},
+                     {"role": "ball", "kind": "user", "id": "u2"}]}
+    companies, _, _ = ss.build_party_names(parties, {"u1": "HBW", "u2": "HBW"},
+                                           {"company:C1": "Admin Co"}, {})
+    assert companies["C1"] == {"name": "Payload Co", "source": "payload"}
+    companies, roles, _ = ss.build_party_names(
+        {"a": [{"role": "ball", "kind": "role", "id": "R1"}]}, {},
+        {"company:C2": "Admin Co", "role:R1": "Architect"}, {})
+    assert companies["C2"]["source"] == "admin" and roles["R1"]["name"] == "Architect"
+
+
+def test_sync_learns_company_names(memory_store, clock):
+    store = memory_store
+    env(store)
+    store.merge_people(P, {"u1": "Ann", "u2": "Bob"}, "export",
+                       companies={"u1": "HBW", "u2": "HBW"})
+    src = FakeSource([rec("1", ball=[("company", "C7"), ("user", "u1")]),
+                      rec("2", ball=[("company", "C7"), ("user", "u2")]),
+                      rec("3", ball=[("company", "C8")])])
+    res = sync(src, store, clock)
+    assert "unnamed_companies:1" in res["warnings"]
+    names = store.get_submittal_lookups(P)["company_names"]
+    assert names["C7"] == {"name": "HBW", "source": "learned"} and "C8" not in names
+
+
+# ====================================================================== fields
+
+def test_builtin_field_types():
+    from backend.conditions.model import OPERATORS
+
+    keys = [f["key"] for f in submittal_fields.BUILTIN_FIELDS]
+    assert len(keys) == len(set(keys))
+    for f in submittal_fields.BUILTIN_FIELDS:
+        assert f["type"] in submittal_fields.FIELD_TYPES, f
+        assert f["type"] != "array[object]"
+        assert f["name"] and "label" not in f
+        assert f["value_kind"] in OPERATORS, f
+    by = {f["key"]: f for f in submittal_fields.BUILTIN_FIELDS}
+    assert by["description"]["type"] == "string"
+    assert {by[k]["type"] for k in ("ballInCourt", "reviewers", "watchers")} == {"partylist"}
+    for k in ("state", "type", "response", "specSection", "package"):
+        assert by[k]["value_kind"] == "options"
+    for k in ("revision", "daysHeld", "attachmentsCount", "leadTimeDays"):
+        assert by[k]["value_kind"] == "number"
+
+
+def test_party_fields_are_text_kind():
+    by = {f["key"]: f for f in submittal_fields.BUILTIN_FIELDS}
+    for k in ("ballInCourt", "reviewers", "watchers", "manager", "subcontractor"):
+        assert by[k]["value_kind"] == "text"
+
+
+def test_every_record_key_has_a_field():
+    import json
+    from pathlib import Path
+
+    from backend.acc.submittals import record_from_acc
+    from backend.sources.submittals import RECORD_ONLY_KEYS
+
+    payload = json.loads((Path(__file__).parent / "fixtures" / "submittals" / "item.json")
+                         .read_text(encoding="utf-8"))
+    data = record_json(record_from_acc(payload))
+    missing = [k for k, v in data.items() if v not in (None, [], {})
+               and k not in RECORD_ONLY_KEYS and k not in submittal_fields.BUILTIN_KEYS]
+    assert missing == []
+    for k in ("receivedFromSubmitter", "respondedAt", "watchers", "createdAt"):
+        assert k in submittal_fields.BUILTIN_KEYS
+    # every record key (filled or not) has a field
+    assert set(data) - set(RECORD_ONLY_KEYS) <= submittal_fields.BUILTIN_KEYS
+
+
+# ====================================================================== CLI
+
+@contextmanager
+def _cli(monkeypatch, store, source):
+    from backend.acc import submittals as acc_submittals
+
+    rates = []
+    monkeypatch.setattr(acc_submittals, "set_process_rate", rates.append)
+    monkeypatch.setattr(ss, "_open", lambda pid: (store, None, lambda: (source, PLAT)))
+    yield rates
+
+
+def test_cli_exit_codes(memory_store, clock, monkeypatch):
+    from backend.acc import submittals as acc_submittals
+
+    store = memory_store
+    monkeypatch.setattr(ss.sync_core, "_utcnow", clock)
+    src = FakeSource([rec("1")])
+    with _cli(monkeypatch, store, src) as rates:
+        assert ss.main(["--project", P, "--mode", "full"]) == 2  # unknown project
+        assert rates == [acc_submittals.CLI_PER_MINUTE]
+        store.create_project(P, "Subs", "acc", BY)
+        store.set_platform_project(P, HUB, PLAT, "Plat", "US", BY)
+        store.replace_connection(P, "at", "rt", 3600, NYA_U, "NYA")
+        assert ss.main(["--project", P, "--mode", "full"]) == 2  # not enabled
+        store.set_item_kinds(P, ["rfi", "submittal"], BY)
+        src.account_error = SourceError("not_supported", status=404)
+        assert ss.main(["--project", P, "--mode", "full"]) == 2  # no submittals there
+        src.account_error = SourceError("failed", status=500)
+        assert ss.main(["--project", P, "--mode", "full"]) == 1  # error: run again
+        src.account_error = None
+        src.acct = dataclasses.replace(src.acct, company_role_known=False)
+        assert ss.main(["--project", P, "--mode", "full"]) == 0  # warning
+        src.records["2"] = rec("2")  # stored, its detail never read
+        assert sync(src, store, clock, detail_cap=0, open_slice=0)["status"] == "warning"
+        with store.try_sync_lock(P, kind="submittal"):
+            assert ss.main(["--project", P, "--mode", "incremental"]) == 1  # skipped
+            monkeypatch.setattr(ss, "BACKFILL_LOCK_WAIT_SECONDS", 0.0)
+            assert ss.main(["--project", P, "--backfill-detail"]) == 1  # incomplete
+        assert ss.main(["--project", P, "--backfill-detail"]) == 0
