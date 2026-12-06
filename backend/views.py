@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from backend import highlights, inc3_log, obs
+from backend import highlights, inc3_log, nya_ball, obs
 from backend.internal_columns import NOTES_PREVIEW, parse_key, split_fields
 from backend.internal_overlay import overlay
 from backend.attachments import display_files
@@ -90,7 +90,7 @@ INC3_LOG_FIELD = "inc3Log"
 # NYA's first response at/after "Received by NYA" (`inc3_log.first_response_at`); a table
 # column only, never a condition field (`acc.fields.VIEW_ONLY_KEYS`)
 RESPONDED_FIELD = "respondedByNyaAt"
-# "Back with NYA since" (`inc3_log.back_with_nya_since`): selectable like the NYA date
+# "Back with NYA since" (`nya_ball.back_with_nya_since`): selectable like the NYA date
 # columns; every row back with NYA also carries the `_backWithNya` marker, whatever `fields`
 BACK_FIELD = "backWithNyaSince"
 # compiled view plans + scope tests of `listed_in_view` (per service, small LRU)
@@ -1356,6 +1356,9 @@ class ViewService:
             "option_map": option_map,
             "date_keys": catalog.date_keys(),
             "catalog": catalog,
+            # when the project last switched into conditions mode: an earlier group-1 stamp
+            # is no observed entry ("Back with NYA", `nya_ball.observed_entry`)
+            "conditions_since": self.store.conditions_since(self.project_id),
         }
 
     @staticmethod
@@ -1429,9 +1432,10 @@ class ViewService:
         row.update(meta)
         row["newState"] = new_state
         row["flags"] = ctx["highlights"].row(rfi.data)
-        back = inc3_log.back_with_nya_since(rfi.data, rfi.became_candidate_at,
-                                            rfi.first_seen_at, ctx["user_id"],
-                                            view_group=rfi.view_group)
+        back = nya_ball.back_with_nya_since(
+            rfi.data, view_group=rfi.view_group, became=rfi.became_candidate_at,
+            first_seen=rfi.first_seen_at, conditions_since=ctx.get("conditions_since"),
+            user_id=ctx["user_id"])
         back_iso = back.isoformat() if back is not None else None
         if self._wants(fields, BACK_FIELD):
             row[BACK_FIELD] = back_iso

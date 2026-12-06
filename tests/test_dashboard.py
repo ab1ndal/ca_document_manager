@@ -218,6 +218,64 @@ def test_dashboard_members_leave_table_caches(store):
     assert len(views_mod.ROW_MEMOS._items) == memos
 
 
+def _facts_and_flags(store, view_id="inc-3"):
+    """The with-NYA-now rows' "Back with NYA" marker and dashboard fact, by rfi id."""
+    from backend import nya_ball
+    from backend.dashboard_metrics import build_fact
+
+    v = svc(store)
+    res = v.get_view_rows(view_id, ALICE, fields="title", group="with_nya")
+    flagged = {r["id"]: "_backWithNya" in r
+               for b in ("items", "review", "rejected") for r in res[b]}
+    gen = v._generation()
+    out = v.dashboard_members(None, ALICE, gen)
+    since = store.conditions_since(P)
+    uid = out.ctx["user_id"]
+    received = store.rfi_received(P, list(flagged))
+    facts, entries = {}, {}
+    for rfi in out.rows:
+        rid = rfi.data["id"]
+        if rid not in flagged:
+            continue
+        at, why = ViewService.received_source(rfi.data, received.get(rid) or {},
+                                              out.ctx["received"])
+        facts[rid] = build_fact(rfi.data, received_at=at, received_reason=why,
+                                view_group=rfi.view_group,
+                                became_candidate_at=rfi.became_candidate_at,
+                                first_seen_at=rfi.first_seen_at, conditions_since=since,
+                                user_id=uid, people={})
+        entries[rid] = nya_ball.observed_entry(rfi.became_candidate_at, rfi.first_seen_at,
+                                               since)
+    return flagged, facts, entries
+
+
+def test_back_with_nya_matches_dashboard_ball():
+    from tests.test_internal_overlay import _back_store
+
+    store, rid = _back_store()
+    flagged, facts, entries = _facts_and_flags(store)
+    assert flagged[rid] and facts[rid].ball_with_nya and entries[rid] is not None
+    for i, f in flagged.items():
+        if f:
+            assert facts[i].ball_with_nya and entries[i] is not None, i
+    # insert-stamped rows (first sync) are never "back"
+    assert all(not flagged[i] for i, e in entries.items() if e is None)
+
+
+def test_mode_switch_reflags_rows():
+    from tests.test_internal_overlay import _back_store
+
+    store, rid = _back_store()
+    flagged, facts, _ = _facts_and_flags(store)
+    assert flagged[rid] and facts[rid].ball_with_nya
+    store.now.advance(minutes=1)
+    store.add_audit(P, BY, "conditions_mode_set", {"before": "legacy", "after": "conditions"})
+    store.set_conditions_mode(P, "conditions", BY)  # a re-set moves the project row
+    flagged, facts, entries = _facts_and_flags(store)
+    assert not flagged[rid] and entries[rid] is None
+    assert not facts[rid].ball_with_nya  # answered, waiting on others
+
+
 def test_dashboard_input_saved_query(store):
     migrate(store)
     view = store.create_view(P, "rfi", {"name": "Search", "visibility": "shared",

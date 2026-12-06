@@ -807,7 +807,7 @@ def diff(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
 
 READ_PREFIXES = ("get_", "list_", "open_", "sync_", "all_", "candidate_", "scope_",
                  "received_backlog", "view_", "detail_", "rfi_marks", "rfi_versions",
-                 "rfi_rows_versioned")
+                 "rfi_rows_versioned", "conditions_since")
 
 
 def _freeze(value: Any) -> Any:

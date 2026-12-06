@@ -375,6 +375,18 @@ def test_row_back_with_nya_marker_and_field(caplog):
     assert _row(again, rid)["_backWithNya"] == since.isoformat()
 
 
+def test_row_back_with_nya_legacy_stamp_not_flagged():
+    # the stamp predates the switch into conditions mode: no evidence of a re-entry
+    store, rid = _back_store()
+    store.now.advance(minutes=1)
+    store.add_audit(P, "t@nya.com", "conditions_mode_set",
+                    {"before": "legacy", "after": "conditions"})
+    res = ViewService(store, P).get_view_rows("inc-3", ALICE, fields="title,backWithNyaSince",
+                                              group="with_nya")
+    row = _row(res, rid)
+    assert "_backWithNya" not in row and row["backWithNyaSince"] is None
+
+
 def test_overlay_earlier_round_keys():
     store, rid = _back_store()
     since = store.get_rfi(P, rid).became_candidate_at

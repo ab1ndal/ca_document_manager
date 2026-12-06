@@ -104,21 +104,6 @@ def first_response_at(data: dict, received: datetime | None,
     return None
 
 
-def back_with_nya_since(data: dict, became: datetime | None, first_seen: datetime | None,
-                        user_id: str | None, *, view_group: int | None) -> datetime | None:
-    """"Back with NYA": `became` (the RFI's latest entry into "With NYA now") when the RFI is
-    in that group (`view_group` 1), the entry is a return (after the first import, as
-    `newState`'s "joined" rule) and NYA (`user_id`) answered it before, its latest response
-    created before `became`; else None. An RFI already back when the project was first synced
-    is not flagged (`became == first_seen`)."""
-    if view_group != 1 or became is None or first_seen is None or became <= first_seen:
-        return None
-    mine = _responses(data, user_id)
-    if not mine:
-        return None
-    return became if _ts(mine[-1].get("createdAt")) < became else None
-
-
 def nya_rounds(data: dict, received: datetime | None, user_id: str | None) -> int:
     """How many responses NYA (`user_id`) wrote at/after `received` (all of them when
     `received` is None): the rounds the export's one row per RFI folds together. Reads only
