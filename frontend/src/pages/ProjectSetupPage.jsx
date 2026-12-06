@@ -11,6 +11,7 @@ import PlatformProjectSection from "@/components/setup/PlatformProjectSection";
 import PeopleSection from "@/components/setup/PeopleSection";
 import FieldsSection from "@/components/setup/FieldsSection";
 import ArchivedColumnsSection from "@/components/setup/ArchivedColumnsSection";
+import LogLayoutsSection from "@/components/setup/LogLayoutsSection";
 import ViewsSection from "@/components/setup/ViewsSection";
 import ProjectStatusSection from "@/components/setup/ProjectStatusSection";
 import SetupChecklist from "@/components/setup/SetupChecklist";
@@ -309,6 +310,9 @@ export default function ProjectSetupPage({
           ) : null}
           {can(project, "edit_settings") ? (
             <ArchivedColumnsSection key={`archived-${project.id}`} api={api} projectId={project.id} onToast={toast} />
+          ) : null}
+          {can(project, "edit_settings") ? (
+            <LogLayoutsSection key={`log-formats-${project.id}`} api={api} onToast={toast} />
           ) : null}
           {canManageMembers ? (
             <ViewsSection
