@@ -255,3 +255,36 @@ def test_firm_daily_after_successful_sync_only(env, monkeypatch):
             sync=SimpleNamespace(last_finished=j)))
         reg._firm_daily(P)
         assert queued == want, status
+
+
+def test_firm_builder_request_after_loop_exit_starts_new_thread(monkeypatch):
+    """The worker left its loop (queue empty, `_current` cleared) but its thread is still
+    alive for a moment: a request then must start a new worker, never queue into nothing."""
+    from types import SimpleNamespace
+
+    from backend.dashboard import FirmBuilder
+
+    b = FirmBuilder()
+    built = []
+    monkeypatch.setattr(b, "_build_one", lambda reg, pid: built.append(pid))
+    b.request(None, ["a"])
+    assert b.wait(5) and built == ["a"]
+    exiting = threading.Event()
+    b._thread = SimpleNamespace(is_alive=lambda: not exiting.is_set())  # still alive
+    b.request(None, ["b"])
+    assert b.wait(5) and built == ["a", "b"]
+    exiting.set()
+
+
+def test_responses_failed_first_build_requeued_after_cooldown(env, monkeypatch):
+    """A failed first build (error, no headline) is retried once the cooldown has passed,
+    never on every poll before it."""
+    FIRM_HEADLINES.put_error(env.store, P, "unavailable")
+    asked = []
+    monkeypatch.setattr(FIRM_BUILDER, "request", lambda reg, pids: asked.append(list(pids)))
+    row = _row(env.http.get(URL, headers=ADMIN_AUTH).json())
+    assert row["error"] == "unavailable" and asked == []
+    with FIRM_HEADLINES._mu:
+        FIRM_HEADLINES._items[(id(env.store), P)]["at"] -= app_admin.FIRM_ERROR_RETRY_SECONDS + 1
+    env.http.get(URL, headers=ADMIN_AUTH)
+    assert asked == [[P]]

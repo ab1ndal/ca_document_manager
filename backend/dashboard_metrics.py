@@ -149,8 +149,11 @@ def build_fact(data: dict, *, received_at: datetime | None, received_reason: str
                earlier_accounts: frozenset[str] = frozenset()) -> RfiFact:
     """One RFI's facts. `responded_at` is exactly the "Responded by NYA" column (NYA's first
     response at/after "Received by NYA"; blank without a received date); `earlier_accounts`
-    are the project's NYA accounts other than `user_id`."""
-    mine = inc3_log.nya_responses(data, user_id)
+    are the project's NYA accounts other than `user_id`: their responses are NYA's too (an
+    answered RFI is never "awaiting" / "moved_on"), flagged by `earlier_account_response` so
+    per-person numbers stay unattributed."""
+    earlier = frozenset(a for a in earlier_accounts if a and a != user_id)
+    mine = inc3_log.responses_by_any(data, {user_id, *earlier}) if user_id else []
     responded_at = None
     initials = ""
     if received_at is not None:
@@ -164,11 +167,10 @@ def build_fact(data: dict, *, received_at: datetime | None, received_reason: str
     ball = with_nya and nya_ball.ball_state(
         data, received_at=received_at, became_candidate_at=became_candidate_at,
         first_seen_at=first_seen_at, conditions_since=conditions_since,
-        user_id=user_id) == "awaiting"
+        user_id=user_id, earlier_accounts=earlier) == "awaiting"
     waiting = (nya_ball.with_nya_since(
         nya_ball.observed_entry(became_candidate_at, first_seen_at, conditions_since),
         received_at) if ball else None)
-    earlier = {a for a in earlier_accounts if a and a != user_id}
     return RfiFact(
         rfi_id=str(data.get("id") or ""),
         number=str(data.get("customIdentifier") or "") or NO_NUMBER,

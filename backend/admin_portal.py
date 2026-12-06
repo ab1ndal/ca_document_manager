@@ -301,12 +301,23 @@ def audit_label(action: str) -> str:
 class AuditNames:
     """id -> name maps the route resolves once per page/export (`audit_ids` says which ids).
     `rfis`: RFI id -> number (`custom_identifier`); `views`: view id -> (name, visibility);
-    `fields`: field key -> name; `options`: option id -> name; `projects`: id -> name."""
+    `fields`: field key -> name; `options`: option id -> name; `projects`: id -> name;
+    `field_options`: (field key, option id) -> name (preferred over `options`).
+    Ids are project-scoped: `per_project` (project id -> its own AuditNames) is used, when
+    set, for each entry's project (`for_project`)."""
     projects: Mapping[str, str] = field(default_factory=dict)
     rfis: Mapping[str, str] = field(default_factory=dict)
     views: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     fields: Mapping[str, str] = field(default_factory=dict)
     options: Mapping[str, str] = field(default_factory=dict)
+    field_options: Mapping[tuple[str, str], str] = field(default_factory=dict)
+    per_project: Mapping[str | None, "AuditNames"] = field(default_factory=dict)
+
+    def for_project(self, pid) -> "AuditNames":
+        """The names of project `pid`'s ids (self when nothing is per project)."""
+        if not self.per_project:
+            return self
+        return self.per_project.get(pid) or AuditNames(projects=self.projects)
 
 
 def _detail(entry: dict) -> dict:
@@ -448,7 +459,12 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
                              _field_name(d, names))
     if action == "option_updated":
         oid = d.get("option")
-        name = names.options.get(oid) if isinstance(oid, str) and oid else None
+        key = d.get("key")
+        name = None
+        if isinstance(oid, str) and oid:
+            if names.field_options and isinstance(key, str) and key:
+                name = names.field_options.get((key, oid))
+            name = name or names.options.get(oid)
         text = _named_change("option", d.get("before"), d.get("after"),
                              f'"{name}"' if name else "an option")
         return f"{text} of field {_field_name(d, names)}"
@@ -527,6 +543,7 @@ def audit_summary(entry: dict, names: AuditNames) -> str:
     emails); unknown actions or unusable details -> "Details are in the export". Never raises."""
     action = str(entry.get("action") or "")
     try:
+        names = names.for_project(entry.get("projectId", entry.get("project_id")))
         text = _summary(action, _detail(entry), names)
     except Exception:  # noqa: BLE001 - a drifted detail shape never breaks the log page
         text = None

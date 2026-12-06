@@ -598,6 +598,47 @@ def test_view_writing_routes_prewarm(path):
     assert not _NO_PREWARM.match(path)
 
 
+@pytest.mark.parametrize("body,kicked", [
+    (b'{"name": "Hot", "type": "text", "scope": "project"}', False),
+    (b'{"name": "Hot", "type": "text", "scope": "project", "addTo": ["inc-1"]}', True),
+    (b'{"name": "Hot", "addTo": null}', False),
+    (b'not json', True),  # unreadable: kick (safe side)
+])
+def test_create_internal_column_kicks_only_with_add_to(monkeypatch, body, kicked):
+    """POST /internal-columns writes a view only with `addTo`: only then the kick and
+    `forget_generation` run."""
+    import asyncio
+
+    from backend import runtime
+
+    forgot, kicks = [], []
+    monkeypatch.setattr(runtime, "forget_generation", forgot.append)
+
+    async def app(scope, receive, send):
+        got = b""
+        while True:
+            msg = await receive()
+            got += msg.get("body", b"")
+            if not msg.get("more_body"):
+                break
+        await send({"type": "http.response.start", "status": 201, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    chunks = [{"type": "http.request", "body": body[:5], "more_body": True},
+              {"type": "http.request", "body": body[5:], "more_body": False}]
+
+    async def receive():
+        return chunks.pop(0)
+
+    async def send(_):
+        return None
+
+    mw = runtime.PrewarmOnWrite(app, kicks.append)
+    scope = {"type": "http", "method": "POST", "path": f"/api/projects/{P}/internal-columns"}
+    asyncio.run(mw(scope, receive, send))
+    assert (kicks == [P], forgot == [P]) == (kicked, kicked)
+
+
 def test_seen_undo_does_not_kick_prewarm(monkeypatch):
     """A 200 POST to .../seen/undo neither kicks the pre-warm nor forgets the generation."""
     import asyncio

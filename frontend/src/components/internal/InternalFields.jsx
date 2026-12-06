@@ -171,7 +171,9 @@ export default function InternalFields({ api, viewId, rfiId, columns, edits, can
   }, [api, viewId, rfiId, notInView, attempt]);
 
   if (!columns?.length) return null;
-  if (notInView) return <p className="text-sm text-slate-500">Open this RFI from a view to see its NYA fields.</p>;
+  // the server refuses an RFI the view no longer lists (409 not_in_view) or no longer has (404)
+  const refused = state.error && (state.error.status === 404 || state.error.body?.error === "not_in_view");
+  if (notInView || refused) return <p className="text-sm text-slate-500">Open this RFI from a view to see its NYA fields.</p>;
   if (state.loading) {
     return (
       <div className="space-y-2" aria-busy="true" aria-label="Loading NYA fields">

@@ -93,6 +93,17 @@ def _responses(data: dict, user_id: str | None) -> list[dict]:
 nya_responses = _responses  # public: NYA's responses, oldest `createdAt` first
 
 
+def responses_by_any(data: dict, user_ids) -> list[dict]:
+    """Responses by any of `user_ids` (e.g. NYA's current and earlier ACC accounts), oldest
+    `createdAt` first."""
+    ids = {u for u in user_ids or () if u}
+    if not ids:
+        return []
+    out = [r for r in data.get("responses") or []
+           if isinstance(r, dict) and r.get("createdBy") in ids and _ts(r.get("createdAt"))]
+    return sorted(out, key=lambda r: _ts(r.get("createdAt")))
+
+
 def first_response_at(data: dict, received: datetime | None,
                       user_id: str | None) -> datetime | None:
     """First response by `user_id` (NYA) created at/after `received` (any, when `received` is

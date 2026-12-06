@@ -71,17 +71,20 @@ def with_nya_since(entry_at: datetime | None, received_at: datetime | None) -> d
 
 def ball_state(data: dict, *, received_at: datetime | None, became_candidate_at: datetime | None,
                first_seen_at: datetime | None, conditions_since: datetime | None,
-               user_id: str | None) -> BallState:
-    """For a group-1 ("With NYA now") RFI: "awaiting" when NYA (`user_id`) has no response
-    created at/after `with_nya_since` (always without a `user_id`: nothing can be attributed),
-    else "answered_waiting" (answered, still open in ACC)."""
+               user_id: str | None,
+               earlier_accounts: frozenset[str] = frozenset()) -> BallState:
+    """For a group-1 ("With NYA now") RFI: "awaiting" when NYA (`user_id`, or one of its
+    `earlier_accounts`) has no response created at/after `with_nya_since` (always without a
+    `user_id`: nothing can be attributed), else "answered_waiting" (answered, still open in
+    ACC)."""
     if not user_id:
         return "awaiting"
     since = with_nya_since(observed_entry(became_candidate_at, first_seen_at, conditions_since),
                            received_at)
-    if inc3_log.first_response_at(data, since, user_id) is None:
-        return "awaiting"
-    return "answered_waiting"
+    for r in inc3_log.responses_by_any(data, {user_id, *earlier_accounts}):
+        if since is None or inc3_log._ts(r.get("createdAt")) >= since:
+            return "answered_waiting"
+    return "awaiting"
 
 
 def is_overdue(state: str, due_day: date | None, today: date) -> bool:

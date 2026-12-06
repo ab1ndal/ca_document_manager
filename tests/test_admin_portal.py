@@ -423,6 +423,48 @@ def test_audit_ids_full_entries_and_refs():
     assert None not in out
 
 
+def test_resolve_names_scoped_per_project(monkeypatch):
+    """Ids are project-scoped: two projects with view "inc-3" (and the same RFI / field /
+    option ids) each get their own names."""
+    from types import SimpleNamespace
+
+    from backend import app_admin
+
+    data = {"p1": {"views": {"inc-3": ("INC 3 east", "shared")}, "rfis": {"r1": "001"},
+                   "label": "Trade", "opt": "Steel"},
+            "p2": {"views": {"inc-3": ("INC 3 west", "shared")}, "rfis": {"r1": "999"},
+                   "label": "Vendor", "opt": "Glass"}}
+
+    class Store:
+        def rfi_numbers(self, pid, ids):
+            return {k: v for k, v in data[pid]["rfis"].items() if k in ids}
+
+        def view_names(self, pid, ids):
+            return {k: v for k, v in data[pid]["views"].items() if k in ids}
+
+    def catalog(store, pid):
+        opt = SimpleNamespace(id="o1", label=data[pid]["opt"])
+        other = SimpleNamespace(key="f2", label="Other", options=[
+            SimpleNamespace(id="o1", label="Other option")])
+        return SimpleNamespace(fields=[
+            SimpleNamespace(key="f1", label=data[pid]["label"], options=[opt]), other])
+
+    monkeypatch.setattr(app_admin.CATALOGS, "get", catalog)
+    entries = [_e(a, d, project=p) for p in ("p1", "p2") for a, d in (
+        ("decision_set", {"view": "inc-3", "rfi": "r1", "from": None, "to": "accepted"}),
+        ("option_updated", {"key": "f1", "option": "o1", "before": {"hidden": False},
+                            "after": {"hidden": True}}))]
+    names = app_admin.resolve_names(Store(), ap.audit_ids(entries),
+                                    {"p1": {"name": "East"}, "p2": {"name": "West"}})
+    out = [ap.audit_summary(e, names) for e in entries]
+    assert out[0] == "Accepted RFI 001 in INC 3 east"
+    assert out[2] == "Accepted RFI 999 in INC 3 west"
+    assert '"Steel"' in out[1] and '"Trade"' in out[1]
+    assert '"Glass"' in out[3] and '"Vendor"' in out[3]
+    rows = list(ap.audit_csv_rows(entries, names))
+    assert [r[3] for r in rows] == ["East", "East", "West", "West"]
+
+
 # ------------------------------------------------------------------ CSV
 
 
