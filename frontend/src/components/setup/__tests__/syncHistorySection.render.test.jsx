@@ -21,7 +21,9 @@ describe("sync history words", () => {
     expect(raw.result).toBe("Failed");
     expect(raw.why).toBe("The last sync didn't finish. It will try again.");
     expect(runRow(run(3, { status: "error", error: "acc_disconnected" })).why).toMatch(/connection has expired/);
-    expect(runResult(run(4, { stopped: true, status: "running" }))).toBe("Stopped");
+    expect(runResult(run(4, { stopped: true, status: "running" }))).toBe("Stopped (the app restarted)");
+    expect(runResult(run(5, { status: "interrupted" }))).toBe("Stopped (the app restarted)");
+    expect(runRow(run(5, { status: "interrupted" })).failed).toBe(false); // neutral, not red
     expect(runRow(run(5, { kind: "full", trigger: "manual" }))).toMatchObject({ kind: "Full", trigger: "Sync now" });
   });
 });

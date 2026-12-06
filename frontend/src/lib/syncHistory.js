@@ -17,17 +17,20 @@ const TRIGGERS = {
   cli: "By an admin",
 };
 
-/** A run's result in words: "Done", "Done with warnings", "Failed", "Running", "Stopped"... */
+// a run cut short by a restart of the app: not a sync failure (the next sync picks it up)
+export const STOPPED_TEXT = "Stopped (the app restarted)";
+
+/** A run's result in words: "Done", "Done with warnings", "Failed", "Running", "Stopped (the app restarted)"... */
 export function runResult(run) {
-  if (run?.stopped) return "Stopped";
-  if (run?.status === "interrupted") return "Stopped";
+  if (run?.stopped) return STOPPED_TEXT;
+  if (run?.status === "interrupted") return STOPPED_TEXT;
   return { ok: "Done", warning: "Done with warnings", error: "Failed", running: "Running", skipped: "Skipped" }[run?.status] ?? "Other";
 }
 
 /** One table row's words: {id, startedAt, kind, trigger, result, failed, why, changed}. */
 export function runRow(run) {
   const result = runResult(run);
-  const failed = result === "Failed" || result === "Stopped";
+  const failed = result === "Failed"; // a stopped run reads neutral, never as a failure
   return {
     id: run.id,
     startedAt: run.startedAt,
