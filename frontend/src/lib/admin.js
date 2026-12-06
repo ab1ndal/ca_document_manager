@@ -1,0 +1,349 @@
+// Firm admin portal (`?page=admin`): requests, words and URL state. Screens never show ids,
+// codes or raw ACC text (Admins get raw sync errors only under "Technical detail").
+import { ConflictError, TimeoutError } from "./api.js";
+import { formatDateTime, formatFileStamp } from "./dates.js";
+import { describeSyncError } from "./setup.js";
+
+const TZ = "America/Los_Angeles";
+export const ADMIN_PAGE = "admin";
+export const AUDIT_EXPORT_TIMEOUT_MS = 180000; // > the server's 60 s export budget + a 50 MB transfer
+export const OVERVIEW_POLL_MS = 60000;
+
+// ------------------------------------------------------------------ requests
+
+export const fetchOverview = (api, { signal } = {}) => api.get("/api/admin/overview", { signal });
+export const fetchCoverage = (api, { signal } = {}) => api.get("/api/admin/coverage", { signal });
+export const fetchProjectStatus = (api, pid, { signal } = {}) =>
+  api.get(`/api/admin/projects/${encodeURIComponent(pid)}/status`, { signal });
+export const clearBackoff = (api, pid) =>
+  api.post(`/api/admin/projects/${encodeURIComponent(pid)}/backoff/clear`, {});
+export const warmViews = (api, pid) =>
+  api.post(`/api/admin/projects/${encodeURIComponent(pid)}/prewarm`, {});
+export const startSync = (api, pid, mode) => api.forProject(pid).post("/sync", { mode });
+export const fetchSettings = (api, { signal } = {}) => api.get("/api/admin/settings", { signal });
+export const fetchServer = (api, { signal } = {}) => api.get("/api/admin/server", { signal });
+export const fetchAuditFacets = (api, { signal } = {}) => api.get("/api/admin/audit/facets", { signal });
+
+export function fetchAudit(api, filters, cursor = null, { signal } = {}) {
+  const qs = auditQuery(filters, cursor);
+  return api.get(`/api/admin/audit${qs ? `?${qs}` : ""}`, { signal });
+}
+
+export function fetchAuditCount(api, filters, { signal } = {}) {
+  const qs = auditQuery(filters);
+  return api.get(`/api/admin/audit/count${qs ? `?${qs}` : ""}`, { signal });
+}
+
+const MB = 1024 * 1024;
+const mb = (bytes) => `${Math.max(1, Math.round(bytes / MB))} MB`;
+const count = (n) => Number(n || 0).toLocaleString("en-US");
+
+/** Words for a refused audit export (409 `audit_export_too_large`). */
+export function describeExportTooLarge(body) {
+  if (body?.bytes != null && body?.byteCap != null) {
+    return `These entries are too large to export at once (about ${mb(body.bytes)}; limit ${mb(body.byteCap)}); narrow the dates or filters.`;
+  }
+  return `${count(body?.count)} entries match; narrow the dates or filters (limit ${count(body?.cap)}).`;
+}
+
+/**
+ * Download the matching rows as CSV. Resolves to the file name; rejects with an Error whose
+ * `message` is the words to show (too large, timeout) or the original error.
+ */
+export async function downloadAuditCsv(api, filters, { save = saveBlob } = {}) {
+  const qs = auditQuery(filters);
+  let blob;
+  try {
+    blob = await api.blob(`/api/admin/audit/export${qs ? `?${qs}` : ""}`, { timeoutMs: AUDIT_EXPORT_TIMEOUT_MS });
+  } catch (e) {
+    if (e instanceof ConflictError && e.body?.error === "audit_export_too_large") {
+      const err = new Error(describeExportTooLarge(e.body));
+      err.worded = true;
+      throw err;
+    }
+    if (e instanceof TimeoutError) {
+      const err = new Error("The export took too long; narrow the dates or filters.");
+      err.worded = true;
+      throw err;
+    }
+    throw e;
+  }
+  const name = `activity-log-${formatFileStamp()}.csv`;
+  save(blob, name);
+  return name;
+}
+
+function saveBlob(blob, filename) {
+  const url = window.URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.URL.revokeObjectURL(url);
+}
+
+// ------------------------------------------------------------------ audit filters
+
+const tzParts = new Intl.DateTimeFormat("en-US", {
+  timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+});
+
+function offsetMs(t) {
+  const p = Object.fromEntries(tzParts.formatToParts(new Date(t)).map((x) => [x.type, Number(x.value)]));
+  return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - t;
+}
+
+/** UTC instant of Pacific midnight starting `ymd` ("YYYY-MM-DD"); null for anything else. */
+function ptMidnight(ymd, addDays = 0) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd || "");
+  if (!m) return null;
+  const local = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + addDays);
+  let t = local - offsetMs(local);
+  t = local - offsetMs(t); // the offset at the answer, not the guess (DST days)
+  return new Date(t).toISOString();
+}
+
+/** Pacific calendar days -> `{since, until}` UTC ISO; `until` is exclusive (the next PT midnight). */
+export function ptDayBounds(fromDate, toDate) {
+  return { since: ptMidnight(fromDate), until: ptMidnight(toDate, 1) };
+}
+
+/** The audit routes' query string; empty filters are left out. */
+export function auditQuery(filters = {}, cursor = null) {
+  const p = new URLSearchParams();
+  if (filters.project) p.set("project", filters.project);
+  for (const a of filters.actions || []) if (a) p.append("action", a);
+  if (filters.by) p.set("by", filters.by);
+  const { since, until } = ptDayBounds(filters.from, filters.to);
+  if (since) p.set("since", since);
+  if (until) p.set("until", until);
+  if (cursor) p.set("cursor", cursor);
+  return p.toString();
+}
+
+export const hasFilters = (f = {}) => !!(f.project || f.actions?.length || f.by || f.from || f.to);
+
+// ------------------------------------------------------------------ URL state
+
+export const ADMIN_TABS = ["projects", "activity", "settings", "server"];
+const FILTER_KEYS = ["tab", "logProject", "action", "by", "from", "to"];
+
+/** `{tab, filters}` from the URL (`?page=admin&tab=activity&logProject=...&action=...`). */
+export function readAdminLocation(search = window.location.search) {
+  const q = new URLSearchParams(search);
+  const tab = ADMIN_TABS.includes(q.get("tab")) ? q.get("tab") : "projects";
+  return {
+    tab,
+    filters: {
+      project: q.get("logProject") || "",
+      actions: q.getAll("action").filter(Boolean),
+      by: q.get("by") || "",
+      from: q.get("from") || "",
+      to: q.get("to") || "",
+    },
+  };
+}
+
+/** Write the tab and (Activity log) filters into the URL, no history entry. */
+export function writeAdminLocation(tab, filters = {}) {
+  const url = new URL(window.location.href);
+  for (const k of FILTER_KEYS) url.searchParams.delete(k);
+  if (tab && tab !== "projects") url.searchParams.set("tab", tab);
+  if (tab === "activity") {
+    if (filters.project) url.searchParams.set("logProject", filters.project);
+    for (const a of filters.actions || []) url.searchParams.append("action", a);
+    if (filters.by) url.searchParams.set("by", filters.by);
+    if (filters.from) url.searchParams.set("from", filters.from);
+    if (filters.to) url.searchParams.set("to", filters.to);
+  }
+  window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+}
+
+/** Drop the portal's params (leaving the page). */
+export const clearAdminLocation = () => writeAdminLocation("projects", {});
+
+// ------------------------------------------------------------------ health words
+
+/** The §2.2 badge table: state -> icon name (lucide), label, tone, sort rank. */
+export const HEALTH_STATES = {
+  error: { icon: "CircleAlert", label: "Sync failed", tone: "red", rank: 0 },
+  backoff: { icon: "PauseCircle", label: "Paused", tone: "amber", rank: 1 },
+  disconnected: { icon: "PlugZap", label: "ACC disconnected", tone: "red", rank: 2 },
+  stale: { icon: "Clock", label: "Out of date", tone: "amber", rank: 3 },
+  not_syncable: { icon: "Settings2", label: "Not set up", tone: "slate", rank: 4 },
+  running: { icon: "Loader", label: "Syncing", tone: "sky", rank: 5 },
+  off_hours: { icon: "Moon", label: "Waiting for 06:00 PT", tone: "slate", rank: 6 },
+  ok: { icon: "Check", label: "Up to date", tone: "emerald", rank: 7 },
+};
+const UNKNOWN = { icon: "CircleHelp", label: "Unknown state", tone: "slate", rank: 8 };
+export const NEEDS_ATTENTION = new Set(["error", "backoff", "disconnected", "stale"]);
+export const healthInfo = (state) => HEALTH_STATES[state] ?? UNKNOWN;
+
+const NOT_SYNCABLE = {
+  archived: "archived",
+  no_platform_project: "no platform project picked",
+  not_connected: "ACC not connected",
+  not_identified: "ACC account not confirmed",
+};
+
+const hourText = (h) => `${String(Number(h) || 0).padStart(2, "0")}:00 PT`;
+
+/** Pacific "MM/DD/YYYY h:mm AM PT"; "" for nothing. */
+export const ptText = (value) => (value ? formatDateTime(value) : "");
+
+/** "Paused after 3 failed syncs: tries again in ~40 min". */
+export function describeBackoff(failures, skipTicks, everySeconds) {
+  const n = Number(failures || 0);
+  const head = `Paused after ${n} failed ${n === 1 ? "sync" : "syncs"}`;
+  const ticks = Number(skipTicks || 0);
+  const every = Number(everySeconds || 0);
+  if (ticks > 0 && every > 0) return `${head}: tries again in ~${Math.max(1, Math.round((ticks * every) / 60))} min`;
+  return `${head}: tries again at the next scheduled sync`;
+}
+
+/**
+ * `{state, label, detail, tone, icon}` for an overview row. `detail` is a sentence (never a
+ * code); `everySeconds` / `startHour` come from the overview's scheduler.
+ */
+export function describeHealth(row, { everySeconds = null, startHour = 6 } = {}) {
+  const state = row?.health?.state;
+  const info = healthInfo(state);
+  let label = info.label;
+  let detail = "";
+  switch (state) {
+    case "error":
+      detail = describeSyncError(row.lastError || "sync_failed");
+      break;
+    case "backoff":
+      detail = describeBackoff(row.scheduler?.failures, row.scheduler?.skipTicks, everySeconds);
+      break;
+    case "disconnected": {
+      const since = ptText(row.health?.frozenSince);
+      label = since ? `ACC disconnected: data frozen since ${since}` : "ACC disconnected";
+      detail = "The ACC sign-in stopped working. Reconnect on the project's setup page.";
+      break;
+    }
+    case "stale":
+      detail = "The last successful sync is older than expected.";
+      break;
+    case "not_syncable": {
+      const reason = NOT_SYNCABLE[row.health?.reason];
+      label = reason ? `Not set up: ${reason}` : "Not set up";
+      break;
+    }
+    case "running":
+      detail = "A sync is running now.";
+      break;
+    case "off_hours":
+      label = `Waiting for ${hourText(startHour)}`;
+      detail = "Scheduled syncs run during the working day only.";
+      break;
+    case "ok":
+      break;
+    default:
+      label = UNKNOWN.label;
+      detail = "This server reported a state this page doesn't know. Reload the page.";
+  }
+  return { state, label, detail, tone: info.tone, icon: info.icon };
+}
+
+/** "2 need attention · 5 up to date" from the overview rows. */
+export function healthSummary(rows = []) {
+  const states = rows.map((r) => r?.health?.state);
+  const attention = states.filter((s) => NEEDS_ATTENTION.has(s)).length;
+  const ok = states.filter((s) => s === "ok").length;
+  const parts = [];
+  if (attention) parts.push(`${attention} ${attention === 1 ? "needs" : "need"} attention`);
+  parts.push(`${ok} up to date`);
+  return parts.join(" · ");
+}
+
+/** Problems first (§2.2 order), then by name. */
+export function sortProblemsFirst(rows = []) {
+  return [...rows].sort((a, b) => {
+    const d = healthInfo(a?.health?.state).rank - healthInfo(b?.health?.state).rank;
+    if (d) return d;
+    return (a?.name || "").localeCompare(b?.name || "", "en", { sensitivity: "base" });
+  });
+}
+
+/** The ACC column: "Connected as Jo Doe" (Admins), "Connected", "Not connected", ... */
+export function describeAcc(row, { admin = false } = {}) {
+  const reason = row?.health?.reason;
+  if (reason === "no_platform_project") return "No platform project picked";
+  if (reason === "not_identified") return "Connected, account not confirmed";
+  if (!row?.connected) return "Not connected";
+  if (admin && row.account?.name) return `Connected as ${row.account.name}`;
+  return "Connected";
+}
+
+/** Words for the Warm views now answer. */
+export function describeWarm(result) {
+  if (result?.kicked) return "Warming the views in the background.";
+  if (result?.reason === "nothing_to_warm") {
+    return "Nothing to warm yet: nobody has opened this project's views since the server started.";
+  }
+  return "The views could not be warmed.";
+}
+
+/** Words for the Clear back-off answer. */
+export function describeClear(result) {
+  if (result?.cleared) {
+    const n = Number(result.failures || 0);
+    return `Back-off cleared after ${n} failed ${n === 1 ? "sync" : "syncs"}; the next scheduled sync runs as usual.`;
+  }
+  return "Nothing to clear: this project is not paused.";
+}
+
+/** Words for a Sync now / Full sync answer. */
+export function describeSyncStart(result, mode) {
+  if (!result?.started) return "Already syncing: the running sync carries on.";
+  return mode === "full" ? "Full sync started." : "Sync started.";
+}
+
+const ACTION_ERRORS = {
+  scheduler_off: "The scheduler is off on this server, so there is no back-off to clear.",
+  prewarm_off: "View warm-up is turned off on this server.",
+  not_syncable: "This project can't sync yet, so there is nothing to warm.",
+  sync_running: "A sync is running — try again in a minute.",
+  acc_disconnected: "The ACC connection has expired — reconnect on the setup page.",
+};
+
+/** Words for a failed portal request (never a code). */
+export function describeAdminError(err, what = "this") {
+  if (err?.worded) return err.message;
+  const code = err?.body?.error;
+  if (code && ACTION_ERRORS[code]) return ACTION_ERRORS[code];
+  if (err instanceof TimeoutError) return `Loading ${what} took too long.`;
+  if (err?.status === 0) return "Can't reach the server.";
+  if (err?.status === 403) return "You don't have access to this.";
+  if (err?.status === 404) return "This project no longer exists.";
+  if (err?.status === 503) return "The database is unavailable right now.";
+  return `Couldn't load ${what}.`;
+}
+
+/** An epoch-seconds time (warm-up stats) as Pacific text. */
+export const epochText = (seconds) => (seconds ? ptText(new Date(Number(seconds) * 1000)) : "");
+
+/** "3 h 12 min" / "45 min" / "20 s". */
+export function formatUptime(seconds) {
+  const s = Math.max(0, Math.round(Number(seconds) || 0));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d) return `${d} d ${h} h`;
+  if (h) return `${h} h ${m} min`;
+  if (m) return `${m} min`;
+  return `${s} s`;
+}
+
+/** "06:00 PT to 20:00 PT" for a `[start, end]` pair of Pacific hours. */
+export function hoursText(pair) {
+  if (!Array.isArray(pair) || pair.length !== 2) return "";
+  return `${hourText(pair[0])} to ${hourText(pair[1])}`;
+}
+
+export const formatCount = count;
