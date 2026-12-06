@@ -7,9 +7,20 @@ const linkBtn =
 function Value({ children }) {
   const empty = children === DASH;
   return (
-    <p className="whitespace-nowrap text-3xl font-semibold tabular-nums text-slate-900" aria-label={empty ? "none" : undefined}>
+    <p className="text-3xl font-semibold tabular-nums text-slate-900" aria-label={empty ? "none" : undefined}>
       {children}
     </p>
+  );
+}
+
+/** "12 business days" with the unit small, so the value fits a half-width tile at 375 px. */
+function days(n) {
+  const text = formatDays(n);
+  if (text === DASH) return DASH;
+  return (
+    <>
+      {n} <span className="text-sm font-medium text-slate-600">{text.slice(String(n).length + 1)}</span>
+    </>
   );
 }
 
@@ -76,7 +87,7 @@ export default function KpiTiles({ data, scopeName, open }) {
           </p>
           <p>Awaiting NYA only, by ACC's due date</p>
         </Tile>
-        <Tile label="Oldest waiting" value={formatDays(now.oldestAgeDays)}>
+        <Tile label="Oldest waiting" value={days(now.oldestAgeDays)}>
           <p>Awaiting NYA only</p>
         </Tile>
       </Group>
@@ -87,7 +98,7 @@ export default function KpiTiles({ data, scopeName, open }) {
         <Tile label="Answered" value={formatCount(w.answered)}>
           <p>of those, answered by NYA</p>
         </Tile>
-        <Tile label="Median response" value={formatDays(rt.medianDays)}>
+        <Tile label="Median response" value={days(rt.medianDays)}>
           {rt.responses ? (
             <p>
               90% within {rt.p90Days ?? DASH} · from {rt.responses} response{rt.responses === 1 ? "" : "s"}

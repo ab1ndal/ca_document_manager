@@ -15,8 +15,8 @@ export default function RfiListSheet({ list, projectId, onClose }) {
           <SheetTitle>{list?.title}</SheetTitle>
           <SheetDescription>{rows.length === 1 ? "1 RFI" : `${rows.length} RFIs`}</SheetDescription>
         </SheetHeader>
-        <div className="px-6 py-4">
-          <table className="w-full text-left text-sm">
+        <div className="overflow-x-auto px-6 py-4">
+          <table className="w-full min-w-[32rem] text-left text-sm">
             <thead className="text-xs text-slate-500">
               <tr>
                 <th className="py-1 pr-3 font-medium">RFI</th>

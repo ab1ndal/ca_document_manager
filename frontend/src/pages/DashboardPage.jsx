@@ -293,12 +293,12 @@ export default function DashboardPage({
               <p>
                 No RFIs with NYA yet in {scopeName}. Numbers appear once a sync finds RFIs NYA took part in.
               </p>
-              <button type="button" onClick={onBack} className="mt-2 font-medium text-sky-700 hover:underline">
+              <button type="button" onClick={onBack} className="mt-2 rounded-sm font-medium text-sky-700 underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-sky-600">
                 Back to RFIs
               </button>
             </div>
           ) : (
-            <div className={`flex flex-col gap-4 ${state === "loading" ? "opacity-60" : ""}`}>
+            <div aria-busy={state === "loading" || undefined} className={`flex flex-col gap-4 transition-opacity ${state === "loading" ? "opacity-60" : ""}`}>
               <KpiTiles data={data} scopeName={scopeName} open={openSheet} />
               {data.byEngineer?.reason === "no_person_column" ? (
                 <p className="text-sm text-slate-600">{NO_ENGINEER_TEXT}</p>
