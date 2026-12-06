@@ -206,7 +206,8 @@ def _call_name(node: ast.Call) -> str | None:
 # action argument position per audit writer (the `conn` argument counts)
 _AUDIT_CALLS = {"_audit": 3, "add_audit": 2, "_audit_view": 3}
 # non-literal action expressions in use and where their values come from (below)
-_KNOWN_ACTION_EXPRS = {"action", "DECISION_AUDIT_ACTION", "SETTINGS_AUDIT_ACTIONS[key]"}
+_KNOWN_ACTION_EXPRS = {"action", "DECISION_AUDIT_ACTION", "SETTINGS_AUDIT_ACTIONS[key]",
+                       "fr.REVIEW_AUDIT[c['state']]"}  # firm_rules.AUDIT_ACTIONS
 
 
 def _literals(node) -> set[str]:
@@ -243,8 +244,10 @@ def _code_audit_actions() -> set[str]:
     assert unknown <= _KNOWN_ACTION_EXPRS, (
         f"new non-literal audit action expressions {sorted(unknown - _KNOWN_ACTION_EXPRS)}:"
         " list their values in this test")
+    from backend import firm_rules
+
     actions |= {DECISION_AUDIT_ACTION, *SETTINGS_AUDIT_ACTIONS.values(),
-                *internal_columns.AUDIT_ACTIONS}
+                *internal_columns.AUDIT_ACTIONS, *firm_rules.AUDIT_ACTIONS}
     return actions
 
 

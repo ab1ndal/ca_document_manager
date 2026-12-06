@@ -19,15 +19,23 @@ from psycopg_pool import ConnectionPool, PoolTimeout
 
 from backend import cell_locks as cl
 from backend import db, item_kinds
+from backend import firm_rules as fr
 from backend import internal_columns as ic
 from backend.errors import (AccAuthExpired, CellLocked, Conflict, DuplicateName, Forbidden,
                             InternalValueConflict, RulesChanged, StaleCatalog,
                             StaleInternalColumn, StaleRule, StaleSettings, StaleView,
                             TooManyLocks, ViewHasInternalColumns)
+from backend.entra_people import FirmRow, RefreshPlan
 from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.rfi_columns import extract_columns
 from backend.secrets_box import SecretBox, TokenCryptoError
 from backend.store import (
+    FIRM_LEASE_SECONDS,
+    FIRM_REFRESH_OUTCOMES,
+    FIRM_REFRESH_SOURCES,
+    InitialsTaken,
+    PersonConflict,
+    StalePerson,
     AuditQuery,
     audit_limit,
     check_audit_ref_keys,
@@ -248,6 +256,26 @@ def _lock_key(project_id: str) -> int:
     """crc32 of the project id as a signed int4 (pg_try_advisory_lock(int, int))."""
     c = zlib.crc32(project_id.encode("utf-8"))
     return c - (1 << 32) if c >= (1 << 31) else c
+
+
+# Firm-wide initials lock: class 3 (initials) with a key no project id can produce (`#` is not
+# allowed in a project id), taken before any project initials lock (`_lock_people`).
+FIRM_LOCK_KEY = _lock_key("#firm")
+
+
+# Migration 25's backfill gaps, read live (`people_backfill_gaps`; same counts as the
+# migration's NOTICE): members not linked to a firm person, linked members without a staff
+# directory row, staff rows whose effective initials are not reserved for them (or flagged).
+_PEOPLE_GAPS_SQL = (
+    "SELECT (SELECT count(*) FROM project_members WHERE firm_person_id IS NULL),"
+    " (SELECT count(*) FROM project_members m WHERE m.firm_person_id IS NOT NULL"
+    "  AND NOT EXISTS (SELECT 1 FROM directory_people d WHERE d.project_id = m.project_id"
+    "  AND d.firm_person_id = m.firm_person_id)),"
+    " (SELECT count(*) FROM directory_people d JOIN firm_people f ON f.id = d.firm_person_id"
+    "  WHERE d.kind = 'staff' AND (d.conflict_initials IS NOT NULL"
+    "  OR (d.initials IS NULL AND f.initials IS NOT NULL AND NOT EXISTS ("
+    "  SELECT 1 FROM directory_initials i WHERE i.project_id = d.project_id"
+    "  AND i.person_id = d.id AND i.initials = f.initials))))")
 
 
 def _like_prefix(text: str) -> str:
@@ -1404,6 +1432,548 @@ class PostgresStore:
                 "   OR (user_key = ANY(%s) AND (entra_oid IS NULL OR entra_oid = %s))",
                 (oid, oid, normalize_emails(emails), oid)).fetchall()
         return {pid: role for pid, role in rows}
+
+    # ------------------------------------------------------------ NYA firm list (migration 25)
+    # Lock order everywhere: firm initials lock -> project initials locks (sorted) -> rows by id.
+
+    def _lock_people(self, conn, project_ids: Iterable[str] = (), *,
+                     firm_person_ids: Iterable[str] = ()) -> list[str]:
+        """Take the firm initials lock, then the initials locks of `project_ids` plus every
+        project where one of `firm_person_ids` has a staff row (read under the firm lock, so
+        stable: assignments take it too), in sorted order. Returns the locked project ids."""
+        conn.execute("SELECT pg_advisory_xact_lock(%s, %s)", (INITIALS_LOCK_CLASS, FIRM_LOCK_KEY))
+        pids = set(project_ids)
+        ids = sorted(set(firm_person_ids))
+        if ids:
+            pids.update(r[0] for r in conn.execute(
+                "SELECT DISTINCT project_id FROM directory_people WHERE firm_person_id = ANY(%s)",
+                (ids,)))
+        for pid in sorted(pids):
+            self._lock_initials(conn, pid)
+        return sorted(pids)
+
+    _FIRM_SELECT = ("SELECT " + ", ".join(f"f.{c}" for c in fr.FIRM_COLS)
+                    + ", ARRAY(SELECT i.initials FROM firm_initials i"
+                    "  WHERE i.firm_person_id = f.id ORDER BY i.reserved_at, i.initials)"
+                    " FROM firm_people f")
+
+    @staticmethod
+    def _firm_dict(row) -> tuple[dict, list[str]]:
+        n = len(fr.FIRM_COLS)
+        return dict(zip(fr.FIRM_COLS, row[:n])), list(row[n] or [])
+
+    def _firm_rows(self, conn, where: str = "", params=(), *, lock: bool = False):
+        sql = self._FIRM_SELECT + (f" WHERE {where}" if where else "") + " ORDER BY f.id"
+        if lock:
+            sql += " FOR UPDATE OF f"
+        return [self._firm_dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    @staticmethod
+    def _firm_projects(conn, ids: list[str] | None) -> dict[str, list[dict]]:
+        rows = conn.execute(
+            "SELECT DISTINCT ON (d.project_id, d.id) d.firm_person_id, d.project_id, p.name,"
+            " m.role, d.inactive_at, f.firm_status"
+            " FROM directory_people d JOIN projects p ON p.id = d.project_id"
+            " JOIN firm_people f ON f.id = d.firm_person_id"
+            " LEFT JOIN project_members m ON m.project_id = d.project_id"
+            "  AND m.firm_person_id = d.firm_person_id"
+            " WHERE d.kind = 'staff'" + (" AND d.firm_person_id = ANY(%s)" if ids is not None
+                                         else "")
+            + " ORDER BY d.project_id, d.id, m.added_at",
+            (ids,) if ids is not None else ()).fetchall()
+        out: dict[str, list[dict]] = {}
+        for fid, pid, name, role, inactive_at, status in sorted(
+                rows, key=lambda r: (r[2].casefold(), r[1])):
+            out.setdefault(fid, []).append(fr.project_entry(pid, name, role, inactive_at, status))
+        return out
+
+    def _firm_views(self, conn, rows, domains=frozenset()) -> list[dict]:
+        projects = self._firm_projects(conn, [r["id"] for r, _ in rows]) if rows else {}
+        return [fr.firm_view(r, h, projects.get(r["id"], []), domains) for r, h in rows]
+
+    def _firm_view(self, conn, person_id) -> dict:
+        rows = self._firm_rows(conn, "f.id = %s", (person_id,))
+        if not rows:
+            raise KeyError(person_id)
+        return self._firm_views(conn, rows)[0]
+
+    def list_firm_people(self, *, domains: frozenset[str] = frozenset()) -> list[dict]:
+        with self._tx() as conn:
+            rows = self._firm_rows(conn)
+            projects = self._firm_projects(conn, None)
+        return fr.sort_people([fr.firm_view(r, h, projects.get(r["id"], []), domains)
+                               for r, h in rows])
+
+    def firm_person(self, person_id, *, domains: frozenset[str] = frozenset()) -> dict | None:
+        with self._tx() as conn:
+            rows = self._firm_rows(conn, "f.id = %s", (person_id,))
+            return self._firm_views(conn, rows, domains)[0] if rows else None
+
+    def find_firm_person(self, *, oid: str = "", emails: Iterable[str] = ()) -> dict | None:
+        oid = (oid or "").strip().lower()
+        keys = normalize_emails(emails)
+        with self._tx() as conn:
+            if oid:
+                rows = self._firm_rows(conn, "f.entra_oid = %s", (oid,))
+                if rows:
+                    return self._firm_views(conn, rows)[0]
+                if not keys:
+                    return None
+                rows = self._firm_rows(
+                    conn, "(f.upn = ANY(%s) OR f.email = ANY(%s)) AND f.entra_oid IS NULL"
+                    " AND f.firm_status <> 'left' AND f.review_state <> 'excluded'"
+                    " AND NOT f.link_blocked", (keys, keys))
+            else:
+                if not keys:
+                    return None
+                rows = self._firm_rows(conn, "(f.upn = ANY(%s) OR f.email = ANY(%s))"
+                                       " AND NOT f.link_blocked", (keys, keys))
+            hit = fr.pick_match([r for r, _ in rows], with_oid=bool(oid))
+            if hit is None:
+                return None
+            return self._firm_views(conn, [(r, h) for r, h in rows if r["id"] == hit])[0]
+
+    def firm_refresh_rows(self) -> list[FirmRow]:
+        with self._tx() as conn:
+            return [fr.firm_row(r) for r, _ in self._firm_rows(conn)]
+
+    def firm_initials_taken(self) -> set[str]:
+        with self._tx() as conn:
+            return {r[0] for r in conn.execute("SELECT initials FROM firm_initials")}
+
+    def people_backfill_gaps(self) -> dict:
+        with self._tx() as conn:
+            row = conn.execute(_PEOPLE_GAPS_SQL).fetchone()
+        return {"unlinked": int(row[0]), "noDirectoryRow": int(row[1]),
+                "initialsNotReserved": int(row[2])}
+
+    # --- refresh
+
+    def apply_firm_refresh(self, plan: RefreshPlan, *, holder: str, source: str,
+                           by: str) -> dict:
+        if source not in FIRM_REFRESH_SOURCES:
+            raise ValueError(f"unknown refresh source {source!r}")
+        with self._tx() as conn:
+            fenced = conn.execute(
+                "SELECT 1 FROM firm_directory_sync WHERE id = 1 AND lease_holder = %s"
+                " AND lease_until > now() FOR UPDATE", (holder,)).fetchone()
+            if fenced is None:
+                return {"status": "lease_lost"}
+            counts = self._apply_plan(conn, plan, source=source, by=by)
+        return {"status": "applied", "counts": counts, "warnings": list(plan.warnings)}
+
+    def _apply_plan(self, conn, plan: RefreshPlan, *, source: str, by: str) -> dict:
+        """The refresh writes, idempotent: every write is guarded so a second applier of the same
+        plan writes (and audits) nothing; never touches firm status, review state, initials or
+        `version` (an Admin's open review never goes stale)."""
+        self._lock_people(conn, ())
+        now = self.now()
+        counts = dict.fromkeys(fr.WRITE_COUNTS, 0)
+        oid_source = fr.OID_SOURCE[source]
+
+        def audit(action, person, **extra):
+            self._audit(conn, None, by, action, {"person": person, **extra})
+
+        for rid, u in plan.links:
+            if conn.execute(
+                    "UPDATE firm_people SET entra_oid = %(o)s, oid_source = %(s)s,"
+                    " link_candidate_oid = NULL WHERE id = %(id)s AND entra_oid IS NULL"
+                    " AND NOT link_blocked AND NOT EXISTS (SELECT 1 FROM firm_people o"
+                    "  WHERE o.entra_oid = %(o)s) RETURNING id",
+                    {"o": u.oid, "s": oid_source, "id": rid}).fetchone():
+                counts["links"] += 1
+                audit("firm_person_linked", rid)
+        for rid, u in plan.relinks:
+            if conn.execute(
+                    "UPDATE firm_people SET entra_oid = %(o)s, oid_source = 'graph'"
+                    " WHERE id = %(id)s AND oid_source = 'csv' AND entra_oid IS DISTINCT FROM %(o)s"
+                    " AND NOT EXISTS (SELECT 1 FROM firm_people o WHERE o.entra_oid = %(o)s)"
+                    " RETURNING id", {"o": u.oid, "id": rid}).fetchone():
+                counts["relinks"] += 1
+                audit("firm_person_relinked", rid)
+        for rid, changes in plan.updates:
+            values = fr.entra_values(changes)
+            if not values:
+                continue
+            cols = list(values)
+            sets = ", ".join(f"{c} = %({c})s" for c in cols)
+            distinct = (f"({', '.join(cols)}) IS DISTINCT FROM"
+                        f" ({', '.join(f'%({c})s::text' for c in cols)})")
+            if conn.execute(f"UPDATE firm_people SET {sets}, entra_changed_at = %(now)s"
+                            f" WHERE id = %(id)s AND {distinct} RETURNING id",
+                            {**values, "now": now, "id": rid}).fetchone():
+                counts["updates"] += 1
+                audit("firm_person_entra_updated", rid, fields=sorted(changes))
+        changed: set[str] = set()
+        for rid, state in plan.states.items():
+            if conn.execute("UPDATE firm_people SET entra_state = %s, entra_changed_at = %s"
+                            " WHERE id = %s AND entra_state IS DISTINCT FROM %s RETURNING id",
+                            (state, now, rid, state)).fetchone():
+                changed.add(rid)
+        for event, action in fr.STATE_AUDIT:
+            for rid in getattr(plan, event):
+                if rid in changed:
+                    counts[event] += 1
+                    audit(action, rid)
+        for rid, oid in plan.link_candidates:
+            if conn.execute("UPDATE firm_people SET link_candidate_oid = %s WHERE id = %s"
+                            " AND entra_oid IS NULL AND link_candidate_oid IS DISTINCT FROM %s"
+                            " RETURNING id", (oid, rid, oid)).fetchone():
+                counts["linkCandidates"] += 1
+        for rid, _oid in plan.blocks:
+            if conn.execute("UPDATE firm_people SET link_blocked = true,"
+                            " link_candidate_oid = NULL WHERE id = %s AND NOT link_blocked"
+                            " RETURNING id", (rid,)).fetchone():
+                counts["blocks"] += 1
+                audit("firm_person_link_refused", rid)
+        for u in plan.adds:
+            new_id = self._insert_firm_person(conn, {
+                **fr.new_person_values(u), "oid_source": oid_source, "source": source,
+                "entra_seen_at": now, "entra_changed_at": now}, by=by, upsert_oid=True)
+            if new_id is not None:
+                counts["adds"] += 1
+                audit("firm_person_imported", new_id)
+        if plan.seen_oids:
+            conn.execute(
+                "UPDATE firm_people f SET entra_seen_at = %s FROM unnest(%s::text[]) o(oid)"
+                " WHERE f.entra_oid = o.oid AND (f.entra_seen_at IS NULL OR f.entra_seen_at < %s)",
+                (now, list(plan.seen_oids), fr.seen_cutoff(now)))
+        self._audit(conn, None, by, "firm_directory_refreshed",
+                    {"source": source, "counts": counts, "warnings": list(plan.warnings)})
+        return counts
+
+    def _insert_firm_person(self, conn, values: dict, *, by: str, upsert_oid: bool = False,
+                            review_state: str = "new") -> str | None:
+        """Insert a firm person with a random id (one retry in a savepoint on an id clash).
+        `upsert_oid`: an existing row with the same object id wins (None returned)."""
+        now = self.now()
+        row = {"review_state": review_state, "firm_status": "active", "version": 1,
+               "created_at": now, "created_by": by, "updated_at": now, "updated_by": by,
+               **values}
+        cols = list(row)
+        sql = (f"INSERT INTO firm_people (id, {', '.join(cols)})"
+               f" VALUES (%(id)s, {', '.join(f'%({c})s' for c in cols)})")
+        if upsert_oid:
+            sql += " ON CONFLICT (entra_oid) WHERE entra_oid IS NOT NULL DO NOTHING"
+        sql += " RETURNING id"
+        for attempt in (0, 1):
+            try:
+                with conn.transaction():
+                    got = conn.execute(sql, {**row, "id": secrets.token_hex(6)}).fetchone()
+                return got[0] if got else None
+            except psycopg.errors.UniqueViolation:
+                if attempt:
+                    raise
+        return None  # pragma: no cover
+
+    # --- lease
+
+    def claim_firm_refresh(self, holder: str, *, lease_seconds: int = FIRM_LEASE_SECONDS,
+                           trigger: str) -> bool:
+        with self._tx() as conn:
+            return conn.execute(
+                "INSERT INTO firm_directory_sync (id, lease_holder, lease_until, last_trigger,"
+                " last_started_at) VALUES (1, %(h)s, now() + make_interval(secs => %(s)s),"
+                " %(t)s, now())"
+                " ON CONFLICT (id) DO UPDATE SET lease_holder = EXCLUDED.lease_holder,"
+                " lease_until = EXCLUDED.lease_until, last_trigger = EXCLUDED.last_trigger,"
+                " last_started_at = now()"
+                " WHERE firm_directory_sync.lease_until IS NULL"
+                "  OR firm_directory_sync.lease_until < now() RETURNING 1",
+                {"h": holder, "s": int(lease_seconds), "t": trigger}).fetchone() is not None
+
+    def renew_firm_refresh(self, holder: str, lease_seconds: int = FIRM_LEASE_SECONDS) -> bool:
+        with self._tx() as conn:
+            return conn.execute(
+                "UPDATE firm_directory_sync SET lease_until = now() + make_interval(secs => %s)"
+                " WHERE id = 1 AND lease_holder = %s AND lease_until > now() RETURNING 1",
+                (int(lease_seconds), holder)).fetchone() is not None
+
+    def finish_firm_refresh(self, holder: str, *, status: str, counts: dict,
+                            error: str | None = None) -> bool:
+        if status not in FIRM_REFRESH_OUTCOMES:
+            raise ValueError(f"unknown refresh status {status!r}")
+        with self._tx() as conn:
+            return conn.execute(
+                "UPDATE firm_directory_sync SET lease_holder = NULL, lease_until = NULL,"
+                " last_finished_at = now(), last_status = %(st)s, last_error = %(e)s,"
+                " last_counts = %(c)s, last_success_at = CASE WHEN %(st)s IN ('ok', 'warning')"
+                "  THEN now() ELSE last_success_at END"
+                " WHERE id = 1 AND lease_holder = %(h)s RETURNING 1",
+                {"st": status, "e": error, "c": Jsonb(counts or {}), "h": holder}
+            ).fetchone() is not None
+
+    def record_firm_refresh_outcome(self, status: str, error: str | None = None) -> None:
+        if status not in FIRM_REFRESH_OUTCOMES:
+            raise ValueError(f"unknown refresh status {status!r}")
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO firm_directory_sync (id, last_finished_at, last_status, last_error)"
+                " VALUES (1, now(), %(st)s, %(e)s) ON CONFLICT (id) DO UPDATE SET"
+                " last_finished_at = now(), last_status = %(st)s, last_error = %(e)s",
+                {"st": status, "e": error})
+
+    def firm_refresh_state(self) -> dict:
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT last_trigger, last_started_at, last_finished_at, last_status,"
+                " last_error, last_counts, last_success_at,"
+                " (lease_holder IS NOT NULL AND lease_until > now())"
+                " FROM firm_directory_sync WHERE id = 1").fetchone()
+        if row is None:
+            return fr.refresh_state_view(None, False)
+        keys = ("last_trigger", "last_started_at", "last_finished_at", "last_status",
+                "last_error", "last_counts", "last_success_at")
+        return fr.refresh_state_view(dict(zip(keys, row[:7])), row[7])
+
+    # --- Admin edits
+
+    def _stale_check(self, conn, row: dict, history, expected_version) -> None:
+        if expected_version is not None and int(row["version"]) != int(expected_version):
+            raise StalePerson(self._firm_views(conn, [(row, history)])[0])
+
+    def _bump(self, conn, person_id, by, **sets) -> None:
+        cols = ", ".join(f"{c} = %({c})s" for c in sets)
+        conn.execute(f"UPDATE firm_people SET {cols}{', ' if cols else ''}version = version + 1,"
+                     " updated_at = %(at)s, updated_by = %(by)s WHERE id = %(id)s",
+                     {**sets, "at": self.now(), "by": by, "id": person_id})
+
+    def _staff_rows(self, conn, person_id) -> list[dict]:
+        keys = ("project_id", "id", "initials", "conflict_initials")
+        return [dict(zip(keys, r)) for r in conn.execute(
+            "SELECT project_id, id, initials, conflict_initials FROM directory_people"
+            " WHERE firm_person_id = %s ORDER BY created_at, project_id", (person_id,))]
+
+    def _initials_holders(self, conn, value: str, person_id: str,
+                          staff: list[dict]) -> InitialsTaken | None:
+        """Who holds `value` against firm person `person_id` (R2.6): another firm person in
+        `firm_initials` (current or old), or someone else in a project where this person has a
+        staff row without an override. None = free for them."""
+        held = conn.execute(
+            "SELECT f.id FROM firm_initials i JOIN firm_people f ON f.id = i.firm_person_id"
+            " WHERE i.initials = %s", (value,)).fetchone()
+        if held and held[0] != person_id:
+            rows = self._firm_rows(conn, "f.id = %s", (held[0],))
+            return InitialsTaken(fr.firm_label(rows[0][0]))
+        plain = [s for s in staff if not s["initials"]]
+        if not plain:
+            return None
+        hit = conn.execute(
+            "SELECT i.project_id, p.name, d.kind, d.name, d.initials, d.firm_person_id"
+            " FROM directory_initials i JOIN projects p ON p.id = i.project_id"
+            " JOIN directory_people d ON d.project_id = i.project_id AND d.id = i.person_id"
+            " WHERE i.initials = %s AND (i.project_id, i.person_id) <> ALL ("
+            "  SELECT * FROM unnest(%s::text[], %s::text[]))"
+            " AND i.project_id = ANY(%s) ORDER BY p.name, i.project_id LIMIT 1",
+            (value, [s["project_id"] for s in plain], [s["id"] for s in plain],
+             [s["project_id"] for s in plain])).fetchone()
+        if hit is None:
+            return None
+        _pid, pname, kind, name, initials, fid = hit
+        firm = self._firm_rows(conn, "f.id = %s", (fid,))[0][0] if fid else None
+        return InitialsTaken(fr.directory_label(
+            {"kind": kind, "name": name, "initials": initials or value}, firm), pname)
+
+    def _taken_for(self, conn, person_id, staff: list[dict]) -> set[str]:
+        """Values firm person `person_id` cannot take: other firm people's (current or old)
+        and, in projects where they show their firm initials, values held by someone else."""
+        taken = {r[0] for r in conn.execute(
+            "SELECT initials FROM firm_initials WHERE firm_person_id <> %s", (person_id,))}
+        plain = [s for s in staff if not s["initials"]]
+        if plain:
+            taken.update(r[0] for r in conn.execute(
+                "SELECT i.initials FROM directory_initials i WHERE i.project_id = ANY(%s)"
+                " AND (i.project_id, i.person_id) <> ALL ("
+                "  SELECT * FROM unnest(%s::text[], %s::text[]))",
+                ([s["project_id"] for s in plain], [s["project_id"] for s in plain],
+                 [s["id"] for s in plain])))
+        return taken
+
+    def _set_firm_initials(self, conn, person_id: str, value: str, staff: list[dict],
+                           by: str) -> None:
+        """Reserve `value` firm-wide for the person (old values stay theirs), show it, reserve it
+        in every project where they show their firm initials (or where their override equals
+        it, which is then cleared) and mirror it into their member rows there. The caller holds
+        `_lock_people` for the person and checked `value` is free for them."""
+        now = self.now()
+        conn.execute("INSERT INTO firm_initials (initials, firm_person_id, reserved_at,"
+                     " reserved_by) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                     (value, person_id, now, by))
+        holder = conn.execute("SELECT firm_person_id FROM firm_initials WHERE initials = %s",
+                              (value,)).fetchone()
+        if holder is None or holder[0] != person_id:
+            raise RuntimeError("firm initials not reserved under the firm lock")
+        conn.execute("UPDATE firm_people SET initials = %s WHERE id = %s", (value, person_id))
+        for s in staff:
+            if s["initials"] and s["initials"] != value:
+                continue  # a project-only override stays
+            got = conn.execute(
+                "INSERT INTO directory_initials (project_id, initials, person_id, reserved_at,"
+                " reserved_by) VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING"
+                " RETURNING 1", (s["project_id"], value, s["id"], now, by)).fetchone()
+            if got is None:
+                own = conn.execute("SELECT person_id FROM directory_initials WHERE project_id = %s"
+                                   " AND initials = %s", (s["project_id"], value)).fetchone()
+                if own is None or own[0] != s["id"]:
+                    raise RuntimeError("project initials not reserved under the initials lock")
+            conn.execute("UPDATE directory_people SET initials = NULL, conflict_initials = NULL"
+                         " WHERE project_id = %s AND id = %s", (s["project_id"], s["id"]))
+            mirrored = conn.execute(
+                "UPDATE project_members m SET initials = %(v)s"
+                " WHERE m.project_id = %(p)s AND m.firm_person_id = %(f)s"
+                " AND m.initials IS DISTINCT FROM %(v)s AND NOT EXISTS ("
+                "  SELECT 1 FROM project_members o WHERE o.project_id = m.project_id"
+                "  AND o.user_key <> m.user_key AND upper(o.initials) = %(v)s) RETURNING 1",
+                {"v": value, "p": s["project_id"], "f": person_id}).fetchone()
+            if mirrored is None and conn.execute(
+                    "SELECT 1 FROM project_members WHERE project_id = %s AND firm_person_id = %s"
+                    " AND initials IS DISTINCT FROM %s", (s["project_id"], person_id, value)
+            ).fetchone():
+                fr.LOG.warning("people: member initials mirror skipped (1 row)")
+
+    def set_firm_review(self, changes, *, by: str) -> list[dict]:
+        items = fr.check_review_changes(changes)
+        if not items:
+            return []
+        ids = [c["id"] for c in items]
+        with self._tx() as conn:
+            self._lock_people(conn, (), firm_person_ids=ids)
+            rows = {r["id"]: (r, h) for r, h in self._firm_rows(conn, "f.id = ANY(%s)", (ids,),
+                                                              lock=True)}
+            missing = [i for i in ids if i not in rows]
+            if missing:
+                raise KeyError(missing[0])
+            stale = [rows[c["id"]] for c in items if int(rows[c["id"]][0]["version"]) != c["version"]]
+            if stale:
+                raise StalePerson(self._firm_views(conn, stale))
+            on_projects = {r[0] for r in conn.execute(
+                "SELECT DISTINCT firm_person_id FROM directory_people"
+                " WHERE firm_person_id = ANY(%s)", (ids,))}
+            for c in items:
+                r, h = rows[c["id"]]
+                if c["state"] == "excluded" and r["review_state"] != "excluded" \
+                        and c["id"] in on_projects:
+                    raise PersonConflict("person_on_projects", self._firm_views(conn, [(r, h)])[0])
+            for c in items:
+                r, _ = rows[c["id"]]
+                if c["state"] == r["review_state"]:
+                    continue
+                detail = {}
+                self._bump(conn, c["id"], by, review_state=c["state"])
+                if c["state"] == "kept" and not r["initials"]:
+                    staff = self._staff_rows(conn, c["id"])
+                    value = fr.derive_firm_initials(
+                        r, self._taken_for(conn, c["id"], staff),
+                        [s["initials"] for s in staff if s["initials"]])
+                    if value:
+                        self._set_firm_initials(conn, c["id"], value, staff, by)
+                        detail["initials"] = value
+                self._audit(conn, None, by, fr.REVIEW_AUDIT[c["state"]],
+                            {"person": c["id"], **detail})
+            return self._firm_views(conn, self._firm_rows(conn, "f.id = ANY(%s)", (ids,)))
+
+    def set_firm_status(self, person_id, status, *, expected_version, by) -> dict:
+        status = fr.check_firm_status(status)
+        with self._tx() as conn:
+            self._lock_people(conn, ())
+            rows = self._firm_rows(conn, "f.id = %s", (person_id,), lock=True)
+            if not rows:
+                raise KeyError(person_id)
+            r, h = rows[0]
+            self._stale_check(conn, r, h, expected_version)
+            if r["firm_status"] != status:
+                self._bump(conn, person_id, by, firm_status=status, status_at=self.now(),
+                           status_by=by)
+                n = conn.execute("SELECT count(*) FROM directory_people WHERE firm_person_id = %s",
+                                 (person_id,)).fetchone()[0]
+                self._audit(conn, None, by, "firm_person_status_set",
+                            {"person": person_id, "from": r["firm_status"], "to": status,
+                             "projects": int(n)})
+            return self._firm_view(conn, person_id)
+
+    def set_firm_person(self, person_id, *, expected_version, by, name_override=None,
+                        initials=None) -> dict:
+        name = fr.check_name_override(name_override) if name_override is not None else None
+        value = check_initials(initials) if initials is not None else None
+        with self._tx() as conn:
+            self._lock_people(conn, (), firm_person_ids=[person_id])
+            rows = self._firm_rows(conn, "f.id = %s", (person_id,), lock=True)
+            if not rows:
+                raise KeyError(person_id)
+            r, h = rows[0]
+            self._stale_check(conn, r, h, expected_version)
+            changed = False
+            if name_override is not None and name != r["name_override"]:
+                conn.execute("UPDATE firm_people SET name_override = %s WHERE id = %s",
+                             (name, person_id))
+                self._audit(conn, None, by, "firm_person_renamed", {"person": person_id})
+                changed = True
+            if value is not None and value != r["initials"]:
+                staff = self._staff_rows(conn, person_id)
+                taken = self._initials_holders(conn, value, person_id, staff)
+                if taken is not None:
+                    raise taken
+                self._set_firm_initials(conn, person_id, value, staff, by)
+                self._audit(conn, None, by, "firm_person_initials_set",
+                            {"person": person_id, "from": r["initials"] or "", "to": value})
+                changed = True
+            if changed:
+                self._bump(conn, person_id, by)
+            return self._firm_view(conn, person_id)
+
+    def add_firm_person_manual(self, *, email, name, initials=None, by) -> dict:
+        key = check_email(email)
+        name = check_member_name(name)
+        if not name:
+            raise ValueError("name is required")
+        typed = check_initials(initials) if initials not in (None, "") else None
+        with self._tx() as conn:
+            self._lock_people(conn, ())
+            same = self._firm_rows(conn, "f.upn = %s OR f.email = %s", (key, key))
+            if same:
+                raise PersonConflict("person_exists", self._firm_views(conn, same[:1])[0])
+            if typed is not None:
+                held = self._initials_holders(conn, typed, "", [])
+                if held is not None:
+                    raise held
+                value = typed
+            else:
+                value = fr.derive_firm_initials({"display_name": name},
+                                                self._taken_for(conn, "", []))
+            new_id = self._insert_firm_person(
+                conn, {"email": key, "display_name": name, "source": "manual",
+                       "initials": value or None}, by=by, review_state="kept")
+            if value:
+                conn.execute("INSERT INTO firm_initials (initials, firm_person_id, reserved_at,"
+                             " reserved_by) VALUES (%s, %s, %s, %s)",
+                             (value, new_id, self.now(), by))
+            self._audit(conn, None, by, "firm_person_added", {"person": new_id})
+            return self._firm_view(conn, new_id)
+
+    def resolve_firm_link(self, person_id, decision, *, expected_version, by) -> dict:
+        if decision not in ("same", "new"):
+            raise ValueError(f"unknown link decision {decision!r}")
+        with self._tx() as conn:
+            self._lock_people(conn, ())
+            rows = self._firm_rows(conn, "f.id = %s", (person_id,), lock=True)
+            if not rows:
+                raise KeyError(person_id)
+            r, h = rows[0]
+            self._stale_check(conn, r, h, expected_version)
+            cand = r["link_candidate_oid"]
+            if not cand or r["entra_oid"]:
+                raise PersonConflict("no_link_candidate", self._firm_views(conn, rows)[0])
+            if decision == "same":
+                other = self._firm_rows(conn, "f.entra_oid = %s", (cand,))
+                if other:
+                    raise PersonConflict("oid_in_use", self._firm_views(conn, other)[0])
+                self._bump(conn, person_id, by, entra_oid=cand, oid_source="graph",
+                           link_candidate_oid=None)
+                self._audit(conn, None, by, "firm_person_linked", {"person": person_id})
+            else:
+                self._bump(conn, person_id, by, link_blocked=True, link_candidate_oid=None)
+                self._audit(conn, None, by, "firm_person_link_refused", {"person": person_id})
+            return self._firm_view(conn, person_id)
 
     def add_audit(self, project_id, by, action, detail) -> None:
         with self._tx() as conn:

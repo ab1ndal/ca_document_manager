@@ -1568,7 +1568,7 @@ first whenever initials are read for a decision or written):**
   `test_firm_writes_do_not_move_view_generation`, `test_find_firm_person_oid_first_email_only_without_oid`
   (UPN re-use: row A has oid 1 and UPN x; `find_firm_person(oid=2, emails={x})` -> None),
   `test_list_firm_people_projects_two_queries`; bump every full-list range per Task 0
-  (`list(range(1, 22))`, or `list(range(1, 23))` in the insert case; the `[:9]` prefix check stays).
+  (`[*range(1, 21), 22, 23, 24, 25]`: 21 is a gap; `db.migrate(pool) == [20, 22, 23, 24, 25]` in the migration 20 scratch test; the `[:9]` prefix check stays).
   Scratch-database lock test `tests/test_migration_25_lock.py` (`with make_scratch_db(23, "m25") as
   pool:` from `tests/scratch_db.py`; `upto` cuts the list by index: 23 entries = through 24): connection A holds `LOCK project_members IN ROW EXCLUSIVE MODE` in an open transaction; on B
   the migration string raises `psycopg.errors.LockNotAvailable` within ~6 s and leaves no new table and
@@ -1581,6 +1581,45 @@ first whenever initials are read for a decision or written):**
   PG_TEST_DB=cadocmgr_test_people poetry run pytest tests/test_store_contract.py tests/test_migrations_lint.py
   tests/test_db.py tests/test_migration_25_lock.py -rs` green, no skipped `db` test.
 - [ ] **Step 5: Commit** `feat(people): migration 25 and firm store`.
+
+**As built (2026-12-06; binding for Tasks 2b, 3, 4, 6, 8b):**
+- Migration 25 = `_PEOPLE_DIRECTORY_DDL` (R2.1 + R3.3 columns, the C13 deferred FKs) +
+  `_BACKFILL_FIRM_PEOPLE` + `_BACKFILL_DIRECTORY` + `_CHECK_PEOPLE_BACKFILL` (RAISE NOTICE only).
+  Backfill details beyond R2.2 / R3.2: `user_key` is lower-cased into `upn` / `email`; an empty
+  `entra_oid` counts as none; a member value over 8 characters gets `conflict_initials` (so it is
+  counted and listed under "Initials needed"); step 3 (firm initials for a row) runs only for
+  members **without** stored initials (a member whose own value clashed keeps NULL + its conflict:
+  a PM picks, R3.3).
+- Pure rules shared by both stores: `backend/firm_rules.py` (`FIRM_COLS`, `firm_view`,
+  `firm_row`, `derive_firm_initials`, `check_review_changes`, `pick_match`, `seen_cutoff`,
+  `AUDIT_ACTIONS`, ...). `backend/store.py` holds the exceptions: `PersonConflict(code, person)`,
+  `StalePerson(current)` (a dict, or a list for a batch), `InitialsTaken(holder, project)` (a
+  `ValueError` whose text is `initials_taken`: callers matching the old error keep working; the
+  holder is a label, never an id or email; `project` None = NYA-wide), `FirmRefreshBusy`.
+- Store methods (both stores, all in `_GENERATION_NEUTRAL`): `list_firm_people(*, domains)`,
+  `firm_person(id, *, domains)`, `find_firm_person(*, oid, emails)` (R2.3 two modes, link-blocked
+  rows never match), `firm_refresh_rows()` (the `FirmRow` list for `plan_refresh`),
+  `firm_initials_taken()`, `people_backfill_gaps()` (for `/api/admin/health.peopleBackfillGaps`,
+  Task 4), `apply_firm_refresh(plan, *, holder, source, by)` (fenced; returns `{status: "applied",
+  counts, warnings}` or `{status: "lease_lost"}`), `_apply_plan` (Postgres, internal),
+  `claim_firm_refresh` / `renew_firm_refresh` / `finish_firm_refresh` (returns bool) /
+  `record_firm_refresh_outcome` / `firm_refresh_state`, `set_firm_review`, `set_firm_status`,
+  `set_firm_person`, `add_firm_person_manual`, `resolve_firm_link` (R2.3, store part).
+  `firm_view` adds `linked` and `linkCheck` (booleans; the object id is never returned).
+- `pg_store._lock_people(conn, project_ids, *, firm_person_ids=())`: firm lock, then the project
+  locks of `project_ids` plus the projects where those firm people have staff rows (read under the
+  firm lock), sorted. Task 3 moves every `_lock_initials` caller onto it and adds
+  `test_lock_initials_only_in_lock_people`.
+- **Left for Task 3:** R3.4's re-key of a blocked person's member rows to `former:<directory id>`
+  (Task 2's apply sets `link_blocked` + audit only), `unregister_existing`'s directory check, the
+  heal, `member_access` / `firm_left`.
+- The refresh audit summary `firm_directory_refreshed.counts` holds the **written** counts
+  (`firm_rules.WRITE_COUNTS`); planned-but-not-written numbers (ambiguous, skipped) stay in the
+  run's `finish_firm_refresh(counts=...)` (Task 2b).
+- Admin portal: every firm action has a label (group "Members and access"); summaries that
+  resolve `{person}` to the current name are Task 4.
+- Local copies (R2.7 S11): `local_db.FIRM_SCRUB_SQL` runs in the refresh when `firm_people`
+  exists; `COUNT_TABLES` += `firm_people`, `directory_people`.
 
 **What can go wrong**
 - *Migration number clash / skipped migration:* Task 0 Step 2; `test_migration_25_objects_exist`;

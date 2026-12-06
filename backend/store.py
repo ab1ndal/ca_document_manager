@@ -128,7 +128,7 @@ PROJECT_DATA_TABLES = ("app_config", "review_decisions", "rfis", "sync_state", "
                        "people", "attachment_crawl", "rfi_derived", "attribute_labels",
                        "catalog_fields", "catalog_options", "catalog_versions", "views",
                        "view_decisions", "highlight_rules", "internal_columns",
-                       "internal_values")
+                       "internal_values", "directory_initials", "directory_people")
 # The submittal tables (migration 22; `project_id` on every one). Not in PROJECT_DATA_TABLES:
 # `register_existing` reports today's table set (submittals only exist after a project row
 # does, so registering never finds any), and unregister keeps them like `rfis`.
@@ -280,6 +280,54 @@ def check_member_name(name) -> str:
     if len(text) > MAX_MEMBER_NAME_LENGTH:
         raise ValueError(f"name is longer than {MAX_MEMBER_NAME_LENGTH} characters")
     return text
+
+
+# ---------------------------------------------------------------- NYA firm list (migration 25)
+# docs/superpowers/plans/2026-12-05-people-directory.md. Pure rules shared by both stores live
+# in backend/firm_rules.py; the exceptions are here so the API layer maps them without
+# importing a store.
+
+FIRM_REVIEW_STATES = ("new", "kept", "excluded")
+FIRM_STATUSES = ("active", "inactive", "left")
+FIRM_REVIEW_BATCH_MAX = 2000
+FIRM_LEASE_SECONDS = 120  # the refresh lease, renewed after every Graph page
+FIRM_REFRESH_SOURCES = ("entra", "csv")
+FIRM_REFRESH_OUTCOMES = ("ok", "warning", "error")
+
+
+class PersonConflict(ValueError):
+    """A people write refused for a reason the UI words: `code` (`person_on_projects`,
+    `person_exists`, `no_link_candidate`, `oid_in_use`, ...) and the person concerned (`person`,
+    the store's person dict or None). `str(e) == code`."""
+
+    def __init__(self, code: str, person: dict | None = None):
+        super().__init__(code)
+        self.code = code
+        self.person = person
+
+
+class StalePerson(Exception):
+    """409: a person changed since the editor read it (`current` = the current row, or a list
+    of them for a batch). Nothing was written."""
+
+    def __init__(self, current):
+        super().__init__("stale_person")
+        self.current = current
+
+
+class InitialsTaken(ValueError):
+    """Typed initials held by someone else: `str(e) == INITIALS_TAKEN` (callers matching the old
+    ValueError keep working); `holder` = the holder's label (never an id or email), `project` =
+    the project name where they hold it (None = NYA-wide firm initials)."""
+
+    def __init__(self, holder: str, project: str | None = None):
+        super().__init__("initials_taken")
+        self.holder = holder
+        self.project = project
+
+
+class FirmRefreshBusy(Exception):
+    """Another refresh holds the firm list lease."""
 
 
 # Where a person's name came from, by trust. A source overwrites names from its own or a
@@ -2721,6 +2769,124 @@ class Store(Protocol):
 
     def memberships(self, oid: str, emails: Iterable[str]) -> dict[str, str]:
         """project id -> role for every project the user is a member of."""
+        ...
+
+    # NYA firm list (migration 25; backend/firm_rules.py). Firm rows are never deleted. Every
+    # write is audited in the same transaction with `project_id` NULL and details holding the
+    # firm person id only (`{person}`), never a name, UPN, email or object id. Admin edits
+    # compare-and-set `version` (StalePerson); the Entra refresh never bumps it. Initials
+    # decisions and writes run under the firm initials lock (then project locks, sorted).
+    # None of these tables is a view input: no method here moves `view_generation`.
+    def list_firm_people(self, *, domains: frozenset[str] = frozenset()) -> list[dict]:
+        """Every firm person (all review states and statuses), sorted by name, in the
+        `firm_rules.firm_view` shape: `id, name, displayName, nameOverride, givenName, surname,
+        upn, email, jobTitle, department, initials, initialsHistory, reviewState, firmStatus,
+        statusAt, statusBy, source, entraState, entraSeenAt, entraCreatedAt, linked,
+        linkCheck, suggestion ({code} | None, from `domains`), projects ([{projectId, name,
+        role, projectStatus}]), version`. Two queries."""
+        ...
+
+    def firm_person(self, person_id: str, *,
+                    domains: frozenset[str] = frozenset()) -> dict | None: ...
+
+    def find_firm_person(self, *, oid: str = "", emails: Iterable[str] = ()) -> dict | None:
+        """With `oid` (sign-in): the row with that object id; else an UPN / email match only
+        among rows with no oid that are not left, excluded or link-blocked. Without (invites,
+        CLIs): an UPN / email match among all rows not link-blocked, preferring not left, then
+        not missing in Entra. Several -> None (WARNING `ambiguous_firm_match`, counts only)."""
+        ...
+
+    def firm_refresh_rows(self) -> list:
+        """Every firm person as `entra_people.FirmRow` (the refresh plan's input)."""
+        ...
+
+    def firm_initials_taken(self) -> set[str]:
+        """Every value in `firm_initials` (current and old). Read only."""
+        ...
+
+    def people_backfill_gaps(self) -> dict:
+        """`{unlinked, noDirectoryRow, initialsNotReserved}`: members without a firm person,
+        linked members without a staff directory row, staff rows whose effective initials are
+        not reserved for them or that carry `conflict_initials`. Read only."""
+        ...
+
+    def apply_firm_refresh(self, plan, *, holder: str, source: str, by: str) -> dict:
+        """Apply an `entra_people.RefreshPlan` in one transaction, fenced by the lease (`holder`
+        must hold an unexpired lease, else nothing is written: `{"status": "lease_lost"}`).
+        Adds new people ("new", no initials), links / re-links object ids, writes changed
+        Entra fields and states, link candidates and blocks; `entra_seen_at` moves at most
+        once per Pacific day. Never changes firm status, review state, initials or `version`.
+        Idempotent: one audit row per written change plus the summary
+        `firm_directory_refreshed {source, counts, warnings}`. Returns `{"status": "applied",
+        "counts": {...written...}, "warnings": [...]}`. `source`: "entra" | "csv"."""
+        ...
+
+    def claim_firm_refresh(self, holder: str, *, lease_seconds: int = FIRM_LEASE_SECONDS,
+                           trigger: str) -> bool:
+        """Take the refresh lease when free or expired (database time). Works on an empty
+        table (an upsert)."""
+        ...
+
+    def renew_firm_refresh(self, holder: str, lease_seconds: int = FIRM_LEASE_SECONDS) -> bool:
+        """Extend a lease `holder` still holds unexpired; False = lost."""
+        ...
+
+    def finish_firm_refresh(self, holder: str, *, status: str, counts: dict,
+                            error: str | None = None) -> bool:
+        """Record the result and release the lease, only while `holder` holds it (False:
+        nothing written). `lastSuccessAt` moves on `ok` / `warning`."""
+        ...
+
+    def record_firm_refresh_outcome(self, status: str, error: str | None = None) -> None:
+        """Record a result without the holder check (a run that lost its lease); never touches
+        the lease."""
+        ...
+
+    def firm_refresh_state(self) -> dict:
+        """`{running, lastTrigger, lastStartedAt, lastFinishedAt, lastStatus, lastError,
+        lastCounts, lastSuccessAt}`; never ran (or no row) -> running False, the rest empty."""
+        ...
+
+    def set_firm_review(self, changes, *, by: str) -> list[dict]:
+        """`[{id, state: new|kept|excluded, version}]` (at most FIRM_REVIEW_BATCH_MAX), all or
+        nothing: a version mismatch -> StalePerson([current...]); leaving out a person with a
+        project assignment -> PersonConflict("person_on_projects"). Keeping a person without
+        initials derives firm initials (their project-only initials first when free, else
+        `pick_firm_initials`) and reserves them; none derivable -> kept without. Audits
+        `firm_person_kept {person, initials?}` / `firm_person_left_out` /
+        `firm_person_back_to_review`; unchanged rows: nothing. Returns the people."""
+        ...
+
+    def set_firm_status(self, person_id: str, status: str, *, expected_version: int | None,
+                        by: str) -> dict:
+        """active | inactive | left; unchanged: no-op, no audit. Audit `firm_person_status_set
+        {person, from, to, projects: n}`. Never touches project rows."""
+        ...
+
+    def set_firm_person(self, person_id: str, *, expected_version: int | None, by: str,
+                        name_override: str | None = None,
+                        initials: str | None = None) -> dict:
+        """Name override (trimmed, max 200, "" clears; audit `firm_person_renamed {person}`)
+        and / or typed firm initials (1-4 letters): held by another firm person (current or
+        old), or by someone else in a project where this person shows their firm initials ->
+        InitialsTaken(holder label, project name). Old values stay theirs; the new value is
+        reserved there and mirrored into their member rows (audit `firm_person_initials_set
+        {person, from, to}`)."""
+        ...
+
+    def add_firm_person_manual(self, *, email: str, name: str, initials: str | None = None,
+                               by: str) -> dict:
+        """A kept person not (yet) in Entra (`source 'manual'`). An email matching any firm
+        person's UPN / email -> PersonConflict("person_exists", that person). Initials typed
+        (free firm-wide) or derived. Audit `firm_person_added {person}`."""
+        ...
+
+    def resolve_firm_link(self, person_id: str, decision: str, *,
+                          expected_version: int | None, by: str) -> dict:
+        """A possible UPN re-use (`linkCheck`): "same" links the candidate object id (audit
+        `firm_person_linked`); "new" blocks the row from email matches (audit
+        `firm_person_link_refused`), so the next refresh adds the Entra user as a new person.
+        No candidate -> PersonConflict("no_link_candidate")."""
         ...
 
     def add_audit(self, project_id: str | None, by: str, action: str, detail: dict) -> None: ...
