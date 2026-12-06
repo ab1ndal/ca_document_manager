@@ -185,7 +185,8 @@ class ChunkClient:
         self.chunks, self.after = chunks, after or {}
         self.closed, self.yielded = [], []
 
-    def iter_version(self, version_id):
+    def iter_version(self, version_id, *, deadline=None):
+        self.deadlines = getattr(self, "deadlines", []) + [deadline]
         try:
             for block in self.chunks[version_id]:
                 self.yielded.append(version_id)
@@ -214,6 +215,56 @@ def test_download_one_stops_at_its_deadline():
                          deadline=200.0, clock=lambda: next(ticks, 500.0))
     assert e.value.status == 0
     assert client.yielded == ["v", "v", "v"] and client.closed == ["v"]
+
+
+def test_download_one_gives_the_client_its_deadline():
+    client = ChunkClient({"v": [b"aaaa"]})
+    with att.download_one(client, {"name": "x.pdf", "versionId": "v", "size": None},
+                          deadline=200.0, clock=lambda: 0.0) as out:
+        assert out.read() == b"aaaa"
+    assert client.deadlines == [200.0]
+
+
+def test_download_one_deadline_stops_a_slow_retrying_s3_get():
+    """A real client whose S3 GET keeps answering 503: the deadline stops the retries (no
+    backoff past it), the file fails as not in time (AccError 0), nothing further is sent."""
+    from tests.test_acc_client import VERSION, _clocked, download_http
+    http = download_http({"url": "https://s3.example/file?sig=1"})
+    http.route("GET", "s3.example", lambda *_: (503, b"", {"Retry-After": "6"}))
+    http._routes.insert(0, http._routes.pop())
+    client, clock, sleeps = _clocked(http)
+    deadline = clock[0] + 10.0
+    with pytest.raises(AccError) as e:
+        att.download_one(client, {"name": "x.pdf", "versionId": VERSION, "size": None},
+                         deadline=deadline, clock=lambda: clock[0])
+    assert e.value.status == 0
+    s3 = [c for c in http.calls if "s3.example" in c["url"]]
+    assert len(s3) == 2 and clock[0] <= deadline
+    assert all(c["timeout"][1] <= 10.0 for c in http.calls)
+
+
+def test_zip_file_out_of_time_in_the_client_is_late_not_failed():
+    """An ACC error raised because the client ran out of time lists the file as not
+    downloaded in time, like a stream cut at the deadline."""
+    now = [0.0]
+
+    class Client:
+        def iter_version(self, version_id, *, deadline=None):
+            now[0] = deadline  # the client used up the time, then gave up
+            raise AccError(0, "out of time")
+            yield b""  # makes this a generator
+
+    file = {"name": "a.pdf", "versionId": "v0", "size": 1}
+    with pytest.raises(att._Late):
+        att._fetch(Client(), file, att._Budget(1, 10), deadline=5.0, clock=lambda: now[0])
+    now[0] = 0.0  # an ACC error well before the deadline stays a failure
+
+    class Down:
+        def iter_version(self, version_id, *, deadline=None):
+            raise AccError(503, "down")
+            yield b""  # makes this a generator
+    with pytest.raises(AccError):
+        att._fetch(Down(), file, att._Budget(1, 10), deadline=5.0, clock=lambda: now[0])
 
 
 def test_file_deadline_under_the_ui_wait():

@@ -14,6 +14,9 @@ Rules
 - Time: a zip stops fetching after DEADLINE_SECONDS (Azure cuts requests at ~230 s); files not
   reached are listed in "missing files.txt" as not downloaded in time. A single file stops
   after FILE_DEADLINE_SECONDS (under the UI's wait) -> AccError (502 acc_error, no ACC text).
+  The deadline goes to the client (`deadline=`): the folder listing, the 429-pause and permit
+  waits, retries and their backoff never run past it, and each HTTP timeout (the S3 read
+  included) fits in the time left.
 - Partial failure: the zip still downloads and its "missing files.txt" names the files that could
   not be fetched (no ACC error text, no ids). When no file made it, the first error is raised
   (AccError -> 502, AccAuthExpired -> 409); AccAuthExpired always stops the download.
@@ -319,9 +322,12 @@ class _Stopped(Exception):
 
 def _fetch(client, file: dict, budget: _Budget, *, deadline: float | None = None,
            clock: Callable[[], float] = time.monotonic, stop: threading.Event | None = None):
-    """Stream one file into a rewound spooled temporary file (the caller closes it)."""
+    """Stream one file into a rewound spooled temporary file (the caller closes it). The
+    `deadline` also goes to the client, so its ACC calls, retries, waits and S3 reads stop by
+    then; an ACC error at or past the deadline counts as late."""
     out = tempfile.SpooledTemporaryFile(max_size=_FILE_SPOOL_BYTES)
-    chunks = client.iter_version(file["versionId"])
+    chunks = (client.iter_version(file["versionId"]) if deadline is None
+              else client.iter_version(file["versionId"], deadline=deadline))
     try:
         for block in chunks:
             if stop is not None and stop.is_set():
@@ -332,6 +338,11 @@ def _fetch(client, file: dict, budget: _Budget, *, deadline: float | None = None
             out.write(block)
         out.seek(0)
         return out
+    except AccError:
+        out.close()
+        if deadline is not None and clock() >= deadline:
+            raise _Late() from None
+        raise
     except BaseException:
         out.close()
         raise

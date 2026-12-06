@@ -1181,3 +1181,90 @@ def test_rate_pause_extended_while_queued_for_the_permit_is_waited_out(monkeypat
                        monotonic=lambda: clock[0])
     client.rfi_detail("x")
     assert sent_at == [20.0]
+
+
+# ---------------------------------------------------------------- deadlines (one-file download)
+
+def _clocked(http, start=100.0):
+    """A client whose sleeps move its monotonic clock."""
+    clock = [start]
+    sleeps = Sleeps()
+
+    def sleep(s):
+        sleeps.append(s)
+        clock[0] += s
+    client = AccClient(make_settings(), connected_store(), PID, PID, http=http, sleep=sleep,
+                       monotonic=lambda: clock[0])
+    return client, clock, sleeps
+
+
+def test_deadline_bounds_retries_and_http_timeouts():
+    """With a deadline, a retry whose backoff would end past it is never started, every
+    timeout fits in the time left, and running out is AccError(0) (as a dropped connection)."""
+    http = FakeHttp().route("GET", "/rfis/x", lambda *_: (503, {}, {"Retry-After": "4"}))
+    client, clock, sleeps = _clocked(http)
+    with pytest.raises(AccError) as ei:
+        client.request("GET", client._rfi_path("rfis/x"), deadline=clock[0] + 6.0)
+    assert ei.value.status == 0
+    assert len(http.calls) == 2 and sleeps == [4.0]  # the third attempt would start after 108
+    assert http.calls[0]["timeout"] == (6.0, 6.0) and http.calls[1]["timeout"] == (2.0, 2.0)
+    assert clock[0] <= 106.0
+
+
+def test_deadline_already_past_sends_nothing():
+    http = FakeHttp().route("GET", "/rfis/x", lambda *_: (200, {}))
+    client, clock, _ = _clocked(http)
+    with pytest.raises(AccError) as ei:
+        client.request("GET", client._rfi_path("rfis/x"), deadline=clock[0] - 1)
+    assert ei.value.status == 0 and http.calls == []
+
+
+def test_deadline_never_waits_out_a_rate_pause_that_ends_after_it():
+    http = FakeHttp().route("GET", "/rfis/x", lambda *_: (200, {}))
+    client, clock, sleeps = _clocked(http)
+    RATE_PAUSE.extend(clock[0] + 30)
+    with pytest.raises(AccError) as ei:
+        client.request("GET", client._rfi_path("rfis/x"), deadline=clock[0] + 5)
+    assert ei.value.status == 0 and http.calls == [] and sum(sleeps) == 0
+
+
+def test_deadline_bounds_the_wait_for_an_acc_permit():
+    import backend.acc.client as client_mod
+    http = FakeHttp().route("GET", "/rfis/x", lambda *_: (200, {}))
+    client = make_client(http)
+    taken = 0
+    try:
+        while client_mod.ACC_SEMAPHORE.acquire(blocking=False):
+            taken += 1
+        started = time.monotonic()
+        with pytest.raises(AccError) as ei:
+            client.request("GET", client._rfi_path("rfis/x"), deadline=time.monotonic() + 0.2)
+        assert ei.value.status == 0 and http.calls == []
+        assert time.monotonic() - started < 5
+    finally:
+        for _ in range(taken):
+            client_mod.ACC_SEMAPHORE.release()
+
+
+def test_deadline_reaches_the_folder_listing_and_the_s3_read():
+    http = download_http({"url": "https://s3.example/file?sig=1"})
+    client, clock, _ = _clocked(http)
+    deadline = clock[0] + 30.0
+    files = client.folder_files(FOLDER, deadline=deadline)
+    assert b"".join(client.iter_version(files[0]["versionId"], deadline=deadline)) == b"PDFBYTES"
+    assert http.calls and all(c["timeout"] == (10, 30.0) for c in http.calls)
+    # no deadline: the usual timeouts
+    http2 = download_http({"url": "https://s3.example/file?sig=1"})
+    b"".join(make_client(http2).iter_version(VERSION))
+    assert all(c["timeout"] == (10, 60) for c in http2.calls)
+
+
+def test_deadline_stops_a_retrying_s3_get():
+    http = download_http({"url": "https://s3.example/file?sig=1"})
+    http.route("GET", "s3.example", lambda *_: (503, b"", {"Retry-After": "5"}))
+    http._routes.insert(0, http._routes.pop())
+    client, clock, _ = _clocked(http)
+    with pytest.raises(AccError) as ei:
+        b"".join(client.iter_version(VERSION, deadline=clock[0] + 8.0))
+    assert ei.value.status == 0
+    assert len([c for c in http.calls if "s3.example" in c["url"]]) == 2

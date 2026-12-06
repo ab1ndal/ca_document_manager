@@ -115,14 +115,16 @@ class FakeClient(FakeAcc):
         uid, name = self.next_user
         return {"user_id": uid, "name": name, "email": ""}
 
-    def folder_files(self, folder_urn: str) -> list[dict]:
+    def folder_files(self, folder_urn: str, *, deadline=None) -> list[dict]:
+        self.deadlines = getattr(self, "deadlines", []) + [("list", deadline)]
         self.download_urns.append(folder_urn)
         if self.download_error is not None:
             raise self.download_error
         return [{"name": n, "versionId": f"v{i}", "size": len(b), "modifiedAt": None}
                 for i, (n, b) in enumerate(self.files)]
 
-    def iter_version(self, version_id: str):
+    def iter_version(self, version_id: str, *, deadline=None):
+        self.deadlines = getattr(self, "deadlines", []) + [("file", deadline)]
         self.fetched.append(version_id)
         yield self.files[int(version_id[1:])][1]
 
@@ -1603,6 +1605,30 @@ def test_attachment_file_has_a_deadline(env, monkeypatch):
     for _ in range(attachments.DOWNLOAD_SLOTS + 1):  # every slot was given back
         assert env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/file", headers=AUTH,
                              json={"ref": ref}).status_code == 200
+
+
+def test_attachment_file_deadline_reaches_every_acc_call(env, monkeypatch):
+    """The one-file deadline goes to the folder listing and to the file's fetch (the same
+    time, set before the listing), and a listing that runs out of time is the same 502 with
+    the slot given back."""
+    from backend import attachments
+    from backend.errors import AccError
+    rfi = _files_env(env)
+    ref = env.http.get(f"{BASE}/rfis/{rfi['id']}/attachments",
+                       headers=AUTH).json()["files"][0]["ref"]
+    env.acc.deadlines = []
+    before = time.monotonic()
+    assert env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/file", headers=AUTH,
+                         json={"ref": ref}).status_code == 200
+    (k1, d1), (k2, d2) = env.acc.deadlines
+    assert (k1, k2) == ("list", "file") and d1 == d2
+    assert before < d1 <= time.monotonic() + attachments.FILE_DEADLINE_SECONDS
+    env.acc.download_error = AccError(0, "GET https://x: out of time")
+    for _ in range(attachments.DOWNLOAD_SLOTS + 1):
+        r = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/file", headers=AUTH,
+                          json={"ref": ref})
+        assert r.status_code == 502 and r.json() == {"error": "acc_error", "status": 0}
+    assert attachments._SLOTS._value == attachments.DOWNLOAD_SLOTS
 
 
 def test_attachment_file_name_header_is_safe(env):
@@ -3697,10 +3723,10 @@ def test_zip_audit_lists_only_the_files_included(env, monkeypatch):
     rfi = _files_env(env)
     real = env.acc.iter_version
 
-    def flaky(version_id):
+    def flaky(version_id, **kw):
         if version_id == "v1":
             raise AccError(503, "down")
-        return real(version_id)
+        return real(version_id, **kw)
     monkeypatch.setattr(env.acc, "iter_version", flaky)
     r = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/zip", headers=AUTH)
     assert r.status_code == 200
@@ -3719,10 +3745,10 @@ def test_zip_deadline_counts_the_folder_listing(env, monkeypatch):
     listed_at = []
     real_list, real_zip = env.acc.folder_files, attachments.build_zip
 
-    def slow_listing(urn):
+    def slow_listing(urn, **kw):
         listed_at.append(time.monotonic())
         time.sleep(0.05)
-        return real_list(urn)
+        return real_list(urn, **kw)
     seen = {}
 
     def spy(*args, **kwargs):
