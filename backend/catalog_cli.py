@@ -5,6 +5,7 @@ CLI (run from the repo root):
       [--out backups/catalog-seed-<id>.json]
   python -m backend.catalog_cli discover --project <id>
   python -m backend.catalog_cli names-from-history --project <id> [--dry-run] [--per 6]
+  python -m backend.catalog_cli legacy-check --project <id>
 
 `seed-legacy` writes the `fieldList.json` custom field and option names as manual names
 (`by` "seed:fieldList.json") and the project's learned export labels as import names, then
@@ -22,6 +23,13 @@ project's ACC client (read-only; `--no-live` skips this). It runs under the proj
 (a running sync -> exit 1, nothing done) and writes `name_sync` only if the ACC connection is
 unchanged (else exit 2; `--dry-run` writes nothing); prints counts and what stays unnamed
 (labels, never ids). Exit 1 also when every live read failed and no stored log was read.
+
+`legacy-check` (temporary, read-only; deleted with `fieldList.json`) runs the gates before the
+legacy field list goes: G-B1 the project's Increment field (found by name) has the same options
+in the field list and the catalog (same ids, same folded names; an option only the catalog has
+is a `note:` line, added in ACC); G-B2 every learned export label (`attribute_labels`) has a
+catalog name for its field / option. Prints labels only, never ids. Exit 1 on any difference
+or no single Increment field, 2 unknown project.
 """
 from __future__ import annotations
 
@@ -35,7 +43,9 @@ from backend import history_names
 from backend.catalog import catalog_json, load_catalog
 from backend.catalog_legacy import legacy_rows
 from backend.discovery import ITEM_KIND, Discovery, rescan
-from backend.store import plan_discovered, plan_names
+from backend.fields import increment_options
+from backend.named_fields import INCREMENT, find_field
+from backend.store import fold_name, plan_discovered, plan_names
 
 SEED_BY = "seed:fieldList.json"
 IMPORT_BY = "seed:attribute_labels"
@@ -104,6 +114,54 @@ def discover(store, project_id: str) -> dict:
     _need_project(store, project_id)
     return {"projectId": project_id,
             "discovered": rescan(store, project_id, datetime.now(timezone.utc))}
+
+
+def legacy_check(store, project_id: str) -> tuple[bool, list[str]]:
+    """(passed, report lines) for gates G-B1 and G-B2 (module docstring). Reads only.
+    Unknown project -> KeyError."""
+    _need_project(store, project_id)
+    catalog = load_catalog(store, project_id, ITEM_KIND, source="catalog")
+    lines: list[str] = []
+    ok = True
+    found = find_field(catalog, INCREMENT)
+    if found.key is None:
+        ok = False
+        lines.append(f"G-B1 Increment options: fail ({found.describe()})")
+    else:
+        listed = increment_options(found.key)
+        named = catalog.option_labels().get(found.key) or {}
+        diffs = []
+        for oid, label in listed.items():
+            if oid not in named:
+                diffs.append(f'option "{label}" only in field list')
+            elif fold_name(label) != fold_name(named[oid]):
+                diffs.append(f'named "{label}" in field list, "{named[oid]}" in catalog')
+        notes = [f'note: option "{named[oid]}" only in catalog (added in ACC)'
+                 for oid in named if oid not in listed]
+        ok = not diffs
+        lines.append("G-B1 Increment options: " + ("same" if ok else "different"))
+        lines += diffs + notes
+    learned = store.get_attribute_labels(project_id)
+    uncovered = []
+    attrs = learned.get("attributes") or {}
+    for key, label in attrs.items():
+        f = catalog.field(key)
+        if f is None or not f.name:
+            uncovered.append(f'field "{label}" has no catalog name')
+    n_opts = 0
+    for key, opts in (learned.get("options") or {}).items():
+        f = catalog.field(key)
+        field_label = attrs.get(key) or (f.label if f is not None else "Custom field")
+        for oid, label in (opts or {}).items():
+            n_opts += 1
+            opt = f.option(oid) if f is not None else None
+            if opt is None or not opt.name:
+                uncovered.append(f'option "{field_label} / {label}" has no catalog name')
+    lines.append("G-B2 learned labels: " + (
+        f"covered ({len(attrs)} fields, {n_opts} options)" if not uncovered
+        else f"{len(uncovered)} not covered"))
+    lines += uncovered
+    return ok and not uncovered, lines
 
 
 def _client_for(store, project_id: str):
@@ -266,11 +324,19 @@ def main(argv: list[str] | None = None) -> int:
                       help="example RFIs read per unnamed field or option (default 6)")
     hist.add_argument("--no-live", action="store_true",
                       help="stored activity logs only; no ACC calls")
+    check = sub.add_parser("legacy-check",
+                           help="gates before the field list goes (read-only)")
+    check.add_argument("--project", required=True, help="the project id")
     args = parser.parse_args(argv)
 
     pool = None
     try:
         store, pool = _store_from_env()
+        if args.cmd == "legacy-check":
+            passed, lines = legacy_check(store, args.project)
+            for line in lines:
+                print(line)
+            return 0 if passed else 1
         if args.cmd == "discover":
             out = discover(store, args.project)
         elif args.cmd == "names-from-history":

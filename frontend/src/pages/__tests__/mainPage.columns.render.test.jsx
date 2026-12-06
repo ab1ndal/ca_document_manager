@@ -44,7 +44,6 @@ function stubApi({ listing }) {
       }
       if (path === "/config/increments") return CONFIGS;
       if (path.startsWith("/fields")) throw new NotFoundError({});
-      if (path.startsWith("/rfis/attributes")) return [];
       if (path === "/lookups") return {};
       return { rfis: [], items: [], review: [], rejected: [], counts: {} };
     }),

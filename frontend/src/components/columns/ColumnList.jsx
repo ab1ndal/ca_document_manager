@@ -197,7 +197,7 @@ export function AvailableFields({ columns, fieldSource, fieldsFailed, onAdd, dis
   const anyFields = groups.length > 0;
 
   if (!anyFields) {
-    const known = (fieldSource?.catalog?.fields?.length ?? 0) > 0 || (fieldSource?.legacy?.length ?? 0) > 0;
+    const known = (fieldSource?.catalog?.fields?.length ?? 0) > 0;
     return (
       <p className={cn("py-6 text-center text-sm text-slate-500", className)} role="status">
         {known ? "Every field is already a column." : fieldsFailed ? "Fields couldn't be loaded." : "Loading fields…"}
