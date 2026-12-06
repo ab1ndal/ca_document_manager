@@ -310,3 +310,32 @@ export function buildDashboardWorkbook(ExcelJS, sheets, exportedAt = new Date())
 export function dataAsOfText(at) {
   return at ? `Data as of ${formatDateTime(at)}` : "Data as of: never synced";
 }
+
+// Data-quality lines the detail rows can answer per RFI (the line's `numbers` are capped at 50).
+const RECEIVED_REASON_PREFIX = {
+  historyUnread: "Received date estimated",
+  legacyRule: "Received date from the earlier received rule",
+  ruleNotInHistory: "Received date is the rule's fallback date",
+};
+const DQ_ROW_TESTS = {
+  noReceivedDate: (r) => !r.received,
+  waitingSinceUnknown: (r) => !!r.awaitingNya && !r.waitingSince,
+  ...Object.fromEntries(
+    Object.entries(RECEIVED_REASON_PREFIX).map(([k, p]) => [k, (r) => typeof r.receivedReason === "string" && r.receivedReason.startsWith(p)])
+  ),
+};
+
+/**
+ * "Show all" rows of one data-quality line from the detail rows: by the RFI's own reason where
+ * the rows carry it; otherwise the (capped) number list, with a loud note when it was cut.
+ * -> {rows, note}
+ */
+export function dataQualityRows(line, rfis) {
+  const all = rfis || [];
+  const test = DQ_ROW_TESTS[line.key];
+  if (test) return { rows: all.filter(test), note: "" };
+  const set = new Set(line.numbers || []);
+  const rows = all.filter((r) => set.has(r.number));
+  const note = line.more > 0 ? `Showing the first ${set.size} of ${line.count} RFIs.` : "";
+  return { rows, note };
+}

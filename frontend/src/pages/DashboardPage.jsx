@@ -31,6 +31,7 @@ import {
   readDashboardParams,
   weeksWords,
   writeDashboardParams,
+  dataQualityRows,
 } from "@/lib/dashboard";
 
 const PREPARING_AFTER_MS = 2000;
@@ -146,11 +147,12 @@ export default function DashboardPage({
     async (line) => {
       try {
         const full = await api.get(dashboardUrl(params.scope, params.weeks, true));
-        const set = new Set((full?.dataQuality?.[line.key]?.numbers || []).concat(line.numbers));
-        const rows = (full?.rfis || []).filter((r) => set.has(r.number) || line.key === "noReceivedDate" && !r.received);
-        setSheet({ title: line.text, rows: rows.map((r) => ({ ...r, waitingSince: r.waitingSince })) });
+        const fresh = full?.dataQuality?.[line.key];
+        const { rows, note } = dataQualityRows(fresh ? { ...fresh, key: line.key } : line, full?.rfis);
+        setSheet({ title: line.text, rows, note });
       } catch {
-        setSheet({ title: line.text, rows: line.numbers.map((number) => ({ number })) });
+        const note = line.more > 0 ? `Showing the first ${line.numbers.length} of ${line.count} RFIs.` : "";
+        setSheet({ title: line.text, rows: line.numbers.map((number) => ({ number })), note });
       }
     },
     [api, params]

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach } from "vitest";
 import {
+  dataQualityRows,
   buildDashboardSheets,
   dashboardCell,
   dashboardFileName,
@@ -118,5 +119,20 @@ describe("buildDashboardSheets", () => {
   });
   it("file name", () => {
     expect(dashboardFileName("UCSF", "INC 3", "2026-12-04_12-00")).toBe("Dashboard_UCSF_INC_3_2026-12-04_12-00.xlsx");
+  });
+});
+
+describe("dataQualityRows", () => {
+  const rfis = Array.from({ length: 60 }, (_, i) => ({ number: String(i), received: null, awaitingNya: i % 2 === 0, waitingSince: null }));
+  it("filters by the per-RFI reason, never by the capped number list", () => {
+    const out = dataQualityRows({ key: "noReceivedDate", numbers: ["0"], count: 60, more: 10 }, rfis);
+    expect(out.rows).toHaveLength(60);
+    expect(out.note).toBe("");
+    expect(dataQualityRows({ key: "waitingSinceUnknown", numbers: [], count: 30, more: 0 }, rfis).rows).toHaveLength(30);
+  });
+  it("a reason the rows don't carry: the capped list with a loud note", () => {
+    const out = dataQualityRows({ key: "earlyResponse", numbers: ["1", "2"], count: 52, more: 50 }, rfis);
+    expect(out.rows.map((r) => r.number)).toEqual(["1", "2"]);
+    expect(out.note).toBe("Showing the first 2 of 52 RFIs.");
   });
 });
