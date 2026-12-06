@@ -12,6 +12,8 @@ const MainPage = React.lazy(loadMainPage);
 const ProjectSetupPage = React.lazy(() => import("./pages/ProjectSetupPage"));
 // Firm page (Admins, Principals): its own chunk, never in the RFI page bundle.
 const AdminPage = React.lazy(() => import("./pages/AdminPage"));
+// Response dashboard (every member): its own chunk.
+const DashboardPage = React.lazy(() => import("./pages/DashboardPage"));
 import NewProjectDialog from "./components/setup/NewProjectDialog";
 import { Button } from "./components/ui/button";
 import { apiScopes } from "./lib/authConfig";
@@ -20,6 +22,7 @@ import { AuthError, TimeoutError, createApi, unavailableText } from "./lib/api";
 import { clearAllCaches, setCacheUser } from "./lib/viewCache";
 import { afterRecheck, startNotice, startProjectId, takeFreshSignIn } from "./lib/projectPicker";
 import { writeRfiParam } from "./lib/findRfi";
+import { clearDashboardParams } from "./lib/dashboard";
 import {
   can,
   isProjectGoneError,
@@ -36,7 +39,8 @@ const SETUP_PAGE = "setup";
 const HIGHLIGHTS_PAGE = "highlights"; // every project member (view); editing needs edit_rules
 const ADMIN_PAGE = "admin"; // firm Admins and Principals, with or without a selected project
 const OPS_PAGE = "ops"; // a stale link: lands on the admin page's Server tab
-const PAGES = [SETUP_PAGE, HIGHLIGHTS_PAGE, ADMIN_PAGE];
+const DASHBOARD_PAGE = "dashboard"; // every project member (view)
+const PAGES = [SETUP_PAGE, HIGHLIGHTS_PAGE, ADMIN_PAGE, DASHBOARD_PAGE];
 
 // The admin page's own URL params (tab, activity filters): dropped once the page is left.
 const ADMIN_PARAMS = ["tab", "logProject", "action", "by", "from", "to"];
@@ -133,6 +137,8 @@ function Workspace({ api, onLogout }) {
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   // One-shot: the setup page's "Edit views" opens the RFI page with the views editor.
   const [initialEdit, setInitialEdit] = useState(null);
+  // One-shot: the view open on the RFI page when "Dashboard" was chosen (preselected scope).
+  const [dashboardScope, setDashboardScope] = useState(null);
   const projectIdRef = useRef(projectId);
   useEffect(() => {
     projectIdRef.current = projectId;
@@ -233,6 +239,7 @@ function Workspace({ api, onLogout }) {
 
   const onSetupPage = page === SETUP_PAGE && canOpenSetup(project);
   const onHighlightsPage = page === HIGHLIGHTS_PAGE && !!project;
+  const onDashboardPage = page === DASHBOARD_PAGE && can(project, "view");
   const isFirm = !!(me?.isAdmin || me?.isPrincipal);
   const onAdminPage = page === ADMIN_PAGE && isFirm;
   // not a firm role (or `me` unreadable): back to the project page
@@ -247,16 +254,17 @@ function Workspace({ api, onLogout }) {
   useEffect(() => {
     initTelemetry({ post: api.postNoContent, build: __BUILD_ID__ });
   }, [api]);
-  const telemetryPage = onAdminPage ? ADMIN_PAGE : onSetupPage ? SETUP_PAGE : onHighlightsPage ? HIGHLIGHTS_PAGE : "main";
+  const telemetryPage = onAdminPage ? ADMIN_PAGE : onSetupPage ? SETUP_PAGE : onHighlightsPage ? HIGHLIGHTS_PAGE : onDashboardPage ? DASHBOARD_PAGE : "main";
   useEffect(() => {
     setTelemetryContext({ page: telemetryPage, projectId });
   }, [telemetryPage, projectId]);
   useEffect(() => {
-    const shown = onAdminPage ? ADMIN_PAGE : onSetupPage ? SETUP_PAGE : onHighlightsPage ? HIGHLIGHTS_PAGE : null;
+    const shown = onAdminPage ? ADMIN_PAGE : onSetupPage ? SETUP_PAGE : onHighlightsPage ? HIGHLIGHTS_PAGE : onDashboardPage ? DASHBOARD_PAGE : null;
     if (!onAdminPage && listLoaded) clearAdminLocation(); // the portal's tab / filters
+    if (!onDashboardPage && listLoaded) clearDashboardParams(); // the dashboard's scope / weeks
     if (projectId || onAdminPage) writeLocation({ projectId, page: shown });
     else if (listLoaded) writeLocation({ projectId: null, page: null }); // the picker
-  }, [projectId, onSetupPage, onHighlightsPage, onAdminPage, listLoaded]);
+  }, [projectId, onSetupPage, onHighlightsPage, onAdminPage, onDashboardPage, listLoaded]);
 
   const selectProject = useCallback(
     (id) => {
@@ -328,6 +336,13 @@ function Workspace({ api, onLogout }) {
     showPage(null);
   }, [showPage]);
   const initialEditDone = useCallback(() => setInitialEdit(null), []);
+  const openDashboard = useCallback(
+    (viewId) => {
+      setDashboardScope(viewId || null);
+      showPage(DASHBOARD_PAGE);
+    },
+    [showPage]
+  );
 
   if (loadError) {
     return (
@@ -450,6 +465,34 @@ function Workspace({ api, onLogout }) {
     );
   }
 
+  if (onDashboardPage) {
+    return (
+      <>
+        <React.Suspense fallback={<PageLoading />}>
+          <DashboardPage
+            key={project.id}
+            api={api.forProject(project.id)}
+            me={me}
+            project={project}
+            projects={projects}
+            initialScope={dashboardScope}
+            onSelectProject={(id) => {
+              setDashboardScope(null);
+              clearDashboardParams(); // a scope belongs to the project it was chosen in
+              selectProject(id);
+            }}
+            onShowProjects={showProjects}
+            onNewProject={openNewProject}
+            onOpenAdmin={openAdmin}
+            onBack={() => showPage(null)}
+            onLogout={onLogout}
+          />
+        </React.Suspense>
+        {newProjectDialog}
+      </>
+    );
+  }
+
   return (
     <>
       <React.Suspense fallback={<PageLoading />}>
@@ -463,6 +506,7 @@ function Workspace({ api, onLogout }) {
           onShowProjects={showProjects}
           onOpenSetup={() => showPage(SETUP_PAGE)}
           onOpenHighlights={() => showPage(HIGHLIGHTS_PAGE)}
+          onOpenDashboard={openDashboard}
           onNewProject={openNewProject}
           onOpenAdmin={openAdmin}
           onProjectGone={recheckProjects}

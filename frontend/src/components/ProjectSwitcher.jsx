@@ -1,5 +1,5 @@
 import React from "react";
-import { FolderKanban, LayoutList, Plus, Settings2 } from "lucide-react";
+import { BarChart3, FolderKanban, LayoutList, Plus, Settings2 } from "lucide-react";
 import AdminEntry from "@/components/AdminEntry";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
@@ -57,10 +57,10 @@ function Picker({ projects, current, projectId, onChange }) {
  * label. Radix Select gives arrow-key / type-ahead navigation and Escape to close.
  * Next to it: "All projects" (back to the Choose a project page, when `onShowAll` is given),
  * "Project setup" (when the current project allows `manage_members` and `onOpenSetup` is
- * given), "New project" (Admins, when `onNewProject` is given) and the firm page entry (Admins and
+ * given), "Dashboard" (any member, when `onOpenDashboard` is given), "New project" (Admins, when `onNewProject` is given) and the firm page entry (Admins and
  * Principals, when `onOpenAdmin` is given).
  */
-export default function ProjectSwitcher({ projects, projectId, onChange, onShowAll, onOpenSetup, onNewProject, onOpenAdmin, isAdmin }) {
+export default function ProjectSwitcher({ projects, projectId, onChange, onShowAll, onOpenSetup, onOpenDashboard, onNewProject, onOpenAdmin, isAdmin }) {
   const current = projects.find((p) => p.id === projectId) || null;
   const actions = switcherActions({
     canShowAll: !!onShowAll,
@@ -78,6 +78,13 @@ export default function ProjectSwitcher({ projects, projectId, onChange, onShowA
           <LayoutList aria-hidden="true" />
           <span className="hidden lg:inline">All projects</span>
           <span className="sr-only lg:hidden">All projects</span>
+        </Button>
+      ) : null}
+      {onOpenDashboard && can(current, "view") ? (
+        <Button variant="ghost" size="sm" onClick={onOpenDashboard} className="text-slate-600" title="Response dashboard">
+          <BarChart3 aria-hidden="true" />
+          <span className="hidden lg:inline">Dashboard</span>
+          <span className="sr-only lg:hidden">Dashboard</span>
         </Button>
       ) : null}
       {showSetup ? (

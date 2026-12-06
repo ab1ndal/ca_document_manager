@@ -143,6 +143,7 @@ export default function MainPage({
   onShowProjects,
   onOpenSetup,
   onOpenHighlights,
+  onOpenDashboard,
   onNewProject,
   onOpenAdmin,
   onProjectGone,
@@ -776,6 +777,7 @@ export default function MainPage({
           onChange={onSelectProject}
           onShowAll={onShowProjects}
           onOpenSetup={onOpenSetup}
+          onOpenDashboard={onOpenDashboard ? () => onOpenDashboard(viewId) : undefined}
           onNewProject={onNewProject}
           isAdmin={!!me?.isAdmin}
           onOpenAdmin={onOpenAdmin}
