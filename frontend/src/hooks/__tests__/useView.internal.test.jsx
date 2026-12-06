@@ -100,6 +100,55 @@ describe("useView.setInternal", () => {
     expect(api.put.mock.calls[0][1].expectedVersion).toBe(4);
   });
 
+  it("serializes saves on one cell: the second waits and builds on the first's version", async () => {
+    let releaseFirst;
+    const put = vi.fn()
+      .mockImplementationOnce((_u, body) => new Promise((r) => { releaseFirst = () => r({ value: body.value, version: 5 }); }))
+      .mockImplementation(async (_u, body) => ({ value: body.value, version: 6 }));
+    const { result } = await setup(stubApi({ put }));
+    let first, second;
+    act(() => {
+      first = result.current.setInternal(result.current.data.items[0], HOT, "one");
+    });
+    act(() => {
+      second = result.current.setInternal(result.current.data.items[0], HOT, "two");
+    });
+    await flush();
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(result.current.edits["r1|nya:hot"]).toMatchObject({ value: "two", status: "saving" });
+    await act(async () => {
+      releaseFirst();
+      await first;
+    });
+    await act(async () => {
+      await second;
+    });
+    expect(put.mock.calls[1][1]).toMatchObject({ value: "two", expectedVersion: 5 });
+    expect(result.current.edits).toEqual({});
+    expect(result.current.data.items[0]["nya:hot"]).toBe("two");
+  });
+
+  it("waitForSaves resolves once every in-flight save settled", async () => {
+    let release;
+    const put = vi.fn((_u, body) => new Promise((r) => { release = () => r({ value: body.value, version: 5 }); }));
+    const { result } = await setup(stubApi({ put }));
+    act(() => {
+      void result.current.setInternal(result.current.data.items[0], HOT, "one");
+    });
+    let done = false;
+    let waiting;
+    act(() => {
+      waiting = result.current.waitForSaves().then(() => { done = true; });
+    });
+    await flush();
+    expect(done).toBe(false);
+    await act(async () => {
+      release();
+      await waiting;
+    });
+    expect(done).toBe(true);
+  });
+
   it("conflict keeps my value and shows theirs; Use mine re-sends against their version", async () => {
     const put = vi.fn().mockRejectedValueOnce(conflict({ error: "conflict", value: "z", version: 9, updatedBy: "Eleanor Siow" }));
     put.mockImplementation(async (_u, body) => ({ value: body.value, version: 10 }));

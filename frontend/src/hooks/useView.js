@@ -381,6 +381,9 @@ export function useView(api, { projectId, onToast } = {}) {
   // ------------------------------------------------------------------ NYA cells
 
   const retryRef = useRef(null);
+  const savesRef = useRef(new Map()); // cell -> promise of its latest save (resolves, never rejects)
+  const latestAttemptRef = useRef(new Map()); // cell -> newest save attempt
+  const attemptRef = useRef(0);
   const cacheTimerRef = useRef(null);
   useEffect(() => () => clearTimeout(cacheTimerRef.current), []);
   // Write the patched rows through to the cached copy (debounced, last write wins), so reopening
@@ -427,38 +430,58 @@ export function useView(api, { projectId, onToast } = {}) {
       const base = explicit ? opts.baseVersion
         : from._internal && key in from._internal ? from._internal[key] : null;
       const baseValue = "baseValue" in opts ? opts.baseValue : from[key];
+      // Saves on one cell run one after the other: each is tagged, so an older answer never
+      // settles or removes a newer edit, and a queued save builds on our own saved version.
+      const cell = `${row.id}|${key}`;
+      const attempt = ++attemptRef.current;
+      latestAttemptRef.current.set(cell, attempt);
       dispatch({
-        type: "internal/optimistic", rfiId: row.id, key, value: checked.value, viewGen,
+        type: "internal/optimistic", rfiId: row.id, key, value: checked.value, viewGen, attempt,
         base: { value: baseValue ?? null, version: base ?? null },
       });
+      const prev = savesRef.current.get(cell);
+      let release;
+      const mine = new Promise((r) => {
+        release = r;
+      });
+      savesRef.current.set(cell, mine);
+      let outcome = null;
       try {
+        const prior = prev ? await prev : null;
+        const expected = prior?.saved ? prior.version : base ?? null;
         const res = await setInternalValue(
           api,
           view,
-          { rfiId: row.id, columnId: column.id ?? key.slice(4), value: checked.value, expectedVersion: base ?? null },
+          { rfiId: row.id, columnId: column.id ?? key.slice(4), value: checked.value, expectedVersion: expected },
           { timeoutMs: DECISION_TIMEOUT_MS }
         );
         ownWriteRef.current = true;
         stampReloadedRef.current = false;
-        dispatch({ type: "internal/settled", rfiId: row.id, key, result: { value: checked.value, ...(res || {}) }, viewGen });
+        outcome = { saved: true, version: res?.version ?? null };
+        dispatch({ type: "internal/settled", rfiId: row.id, key, attempt, result: { value: checked.value, ...(res || {}) }, viewGen });
         writeThrough(view);
         return res ?? {};
       } catch (e) {
         const { kind, toast: said } = classifySaveError(e, column, live);
+        if (latestAttemptRef.current.get(cell) !== attempt) {
+          // a newer edit of this cell is queued and decides what is shown; no toast for this one
+          if (kind === "conflict") outcome = { conflict: true };
+          return null;
+        }
         if (kind === "conflict") {
           const b = e.body || {};
           dispatch({
-            type: "internal/conflict", rfiId: row.id, key, viewGen,
+            type: "internal/conflict", rfiId: row.id, key, viewGen, attempt,
             current: { value: b.value ?? null, version: b.version ?? null, updatedAt: b.updatedAt ?? null, updatedBy: b.updatedBy ?? null },
           });
           toast(said, "warning");
           writeThrough(view);
         } else if (kind === "archived") {
-          dispatch({ type: "internal/conflict", rfiId: row.id, key, viewGen, current: null, reason: "column_archived" });
+          dispatch({ type: "internal/conflict", rfiId: row.id, key, viewGen, attempt, current: null, reason: "column_archived" });
           toast(said, "warning");
           onArchived?.();
         } else {
-          dispatch({ type: "internal/failed", rfiId: row.id, key, viewGen, reason: kind });
+          dispatch({ type: "internal/failed", rfiId: row.id, key, viewGen, attempt, reason: kind });
           const action = kind === "failed"
             ? { label: "Retry", ariaLabel: `Retry: ${said}`, onClick: () => retryRef.current?.(row.id, column) }
             : undefined;
@@ -468,10 +491,21 @@ export function useView(api, { projectId, onToast } = {}) {
           }
         }
         return null;
+      } finally {
+        release(outcome);
+        if (savesRef.current.get(cell) === mine) savesRef.current.delete(cell);
+        if (latestAttemptRef.current.get(cell) === attempt) latestAttemptRef.current.delete(cell);
       }
     },
     [api, fetchView, toast, writeThrough]
   );
+
+  /** Resolves once every NYA cell save in flight (and any queued behind it) has settled. */
+  const waitForSaves = useCallback(async () => {
+    while (savesRef.current.size) {
+      await Promise.all([...savesRef.current.values()]);
+    }
+  }, []);
 
   /** Re-send a failed or conflicting edit ("Use mine" sends it against their version). */
   const retryInternal = useCallback(
@@ -604,6 +638,7 @@ export function useView(api, { projectId, onToast } = {}) {
     decide,
     setInternal,
     retryInternal,
+    waitForSaves,
     discardInternal,
     loadFullInternal,
     markSeen,
