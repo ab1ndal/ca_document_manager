@@ -73,6 +73,8 @@ class SyncJob:
         self.done = threading.Event()
         self.result: dict | None = None
         self.thread: threading.Thread | None = None
+        self.started_at: datetime | None = None  # set by `RefreshCoordinator._launch`
+        self.finished_at: datetime | None = None
 
 
 class RefreshCoordinator:
@@ -109,11 +111,28 @@ class RefreshCoordinator:
         self._mu = threading.Lock()
         self._job: SyncJob | None = None
         self.last_job: SyncJob | None = None  # most recently launched (diagnostics / tests)
+        self.last_finished: SyncJob | None = None  # most recently finished (admin snapshot)
         self._retrying: set[str] = set()  # modes with a `start_soon` retry thread waiting
 
     def is_running(self) -> bool:
         with self._mu:
             return self._job is not None
+
+    def snapshot(self) -> dict:
+        """The running job (mode, start) and the last finished one, with its raw error text
+        (the caller decides who sees it)."""
+        with self._mu:
+            job, last = self._job, self.last_finished
+        out: dict[str, Any] = {"running": job is not None,
+                               "mode": job.mode if job is not None else None,
+                               "since": iso(job.started_at) if job is not None else None,
+                               "last": None}
+        if last is not None:
+            res = last.result or {}
+            out["last"] = {"mode": res.get("mode") or last.mode, "status": res.get("status"),
+                           "changed": res.get("changed"), "error": res.get("error"),
+                           "finishedAt": iso(last.finished_at)}
+        return out
 
     def replace_client_if_idle(self, client, platform_id: Any) -> bool:
         """Swap the client (and the platform project it was built for) only when no job is
@@ -146,6 +165,7 @@ class RefreshCoordinator:
             self._release_slot()
             return None
         job = SyncJob(mode)
+        job.started_at = self.now()
         client, platform_id = self.client, self.platform_id  # one pair for the whole run
 
         def work():
@@ -177,6 +197,11 @@ class RefreshCoordinator:
                     logger.exception("sync lock release failed")
                 self._release_slot()
                 with self._mu:
+                    try:
+                        job.finished_at = self.now()
+                    except Exception:  # noqa: BLE001 - diagnostics only
+                        job.finished_at = _utcnow()
+                    self.last_finished = job
                     if self._job is job:
                         self._job = None
                 if self.on_finished is not None:
