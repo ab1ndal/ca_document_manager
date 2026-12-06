@@ -56,7 +56,19 @@ describe("internalColumn", () => {
   it("header tooltip by permission", () => {
     expect(internalColumn(field(NOTES), true).headerTooltip).toBe(HEADER_TIP_EDIT);
     expect(internalColumn(field(NOTES), false).headerTooltip).toBe(HEADER_TIP_READ);
-    expect(EDIT_HELP).toContain("Double-click or press Enter");
+    expect(EDIT_HELP).toContain("type, press Enter or double-click to edit");
+  });
+
+  it("header: a pencil and 'editable' for screen readers only when the user can edit", () => {
+    const Editable = internalColumn(field(NOTES), true).headerComponentParams.innerHeaderComponent;
+    const ReadOnly = internalColumn(field(NOTES), false).headerComponentParams.innerHeaderComponent;
+    const on = renderToStaticMarkup(<Editable displayName="Addl Notes" />);
+    expect(on).toContain("<svg");
+    expect(on).toMatch(/class="sr-only">editable</);
+    const off = renderToStaticMarkup(<ReadOnly displayName="Addl Notes" />);
+    expect(off).not.toContain("<svg");
+    expect(off).not.toContain("editable");
+    expect(internalColumn(field(NOTES), false).headerClass).toBe("nya-header");
   });
 });
 

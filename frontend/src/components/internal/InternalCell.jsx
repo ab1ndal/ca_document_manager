@@ -6,15 +6,23 @@ import { formatDate } from "@/lib/dates";
 
 const CLAMP = { 2: "line-clamp-2", 3: "line-clamp-3" };
 
-/** Header of an NYA column: its name plus an "NYA" badge (sort / filter stay AG Grid's). */
-export function NyaHeader({ displayName }) {
+/**
+ * Header of an NYA column: its name plus an "NYA" badge (sort / filter stay AG Grid's); an
+ * editable one also carries a pencil, said as "editable" to screen readers.
+ */
+export function NyaHeader({ displayName, editable = false }) {
   return (
     <span className="inline-flex min-w-0 items-center gap-1.5">
+      {editable ? <Pencil className="h-3 w-3 shrink-0 text-sky-700" aria-hidden="true" /> : null}
       <span className="truncate">{displayName}</span>
       <Badge className="border-sky-200 bg-sky-50 text-sky-800">NYA</Badge>
+      {editable ? <span className="sr-only">editable</span> : null}
     </span>
   );
 }
+
+/** The header of an NYA column the user can edit (pencil). */
+export const NyaEditableHeader = (props) => <NyaHeader {...props} editable />;
 
 /**
  * An NYA cell: the shown value (labels, never ids), clamped for text / notes with the full text on

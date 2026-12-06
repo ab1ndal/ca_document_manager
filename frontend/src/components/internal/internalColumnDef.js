@@ -3,7 +3,7 @@
 import { displayInternal, internalComparator, internalFilterText } from "@/lib/internalColumns";
 import { HEADER_TIP_EDIT, HEADER_TIP_READ } from "@/lib/internalEditing";
 import { columnHeader } from "@/lib/fieldCatalog";
-import InternalCell, { NyaHeader } from "@/components/internal/InternalCell.jsx";
+import InternalCell, { NyaEditableHeader, NyaHeader } from "@/components/internal/InternalCell.jsx";
 
 const isCut = (params) => {
   const key = params.colDef?.field;
@@ -52,7 +52,9 @@ export function internalColumn(field, canEditInternal) {
     context: { internal: column },
     headerName: columnHeader(field),
     headerTooltip: canEditInternal ? HEADER_TIP_EDIT : HEADER_TIP_READ,
-    headerComponentParams: { innerHeaderComponent: NyaHeader },
+    headerComponentParams: { innerHeaderComponent: canEditInternal ? NyaEditableHeader : NyaHeader },
+    // the NYA zone: a tinted column (header and cells); a click selects, it never opens the RFI
+    headerClass: "nya-header",
     flex: 1,
     minWidth: 140,
     editable: internalEditable,
