@@ -1157,6 +1157,39 @@ VIEW_GENERATION_SKIP_CONFIG = ("rfi_types_at", "locations_at", "open_detail_curs
                                "log_layouts")
 
 
+# ---------------------------------------------------------------- cross-project audit search
+
+AUDIT_PAGE_MAX = 1000
+AUDIT_REF_KEY_RE = re.compile(r"^[a-z_]+$")
+
+
+@dataclass(frozen=True)
+class AuditQuery:
+    """Filters of the Admin activity log (every field optional; all set ones must hold)."""
+    project_id: str | None = None      # None = all projects
+    firm_only: bool = False            # rows with project_id IS NULL (wins over project_id)
+    actions: tuple[str, ...] = ()      # any of these; () = every action
+    by: str | None = None              # exact match on the stored by_user
+    since: datetime | None = None      # inclusive
+    until: datetime | None = None      # exclusive
+    before: tuple[datetime, int] | None = None   # keyset cursor (at, id): rows strictly older
+    max_id: int | None = None          # export: only rows with id <= max_id
+
+
+def audit_limit(limit: int) -> int:
+    """A page size clamped to 1..AUDIT_PAGE_MAX."""
+    return max(1, min(AUDIT_PAGE_MAX, int(limit)))
+
+
+def check_audit_ref_keys(ref_keys: Iterable[str]) -> list[str]:
+    """The detail keys an export name pass may read: ValueError on anything but `^[a-z_]+$`."""
+    keys = list(dict.fromkeys(ref_keys))
+    for k in keys:
+        if not isinstance(k, str) or not AUDIT_REF_KEY_RE.match(k):
+            raise ValueError(f"bad audit ref key {k!r}")
+    return keys
+
+
 class SyncLock(Protocol):
     def alive(self) -> bool: ...
 
@@ -2064,6 +2097,45 @@ class Store(Protocol):
     def add_audit(self, project_id: str | None, by: str, action: str, detail: dict) -> None: ...
     def list_audit(self, project_id: str, limit: int = 100) -> list[dict]:
         """`{at, by, action, detail}`, newest first."""
+        ...
+
+    # cross-project audit search (Admin activity log; migration 20 indexes)
+    def search_audit(self, q: AuditQuery, limit: int) -> list[dict]:
+        """`[{"id", "at" (datetime), "by", "projectId", "action", "detail"}]` matching `q`,
+        newest first (at DESC, id DESC); `limit` clamped 1..AUDIT_PAGE_MAX."""
+        ...
+
+    def count_audit(self, q: AuditQuery, cap: int) -> tuple[int, bool, int | None]:
+        """(matching rows up to `cap`, more than `cap` match, max id of the counted rows or
+        None when none match). Capped: never counts past cap + 1 rows."""
+        ...
+
+    def audit_detail_bytes(self, q: AuditQuery) -> int:
+        """Sum of the decoded detail text size (`octet_length(detail::text)`) of the matching
+        rows (`q.max_id` respected); 0 when none."""
+        ...
+
+    def audit_export_refs(self, q: AuditQuery, limit: int,
+                          ref_keys: Iterable[str]) -> list[dict]:
+        """As `search_audit` (same rows, same order) but `[{"id", "at", "projectId", "action",
+        "refs"}]`: `refs` holds only the detail keys in `ref_keys` that the row has (ValueError
+        on a key not matching `^[a-z_]+$`), never the rest of the detail."""
+        ...
+
+    def audit_by_values(self) -> list[str]:
+        """Distinct by_user, sorted by Python string order (both stores)."""
+        ...
+
+    def audit_actions_seen(self) -> list[str]:
+        """Distinct action, sorted."""
+        ...
+
+    def rfi_numbers(self, project_id: str, ids: Iterable[str]) -> dict[str, str | None]:
+        """Stored RFI id -> custom_identifier (None when blank); ids not stored are absent."""
+        ...
+
+    def view_names(self, project_id: str, ids: Iterable[str]) -> dict[str, tuple[str, str]]:
+        """View id -> (name, visibility); ids with no view are absent."""
         ...
 
     # registering the existing (pre-projects) project in place

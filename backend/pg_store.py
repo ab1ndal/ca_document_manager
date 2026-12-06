@@ -26,6 +26,9 @@ from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.rfi_columns import extract_columns
 from backend.secrets_box import SecretBox, TokenCryptoError
 from backend.store import (
+    AuditQuery,
+    audit_limit,
+    check_audit_ref_keys,
     DECISION_AUDIT_ACTION,
     DECISIONS,
     FIND_CANDIDATES,
@@ -754,8 +757,8 @@ class PostgresStore:
 
     def _audit(self, conn, project_id, by, action, detail) -> None:
         conn.execute(
-            "INSERT INTO audit_log (at, by_user, project_id, action, detail)"
-            " VALUES (%s, %s, %s, %s, %s)",
+            "INSERT INTO audit_log (at, by_user, project_id, action, detail, detail_bytes)"
+            " SELECT %s, %s, %s, %s, d, octet_length(d::text) FROM (SELECT %s::jsonb AS d) x",
             (self.now(), by, project_id, action, Jsonb(detail)))
 
     @staticmethod
@@ -1043,6 +1046,122 @@ class PostgresStore:
                 " ORDER BY at DESC, id DESC LIMIT %s", (project_id, limit)).fetchall()
         return [{"at": at.isoformat(), "by": by, "action": action, "detail": detail}
                 for at, by, action, detail in rows]
+
+    # ------------------------------------------------------------ cross-project audit search
+
+    @staticmethod
+    def _audit_where(q: AuditQuery) -> tuple[str, dict]:
+        """WHERE clause (fixed fragments, values as parameters) for `q`."""
+        where, args = [], {}
+        if q.firm_only:
+            where.append("project_id IS NULL")
+        elif q.project_id is not None:
+            where.append("project_id = %(pid)s")
+            args["pid"] = q.project_id
+        if q.actions:
+            where.append("action = ANY(%(actions)s)")
+            args["actions"] = list(q.actions)
+        if q.by is not None:
+            where.append("by_user = %(by)s")
+            args["by"] = q.by
+        if q.since is not None:
+            where.append("at >= %(since)s")
+            args["since"] = q.since
+        if q.until is not None:
+            where.append("at < %(until)s")
+            args["until"] = q.until
+        if q.before is not None:
+            where.append("(at, id) < (%(b_at)s, %(b_id)s)")
+            args["b_at"], args["b_id"] = q.before[0], int(q.before[1])
+        if q.max_id is not None:
+            where.append("id <= %(max_id)s")
+            args["max_id"] = int(q.max_id)
+        return (" WHERE " + " AND ".join(where)) if where else "", args
+
+    def search_audit(self, q, limit) -> list[dict]:
+        where, args = self._audit_where(q)
+        args["limit"] = audit_limit(limit)
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id, at, by_user, project_id, action, detail FROM audit_log" + where
+                + " ORDER BY at DESC, id DESC LIMIT %(limit)s", args).fetchall()
+        return [{"id": i, "at": at, "by": by, "projectId": pid, "action": action,
+                 "detail": detail} for i, at, by, pid, action, detail in rows]
+
+    def count_audit(self, q, cap) -> tuple[int, bool, int | None]:
+        cap = max(0, int(cap))
+        where, args = self._audit_where(q)
+        args["lim"] = cap + 1
+        with self._tx() as conn:
+            n, top = conn.execute(
+                "SELECT count(*), max(id) FROM (SELECT id FROM audit_log" + where
+                + " LIMIT %(lim)s) t", args).fetchone()
+        return min(n, cap), n > cap, top
+
+    def audit_detail_bytes(self, q) -> int:
+        where, args = self._audit_where(q)
+        with self._tx() as conn:
+            (total,) = conn.execute(
+                "SELECT coalesce(sum(coalesce(detail_bytes, octet_length(detail::text))), 0)"
+                " FROM audit_log" + where,
+                args).fetchone()
+        return int(total)
+
+    def audit_export_refs(self, q, limit, ref_keys) -> list[dict]:
+        keys = check_audit_ref_keys(ref_keys)
+        where, args = self._audit_where(q)
+        args["limit"] = audit_limit(limit)
+        args["keys"] = keys
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id, at, project_id, action,"
+                " CASE WHEN jsonb_typeof(detail) = 'object' THEN"
+                "  (SELECT jsonb_object_agg(e.key, e.value) FROM jsonb_each(detail) e"
+                "   WHERE e.key = ANY(%(keys)s)) END"
+                " FROM audit_log" + where
+                + " ORDER BY at DESC, id DESC LIMIT %(limit)s", args).fetchall()
+        return [{"id": i, "at": at, "projectId": pid, "action": action, "refs": refs or {}}
+                for i, at, pid, action, refs in rows]
+
+    # recursive skip scan: one index probe per distinct value (column names are fixed literals)
+    _SKIP_SCAN = ("WITH RECURSIVE t(v) AS ("
+                  " (SELECT {c} FROM audit_log ORDER BY {c} LIMIT 1)"
+                  " UNION ALL"
+                  " SELECT (SELECT {c} FROM audit_log WHERE {c} > t.v ORDER BY {c} LIMIT 1)"
+                  " FROM t WHERE t.v IS NOT NULL)"
+                  " SELECT v FROM t WHERE v IS NOT NULL")
+
+    def _skip_scan(self, column: str) -> list[str]:
+        assert column in ("by_user", "action")
+        with self._tx() as conn:
+            rows = conn.execute(self._SKIP_SCAN.format(c=column)).fetchall()
+        return sorted(v for (v,) in rows)
+
+    def audit_by_values(self) -> list[str]:
+        return self._skip_scan("by_user")
+
+    def audit_actions_seen(self) -> list[str]:
+        return self._skip_scan("action")
+
+    def rfi_numbers(self, project_id, ids) -> dict[str, str | None]:
+        ids = list(dict.fromkeys(ids))
+        if not ids:
+            return {}
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id, custom_identifier FROM rfis WHERE project_id = %s AND id = ANY(%s)",
+                (project_id, ids)).fetchall()
+        return {i: (c or None) for i, c in rows}
+
+    def view_names(self, project_id, ids) -> dict[str, tuple[str, str]]:
+        ids = list(dict.fromkeys(ids))
+        if not ids:
+            return {}
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id, name, visibility FROM views WHERE project_id = %s AND id = ANY(%s)",
+                (project_id, ids)).fetchall()
+        return {i: (name, vis) for i, name, vis in rows}
 
     # ------------------------------------------------------------ config
 

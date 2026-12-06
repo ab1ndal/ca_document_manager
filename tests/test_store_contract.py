@@ -3946,7 +3946,7 @@ def test_migration_11_attachment_files_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[10] == (11, db._MIGRATION_ATTACHMENT_FILES)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 20))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
     sql = db._MIGRATION_ATTACHMENT_FILES
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "NOT NULL"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3974,7 +3974,7 @@ def test_migration_14_history_inaccessible_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[13] == (14, db._MIGRATION_HISTORY_INACCESSIBLE)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 20))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
     sql = db._MIGRATION_HISTORY_INACCESSIBLE
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3987,7 +3987,7 @@ def test_migration_16_history_attempts_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[15] == (16, db._MIGRATION_HISTORY_ATTEMPTS)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 20))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
     sql = db._MIGRATION_HISTORY_ATTEMPTS
     # older code still running during a deploy keeps writing rfi_derived.history_attempted_at
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER"):
@@ -4006,7 +4006,7 @@ def test_migration_17_audit_append_only_shape():
 
     sql = db._MIGRATION_AUDIT_APPEND_ONLY
     assert db.MIGRATIONS[16] == (17, sql)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 20))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
     assert problems(sql) == []
     for part in ("BEFORE UPDATE OR DELETE ON audit_log", "FOR EACH ROW",
                  "BEFORE TRUNCATE ON audit_log", "FOR EACH STATEMENT",
@@ -4030,7 +4030,7 @@ def test_migration_12_closed_rfis_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[11] == (12, db._MIGRATION_CLOSED_RFIS)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 20))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
     sql = db._MIGRATION_CLOSED_RFIS
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -6337,8 +6337,8 @@ def test_sync_runs_do_not_pin_platform_project(store, clock):
 def test_migrations_list_includes_sync_runs():
     from backend import db
     from tests.test_migrations_lint import problems
-    assert db.MIGRATIONS[-1] == (19, db._MIGRATION_SYNC_RUNS)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 20))
+    assert db.MIGRATIONS[18] == (19, db._MIGRATION_SYNC_RUNS)
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
     assert problems(db._MIGRATION_SYNC_RUNS) == []
     from backend.pg_store import _VIEW_GENERATION_SQL
     assert "sync_runs" not in _VIEW_GENERATION_SQL
@@ -6361,3 +6361,263 @@ def test_truncate_all_clears_sync_runs(pg_store, clock):
     _run(pg_store)
     db.truncate_all(pg_store._pool)
     assert pg_store.list_sync_runs(None, None, 50, None) == []
+
+
+# ====================================================================== audit search (migration 20)
+
+def _aq(**kw):
+    from backend.store import AuditQuery
+    return AuditQuery(**kw)
+
+
+def _audit_rows(store, clock):
+    """Five rows over three minutes: two projects, a firm-wide row, two people; rows 2 and 3
+    share one `at`. Returns their ids in insertion order (oldest first)."""
+    store.add_audit("aud-a", "Ann.Lee@Firm.com", "decision_set", {"rfi": "r1"})
+    clock.advance(minutes=1)
+    store.add_audit("aud-b", "bob@firm.com", "view_created", {"view": "v1"})
+    store.add_audit("aud-a", "bob@firm.com", "decision_set", {"rfi": "r2"})  # same at
+    clock.advance(minutes=1)
+    store.add_audit(None, "system", "project_created", {})
+    clock.advance(minutes=1)
+    store.add_audit("aud-a", "Ann.Lee@Firm.com", "member_added", {"email": "x@firm.com"})
+    rows = store.search_audit(_aq(), 100)
+    return [r["id"] for r in reversed(rows)]
+
+
+def test_search_audit_all_projects_newest_first(store, clock):
+    ids = _audit_rows(store, clock)
+    assert ids == sorted(ids)
+    rows = store.search_audit(_aq(), 100)
+    assert [r["id"] for r in rows] == [ids[4], ids[3], ids[2], ids[1], ids[0]]
+    assert set(rows[0]) == {"id", "at", "by", "projectId", "action", "detail"}
+    assert rows[0]["projectId"] == "aud-a" and rows[0]["detail"] == {"email": "x@firm.com"}
+    assert rows[1]["projectId"] is None and rows[1]["by"] == "system"
+    assert rows[0]["at"] == clock()
+    assert [r["id"] for r in store.search_audit(_aq(), 2)] == [ids[4], ids[3]]
+    assert len(store.search_audit(_aq(), 0)) == 1  # clamped to 1..1000
+
+
+def test_search_audit_filters_project_action_by_dates(store, clock):
+    t0 = clock()
+    ids = _audit_rows(store, clock)
+    got = lambda **kw: [r["id"] for r in store.search_audit(_aq(**kw), 100)]  # noqa: E731
+    assert got(project_id="aud-a") == [ids[4], ids[2], ids[0]]
+    assert got(project_id="aud-a", actions=("decision_set",)) == [ids[2], ids[0]]
+    assert got(actions=("view_created", "project_created")) == [ids[3], ids[1]]
+    assert got(by="bob@firm.com") == [ids[2], ids[1]]
+    assert got(project_id="aud-a", by="bob@firm.com", actions=("decision_set",)) == [ids[2]]
+    one = timedelta(minutes=1)
+    assert got(since=t0 + one) == [ids[4], ids[3], ids[2], ids[1]]  # inclusive
+    assert got(until=t0 + one) == [ids[0]]  # exclusive
+    assert got(since=t0 + one, until=t0 + 2 * one) == [ids[2], ids[1]]
+    assert got(project_id="nope") == []
+
+
+def test_search_audit_by_is_exact_match(store, clock):
+    _audit_rows(store, clock)
+    assert len(store.search_audit(_aq(by="Ann.Lee@Firm.com"), 100)) == 2
+    assert store.search_audit(_aq(by="ann.lee@firm.com"), 100) == []
+    assert store.search_audit(_aq(by="Ann.Lee"), 100) == []
+
+
+def test_search_audit_firm_only_rows(store, clock):
+    ids = _audit_rows(store, clock)
+    assert [r["id"] for r in store.search_audit(_aq(firm_only=True), 100)] == [ids[3]]
+    # firm_only wins over a project filter
+    assert [r["id"] for r in store.search_audit(_aq(firm_only=True, project_id="aud-a"),
+                                                100)] == [ids[3]]
+
+
+def test_search_audit_keyset_cursor_no_gaps_no_dupes(store, clock):
+    ids = _audit_rows(store, clock)
+    for base in ({}, {"project_id": "aud-a"}):
+        everything = [r["id"] for r in store.search_audit(_aq(**base), 100)]
+        seen, before = [], None
+        while True:
+            page = store.search_audit(_aq(before=before, **base), 1)
+            if not page:
+                break
+            seen += [r["id"] for r in page]
+            before = (page[-1]["at"], page[-1]["id"])
+        assert seen == everything
+    # equal at: the id breaks the tie (newer id first), the cursor splits them
+    both = store.search_audit(_aq(), 100)[2:4]
+    assert [r["id"] for r in both] == [ids[2], ids[1]] and both[0]["at"] == both[1]["at"]
+    after = store.search_audit(_aq(before=(both[0]["at"], both[0]["id"])), 100)
+    assert [r["id"] for r in after] == [ids[1], ids[0]]
+
+
+def test_search_audit_max_id_bound(store, clock):
+    ids = _audit_rows(store, clock)
+    assert [r["id"] for r in store.search_audit(_aq(max_id=ids[2]), 100)] == [
+        ids[2], ids[1], ids[0]]
+    assert store.count_audit(_aq(max_id=ids[2]), 100) == (3, False, ids[2])
+
+
+def test_count_audit_matches_search_and_caps(store, clock):
+    ids = _audit_rows(store, clock)
+    n, over, top = store.count_audit(_aq(), 3)
+    assert (n, over) == (3, True) and top in ids
+    assert store.count_audit(_aq(), 5) == (5, False, ids[4])
+    assert store.count_audit(_aq(), 20000) == (5, False, ids[4])
+    q = _aq(project_id="aud-a", actions=("decision_set",))
+    assert store.count_audit(q, 100) == (len(store.search_audit(q, 100)), False, ids[2])
+    assert store.count_audit(_aq(project_id="nope"), 100) == (0, False, None)
+
+
+def test_audit_detail_bytes_sums_matching_rows_only(store, clock):
+    _audit_rows(store, clock)
+    store.add_audit("aud-c", "x@firm.com", "internal_value_set",
+                    {"rfi": "r9", "before": "a" * 10000, "after": {"k": [1, 2, 3], "n": None}})
+    rows = store.search_audit(_aq(), 100)
+    by_json = lambda rs: sum(len(json.dumps(r["detail"]).encode()) for r in rs)  # noqa: E731
+    total = store.audit_detail_bytes(_aq())
+    assert total > 10000
+    assert abs(total - by_json(rows)) <= 0.1 * by_json(rows)
+    small = store.audit_detail_bytes(_aq(project_id="aud-a"))
+    assert 0 < small < total
+    a_rows = [r for r in rows if r["projectId"] == "aud-a"]
+    assert abs(small - by_json(a_rows)) <= 0.1 * by_json(a_rows) + 2
+    capped = store.audit_detail_bytes(_aq(max_id=rows[1]["id"]))  # all but the big row
+    assert capped == total - store.audit_detail_bytes(_aq(project_id="aud-c"))
+    assert store.audit_detail_bytes(_aq(project_id="nope")) == 0
+
+
+@pytest.mark.db
+def test_audit_detail_bytes_is_decoded_size_not_compressed(pg_store):
+    with pg_store._pool.connection() as conn:
+        conn.execute("INSERT INTO audit_log (at, by_user, project_id, action, detail)"
+                     " VALUES (now(), 'x', 'big', 'internal_value_set',"
+                     " jsonb_build_object('note', repeat('a', 10000)))")
+        conn.commit()
+        (packed,) = conn.execute("SELECT pg_column_size(detail) FROM audit_log"
+                                 " WHERE project_id = 'big'").fetchone()
+    assert packed < 1000
+    assert pg_store.audit_detail_bytes(_aq(project_id="big")) >= 10000
+    # rows written by the store carry their decoded size; older rows (NULL) are measured on read
+    pg_store.add_audit("big", "x", "internal_value_set", {"note": "b" * 10000})
+    with pg_store._pool.connection() as conn:
+        rows = conn.execute("SELECT detail_bytes, octet_length(detail::text) FROM audit_log"
+                            " WHERE project_id = 'big' ORDER BY id").fetchall()
+    assert rows[0][0] is None and rows[1][0] == rows[1][1] >= 10000
+    assert pg_store.audit_detail_bytes(_aq(project_id="big")) == rows[0][1] + rows[1][1]
+
+
+def test_audit_export_refs_narrow(store, clock):
+    _audit_rows(store, clock)
+    store.add_audit("aud-a", "x@firm.com", "internal_value_set",
+                    {"rfi": "r9", "column": "c1", "before": "a" * 10000, "after": "b"})
+    keys = ("rfi", "view", "column")
+    refs = store.audit_export_refs(_aq(), 100, keys)
+    full = store.search_audit(_aq(), 100)
+    assert [r["id"] for r in refs] == [r["id"] for r in full]
+    assert [r["at"] for r in refs] == [r["at"] for r in full]
+    assert set(refs[0]) == {"id", "at", "projectId", "action", "refs"}
+    assert refs[0]["refs"] == {"rfi": "r9", "column": "c1"}
+    by_id = {r["id"]: r for r in refs}
+    for f in full:
+        assert by_id[f["id"]]["refs"] == {k: v for k, v in f["detail"].items() if k in keys}
+        assert by_id[f["id"]]["projectId"] == f["projectId"]
+    page = store.audit_export_refs(_aq(project_id="aud-a"), 2, keys)
+    assert [r["id"] for r in page] == [r["id"] for r in store.search_audit(
+        _aq(project_id="aud-a"), 2)]
+    for bad in (["rfi", "x'); DROP TABLE audit_log; --"], ["Rfi"], [""]):
+        with pytest.raises(ValueError):
+            store.audit_export_refs(_aq(), 10, bad)
+
+
+def test_audit_by_values_distinct_sorted(store, clock):
+    assert store.audit_by_values() == []
+    _audit_rows(store, clock)
+    assert store.audit_by_values() == sorted({"Ann.Lee@Firm.com", "bob@firm.com", "system"})
+
+
+def test_audit_actions_seen_distinct_sorted(store, clock):
+    assert store.audit_actions_seen() == []
+    _audit_rows(store, clock)
+    assert store.audit_actions_seen() == ["decision_set", "member_added", "project_created",
+                                          "view_created"]
+
+
+def test_rfi_numbers_missing_ids_absent(store, rfi_factory):
+    a, b = rfi_factory(), rfi_factory()
+    store.upsert_search_rows("num-1", [a, b])
+    store.upsert_search_rows("num-2", [a])
+    got = store.rfi_numbers("num-1", [a["id"], b["id"], "gone"])
+    assert got == {a["id"]: a["customIdentifier"], b["id"]: b["customIdentifier"]}
+    assert store.rfi_numbers("num-3", [a["id"]]) == {}
+    assert store.rfi_numbers("num-1", []) == {}
+
+
+def test_view_names_returns_visibility(store):
+    pid = _vproject(store, "names-1")
+    s = store.create_view(pid, "rfi", _shared("INC 3"), "pm@nyase.com")
+    p = store.create_view(pid, "rfi", _private("Mine", "pm@nyase.com"), "pm@nyase.com")
+    got = store.view_names(pid, [s["id"], p["id"], "deleted-view"])
+    assert got == {s["id"]: ("INC 3", "shared"), p["id"]: ("Mine", "private")}
+    assert got[p["id"]][1] != "shared"
+    assert store.view_names("other-project", [s["id"]]) == {}
+
+
+AUDIT_SEARCH_INDEXES = ("audit_log_at", "audit_log_project_at_id", "audit_log_by_at",
+                        "audit_log_action_at")
+
+
+def _audit_indexes(conn) -> set[str]:
+    return {r[0] for r in conn.execute(
+        "SELECT indexname FROM pg_indexes WHERE tablename = 'audit_log'"
+        " AND indexname = ANY(%s)", (list(AUDIT_SEARCH_INDEXES),)).fetchall()}
+
+
+@pytest.mark.db
+def test_audit_search_indexes_exist(pg_store):
+    with pg_store._pool.connection() as conn:
+        assert _audit_indexes(conn) == set(AUDIT_SEARCH_INDEXES)
+
+
+def test_migration_20_audit_search_shape():
+    from backend import db
+    from tests.test_migrations_lint import problems
+
+    sql = db._MIGRATION_AUDIT_SEARCH
+    assert db.MIGRATIONS[-1] == (20, sql)
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 21))
+    assert problems(sql) == []
+    for name in AUDIT_SEARCH_INDEXES:
+        assert f"CREATE INDEX {name} ON audit_log" in sql
+    assert "ALTER TABLE audit_log ADD COLUMN detail_bytes integer;" in sql
+    from backend.pg_store import _VIEW_GENERATION_SQL
+    assert "audit_log" not in _VIEW_GENERATION_SQL
+
+
+def test_migration_20_sets_lock_timeout():
+    from backend import db
+
+    assert db._MIGRATION_AUDIT_SEARCH.lstrip().startswith("SET LOCAL lock_timeout = '5s';")
+
+
+@pytest.mark.db
+@pytest.mark.timeout(300)  # scratch CREATE/DROP DATABASE checkpoint (slow on Windows after writes)
+def test_migration_20_lock_timeout_fails_fast_and_retries():
+    import psycopg
+
+    from backend import db
+    from tests.scratch_db import make_scratch_db
+
+    with make_scratch_db(19, "m20") as pool:
+        with pool.connection() as holder:
+            holder.execute("INSERT INTO audit_log (at, by_user, project_id, action, detail)"
+                           " VALUES (now(), 'x', 'p', 'held', '{}')")  # open transaction
+            started = time.monotonic()
+            with pytest.raises(psycopg.errors.LockNotAvailable):
+                db.migrate(pool)
+            assert time.monotonic() - started < 10
+            holder.rollback()
+            assert _audit_indexes(holder) == set()
+            assert holder.execute(
+                "SELECT max(version) FROM schema_migrations").fetchone()[0] == 19
+            holder.rollback()
+        assert db.migrate(pool) == [20]
+        with pool.connection() as conn:
+            assert _audit_indexes(conn) == set(AUDIT_SEARCH_INDEXES)

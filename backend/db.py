@@ -731,6 +731,23 @@ CREATE INDEX sync_runs_project_kind_started ON sync_runs (project_id, kind, star
 CREATE INDEX sync_runs_running ON sync_runs (project_id) WHERE status = 'running';
 """
 
+# Migration 20: Admin activity log search (cross-project keyset pages, capped counts and the
+# by/action facets as recursive skip scans). Expand only: four indexes (the older
+# audit_log_project_at is kept) and a nullable detail_bytes column, the decoded size of `detail`
+# written with each new row (pg_store._audit), so the CSV export's byte budget sums an int instead
+# of detoasting every 10 kB note (measured 1.2 s over 20,000 such rows without it); older rows
+# (and rows an older instance writes during a deploy) stay NULL and are measured on read.
+# lock_timeout as migration 17: ADD COLUMN / CREATE INDEX lock audit_log, so behind an open
+# audited write of the old instance the attempt fails cleanly after 5 s (rolled back, nothing
+# left) and DbState retries.
+_MIGRATION_AUDIT_SEARCH = """SET LOCAL lock_timeout = '5s';
+ALTER TABLE audit_log ADD COLUMN detail_bytes integer;
+CREATE INDEX audit_log_at ON audit_log (at DESC, id DESC);
+CREATE INDEX audit_log_project_at_id ON audit_log (project_id, at DESC, id DESC);
+CREATE INDEX audit_log_by_at ON audit_log (by_user, at DESC, id DESC);
+CREATE INDEX audit_log_action_at ON audit_log (action, at DESC, id DESC);
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -752,6 +769,7 @@ MIGRATIONS: list[tuple[int, str]] = [
     (17, _MIGRATION_AUDIT_APPEND_ONLY),
     (18, _MIGRATION_INTERNAL_COLUMNS),
     (19, _MIGRATION_SYNC_RUNS),
+    (20, _MIGRATION_AUDIT_SEARCH),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",

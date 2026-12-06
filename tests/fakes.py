@@ -29,6 +29,9 @@ from backend.history import log_is_current
 from backend.rfi_columns import extract_columns, parse_ts
 from backend.secrets_box import SecretBox, TokenCryptoError, generate_key
 from backend.store import (
+    AuditQuery,
+    audit_limit,
+    check_audit_ref_keys,
     GENERATION_SEP,
     VIEW_GENERATION_SKIP_CONFIG,
     DECISION_AUDIT_ACTION,
@@ -209,6 +212,7 @@ class InMemoryStore:
         self._projects: dict[str, dict] = {}
         self._members: dict[tuple[str, str], dict] = {}  # (pid, user_key) -> row
         self._audit: list[dict] = []
+        self._audit_seq = 0  # audit_log.id (bigserial)
         # (pid, kind) -> {"version": int, "fields": {key: row},
         #                 "options": {(key, option id): row}}
         self._catalogs: dict[tuple[str, str], dict] = {}
@@ -540,8 +544,10 @@ class InMemoryStore:
             raise KeyError(project_id)
 
     def _audit_add(self, project_id, by, action, detail):
-        self._audit.append({"at": self.now(), "by": by, "project_id": project_id,
-                            "action": action, "detail": copy.deepcopy(detail)})
+        self._audit_seq += 1
+        self._audit.append({"id": self._audit_seq, "at": self.now(), "by": by,
+                            "project_id": project_id, "action": action,
+                            "detail": copy.deepcopy(detail)})
 
     def create_project(self, project_id, name, connector, by) -> dict:
         check_new_project(project_id, connector)
@@ -742,6 +748,79 @@ class InMemoryStore:
             rows = [a for a in self._audit if a["project_id"] == project_id]
             return [{"at": a["at"].isoformat(), "by": a["by"], "action": a["action"],
                      "detail": copy.deepcopy(a["detail"])} for a in reversed(rows)][:limit]
+
+    # cross-project audit search (mirrors pg_store: same filters, at DESC, id DESC)
+
+    @staticmethod
+    def _audit_match(a: dict, q: AuditQuery) -> bool:
+        if q.firm_only:
+            if a["project_id"] is not None:
+                return False
+        elif q.project_id is not None and a["project_id"] != q.project_id:
+            return False
+        if q.actions and a["action"] not in q.actions:
+            return False
+        if q.by is not None and a["by"] != q.by:
+            return False
+        if q.since is not None and a["at"] < q.since:
+            return False
+        if q.until is not None and a["at"] >= q.until:
+            return False
+        if q.before is not None and (a["at"], a["id"]) >= (q.before[0], int(q.before[1])):
+            return False
+        return q.max_id is None or a["id"] <= int(q.max_id)
+
+    def _audit_matching(self, q: AuditQuery) -> list[dict]:
+        rows = [a for a in self._audit if self._audit_match(a, q)]
+        rows.sort(key=lambda a: (a["at"], a["id"]), reverse=True)
+        return rows
+
+    def search_audit(self, q, limit) -> list[dict]:
+        with self._lock:
+            return [{"id": a["id"], "at": a["at"], "by": a["by"], "projectId": a["project_id"],
+                     "action": a["action"], "detail": copy.deepcopy(a["detail"])}
+                    for a in self._audit_matching(q)[:audit_limit(limit)]]
+
+    def count_audit(self, q, cap) -> tuple[int, bool, int | None]:
+        cap = max(0, int(cap))
+        with self._lock:
+            rows = self._audit_matching(q)
+        return (min(len(rows), cap), len(rows) > cap,
+                max((a["id"] for a in rows), default=None))
+
+    def audit_detail_bytes(self, q) -> int:
+        with self._lock:
+            return sum(len(jsonlib.dumps(a["detail"]).encode()) for a in self._audit_matching(q))
+
+    def audit_export_refs(self, q, limit, ref_keys) -> list[dict]:
+        keys = check_audit_ref_keys(ref_keys)
+        with self._lock:
+            return [{"id": a["id"], "at": a["at"], "projectId": a["project_id"],
+                     "action": a["action"],
+                     "refs": {k: copy.deepcopy(v) for k, v in a["detail"].items() if k in keys}}
+                    for a in self._audit_matching(q)[:audit_limit(limit)]]
+
+    def audit_by_values(self) -> list[str]:
+        with self._lock:
+            return sorted({a["by"] for a in self._audit})
+
+    def audit_actions_seen(self) -> list[str]:
+        with self._lock:
+            return sorted({a["action"] for a in self._audit})
+
+    def rfi_numbers(self, project_id, ids) -> dict[str, str | None]:
+        with self._lock:
+            out = {}
+            for i in ids:
+                row = self._rfis.get((project_id, i))
+                if row is not None:
+                    out[i] = row.columns.get("custom_identifier") or None
+            return out
+
+    def view_names(self, project_id, ids) -> dict[str, tuple[str, str]]:
+        with self._lock:
+            views = self._views.get(project_id, {})
+            return {i: (views[i]["name"], views[i]["visibility"]) for i in ids if i in views}
 
     # ------------------------------------------------------------ decisions
 
