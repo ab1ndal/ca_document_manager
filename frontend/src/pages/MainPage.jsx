@@ -276,6 +276,8 @@ export default function MainPage({
   );
   // The search box starts empty and narrows the view's saved search.
   const [filters, setFilters] = useState({ searchText: "" });
+  // The text the shown rows were searched with (typed but not yet searched text is not a filter).
+  const [searchedText, setSearchedText] = useState("");
 
   const filtersRef = useRef(filters);
   const loadedKeyRef = useRef(""); // viewLoadKey of the saved-view rows last asked for
@@ -372,7 +374,9 @@ export default function MainPage({
       rememberView(projectId, view.id);
       writeViewToUrl(view.id);
       if (switching) setFilters((f) => ({ ...f, searchText: "" }));
-      load(view.id, switching ? "" : filtersRef.current.searchText, keys, groupRef.current);
+      const q = switching ? "" : filtersRef.current.searchText;
+      setSearchedText(q);
+      load(view.id, q, keys, groupRef.current);
     },
     [load, projectId]
   );
@@ -429,9 +433,9 @@ export default function MainPage({
 
   const summary = useMemo(() => viewSummary(selectedView, { draft, schema }), [selectedView, draft, schema]);
   const canSave = !!selectedView?.canEdit && summary.dirty;
-  // The collapsed filter bar: only the search text is an active filter; unsaved view edits
-  // are shown apart (a dot), never counted.
-  const activeCount = useMemo(() => (filters.searchText.trim() ? 1 : 0), [filters.searchText]);
+  // The collapsed filter bar: only the last searched text is an active filter (not what is
+  // typed but not searched yet); unsaved view edits are shown apart (a dot), never counted.
+  const activeCount = useMemo(() => (searchedText.trim() ? 1 : 0), [searchedText]);
   const unsaved = summary.dirty;
   const showFiltersLabel = useMemo(() => {
     const notes = [activeCount ? `${activeCount} active` : "", unsaved ? "unsaved view changes" : ""].filter(Boolean);
@@ -794,10 +798,9 @@ export default function MainPage({
               </div>
             ) : (
               // a mouse target only: the chevron above is the announced, focusable control
-              <button
-                type="button"
-                tabIndex={-1}
-                aria-hidden="true"
+              // (a presentational box, never a hidden interactive one)
+              <div
+                role="presentation"
                 data-testid="filters-strip"
                 onClick={() => setShowSidebar(true)}
                 className="flex h-full w-full cursor-pointer flex-col items-center gap-2 rounded-2xl border border-slate-200 bg-white pt-14 shadow-sm transition-colors hover:bg-slate-50"
@@ -812,7 +815,7 @@ export default function MainPage({
                   </span>
                 ) : null}
                 {unsaved ? <span data-testid="filters-unsaved" className="h-2 w-2 rounded-full bg-amber-500" /> : null}
-              </button>
+              </div>
             )}
           </aside>
 
