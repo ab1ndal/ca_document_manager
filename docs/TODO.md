@@ -90,7 +90,11 @@ PD = `.../2026-12-05-people-directory.md`.
     Full PG suite: 4063 passed, 1 flaky (`test_obs` 50 us timing; passes alone; one earlier run hit the
     60 s hang guard once, not reproduced). **Merged into `release/next2`** (6902198; fast 3593, vitest 1205).
   - **Cell lock + live updates building** on `feat/cell-lock` (worktree `.claude/worktrees/cell-lock`, test
-    DB `cadocmgr_test_lock`; migration **24**, plan said 23), Tasks 1-8, then Codex + Claude review + fix.
+    DB `cadocmgr_test_lock`; migration **24**, plan said 23): **built** (Tasks 1-8), reviewed (Codex + Claude,
+    20 findings all fixed: take-over race, cross-project lock cap via advisory lock, listener outage = end
+    streams + client reconnect instead of hub catch-up, save base version, ordered lock calls). Fast 3798,
+    vitest 1399, PG touched 1742. **Merged into `release/next2`** (307a97c). `LIVE_UPDATES` default on (0 =
+    off). Full PG suite on 307a97c running. People directory: next free migration is 25.
     (`docs/superpowers/plans/2026-12-06-submittals-view.md`; user: plan + implement by Monday, mirror the RFI view).
 **Release and live access**
 1. How do stages 1-6 go to `main`? **Default:** PRs in build order from each stage's merge commit on
