@@ -39,6 +39,10 @@ PD = `.../2026-12-05-people-directory.md`.
   otherwise; don't mix with projectfinder); Azure change Monday with OK. 32 keep HTTP logs (new
   workspace). 33 **PMs see their project's sync history** too; future: PM dashboard + narrower Staff
   dashboard, components approved by PM. 34-37 defaults. 38 Yes, flag disconnects.
+- 39 Principals: Projects tab, read-only. **40-64 still open** (defaults stand until answered).
+- Merge agent done: `release/next2` has `fix/final-backend` (1b1b8d5) + `design/pass` (ef7bca9); fast 3136
+  passed, vitest 1053, lint/build clean, PG files 919 passed. Next: build the "(build)" / "(change)" answers
+  above on a branch from `release/next2`, revise PD plan (firm list from Entra), plan cell lock + live push.
 **Release and live access**
 1. How do stages 1-6 go to `main`? **Default:** PRs in build order from each stage's merge commit on
    `release/next2`: small-batch; retire-legacy A, B, C1+C2, C3 (weekday 06-18 PT), D1; internal-columns;
