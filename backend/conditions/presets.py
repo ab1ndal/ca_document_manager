@@ -27,10 +27,11 @@ _LABELS = {TYPE: "Type names {word} {m}", TITLE: "Title tag {word} {m}",
            QUESTION: "Question mentions {word} {m}"}
 _FIELD_LABEL = "Increment field says {word} {m}"
 ALL_RFIS = "All RFIs"
+ALL_SUBMITTALS = "All submittals"
 
 
-def _cond(root: dict) -> dict:
-    return {"v": 1, "kind": "rfi", "root": root}
+def _cond(root: dict, kind: str = "rfi") -> dict:
+    return {"v": 1, "kind": kind, "root": root}
 
 
 EMPTY_FILTER: dict = _cond({"all": []})
@@ -206,6 +207,14 @@ def all_rfis_view(columns: list[dict], position: int = 0) -> dict:
     """The "All RFIs" view: every RFI NYA took part in (empty filter, no review rules)."""
     return {"id": new_view_id(ALL_RFIS), "name": ALL_RFIS, "visibility": "shared",
             "filter": _cond({"all": []}), "base_filter": None, "query": "",
+            "columns": [dict(c) for c in columns], "position": position}
+
+
+def all_submittals_view(columns: list[dict], position: int = 0) -> dict:
+    """The "All submittals" view: every submittal NYA took part in (empty filter, no review
+    half: plain rows, no Accept / Reject). The entry point the enable route creates."""
+    return {"id": new_view_id(ALL_SUBMITTALS), "name": ALL_SUBMITTALS, "visibility": "shared",
+            "filter": _cond({"all": []}, kind="submittal"), "base_filter": None, "query": "",
             "columns": [dict(c) for c in columns], "position": position}
 
 

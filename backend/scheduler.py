@@ -1,6 +1,7 @@
-"""The in-process sync scheduler: per syncable project an incremental every
-`SYNC_EVERY_SECONDS` in working hours and a nightly full sync, capped concurrency, per-project
-back-off. Syncs run through each project's `backend.runtime.RefreshCoordinator`."""
+"""The in-process sync scheduler: per syncable project and enabled document kind an
+incremental every `SYNC_EVERY_SECONDS` in working hours and a nightly full sync, capped
+concurrency per kind, back-off per (project, kind). Syncs run through each kind's
+`backend.runtime.RefreshCoordinator` (`ProjectRuntime.kinds`)."""
 from __future__ import annotations
 
 import logging
@@ -10,7 +11,7 @@ from datetime import time as dtime
 from typing import Callable
 from zoneinfo import ZoneInfo
 
-from backend.runtime import MAX_CONCURRENT_SYNCS, SyncJob, _utcnow
+from backend.runtime import MAX_CONCURRENT_SYNCS, SYNC_SLOTS, SyncJob, _utcnow  # noqa: F401
 from backend.store import INCREMENTAL_SYNC_HOURS
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,27 @@ DEFAULT_INCREMENTAL_SYNC_HOURS = INCREMENTAL_SYNC_HOURS  # [start, end) local ho
 
 
 BACKOFF_MAX_TICKS = 8
+RFI = "rfi"
+
+
+def _kind_syncs(rt) -> list[tuple[str, object]]:
+    """(kind, coordinator) of a runtime, RFI first. A runtime without `kinds` (a test
+    stand-in) has only its RFI `sync`."""
+    kinds = getattr(rt, "kinds", None) or {RFI: None}
+    out = [(RFI, rt.sync)]
+    out += [(k, kr.sync) for k, kr in kinds.items() if k != RFI]
+    return out
+
+
+def _out_key(pid: str, kind: str):
+    """The key of a (project, kind) job in `tick()`'s result and the scheduler's own maps:
+    the project id for RFI (today's shape), `(pid, kind)` for any other kind."""
+    return pid if kind == RFI else (pid, kind)
+
+
+def _split(key) -> tuple[str, str]:
+    """(pid, kind) of a `_out_key`."""
+    return (key, RFI) if isinstance(key, str) else key
 
 
 class _ProjectSchedule:
@@ -72,7 +94,8 @@ class Scheduler:
                  incremental_hours: tuple[int, int] | None = DEFAULT_INCREMENTAL_SYNC_HOURS,
                  wait: Callable[[float], bool] | None = None,
                  on_tick: Callable[[], None] | None = None,
-                 max_concurrent: int = MAX_CONCURRENT_SYNCS):
+                 max_concurrent: int = MAX_CONCURRENT_SYNCS,
+                 caps: dict[str, int] | None = None):
         self.projects = projects
         self.store = store
         self.every = every
@@ -81,31 +104,40 @@ class Scheduler:
         self.full_days = max(1, round(full_every / 86400))
         self.full_hours = full_hours
         self.incremental_hours = incremental_hours
+        # the RFI cap (`maxConcurrent` in the snapshot); `caps`: per kind, other kinds 1
         self.max_concurrent = max(1, int(max_concurrent))
+        self.caps = {**{k: max(1, int(v)) for k, v in (caps or {}).items()},
+                     RFI: self.max_concurrent}
         self.now = now or _utcnow
         self._stop = threading.Event()
         self._wait = wait or self._stop.wait
         self._on_tick = on_tick
-        self._state: dict[str, _ProjectSchedule] = {}
+        # keyed `_out_key(pid, kind)` (pid for RFI); published per project (RFI) + a
+        # `kinds` sub-map
+        self._state: dict = {}
         self._ticks = 0
         self.thread: threading.Thread | None = None
         # Published for request threads (admin portal), guarded by `_snap_mu`; `_state` itself
         # is only ever touched on the scheduler thread.
         self._snap_mu = threading.Lock()
         self._last_tick_at: datetime | None = None
-        # pid -> {"result", "failures", "skipTicks"} as of the end of the last tick
-        self._last_results: dict[str, dict] = {}
-        # pid -> the scheduled job this scheduler holds for it (None: none), kept current
-        self._jobs: dict[str, SyncJob | None] = {}
-        # pid -> the job running when the clear was requested (None: none); consumed by `tick`
-        self._clear_requested: dict[str, SyncJob | None] = {}
+        # job key -> {"result", "failures", "skipTicks"} as of the end of the last tick
+        self._last_results: dict = {}
+        # job key -> the scheduled job this scheduler holds for it (None: none), kept current
+        self._jobs: dict = {}
+        # job key -> the job running when the clear was requested; consumed by `tick`
+        self._clear_requested: dict = {}
 
-    def full_due(self, project_id: str) -> bool:
+    def full_due(self, project_id: str, kind: str = RFI) -> bool:
         """Never had a full success: due now (a new project needs its data). Otherwise only
         inside `full_hours` (Pacific, DST-safe) and only when the last success is before
         today's window start, less `full_days - 1` days: once per Pacific night whatever time
-        the last one finished (no drift), a missed window catches up in the next window."""
-        st = self.store.get_sync_state(project_id, "full") or {}
+        the last one finished (no drift), a missed window catches up in the next window.
+        Reads `kind`'s full sync state (RFI: today's call, no keyword)."""
+        if kind == RFI:
+            st = self.store.get_sync_state(project_id, "full") or {}
+        else:
+            st = self.store.get_sync_state(project_id, "full", item_kind=kind) or {}
         last = st.get("last_success_at")
         if last is None:
             return True
@@ -127,65 +159,75 @@ class Scheduler:
         ps.failures += 1
         ps.skip = min(2 ** (ps.failures - 1), BACKOFF_MAX_TICKS)
 
-    def _set_job(self, pid: str, ps: _ProjectSchedule, job: SyncJob | None) -> None:
+    def _set_job(self, key, ps: _ProjectSchedule, job: SyncJob | None) -> None:
         ps.job = job
         with self._snap_mu:
-            self._jobs[pid] = job
+            self._jobs[key] = job
 
-    def _harvest(self, pid: str, ps: _ProjectSchedule) -> None:
+    def _harvest(self, key, ps: _ProjectSchedule) -> None:
         """Fold the result of a finished scheduled job into the failure count (not the
         result of a job running when the back-off was cleared: `ignore_job`)."""
         job = ps.job
         if job is None or not job.done.is_set():
             return
-        self._set_job(pid, ps, None)
+        self._set_job(key, ps, None)
         if job is ps.ignore_job:
             ps.ignore_job = None
             return
         res = job.result or {}
         status = res.get("status")
         # DEBUG: the `sync done` line (runtime) already says all of this
-        logger.debug("scheduled %s sync for %s: %s, changed=%s", res.get("mode"), pid, status,
-                     res.get("changed"))
+        pid, kind = _split(key)
+        logger.debug("scheduled %s %s sync for %s: %s, changed=%s", kind, res.get("mode"),
+                     pid, status, res.get("changed"))
         if status == "error":
             self._failed(ps)
         elif status in ("ok", "warning"):
             ps.failures = ps.skip = 0
 
-    def _apply_clear(self, pid: str, ps: _ProjectSchedule) -> None:
+    def _apply_clear(self, key, ps: _ProjectSchedule) -> None:
         """Consume an Admin's back-off clear (after `_harvest`, before the skip check): zero
         the failures and the ticks to sit out; the job running at the request (if still
         running) is ignored when it finishes."""
         with self._snap_mu:
-            if pid not in self._clear_requested:
+            if key not in self._clear_requested:
                 return
-            running_then = self._clear_requested.pop(pid)
+            running_then = self._clear_requested.pop(key)
         ps.failures = ps.skip = 0
         if running_then is not None and running_then is ps.job:
             ps.ignore_job = running_then
-        logger.info("project %s: scheduled sync back-off cleared", pid)
+        logger.info("project %s: scheduled %s sync back-off cleared", *_split(key))
 
-    def request_clear_backoff(self, project_id: str) -> int:
-        """Ask the scheduler thread to clear the project's back-off at its next tick (after
-        that tick harvested any finished job). The consecutive failures as of the last tick;
-        0 (nothing requested) when there are none or the project is unknown. A scheduled job
-        running now is ignored when it finishes (its failure never re-arms the back-off)."""
+    def request_clear_backoff(self, project_id: str, kind: str = RFI) -> int:
+        """Ask the scheduler thread to clear the back-off of the project's `kind` sync at its
+        next tick (after that tick harvested any finished job). The consecutive failures as
+        of the last tick; 0 (nothing requested) when there are none or the project / kind is
+        unknown. A scheduled job running now is ignored when it finishes (its failure never
+        re-arms the back-off). Another kind's back-off is never touched."""
+        key = _out_key(project_id, kind)
         with self._snap_mu:
-            failures = int((self._last_results.get(project_id) or {}).get("failures") or 0)
+            failures = int((self._last_results.get(key) or {}).get("failures") or 0)
             if failures <= 0:
                 return 0
-            job = self._jobs.get(project_id)
-            self._clear_requested[project_id] = (
+            job = self._jobs.get(key)
+            self._clear_requested[key] = (
                 job if job is not None and not job.done.is_set() else None)
             return failures
 
     def snapshot(self) -> dict:
         """A copy of what the scheduler did last (for the admin portal): settings, the last
-        tick's time, and per project its last result, consecutive failures, ticks still to
-        sit out and whether a back-off clear waits for the next tick."""
+        tick's time, and per project its last RFI result, consecutive failures, ticks still
+        to sit out and whether a back-off clear waits for the next tick; another kind's
+        entry (same keys) sits under `projects[pid]["kinds"][kind]`."""
         with self._snap_mu:
-            projects = {pid: {**r, "clearRequested": pid in self._clear_requested}
-                        for pid, r in self._last_results.items()}
+            projects: dict[str, dict] = {}
+            for key, r in self._last_results.items():
+                pid, kind = _split(key)
+                entry = {**r, "clearRequested": key in self._clear_requested}
+                if kind == RFI:
+                    projects[pid] = {**entry, **projects.get(pid, {})}
+                else:
+                    projects.setdefault(pid, {}).setdefault("kinds", {})[kind] = entry
             last = self._last_tick_at
         return {"enabled": self.every > 0 and not self._stop.is_set(),
                 "every": self.every, "fullEvery": self.full_every,
@@ -196,23 +238,27 @@ class Scheduler:
                 "lastTickAt": last.isoformat() if last is not None else None,
                 "projects": projects}
 
-    def _publish(self, out: dict[str, str], pids: list[str]) -> None:
-        """End of a tick: publish its results; projects no longer syncable are dropped."""
+    def _publish(self, out: dict, keys: list) -> None:
+        """End of a tick: publish its results; projects / kinds no longer syncable are
+        dropped."""
         results = {}
-        for pid in pids:
-            ps = self._state.get(pid)
-            if ps is None or pid not in out:
+        for key in keys:
+            ps = self._state.get(key)
+            if ps is None or key not in out:
                 continue
-            results[pid] = {"result": out[pid], "failures": ps.failures, "skipTicks": ps.skip}
+            results[key] = {"result": out[key], "failures": ps.failures, "skipTicks": ps.skip}
         with self._snap_mu:
             self._last_tick_at = self.now()
             self._last_results = results
             for d in (self._jobs, self._clear_requested):
-                for pid in [p for p in d if p not in self._state]:
-                    del d[pid]
+                for k in [k for k in d if k not in self._state]:
+                    del d[k]
 
-    def tick(self) -> dict[str, str]:
-        out: dict[str, str] = {}
+    def tick(self) -> dict:
+        """One pass over every (project, enabled kind): `{pid: result}` for RFI jobs (today's
+        shape) plus `{(pid, kind): result}` for other kinds. RFI jobs go first; each kind has
+        its own cap (`caps`), back-off and full-sync state."""
+        out: dict = {}
         try:
             if self._on_tick is not None:
                 self._on_tick()
@@ -221,63 +267,68 @@ class Scheduler:
             logger.exception("scheduled sync tick failed")
             return out
         self._ticks += 1
-        pids = [rt.project["id"] for rt in runtimes]
-        for pid in list(self._state):
-            if pid not in pids:
-                del self._state[pid]  # no longer syncable (published dicts: `_publish`)
-        running = 0
+        jobs: list[tuple[str, str, object]] = []  # (pid, kind, coordinator)
         for rt in runtimes:
-            try:
-                if rt.sync.is_running():
-                    running += 1
-            except Exception:  # noqa: BLE001
-                logger.exception("project %s: could not read sync state", rt.project.get("id"))
-        # the project that started longest ago goes first, so the cap never starves one
-        order = sorted(runtimes,
-                       key=lambda rt: self._state.get(rt.project["id"],
-                                                      _ProjectSchedule()).last_start)
-        for rt in order:
             pid = rt.project["id"]
-            ps = self._state.setdefault(pid, _ProjectSchedule())
+            for kind, coord in _kind_syncs(rt):
+                jobs.append((pid, kind, coord))
+        keys = [_out_key(pid, kind) for pid, kind, _ in jobs]
+        for key in list(self._state):
+            if key not in keys:
+                del self._state[key]  # no longer syncable (published dicts: `_publish`)
+        running: dict[str, int] = {}
+        for pid, kind, coord in jobs:
             try:
-                self._harvest(pid, ps)
-                self._apply_clear(pid, ps)
-                if rt.sync.is_running():
-                    out[pid] = "running"
+                if coord.is_running():
+                    running[kind] = running.get(kind, 0) + 1
+            except Exception:  # noqa: BLE001
+                logger.exception("project %s: could not read %s sync state", pid, kind)
+        # RFI jobs first; within a kind the job that started longest ago goes first, so the
+        # cap never starves one project
+        order = sorted(jobs, key=lambda j: (j[1] != RFI, self._state.get(
+            _out_key(j[0], j[1]), _ProjectSchedule()).last_start))
+        for pid, kind, coord in order:
+            key = okey = _out_key(pid, kind)
+            ps = self._state.setdefault(key, _ProjectSchedule())
+            try:
+                self._harvest(key, ps)
+                self._apply_clear(key, ps)
+                if coord.is_running():
+                    out[okey] = "running"
                     continue
                 if ps.skip > 0:
                     ps.skip -= 1
-                    out[pid] = "backoff"
+                    out[okey] = "backoff"
                     continue
-                if running >= self.max_concurrent:
-                    out[pid] = "capped"
+                if running.get(kind, 0) >= self.caps.get(kind, 1):
+                    out[okey] = "capped"
                     continue
-                if self.full_due(pid):
+                if self.full_due(pid) if kind == RFI else self.full_due(pid, kind):
                     mode = "full"
                 elif self.incremental_due():
                     mode = "incremental"
                 else:
-                    out[pid] = "off_hours"  # only a user's Sync now / on-open refresh syncs
+                    out[okey] = "off_hours"  # only a user's Sync now / on-open refresh syncs
                     continue
-                job = rt.sync.start(mode, trigger="scheduled")
+                job = coord.start(mode, trigger="scheduled")
                 if job is None:  # lock held elsewhere / no free slot / lock checkout timed out
-                    logger.info("scheduled %s sync for %s not started now", mode, pid)
-                    out[pid] = "running"
+                    logger.info("scheduled %s %s sync for %s not started now", kind, mode, pid)
+                    out[okey] = "running"
                     continue
-                self._set_job(pid, ps, job)
+                self._set_job(key, ps, job)
                 ps.last_start = self._ticks
-                running += 1
-                out[pid] = "started"
+                running[kind] = running.get(kind, 0) + 1
+                out[okey] = "started"
             except Exception:  # noqa: BLE001 - one project never blocks the others
-                logger.exception("scheduled sync for %s could not start", pid)
+                logger.exception("scheduled %s sync for %s could not start", kind, pid)
                 self._failed(ps)
-                out[pid] = "error"
+                out[okey] = "error"
         try:
-            self._publish(out, pids)
+            self._publish(out, keys)
         except Exception:  # noqa: BLE001 - diagnostics never break a tick
             logger.exception("scheduler snapshot not published")
-        return {rt.project["id"]: out[rt.project["id"]]
-                for rt in runtimes if rt.project["id"] in out}
+        return {_out_key(pid, kind): out[_out_key(pid, kind)]
+                for pid, kind, _ in jobs if _out_key(pid, kind) in out}
 
     def run(self) -> None:
         # First tick soon after start: every deploy/restart would otherwise postpone sync by a

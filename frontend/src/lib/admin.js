@@ -15,8 +15,9 @@ export const fetchOverview = (api, { signal } = {}) => api.get("/api/admin/overv
 export const fetchCoverage = (api, { signal } = {}) => api.get("/api/admin/coverage", { signal });
 export const fetchProjectStatus = (api, pid, { signal } = {}) =>
   api.get(`/api/admin/projects/${encodeURIComponent(pid)}/status`, { signal });
-export const clearBackoff = (api, pid) =>
-  api.post(`/api/admin/projects/${encodeURIComponent(pid)}/backoff/clear`, {});
+/** Clear the back-off of one kind's scheduled sync (RFIs when `kind` is left out). */
+export const clearBackoff = (api, pid, kind = "rfi") =>
+  api.post(`/api/admin/projects/${encodeURIComponent(pid)}/backoff/clear${kind && kind !== "rfi" ? `?kind=${encodeURIComponent(kind)}` : ""}`, {});
 export const warmViews = (api, pid) =>
   api.post(`/api/admin/projects/${encodeURIComponent(pid)}/prewarm`, {});
 export const startSync = (api, pid, mode) => api.forProject(pid).post("/sync", { mode });
@@ -248,6 +249,29 @@ export function describeHealth(row, { everySeconds = null, startHour = 6 } = {})
       detail = "This server reported a state this page doesn't know. Reload the page.";
   }
   return { state, label, detail, tone: info.tone, icon: info.icon };
+}
+
+/** Section names of the other document kinds in the admin views. */
+export const KIND_SYNC_NAMES = { submittal: "Submittals" };
+
+/**
+ * `{label, tone}` for another kind's sync (an overview row's or the status sheet's
+ * `kinds[kind]`: `{health, scheduler, coordinator}`): running, first read, paused, failed,
+ * never synced, synced. Words only, never a code.
+ */
+export function describeKindSync(k, { everySeconds = null } = {}) {
+  const coord = k?.coordinator || {};
+  const sched = k?.scheduler || {};
+  const health = k?.health || {};
+  if (coord.running || health.running) return { label: "Syncing now", tone: "sky" };
+  if (coord.firstReadRunning) return { label: "First full read running", tone: "sky" };
+  if (Number(sched.failures || 0) > 0) {
+    return { label: describeBackoff(sched.failures, sched.skipTicks, everySeconds), tone: "amber" };
+  }
+  if (health.lastError) return { label: describeSyncError(health.lastError), tone: "red" };
+  const at = health.lastIncrementalSuccessAt || health.lastFullSuccessAt;
+  if (!at) return { label: "Not synced yet", tone: "slate" };
+  return { label: `Synced ${ptText(at)}`, tone: "slate" };
 }
 
 /** "2 need attention · 5 up to date" from the overview rows. */

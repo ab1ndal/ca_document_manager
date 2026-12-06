@@ -214,3 +214,53 @@ def test_project_sync_runs_are_only_the_projects_own(env):
     other = _second_project(env.store, "other-1", status="active")
     _run(env.store, pid=other)
     assert env.http.get(PROJECT_RUNS, headers=PM_AUTH).json() == {"runs": [], "next": None}
+
+
+# ====================================================================== document kinds (Task 7)
+
+def test_admin_submittal_backoff_shows_and_clears(env, clock):
+    from backend.projects import KindRuntime, ProjectRuntime
+    from backend.scheduler import Scheduler
+    from tests.test_app import FakeSync
+
+    env.store.set_item_kinds(P, ["rfi", "submittal"], "admin@nya.com")
+    rt = ProjectRuntime({"id": P}, None, None, FakeSync())
+    rt.kinds["submittal"] = KindRuntime("submittal", None, FakeSync(), None)
+    sch = Scheduler(lambda: [rt], env.store, every=600, full_every=86400, now=clock,
+                    incremental_hours=None)
+    env.app.state.scheduler = sch
+    sch.tick()
+    rt.sync.finish("error")
+    rt.kinds["submittal"].sync.finish("error")
+    sch.tick()
+
+    status = env.http.get(f"/api/admin/projects/{P}/status", headers=ADMIN_AUTH).json()
+    assert status["kinds"]["submittal"]["scheduler"]["failures"] == 1
+    assert status["scheduler"]["failures"] == 1 and "health" in status["kinds"]["submittal"]
+    overview = env.http.get("/api/admin/overview", headers=ADMIN_AUTH).json()
+    (row,) = [r for r in overview["projects"] if r["id"] == P]
+    assert row["kinds"]["submittal"]["scheduler"]["result"] == "backoff"
+
+    r = env.http.post(f"/api/admin/projects/{P}/backoff/clear?kind=submittal",
+                      headers=ADMIN_AUTH)
+    assert r.json() == {"cleared": True, "failures": 1}
+    snap = sch.snapshot()["projects"][P]
+    assert snap["kinds"]["submittal"]["clearRequested"] is True
+    assert snap["clearRequested"] is False and snap["failures"] == 1  # RFI untouched
+    audit = [a for a in env.store.list_audit(P) if a["action"] == "sync_backoff_cleared"]
+    assert audit[0]["detail"] == {"failures": 1, "itemKind": "submittal"}
+
+    r = env.http.post(f"/api/admin/projects/{P}/backoff/clear", headers=ADMIN_AUTH)
+    assert r.json() == {"cleared": True, "failures": 1}  # without kind: RFI only
+    audit = [a for a in env.store.list_audit(P) if a["action"] == "sync_backoff_cleared"]
+    assert {"failures": 1} in [a["detail"] for a in audit]
+    assert env.http.post(f"/api/admin/projects/{P}/backoff/clear?kind=bogus",
+                         headers=ADMIN_AUTH).status_code == 400
+
+
+def test_admin_overview_without_submittals_has_no_kinds(env):
+    overview = env.http.get("/api/admin/overview", headers=ADMIN_AUTH).json()
+    (row,) = [r for r in overview["projects"] if r["id"] == P]
+    assert "kinds" not in row
+    status = env.http.get(f"/api/admin/projects/{P}/status", headers=ADMIN_AUTH).json()
+    assert "kinds" not in status and "kinds" not in status["coordinator"]

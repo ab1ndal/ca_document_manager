@@ -125,6 +125,10 @@ const SYNC_ERRORS = {
   fenced: "A newer connection replaced the one this sync was using.",
   db_unavailable: "The database was unavailable during the last sync.",
   sync_failed: "The last sync didn't finish. It will try again.",
+  submittals_unavailable: "Submittals can't be read for this ACC project. Check that the Submittals tool is turned on in ACC.",
+  submittals_forbidden: "The connected ACC account can't read submittals. Give it access to the Submittals tool in ACC.",
+  detail_failing: "Most submittal details couldn't be read from ACC. It will try again.",
+  identity_mismatch: "ACC answered for a different account than the one connected. Reconnect on the setup page.",
 };
 
 /** Words for the connection's last sync error; null when there is none. */

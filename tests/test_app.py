@@ -299,6 +299,7 @@ PROTECTED = [
     ("GET", f"{BASE}/log-layouts", None, "view"),
     ("PUT", f"{BASE}/log-layouts", {"layouts": []}, "edit_settings"),
     ("GET", f"{BASE}/views/INC%203/log-layouts", None, "view"),
+    ("PUT", f"{BASE}/item-kinds", {"kinds": ["rfi"]}, "manage_project"),
 ]
 PUBLIC = {"/api/acc/connect/start", "/callback", "/api/health"}
 

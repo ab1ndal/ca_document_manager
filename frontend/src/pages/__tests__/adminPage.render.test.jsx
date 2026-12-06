@@ -456,3 +456,49 @@ describe("RFI numbers on the Projects tab", () => {
     expect(api.calls.filter((c) => c.path === "/api/admin/responses")).toHaveLength(1);
   });
 });
+
+describe("submittals on the Projects tab", () => {
+  const subKinds = {
+    submittal: {
+      health: { running: false, lastIncrementalSuccessAt: "2026-12-05T17:40:00+00:00", lastFullSuccessAt: "2026-12-05T09:10:00+00:00", lastError: "ACC 500 https://acc/sub", detailCompleteAt: null },
+      scheduler: { result: "backoff", failures: 2, skipTicks: 1, clearRequested: false },
+      coordinator: { running: false, firstReadRunning: true, firstRead: { startedAt: "2026-12-05T17:30:00+00:00" } },
+    },
+  };
+
+  it("shows a Submittals line per project with them and clears its own back-off", async () => {
+    const routes = baseRoutes();
+    const ov = overview();
+    ov.projects[0] = { ...ov.projects[0], kinds: subKinds };
+    routes["GET /api/admin/overview"] = ov;
+    routes["GET /api/admin/projects/"] = { project: { id: P1 }, health: {}, coordinator: { running: false }, scheduler: { failures: 0, skipTicks: 0 }, prewarm: null, coverage: { notAvailable: "archived" }, kinds: subKinds };
+    routes["POST /api/admin/projects/"] = () => Promise.resolve({ cleared: true, failures: 2 });
+    const api = makeApi(routes);
+    const { container } = render(<AdminPage api={api} me={ADMIN} onBack={() => {}} />);
+    await screen.findByText("Alpha Lab");
+    // the overview line: one per project with submittals, worded (first read beats back-off)
+    expect(screen.getByText(/Submittals: First full read running/)).toBeTruthy();
+    expect(screen.getAllByText(/^Submittals:/)).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Details for Zeta Hospital" }));
+    const section = await screen.findByRole("region", { name: "Submittals" });
+    expect(within(section).getByText("Running, started 12/05/2026 9:30 AM PT")).toBeTruthy();
+    expect(within(section).getByText(/^Paused after 2 failed syncs/)).toBeTruthy();
+    expect(within(section).getByText("The last sync didn't finish. It will try again.")).toBeTruthy();
+    fireEvent.click(within(section).getByRole("button", { name: "Clear submittals back-off…" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Clear submittals back-off" }));
+    await screen.findByText(/^Back-off cleared after 2 failed syncs/);
+    const post = api.calls.find((c) => c.method === "POST");
+    expect(post.path).toBe(`/api/admin/projects/${encodeURIComponent(P1)}/backoff/clear?kind=submittal`);
+    noIds(container);
+    expect(document.body.textContent).not.toContain("_");
+  });
+
+  it("projects without submittals show no Submittals line or section", async () => {
+    render(<AdminPage api={makeApi(baseRoutes())} me={ADMIN} onBack={() => {}} />);
+    await screen.findByText("Alpha Lab");
+    expect(screen.queryByText(/^Submittals:/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Details for Zeta Hospital" }));
+    await screen.findByText("Coverage");
+    expect(screen.queryByRole("region", { name: "Submittals" })).toBeNull();
+  });
+});

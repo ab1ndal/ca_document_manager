@@ -89,3 +89,20 @@ if len(BUILTIN_KEYS) != len(BUILTIN_FIELDS):  # pragma: no cover - a coding erro
 def field(key: str) -> dict | None:
     """The built-in field of `key`, or None."""
     return next((f for f in BUILTIN_FIELDS if f["key"] == key), None)
+
+
+# The columns a new submittal view shows, in order (the rest are listed, hidden).
+DEFAULT_SHOWN: tuple[str, ...] = ("number", "title", "specSection", "state", "ballInCourt",
+                                  "receivedByNyaAt", "respondedByNyaAt", "daysHeld",
+                                  "nyaDueDate")
+
+
+def default_columns() -> list[dict]:
+    """A new submittal view's `{key, label, type, order, enabled}` columns: `DEFAULT_SHOWN`
+    first (shown), then every other built-in field in catalog order (hidden: listed, never
+    dropped)."""
+    shown = [field(k) for k in DEFAULT_SHOWN]
+    rest = [f for f in BUILTIN_FIELDS if f["key"] not in DEFAULT_SHOWN]
+    return [{"key": f["key"], "label": f["name"], "type": f["type"], "order": i + 1,
+             "enabled": f["key"] in DEFAULT_SHOWN}
+            for i, f in enumerate(shown + rest)]
