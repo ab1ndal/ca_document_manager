@@ -267,6 +267,7 @@ PROTECTED = [
     ("POST", f"{BASE}/conditions/try", {"kind": "rfi", "target": "filter"}, "view"),
     ("GET", f"{BASE}/conditions/schema", None, "view"),
     ("GET", f"{BASE}/coverage/unlisted", None, "manage_members"),
+    ("GET", f"{BASE}/sync-runs", None, "manage_members"),
     ("POST", f"{BASE}/conditions/tags/parse", {"tagSet": "inc", "text": "INC 3"}, "view"),
     ("GET", f"{BASE}/settings/scope", None, "view"),
     ("PUT", f"{BASE}/settings/scope", {"version": 0, "value": None}, "edit_settings"),

@@ -13,6 +13,7 @@ import FieldsSection from "@/components/setup/FieldsSection";
 import ArchivedColumnsSection from "@/components/setup/ArchivedColumnsSection";
 import LogLayoutsSection from "@/components/setup/LogLayoutsSection";
 import ViewsSection from "@/components/setup/ViewsSection";
+import SyncHistorySection from "@/components/setup/SyncHistorySection";
 import ProjectStatusSection from "@/components/setup/ProjectStatusSection";
 import SetupChecklist from "@/components/setup/SetupChecklist";
 // Loaded on demand: keeps the condition editor out of the first-paint bundle.
@@ -288,6 +289,7 @@ export default function ProjectSetupPage({
           ) : (
             <DetailPending state={detailState} onRetry={onRetryDetail} />
           )}
+          {can(project, "manage_members") ? <SyncHistorySection key={`sync-history-${project.id}`} api={api} /> : null}
           <PeopleSection
             key={`people-${project.id}`}
             api={api}
