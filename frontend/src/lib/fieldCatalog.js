@@ -186,6 +186,28 @@ export function sourceColumns(savedFields, source) {
   return resolveColumns(savedFields, source?.catalog ?? null);
 }
 
+/**
+ * Shown (enabled) saved columns the table leaves out while there is no catalog at all (none
+ * loaded, none cached): custom fields are keyed by an ACC id and are never shown unnamed. 0 when
+ * a catalog is there.
+ */
+export function columnsWithoutCatalog(savedFields, source) {
+  if (source?.catalog) return 0;
+  return (Array.isArray(savedFields) ? savedFields : []).filter(
+    (f) => isObject(f) && f.enabled !== false && isOpaqueId(f.key)
+  ).length;
+}
+
+const customColumns = (n) => `${n} custom ${n === 1 ? "column" : "columns"}`;
+
+/** The page banner while `n` custom columns are left out (GET /fields failed, nothing cached). */
+export const catalogMissingText = (n) =>
+  `Couldn't load this project's fields, so ${customColumns(n)} ${n === 1 ? "isn't" : "aren't"} shown.`;
+
+/** The export's warning for the same case. */
+export const catalogMissingExportText = (n) =>
+  `This export leaves out ${customColumns(n)}: this project's fields couldn't be loaded. Retry on the page, then export again.`;
+
 /** The cached source for first paint: a cached catalog, else null. Drops the retired legacy cache. */
 export function readCachedFieldSource(projectId) {
   try {

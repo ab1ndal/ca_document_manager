@@ -91,9 +91,10 @@ function viewWorkbook(ExcelJS, data, fields, lookups, meta, exportedAt) {
  * name it (file name, and "Show" in About / the INC 3 log's subject).
  * A disclosure (button + list of buttons, Tab moves through them), not an ARIA menu: Escape and
  * choosing an export return focus to the Export button. While an export runs the button stays
- * focusable (aria-disabled), so focus is never dropped to the page.
+ * focusable (aria-disabled), so focus is never dropped to the page. `fieldsWarning`: said (a
+ * warning toast) after the Excel export when columns had to be left out (no field catalog).
  */
-const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast }) => {
+const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast, fieldsWarning = "" }) => {
   const [busy, setBusy] = useState(null); // null | "view" | "inc3"
   const [open, setOpen] = useState(false);
   const menuRef = useRef(null);
@@ -139,6 +140,7 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast 
       const wb = viewWorkbook(ExcelJS, data, fields, lookups, { ...meta, group }, exportedAt);
       download(await wb.xlsx.writeBuffer(), exportFileName("RFI_Export", meta?.view, group, formatFileStamp(exportedAt)));
       auditExport(api, { kind: "excel", view: meta?.view, group, rows: items.length + review.length });
+      if (fieldsWarning) onToast?.(fieldsWarning, "warning"); // loud: columns are missing
     } catch (err) {
       console.error("Excel export failed:", err);
       onToast?.("Couldn't create the Excel file — please try again.", "error");

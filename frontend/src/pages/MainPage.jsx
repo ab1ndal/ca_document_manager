@@ -16,7 +16,15 @@ import { AppTitle } from "@/components/BrandMark";
 import Toaster from "@/components/Toaster";
 import { toastMsByKind, useToast } from "@/hooks/useToast";
 import { Badge } from "@/components/Badges";
-import { loadFieldSource, readCachedFieldSource, sourceColumns, unnamedFieldsWarning } from "@/lib/fieldCatalog";
+import {
+  catalogMissingExportText,
+  catalogMissingText,
+  columnsWithoutCatalog,
+  loadFieldSource,
+  readCachedFieldSource,
+  sourceColumns,
+  unnamedFieldsWarning,
+} from "@/lib/fieldCatalog";
 import { EMPTY_LOOKUPS, normalizeLookups, readCachedLookups, saveCachedLookups } from "@/lib/lookups";
 import { formatDateTime } from "@/lib/dates";
 import { activeFlagDefs, filterByFlags, flagChip, flagCounts, toggleFlag } from "@/lib/flags";
@@ -627,6 +635,9 @@ export default function MainPage({
   const tableRows = useMemo(() => filterByFlags(data?.items || [], shownFlags), [data, shownFlags]);
   // Loud, not silent: people who can name fields hear about ACC fields that have none.
   const unnamedWarning = allowSettings ? unnamedFieldsWarning(fieldSource?.catalog) : "";
+  // GET /fields failed and nothing is cached: the view's custom columns can't be shown. Said on
+  // the page (with Retry) and by the export, never dropped silently.
+  const catalogMissing = fieldsFailed ? columnsWithoutCatalog(selectedView?.columns, fieldSource) : 0;
   // ACC disconnected: one red banner with what to do (the server's warning says the same).
   const showAccBanner = project.connection?.connected === false || warnings.some(isDisconnectedWarning);
   // Every other notice on one quiet line, duplicates dropped.
@@ -893,6 +904,11 @@ export default function MainPage({
                 {unnamedWarning}
               </Banner>
             ) : null}
+            {catalogMissing ? (
+              <Banner action={<Button size="sm" variant="outline" onClick={reloadFields}>Retry</Button>}>
+                {catalogMissingText(catalogMissing)}
+              </Banner>
+            ) : null}
             <NoticeLine notices={notices} />
 
             <Card className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
@@ -947,6 +963,7 @@ export default function MainPage({
                         group={exportGroup}
                         api={api}
                         onToast={toast}
+                        fieldsWarning={catalogMissing ? catalogMissingExportText(catalogMissing) : ""}
                       />
                     ) : null}
                   </div>
