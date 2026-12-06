@@ -81,6 +81,7 @@ from backend.api_deps import (  # noqa: F401 - re-exported: backend.app.X keeps 
     syncable_health,
 )
 from backend.app_admin import add_admin_routes
+from backend.client_events import add_client_event_routes
 from backend.auth import TokenValidator, User
 from backend.errors import (
     AccAuthExpired,
@@ -1055,6 +1056,7 @@ def _add_routes(app: FastAPI) -> None:
                 "ok": ok and not out["stale"]}
 
     add_admin_routes(app)  # /api/admin/... (health, metrics, sync runs)
+    add_client_event_routes(app)  # /api/client-events (browser errors, view-load timings)
 
     # ------------------------------------------------------------ config / fields
 

@@ -206,6 +206,7 @@ PROTECTED = [
     ("GET", "/api/admin/sync-runs", None, "admin"),
     ("GET", "/api/admin/sync-runs/summary", None, "admin"),
     ("GET", "/api/admin/sync-runs/1", None, "admin"),
+    ("POST", "/api/client-events", {"events": []}, "user"),
     ("GET", BASE, None, "view"),
     ("POST", f"{BASE}/connection/connect", None, "connect"),
     ("POST", f"{BASE}/connection/disconnect", None, "connect"),
