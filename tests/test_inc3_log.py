@@ -167,6 +167,7 @@ def test_ucsf_fields_resolve_to_the_former_ids_and_output_is_unchanged():
     out = L.log_row(_full_row(), user_id=NYA, received=parse_ts("2026-03-03T05:00:00Z"),
                     attachment_names=["SSK-316-01.pdf"], fields=UCSF_FIELDS)
     assert out.pop("_blank") == {}
+    assert out.pop("_rounds") == 1  # added later (one NYA response): the rest is unchanged
     # sha256 of the row the hard-coded ids gave (computed from e75a8ba's inc3_log)
     text = json.dumps(out, ensure_ascii=False)
     assert hashlib.sha256(text.encode()).hexdigest() == (
@@ -241,3 +242,38 @@ def test_back_with_nya_since_rules():
     assert back(data, became, first, None, view_group=1) is None
     for group in (2, 3, None):
         assert back(data, became, first, NYA, view_group=group) is None
+
+
+def test_nya_rounds_counts_responses_at_or_after_received():
+    received = parse_ts("2026-03-01T00:00:00Z")
+    data = {"responses": [
+        {"createdBy": NYA, "createdAt": "2026-02-20T18:00:00Z", "text": "before"},
+        {"createdBy": NYA, "createdAt": "2026-03-01T00:00:00Z", "text": "at"},
+        {"createdBy": NYA, "createdAt": "2026-03-10T18:00:00Z", "text": "later"},
+        {"createdBy": "OTHER", "createdAt": "2026-03-12T18:00:00Z", "text": "theirs"},
+        {"createdBy": NYA, "createdAt": None, "text": "no time"}]}
+    assert L.nya_rounds(data, received, NYA) == 2
+    assert L.nya_rounds(data, None, NYA) == 3
+    assert L.nya_rounds(data, received, None) == 0
+    assert L.nya_rounds({}, received, NYA) == 0
+
+
+def test_log_row_rounds_note():
+    received = parse_ts("2026-03-01T00:00:00Z")
+    once = {"customIdentifier": "1", "responses": [
+        {"createdBy": NYA, "createdAt": "2026-03-02T18:00:00Z", "text": "[JB] a"}]}
+    out = L.log_row(once, user_id=NYA, received=received, attachment_names=None,
+                    fields=UCSF_FIELDS)
+    assert out["_rounds"] == 1 and "_roundsNote" not in out
+    none = L.log_row({"customIdentifier": "2"}, user_id=NYA, received=received,
+                     attachment_names=None, fields=UCSF_FIELDS)
+    assert none["_rounds"] == 0 and "_roundsNote" not in none
+    twice = {**once, "responses": [*once["responses"], {
+        "createdBy": NYA, "createdAt": "2026-03-20T18:00:00Z", "text": "[YH] b"}]}
+    out = L.log_row(twice, user_id=NYA, received=received, attachment_names=None,
+                    fields=UCSF_FIELDS)
+    assert out["_rounds"] == 2
+    assert out["_roundsNote"] == (
+        "NYA answered this RFI 2 times: RFI Rec'd and Returned are from the first round, "
+        "Response and Engr from the latest.")
+    assert out["Returned"] == "2026-03-02" and out["Engr"] == "YH"

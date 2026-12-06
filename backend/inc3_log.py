@@ -14,21 +14,17 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from backend.log_layouts import INC3_LOG, SUGGESTED_COLUMN  # noqa: F401 (re-export)
 from backend.named_fields import CCD_NUMBERS, TRADE_PARTNER, NamedField, find_field
 from backend.rfi_columns import parse_ts
 
 PT = ZoneInfo("America/Los_Angeles")
 DUE_OFFSET = timedelta(days=7)
 
-COLUMNS = (
-    "Hot RFIs", "RFI Number", "Description", "Detail Ref", "SEQ", "Trade Partner", "RFI Rec'd",
-    "Due (+7 days)", "Due (ACC)", "Returned", "Days Held",
-    "Critical enough to merit R&R request or Review in Schuff Record shops? (Y/N)",
-    "Response", "Engr", "SSK#", "version", "Addl Notes", "Drawing / Spec Impact",
-    "INFO/NMA/ACD/RFI", "CCD #", "NMA/ACD #",
-)
+# the master sheet's headers live in the log layout (`log_layouts`, the one definition of
+# the format); re-exported here for existing imports
+COLUMNS = INC3_LOG.headers
 DATE_COLUMNS = ("RFI Rec'd", "Due (+7 days)", "Due (ACC)", "Returned")
-SUGGESTED_COLUMN = "INFO/NMA/ACD/RFI"
 
 _TAG = re.compile(r"<[^>]+>")
 _BR = re.compile(r"<\s*(br|/p|/div|/li)\s*/?\s*>", re.I)
@@ -118,6 +114,22 @@ def back_with_nya_since(data: dict, became: datetime | None, first_seen: datetim
     if not mine:
         return None
     return became if _ts(mine[-1].get("createdAt")) < became else None
+
+
+def nya_rounds(data: dict, received: datetime | None, user_id: str | None) -> int:
+    """How many responses NYA (`user_id`) wrote at/after `received` (all of them when
+    `received` is None): the rounds the export's one row per RFI folds together. Reads only
+    the row's `responses`."""
+    return sum(1 for r in _responses(data, user_id)
+               if received is None or _ts(r.get("createdAt")) >= received)
+
+
+def rounds_note(n: int) -> str | None:
+    """The "RFI Number" note of an RFI NYA answered `n` > 1 times (else None)."""
+    if n <= 1:
+        return None
+    return (f"NYA answered this RFI {n} times: RFI Rec'd and Returned are from the first "
+            "round, Response and Engr from the latest.")
 
 
 def returned_at(data: dict, received: datetime | None, user_id: str | None) -> datetime | None:
@@ -236,4 +248,8 @@ def log_row(row: dict, *, user_id: str | None, received: datetime | None,
     })
     out["_suggested"] = [SUGGESTED_COLUMN] if out[SUGGESTED_COLUMN] else []
     out["_blank"] = fields.blank()
+    out["_rounds"] = rounds = nya_rounds(row, received, user_id)
+    note = rounds_note(rounds)
+    if note is not None:
+        out["_roundsNote"] = note
     return out
