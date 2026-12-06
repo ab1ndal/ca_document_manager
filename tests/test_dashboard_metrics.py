@@ -172,8 +172,39 @@ def test_early_response_state_and_ball_agree():
 def test_earlier_account_response_flag():
     rfi = make_rfi(responses=[resp(OLD_ACCOUNT, day(3))])
     f = fact(rfi, earlier_accounts=frozenset({OLD_ACCOUNT}))
-    assert f.earlier_account_response and f.responded_at is None
+    assert f.earlier_account_response
     assert not fact(rfi).earlier_account_response
+
+
+def test_earlier_account_response_counts_as_nya_answer():
+    """A response through an earlier NYA account answers the RFI: not "awaiting" (group 1)
+    nor "moved_on" (closed); the flag still marks it (per-person numbers stay unattributed)."""
+    rfi = make_rfi(responses=[resp(OLD_ACCOUNT, day(3), "[JB, 1/1/2026] ok")])
+    earlier = frozenset({OLD_ACCOUNT})
+    f = fact(rfi, earlier_accounts=earlier, view_group=1)
+    assert f.responded_at == day(3) and f.state == "responded"
+    assert not f.ball_with_nya and f.earlier_account_response
+    assert f.last_nya_response_at == day(3)
+    closed = fact(rfi, earlier_accounts=earlier, view_group=3)
+    assert closed.state == "responded" and closed.responded_at == day(3)
+    # without the earlier account known, the old answer is not NYA's
+    assert fact(rfi, view_group=3).state == "moved_on"
+    assert fact(rfi, view_group=1).ball_with_nya
+
+
+def test_reopened_rfi_earlier_account_matches_current_account():
+    """Answered (by either NYA account), then back with NYA: the same state and ball."""
+    kw = {"received_at": day(2), "became_candidate_at": day(6), "first_seen_at": day(1)}
+    old = fact(make_rfi(responses=[resp(OLD_ACCOUNT, day(3))]),
+               earlier_accounts=frozenset({OLD_ACCOUNT}), **kw)
+    cur = fact(make_rfi(responses=[resp(NYA_USER_ID, day(3))]), **kw)
+    assert (old.state, old.ball_with_nya, old.responded_at, old.waiting_since) == \
+        (cur.state, cur.ball_with_nya, cur.responded_at, cur.waiting_since)
+    assert old.ball_with_nya and old.state == "responded"
+    # answered again after the re-entry (through the earlier account): not awaiting
+    again = fact(make_rfi(responses=[resp(OLD_ACCOUNT, day(3)), resp(OLD_ACCOUNT, day(7))]),
+                 earlier_accounts=frozenset({OLD_ACCOUNT}), **kw)
+    assert not again.ball_with_nya
 
 
 def test_no_user_id_every_with_nya_now_fact_is_awaiting():
