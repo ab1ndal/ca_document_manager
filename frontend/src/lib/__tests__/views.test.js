@@ -597,3 +597,12 @@ describe("columnKeys", () => {
     expect(columnKeys([null, { enabled: true }])).toEqual([]);
   });
 });
+
+describe("saveAsBody: copying NYA columns", () => {
+  const src = { id: "v3", name: "INC 3", filter: { v: 1 }, query: "", columns: [] };
+  it("asks for empty copies only for a shared copy when ticked", () => {
+    expect(saveAsBody(src, null, { name: "x", visibility: "shared", copyInternalColumns: true }).copyInternalColumns).toBe(true);
+    expect(saveAsBody(src, null, { name: "x", visibility: "private", copyInternalColumns: true })).not.toHaveProperty("copyInternalColumns");
+    expect(saveAsBody(src, null, { name: "x", visibility: "shared" })).not.toHaveProperty("copyInternalColumns");
+  });
+});

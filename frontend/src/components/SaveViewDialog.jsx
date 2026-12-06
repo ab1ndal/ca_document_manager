@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { copyCheckboxState } from "@/lib/internalColumnsPanel";
 import { defaultSaveAsName, saveAsNameError } from "@/lib/views";
 import { cn } from "@/lib/utils";
 
@@ -15,9 +16,12 @@ import { cn } from "@/lib/utils";
  *   view                 the view being copied (its name seeds the suggestion)
  *   views                every listed view (duplicate-name check, as the server's rule)
  *   canShared, sharedReason   from saveAsOptions
- *   onSave({name, visibility}) -> Promise<string[] | null>  error lines, or null when saved
+ *   internal, canInternal     the project's NYA columns and whether the user may edit NYA values:
+ *                             "Copy this view's NYA columns (empty)" (on by default) when the
+ *                             view owns some; disabled, with the reason, for a private copy
+ *   onSave({name, visibility, copyInternalColumns}) -> Promise<string[] | null>  error lines, or null when saved
  */
-export default function SaveViewDialog({ open, onOpenChange, view, views, canShared, sharedReason, onSave }) {
+export default function SaveViewDialog({ open, onOpenChange, view, views, canShared, sharedReason, onSave, internal = null, canInternal = false }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       {open ? (
@@ -27,6 +31,8 @@ export default function SaveViewDialog({ open, onOpenChange, view, views, canSha
           canShared={canShared}
           sharedReason={sharedReason}
           onSave={onSave}
+          internal={internal}
+          canInternal={canInternal}
           onCancel={() => onOpenChange(false)}
         />
       ) : null}
@@ -39,10 +45,13 @@ const CHOICES = [
   { value: "shared", label: "Everyone on the project", hint: "Listed under Shared for every member.", icon: Users },
 ];
 
-function SaveViewForm({ view, views, canShared, sharedReason, onSave, onCancel }) {
+function SaveViewForm({ view, views, canShared, sharedReason, onSave, onCancel, internal, canInternal }) {
   const nameId = useId();
   const nameErrorId = useId();
   const reasonId = useId();
+  const copyId = useId();
+  const copyReasonId = useId();
+  const [copyNya, setCopyNya] = useState(true);
   const [name, setName] = useState(() => defaultSaveAsName(view, views));
   const [visibility, setVisibility] = useState("private");
   const [touched, setTouched] = useState(false);
@@ -50,6 +59,7 @@ function SaveViewForm({ view, views, canShared, sharedReason, onSave, onCancel }
   const [serverErrors, setServerErrors] = useState(null);
 
   const nameError = saveAsNameError(name, visibility, views);
+  const copy = copyCheckboxState({ source: view, internal, canInternal, visibility });
   const showNameError = touched && nameError;
 
   const submit = async (e) => {
@@ -58,7 +68,7 @@ function SaveViewForm({ view, views, canShared, sharedReason, onSave, onCancel }
     if (nameError || saving) return;
     setSaving(true);
     setServerErrors(null);
-    const errors = await onSave({ name, visibility });
+    const errors = await onSave({ name, visibility, copyInternalColumns: copy.shown && !copy.disabled && copyNya });
     // On success the dialog closes (and unmounts); only a refusal comes back here.
     if (errors) {
       setServerErrors(errors);
@@ -153,6 +163,28 @@ function SaveViewForm({ view, views, canShared, sharedReason, onSave, onCancel }
               })}
             </div>
           </fieldset>
+
+          {copy.shown ? (
+            <div className="flex items-start gap-3 text-sm">
+              <input
+                id={copyId}
+                type="checkbox"
+                checked={!copy.disabled && copyNya}
+                disabled={copy.disabled}
+                aria-describedby={copy.reason ? copyReasonId : undefined}
+                onChange={(e) => setCopyNya(e.target.checked)}
+                className="mt-0.5 h-4 w-4 accent-sky-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600"
+              />
+              <span className="flex min-w-0 flex-col gap-0.5">
+                <label htmlFor={copyId} className={cn("font-medium", copy.disabled ? "text-slate-500" : "text-slate-800")}>
+                  Copy this view's NYA columns (empty)
+                </label>
+                <span id={copy.reason ? copyReasonId : undefined} className="text-xs text-pretty text-slate-600">
+                  {copy.reason ?? `New columns with the same names and options; the values stay with ${view?.name ?? "this view"}.`}
+                </span>
+              </span>
+            </div>
+          ) : null}
 
           {serverErrors?.length ? (
             <ul role="alert" className="flex flex-col gap-1 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-900">

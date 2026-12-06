@@ -1,10 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { ConfirmDialog } from "@/components/setup/parts";
 import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { ColumnsEditor } from "@/components/columns/ColumnList";
+import NyaColumnsSection from "@/components/columns/NyaColumnsSection";
+import { canManageColumn } from "@/lib/internalColumnsPanel";
 import { viewPath } from "@/lib/api";
 import { columnsDirty, lockedKeys, panelSubtitle, saveScopeText, savedToastText } from "@/lib/columnsPanel";
 import { draftFromView, putBody, saveOutcome } from "@/lib/viewsConfig";
@@ -57,8 +59,16 @@ function useViewTarget({ api, view, onSaved, onChanged }) {
     }
   };
 
+  // "Reload view" after a stale NYA-column write: the newer copy it answered with, else a fresh
+  // read. Adopting it replaces the draft (the user asked for it).
+  const reload = async (newer) => {
+    const next = newer || (base ? await newerCopy(base.id) : null);
+    if (next) adopt(next);
+  };
+
   return {
     scope: base ? { name: base.name, visibility: base.visibility === "shared" ? "shared" : "private" } : null,
+    base,
     draft,
     setDraft,
     saved,
@@ -66,6 +76,8 @@ function useViewTarget({ api, view, onSaved, onChanged }) {
     viewId: base?.id ?? null,
     ready: !!base,
     save,
+    adopt,
+    reload,
   };
 }
 
@@ -82,6 +94,9 @@ function useViewTarget({ api, view, onSaved, onChanged }) {
  *   onMore           open the full editor (Edit views)
  *   onOpenSetupFields  open Project setup → Fields (null when the user may not)
  *   focusFallbacks   () => [elements] for focus on close when the opener is gone
+ *   canSettings      the user has project settings rights (project-wide NYA columns)
+ *   views            every listed view ("Add from another view", where a column shows)
+ *   onInternalColumns (columns) NYA columns a write returned (merged into the field source)
  */
 export default function ColumnsPanel(props) {
   const target = useViewTarget(props);
@@ -102,8 +117,13 @@ function ErrorLines({ lines }) {
   );
 }
 
-function ColumnsSheet({ open, onClose, target, fieldSource, fieldsFailed, onReloadFields, onToast, onMore, onOpenSetupFields, focusFallbacks }) {
+function ColumnsSheet({
+  open, onClose, target, api, fieldSource, fieldsFailed, onReloadFields, onToast, onMore, onOpenSetupFields, focusFallbacks,
+  canSettings = false, views = [], onInternalColumns,
+}) {
   const { scope, draft, setDraft, saved, canEdit, ready, viewId } = target;
+  const [editNya, setEditNya] = useState(null); // the NYA column whose edit dialog is open
+  const canEditNya = useCallback((column) => canManageColumn(column, { view: target.base, canSettings }), [target.base, canSettings]);
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState([]);
   const [notice, setNotice] = useState("");
@@ -188,8 +208,28 @@ function ColumnsSheet({ open, onClose, target, fieldSource, fieldsFailed, onRelo
                 fieldsFailed={fieldsFailed}
                 locked={locked}
                 onOpenSetupFields={onOpenSetupFields ? () => leave(onOpenSetupFields) : null}
+                onEditNya={setEditNya}
+                canEditNya={canEditNya}
                 disabled={!editing}
                 idPrefix="columns-panel"
+              />
+            ) : null}
+
+            {scope && api ? (
+              <NyaColumnsSection
+                api={api}
+                view={target.base}
+                draft={draft}
+                canSettings={canSettings}
+                fieldSource={fieldSource}
+                views={views}
+                disabled={saving || !ready}
+                editColumn={editNya}
+                onEditDone={() => setEditNya(null)}
+                onAdopt={target.adopt}
+                onReloadView={target.reload}
+                onInternal={onInternalColumns}
+                idPrefix="columns-panel-nya"
               />
             ) : null}
           </div>

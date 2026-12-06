@@ -25,6 +25,7 @@ import {
   sourceColumns,
   unnamedFieldsWarning,
 } from "@/lib/fieldCatalog";
+import { savedAsToast, upsertInternal } from "@/lib/internalColumnsPanel";
 import { EMPTY_LOOKUPS, normalizeLookups, readCachedLookups, saveCachedLookups } from "@/lib/lookups";
 import { formatDateTime } from "@/lib/dates";
 import { activeFlagDefs, filterByFlags, flagChip, flagCounts, toggleFlag } from "@/lib/flags";
@@ -532,12 +533,12 @@ export default function MainPage({
     setSaveAsOpen(true);
   };
   // Returns error lines for the dialog, or null when saved (the dialog then closes).
-  const saveAs = async ({ name, visibility }) => {
+  const saveAs = async ({ name, visibility, copyInternalColumns = false }) => {
     const source = selectedView;
     try {
       const created = await api.post(
         "/views",
-        saveAsBody(source, summary.dirty ? draft : null, { name, visibility }),
+        saveAsBody(source, summary.dirty ? draft : null, { name, visibility, copyInternalColumns }),
         { timeoutMs: CONFIG_TIMEOUT_MS }
       );
       if (source) dropDraft(source.id);
@@ -548,7 +549,10 @@ export default function MainPage({
       } else {
         reloadViews();
       }
-      toast(`${created?.name || name.trim()} saved.`, "info");
+      for (const t of savedAsToast({ ...created, name: created?.name || name.trim() }, source?.name ?? "the view")) {
+        toast(t.text, t.kind);
+      }
+      if (created?.copiedInternalColumns?.length) reloadFields();
       return null;
     } catch (e) {
       return saveViewErrorText(e);
@@ -568,6 +572,9 @@ export default function MainPage({
   const columnsFocusFallbacks = useCallback(() => [columnsButtonRef.current], []);
   // The returned view replaces the listed one; its new version reloads the rows.
   const handleColumnsSavedView = (view) => setListing((l) => withView(l, view));
+  // NYA columns a write returned (created, renamed, archived): into the field source at once,
+  // so the table and the panel show them before the next field-source load.
+  const mergeInternalColumns = useCallback((columns) => setFieldSource((s) => upsertInternal(s, columns)), []);
   const openFullSettings = () => {
     closeColumns();
     setShowConfig(true);
@@ -1141,6 +1148,8 @@ export default function MainPage({
             canShared={canShared}
             sharedReason={sharedReason}
             onSave={saveAs}
+            internal={fieldSource?.internal}
+            canInternal={can(project, "edit_internal")}
           />
         </Suspense>
       ) : null}
@@ -1161,6 +1170,9 @@ export default function MainPage({
             onMore={openFullSettings}
             onOpenSetupFields={canOpenSetup ? openSetupFields : null}
             focusFallbacks={columnsFocusFallbacks}
+            canSettings={allowSettings}
+            views={listing?.views}
+            onInternalColumns={mergeInternalColumns}
           />
         </Suspense>
       ) : null}

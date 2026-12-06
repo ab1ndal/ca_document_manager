@@ -342,3 +342,218 @@ describe("ColumnsPanel keyboard reorder", () => {
     expect(screen.getByText("Title moved to position 3 of 4")).toBeTruthy();
   });
 });
+
+// ---------------------------------------------------------------- NYA columns in the panel
+
+const NYA_HOT = { id: "hot", key: "nya:hot", name: "Hot", type: "text", scope: "view", viewId: "v3", options: [], version: 2 };
+const NYA_STATUS = {
+  id: "st2", key: "nya:st2", name: "NYA status", type: "choice", scope: "view", viewId: "v2", version: 1,
+  options: [{ id: "o1", label: "Drafting", retired: false }, { id: "o2", label: "Uploaded", retired: false }],
+};
+const NYA_HOT2 = { id: "hot2", key: "nya:hot2", name: "hot", type: "text", scope: "view", viewId: "v2", options: [], version: 1 };
+const INC3 = {
+  ...VIEW, id: "v3", name: "INC 3", visibility: "shared", canEdit: true, version: 7,
+  columns: [col("title", "Title"), col("status", "Status"), col("nya:hot", "Hot", { type: "nya-text" }), col("nya:old", "Old notes", { type: "nya-notes" })],
+};
+const INC2 = { ...VIEW, id: "v2", name: "INC 2", visibility: "shared", canEdit: true, version: 3, columns: [] };
+const NYA_SOURCE = { ...SOURCE, internal: [NYA_HOT, NYA_STATUS, NYA_HOT2] };
+const LAYOUT = {
+  id: "inc3-log", name: "INC 3 log", description: "UCSF's INC 3 RFI log format",
+  presetColumns: [
+    { name: "Hot RFIs", type: "text", options: [], onView: false },
+    { name: "INFO/NMA/ACD/RFI", type: "choice", options: [{ label: "INFO" }, { label: "NMA" }], onView: false },
+    { name: "Hot", type: "text", options: [], onView: true },
+  ],
+};
+
+function renderNya(over = {}, { layouts = [LAYOUT], post } = {}) {
+  const api = {
+    put: vi.fn(),
+    get: vi.fn(async (path) => {
+      if (path.endsWith("/log-layouts")) {
+        if (layouts instanceof Error) throw layouts;
+        return { layouts: typeof layouts === "function" ? layouts() : layouts };
+      }
+      return { views: [] };
+    }),
+    post: vi.fn(post ?? (async () => ({}))),
+    patch: vi.fn(),
+  };
+  const props = {
+    open: true, api, view: INC3, fieldSource: NYA_SOURCE, fieldsFailed: false, canSettings: true, views: [INC3, INC2],
+    onClose: vi.fn(), onSaved: vi.fn(), onChanged: vi.fn(), onToast: vi.fn(), onMore: vi.fn(),
+    onOpenSetupFields: vi.fn(), onReloadFields: vi.fn(), onInternalColumns: vi.fn(), ...over,
+  };
+  render(<ColumnsPanel {...props} />);
+  return { api, props };
+}
+const flush = () => act(async () => {});
+
+describe("ColumnsPanel: NYA columns", () => {
+  it("lists the view's NYA column with the NYA badge, and an archived one with Take off this view", async () => {
+    renderNya();
+    await flush();
+    expect(showSwitch("Hot")).toBeTruthy();
+    expect(screen.getAllByText("NYA").length).toBeGreaterThan(0);
+    const archived = screen.getByRole("list", { name: "Archived NYA columns" });
+    expect(within(archived).getByText("Old notes")).toBeTruthy();
+    expect(within(archived).getByText("Archived")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Take Hot off this view" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Take Old notes off this view" }));
+    expect(screen.queryByRole("list", { name: "Archived NYA columns" })).toBeNull();
+    expect(saveButton().disabled).toBe(false); // the key left the draft; Save writes it
+  });
+
+  it("Staff on a PM's shared view sees the PM line and no button", async () => {
+    renderNya({ view: { ...INC3, canEdit: false }, canSettings: false });
+    await flush();
+    expect(screen.getByText("A PM can add NYA columns to this view.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "New NYA column" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Add the INC 3 log/ })).toBeNull();
+  });
+
+  it("create sends the full draft in addTo.columns and adopts the returned view (no second PUT)", async () => {
+    const created = { ...NYA_HOT, id: "notes", key: "nya:notes", name: "Notes", type: "notes", version: 1 };
+    const returned = { ...INC3, version: 8, columns: [...INC3.columns, col("nya:notes", "Notes", { type: "nya-notes" })] };
+    const { api, props } = renderNya({}, { post: async () => ({ column: created, view: returned }) });
+    await flush();
+    fireEvent.click(showSwitch("Status")); // a pending draft change
+    fireEvent.click(screen.getByRole("button", { name: "New NYA column" }));
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Notes" } });
+    fireEvent.click(screen.getByRole("radio", { name: /^Notes/ }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Add column" }));
+    });
+    const [path, body] = api.post.mock.calls[0];
+    expect(path).toBe("/internal-columns");
+    expect(body).toMatchObject({ name: "Notes", type: "notes", scope: "view", viewId: "v3", addTo: { viewId: "v3", version: 7 } });
+    expect(body.addTo.columns.find((c) => c.key === "status").enabled).toBe(false);
+    expect(api.put).not.toHaveBeenCalled();
+    expect(props.onInternalColumns).toHaveBeenCalledWith([created]);
+    expect(props.onChanged).toHaveBeenCalledWith(returned);
+    expect(screen.getByText("Notes added to INC 3.")).toBeTruthy();
+    expect(saveButton().disabled).toBe(true); // nothing left unsaved
+  });
+
+  it("add from another view lists source columns, disables names already here, sends one copy request", async () => {
+    const created = [{ ...NYA_STATUS, id: "st3", key: "nya:st3", viewId: "v3" }];
+    const { api } = renderNya({}, { post: async () => ({ created, skipped: [], view: { ...INC3, version: 8 } }) });
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Add from another view" }));
+    expect(screen.getByText("Copies the column and its options, not the values. They go on INC 3.")).toBeTruthy();
+    expect(screen.getByText("Choice · Options: Drafting, Uploaded")).toBeTruthy();
+    const taken = screen.getByRole("checkbox", { name: /hot/ });
+    expect(taken.disabled).toBe(true);
+    expect(screen.getByText("Already on this view")).toBeTruthy();
+    fireEvent.click(screen.getByRole("checkbox", { name: /NYA status/ }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy column" }));
+    });
+    expect(api.post).toHaveBeenCalledTimes(1);
+    const [path, body] = api.post.mock.calls[0];
+    expect(path).toBe("/views/v3/internal-columns/copy");
+    expect(body).toMatchObject({ sourceIds: ["st2"], version: 7 });
+    expect(body.columns.map((c) => c.key)).toEqual(INC3.columns.map((c) => c.key));
+    expect(screen.getByText("Added NYA status.")).toBeTruthy();
+  });
+
+  it("copied and skipped names are shown", async () => {
+    renderNya({}, { post: async () => ({ created: [], skipped: ["NYA status"], view: INC3 }) });
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Add from another view" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /NYA status/ }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy column" }));
+    });
+    expect(screen.getByText("Not copied: NYA status (this view already has one).")).toBeTruthy();
+  });
+
+  it("layout dialog names the format, lists columns with types and options, skips names on the view, one preset request", async () => {
+    const created = [{ ...NYA_HOT, id: "hot-rfis", key: "nya:hot-rfis", name: "Hot RFIs" }];
+    const { api, props } = renderNya({}, { post: async () => ({ created, skipped: ["Hot"], view: { ...INC3, version: 8 } }) });
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Add the INC 3 log's columns" }));
+    const dialog = screen.getAllByRole("dialog").at(-1);
+    expect(within(dialog).getByText(/UCSF's INC 3 RFI log format/)).toBeTruthy();
+    expect(within(dialog).getByText("Choice · Options: INFO, NMA")).toBeTruthy();
+    expect(within(dialog).getByText("Already on this view, skipped")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Add 2 columns" }));
+    });
+    const [path, body] = api.post.mock.calls[0];
+    expect(path).toBe("/views/v3/internal-columns/preset");
+    expect(body).toMatchObject({ layout: "inc3-log", version: 7 });
+    expect(body.columns).toHaveLength(INC3.columns.length);
+    expect(props.onChanged).toHaveBeenCalledWith({ ...INC3, version: 8 });
+    expect(screen.getByText("Added Hot RFIs. Already on this view: Hot.")).toBeTruthy();
+  });
+
+  it("layout action hidden without rights, with an empty layout list and with a null list (older server)", async () => {
+    renderNya({ view: { ...INC3, canEdit: false } });
+    await flush();
+    expect(screen.queryByRole("button", { name: /Add the INC 3 log/ })).toBeNull();
+    cleanup();
+    renderNya({}, { layouts: [] });
+    await flush();
+    expect(screen.queryByRole("button", { name: /Add the INC 3 log/ })).toBeNull();
+    cleanup();
+    renderNya({}, { layouts: Object.assign(new Error("nf"), { status: 404 }) });
+    await flush();
+    expect(screen.queryByRole("button", { name: /Add the INC 3 log/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "New NYA column" })).toBeTruthy();
+  });
+
+  it("layout_not_enabled answer shows the sentence and removes the action", async () => {
+    let list = [LAYOUT];
+    const err = Object.assign(new Error("400"), { status: 400, body: { error: "layout_not_enabled" } });
+    renderNya({}, { layouts: () => list, post: async () => { list = []; throw err; } });
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Add the INC 3 log's columns" }));
+    const dialog = screen.getAllByRole("dialog").at(-1);
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Add 2 columns" }));
+    });
+    expect(screen.getByText("This project no longer uses the INC 3 log format.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Add the INC 3 log's columns" })).toBeNull();
+  });
+
+  it("stale view on create offers Reload and keeps the dialog values", async () => {
+    const newer = { ...INC3, version: 9 };
+    const err = Object.assign(new Error("409"), { status: 409, body: { error: "stale_view", view: newer } });
+    const { props } = renderNya({}, { post: async () => { throw err; } });
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "New NYA column" }));
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Hot RFIs" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Add column" }));
+    });
+    expect(screen.getByText("This view changed since you opened the panel. Reload it to add the column.")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Reload view" }));
+    });
+    expect(props.onChanged).toHaveBeenCalledWith(newer);
+    expect(screen.getByLabelText("Name").value).toBe("Hot RFIs");
+  });
+
+  it("archive asks first, then archives with the column's version", async () => {
+    const { api, props } = renderNya({}, { post: async () => ({ ...NYA_HOT, archivedAt: "2026-12-05T00:00:00Z", version: 3 }) });
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Edit NYA column Hot" }));
+    fireEvent.click(screen.getByRole("button", { name: "Archive column" }));
+    expect(screen.getByText("Archive Hot?")).toBeTruthy();
+    expect(screen.getByText(/It disappears from every view. Its values are kept/)).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Archive column" }));
+    });
+    expect(api.post).toHaveBeenCalledWith("/internal-columns/hot/archive", { version: 2 }, expect.anything());
+    expect(props.onInternalColumns).toHaveBeenCalledWith([{ ...NYA_HOT, archivedAt: "2026-12-05T00:00:00Z", version: 3 }]);
+    expect(screen.getByText("Hot archived. Its values are kept.")).toBeTruthy();
+  });
+
+  it("no id text is rendered", async () => {
+    renderNya();
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Add from another view" }));
+    expect(document.body.textContent).not.toMatch(/nya:|\bst2\b|\bo1\b|\bv3\b/);
+  });
+});

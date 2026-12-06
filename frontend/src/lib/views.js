@@ -306,7 +306,7 @@ export function saveAsNameError(name, visibility, views) {
 export const saveViewBody = (view, draft) => ({ version: view.version, filter: draft });
 
 /** POST /views body for Save as: the filter (or its edit), saved search and columns of `view`. */
-export function saveAsBody(view, draft, { name, visibility }) {
+export function saveAsBody(view, draft, { name, visibility, copyInternalColumns = false }) {
   const body = {
     name: String(name ?? "").trim(),
     visibility,
@@ -315,6 +315,8 @@ export function saveAsBody(view, draft, { name, visibility }) {
     columns: Array.isArray(view?.columns) ? view.columns : [],
   };
   if (view?.id) body.fromViewId = view.id;
+  // fresh, empty copies of the source view's own NYA columns (a shared copy only)
+  if (view?.id && copyInternalColumns && visibility === "shared") body.copyInternalColumns = true;
   return body;
 }
 
@@ -333,6 +335,9 @@ const SAVE_CODES = {
   duplicate_name: "A view with this name already exists — pick another name.",
   too_many_private_views: "You already have 50 views of your own — delete one to save another.",
   stale_view: STALE_VIEW_TEXT,
+  foreign_internal_column: "The columns include another view's NYA column. Take it off the view, then save.",
+  unknown_internal_column: "The columns include an NYA column that no longer exists. Take it off the view, then save.",
+  view_not_shared: "Only shared views can have their own NYA columns: untick copying them, or save the view for everyone.",
 };
 
 /** A failed Save / Save as in words, as lines; the server's checks when it sent them. */

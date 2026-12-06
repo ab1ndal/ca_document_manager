@@ -1,13 +1,23 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, EyeOff, GripVertical, Lock, Plus } from "lucide-react";
+import { Archive, ArrowDown, ArrowUp, ChevronDown, ChevronRight, CircleHelp, EyeOff, GripVertical, Lock, Pencil, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Badge } from "@/components/Badges";
 import { NAME_MISSING, NAME_MISSING_HINT } from "@/lib/fieldCatalog";
 import { ALWAYS_SHOWN, GONE_HINT, HIDDEN_GROUP, HIDDEN_HINT, availableByCategory, columnRows } from "@/lib/columnsPanel";
-import { addColumn, moveColumn, nudgeColumn, toggleColumn } from "@/lib/viewsConfig";
+import { ARCHIVED_HINT, NOT_LOADED_HINT } from "@/lib/internalColumnsPanel";
+import { addColumn, moveColumn, nudgeColumn, removeColumn, toggleColumn } from "@/lib/viewsConfig";
 import { cn } from "@/lib/utils";
+
+/** Marks a column the team fills in (kept in this app, not in ACC). */
+export function NyaBadge() {
+  return (
+    <Badge className="shrink-0 border-nya-rule bg-nya-wash text-nya-ink" title="An NYA column: your team fills it in; it is not an ACC field.">
+      NYA
+    </Badge>
+  );
+}
 
 function NameMissing() {
   return (
@@ -26,9 +36,9 @@ function NameMissing() {
  * Fields (only for people who may open setup). A move with the arrows keeps focus on the row
  * (the other arrow once it reaches the top or bottom) and is announced politely.
  */
-export function ColumnRows({ columns, onChange, fieldSource, viewId = null, locked, onOpenSetupFields, disabled = false, idPrefix = "col" }) {
+export function ColumnRows({ columns, onChange, fieldSource, viewId = null, locked, onOpenSetupFields, onEditNya = null, canEditNya = null, disabled = false, idPrefix = "col" }) {
   const [dragged, setDragged] = useState(null);
-  const { listed, hidden: setupHidden, gone } = useMemo(
+  const { listed, hidden: setupHidden, gone, archived, notLoaded } = useMemo(
     () => columnRows(columns, fieldSource, locked, { viewId }),
     [columns, fieldSource, locked, viewId]
   );
@@ -99,7 +109,22 @@ export function ColumnRows({ columns, onChange, fieldSource, viewId = null, lock
                 >
                   <span className="truncate">{row.label}</span>
                   {row.unnamed ? <NameMissing /> : null}
+                  {row.nya ? <NyaBadge /> : null}
                 </label>
+                {row.nya && onEditNya && canEditNya?.(row.internal) ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 shrink-0 text-slate-600"
+                    disabled={disabled}
+                    onClick={() => onEditNya(row.internal)}
+                    aria-label={`Edit NYA column ${row.label}`}
+                    title="Rename, change options or archive"
+                  >
+                    <Pencil aria-hidden="true" />
+                  </Button>
+                ) : null}
                 <div className="flex shrink-0 items-center">
                   <Button
                     type="button"
@@ -148,6 +173,42 @@ export function ColumnRows({ columns, onChange, fieldSource, viewId = null, lock
         </ul>
         </div>
       )}
+
+      {archived.length || notLoaded.length ? (
+        <section aria-labelledby={`${idPrefix}-archived-heading`} className="space-y-2">
+          <div>
+            <h3 id={`${idPrefix}-archived-heading`} className="text-sm font-semibold text-slate-700">
+              Archived NYA columns ({archived.length + notLoaded.length})
+            </h3>
+            <p className="text-xs text-pretty text-slate-500">{archived.length ? ARCHIVED_HINT : NOT_LOADED_HINT}</p>
+          </div>
+          <ul className="space-y-1.5" aria-label="Archived NYA columns">
+            {[...archived, ...notLoaded].map((row) => (
+              <li
+                key={row.key}
+                className="flex items-center gap-2 rounded-lg border border-dashed border-slate-200 bg-slate-50 py-1 pl-3 pr-1.5 text-sm text-slate-500"
+              >
+                {row.reason === "archived" ? <Archive className="h-4 w-4 shrink-0" aria-hidden="true" /> : <CircleHelp className="h-4 w-4 shrink-0" aria-hidden="true" />}
+                <span className="truncate" title={row.label}>{row.label}</span>
+                <span className="ml-auto shrink-0 text-xs">{row.reason === "archived" ? "Archived" : "Not loaded"}</span>
+                {row.reason === "archived" ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 shrink-0 px-2 text-xs text-slate-700"
+                    disabled={disabled}
+                    onClick={() => onChange(removeColumn(columns, row.key))}
+                    aria-label={`Take ${row.label} off this view`}
+                  >
+                    Take off this view
+                  </Button>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
 
       {hidden.length ? (
         <section aria-labelledby={`${idPrefix}-hidden-heading`} className="space-y-2">
@@ -249,7 +310,7 @@ export function AvailableFields({ columns, fieldSource, viewId = null, fieldsFai
  * The rows plus "Add column" (opens the available fields below the list), as the Columns panel
  * and Edit views use it.
  */
-export function ColumnsEditor({ columns, onChange, fieldSource, viewId = null, fieldsFailed, locked, onOpenSetupFields, disabled = false, idPrefix = "col" }) {
+export function ColumnsEditor({ columns, onChange, fieldSource, viewId = null, fieldsFailed, locked, onOpenSetupFields, onEditNya = null, canEditNya = null, disabled = false, idPrefix = "col" }) {
   const [adding, setAdding] = useState(false);
   const listId = `${idPrefix}-add`;
   return (
@@ -261,6 +322,8 @@ export function ColumnsEditor({ columns, onChange, fieldSource, viewId = null, f
         viewId={viewId}
         locked={locked}
         onOpenSetupFields={onOpenSetupFields}
+        onEditNya={onEditNya}
+        canEditNya={canEditNya}
         disabled={disabled}
         idPrefix={idPrefix}
       />
