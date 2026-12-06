@@ -35,18 +35,21 @@ Custom fields/options seen (`backend.discovery`) are recorded once at the end of
 sync rescans every stored RFI); a failure there is one warning `field list not updated`.
 
 Project scope and NYA involvement (`backend.conditions.project`): every upsert materialises
-`in_scope` with the compiled scope (all modes; an unusable scope -> the legacy rule + warning)
-and the NYA mark / view group with the received rule on current data (`involved=`; an unusable
-rule -> the stores' legacy rule, assigned to the identity user, + warning). ACC searches stay
+`in_scope` with the compiled scope (an unusable scope -> the fallback rule, open + assigned to
+the identity user, + warning) and the NYA mark / view group with the received rule on current
+data (`involved=`; an unusable rule -> the stores' fallback rule, assigned to the identity user,
++ warning). A project row still on a retired mode (`legacy` / `shadow`) syncs the same way
+(`effective_mode` logs it at ERROR). ACC searches stay
 narrow whatever the scope (R4): the reconcile is always open + assigned to the identity user.
 Every background run (never the on-open refresh, which reads only the window, the reconcile
 and changed rows) also re-reads up to `DETAIL_DUE_MAX` details from the store's queue
 (`detail_due`: status crossed terminal / non-terminal, then NYA-marked closed rows never read;
-count `detail_due`); non-legacy modes also read non-terminal in-scope rows missing a detail.
+count `detail_due`); with a usable scope they also read non-terminal in-scope rows missing a
+detail.
 The open refresh sends only status codes ACC's search accepts (`REFRESH_STATUSES`); codes ACC
 refuses with 400 ENUM_MISMATCH are dropped and the pass retried once. Rows with
-NYA now lead the activity crawl, then in-scope rows (non-legacy modes). The crawl stores
-"received by NYA" v2 beside the legacy time; at the end the rule pipeline runs
+NYA now lead the activity crawl, then in-scope rows (usable scope). The crawl stores
+"received by NYA" v2 beside the v1 time; at the end the rule pipeline runs
 (`cproject.apply_rules`: received re-derivation, NYA marks / groups on a received-rule change,
 re-scope on a scope change; a failure is one warning).
 
@@ -358,11 +361,12 @@ class _Run:
         self._comments_off = False
         self.inaccessible: set[str] = set()  # RFIs ACC refused as not visible (this run)
         # project scope (condition builder), set by load_scope at run start. scope_fn None =
-        # the stores' legacy rule. Only `scoped` runs change searches / candidate sets / order.
+        # the scope could not be used: the stores' fallback rule (open + assigned to the
+        # identity user) and a warning; only `scoped` runs add the in-scope detail backlog and
+        # crawl order
         self.scope_fn = None
-        self.scope_mode = "legacy"
         # the received rule on current data ("NYA took part now"), passed to every upsert
-        # (mark + view group); None = the stores' legacy rule (assigned to the identity user)
+        # (mark + view group); None = the stores' fallback rule (assigned to the identity user)
         self.involved_fn = None
         self._involved_failed_logged = False  # involved_fn raised: logged once per run
         self.received = None  # (compiled received definition, its hash) or None
@@ -374,15 +378,15 @@ class _Run:
 
     @property
     def scoped(self) -> bool:
-        """Non-legacy mode with a usable scope: reconcile / details / crawl order use it."""
-        return self.scope_mode != "legacy" and self.scope_fn is not None
+        """A usable scope: the detail backlog and the crawl order use it (else the fallback)."""
+        return self.scope_fn is not None
 
     def load_scope(self) -> None:
         """Compile the project scope (materialised on every upsert, every mode), the received
         rule on current data (`involved_fn`: the NYA mark and view group of every upsert, every
         mode) and the received-by definition, from one condition context. A scope that can't
-        be used -> legacy rule + warning; a received rule that can't be used -> the stores'
-        legacy involvement (assigned to the identity user) + warning, and no v2 dates from the
+        be used -> the fallback rule + warning; a received rule that can't be used -> the
+        stores' fallback involvement (assigned to the identity user) + warning, and no v2 dates from the
         crawl (the sync-end re-derivation logs it). The value lists (a read of every stored
         RFI) are built only when the scope or the definition uses Discipline / Category."""
         ctx = None
@@ -392,7 +396,7 @@ class _Run:
             self.ctx_value_lists = cproject.needs_value_lists(conds)
             ctx = cproject.context(self.store, self.pid, only_for=conds)
             self.ctx = ctx
-            self.scope_mode = cproject.effective_mode(project)
+            cproject.effective_mode(project)  # a retired-mode row: ERROR once, synced as is
             got = cproject.scope_predicate(self.store, self.pid, ctx)
             if isinstance(got, CompileError):
                 raise ValueError("; ".join(got.messages))
@@ -1543,7 +1547,7 @@ class _Run:
         self.history_options = history_names.merge_latest(self.history_options, options)
 
     def _with_nya_now(self, row: dict, user_id: str | None) -> bool:
-        """Group 1 on current data: open and NYA involved now (`involved_fn`, else the legacy
+        """Group 1 on current data: open and NYA involved now (`involved_fn`, else the fallback
         rule: assigned to the connected ACC user). A rule that raises counts as not (crawl order
         only); the first failure of a run is logged with its traceback, so a broken rule is seen."""
         if not _is_open(row):
@@ -1589,7 +1593,7 @@ class _Run:
             cap = FULL_ACTIVITY_MAX_RFIS if full else INCREMENTAL_ACTIVITY_MAX_RFIS
         due.sort(key=lambda j: (str(j[0].get("updatedAt") or ""), j[0]["id"]), reverse=True)
         # with NYA now (group 1: open + the received rule on current data) first, then the
-        # project scope (non-legacy modes), then the rest, newest first within each
+        # project scope (usable scope), then the rest, newest first within each
         nya = {j[0]["id"] for j in due if self._with_nya_now(j[0], user_id)}
         due.sort(key=lambda j: (0 if j[0]["id"] in nya else 1,
                                 0 if self.scoped and self.scope_fn(j[0]) else 1))
@@ -2057,7 +2061,7 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
     current (never read, read under another `updatedAt` / `commentsCount`, or marked stale),
     `batch` at a time, doing per RFI exactly what the sync's activity crawl does
     (`_Run.crawl_activities`: trimmed log + comments stored, names merged as "activity",
-    received-by-NYA dates (legacy and v2) derived, custom field/option names harvested and
+    received-by-NYA dates (v1 and v2) derived, custom field/option names harvested and
     recorded per batch, stale marks cleared by the new signatures; stale RFIs first).
 
     Signatures come from ACC search rows (one read-only paging pass, as a full sync hashes

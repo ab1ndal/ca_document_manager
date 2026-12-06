@@ -1042,7 +1042,9 @@ def test_scope_change_mid_run_rescoped_at_end(clock):
     assert store.get_project(PID)["scope_hash"] == h
 
 
-def test_scope_compile_error_falls_back_to_legacy_rule(clock, monkeypatch):
+def test_sync_unusable_scope_falls_back_and_warns(clock, monkeypatch):
+    """A scope that does not compile: the fallback rule (open + assigned to the connected
+    account) materialises `in_scope`, the run warns, and the reconcile stays narrow."""
     monkeypatch.setattr(cp, "scope_predicate",
                         lambda *a, **kw: CompileError(("bad scope",)))
     opened = fx.make_rfi()
@@ -1090,6 +1092,39 @@ def test_received_v2_stored_with_hash(clock, monkeypatch):
     assert got["receivedAtV2"] == parse_ts("2026-02-01T08:00:00Z")
     assert got["receivedDefHash"] == want
     assert got["receivedAt"] == parse_ts("2026-02-01T08:00:00Z")  # legacy kept
+
+
+def test_sync_scope_mode_always_conditions(clock, caplog):
+    """No mode branch left in the sync: a row still on a retired mode runs on its compiled
+    scope (`scoped`), and the retired row is logged at ERROR (served as conditions)."""
+    store, acc = make_env(clock, [fx.make_rfi()])
+    set_scope(store, status_in("closed"), mode="legacy")
+    cp._RETIRED_MODE_LOGGED.discard(PID)
+    run = sync._Run(acc, store, PID, "incremental", InMemoryLock(), executor=None, now=clock,
+                    max_attempts=sync.DEFAULT_MAX_ATTEMPTS)
+    with caplog.at_level("ERROR", logger="backend.conditions.project"):
+        run.load_scope()
+    assert not hasattr(run, "scope_mode")
+    assert run.scoped and run.scope_fn is not None
+    assert any("retired conditions mode" in r.getMessage() for r in caplog.records)
+
+
+def test_sync_reconcile_uses_scope_not_candidates(clock):
+    """With a usable scope, `in_scope` follows the scope, not the fallback (candidate) rule:
+    an RFI assigned to someone else but in scope is in, an open RFI assigned to NYA but out of
+    scope is out; the reconcile's ACC search stays narrow (open + assigned, R4)."""
+    mine = fx.make_rfi()
+    theirs = other(status="closed")
+    store, acc = make_env(clock, [mine, theirs])
+    set_scope(store, status_in("closed"))
+    assert sync_(acc, store, "full", clock)["status"] == "ok"
+    assert store.scope_ids(PID) == {theirs["id"]}
+    clock.advance(minutes=10)
+    acc.calls.clear()
+    assert sync_(acc, store, "incremental", clock)["status"] == "ok"
+    assert [b["filter"] for b in reconcile_searches(acc)] == [
+        {"status": OPEN, "assignedTo": [fx.NYA_USER_ID], "includeHidden": True}]
+    assert store.scope_ids(PID) == {theirs["id"]}
 
 
 def test_rescope_failure_is_warning(clock, monkeypatch):

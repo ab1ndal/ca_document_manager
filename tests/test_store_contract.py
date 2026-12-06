@@ -2996,13 +2996,13 @@ def test_migration_9_is_additive_and_backfills_in_scope():
         assert table in db.DATA_TABLES and table in PROJECT_DATA_TABLES
 
 
-def test_legacy_in_scope_is_todays_rule(rfi_factory):
-    from backend.store import legacy_in_scope
+def test_fallback_in_scope_is_the_candidate_rule(rfi_factory):
+    from backend.store import fallback_in_scope
 
-    assert legacy_in_scope(rfi_factory(status="openRev2"), ME) is True
-    assert legacy_in_scope(rfi_factory(status="closed"), ME) is False
-    assert legacy_in_scope(rfi_factory(assignedTo=[{"id": OTHER}]), ME) is False
-    assert legacy_in_scope(rfi_factory(), None) is False
+    assert fallback_in_scope(rfi_factory(status="openRev2"), ME) is True
+    assert fallback_in_scope(rfi_factory(status="closed"), ME) is False
+    assert fallback_in_scope(rfi_factory(assignedTo=[{"id": OTHER}]), ME) is False
+    assert fallback_in_scope(rfi_factory(), None) is False
 
 
 def _set_in_scope_false(store, pid):

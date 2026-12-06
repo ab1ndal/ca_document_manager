@@ -106,7 +106,7 @@ from backend.conditions.fields import RECEIVED_KEY
 from backend.conditions.model import CompileError
 from backend.errors import NotFound
 from backend.fields import matches_query, parse_query
-from backend.store import OPEN_STATUSES, legacy_involved
+from backend.store import OPEN_STATUSES, fallback_involved
 from backend.views import WARN_BASE_SKIPPED, WARN_FILTER_SKIPPED, ViewService
 
 FORMAT = 2
@@ -235,7 +235,7 @@ class _Groups:
         self.candidates = sorted(
             d["id"] for d in self.store.list_rfis(self.pid)
             if d.get("status") in OPEN_STATUSES and uid in _people(d.get("coReviewers"))
-            and not legacy_involved(d, uid)) if uid else []
+            and not fallback_involved(d, uid)) if uid else []
 
     def expected_coreviewers(self, view: dict) -> list[str]:
         """Open RFIs with the connected user as co-reviewer (not assignee) that `view` places:
@@ -260,7 +260,7 @@ class _Groups:
     def involvement(self, rid: str) -> str:
         stored = self.store.get_rfi(self.pid, rid)
         data = stored.data if stored is not None else {}
-        assignee = legacy_involved(data, self.user_id)
+        assignee = fallback_involved(data, self.user_id)
         co = self.user_id in _people(data.get("coReviewers"))
         return ("both" if assignee and co else "assignee" if assignee
                 else "coreviewer" if co else "neither")

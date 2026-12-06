@@ -1,6 +1,6 @@
 """Pure RFI rules shared by the stores, the sync and the views: status sets, view groups
-(`view_group`, `enters_with_nya`, `is_ignored`), the detail-stale rule, today's (legacy)
-received/scope rules and RFI-number matching. No I/O; `backend.store` re-exports every name."""
+(`view_group`, `enters_with_nya`, `is_ignored`), the detail-stale rule, the fallback
+received/scope rules (an unusable rule) and RFI-number matching. No I/O; `backend.store` re-exports every name."""
 from __future__ import annotations
 
 import re
@@ -85,13 +85,15 @@ def detail_stale_after(*, detail: bool, is_new: bool, prev_status: str | None,
     return True if is_terminal(prev_status) != is_terminal(new_status) else bool(prev_stale)
 
 
-def legacy_involved(data: dict, user_id: str | None) -> bool:
-    """Today's received rule on current data: assigned to the connected ACC user (any status)."""
+def fallback_involved(data: dict, user_id: str | None) -> bool:
+    """The fallback received rule on current data (the project's rule can't be used):
+    assigned to the connected ACC user (any status)."""
     return user_id is not None and user_id in (extract_columns(data).get("assigned_ids") or [])
 
 
-def legacy_in_scope(data: dict, user_id: str | None) -> bool:
-    """Today's scope rule on a (merged) RFI: open and assigned to the connected ACC user."""
+def fallback_in_scope(data: dict, user_id: str | None) -> bool:
+    """The fallback scope rule on a (merged) RFI (the project's scope can't be used): open
+    and assigned to the connected ACC user (`is_candidate`)."""
     return is_candidate(extract_columns(data), False, user_id)
 
 
