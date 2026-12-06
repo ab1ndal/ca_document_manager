@@ -13,13 +13,15 @@ from __future__ import annotations
 
 import contextvars
 import gc
-import json
 import logging
 import re
 import threading
 import time
 import uuid
 from collections import defaultdict
+
+from backend import logfmt
+from backend.store import PROJECT_ID_RE
 
 logger = logging.getLogger("backend.request")
 
@@ -34,6 +36,10 @@ KNOWN_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPT
 
 request_id: contextvars.ContextVar[str | None] = contextvars.ContextVar("request_id",
                                                                        default=None)
+# the `sync_runs.id` of the sync run this thread works for (log lines join the run row)
+sync_run: contextvars.ContextVar[int | None] = contextvars.ContextVar("sync_run", default=None)
+
+logfmt.install_record_factory()  # every record carries rid / run (also under pytest's caplog)
 
 _lock = threading.Lock()
 _routes: dict[tuple[str, str], dict[str, float]] = defaultdict(
@@ -82,11 +88,22 @@ class RequestLogMiddleware:
             await self.app(scope, receive, send_wrapper)
         finally:
             ms = (time.perf_counter() - started) * 1000
-            request_id.reset(token)
-            _finish(scope.get("method") or "", _route_template(scope), status["code"], ms, rid)
+            try:
+                _finish(scope.get("method") or "", _route_template(scope), status["code"], ms,
+                        rid, _project_of(scope))
+            finally:
+                request_id.reset(token)
 
 
-def _finish(method: str, route: str, status: int, ms: float, rid: str) -> None:
+def _project_of(scope) -> str | None:
+    """The `{pid}` path parameter (Starlette's router fills the shared scope in place), only
+    when it has the shape of a project id."""
+    pid = (scope.get("path_params") or {}).get("pid")
+    return pid if isinstance(pid, str) and PROJECT_ID_RE.match(pid) else None
+
+
+def _finish(method: str, route: str, status: int, ms: float, rid: str,
+            project: str | None = None) -> None:
     if method not in KNOWN_METHODS:
         method = "OTHER"
     slow = ms >= SLOW_REQUEST_MS and SLOW_EXEMPT_MARK not in route
@@ -101,9 +118,11 @@ def _finish(method: str, route: str, status: int, ms: float, rid: str) -> None:
             r["slow"] += 1
     if route in SKIP_LOG_ROUTES and not slow and status < 500:
         return
-    line = json.dumps({"rid": rid, "method": method, "route": route, "status": status,
-                       "ms": round(ms, 1)}, separators=(",", ":"))
-    logger.log(logging.WARNING if slow or status >= 500 else logging.INFO, "%s", line)
+    data = {"rid": rid, "method": method, "route": route, "status": status, "ms": round(ms, 1)}
+    if project is not None:
+        data["project"] = project
+    logger.log(logging.WARNING if slow or status >= 500 else logging.INFO, "request",
+               extra={"data": data})
 
 
 # ------------------------------------------------------------------ GC pauses

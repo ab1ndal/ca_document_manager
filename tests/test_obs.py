@@ -36,7 +36,43 @@ def make_app():
 
 
 def lines(caplog):
-    return [json.loads(r.getMessage()) for r in caplog.records if r.name == "backend.request"]
+    return [r.data for r in caplog.records if r.name == "backend.request"]
+
+
+def test_request_line_is_structured_record(caplog):
+    client = TestClient(make_app())
+    with caplog.at_level(logging.INFO, logger="backend.request"):
+        resp = client.get("/api/projects/p-123/rfis/r-456")
+    (rec,) = [r for r in caplog.records if r.name == "backend.request"]
+    assert rec.getMessage() == "request"
+    assert set(rec.data) == {"rid", "method", "route", "status", "ms", "project"}
+    assert rec.data["rid"] == resp.headers["x-request-id"] == rec.rid
+    json.dumps(rec.data)  # plain JSON values
+
+
+def test_project_id_logged_from_path_params(caplog):
+    client = TestClient(make_app())
+    with caplog.at_level(logging.INFO, logger="backend.request"):
+        client.get("/api/projects/ucsf-1/rfis/r-1")
+        client.get("/api/projects/NOT_A_PROJECT/rfis/r-1")
+        client.get("/api/boom")
+    got = [line.get("project") for line in lines(caplog)]
+    assert got == ["ucsf-1", None, None]
+
+
+def test_rid_reaches_sync_endpoint_logs(caplog):
+    app = FastAPI()
+
+    @app.get("/api/sync-def")
+    def sync_def():  # a plain def route runs in anyio's worker thread
+        logging.getLogger("backend.views").info("inside the route")
+        return {}
+
+    app.add_middleware(obs.RequestLogMiddleware)
+    with caplog.at_level(logging.INFO):
+        resp = TestClient(app).get("/api/sync-def")
+    (rec,) = [r for r in caplog.records if r.getMessage() == "inside the route"]
+    assert rec.rid == resp.headers["x-request-id"]
 
 
 def test_logs_route_template_not_ids_and_echoes_request_id(caplog):

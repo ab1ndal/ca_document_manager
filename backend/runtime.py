@@ -5,7 +5,6 @@ and the ASGI middlewares (`PrewarmOnWrite`, `CompressResponses`). The scheduler 
 `backend.scheduler`; `backend.app` re-exports all of these."""
 from __future__ import annotations
 
-import json
 import logging
 import math
 import re
@@ -55,8 +54,7 @@ def _log_sync_done(pid: str, mode: str, res: dict, acc_calls: dict[str, int]) ->
     line = {"project": pid, "mode": res.get("mode") or mode, "status": res.get("status"),
             "changed": res.get("changed"), "durations_ms": res.get("durations_ms") or {},
             "acc_calls": sum(acc_calls.values()), "acc": acc_calls}
-    logger.info("sync done %s", json.dumps(line, separators=(",", ":"), sort_keys=True,
-                                           default=str))
+    logger.info("sync done", extra={"data": line})
 
 
 # ====================================================================== sync coordination

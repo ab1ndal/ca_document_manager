@@ -3476,9 +3476,9 @@ def test_sync_done_line_has_durations_and_acc_calls(env, clock, caplog):
     clock.advance(minutes=5)
     with caplog.at_level(_logging.INFO, logger="backend.runtime"):
         env.http.post(f"{BASE}/views/refresh", headers=AUTH)
-    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("sync done ")]
+    lines = [r.data for r in caplog.records if r.getMessage() == "sync done"]
     assert lines
-    rec = _json.loads(lines[-1][len("sync done "):])
+    rec = _json.loads(_json.dumps(lines[-1]))
     assert rec["project"] == P and rec["mode"] == "incremental"
     assert rec["status"] in ("ok", "warning") and "total" in rec["durations_ms"]
     assert isinstance(rec["acc"], dict) and rec["acc_calls"] == sum(rec["acc"].values())
