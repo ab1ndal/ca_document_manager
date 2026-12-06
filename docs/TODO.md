@@ -75,7 +75,12 @@ PD = `.../2026-12-05-people-directory.md`.
     Q9: stream filters by view columns, not listed items — default columns), people directory revised to
     firm list from Entra (`2026-12-05-people-directory.md`, Q13-Q20: Graph via managed identity +
     `User.Read.All`, CSV until IT grants; NYA-wide initials; disabled in Entra = flag only).
-  - In progress: the Submittals view plan
+  - Submittals plan converged enough (7 council rounds, survivors 9->7->3, last ones implementer details; commit
+    db03120). **Building** on `feat/submittals` (worktree `.claude/worktrees/submittals`, test DB
+    `cadocmgr_test_subm`): Tasks 1-13 serial, then Codex + Claude review + one fix round. Built on the API doc
+    examples, switched off (`item_kinds`). **Needs the user:** Task 0 live probe (ACC login, with C3), then
+    Task 14 rollout. Plan Q2-Q10 have defaults (one row per submittal; UCSF INC grouping by title tag; NYA
+    took part = ball in court / manager / reviewer in any revision; 21-day review due, per project).
     (`docs/superpowers/plans/2026-12-06-submittals-view.md`; user: plan + implement by Monday, mirror the RFI view).
 **Release and live access**
 1. How do stages 1-6 go to `main`? **Default:** PRs in build order from each stage's merge commit on
