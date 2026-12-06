@@ -330,20 +330,19 @@ export function useView(api, { projectId, onToast } = {}) {
 
   // Undo of "mark all seen": the server puts the mark back only if it is still the one this
   // toast acknowledged (`mark` = the stored cutoff and the previous mark it answered with).
-  // The New / Updated flags come back from a silent reload, never guessed locally.
+  // The New / Updated flags come back from a silent reload, never guessed locally. The Undo
+  // goes to the view that was marked, even after switching views; only a view still open is
+  // reloaded (another one shows its flags when it is next opened).
   const undoSeen = useCallback(
     async (view, mark) => {
-      if (stateRef.current.view !== view) {
-        toast("Go back to that view to undo.", "info");
-        return;
-      }
       if (undoingSeenRef.current) return; // a second click while the first runs
       undoingSeenRef.current = true;
       try {
         await api.post(`${viewPath(view)}/seen/undo`, { cutoff: mark.cutoff, previous: mark.previous },
           { timeoutMs: DECISION_TIMEOUT_MS });
-        if (argsRef.current && stateRef.current.view === view) fetchView(argsRef.current, { silent: true });
-        toast("New and updated flags are back.", "info");
+        const open = stateRef.current.view === view;
+        if (argsRef.current && open) fetchView(argsRef.current, { silent: true });
+        toast(open ? "New and updated flags are back." : "Undone: the New and updated flags are back in that view.", "info");
       } catch (e) {
         if (e instanceof ConflictError && e.body?.error === "seen_moved") {
           toast("Already marked seen again since — nothing undone.", "info");
