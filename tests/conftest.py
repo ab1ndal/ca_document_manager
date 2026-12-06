@@ -120,6 +120,8 @@ def pg_store(clock, monkeypatch):
     if not test_db:
         pytest.skip("PG_TEST_DB not set")
     try:
+        import psycopg
+
         from backend import db
         from backend import pg_store as pg_store_mod
     except ImportError as e:  # Task 3 not implemented yet
@@ -140,7 +142,14 @@ def pg_store(clock, monkeypatch):
     pool.open()
     try:
         db.migrate(pool)
-        db.truncate_all(pool)
+        try:
+            db.truncate_all(pool)
+        except psycopg.errors.RaiseException as e:
+            if "append-only: TRUNCATE refused" not in str(e):
+                raise
+            pytest.fail("audit_log refused TRUNCATE: this test database has migration 17 but "
+                        "this checkout's truncate_all predates it. Rebase onto the integration "
+                        "branch, or use your own PG_TEST_DB (see docs/runbooks/local-db.md).")
         yield pg_store_mod.PostgresStore(pool, now=clock, box=SecretBox.from_settings(settings))
     finally:
         pool.close()

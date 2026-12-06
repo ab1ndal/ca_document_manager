@@ -146,6 +146,16 @@ def redact_url(url: str) -> str:
     return f"{parts.scheme}://{parts.hostname or ''}{parts.path}"
 
 
+def _results(page: dict) -> list:
+    """A paged response's `results` (none -> [])."""
+    return page.get("results") or []
+
+
+def _dict_results(page: dict) -> list[dict]:
+    """A paged response's `results` that are objects."""
+    return [r for r in (page.get("results") or []) if isinstance(r, dict)]
+
+
 def _body(resp) -> dict:
     if resp.status_code == 204 or not resp.content:
         return {}
@@ -383,6 +393,52 @@ class AccClient:
         with self._truncations_lock:
             return sum(self.truncations.values())
 
+    def _offset_pages(self, path: str, *, limit: int, max_pages: int | None = None,
+                      offset_first: bool = False, follow_token: bool = False,
+                      rows: Callable[[dict], list] = _results) -> Iterator[list]:
+        """`rows(page)` of every page of a GET paged by `limit` + `offset` against
+        `pagination.totalResults` (stops on an empty page, no total, or the total reached).
+        `offset_first`: the first request sends `offset=0` too. `follow_token`: a
+        `pagination.nextToken` wins over the offset (stops on a repeated token or an empty
+        page). `max_pages` (None = unbounded): stopping there with more left is noted
+        (`_note_truncated`). Offsets count the `rows` of each page."""
+        params: dict[str, Any] = {"limit": limit}
+        if offset_first:
+            params["offset"] = 0
+        seen_tokens: set[str] = set()
+        offset = 0
+        pages = 0
+        while max_pages is None or pages < max_pages:
+            pages += 1
+            page = self.request("GET", path, params=dict(params))
+            results = rows(page)
+            yield results
+            pagination = page.get("pagination") or {}
+            token = pagination.get("nextToken") if follow_token else None
+            if token:
+                if token in seen_tokens or not results:
+                    return
+                seen_tokens.add(token)
+                params = {"limit": limit, "nextToken": token}
+                continue
+            total = pagination.get("totalResults")
+            offset += len(results)
+            if not results or total is None or offset >= int(total):
+                return
+            params = {"limit": limit, "offset": offset}
+        self._note_truncated(path, max_pages)
+
+    def _link_pages(self, path: str, max_pages: int) -> Iterator[dict]:
+        """Pages of a Data Management listing: follows `links.next` by page number (no
+        `page[number]` on the first request), stops on an empty `data` or no next link; up to
+        `max_pages` (stopping there with more left is noted, `_note_truncated`)."""
+        for page_no in range(max_pages):
+            page = self.request("GET", path, params={"page[number]": page_no} if page_no else None)
+            yield page
+            if not page.get("data") or not ((page.get("links") or {}).get("next") or {}).get("href"):
+                return
+        self._note_truncated(path, max_pages)
+
     # ------------------------------------------------------------ AccLike
 
     def _platform_id(self) -> str:
@@ -401,46 +457,22 @@ class AccClient:
 
     def rfi_types(self) -> dict[str, str]:
         types: dict[str, str] = {}
-        offset = 0
-        while True:
-            page = self.request("GET", self._rfi_path("rfi-types"),
-                                params={"limit": PAGE_LIMIT, "offset": offset})
-            results = page.get("results") or []
+        for results in self._offset_pages(self._rfi_path("rfi-types"), limit=PAGE_LIMIT,
+                                          offset_first=True):
             for item in results:
                 if item.get("id") and item.get("name"):
                     types[item["id"]] = item["name"]
-            total = (page.get("pagination") or {}).get("totalResults")
-            offset += len(results)
-            if not results or total is None or offset >= int(total):
-                return types
+        return types
 
     def rfi_activities(self, rfi_id: str) -> list[dict]:
         """Every activity-log entry of one RFI. Follows `pagination.nextToken` (or limit/offset
         when the response gives `totalResults`), up to ACTIVITY_MAX_PAGES pages."""
         path = self._rfi_path(f"rfis/{_q(rfi_id)}/activities")
         out: list[dict] = []
-        params: dict[str, Any] = {"limit": ACTIVITY_PAGE_LIMIT}
-        seen_tokens: set[str] = set()
-        offset = 0
-        for _ in range(ACTIVITY_MAX_PAGES):
-            page = self.request("GET", path, params=dict(params))
-            results = [r for r in (page.get("results") or []) if isinstance(r, dict)]
+        for results in self._offset_pages(path, limit=ACTIVITY_PAGE_LIMIT,
+                                          max_pages=ACTIVITY_MAX_PAGES, follow_token=True,
+                                          rows=_dict_results):
             out.extend(results)
-            pagination = page.get("pagination") or {}
-            token = pagination.get("nextToken")
-            if token:
-                if token in seen_tokens or not results:
-                    break
-                seen_tokens.add(token)
-                params = {"limit": ACTIVITY_PAGE_LIMIT, "nextToken": token}
-                continue
-            total = pagination.get("totalResults")
-            offset += len(results)
-            if not results or total is None or offset >= int(total):
-                break
-            params = {"limit": ACTIVITY_PAGE_LIMIT, "offset": offset}
-        else:
-            self._note_truncated(path, ACTIVITY_MAX_PAGES)
         return out
 
     def rfi_comments(self, rfi_id: str) -> list[dict]:
@@ -449,20 +481,9 @@ class AccClient:
         the RFI is gone."""
         path = self._rfi_path(f"rfis/{_q(rfi_id)}/comments")
         out: list[dict] = []
-        offset = 0
-        for _ in range(COMMENTS_MAX_PAGES):
-            params: dict[str, Any] = {"limit": COMMENTS_PAGE_LIMIT}
-            if offset:
-                params["offset"] = offset
-            page = self.request("GET", path, params=params)
-            raw = page.get("results") or []
+        for raw in self._offset_pages(path, limit=COMMENTS_PAGE_LIMIT,
+                                      max_pages=COMMENTS_MAX_PAGES):
             out.extend(r for r in raw if isinstance(r, dict))
-            total = (page.get("pagination") or {}).get("totalResults")
-            offset += len(raw)
-            if not raw or total is None or offset >= int(total):
-                break
-        else:
-            self._note_truncated(path, COMMENTS_MAX_PAGES)
         return out
 
     def rfi_attachments(self, rfi_id: str) -> list[dict]:
@@ -474,28 +495,9 @@ class AccClient:
         RFI is gone. It may not list files added to the folder another way."""
         path = self._rfi_path(f"rfis/{_q(rfi_id)}/attachments")
         out: list[dict] = []
-        params: dict[str, Any] = {"limit": PAGE_LIMIT}
-        seen_tokens: set[str] = set()
-        offset = 0
-        for _ in range(FOLDER_MAX_PAGES):
-            page = self.request("GET", path, params=dict(params))
-            raw = page.get("results") or []
+        for raw in self._offset_pages(path, limit=PAGE_LIMIT, max_pages=FOLDER_MAX_PAGES,
+                                      follow_token=True):
             out.extend(r for r in raw if isinstance(r, dict))
-            pagination = page.get("pagination") or {}
-            token = pagination.get("nextToken")
-            if token:
-                if token in seen_tokens or not raw:
-                    break
-                seen_tokens.add(token)
-                params = {"limit": PAGE_LIMIT, "nextToken": token}
-                continue
-            total = pagination.get("totalResults")
-            offset += len(raw)
-            if not raw or total is None or offset >= int(total):
-                break
-            params = {"limit": PAGE_LIMIT, "offset": offset}
-        else:
-            self._note_truncated(path, FOLDER_MAX_PAGES)
         return out
 
     def _dm_project_id(self) -> str:
@@ -507,12 +509,7 @@ class AccClient:
         """Pages of a Data Management folder listing (the project id needs the "b." prefix
         there). Follows `links.next` by page number, up to FOLDER_MAX_PAGES."""
         path = f"data/v1/projects/{_q(self._dm_project_id())}/folders/{_q(folder_urn)}/contents"
-        for page_no in range(FOLDER_MAX_PAGES):
-            page = self.request("GET", path, params={"page[number]": page_no} if page_no else None)
-            yield page
-            if not page.get("data") or not ((page.get("links") or {}).get("next") or {}).get("href"):
-                return
-        self._note_truncated(path, FOLDER_MAX_PAGES)
+        return self._link_pages(path, FOLDER_MAX_PAGES)
 
     def folder_contents(self, folder_urn: str) -> list[dict]:
         """Items of an RFI attachment folder, every page (see `_folder_pages`)."""
@@ -555,15 +552,9 @@ class AccClient:
         path = (f"construction/locations/v2/projects/{_q(self._platform_id())}"
                 "/trees/default/nodes")
         nodes: list[dict] = []
-        offset = 0
-        while True:
-            page = self.request("GET", path, params={"limit": PAGE_LIMIT, "offset": offset})
-            results = page.get("results") or []
+        for results in self._offset_pages(path, limit=PAGE_LIMIT, offset_first=True):
             nodes.extend(r for r in results if isinstance(r, dict))
-            total = (page.get("pagination") or {}).get("totalResults")
-            offset += len(results)
-            if not results or total is None or offset >= int(total):
-                return nodes
+        return nodes
 
     def credentials_version(self) -> int:
         """Connection generation (bumped only by replace/clear_connection, not by refresh)."""
@@ -685,18 +676,12 @@ class AccClient:
         without the "b." prefix."""
         path = f"project/v1/hubs/{_q(hub_id)}/projects"
         out: list[dict] = []
-        for page_no in range(PROJECT_MAX_PAGES):
-            page = self.request("GET", path, params={"page[number]": page_no} if page_no else None)
-            data = page.get("data") or []
-            for p in data:
+        for page in self._link_pages(path, PROJECT_MAX_PAGES):
+            for p in page.get("data") or []:
                 if isinstance(p, dict) and p.get("id"):
                     pid = p["id"]
                     out.append({"id": pid[2:] if pid.startswith("b.") else pid,
                                 "name": (p.get("attributes") or {}).get("name") or ""})
-            if not data or not ((page.get("links") or {}).get("next") or {}).get("href"):
-                break
-        else:
-            self._note_truncated(path, PROJECT_MAX_PAGES)
         return out
 
     # ------------------------------------------------------------ download

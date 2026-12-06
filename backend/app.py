@@ -9,8 +9,9 @@ sync pool) from
 - the in-process `Scheduler` - per syncable project, without waiting (at most
   `MAX_CONCURRENT_SYNCS` at once, failing projects back off), an incremental every
   `SYNC_EVERY_SECONDS` (default 600, 0 disables) between 06 and 20 PT only (outside, only a
-  user's Sync now / on-open refresh syncs) and a full sync (01-05 PT only) when the last
-  full success is older than `FULL_SYNC_EVERY_SECONDS` (default 86400);
+  user's Sync now / on-open refresh syncs) and a full sync once per Pacific night in the
+  01-05 PT window (never outside it, except a project's first ever; a missed window catches
+  up in the next), every `FULL_SYNC_EVERY_SECONDS` / 86400 nights (default 86400 = nightly);
 - `POST /api/projects/{pid}/sync` and an ACC (re)connect to a different account (full sync).
 
 Each project has a runtime (client, views, sync coordinator) in `app.state.registry`. Every
@@ -205,6 +206,11 @@ class DecisionBody(BaseModel):
 
 class SeenBody(BaseModel):
     cutoff: str
+
+
+class SeenUndoBody(BaseModel):
+    cutoff: str
+    previous: str | None
 
 
 class IncrementsBody(BaseModel):
@@ -464,7 +470,9 @@ def _add_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(DownloadTooLarge, handler(413, lambda e: {
         "error": "too_large", "maxFiles": e.max_files, "maxMb": e.max_bytes // (1024 * 1024)}))
     app.add_exception_handler(Busy, lambda request, e: JSONResponse(
-        {"error": "busy"}, status_code=503, headers={"Retry-After": str(e.retry_after)}))
+        # seconds in the body too: Retry-After is not readable cross-origin (CORS)
+        {"error": "busy", "retryAfter": e.retry_after}, status_code=503,
+        headers={"Retry-After": str(e.retry_after)}))
     app.add_exception_handler(IntegrationRequired,
                               handler(409, lambda e: {"error": "integration_required"}))
     app.add_exception_handler(Conflict, handler(409, lambda e: {"error": "conflict",
@@ -774,7 +782,10 @@ def _add_routes(app: FastAPI) -> None:
                 "connectedBy": ident.get("connected_by"),
                 "lastSyncAt": _latest(health.get("lastIncrementalSuccessAt"),
                                       health.get("lastFullSuccessAt")),
-                "lastError": public_error(ctx.access, health.get("lastError"))}
+                "lastError": public_error(ctx.access, health.get("lastError")),
+                # the one id shown in the UI: the owner's ACC admin allows this app (public:
+                # it is in every ACC sign-in URL)
+                "apsClientId": request.app.state.settings.aps_client_id}
 
     @app.post("/api/projects/{pid}/connection/connect")
     def connect(request: Request, ctx: ProjectCtx = Depends(project_access("connect"))):
@@ -1011,11 +1022,27 @@ def _add_routes(app: FastAPI) -> None:
         try:
             saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user)
             if saved is not None:  # read and checked once: handed on
-                views.mark_seen_view(view, ctx.user, body.cutoff, view=saved)
+                out = views.mark_seen_view(view, ctx.user, body.cutoff, view=saved)
             else:
-                views.mark_seen(view, ctx.user, body.cutoff, project=ctx.project)
+                out = views.mark_seen(view, ctx.user, body.cutoff, project=ctx.project)
         except ValueError as e:
             return _bad_request(str(e))
+        # `cutoff` is the stored mark (Undo echoes it exactly); `undoable`: this call moved it
+        return {"ok": True, **out}
+
+    @app.post("/api/projects/{pid}/views/{view}/seen/undo")
+    def seen_undo(request: Request, view: str, body: SeenUndoBody,
+                  ctx: ProjectCtx = Depends(project_access("view"))):
+        """Undo of "mark all seen" (compare-and-set): 409 seen_moved when the mark changed since
+        (another tab, a second click; nothing written). Same key resolution as `seen`."""
+        try:
+            saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user)
+            restored = ctx.runtime.views.undo_seen(view, ctx.user, body.cutoff, body.previous,
+                                                   project=ctx.project, saved=saved)
+        except ValueError as e:
+            return _bad_request(str(e))
+        if not restored:
+            return _error("seen_moved", 409)
         return {"ok": True}
 
     add_condition_routes(app)  # saved views, Try it, schema, settings (/views/order first)
@@ -1206,13 +1233,15 @@ def _add_routes(app: FastAPI) -> None:
         client = ctx.runtime.client
         # full, or ACC paused: 503 busy at once; held until the body is sent
         release = attachments.take_download_slot()
+        # as the zip's: the time limit counts from here (the listing can sit out a 429 pause)
+        deadline = time.monotonic() + attachments.FILE_DEADLINE_SECONDS
         try:
             files = client.folder_files(urn)
             file = attachments.find_file(files, body.ref.strip())
             if file is None:
                 raise NotFound()
             shown = _shown_files(store, ctx.pid, rfi_id, files)[files.index(file)]["name"]
-            out = attachments.download_one(client, file)
+            out = attachments.download_one(client, file, deadline=deadline)
             _audit_download(store, ctx.pid, ctx.user.upn, rfi_id, "file", [shown])
             return _file_response(out, "application/octet-stream", shown, release)
         except BaseException:

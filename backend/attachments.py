@@ -12,7 +12,8 @@ Rules
 - Files are fetched with at most CONCURRENCY at a time through the client (whose ACC calls take
   the process-wide semaphore; the pre-signed S3 GET does not).
 - Time: a zip stops fetching after DEADLINE_SECONDS (Azure cuts requests at ~230 s); files not
-  reached are listed in "missing files.txt" as not downloaded in time.
+  reached are listed in "missing files.txt" as not downloaded in time. A single file stops
+  after FILE_DEADLINE_SECONDS (under the UI's wait) -> AccError (502 acc_error, no ACC text).
 - Partial failure: the zip still downloads and its "missing files.txt" names the files that could
   not be fetched (no ACC error text, no ids). When no file made it, the first error is raised
   (AccError -> 502, AccAuthExpired -> 409); AccAuthExpired always stops the download.
@@ -51,6 +52,8 @@ MAX_FILES = 50
 MAX_BYTES = 500 * 1024 * 1024
 CONCURRENCY = 3
 DEADLINE_SECONDS = 200.0
+# one file: under the UI's 120 s wait (frontend FILE_TIMEOUT_MS), so the server stops first
+FILE_DEADLINE_SECONDS = 100.0
 MISSING_NAME = "missing files.txt"
 UNNAMED = "Unnamed file"
 _ZIP_SPOOL_BYTES = 32 * 1024 * 1024  # zips larger than this spill to a temporary file
@@ -338,12 +341,18 @@ def _fetch(client, file: dict, budget: _Budget, *, deadline: float | None = None
             close()  # releases the S3 connection when we stop early
 
 
-def download_one(client, file: dict, *, max_bytes: int | None = None):
+def download_one(client, file: dict, *, max_bytes: int | None = None,
+                 deadline: float | None = None, clock: Callable[[], float] = time.monotonic):
     """One file as a rewound spooled temporary file (the caller closes it). Over the per-file
-    cap (MAX_BYTES) -> DownloadTooLarge, checked before and while streaming."""
+    cap (MAX_BYTES) -> DownloadTooLarge, checked before and while streaming. Past `deadline`
+    (a `clock()` time; the route starts it before the folder listing) the stream is closed
+    and AccError(NO_RESPONSE) is raised, as a zip with no file in time."""
     max_bytes = MAX_BYTES if max_bytes is None else max_bytes
     check_limits([file], max_files=1, max_bytes=max_bytes)
-    return _fetch(client, file, _Budget(1, max_bytes))
+    try:
+        return _fetch(client, file, _Budget(1, max_bytes), deadline=deadline, clock=clock)
+    except _Late:
+        raise AccError(NO_RESPONSE, "file not downloaded in time") from None
 
 
 # ---------------------------------------------------------------- zip

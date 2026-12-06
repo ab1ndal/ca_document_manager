@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
 import { AppTitle } from "@/components/BrandMark";
 import Toaster from "@/components/Toaster";
+import { useToast } from "@/hooks/useToast";
 import ProjectDetails from "@/components/setup/ProjectDetails";
 import ConnectionSection from "@/components/setup/ConnectionSection";
 import PlatformProjectSection from "@/components/setup/PlatformProjectSection";
@@ -19,7 +20,6 @@ import { goToSection } from "@/lib/focus";
 import { showChecklist } from "@/lib/setupChecklist";
 import { NOT_SET_UP, PROJECT_STATUSES, setupLaterItems, showConditionSettings } from "@/lib/setup";
 
-const TOAST_MS = 6000;
 const VIEWS_TIMEOUT_MS = 8000;
 
 /** Connection + ACC project while the project's detail loads, or after it failed to. */
@@ -123,9 +123,8 @@ export default function ProjectSetupPage({
   onRetryDetail,
 }) {
   const [notice, setNotice] = useState(initialNotice || null);
-  const [toasts, setToasts] = useState([]);
+  const { toasts, toast, dismissToast } = useToast();
   const [connectionKey, setConnectionKey] = useState(0);
-  const toastIdRef = useRef(0);
   // The project's filter mode (GET /views): the condition settings exist only in conditions mode.
   const [viewsListing, setViewsListing] = useState(null); // { projectId, listing }
   const canManageMembers = can(project, "manage_members");
@@ -159,15 +158,6 @@ export default function ProjectSetupPage({
     canManageMembers
   );
 
-  const dismissToast = useCallback((id) => setToasts((t) => t.filter((x) => x.id !== id)), []);
-  const toast = useCallback(
-    (message, kind = "info") => {
-      const id = ++toastIdRef.current;
-      setToasts((t) => [...t.filter((x) => x.message !== message), { id, message, kind }].slice(-4));
-      setTimeout(() => dismissToast(id), TOAST_MS);
-    },
-    [dismissToast]
-  );
 
   // A platform-project save can clear (or confirm) the ACC account: re-read the connection too.
   const refreshAll = useCallback(async () => {

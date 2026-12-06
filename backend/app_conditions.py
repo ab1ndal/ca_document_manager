@@ -55,6 +55,7 @@ from backend.conditions.model import (ALL_IN_SCOPE, CONDITION_VERSION, CONNECTIO
 from backend.conditions.tags import TagSet, find
 from backend.conditions_legacy import legacy_columns
 from backend.errors import DuplicateName, Forbidden, NotFound, StaleSettings, StaleView
+from backend.rfi_rules import STATUS_GROUPS
 from backend.store import TOO_MANY_PRIVATE_VIEWS, check_catalog_name, view_columns_ok
 from backend.sync import waiting_sync_lock
 from backend.views import ViewService, _owner_key
@@ -75,13 +76,6 @@ VIEW_DECISION_ERRORS = frozenset({"conditions_not_enabled", "no_review_pile",
 PRIVATE_NO_BASE = "Only shared views can have review rules"
 ALL_RFIS = "All RFIs"
 RECEIVED_NAME = "Received by NYA"
-# Editor status groups (piece 4 wording); statuses not listed go to "Other".
-STATUS_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("Open", ("open", "openRev1", "openRev2")),
-    ("Answered", ("answered", "answeredManager", "answeredRev1", "answeredRev2")),
-    ("Closed", ("closed",)),
-    ("Void", ("void",)),
-)
 # settings route name -> (store document key, audit/sync behaviour handled below)
 SETTINGS_ROUTES = {"scope": "scope", "received": "received:rfi", "tags": "tag_sets:rfi"}
 _SLUG = re.compile(r"[^a-z0-9]+")

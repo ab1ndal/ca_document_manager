@@ -72,6 +72,19 @@ def view_of(env, view_id, headers=AUTH):
 
 # ====================================================================== access matrix
 
+def test_seen_undo_on_others_private_view_404(cenv):
+    vid = new_view(cenv, PM_AUTH, name="PM only").json()["id"]
+    r = cenv.http.post(f"{BASE}/views/{vid}/seen", headers=PM_AUTH,
+                       json={"cutoff": "2026-11-25T12:00:00+00:00"})
+    assert r.status_code == 200 and r.json()["undoable"] is True
+    undo = {"cutoff": r.json()["cutoff"], "previous": None}
+    for headers in (AUTH, ADMIN_AUTH):  # someone else's private view: as unknown
+        assert cenv.http.post(f"{BASE}/views/{vid}/seen/undo", headers=headers,
+                              json=undo).status_code == 404
+    assert cenv.http.post(f"{BASE}/views/{vid}/seen/undo", headers=PM_AUTH,
+                          json=undo).status_code == 200
+
+
 def test_others_private_view_404_even_for_admin(cenv):
     r = new_view(cenv, name="Ursula only")
     assert r.status_code == 201, r.text
@@ -412,7 +425,7 @@ def test_decisions_by_id_need_conditions_mode_and_legacy_names_still_route(env):
     # seen by id works in any mode (keyed by the view id), by name as today
     cutoff = {"cutoff": "2026-11-25T12:00:00+00:00"}
     assert env.http.post(f"{BASE}/views/inc-3/seen", headers=AUTH, json=cutoff).json() == \
-        {"ok": True}
+        {"ok": True, "previous": None, "cutoff": cutoff["cutoff"], "undoable": True}
     assert env.store.get_last_seen(P, "oid-user", "inc-3") is not None
     assert env.http.post(f"{BASE}/views/INC%203/seen", headers=AUTH,
                          json=cutoff).status_code == 200
@@ -621,6 +634,18 @@ def test_try_highlight_needs_edit_rules(cenv):
 
 # ====================================================================== schema / tags
 
+def test_schema_unknown_status_code_listed_under_other(cenv, monkeypatch):
+    """A status the app does not group (ACC added one) is listed under "Other", never dropped."""
+    from backend import app_conditions
+    from backend.acc.fields import STATUS_OPTIONS
+    monkeypatch.setattr(app_conditions, "STATUS_OPTIONS",
+                        STATUS_OPTIONS + (("inReview", "In review"),))
+    r = cenv.http.get(f"{BASE}/conditions/schema?kind=rfi", headers=AUTH)
+    assert r.status_code == 200
+    last = r.json()["statusGroups"][-1]
+    assert last == {"name": "Other", "statuses": [{"id": "inReview", "name": "In review"}]}
+
+
 def test_schema_names_and_ids(cenv):
     r = cenv.http.get(f"{BASE}/conditions/schema?kind=rfi", headers=AUTH)
     assert r.status_code == 200
@@ -643,6 +668,8 @@ def test_schema_names_and_ids(cenv):
     groups = {g["name"]: [x["id"] for x in g["statuses"]] for g in s["statusGroups"]}
     assert groups["Open"] == ["open", "openRev1", "openRev2"]
     assert groups["Answered"][0] == "answered" and groups["Closed"] == ["closed"]
+    assert [g["name"] for g in s["statusGroups"]] == [
+        "Open", "Answered", "Closed", "Void", "Draft", "Submitted", "Rejected"]
     assert all(x["name"] for g in s["statusGroups"] for x in g["statuses"])
     assert s["tagSets"] == [{"id": "inc", "name": "Increment", "from": 1, "to": 6}]
     assert {"id": fx.NYA_USER_ID, "name": "NYA"} in s["people"] or s["people"] == [] or \
@@ -1144,5 +1171,10 @@ def test_saved_view_decision_and_seen_read_the_view_once(clock):
     env.store.view_reads = 0
     r = env.http.post(f"{BASE}/views/inc-3/seen", headers=AUTH,
                       json={"cutoff": "2026-11-25T12:00:00+00:00"})
-    assert r.json() == {"ok": True} and env.store.get_last_seen(P, "oid-user", "inc-3")
+    assert r.json()["ok"] is True and env.store.get_last_seen(P, "oid-user", "inc-3")
+    assert env.store.view_reads == 1
+    env.store.view_reads = 0
+    r = env.http.post(f"{BASE}/views/inc-3/seen/undo", headers=AUTH,
+                      json={"cutoff": r.json()["cutoff"], "previous": None})
+    assert r.status_code == 200 and env.store.get_last_seen(P, "oid-user", "inc-3") is None
     assert env.store.view_reads == 1

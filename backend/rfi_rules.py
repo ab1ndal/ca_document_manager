@@ -23,6 +23,18 @@ NON_TERMINAL_STATUSES = ("draft", "submitted", "open", "openRev1", "openRev2", "
 # the detail queue / sync), but excluded from views and coverage (`StoredRfi.ignored`).
 # Private rows are still retried by id.
 IGNORED_STATUSES = ("void", "draft")
+# Condition-editor status groups (piece 4 wording), in display order. Every ACC status code the app
+# knows (acc.fields.STATUS_OPTIONS) is in exactly one group; a code outside them is shown under
+# "Other" by the schema route, never dropped.
+STATUS_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Open", OPEN_STATUSES),
+    ("Answered", ("answered", "answeredManager", "answeredRev1", "answeredRev2")),
+    ("Closed", ("closed",)),
+    ("Void", ("void",)),
+    ("Draft", ("draft",)),
+    ("Submitted", ("submitted",)),
+    ("Rejected", ("rejected",)),
+)
 # Stored `rfi_derived.view_group` per group key; "all" = groups 1 + 2 + 3.
 GROUP_WITH_NYA, GROUP_OPEN_OTHER, GROUP_CLOSED = 1, 2, 3
 VIEW_GROUPS = {"with_nya": GROUP_WITH_NYA, "open_other": GROUP_OPEN_OTHER,

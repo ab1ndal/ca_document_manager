@@ -809,17 +809,6 @@ def test_open_without_detail(store, rfi_factory):
     assert store.open_without_detail("other-project") == []
 
 
-def test_detail_states(store, rfi_factory):
-    searched, closed = rfi_factory(status="open"), rfi_factory(status="closed")
-    detailed, gone = rfi_factory(status="open"), rfi_factory(status="open")
-    store.upsert_search_rows(P, [searched, closed, gone])
-    store.upsert_detail_rows(P, [detailed])
-    store.mark_deleted(P, {gone["id"]})
-    states = store.detail_states(P)
-    assert states == {r["id"]: (r is detailed, store.get_rfi(P, r["id"]).acc_updated_at)
-                      for r in (searched, closed, detailed)}
-    assert states[detailed["id"]][1] is not None
-    assert store.detail_states("other-project") == {}
 
 
 def test_get_rfis_bulk(store, rfi_factory):
@@ -1070,6 +1059,105 @@ def test_visits_monotonic(store, clock):
     assert store.get_last_seen(P, "oid", "INC 4") is None
     assert store.get_last_seen(P, "oid2", "INC 3") is None
     assert store.get_last_seen("other-project", "oid", "INC 3") is None
+
+
+def test_set_last_seen_returns_previous_and_stored(store, clock):
+    c1 = clock().replace(microsecond=123456)
+    assert store.set_last_seen(P, "oid", "INC 3", c1) == (None, c1)
+    c2 = c1 + timedelta(minutes=5)
+    assert store.set_last_seen(P, "oid", "INC 3", c2) == (c1, c2)
+    c0 = c1 - timedelta(hours=1)  # backwards: nothing moves
+    assert store.set_last_seen(P, "oid", "INC 3", c0) == (c2, c2)
+    assert store.get_last_seen(P, "oid", "INC 3") == c2
+    # the client echoes the ISO string: it must round-trip microsecond-exact
+    assert parse_ts(c2.isoformat()) == store.get_last_seen(P, "oid", "INC 3")
+
+
+def test_undo_last_seen_restores_previous(store, clock):
+    c1 = clock()
+    c2 = c1 + timedelta(minutes=5, microseconds=7)
+    store.set_last_seen(P, "oid", "INC 3", c1)
+    previous, stored = store.set_last_seen(P, "oid", "INC 3", c2)
+    assert store.undo_last_seen(P, "oid", "INC 3", cutoff=stored, previous=previous) is True
+    assert store.get_last_seen(P, "oid", "INC 3") == c1
+    # a second undo with the same values finds a different mark: nothing changes
+    assert store.undo_last_seen(P, "oid", "INC 3", cutoff=stored, previous=previous) is False
+    assert store.get_last_seen(P, "oid", "INC 3") == c1
+
+
+def test_undo_last_seen_without_previous_removes_mark(store, clock):
+    previous, stored = store.set_last_seen(P, "oid", "INC 3", clock())
+    assert previous is None
+    assert store.undo_last_seen(P, "oid", "INC 3", cutoff=stored, previous=None) is True
+    assert store.get_last_seen(P, "oid", "INC 3") is None
+    assert store.undo_last_seen(P, "oid", "INC 3", cutoff=stored, previous=None) is False
+
+
+def test_undo_last_seen_refused_when_mark_moved(store, clock):
+    a = clock()
+    b = a + timedelta(minutes=1)
+    prev_a, stored_a = store.set_last_seen(P, "oid", "INC 3", a)
+    store.set_last_seen(P, "oid", "INC 3", b)  # another tab moved it on
+    assert store.undo_last_seen(P, "oid", "INC 3", cutoff=stored_a, previous=prev_a) is False
+    assert store.get_last_seen(P, "oid", "INC 3") == b
+
+
+def test_undo_last_seen_never_moves_forward(store, clock):
+    a = clock()
+    store.set_last_seen(P, "oid", "INC 3", a)
+    later = a + timedelta(hours=1)
+    assert store.undo_last_seen(P, "oid", "INC 3", cutoff=a, previous=later) is False
+    assert store.undo_last_seen(P, "oid", "INC 3", cutoff=a, previous=a) is False
+    assert store.get_last_seen(P, "oid", "INC 3") == a
+
+
+def test_undo_last_seen_other_user_untouched(store, clock):
+    a = clock()
+    store.set_last_seen(P, "oid", "INC 3", a)
+    store.set_last_seen(P, "oid2", "INC 3", a)
+    store.set_last_seen("other-project", "oid", "INC 3", a)
+    assert store.undo_last_seen(P, "oid", "INC 3", cutoff=a, previous=None) is True
+    assert store.get_last_seen(P, "oid2", "INC 3") == a
+    assert store.get_last_seen("other-project", "oid", "INC 3") == a
+    assert store.get_last_seen(P, "oid", "INC 4") is None
+
+
+@pytest.mark.db
+def test_concurrent_first_marks_never_both_report_none(pg_store, clock):
+    """Two first marks at once: only one may report previous=None; the other's previous is
+    the winner's mark, so its Undo restores that mark instead of deleting the row."""
+    from backend import pg_store as pg_store_mod
+
+    second = pg_store_mod.PostgresStore(pg_store._pool, now=clock, box=pg_store._box)
+    t = clock()
+    cutoffs = [t, t + timedelta(seconds=1)]
+    barrier = threading.Barrier(2)
+    results: list = [None, None]
+    errors: list = []
+
+    def mark(i, store):
+        try:
+            barrier.wait(timeout=10)
+            results[i] = store.set_last_seen(P, "oid", "INC 3", cutoffs[i])
+        except Exception as e:  # noqa: BLE001 - reported below
+            errors.append(e)
+
+    threads = [threading.Thread(target=mark, args=(i, s))
+               for i, s in enumerate((pg_store, second))]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=30)
+    assert not errors
+    nones = [r for r in results if r[0] is None]
+    assert len(nones) == 1
+    winner = nones[0]
+    loser = next(r for r in results if r is not winner)
+    assert loser[0] == winner[1]
+    undoable = loser[1] > loser[0]  # the loser moved the winner's mark on
+    assert pg_store.undo_last_seen(P, "oid", "INC 3", cutoff=loser[1],
+                                   previous=loser[0]) is undoable
+    assert pg_store.get_last_seen(P, "oid", "INC 3") == winner[1]  # never deleted
 
 
 # ====================================================================== locks (both)
@@ -1372,7 +1460,8 @@ def test_view_generation_moves_on_view_input_writes_only(store, clock):
     store.get_rfi_derived(P, [r["id"]]), store.view_rows(P, None), store.sync_health(P)
     assert store.view_generation(P) == g
     # writes views never read never move it
-    store.set_last_seen(P, "oid-1", "inc-3", clock())
+    _, stored = store.set_last_seen(P, "oid-1", "inc-3", clock())
+    assert store.undo_last_seen(P, "oid-1", "inc-3", cutoff=stored, previous=None)
     store.start_sync(P, "incremental")
     store.heartbeat(P, "incremental")
     store.finish_sync(P, "incremental", "ok", {}, [], None, clock())
@@ -1592,16 +1681,6 @@ def test_background_incremental_with_only_inaccessible_rfis_keeps_view_generatio
     assert store.view_generation(P) == g
 
 
-def test_rfi_folder_urns_per_project_live_only(store):
-    a = fx.make_rfi(virtualFolderUrn="urn:folder:a")
-    gone = fx.make_rfi(virtualFolderUrn="urn:folder:gone")
-    bare = fx.make_rfi()
-    store.upsert_detail_rows(P, [a, gone, bare])
-    store.upsert_detail_rows("other-project", [fx.make_rfi(virtualFolderUrn="urn:folder:b")])
-    store.mark_deleted(P, {gone["id"]})
-    assert store.rfi_folder_urns(P) == {"urn:folder:a"}
-    assert store.rfi_folder_urns("other-project") == {"urn:folder:b"}
-    assert store.rfi_folder_urns("nobody") == set()
 
 
 def test_candidate_stamp_uses_only_the_projects_own_connection(store, clock):
@@ -3038,7 +3117,7 @@ def test_upsert_after_migration_keeps_became_candidate_at(store, clock, rfi_fact
     assert store.get_rfi(P, out["id"]).became_candidate_at is None
 
 
-def test_scope_rows_ids_without_detail(store, rfi_factory):
+def test_scope_rows_ids(store, rfi_factory):
     store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
     rows = [rfi_factory(id=i) for i in ("b", "a", "C", "d")]
     store.upsert_search_rows(P, rows[:3] + [rfi_factory(id="x", status="closed")])
@@ -3046,7 +3125,6 @@ def test_scope_rows_ids_without_detail(store, rfi_factory):
     store.mark_deleted(P, {"b"})
     assert store.scope_ids(P) == {"a", "C", "d"}
     assert [r.data["id"] for r in store.scope_rows(P)] == ["C", "a", "d"]
-    assert store.scope_without_detail(P) == ["C", "a"]
     assert store.scope_ids("other-project") == set()
     assert store.scope_rows("other-project") == []
 
@@ -3747,7 +3825,7 @@ def test_migration_11_attachment_files_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[10] == (11, db._MIGRATION_ATTACHMENT_FILES)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 17))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 18))
     sql = db._MIGRATION_ATTACHMENT_FILES
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "NOT NULL"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3775,7 +3853,7 @@ def test_migration_14_history_inaccessible_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[13] == (14, db._MIGRATION_HISTORY_INACCESSIBLE)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 17))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 18))
     sql = db._MIGRATION_HISTORY_INACCESSIBLE
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3788,7 +3866,7 @@ def test_migration_16_history_attempts_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[15] == (16, db._MIGRATION_HISTORY_ATTEMPTS)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 17))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 18))
     sql = db._MIGRATION_HISTORY_ATTEMPTS
     # older code still running during a deploy keeps writing rfi_derived.history_attempted_at
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER"):
@@ -3801,6 +3879,28 @@ def test_migration_16_history_attempts_is_additive():
     assert "history_attempts" not in _VIEW_GENERATION_SQL
 
 
+def test_migration_17_audit_append_only_shape():
+    from backend import db
+    from tests.test_migrations_lint import problems
+
+    sql = db._MIGRATION_AUDIT_APPEND_ONLY
+    assert db.MIGRATIONS[16] == (17, sql)
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 18))
+    assert problems(sql) == []
+    for part in ("BEFORE UPDATE OR DELETE ON audit_log", "FOR EACH ROW",
+                 "BEFORE TRUNCATE ON audit_log", "FOR EACH STATEMENT",
+                 f"current_setting('{db.AUDIT_TRUNCATE_GUC}', true) = 'on'",
+                 f"current_database() ~ '{db.TEST_DB_PATTERN}'"):
+        assert part in sql, part
+    assert "CREATE OR REPLACE" not in sql  # a name clash fails loudly
+
+
+def test_migration_17_sets_lock_timeout():
+    from backend import db
+
+    assert db._MIGRATION_AUDIT_APPEND_ONLY.lstrip().startswith("SET LOCAL lock_timeout = '5s';")
+
+
 # ====================================================================== closed RFIs (migration 12)
 
 def test_migration_12_closed_rfis_is_additive():
@@ -3809,7 +3909,7 @@ def test_migration_12_closed_rfis_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[11] == (12, db._MIGRATION_CLOSED_RFIS)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 17))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 18))
     sql = db._MIGRATION_CLOSED_RFIS
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word

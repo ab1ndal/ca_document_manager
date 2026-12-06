@@ -90,6 +90,17 @@ row counts.
   `PG_TEST_DB` differs from `PG_DB` (both plain database names). A variable set in the
   environment, even empty, wins over the file (as Settings loads it).
 
+**Test database names.** `PG_TEST_DB` must be `*_test` or `*_test_<suffix>` (e.g. a per-plan
+`cadocmgr_test_smallbatch`, created once with `createdb -h localhost -p <PG_PORT> -U cadocmgr_app
+<name>`); the guard refuses any other name, and `db.truncate_all` refuses to run elsewhere.
+
+**"audit_log is append-only: TRUNCATE refused"** = your branch predates migration 17 (the
+audit-log guard) but the test database already has it: rebase onto the integration branch, or
+use your own `PG_TEST_DB`. To run the old branch anyway, as `cadocmgr_app` (the database owner;
+no superuser needed) run `DROP DATABASE cadocmgr_test WITH (FORCE)`, then
+`poetry run python scripts/local_db_setup.py` (it only creates a missing database; the old branch
+then migrates it to its own last version, a newer branch later migrates it to 17 again).
+
 ## Live database on purpose
 
 Only with the user's OK. Name the live settings and allow the remote host for this one command:

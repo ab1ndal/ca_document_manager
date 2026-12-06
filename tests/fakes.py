@@ -1134,10 +1134,6 @@ class InMemoryStore:
             return [self._frozen(project_id, rid, r) for rid, r in self._live(project_id)
                     if r.in_scope]
 
-    def scope_without_detail(self, project_id) -> list[str]:
-        with self._lock:
-            return [rid for rid, r in self._live(project_id) if r.in_scope and not r.has_detail]
-
     def _marked_live(self, project_id, groups=tuple(VIEW_GROUPS.values())):
         """(rid, row, derived entry) of live, in-scope, NYA-marked rows whose `view_group` is
         in `groups`, id order. Walks the derived entries (the group / mark test first), so a
@@ -1351,11 +1347,6 @@ class InMemoryStore:
                             {"before": cur["value"], "after": value})
             return version
 
-    def detail_states(self, project_id) -> dict:
-        with self._lock:
-            return {rid: (bool(r.has_detail), r.columns["acc_updated_at"])
-                    for rid, r in self._live(project_id)}
-
     def open_without_detail(self, project_id) -> list[str]:
         with self._lock:
             return [rid for rid, r in self._live(project_id)
@@ -1484,12 +1475,26 @@ class InMemoryStore:
         with self._lock:
             return self._visits.get((project_id, user_oid, view))
 
-    def set_last_seen(self, project_id, user_oid, view, cutoff) -> None:
+    def set_last_seen(self, project_id, user_oid, view, cutoff):
         with self._lock:
             key = (project_id, user_oid, view)
             cur = self._visits.get(key)
             if cur is None or cutoff > cur:
                 self._visits[key] = cutoff
+            return cur, self._visits[key]
+
+    def undo_last_seen(self, project_id, user_oid, view, *, cutoff, previous) -> bool:
+        with self._lock:
+            key = (project_id, user_oid, view)
+            if self._visits.get(key) != cutoff:
+                return False
+            if previous is None:
+                del self._visits[key]
+            elif previous < cutoff:
+                self._visits[key] = previous
+            else:
+                return False
+            return True
 
     def copy_visits(self, project_id, mapping) -> int:
         with self._lock:
@@ -1831,11 +1836,6 @@ class InMemoryStore:
                             catalog_audit_detail(key, option_id, before, after))
             return cat["version"]
 
-    def rfi_folder_urns(self, project_id) -> set[str]:
-        with self._lock:
-            return {r.data["virtualFolderUrn"] for _, r in self._live(project_id)
-                    if r.data.get("virtualFolderUrn")}
-
     def get_rfi_data_version(self, project_id) -> str:
         with self._lock:
             rows = [r for (p, _), r in self._rfis.items() if p == project_id]
@@ -1926,16 +1926,17 @@ class InMemoryStore:
 # views never read. Every other public method moves it after it ran (raised too).
 _GENERATION_NEUTRAL = frozenset({
     "raw_tokens", "connection_generation", "refresh_locked", "project_row_counts",
-    "member_role", "memberships", "scope_ids", "scope_rows", "scope_without_detail",
+    "member_role", "memberships", "scope_ids", "scope_rows",
     "view_rows", "view_group_counts", "view_health", "history_unread_ids", "rfi_marks",
-    "detail_due", "nonterminal_without_detail", "detail_states", "open_without_detail",
+    "detail_due", "nonterminal_without_detail", "open_without_detail",
     "candidate_ids", "open_candidates", "find_rfis_by_number", "all_ids",
     "list_live_statuses", "sync_health", "received_backlog", "stale_history_ids",
-    "rfi_folder_urns", "try_sync_lock", "view_generation", "rfi_versions",
+    "try_sync_lock", "view_generation", "rfi_versions",
     "rfi_rows_versioned",
     # writes no view reads
     "set_raw_tokens", "reseal_tokens", "create_oauth_state", "consume_oauth_state",
-    "add_audit", "start_sync", "heartbeat", "finish_sync", "set_last_seen", "copy_visits",
+    "add_audit", "start_sync", "heartbeat", "finish_sync", "set_last_seen", "undo_last_seen",
+    "copy_visits",
     "set_crawl_signatures", "record_shadow",
     # bookkeeping views never read (`history_attempts`); a mark moves it only when it changes
     "history_attempted", "set_history_attempted", "set_history_inaccessible",

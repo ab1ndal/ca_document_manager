@@ -1435,10 +1435,6 @@ class Store(Protocol):
         """Live in-scope rows, ordered by id (byte order)."""
         ...
 
-    def scope_without_detail(self, project_id: str) -> list[str]:
-        """Ids of live in-scope rows never read in detail, ordered by id (byte order)."""
-        ...
-
     # view groups (conditions mode): the list = live AND in_scope AND marked
     def view_rows(self, project_id: str, group: int | None) -> list[StoredRfi]:
         """Live, in-scope, NYA-marked (`nya_first_seen_at` set), not ignored (`is_ignored`:
@@ -1564,11 +1560,6 @@ class Store(Protocol):
         update, then id (byte order)."""
         ...
 
-    def detail_states(self, project_id: str) -> dict[str, tuple[bool, datetime | None]]:
-        """rfi_id -> (has_detail, acc_updated_at) of every live row, in one read (the
-        sync's pre-run detail state)."""
-        ...
-
     def open_without_detail(self, project_id: str) -> list[str]: ...
     def candidate_ids(self, project_id: str, user_id: str) -> set[str]: ...
     def open_candidates(self, project_id: str, user_id: str) -> list[StoredRfi]: ...
@@ -1604,7 +1595,17 @@ class Store(Protocol):
     # visits
     def get_last_seen(self, project_id: str, user_oid: str, view: str) -> datetime | None: ...
     def set_last_seen(self, project_id: str, user_oid: str, view: str,
-                      cutoff: datetime) -> None: ...
+                      cutoff: datetime) -> tuple[datetime | None, datetime]:
+        """Moves the user's mark forward to `cutoff` (never back). Returns (previous, stored):
+        the mark before this call (None = none) and the mark stored after it
+        (= max(previous, cutoff)). Race-free: concurrent calls never both see previous=None."""
+        ...
+    def undo_last_seen(self, project_id: str, user_oid: str, view: str, *,
+                       cutoff: datetime, previous: datetime | None) -> bool:
+        """Puts the mark back to `previous` only if it is still exactly `cutoff` (nothing moved
+        it since) and `previous` is earlier than `cutoff`; `previous=None` removes the mark.
+        True = restored."""
+        ...
     def copy_visits(self, project_id: str, mapping: dict[str, str]) -> int:
         """Copy every user's visit of view key `old` to `new` for each `old -> new` (the old
         rows stay); an existing `new` row keeps the later time. Returns the rows inserted or
@@ -1797,10 +1798,6 @@ class Store(Protocol):
     def rfi_rows_versioned(self, project_id: str, ids) -> dict[str, tuple[str, StoredRfi, bool]]:
         """Live rows of `ids` (None = every live row) -> `(version, row, in_scope)`, each
         version read with its row (as `rfi_versions` would list it)."""
-        ...
-
-    def rfi_folder_urns(self, project_id: str) -> set[str]:
-        """`virtualFolderUrn` of every non-deleted RFI of the project (download allow-list)."""
         ...
 
     # locks

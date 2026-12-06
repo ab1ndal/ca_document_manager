@@ -1,5 +1,5 @@
-import React, { useId } from "react";
-import { AlertTriangle, CheckCircle2, Info, X, XCircle } from "lucide-react";
+import React, { useEffect, useId, useRef, useState } from "react";
+import { AlertTriangle, Check, CheckCircle2, Copy, Info, X, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -49,6 +49,57 @@ export function Facts({ rows }) {
         </React.Fragment>
       ))}
     </dl>
+  );
+}
+
+const COPIED_MS = 2000;
+
+/**
+ * A value the user hands to someone else (e.g. the app id for ACC): read-only, selectable, with
+ * Copy. Without a clipboard (non-secure origin, blocked) the text is selected so Ctrl+C works.
+ * `name` is what the toasts call it ("Client id"), `label` names the field for screen readers.
+ */
+export function CopyValue({ value, name, label, onToast }) {
+  const field = useRef(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!copied) return undefined;
+    const t = setTimeout(() => setCopied(false), COPIED_MS);
+    return () => clearTimeout(t);
+  }, [copied]);
+
+  const selectAll = () => {
+    field.current?.focus();
+    field.current?.select();
+  };
+  const copy = async () => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("no clipboard");
+      await navigator.clipboard.writeText(value);
+      setCopied(true);
+      onToast?.(`${name} copied.`, "success");
+    } catch {
+      selectAll();
+      onToast?.(`Couldn't copy — the ${name.toLowerCase()} is selected, press Ctrl+C.`, "error");
+    }
+  };
+
+  return (
+    <div className="flex max-w-md items-center gap-2">
+      <input
+        ref={field}
+        readOnly
+        value={value}
+        aria-label={label}
+        onFocus={(e) => e.target.select()}
+        className="h-8 min-w-0 flex-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 font-mono text-xs text-slate-800 selection:bg-sky-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
+      />
+      <Button type="button" variant="outline" size="sm" onClick={copy} aria-live="polite">
+        {copied ? <Check aria-hidden="true" className="text-emerald-600" /> : <Copy aria-hidden="true" />}
+        {copied ? "Copied" : "Copy"}
+      </Button>
+    </div>
   );
 }
 

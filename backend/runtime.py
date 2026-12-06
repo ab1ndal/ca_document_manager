@@ -353,7 +353,7 @@ def _error_text(e: BaseException) -> str:
 
 _PROJECT_WRITE = re.compile(r"^/api/projects/([^/]+)/(.+)$")
 # project POSTs that write nothing views read (or whose sync kicks the pre-warm itself)
-_NO_PREWARM = re.compile(r"^(views/refresh|sync|views/[^/]+/seen|conditions/try"
+_NO_PREWARM = re.compile(r"^(views/refresh|sync|views/[^/]+/seen(/undo)?|conditions/try"
                          r"|conditions/tags/parse|audit/export)$")
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 

@@ -10,7 +10,7 @@ import { makeFieldComparator, makeTextComparator } from "@/lib/sortCompare";
 import { NAME_MISSING, NAME_MISSING_HINT, columnHeader } from "@/lib/fieldCatalog";
 import { activeFlagDefs, flagChip, rowFlagDefs, topFlagDef } from "@/lib/flags";
 import { paletteEntry } from "@/lib/highlightPalette";
-import { downloadErrorText, fetchRfiZip, saveBlob } from "@/lib/attachments";
+import { downloadErrorText, fetchRfiZip, isBusyError, saveBlob } from "@/lib/attachments";
 
 ModuleRegistry.registerModules([AllCommunityModule]);
 const STATUS_KEYS = new Set(["status", "previousStatus"]);
@@ -44,10 +44,11 @@ const TextCell = ({ value, valueFormatted, clamp, tooltip }) => {
 };
 
 // Every file of the RFI as one zip (the server resolves the folder from the RFI id).
-const DownloadCell = (props) => {
+export const DownloadCell = (props) => {
   const hasFolder = !!props.value; // virtualFolderUrn: only tells whether there is a folder
   const rfiId = props.data?.id;
-  const customIdentifier = props.data?.customIdentifier || "RFI";
+  const number = props.data?.customIdentifier || "";
+  const customIdentifier = number || "RFI";
   const { api, onToast, canDownload } = props.context || {};
   const [loading, setLoading] = useState(false);
 
@@ -58,7 +59,8 @@ const DownloadCell = (props) => {
       setLoading(true);
       saveBlob(await fetchRfiZip(api, { rfiId }), `${customIdentifier}.zip`);
     } catch (e) {
-      onToast?.(downloadErrorText(e, customIdentifier), "error");
+      // busy is temporary: a warning that says when to retry, not an error
+      onToast?.(downloadErrorText(e, number), isBusyError(e) ? "warning" : "error");
     } finally {
       setLoading(false);
     }

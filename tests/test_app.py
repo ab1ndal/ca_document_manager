@@ -11,7 +11,7 @@ import re
 import threading
 import time
 import zipfile
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
@@ -27,6 +27,7 @@ from backend.app import RefreshCoordinator, Scheduler, create_app
 from backend.auth import User
 from backend.errors import AccAuthExpired, AccError, AuthRequired, ServiceUnavailable
 from backend.projects import ProjectRuntime
+from backend.rfi_columns import parse_ts
 from backend.settings import Settings
 from backend.store import DiscoveredField
 from backend.sync import NO_PICK_CHECK, run_sync
@@ -199,6 +200,8 @@ PROTECTED = [
     ("GET", f"{BASE}/views/INC%203", None, "view"),
     ("POST", f"{BASE}/views/INC%203/decisions", DECISION, "decide"),
     ("POST", f"{BASE}/views/INC%203/seen", {"cutoff": "2026-11-25T12:00:00+00:00"}, "view"),
+    ("POST", f"{BASE}/views/INC%203/seen/undo",
+     {"cutoff": "2026-11-25T12:00:00+00:00", "previous": None}, "view"),
     ("POST", f"{BASE}/views/refresh", None, "view"),
     ("POST", f"{BASE}/sync", None, "view"),
     ("GET", f"{BASE}/rfis/attributes", None, "view"),
@@ -844,7 +847,9 @@ def test_connection_detail_hidden_from_staff(env, clock):
         assert r.status_code == 200
         assert r.json() == {"connected": True, "accountName": "NYA", "accountEmail": None,
                             "connectedAt": clock().isoformat(), "connectedBy": "system",
-                            "lastSyncAt": None, "lastError": None}
+                            "lastSyncAt": None, "lastError": None,
+                            "apsClientId": env.app.state.settings.aps_client_id}
+        assert r.json()["apsClientId"]  # the id the owner's ACC admin must allow
     env.store.start_sync(P, "incremental")
     env.store.finish_sync(P, "incremental", "ok", {}, [], None, None)
     clock.advance(minutes=1)
@@ -1354,6 +1359,37 @@ def test_decision_conflict_409_with_row(env):
                          json={"cutoff": "not a date"}).status_code == 400
 
 
+def test_seen_undo_route(env, clock):
+    url = f"{BASE}/views/INC%203/seen"
+    first = env.http.post(url, headers=AUTH, json={"cutoff": fx.iso(clock())})
+    assert first.status_code == 200
+    one = first.json()
+    assert one["ok"] and one["previous"] is None and one["undoable"] is True
+    clock.advance(minutes=5)
+    two = env.http.post(url, headers=AUTH, json={"cutoff": fx.iso(clock())}).json()
+    assert two["previous"] == one["cutoff"] and two["undoable"] is True
+    # an older tab: nothing moves, no Undo offered
+    stale = env.http.post(url, headers=AUTH, json={"cutoff": one["cutoff"]}).json()
+    assert stale == {"ok": True, "previous": two["cutoff"], "cutoff": two["cutoff"],
+                     "undoable": False}
+
+    undo = {"cutoff": two["cutoff"], "previous": two["previous"]}
+    r = env.http.post(f"{url}/undo", headers=AUTH, json=undo)
+    assert r.status_code == 200 and r.json() == {"ok": True}
+    assert env.store.get_last_seen(P, "oid-user", "INC 3") == parse_ts(one["cutoff"])
+    r = env.http.post(f"{url}/undo", headers=AUTH, json=undo)  # already undone: moved
+    assert r.status_code == 409 and r.json() == {"error": "seen_moved"}
+    for bad in ({"cutoff": "not a date", "previous": None},
+                {"cutoff": one["cutoff"], "previous": "nope"},
+                {"cutoff": one["cutoff"], "previous": two["cutoff"]}):
+        assert env.http.post(f"{url}/undo", headers=AUTH, json=bad).status_code == 400
+    assert env.store.get_last_seen(P, "oid-user", "INC 3") == parse_ts(one["cutoff"])
+    r = env.http.post(f"{url}/undo", headers=AUTH, json={"cutoff": one["cutoff"],
+                                                          "previous": None})
+    assert r.status_code == 200
+    assert env.store.get_last_seen(P, "oid-user", "INC 3") is None
+
+
 def test_acc_disconnected_409(env):
     rfi = fx.make_rfi(virtualFolderUrn="urn:f")
     env.store.upsert_detail_rows(P, [rfi])
@@ -1525,6 +1561,25 @@ def test_attachments_listing_records_failure_falls_back(env):
     assert r.status_code == 200
     assert [f["name"] for f in r.json()["files"]] == [
         "L2 HSS support.pdf", "Attachment 2.pdf", "Attachment 3.pdf"]
+
+
+def test_attachment_file_has_a_deadline(env, monkeypatch):
+    """One file stops at its server deadline (counted from before the folder listing, as the
+    zip's): 502 acc_error with no ACC text, the download slot given back, nothing audited."""
+    from backend import attachments
+    rfi = _files_env(env)
+    ref = env.http.get(f"{BASE}/rfis/{rfi['id']}/attachments",
+                       headers=AUTH).json()["files"][0]["ref"]
+    monkeypatch.setattr(attachments, "FILE_DEADLINE_SECONDS", -1.0)  # already past
+    audits = len(env.store.list_audit(P, 50))
+    r = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/file", headers=AUTH,
+                      json={"ref": ref})
+    assert r.status_code == 502 and r.json() == {"error": "acc_error", "status": 0}
+    assert len(env.store.list_audit(P, 50)) == audits
+    monkeypatch.setattr(attachments, "FILE_DEADLINE_SECONDS", 100.0)
+    for _ in range(attachments.DOWNLOAD_SLOTS + 1):  # every slot was given back
+        assert env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/file", headers=AUTH,
+                             json={"ref": ref}).status_code == 200
 
 
 def test_attachment_file_name_header_is_safe(env):
@@ -2078,11 +2133,83 @@ def test_scheduler_full_only_in_offhours_window(env, clock):
     assert _tick_and_join(sch, env.coord)["mode"] == "incremental"
 
 
-def test_scheduler_full_overdue_runs_outside_window(env, clock):
+def test_scheduler_full_overdue_waits_for_next_window(env, clock):
     sch = _app_scheduler(env, clock, wait=lambda t: True)
     _tick_and_join(sch, env.coord)  # first full at 04:00 PT
-    clock.advance(hours=49)  # 05:00 PT, > 2x interval overdue (window missed, e.g. host asleep)
+    clock.advance(hours=49)  # 05:00 PT, window missed (e.g. host asleep): never outside 01-05
+    assert _tick_and_join(sch, env.coord)["mode"] == "incremental"
+    clock.advance(hours=20)  # 01:00 PT next night: the missed full sync catches up
     assert _tick_and_join(sch, env.coord)["mode"] == "full"
+
+
+def _full_sch(clock, last_pt=None):
+    """Scheduler whose project A had its last full success at `last_pt` (Pacific wall time)."""
+    from backend.scheduler import FULL_SYNC_TZ
+    rts = _runtimes("A")
+    sch, store = _multi(clock, rts)
+    if last_pt is not None:
+        at = clock()
+        clock.set(last_pt.replace(tzinfo=FULL_SYNC_TZ).astimezone(timezone.utc))
+        store.start_sync("A", "full")
+        store.finish_sync("A", "full", "ok", {}, [], None, None)
+        clock.set(at)
+    return sch
+
+
+def _pt(*a):
+    from backend.scheduler import FULL_SYNC_TZ
+    return datetime(*a, tzinfo=FULL_SYNC_TZ).astimezone(timezone.utc)
+
+
+def test_full_due_anchored_to_window_not_age():
+    """A full sync that finished late (04:30 PT) is due again at 01:00 PT the next night, not
+    24 h later (the start time used to drift later each day and slip past 05 PT)."""
+    from tests.fakes import FakeClock
+    clock = FakeClock(_pt(2026, 12, 4, 1, 0))
+    sch = _full_sch(clock, datetime(2026, 12, 3, 4, 30))
+    assert sch.full_due("A") is True
+    # already ran inside today's window: not due again today
+    sch = _full_sch(clock, datetime(2026, 12, 4, 1, 0))
+    clock.set(_pt(2026, 12, 4, 4, 59))
+    assert sch.full_due("A") is False
+    # outside the window never, however old
+    clock.set(_pt(2026, 12, 9, 5, 0))
+    assert sch.full_due("A") is False
+    clock.set(_pt(2026, 12, 9, 0, 59))
+    assert sch.full_due("A") is False
+    clock.set(_pt(2026, 12, 9, 1, 0))
+    assert sch.full_due("A") is True
+
+
+def test_full_due_dst_safe():
+    from tests.fakes import FakeClock
+    # spring forward 2027-03-14: last full 01:30 PT the night before, 23.5 h old
+    clock = FakeClock(_pt(2027, 3, 14, 1, 0))
+    assert _full_sch(clock, datetime(2027, 3, 13, 1, 30)).full_due("A") is True
+    clock.set(_pt(2027, 3, 14, 4, 59))  # 04:59 PDT, still inside the window
+    assert _full_sch(clock, datetime(2027, 3, 14, 1, 10)).full_due("A") is False
+    # fall back 2026-11-01 (25 h day): 01:30 PDT ran, 01:30 PST (same wall day) is not due
+    clock = FakeClock(datetime(2026, 11, 1, 9, 30, tzinfo=timezone.utc))  # 01:30 PST
+    assert _full_sch(clock, datetime(2026, 11, 1, 1, 10)).full_due("A") is False
+    clock.set(datetime(2026, 11, 2, 9, 0, tzinfo=timezone.utc))  # 01:00 PST next day
+    assert _full_sch(clock, datetime(2026, 11, 1, 1, 10)).full_due("A") is True
+
+
+def test_full_every_counts_whole_days():
+    """FULL_SYNC_EVERY_SECONDS keeps its meaning in whole days: 172800 = every other night."""
+    from tests.fakes import FakeClock
+    clock = FakeClock(_pt(2026, 12, 4, 1, 0))
+    rts = _runtimes("A")
+    store = InMemoryStore(now=clock)
+    sch = Scheduler(lambda: list(rts.values()), store, every=600, full_every=2 * 86400,
+                    now=clock, incremental_hours=None)
+    clock.set(_pt(2026, 12, 3, 4, 30))
+    store.start_sync("A", "full")
+    store.finish_sync("A", "full", "ok", {}, [], None, None)
+    clock.set(_pt(2026, 12, 4, 1, 0))
+    assert sch.full_due("A") is False
+    clock.set(_pt(2026, 12, 5, 1, 0))
+    assert sch.full_due("A") is True
 
 
 def test_scheduler_full_when_older_than_interval(env, clock):
@@ -3398,7 +3525,8 @@ def test_downloads_busy_when_slots_full_or_acc_paused(env, monkeypatch):
         calls = len(env.acc.calls)
         for r in (env.http.post(zip_path, headers=AUTH),
                   env.http.post(file_req[0], headers=AUTH, json=file_req[1])):
-            assert r.status_code == 503 and r.json() == {"error": "busy"}
+            assert r.status_code == 503
+            assert r.json() == {"error": "busy", "retryAfter": attachments.BUSY_RETRY_SECONDS}
             assert r.headers["retry-after"] == str(attachments.BUSY_RETRY_SECONDS)
         assert len(env.acc.calls) == calls
     finally:
@@ -3408,7 +3536,8 @@ def test_downloads_busy_when_slots_full_or_acc_paused(env, monkeypatch):
     try:
         RATE_PAUSE.extend(time.monotonic() + 30)
         r = env.http.post(zip_path, headers=AUTH)
-        assert r.status_code == 503 and r.json() == {"error": "busy"}
+        assert r.status_code == 503 and r.json()["error"] == "busy"
+        assert 28 <= r.json()["retryAfter"] <= 30
         assert 28 <= int(r.headers["retry-after"]) <= 30
     finally:
         RATE_PAUSE.reset()

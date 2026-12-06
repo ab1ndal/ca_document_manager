@@ -1879,14 +1879,6 @@ class PostgresStore:
                 " ORDER BY id COLLATE \"C\"", (project_id,)).fetchall()
         return [(ident, attrs if isinstance(attrs, list) else []) for ident, attrs in rows]
 
-    def rfi_folder_urns(self, project_id) -> set[str]:
-        with self._tx() as conn:
-            rows = conn.execute(
-                "SELECT DISTINCT data->>'virtualFolderUrn' FROM rfis"
-                " WHERE project_id = %s AND deleted_at IS NULL"
-                "   AND COALESCE(data->>'virtualFolderUrn', '') <> ''", (project_id,)).fetchall()
-        return {r[0] for r in rows}
-
     # ------------------------------------------------------------ decisions
 
     def get_decisions(self, project_id, increment) -> dict[str, Decision]:
@@ -2170,14 +2162,6 @@ class PostgresStore:
                 (project_id,)).fetchall()
         return [_rfi(r) for r in rows]
 
-    def scope_without_detail(self, project_id) -> list[str]:
-        with self._tx() as conn:
-            rows = conn.execute(
-                "SELECT id FROM rfis WHERE project_id = %s AND deleted_at IS NULL"
-                " AND in_scope AND NOT has_detail ORDER BY id COLLATE \"C\"",
-                (project_id,)).fetchall()
-        return [r[0] for r in rows]
-
     # the view list: live AND in_scope AND marked AND not ignored (rfi_derived_view_group
     # index)
     _VIEW_WHERE = ("r.project_id = %(pid)s AND r.deleted_at IS NULL AND r.in_scope"
@@ -2357,13 +2341,6 @@ class PostgresStore:
             conn.execute("UPDATE projects SET involvement_hash = %s WHERE id = %s",
                          (involvement_hash, project_id))
         return {"marked": int(marked), "regrouped": int(regrouped)}
-
-    def detail_states(self, project_id) -> dict[str, tuple[bool, datetime | None]]:
-        with self._tx() as conn:
-            rows = conn.execute(
-                "SELECT id, has_detail, acc_updated_at FROM rfis"
-                " WHERE project_id = %s AND deleted_at IS NULL", (project_id,)).fetchall()
-        return {r[0]: (bool(r[1]), r[2]) for r in rows}
 
     def open_without_detail(self, project_id) -> list[str]:
         with self._tx() as conn:
@@ -2554,14 +2531,46 @@ class PostgresStore:
                 (project_id, user_oid, view)).fetchone()
         return row[0] if row else None
 
-    def set_last_seen(self, project_id, user_oid, view, cutoff) -> None:
+    def set_last_seen(self, project_id, user_oid, view, cutoff):
+        # Lock-then-insert-or-update, not one CTE: `SELECT ... FOR UPDATE` locks nothing when
+        # the row does not exist, so two concurrent first marks would both report None and the
+        # loser's Undo would delete the winner's mark.
+        key = {"p": project_id, "u": user_oid, "v": view, "c": cutoff}
+        locked = ("SELECT last_seen_at FROM user_visits"
+                  " WHERE project_id = %(p)s AND user_oid = %(u)s AND view = %(v)s FOR UPDATE")
         with self._tx() as conn:
-            conn.execute(
-                "INSERT INTO user_visits (project_id, user_oid, view, last_seen_at)"
-                " VALUES (%s, %s, %s, %s)"
-                " ON CONFLICT (project_id, user_oid, view) DO UPDATE"
-                " SET last_seen_at = GREATEST(user_visits.last_seen_at, excluded.last_seen_at)",
-                (project_id, user_oid, view, cutoff))
+            row = conn.execute(locked, key).fetchone()
+            if row is None:
+                made = conn.execute(
+                    "INSERT INTO user_visits (project_id, user_oid, view, last_seen_at)"
+                    " VALUES (%(p)s, %(u)s, %(v)s, %(c)s)"
+                    " ON CONFLICT (project_id, user_oid, view) DO NOTHING"
+                    " RETURNING last_seen_at", key).fetchone()
+                if made is not None:
+                    return None, made[0]
+                # a concurrent first mark won (ON CONFLICT waited for its commit): its value
+                row = conn.execute(locked, key).fetchone()
+            stored = conn.execute(
+                "UPDATE user_visits SET last_seen_at = GREATEST(last_seen_at, %(c)s)"
+                " WHERE project_id = %(p)s AND user_oid = %(u)s AND view = %(v)s"
+                " RETURNING last_seen_at", key).fetchone()[0]
+        return row[0], stored
+
+    def undo_last_seen(self, project_id, user_oid, view, *, cutoff, previous) -> bool:
+        key = {"p": project_id, "u": user_oid, "v": view, "c": cutoff, "prev": previous}
+        with self._tx() as conn:
+            if previous is None:
+                cur = conn.execute(
+                    "DELETE FROM user_visits WHERE project_id = %(p)s AND user_oid = %(u)s"
+                    " AND view = %(v)s AND last_seen_at = %(c)s", key)
+            elif previous >= cutoff:
+                return False
+            else:
+                cur = conn.execute(
+                    "UPDATE user_visits SET last_seen_at = %(prev)s"
+                    " WHERE project_id = %(p)s AND user_oid = %(u)s AND view = %(v)s"
+                    " AND last_seen_at = %(c)s", key)
+            return cur.rowcount == 1
 
     def copy_visits(self, project_id, mapping) -> int:
         n = 0

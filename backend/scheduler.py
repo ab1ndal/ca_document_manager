@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import threading
 from datetime import datetime, timedelta
+from datetime import time as dtime
 from typing import Callable
 from zoneinfo import ZoneInfo
 
@@ -17,8 +18,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_SYNC_EVERY = 600
 DEFAULT_FULL_SYNC_EVERY = 86400
 # The daily full sync holds the sync lock for minutes, during which on-open refreshes cannot run
-# a delta. Keep it out of the working day: only between these Pacific hours, unless it never ran
-# or is more than 2x overdue (window missed, e.g. host asleep).
+# a delta. Keep it out of the working day: only between these Pacific hours (unless it never
+# ran); a missed window (e.g. host asleep) catches up in the next one.
 FULL_SYNC_TZ = ZoneInfo("America/Los_Angeles")
 DEFAULT_FULL_SYNC_HOURS = (1, 5)  # [start, end) local hour
 # Scheduled incremental syncs run only in working hours (Pacific). Outside them only a user's
@@ -45,8 +46,8 @@ FIRST_TICK_SECONDS = 60  # scheduler: first tick this long after start
 class Scheduler:
     """Fixed-interval, non-blocking sync scheduler over projects. Every `every` seconds each
     project returned by `projects()` gets an incremental, or a full sync when its last full
-    success is missing, or older than `full_every` and the Pacific hour is in `full_hours`, or
-    older than 2x `full_every`. Syncs are started with `runtime.sync.start(mode)` and never
+    success is missing, or (Pacific hour in `full_hours`) before this night's window start
+    (`full_every` in whole days, see `full_due`). Syncs are started with `runtime.sync.start(mode)` and never
     waited for, so one slow or failing project never delays another's start.
 
     Per tick and project: `"running"` (its coordinator already has a job - scheduled or a user
@@ -74,6 +75,8 @@ class Scheduler:
         self.store = store
         self.every = every
         self.full_every = full_every
+        # whole Pacific nights between full syncs (86400 = every night; under a day = nightly)
+        self.full_days = max(1, round(full_every / 86400))
         self.full_hours = full_hours
         self.incremental_hours = incremental_hours
         self.max_concurrent = max(1, int(max_concurrent))
@@ -86,16 +89,20 @@ class Scheduler:
         self.thread: threading.Thread | None = None
 
     def full_due(self, project_id: str) -> bool:
+        """Never had a full success: due now (a new project needs its data). Otherwise only
+        inside `full_hours` (Pacific, DST-safe) and only when the last success is before
+        today's window start, less `full_days - 1` days: once per Pacific night whatever time
+        the last one finished (no drift), a missed window catches up in the next window."""
         st = self.store.get_sync_state(project_id, "full") or {}
         last = st.get("last_success_at")
         if last is None:
             return True
-        age = self.now() - last
-        if age >= timedelta(seconds=2 * self.full_every):
-            return True
+        now_pt = self.now().astimezone(FULL_SYNC_TZ)
         start, end = self.full_hours
-        return (age >= timedelta(seconds=self.full_every)
-                and start <= self.now().astimezone(FULL_SYNC_TZ).hour < end)
+        if not start <= now_pt.hour < end:
+            return False
+        window_start = datetime.combine(now_pt.date(), dtime(start), tzinfo=FULL_SYNC_TZ)
+        return last < window_start - timedelta(days=self.full_days - 1)
 
     def incremental_due(self) -> bool:
         """Scheduled incrementals only inside `incremental_hours` (Pacific; None = always)."""

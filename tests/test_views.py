@@ -1054,3 +1054,33 @@ def test_get_view_reads_the_project_row_once(store, monkeypatch):
     monkeypatch.setattr(store, "get_project", lambda pid: calls.append(pid) or real(pid))
     svc.get_view("INC 3", ALICE)
     assert len(calls) == 1
+
+
+def test_mark_seen_returns_previous_and_undo(clock, svc, store):
+    from backend.rfi_columns import parse_ts
+
+    first = svc.mark_seen("INC 3", ALICE, clock())
+    assert first == {"previous": None, "cutoff": clock().isoformat(), "undoable": True}
+    clock.advance(minutes=5)
+    # a cutoff after "now" is clamped: the answer is what was stored, not what was asked
+    second = svc.mark_seen("INC 3", ALICE, clock() + timedelta(hours=1))
+    assert second == {"previous": first["cutoff"], "cutoff": clock().isoformat(),
+                      "undoable": True}
+    assert svc.undo_seen("INC 3", ALICE, second["cutoff"], second["previous"]) is True
+    assert store.get_last_seen(P, ALICE.oid, "INC 3") == parse_ts(first["cutoff"])
+    assert svc.undo_seen("INC 3", ALICE, second["cutoff"], second["previous"]) is False
+    assert svc.undo_seen("INC 3", ALICE, first["cutoff"], None) is True
+    assert store.get_last_seen(P, ALICE.oid, "INC 3") is None
+    for cutoff, previous in (("nope", None), (first["cutoff"], "nope"),
+                             (first["cutoff"], first["cutoff"]), (None, None)):
+        with pytest.raises(ValueError):
+            svc.undo_seen("INC 3", ALICE, cutoff, previous)
+
+
+def test_backwards_mark_is_not_undoable(clock, svc, store):
+    stored = svc.mark_seen("INC 3", ALICE, clock())["cutoff"]
+    stale = svc.mark_seen("INC 3", ALICE, clock() - timedelta(hours=1))  # an older tab
+    assert stale == {"previous": stored, "cutoff": stored, "undoable": False}
+    with pytest.raises(ValueError):  # previous == cutoff: never a valid undo
+        svc.undo_seen("INC 3", ALICE, stale["cutoff"], stale["previous"])
+    assert store.get_last_seen(P, ALICE.oid, "INC 3") == clock()

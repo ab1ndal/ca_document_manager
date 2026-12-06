@@ -23,7 +23,8 @@ from backend.conditions.tags import normalize
 from backend.fields import attr_values, epoch_ms_date, search_text
 from backend.inc3_log import PT, calendar_date
 from backend.inc3_log import pt_date as _instant_pt_date
-from backend.store import OPEN_STATUSES, fold_name
+from backend.rfi_rules import STATUS_GROUPS
+from backend.store import fold_name
 
 __all__ = [
     "CLOSED_STATUSES", "PSEUDO_FIELDS", "PT", "RECEIVED_KEY", "STATUS_GROUPS", "date_values",
@@ -35,15 +36,6 @@ RECEIVED_KEY = "receivedByNyaAt"
 ANY_TEXT_KEY = "anyText"
 DAYS_OPEN_KEY = "daysOpen"
 
-STATUS_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("Open", tuple(OPEN_STATUSES)),
-    ("Answered", ("answered", "answeredManager", "answeredRev1", "answeredRev2")),
-    ("Closed", ("closed",)),
-    ("Void", ("void",)),
-    ("Draft", ("draft",)),
-    ("Submitted", ("submitted",)),
-    ("Rejected", ("rejected",)),
-)
 CLOSED_STATUSES = ("closed", "void")
 
 _PERSON_ID_KEYS = ("id", "oxygenId", "autodeskId")
