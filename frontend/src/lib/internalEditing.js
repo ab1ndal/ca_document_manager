@@ -1,0 +1,79 @@
+// Inline editing of NYA cells: the words and the pure pieces the table, the hook and the page share.
+import { displayInternal, sameInternalValue } from "@/lib/internalColumns";
+
+export const EDIT_HELP = "Click a row to read the full RFI. Double-click or press Enter on an NYA cell to edit it.";
+export const HEADER_TIP_EDIT = "Your team's column. Double-click a cell to edit.";
+export const HEADER_TIP_READ = "Your team's column (view only)";
+export const NOT_SAVED = "Not saved";
+export const CONFLICT_MARK = "Your change wasn't saved";
+export const CUT_MARK = "Shortened here; open the RFI to read the full text.";
+
+/** "1 change not saved" / "2 changes not saved". */
+export const unsavedText = (n) => `${n} ${n === 1 ? "change" : "changes"} not saved`;
+
+/** Edits that still need the user: failed or conflict (saving ones settle on their own). */
+export const openProblems = (edits) =>
+  Object.values(edits || {}).filter((e) => e.status === "failed" || e.status === "conflict");
+
+/**
+ * The table's rows with pending edits shown: only rows with an edit get a new object
+ * ({...row, [key]: mine, _editState: {[key]: status}}); every other row keeps its identity.
+ */
+export function rowsWithEdits(rows, edits) {
+  const list = Object.values(edits || {});
+  if (!list.length || !Array.isArray(rows)) return rows;
+  const byRow = new Map();
+  for (const e of list) {
+    if (!byRow.has(e.rfiId)) byRow.set(e.rfiId, []);
+    byRow.get(e.rfiId).push(e);
+  }
+  return rows.map((r) => {
+    const mine = byRow.get(r.id);
+    if (!mine) return r;
+    const next = { ...r, _editState: { ...(r._editState || {}) } };
+    for (const e of mine) {
+      if (e.value === null || e.value === undefined) delete next[e.key];
+      else next[e.key] = e.value;
+      next._editState[e.key] = e.status;
+    }
+    return next;
+  });
+}
+
+/** The time of a change in the user's words ("2:14 PM" today, else "03/14/2026"). */
+export function changeTime(iso, now = new Date()) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toDateString() === now.toDateString()
+    ? d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })
+    : d.toLocaleDateString("en-US", { month: "2-digit", day: "2-digit", year: "numeric" });
+}
+
+const ident = (row) => (row?.customIdentifier ? `RFI ${row.customIdentifier}` : "this RFI");
+
+/**
+ * What a failed save means, by the server's error code (never by error class):
+ * {kind: "conflict" | "archived" | "not_in_view" | "invalid" | "failed", toast}.
+ */
+export function classifySaveError(err, column, row) {
+  const code = err?.body?.error;
+  const name = column?.name || "this column";
+  if (code === "conflict") {
+    const who = err.body.updatedBy || "Someone";
+    const at = changeTime(err.body.updatedAt);
+    return { kind: "conflict", toast: `${who} changed ${name}${at ? ` at ${at}` : ""}. Your text is kept: Review.` };
+  }
+  if (code === "column_archived") return { kind: "archived", toast: `This column was archived; your value for ${ident(row)} is kept.` };
+  if (code === "not_in_view") return { kind: "not_in_view", toast: "This RFI is no longer in this view." };
+  if (err?.status === 400) {
+    return { kind: "invalid", toast: `Couldn't save ${name} for ${ident(row)}: ${err.body?.message || "the value isn't accepted"}.` };
+  }
+  return { kind: "failed", toast: `Couldn't save ${name} for ${ident(row)}.` };
+}
+
+/** The server's current value already equals mine (a retry after a commit that looked failed). */
+export const alreadySaved = (current, mine) => !!current && sameInternalValue(current.value, mine);
+
+/** A cell's text for a stored value (blank -> "—"). */
+export const cellText = (column, value) => displayInternal(column, value) ?? "—";

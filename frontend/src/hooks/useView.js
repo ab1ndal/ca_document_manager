@@ -6,8 +6,11 @@ import {
   ConflictError,
   TimeoutError,
   isAbortError,
+  setInternalValue,
   viewPath,
 } from "@/lib/api";
+import { sameInternalValue, validateInternal } from "@/lib/internalColumns";
+import { classifySaveError } from "@/lib/internalEditing";
 import { rowsRequestUrl } from "@/lib/views";
 
 // Responsiveness rule: nothing the UI waits on may block for long.
@@ -75,6 +78,9 @@ export function useView(api, { projectId, onToast } = {}) {
   const refreshPromiseRef = useRef(null);
   const lastRefreshAtRef = useRef(0);
   const mountedRef = useRef(true);
+  // internalStamp: one quiet reload for an unknown stamp, per view / group.
+  const stampReloadedRef = useRef(false);
+  const ownWriteRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -95,6 +101,7 @@ export function useView(api, { projectId, onToast } = {}) {
       const ctrl = new AbortController();
       loadCtrlRef.current = ctrl;
       const reqId = ++reqIdRef.current;
+      if (argsRef.current?.view !== view || groupChanged) stampReloadedRef.current = false;
       argsRef.current = args;
 
       dispatch({ type: "load/start", reqId, view, silent, reset: groupChanged });
@@ -130,7 +137,7 @@ export function useView(api, { projectId, onToast } = {}) {
           data = await api.get(url, { timeoutMs: VIEW_RETRY_TIMEOUT_MS, signal: ctrl.signal });
         }
         if (reqIdRef.current !== reqId) return;
-        dispatch({ type: "load/success", reqId, data });
+        dispatch({ type: "load/success", reqId, data, same: sameInternalValue });
         void saveView(projectId, view, q, data, group);
         afterLoad?.();
       } catch (e) {
@@ -181,7 +188,19 @@ export function useView(api, { projectId, onToast } = {}) {
       if (!mountedRef.current) return result;
       setRefreshInfo({ checking: false, result, at: new Date().toISOString() });
       // `changed` is only a yes/no signal: reload the current view without a loading state.
-      if (result && Number(result.changed) > 0 && argsRef.current) {
+      const loadedStamp = stateRef.current.data?.internalStamp ?? null;
+      const asksNya = (argsRef.current?.fieldKeys || []).some((k) => String(k).startsWith("nya:"));
+      // Teammates' NYA edits: an opaque stamp, compared only for equality; an unknown stamp
+      // (older server, cached copy, our own write) reloads once, never on every refresh.
+      const unknown = loadedStamp == null || ownWriteRef.current;
+      const stampMoved =
+        asksNya && !stateRef.current.fromCache &&
+        (unknown ? !stampReloadedRef.current : result?.internalStamp != null && result.internalStamp !== loadedStamp);
+      if (stampMoved) {
+        stampReloadedRef.current = true;
+        ownWriteRef.current = false;
+      }
+      if (result && (Number(result.changed) > 0 || stampMoved) && argsRef.current) {
         fetchView(argsRef.current, { silent: true });
       } else if (stateRef.current.fromCache && argsRef.current && !result?.error) {
         // We were showing a cached copy but the server answers again: reload properly.
@@ -324,6 +343,109 @@ export function useView(api, { projectId, onToast } = {}) {
     decideRef.current = decide;
   }, [decide]);
 
+  // ------------------------------------------------------------------ NYA cells
+
+  const retryRef = useRef(null);
+  const cacheTimerRef = useRef(null);
+  useEffect(() => () => clearTimeout(cacheTimerRef.current), []);
+  // Write the patched rows through to the cached copy (debounced, last write wins), so reopening
+  // the view never flashes the old value or sends an old version.
+  const writeThrough = useCallback(
+    (view) => {
+      clearTimeout(cacheTimerRef.current);
+      cacheTimerRef.current = setTimeout(() => {
+        const st = stateRef.current;
+        const args = argsRef.current;
+        if (st.view === view && st.data && !st.fromCache && args?.view === view) {
+          void saveView(projectId, view, args.q, st.data, args.group);
+        }
+      }, 500);
+    },
+    [projectId]
+  );
+  /**
+   * Save one NYA cell. `column` = the NYA column definition; `opts.baseVersion` = the version the
+   * caller read (detail panel), used when the live row doesn't carry the key (the row wins).
+   * Pending edits stay in `edits` until the server settles them, whatever reloads happen.
+   * Returns the server's answer, or null when not saved.
+   */
+  const setInternal = useCallback(
+    async (row, column, raw, { baseVersion = null, onArchived } = {}) => {
+      const s = stateRef.current;
+      if (!s.view || !row?.id || !column?.key) return null;
+      const checked = validateInternal(column, raw);
+      if (!checked.ok) {
+        toast(checked.message, "error");
+        return null;
+      }
+      const key = column.key;
+      const viewGen = s.viewGen;
+      const view = s.view;
+      const live = ["items", "review", "rejected"].flatMap((b) => s.data?.[b] || []).find((r) => r.id === row.id) || row;
+      const base = live._internal && key in live._internal ? live._internal[key] : baseVersion;
+      dispatch({
+        type: "internal/optimistic", rfiId: row.id, key, value: checked.value, viewGen,
+        base: { value: live[key] ?? null, version: base ?? null },
+      });
+      try {
+        const res = await setInternalValue(
+          api,
+          view,
+          { rfiId: row.id, columnId: column.id ?? key.slice(4), value: checked.value, expectedVersion: base ?? null },
+          { timeoutMs: DECISION_TIMEOUT_MS }
+        );
+        ownWriteRef.current = true;
+        stampReloadedRef.current = false;
+        dispatch({ type: "internal/settled", rfiId: row.id, key, result: { value: checked.value, ...(res || {}) }, viewGen });
+        writeThrough(view);
+        return res ?? {};
+      } catch (e) {
+        const { kind, toast: said } = classifySaveError(e, column, live);
+        if (kind === "conflict") {
+          const b = e.body || {};
+          dispatch({
+            type: "internal/conflict", rfiId: row.id, key, viewGen,
+            current: { value: b.value ?? null, version: b.version ?? null, updatedAt: b.updatedAt ?? null, updatedBy: b.updatedBy ?? null },
+          });
+          toast(said, "warning");
+          writeThrough(view);
+        } else if (kind === "archived") {
+          dispatch({ type: "internal/conflict", rfiId: row.id, key, viewGen, current: null, reason: "column_archived" });
+          toast(said, "warning");
+          onArchived?.();
+        } else {
+          dispatch({ type: "internal/failed", rfiId: row.id, key, viewGen, reason: kind });
+          const action = kind === "failed"
+            ? { label: "Retry", ariaLabel: `Retry: ${said}`, onClick: () => retryRef.current?.(row.id, column) }
+            : undefined;
+          toast(said, "error", action ? { action } : undefined);
+          if (kind === "not_in_view" && argsRef.current && stateRef.current.view === view) {
+            fetchView(argsRef.current, { silent: true });
+          }
+        }
+        return null;
+      }
+    },
+    [api, fetchView, toast, writeThrough]
+  );
+
+  /** Re-send a failed or conflicting edit ("Use mine" sends it against their version). */
+  const retryInternal = useCallback(
+    (rfiId, column, opts) => {
+      const s = stateRef.current;
+      const edit = s.edits[`${rfiId}|${column.key}`];
+      if (!edit) return null;
+      const row = ["items", "review", "rejected"].flatMap((b) => s.data?.[b] || []).find((r) => r.id === rfiId) || { id: rfiId };
+      return setInternal(row, column, edit.value, { baseVersion: edit.theirs?.version ?? edit.base?.version ?? null, ...opts });
+    },
+    [setInternal]
+  );
+  useEffect(() => {
+    retryRef.current = retryInternal;
+  }, [retryInternal]);
+
+  const discardInternal = useCallback((rfiId, key) => dispatch({ type: "internal/discard", rfiId, key }), []);
+
   // ------------------------------------------------------------------ seen / sync
 
   const undoingSeenRef = useRef(false);
@@ -410,11 +532,16 @@ export function useView(api, { projectId, onToast } = {}) {
     error: state.error,
     fromCache: state.fromCache,
     pending: state.pending,
+    edits: state.edits,
+    lastChange: state.lastChange,
     refreshInfo,
     load,
     retry,
     refresh,
     decide,
+    setInternal,
+    retryInternal,
+    discardInternal,
     markSeen,
     syncNow,
   };

@@ -26,6 +26,8 @@ import {
   unnamedFieldsWarning,
 } from "@/lib/fieldCatalog";
 import { savedAsToast, upsertInternal } from "@/lib/internalColumnsPanel";
+import { openProblems, rowsWithEdits } from "@/lib/internalEditing";
+import UnsavedChip from "@/components/internal/UnsavedChip";
 import { EMPTY_LOOKUPS, normalizeLookups, readCachedLookups, saveCachedLookups } from "@/lib/lookups";
 import { formatDateTime } from "@/lib/dates";
 import { activeFlagDefs, filterByFlags, flagChip, flagCounts, toggleFlag } from "@/lib/flags";
@@ -166,6 +168,34 @@ export default function MainPage({
   const [listingFresh, setListingFresh] = useState(false);
 
   const v = useView(api, { projectId, onToast: toast });
+  const tableApiRef = useRef(null);
+  const editsRef = useRef(v.edits);
+  useEffect(() => {
+    editsRef.current = v.edits;
+  }, [v.edits]);
+  // An open editor commits first (its value lands in the pending edits), then a view or group
+  // switch with unsaved NYA changes asks before they are dropped.
+  const confirmLeaveEdits = useCallback(() => {
+    const grid = tableApiRef.current;
+    if (grid && !grid.isDestroyed?.()) grid.stopEditing();
+    const n = openProblems(editsRef.current).length;
+    if (!n) return true;
+    return window.confirm(
+      `${n} ${n === 1 ? "change" : "changes"} to NYA columns not saved. Switch anyway and discard ${n === 1 ? "it" : "them"}?`
+    );
+  }, []);
+  useEffect(() => {
+    const onUnload = (e) => {
+      const grid = tableApiRef.current;
+      const editing = grid && !grid.isDestroyed?.() ? grid.getEditingCells().length : 0;
+      if (editing || Object.keys(editsRef.current || {}).length) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", onUnload);
+    return () => window.removeEventListener("beforeunload", onUnload);
+  }, []);
   const { load } = v;
 
   const viewsReqRef = useRef(0);
@@ -391,6 +421,7 @@ export default function MainPage({
   // Open the rows of `view` with its saved columns; a switch empties the search box.
   const openView = useCallback(
     (view, switching) => {
+      if (switching && !confirmLeaveEdits()) return;
       const keys = columnKeys(view.columns);
       loadedKeyRef.current = viewLoadKey(view, keys);
       setViewId(view.id);
@@ -401,11 +432,12 @@ export default function MainPage({
       setSearchedText(q);
       load(view.id, q, keys, groupRef.current);
     },
-    [load, projectId]
+    [load, projectId, confirmLeaveEdits]
   );
 
   const handleGroupChange = (key) => {
     if (key === groupRef.current) return;
+    if (!confirmLeaveEdits()) return;
     groupRef.current = key;
     setGroup(key);
     writeGroupToUrl(key);
@@ -639,7 +671,16 @@ export default function MainPage({
     () => selectedFlags.filter((k) => activeFlags.some((d) => d.key === k)),
     [selectedFlags, activeFlags]
   );
-  const tableRows = useMemo(() => filterByFlags(data?.items || [], shownFlags), [data, shownFlags]);
+  // Pending NYA edits shown in their rows; only edited row objects change (one row re-renders).
+  const tableRows = useMemo(
+    () => rowsWithEdits(filterByFlags(data?.items || [], shownFlags), v.edits),
+    [data, shownFlags, v.edits]
+  );
+  const allowEditInternal = can(project, "edit_internal");
+  const handleEditInternal = useCallback(
+    (row, column, value) => v.setInternal(row, column, value, { onArchived: reloadFields }),
+    [v.setInternal, reloadFields] // eslint-disable-line react-hooks/exhaustive-deps
+  );
   // Loud, not silent: people who can name fields hear about ACC fields that have none.
   const unnamedWarning = allowSettings ? unnamedFieldsWarning(fieldSource?.catalog) : "";
   // GET /fields failed and nothing is cached: the view's custom columns can't be shown. Said on
@@ -1067,8 +1108,30 @@ export default function MainPage({
                   </div>
                 ) : null}
                 {data ? (
+                  <>
+                  <UnsavedChip
+                    edits={v.edits}
+                    fields={tableFields}
+                    onRetryAll={(list) => list.forEach((e) => v.retryInternal(e.rfiId, e.column))}
+                    onDiscardAll={(list) => list.forEach((e) => v.discardInternal(e.rfiId, e.key))}
+                    onShow={(edit) => {
+                      const grid = tableApiRef.current;
+                      const node = grid?.getRowNode?.(String(edit.rfiId));
+                      if (!grid || !node) return;
+                      grid.ensureNodeVisible(node, "middle");
+                      grid.setFocusedCell(node.rowIndex, edit.key);
+                    }}
+                  />
                   <RFITable
                     data={tableRows}
+                    onGridReadyApi={(gridApi) => {
+                      tableApiRef.current = gridApi;
+                    }}
+                    canEditInternal={allowEditInternal}
+                    readOnlyInternal={!!v.fromCache || v.loading}
+                    lastChange={v.lastChange}
+                    onEditInternal={handleEditInternal}
+                    onRetryInternal={v.retryInternal}
                     flagDefs={flagDefs}
                     fields={tableFields}
                     lookups={lookups}
@@ -1078,6 +1141,7 @@ export default function MainPage({
                     emptyMessage={shownFlags.length ? "No highlighted RFIs in this view." : emptyMessage}
                     onOpenRfi={openDetail}
                   />
+                  </>
                 ) : v.loading ? (
                   <SkeletonTable />
                 ) : (
