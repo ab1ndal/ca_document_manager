@@ -1,19 +1,24 @@
 import React, { useCallback, useEffect, useId, useState } from "react";
-import { ArrowRight, ListChecks } from "lucide-react";
+import { ArrowRight, ListChecks, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Note, Section } from "@/components/setup/parts";
 import {
+  ADD_INCREMENTS_LABEL,
   DEFAULT_FORM,
+  NEW_TAG_SET,
   NO_VIEWS_TEXT,
   VIEWS_DESCRIPTION,
   VIEWS_TITLE,
   createdToast,
+  defaultPhaseName,
   describeRebuildError,
   describeStarterError,
   firstSyncDone,
   incrementRulesNotice,
   legacyModeNote,
+  phaseValues,
+  phaseWord,
   rebuiltToast,
   sharedViewRows,
   starterCards,
@@ -40,9 +45,18 @@ function Field({ label, children, className }) {
   );
 }
 
-/** The increments card's inputs: a saved tag set, or a word and a range for a new one. */
-function IncrementForm({ card, form, setForm, disabled }) {
+/** The increments card's inputs: a saved tag set or a new word and range, then the phase names. */
+function IncrementForm({ card, form, setForm, tagSets, disabled }) {
   const warnId = useId();
+  const inline = card.form === "inline" || form.tagSetId === NEW_TAG_SET;
+  const values = phaseValues(form, tagSets);
+  const word = phaseWord(form, tagSets);
+  const setName = (i, value) =>
+    setForm((f) => {
+      const names = [...(f.names || [])];
+      names[i] = value;
+      return { ...f, names };
+    });
   return (
     <div className="flex flex-col gap-3">
       {card.form === "select" ? (
@@ -50,21 +64,23 @@ function IncrementForm({ card, form, setForm, disabled }) {
           <select
             className={selectClass}
             value={form.tagSetId}
-            onChange={(e) => setForm((f) => ({ ...f, tagSetId: e.target.value }))}
+            onChange={(e) => setForm((f) => ({ ...f, tagSetId: e.target.value, names: [] }))}
             disabled={disabled}
           >
             {card.tagSetOptions.map((o) => (
-              <option key={o.value} value={o.value}>
+              <option key={o.value || "new"} value={o.value}>
                 {o.label}
               </option>
             ))}
           </select>
         </Field>
-      ) : (
+      ) : null}
+      {inline ? (
         <div className="grid grid-cols-[minmax(0,1fr)_4.5rem_4.5rem] gap-2">
-          <Field label="Word">
+          <Field label="Tag word">
             <Input
               value={form.word}
+              placeholder="e.g. PH"
               onChange={(e) => setForm((f) => ({ ...f, word: e.target.value }))}
               className={fieldClass}
               disabled={disabled}
@@ -90,31 +106,53 @@ function IncrementForm({ card, form, setForm, disabled }) {
             />
           </Field>
         </div>
-      )}
-      <div className="flex flex-col gap-1">
-        <label className="flex items-start gap-2 text-sm text-slate-700">
-          <input
-            type="checkbox"
-            className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 accent-sky-700"
-            checked={form.withAll}
-            onChange={(e) => setForm((f) => ({ ...f, withAll: e.target.checked }))}
-            disabled={disabled}
-            aria-describedby={card.warning ? warnId : undefined}
-          />
-          <span className="text-pretty">{card.allLabel}</span>
-        </label>
-        {card.warning ? (
-          <p id={warnId} className="pl-6 text-xs text-amber-800">
-            {card.warning}
-          </p>
-        ) : null}
-      </div>
+      ) : null}
+      {values.length && word ? (
+        <fieldset className="flex min-w-0 flex-col gap-2">
+          <legend className="mb-1 text-xs font-medium text-slate-600">View names (blank keeps the tag)</legend>
+          <ol className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            {values.map((n, i) => (
+              <li key={n}>
+                <Input
+                  value={form.names?.[i] ?? ""}
+                  placeholder={defaultPhaseName(word, n)}
+                  aria-label={`Name of the view for ${defaultPhaseName(word, n)}`}
+                  onChange={(e) => setName(i, e.target.value)}
+                  className={fieldClass}
+                  disabled={disabled}
+                  autoComplete="off"
+                />
+              </li>
+            ))}
+          </ol>
+        </fieldset>
+      ) : null}
+      {card.allLabel ? (
+        <div className="flex flex-col gap-1">
+          <label className="flex items-start gap-2 text-sm text-slate-700">
+            <input
+              type="checkbox"
+              className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 accent-sky-700"
+              checked={form.withAll}
+              onChange={(e) => setForm((f) => ({ ...f, withAll: e.target.checked }))}
+              disabled={disabled}
+              aria-describedby={card.warning ? warnId : undefined}
+            />
+            <span className="text-pretty">{card.allLabel}</span>
+          </label>
+          {card.warning ? (
+            <p id={warnId} className="pl-6 text-xs text-amber-800">
+              {card.warning}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }
 
 /** One starter preset: what you get, its inputs, its own errors and its button. */
-function StarterCard({ card, busy, otherBusy, error, onCreate, onConfirmWithout, form, setForm }) {
+function StarterCard({ card, busy, otherBusy, error, onCreate, onConfirmWithout, form, setForm, tagSets }) {
   const disabled = card.disabled || otherBusy || busy;
   return (
     <div
@@ -127,7 +165,7 @@ function StarterCard({ card, busy, otherBusy, error, onCreate, onConfirmWithout,
         <h4 className={cn("text-sm font-semibold", card.disabled ? "text-slate-500" : "text-slate-900")}>{card.title}</h4>
         <p className="mt-1 text-sm text-pretty text-slate-500">{card.text}</p>
       </div>
-      {card.key === "increments" ? <IncrementForm card={card} form={form} setForm={setForm} disabled={disabled} /> : null}
+      {card.key === "increments" ? <IncrementForm card={card} form={form} setForm={setForm} tagSets={tagSets} disabled={disabled} /> : null}
       {card.disabledText ? <p className="text-sm text-slate-600">{card.disabledText}</p> : null}
       {error ? (
         <Note tone={error.action === "withoutField" ? "warning" : "error"}>
@@ -149,8 +187,9 @@ function StarterCard({ card, busy, otherBusy, error, onCreate, onConfirmWithout,
 }
 
 /**
- * Setup page "Views": the project's shared views with "Edit views" (`edit_rules`), or, while
- * there are none, the two starter presets (`edit_settings`; POST /views/starter). `listing`:
+ * Setup page "Views": the project's shared views with "Edit views" (`edit_rules`) and "Add
+ * increment views" (`edit_settings`), or, while there are none, the two starter presets
+ * (`edit_settings`; POST /views/starter). `listing`:
  * {state: "loading" | "error" | "ready", listing}. `onChanged` re-reads the listing (resolves
  * when it is back); `onEditViews` opens the RFI page with the views editor.
  */
@@ -158,7 +197,10 @@ export default function ViewsSection({ api, project, listingState, canEditSettin
   const listing = listingState?.listing ?? null;
   const rows = sharedViewRows(listing);
   const legacyNote = legacyModeNote(listing);
-  const showStarters = listingState?.state === "ready" && !legacyNote && rows.length === 0;
+  const ready = listingState?.state === "ready" && !legacyNote;
+  const [adding, setAdding] = useState(false); // the "Add increment views" form is open
+  const showStarters = ready && (rows.length === 0 || adding);
+  const hasAllView = rows.some((v) => String(v.name || "").trim().toLowerCase() === "all rfis");
   const [tagSets, setTagSets] = useState(null); // [{id, name, word}] | null while loading
   const [form, setForm] = useState(DEFAULT_FORM);
   const [busy, setBusy] = useState(null); // card key
@@ -183,6 +225,8 @@ export default function ViewsSection({ api, project, listingState, canEditSettin
     tagSets: tagSets || [],
     syncDone: firstSyncDone(project),
     withAll: form.withAll,
+    hasViews: rows.length > 0,
+    hasAllView,
   });
 
   const create = async (card, { withoutIncrementField = false } = {}) => {
@@ -200,19 +244,21 @@ export default function ViewsSection({ api, project, listingState, canEditSettin
     try {
       let res;
       try {
-        res = await send(starterRequest(card, form, { withoutIncrementField }));
+        res = await send(starterRequest(card, form, { withoutIncrementField, tagSets: tagSets || [], hasAllView }));
       } catch (err) {
         // A tag set with this word was saved meanwhile: re-read the sets and use it, once.
-        if (err?.body?.error !== "tag_set_exists" || card.form === "select") throw err;
+        if (err?.body?.error !== "tag_set_exists" || form.tagSetId) throw err;
         const sets = await loadTagSets();
         const slug = tagSetSlug(form.word);
         const match = sets.find((t) => t.id === slug) || sets.find((t) => String(t.word || "").trim().toLowerCase() === String(form.word || "").trim().toLowerCase());
         if (!match) throw err;
-        res = await send(starterRequest(card, { ...form, tagSetId: match.id }, { withoutIncrementField }));
+        res = await send(starterRequest(card, { ...form, tagSetId: match.id }, { withoutIncrementField, tagSets: sets, hasAllView }));
       }
       const n = Array.isArray(res?.views) ? res.views.length : 0;
       onToast(createdToast(n), "success");
       for (const notice of res?.notices || []) onToast(notice, "warning");
+      setAdding(false);
+      setForm(DEFAULT_FORM);
       await onChanged();
       document.getElementById("views")?.focus(); // keyboard users continue from the section
     } catch (err) {
@@ -295,6 +341,36 @@ export default function ViewsSection({ api, project, listingState, canEditSettin
               </li>
             ))}
           </ul>
+          {cards.length && !adding ? (
+            <div>
+              <Button type="button" variant="outline" size="sm" onClick={() => setAdding(true)}>
+                <Plus aria-hidden="true" />
+                {ADD_INCREMENTS_LABEL}
+              </Button>
+            </div>
+          ) : null}
+          {adding
+            ? cards.map((card) => (
+                <div key={card.key} className="flex flex-col gap-2">
+                  <StarterCard
+                    card={card}
+                    busy={busy === card.key}
+                    otherBusy={!!busy && busy !== card.key}
+                    error={errors[card.key]}
+                    onCreate={() => create(card)}
+                    onConfirmWithout={() => create(card, { withoutIncrementField: true })}
+                    form={form}
+                    setForm={setForm}
+                    tagSets={tagSets || []}
+                  />
+                  <div>
+                    <Button type="button" variant="ghost" size="sm" onClick={() => setAdding(false)} disabled={!!busy}>
+                      Cancel
+                    </Button>
+                  </div>
+                </div>
+              ))
+            : null}
         </div>
       ) : cards.length ? (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -309,6 +385,7 @@ export default function ViewsSection({ api, project, listingState, canEditSettin
               onConfirmWithout={() => create(card, { withoutIncrementField: true })}
               form={form}
               setForm={setForm}
+              tagSets={tagSets || []}
             />
           ))}
         </div>

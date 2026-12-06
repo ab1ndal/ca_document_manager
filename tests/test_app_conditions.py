@@ -1265,7 +1265,7 @@ def test_starter_increments_with_existing_tag_set(senv):
     assert _shared_names(senv) == ["Phase 1", "Phase 2", "Phase 3", "All RFIs"]
     assert [t["id"] for t in senv.store.get_settings_doc(P, "tag_sets:rfi")["value"]] == ["phase"]
     gone = _starter(senv, {"preset": "increments", "tagSetId": "nope"})
-    assert gone.status_code == 409  # views exist now (checked first)
+    assert gone.status_code == 422 and gone.json()["error"] == "invalid_tag_set"
 
 
 def test_starter_increments_creates_tag_set_then_views(senv):
@@ -1315,16 +1315,54 @@ def test_increment_starter_without_all_creates_only_increments(senv):
     assert _shared_names(senv) == [f"INC {n}" for n in range(1, 7)]
 
 
-def test_starter_refuses_when_shared_views_exist(senv):
+def test_starter_all_refuses_when_shared_views_exist(senv):
     assert _starter(senv, {"preset": "all"}).status_code == 201
     n_audit, n_tags = len(senv.store.list_audit(P)), senv.store.get_settings_doc(
         P, "tag_sets:rfi")["version"]
-    for body in ({"preset": "all"}, INC_BODY):
-        r = _starter(senv, body)
-        assert (r.status_code, r.json()) == (409, {"error": "views_exist"})
+    r = _starter(senv, {"preset": "all"})
+    assert (r.status_code, r.json()) == (409, {"error": "views_exist"})
     assert _shared_names(senv) == ["All RFIs"]
     assert len(senv.store.list_audit(P)) == n_audit
     assert senv.store.get_settings_doc(P, "tag_sets:rfi")["version"] == n_tags
+
+
+def test_add_increment_views_to_a_project_with_views(senv):
+    """"Add increment views" works on any project: the phases go after the views there are
+    (kept as they are), "All RFIs" is not added twice, the admin names the phases."""
+    assert _starter(senv, {"preset": "all"}).status_code == 201
+    before = {v["id"]: v for v in senv.store.list_views(P, "rfi", None)}
+    body = {"preset": "increments", "tagSet": {"word": "PH", "from": 1, "to": 3},
+            "names": ["Foundations", "Structure", "Envelope"]}
+    r = _starter(senv, body)
+    assert r.status_code == 201, r.text
+    assert [v["name"] for v in r.json()["views"]] == ["Foundations", "Structure", "Envelope"]
+    assert _shared_names(senv) == ["All RFIs", "Foundations", "Structure", "Envelope"]
+    after = {v["id"]: v for v in senv.store.list_views(P, "rfi", None)}
+    for vid, v in before.items():  # existing views untouched
+        assert after[vid] == v
+    (ts,) = senv.store.get_settings_doc(P, "tag_sets:rfi")["value"]
+    assert (ts["word"], ts["values"], ts["misspellings"]) == ("PH", {"from": 1, "to": 3}, [])
+    # a second set of phases, default names
+    r = _starter(senv, {"preset": "increments", "tagSet": {"word": "Zone", "from": 1, "to": 2}})
+    assert r.status_code == 201, r.text
+    assert _shared_names(senv)[-2:] == ["Zone 1", "Zone 2"]
+    # a name already used is refused, nothing written
+    r = _starter(senv, {"preset": "increments", "tagSet": {"word": "Area", "from": 1, "to": 1},
+                        "names": ["Structure"]})
+    assert (r.status_code, r.json()["error"]) == (409, "duplicate_name")
+    assert len(senv.store.get_settings_doc(P, "tag_sets:rfi")["value"]) == 2
+
+
+@pytest.mark.parametrize("names, message", [
+    (["Only one"], "Name each of the 3 phases."),
+    (["A", " ", "C"], "Name each of the 3 phases."),
+    (["A", "a", "C"], "Give each phase its own name."),
+    ("A,B,C", "Name each of the 3 phases.")])
+def test_add_increment_views_checks_phase_names(senv, names, message):
+    r = _starter(senv, {"preset": "increments", "tagSet": {"word": "PH", "from": 1, "to": 3},
+                        "names": names})
+    assert (r.status_code, r.json()) == (422, {"error": "invalid_tag_set", "messages": [message]})
+    assert _shared_names(senv) == []
 
 
 @pytest.mark.parametrize("preset", ["all", "increments"])
@@ -1394,8 +1432,8 @@ def test_failed_starter_writes_no_tag_set(env, monkeypatch, failure):
         want = 422
     else:
         real = PR.increment_views
-        monkeypatch.setattr(AC.presets, "increment_views", lambda *a: [
-            {**v, "name": "INC 1"} for v in real(*a)])
+        monkeypatch.setattr(AC.presets, "increment_views", lambda *a, **k: [
+            {**v, "name": "INC 1"} for v in real(*a, **k)])
         want = 409
     n_audit = len(env.store.list_audit(P))
     r = _starter(env, INC_BODY)
@@ -1544,8 +1582,9 @@ def test_starter_views_compile_for_any_tag_set(senv, tag_set, want_id):
 
 def test_starter_refuses_more_increments_than_a_rule_holds(senv):
     r = _starter(senv, {"preset": "increments", "tagSet": {"word": "INC", "from": 1, "to": 10}})
-    assert (r.status_code, r.json()) == (422, {"error": "invalid_tag_set",
-                                               "messages": ["Up to 6 increments."]})
+    assert (r.status_code, r.json()) == (422, {"error": "invalid_tag_set", "messages": [
+        "10 phases don't fit in one view rule: a rule holds at most 50 conditions, enough for "
+        "up to 6 phases when the Increment field is used."]})
     assert senv.store.get_settings_doc(P, "tag_sets:rfi")["value"] is None
     assert _shared_names(senv) == []
 

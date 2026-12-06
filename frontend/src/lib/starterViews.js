@@ -1,6 +1,7 @@
-// Setup page "Views" section: the two starter presets for a project with no shared views
-// (POST /views/starter), the listing summary and the "Use the Increment field" notice. Pure, so
-// every word and request body is testable; no ids ever reach the text.
+// Setup page "Views" section: the starter presets (POST /views/starter) — "All RFIs" for a
+// project with no shared views, "Add increment views" on any project (the admin's own tag word,
+// range and phase names; no default tags) — the listing summary and the "Use the Increment
+// field" notice. Pure, so every word and request body is testable; no ids ever reach the text.
 
 import { describeSetupError } from "./setup.js";
 
@@ -9,15 +10,18 @@ export const VIEWS_DESCRIPTION = "The lists people pick from on the RFI page.";
 export const LEGACY_MODE_NOTE = "This project still uses the old increment setup. Ask an admin to switch it.";
 export const NOT_SYNCED_TEXT = "Run the first sync before creating increment views.";
 export const WITH_ALL_LABEL = 'Also create "All RFIs" (every RFI, increment or not)';
-export const WITH_ALL_WARNING = "RFIs that name no increment won't be in any view.";
+export const WITH_ALL_WARNING = "RFIs that name no phase won't be in any view.";
 export const WITHOUT_FIELD_LABEL = "Create without the Increment field";
 export const USE_FIELD_LABEL = "Use the Increment field";
 export const CREATE_LABEL = "Create this";
 export const NO_VIEWS_TEXT = "No views yet.";
-/** The widest increment range one review rule holds (server: presets.MAX_INCREMENT_VALUES). */
-export const MAX_INCREMENTS = 6;
+export const ADD_INCREMENTS_LABEL = "Add increment views";
+/** Phase name inputs are offered up to this many phases (a rule fits at most 23; the server says). */
+export const MAX_NAMED_PHASES = 30;
+/** The tag set select's "type a new word" choice. */
+export const NEW_TAG_SET = "";
 
-export const DEFAULT_FORM = Object.freeze({ tagSetId: "", word: "INC", from: "1", to: "6", withAll: true });
+export const DEFAULT_FORM = Object.freeze({ tagSetId: NEW_TAG_SET, word: "", from: "1", to: "", withAll: true, names: [] });
 
 /** Whether the project's first sync has finished (the checklist's "First sync done" step). */
 export function firstSyncDone(project) {
@@ -30,9 +34,26 @@ export function firstSyncDone(project) {
  * ([{id, name}]); `syncDone`: the first sync finished; `withAll`: the increments card's
  * "All RFIs" checkbox.
  */
-export function starterCards({ canEditSettings, tagSets = [], syncDone = false, withAll = true }) {
+export function starterCards({ canEditSettings, tagSets = [], syncDone = false, withAll = true, hasViews = false, hasAllView = false }) {
   if (!canEditSettings) return [];
   const sets = Array.isArray(tagSets) ? tagSets : [];
+  const increments = {
+    key: "increments",
+    title: hasViews ? ADD_INCREMENTS_LABEL : "Increment views",
+    text: "One view per phase of the project, found by a tag word in RFI titles, types and the Increment field (e.g. PH 2). RFIs whose tags disagree go to a review pile.",
+    button: hasViews ? ADD_INCREMENTS_LABEL : CREATE_LABEL,
+    disabled: !syncDone,
+    disabledText: syncDone ? null : NOT_SYNCED_TEXT,
+    form: sets.length ? "select" : "inline",
+    tagSetOptions: [
+      ...sets.map((t) => ({ value: t.id, label: t.name || t.word || "Tag set" })),
+      { value: NEW_TAG_SET, label: "A new tag word…" },
+    ],
+    // a project that has "All RFIs" is not offered a second one
+    allLabel: hasAllView ? null : WITH_ALL_LABEL,
+    warning: withAll || hasAllView ? null : WITH_ALL_WARNING,
+  };
+  if (hasViews) return [increments];
   return [
     {
       key: "all",
@@ -42,20 +63,30 @@ export function starterCards({ canEditSettings, tagSets = [], syncDone = false, 
       disabled: false,
       disabledText: null,
     },
-    {
-      key: "increments",
-      title: "Increment views (INC 1 to N)",
-      text: "One view per increment, with a review pile for RFIs whose increment tags disagree.",
-      button: CREATE_LABEL,
-      disabled: !syncDone,
-      disabledText: syncDone ? null : NOT_SYNCED_TEXT,
-      form: sets.length ? "select" : "inline",
-      tagSetOptions: sets.map((t) => ({ value: t.id, label: t.name || t.word || "Tag set" })),
-      allLabel: WITH_ALL_LABEL,
-      warning: withAll ? null : WITH_ALL_WARNING,
-    },
+    increments,
   ];
 }
+
+/**
+ * The phase values the form names ([from..to] of the chosen saved tag set, else of the typed
+ * range), or [] while the range is not valid or wider than MAX_NAMED_PHASES.
+ */
+export function phaseValues(form, tagSets = []) {
+  const saved = form?.tagSetId ? (tagSets || []).find((t) => t.id === form.tagSetId) : null;
+  const from = saved ? saved.values?.from : asInt(form?.from);
+  const to = saved ? saved.values?.to : asInt(form?.to);
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || from > to || to - from + 1 > MAX_NAMED_PHASES) return [];
+  return Array.from({ length: to - from + 1 }, (_, i) => from + i);
+}
+
+/** The word the phases are named after by default ("PH" -> "PH 1"). */
+export function phaseWord(form, tagSets = []) {
+  const saved = form?.tagSetId ? (tagSets || []).find((t) => t.id === form.tagSetId) : null;
+  return String((saved ? saved.word : form?.word) ?? "").trim();
+}
+
+/** The default name of phase `n` ("PH 2"). */
+export const defaultPhaseName = (word, n) => `${word} ${n}`.trim();
 
 /** The id the server gives a new tag set from its word (as `assignTagSetIds`): "INC" -> "inc". */
 export function tagSetSlug(word) {
@@ -66,14 +97,13 @@ const asInt = (value) => (/^\s*\d+\s*$/.test(String(value ?? "")) ? Number(value
 
 /** Problems with the increments form before it is sent ([] = fine); the server has the last word. */
 export function validateStarterForm(form, { hasTagSets = false } = {}) {
-  if (hasTagSets) return form?.tagSetId ? [] : ["Pick a tag set."];
+  if (hasTagSets && form?.tagSetId) return [];
   const errors = [];
-  if (!String(form?.word ?? "").trim()) errors.push("Enter the tag word, e.g. INC.");
+  if (!String(form?.word ?? "").trim()) errors.push("Enter the tag word your team writes in RFI titles, e.g. PH.");
   const from = asInt(form?.from);
   const to = asInt(form?.to);
   if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1) errors.push("From and To must be whole numbers from 1.");
   else if (from > to) errors.push("From must not be more than To.");
-  else if (to - from + 1 > MAX_INCREMENTS) errors.push(`Up to ${MAX_INCREMENTS} increments.`);
   return errors;
 }
 
@@ -81,13 +111,20 @@ export function validateStarterForm(form, { hasTagSets = false } = {}) {
  * The POST /views/starter body for `card` ("all" | "increments") and the increments form
  * ({tagSetId | word, from, to, withAll}). `withoutIncrementField` only after the user confirmed.
  */
-export function starterRequest(card, form = {}, { withoutIncrementField = false } = {}) {
+export function starterRequest(card, form = {}, { withoutIncrementField = false, tagSets = [], hasAllView = false } = {}) {
   const key = typeof card === "string" ? card : card?.key;
   if (key === "all") return { preset: "all" };
   const body = form.tagSetId
     ? { preset: "increments", tagSetId: form.tagSetId }
     : { preset: "increments", tagSet: { word: String(form.word ?? "").trim(), from: asInt(form.from), to: asInt(form.to) } };
-  body.withAll = form.withAll !== false;
+  // phase names: only when the admin typed one; a blank one keeps its default ("PH 2")
+  const typed = Array.isArray(form.names) ? form.names : [];
+  const values = phaseValues(form, tagSets);
+  if (values.length && typed.some((n) => String(n ?? "").trim())) {
+    const word = phaseWord(form, tagSets);
+    body.names = values.map((n, i) => String(typed[i] ?? "").trim() || defaultPhaseName(word, n));
+  }
+  body.withAll = !hasAllView && form.withAll !== false;
   if (withoutIncrementField) body.withoutIncrementField = true;
   return body;
 }

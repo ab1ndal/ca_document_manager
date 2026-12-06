@@ -965,8 +965,12 @@ def test_admin_creates_project(env):
     body = r.json()
     assert (body["id"], body["name"], body["status"]) == ("new-1", "New", "setup")
     assert body["connector"] == "acc" and body["platformProject"] is None
-    entry = env.store.list_audit("new-1")[0]
-    assert (entry["action"], entry["by"]) == ("project_created", "admin@nya.com")
+    assert "notices" not in body
+    entry = next(a for a in env.store.list_audit("new-1") if a["action"] == "project_created")
+    assert entry["by"] == "admin@nya.com"
+    # a new project starts with one shared "All RFIs" view (no increment views)
+    (view,) = env.store.list_views("new-1", "rfi", None)
+    assert (view["name"], view["visibility"], view["base_filter"]) == ("All RFIs", "shared", None)
     for bad in ({"id": "Bad Id", "name": "X"}, {"id": "a", "name": "X"},
                 {"id": "ok-2", "name": "  "}):
         r = env.http.post("/api/projects", headers=ADMIN_AUTH, json=bad)
@@ -986,6 +990,20 @@ def test_admin_creates_project(env):
         r = env.http.patch("/api/projects/new-1", headers=ADMIN_AUTH, json=bad)
         assert r.status_code == 400 and r.json()["detail"], bad
     assert env.store.get_project("new-1")["name"] == "Renamed"
+
+
+def test_create_project_keeps_the_project_when_the_starter_view_fails(env, monkeypatch):
+    """Loud, not fatal: the project is created, the response says the view is missing."""
+    from backend import app as app_module
+
+    def boom(*a, **k):
+        raise RuntimeError("db hiccup")
+
+    monkeypatch.setattr(env.store, "create_views_atomic", boom)
+    r = env.http.post("/api/projects", headers=ADMIN_AUTH, json={"id": "new-2", "name": "N"})
+    assert r.status_code == 201, r.text
+    assert r.json()["notices"] == [app_module.STARTER_VIEW_FAILED]
+    assert env.store.get_project("new-2") is not None
 
 
 def test_non_admin_cannot_create_project(env):

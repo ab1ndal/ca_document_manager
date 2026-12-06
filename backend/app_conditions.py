@@ -937,9 +937,26 @@ def _starter_tag_set(store, pid: str, body: dict
     return value, True, None
 
 
+def _phase_names(raw, count: int) -> tuple[list[str] | None, JSONResponse | None]:
+    """The admin's phase names (`names`, one per value) or None (default "{word} {n}")."""
+    if raw is None:
+        return None, None
+    if not isinstance(raw, list) or len(raw) != count or not all(
+            isinstance(n, str) and n.strip() for n in raw):
+        return None, _err("invalid_tag_set", 422,
+                          messages=[f"Name each of the {count} phases."])
+    names = [" ".join(n.split()) for n in raw]
+    if len({_fold(n) for n in names}) != len(names):
+        return None, _err("invalid_tag_set", 422, messages=["Give each phase its own name."])
+    return names, None
+
+
 def _starter(store, ctx: ProjectCtx, body) -> JSONResponse:
-    """`POST /views/starter`: the project's first shared views from a preset, in one store
-    transaction (`create_views_atomic`). Every check runs before anything is written."""
+    """`POST /views/starter`: shared views from a preset, in one store transaction
+    (`create_views_atomic`). Every check runs before anything is written. "all": the
+    project's first shared view. "increments": one view per phase of a tag set (the admin's
+    word and range, optional `names`), added after any views the project has; "All RFIs" too
+    (`withAll`) unless the project has a shared view of that name."""
     if not isinstance(body, dict) or body.get("preset") not in ("all", "increments"):
         return _bad("preset must be all or increments")
     with_all = body.get("withAll", True)
@@ -951,7 +968,8 @@ def _starter(store, ctx: ProjectCtx, body) -> JSONResponse:
     increments = body["preset"] == "increments"
     if increments and not _synced(store, ctx.pid):
         return _err("not_synced", 409)
-    if any(v["visibility"] == "shared" for v in store.list_views(ctx.pid, KIND, None)):
+    existing = [v for v in store.list_views(ctx.pid, KIND, None) if v["visibility"] == "shared"]
+    if existing and not increments:
         return _err("views_exist", 409)
     cctx = ctx.runtime.views.condition_context()
     columns = presets.starter_columns(cctx.catalog)
@@ -964,9 +982,14 @@ def _starter(store, ctx: ProjectCtx, body) -> JSONResponse:
         if error is not None:
             return error
         values = tag_set["values"]
-        if values["to"] - values["from"] + 1 > presets.MAX_INCREMENT_VALUES:
-            return _err("invalid_tag_set", 422, messages=[presets.TOO_MANY_INCREMENTS])
+        count = values["to"] - values["from"] + 1
         field = increment_field(cctx.catalog)
+        if count > presets.max_increment_values(field.key is not None):
+            return _err("invalid_tag_set", 422, messages=[
+                presets.too_many_increments(count, field.key is not None)])
+        names, error = _phase_names(body.get("names"), count)
+        if error is not None:
+            return error
         if field.key is None:
             if not body.get("withoutIncrementField"):
                 return _err("increment_field_missing", 409, message=field.warning())
@@ -980,9 +1003,12 @@ def _starter(store, ctx: ProjectCtx, body) -> JSONResponse:
             # the rules below are checked against the new tag set before it is saved
             check_ctx = replace(cctx, tag_sets={**cctx.tag_sets,
                                                 tag_set["id"]: TagSet.from_json(tag_set)})
-        views = presets.increment_views(tag_set, field.key, columns)
-        if with_all:
+        views = presets.increment_views(tag_set, field.key, columns, names,
+                                        append=bool(existing))
+        if with_all and not any(_fold(v["name"]) == _fold(presets.ALL_RFIS) for v in existing):
             views.append(presets.all_rfis_view(columns, position=len(views)))
+            if existing:
+                del views[-1]["position"]
     else:
         views = [presets.all_rfis_view(columns)]
     messages = [m for v in views for m in _condition_messages(
@@ -992,8 +1018,8 @@ def _starter(store, ctx: ProjectCtx, body) -> JSONResponse:
     new_views = [{**v, "owner_key": None} for v in views]
     try:  # names and "views exist", as create_views_atomic checks them, before any write
         plan_new_views(store.list_views(ctx.pid, KIND, None), KIND, copy.deepcopy(new_views),
-                       ctx.user.upn, datetime.now().astimezone(), require_no_shared=True,
-                       used_ids=set())
+                       ctx.user.upn, datetime.now().astimezone(),
+                       require_no_shared=not increments, used_ids=set())
     except ViewsExist:
         return _err("views_exist", 409)
     except DuplicateName:
@@ -1009,7 +1035,7 @@ def _starter(store, ctx: ProjectCtx, body) -> JSONResponse:
               "tagSet": tag_set["id"] if tag_set else None}
     try:
         rows = store.create_views_atomic(ctx.pid, KIND, new_views, ctx.user.upn,
-                                         starter=detail)
+                                         require_no_shared=not increments, starter=detail)
     except ViewsExist:
         return _err("views_exist", 409)
     except ViewIdUsed:
