@@ -50,6 +50,12 @@ PD = `.../2026-12-05-people-directory.md`.
   Local copy refreshed; G-B1 same (INC 8 note), G-B2 covered, inc-rule nothing to change; retire proof
   before/after **identical, no moves**. PR chain next: 1 small-batch -> 2 A -> 3 B0+B1 -> 4 C1+C2 ->
   5 C3 (needs ACC connect) -> 6 B2+D1 -> 7 internal columns -> 8 ops/admin/dashboard.
+  - Release 1/8 merged (GitHub PR #4) and deployed healthy; live at migration 17 (triggers present).
+    PRs 2-4 running as a chain. **Stops before C3**: needs the user's ACC login for the real-sync check.
+  - Azure: own workspace `nya-cadocmgr-logs` (centralus, 0.2 GB/day, 30 d); API diagnostics
+    `cadocmgr-to-la` repointed there (was `projectfinder-logs`).
+  - In progress: `feat/user-answers` (answers 1-39 that build) and the Submittals view plan
+    (`docs/superpowers/plans/2026-12-06-submittals-view.md`; user: plan + implement by Monday, mirror the RFI view).
 **Release and live access**
 1. How do stages 1-6 go to `main`? **Default:** PRs in build order from each stage's merge commit on
    `release/next2`: small-batch; retire-legacy A, B, C1+C2, C3 (weekday 06-18 PT), D1; internal-columns;
