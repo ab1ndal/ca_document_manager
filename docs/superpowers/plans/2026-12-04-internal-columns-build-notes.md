@@ -20,3 +20,21 @@ Written by the orchestrator during the unattended build (2026-12-05/06). Fronten
 - Worst case (every cell filled): overlay 121-197 ms; rows route +200-280 ms. Budgets in
   `tests/test_internal_overlay.py` (`MEASURED`) were reset from these measurements.
 - Option not built: cache the whole-column read by `internal_stamp` (~6 ms repeat requests).
+
+## API as built (commit 59deda7, `backend/app_internal.py`)
+- 409s are told apart by `body.error`: `conflict` (value CAS; body has `value, version, updatedAt,
+  updatedBy`), `column_archived`, `not_in_view`, `stale_view`, `stale_internal_column`,
+  `view_has_internal_columns {columns:[names]}`, `duplicate_name {name}`, `too_many_columns`, `view_missing`.
+- `POST /internal-columns` accepts `addTo: {viewId, version, columns?}` to add the new column to the view in
+  the same call (201 `{column, view?}`).
+- `GET /views/{v}/internal-values?rfiId=` -> `{fields:[{key,name,type,options,value,version,updatedAt,
+  updatedBy}]}` (full text); it does not check that the RFI is in the view: the detail panel decides when
+  to say "outside this view".
+- `updatedBy` / `createdBy` / `archivedBy` are display names (null when never written); no ids/UPNs.
+- Retired option already stored: re-send = 200, no new version; as a new value = 400 `retired_option`.
+- Save as (`fromViewId`) always answers `droppedInternalColumns`; `copyInternalColumns: true` adds
+  `copiedInternalColumns` (needs `edit_internal`, shared view).
+- Log layouts: `GET/PUT /log-layouts`, `GET /views/{v}/log-layouts` (headers, team, mapping, notInLayout,
+  presetColumns); `POST /views/{v}/internal-columns/preset` and `/copy`. Existing projects with no setting
+  have the INC 3 log enabled; new projects `[]`.
+- INC 3 log rows: `_rounds` always, `_roundsNote` when more than one round.
