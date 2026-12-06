@@ -133,18 +133,32 @@ export function sharedViewRows(listing) {
 
 /**
  * The listing's "increment views don't use the Increment field yet" notice, or null:
- * `{text, views: [{id, version}], button}` (`button` only with `edit_rules`).
+ * `{text, views: [{id, version}], button, recheck}` (`button` and `recheck` only with
+ * `edit_settings`: the rebuild rewrites shared views' base rules). `recheck`: the Accept/Reject
+ * decisions the new rule puts up for a second look (its signature reads the Increment field), or
+ * null when there are none.
  */
-export function incrementRulesNotice(listing, canEditRules) {
+export function incrementRulesNotice(listing, canEditSettings) {
   const flagged = (Array.isArray(listing?.views) ? listing.views : []).filter((v) => v.rulesWithoutIncrementField === true);
   if (!flagged.length) return null;
   const text = (Array.isArray(listing?.notices) && listing.notices.find((n) => typeof n === "string" && n))
     || `${flagged.length} increment ${flagged.length === 1 ? "view doesn't" : "views don't"} use the Increment field yet.`;
+  const decisions = flagged.reduce((sum, v) => sum + (Number.isInteger(v.decisionsToRecheck) ? v.decisionsToRecheck : 0), 0);
   return {
     text,
     views: flagged.map((v) => ({ id: v.id, version: v.version })),
-    button: canEditRules ? USE_FIELD_LABEL : null,
+    button: canEditSettings ? USE_FIELD_LABEL : null,
+    recheck: canEditSettings && decisions > 0
+      ? `The rules change, so ${decisions} Accept/Reject ${decisions === 1 ? "decision" : "decisions"} in these views will need a second look.`
+      : null,
   };
+}
+
+/** The toast after POST /views/increment-rules: `n` views updated, `decisions` to look at again. */
+export function rebuiltToast(n, decisions) {
+  const views = `${n} increment ${n === 1 ? "view uses" : "views use"} the Increment field now.`;
+  if (!(decisions > 0)) return views;
+  return `${views} ${decisions} ${decisions === 1 ? "decision needs" : "decisions need"} a second look.`;
 }
 
 const REBUILD_MESSAGES = {

@@ -17,6 +17,9 @@ import {
   isUnnamed,
   columnHeader,
   unnamedFieldsWarning,
+  columnsWithoutCatalog,
+  catalogMissingText,
+  catalogMissingExportText,
   UNNAMED_FIELD,
   NAME_MISSING_HINT,
 } from "../fieldCatalog.js";
@@ -412,5 +415,31 @@ describe("unnamed fields", () => {
     expect(unnamedFieldsWarning(normalizeCatalog(rawCatalog()))).toBe("");
     expect(unnamedFieldsWarning(null)).toBe("");
     expect(NAME_MISSING_HINT).toBe("This ACC field has no name yet — an admin can name it in Project setup → Fields.");
+  });
+});
+
+describe("columns left out without a catalog", () => {
+  const saved = [
+    { key: "title", label: "Title", enabled: true },
+    { key: INC, label: "Increment", enabled: true },
+    { key: "aa7a05f1-1111-4222-8333-944455556666", label: "Trade", enabled: true },
+    { key: "ca7a05f1-1111-4222-8333-944455556666", label: "Off", enabled: false },
+  ];
+
+  it("counts the shown custom columns the table can't name without the catalog", () => {
+    expect(columnsWithoutCatalog(saved, null)).toBe(2);
+    expect(columnsWithoutCatalog(saved, { catalog: normalizeCatalog(rawCatalog()) })).toBe(0);
+    expect(columnsWithoutCatalog(null, null)).toBe(0);
+  });
+
+  it("says so on the page and in the export, never with an id", () => {
+    expect(catalogMissingText(2)).toBe("Couldn't load this project's fields, so 2 custom columns aren't shown.");
+    expect(catalogMissingText(1)).toBe("Couldn't load this project's fields, so 1 custom column isn't shown.");
+    expect(catalogMissingExportText(2)).toBe(
+      "This export leaves out 2 custom columns: this project's fields couldn't be loaded. Retry on the page, then export again."
+    );
+    expect(catalogMissingExportText(1)).toBe(
+      "This export leaves out 1 custom column: this project's fields couldn't be loaded. Retry on the page, then export again."
+    );
   });
 });

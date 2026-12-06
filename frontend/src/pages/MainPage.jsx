@@ -16,7 +16,15 @@ import { AppTitle } from "@/components/BrandMark";
 import Toaster from "@/components/Toaster";
 import { toastMsByKind, useToast } from "@/hooks/useToast";
 import { Badge } from "@/components/Badges";
-import { loadFieldSource, readCachedFieldSource, sourceColumns, unnamedFieldsWarning } from "@/lib/fieldCatalog";
+import {
+  catalogMissingExportText,
+  catalogMissingText,
+  columnsWithoutCatalog,
+  loadFieldSource,
+  readCachedFieldSource,
+  sourceColumns,
+  unnamedFieldsWarning,
+} from "@/lib/fieldCatalog";
 import { EMPTY_LOOKUPS, normalizeLookups, readCachedLookups, saveCachedLookups } from "@/lib/lookups";
 import { formatDateTime } from "@/lib/dates";
 import { activeFlagDefs, filterByFlags, flagChip, flagCounts, toggleFlag } from "@/lib/flags";
@@ -174,6 +182,7 @@ export default function MainPage({
         if (next) {
           setListing(next);
           setListingFresh(true);
+          setEditorListingReady(true);
           setListingErr(null);
         } else {
           setListingErr(new Error("unexpected views listing"));
@@ -186,12 +195,32 @@ export default function MainPage({
       }
     );
   }, [api, projectId]);
+  // The views editor mounts only on a listing read after it was opened: it snapshots the
+  // listing it starts with, so a stale cached copy would edit old versions.
+  const [editorListingReady, setEditorListingReady] = useState(false);
+  const [showConfig, setShowConfigState] = useState(
+    () =>
+      initialEditSheet({
+        search: window.location.search,
+        initialEdit,
+        canEditRules: can(project, "edit_rules"),
+      }) === "views"
+  );
+  const setShowConfig = useCallback((open) => {
+    if (open) {
+      setEditorListingReady(false);
+      setListingErr(null); // an older failure must not stand for the read starting now
+    }
+    setShowConfigState(open);
+  }, []);
+  // Read on open and whenever the editor opens or closes (a view may have changed meanwhile);
+  // a project still in setup reads it only for the editor ("Edit views" from setup).
   useEffect(() => {
-    if (!isSetup) reloadViews();
+    if (!isSetup || showConfig) reloadViews();
     return () => {
       viewsReqRef.current += 1; // drop a reply that lands after unmount
     };
-  }, [reloadViews, isSetup]);
+  }, [reloadViews, isSetup, showConfig]);
   useEffect(() => {
     if (listing) saveCachedViews(projectId, listing);
   }, [listing, projectId]);
@@ -205,15 +234,8 @@ export default function MainPage({
   }, [v.error, onProjectGone, projectId, reloadViews]);
 
   const [showSidebar, setShowSidebar] = useState(true);
-  // `?edit=views` (or the setup page's "Edit views") opens the views editor once, with edit_rules.
-  const [showConfig, setShowConfig] = useState(
-    () =>
-      initialEditSheet({
-        search: window.location.search,
-        initialEdit,
-        canEditRules: can(project, "edit_rules"),
-      }) === "views"
-  );
+  // `?edit=views` (or the setup page's "Edit views") opens the views editor once, with
+  // edit_rules (`showConfig` above); the link leaves the URL.
   useEffect(() => {
     const { pathname, search, hash } = window.location;
     const url = `${pathname}${search}${hash}`;
@@ -276,6 +298,8 @@ export default function MainPage({
   );
   // The search box starts empty and narrows the view's saved search.
   const [filters, setFilters] = useState({ searchText: "" });
+  // The text the shown rows were searched with (typed but not yet searched text is not a filter).
+  const [searchedText, setSearchedText] = useState("");
 
   const filtersRef = useRef(filters);
   const loadedKeyRef = useRef(""); // viewLoadKey of the saved-view rows last asked for
@@ -372,7 +396,9 @@ export default function MainPage({
       rememberView(projectId, view.id);
       writeViewToUrl(view.id);
       if (switching) setFilters((f) => ({ ...f, searchText: "" }));
-      load(view.id, switching ? "" : filtersRef.current.searchText, keys, groupRef.current);
+      const q = switching ? "" : filtersRef.current.searchText;
+      setSearchedText(q);
+      load(view.id, q, keys, groupRef.current);
     },
     [load, projectId]
   );
@@ -429,9 +455,9 @@ export default function MainPage({
 
   const summary = useMemo(() => viewSummary(selectedView, { draft, schema }), [selectedView, draft, schema]);
   const canSave = !!selectedView?.canEdit && summary.dirty;
-  // The collapsed filter bar: only the search text is an active filter; unsaved view edits
-  // are shown apart (a dot), never counted.
-  const activeCount = useMemo(() => (filters.searchText.trim() ? 1 : 0), [filters.searchText]);
+  // The collapsed filter bar: only the last searched text is an active filter (not what is
+  // typed but not searched yet); unsaved view edits are shown apart (a dot), never counted.
+  const activeCount = useMemo(() => (searchedText.trim() ? 1 : 0), [searchedText]);
   const unsaved = summary.dirty;
   const showFiltersLabel = useMemo(() => {
     const notes = [activeCount ? `${activeCount} active` : "", unsaved ? "unsaved view changes" : ""].filter(Boolean);
@@ -595,7 +621,7 @@ export default function MainPage({
   const newCount = (counts.new ?? 0) + (counts.updated ?? 0);
   const itemCount = counts.items ?? (data?.items || []).length;
   const reviewCount = (data?.review || []).length;
-  const emptyMessage = viewEmptyMessage({ hasReview: isInc, reviewCount, q: filters.searchText });
+  const emptyMessage = viewEmptyMessage({ hasReview: isInc, reviewCount, q: searchedText });
   const errorText = viewLoadError(v.error, shownView);
   const loadingName = shownView || "this view";
   // Orange flags: chips per active rule (with counts) filter the table to flagged rows.
@@ -609,6 +635,9 @@ export default function MainPage({
   const tableRows = useMemo(() => filterByFlags(data?.items || [], shownFlags), [data, shownFlags]);
   // Loud, not silent: people who can name fields hear about ACC fields that have none.
   const unnamedWarning = allowSettings ? unnamedFieldsWarning(fieldSource?.catalog) : "";
+  // GET /fields failed and nothing is cached: the view's custom columns can't be shown. Said on
+  // the page (with Retry) and by the export, never dropped silently.
+  const catalogMissing = fieldsFailed ? columnsWithoutCatalog(selectedView?.columns, fieldSource) : 0;
   // ACC disconnected: one red banner with what to do (the server's warning says the same).
   const showAccBanner = project.connection?.connected === false || warnings.some(isDisconnectedWarning);
   // Every other notice on one quiet line, duplicates dropped.
@@ -657,6 +686,57 @@ export default function MainPage({
     </header>
   );
 
+  if (showConfig) {
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
+        <div className="flex w-full flex-col gap-4 px-4 py-4 lg:px-6">
+          {header}
+          <div className="h-[calc(100vh-8rem)] relative">
+            {editorListingReady ? (
+              <ConfigTab
+                api={api}
+                fieldSource={fieldSource}
+                onReloadFields={reloadFields}
+                onCancel={() => setShowConfig(false)} // closing re-reads the listing
+                viewsListing={listing}
+                initialViewId={selectedView?.id ?? null}
+                onOpenSetupFields={canOpenSetup ? openSetupFields : null}
+                onViewsSaved={(view) => setListing((l) => withView(l, view))}
+              />
+            ) : listingErr ? (
+              <Banner
+                tone="rose"
+                action={
+                  <div className="flex gap-2">
+                    <Button size="sm" variant="outline" onClick={reloadViews}>
+                      Retry
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => setShowConfig(false)}>
+                      Back
+                    </Button>
+                  </div>
+                }
+              >
+                Couldn&apos;t load the views to edit.
+              </Banner>
+            ) : (
+              <div
+                className="flex h-full flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-6"
+                aria-busy="true"
+                aria-label="Loading the views"
+              >
+                {[0, 1, 2].map((i) => (
+                  <div key={i} className="h-5 w-1/2 animate-pulse rounded bg-slate-100 motion-reduce:animate-none" />
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+        <Toaster toasts={toasts} onDismiss={dismissToast} />
+      </div>
+    );
+  }
+
   if (isSetup) {
     return (
       <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
@@ -677,32 +757,6 @@ export default function MainPage({
               ) : null}
             </div>
           </main>
-        </div>
-        <Toaster toasts={toasts} onDismiss={dismissToast} />
-      </div>
-    );
-  }
-
-  if (showConfig) {
-    return (
-      <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
-        <div className="flex w-full flex-col gap-4 px-4 py-4 lg:px-6">
-          {header}
-          <div className="h-[calc(100vh-8rem)] relative">
-            <ConfigTab
-              api={api}
-              fieldSource={fieldSource}
-              onReloadFields={reloadFields}
-              onCancel={() => {
-                reloadViews(); // a view may have been deleted meanwhile
-                setShowConfig(false);
-              }}
-              viewsListing={listing}
-              initialViewId={selectedView?.id ?? null}
-              onOpenSetupFields={canOpenSetup ? openSetupFields : null}
-              onViewsSaved={(view) => setListing((l) => withView(l, view))}
-            />
-          </div>
         </div>
         <Toaster toasts={toasts} onDismiss={dismissToast} />
       </div>
@@ -794,10 +848,9 @@ export default function MainPage({
               </div>
             ) : (
               // a mouse target only: the chevron above is the announced, focusable control
-              <button
-                type="button"
-                tabIndex={-1}
-                aria-hidden="true"
+              // (a presentational box, never a hidden interactive one)
+              <div
+                role="presentation"
                 data-testid="filters-strip"
                 onClick={() => setShowSidebar(true)}
                 className="flex h-full w-full cursor-pointer flex-col items-center gap-2 rounded-2xl border border-slate-200 bg-white pt-14 shadow-sm transition-colors hover:bg-slate-50"
@@ -812,7 +865,7 @@ export default function MainPage({
                   </span>
                 ) : null}
                 {unsaved ? <span data-testid="filters-unsaved" className="h-2 w-2 rounded-full bg-amber-500" /> : null}
-              </button>
+              </div>
             )}
           </aside>
 
@@ -849,6 +902,11 @@ export default function MainPage({
                 }
               >
                 {unnamedWarning}
+              </Banner>
+            ) : null}
+            {catalogMissing ? (
+              <Banner action={<Button size="sm" variant="outline" onClick={reloadFields}>Retry</Button>}>
+                {catalogMissingText(catalogMissing)}
               </Banner>
             ) : null}
             <NoticeLine notices={notices} />
@@ -901,10 +959,11 @@ export default function MainPage({
                         data={data}
                         fields={tableFields}
                         lookups={lookups}
-                        meta={{ view: shownView, q: filters.searchText, viewId: data?.viewId ?? selectedView?.id }}
+                        meta={{ view: shownView, q: searchedText, viewId: data?.viewId ?? selectedView?.id }}
                         group={exportGroup}
                         api={api}
                         onToast={toast}
+                        fieldsWarning={catalogMissing ? catalogMissingExportText(catalogMissing) : ""}
                       />
                     ) : null}
                   </div>

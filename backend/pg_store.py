@@ -2851,7 +2851,12 @@ class PostgresStore:
                   " WHERE project_id = %(p)s AND user_oid = %(u)s AND view = %(v)s FOR UPDATE")
         with self._tx() as conn:
             row = conn.execute(locked, key).fetchone()
-            if row is None:
+            # A concurrent first mark can win our INSERT and then be undone (deleted) before
+            # we read it back: insert again. Each round needs another mark + Undo pair in
+            # between, so a few rounds always settle.
+            for _ in range(5):
+                if row is not None:
+                    break
                 made = conn.execute(
                     "INSERT INTO user_visits (project_id, user_oid, view, last_seen_at)"
                     " VALUES (%(p)s, %(u)s, %(v)s, %(c)s)"
@@ -2861,6 +2866,8 @@ class PostgresStore:
                     return None, made[0]
                 # a concurrent first mark won (ON CONFLICT waited for its commit): its value
                 row = conn.execute(locked, key).fetchone()
+            if row is None:
+                raise RuntimeError("visit mark kept vanishing under concurrent marks")
             stored = conn.execute(
                 "UPDATE user_visits SET last_seen_at = GREATEST(last_seen_at, %(c)s)"
                 " WHERE project_id = %(p)s AND user_oid = %(u)s AND view = %(v)s"

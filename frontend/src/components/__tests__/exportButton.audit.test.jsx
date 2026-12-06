@@ -33,4 +33,15 @@ describe("ExportButton audit", () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(onToast).not.toHaveBeenCalled();
   }, 20000);
+
+  it("warns after the file is saved when columns had to be left out", async () => {
+    const api = { post: vi.fn(() => Promise.resolve({ ok: true })), get: vi.fn() };
+    const onToast = vi.fn();
+    render(<ExportButton data={{ items: [{ id: "a" }] }} fields={[]} lookups={{}} meta={{ view: "INC 3" }} api={api}
+      onToast={onToast} fieldsWarning="This export leaves out 1 custom column." />);
+    fireEvent.click(screen.getByRole("button", { name: /export/i }));
+    fireEvent.click(screen.getByRole("button", { name: /export excel/i }));
+    await waitFor(() => expect(onToast).toHaveBeenCalledWith("This export leaves out 1 custom column.", "warning"),
+      { timeout: 10000 });
+  }, 20000);
 });

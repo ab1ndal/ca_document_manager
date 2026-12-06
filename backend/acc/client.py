@@ -185,6 +185,10 @@ REFRESH_AHEAD_SECONDS = 120
 
 class _CoolingDown(Exception):
     """Raised inside the serialized refresh when an early refresh failed moments ago."""
+
+
+class _OutOfTime(Exception):
+    """A wait (429 pause, ACC permit) would end after the call's deadline."""
 # After a failed early refresh, skip early refreshes for this long: during an OAuth outage every
 # caller would otherwise wait out the token endpoint's retries while its token still works.
 EARLY_REFRESH_COOLDOWN_SECONDS = 60
@@ -226,15 +230,34 @@ class AccClient:
     def _url(self, path: str) -> str:
         return f"{BASE_URL}/{path.lstrip('/')}"
 
-    def _wait_for_rate_pause(self, honored: float, spent: float) -> tuple[float, float]:
+    def _out_of_time(self, method: str, url: str) -> AccError:
+        """The call's deadline (`request(..., deadline=)`) passed or would pass before the next
+        step: reported as a call that got no answer (status 0, no ACC text)."""
+        stats.record_gave_up()
+        logger.warning("ACC %s %s: out of time", method, stats.template(url))
+        return AccError(NO_RESPONSE, f"{method} {redact_url(url)}: out of time")
+
+    def _timeout(self, deadline: float | None):
+        """TIMEOUT, each part cut to the time left before `deadline` (None = no deadline), so
+        no connect and no single read can outlast it."""
+        if deadline is None:
+            return TIMEOUT
+        left = max(0.001, deadline - self.monotonic())
+        return (min(TIMEOUT[0], left), min(TIMEOUT[1], left))
+
+    def _wait_for_rate_pause(self, honored: float, spent: float,
+                             deadline: float | None = None) -> tuple[float, float]:
         """Sleep out the process-wide 429 pause while it ends later than `honored` (a deadline
         this call already slept for), re-reading it after each sleep: a concurrent 429 may have
         extended it meanwhile. `spent` seconds of this attempt's RATE_LIMIT_MAX_DELAY budget are
-        already used; never waits past it. Returns (deadline now honored, seconds spent)."""
+        already used; never waits past it. A pause ending after the call's `deadline` raises
+        _OutOfTime at once (no point waiting). Returns (deadline now honored, seconds spent)."""
         while True:
             until = RATE_PAUSE.until()
             if until <= honored:
                 return honored, spent
+            if deadline is not None and until > self.monotonic() and until >= deadline:
+                raise _OutOfTime()
             wait = min(until - self.monotonic(), RATE_LIMIT_MAX_DELAY - spent)
             if wait <= 0:  # the pause is over, or this attempt's budget is used up
                 return until, spent
@@ -243,15 +266,21 @@ class AccClient:
             spent += wait
             honored = until
 
-    def _acquire_acc_permit(self, honored: float) -> float:
+    def _acquire_acc_permit(self, honored: float, deadline: float | None = None) -> float:
         """Wait out the 429 pause, then take an ACC_SEMAPHORE permit; if the pause was extended
         while queued for the permit, give it back and wait again (same per-attempt budget).
-        Returns the deadline honored; the caller releases the permit."""
+        With a `deadline`, neither wait goes past it (_OutOfTime). Returns the deadline
+        honored; the caller releases the permit."""
         spent = 0.0
         while True:
-            honored, spent = self._wait_for_rate_pause(honored, spent)
+            honored, spent = self._wait_for_rate_pause(honored, spent, deadline)
             waited = time.perf_counter()
-            ACC_SEMAPHORE.acquire()
+            if deadline is None:
+                ACC_SEMAPHORE.acquire()
+            else:
+                left = deadline - self.monotonic()
+                if left <= 0 or not ACC_SEMAPHORE.acquire(timeout=left):
+                    raise _OutOfTime()
             stats.record_semaphore_wait((time.perf_counter() - waited) * 1000)
             until = RATE_PAUSE.until()
             if (until <= honored or until <= self.monotonic()
@@ -260,27 +289,36 @@ class AccClient:
             ACC_SEMAPHORE.release()
 
     def _send(self, method: str, url: str, *, headers: dict | None = None, params=None,
-              json=None, use_semaphore: bool = True, stream: bool = False):
+              json=None, use_semaphore: bool = True, stream: bool = False,
+              deadline: float | None = None):
         """One HTTP attempt loop with retries. Returns the last response; raises AccError when
         every attempt failed without a response. The permit covers one send only. ACC calls
         (`use_semaphore`) first wait out the process-wide 429 pause (re-checked after the wait
         and after taking the permit, at most RATE_LIMIT_MAX_DELAY per attempt); a 429 extends
-        it."""
+        it. `deadline` (a `self.monotonic()` time, None = none): no attempt, pause, permit wait
+        or backoff runs past it, and each attempt's timeouts fit in the time left; out of time
+        -> AccError(NO_RESPONSE)."""
         last_exc: Exception | None = None
         honored = 0.0  # the 429 pause deadline this call has already waited for
         for attempt in range(MAX_ATTEMPTS):
             resp = None
+            if deadline is not None and self.monotonic() >= deadline:
+                raise self._out_of_time(method, url)
             try:
                 if use_semaphore:
-                    honored = self._acquire_acc_permit(honored)
+                    honored = self._acquire_acc_permit(honored, deadline)
                     try:
                         resp = self.http.request(method, url, headers=headers, params=params,
-                                                 json=json, timeout=TIMEOUT, stream=stream)
+                                                 json=json, timeout=self._timeout(deadline),
+                                                 stream=stream)
                     finally:
                         ACC_SEMAPHORE.release()
                 else:
                     resp = self.http.request(method, url, headers=headers, params=params,
-                                             json=json, timeout=TIMEOUT, stream=stream)
+                                             json=json, timeout=self._timeout(deadline),
+                                             stream=stream)
+            except _OutOfTime:
+                raise self._out_of_time(method, url) from None
             except _TRANSIENT_EXC as e:
                 last_exc = e
             stats.record_call(self.project_id, method, url,
@@ -299,6 +337,8 @@ class AccClient:
                 break
             if stream and resp is not None:
                 resp.close()  # a streamed body is not read; free its connection before retrying
+            if deadline is not None and self.monotonic() + delay >= deadline:
+                raise self._out_of_time(method, url)  # the retry would start too late
             stats.record_retry(self.project_id, method, url, delay)
             # Never log the raw URL or exception text: a pre-signed URL is a credential.
             logger.warning("ACC %s %s: %s; retry in %.1fs", method, redact_url(url),
@@ -323,19 +363,21 @@ class AccClient:
             raise AccError(resp.status_code, resp.text)
         return _body(resp)
 
-    def request(self, method: str, path: str, *, params=None, json=None) -> dict:
+    def request(self, method: str, path: str, *, params=None, json=None,
+                deadline: float | None = None) -> dict:
+        """One ACC call (see `_send`; `deadline` bounds it)."""
         creds = self.store.get_credentials(self.project_id)
         if creds is None:
             raise AccAuthExpired()
         creds = self._refresh_if_expiring(creds)
         url = self._url(path)
         resp = self._send(method, url, headers=self._auth_headers(creds.access_token),
-                          params=params, json=json)
+                          params=params, json=json, deadline=deadline)
         if resp.status_code == 401:
             # Outside the semaphore: serialized refresh (no-op if someone else already did).
             creds = self.store.refresh_locked(self.project_id, creds.version, self._refresh)
             resp = self._send(method, url, headers=self._auth_headers(creds.access_token),
-                              params=params, json=json)
+                              params=params, json=json, deadline=deadline)
             if resp.status_code == 401:
                 raise AccAuthExpired()
         return self._checked(resp)
@@ -428,12 +470,15 @@ class AccClient:
             params = {"limit": limit, "offset": offset}
         self._note_truncated(path, max_pages)
 
-    def _link_pages(self, path: str, max_pages: int) -> Iterator[dict]:
+    def _link_pages(self, path: str, max_pages: int,
+                    deadline: float | None = None) -> Iterator[dict]:
         """Pages of a Data Management listing: follows `links.next` by page number (no
         `page[number]` on the first request), stops on an empty `data` or no next link; up to
-        `max_pages` (stopping there with more left is noted, `_note_truncated`)."""
+        `max_pages` (stopping there with more left is noted, `_note_truncated`). `deadline`
+        bounds every page read (`_send`)."""
         for page_no in range(max_pages):
-            page = self.request("GET", path, params={"page[number]": page_no} if page_no else None)
+            page = self.request("GET", path, params={"page[number]": page_no} if page_no else None,
+                                deadline=deadline)
             yield page
             if not page.get("data") or not ((page.get("links") or {}).get("next") or {}).get("href"):
                 return
@@ -505,11 +550,11 @@ class AccClient:
         pid = self._platform_id()
         return pid if pid.startswith("b.") else f"b.{pid}"
 
-    def _folder_pages(self, folder_urn: str):
+    def _folder_pages(self, folder_urn: str, deadline: float | None = None):
         """Pages of a Data Management folder listing (the project id needs the "b." prefix
         there). Follows `links.next` by page number, up to FOLDER_MAX_PAGES."""
         path = f"data/v1/projects/{_q(self._dm_project_id())}/folders/{_q(folder_urn)}/contents"
-        return self._link_pages(path, FOLDER_MAX_PAGES)
+        return self._link_pages(path, FOLDER_MAX_PAGES, deadline)
 
     def folder_contents(self, folder_urn: str) -> list[dict]:
         """Items of an RFI attachment folder, every page (see `_folder_pages`)."""
@@ -518,13 +563,14 @@ class AccClient:
             items.extend(d for d in page.get("data") or [] if isinstance(d, dict))
         return items
 
-    def folder_files(self, folder_urn: str) -> list[dict]:
+    def folder_files(self, folder_urn: str, *, deadline: float | None = None) -> list[dict]:
         """The files of an RFI attachment folder, every page, in listing order:
         `{"name", "versionId", "size": int|None, "modifiedAt": str|None}`. Sub-folders (and
         items without a tip version) are skipped: an RFI folder holds files only. Size comes
-        from the tip version in the page's `included` list when ACC sends it."""
+        from the tip version in the page's `included` list when ACC sends it. `deadline`
+        (a `self.monotonic()` time) bounds every page read."""
         files: list[dict] = []
-        for page in self._folder_pages(folder_urn):
+        for page in self._folder_pages(folder_urn, deadline):
             versions = {v.get("id"): v for v in page.get("included") or []
                         if isinstance(v, dict) and v.get("id")}
             for item in page.get("data") or []:
@@ -700,14 +746,18 @@ class AccClient:
             self._storage_urns.clear()  # rare; a miss only costs the GET versions call
         self._storage_urns[version_id] = urn
 
-    def iter_version(self, version_id: str, chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
+    def iter_version(self, version_id: str, chunk_size: int = 1024 * 1024, *,
+                     deadline: float | None = None) -> Iterator[bytes]:
         """The bytes of one file version, streamed in chunks (never the whole file in memory):
         version -> storage urn -> signed S3 URL (ACC calls, semaphore) -> S3 GET (pre-signed,
-        unauthenticated, outside the semaphore). Closing the generator closes the response."""
+        unauthenticated, outside the semaphore). Closing the generator closes the response.
+        `deadline` (a `self.monotonic()` time) bounds every call, its retries and waits, and
+        each S3 read (its read timeout fits in the time left when the GET starts)."""
         storage_urn = self._storage_urns.get(version_id)
         if storage_urn is None:
             pid = _q(self._dm_project_id())  # Data Management needs the "b." prefixed id
-            version = self.request("GET", f"data/v1/projects/{pid}/versions/{_q(version_id)}")
+            version = self.request("GET", f"data/v1/projects/{pid}/versions/{_q(version_id)}",
+                                   deadline=deadline)
             storage_urn = self._storage_urn({"data": version.get("data") or {}})
         prefix = STORAGE_URN_PREFIX
         if not storage_urn or not storage_urn.startswith(prefix) or "/" not in storage_urn:
@@ -716,7 +766,7 @@ class AccClient:
 
         signed = self.request(
             "GET", f"oss/v2/buckets/{_q(bucket)}/objects/{_q(object_id)}/signeds3download",
-            params={"minutesExpiration": 5, "public-resource-fallback": "true"})
+            params={"minutesExpiration": 5, "public-resource-fallback": "true"}, deadline=deadline)
         url = signed.get("url")
         if not url:
             raise AccError(502, "signed url missing")
@@ -724,7 +774,8 @@ class AccClient:
         # Never put the raw URL or exception text in errors: a pre-signed URL is a credential.
         failed = f"S3 download failed: GET {redact_url(url)}"
         try:
-            resp = self._send("GET", url, use_semaphore=False, stream=True)
+            resp = self._send("GET", url, use_semaphore=False, stream=True,
+                              deadline=deadline)
         except requests.RequestException as e:
             raise AccError(NO_RESPONSE, f"{failed}: {type(e).__name__}") from None
         try:

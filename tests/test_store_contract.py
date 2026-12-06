@@ -1121,6 +1121,47 @@ def test_undo_last_seen_other_user_untouched(store, clock):
 
 
 @pytest.mark.db
+def test_first_mark_survives_a_concurrent_mark_and_undo(pg_store, clock, monkeypatch):
+    """Our INSERT loses to a concurrent first mark, which is undone (deleted) before we read
+    it back: the mark is inserted again (previous None), never a crash."""
+    from contextlib import contextmanager
+
+    real_tx = pg_store._tx
+    t = clock()
+    key = (P, "oid", "INC 3")
+
+    def other(sql):
+        with pg_store._pool.connection() as c:  # its own transaction, committed on exit
+            c.execute(sql, (*key, t - timedelta(minutes=5)) if "%s, %s, %s, %s" in sql
+                      else key)
+
+    class Conn:
+        def __init__(self, conn):
+            self._conn, self._step = conn, 0
+
+        def execute(self, sql, *args):
+            if sql.startswith("INSERT INTO user_visits") and self._step == 0:
+                self._step = 1
+                other("INSERT INTO user_visits (project_id, user_oid, view, last_seen_at)"
+                      " VALUES (%s, %s, %s, %s)")  # the concurrent first mark commits
+                out = self._conn.execute(sql, *args)  # loses: DO NOTHING
+                other("DELETE FROM user_visits"  # ... and its Undo deletes it
+                      " WHERE project_id = %s AND user_oid = %s AND view = %s")
+                return out
+            return self._conn.execute(sql, *args)
+
+    @contextmanager
+    def tx():
+        with real_tx() as conn:
+            yield Conn(conn)
+
+    monkeypatch.setattr(pg_store, "_tx", tx)
+    assert pg_store.set_last_seen(P, "oid", "INC 3", t) == (None, t)
+    monkeypatch.setattr(pg_store, "_tx", real_tx)
+    assert pg_store.get_last_seen(P, "oid", "INC 3") == t
+
+
+@pytest.mark.db
 def test_concurrent_first_marks_never_both_report_none(pg_store, clock):
     """Two first marks at once: only one may report previous=None; the other's previous is
     the winner's mark, so its Undo restores that mark instead of deleting the row."""

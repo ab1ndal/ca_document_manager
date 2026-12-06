@@ -1163,7 +1163,7 @@ def _add_routes(app: FastAPI) -> None:
         deadline = time.monotonic() + attachments.DEADLINE_SECONDS
         try:
             files = _shown_files(request.app.state.store, ctx.pid, rfi_id,
-                                 client.folder_files(urn))
+                                 client.folder_files(urn, deadline=deadline))
             report: dict = {}
             out, _ = attachments.build_zip(client, files, folder, report=report,
                                            deadline=deadline)
@@ -1185,10 +1185,11 @@ def _add_routes(app: FastAPI) -> None:
         client = ctx.runtime.client
         # full, or ACC paused: 503 busy at once; held until the body is sent
         release = attachments.take_download_slot()
-        # as the zip's: the time limit counts from here (the listing can sit out a 429 pause)
+        # as the zip's: the time limit counts from here and bounds every ACC call (listing,
+        # permit and 429 waits, retries) and each S3 read; out of time -> 502 acc_error 0
         deadline = time.monotonic() + attachments.FILE_DEADLINE_SECONDS
         try:
-            files = client.folder_files(urn)
+            files = client.folder_files(urn, deadline=deadline)
             file = attachments.find_file(files, body.ref.strip())
             if file is None:
                 raise NotFound()

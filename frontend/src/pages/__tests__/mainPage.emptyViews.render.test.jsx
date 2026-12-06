@@ -5,10 +5,15 @@ import React from "react";
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { NotFoundError } from "@/lib/api";
+import { saveCachedViews } from "@/lib/views";
 
 vi.mock("@/components/ColumnsPanel", () => ({ default: () => null }));
 vi.mock("@/components/RFITable", () => ({ default: () => <div data-testid="rfi-table" /> }));
-vi.mock("@/components/ConfigTab", () => ({ default: () => <div data-testid="config-tab" /> }));
+vi.mock("@/components/ConfigTab", () => ({
+  default: ({ viewsListing }) => (
+    <div data-testid="config-tab">{(viewsListing?.views || []).map((v) => v.name).join(",")}</div>
+  ),
+}));
 
 import MainPage from "../MainPage.jsx";
 
@@ -36,8 +41,8 @@ function stubApi({ listing }) {
   };
 }
 
-function renderPage(api, { perms = PERMS, onOpenSetup = () => {}, initialEdit = null, onInitialEditDone } = {}) {
-  const p = { ...project, permissions: perms };
+function renderPage(api, { perms = PERMS, onOpenSetup = () => {}, initialEdit = null, onInitialEditDone, status = "active" } = {}) {
+  const p = { ...project, permissions: perms, status };
   return render(
     <MainPage
       api={api}
@@ -106,5 +111,39 @@ describe("MainPage with no views", () => {
     expect(await screen.findByText("No views yet")).toBeTruthy();
     expect(screen.queryByTestId("config-tab")).toBeNull();
     expect(window.location.search).toBe("");
+  });
+
+  it("the editor waits for a fresh listing, never the cached one", async () => {
+    saveCachedViews("p-empty", { ...EMPTY, views: [VIEW("old", "Old view", 0)] });
+    let answer;
+    const api = stubApi({ listing: EMPTY });
+    const base = api.get.getMockImplementation();
+    api.get.mockImplementation((path, opts) =>
+      path.startsWith("/views?") ? new Promise((resolve) => { answer = resolve; }) : base(path, opts)
+    );
+    renderPage(api, { initialEdit: "views" });
+    expect(await screen.findByLabelText("Loading the views")).toBeTruthy();
+    expect(screen.queryByTestId("config-tab")).toBeNull();
+    answer({ ...EMPTY, views: [VIEW("v1", "INC 1", 0)] });
+    expect((await screen.findByTestId("config-tab")).textContent).toBe("INC 1");
+  });
+
+  it("a failed listing offers Retry instead of the editor", async () => {
+    const api = stubApi({ listing: null }); // 404
+    api.get.mockImplementation(async (path) => {
+      if (path.startsWith("/views?")) throw new Error("down");
+      if (path.startsWith("/fields")) throw new NotFoundError({});
+      return {};
+    });
+    renderPage(api, { initialEdit: "views" });
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(screen.queryByTestId("config-tab")).toBeNull();
+  });
+
+  it("Edit views during setup opens the editor, not the setup-incomplete page", async () => {
+    renderPage(stubApi({ listing: { ...EMPTY, views: [VIEW("v1", "INC 1", 0)] } }),
+      { initialEdit: "views", status: "setup" });
+    expect((await screen.findByTestId("config-tab")).textContent).toBe("INC 1");
+    expect(screen.queryByText(/Setup incomplete/)).toBeNull();
   });
 });
