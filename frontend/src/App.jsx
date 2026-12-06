@@ -352,6 +352,10 @@ function Workspace({ api, onLogout }) {
           initialTab={adminTab}
           onBack={() => showPage(null)}
           backLabel={project ? `Back to ${project.name || "the project"}` : "Choose a project"}
+          onOpenProjectSetup={(id) => {
+            selectProject(id);
+            showPage(SETUP_PAGE);
+          }}
           onLogout={onLogout}
         />
       </React.Suspense>

@@ -26,7 +26,7 @@ const adminTitle = (me) => (me?.isAdmin ? "Admin" : "Projects overview");
  * Principals only the read-only Projects overview (no tab bar). The tab and the activity
  * filters live in the URL so a link reproduces the view.
  */
-export default function AdminPage({ api, me, onBack, backLabel = "Back", onLogout, initialTab }) {
+export default function AdminPage({ api, me, onBack, backLabel = "Back", onLogout, initialTab, onOpenProjectSetup }) {
   const admin = !!me?.isAdmin;
   const [loc] = useState(() => readAdminLocation());
   const [tab, setTab] = useState(() => (admin ? initialTab || loc.tab : "projects"));
@@ -79,7 +79,7 @@ export default function AdminPage({ api, me, onBack, backLabel = "Back", onLogou
                 </TabsList>
               </div>
               <TabsContent value="projects" className="mt-0">
-                <ProjectsHealth api={api} admin toast={toast} />
+                <ProjectsHealth api={api} admin toast={toast} onOpenSetup={onOpenProjectSetup} />
               </TabsContent>
               <TabsContent value="activity" className="mt-0">
                 <ActivityLog api={api} filters={filters} onFiltersChange={setFilters} toast={toast} />

@@ -319,3 +319,14 @@ describe("settings and server tabs", () => {
     expect(container.querySelector(".overflow-x-auto table")).toBeTruthy();
   });
 });
+
+describe("reconnect link", () => {
+  it("a disconnected row links admins to the project's setup page", async () => {
+    const routes = baseRoutes();
+    routes["GET /api/admin/overview"] = overview({ projects: [{ ...overview().projects[0], connected: false, health: { state: "disconnected", frozenSince: null } }] });
+    const onOpenProjectSetup = vi.fn();
+    render(<AdminPage api={makeApi(routes)} me={ADMIN} onBack={() => {}} onOpenProjectSetup={onOpenProjectSetup} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Reconnect on the setup page" }));
+    expect(onOpenProjectSetup).toHaveBeenCalledWith(P1);
+  });
+});

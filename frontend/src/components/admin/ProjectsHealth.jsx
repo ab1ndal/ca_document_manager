@@ -38,7 +38,7 @@ function lastSync(row) {
  * (on demand), a side sheet with actions; Principals: name, status and one health badge with
  * its "as of" time (read-only). Re-read every 60 s while the page is visible.
  */
-export default function ProjectsHealth({ api, admin, toast }) {
+export default function ProjectsHealth({ api, admin, toast, onOpenSetup }) {
   const [overview, setOverview] = useState(null);
   const [error, setError] = useState(null);
   const [attempt, setAttempt] = useState(0);
@@ -157,8 +157,10 @@ export default function ProjectsHealth({ api, admin, toast }) {
                     <td className="px-4 py-3 tabular-nums text-slate-700">{lastSync(row)}</td>
                     <td className="px-4 py-3">
                       <HealthBadge health={h} title={h.detail} />
-                      {admin && row.health?.state === "disconnected" ? (
-                        <p className="mt-1 text-xs text-slate-600">Reconnect on the setup page</p>
+                      {admin && onOpenSetup && row.health?.state === "disconnected" ? (
+                        <Button variant="link" size="sm" className="mt-1 block h-auto p-0 text-xs text-sky-800" onClick={() => onOpenSetup(row.id)}>
+                          Reconnect on the setup page
+                        </Button>
                       ) : null}
                     </td>
                     {admin ? <td className="px-4 py-3 text-xs text-slate-700">{coverageCell(row)}</td> : null}
