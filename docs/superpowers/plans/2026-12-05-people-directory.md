@@ -51,8 +51,8 @@ Person column, an ordered team, first = lead) with a picker that hides inactive 
 a PM/Admin asks (audited), exported as name + initials, feeding the INC 3 log "Engr", the Engr tally
 strip and the response dashboard's per-engineer table.
 
-**Architecture:** One expand-only migration (**21**, reserved; the submittals plan's 22 may land
-first, Task 0) adds `firm_people` (the master), `firm_initials` (firm-wide reservations, primary key =
+**Architecture:** One expand-only migration (**25**; 21 was reserved, but 22-24 (submittals, cell
+locks) merged first, so Task 0 took the next free number) adds `firm_people` (the master), `firm_initials` (firm-wide reservations, primary key =
 the reservation), `firm_directory_sync` (one row: the refresh lease and last result, so two app
 instances never refresh at once), `directory_people` (per project: kind `staff` -> `firm_people.id`,
 or `outside_person` / `company` with their own name and initials), `directory_initials` (per-project
@@ -91,15 +91,14 @@ in `tests/test_store_contract.py`), React 19 + AG Grid + shadcn/ui + ExcelJS, vi
 - **One integration branch: `release/next2`.** This plan's branch `feat/people-directory` is cut from
   its latest head (or from `main`, if `release/next2` has merged to `main` by then) and merges back
   into it. PRs to `main` are user steps.
-- **Migration numbers:** 21 = this plan (reserved). 22 = submittals plan (`2026-12-06-submittals-view.md`),
-  which may merge first: it then appends `(22, ...)` right after 20 and leaves a note here; this plan
-  then **inserts** `(21, ...)` before `(22, ...)` (`migrate()` applies every version missing from
-  `schema_migrations` in list order, so a later 21 still applies on a database that already ran 22;
-  the two are independent: different tables, and 22's `ALTER`s do not touch the tables 21 creates).
+- **Migration numbers (Task 0 deviation, 2026-12-06, orchestrator):** 25 = this plan. The branch was
+  cut from `release/next2` after submittals (22, 23) and cell locks (24) merged; 21 stays an unused gap
+  (the `db.MIGRATIONS` comment "21: reserved ..." is replaced by a note pointing at 25), and this plan
+  **appends** `(25, ...)` after `(24, ...)`. Every "21" below that names this plan's migration reads 25
+  (the hardening logs keep their history).
   **Lock / presence tables** (the per-cell edit lock + live push plan, TODO answer 25) take the next
   free number **after** the submittals plan's: **23** (`2026-12-06-cell-lock-live-updates.md`, `_MIGRATION_CELL_LOCKS`). **This plan adds no lock or presence
-  table** (assumption, checked in Task 0 Step 2: if a lock / presence migration already holds 21, stop
-  and report; never renumber).
+  table** (checked in Task 0 Step 2: the cell-lock table is migration 24, `_MIGRATION_CELL_LOCKS`).
 - **Advisory lock classes:** 1 = RFI sync (session), 3 = initials (xact), 4 = submittal sync (submittals
   plan). This plan claims **no new class**: firm-wide initials use class 3 with the key
   `_lock_key("#firm")` (`#` cannot occur in a project id, `store.PROJECT_ID_RE =
@@ -142,11 +141,10 @@ task's text differ, this section wins** (each affected task carries a one-line p
 
 - **Step 2 (migration ids by name, C20):** besides the version list, run
   `grep -n "_MIGRATION_CELL_LOCKS\|_MIGRATION_SUBMITTALS" backend/db.py` and record which constant holds
-  22 / 23. Assumption (binding): 21 = this plan (`_MIGRATION_PEOPLE_DIRECTORY`), 22 =
-  `_MIGRATION_SUBMITTALS`, 23 = `_MIGRATION_CELL_LOCKS`; this plan adds **no** lock / presence table.
-  Any other mapping (e.g. a lock / presence table numbered 21 or 22) -> stop and report, never
-  renumber. Checked at revision 2: `db.MIGRATIONS` ends at 20; `migrate()` applies every missing
-  version in list order and `make_scratch_db` cuts the list by index, so inserting 21 before 22 works.
+  22 / 23. Found at Task 0 (2026-12-06): 22 = `_MIGRATION_SUBMITTALS`, 23 =
+  `_MIGRATION_SUBMITTAL_FILES_ATTEMPTS`, 24 = `_MIGRATION_CELL_LOCKS`; this plan takes **25**
+  (`_MIGRATION_PEOPLE_DIRECTORY`, appended; orchestrator deviation) and adds **no** lock / presence
+  table.
 - **Step 9 (new, read-only, on `cadocmgr_dev` after a fresh `scripts/local_db_refresh.py`; live only with
   the user's OK and `SET default_transaction_read_only = on`):** the backfill-risk counts, recorded in
   the commit message:
@@ -170,7 +168,7 @@ task's text differ, this section wins** (each affected task carries a one-line p
   `SELECT pg_has_role(current_user, '<owner from the first query>', 'MEMBER');` on `cadocmgr_dev` (as
   `cadocmgr_app`) and, with the user's OK, read-only on live (as the owner role:
   `SELECT pg_has_role('<the app identity's role>', 'cadocmgr_owner', 'MEMBER')`). Migrations 17-20
-  already altered tables, so this is expected to pass; `false` -> stop and report (migration 21 would
+  already altered tables, so this is expected to pass; `false` -> stop and report (migration 25 would
   fail on every attempt, the same outage as C1).
 - **Step 11 (new, O5 / S6, read-only, user's OK):** which identity the API runs as:
   `MSYS_NO_PATHCONV=1 az webapp identity show -g projectfinder -n nya-cadocmgr-api` (system-assigned
@@ -181,7 +179,7 @@ task's text differ, this section wins** (each affected task carries a one-line p
   `GraphDirectory`'s credential, R2.8, must name the same identity).
 - `poetry.lock` holds `azure-identity` 1.27.0 (checked at revision 2); no dependency change.
 
-### R2.1 Migration 21 schema additions (Task 2; expand-only, all inside the new tables)
+### R2.1 Migration 25 schema additions (Task 2; expand-only, all inside the new tables)
 
 - `firm_people` gains:
   - `oid_source text CHECK (oid_source IN ('graph', 'csv', 'token', 'member'))` with
@@ -210,10 +208,10 @@ task's text differ, this section wins** (each affected task carries a one-line p
   `TRUNCATE` statement; the existing `highlight_rules < projects` assert stays as it is). The five new
   tables are appended at the end: `..., "sync_runs", <submittals / cell-lock tables if they merged
   first>, "firm_people", "firm_initials", "firm_directory_sync", "directory_people",
-  "directory_initials")`. `test_migration_21_is_additive` asserts membership only (revision 1's order
+  "directory_initials")`. `test_migration_25_is_additive` asserts membership only (revision 1's order
   asserts are dropped).
 
-### R2.2 Migration 21 data steps (Task 2; C1 / O1 blocker, C14)
+### R2.2 Migration 25 data steps (Task 2; C1 / O1 blocker, C14)
 
 Replaces the link `UPDATE`, the firm initials filter and the check of the Task 2 text:
 
@@ -246,23 +244,23 @@ add `AND char_length(m.initials) <= 8`. A value over 8 characters is neither an 
 
 **`_CHECK_PEOPLE_BACKFILL` no longer raises (O1b):** a data anomaly must not become an outage
 (`DbState` would retry forever, every authed route answering 503, migrations 22/23 blocked behind it).
-The DO block becomes `RAISE NOTICE 'migration 21: % members not linked, % without directory row, %
+The DO block becomes `RAISE NOTICE 'migration 25: % members not linked, % without directory row, %
 initials not reserved', ...` with the three counts. The same counts are computed live by one read-only
 statement for `/api/admin/health.peopleBackfillGaps {unlinked, noDirectoryRow, initialsNotReserved}`
 (cached 60 s; not a view input); non-zero shows a line on the Admin portal Server tab ("N project
 members aren't linked to the NYA list yet. They're linked when they sign in or when someone opens the
 project's People list."). `_ensure_member_rows` (Task 3, R2.5) heals them on the next read.
 
-Backfill tests (`test_migration_21_check_raises_on_foreign_reservation` is replaced):
-- `test_migration_21_backfill_people` adds **"signed in to A, invited only to B, same email"** (one
+Backfill tests (`test_migration_25_check_raises_on_foreign_reservation` is replaced):
+- `test_migration_25_backfill_people` adds **"signed in to A, invited only to B, same email"** (one
   firm person, both rows linked), **"one email with two oids (account re-created) plus an invited-only
   row"** (two firm people; the invited row linked to the newer signed-in one), a member with initials
   of 5-8 characters (project override, no firm initials) and one with 10 (not reserved, counted).
-- `test_migration_21_reports_gaps_without_failing` (Postgres: a planted foreign reservation and an
+- `test_migration_25_reports_gaps_without_failing` (Postgres: a planted foreign reservation and an
   unlinkable row -> the migration commits, the health counts show them).
 - **Gate before merge (O1d; Task 10 Step 3 and Rollout step 1):** run the branch's backend against a
   freshly refreshed `cadocmgr_dev` (`poetry run python scripts/local_db_refresh.py --yes`, then
-  `poetry run python -m backend.main`), assert `SELECT max(version) FROM schema_migrations` >= 21 and
+  `poetry run python -m backend.main`), assert `SELECT max(version) FROM schema_migrations` >= 25 and
   `/api/health` ready, and record the three gap counts.
 
 ### R2.3 Identity matching and UPN re-use (Tasks 1b, 2, 3, 4; C2, C3, C10, C11, S3, S9)
@@ -628,8 +626,8 @@ Five major findings of round 2 on revision 2 (code checked on `release/next2` `f
 `_member_view` `pg_store.py:256-260`, `_derive_initials` `pg_store.py:886-903`, the member match
 `pg_store.py:1001-1005`). **Where this section and Revision 2 or a task's text differ, this section
 wins.** Ids R3-1 .. R3-5 are listed in the Hardening log (revision 3). No migration number changes:
-everything below is inside migration 21's new tables (`firm_people`, `directory_people`), so 21 stays
-this plan's and 22 / 23 stay the submittals / cell-lock plans' (R2.0 Step 2 unchanged; any lock /
+everything below is inside migration 25's new tables (`firm_people`, `directory_people`), so 25 stays
+this plan's and 22-24 stay the submittals / cell-lock plans' (R2.0 Step 2 unchanged; any lock /
 presence table takes the first free number after the submittals plan's, checked there); this plan
 still adds no lock / presence table.
 
@@ -708,7 +706,7 @@ effective value by this rule (a firm value not reserved for the row is never sho
   firm initials exist and are not reserved for it, and `conflict_initials IS NULL`" as work, and
   `peopleBackfillGaps.initialsNotReserved` = staff rows whose effective initials are not reserved for
   them + rows with `conflict_initials` (never `m.initials`).
-- Tests: `test_migration_21_backfill_people` adds **"invited-only in B, `project_members.initials`
+- Tests: `test_migration_25_backfill_people` adds **"invited-only in B, `project_members.initials`
   NULL, firm initials ES from A, ES held in B by another member Q"** (Q keeps ES; straight after the
   migration P has `conflict_initials = 'ES'` and shows no initials, after the first heal a derived
   project-only override; never two ES in B) and **"invited-only in B, NULL initials, ES free in B"**
@@ -718,7 +716,7 @@ effective value by this rule (a firm value not reserved for the row is never sho
 
 ### R3.3 How an initials clash is stored under the deferred FKs (R3-3; replaces Task 3's "both rows `initialsConflict: true`" mechanics)
 
-- **Migration 21** adds `directory_people.conflict_initials text CHECK (conflict_initials =
+- **Migration 25** adds `directory_people.conflict_initials text CHECK (conflict_initials =
   upper(conflict_initials)) CHECK (kind = 'staff' OR conflict_initials IS NULL)` (new table, so
   expand-only).
 - **A clash never writes an unreserved override.** Every path sets a staff override only from a
@@ -736,11 +734,11 @@ effective value by this rule (a firm value not reserved for the row is never sho
   commits; `list_directory`, the sign-in fill and member writes in that project keep working (no
   deferred-FK failure at COMMIT, no 500 loop). M's member row has stored initials, so the heal does
   **not** derive for M (a PM picks); R3.2's derivation is only for rows without stored initials.
-- `test_migration_21_reports_gaps_without_failing` now plants a foreign reservation of a member's
+- `test_migration_25_reports_gaps_without_failing` now plants a foreign reservation of a member's
   stored initials: the migration commits, that row has override NULL and `conflict_initials` set, the
   gap count shows it. New Postgres tests `test_heal_initials_clash_commits_and_flags` (the old-code AB
   case above; `list_directory` twice, both succeed, both rows flagged) and
-  `test_migration_21_override_clash_commits` (two members' overrides wanting one value: one reserved,
+  `test_migration_25_override_clash_commits` (two members' overrides wanting one value: one reserved,
   the other in `conflict_initials`; the migration commits). `test_heal_reports_initials_clash` asserts
   the same shape on both stores.
 
@@ -829,7 +827,7 @@ numbers were read on `main` `4d92ff4`; every task's Step 0 re-greps by symbol):
   `role_changed`, `member_initials_set`); new actions get words there (Task 8b).
 - `backend/app_admin.py:430` builds the Projects overview `pms` from `list_members(pid)` role `pm`
   (switched to active directory PMs in Task 9b).
-- `tests/test_store_contract.py`: `list(range(1, 21))` at 7 places (`grep -n 'list(range(1, '`), plus
+- `tests/test_store_contract.py`: `[*range(1, 21), 22, 23, 24]` at 8 places (+ `migrate(pool) == [20, 22, 23, 24]`; Task 0) (`grep -n 'list(range(1, '`), plus
   the `[:9] == list(range(1, 10))` prefix check (unchanged).
 
 | Thing | Where | What it is | This plan |
@@ -841,7 +839,7 @@ numbers were read on `main` `4d92ff4`; every task's Step 0 re-greps by symbol):
 | Initials rules | `backend/initials.py` (`default_initials`, `unique_initials` ES -> ESI -> ES2, `check_initials` 1-4 letters) | | Reused for firm and outside people; companies 1-8 letters (converge r4.2). |
 | Other readers of members | `app_highlights.py` `_Authors` (`list_members`), `projects_cli.py` `backfill_member_names`, `app_admin.py:430` (`pms`), `client_events.py:179` / `app.py:675` (`memberships`), `local_db.COUNT_TABLES` | | `list_members` keeps its shape (adds keys only); `memberships` skips inactive; `pms` switched in Task 9b. |
 | Audit | `audit_log` (append-only since migration 17), `_audit` | | All new writes audited in the same transaction; firm events with `project_id NULL`; nothing updates or deletes audit rows. |
-| Migrations | 1-20 on `release/next2`; lint `tests/test_migrations_lint.py` (after 16: no DROP / RENAME / SET NOT NULL / ADD COLUMN NOT NULL without DEFAULT) | | Migration 21 (Task 0 decides append vs insert-before-22). |
+| Migrations | 1-20 on `release/next2`; lint `tests/test_migrations_lint.py` (after 16: no DROP / RENAME / SET NOT NULL / ADD COLUMN NOT NULL without DEFAULT) | | Migration 25 (Task 0 decides append vs insert-before-22). |
 
 ## Microsoft Graph research (2026-12-06) and the decisions taken
 
@@ -894,9 +892,8 @@ Facts (sources at the end) and what the plan does with them:
 
 ## Global Constraints (revision 1; the earlier list is in Appendix S)
 
-- **Step 0 gate (Task 0, re-checked before every hot-file task):** `db.MIGRATIONS[-1][0]` is 20 (append
-  21) or, with no 21, the numbers after 20 are `[22]`, `[22, 23]` or `[23]` (insert 21 right after 20);
-  anything else -> stop and report, never another number.
+- **Step 0 gate (Task 0, re-checked before every hot-file task):** the numbers after 20 are `[22, 23, 24]`
+  (Task 0, 2026-12-06): append 25; anything else -> stop and report, never another number.
 - **Own test database:** `cadocmgr_test_people`, created once as the app role (it has `CREATEDB`):
   `PGPASSWORD=<PG_PASSWORD from C:/Users/abindal/Documents/00_Python/CA_document_manager/.env.local>
   psql -h localhost -p <PG_PORT> -U cadocmgr_app -d postgres -c "CREATE DATABASE cadocmgr_test_people"`
@@ -907,10 +904,10 @@ Facts (sources at the end) and what the plan does with them:
 - **PG run rule:** every Postgres variant and every `-m timing` run uses the full prefix above, `-rs`,
   never `-n`; a skipped `db` or `timing` test in the `-rs` summary is a **failed step** (without the
   prefix the `pg_store` fixture skips quietly).
-- **Migration 21:** expand-only, first statement `SET LOCAL lock_timeout = '5s';` (it adds a column and
+- **Migration 25:** expand-only, first statement `SET LOCAL lock_timeout = '5s';` (it adds a column and
   a foreign key to `project_members` and foreign keys to `projects`); self-contained; every full-list
   `list(range(1, N))` in `tests/test_store_contract.py` bumped in the same commit (found by grep; `N`
-  per Task 0); `test_migration_21_objects_exist` proves the objects exist; `DATA_TABLES`
+  per Task 0); `test_migration_25_objects_exist` proves the objects exist; `DATA_TABLES`
   (`backend/db.py`) gains the five new tables appended at the end, no order requirement (revision 2,
   R2.1: `truncate_all` empties every table in one statement; revision 1 misstated the current order); `PROJECT_DATA_TABLES` (`backend/store.py`) gains
   `directory_initials`, `directory_people` (firm tables have no `project_id`); `COUNT_TABLES`
@@ -992,10 +989,12 @@ Facts (sources at the end) and what the plan does with them:
   (or from `main` if `release/next2` is merged there; record which).
 - [ ] **Step 2: Migration number.** In the new worktree:
   `poetry run python -c "from backend import db; print([v for v, _ in db.MIGRATIONS])"`.
-  - ends `[..., 19, 20]` -> Task 2 **appends** `(21, ...)`; contract asserts become `list(range(1, 22))`.
+  - **Found 2026-12-06:** `[1..20, 22, 23, 24]` -> orchestrator deviation: Task 2 **appends** `(25, ...)`
+    after `(24, ...)`; full-list asserts become `[*range(1, 21), 22, 23, 24, 25]` (the branches
+    below are the original rule, kept for reference).
   - 21 absent and the numbers after 20 are exactly `[22]`, `[22, 23]` or `[23]` (submittals' 22 and / or
     the cell-lock plan's 23, `2026-12-06-cell-lock-live-updates.md`, merged first) -> Task 2 **inserts**
-    `(21, ...)` right after `(20, ...)`; every full-list assert becomes the full sorted list
+    `(25, ...)` right after `(20, ...)`; every full-list assert becomes the full sorted list
     (`list(range(1, 23))` or `list(range(1, 24))`; with only 23 present: `[*range(1, 22), 23]`); also
     read any note those plans left in this file's Task 2.
   - 21 already present (whatever it creates), or any other shape -> **stop and report** to the
@@ -1024,8 +1023,8 @@ Facts (sources at the end) and what the plan does with them:
 **What can go wrong**
 - *Submittals merges between Step 2 and Task 2:* Task 2 re-runs Step 2 before editing `db.py`
   (hot-file rule) and follows the matching branch of Step 2.
-- *A database already recorded 21 for something else* (a local experiment): `migrate()` would skip
-  ours silently; `test_migration_21_objects_exist` catches it; recovery = recreate `cadocmgr_test`,
+- *A database already recorded 25 for something else* (a local experiment): `migrate()` would skip
+  ours silently; `test_migration_25_objects_exist` catches it; recovery = recreate `cadocmgr_test`,
   `cadocmgr_test_people`, `cadocmgr_dev` (`scripts/local_db_setup.py`, then `scripts/local_db_refresh.py`).
 
 ---
@@ -1247,20 +1246,20 @@ and the standard library).
 - *Header names change in the admin center's preview download:* aliases cover both known forms; an
   unknown required header fails loudly naming the columns it found.
 
-### Task 2: Migration 21 + firm store (hot files, part 1)
+### Task 2: Migration 25 + firm store (hot files, part 1)
 
 > **Revision 2:** binding over this task where they differ: R2.1, R2.2, R2.3, R2.4, R2.5, R2.6, R2.7 (section "Revision 2" above).
 
 **Files:**
 - Step 0: re-run Task 0 Step 2 (append or insert-before-22).
 - Modify: `backend/db.py` (`_MIGRATION_PEOPLE_DIRECTORY` = DDL + `_BACKFILL_FIRM_PEOPLE` +
-  `_BACKFILL_DIRECTORY` + `_CHECK_PEOPLE_BACKFILL`, the `(21, ...)` entry, `DATA_TABLES`, helpers
+  `_BACKFILL_DIRECTORY` + `_CHECK_PEOPLE_BACKFILL`, the `(25, ...)` entry, `DATA_TABLES`, helpers
   `firm_backfill_id(oid, key)` and `member_person_id(pid, key)`), `backend/store.py` (protocol,
   `PROJECT_DATA_TABLES`, exceptions `PersonConflict(code, person)`, `StalePerson(current)`,
   `FirmRefreshBusy`), `backend/pg_store.py` (firm methods, `FIRM_LOCK_KEY = _lock_key("#firm")`,
   `_lock_firm_initials(conn)`), `tests/fakes.py` (`InMemoryStore` + `_GENERATION_NEUTRAL`),
   `backend/local_db.py` (`COUNT_TABLES` += `firm_people`, `directory_people`)
-- Test: `tests/test_store_contract.py`, `tests/test_migration_21_lock.py`
+- Test: `tests/test_store_contract.py`, `tests/test_migration_25_lock.py`
 
 **Migration (expand-only; a comment block above it says why `lock_timeout`: the foreign keys to
 `projects` and the new column + FK on `project_members` take locks that wait for the old instance's
@@ -1367,7 +1366,7 @@ INSERT INTO firm_people (id, entra_oid, upn, email, display_name, review_state, 
                          created_at, created_by, updated_at, updated_by)
 SELECT DISTINCT ON (lower(m.entra_oid))
        substr(md5('firm/oid/' || lower(m.entra_oid)), 1, 12), lower(m.entra_oid), m.user_key, m.user_key,
-       NULLIF(m.display_name, ''), 'kept', 'active', 'member', m.added_at, m.added_by, now(), 'migration-21'
+       NULLIF(m.display_name, ''), 'kept', 'active', 'member', m.added_at, m.added_by, now(), 'migration-25'
 FROM project_members m WHERE m.entra_oid IS NOT NULL
 ORDER BY lower(m.entra_oid), (m.display_name IS NULL OR m.display_name = ''), m.added_at
 ON CONFLICT DO NOTHING;
@@ -1375,7 +1374,7 @@ INSERT INTO firm_people (id, upn, email, display_name, review_state, firm_status
                          created_at, created_by, updated_at, updated_by)
 SELECT DISTINCT ON (m.user_key)
        substr(md5('firm/key/' || m.user_key), 1, 12), m.user_key, m.user_key, NULLIF(m.display_name, ''),
-       'kept', 'active', 'member', m.added_at, m.added_by, now(), 'migration-21'
+       'kept', 'active', 'member', m.added_at, m.added_by, now(), 'migration-25'
 FROM project_members m
 WHERE m.entra_oid IS NULL
   AND NOT EXISTS (SELECT 1 FROM firm_people f WHERE f.upn = m.user_key OR f.email = m.user_key)
@@ -1389,7 +1388,7 @@ WHERE m.firm_person_id IS NULL
 -- firm initials: each firm person's initials from their earliest membership that has some; a value
 -- already reserved by another firm person stays a project-only override for this one (reported)
 INSERT INTO firm_initials (initials, firm_person_id, reserved_at, reserved_by)
-SELECT DISTINCT ON (upper(m.initials)) upper(m.initials), m.firm_person_id, now(), 'migration-21'
+SELECT DISTINCT ON (upper(m.initials)) upper(m.initials), m.firm_person_id, now(), 'migration-25'
 FROM (SELECT DISTINCT ON (firm_person_id) firm_person_id, initials, added_at FROM project_members
       WHERE firm_person_id IS NOT NULL AND initials IS NOT NULL AND initials <> ''
       ORDER BY firm_person_id, added_at) m
@@ -1406,11 +1405,11 @@ INSERT INTO directory_people (project_id, id, kind, firm_person_id, initials,
 SELECT m.project_id, substr(md5(m.project_id || '/' || m.user_key), 1, 12), 'staff', m.firm_person_id,
        CASE WHEN m.initials IS NOT NULL AND m.initials <> ''
                  AND upper(m.initials) IS DISTINCT FROM f.initials THEN upper(m.initials) END,
-       m.added_at, m.added_by, now(), 'migration-21'
+       m.added_at, m.added_by, now(), 'migration-25'
 FROM project_members m JOIN firm_people f ON f.id = m.firm_person_id
 ON CONFLICT DO NOTHING;
 INSERT INTO directory_initials (project_id, initials, person_id, reserved_at, reserved_by)
-SELECT m.project_id, upper(m.initials), d.id, now(), 'migration-21'
+SELECT m.project_id, upper(m.initials), d.id, now(), 'migration-25'
 FROM project_members m JOIN directory_people d
   ON d.project_id = m.project_id AND d.firm_person_id = m.firm_person_id
 WHERE m.initials IS NOT NULL AND m.initials <> ''
@@ -1428,7 +1427,7 @@ DO $$ BEGIN
                 JOIN directory_people d ON d.project_id = m.project_id AND d.firm_person_id = m.firm_person_id
                 JOIN directory_initials i ON i.project_id = m.project_id AND i.initials = upper(m.initials)
                 WHERE m.initials IS NOT NULL AND m.initials <> '' AND i.person_id <> d.id)
-  THEN RAISE EXCEPTION 'migration 21: people backfill incomplete'; END IF;
+  THEN RAISE EXCEPTION 'migration 25: people backfill incomplete'; END IF;
 END $$;
 ```
 (Two member rows of one person with different emails and no object id stay two firm people; the
@@ -1495,23 +1494,23 @@ first whenever initials are read for a decision or written):**
 - `firm_initials_taken() -> set[str]` (helper for the CLI dry run; read-only).
 
 - [ ] **Step 1: Write failing contract tests** (both stores unless marked):
-  `test_migration_21_is_additive` (word scan as the neighbours; the backfill and check constants are in
+  `test_migration_25_is_additive` (word scan as the neighbours; the backfill and check constants are in
   the migration string; `"directory_people" in PROJECT_DATA_TABLES`; `DATA_TABLES` order:
   `directory_initials < directory_people < projects`, `firm_initials < firm_people`,
   `project_members < firm_people`, `directory_people < firm_people`),
-  `test_migration_21_sets_lock_timeout` (the `(21, ...)` entry starts with `SET LOCAL lock_timeout = '5s';`),
-  `test_migration_21_objects_exist` (Postgres: `to_regclass` of the five tables and the indexes
+  `test_migration_25_sets_lock_timeout` (the `(25, ...)` entry starts with `SET LOCAL lock_timeout = '5s';`),
+  `test_migration_25_objects_exist` (Postgres: `to_regclass` of the five tables and the indexes
   `firm_people_oid`, `directory_people_staff`, the column `project_members.firm_person_id` in
-  `information_schema.columns`, the `firm_directory_sync` row with id 1, `schema_migrations` has 21),
-  `test_migration_21_backfill_people` (pattern of `_migrate_12`: Postgres clears the new tables and
+  `information_schema.columns`, the `firm_directory_sync` row with id 1, `schema_migrations` has 25),
+  `test_migration_25_backfill_people` (pattern of `_migrate_12`: Postgres clears the new tables and
   `project_members.firm_person_id`, inserts members: two projects, one person signed in to both (same
   oid, different `user_key` casing), one invited only, one with initials ES in project A and ESI in
   project B, two different people both "ES" in different projects; executes the three constants
   directly; asserts one firm person per oid / per never-signed-in email, every member linked, a
   directory row per membership, firm initials ES for the earlier member, the other "ES" person with
   no firm initials but a project override "ES" in their project, every member's initials reserved in
-  its project by its own row; a rerun adds nothing; the fake gets `_migrate_21()` doing the same),
-  `test_migration_21_check_raises_on_foreign_reservation` (Postgres: a planted reservation of a member's
+  its project by its own row; a rerun adds nothing; the fake gets `_migrate_25()` doing the same),
+  `test_migration_25_check_raises_on_foreign_reservation` (Postgres: a planted reservation of a member's
   initials held by another row -> the DO block raises), `test_firm_backfill_id_matches_sql_md5`,
   `test_member_person_id_matches_sql_md5` (drift guards),
   `test_apply_refresh_adds_new_people_unreviewed_without_initials`,
@@ -1537,22 +1536,21 @@ first whenever initials are read for a decision or written):**
   (UPN re-use: row A has oid 1 and UPN x; `find_firm_person(oid=2, emails={x})` -> None),
   `test_list_firm_people_projects_two_queries`; bump every full-list range per Task 0
   (`list(range(1, 22))`, or `list(range(1, 23))` in the insert case; the `[:9]` prefix check stays).
-  Scratch-database lock test `tests/test_migration_21_lock.py` (`with make_scratch_db(20, "m21") as
-  pool:` from `tests/scratch_db.py`; in the insert case migrate to 20 as well, since 21 does not depend
-  on 22): connection A holds `LOCK project_members IN ROW EXCLUSIVE MODE` in an open transaction; on B
+  Scratch-database lock test `tests/test_migration_25_lock.py` (`with make_scratch_db(23, "m25") as
+  pool:` from `tests/scratch_db.py`; `upto` cuts the list by index: 23 entries = through 24): connection A holds `LOCK project_members IN ROW EXCLUSIVE MODE` in an open transaction; on B
   the migration string raises `psycopg.errors.LockNotAvailable` within ~6 s and leaves no new table and
-  no `schema_migrations` row 21.
-- [ ] **Step 2: Run** `poetry run pytest tests/test_store_contract.py -k "migration_21 or firm or refresh" -n auto -q` -> FAIL.
+  no `schema_migrations` row 25.
+- [ ] **Step 2: Run** `poetry run pytest tests/test_store_contract.py -k "migration_25 or firm or refresh" -n auto -q` -> FAIL.
 - [ ] **Step 3: Implement** migration (in the position Task 0 decided), protocol (docstrings state the
   rules above), Postgres store, fake (`_GENERATION_NEUTRAL` += every firm method above),
   `PROJECT_DATA_TABLES`, `DATA_TABLES`, `COUNT_TABLES`.
 - [ ] **Step 4: Run** fast suite green; Postgres: `ENV_FILE=C:/Users/abindal/Documents/00_Python/CA_document_manager/.env.local
   PG_TEST_DB=cadocmgr_test_people poetry run pytest tests/test_store_contract.py tests/test_migrations_lint.py
-  tests/test_db.py tests/test_migration_21_lock.py -rs` green, no skipped `db` test.
-- [ ] **Step 5: Commit** `feat(people): migration 21 and firm store`.
+  tests/test_db.py tests/test_migration_25_lock.py -rs` green, no skipped `db` test.
+- [ ] **Step 5: Commit** `feat(people): migration 25 and firm store`.
 
 **What can go wrong**
-- *Migration number clash / skipped migration:* Task 0 Step 2; `test_migration_21_objects_exist`;
+- *Migration number clash / skipped migration:* Task 0 Step 2; `test_migration_25_objects_exist`;
   recovery = recreate the local databases.
 - *Deploy blocked by a long transaction on the old instance:* `lock_timeout = '5s'`; the attempt rolls
   back whole, `DbState` logs and retries, the old instance keeps serving.
@@ -3156,8 +3154,8 @@ announced politely; every loading state says what it waits for ("Reading Microso
 1. Build on `feat/people-directory`, merge into `release/next2` (no deploy). Local rehearsal on
    `cadocmgr_dev` (refreshed copy of live) with the CSV path; Graph only if Task 0 Step 7 allowed it.
    Gate (R2.2): the branch's backend starts on the freshly refreshed copy, `schema_migrations` holds
-   21, and the three backfill gap counts are recorded.
-2. Deploy (user's OK, PR to `main`) with `FIRM_DIRECTORY_SOURCE=off` (default): migration 21 builds the
+   25, and the three backfill gap counts are recorded.
+2. Deploy (user's OK, PR to `main`) with `FIRM_DIRECTORY_SOURCE=off` (default): migration 25 builds the
    NYA list from today's members (all "kept", linked by object id where they signed in), reserves every
    member's initials, and the setup page works exactly as before plus outside people / companies; the
    Admin can already upload the CSV.
@@ -3173,7 +3171,7 @@ announced politely; every loading state says what it waits for ("Reading Microso
 - *Turn off Entra reading:* `FIRM_DIRECTORY_SOURCE=off` (no code change; the immediate kill switch,
   since a revoked app role can stay in the cached token for up to a day), optionally revoke the app
   role; the stored list stays and works.
-- *Roll back the app version:* migration 21 is expand-only, the tables stay; old code ignores them.
+- *Roll back the app version:* migration 25 is expand-only, the tables stay; old code ignores them.
   Known effects until re-deploy (release note): old `remove_member` deletes `project_members` rows again
   (directory rows and reservations stay, shown as "no name on file" after re-deploy); old
   `member_role` ignores project / firm statuses, so inactive and left people regain project access
@@ -3283,11 +3281,11 @@ unchanged. Their full text follows.
 
 Revision 1 additions (binding over the earlier list below where they differ):
 - **Submittals plan (`2026-12-06-submittals-view.md`):** migration 22, lock class 4; consumes the people
-  directory unchanged and adds no people table (its line 26). If it merges first, it appends 22 after 20
-  and this plan inserts 21 before 22 (Task 0). Both plans' hot tasks run one plan at a time. Its
+  directory unchanged and adds no people table (its line 26). It merged first (22, 23); this plan appends 25
+  (Task 0). Both plans' hot tasks run one plan at a time. Its
   statement "the people-directory plan claims no new class" stays true.
 - **Per-cell edit lock + live push plan (`2026-12-06-cell-lock-live-updates.md`, TODO answer 25):** its lock / presence table
-  is migration 23 (after submittals' 22); this plan adds none and inserts 21 before them if they merge first (Task 0 Step 2). Revision 2 (R2.7): its SSE stream's 60 s access re-check calls `member_access` and closes the stream on `left` or a lost role; it never re-checks through `member_role` / env roles alone.
+  is migration 24 (after submittals' 22, 23); this plan adds none and appends 25 (Task 0 Step 2). Revision 2 (R2.7): its SSE stream's 60 s access re-check calls `member_access` and closes the stream on `left` or a lost role; it never re-checks through `member_role` / env roles alone.
 - **Admin portal:** the People tab of admin §2.6 (`GET /api/admin/members`, `PeopleAcrossProjects.jsx`)
   is superseded by Task 8b's NYA people tab (`?page=admin&tab=people`, firm routes in
   `backend/app_people.py`); `admin_portal.py` gains the new audit words; `require_firm_viewer` builds on
@@ -3302,7 +3300,7 @@ Earlier list (2026-12-05, still binding unless changed above):
 
 - Sequence (consistency pass 2026-12-05): `release/next2` -> small-batch (17) -> retire-legacy A-D (no
   migration) -> internal-columns (18) -> instrumentation (19) -> admin portal (20) -> response dashboard
-  -> people (21) -> Excel-log import (no migration expected). Each migration is checked as next free at
+  -> people (25; 22-24 = submittals, cell locks) -> Excel-log import (no migration expected). Each migration is checked as next free at
   build time by its plan's Step 0 (predecessor assert); a mismatch stops the builder, never a renumber.
 - Integration branch `release/next2`: every plan's Step 0 gates check it, never `main`; PRs to `main`
   are separate **(you)** steps in the same order.
@@ -3407,9 +3405,9 @@ Code checked on `release/next2` `f5c8211`. Each line: finding -> what was done (
   project-only override or flag; the cheap check and `initialsNotReserved` count effective initials;
   backfill test cases).
 - R3-3 (major) C13 deferred FKs vs "clash flagged, never dropped" and R2.2: an unreserved override fails
-  COMMIT (500 loop on old-code clashes, migration 21 outage on backfill clashes) -> applied (R3.3
+  COMMIT (500 loop on old-code clashes, migration 25 outage on backfill clashes) -> applied (R3.3
   `conflict_initials` column, override only from `RETURNING`, "Initials needed",
-  `test_heal_initials_clash_commits_and_flags`, `test_migration_21_override_clash_commits`; the
+  `test_heal_initials_clash_commits_and_flags`, `test_migration_25_override_clash_commits`; the
   gap-report test made consistent with the FK).
 - R3-4 (major) synthetic `oid:` / `fp:` member keys shown as emails by `_member_view` / `list_members`
   readers, unaddressable by old routes, `fp:` people unmatched at sign-in -> applied (R3.4: the
@@ -3421,7 +3419,7 @@ Code checked on `release/next2` `f5c8211`. Each line: finding -> what was done (
   test extended; `test_refresh_apply_and_bulk_review_no_deadlock`).
 
 Not applied: none. No new questions for the user. Migration numbers unchanged (21 = this plan; new
-columns stay inside migration 21's new tables).
+columns stay inside migration 25's new tables).
 
 ## Hardening log (revision 2, review council round 1, 2026-12-06)
 
@@ -3452,7 +3450,7 @@ Correctness, data model, concurrency:
 - C14 (minor) long legacy initials stop the migration -> applied (R2.2 filters, Step 0 count).
 - C15 (minor) `DATA_TABLES` order misstated -> applied (R2.1: no order requirement; exact append).
 - C16 (minor) left Admin can finish an ACC connect -> applied (R2.7 `_still_admin` + test).
-- C17a (minor) refresh loop runs before migration 21 -> applied (R2.4 tick waits for `db.ready`).
+- C17a (minor) refresh loop runs before migration 25 -> applied (R2.4 tick waits for `db.ready`).
 - C17b (minor) managed-identity token cache ~24 h -> applied (R2.8 runbook, banner, rollback).
 - C18 (minor) firm-wide ban on outside initials -> applied (R2.6 per-project check; Q25 for the stricter rule).
 - C19 (minor) open tabs keep old labels -> applied (R2.9 `peopleStamp`).
