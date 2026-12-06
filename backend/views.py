@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from backend import highlights, inc3_log
+from backend import highlights, inc3_log, obs
 from backend.internal_columns import NOTES_PREVIEW, parse_key, split_fields
 from backend.internal_overlay import overlay
 from backend.attachments import display_files
@@ -52,6 +52,9 @@ from backend.store import (GROUP_KEYS, PREWARM_RECENT_KEY, STALE_INCREMENTAL_SEC
                            split_generation)
 
 log = logging.getLogger(__name__)
+
+# a hit / incremental view-group build under this logs at DEBUG (full and slow ones at INFO)
+SLOW_VIEW_BUILD_MS = 2000.0
 
 _STATUS_WORDS = dict(STATUS_OPTIONS)  # ACC status code -> the words the app shows
 
@@ -1961,7 +1964,11 @@ class ViewService:
         duration_ms = (time.perf_counter() - t0) * 1000.0
         # group cache: hit (cached), incremental (built reusing per-RFI results) or full
         how = ("hit" if not fresh else "incremental" if built.reused else "full")
-        log.info("view %s group %s: %d in scope, %.1f ms (%s: %d evaluated, %d reused)%s",
+        # the counter carries every build; the line only full or slow ones (log volume)
+        level = (logging.DEBUG if how in ("hit", "incremental")
+                 and duration_ms < SLOW_VIEW_BUILD_MS else logging.INFO)
+        obs.record_view_build(how, duration_ms)
+        log.log(level, "view %s group %s: %d in scope, %.1f ms (%s: %d evaluated, %d reused)%s",
                  view["id"], group or "-", built.in_scope, duration_ms, how,
                  built.evaluated if fresh else 0, built.reused if fresh else built.in_scope,
                  f", {len(nya_keys)} internal, {overlay_ms:.1f} ms overlay" if nya_keys else "")

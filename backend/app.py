@@ -397,9 +397,11 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
             scheduler.start()
         app.state.scheduler = scheduler
         _prewarm_at_startup(app)
+        stop_snapshot = obs.start_snapshot_logger()
         try:
             yield
         finally:
+            stop_snapshot()
             if scheduler is not None:
                 scheduler.stop()
             for p in (prewarm_pool, sync_pool, pool):
@@ -421,6 +423,8 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
         allow_origins=list(settings.frontend_origins),
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
+        # the browser reads view timings (view-load reports) and the id it quotes in errors
+        expose_headers=["Server-Timing", "X-Request-Id"],
         allow_credentials=False,
         max_age=7200,  # browsers cache a preflight for 2 h (Chrome caps it there)
     )

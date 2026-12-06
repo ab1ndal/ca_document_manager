@@ -1347,7 +1347,7 @@ def test_view_contract_and_url_encoded_name(env):
 
 def test_server_timing_header(env):
     r = env.http.get(f"{BASE}/views/INC%203", headers=AUTH)
-    assert re.fullmatch(r"view;dur=\d+(\.\d+)?", r.headers["server-timing"])
+    assert re.fullmatch(r"view;dur=\d+(\.\d+)?, total;dur=\d+\.\d", r.headers["server-timing"])
     assert "durationMs" not in r.json()
 
 
@@ -1356,7 +1356,7 @@ def test_large_json_is_gzipped_and_keeps_server_timing(env):
     r = env.http.get(f"{BASE}/views/INC%203", headers={**AUTH, "Accept-Encoding": "gzip"})
     assert r.status_code == 200 and r.headers["content-encoding"] == "gzip"
     assert "accept-encoding" in r.headers["vary"].lower()
-    assert re.fullmatch(r"view;dur=\d+(\.\d+)?", r.headers["server-timing"])
+    assert re.fullmatch(r"view;dur=\d+(\.\d+)?, total;dur=\d+\.\d", r.headers["server-timing"])
     assert len(r.json()["items"]) >= 40  # decoded by the client
     small = env.http.get("/api/health", headers={"Accept-Encoding": "gzip"})
     assert "content-encoding" not in small.headers  # under 1 KB: sent as is
@@ -3467,6 +3467,26 @@ def test_admin_metrics_requires_admin_and_reports_counters(env, clock):
     assert not any(P in x for x in routes)  # templates, never ids
     assert set(body) >= {"version", "process", "acc", "pools", "threads"}
     assert body["threads"]["limit"] >= 1
+
+
+def test_admin_metrics_includes_percentiles_views_and_client(env, clock):
+    from backend import obs
+    obs.reset()
+    full_sync(env, clock)
+    env.http.get(f"{BASE}/views", headers=AUTH)
+    env.http.get(f"{BASE}/views/INC%203", headers=AUTH)
+    body = env.http.get("/api/admin/metrics", headers=ADMIN_AUTH).json()["process"]
+    (views,) = [x for x in body["routes"] if x["route"] == "/api/projects/{pid}/views"]
+    assert {"p50_ms", "p95_ms", "p99_ms"} <= set(views) and views["hour"]["n"] >= 1
+    assert [p["project"] for p in body["projects"]] == [P]
+    assert isinstance(body["views"], dict)
+    assert set(body["client"]) >= {"errors", "dropped", "view_load"}
+
+
+def test_cors_exposes_server_timing_and_request_id(env):
+    r = env.http.get("/api/health", headers={"Origin": FRONT})
+    exposed = {h.strip().lower() for h in r.headers["access-control-expose-headers"].split(",")}
+    assert {"server-timing", "x-request-id"} <= exposed
 
 
 def test_sync_done_line_has_durations_and_acc_calls(env, clock, caplog):

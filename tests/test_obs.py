@@ -1,5 +1,7 @@
 import gc
 import json
+import re
+import time
 import logging
 
 import pytest
@@ -159,3 +161,154 @@ def test_unknown_methods_counted_as_other(caplog):
     keys = {(r["method"], r["route"]) for r in obs.metrics()["routes"]}
     assert keys == {("OTHER", "unmatched"), ("PATCH", "unmatched")}
     assert [line["method"] for line in lines(caplog)] == ["OTHER"] * 5 + ["PATCH"]
+
+
+# ------------------------------------------------------------------ Task 2: histograms
+
+def test_histogram_percentiles_report_bucket_upper_bound():
+    h = obs.Histogram()
+    assert h.percentile(0.5) is None
+    for ms in [3] * 50 + [120] * 45 + [700] * 5:
+        h.add(ms)
+    assert h.percentile(0.5) == 5.0
+    assert h.percentile(0.95) == 150.0
+    assert h.percentile(0.99) == 1000.0
+    assert len(h.to_list()) == len(obs.BUCKETS_MS) == 21 and sum(h.to_list()) == 100
+    other = obs.Histogram()
+    other.add(7)
+    h.merge(other)
+    assert h.n == 101
+
+
+def test_histogram_overflow_bucket_reports_max_seen():
+    h = obs.Histogram()
+    h.add(90000.0)
+    h.add(75000.4)
+    assert h.percentile(0.99) == 90000.0
+
+
+def test_rolling_hour_drops_slots_older_than_60_min(monkeypatch):
+    slot = [1000]
+    monkeypatch.setattr(obs, "_now_slot", lambda: slot[0])
+    obs._finish("GET", "/api/x", 200, 30.0, "rid-00000001")
+    obs._finish("GET", "/api/x", 503, 30.0, "rid-00000002")
+    slot[0] += 6
+    obs._finish("GET", "/api/x", 200, 900.0, "rid-00000003")
+    (r,) = obs.metrics()["routes"]
+    assert r["hour"]["n"] == 3 and r["hour"]["errors"] == 1
+    slot[0] += 8  # the first slot is now more than an hour old
+    (r,) = obs.metrics()["routes"]
+    assert r["hour"]["n"] == 1 and r["hour"]["errors"] == 0 and r["hour"]["p50_ms"] == 1000.0
+    assert r["n"] == 3  # all-time keeps everything
+    slot[0] += 12
+    obs._finish("GET", "/api/x", 200, 1.0, "rid-00000004")  # reuses a stale slot: cleared
+    (r,) = obs.metrics()["routes"]
+    assert r["hour"]["n"] == 1 and r["hour"]["p50_ms"] == 5.0
+
+
+def test_project_counters_capped_at_200_and_skip_403_404():
+    for status in (200, 403, 404, 500):
+        obs._finish("GET", "/api/projects/{pid}", status, 1.0, "rid-00000001", "p-a")
+    for i in range(obs.MAX_PROJECTS + 20):
+        obs._finish("GET", "/api/projects/{pid}", 200, 1.0, "rid-00000001", f"p-{i:03d}")
+    projects = {p["project"]: p for p in obs.metrics()["projects"]}
+    assert len(projects) == obs.MAX_PROJECTS
+    assert projects["p-a"] == {"project": "p-a", "n": 2, "errors": 1, "slow": 0}
+
+
+def test_record_view_build_counts_by_how_and_unknown_is_other():
+    obs.record_view_build("hit", 3.0)
+    obs.record_view_build("hit", 4.0)
+    obs.record_view_build("full", 900.0)
+    obs.record_view_build("legacy", 1.0)
+    views = obs.metrics()["views"]
+    assert views["hit"] == {"n": 2, "p50_ms": 5.0, "p95_ms": 5.0}
+    assert views["full"]["n"] == 1 and views["other"]["n"] == 1
+    assert "incremental" not in views
+
+
+def test_metrics_reports_percentiles_per_route_and_last_hour():
+    client = TestClient(make_app())
+    for _ in range(3):
+        client.get("/api/health")
+    (r,) = [x for x in obs.metrics()["routes"] if x["route"] == "/api/health"]
+    assert {"p50_ms", "p95_ms", "p99_ms", "hour"} <= set(r)
+    assert r["hour"]["n"] == 3 and r["p50_ms"] is not None
+
+
+def test_server_timing_total_on_every_response():
+    client = TestClient(make_app())
+    for path in ("/api/health", "/api/boom", "/nope"):
+        value = client.get(path).headers["server-timing"]
+        assert re.fullmatch(r"total;dur=\d+\.\d", value), (path, value)
+
+
+def test_server_timing_appends_total_to_route_view_entry():
+    from fastapi.responses import JSONResponse
+    app = FastAPI()
+
+    @app.get("/api/v")
+    def v():
+        return JSONResponse({}, headers={"Server-Timing": "view;dur=412.0"})
+
+    app.add_middleware(obs.RequestLogMiddleware)
+    resp = TestClient(app).get("/api/v")
+    values = resp.headers.get_list("server-timing")
+    assert len(values) == 1
+    assert re.fullmatch(r"view;dur=412\.0, total;dur=\d+\.\d", values[0])
+
+
+def test_client_events_route_counted_not_logged(caplog):
+    app = FastAPI()
+
+    @app.post("/api/client-events")
+    def ce():
+        return None
+
+    app.add_middleware(obs.RequestLogMiddleware)
+    with caplog.at_level(logging.INFO, logger="backend.request"):
+        TestClient(app).post("/api/client-events")
+    assert lines(caplog) == []
+    assert [r["route"] for r in obs.metrics()["routes"]] == ["/api/client-events"]
+
+
+def test_snapshot_logger_emits_one_line_with_top_routes(caplog):
+    for i in range(40):
+        obs._finish("GET", f"/api/r{i:02d}", 200, 1.0 + i, "rid-00000001")
+    obs.record_view_build("full", 10.0)
+    with caplog.at_level(logging.INFO, logger="backend.metrics"):
+        stop = obs.start_snapshot_logger(every_s=0.05)
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not [
+                    r for r in caplog.records if r.getMessage() == "metrics snapshot"]:
+                time.sleep(0.02)
+        finally:
+            stop()
+    rec = [r for r in caplog.records if r.getMessage() == "metrics snapshot"][0]
+    assert len(rec.data["routes"]) <= 30 and rec.data["views"]["full"]["n"] == 1
+    from backend import logfmt
+    assert len(logfmt.JsonFormatter().format(rec)) < 16384
+
+
+@pytest.mark.timing
+def test_finish_and_format_cost_under_50us():
+    import io
+    from backend import logfmt
+    handler = logging.StreamHandler(io.StringIO())
+    handler.setFormatter(logfmt.JsonFormatter())
+    obs.logger.addHandler(handler)
+    old = obs.logger.level
+    obs.logger.setLevel(logging.INFO)
+    obs.logger.propagate = False  # only the production formatter, not pytest's capture
+    try:
+        n = 10_000
+        t0 = time.perf_counter()
+        for _ in range(n):
+            obs._finish("GET", "/api/projects/{pid}/views", 200, 12.5, "rid-00000001", "p-1")
+        mean_us = (time.perf_counter() - t0) / n * 1e6
+    finally:
+        obs.logger.removeHandler(handler)
+        obs.logger.setLevel(old)
+        obs.logger.propagate = True
+    assert mean_us < 50, mean_us
