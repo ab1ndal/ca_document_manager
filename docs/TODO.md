@@ -159,6 +159,11 @@ adversarial convergence (see each plan's Hardening log).
   frontend reads only `/fields`). Gates on the local copy: G-B1 same (note: "INC 8" only in catalog),
   G-B2 covered. **Monday:** starter views capped at 6 increments (each review rule = 9 + 6 x increments
   conditions, engine max 50); raise the engine cap or keep 6?
+  C1, C2, C3, B2 done: legacy/shadow modes, increments config, classifier, `conditions_legacy`,
+  `catalog_legacy`, `fieldList.json`, `FIELD_CATALOG_SOURCE` removed (now a startup warning);
+  `projects_cli set-conditions-mode` added; `/config/increments` kept as stubs one release. Proofs on the
+  local copy: snapshot compare identical, no RFI moves. D1 (legacy highlights) in progress.
+  **Monday:** C3 real-ACC sync check (connect ACC locally) before C3 ships.
 - [ ] Internal columns phase 1 -> instrumentation -> admin portal -> response dashboard.
 - Note: once migration 17 is in the shared `cadocmgr_test`, older branches' Postgres tests fail
   (runbook `docs/runbooks/local-db.md`); builders use their own `cadocmgr_test_<x>` DBs.
