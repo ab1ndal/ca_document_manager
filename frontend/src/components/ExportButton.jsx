@@ -47,18 +47,28 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast,
     return true;
   };
   const viewId = meta?.viewId;
+  // Read on menu open / view change, or on an explicit Retry (`reload`); a failure waits for one
+  // of those, never retries by itself.
+  const [reload, setReload] = useState(0);
+  const layoutsRef = useRef(layouts);
+  layoutsRef.current = layouts;
   useEffect(() => {
     if (!open || !api || !viewId) return undefined;
-    if (layouts.viewId === viewId && layouts.list !== undefined && layouts.list !== "error") return undefined;
+    const cur = layoutsRef.current;
+    if (cur.viewId === viewId && cur.list !== undefined && (cur.list !== "error" || cur.reload === reload)) return undefined;
     let alive = true;
     viewLogLayouts(api, viewId, { timeoutMs: LAYOUTS_TIMEOUT_MS }).then(
-      (list) => alive && setLayouts({ viewId, list }),
-      () => alive && setLayouts({ viewId, list: "error" })
+      (list) => alive && setLayouts({ viewId, list, reload }),
+      () => alive && setLayouts({ viewId, list: "error", reload })
     );
     return () => {
       alive = false;
     };
-  }, [open, api, viewId, layouts]);
+  }, [open, api, viewId, reload]);
+  const retryLayouts = () => {
+    setLayouts((l) => ({ ...l, list: undefined }));
+    setReload((n) => n + 1);
+  };
   const shownLayouts = layouts.viewId === viewId ? layouts.list : undefined;
   const menuRef = useRef(null);
   const triggerRef = useRef(null);
@@ -157,7 +167,10 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast,
         className="shadow-sm gap-2 aria-disabled:cursor-wait aria-disabled:opacity-50"
         onClick={() => {
           void onBeforeExport?.(); // an open NYA editor commits before anything is exported
-          if (!busy) setOpen((o) => !o);
+          if (busy) return;
+          // opening again after a failed read reads again
+          if (!open && layouts.list === "error") setReload((n) => n + 1);
+          setOpen((o) => !o);
         }}
         disabled={!enabled}
         aria-disabled={busy ? true : undefined}
@@ -181,7 +194,10 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast,
             </p>
           ) : shownLayouts === "error" ? (
             <p className="px-3 py-2 text-sm text-amber-800" role="status">
-              Log exports couldn&apos;t be loaded. Close and open this list to try again.
+              Log exports couldn&apos;t be loaded.{" "}
+              <button type="button" className="font-medium underline underline-offset-2" onClick={retryLayouts}>
+                Retry
+              </button>
             </p>
           ) : (
             (shownLayouts === null || !api || !viewId ? FALLBACK_LAYOUTS : shownLayouts).map((layout) => (

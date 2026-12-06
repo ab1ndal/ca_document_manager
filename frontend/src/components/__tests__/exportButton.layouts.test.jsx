@@ -47,4 +47,22 @@ describe("ExportButton log layouts", () => {
     }));
     expect(await screen.findByText(/Log exports couldn't be loaded/)).toBeTruthy();
   });
+
+  it("a failed read is not retried in a loop; Retry or reopening reads again", async () => {
+    const get = vi.fn(async () => {
+      throw new Error("down");
+    });
+    open(get);
+    await screen.findByText(/Log exports couldn't be loaded/);
+    for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(get).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(get).toHaveBeenCalledTimes(2);
+    const trigger = screen.getAllByRole("button", { name: /^Export/ }).find((b) => b.hasAttribute("aria-expanded"));
+    fireEvent.click(trigger); // close
+    fireEvent.click(trigger); // open again
+    for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(get).toHaveBeenCalledTimes(3);
+  });
 });
