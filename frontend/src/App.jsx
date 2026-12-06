@@ -15,6 +15,7 @@ const AdminPage = React.lazy(() => import("./pages/AdminPage"));
 import NewProjectDialog from "./components/setup/NewProjectDialog";
 import { Button } from "./components/ui/button";
 import { apiScopes } from "./lib/authConfig";
+import { initTelemetry, setTelemetryContext } from "./lib/telemetry";
 import { AuthError, TimeoutError, createApi, unavailableText } from "./lib/api";
 import { clearAllCaches, setCacheUser } from "./lib/viewCache";
 import { afterRecheck, startNotice, startProjectId, takeFreshSignIn } from "./lib/projectPicker";
@@ -243,6 +244,13 @@ function Workspace({ api, onLogout }) {
     detail?.id === projectId ? "ready" : detailFailed === projectId ? "error" : "loading";
 
   const listLoaded = projects !== null;
+  useEffect(() => {
+    initTelemetry({ post: api.postNoContent, build: __BUILD_ID__ });
+  }, [api]);
+  const telemetryPage = onAdminPage ? ADMIN_PAGE : onSetupPage ? SETUP_PAGE : onHighlightsPage ? HIGHLIGHTS_PAGE : "main";
+  useEffect(() => {
+    setTelemetryContext({ page: telemetryPage, projectId });
+  }, [telemetryPage, projectId]);
   useEffect(() => {
     const shown = onAdminPage ? ADMIN_PAGE : onSetupPage ? SETUP_PAGE : onHighlightsPage ? HIGHLIGHTS_PAGE : null;
     if (!onAdminPage && listLoaded) clearAdminLocation(); // the portal's tab / filters

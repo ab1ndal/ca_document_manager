@@ -128,12 +128,18 @@ export function createApi(getToken) {
       const headers = { ...(init.headers || {}), Authorization: `Bearer ${token}` };
       let res;
       try {
-        res = await fetch(`${API_BASE}${path}`, { ...init, headers, signal });
+        const extra = opts?.keepalive ? { keepalive: true } : {};
+        res = await fetch(`${API_BASE}${path}`, { ...init, ...extra, headers, signal });
       } catch (e) {
         if (e instanceof TypeError) throw new ApiError(0, null);
         throw e;
       }
       if (!res.ok) throw toError(res.status, await readBody(res));
+      try {
+        opts?.onResponse?.(res); // e.g. Server-Timing for telemetry; never fails the call
+      } catch {
+        // ignored
+      }
       return read(res);
     }, opts);
   }
@@ -145,9 +151,11 @@ export function createApi(getToken) {
   });
 
   const base = {
-    /** opts: {timeoutMs, signal} */
+    /** opts: {timeoutMs, signal, keepalive, onResponse(res) (before the body is read)} */
     get: (path, opts) => send(path, {}, opts, (res) => res.json()),
     post: (path, body, opts) => send(path, jsonInit(body), opts, (res) => res.json()),
+    // 204 No Content (e.g. /api/client-events): the body is never read
+    postNoContent: (path, body, opts) => send(path, jsonInit(body), opts, () => null),
     put: (path, body, opts) => send(path, jsonInit(body, "PUT"), opts, (res) => res.json()),
     patch: (path, body, opts) => send(path, jsonInit(body, "PATCH"), opts, (res) => res.json()),
     // 204 No Content (e.g. a deleted highlight rule) has no body to read

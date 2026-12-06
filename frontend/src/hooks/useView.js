@@ -13,6 +13,8 @@ import {
 import { sameInternalValue, validateInternal } from "@/lib/internalColumns";
 import { classifySaveError } from "@/lib/internalEditing";
 import { rowsRequestUrl } from "@/lib/views";
+import { DEFAULT_GROUP } from "@/lib/viewGroups";
+import { parseServerTiming, reportViewLoad, trackViewLoad } from "@/lib/telemetry";
 
 // Responsiveness rule: nothing the UI waits on may block for long.
 export const VIEW_TIMEOUT_MS = 8000;
@@ -105,12 +107,37 @@ export function useView(api, { projectId, onToast } = {}) {
       if (argsRef.current?.view !== view || groupChanged) stampReloadedRef.current = false;
       argsRef.current = args;
 
+      // Telemetry (not for silent reloads): the load's time, the final attempt's Server-Timing,
+      // whether the cached copy showed first. Reported once, never for an aborted or superseded load.
+      const t0 = performance.now();
+      const timing = { answered: false, cachedFirst: false, retried: false, server: {} };
+      const endTrack = silent ? null : trackViewLoad();
+      const onResponse = (res) => {
+        timing.server = parseServerTiming(res?.headers?.get?.("server-timing") ?? null);
+      };
+      const report = (outcome) => {
+        if (silent) return;
+        reportViewLoad({
+          projectId,
+          ms: performance.now() - t0,
+          serverMs: timing.server.view,
+          totalMs: timing.server.total,
+          outcome,
+          retried: timing.retried,
+          cachedFirst: timing.cachedFirst,
+          group: group ?? DEFAULT_GROUP,
+        });
+      };
+
       dispatch({ type: "load/start", reqId, view, silent, reset: groupChanged });
       if (!stateRef.current.data || stateRef.current.view !== view || groupChanged) {
         // Shown as soon as it is read, unless a newer load started or the server answered first
         // (the reducer ignores it then: another reqId, or data already there).
         readView(projectId, view, q, group).then((cached) => {
-          if (cached && reqIdRef.current === reqId) dispatch({ type: "load/cached", reqId, data: cached });
+          if (cached && reqIdRef.current === reqId) {
+            if (!timing.answered) timing.cachedFirst = true;
+            dispatch({ type: "load/cached", reqId, data: cached });
+          }
         });
       }
 
@@ -127,7 +154,7 @@ export function useView(api, { projectId, onToast } = {}) {
         const url = rowsRequestUrl(args);
         let data;
         try {
-          data = await api.get(url, { timeoutMs: VIEW_TIMEOUT_MS, signal: ctrl.signal });
+          data = await api.get(url, { timeoutMs: VIEW_TIMEOUT_MS, signal: ctrl.signal, onResponse });
         } catch (first) {
           // Only a timeout of the current load is retried; an abort (a newer load, leaving the
           // page) or any other error goes straight to the handling below.
@@ -135,14 +162,20 @@ export function useView(api, { projectId, onToast } = {}) {
             throw first;
           }
           if (!silent) setPreparing(true);
-          data = await api.get(url, { timeoutMs: VIEW_RETRY_TIMEOUT_MS, signal: ctrl.signal });
+          timing.retried = true;
+          timing.server = {};
+          data = await api.get(url, { timeoutMs: VIEW_RETRY_TIMEOUT_MS, signal: ctrl.signal, onResponse });
         }
+        timing.answered = true;
         if (reqIdRef.current !== reqId) return;
+        report("ok");
         dispatch({ type: "load/success", reqId, data, same: sameInternalValue });
         void saveView(projectId, view, q, data, group);
         afterLoad?.();
       } catch (e) {
+        timing.answered = true;
         if (isAbortError(e) || reqIdRef.current !== reqId) return;
+        report(e instanceof TimeoutError ? "timeout" : isOfflineError(e) ? "offline" : "error");
         if (isOfflineError(e)) {
           const cached = await readView(projectId, view, q, group);
           if (reqIdRef.current !== reqId) return;
@@ -158,6 +191,7 @@ export function useView(api, { projectId, onToast } = {}) {
         }
         dispatch({ type: "load/failure", reqId, error: e });
       } finally {
+        endTrack?.();
         if (reqIdRef.current === reqId) {
           clearTimeout(slowTimerRef.current);
           setSlow(false);

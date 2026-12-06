@@ -8,6 +8,11 @@ import ErrorBoundary from './components/ErrorBoundary.jsx'
 import './App.css'
 import { msalConfig } from './lib/authConfig'
 import { markFreshSignIn } from './lib/projectPicker'
+import { installGlobalHandlers } from './lib/telemetry'
+
+// Browser errors and unhandled rejections are queued from the start (sent once App initialises
+// telemetry with the api); the queue is flushed when the tab is hidden.
+installGlobalHandlers(window);
 
 // One MSAL instance for the app's lifetime (module scope).
 const pca = new PublicClientApplication(msalConfig);

@@ -1,10 +1,11 @@
 import React from "react";
 import { Button } from "@/components/ui/button";
+import { reportError } from "@/lib/telemetry";
 
 /**
  * Last line of defence: a render error anywhere below shows a plain-language page with Reload
- * instead of a blank screen. The error goes to the console only; the page never shows the
- * message, stack or any id.
+ * instead of a blank screen. The error goes to the console and to telemetry (scrubbed); the page
+ * never shows the message, stack or any id.
  */
 export default class ErrorBoundary extends React.Component {
   constructor(props) {
@@ -18,6 +19,7 @@ export default class ErrorBoundary extends React.Component {
 
   componentDidCatch(error, info) {
     console.error("The app stopped on a render error", error, info?.componentStack);
+    reportError(error, { kind: "render" });
   }
 
   render() {
