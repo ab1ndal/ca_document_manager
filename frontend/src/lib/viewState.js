@@ -225,6 +225,11 @@ export function viewReducer(state, action) {
       if (!mine) return state;
       return { ...state, edits: { ...state.edits, [k]: { ...mine, status: "failed", reason: action.reason ?? null } } };
     }
+    case "internal/full": {
+      // The whole text of a cut Notes cell, read before editing it (the preview is never saved).
+      if (action.viewGen !== state.viewGen || !state.data) return state;
+      return { ...state, data: patchInternal(state.data, action.rfiId, action.key, action.value ?? null, action.version ?? null) };
+    }
     case "internal/discard":
       return { ...state, edits: withoutKey(state.edits, editKey(action.rfiId, action.key)) };
     default:

@@ -7,6 +7,7 @@ import {
   TimeoutError,
   isAbortError,
   setInternalValue,
+  internalValuesFor,
   viewPath,
 } from "@/lib/api";
 import { sameInternalValue, validateInternal } from "@/lib/internalColumns";
@@ -444,6 +445,25 @@ export function useView(api, { projectId, onToast } = {}) {
     retryRef.current = retryInternal;
   }, [retryInternal]);
 
+  // A cut Notes cell: read the whole text (one PK read) into the row before an editor opens, so
+  // the 200-character preview is never saved back. -> true when the row now holds the full text.
+  const loadFullInternal = useCallback(
+    async (rfiId, key) => {
+      const s = stateRef.current;
+      if (!s.view || !rfiId || !key) return false;
+      const viewGen = s.viewGen;
+      try {
+        const res = await internalValuesFor(api, s.view, rfiId, { timeoutMs: DECISION_TIMEOUT_MS });
+        const f = (res?.fields || []).find((x) => x?.key === key);
+        if (!f) return false;
+        dispatch({ type: "internal/full", rfiId, key, value: f.value ?? null, version: f.version ?? null, viewGen });
+        return stateRef.current.viewGen === viewGen;
+      } catch {
+        return false;
+      }
+    },
+    [api]
+  );
   const discardInternal = useCallback((rfiId, key) => dispatch({ type: "internal/discard", rfiId, key }), []);
 
   // ------------------------------------------------------------------ seen / sync
@@ -542,6 +562,7 @@ export function useView(api, { projectId, onToast } = {}) {
     setInternal,
     retryInternal,
     discardInternal,
+    loadFullInternal,
     markSeen,
     syncNow,
   };

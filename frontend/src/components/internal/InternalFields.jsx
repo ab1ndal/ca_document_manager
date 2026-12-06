@@ -2,7 +2,8 @@ import React, { useEffect, useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { internalValuesFor } from "@/lib/api";
 import { LIMITS, displayInternal } from "@/lib/internalColumns";
-import { CONFLICT_MARK, NOT_SAVED, changeTime } from "@/lib/internalEditing";
+import { CONFLICT_MARK, NOT_SAVED, backSentence, changeTime } from "@/lib/internalEditing";
+import { formatDate } from "@/lib/dates";
 
 const FETCH_TIMEOUT_MS = 8000;
 const inputClass =
@@ -150,7 +151,7 @@ function FieldRow({ column, fetched, edit, canEdit, onSave, onRetry, onDiscard }
  * the table (with the fetched version as base), and the table's pending edits win over the
  * fetched values, so table and panel never disagree.
  */
-export default function InternalFields({ api, viewId, rfiId, columns, edits, canEdit, notInView, onSave, onRetry, onDiscard }) {
+export default function InternalFields({ api, viewId, rfiId, columns, edits, canEdit, notInView, onSave, onRetry, onDiscard, backSince = null }) {
   const [state, setState] = useState({ loading: true, error: null, fields: {} });
   // read on open (the parent keys this by view and RFI) and on Retry (`attempt`)
   const [attempt, setAttempt] = useState(0);
@@ -210,6 +211,7 @@ export default function InternalFields({ api, viewId, rfiId, columns, edits, can
   };
   return (
     <div className="space-y-3">
+      {backSince ? <p className="border-l-2 border-violet-300 pl-2 text-sm text-slate-700">{backSentence(formatDate(backSince))}</p> : null}
       {columns.map((c) => (
         <FieldRow
           key={c.key}

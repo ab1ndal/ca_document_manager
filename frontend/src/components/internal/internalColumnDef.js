@@ -5,13 +5,23 @@ import { HEADER_TIP_EDIT, HEADER_TIP_READ } from "@/lib/internalEditing";
 import { columnHeader } from "@/lib/fieldCatalog";
 import InternalCell, { NyaHeader } from "@/components/internal/InternalCell.jsx";
 
-/** Can this NYA cell be edited now? Reads the grid context, so column defs never depend on it. */
-export function internalEditable(params) {
-  const ctx = params.context || {};
+const isCut = (params) => {
   const key = params.colDef?.field;
-  const cut = Array.isArray(params.data?._internalTrunc) && params.data._internalTrunc.includes(key);
-  return !!(ctx.canEditInternal && !ctx.readOnlyInternal && params.colDef?.context?.internal && !cut && params.data?.id);
-}
+  return Array.isArray(params.data?._internalTrunc) && params.data._internalTrunc.includes(key);
+};
+const mayEdit = (params) => {
+  const ctx = params.context || {};
+  return !!(ctx.canEditInternal && !ctx.readOnlyInternal && params.colDef?.context?.internal && params.data?.id);
+};
+
+/** Can this NYA cell be edited now? Reads the grid context, so column defs never depend on it. */
+export const internalEditable = (params) => mayEdit(params) && !isCut(params);
+
+/**
+ * A cut Notes cell the user may edit: not editable as is (its value is a preview); double-click
+ * or Enter first reads the whole text, then opens the editor.
+ */
+export const cutEditable = (params) => mayEdit(params) && isCut(params);
 
 // Editor values: select editors use "" for blank; everything else goes to validateInternal as is.
 export const fromEditor = (column, v) => {
@@ -50,7 +60,7 @@ export function internalColumn(field, canEditInternal) {
     filterValueGetter: (p) => internalFilterText(column, p.data?.[key]),
     comparator: internalComparator(column),
     cellRenderer: InternalCell,
-    cellClass: (p) => (internalEditable(p) ? "nya-cell nya-editable" : "nya-cell"),
+    cellClass: (p) => (internalEditable(p) || cutEditable(p) ? "nya-cell nya-editable" : "nya-cell"),
     suppressKeyboardEvent: retryKey,
   };
   if (t === "text") return { ...col, cellEditor: "agTextCellEditor", cellEditorParams: { maxLength: 500 }, cellRendererParams: { clamp: 2 } };

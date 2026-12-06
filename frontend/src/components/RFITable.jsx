@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AllCommunityModule, ModuleRegistry, themeQuartz } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
 import { Button } from "@/components/ui/button";
@@ -12,8 +12,8 @@ import { activeFlagDefs, flagChip, rowFlagDefs, topFlagDef } from "@/lib/flags";
 import { paletteEntry } from "@/lib/highlightPalette";
 import { downloadErrorText, fetchRfiZip, isBusyError, saveBlob } from "@/lib/attachments";
 import { sameInternalValue } from "@/lib/internalColumns";
-import { EDIT_HELP } from "@/lib/internalEditing";
-import { fromEditor, internalColumn, internalEditable } from "@/components/internal/internalColumnDef";
+import { BACK_PILL, EDIT_HELP, backTip } from "@/lib/internalEditing";
+import { cutEditable, fromEditor, internalColumn, internalEditable } from "@/components/internal/internalColumnDef";
 
 ModuleRegistry.registerModules([AllCommunityModule]);
 const STATUS_KEYS = new Set(["status", "previousStatus"]);
@@ -42,6 +42,27 @@ const TextCell = ({ value, valueFormatted, clamp, tooltip }) => {
   return (
     <div className={clamp ? CLAMP[clamp] : undefined} title={title}>
       {text}
+    </div>
+  );
+};
+
+/**
+ * The RFI number, plus a "Back with NYA" pill (in words, never colour alone) when the RFI is a
+ * new round of one NYA answered before (`_backWithNya` = the date it came back).
+ */
+export const RfiNumberCell = (props) => {
+  const back = props.data?._backWithNya;
+  return (
+    <div>
+      <TextCell {...props} />
+      {back ? (
+        <span
+          className="mt-1 inline-block whitespace-nowrap rounded-full border border-violet-300 bg-violet-50 px-1.5 py-px text-[11px] font-semibold leading-4 text-violet-900"
+          title={backTip(formatDate(back))}
+        >
+          {BACK_PILL}
+        </span>
+      ) : null}
     </div>
   );
 };
@@ -177,6 +198,8 @@ function displayedRows(gridApi) {
   return rows;
 }
 
+const passesBackFilter = (node) => !!node.data?._backWithNya;
+
 const getRowStyle = (params) => ROW_TINT[String(params.data?.status || "").toLowerCase()];
 
 const escapeHtml = (s) =>
@@ -235,7 +258,7 @@ function fieldColumn(field, lookups, canEditInternal) {
   if (key === "virtualFolderUrn") {
     return { ...col, valueFormatter: undefined, filterValueGetter: undefined, cellRenderer: DownloadCell, filter: false, flex: 0, width: 150 };
   }
-  if (key === "customIdentifier") return { ...col, flex: 0, width: 110, pinned: "left" };
+  if (key === "customIdentifier") return { ...col, flex: 0, width: 130, pinned: "left", cellRenderer: RfiNumberCell };
   if (key === "title") return { ...col, flex: 2, minWidth: 260, cellRendererParams: { clamp: 2 } };
   if (key === "question") return { ...col, flex: 3, minWidth: 380, cellRendererParams: { clamp: 4 } };
   if (isDateType(t)) {
@@ -270,8 +293,16 @@ const RFITable = ({
   lastChange,
   onEditInternal,
   onRetryInternal,
+  onEditCut,
+  backOnly = false,
 }) => {
   const [gridApi, setGridApi] = useState(null);
+  // "Back with NYA" toolbar filter: an external filter, so header filters keep working with it.
+  const backOnlyRef = useRef(backOnly);
+  useEffect(() => {
+    backOnlyRef.current = backOnly;
+    if (gridApi && !gridApi.isDestroyed()) gridApi.onFilterChanged();
+  }, [gridApi, backOnly]);
 
   const handleGridReady = (params) => {
     setGridApi(params.api);
@@ -362,7 +393,13 @@ const RFITable = ({
     const cell = target?.closest?.('[col-id^="nya:"]');
     if (!cell) return false;
     const colDef = params.api.getColumnDef?.(cell.getAttribute("col-id"));
-    return !!colDef && internalEditable({ ...params, colDef });
+    return !!colDef && (internalEditable({ ...params, colDef }) || cutEditable({ ...params, colDef }));
+  };
+  // A cut note: read its whole text first (the page opens the editor once it lands).
+  const editCut = (params) => {
+    if (!params.colDef?.context?.internal || !cutEditable(params)) return false;
+    onEditCut?.(params.data, params.colDef.context.internal);
+    return true;
   };
   const handleRowClicked = (params) => {
     if (!params.data || isControlClick(params.event) || isSelectingText()) return;
@@ -371,14 +408,23 @@ const RFITable = ({
   };
   const handleCellKeyDown = (params) => {
     const e = params.event;
+    if (params.data && e?.key === "F2" && !e.defaultPrevented && editCut(params)) {
+      e.preventDefault();
+      return;
+    }
     if (!params.data || e?.key !== "Enter" || e.defaultPrevented || isControlClick(e)) return;
     // Enter starts or commits editing on an editable NYA cell, and while any editor is open
     if (params.api.getEditingCells?.().length > 0) return;
     if (params.colDef?.context?.internal && internalEditable(params)) return;
+    if (editCut(params)) {
+      e.preventDefault();
+      return;
+    }
     e.preventDefault();
     openRow(params);
   };
 
+  const isBackFilterPresent = useMemo(() => () => backOnlyRef.current, []);
   const overlay = useMemo(
     () => `<span style="color:#64748b;font-size:14px">${escapeHtml(emptyMessage)}</span>`,
     [emptyMessage]
@@ -420,6 +466,9 @@ const RFITable = ({
           overlayNoRowsTemplate={overlay}
           readOnlyEdit={true}
           onCellEditRequest={handleEditRequest}
+          onCellDoubleClicked={editCut}
+          isExternalFilterPresent={isBackFilterPresent}
+          doesExternalFilterPass={passesBackFilter}
           stopEditingWhenCellsLoseFocus={true}
         />
       </div>

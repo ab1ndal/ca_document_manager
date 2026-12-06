@@ -8,6 +8,24 @@ export const NOT_SAVED = "Not saved";
 export const CONFLICT_MARK = "Your change wasn't saved";
 export const CUT_MARK = "Shortened here; open the RFI to read the full text.";
 
+export const BACK_PILL = "Back with NYA";
+/** Tooltip of the "Back with NYA" pill on the RFI number cell. */
+export const backTip = (date) =>
+  `Returned to NYA${date ? ` on ${date}` : ""} after NYA's response; NYA columns may still describe the earlier round`;
+/** Tooltip of an "Earlier round" mark on an NYA cell. */
+export const earlierTip = (date) => `Set before this RFI came back to NYA${date ? ` on ${date}` : ""}`;
+/** The detail panel's line for a row back with NYA. */
+export const backSentence = (date) =>
+  `Back with NYA${date ? ` since ${date}` : ""}: values marked Earlier round were set before.`;
+/** The toolbar filter: "Back with NYA (3)". */
+export const backFilterText = (n) => `${BACK_PILL} (${n})`;
+export const FULL_FAILED = "Couldn't load the full text, so the note can't be edited here. Open the RFI to try again.";
+
+/** The leave prompt's sentence: what switching does to the unsaved NYA changes. */
+export const leaveText = (n, target) =>
+  `${n === 1 ? "A change" : `${n} changes`} to NYA columns ${n === 1 ? "wasn't" : "weren't"} saved. ` +
+  `Switching to ${target || "another list"} discards ${n === 1 ? "it" : "them"}.`;
+
 /** "1 change not saved" / "2 changes not saved". */
 export const unsavedText = (n) => `${n} ${n === 1 ? "change" : "changes"} not saved`;
 

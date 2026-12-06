@@ -1,7 +1,8 @@
 import React, { useEffect } from "react";
 import { Loader2, Pencil } from "lucide-react";
 import { Badge } from "@/components/Badges";
-import { CONFLICT_MARK, CUT_MARK, NOT_SAVED, cellText, changeTime } from "@/lib/internalEditing";
+import { CONFLICT_MARK, CUT_MARK, NOT_SAVED, cellText, changeTime, earlierTip } from "@/lib/internalEditing";
+import { formatDate } from "@/lib/dates";
 
 const CLAMP = { 2: "line-clamp-2", 3: "line-clamp-3" };
 
@@ -24,14 +25,17 @@ export default function InternalCell(props) {
   const { value, data, colDef, context, eGridCell, clamp } = props;
   const column = colDef?.context?.internal;
   const key = colDef?.field;
-  const editable = typeof colDef?.editable === "function" ? !!colDef.editable(props) : !!colDef?.editable;
+  const cut = Array.isArray(data?._internalTrunc) && data._internalTrunc.includes(key);
+  // a cut note is editable too: its whole text is read first
+  const editable =
+    (typeof colDef?.editable === "function" ? !!colDef.editable(props) : !!colDef?.editable) ||
+    (cut && !!context?.canEditInternal && !context?.readOnlyInternal);
 
   useEffect(() => {
     eGridCell?.setAttribute?.("aria-readonly", editable ? "false" : "true");
   }, [eGridCell, editable]);
 
   const status = data?._editState?.[key];
-  const cut = Array.isArray(data?._internalTrunc) && data._internalTrunc.includes(key);
   const earlier = Array.isArray(data?._earlierRound) && data._earlierRound.includes(key);
   const text = cellText(column, value);
   const shown = cut ? `${text}…` : text;
@@ -45,7 +49,7 @@ export default function InternalCell(props) {
         {shown}
       </div>
       {earlier ? (
-        <div className="text-xs text-slate-500" title="Set before this RFI came back to NYA">
+        <div className="text-xs text-slate-500" title={earlierTip(data?._backWithNya ? formatDate(data._backWithNya) : "")}>
           Earlier round
         </div>
       ) : null}

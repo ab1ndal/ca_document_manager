@@ -7,9 +7,12 @@ import { buildViewWorkbook, fullNotesData } from "@/lib/exportWorkbook";
 import { formatFileStamp } from "@/lib/dates";
 import { exportInc3Log as runInc3LogExport } from "@/lib/inc3LogExport";
 import { exportGroupLabel } from "@/lib/viewGroups";
-import { auditExport } from "@/lib/api";
+import { auditExport, viewLogLayouts } from "@/lib/api";
 
 const FULL_NOTES_TIMEOUT_MS = 30000;
+const LAYOUTS_TIMEOUT_MS = 8000;
+// the item an older server (no log layouts) still gets: the INC 3 log, team columns blank
+const FALLBACK_LAYOUTS = [null];
 
 function download(buffer, filename) {
   const blob = new Blob([buffer], {
@@ -36,9 +39,26 @@ function download(buffer, filename) {
  * focusable (aria-disabled), so focus is never dropped to the page. `fieldsWarning`: said (a
  * warning toast) after the Excel export when columns had to be left out (no field catalog).
  */
-const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast, fieldsWarning = "" }) => {
-  const [busy, setBusy] = useState(null); // null | "view" | "inc3"
+const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast, fieldsWarning = "", onBeforeExport, nyaColumns = null }) => {
+  const [busy, setBusy] = useState(null); // null | "view" | the log layout's name
   const [open, setOpen] = useState(false);
+  // The view's log layouts (one export item each), read when the list opens; null = older
+  // server (today's INC 3 item), "error" = couldn't be read (said in the list, read again next open).
+  const [layouts, setLayouts] = useState({ viewId: null, list: undefined });
+  const viewId = meta?.viewId;
+  useEffect(() => {
+    if (!open || !api || !viewId) return undefined;
+    if (layouts.viewId === viewId && layouts.list !== undefined && layouts.list !== "error") return undefined;
+    let alive = true;
+    viewLogLayouts(api, viewId, { timeoutMs: LAYOUTS_TIMEOUT_MS }).then(
+      (list) => alive && setLayouts({ viewId, list }),
+      () => alive && setLayouts({ viewId, list: "error" })
+    );
+    return () => {
+      alive = false;
+    };
+  }, [open, api, viewId, layouts]);
+  const shownLayouts = layouts.viewId === viewId ? layouts.list : undefined;
   const menuRef = useRef(null);
   const triggerRef = useRef(null);
   const listId = useId();
@@ -74,6 +94,7 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast,
   const exportView = async () => {
     closeToTrigger();
     if (!enabled) return;
+    onBeforeExport?.();
     setBusy("view");
     try {
       // Loaded on demand: keeps ExcelJS out of the initial bundle.
@@ -94,13 +115,15 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast,
   };
 
   // Rows come from a fresh view request with the server-derived `inc3Log` field (bounded wait).
-  const exportInc3Log = async () => {
+  const exportInc3Log = async (layout) => {
     closeToTrigger();
     if (!items.length || !api) return;
-    setBusy("inc3");
+    onBeforeExport?.();
+    const name = layout?.name || "INC 3 log";
+    setBusy(name);
     try {
       const n = await runInc3LogExport({
-        api, data, meta, group, loadExcel: () => import("exceljs"), save: download,
+        api, data, meta, group, layout, columns: nyaColumns, loadExcel: () => import("exceljs"), save: download,
         // a field the log reads is missing in this project: say which columns are blank
         warn: (message) => onToast?.(message, "warning"),
         // RFIs answered in several rounds (one row each) are named in the workbook and here
@@ -109,11 +132,11 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast,
       if (n) auditExport(api, { kind: "inc3_log", view: meta?.view, group, rows: n });
       if (!n) {
         const where = group ? exportGroupLabel(group) : "this view";
-        onToast?.(`Nothing to export for the INC 3 log in ${where}.`, "info");
+        onToast?.(`Nothing to export for the ${name} in ${where}.`, "info");
       }
     } catch (err) {
-      console.error("INC 3 log export failed:", err);
-      onToast?.("Couldn't create the INC 3 log file — please try again.", "error");
+      console.error(`${name} export failed:`, err);
+      onToast?.(`Couldn't create the ${name} file — please try again.`, "error");
     } finally {
       setBusy(null);
     }
@@ -130,6 +153,7 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast,
         size="sm"
         className="shadow-sm gap-2 aria-disabled:cursor-wait aria-disabled:opacity-50"
         onClick={() => {
+          onBeforeExport?.(); // an open NYA editor commits before anything is exported
           if (!busy) setOpen((o) => !o);
         }}
         disabled={!enabled}
@@ -139,7 +163,7 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast,
         title={enabled ? "Download this view as Excel" : "Nothing to export in this view"}
       >
         <Download className="h-4 w-4" aria-hidden="true" />
-        {busy === "view" ? "Exporting…" : busy === "inc3" ? "Preparing INC 3 log…" : "Export"}
+        {busy === "view" ? "Exporting…" : busy ? `Preparing ${busy}…` : "Export"}
         <ChevronDown className="h-4 w-4" aria-hidden="true" />
       </Button>
       {open ? (
@@ -148,15 +172,28 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast,
             Export Excel
             <span className="block text-xs text-slate-500">This view, with Needs review and About</span>
           </button>
-          <button
-            type="button"
-            className={itemClass}
-            onClick={exportInc3Log}
-            disabled={!items.length || !api}
-          >
-            Export for INC 3 log
-            <span className="block text-xs text-slate-500">Master-sheet columns, ready to paste</span>
-          </button>
+          {shownLayouts === undefined && api && viewId ? (
+            <p className="px-3 py-2 text-sm text-slate-500" role="status">
+              Loading log exports…
+            </p>
+          ) : shownLayouts === "error" ? (
+            <p className="px-3 py-2 text-sm text-amber-800" role="status">
+              Log exports couldn&apos;t be loaded. Close and open this list to try again.
+            </p>
+          ) : (
+            (shownLayouts === null || !api || !viewId ? FALLBACK_LAYOUTS : shownLayouts).map((layout) => (
+              <button
+                key={layout?.id ?? "inc3"}
+                type="button"
+                className={itemClass}
+                onClick={() => exportInc3Log(layout)}
+                disabled={!items.length || !api}
+              >
+                Export for {layout?.name ?? "INC 3 log"}
+                <span className="block text-xs text-slate-500">Master-sheet columns, ready to paste</span>
+              </button>
+            ))
+          )}
         </div>
       ) : null}
     </div>
