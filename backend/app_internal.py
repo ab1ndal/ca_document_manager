@@ -1,0 +1,564 @@
+"""NYA internal columns API (docs/superpowers/specs/2026-12-04-internal-columns-design.md,
+plan Task 5). All routes under `/api/projects/{pid}`, `view` first (`project_access`):
+
+- `GET /internal-columns[?all=1]`: the columns the caller can list (project scope + those of the
+  views they see); `all=1` (`edit_settings`) adds archived and orphaned ones, `valueCount` and
+  `viewName`.
+- `POST /internal-columns`: create (view scope: `_can_edit` on a shared view; project scope:
+  `edit_settings`), optionally listed on a view in the same write (`addTo`).
+- `PATCH /internal-columns/{id}`, `POST .../archive`, `.../restore`: as create by the column's
+  scope; a view-scope column whose view is gone needs `edit_settings`.
+- `GET /internal-columns/{id}/values` (`edit_settings`): every value of one column, audited
+  `internal_values_read`.
+- `GET /views/{view}/internal-values?rfiId=`: the detail panel's NYA fields of one RFI.
+- `PUT /views/{view}/internal-values` (`edit_internal`): one cell, compare-and-set.
+- `POST /views/{view}/internal-columns/copy` / `.../preset`: column definitions from other views
+  / a log layout, in one view write.
+- `GET|PUT /log-layouts`, `GET /views/{view}/log-layouts`: the project's log formats.
+
+People are named by their stored display name only, else "A teammate" (`who`): never an
+email, oid or `oid|upn`. Every write forgets this process's cached `internal_stamp`. Value
+writes, column edits and the layout setting are no view input (`runtime._NO_PREWARM`)."""
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from fastapi import Depends, FastAPI, Query, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
+
+from backend import internal_columns as ic
+from backend import log_layouts as LL
+from backend.access import allowed
+from backend.api_deps import ProjectCtx, json_response, project_access
+from backend.app_conditions import _can_edit, _stale_view, _view_json, stored_view
+from backend.conditions.presets import view_columns
+from backend.errors import (DuplicateName, Forbidden, InternalValueConflict, NotFound,
+                            StaleInternalColumn, StaleView)
+from backend.store import view_columns_ok
+from backend.views import _owner_key, forget_internal_stamp
+
+__all__ = ["add_internal_routes", "who", "MAX_BODY_BYTES"]
+
+logger = logging.getLogger(__name__)
+
+TEAMMATE = "A teammate"
+MAX_BODY_BYTES = 64 * 1024
+_ID = ic.ID_RE.pattern
+
+
+def who(name) -> str:
+    """The display name stored with a write, else the neutral "A teammate"."""
+    return name.strip() if isinstance(name, str) and name.strip() else TEAMMATE
+
+
+class BodyTooLarge(Exception):
+    """413 {"error": "too_large"}: a request body over MAX_BODY_BYTES (refused unparsed)."""
+
+
+async def _capped(request: Request) -> None:
+    """Refuses a raw body over MAX_BODY_BYTES before the route reads it (413)."""
+    length = request.headers.get("content-length")
+    if length is not None and length.isdigit() and int(length) > MAX_BODY_BYTES:
+        raise BodyTooLarge()
+    if len(await request.body()) > MAX_BODY_BYTES:
+        raise BodyTooLarge()
+
+
+# ====================================================================== bodies
+
+class _Body(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+
+class AddToBody(_Body):
+    viewId: str = Field(max_length=64)
+    version: StrictInt = Field(ge=1)
+    columns: list | None = Field(None, max_length=500)
+
+
+class CreateColumnBody(_Body):
+    name: Any = None
+    type: Any = None
+    scope: Any = None
+    viewId: str | None = Field(None, max_length=64)
+    options: list | None = Field(None, max_length=200)
+    addTo: AddToBody | None = None
+
+
+class PatchColumnBody(_Body):
+    version: StrictInt = Field(ge=1)
+    name: str | None = Field(None, max_length=200)
+    options: list | None = Field(None, max_length=200)
+
+
+class VersionBody(_Body):
+    version: StrictInt = Field(ge=1)
+
+
+class ValueBody(_Body):
+    rfiId: str = Field(min_length=1, max_length=64)
+    columnId: str = Field(pattern=_ID)
+    value: Any = None
+    expectedVersion: StrictInt | None = Field(None, ge=1)
+
+
+class CopyBody(_Body):
+    sourceIds: list[str] = Field(min_length=1, max_length=200)
+    version: StrictInt = Field(ge=1)
+    columns: list | None = Field(None, max_length=500)
+
+
+class PresetBody(_Body):
+    layout: str = Field(max_length=64)
+    version: StrictInt = Field(ge=1)
+    columns: list | None = Field(None, max_length=500)
+
+
+class LayoutsBody(_Body):
+    layouts: list[str] = Field(max_length=50)
+
+
+# ====================================================================== helpers
+
+def _err(code: str, status: int, **extra) -> JSONResponse:
+    return json_response({"error": code, **extra}, status)
+
+
+def _by(ctx: ProjectCtx) -> str:
+    return f"{ctx.user.oid}|{ctx.user.upn}"
+
+
+def column_json(column: dict) -> dict:
+    """A column as the API answers it: people by display name only."""
+    out = {k: column.get(k) for k in ("id", "key", "itemKind", "name", "type", "scope",
+                                      "viewId", "options", "archivedAt", "version",
+                                      "createdAt", "updatedAt", "orphaned")}
+    out["createdBy"] = who(column.get("createdByName"))
+    out["updatedBy"] = who(column.get("updatedByName"))
+    out["archivedBy"] = (who(column.get("archivedByName"))
+                         if column.get("archivedAt") is not None else None)
+    return out
+
+
+def _cell_json(cell: dict) -> dict:
+    return {"value": cell.get("value"), "version": cell.get("version"),
+            "updatedAt": cell.get("updatedAt"),
+            "updatedBy": who(cell.get("updatedByName")) if cell.get("version") else None}
+
+
+def _views_by_id(store, pid: str) -> dict[str, dict]:
+    return {v["id"]: v for v in store.list_all_views(pid, "rfi")}
+
+
+def _owning_view(column: dict, views: dict[str, dict]) -> dict | None:
+    """The view owning a view-scope column (same id and created_at), else None."""
+    view = views.get(column.get("viewId") or "")
+    return view if view is not None and ic.owns(view, column) else None
+
+
+def _visible_to(view: dict, ctx: ProjectCtx) -> bool:
+    """Shared, or the caller's own private view."""
+    if view["visibility"] == "shared":
+        return True
+    return bool(view.get("owner_key")) and view.get("owner_key") == _owner_key(ctx.user)
+
+
+def _readable(store, ctx: ProjectCtx) -> list[dict]:
+    """The live columns the caller can list: project scope, and view scope of a view they
+    see (orphaned ones are listed only by `?all=1`)."""
+    views = _views_by_id(store, ctx.pid)
+    out = []
+    for c in store.list_internal_columns(ctx.pid):
+        if c["scope"] == "project":
+            out.append(c)
+            continue
+        view = _owning_view(c, views)
+        if view is not None and _visible_to(view, ctx):
+            out.append(c)
+    return out
+
+
+def _column(store, pid: str, col_id: str) -> dict:
+    col = next((c for c in store.list_internal_columns(pid, include_archived=True)
+                if c["id"] == col_id), None)
+    if col is None:
+        raise NotFound()
+    return col
+
+
+def _check_definition_rights(store, ctx: ProjectCtx, column: dict) -> None:
+    """View scope with its owning view present: `_can_edit(view)`; owning view gone (or
+    recreated) and project scope: `edit_settings`."""
+    if column["scope"] == "view":
+        view = _owning_view(column, _views_by_id(store, ctx.pid))
+        if view is not None:
+            if not _visible_to(view, ctx) or not _can_edit(view, ctx):
+                raise Forbidden()
+            return
+    if not allowed(ctx.access, "edit_settings"):
+        raise Forbidden()
+
+
+def _listed_keys(view: dict) -> list[str]:
+    """The `nya:` keys the view's saved columns list, shown or hidden, in order."""
+    return [c["key"] for c in view_columns(view.get("columns")) if ic.parse_key(c["key"])]
+
+
+def _listable_on(store, pid: str, view: dict) -> list[dict]:
+    """The live columns the view lists (enabled or not) and may list, in its order."""
+    by_key = {c["key"]: c for c in store.list_internal_columns(pid)}
+    out = []
+    for key in _listed_keys(view):
+        col = by_key.get(key)
+        if col is not None and ic.may_list(col, view):
+            out.append(col)
+    return out
+
+
+def _cctx(ctx: ProjectCtx):
+    return ctx.runtime.views.condition_context()
+
+
+def _visible_view(store, ctx: ProjectCtx, view_id: str) -> dict:
+    view = stored_view(store, ctx.pid, view_id, ctx.user)
+    if view is None:
+        raise NotFound()
+    return view
+
+
+def _view_target(store, ctx: ProjectCtx, view_id: str) -> dict:
+    """A view new columns go on: visible (404), editable by the caller (403)."""
+    view = _visible_view(store, ctx, view_id)
+    if not _can_edit(view, ctx):
+        raise Forbidden()
+    return view
+
+
+def _write_errors(e: Exception, ctx: ProjectCtx) -> JSONResponse:
+    """The shared refusals of the column writes."""
+    if isinstance(e, ic.InvalidColumn):
+        return _err(e.code, 400)
+    if isinstance(e, DuplicateName):
+        return _err("duplicate_name", 409, name=e.name)
+    if isinstance(e, StaleView):
+        return _stale_view(e.view, ctx, _cctx(ctx))
+    if isinstance(e, StaleInternalColumn):
+        return _err("stale_internal_column", 409, column=column_json(e.current))
+    if isinstance(e, KeyError):
+        raise NotFound() from None
+    code = str(e)
+    if code == "view_missing":
+        return _err(code, 404)
+    if code in ("too_many_columns",):
+        return _err(code, 409)
+    return _err(code, 400)
+
+
+def _added(store, ctx: ProjectCtx, view: dict, definitions: list[dict], version: int,
+           columns: list | None) -> JSONResponse:
+    if columns is not None and not view_columns_ok(columns):
+        return _err("bad_request", 400, detail="columns must be a list of fields with a key")
+    if view["visibility"] != "shared":
+        return _err("view_not_shared", 400)
+    try:
+        created, skipped, updated = store.add_internal_columns(
+            ctx.pid, definitions, view_id=view["id"], expected_version=version,
+            draft_columns=columns, by=_by(ctx), by_name=ctx.user.name)
+    except (ic.InvalidColumn, DuplicateName, StaleView, KeyError, ValueError) as e:
+        return _write_errors(e, ctx)
+    forget_internal_stamp(ctx.pid)
+    return json_response({"created": [column_json(c) for c in created], "skipped": skipped,
+                          "view": _view_json(updated, ctx, _cctx(ctx))}, 201)
+
+
+def _layouts_setting(store, pid: str) -> list[str]:
+    return [lay.id for lay in LL.project_layouts(store.get_config(pid, LL.CONFIG_KEY))]
+
+
+def _layouts_json(store, pid: str) -> dict:
+    on = set(_layouts_setting(store, pid))
+    return {"layouts": [{"id": lay.id, "name": lay.name, "description": lay.description,
+                         "enabled": lay.id in on} for lay in LL.LAYOUTS.values()]}
+
+
+# ====================================================================== routes
+
+def add_internal_routes(app: FastAPI) -> None:
+    app.add_exception_handler(BodyTooLarge, lambda request, e: JSONResponse(
+        {"error": "too_large"}, status_code=413))
+
+    def store_of(request: Request):
+        return request.app.state.store
+
+    base = "/api/projects/{pid}"
+
+    # ------------------------------------------------------------ columns
+
+    @app.get(f"{base}/internal-columns")
+    def list_columns(request: Request, all_: bool = Query(False, alias="all"),
+                     ctx: ProjectCtx = Depends(project_access("view"))):
+        store = store_of(request)
+        if not all_:
+            return json_response({"columns": [column_json(c) for c in _readable(store, ctx)]})
+        if not allowed(ctx.access, "edit_settings"):
+            raise Forbidden()
+        views = _views_by_id(store, ctx.pid)
+        counts = store.count_internal_values(ctx.pid)
+        out = []
+        for c in store.list_internal_columns(ctx.pid, include_archived=True):
+            view = _owning_view(c, views) if c["scope"] == "view" else None
+            if view is not None and not _visible_to(view, ctx):
+                continue  # another user's private view (cannot own columns; defensive)
+            out.append({**column_json(c), "valueCount": counts.get(c["id"], 0),
+                        "viewName": view["name"] if view is not None else None})
+        return json_response({"columns": out})
+
+    @app.post(f"{base}/internal-columns", status_code=201)
+    def create_column(request: Request, body: CreateColumnBody,
+                      ctx: ProjectCtx = Depends(project_access("view"))):
+        store = store_of(request)
+        raw = body.model_dump(exclude={"addTo"}, exclude_none=True)
+        try:
+            definition = ic.check_new_column(raw)
+        except ic.InvalidColumn as e:
+            return _err(e.code, 400)
+        except ValueError:
+            return _err("invalid_type", 400)
+        if definition["scope"] == "view":
+            view = _visible_view(store, ctx, definition["viewId"])
+            if view["visibility"] != "shared":
+                return _err("view_not_shared", 400)
+            if not _can_edit(view, ctx):
+                raise Forbidden()
+        elif not allowed(ctx.access, "edit_settings"):
+            raise Forbidden()
+        add_to = None
+        if body.addTo is not None:
+            target = _view_target(store, ctx, body.addTo.viewId)
+            if body.addTo.columns is not None and not view_columns_ok(body.addTo.columns):
+                return _err("bad_request", 400,
+                            detail="columns must be a list of fields with a key")
+            add_to = (target["id"], body.addTo.version, body.addTo.columns)
+        try:
+            column, updated = store.create_internal_column(
+                ctx.pid, definition, by=_by(ctx), by_name=ctx.user.name, add_to_view=add_to)
+        except (ic.InvalidColumn, DuplicateName, StaleView, KeyError, ValueError) as e:
+            return _write_errors(e, ctx)
+        forget_internal_stamp(ctx.pid)
+        out: dict = {"column": column_json(column)}
+        if updated is not None:
+            out["view"] = _view_json(updated, ctx, _cctx(ctx))
+        return json_response(out, 201)
+
+    @app.patch(f"{base}/internal-columns/{{col_id}}")
+    def patch_column(request: Request, col_id: str, body: PatchColumnBody,
+                     ctx: ProjectCtx = Depends(project_access("view"))):
+        store = store_of(request)
+        column = _column(store, ctx.pid, col_id)
+        _check_definition_rights(store, ctx, column)
+        try:
+            out = store.update_internal_column(
+                ctx.pid, col_id, expected_version=body.version, by=_by(ctx),
+                by_name=ctx.user.name, name=body.name, options=body.options)
+        except (ic.InvalidColumn, DuplicateName, StaleInternalColumn, KeyError,
+                ValueError) as e:
+            return _write_errors(e, ctx)
+        forget_internal_stamp(ctx.pid)
+        return json_response(column_json(out))
+
+    def _archive(request: Request, col_id: str, body: VersionBody, ctx: ProjectCtx,
+                 archived: bool):
+        store = store_of(request)
+        column = _column(store, ctx.pid, col_id)
+        _check_definition_rights(store, ctx, column)
+        try:
+            out = store.set_internal_column_archived(
+                ctx.pid, col_id, archived, expected_version=body.version, by=_by(ctx),
+                by_name=ctx.user.name)
+        except (DuplicateName, StaleInternalColumn, KeyError) as e:
+            return _write_errors(e, ctx)
+        except ValueError as e:  # restore: view_missing, view_not_shared, too_many_columns
+            return _err(str(e), 409)
+        forget_internal_stamp(ctx.pid)
+        return json_response(column_json(out))
+
+    @app.post(f"{base}/internal-columns/{{col_id}}/archive")
+    def archive_column(request: Request, col_id: str, body: VersionBody,
+                       ctx: ProjectCtx = Depends(project_access("view"))):
+        return _archive(request, col_id, body, ctx, True)
+
+    @app.post(f"{base}/internal-columns/{{col_id}}/restore")
+    def restore_column(request: Request, col_id: str, body: VersionBody,
+                       ctx: ProjectCtx = Depends(project_access("view"))):
+        return _archive(request, col_id, body, ctx, False)
+
+    @app.get(f"{base}/internal-columns/{{col_id}}/values")
+    def column_values(request: Request, col_id: str,
+                      ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        store = store_of(request)
+        column = _column(store, ctx.pid, col_id)
+        view = (_owning_view(column, _views_by_id(store, ctx.pid))
+                if column["scope"] == "view" else None)
+        cells = store.internal_column_values(ctx.pid, col_id)
+        rfis = store.get_rfis(ctx.pid, [c["rfiId"] for c in cells])
+        values = []
+        for cell in cells:
+            rfi = rfis.get(cell["rfiId"])
+            data = rfi.data if rfi is not None else {}
+            values.append({"rfiNumber": data.get("customIdentifier") or "",
+                           "title": data.get("title") or "",
+                           "viewName": view["name"] if view is not None else None,
+                           "value": cell["value"],
+                           "display": ic.display_value(column, cell["value"]),
+                           "updatedAt": cell["updatedAt"],
+                           "updatedBy": who(cell.get("updatedByName"))})
+        store.add_audit(ctx.pid, ctx.user.upn, "internal_values_read",
+                        {"column": col_id, "columnName": column["name"],
+                         "count": len(values)})
+        return json_response({"column": column_json(column), "values": values})
+
+    # ------------------------------------------------------------ values
+
+    @app.get(f"{base}/views/{{view}}/internal-values")
+    def detail_values(request: Request, view: str, rfi_id: str = Query(alias="rfiId",
+                                                                         max_length=64),
+                      ctx: ProjectCtx = Depends(project_access("view"))):
+        store = store_of(request)
+        saved = _visible_view(store, ctx, view)
+        columns = _listable_on(store, ctx.pid, saved)
+        cells = (store.get_internal_cell(ctx.pid, [c["id"] for c in columns], rfi_id)
+                 if columns else {})
+        fields = []
+        for c in columns:
+            cell = _cell_json(cells.get(c["id"]) or {})
+            fields.append({"key": c["key"], "name": c["name"], "type": c["type"],
+                           "options": c["options"], **cell})
+        return json_response({"fields": fields})
+
+    @app.put(f"{base}/views/{{view}}/internal-values", dependencies=[Depends(_capped)])
+    def put_value(request: Request, view: str, body: ValueBody,
+                  ctx: ProjectCtx = Depends(project_access("edit_internal"))):
+        store = store_of(request)
+        saved = _visible_view(store, ctx, view)
+        column = next((c for c in store.list_internal_columns(ctx.pid, include_archived=True)
+                       if c["id"] == body.columnId), None)
+        if column is None:
+            raise NotFound()
+        if column["archivedAt"] is not None:
+            return _err("column_archived", 409)
+        if not ic.may_list(column, saved) or column["key"] not in _listed_keys(saved):
+            return _err("column_not_in_view", 403)
+        try:
+            ic.validate_value(column, body.value)
+        except ic.InvalidValue as e:
+            stored = store.get_internal_cell(ctx.pid, [column["id"]], body.rfiId)
+            kept = (stored.get(column["id"]) or {}).get("value")
+            if kept is None or not ic.same_value(body.value, kept):  # a retired choice kept
+                return _err(e.code, 400)
+        rfi = store.get_rfi(ctx.pid, body.rfiId)
+        if rfi is None:
+            raise NotFound()
+        if not ctx.runtime.views.listed_in_view(saved, body.rfiId):
+            return _err("not_in_view", 409)
+        shared = saved["visibility"] == "shared"
+        audit = {"column": column["id"], "columnName": column["name"],
+                 "view": saved["id"] if shared else None,
+                 "viewName": saved["name"] if shared else None,
+                 "rfi": body.rfiId, "rfiNumber": (rfi.data or {}).get("customIdentifier")}
+        try:
+            cell = store.set_internal_value(
+                ctx.pid, column_id=column["id"], rfi_id=body.rfiId, value=body.value,
+                expected_version=body.expectedVersion, by=_by(ctx), by_name=ctx.user.name,
+                audit=audit)
+        except InternalValueConflict as e:
+            return _err("conflict", 409, **_cell_json(e.current))
+        except ic.InvalidValue as e:
+            return _err(e.code, 400)
+        except KeyError:
+            raise NotFound() from None
+        except ValueError as e:
+            if str(e) == "archived":
+                return _err("column_archived", 409)
+            raise
+        forget_internal_stamp(ctx.pid)
+        return json_response(_cell_json(cell))
+
+    # ------------------------------------------------------------ copy / preset
+
+    @app.post(f"{base}/views/{{view}}/internal-columns/copy", status_code=201)
+    def copy_columns(request: Request, view: str, body: CopyBody,
+                     ctx: ProjectCtx = Depends(project_access("view"))):
+        store = store_of(request)
+        target = _view_target(store, ctx, view)
+        readable = {c["id"]: c for c in _readable(store, ctx)}
+        sources = []
+        for sid in body.sourceIds:
+            src = readable.get(sid)
+            if src is None:
+                raise NotFound()
+            sources.append(src)
+        definitions = [{"name": s["name"], "type": s["type"], "options": s["options"],
+                        "origin": {"copiedFrom": {"column": s["id"], "view": s["viewId"]}}}
+                       for s in sources]
+        return _added(store, ctx, target, definitions, body.version, body.columns)
+
+    @app.post(f"{base}/views/{{view}}/internal-columns/preset", status_code=201)
+    def preset_columns(request: Request, view: str, body: PresetBody,
+                       ctx: ProjectCtx = Depends(project_access("view"))):
+        store = store_of(request)
+        target = _view_target(store, ctx, view)
+        layout = next((lay for lay in LL.project_layouts(store.get_config(ctx.pid,
+                                                                          LL.CONFIG_KEY))
+                       if lay.id == body.layout), None)
+        if layout is None:
+            return _err("layout_not_enabled", 400)
+        definitions = [{**c, "origin": {"preset": layout.id}}
+                       for c in LL.preset_columns(layout)]
+        return _added(store, ctx, target, definitions, body.version, body.columns)
+
+    # ------------------------------------------------------------ log layouts
+
+    @app.get(f"{base}/log-layouts")
+    def get_layouts(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
+        return json_response(_layouts_json(store_of(request), ctx.pid))
+
+    @app.put(f"{base}/log-layouts")
+    def put_layouts(request: Request, body: LayoutsBody,
+                    ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        store = store_of(request)
+        if any(lid not in LL.LAYOUTS for lid in body.layouts):
+            return _err("unknown_layout", 400)
+        after = list(dict.fromkeys(body.layouts))
+        before = _layouts_setting(store, ctx.pid)
+        if store.get_config(ctx.pid, LL.CONFIG_KEY) != after:
+            store.set_config(ctx.pid, LL.CONFIG_KEY, after)
+            store.add_audit(ctx.pid, ctx.user.upn, "log_layouts_set",
+                            {"before": before, "after": after})
+        return json_response(_layouts_json(store, ctx.pid))
+
+    @app.get(f"{base}/views/{{view}}/log-layouts")
+    def view_layouts(request: Request, view: str,
+                     ctx: ProjectCtx = Depends(project_access("view"))):
+        store = store_of(request)
+        saved = _visible_view(store, ctx, view)
+        layouts = LL.project_layouts(store.get_config(ctx.pid, LL.CONFIG_KEY))
+        if not layouts:
+            return json_response({"layouts": []})
+        listed = [{"key": c["key"], "name": c["name"]}
+                  for c in _listable_on(store, ctx.pid, saved)]
+        live = store.list_internal_columns(ctx.pid)
+        out = []
+        for lay in layouts:
+            match = LL.match_log_columns(lay, listed)
+            preset = [{**c, "onView": ic.name_conflict(c["name"], "view", saved["id"],
+                                                       live) is not None}
+                      for c in LL.preset_columns(lay)]
+            out.append({"id": lay.id, "name": lay.name, "description": lay.description,
+                        "headers": list(lay.headers),
+                        "team": [h for h in lay.headers if h in lay.team],
+                        "overridable": [h for h in lay.headers if h in lay.overridable],
+                        "mapping": match["mapping"], "notInLayout": match["notInLayout"],
+                        "presetColumns": preset})
+        return json_response({"layouts": out})

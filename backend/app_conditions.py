@@ -56,13 +56,13 @@ from backend.conditions.tags import TagSet, find
 from backend.conditions import presets
 from backend.conditions.presets import view_columns
 from backend.errors import (DuplicateName, Forbidden, NotFound, StaleSettings, StaleView,
-                            ViewIdUsed, ViewsExist)
+                            ViewHasInternalColumns, ViewIdUsed, ViewsExist)
 from backend.named_fields import increment_field
 from backend.rfi_rules import STATUS_GROUPS
 from backend.store import (TOO_MANY_PRIVATE_VIEWS, check_catalog_name, plan_new_views,
                            view_columns_ok)
 from backend.sync import waiting_sync_lock
-from backend.views import ViewService, _owner_key
+from backend.views import ViewService, _owner_key, forget_internal_stamp
 
 __all__ = ["TRY_TARGETS", "TryRequest", "add_condition_routes", "stored_view",
            "VIEW_DECISION_ERRORS"]
@@ -78,6 +78,9 @@ VISIBILITIES = ("private", "shared")
 VIEW_DECISION_ERRORS = frozenset({"conditions_not_enabled", "no_review_pile",
                                   "review_rules_unusable"})
 PRIVATE_NO_BASE = "Only shared views can have review rules"
+# a view's NYA column keys refused by the store (`internal_columns.plan_view_columns`) -> 400
+INTERNAL_VIEW_ERRORS = frozenset({"foreign_internal_column", "unknown_internal_column",
+                                  "view_not_shared"})
 ALL_RFIS = "All RFIs"
 RECEIVED_NAME = "Received by NYA"
 # settings route name -> (store document key, audit/sync behaviour handled below)
@@ -688,20 +691,38 @@ def add_condition_routes(app: FastAPI) -> None:
         bad_name = _name_error(changes)
         if bad_name is not None:
             return bad_name
+        # Save as (`fromViewId`): another view's own NYA columns are dropped (named), or with
+        # `copyInternalColumns` copied as new empty columns of the new (shared) view
+        copy_internal = src is not None and body.get("copyInternalColumns") is True
+        if copy_internal:
+            if not allowed(ctx.access, "edit_internal"):
+                raise Forbidden()
+            if not shared:
+                return _err("view_not_shared", 400)
         cctx = ctx.runtime.views.condition_context()
         messages = _condition_messages(changes, cctx)
         if messages:
             return _invalid(messages)
         try:
             row = store.create_view(ctx.pid, KIND, {**changes, "owner_key": _me(ctx) or None},
-                                    ctx.user.upn)
+                                    ctx.user.upn, strip_foreign=src is not None,
+                                    copy_internal=copy_internal)
         except DuplicateName:
             return _err("duplicate_name", 409)
         except ValueError as e:
             if str(e) == TOO_MANY_PRIVATE_VIEWS:
                 return _err(TOO_MANY_PRIVATE_VIEWS, 422)
+            if str(e) in INTERNAL_VIEW_ERRORS:
+                return _err(str(e), 400)
             return _bad(str(e))
-        return _json(_view_json(row, ctx, cctx), 201)
+        out = _view_json(row, ctx, cctx)
+        if src is not None:
+            out["droppedInternalColumns"] = list(row.get("_dropped_internal") or [])
+        if copy_internal:
+            out["copiedInternalColumns"] = list(row.get("_copied_internal") or [])
+            if out["copiedInternalColumns"]:
+                forget_internal_stamp(ctx.pid)
+        return _json(out, 201)
 
     # declared before /views/{view}
     @app.put("/api/projects/{pid}/views/order")
@@ -762,7 +783,11 @@ def add_condition_routes(app: FastAPI) -> None:
             raise NotFound() from None
         except DuplicateName:
             return _err("duplicate_name", 409)
+        except ViewHasInternalColumns as e:
+            return _err("view_has_internal_columns", 409, columns=e.names)
         except ValueError as e:
+            if str(e) in INTERNAL_VIEW_ERRORS:
+                return _err(str(e), 400)
             return _bad(str(e))
         return _view_json(row, ctx, cctx)
 
@@ -781,6 +806,8 @@ def add_condition_routes(app: FastAPI) -> None:
             return _stale_view(e.view, ctx, ctx.runtime.views.condition_context())
         except KeyError:
             raise NotFound() from None
+        except ViewHasInternalColumns as e:
+            return _err("view_has_internal_columns", 409, columns=e.names)
         return Response(status_code=204)
 
     @app.get("/api/projects/{pid}/views/{view}/rows")

@@ -66,6 +66,7 @@ from backend.app_fields import (  # noqa: F401 - IMPORT_* re-exported
     add_field_routes,
 )
 from backend.app_highlights import add_highlight_routes
+from backend.app_internal import add_internal_routes
 from backend.api_deps import (  # noqa: F401 - re-exported: backend.app.X keeps working
     DB_ERRORS,
     PUBLIC_ERROR_CODES,
@@ -91,6 +92,7 @@ from backend.errors import (
     NotFound,
 )
 from backend.initials import INITIALS_TAKEN
+from backend.log_layouts import CONFIG_KEY as LOG_LAYOUTS_KEY
 from backend.lookups import build_lookups
 from backend.pg_store import PostgresStore
 from backend.projects import ProjectRegistry
@@ -708,6 +710,9 @@ def _add_routes(app: FastAPI) -> None:
             if store.get_project(pid) is not None:
                 return _error("project_exists")
             project = store.create_project(pid, name, "acc", user.upn)
+            # a new project offers no log layout until a PM turns one on (setup page);
+            # projects without the setting keep the INC 3 log (`log_layouts.project_layouts`)
+            store.set_config(pid, LOG_LAYOUTS_KEY, [])
         except ValueError as e:
             if "already exists" in str(e):
                 return _error("project_exists")
@@ -935,6 +940,10 @@ def _add_routes(app: FastAPI) -> None:
         out = ctx.runtime.sync.refresh(REFRESH_MAX_WAIT)
         if out.get("error"):
             out = {**out, "error": public_error(ctx.access, out["error"])}
+        try:  # NYA column values: open tabs reload when a teammate's edit moved it
+            out = {**out, "internalStamp": ctx.runtime.views.internal_stamp()}
+        except Exception:  # noqa: BLE001 - the refresh answer never fails for it
+            logger.warning("internal stamp read failed for %s", ctx.pid, exc_info=True)
         return out
 
     @app.get("/api/projects/{pid}/views/{view}")
@@ -1005,6 +1014,7 @@ def _add_routes(app: FastAPI) -> None:
 
     add_condition_routes(app)  # saved views, Try it, schema, settings (/views/order first)
     add_highlight_routes(app)  # /highlight-rules (/highlight-rules/order first)
+    add_internal_routes(app)  # NYA internal columns, values, log layouts
 
     # ------------------------------------------------------------ sync / health
 

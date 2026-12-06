@@ -261,6 +261,25 @@ PROTECTED = [
     ("PUT", f"{BASE}/highlight-rules/order", {"kind": "rfi", "ids": []}, "edit_rules"),
     ("PUT", f"{BASE}/highlight-rules/hr_000001", {"version": 1, "name": "X"}, "edit_rules"),
     ("DELETE", f"{BASE}/highlight-rules/hr_000001?version=1", None, "edit_rules"),
+    ("GET", f"{BASE}/internal-columns", None, "view"),
+    # route needs `view`; a project-scope column needs `edit_settings` (view scope: the view's
+    # edit right, tests/test_app_internal.py)
+    ("POST", f"{BASE}/internal-columns", {"name": "Hot", "type": "text", "scope": "project"},
+     "edit_settings"),
+    ("PATCH", f"{BASE}/internal-columns/hot", {"version": 1, "name": "X"}, "view"),
+    ("POST", f"{BASE}/internal-columns/hot/archive", {"version": 1}, "view"),
+    ("POST", f"{BASE}/internal-columns/hot/restore", {"version": 1}, "view"),
+    ("GET", f"{BASE}/internal-columns/hot/values", None, "edit_settings"),
+    ("GET", f"{BASE}/views/INC%203/internal-values?rfiId=x", None, "view"),
+    ("PUT", f"{BASE}/views/INC%203/internal-values",
+     {"rfiId": "x", "columnId": "hot", "value": "A", "expectedVersion": None}, "edit_internal"),
+    ("POST", f"{BASE}/views/INC%203/internal-columns/copy",
+     {"sourceIds": ["hot"], "version": 1}, "view"),
+    ("POST", f"{BASE}/views/INC%203/internal-columns/preset",
+     {"layout": "inc3-log", "version": 1}, "view"),
+    ("GET", f"{BASE}/log-layouts", None, "view"),
+    ("PUT", f"{BASE}/log-layouts", {"layouts": []}, "edit_settings"),
+    ("GET", f"{BASE}/views/INC%203/log-layouts", None, "view"),
 ]
 PUBLIC = {"/api/acc/connect/start", "/callback", "/api/health"}
 
@@ -273,7 +292,8 @@ def _template(path: str) -> str:
             .replace(f"rfis/{fx.RFI_05887['id']}", "rfis/{rfi_id}")
             .replace("fields/status/options/open", "fields/{key}/options/{option_id}")
             .replace("fields/status", "fields/{key}")
-            .replace("highlight-rules/hr_000001", "highlight-rules/{rule_id}"))
+            .replace("highlight-rules/hr_000001", "highlight-rules/{rule_id}")
+            .replace("internal-columns/hot", "internal-columns/{col_id}"))
 
 
 def test_requires_bearer_except_oauth_routes(env):
