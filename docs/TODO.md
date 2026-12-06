@@ -164,6 +164,12 @@ adversarial convergence (see each plan's Hardening log).
   `projects_cli set-conditions-mode` added; `/config/increments` kept as stubs one release. Proofs on the
   local copy: snapshot compare identical, no RFI moves. D1 (legacy highlights) in progress.
   **Monday:** C3 real-ACC sync check (connect ACC locally) before C3 ships.
+  D1 done (legacy highlights, `flags.py`, `flags.json` removed; proof identical). Stage 1-2 review: Codex +
+  Claude, no blocker; 2 major (increment-rules needed `edit_settings`; download deadline must cover
+  listing/retries) + minors -> one fix round on `fix/stage12-review`.
+  **Monday:** before deploy, read-only check that the live API's Entra role owns `audit_log` (or is in
+  `cadocmgr_owner`) and may CREATE in the schema — migration 17 creates a function + triggers at
+  startup; if not, it rolls back and retries (API keeps running without it).
 - [ ] Internal columns phase 1 -> instrumentation -> admin portal -> response dashboard.
 - Note: once migration 17 is in the shared `cadocmgr_test`, older branches' Postgres tests fail
   (runbook `docs/runbooks/local-db.md`); builders use their own `cadocmgr_test_<x>` DBs.
