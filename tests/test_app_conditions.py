@@ -1380,6 +1380,27 @@ def test_add_increment_views_to_a_project_with_views(senv):
     assert len(senv.store.get_settings_doc(P, "tag_sets:rfi")["value"]) == 2
 
 
+def test_first_increment_starter_requires_no_shared_views_at_write(senv, monkeypatch):
+    """Two first starters at once: each is checked against "no shared view yet" in the
+    write's own transaction, so only one can succeed; adding to existing views is not."""
+    real = senv.store.create_views_atomic
+    seen = []
+
+    def spy(*a, **kw):
+        seen.append(kw.get("require_no_shared"))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(senv.store, "create_views_atomic", spy)
+    assert _starter(senv, {**INC_BODY, "withAll": False}).status_code == 201
+    r = _starter(senv, {"preset": "increments", "tagSet": {"word": "PH", "from": 1, "to": 2}})
+    assert r.status_code == 201, r.text
+    assert seen == [True, False]
+    # the concurrent loser: views appeared between its check and its write
+    monkeypatch.setattr(senv.store, "list_views", lambda *a, **k: [])
+    r = _starter(senv, {"preset": "increments", "tagSet": {"word": "Zone", "from": 1, "to": 2}})
+    assert (r.status_code, r.json()["error"]) == (409, "views_exist")
+
+
 @pytest.mark.parametrize("names, message", [
     (["Only one"], "Name each of the 3 phases."),
     (["A", " ", "C"], "Name each of the 3 phases."),

@@ -1044,7 +1044,7 @@ def _starter(store, ctx: ProjectCtx, body) -> JSONResponse:
     try:  # names and "views exist", as create_views_atomic checks them, before any write
         plan_new_views(store.list_views(ctx.pid, KIND, None), KIND, copy.deepcopy(new_views),
                        ctx.user.upn, datetime.now().astimezone(),
-                       require_no_shared=not increments, used_ids=set())
+                       require_no_shared=not existing, used_ids=set())
     except ViewsExist:
         return _err("views_exist", 409)
     except DuplicateName:
@@ -1060,7 +1060,7 @@ def _starter(store, ctx: ProjectCtx, body) -> JSONResponse:
               "tagSet": tag_set["id"] if tag_set else None}
     try:
         rows = store.create_views_atomic(ctx.pid, KIND, new_views, ctx.user.upn,
-                                         require_no_shared=not increments, starter=detail)
+                                         require_no_shared=not existing, starter=detail)
     except ViewsExist:
         return _err("views_exist", 409)
     except ViewIdUsed:
