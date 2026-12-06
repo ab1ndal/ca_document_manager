@@ -403,6 +403,7 @@ class _PmCache:
 
 
 PM_NAMES = _PmCache()
+FIRM_ERROR_RETRY_SECONDS = 300  # a failed firm headline build is retried after this
 
 
 def firm_responses(app, user: User) -> dict:
@@ -428,14 +429,18 @@ def firm_responses(app, user: User) -> dict:
             continue
         got = FIRM_HEADLINES.get(store, pid)
         gen = views_mod.GENERATIONS.get(store, store, pid, views_mod.GENERATION_TTL_SECONDS)
+        # a failed build is retried after a cooldown, never on every poll (the builder
+        # dedups, so one build per project is in flight at most)
+        retry = (got is None or got.get("error") is None
+                 or _time.time() - (got.get("at") or 0) >= FIRM_ERROR_RETRY_SECONDS)
         if got is None or got.get("headline") is None:
             rows.append(ap.firm_response_row(p, None, error=(got or {}).get("error"),
                                              pms=pms))
-            if got is None or got.get("error") is None:
+            if retry:
                 want.append(pid)
             continue
         fresh = got["gen"] == gen and got["today"] == today
-        if not fresh:
+        if not fresh and retry:
             want.append(pid)
         rows.append(ap.firm_response_row(p, got["headline"], error=got.get("error"),
                                          fresh=fresh, pms=pms))
