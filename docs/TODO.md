@@ -11,6 +11,23 @@ IC = `.../2026-12-04-internal-columns.md`, IN = `.../2026-12-05-instrumentation.
 AP = `.../2026-12-05-admin-portal.md`, RD = `.../2026-12-05-response-dashboard.md`,
 PD = `.../2026-12-05-people-directory.md`.
 
+**Answers (user, 2026-12-05; override the defaults below):**
+- 1 PRs in build order. 2 Yes, read-only live re-check OK. 3 Yes, connect NYA's ACC once locally for C3.
+  4 Stubs removed next release. 5 Ship NYA columns before people directory. 6 Excel import after directory,
+  one log at a time. 7 One row per RFI. 8 **Merge** ACC connection + ACC project panels (build). 9 Client id
+  to PMs + Admins. 10 **Sentence case** for field names (build). 11 **Add** Draft/Void hint (build).
+  12 **Rejected not overdue** (build; prove which rows change). 13 **Export only highlighted rows** when a
+  highlight filter is on (build). 14 No separate DB role now. 15 default (with small-batch).
+  16 **New project auto-creates "All RFIs"** (change RL). 17 default. 18 **Offer "Add increment views" on
+  projects with views** (follows from 16). 19 **INC is UCSF-only: starter has no default tags; admin names
+  the project's phases/tags; no 6-increment cap** (change RL). 20 default (delete prove). 21 **Build** the
+  "N RFIs aren't in any view" notice. 21a OK, INC 8 shown by name.
+- New facts: RFIs come from ACC, Procore, contractor email/PDF and Excel logs (ACC is one source; new
+  multi-source intake = own plan). People: firm NYA employee list from **Microsoft Entra** (pruned once by
+  the user at start; then the app list is master, active/inactive per firm) -> projects assign people,
+  active/inactive per project. **Revise PD plan to firm-list-first before building.** Monday: Graph
+  `User.Read.All` admin consent from IT.
+
 **Release and live access**
 1. How do stages 1-6 go to `main`? **Default:** PRs in build order from each stage's merge commit on
    `release/next2`: small-batch; retire-legacy A, B, C1+C2, C3 (weekday 06-18 PT), D1; internal-columns;
