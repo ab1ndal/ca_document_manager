@@ -238,3 +238,12 @@ def test_find_remembers_only_short_texts():
     assert T._find_cached.cache_info().currsize == 0
     assert [f.values for f in T.find("INC 4 - Slab", inc)] == [frozenset({4})]
     assert T._find_cached.cache_info().currsize == 1
+
+
+def test_parse_view_increment_moved():
+    for name, n in (("INC 3", 3), ("inc3", 3), (" INC 6 ", 6), ("INC3", 3), ("inc 1", 1)):
+        assert T.parse_view_increment(name) == n, name
+    for name in ("INC 7", "INC 0", "INC 33", "Custom Search", "", None):
+        assert T.parse_view_increment(name) is None, name
+    assert C.parse_view_increment is T.parse_view_increment
+    assert C.VIEW_RE is T.VIEW_RE

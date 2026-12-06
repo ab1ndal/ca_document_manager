@@ -11,7 +11,7 @@ from backend.errors import Conflict, NotFound
 from backend.fields import ROW_META, increment_options
 from backend.views import ViewService
 from tests import fixtures as fx
-from tests.fakes import InMemoryStore
+from tests.fakes import InMemoryStore, force_conditions_mode
 
 P = fx.PROJECT_ID
 ALICE = User(oid="oid-alice", upn="alice@nya.com", name="Alice", is_admin=False)
@@ -848,6 +848,7 @@ NEW_INC_OPT = "99999999-0000-4000-8000-0000000000c2"  # an Increment option the 
 def name_catalog(store, fields=None, options=None):
     if store.get_project(P) is None:
         store.create_project(P, "Views", "acc", "x@nyase.com")
+        force_conditions_mode(store, P, "legacy")  # legacy path until Phase C
     store.set_catalog_names(P, "rfi", "import", fields or {}, options or {}, "test")
     return store.get_catalog(P, "rfi")["version"]
 
@@ -866,6 +867,7 @@ def test_increment_options_stay_field_list_only(memory_store):
     listed = fx.make_rfi(customAttributes=[fx.increment_attr(2)])
     store = seed(memory_store, [new_named, new_unnamed, listed])
     store.create_project(P, "Views", "acc", "x@nyase.com")
+    force_conditions_mode(store, P, "legacy")  # legacy path until Phase C
     store.record_discovered(P, "rfi", {fx.INCREMENT_ATTR: DiscoveredField(
         {"options"}, {unnamed, NEW_INC_OPT, fx.INCREMENT_OPTIONS[2]})}, fx.BASE_TIME)
     name_catalog(store, {fx.INCREMENT_ATTR: "Increment"},
@@ -894,6 +896,7 @@ def test_increment_field_found_by_name(memory_store):
     ucsf = fx.make_rfi(customAttributes=[fx.increment_attr(3)])
     store = seed(memory_store, [other, ucsf])
     store.create_project(P, "Views", "acc", "x@nyase.com")
+    force_conditions_mode(store, P, "legacy")  # legacy path until Phase C
     store.record_discovered(P, "rfi", {
         OTHER_INC_ATTR: DiscoveredField({"options"}, {OTHER_INC3_OPT}),
         fx.INCREMENT_ATTR: DiscoveredField({"options"}, {fx.INCREMENT_OPTIONS[3]})},
@@ -1025,6 +1028,7 @@ def test_highlight_source_override_not_persisted(memory_store):
     r = impact_rfi()
     store = seed(memory_store, [r])
     store.create_project(P, "Proj", "acc", "test@nya.com")
+    force_conditions_mode(store, P, "legacy")  # legacy path until Phase C
     store.set_highlight_source(P, "legacy", by="test@nya.com")
     store.merge_attribute_labels(P, {IMPACT: "14 - Impact To Ongoing Work"},
                                  {IMPACT: {REBAR: "Rebar"}})

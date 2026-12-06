@@ -513,6 +513,8 @@ def test_received_v2_only_when_hash_current(store, clock):
 
 
 def test_effective_mode_override_else_project_column(store):
+    assert ViewService(store, P).effective_mode() == "conditions"  # new projects
+    store.set_conditions_mode(P, "legacy", BY)
     assert ViewService(store, P).effective_mode() == "legacy"
     store.set_conditions_mode(P, "conditions", BY)
     assert ViewService(store, P).effective_mode() == "conditions"  # read per request

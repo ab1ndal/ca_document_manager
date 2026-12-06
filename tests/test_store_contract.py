@@ -3215,18 +3215,18 @@ def test_scope_doc_reads_legacy_projects_scope(store):
     assert store.get_config(CND, "scope") is None  # the project row, not app_config
 
 
-def test_conditions_mode_default_legacy_set_and_audit(store, clock, rfi_factory):
+def test_conditions_mode_set_and_audit(store, clock, rfi_factory):
     from backend.store import CONDITIONS_MODES
 
     assert CONDITIONS_MODES == ("legacy", "shadow", "conditions")
     p = store.create_project(CND, "Cond", "acc", "a@nyase.com")
-    assert (p["conditions_mode"], p["scope_version"], p["scope_hash"]) == ("legacy", 0, None)
-    assert store.list_projects()[0]["conditions_mode"] == "legacy"
+    assert (p["conditions_mode"], p["scope_version"], p["scope_hash"]) == ("conditions", 0, None)
+    assert store.list_projects()[0]["conditions_mode"] == "conditions"
     got = store.set_conditions_mode(CND, "shadow", "admin@nyase.com")
     assert got["conditions_mode"] == "shadow" == store.get_project(CND)["conditions_mode"]
     (audit, *_) = store.list_audit(CND)
     assert (audit["action"], audit["by"], audit["detail"]) == (
-        "conditions_mode_set", "admin@nyase.com", {"before": "legacy", "after": "shadow"})
+        "conditions_mode_set", "admin@nyase.com", {"before": "conditions", "after": "shadow"})
     n = len(store.list_audit(CND))
     with pytest.raises(ValueError):
         store.set_conditions_mode(CND, "auto", "admin@nyase.com")
@@ -3234,9 +3234,53 @@ def test_conditions_mode_default_legacy_set_and_audit(store, clock, rfi_factory)
     assert len(store.list_audit(CND)) == n
     with pytest.raises(KeyError):
         store.set_conditions_mode("nope-1", "legacy", "admin@nyase.com")
-    _legacy(store, clock, rfi_factory)  # a registered existing project starts legacy too
+
+
+def test_new_project_starts_in_conditions_mode(store):
+    p = store.create_project(CND, "Cond", "acc", "a@nyase.com")
+    assert p["conditions_mode"] == "conditions"
+    assert store.get_project(CND)["conditions_mode"] == "conditions"
+    assert p["highlight_source"] == "rules"
+
+
+def test_new_project_has_no_views_and_default_rules(store):
+    from backend.conditions import project as cproject
+    from backend.conditions.history import DEFAULT_RECEIVED
+    from backend.store import NYA_SCOPE
+
+    p = store.create_project(CND, "Cond", "acc", "a@nyase.com")
+    assert p["scope"] == {"rfi": NYA_SCOPE}
+    assert store.get_settings_doc(CND, "received:rfi") == {"version": 0, "value": None}
+    assert cproject.received_definition(store, CND) == DEFAULT_RECEIVED
+    assert store.list_views(CND, "rfi", None) == []
+
+
+def test_register_existing_uses_conditions_and_rules(store, clock, rfi_factory):
+    _legacy(store, clock, rfi_factory)
     store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
-    assert store.get_project(LEGACY)["conditions_mode"] == "legacy"
+    p = store.get_project(LEGACY)
+    assert (p["conditions_mode"], p["highlight_source"]) == ("conditions", "rules")
+    store.unregister_existing(LEGACY, "admin@nya.com")  # a re-registration stays conditions
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    p = store.get_project(LEGACY)
+    assert (p["conditions_mode"], p["highlight_source"]) == ("conditions", "rules")
+
+
+def test_new_project_mode_audit_unchanged(store):
+    store.create_project(CND, "Cond", "acc", "a@nyase.com")
+    assert [a["action"] for a in store.list_audit(CND)] == ["project_created"]
+
+
+def test_create_project_names_conditions_mode_in_sql(store):
+    p = store.create_project(CND, "Cond", "acc", "a@nyase.com")
+    assert p["conditions_mode"] == "conditions"
+    if isinstance(store, InMemoryStore):
+        return
+    with store._pool.connection() as conn:
+        default = conn.execute(
+            "SELECT column_default FROM information_schema.columns"
+            " WHERE table_name = 'projects' AND column_name = 'conditions_mode'").fetchone()[0]
+    assert default == "'legacy'::text"  # the column default is unchanged: the INSERT names it
 
 
 def test_received_v2_and_backlog_order(store, rfi_factory):
@@ -3743,6 +3787,115 @@ def test_shadow_concurrent_records_all_counted(store):
     assert errors == []
     got = store.get_shadow(VP)
     assert (got["checks"], got["mismatches"]) == (10, 10)
+
+
+def _starter(*names):
+    from backend.store import new_view_id
+    return [{**_shared(n), "id": new_view_id(n), "position": i} for i, n in enumerate(names)]
+
+
+def test_create_views_atomic_writes_all_with_audit(store, clock):
+    _vproject(store)
+    rows = store.create_views_atomic(VP, "rfi", _starter("INC 1", "INC 2", "All RFIs"), "pm",
+                                     starter={"preset": "increments", "count": 3})
+    assert [r["name"] for r in rows] == ["INC 1", "INC 2", "All RFIs"]
+    assert [v["name"] for v in store.list_views(VP, "rfi", None)] == [
+        "INC 1", "INC 2", "All RFIs"]
+    audit = [(a["action"], a["detail"].get("id")) for a in store.list_audit(VP)]
+    assert audit[:4] == [("views_created_from_starter", None)] + [
+        ("view_created", r["id"]) for r in reversed(rows)]
+    (starter,) = [a for a in store.list_audit(VP) if a["action"] == "views_created_from_starter"]
+    assert starter["detail"] == {"preset": "increments", "count": 3}
+
+
+def test_create_views_atomic_all_or_nothing(store, clock):
+    from backend.errors import DuplicateName
+    _vproject(store)
+    n_audit = len(store.list_audit(VP))
+    views = _starter("INC 1", "INC 2")
+    views[1]["name"] = "INC 1"  # duplicate name: nothing stored
+    with pytest.raises(DuplicateName):
+        store.create_views_atomic(VP, "rfi", views, "pm")
+    assert store.list_views(VP, "rfi", None) == []
+    assert len(store.list_audit(VP)) == n_audit
+    with pytest.raises(KeyError):
+        store.create_views_atomic("nope-1", "rfi", _starter("A"), "pm")
+
+
+def test_create_views_atomic_refuses_when_shared_views_exist(store, clock):
+    from backend.errors import ViewsExist
+    _vproject(store)
+    store.create_view(VP, "rfi", _private("Mine", "a@nyase.com"), "a")  # private: no block
+    store.create_views_atomic(VP, "rfi", _starter("A"), "pm")
+    n_audit = len(store.list_audit(VP))
+    with pytest.raises(ViewsExist):
+        store.create_views_atomic(VP, "rfi", _starter("B"), "pm")
+    assert [v["name"] for v in store.list_views(VP, "rfi", None)] == ["A"]
+    assert len(store.list_audit(VP)) == n_audit
+    rows = store.create_views_atomic(VP, "rfi", _starter("B"), "pm", require_no_shared=False)
+    assert rows[0]["name"] == "B"
+
+
+@pytest.mark.parametrize("used", ["decision", "visit"])
+def test_create_views_atomic_refuses_used_id(store, clock, used):
+    from backend.errors import ViewIdUsed
+    _vproject(store)
+    views = _starter("INC 1", "INC 2")
+    if used == "decision":
+        store.decide_view_atomic(VP, views[1]["id"], "r1", "accepted", None, "s", ok("s"),
+                                 "o|u")
+    else:
+        store.set_last_seen(VP, "oid", views[1]["id"], clock())
+    with pytest.raises(ViewIdUsed):
+        store.create_views_atomic(VP, "rfi", views, "pm")
+    assert store.list_views(VP, "rfi", None) == []
+
+
+def test_starter_after_delete_has_no_old_decisions(store, clock):
+    from backend.conditions import presets
+    from backend.conditions_legacy import LEGACY_TAG_SET
+    _vproject(store)
+    first = store.create_views_atomic(
+        VP, "rfi", presets.increment_views(LEGACY_TAG_SET, None, []), "pm")
+    store.decide_view_atomic(VP, first[2]["id"], "r1", "rejected", None, "s", ok("s"), "o|u")
+    store.set_last_seen(VP, "oid", first[2]["id"], clock())
+    for v in store.list_views(VP, "rfi", None):
+        store.delete_view(VP, v["id"], v["version"], "pm")
+    second = store.create_views_atomic(
+        VP, "rfi", presets.increment_views(LEGACY_TAG_SET, None, []), "pm")
+    assert [v["name"] for v in second] == [v["name"] for v in first]
+    assert not {v["id"] for v in first} & {v["id"] for v in second}
+    for v in second:
+        assert store.get_view_decisions(VP, v["id"]) == {}
+        assert store.get_last_seen(VP, "oid", v["id"]) is None
+
+
+@pytest.mark.db
+def test_create_views_atomic_concurrent_second_refused(pg_store, clock):
+    from backend import pg_store as pg_store_mod
+    from backend.errors import ViewsExist
+
+    _vproject(pg_store)
+    second = pg_store_mod.PostgresStore(pg_store._pool, now=clock, box=pg_store._box)
+    barrier = threading.Barrier(2)
+    results: list = []
+
+    def run(store, name):
+        barrier.wait(timeout=10)
+        try:
+            results.append(store.create_views_atomic(VP, "rfi", _starter(name), "pm"))
+        except Exception as e:  # noqa: BLE001 - checked below
+            results.append(e)
+
+    threads = [threading.Thread(target=run, args=a)
+               for a in ((pg_store, "A"), (second, "B"))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert sorted(type(r).__name__ for r in results) == ["ViewsExist", "list"]
+    assert len(pg_store.list_views(VP, "rfi", None)) == 1
+    assert any(isinstance(r, ViewsExist) for r in results)
 
 
 def test_view_row_counts(store):
@@ -4397,7 +4550,7 @@ def test_rules_bad_item_kind(store):
     assert store.list_highlight_rules(HP, "rfi") == [r]
 
 
-def test_new_project_source_rules_existing_legacy(store, clock, rfi_factory):
+def test_new_project_source_rules_existing_rules(store, clock, rfi_factory):
     from backend.store import HIGHLIGHT_SOURCES
 
     assert HIGHLIGHT_SOURCES == ("legacy", "rules")
@@ -4406,7 +4559,7 @@ def test_new_project_source_rules_existing_legacy(store, clock, rfi_factory):
     assert store.list_projects()[0]["highlight_source"] == "rules"
     _legacy(store, clock, rfi_factory)
     store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
-    assert store.get_project(LEGACY)["highlight_source"] == "legacy"
+    assert store.get_project(LEGACY)["highlight_source"] == "rules"
 
 
 def test_set_highlight_source_audit_once(store, clock):

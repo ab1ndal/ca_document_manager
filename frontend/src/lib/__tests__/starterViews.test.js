@@ -1,0 +1,201 @@
+import { describe, it, expect } from "vitest";
+import {
+  DEFAULT_FORM,
+  LEGACY_MODE_NOTE,
+  NOT_SYNCED_TEXT,
+  USE_FIELD_LABEL,
+  WITH_ALL_WARNING,
+  WITHOUT_FIELD_LABEL,
+  createdToast,
+  describeRebuildError,
+  describeStarterError,
+  firstSyncDone,
+  incrementRulesNotice,
+  legacyModeNote,
+  sharedViewRows,
+  starterCards,
+  starterRequest,
+  tagSetSlug,
+  validateStarterForm,
+} from "../starterViews.js";
+import { emptyViewsText, showEmptyViews } from "../emptyViews.js";
+import { initialEditSheet, withoutEditParam } from "../editLink.js";
+
+const err = (body, status = 409) => ({ status, body });
+const ID = /[0-9a-f]{8}-[0-9a-f]{4}-/i;
+
+describe("starterCards", () => {
+  it("starterCards shows no cards without edit_settings", () => {
+    expect(starterCards({ canEditSettings: false, syncDone: true })).toEqual([]);
+  });
+
+  it("offers All RFIs and increment views with their words", () => {
+    const [all, inc] = starterCards({ canEditSettings: true, syncDone: true });
+    expect([all.title, all.text, all.button]).toEqual(["One list: All RFIs", "One list of every RFI NYA took part in.", "Create this"]);
+    expect(inc.title).toBe("Increment views (INC 1 to N)");
+    expect(inc.text).toBe("One view per increment, with a review pile for RFIs whose increment tags disagree.");
+    expect(inc.allLabel).toBe('Also create "All RFIs" (every RFI, increment or not)');
+    expect(inc.form).toBe("inline");
+    const withSets = starterCards({ canEditSettings: true, syncDone: true, tagSets: [{ id: "phase", name: "Phase" }] })[1];
+    expect(withSets.form).toBe("select");
+    expect(withSets.tagSetOptions).toEqual([{ value: "phase", label: "Phase" }]);
+  });
+
+  it("starterCards disables the increments card until the first sync", () => {
+    const [all, inc] = starterCards({ canEditSettings: true, syncDone: false });
+    expect(all.disabled).toBe(false);
+    expect([inc.disabled, inc.disabledText]).toEqual([true, NOT_SYNCED_TEXT]);
+    expect(NOT_SYNCED_TEXT).toBe("Run the first sync before creating increment views.");
+    expect(firstSyncDone({ sync: { lastFullSuccessAt: "2026-12-01T00:00:00Z" } })).toBe(true);
+    expect(firstSyncDone({ sync: {} })).toBe(false);
+  });
+
+  it("starterCards shows the no-increment warning only when All RFIs is unchecked", () => {
+    expect(starterCards({ canEditSettings: true, syncDone: true, withAll: true })[1].warning).toBe(null);
+    expect(starterCards({ canEditSettings: true, syncDone: true, withAll: false })[1].warning).toBe(WITH_ALL_WARNING);
+    expect(WITH_ALL_WARNING).toBe("RFIs that name no increment won't be in any view.");
+  });
+});
+
+describe("starterRequest", () => {
+  it("builds the All RFIs body", () => {
+    expect(starterRequest("all", DEFAULT_FORM)).toEqual({ preset: "all" });
+  });
+
+  it("starterRequest builds tagSet body when none saved", () => {
+    expect(starterRequest("increments", { word: " Phase ", from: "1", to: "4", withAll: true })).toEqual({
+      preset: "increments", tagSet: { word: "Phase", from: 1, to: 4 }, withAll: true,
+    });
+  });
+
+  it("starterRequest uses tagSetId when one saved", () => {
+    expect(starterRequest({ key: "increments" }, { tagSetId: "inc", word: "x", withAll: true })).toEqual({
+      preset: "increments", tagSetId: "inc", withAll: true,
+    });
+  });
+
+  it("starterRequest sends withAll true by default and false only when unchecked", () => {
+    expect(starterRequest("increments", { word: "INC", from: "1", to: "6" }).withAll).toBe(true);
+    expect(starterRequest("increments", { ...DEFAULT_FORM, withAll: false }).withAll).toBe(false);
+  });
+
+  it("starterRequest adds withoutIncrementField only after the confirm", () => {
+    expect("withoutIncrementField" in starterRequest("increments", DEFAULT_FORM)).toBe(false);
+    expect(starterRequest("increments", DEFAULT_FORM, { withoutIncrementField: true }).withoutIncrementField).toBe(true);
+  });
+
+  it("derives the tag set id from the word", () => {
+    expect([tagSetSlug("INC"), tagSetSlug(" Work Package "), tagSetSlug("!!")]).toEqual(["inc", "work-package", "tags"]);
+  });
+
+  it("checks the inline form", () => {
+    expect(validateStarterForm(DEFAULT_FORM)).toEqual([]);
+    expect(validateStarterForm({ word: " ", from: "1", to: "2" })).toEqual(["Enter the tag word, e.g. INC."]);
+    expect(validateStarterForm({ word: "INC", from: "4", to: "2" })).toEqual(["From must not be more than To."]);
+    expect(validateStarterForm({ word: "INC", from: "1", to: "10" })).toEqual(["Up to 6 increments."]);
+    expect(validateStarterForm({ word: "INC", from: "a", to: "2" })).toHaveLength(1);
+    expect(validateStarterForm({ tagSetId: "" }, { hasTagSets: true })).toEqual(["Pick a tag set."]);
+  });
+});
+
+describe("describeStarterError", () => {
+  it("describeStarterError maps every code", () => {
+    expect(describeStarterError(err({ error: "views_exist" }))).toEqual({ message: "Views were just created by someone else.", action: "reload" });
+    expect(describeStarterError(err({ error: "view_id_used" })).message).toBe("Couldn't create the views. Try again.");
+    expect(describeStarterError(err({ error: "conditions_not_enabled" })).message).toBe(LEGACY_MODE_NOTE);
+    expect(describeStarterError(err({ error: "sync_running" })).message).toBe("A sync is running — try again in a minute.");
+    expect(describeStarterError(err({ error: "tag_set_exists" })).message).toMatch(/already exists/);
+    expect(describeStarterError(err({ error: "invalid_tag_set", messages: ["Up to 6 increments."] }, 422)).message).toBe("Up to 6 increments.");
+    expect(describeStarterError({ status: 0 }).message).toBe("Can't reach the server.");
+    expect(describeStarterError(new Error("x")).message).toBe("Couldn't create the views — please try again.");
+  });
+
+  it("describeStarterError maps not_synced and increment_field_missing", () => {
+    expect(describeStarterError(err({ error: "not_synced" })).message).toBe(NOT_SYNCED_TEXT);
+    const msg = 'The Increment field isn\'t used to place RFIs: no field named "Increment" in this project';
+    expect(describeStarterError(err({ error: "increment_field_missing", message: msg }))).toEqual({
+      message: msg, action: "withoutField", actionLabel: WITHOUT_FIELD_LABEL,
+    });
+    expect(WITHOUT_FIELD_LABEL).toBe("Create without the Increment field");
+  });
+});
+
+describe("listing helpers", () => {
+  const listing = {
+    mode: "conditions",
+    notices: ["2 increment views don't use the Increment field yet."],
+    views: [
+      { id: "all-rfis-a1b2c3", name: "All RFIs", visibility: "shared", position: 2, version: 1, hasReview: false },
+      { id: "inc-1-a1b2c3", name: "INC 1", visibility: "shared", position: 0, version: 3, hasReview: true, rulesWithoutIncrementField: true },
+      { id: "inc-2-a1b2c3", name: "INC 2", visibility: "shared", position: 1, version: 1, hasReview: true, rulesWithoutIncrementField: true },
+      { id: "mine-a1b2c3", name: "Mine", visibility: "private", position: 0, version: 1 },
+    ],
+  };
+
+  it("lists the shared views by position", () => {
+    expect(sharedViewRows(listing).map((v) => [v.name, v.hasReview])).toEqual([["INC 1", true], ["INC 2", true], ["All RFIs", false]]);
+  });
+
+  it("incrementRulesNotice shows the rebuild button only with edit_rules", () => {
+    const n = incrementRulesNotice(listing, true);
+    expect(n.text).toBe("2 increment views don't use the Increment field yet.");
+    expect(n.views).toEqual([{ id: "inc-1-a1b2c3", version: 3 }, { id: "inc-2-a1b2c3", version: 1 }]);
+    expect(n.button).toBe(USE_FIELD_LABEL);
+    expect(incrementRulesNotice(listing, false).button).toBe(null);
+    expect(incrementRulesNotice({ views: [] }, true)).toBe(null);
+  });
+
+  it("says when the project still uses the old setup", () => {
+    expect(legacyModeNote({ mode: "legacy", views: [] })).toBe(LEGACY_MODE_NOTE);
+    expect(legacyModeNote(listing)).toBe(null);
+    expect(legacyModeNote(null)).toBe(null);
+  });
+
+  it("counts created views and maps rebuild errors", () => {
+    expect(createdToast(7)).toBe("Created 7 views.");
+    expect(createdToast(1)).toBe("Created 1 view.");
+    expect(describeRebuildError(err({ error: "view_changed" }))).toMatch(/changed meanwhile/);
+  });
+
+  it("never shows an id", () => {
+    const words = JSON.stringify([starterCards({ canEditSettings: true, syncDone: true }), incrementRulesNotice(listing, true).text, sharedViewRows(listing).map((v) => v.name)]);
+    expect(words).not.toMatch(ID);
+  });
+});
+
+describe("emptyViews", () => {
+  it("emptyViews shows the setup button only with manage_members", () => {
+    expect(emptyViewsText({ canManageMembers: true })).toEqual({ title: "No views yet", body: "Create the first views in Project setup.", button: "Open project setup" });
+    expect(emptyViewsText({ canManageMembers: false })).toEqual({ title: "No views yet", body: "A PM or admin sets up this project's views.", button: null });
+  });
+
+  it("emptyViewsText for editors and viewers", () => {
+    expect(showEmptyViews({ conditions: true, fresh: true, listing: { views: [] } })).toBe(true);
+    expect(showEmptyViews({ conditions: true, fresh: false, listing: { views: [] } })).toBe(false);
+    expect(showEmptyViews({ conditions: false, fresh: true, listing: { views: [] } })).toBe(false);
+    expect(showEmptyViews({ conditions: true, fresh: true, listing: { views: [{ id: "a" }] } })).toBe(false);
+  });
+});
+
+describe("editLink", () => {
+  it("initialEditSheet from ?edit=views opens views with edit_rules", () => {
+    expect(initialEditSheet({ search: "?project=p1&edit=views", canEditRules: true })).toBe("views");
+    expect(initialEditSheet({ search: "", initialEdit: "views", canEditRules: true })).toBe("views");
+  });
+
+  it("initialEditSheet ignores edit=views without edit_rules", () => {
+    expect(initialEditSheet({ search: "?edit=views", canEditRules: false })).toBe(null);
+    expect(initialEditSheet({ search: "?edit=views", canEditRules: true, conditions: false })).toBe(null);
+  });
+
+  it("initialEditSheet ignores other values", () => {
+    expect(initialEditSheet({ search: "?edit=columns", canEditRules: true })).toBe(null);
+    expect(initialEditSheet({ search: "?edit=", initialEdit: "rules", canEditRules: true })).toBe(null);
+  });
+
+  it("withoutEditParam removes only edit", () => {
+    expect(withoutEditParam("/app?project=p1&edit=views&view=inc-3#top")).toBe("/app?project=p1&view=inc-3#top");
+    expect(withoutEditParam("/?edit=views")).toBe("/");
+    expect(withoutEditParam("/?project=p1")).toBe("/?project=p1");
+  });
+});

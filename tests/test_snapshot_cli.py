@@ -17,6 +17,7 @@ from backend.conditions_legacy import legacy_scope
 from backend.store import ViewDecision
 from backend.views import ViewService
 from tests import fixtures as fx
+from tests.fakes import force_conditions_mode
 
 P = fx.PROJECT_ID
 USER = User("snapshot", "snapshot@localhost", "Snapshot", True)
@@ -97,6 +98,7 @@ def test_compare_reports_flag_differences(memory_store, tmp_path, capsys):
 def test_take_reads_the_given_project(memory_store, tmp_path, monkeypatch, capsys):
     make_service(memory_store)
     memory_store.create_project(P, "Test project", "acc", "admin@nya.com")
+    force_conditions_mode(memory_store, P, "legacy")  # legacy-path proof: until Phase C
     monkeypatch.setattr(snapshot_cli, "_store_from_env", lambda: (memory_store, None))
     out = tmp_path / "snap.json"
     assert snapshot_cli.main(["take", "--project", P, "--out", str(out)]) == 0
@@ -262,6 +264,7 @@ def ucsf_store(memory_store, *, seed=True, unnamed=True):
     """The UCSF fixture: real RFIs (one also carrying a learned and, when `unnamed`, an unnamed
     attribute), learned labels, then `seed_legacy` (when `seed`)."""
     memory_store.create_project(P, "UCSF", "acc", "admin@nya.com")
+    force_conditions_mode(memory_store, P, "legacy")  # legacy-path proof: until Phase C
     rfis = fx.real_rfis()
     rfis[0]["customAttributes"] = [fx.increment_attr(3),
                                    {"id": LEARNED_ATTR, "values": [LEARNED_OPT]}]
@@ -450,6 +453,7 @@ def conditions_store(memory_store, *, extra_rfis=(), saved=SAVED):
     """A legacy project with saved search terms and decisions (not yet migrated)."""
     s = memory_store
     s.create_project(P, "UCSF", "acc", "admin@nya.com")
+    force_conditions_mode(s, P, "legacy")  # legacy-path proof: until Phase C
     s.replace_connection(P, "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
     s.set_config(P, "rfi_types", fx.RFI_TYPES)
     s.set_config(P, "increments", saved)

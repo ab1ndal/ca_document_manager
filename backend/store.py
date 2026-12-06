@@ -818,6 +818,30 @@ def plan_new_view(views: list[dict], kind: str, view: dict, by: str, now: dateti
     return row
 
 
+def plan_new_views(views: list[dict], kind: str, new_views: list[dict], by: str,
+                   now: datetime, *, require_no_shared: bool, used_ids: set[str]) -> list[dict]:
+    """The rows for `create_views_atomic`, each planned as `plan_new_view` against the views
+    planned before it (a name clash among them -> DuplicateName). A shared view of `kind`
+    already there (with `require_no_shared`) -> ViewsExist; a new id in `used_ids` (it has
+    view decisions or visits) -> ViewIdUsed."""
+    from backend.errors import ViewIdUsed, ViewsExist
+
+    check_item_kind(kind)
+    if not new_views:
+        raise ValueError("no views to create")
+    if require_no_shared and any(v["item_kind"] == kind and v["visibility"] == "shared"
+                                 for v in views):
+        raise ViewsExist()
+    work, rows = list(views), []
+    for view in new_views:
+        row = plan_new_view(work, kind, view, by, now)
+        if row["id"] in used_ids:
+            raise ViewIdUsed()
+        work.append(row)
+        rows.append(row)
+    return rows
+
+
 def plan_view_update(views: list[dict], current: dict, changes: dict, by: str,
                      now: datetime) -> dict:
     """The new row for `update_view` (version + 1). Keys outside VIEW_UPDATE_KEYS (or none)
@@ -1311,6 +1335,16 @@ class Store(Protocol):
     def create_view(self, project_id: str, kind: str, view: dict, by: str) -> dict:
         """See `plan_new_view` (ValueError, DuplicateName, TOO_MANY_PRIVATE_VIEWS). Audit
         `view_created` `{id, before: None, after}` when shared."""
+        ...
+
+    def create_views_atomic(self, project_id: str, kind: str, views: list[dict], by: str, *,
+                            require_no_shared: bool = True,
+                            starter: dict | None = None) -> list[dict]:
+        """`create_view` for each of `views` in ONE transaction with the project row locked,
+        all or nothing (see `plan_new_views`: ViewsExist when `require_no_shared` and a shared
+        view exists, ViewIdUsed when a new id already has view decisions or visits,
+        DuplicateName, ValueError). Audits `view_created` per shared view, then, with
+        `starter`, one `views_created_from_starter` with that detail. Returns the new rows."""
         ...
 
     def update_view(self, project_id: str, view_id: str, changes: dict,
@@ -1809,7 +1843,9 @@ class Store(Protocol):
 
     # projects, members, audit (`by` = the acting user's upn; unknown project -> KeyError)
     def create_project(self, project_id: str, name: str, connector: str, by: str) -> dict:
-        """New project in status `setup`, `highlight_source` "rules". Bad id/connector or
+        """New project in status `setup`, `conditions_mode` "conditions" (named in the
+        INSERT; the column default is still 'legacy' until the schema contract),
+        `highlight_source` "rules". Bad id/connector or
         duplicate id -> ValueError."""
         ...
 
@@ -1902,7 +1938,8 @@ class Store(Protocol):
     def register_existing(self, project_id: str, name: str, by: str,
                           seed_people: dict[str, str]) -> dict:
         """One transaction: create the project (status `active`, `connector_settings =
-        {"project_id": project_id}`, `highlight_source` "legacy": today's flags), relabel the
+        {"project_id": project_id}`, `conditions_mode` "conditions", `highlight_source`
+        "rules"), relabel the
         'global' connection rows to `project_id` (tokens and counters untouched), `merge_people(project_id, seed_people, "seed")`, audit
         `project_registered`. Already registered, a bad id/name, or nothing to register (no
         'global' connection and no data rows under the id) -> ValueError. Returns

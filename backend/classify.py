@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass
 from typing import Iterable, Literal
 
-from backend.conditions.tags import normalize
+from backend.conditions.tags import VIEW_RE, normalize, parse_view_increment  # noqa: F401 (moved)
 
 CLASSIFIER_VERSION = 2
 
@@ -78,7 +78,6 @@ _TAIL = r"(?!/\d{2,4})(?!\.\d)"
 
 TAG_RE = re.compile(_LEFT + _PREFIX + _SEP + _LIST + _TAIL, re.IGNORECASE)
 TYPE_RE = re.compile(r"(?<![A-Za-z0-9])INC\s*([1-6])(?!\d)", re.IGNORECASE)
-VIEW_RE = re.compile(r"^\s*INC\s*([1-6])\s*$", re.IGNORECASE)
 _LIST_DIGIT = re.compile(r"[1-6]")
 # Inside a matched list: range words, repeated prefix tokens (any non-plain 'INC' makes the
 # evidence a typo) and values.
@@ -240,11 +239,3 @@ def classify(evidence: Iterable[Evidence], n: int) -> Classification | None:
     else:
         parts.append("title only" if n in Te else "typo-only title")
     return Classification(tier=tier, matched_by=", ".join(matched), reason="; ".join(parts))
-
-
-def parse_view_increment(view) -> int | None:
-    """'INC 3' -> 3; anything else (e.g. 'INC 7', 'Custom Search') -> None."""
-    if not isinstance(view, str):
-        return None
-    m = VIEW_RE.match(view)
-    return int(m.group(1)) if m else None

@@ -82,6 +82,7 @@ from backend.store import (
     plan_field_update,
     plan_names,
     plan_new_view,
+    plan_new_views,
     plan_option_update,
     plan_reorder,
     plan_shadow,
@@ -614,11 +615,13 @@ class PostgresStore:
                     "    OR EXISTS (SELECT 1 FROM acc_identity WHERE id = %(p)s)",
                     {"p": project_id}).fetchone()[0]:
                 raise ValueError(f"project {project_id!r} already has a connection")
-            # highlight_source 'legacy': the existing project keeps today's flags until switched
+            # conditions mode + highlight rules: the only live path (legacy mode is retired)
             conn.execute(
                 "INSERT INTO projects (id, name, connector, connector_settings, scope, status,"
-                " highlight_source, created_at, created_by, updated_at, updated_by)"
-                " VALUES (%s, %s, 'acc', %s, %s, 'active', 'legacy', %s, %s, %s, %s)",
+                " conditions_mode, highlight_source, created_at, created_by, updated_at,"
+                " updated_by)"
+                " VALUES (%s, %s, 'acc', %s, %s, 'active', 'conditions', 'rules',"
+                " %s, %s, %s, %s)",
                 (project_id, name, Jsonb({"project_id": project_id}), Jsonb(default_scope()),
                  now, by, now, by))
             if has_legacy:
@@ -690,9 +693,10 @@ class PostgresStore:
         try:
             with self._tx() as conn:
                 row = conn.execute(
-                    "INSERT INTO projects (id, name, connector, scope, status,"
+                    # conditions_mode named (the column default is still 'legacy')
+                    "INSERT INTO projects (id, name, connector, scope, status, conditions_mode,"
                     " created_at, created_by, updated_at, updated_by)"
-                    " VALUES (%s, %s, %s, %s, 'setup', %s, %s, %s, %s)"
+                    " VALUES (%s, %s, %s, %s, 'setup', 'conditions', %s, %s, %s, %s)"
                     f" RETURNING {_PROJECT_COLS}",
                     (project_id, name, connector, Jsonb(default_scope()), now, by, now, by)
                 ).fetchone()
@@ -1104,6 +1108,25 @@ class PostgresStore:
             conn.execute(_UPSERT_VIEW, _view_params(project_id, row))
             self._audit_view(conn, project_id, by, "view_created", row["id"], None, row)
         return row
+
+    def create_views_atomic(self, project_id, kind, views, by, *, require_no_shared=True,
+                            starter=None) -> list[dict]:
+        ids = [v.get("id") for v in views if isinstance(v.get("id"), str)]
+        with self._tx() as conn:
+            current, _ = self._locked_views(conn, project_id)
+            used = {r[0] for r in conn.execute(
+                "SELECT view_id FROM view_decisions WHERE project_id = %(p)s"
+                " AND view_id = ANY(%(ids)s)"
+                " UNION SELECT view FROM user_visits WHERE project_id = %(p)s"
+                " AND view = ANY(%(ids)s)", {"p": project_id, "ids": ids}).fetchall()}
+            rows = plan_new_views(current, kind, views, by, self.now(),
+                                  require_no_shared=require_no_shared, used_ids=used)
+            for row in rows:
+                conn.execute(_UPSERT_VIEW, _view_params(project_id, row))
+                self._audit_view(conn, project_id, by, "view_created", row["id"], None, row)
+            if starter is not None:
+                self._audit(conn, project_id, by, "views_created_from_starter", starter)
+        return rows
 
     def update_view(self, project_id, view_id, changes, expected_version, by) -> dict:
         with self._tx() as conn:

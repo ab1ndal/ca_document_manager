@@ -1,7 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader, CardContent } from "@/components/ui/card";
-import { AlertTriangle, ChevronLeft, ChevronRight, CloudOff, Columns3, Eye, RefreshCw, Wrench } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight, CloudOff, Columns3, Eye, LayoutList, RefreshCw, Wrench } from "lucide-react";
 import FiltersPanel from "@/components/filters/FiltersPanel";
 import RFITable from "@/components/RFITable";
 import ExportButton from "@/components/ExportButton";
@@ -35,6 +35,8 @@ import { exportGroupOf, groupFromUrl, searchWithGroup } from "@/lib/viewGroups";
 import { buildNotices, isDisconnectedWarning } from "@/lib/notices";
 import { readUiFlag, writeUiFlag } from "@/lib/uiPrefs";
 import NoticeLine from "@/components/NoticeLine";
+import { emptyViewsText, showEmptyViews } from "@/lib/emptyViews";
+import { initialEditSheet, withoutEditParam } from "@/lib/editLink";
 import {
   columnKeys,
   isConditionsMode,
@@ -177,6 +179,8 @@ export default function MainPage({
   onProjectGone,
   onLogout,
   initialNotice,
+  initialEdit = null,
+  onInitialEditDone,
 }) {
   const projectId = project.id;
   const isSetup = project.status === "setup";
@@ -192,6 +196,9 @@ export default function MainPage({
   // today's INC flow.
   const [listing, setListing] = useState(() => readCachedViews(projectId));
   const conditions = isConditionsMode(listing);
+  // The listing came from the server this visit (not the cached copy): the "No views yet"
+  // state waits for it, so a stale cache never flashes it.
+  const [listingFresh, setListingFresh] = useState(false);
 
   const v = useView(api, { projectId, onToast: toast, byId: conditions });
   const { load } = v;
@@ -201,7 +208,10 @@ export default function MainPage({
     const req = ++viewsReqRef.current;
     api.get("/views?kind=rfi", { timeoutMs: CONFIG_TIMEOUT_MS }).then(
       (raw) => {
-        if (req === viewsReqRef.current) setListing(normalizeViews(raw));
+        if (req === viewsReqRef.current) {
+          setListing(normalizeViews(raw));
+          setListingFresh(true);
+        }
       },
       (e) => {
         if (req === viewsReqRef.current) setListing(e instanceof NotFoundError ? LEGACY_LISTING : null);
@@ -228,7 +238,23 @@ export default function MainPage({
   }, [v.error, onProjectGone, projectId, conditions, reloadViews]);
 
   const [showSidebar, setShowSidebar] = useState(true);
-  const [showConfig, setShowConfig] = useState(false);
+  // `?edit=views` (or the setup page's "Edit views") opens the views editor once, with edit_rules.
+  const [showConfig, setShowConfig] = useState(
+    () =>
+      initialEditSheet({
+        search: window.location.search,
+        initialEdit,
+        canEditRules: can(project, "edit_rules"),
+        conditions: listing ? isConditionsMode(listing) : true,
+      }) === "views"
+  );
+  useEffect(() => {
+    const { pathname, search, hash } = window.location;
+    const url = `${pathname}${search}${hash}`;
+    const cleaned = withoutEditParam(url);
+    if (cleaned !== url) window.history.replaceState(window.history.state, "", cleaned);
+    onInitialEditDone?.();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- once, on mount
   const [selectedFlags, setSelectedFlags] = useState([]); // "Flagged only" filter (flag keys)
   // RFI detail panel: the open RFI and the list it was opened from (Previous / Next order).
   // `seq` changes per open/step so the panel always fetches fresh detail.
@@ -798,6 +824,32 @@ export default function MainPage({
               onViewsSaved={(view) => setListing((l) => withView(l, view))}
             />
           </div>
+        </div>
+        <Toaster toasts={toasts} onDismiss={dismissToast} />
+      </div>
+    );
+  }
+
+  if (showEmptyViews({ conditions, fresh: listingFresh, listing })) {
+    const empty = emptyViewsText({ canManageMembers: canOpenSetup });
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
+        <div className="flex w-full flex-col gap-4 px-4 py-4 lg:px-6">
+          {header}
+          <main className="flex min-h-[calc(100vh-8rem)] items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-white/60">
+            <div className="flex max-w-xl flex-col items-center gap-3 px-6 text-center" role="status">
+              <span className="flex h-12 w-12 items-center justify-center rounded-full border border-slate-200 bg-slate-50 text-slate-600">
+                <LayoutList className="h-6 w-6" aria-hidden="true" />
+              </span>
+              <p className="text-base font-medium text-pretty text-slate-800">{empty.title}</p>
+              <p className="text-sm text-pretty text-slate-600">{empty.body}</p>
+              {empty.button ? (
+                <Button variant="outline" onClick={onOpenSetup}>
+                  {empty.button}
+                </Button>
+              ) : null}
+            </div>
+          </main>
         </div>
         <Toaster toasts={toasts} onDismiss={dismissToast} />
       </div>

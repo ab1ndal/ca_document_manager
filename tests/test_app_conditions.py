@@ -230,11 +230,13 @@ def test_views_list_mode_follows_column_not_views(env):
 
 def test_views_list_shape(cenv):
     out = listed(cenv)
-    assert set(out) == {"mode", "canCreateShared", "views"}
+    assert set(out) == {"mode", "canCreateShared", "views", "notices"}
+    assert out["notices"] == []
     v = out["views"][2]
     assert set(v) == {"id", "name", "visibility", "mine", "hasReview", "position", "version",
                       "canEdit", "canEditBase", "filter", "baseFilter", "filterSummary",
-                      "query", "columns"}
+                      "query", "columns", "rulesWithoutIncrementField"}
+    assert v["rulesWithoutIncrementField"] is False
     assert (v["id"], v["name"], v["hasReview"], v["mine"]) == ("inc-3", "INC 3", True, False)
     assert v["filterSummary"] == "All RFIs in scope"
     mine = new_view(cenv, name="Fire", filter=title_has("fire")).json()
@@ -1178,3 +1180,383 @@ def test_saved_view_decision_and_seen_read_the_view_once(clock):
                       json={"cutoff": r.json()["cutoff"], "previous": None})
     assert r.status_code == 200 and env.store.get_last_seen(P, "oid-user", "inc-3") is None
     assert env.store.view_reads == 1
+
+
+# ====================================================================== starter views (retire A3)
+
+from backend.conditions import presets as PR  # noqa: E402
+from backend.store import DiscoveredField  # noqa: E402
+from backend.views import WARN_BASE_SKIPPED, WARN_FILTER_SKIPPED  # noqa: E402
+from tests.fakes import force_conditions_mode  # noqa: E402
+
+STARTER = f"{BASE}/views/starter"
+INC_BODY = {"preset": "increments", "tagSet": {"word": "INC", "from": 1, "to": 6}}
+MISSING_WARNING = ('The Increment field isn\'t used to place RFIs: no field named "Increment" '
+                   'in this project')
+
+
+@pytest.fixture
+def prod_catalog(monkeypatch):
+    """The production field source (the project catalog), so a field is named only when the
+    test names it (conftest defaults tests to the legacy field list)."""
+    monkeypatch.setenv("FIELD_CATALOG_SOURCE", "catalog")
+
+
+@pytest.fixture
+def fast_lock(monkeypatch):
+    import backend.app_conditions as ac
+    monkeypatch.setattr(ac, "SETTINGS_LOCK_RETRY", 0.02)
+    monkeypatch.setattr(ac, "SETTINGS_LOCK_WAIT", 0.1)
+
+
+class _lock_held:
+    """The project's sync lock held by another thread (a running sync) inside the block."""
+
+    def __init__(self, store):
+        self.store, self.release = store, threading.Event()
+
+    def __enter__(self):
+        self.thread = _hold_lock(self.store, self.release)
+
+    def __exit__(self, *exc):
+        self.release.set()
+        self.thread.join(5)
+
+
+def _fresh_conditions(env):
+    """P as a new project: conditions mode, no views, no tag sets, the default scope."""
+    force_conditions_mode(env.store, P, "conditions")
+    cp.apply_rules(env.store, P, rederive_limit=None)
+    return env
+
+
+def _synced(env):
+    env.store.start_sync(P, "incremental")
+    env.store.finish_sync(P, "incremental", "ok", {}, [], None, None)
+    return env
+
+
+def _name_increment_field(env, key=fx.INCREMENT_ATTR, name="Increment"):
+    store = env.store
+    store.record_discovered(P, "rfi", {key: DiscoveredField(
+        {"options"}, set(fx.INCREMENT_OPTIONS.values()))}, fx.BASE_TIME)
+    store.set_catalog_names(P, "rfi", "import", {key: name}, {key: {
+        oid: f"INC {m}" for m, oid in fx.INCREMENT_OPTIONS.items()}}, "test")
+
+
+def _synced_project_with_increment_field(env):
+    _fresh_conditions(env)
+    _synced(env)
+    _name_increment_field(env)
+    return env
+
+
+@pytest.fixture
+def senv(env):
+    return _synced_project_with_increment_field(env)
+
+
+def _starter(env, body, headers=PM_AUTH):
+    return env.http.post(STARTER, headers=headers, json=body)
+
+
+def _shared_names(env):
+    return [v["name"] for v in env.store.list_views(P, "rfi", None)]
+
+
+def _rows(env, view_id, group="all"):
+    r = env.http.get(f"{BASE}/views/{view_id}/rows?group={group}", headers=PM_AUTH)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_starter_all_creates_one_shared_view(env, prod_catalog):
+    _fresh_conditions(env)
+    r = _starter(env, {"preset": "all"})
+    assert r.status_code == 201, r.text
+    (view,) = r.json()["views"]
+    assert (view["name"], view["visibility"], view["baseFilter"]) == ("All RFIs", "shared", None)
+    assert {"receivedByNyaAt", "respondedByNyaAt"} <= {c["key"] for c in view["columns"]}
+    assert r.json()["notices"] == []
+    assert _shared_names(env) == ["All RFIs"]
+    actions = [a["action"] for a in env.store.list_audit(P)]
+    assert actions[:2] == ["views_created_from_starter", "view_created"]
+
+
+def test_starter_increments_with_existing_tag_set(senv, prod_catalog):
+    v = senv.store.get_settings_doc(P, "tag_sets:rfi")["version"]
+    phase = {"id": "phase", "name": "Phase", "word": "Phase", "values": {"from": 1, "to": 3},
+             "misspellings": []}
+    senv.store.put_settings_doc(P, "tag_sets:rfi", [phase], v, BY)
+    r = _starter(senv, {"preset": "increments", "tagSetId": "phase"})
+    assert r.status_code == 201, r.text
+    assert _shared_names(senv) == ["Phase 1", "Phase 2", "Phase 3", "All RFIs"]
+    assert [t["id"] for t in senv.store.get_settings_doc(P, "tag_sets:rfi")["value"]] == ["phase"]
+    gone = _starter(senv, {"preset": "increments", "tagSetId": "nope"})
+    assert gone.status_code == 409  # views exist now (checked first)
+
+
+def test_starter_increments_creates_tag_set_then_views(senv, prod_catalog):
+    r = _starter(senv, INC_BODY)
+    assert r.status_code == 201, r.text
+    assert _shared_names(senv) == [f"INC {n}" for n in range(1, 7)] + ["All RFIs"]
+    (ts,) = senv.store.get_settings_doc(P, "tag_sets:rfi")["value"]
+    assert (ts["id"], ts["name"], ts["word"], ts["values"]) == (
+        "inc", "Increment", "INC", {"from": 1, "to": 6})
+    assert ts["misspellings"] == list(PR.INC_MISSPELLINGS)
+    views = {v["name"]: v for v in senv.store.list_views(P, "rfi", None)}
+    assert views["INC 3"]["base_filter"] == PR.increment_base_filter(
+        3, fx.INCREMENT_ATTR, ts)
+    assert views["INC 3"]["filter"] == EMPTY
+    assert not {v["id"] for v in views.values()} & {f"inc-{n}" for n in range(1, 7)}
+    audit = [a for a in senv.store.list_audit(P) if a["action"] == "views_created_from_starter"]
+    assert audit[0]["detail"] == {"preset": "increments", "count": 7, "tagSet": "inc"}
+
+
+def test_increment_starter_leaves_no_rfi_unlisted(senv, prod_catalog):
+    store = senv.store
+    inc2 = fx.make_rfi(title="INC 2 - Plates", customAttributes=[fx.increment_attr(None)])
+    plain = fx.make_rfi(title="Plain question", customAttributes=[fx.increment_attr(None)])
+    phase = fx.make_rfi(title="Phase 9 - Embeds", customAttributes=[fx.increment_attr(None)])
+    store.upsert_detail_rows(P, [inc2, plain, phase])
+    cp.apply_rules(store, P, rederive_limit=None)
+    body = {k: v for k, v in INC_BODY.items()}  # withAll omitted: defaults to true
+    r = _starter(senv, body)
+    assert r.status_code == 201, r.text
+    created = r.json()["views"]
+    assert [v["name"] for v in created] == [f"INC {n}" for n in range(1, 7)] + ["All RFIs"]
+    union, inc_only = set(), set()
+    for v in created:
+        ids = _ids(_rows(senv, v["id"]))
+        union |= ids
+        if v["name"] != "All RFIs":
+            inc_only |= ids
+    in_scope = set(store.scope_ids(P))
+    assert {inc2["id"], plain["id"], phase["id"]} <= in_scope
+    assert in_scope <= union
+    assert plain["id"] not in inc_only and inc2["id"] in inc_only  # All RFIs is what lists it
+
+
+def test_increment_starter_without_all_creates_only_increments(senv, prod_catalog):
+    r = _starter(senv, {**INC_BODY, "withAll": False})
+    assert r.status_code == 201, r.text
+    assert _shared_names(senv) == [f"INC {n}" for n in range(1, 7)]
+
+
+def test_starter_refuses_when_shared_views_exist(senv, prod_catalog):
+    assert _starter(senv, {"preset": "all"}).status_code == 201
+    n_audit, n_tags = len(senv.store.list_audit(P)), senv.store.get_settings_doc(
+        P, "tag_sets:rfi")["version"]
+    for body in ({"preset": "all"}, INC_BODY):
+        r = _starter(senv, body)
+        assert (r.status_code, r.json()) == (409, {"error": "views_exist"})
+    assert _shared_names(senv) == ["All RFIs"]
+    assert len(senv.store.list_audit(P)) == n_audit
+    assert senv.store.get_settings_doc(P, "tag_sets:rfi")["version"] == n_tags
+
+
+def test_starter_refuses_in_legacy_mode(env, prod_catalog):
+    _synced(env)
+    _name_increment_field(env)  # env's project is forced to legacy (test_app.setup_project)
+    for body in ({"preset": "all"}, INC_BODY):
+        r = _starter(env, body)
+        assert (r.status_code, r.json()) == (409, {"error": "conditions_not_enabled"})
+    assert _shared_names(env) == []
+
+
+@pytest.mark.parametrize("preset", ["all", "increments"])
+@pytest.mark.parametrize("role,headers,status", [
+    ("staff", AUTH, 403), ("unassigned principal", PRINCIPAL_AUTH, 403), ("pm", PM_AUTH, 201),
+    ("assigned principal", PRINCIPAL_AUTH, 201), ("admin", ADMIN_AUTH, 201)])
+def test_starter_access(clock, preset, role, headers, status, prod_catalog):
+    from backend.access import Access, allowed
+    from tests.test_app import PRINCIPAL
+    env = _synced_project_with_increment_field(make(clock))
+    if role == "assigned principal":
+        env.store.upsert_member(P, PRINCIPAL.upn, "staff", "admin@nya.com")
+    if role != "admin":
+        access = {"staff": ("staff", True), "unassigned principal": ("principal", False),
+                  "pm": ("pm", True), "assigned principal": ("principal", True)}[role]
+        assert allowed(Access(*access), "edit_settings") is (status == 201)
+    body = {"preset": "all"} if preset == "all" else INC_BODY
+    r = _starter(env, body, headers=headers)
+    assert r.status_code == status, r.text
+    if status == 403:
+        assert _shared_names(env) == []
+
+
+def test_starter_route_triggers_prewarm():
+    from backend.runtime import _NO_PREWARM
+    assert not _NO_PREWARM.match("views/starter")
+    assert not _NO_PREWARM.match("views/increment-rules")
+
+
+def test_increment_rules_route_triggers_prewarm():
+    from backend.runtime import _NO_PREWARM
+    assert not _NO_PREWARM.match("views/increment-rules")
+
+
+@pytest.mark.parametrize("problem", ["missing", "ambiguous"])
+def test_starter_missing_increment_field_notice(env, problem, prod_catalog):
+    _fresh_conditions(env)
+    _synced(env)
+    if problem == "ambiguous":
+        _name_increment_field(env)
+        _name_increment_field(env, key="99999999-0000-4000-8000-0000000000e1")
+    want = ('The Increment field isn\'t used to place RFIs: several fields are named '
+            '"Increment" in this project') if problem == "ambiguous" else MISSING_WARNING
+    r = _starter(env, INC_BODY)
+    assert (r.status_code, r.json()) == (409, {"error": "increment_field_missing",
+                                               "message": want})
+    assert _shared_names(env) == []
+    assert env.store.get_settings_doc(P, "tag_sets:rfi")["value"] is None
+    r = _starter(env, {**INC_BODY, "withoutIncrementField": True})
+    assert r.status_code == 201, r.text
+    assert r.json()["notices"] == [want] and not UUID_RE.search(want)
+    v3 = next(v for v in env.store.list_views(P, "rfi", None) if v["name"] == "INC 3")
+    ts = env.store.get_settings_doc(P, "tag_sets:rfi")["value"][0]
+    assert v3["base_filter"] == PR.increment_base_filter(3, None, ts)
+
+
+def test_starter_increments_refused_before_first_sync(env, prod_catalog):
+    _fresh_conditions(env)
+    _name_increment_field(env)
+    n_audit = len(env.store.list_audit(P))
+    r = _starter(env, INC_BODY)
+    assert (r.status_code, r.json()) == (409, {"error": "not_synced"})
+    assert env.store.get_settings_doc(P, "tag_sets:rfi")["value"] is None
+    assert _shared_names(env) == [] and len(env.store.list_audit(P)) == n_audit
+    _synced(env)
+    assert _starter(env, INC_BODY).status_code == 201
+
+
+def test_starter_all_needs_no_sync(env, prod_catalog):
+    _fresh_conditions(env)
+    assert _starter(env, {"preset": "all"}).status_code == 201
+
+
+def _type_only_starter(env):
+    """Increment views made with the confirm before the field was named, then the field named."""
+    _fresh_conditions(env)
+    _synced(env)
+    r = _starter(env, {**INC_BODY, "withoutIncrementField": True})
+    assert r.status_code == 201, r.text
+    return {v["name"]: v for v in r.json()["views"]}
+
+
+def test_views_listing_flags_increment_views_built_without_field(env, prod_catalog):
+    views = _type_only_starter(env)
+    out = listed(env, PM_AUTH)
+    assert out["notices"] == [] and not any(v["rulesWithoutIncrementField"]
+                                            for v in out["views"])  # no field to use yet
+    _name_increment_field(env)
+    out = listed(env, PM_AUTH)
+    marks = {v["name"]: v["rulesWithoutIncrementField"] for v in out["views"]}
+    assert marks == {**{f"INC {n}": True for n in range(1, 7)}, "All RFIs": False}
+    assert out["notices"] == ["6 increment views don't use the Increment field yet."]
+    edited = views["INC 2"]
+    base = {**edited["baseFilter"], "review": None}
+    r = env.http.put(f"{BASE}/views/{edited['id']}", headers=PM_AUTH,
+                     json={"version": edited["version"], "baseFilter": base})
+    assert r.status_code == 200, r.text
+    out = listed(env, PM_AUTH)
+    assert {v["name"] for v in out["views"] if v["rulesWithoutIncrementField"]} == {
+        f"INC {n}" for n in (1, 3, 4, 5, 6)}
+    assert out["notices"] == ["5 increment views don't use the Increment field yet."]
+
+
+def test_increment_rules_rebuild(env, fast_lock, prod_catalog):
+    store = env.store
+    field_only = fx.make_rfi(title="Plain question", question="",
+                             customAttributes=[fx.increment_attr(3)])
+    store.upsert_detail_rows(P, [field_only])
+    cp.apply_rules(store, P, rederive_limit=None)
+    views = _type_only_starter(env)
+    inc_ids = {n: views[f"INC {n}"]["id"] for n in range(1, 7)}
+    assert all(field_only["id"] not in _ids(_rows(env, vid)) for vid in inc_ids.values())
+    store.decide_view_atomic(P, inc_ids[3], "kept-rfi", "rejected", None, "s",
+                             lambda row: ("s", True), "o|u")
+    _name_increment_field(env)
+    flagged = [v for v in listed(env, PM_AUTH)["views"] if v["rulesWithoutIncrementField"]]
+    body = {"views": [{"id": v["id"], "version": v["version"]} for v in flagged]}
+    # refusals first: nothing written
+    stale = {"views": [{**body["views"][0], "version": 99}, *body["views"][1:]]}
+    r = env.http.post(f"{BASE}/views/increment-rules", headers=PM_AUTH, json=stale)
+    assert (r.status_code, r.json()) == (409, {"error": "view_changed"})
+    not_flagged = {"views": [*body["views"], {"id": views["All RFIs"]["id"], "version": 1}]}
+    r = env.http.post(f"{BASE}/views/increment-rules", headers=PM_AUTH, json=not_flagged)
+    assert (r.status_code, r.json()) == (409, {"error": "view_changed"})
+    r = env.http.post(f"{BASE}/views/increment-rules", headers=PRINCIPAL_AUTH, json=body)
+    assert r.status_code == 403
+    with _lock_held(store):
+        r = env.http.post(f"{BASE}/views/increment-rules", headers=PM_AUTH, json=body)
+        assert (r.status_code, r.json()) == (409, {"error": "sync_running"})
+    assert all(store.get_view_def(P, v["id"])["version"] == v["version"] for v in flagged)
+    n_audit = len(store.list_audit(P))
+    r = env.http.post(f"{BASE}/views/increment-rules", headers=PM_AUTH, json=body)
+    assert r.status_code == 200, r.text
+    ts = store.get_settings_doc(P, "tag_sets:rfi")["value"][0]
+    for n, vid in inc_ids.items():
+        row = store.get_view_def(P, vid)
+        assert row["base_filter"] == PR.increment_base_filter(n, fx.INCREMENT_ATTR, ts)
+        assert row["filter"] == EMPTY and row["version"] == views[f"INC {n}"]["version"] + 1
+    actions = [a["action"] for a in store.list_audit(P)[:len(store.list_audit(P)) - n_audit]]
+    assert actions.count("view_updated") == 6 and actions[0] == "increment_rules_rebuilt"
+    rebuilt = next(a for a in store.list_audit(P) if a["action"] == "increment_rules_rebuilt")
+    assert rebuilt["detail"] == {"count": 6, "fieldKey": fx.INCREMENT_ATTR}
+    assert "kept-rfi" in store.get_view_decisions(P, inc_ids[3])
+    out = listed(env, PM_AUTH)
+    assert out["notices"] == [] and not any(v["rulesWithoutIncrementField"]
+                                            for v in out["views"])
+    group = _rows(env, inc_ids[3])
+    assert field_only["id"] in {r["id"] for r in group["items"]}
+    assert all(field_only["id"] not in _ids(_rows(env, inc_ids[n])) for n in (1, 2, 4, 5, 6))
+
+
+@pytest.mark.parametrize("tag_set,want_id", [
+    ({"word": "Phase", "from": 1, "to": 4}, "phase"), ({"word": "INC", "from": 2, "to": 7}, "inc")])
+def test_starter_views_compile_for_any_tag_set(senv, tag_set, want_id, prod_catalog):
+    store = senv.store
+    t7 = fx.make_rfi(title="INC 7 - Plates", customAttributes=[fx.increment_attr(3)])
+    store.upsert_detail_rows(P, [t7])
+    cp.apply_rules(store, P, rederive_limit=None)
+    r = _starter(senv, {"preset": "increments", "tagSet": tag_set})
+    assert r.status_code == 201, r.text
+    assert [t["id"] for t in store.get_settings_doc(P, "tag_sets:rfi")["value"]] == [want_id]
+    for v in r.json()["views"]:
+        body = _rows(senv, v["id"])
+        assert WARN_BASE_SKIPPED not in body["warnings"], v["name"]
+        assert WARN_FILTER_SKIPPED not in body["warnings"], v["name"]
+    if want_id == "inc":
+        inc7 = next(v for v in r.json()["views"] if v["name"] == "INC 7")
+        assert t7["id"] in {x["id"] for x in _rows(senv, inc7["id"])["review"]}
+
+
+def test_starter_refuses_more_increments_than_a_rule_holds(senv, prod_catalog):
+    r = _starter(senv, {"preset": "increments", "tagSet": {"word": "INC", "from": 1, "to": 10}})
+    assert (r.status_code, r.json()) == (422, {"error": "invalid_tag_set",
+                                               "messages": ["Up to 6 increments."]})
+    assert senv.store.get_settings_doc(P, "tag_sets:rfi")["value"] is None
+    assert _shared_names(senv) == []
+
+
+@pytest.mark.parametrize("saved", [
+    {"id": "inc", "name": "Other name", "word": "INC", "values": {"from": 1, "to": 6},
+     "misspellings": []},
+    {"id": "other", "name": "increment", "word": "INC", "values": {"from": 1, "to": 6},
+     "misspellings": []}])
+def test_starter_tag_set_exists(senv, saved, prod_catalog):
+    v = senv.store.get_settings_doc(P, "tag_sets:rfi")["version"]
+    senv.store.put_settings_doc(P, "tag_sets:rfi", [saved], v, BY)
+    r = _starter(senv, INC_BODY)
+    assert (r.status_code, r.json()) == (409, {"error": "tag_set_exists"})
+    assert senv.store.get_settings_doc(P, "tag_sets:rfi")["value"] == [saved]
+    assert _shared_names(senv) == []
+
+
+def test_starter_tag_set_sync_running(senv, fast_lock, prod_catalog):
+    with _lock_held(senv.store):
+        r = _starter(senv, INC_BODY)
+    assert (r.status_code, r.json()) == (409, {"error": "sync_running"})
+    assert senv.store.get_settings_doc(P, "tag_sets:rfi")["value"] is None
+    assert _shared_names(senv) == []

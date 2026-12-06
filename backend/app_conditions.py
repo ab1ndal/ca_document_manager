@@ -53,8 +53,11 @@ from backend.conditions.model import (ALL_IN_SCOPE, CONDITION_VERSION, CONNECTIO
                                       TOO_DEEP, CompileError, ConditionContext, describe,
                                       kind_of, too_deep, validate)
 from backend.conditions.tags import TagSet, find
-from backend.conditions_legacy import legacy_columns
-from backend.errors import DuplicateName, Forbidden, NotFound, StaleSettings, StaleView
+from backend.conditions import presets
+from backend.conditions.presets import view_columns
+from backend.errors import (DuplicateName, Forbidden, NotFound, StaleSettings, StaleView,
+                            ViewIdUsed, ViewsExist)
+from backend.named_fields import increment_field
 from backend.rfi_rules import STATUS_GROUPS
 from backend.store import TOO_MANY_PRIVATE_VIEWS, check_catalog_name, view_columns_ok
 from backend.sync import waiting_sync_lock
@@ -168,7 +171,8 @@ def _summary(cond, cctx: ConditionContext) -> str:
         return ""
 
 
-def _view_json(view: dict, ctx: ProjectCtx, cctx: ConditionContext) -> dict:
+def _view_json(view: dict, ctx: ProjectCtx, cctx: ConditionContext,
+               flagged: bool = False) -> dict:
     me = _me(ctx)
     shared = view["visibility"] == "shared"
     return {
@@ -179,18 +183,45 @@ def _view_json(view: dict, ctx: ProjectCtx, cctx: ConditionContext) -> dict:
         "canEditBase": shared and allowed(ctx.access, "edit_settings"),
         "filter": view["filter"], "baseFilter": view.get("base_filter"),
         "filterSummary": _summary(view["filter"], cctx),
-        "query": view.get("query") or "", "columns": legacy_columns(
+        "query": view.get("query") or "", "columns": view_columns(
             view.get("columns"), cctx.catalog if cctx is not None else None),
+        "rulesWithoutIncrementField": flagged,
     }
 
 
-def _views_json(store, ctx: ProjectCtx, cctx: ConditionContext | None) -> list[dict]:
+def _without_field(store, pid: str, views: list[dict], cctx: ConditionContext | None
+                   ) -> dict[str, tuple[dict, int]]:
+    """id -> (tag set, n) of the increment starter views built without the Increment field
+    (`presets.preset_increment`) while the project's Increment field now resolves."""
+    if cctx is None or not any(v["visibility"] == "shared" for v in views):
+        return {}
+    if increment_field(cctx.catalog).key is None:
+        return {}
+    tag_sets = [ts.to_json() for ts in cproject.load_tag_sets(store, pid).values()]
+    out = {}
+    for v in views:
+        hit = presets.preset_increment(v, tag_sets)
+        if hit is not None:
+            out[v["id"]] = hit
+    return out
+
+
+def _without_field_notice(k: int) -> str:
+    return (f"{k} increment views don't use the Increment field yet." if k != 1
+            else "1 increment view doesn't use the Increment field yet.")
+
+
+def _views_json(store, ctx: ProjectCtx, cctx: ConditionContext | None,
+                notices: list[str] | None = None) -> list[dict]:
     """The user's views; `cctx` None -> built here only when there is a view to summarise
-    (the context's value lists read every stored RFI)."""
+    (the context's value lists read every stored RFI). `notices`: gets the listing notices."""
     views = store.list_views(ctx.pid, KIND, _me(ctx) or None)
     if views and cctx is None:
         cctx = ctx.runtime.views.condition_context()
-    return [_view_json(v, ctx, cctx) for v in views]
+    flagged = _without_field(store, ctx.pid, views, cctx)
+    if flagged and notices is not None:
+        notices.append(_without_field_notice(len(flagged)))
+    return [_view_json(v, ctx, cctx, v["id"] in flagged) for v in views]
 
 
 # ====================================================================== view bodies
@@ -592,9 +623,23 @@ def add_condition_routes(app: FastAPI) -> None:
         store = store_of(request)
         # the condition context (a read of every stored RFI on a miss) only when a view's
         # summary needs it: a legacy project without views reads no RFI here
+        notices: list[str] = []
+        views = _views_json(store, ctx, None, notices)
         return _json({"mode": _mode(store, ctx.pid, ctx.project),
                       "canCreateShared": allowed(ctx.access, "edit_rules"),
-                      "views": _views_json(store, ctx, None)})
+                      "views": views, "notices": notices})
+
+    # declared before /views/{view}
+    @app.post("/api/projects/{pid}/views/starter", status_code=201)
+    def starter_views(request: Request, body: Any = Body(None),
+                      ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        return _starter(store_of(request), ctx, body)
+
+    # declared before /views/{view}
+    @app.post("/api/projects/{pid}/views/increment-rules")
+    def increment_rules(request: Request, body: Any = Body(None),
+                        ctx: ProjectCtx = Depends(project_access("edit_rules"))):
+        return _rebuild_increment_rules(store_of(request), ctx, body)
 
     @app.post("/api/projects/{pid}/views", status_code=201)
     def create_view(request: Request, body: Any = Body(None),
@@ -805,6 +850,147 @@ def add_condition_routes(app: FastAPI) -> None:
         _add_settings_routes(app, name)
 
 
+# ====================================================================== starter views
+
+def _synced(store, pid: str) -> bool:
+    """The first sync is done (the setup checklist's "First sync done" step reads the same)."""
+    health = store.sync_health(pid) or {}
+    return bool(health.get("lastIncrementalSuccessAt") or health.get("lastFullSuccessAt"))
+
+
+def _fold(text) -> str:
+    return " ".join(str(text or "").split()).casefold()
+
+
+def _starter_tag_set(store, pid: str, body: dict
+                     ) -> tuple[dict | None, bool, JSONResponse | None]:
+    """(tag set JSON, is new, error) for the increments preset: a saved one by `tagSetId`, or
+    a new one from `tagSet: {word, from, to}` (not saved here)."""
+    saved = cproject.load_tag_sets(store, pid)
+    if "tagSetId" in body:
+        ts = saved.get(body["tagSetId"]) if isinstance(body["tagSetId"], str) else None
+        if ts is None:
+            return None, False, _err("invalid_tag_set", 422,
+                                     messages=["This tag set no longer exists"])
+        return ts.to_json(), False, None
+    raw = body.get("tagSet")
+    if not isinstance(raw, dict) or not _is_int(raw.get("from")) or not _is_int(raw.get("to")):
+        return None, False, _bad("tagSet needs word, from and to")
+    value = presets.inline_tag_set(raw.get("word"), raw["from"], raw["to"])
+    try:
+        TagSet.from_json(value)
+    except ValueError as e:
+        return None, False, _err("invalid_tag_set", 422, messages=[str(e)])
+    if any(ts.id == value["id"] or _fold(ts.name) == _fold(value["name"])
+           for ts in saved.values()):
+        return None, False, _err("tag_set_exists", 409)
+    return value, True, None
+
+
+def _starter(store, ctx: ProjectCtx, body) -> JSONResponse:
+    """`POST /views/starter`: the project's first shared views from a preset, in one store
+    transaction (`create_views_atomic`). Every check runs before anything is written."""
+    if not isinstance(body, dict) or body.get("preset") not in ("all", "increments"):
+        return _bad("preset must be all or increments")
+    with_all = body.get("withAll", True)
+    if not isinstance(with_all, bool) or not isinstance(
+            body.get("withoutIncrementField", False), bool):
+        return _bad("withAll and withoutIncrementField must be true or false")
+    if _mode(store, ctx.pid, ctx.project) != "conditions":
+        return _err("conditions_not_enabled", 409)
+    increments = body["preset"] == "increments"
+    if increments and not _synced(store, ctx.pid):
+        return _err("not_synced", 409)
+    if any(v["visibility"] == "shared" for v in store.list_views(ctx.pid, KIND, None)):
+        return _err("views_exist", 409)
+    cctx = ctx.runtime.views.condition_context()
+    columns = presets.starter_columns(cctx.catalog)
+    notices: list[str] = []
+    tag_set = None
+    if increments:
+        tag_set, is_new, error = _starter_tag_set(store, ctx.pid, body)
+        if error is not None:
+            return error
+        values = tag_set["values"]
+        if values["to"] - values["from"] + 1 > presets.MAX_INCREMENT_VALUES:
+            return _err("invalid_tag_set", 422, messages=[presets.TOO_MANY_INCREMENTS])
+        field = increment_field(cctx.catalog)
+        if field.key is None:
+            if not body.get("withoutIncrementField"):
+                return _err("increment_field_missing", 409, message=field.warning())
+            notices.append(field.warning())
+        if is_new:
+            doc = store.get_settings_doc(ctx.pid, SETTINGS_ROUTES["tags"])
+            value, error = _check_settings(
+                "tags", [*(doc["value"] or []), tag_set], store, ctx.pid, cctx)
+            if error is not None:
+                return error
+            saved = _save_settings(store, ctx, "tags", value, doc["version"])
+            if isinstance(saved, JSONResponse):
+                return saved
+            cctx = ctx.runtime.views.condition_context()  # knows the new tag set
+        views = presets.increment_views(tag_set, field.key, columns)
+        if with_all:
+            views.append(presets.all_rfis_view(columns, position=len(views)))
+    else:
+        views = [presets.all_rfis_view(columns)]
+    messages = [m for v in views for m in _condition_messages(
+        {"filter": v["filter"], "base_filter": v["base_filter"]}, cctx)]
+    if messages:  # never store a rule that can't compile
+        return _invalid(messages)
+    detail = {"preset": body["preset"], "count": len(views),
+              "tagSet": tag_set["id"] if tag_set else None}
+    try:
+        rows = store.create_views_atomic(
+            ctx.pid, KIND, [{**v, "owner_key": None} for v in views], ctx.user.upn,
+            starter=detail)
+    except ViewsExist:
+        return _err("views_exist", 409)
+    except ViewIdUsed:
+        return _err("view_id_used", 409)
+    except DuplicateName:
+        return _err("duplicate_name", 409)
+    return _json({"views": [_view_json(r, ctx, cctx) for r in rows], "notices": notices}, 201)
+
+
+def _rebuild_increment_rules(store, ctx: ProjectCtx, body) -> JSONResponse:
+    """`POST /views/increment-rules`: the flagged increment starter views (`GET /views`
+    `rulesWithoutIncrementField`) get the rule with the project's Increment field, all in one
+    `update_views` (versioned, audited `view_updated` each) under the settings lock, plus one
+    `increment_rules_rebuilt` audit. Shared decisions stay."""
+    items = body.get("views") if isinstance(body, dict) else None
+    if not isinstance(items, list) or not items or not all(
+            isinstance(i, dict) and isinstance(i.get("id"), str) and _is_int(i.get("version"))
+            for i in items):
+        return _bad("views must be a list of {id, version}")
+    if _mode(store, ctx.pid, ctx.project) != "conditions":
+        return _err("conditions_not_enabled", 409)
+    with waiting_sync_lock(store, ctx.pid, time.sleep, SETTINGS_LOCK_WAIT,
+                           SETTINGS_LOCK_RETRY,
+                           checkout_timeout=SETTINGS_LOCK_CHECKOUT) as held:
+        if held is None:
+            return _err("sync_running", 409)
+        cctx = ctx.runtime.views.condition_context()
+        key = increment_field(cctx.catalog).key
+        views = {v["id"]: v for v in store.list_views(ctx.pid, KIND, None)}
+        flagged = _without_field(store, ctx.pid, list(views.values()), cctx)
+        updates = []
+        for item in items:
+            view = views.get(item["id"])
+            if view is None or item["id"] not in flagged or view["version"] != item["version"]:
+                return _err("view_changed", 409)
+            ts, n = flagged[item["id"]]
+            updates.append((item["id"], {"base_filter": presets.increment_base_filter(
+                n, key, ts)}, item["version"]))
+        try:
+            rows = store.update_views(ctx.pid, updates, ctx.user.upn)
+        except (StaleView, KeyError, ValueError):
+            return _err("view_changed", 409)
+        store.add_audit(ctx.pid, ctx.user.upn, "increment_rules_rebuilt",
+                        {"count": len(rows), "fieldKey": key})
+    return _json({"views": [_view_json(r, ctx, cctx) for r in rows]})
+
+
 def _stale_view(view: dict, ctx: ProjectCtx, cctx: ConditionContext) -> JSONResponse:
     if view["visibility"] != "shared" and view.get("owner_key") != _me(ctx):
         raise NotFound()
@@ -836,6 +1022,46 @@ def _mirror_increments(store, pid: str, view: dict) -> None:
         logger.warning("view %s: config mirror not written", view.get("id"), exc_info=True)
 
 
+def _save_settings(store, ctx: ProjectCtx, name: str, value, expected_version: int
+                   ) -> dict | JSONResponse:
+    """Write a checked settings document (`_check_settings`) and apply the rules. R7: under
+    the project's sync lock (waiting up to SETTINGS_LOCK_WAIT; busy -> 409 `sync_running`),
+    write -> re-derive -> regroup -> rescope, so a save never interleaves with a sync (each of
+    these settings feeds the rule hashes). Returns the PUT body `{version, value[, warning]}`
+    or the error response (nothing written)."""
+    key = SETTINGS_ROUTES[name]
+    warning = None
+    with waiting_sync_lock(store, ctx.pid, time.sleep, SETTINGS_LOCK_WAIT,
+                           SETTINGS_LOCK_RETRY,
+                           checkout_timeout=SETTINGS_LOCK_CHECKOUT) as held:
+        if held is None:
+            return _err("sync_running", 409)
+        try:
+            version = store.put_settings_doc(ctx.pid, key, value, expected_version,
+                                             ctx.user.upn)
+        except StaleSettings as e:
+            return _err("stale_settings", 409, version=e.version,
+                        value=_settings_value(name, store, ctx.pid, e.value, stored=True))
+        except KeyError:
+            raise NotFound() from None
+        try:
+            cproject.apply_rules(store, ctx.pid, rederive_limit=None)
+        except Exception:  # noqa: BLE001 - the save stands; views show stale, sync retries
+            logger.warning("project %s: rules not applied after %s save", ctx.pid, name,
+                           exc_info=True)
+            warning = "rules_not_applied"
+    if warning is not None:
+        try:
+            ctx.runtime.sync.start_soon("incremental")
+        except Exception:  # noqa: BLE001 - the next scheduled sync applies them
+            logger.warning("project %s: sync after %s save not started", ctx.pid, name,
+                           exc_info=True)
+    out = {"version": version, "value": _settings_value(name, store, ctx.pid, value, stored=True)}
+    if warning is not None:
+        out["warning"] = warning
+    return out
+
+
 def _add_settings_routes(app: FastAPI, name: str) -> None:
     key = SETTINGS_ROUTES[name]
     path = f"/api/projects/{{pid}}/settings/{name}"
@@ -858,39 +1084,8 @@ def _add_settings_routes(app: FastAPI, name: str) -> None:
         value, error = _check_settings(name, copy.deepcopy(body["value"]), store, ctx.pid, cctx)
         if error is not None:
             return error
-        # R7: under the project's sync lock, write -> re-derive -> regroup -> rescope, so a
-        # save never interleaves with a sync (each of these settings feeds the rule hashes)
-        warning = None
-        with waiting_sync_lock(store, ctx.pid, time.sleep, SETTINGS_LOCK_WAIT,
-                               SETTINGS_LOCK_RETRY,
-                               checkout_timeout=SETTINGS_LOCK_CHECKOUT) as held:
-            if held is None:
-                return _err("sync_running", 409)
-            try:
-                version = store.put_settings_doc(ctx.pid, key, value, body["version"],
-                                                 ctx.user.upn)
-            except StaleSettings as e:
-                return _err("stale_settings", 409, version=e.version,
-                            value=_settings_value(name, store, ctx.pid, e.value, stored=True))
-            except KeyError:
-                raise NotFound() from None
-            try:
-                cproject.apply_rules(store, ctx.pid, rederive_limit=None)
-            except Exception:  # noqa: BLE001 - the save stands; views show stale, sync retries
-                logger.warning("project %s: rules not applied after %s save", ctx.pid, name,
-                               exc_info=True)
-                warning = "rules_not_applied"
-        if warning is not None:
-            try:
-                ctx.runtime.sync.start_soon("incremental")
-            except Exception:  # noqa: BLE001 - the next scheduled sync applies them
-                logger.warning("project %s: sync after %s save not started", ctx.pid, name,
-                               exc_info=True)
-        out = {"version": version,
-               "value": _settings_value(name, store, ctx.pid, value, stored=True)}
-        if warning is not None:
-            out["warning"] = warning
-        return _json(out)
+        out = _save_settings(store, ctx, name, value, body["version"])
+        return out if isinstance(out, JSONResponse) else _json(out)
 
     get_settings.__name__ = f"get_settings_{name}"
     put_settings.__name__ = f"put_settings_{name}"

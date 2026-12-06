@@ -10,6 +10,7 @@ import ConnectionSection from "@/components/setup/ConnectionSection";
 import PlatformProjectSection from "@/components/setup/PlatformProjectSection";
 import PeopleSection from "@/components/setup/PeopleSection";
 import FieldsSection from "@/components/setup/FieldsSection";
+import ViewsSection from "@/components/setup/ViewsSection";
 import ProjectStatusSection from "@/components/setup/ProjectStatusSection";
 import SetupChecklist from "@/components/setup/SetupChecklist";
 // Loaded on demand: keeps the condition editor out of the first-paint bundle.
@@ -18,6 +19,7 @@ import { Note, Section } from "@/components/setup/parts";
 import { can } from "@/lib/projects";
 import { goToSection } from "@/lib/focus";
 import { showChecklist } from "@/lib/setupChecklist";
+import { normalizeViews } from "@/lib/views";
 import { NOT_SET_UP, PROJECT_STATUSES, setupLaterItems, showConditionSettings } from "@/lib/setup";
 
 const VIEWS_TIMEOUT_MS = 8000;
@@ -115,6 +117,7 @@ export default function ProjectSetupPage({
   onShowProjects,
   onBack,
   onOpenHighlights,
+  onEditViews,
   onNewProject,
   onProjectChanged,
   onLogout,
@@ -125,8 +128,9 @@ export default function ProjectSetupPage({
   const [notice, setNotice] = useState(initialNotice || null);
   const { toasts, toast, dismissToast } = useToast();
   const [connectionKey, setConnectionKey] = useState(0);
-  // The project's filter mode (GET /views): the condition settings exist only in conditions mode.
-  const [viewsListing, setViewsListing] = useState(null); // { projectId, listing }
+  // GET /views: the project's filter mode (the condition settings exist only in conditions
+  // mode), the Views section and the checklist's "Create the views" step.
+  const [viewsListing, setViewsListing] = useState(null); // { projectId, state, listing }
   const canManageMembers = can(project, "manage_members");
   // What the checklist needs from the People and Fields sections, per project (a switch to
   // another project never shows the previous one's answer).
@@ -137,26 +141,45 @@ export default function ProjectSetupPage({
   const reportMissing = useCallback((n) => setMissingFor({ projectId, n }), [projectId]);
   const members = membersFor?.projectId === projectId ? membersFor.members : null;
   const missingNames = missingFor?.projectId === projectId ? missingFor.n : undefined;
-  useScrollToHash(`${detailState}|${members ? "m" : ""}|${missingNames ?? ""}`);
+  useScrollToHash(`${detailState}|${members ? "m" : ""}|${missingNames ?? ""}|${viewsListing?.state ?? ""}`);
 
+  const viewsReq = useRef(0);
+  // Fetch only (no state change before the reply), so the mount effect sets state only in callbacks.
+  const fetchViews = useCallback(() => {
+    const req = ++viewsReq.current;
+    return api.get("/views?kind=rfi", { timeoutMs: VIEWS_TIMEOUT_MS }).then(
+      (raw) => {
+        if (req !== viewsReq.current) return;
+        const listing = normalizeViews(raw);
+        setViewsListing({ projectId, state: listing ? "ready" : "error", listing });
+      },
+      () => {
+        // unknown mode: the condition settings stay hidden; the Views section says so
+        if (req === viewsReq.current) setViewsListing({ projectId, state: "error", listing: null });
+      }
+    );
+  }, [api, projectId]);
+  // A retry / reload after a change: a failed listing shows "loading" again; a ready one stays.
+  const loadViews = useCallback(() => {
+    setViewsListing((cur) => (cur?.projectId === projectId && cur.state === "ready" ? cur : { projectId, state: "loading", listing: null }));
+    return fetchViews();
+  }, [fetchViews, projectId]);
   useEffect(() => {
     if (!canManageMembers) return undefined;
-    let alive = true;
-    const projectId = project.id;
-    api.get("/views?kind=rfi", { timeoutMs: VIEWS_TIMEOUT_MS }).then(
-      (listing) => {
-        if (alive) setViewsListing({ projectId, listing });
-      },
-      () => {} // unknown mode: the page stays as in legacy mode
-    );
+    fetchViews();
     return () => {
-      alive = false;
+      viewsReq.current += 1; // drop a reply that lands after unmount
     };
-  }, [api, project.id, canManageMembers]);
-  const conditionSettings = showConditionSettings(
-    viewsListing?.projectId === project.id ? viewsListing.listing : null,
-    canManageMembers
-  );
+  }, [fetchViews, canManageMembers]);
+  const viewsState = viewsListing?.projectId === project.id ? viewsListing : { state: "loading", listing: null };
+  const conditionSettings = showConditionSettings(viewsState.listing, canManageMembers);
+  // The checklist's "Create the views" step: the shared views (null loading, false failed).
+  const sharedViews =
+    viewsState.state === "error"
+      ? false
+      : viewsState.state === "ready"
+        ? viewsState.listing.views.filter((v) => v.visibility === "shared")
+        : null;
 
 
   // A platform-project save can clear (or confirm) the ACC account: re-read the connection too.
@@ -229,6 +252,7 @@ export default function ProjectSetupPage({
               detailReady={detailState === "ready"}
               members={members}
               missingNames={missingNames}
+              views={sharedViews}
               onActivated={onProjectChanged}
               onToast={toast}
             />
@@ -280,6 +304,19 @@ export default function ProjectSetupPage({
               canEdit={can(project, "edit_settings")}
               onToast={toast}
               onMissingNames={reportMissing}
+            />
+          ) : null}
+          {canManageMembers ? (
+            <ViewsSection
+              key={`views-${project.id}`}
+              api={api}
+              project={project}
+              listingState={viewsState}
+              canEditSettings={can(project, "edit_settings")}
+              canEditRules={can(project, "edit_rules")}
+              onChanged={loadViews}
+              onEditViews={onEditViews}
+              onToast={toast}
             />
           ) : null}
           {conditionSettings ? (

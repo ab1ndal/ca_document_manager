@@ -13,6 +13,7 @@ from backend.auth import User
 from backend.conditions import project as cproject
 from backend.views import ViewService
 from tests import fixtures as fx
+from tests.fakes import force_conditions_mode
 
 P = fx.PROJECT_ID
 BY = "test@nya.com"
@@ -44,6 +45,7 @@ def impact_rfi(*values, title="INC 3 - beam", status="open", **kw):
 
 def seed(store, rfis, *, source="rules", labels=True):
     store.create_project(P, "Proj", "acc", BY)
+    force_conditions_mode(store, P, "legacy")  # INC views by name: legacy path until Phase C
     if source != "rules":
         store.set_highlight_source(P, source, by=BY)
     store.replace_connection(P, "at", "rt", 3600, fx.NYA_USER_ID, "NYA")

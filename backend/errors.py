@@ -128,3 +128,13 @@ class RuleLimit(Exception):
     def __init__(self, limit: int):
         super().__init__(f"at most {limit} highlight rules")
         self.limit = limit
+
+
+class ViewsExist(Exception):
+    """409 {"error": "views_exist"}: starter views are created only while the project has no
+    shared view (another admin was quicker). Nothing was written."""
+
+
+class ViewIdUsed(Exception):
+    """409 {"error": "view_id_used"}: a new view id already has decisions or visits (a deleted
+    view's rows outlive it); a retry generates new ids. Nothing was written."""
