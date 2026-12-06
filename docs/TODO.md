@@ -28,6 +28,17 @@ PD = `.../2026-12-05-people-directory.md`.
   active/inactive per project. **Revise PD plan to firm-list-first before building.** Monday: Graph
   `User.Read.All` admin consent from IT.
 
+- 22 **Zones by column:** source columns open the RFI panel on click; NYA log columns tinted with a pencil in
+  the header, click = select, type / Enter / double-click = edit (change IC UI). 23 + 26 Offer empty copy, on
+  by default. 24 Full before/after audit. 25 **New feature: per-cell edit lock** (others see "X is
+  editing", can't type; released on save / leaving the cell / ~30 s idle) **+ live push of saved values to
+  every open table** (SSE); the version check stays as a backstop. Own plan. 27 **User lists UCSF's NYA
+  columns; then a one-time Excel log <-> app log mapping** (reused by import). 28 covered by 27. 29 yes,
+  per project. 30 Mark only.
+- 31 **Own Log Analytics workspace** for this app (e.g. `nya-cadocmgr-logs`, 0.2 GB/day cap unless told
+  otherwise; don't mix with projectfinder); Azure change Monday with OK. 32 keep HTTP logs (new
+  workspace). 33 **PMs see their project's sync history** too; future: PM dashboard + narrower Staff
+  dashboard, components approved by PM. 34-37 defaults. 38 Yes, flag disconnects.
 **Release and live access**
 1. How do stages 1-6 go to `main`? **Default:** PRs in build order from each stage's merge commit on
    `release/next2`: small-batch; retire-legacy A, B, C1+C2, C3 (weekday 06-18 PT), D1; internal-columns;
