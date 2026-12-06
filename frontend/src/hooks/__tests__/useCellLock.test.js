@@ -168,7 +168,7 @@ describe("useCellLock", () => {
     expect(ed.commitEditor).toHaveBeenCalledTimes(1);
     expect(hook.props.onAnnounce).toHaveBeenLastCalledWith(IDLE_SAVED);
     // the save goes with the reservation: the server frees the cell
-    expect(hook.result.current.saveOptions("r1", "hot")).toEqual({ lease: "L1", session: SESSION });
+    expect(hook.result.current.saveOptions("r1", "hot")).toEqual({ lease: "L1", session: SESSION, onSettled: expect.any(Function) });
     act(() => {
       void hook.result.current.end();
     });
@@ -379,7 +379,7 @@ describe("useCellLock", () => {
     const hook = setup(api);
     await begin(hook, editor("mine"));
     // edit request first
-    expect(hook.result.current.saveOptions("r1", "hot")).toEqual({ lease: "L1", session: SESSION });
+    expect(hook.result.current.saveOptions("r1", "hot")).toEqual({ lease: "L1", session: SESSION, onSettled: expect.any(Function) });
     act(() => {
       void hook.result.current.end();
     });
@@ -389,7 +389,7 @@ describe("useCellLock", () => {
     await begin(hook, editor("mine"));
     act(() => {
       void hook.result.current.end();
-      expect(hook.result.current.saveOptions("r1", "hot")).toEqual({ lease: "L2", session: SESSION });
+      expect(hook.result.current.saveOptions("r1", "hot")).toEqual({ lease: "L2", session: SESSION, onSettled: expect.any(Function) });
     });
     await flush();
     expect(api.releases()).toHaveLength(0);
@@ -555,5 +555,104 @@ describe("useEditSession", () => {
     expect(result.current[0]).toBe(SESSION);
     act(() => ch.receive({ type: "pong", id: "c".repeat(32) }));
     expect(result.current[0]).toBe(SESSION);
+  });
+
+  it("a failed save with the reservation frees the cell once it settles", async () => {
+    const api = makeApi();
+    const hook = setup(api);
+    await begin(hook, editor("mine"));
+    let opts;
+    act(() => {
+      opts = hook.result.current.saveOptions("r1", "hot");
+      void hook.result.current.end();
+    });
+    await flush();
+    expect(api.releases()).toHaveLength(0); // the save may free it
+    act(() => opts.onSettled(false)); // a 409 / timeout: the server kept it
+    await flush();
+    expect(api.releases()).toHaveLength(1);
+    expect(api.releases()[0][1]).toEqual({ itemId: "r1", columnId: "hot", lease: "L1" });
+    act(() => opts.onSettled(false)); // once only
+    await flush();
+    expect(api.releases()).toHaveLength(1);
+  });
+
+  it("a save that went through: nothing to free", async () => {
+    const api = makeApi();
+    const hook = setup(api);
+    await begin(hook, editor("mine"));
+    let opts;
+    act(() => {
+      opts = hook.result.current.saveOptions("r1", "hot");
+      void hook.result.current.end();
+    });
+    await flush();
+    act(() => opts.onSettled(true));
+    await flush();
+    expect(api.releases()).toHaveLength(0);
+  });
+
+  it("an older editor's end never ends the open one", async () => {
+    const api = makeApi();
+    const hook = setup(api);
+    let first;
+    act(() => {
+      first = hook.result.current.begin({ row: ROW, column: HOT, readEditorValue: () => "a", editorEl: null });
+    });
+    await flush();
+    await begin(hook, editor("b"), { row: { ...ROW, id: "r2" } });
+    act(() => {
+      void hook.result.current.end(first);
+    });
+    await flush();
+    expect(hook.result.current.editing).toMatchObject({ itemId: "r2", mode: "held" });
+  });
+
+  it("a late answer of a closed editor never frees the lease the reopened editor of that cell shares", async () => {
+    const answers = [];
+    const api = makeApi({ acquire: () => new Promise((resolve) => answers.push(resolve)) });
+    const hook = setup(api);
+    const ed = editor();
+    await begin(hook, ed); // acquire #1 pending
+    act(() => {
+      void hook.result.current.end();
+    });
+    await flush();
+    await begin(hook, editor()); // the same cell again: acquire #2 pending
+    expect(api.acquires()).toHaveLength(2);
+    // same session: the server answers both with one lease; the second answer lands first
+    await act(async () => {
+      answers[1](lockAnswer(1));
+      await Promise.resolve();
+    });
+    await flush();
+    await act(async () => {
+      answers[0](lockAnswer(1));
+      await Promise.resolve();
+    });
+    await flush();
+    expect(api.releases()).toHaveLength(0);
+    expect(hook.result.current.editing.mode).toBe("held");
+  });
+
+  it("reopening a cell waits for its release before reserving it again", async () => {
+    let releaseDone;
+    const api = makeApi();
+    api.postNoContent = vi.fn(() => new Promise((r) => (releaseDone = r)));
+    api.releases = () => api.postNoContent.mock.calls.filter(([p]) => p.endsWith("/release"));
+    const hook = setup(api);
+    await begin(hook, editor());
+    act(() => {
+      void hook.result.current.end();
+    });
+    await flush();
+    expect(api.releases()).toHaveLength(1);
+    await begin(hook, editor());
+    expect(api.acquires()).toHaveLength(1); // still waiting for the release
+    await act(async () => {
+      releaseDone(null);
+    });
+    await flush();
+    expect(api.acquires()).toHaveLength(2);
   });
 });

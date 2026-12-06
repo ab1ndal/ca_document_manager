@@ -217,7 +217,8 @@ describe("the editor and the cell's reservation", () => {
     act(() => grid().stopEditing(false));
     await waitFor(() => expect(onEditInternal).toHaveBeenCalledTimes(1), SLOW);
     expect(cellLock.saveOptions).toHaveBeenCalledWith("a", "ref");
-    expect(onEditInternal.mock.calls[0][3]).toEqual({ lease: "L", session: "S" });
+    // the reservation, and the value + version the editor opened with (the conflict check)
+    expect(onEditInternal.mock.calls[0][3]).toEqual({ lease: "L", session: "S", baseVersion: null, baseValue: "R-1" });
   });
 
   it("a lock arriving for the cell open here (unlocked mode) leaves the editor alone", async () => {
@@ -323,5 +324,26 @@ describe("the table's status line", () => {
     });
     await new Promise((r) => setTimeout(r, 20));
     expect(status.textContent).toBe("Our ref changed by Maria Lopez");
+  });
+
+  it("a live value arriving while the editor is open: the save keeps the version it opened with", { timeout: 15000 }, async () => {
+    const cellLock = { begin: vi.fn(), end: vi.fn(), saveOptions: vi.fn(() => ({ lease: "L", session: "S" })) };
+    const onEditInternal = vi.fn();
+    const rows = ROWS.map((r) => (r.id === "a" ? { ...r, _internal: { "nya:ref": 1 } } : r));
+    const { grid, rerender } = mount({ cellLock, onEditInternal, data: rows });
+    await screen.findByText("R-1");
+    act(() => grid().startEditingCell({ rowIndex: 0, colKey: "nya:ref" }));
+    const input = await waitFor(() => {
+      const el = document.querySelector(".ag-cell-inline-editing input");
+      expect(el).toBeTruthy();
+      return el;
+    }, SLOW);
+    // a teammate's value (version 2) reaches the rows meanwhile
+    rerender({ data: rows.map((r) => (r.id === "a" ? { ...r, "nya:ref": "R-teammate", _internal: { "nya:ref": 2 } } : r)) });
+    fireEvent.input(input, { target: { value: "R-mine" } });
+    act(() => grid().stopEditing(false));
+    await waitFor(() => expect(onEditInternal).toHaveBeenCalledTimes(1), SLOW);
+    // against version 1: the server answers a conflict instead of overwriting the teammate
+    expect(onEditInternal.mock.calls[0][3]).toMatchObject({ baseVersion: 1, baseValue: "R-1" });
   });
 });

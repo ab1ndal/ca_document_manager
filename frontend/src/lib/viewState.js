@@ -37,13 +37,26 @@ function withoutKey(obj, k) {
 }
 
 /** Set an NYA value (and its version) on one row of every bucket; other rows keep their identity. */
+/**
+ * Whether a stored value at `version` may replace the row's: never an older version (a late save
+ * or conflict answer after a newer live value), and an equal one only over a cut Notes preview
+ * (the whole text of the same version). An unknown version replaces only an unknown one.
+ */
+function newerOrFull(row, key, version) {
+  const have = row._internal?.[key];
+  if (have == null) return true;
+  if (version == null) return false;
+  if (version > have) return true;
+  return version === have && Array.isArray(row._internalTrunc) && row._internalTrunc.includes(key);
+}
+
 function patchInternal(data, rfiId, key, value, version, { clearEarlier = false } = {}) {
   const next = { ...data };
   for (const b of BUCKETS) {
     const rows = data[b] || [];
     if (!rows.some((r) => r.id === rfiId)) continue;
     next[b] = rows.map((r) => {
-      if (r.id !== rfiId) return r;
+      if (r.id !== rfiId || !newerOrFull(r, key, version)) return r;
       const row = { ...r, _internal: { ...(r._internal || {}), [key]: version } };
       if (value === null || value === undefined) delete row[key];
       else row[key] = value;

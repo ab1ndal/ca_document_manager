@@ -30,6 +30,12 @@ const notAfter = (a, b) => {
   return x != null && y != null && x <= y;
 };
 
+/** Whether the item is in the loaded rows. */
+export function rowIn(data, itemId) {
+  if (!data) return false;
+  return BUCKETS.some((b) => (data[b] || []).some((r) => r.id === itemId));
+}
+
 /** The stored version of one NYA cell in the loaded rows (0 when none). */
 export function versionIn(data, itemId, key) {
   if (!data) return 0;
@@ -100,6 +106,9 @@ export function useLiveView({
   const [covered, setCovered] = useState(null);
   const [run, setRun] = useState(NO_RUN);
   const [guards, setGuards] = useState({});
+  // a hello announced a catch-up (`coveredFrom`): no coverage until its `cells` frame is in
+  const [catchingUp, setCatchingUp] = useState(false);
+  const pendingFrom = useRef(null);
 
   // the latest props for the stream's callbacks (the stream itself outlives renders)
   const latest = useRef({});
@@ -138,22 +147,30 @@ export function useLiveView({
           locksDispatch({ type: "snapshot", locks: d?.locks || [], receivedAt: now });
           setCovered({ columns: new Set(d?.columns || []), columnsStamp: d?.columnsStamp ?? null });
           const from = d?.coveredFrom ?? null;
-          setRun((prev) => {
-            if (from == null) {
-              // no catch-up (no cursor, or too old): coverage starts again with the next load
-              return { valid: false, start: null, restart: true, gapReadAt: L.readAt ?? null, liveFrom: d?.now ?? null };
-            }
-            // a catch-up from our cursor: a run that covered the rows before the drop goes on
-            if (coverageOf(prev, L.readAt)) return prev.valid ? prev : { ...NO_RUN, valid: true, start: L.readAt };
-            return { ...NO_RUN, valid: true, start: from };
-          });
+          pendingFrom.current = from;
+          setCatchingUp(from != null);
+          if (from == null) {
+            // no catch-up (no cursor, or too old): coverage starts again with the next load
+            setRun({ valid: false, start: null, restart: true, gapReadAt: L.readAt ?? null, liveFrom: d?.now ?? null });
+          }
           break;
         }
-        case "cells":
+        case "cells": {
           if (Array.isArray(d?.cells) && d.cells.length) {
             L.dispatch?.({ type: "live/cells", cells: d.cells, at: now, view });
           }
+          const from = pendingFrom.current;
+          if (from != null) {
+            // the catch-up from our cursor is in: a run that covered the rows before the drop goes on
+            pendingFrom.current = null;
+            setCatchingUp(false);
+            setRun((prev) => {
+              if (coverageOf(prev, L.readAt)) return prev.valid ? prev : { ...NO_RUN, valid: true, start: L.readAt };
+              return { ...NO_RUN, valid: true, start: from };
+            });
+          }
           break;
+        }
         case "lock":
           locksDispatch({ type: "lock", lock: d, receivedAt: now });
           break;
@@ -166,7 +183,8 @@ export function useLiveView({
             const k = cellKey(d.itemId, key);
             const held = L.locks?.[k];
             // our own save settles through its answer; a teammate's waits for its cells frame
-            if (!held?.you && versionIn(L.data, d.itemId, key) < d.version) {
+            // (only for a loaded row: an item this list does not show never reloads it)
+            if (!held?.you && rowIn(L.data, d.itemId) && versionIn(L.data, d.itemId, key) < d.version) {
               setGuards((g) => ({
                 ...g,
                 [k]: {
@@ -178,7 +196,8 @@ export function useLiveView({
               clearTimeout(t.guards.get(k));
               t.guards.set(k, setTimeout(() => {
                 t.guards.delete(k);
-                const still = versionIn(latest.current.data, d.itemId, key) < d.version;
+                const cur = latest.current.data;
+                const still = rowIn(cur, d.itemId) && versionIn(cur, d.itemId, key) < d.version;
                 setGuards((g) => {
                   if (!(k in g)) return g;
                   const next = { ...g };
@@ -245,6 +264,8 @@ export function useLiveView({
       t.resync = null;
       t.guards.clear();
       cursorFromLoad.current = false;
+      pendingFrom.current = null;
+      setCatchingUp(false);
       locksDispatch({ type: "snapshot", locks: [], receivedAt: 0 });
       setGuards({});
       setCovered(null);
@@ -264,7 +285,7 @@ export function useLiveView({
     handle.setCursor?.(readAt);
   }, [readAt, run.gapReadAt]);
 
-  const coveredSince = status === "live" ? coverageOf(run, readAt) : null;
+  const coveredSince = status === "live" && !catchingUp ? coverageOf(run, readAt) : null;
 
   // locks plus the "saving" marks whose value hasn't reached the rows yet
   const shown = useMemo(() => {

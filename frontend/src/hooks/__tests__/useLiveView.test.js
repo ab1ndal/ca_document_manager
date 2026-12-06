@@ -73,7 +73,9 @@ function setup(extra = {}) {
 
 async function goLive(s, hello = {}) {
   s.status("live");
-  s.emit("hello", { now: READ_1, session: SESSION, locks: [], liveOff: false, columns: ["hot"], columnsStamp: "c1", coveredFrom: READ_1, ...hello });
+  const h = { now: READ_1, session: SESSION, locks: [], liveOff: false, columns: ["hot"], columnsStamp: "c1", coveredFrom: READ_1, ...hello };
+  s.emit("hello", h);
+  if (h.coveredFrom != null) s.emit("cells", { cells: [], until: h.now }); // the catch-up
 }
 
 describe("useLiveView", () => {
@@ -174,6 +176,18 @@ describe("useLiveView", () => {
     expect(h.result.current.locks["r1|nya:hot"]).toBeUndefined();
   });
 
+  it("a saved unlock of an item this list doesn't show: no saving mark, no reload", async () => {
+    const h = setup();
+    const s = h.f.last();
+    await goLive(s, { locks: [lock({ itemId: "elsewhere" })] });
+    s.emit("unlock", { columnId: "hot", itemId: "elsewhere", lockId: "k1", reason: "saved", version: 5 });
+    expect(h.result.current.locks["elsewhere|nya:hot"]).toBeUndefined();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000);
+    });
+    expect(h.props.onReload).not.toHaveBeenCalled();
+  });
+
   it("a saved unlock of this tab's own cell: no saving mark (our save's answer settles it)", async () => {
     const h = setup();
     const s = h.f.last();
@@ -253,6 +267,9 @@ describe("useLiveView", () => {
     expect(h.result.current.coveredSince).toBeNull();
     s.status("live");
     s.emit("hello", { now: READ_2, locks: [], columns: ["hot"], columnsStamp: "c1", coveredFrom: "2026-12-06T10:04:00+00:00" });
+    // nothing is covered until the catch-up itself is in (a drop in between would lose it)
+    expect(h.result.current.coveredSince).toBeNull();
+    s.emit("cells", { cells: [], until: READ_2 });
     expect(h.result.current.coveredSince).toBe(READ_1);
   });
 
@@ -280,6 +297,7 @@ describe("useLiveView", () => {
     s.status("reconnecting");
     s.status("live");
     s.emit("hello", { now: READ_2, locks: [], columns: ["hot"], columnsStamp: "c1", coveredFrom: "2026-12-06T10:04:00+00:00" });
+    s.emit("cells", { cells: [], until: READ_2 });
     // the rows (10:00) are older than the catch-up (10:04): changes between may be missing
     expect(h.result.current.coveredSince).toBeNull();
   });

@@ -152,6 +152,10 @@ function changedText(cur) {
   return { value, changed: value !== undefined && !sameInternalValue(value ?? null, cur.original ?? null) };
 }
 
+/** The same NYA cell of the same view. */
+const sameCell = (a, b) => !!a && !!b && a.viewId === b.viewId && a.itemId === b.itemId && a.columnId === b.columnId;
+const cellOf = (cur) => `${cur.viewId}|${cur.itemId}|${cur.columnId}`;
+
 const answerOf = (e) => lockAnswerKind(Number.isFinite(e?.status) ? e.status : 0, e?.body ?? null);
 
 /**
@@ -162,10 +166,18 @@ const answerOf = (e) => lockAnswerKind(Number.isFinite(e?.status) ? e.status : 0
  *   the editor is open; reserve its cell (4 s timeout, nothing waits). A second begin ends the
  *   first. `editorEl` = the editor's element (or a function returning it); input inside it
  *   (keys, selection, scroll, pointer) counts as activity.
- * - `end()`: the editor closed. Frees the cell unless a save with the reservation is underway
- *   (`saveOptions`): the server frees it then. Checks one microtask later, so the grid's order
- *   of "editing stopped" and "edit request" doesn't matter.
- * - `saveOptions(itemId, columnId)` -> {lease?, session}: what a save of this cell sends.
+ *   Returns the editor's handle.
+ * - `end(handle?)`: the editor closed. Frees the cell unless a save with the reservation is
+ *   underway (`saveOptions`): its `onSettled` frees it when the save failed (the server frees
+ *   it with a save that went through). Checks one microtask later, so the grid's order of
+ *   "editing stopped" and "edit request" doesn't matter. With a handle, only that editor ends
+ *   (an older editor's late completion never ends a newer one).
+ * - `saveOptions(itemId, columnId)` -> {lease?, session, onSettled?}: what a save of this cell
+ *   sends; `onSettled(saved)` = how the save ended (the save path calls it once).
+ *
+ * Releases and acquires of one cell run in order (an acquire waits for a release in flight),
+ * and an obsolete answer never releases a lease the open editor of that cell shares (one
+ * session holds one lease per cell).
  * - `handleUnlock(unlock)`: the live stream's `unlock` events (a take-over of our cell).
  * - `retryAllowed(itemId, key)`: false (and the locked toast) while someone else edits the cell.
  * - `editing`: null | {itemId, key, mode: acquiring | held | unlocked, phase, secondsLeft}.
@@ -198,6 +210,8 @@ export function useCellLock({
   const startRef = useRef(null);
   const offRef = useRef(false);
   const unreservedAtRef = useRef(-Infinity);
+  // cell -> the release request in flight (an acquire of that cell waits for it)
+  const releasesRef = useRef(new Map());
 
   // live updates came back: reserve cells again
   useEffect(() => {
@@ -224,8 +238,19 @@ export function useCellLock({
   const release = useCallback((cur) => {
     if (!cur.lease || cur.released) return;
     cur.released = true;
+    const open = currentRef.current;
+    // the open editor of this cell holds (or is getting) the same lease: never free it
+    if (open && open !== cur && !open.ended && sameCell(open, cur) && (!open.lease || open.lease === cur.lease)) return;
     const L = latest.current;
-    void releaseCellLock(L.api, cur.viewId, { itemId: cur.itemId, columnId: cur.columnId, lease: cur.lease });
+    const k = cellOf(cur);
+    const pending = Promise.resolve(
+      releaseCellLock(L.api, cur.viewId, { itemId: cur.itemId, columnId: cur.columnId, lease: cur.lease })
+    )
+      .catch(() => {})
+      .finally(() => {
+        if (releasesRef.current.get(k) === pending) releasesRef.current.delete(k);
+      });
+    releasesRef.current.set(k, pending);
   }, []);
 
   // Done with this editor: timers off, the cell freed unless a save with it is underway.
@@ -378,6 +403,9 @@ export function useCellLock({
       let res;
       let kindOf;
       let err = null;
+      const releasing = releasesRef.current.get(cellOf(cur));
+      if (releasing) await releasing; // this cell's release first, then the new reservation
+      if (cur.ended || currentRef.current !== cur) return "ended";
       try {
         res = await acquireCellLock(L.api, cur.viewId, { itemId: cur.itemId, columnId: cur.columnId, session: session ?? L.session });
         kindOf = "held";
@@ -551,22 +579,41 @@ export function useCellLock({
     [acquire, finish, show]
   );
 
-  const end = useCallback(async () => {
-    const cur = currentRef.current;
-    if (!cur) return;
-    await Promise.resolve(); // an edit request right after (or before) us has marked the save
-    if (currentRef.current !== cur || cur.ended) return;
-    finish(cur);
-  }, [finish]);
+  const end = useCallback(
+    async (handle) => {
+      const cur = currentRef.current;
+      if (!cur || (handle && handle !== cur)) return; // an older editor: the newer one stays
+      await Promise.resolve(); // an edit request right after (or before) us has marked the save
+      if (currentRef.current !== cur || cur.ended) return;
+      finish(cur);
+    },
+    [finish]
+  );
 
-  const saveOptions = useCallback((itemId, columnId) => {
-    const session = latest.current.session;
-    const cur = currentRef.current;
-    const matches = cur && cur.itemId === itemId && (cur.columnId === columnId || cur.key === columnId);
-    if (!matches) return session ? { session } : {};
-    cur.saving = true; // the server frees the cell with this save
-    return cur.lease ? { lease: cur.lease, session } : session ? { session } : {};
-  }, []);
+  const saveOptions = useCallback(
+    (itemId, columnId) => {
+      const session = latest.current.session;
+      const cur = currentRef.current;
+      const matches = cur && cur.itemId === itemId && (cur.columnId === columnId || cur.key === columnId);
+      if (!matches) return session ? { session } : {};
+      cur.saving = true; // the server frees the cell with this save
+      const lease = cur.lease;
+      let settled = false;
+      const onSettled = (saved) => {
+        if (settled) return;
+        settled = true;
+        cur.saving = false;
+        if (saved && lease && cur.lease === lease) {
+          cur.released = true; // the save freed it on the server
+          cur.lease = null;
+        } else if (!saved && cur.ended) {
+          release(cur); // a refused or failed save keeps the reservation: free it now
+        }
+      };
+      return lease ? { lease, session, onSettled } : session ? { session, onSettled } : { onSettled };
+    },
+    [release]
+  );
 
   const handleUnlock = useCallback(
     (u) => {

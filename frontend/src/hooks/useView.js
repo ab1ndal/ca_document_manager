@@ -440,11 +440,15 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
    */
   const setInternal = useCallback(
     async (row, column, raw, opts = {}) => {
-      const { onArchived, lease, session } = opts;
+      const { onArchived, lease, session, onSettled } = opts;
       const s = stateRef.current;
-      if (!s.view || !row?.id || !column?.key) return null;
+      if (!s.view || !row?.id || !column?.key) {
+        onSettled?.(false);
+        return null;
+      }
       const checked = validateInternal(column, raw);
       if (!checked.ok) {
+        onSettled?.(false);
         toast(checked.message, "error");
         return null;
       }
@@ -527,6 +531,11 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
         }
         return null;
       } finally {
+        try {
+          onSettled?.(!!outcome?.saved); // the cell lock hook frees a reservation a failed save kept
+        } catch {
+          // a listener's error never breaks the save queue
+        }
         release(outcome);
         if (savesRef.current.get(cell) === mine) savesRef.current.delete(cell);
         if (latestAttemptRef.current.get(cell) === attempt) latestAttemptRef.current.delete(cell);

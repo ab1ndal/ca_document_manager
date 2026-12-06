@@ -887,10 +887,16 @@ export default function MainPage({
     },
     [api, v.view, editSession, toast]
   );
+  // Every re-send carries this tab's session: a reservation a failed save of ours kept is
+  // matched (and freed) by it, never answered as "your other tab is editing".
+  const resend = useCallback(
+    (rfiId, column, opts) => v.retryInternal(rfiId, column, { session: editSession, ...(opts || {}) }),
+    [v, editSession]
+  );
   // Retry of a held edit waits while someone else still edits the cell (says so instead).
   const retryCell = useCallback(
-    (rfiId, column, opts) => (cellLock.retryAllowed(rfiId, column.key) ? v.retryInternal(rfiId, column, opts) : null),
-    [cellLock, v]
+    (rfiId, column, opts) => (cellLock.retryAllowed(rfiId, column.key) ? resend(rfiId, column, opts) : null),
+    [cellLock, resend]
   );
   // Loud, not silent: people who can name fields hear about ACC fields that have none.
   const unnamedWarning = allowSettings ? unnamedFieldsWarning(fieldSource?.catalog) : "";
@@ -1395,7 +1401,7 @@ export default function MainPage({
                   <UnsavedChip
                     edits={v.edits}
                     fields={tableFields}
-                    onRetryAll={(list) => list.forEach((e) => v.retryInternal(e.rfiId, e.column))}
+                    onRetryAll={(list) => list.forEach((e) => resend(e.rfiId, e.column))}
                     onDiscardAll={(list) => list.forEach((e) => v.discardInternal(e.rfiId, e.key))}
                     onShow={(edit) => {
                       const grid = tableApiRef.current;
@@ -1531,6 +1537,7 @@ export default function MainPage({
               canTakeOver={allowSettings}
               onTakeOver={takeOverCell}
               lockEditing={cellLock.editing}
+              announcement={announcement}
               onDiscard={(column) => v.discardInternal(openRfi.id, column.key)}
             />
           ) : null
@@ -1603,7 +1610,7 @@ export default function MainPage({
             .filter((e) => isRetryable(e.status))
             .forEach((e) => {
               const column = tableFields.find((f) => f.key === e.key)?.internal;
-              if (column) v.retryInternal(e.rfiId, column, { onArchived: reloadFields });
+              if (column) resend(e.rfiId, column, { onArchived: reloadFields });
             });
           setLeavePrompt(null);
         }}

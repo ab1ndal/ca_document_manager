@@ -103,14 +103,19 @@ function FieldRow({
   const lockedByOther = !!lock && !dirty;
 
   const formRef = useRef(null);
+  const lockRef = useRef(null); // this field's reservation handle (another field's save never ends it)
   const latest = useRef({});
   useEffect(() => {
     latest.current = { draft, fetched };
   });
 
-  const release = () => {
-    setPinned(null);
-    cellLock?.end?.();
+  // `entry` = {handle} of a reservation this field began (the hook's editor handle)
+  const release = (entry = lockRef.current) => {
+    if (entry === lockRef.current) {
+      setPinned(null);
+      lockRef.current = null;
+    }
+    if (entry) cellLock?.end?.(entry.handle ?? undefined);
   };
   const change = (v) => {
     if (lockedByOther) return; // a select ignores readOnly
@@ -120,19 +125,22 @@ function FieldRow({
     if (!clean && !pinned) {
       const from = fetched ?? { value: null, version: null };
       setPinned(from);
-      cellLock?.begin?.({
+      lockRef.current = !cellLock?.begin ? null : { handle: null };
+      const handle = cellLock?.begin?.({
         row: row ?? { id: rfiId },
         column,
         original: from.value ?? null,
         readEditorValue: () => fromDraft(column, latest.current.draft),
         // refused / taken over: back to the stored value (the typed text becomes a held edit)
         cancelEditor: () => {
+          lockRef.current = null;
           setPinned(null);
           setDraft(toDraft(column, latest.current.fetched?.value ?? null));
         },
         commitEditor: () => formRef.current?.requestSubmit?.(),
         editorEl: () => formRef.current,
       });
+      if (lockRef.current) lockRef.current.handle = handle ?? null;
     } else if (clean && pinned) {
       release();
     }
@@ -140,13 +148,15 @@ function FieldRow({
   const save = async () => {
     setBusy(true);
     const from = pinned ?? fetched;
+    const entry = lockRef.current; // the reservation this save carries
     try {
       const opts = cellLock?.saveOptions?.(rfiId, column.id);
       const args = [column, fromDraft(column, draft), from?.version ?? null, from?.value ?? null];
       await onSave(...(opts ? [...args, opts] : args));
     } finally {
       setBusy(false);
-      release();
+      // only this save's own reservation: a field opened meanwhile keeps its own
+      release(entry);
     }
   };
   const theirsNewer = !!pinned && (fetched?.version ?? 0) > (pinned.version ?? 0);
@@ -308,6 +318,18 @@ function withLive(fields, row, lastChange, rfiId, columns) {
   return out;
 }
 
+/** A polite status line inside the panel (screen readers only); each announcement is said once. */
+function PanelStatus({ announcement }) {
+  const ref = useRef(null);
+  const [since] = useState(() => Date.now()); // an announcement from before the panel opened is not said
+  useEffect(() => {
+    if (!ref.current || !announcement?.text) return;
+    if (Number.isFinite(announcement.at) && announcement.at < since) return;
+    ref.current.textContent = announcement.text;
+  }, [announcement, since]);
+  return <span ref={ref} role="status" data-panel-status="" className="sr-only" />;
+}
+
 /**
  * "NYA fields" of the detail panel: every NYA column the view lists (shown in the table or
  * not), read whole on open (`internal-values`, full Notes); edits go through the same save as
@@ -322,6 +344,7 @@ function withLive(fields, row, lastChange, rfiId, columns) {
 export default function InternalFields({
   api, viewId, rfiId, columns, edits, canEdit, notInView, onSave, onRetry, onDiscard, backSince = null,
   row = null, lastChange = null, locks = null, cellLock = null, canTakeOver = false, onTakeOver, lockEditing = null,
+  announcement = null,
 }) {
   const ui = useItemKind();
   const [state, setState] = useState({ loading: true, error: null, fields: {} });
@@ -414,6 +437,8 @@ export default function InternalFields({
   };
   return (
     <div className="space-y-3">
+      {/* the edit countdown / idle save, said here: the modal hides the table's status line */}
+      <PanelStatus announcement={announcement} />
       {backSince ? <p className="border-l-2 border-violet-300 pl-2 text-sm text-slate-700">{backSentence(formatDate(backSince))}</p> : null}
       {columns.map((c) => {
         const l = lockOnCell({ locks }, rfiId, c.key);

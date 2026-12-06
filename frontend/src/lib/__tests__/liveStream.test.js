@@ -184,6 +184,21 @@ describe("openLiveStream", () => {
     handle.close();
   });
 
+  it("a hello announcing a catch-up keeps the old cursor until the catch-up's cells are in", async () => {
+    const b = streamBody();
+    const { handle } = setup({ responses: [b.res] });
+    await tick();
+    const before = handle.cursor();
+    b.push(frame("hello", { now: "T9", locks: [], coveredFrom: before }));
+    await tick();
+    // a drop here reconnects from the old cursor: the missed edits are caught up again
+    expect(handle.cursor()).toBe(before);
+    b.push(frame("cells", { cells: [], until: "T9" }));
+    await tick();
+    expect(handle.cursor()).toBe("T9");
+    handle.close();
+  });
+
   it("an abrupt EOF backs off and reconnects with the cursor (like bye)", async () => {
     const b1 = streamBody();
     const b2 = streamBody();

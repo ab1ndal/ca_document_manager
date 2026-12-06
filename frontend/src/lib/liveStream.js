@@ -236,7 +236,10 @@ export function openLiveStream({
         return; // never a crash for a bad frame
       }
       const field = CURSOR_FIELD[ev.event];
-      if (field && typeof data?.[field] === "string" && data[field]) cursor = data[field];
+      // a hello with a catch-up coming (`coveredFrom`) keeps the old cursor: only the catch-up's
+      // `cells.until` moves it, so a drop between the two frames never skips the missed edits
+      const catchUpNext = ev.event === "hello" && data?.coveredFrom != null;
+      if (field && !catchUpNext && typeof data?.[field] === "string" && data[field]) cursor = data[field];
       if (ev.event === "hello") {
         refreshed = false;
         setStatus("live");

@@ -392,6 +392,9 @@ const RFITable = ({
 
   const rootRef = useRef(null);
   const statusRef = useRef(null);
+  // the open NYA editor: what it started from ({id, key, value, version}) and its reservation
+  const editorBaseRef = useRef(null);
+  const editorLockRef = useRef(null);
   // cells this tab just took over: editable here before the stream says so
   const claimed = useRef({});
   const lockedSaidAt = useRef(new Map());
@@ -595,18 +598,30 @@ const RFITable = ({
     const column = e.colDef?.context?.internal;
     if (!column || !e.data) return;
     const value = fromEditor(column, e.newValue);
-    if (sameInternalValue(e.oldValue ?? null, value)) return;
+    // the value and version the editor opened with: a live update meanwhile changes e.data,
+    // and saving against that would skip the conflict check (typed text over a teammate's)
+    const opened = editorBaseRef.current;
+    const base = opened && opened.id === e.data.id && opened.key === column.key ? opened : null;
+    if (sameInternalValue((base ? base.value : e.oldValue) ?? null, value)) return;
+    const baseOpts = base ? { baseVersion: base.version, baseValue: base.value } : {};
     // a save with this tab's reservation: the server frees the cell with it
-    if (cellLock?.saveOptions) onEditInternal?.(e.data, column, value, cellLock.saveOptions(e.data.id, column.id));
-    else onEditInternal?.(e.data, column, value);
+    const lockOpts = cellLock?.saveOptions ? cellLock.saveOptions(e.data.id, column.id) : null;
+    onEditInternal?.(e.data, column, value, { ...baseOpts, ...(lockOpts || {}) });
   };
   // The editor opened (the grid allowed it): reserve the cell; nothing waits on that.
   const handleEditingStarted = (e) => {
     const column = e.colDef?.context?.internal;
+    if (!column || !e.data) return;
+    editorBaseRef.current = {
+      id: e.data.id,
+      key: column.key,
+      value: e.data[column.key] ?? null,
+      version: e.data._internal?.[column.key] ?? null,
+    };
     const lock = latest.current.cellLock;
-    if (!column || !e.data || !lock?.begin) return;
+    if (!lock?.begin) return;
     const gridApi2 = e.api;
-    lock.begin({
+    editorLockRef.current = lock.begin({
       row: e.data,
       column,
       readEditorValue: () => {
@@ -619,7 +634,10 @@ const RFITable = ({
     });
   };
   const handleEditingStopped = (e) => {
-    if (e.colDef?.context?.internal) latest.current.cellLock?.end?.();
+    if (!e.colDef?.context?.internal) return;
+    const handle = editorLockRef.current;
+    editorLockRef.current = null;
+    latest.current.cellLock?.end?.(handle ?? undefined);
   };
   // Someone else edits this cell: say who (toast only, at most once per cell every 5 s).
   const sayLocked = (params, lock) => {

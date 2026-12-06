@@ -74,6 +74,35 @@ describe("NYA fields and cell locks", () => {
     expect(props.onSave).toHaveBeenCalledWith(REF, "R-9", 2, "R-1", { lease: "L", session: "S" });
   });
 
+  it("a save that settles after another field opened ends only its own reservation", async () => {
+    const cellLock = lockCalls();
+    cellLock.begin.mockImplementation((arg) => ({ editor: arg.column.key }));
+    let finishSave;
+    const onSave = vi.fn(() => new Promise((r) => (finishSave = r)));
+    mount({ cellLock, row: { id: "r1" }, columns: [REF, NOTES], onSave });
+    await flush();
+    fireEvent.change(screen.getByLabelText("Our ref"), { target: { value: "R-9" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await flush();
+    fireEvent.change(screen.getByLabelText("Addl Notes"), { target: { value: "typing" } });
+    expect(cellLock.begin).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      finishSave({ version: 3 });
+    });
+    await flush();
+    expect(cellLock.end).toHaveBeenCalledTimes(1);
+    expect(cellLock.end).toHaveBeenCalledWith({ editor: "nya:ref" });
+  });
+
+  it("the edit countdown is said inside the panel (the modal hides the table's status line)", async () => {
+    const { rerender, container } = mount({ cellLock: lockCalls(), row: { id: "r1" } });
+    await flush();
+    const status = container.querySelector("[data-panel-status]");
+    expect(status.getAttribute("role")).toBe("status");
+    rerender({ announcement: { text: "Saving in 10 seconds", at: Date.now() + 1 } });
+    expect(status.textContent).toBe("Saving in 10 seconds");
+  });
+
   it("a field someone else edits is read-only with the reason, never disabled", async () => {
     const locks = { "r1|nya:ref": { itemId: "r1", columnId: "ref", key: "nya:ref", name: "Maria Lopez", you: false, expiresAt: Date.now() + 60000 } };
     mount({ locks, cellLock: lockCalls(), row: { id: "r1" } });

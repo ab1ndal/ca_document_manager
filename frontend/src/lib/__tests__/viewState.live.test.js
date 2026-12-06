@@ -23,6 +23,39 @@ const cell = (extra = {}) => ({ itemId: "a", key: KEY, columnId: "hot", value: "
 const live = (s, extra = {}, at = 1000) => viewReducer(s, { type: "live/cell", ...cell(extra), at });
 const rowOf = (s, id) => ["items", "review", "rejected"].flatMap((b) => s.data[b]).find((r) => r.id === id);
 
+describe("answers older than a live value", () => {
+  const settle = (s, version, value = "mine", attempt = 1) =>
+    viewReducer(s, { type: "internal/settled", rfiId: "a", key: KEY, attempt, viewGen: s.viewGen, result: { value, version } });
+
+  it("a late save answer never replaces a newer live value; the edit still settles", () => {
+    let s = loaded();
+    s = viewReducer(s, { type: "internal/optimistic", rfiId: "a", key: KEY, value: "mine", viewGen: s.viewGen, attempt: 1, base: { value: "x", version: 3 } });
+    s = live(s, { version: 5, value: "theirs" });
+    s = settle(s, 4);
+    expect(rowOf(s, "a")[KEY]).toBe("theirs");
+    expect(rowOf(s, "a")._internal[KEY]).toBe(5);
+    expect(s.edits[`a|${KEY}`]).toBeUndefined();
+  });
+
+  it("a conflict answer older than the live value keeps the live value", () => {
+    let s = loaded();
+    s = viewReducer(s, { type: "internal/optimistic", rfiId: "a", key: KEY, value: "mine", viewGen: s.viewGen, attempt: 1, base: { value: "x", version: 3 } });
+    s = live(s, { version: 6, value: "newest" });
+    s = viewReducer(s, { type: "internal/conflict", rfiId: "a", key: KEY, viewGen: s.viewGen, attempt: 1, current: { value: "older", version: 4 } });
+    expect(rowOf(s, "a")[KEY]).toBe("newest");
+    expect(s.edits[`a|${KEY}`].status).toBe("conflict");
+  });
+
+  it("the full text of the same version replaces a cut preview; an older full text does not", () => {
+    let s = loaded();
+    s = viewReducer(s, { type: "internal/full", rfiId: "c", key: KEY, viewGen: s.viewGen, value: "long text in full", version: 1 });
+    expect(rowOf(s, "c")[KEY]).toBe("long text in full");
+    expect(rowOf(s, "c")._internalTrunc).toEqual([]);
+    s = viewReducer(s, { type: "internal/full", rfiId: "a", key: KEY, viewGen: s.viewGen, value: "stale", version: 2 });
+    expect(rowOf(s, "a")[KEY]).toBe("x");
+  });
+});
+
 describe("live/cell", () => {
   it("a newer version lands in the row with its time, name and flash", () => {
     const s0 = loaded();
