@@ -1870,13 +1870,15 @@ class ViewService:
             return None
         return self._own_view(view_id, user)
 
-    def dashboard_members(self, view: dict | None, user, gen: str) -> DashboardInput:
+    def dashboard_members(self, view: dict | None, user, gen: str, *,
+                          snapshot: bool = True) -> DashboardInput:
         """What the dashboard counts, read from the store: the "All" group rows (live, in
         scope, NYA-marked, not ignored) with their versions and the project-wide group
         counts, the cached request context, and with a view its compiled plan, decisions and
         saved query (the per-RFI `_select` is the caller's, for memo misses only). `gen`: the
         generation the caller read before `dashboard_view` (never read here). Never touches
-        `GROUP_CACHE` or `ROW_MEMOS`."""
+        `GROUP_CACHE` or `ROW_MEMOS`. `snapshot` False (the firm builder): rows read directly
+        from the store (no `ROW_SNAPSHOTS` get or put; versions None, so no memo)."""
         project = self.store.get_project(self.project_id) or {}
         cproject.effective_mode(project)  # logs a row still on a retired mode
         ctx, cctx = self._cached_ctx(gen, "conditions", lambda: (
@@ -1890,8 +1892,8 @@ class ViewService:
             if plan.base is not None:
                 decisions = self.store.get_view_decisions(self.project_id, view["id"])
             saved = parse_query(view.get("query"))
-        rows, scope_warnings, counts, versions = self._group_rows(cctx, user, "all", project,
-                                                                  gen)
+        rows, scope_warnings, counts, versions = self._group_rows(
+            cctx, user, "all", project, gen if snapshot else None)
         warnings += scope_warnings
         return DashboardInput(rows=rows, versions=versions, decisions=decisions, plan=plan,
                               saved=saved, ctx=ctx, cctx=cctx, warnings=warnings, view=view,

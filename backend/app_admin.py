@@ -376,6 +376,76 @@ FACETS = _FacetsCache()
 _GROUP_OF = {a: g for g, acts in ap.AUDIT_GROUPS.items() for a in acts}
 
 
+class _PmCache:
+    """Each project's PM names (display name, else e-mail; never an oid), cached
+    `FACETS_TTL_SECONDS` per process (the facets' pattern)."""
+
+    def __init__(self):
+        self._mu = threading.Lock()
+        self._items: dict[tuple, tuple[float, list[str]]] = {}
+
+    def get(self, store, pid: str) -> list[str]:
+        now = _time.monotonic()
+        key = (id(store), pid)
+        with self._mu:
+            e = self._items.get(key)
+            if e is not None and now - e[0] < FACETS_TTL_SECONDS:
+                return e[1]
+        names = sorted({(m.get("name") or m.get("email") or "").strip()
+                        for m in store.list_members(pid) if m.get("role") == "pm"} - {""})
+        with self._mu:
+            self._items[key] = (now, names)
+        return names
+
+    def clear(self) -> None:
+        with self._mu:
+            self._items.clear()
+
+
+PM_NAMES = _PmCache()
+
+
+def firm_responses(app, user: User) -> dict:
+    """`GET /api/admin/responses`: per non-archived project the cached firm headline (fresh,
+    `updating` when older than the generation or the Pacific day, `pending` when missing) or
+    the reason it has none. Reads no RFI rows, builds nothing: missing / stale rows are
+    queued on `dashboard.FIRM_BUILDER` and the answer returns at once."""
+    from backend.dashboard import FIRM_BUILDER, FIRM_HEADLINES, FIRM_WEEKS
+
+    st = app.state
+    store, registry = st.store, st.registry
+    now = store.now()
+    today = now.astimezone(ap.PT).date()
+    rows, want = [], []
+    for p in store.list_projects():
+        if p.get("status") == "archived" and not user.is_admin:
+            continue
+        pid = p["id"]
+        pms = PM_NAMES.get(store, pid)
+        reason = ap.firm_headline_eligible(p, store.get_acc_identity(pid))
+        if reason is not None:
+            rows.append(ap.firm_response_row(p, None, not_available=reason, pms=pms))
+            continue
+        got = FIRM_HEADLINES.get(store, pid)
+        gen = views_mod.GENERATIONS.get(store, store, pid, views_mod.GENERATION_TTL_SECONDS)
+        if got is None or got.get("headline") is None:
+            rows.append(ap.firm_response_row(p, None, error=(got or {}).get("error"),
+                                             pms=pms))
+            if got is None or got.get("error") is None:
+                want.append(pid)
+            continue
+        fresh = got["gen"] == gen and got["today"] == today
+        if not fresh:
+            want.append(pid)
+        rows.append(ap.firm_response_row(p, got["headline"], error=got.get("error"),
+                                         fresh=fresh, pms=pms))
+    if want:
+        FIRM_BUILDER.request(registry, want)
+    return {"asOf": ap.utc_iso(now), "weeks": FIRM_WEEKS, "building": FIRM_BUILDER.busy,
+            "projects": ap.sort_firm_responses(rows)}
+
+
+
 def _by_facet(stored: list[str], settings) -> list[str]:
     """Stored `by_user` values plus each firm Admin / Principal whose email matches none of
     them case-insensitively (a match lists the stored spelling only); "system" first."""
@@ -422,6 +492,11 @@ def _named(pid, names: dict[str, str]) -> str:
 
 
 def add_portal_routes(app: FastAPI) -> None:  # noqa: C901 - one route table
+    @app.get("/api/admin/responses")
+    def admin_responses(request: Request, user: User = Depends(require_firm_viewer)):
+        """RFI response numbers across projects (Admins and Principals); never builds."""
+        return json_response(firm_responses(request.app, user))
+
     @app.get("/api/admin/overview")
     def admin_overview(request: Request, user: User = Depends(require_firm_viewer)):
         """Every project's sync health (Principals: non-archived, codes only; Admins add the

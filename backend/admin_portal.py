@@ -557,3 +557,94 @@ def audit_csv_rows(entries: Iterable[dict], names: AuditNames) -> Iterator[list[
             utc_iso(entry.get("at")) or "", pt_text(entry.get("at")), entry.get("by"), project,
             action, audit_label(action), audit_summary(entry, names),
             json.dumps(entry.get("detail"), ensure_ascii=False, sort_keys=True, default=str))]
+
+
+# ---------------------------------------------------------------- firm response numbers (§2.2a)
+
+def _firm_warnings_allowed() -> frozenset[str]:
+    # imported here: `backend.dashboard` imports this module lazily (no import cycle)
+    from backend import views
+    from backend.dashboard import WARN_EARLIER_ACCOUNT
+
+    return frozenset({views.WARN_DISCONNECTED, views.WARN_NO_TYPES, views.WARN_STALE,
+                      views.WARN_SCOPE_UPDATING, views.WARN_GROUPS_UPDATING,
+                      WARN_EARLIER_ACCOUNT})
+
+
+def firm_warnings_allowed() -> frozenset[str]:
+    """Warnings a firm headline keeps (allow-list): never the admin-only scope / groups
+    broken ones, never an unknown text."""
+    return _firm_warnings_allowed()
+
+
+def firm_headline(summary: dict) -> dict:
+    """The small, viewer-independent part of a project-scope 26-week dashboard summary kept
+    per project (no RFI numbers, no people numbers)."""
+    now = summary.get("now") or {}
+    window = summary.get("window") or {}
+    rt = summary.get("responseTime") or {}
+    waiting = now.get("answeredWaitingOnOthers")
+    allowed = firm_warnings_allowed()
+    return {
+        "awaitingNya": now.get("awaitingNya"),
+        "answeredWaitingOnOthers": (waiting.get("count") if isinstance(waiting, dict)
+                                    else waiting),
+        "withNyaNow": now.get("withNyaNow"),
+        "overdue": now.get("overdue"),
+        "dueToday": now.get("dueToday"),
+        "oldestAgeDays": now.get("oldestAgeDays"),
+        "onTime": window.get("onTime"),
+        "medianDays": rt.get("medianDays"),
+        "responses": rt.get("responses"),
+        "received": window.get("received"),
+        "warnings": [w for w in summary.get("warnings") or [] if w in allowed],
+        "generatedAt": summary.get("generatedAt"),
+        "today": summary.get("today"),
+    }
+
+
+def firm_headline_eligible(project: dict, identity: dict | None) -> str | None:
+    """None = eligible (non-archived, platform project set, identity with a user id;
+    `connected` not required: a disconnected project keeps its numbers); else the reason
+    "archived" | "no_platform_project" | "never_connected"."""
+    if (project or {}).get("status") == "archived":
+        return "archived"
+    if not ((project.get("connector_settings") or {}).get("project_id")):
+        return "no_platform_project"
+    if not identity or not identity.get("user_id"):
+        return "never_connected"
+    return None
+
+
+def firm_response_row(project: dict, headline: dict | None, *, error: str | None = None,
+                      fresh: bool = True, not_available: str | None = None,
+                      pms: list[str] | None = None) -> dict:
+    """One project's row: the headline + {"asOf", "updating"}, or {"notAvailable": reason},
+    {"error": code} or {"pending": true}. Always `project` {id, name} (id for the link only)
+    and `pms` (names)."""
+    row: dict = {"project": {"id": project.get("id"), "name": project.get("name")},
+                 "pms": list(pms or [])}
+    if not_available is not None:
+        row["notAvailable"] = not_available
+    elif error is not None and headline is None:
+        row["error"] = error
+    elif headline is None:
+        row["pending"] = True
+    else:
+        row.update(headline)
+        row["asOf"] = headline.get("generatedAt")
+        row["updating"] = not fresh
+        if error is not None:
+            row["error"] = error
+    return row
+
+
+def sort_firm_responses(rows: Iterable[dict]) -> list[dict]:
+    """Overdue desc, awaiting NYA desc, oldest age desc (None last), then name; rows without
+    numbers (pending / error / not available) after those with numbers."""
+    def key(r: dict):
+        has = r.get("overdue") is not None or r.get("awaitingNya") is not None
+        age = r.get("oldestAgeDays")
+        return (0 if has else 1, -(r.get("overdue") or 0), -(r.get("awaitingNya") or 0),
+                age is None, -(age or 0), str((r.get("project") or {}).get("name") or ""))
+    return sorted(rows, key=key)

@@ -207,6 +207,7 @@ PROTECTED = [
     ("GET", "/api/admin/sync-runs/summary", None, "admin"),
     ("GET", "/api/admin/sync-runs/1", None, "admin"),
     ("GET", "/api/admin/overview", None, "firm_viewer"),
+    ("GET", "/api/admin/responses", None, "firm_viewer"),
     ("GET", "/api/admin/coverage", None, "admin"),
     ("GET", f"/api/admin/projects/{P}/status", None, "admin"),
     ("POST", f"/api/admin/projects/{P}/backoff/clear", None, "admin"),

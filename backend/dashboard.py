@@ -5,6 +5,7 @@ per request and never cached. Reads the store only; `views` never imports this m
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -53,9 +54,9 @@ class DashboardService:
 
     # ------------------------------------------------------------------ facts
 
-    def _build(self, view: dict | None, user, gen: str) -> _Facts:
+    def _build(self, view: dict | None, user, gen: str, *, snapshot: bool = True) -> _Facts:
         v = self.views
-        inp = v.dashboard_members(view, user, gen)
+        inp = v.dashboard_members(view, user, gen, snapshot=snapshot)
         ctx, cctx = inp.ctx, inp.cctx
         user_id = ctx["user_id"]
         spec = v.received_spec(cctx)
@@ -147,16 +148,21 @@ class DashboardService:
     # ------------------------------------------------------------------ payload
 
     def summary(self, view_id: str | None, user, *, weeks: int = 26, detail: bool = False,
-                can_see_people: bool = False) -> dict:
+                can_see_people: bool = False, snapshot: bool = True) -> dict:
         """The dashboard payload (Spec "Metrics"). ValueError("invalid_weeks") for a window
-        not in `WEEK_CHOICES`; NotFound for an unknown view or another user's private one."""
+        not in `WEEK_CHOICES`; NotFound for an unknown view or another user's private one.
+        `snapshot` False (the firm builder): rows read directly, no memo, the facts not put
+        in `DASHBOARD_FACTS` (only `FIRM_HEADLINES` is written)."""
         if weeks not in WEEK_CHOICES:
             raise ValueError("invalid_weeks")
         t0 = time.perf_counter()
         v = self.views
         gen = v._generation()  # once, before the view read: never cache older reads as newer
         view = v.dashboard_view(view_id, user)
-        built, mine = self._facts(view, user, gen)
+        if snapshot:
+            built, mine = self._facts(view, user, gen)
+        else:
+            built, mine = self._build(view, user, gen, snapshot=False), True
         facts = built.facts
         warnings = list(built.warnings)
         sync = self.store.sync_health(self.project_id)
@@ -182,8 +188,163 @@ class DashboardService:
                  view_id or "-", len(facts), ms, how)
         meta_scope = ({"view": None} if view is None
                       else {"view": view["id"], "name": view.get("name")})
-        return {"generatedAt": now.astimezone(timezone.utc).isoformat(),
-                "today": today.isoformat(), "weeks": weeks, "scope": meta_scope,
-                "dataAsOf": sync.get("lastIncrementalSuccessAt"),
-                "warnings": warnings, **body,
-                "durationMs": round((time.perf_counter() - t0) * 1000, 1)}
+        out = {"generatedAt": now.astimezone(timezone.utc).isoformat(),
+               "today": today.isoformat(), "weeks": weeks, "scope": meta_scope,
+               "dataAsOf": sync.get("lastIncrementalSuccessAt"),
+               "warnings": warnings, **body,
+               "durationMs": round((time.perf_counter() - t0) * 1000, 1)}
+        if view is None and weeks == FIRM_WEEKS and not getattr(user, "is_admin", False):
+            # the firm overview's row (non-admin only: admin-only warnings never reach it)
+            FIRM_HEADLINES.put(v._cache_store, self.project_id, gen, today, out)
+        return out
+
+
+# ---------------------------------------------------------------- firm response numbers
+
+FIRM_WEEKS = 26
+
+
+class FirmHeadlines:
+    """Per (cache store, project): {gen, today (PT day), headline, at, error}. Filled by every
+    non-admin project-scope 26-week summary and by the firm builder; read by
+    `GET /api/admin/responses`. A few hundred bytes per project, bounded by the projects."""
+
+    def __init__(self):
+        self._mu = threading.Lock()
+        self._items: dict[tuple, dict] = {}
+
+    def put(self, cache_store, pid: str, gen: str, today, summary: dict) -> None:
+        from backend import admin_portal  # it imports this module: no cycle at import
+
+        entry = {"gen": gen, "today": today, "headline": admin_portal.firm_headline(summary),
+                 "at": time.time(), "error": None}
+        with self._mu:
+            self._items[(id(cache_store), pid)] = entry
+
+    def put_error(self, cache_store, pid: str, code: str) -> None:
+        """A failed build: the last good headline (if any) stays, marked with the error."""
+        with self._mu:
+            key = (id(cache_store), pid)
+            old = self._items.get(key) or {"gen": None, "today": None, "headline": None}
+            self._items[key] = {**old, "error": code, "at": time.time()}
+
+    def get(self, cache_store, pid: str) -> dict | None:
+        with self._mu:
+            got = self._items.get((id(cache_store), pid))
+            return dict(got) if got is not None else None
+
+    def clear(self) -> None:
+        with self._mu:
+            self._items.clear()
+
+
+FIRM_HEADLINES = FirmHeadlines()
+
+
+def _firm_viewer():
+    from backend.auth import User
+
+    return User(oid="firm-headlines", upn="firm-headlines@internal", name="Firm overview",
+                is_admin=False)
+
+
+# a fixed non-admin user: the headline is the same whoever asks for it
+FIRM_VIEWER = _firm_viewer()
+
+
+class FirmBuilder:
+    """One daemon thread per process building firm headlines, one project at a time; a
+    `request` while it runs only adds project ids to its queue (deduplicated). Each build
+    waits for request builds (`FOREGROUND_BUILDS.wait_idle`), reads through the pre-warm
+    store when there is one, bypasses every view / dashboard cache
+    (`summary(..., snapshot=False)`) and writes only `FIRM_HEADLINES`."""
+
+    def __init__(self):
+        self._mu = threading.Lock()
+        self._queue: list[str] = []
+        self._current: str | None = None  # the project being built (never queued twice)
+        self._registry = None
+        self._thread: threading.Thread | None = None
+        self._daily: dict[str, Any] = {}  # pid -> the PT day `daily` last queued it
+        self.builds = 0
+
+    @property
+    def busy(self) -> bool:
+        with self._mu:
+            return bool(self._queue) or (self._thread is not None and self._thread.is_alive())
+
+    def queued(self) -> list[str]:
+        with self._mu:
+            return list(self._queue)
+
+    def request(self, registry, pids) -> None:
+        """Queue `pids` (deduplicated) and start the thread unless it runs."""
+        with self._mu:
+            self._registry = registry
+            for pid in pids:
+                if pid not in self._queue and pid != self._current:
+                    self._queue.append(pid)
+            if not self._queue or (self._thread is not None and self._thread.is_alive()):
+                return
+            self._thread = threading.Thread(target=self._run, name="firm-headlines",
+                                            daemon=True)
+            self._thread.start()
+
+    def daily(self, registry, pid: str, today) -> bool:
+        """Queue `pid` at most once per Pacific day `today`. Never raises."""
+        try:
+            with self._mu:
+                if self._daily.get(pid) == today:
+                    return False
+                self._daily[pid] = today
+            self.request(registry, [pid])
+            return True
+        except Exception:  # noqa: BLE001 - never into the sync hook
+            log.exception("firm headlines: daily queue failed")
+            return False
+
+    def wait(self, timeout: float = 10.0) -> bool:
+        """Tests: wait until the queue is empty and the thread ended."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not self.busy:
+                return True
+            time.sleep(0.01)
+        return False
+
+    def reset(self) -> None:
+        self.wait(5)
+        with self._mu:
+            self._queue.clear()
+            self._daily.clear()
+            self._registry = None
+            self.builds = 0
+
+    def _run(self) -> None:
+        while True:
+            with self._mu:
+                if not self._queue:
+                    self._current = None
+                    return
+                pid = self._current = self._queue.pop(0)
+                registry = self._registry
+            self._build_one(registry, pid)
+
+    def _build_one(self, registry, pid: str) -> None:
+        FOREGROUND_BUILDS.wait_idle(10)
+        cache_store = registry.store
+        try:
+            rt = registry.get(pid)
+            cache_store = rt.views._cache_store
+            views = rt.views._prewarm_service()
+            service = (DashboardService(views) if views is not rt.views
+                       else (rt.dashboard or DashboardService(rt.views)))
+            service.summary(None, FIRM_VIEWER, weeks=FIRM_WEEKS, snapshot=False)
+            with self._mu:
+                self.builds += 1
+        except Exception as e:  # noqa: BLE001 - loud per project, never the whole loop
+            log.warning("firm headlines: project %s failed (%s)", pid, type(e).__name__)
+            FIRM_HEADLINES.put_error(cache_store, pid, "unavailable")
+
+
+FIRM_BUILDER = FirmBuilder()
