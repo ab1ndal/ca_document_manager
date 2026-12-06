@@ -58,7 +58,13 @@ PD = `.../2026-12-05-people-directory.md`.
     (passed on rerun) -> fix.
   - Azure: own workspace `nya-cadocmgr-logs` (centralus, 0.2 GB/day, 30 d); API diagnostics
     `cadocmgr-to-la` repointed there (was `projectfinder-logs`).
-  - In progress: `feat/user-answers` (answers 1-39 that build) and the Submittals view plan
+  - `feat/user-answers` built (c60fc4e..6fd1d12, 10 commits: sentence case, Draft/Void hint, terminal not
+    overdue, export highlighted only, one ACC section, auto "All RFIs" + Add increment views anywhere with
+    admin-named phases, unlisted-RFIs notice, PM sync history, table zones, flaky test). Fast 3157, vitest
+    1100, PG touched files 884. Codex + Claude review running. **Monday Qs:** (a) >6 phases with the
+    Increment field needs a new engine operator — build? (b) unlisted check 5.8 s cold (UCSF copy: 1 RFI,
+    03665) — default: add to pre-warm; (c) Needs review sheet also follows the highlight filter — default yes.
+  - In progress: the Submittals view plan
     (`docs/superpowers/plans/2026-12-06-submittals-view.md`; user: plan + implement by Monday, mirror the RFI view).
 **Release and live access**
 1. How do stages 1-6 go to `main`? **Default:** PRs in build order from each stage's merge commit on
