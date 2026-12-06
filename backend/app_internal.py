@@ -51,21 +51,16 @@ from backend.app_conditions import _can_edit, _stale_view, _view_json, stored_vi
 from backend.conditions.presets import view_columns
 from backend.errors import (DuplicateName, Forbidden, InternalValueConflict, NotFound,
                             StaleInternalColumn, StaleView)
+from backend.internal_columns import TEAMMATE, who  # noqa: F401  (re-exported)
 from backend.store import view_columns_ok
 from backend.views import _owner_key, forget_internal_stamp
 
-__all__ = ["add_internal_routes", "who", "MAX_BODY_BYTES"]
+__all__ = ["add_internal_routes", "who", "TEAMMATE", "MAX_BODY_BYTES"]
 
 logger = logging.getLogger(__name__)
 
-TEAMMATE = "A teammate"
 MAX_BODY_BYTES = 64 * 1024
 _ID = ic.ID_RE.pattern
-
-
-def who(name) -> str:
-    """The display name stored with a write, else the neutral "A teammate"."""
-    return name.strip() if isinstance(name, str) and name.strip() else TEAMMATE
 
 
 class BodyTooLarge(Exception):

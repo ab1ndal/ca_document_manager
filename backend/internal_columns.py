@@ -33,6 +33,13 @@ AUDIT_ACTIONS = ("internal_column_created", "internal_column_updated",
 # view rows carry Notes values cut to this many characters (`_internalTrunc` names the cut
 # cells); the full text comes from the one-RFI read (`Store.get_internal_cell`)
 NOTES_PREVIEW = 200
+# people are shown by display name only; a write without one reads as this
+TEAMMATE = "A teammate"
+
+
+def who(name) -> str:
+    """The display name stored with a write, else the neutral "A teammate"."""
+    return name.strip() if isinstance(name, str) and name.strip() else TEAMMATE
 
 
 class ColumnValues(NamedTuple):
