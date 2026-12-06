@@ -14,7 +14,7 @@ export default function AgingBars({ aging, onOpen }) {
   const max = Math.max(1, ...Object.values(counts));
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   return (
-    <figure className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+    <figure className="min-w-0 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
       <div className="flex items-start justify-between gap-3">
         <figcaption id={titleId}>
           <span className="block text-sm font-semibold text-slate-800">How long NYA has had them</span>
@@ -54,7 +54,7 @@ export default function AgingBars({ aging, onOpen }) {
                   aria-label={`${label(b)}: ${counts[b]}`}
                   className="flex min-h-11 w-full items-center gap-3 rounded-md px-1 text-left text-sm hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-sky-600 disabled:cursor-default disabled:hover:bg-transparent"
                 >
-                  <span className={`flex w-40 shrink-0 items-center gap-1 ${serious ? "font-medium text-red-800" : "text-slate-700"}`}>
+                  <span className={`flex w-32 shrink-0 sm:w-40 items-center gap-1 ${serious ? "font-medium text-red-800" : "text-slate-700"}`}>
                     {serious ? <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" /> : null}
                     {label(b)}
                   </span>

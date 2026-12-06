@@ -40,7 +40,7 @@ describe("DashboardPage", () => {
     expect(await screen.findByRole("region", { name: "Right now" })).toBeTruthy();
     expect(screen.getByRole("region", { name: "Last 26 weeks" })).toBeTruthy();
     expect(screen.getByText("With NYA now")).toBeTruthy();
-    expect(screen.getByText("4 business days")).toBeTruthy();
+    expect(screen.getByText((_, el) => el?.tagName === "P" && el.textContent === "4 business days")).toBeTruthy();
     expect(screen.getByText(/from 38 responses/)).toBeTruthy();
     expect(screen.getByText("72%")).toBeTruthy();
     expect(screen.getByText("81%")).toBeTruthy();

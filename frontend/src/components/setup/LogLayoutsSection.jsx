@@ -65,7 +65,7 @@ export default function LogLayoutsSection({ api, onToast }) {
       description="The spreadsheet logs this project keeps outside the app. A format adds its export and the action that adds its columns to a view."
     >
       {state.status === "loading" && !state.layouts.length ? (
-        <p className="text-sm text-slate-500">Loading log formats…</p>
+        <p className="text-sm text-slate-500" role="status">Loading log formats…</p>
       ) : state.status === "error" ? (
         <Note tone="error">
           {LOAD_FAILED}{" "}
