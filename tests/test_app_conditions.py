@@ -442,7 +442,8 @@ def test_decision_errors_are_409(cenv):
 
 class WriteGuard:
     """Forwards to the store; once armed, any call that is not a read raises."""
-    READS = ("get_", "list_", "scope_", "member_role", "memberships", "received_backlog",
+    READS = ("get_", "list_", "scope_", "member_role", "member_access", "firm_left",
+             "memberships", "received_backlog",
              "sync_health", "all_ids", "candidate_ids", "open_", "rfi_versions",
              "rfi_rows_versioned")
 

@@ -1518,6 +1518,18 @@ class InMemoryStore:
         with self._lock:
             return self._firm_out(person_id, domains) if person_id in self._firm else None
 
+    def firm_candidates(self, project_id) -> list[dict]:
+        with self._lock:
+            out = []
+            for r in self._firm.values():
+                if r["firm_status"] != "active" or r["review_state"] == "excluded":
+                    continue
+                d = self._staff_row(project_id, r["id"])
+                if d is not None and d["inactive_at"] is None:
+                    continue
+                out.append(fr.candidate_view(r, d is not None))
+            return fr.candidates_sorted(out)
+
     def find_firm_person(self, *, oid="", emails=()) -> dict | None:
         oid = (oid or "").strip().lower()
         keys = set(normalize_emails(emails))

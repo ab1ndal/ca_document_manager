@@ -14,6 +14,11 @@ class NotFound(Exception):
     """404."""
 
 
+class LeftCompany(Exception):
+    """403 {"error": "left_company"}: the signed-in person is marked "Left NYA" on the firm
+    list (every route but the project ones, which answer 404, and the public three)."""
+
+
 class AccAuthExpired(Exception):
     """409 {"error": "acc_disconnected"}: the ACC connection must be re-established by an admin."""
 

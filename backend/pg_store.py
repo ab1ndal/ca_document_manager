@@ -267,6 +267,16 @@ FIRM_LOCK_KEY = _lock_key("#firm")
 # Migration 25's backfill gaps, read live (`people_backfill_gaps`; same counts as the
 # migration's NOTICE): members not linked to a firm person, linked members without a staff
 # directory row, staff rows whose effective initials are not reserved for them (or flagged).
+# `firm_candidates`: the people a PM may assign (active at NYA, not left out, no active staff row
+# in the project), one statement; the last column = the project's inactive staff row exists.
+_FIRM_CANDIDATES_SQL = (
+    "SELECT " + ", ".join(f"f.{c}" for c in fr.CANDIDATE_COLS) + ","
+    " EXISTS (SELECT 1 FROM directory_people d WHERE d.project_id = %(p)s"
+    "  AND d.kind = 'staff' AND d.firm_person_id = f.id)"
+    " FROM firm_people f"
+    " WHERE f.firm_status = 'active' AND f.review_state <> 'excluded'"
+    "  AND NOT EXISTS (SELECT 1 FROM directory_people d WHERE d.project_id = %(p)s"
+    "   AND d.kind = 'staff' AND d.firm_person_id = f.id AND d.inactive_at IS NULL)")
 _PEOPLE_GAPS_SQL = (
     "SELECT (SELECT count(*) FROM project_members WHERE firm_person_id IS NULL),"
     " (SELECT count(*) FROM project_members m WHERE m.firm_person_id IS NOT NULL"
@@ -2275,6 +2285,12 @@ class PostgresStore:
         with self._tx() as conn:
             rows = self._firm_rows(conn, "f.id = %s", (person_id,))
             return self._firm_views(conn, rows, domains)[0] if rows else None
+
+    def firm_candidates(self, project_id: str) -> list[dict]:
+        with self._tx() as conn:
+            rows = conn.execute(_FIRM_CANDIDATES_SQL, {"p": project_id}).fetchall()
+        return fr.candidates_sorted(
+            [fr.candidate_view(dict(zip(fr.CANDIDATE_COLS, r[:-1])), r[-1]) for r in rows])
 
     def _find_firm(self, conn, oid: str, keys: list[str]):
         """`find_firm_person`'s match (R2.3, two modes; link-blocked rows never match by

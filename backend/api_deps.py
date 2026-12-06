@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse
 from backend import item_kinds
 from backend.access import ACTIONS, Access, allowed, resolve_access
 from backend.auth import User, current_user
-from backend.errors import Forbidden, NotFound, ServiceUnavailable
+from backend.errors import Forbidden, LeftCompany, NotFound, ServiceUnavailable
 from backend.store import is_syncable
 
 
@@ -30,10 +30,26 @@ def iso(dt: datetime | None) -> str | None:
     return dt.isoformat() if dt is not None else None
 
 
+# Routes whose "left" check is `project_access`'s (`member_access` answers it in the statement
+# it runs anyway: one statement per request); a left person gets that route's 404 there.
+PROJECT_ROUTE_PREFIX = "/api/projects/{pid}"
+
+
+def _project_route(request: Request) -> bool:
+    route = request.scope.get("route")
+    path = getattr(route, "path", None) or ""
+    return path == PROJECT_ROUTE_PREFIX or path.startswith(PROJECT_ROUTE_PREFIX + "/")
+
+
 def require_user(request: Request) -> User:
+    """The signed-in user (401 without a valid token, 503 while the database is down). A person
+    marked "Left NYA" on the firm list is refused here, deny by default (403 `left_company`,
+    R2.7); on project routes the check is `project_access`'s (404 there)."""
     user = current_user(request)
     if not request.app.state.db.ensure():
         raise ServiceUnavailable()
+    if not _project_route(request) and request.app.state.store.firm_left(user.oid, user.emails):
+        raise LeftCompany()
     return user
 
 
@@ -138,8 +154,10 @@ class ProjectCtx:
 
 
 def project_access(action: str) -> Callable[..., ProjectCtx]:
-    """Dependency for `/api/projects/{pid}/...`: unknown project, or archived for a non-admin
-    -> 404; known but `action` not allowed -> 403."""
+    """Dependency for `/api/projects/{pid}/...`: unknown project, archived for a non-admin, or
+    a caller marked "Left NYA" (everyone, env Admins and Principals too; R2.7) -> 404; known
+    but `action` not allowed -> 403. An assignment inactive on the project or a person inactive
+    at NYA only loses the project role (`resolve_access` unchanged: firm roles stay)."""
     if action not in ACTIONS:
         raise ValueError(f"unknown action: {action!r}")
 
@@ -148,7 +166,9 @@ def project_access(action: str) -> Callable[..., ProjectCtx]:
         project = st.store.get_project(pid)
         if project is None:
             raise NotFound()
-        role = st.store.member_role(pid, user.oid, user.emails, user.name)
+        role, left = st.store.member_access(pid, user.oid, user.emails, user.name)
+        if left:
+            raise NotFound()
         access = resolve_access(user, role, project["status"])
         if access is None:
             raise NotFound()

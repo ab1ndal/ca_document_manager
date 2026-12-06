@@ -10790,3 +10790,39 @@ def test_member_access_under_3ms_p95(pg_store, clock):
     samples.sort()
     p95 = samples[int(len(samples) * 0.95)]
     assert p95 < 0.003, p95
+
+
+def test_firm_candidates(store, clock):
+    """The PM picker's read (people-directory Task 4): active at NYA, not left out, without an
+    active staff row in the project; an inactive assignment is flagged; never an object id."""
+    store.create_project("pk", "Project K", "acc", "admin@nyase.com")
+    add = lambda e, n: store.add_firm_person_manual(email=e, name=n, by="admin@nyase.com")
+    kept = add("kim@nyase.com", "Kim Kept")
+    on = add("oli@nyase.com", "Oli On")
+    off = add("ivo@nyase.com", "Ivo Off")
+    new = add("ned@nyase.com", "Ned New")
+    out = add("olga@nyase.com", "Olga Out")
+    inact = add("ina@nyase.com", "Ina Inactive")
+    left = add("lea@nyase.com", "Lea Left")
+    store.set_firm_review([{"id": new["id"], "state": "new", "version": new["version"]},
+                           {"id": out["id"], "state": "excluded", "version": out["version"]}],
+                          by="admin@nyase.com")
+    for p, status in ((inact, "inactive"), (left, "left")):
+        store.set_firm_status(p["id"], status, expected_version=p["version"],
+                              by="admin@nyase.com")
+    store.assign_firm_person("pk", on["id"], "staff", by="admin@nyase.com")
+    d = store.assign_firm_person("pk", off["id"], "staff", by="admin@nyase.com")
+    store.set_directory_active("pk", d["id"], False, expected_version=d["version"],
+                               by="admin@nyase.com")
+    got = store.firm_candidates("pk")
+    assert [(c["name"], c["reviewState"], c["onProject"]) for c in got] == [
+        ("Ivo Off", "kept", "inactive"), ("Kim Kept", "kept", None), ("Ned New", "new", None)]
+    kim = next(c for c in got if c["name"] == "Kim Kept")
+    assert kim == {"firmPersonId": kept["id"], "name": "Kim Kept", "initials": kim["initials"],
+                   "upn": kim["upn"], "email": "kim@nyase.com", "jobTitle": "",
+                   "reviewState": "kept", "onProject": None}
+    assert kim["initials"]
+    # another project: everyone active and not left out
+    store.create_project("pl", "Project L", "acc", "admin@nyase.com")
+    assert [c["name"] for c in store.firm_candidates("pl")] == [
+        "Ivo Off", "Kim Kept", "Ned New", "Oli On"]

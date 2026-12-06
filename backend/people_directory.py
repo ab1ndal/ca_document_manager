@@ -70,6 +70,11 @@ def _fold(text) -> str:
     return " ".join(plain.casefold().split())
 
 
+def fold(text) -> str:
+    """Search folding (casefold, accents removed, whitespace collapsed), for route filters."""
+    return _fold(text)
+
+
 def _fold_initials(text) -> str:
     return "".join(str(text or "").strip(_EDGE_PUNCT).split()).upper()
 

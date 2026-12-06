@@ -20,7 +20,9 @@ Each project has a runtime (client, views, sync coordinator) in `app.state.regis
 project, or archived for a non-admin -> 404; known but not allowed -> 403. `/api/me`,
 `POST /api/projects` (admins), `/api/health` (unauthenticated, aggregate only),
 `/api/acc/connect/start` and `/callback` are global. Every member, connection, project and
-platform-project change is audited (`by` = the acting user's upn).
+platform-project change is audited (`by` = the acting user's upn). A person marked "Left NYA"
+on the firm list is refused everywhere but the public three (403 `left_company`; project
+routes 404). The people routes (project directory, NYA list) live in `backend.app_people`.
 
 The condition-builder routes (saved views, Try it, the editor schema, scope / received /
 tag-set settings) live in `backend.app_conditions` and are added by `_add_routes`.
@@ -71,6 +73,12 @@ from backend.app_fields import (  # noqa: F401 - IMPORT_* re-exported
 )
 from backend.app_highlights import add_highlight_routes
 from backend.app_internal import add_internal_routes
+from backend.app_people import (
+    add_people_exception_handlers,
+    add_people_routes,
+    conflict_response,
+    member_is_caller,
+)
 from backend.app_live import add_live_routes
 from backend.app_submittals import add_submittal_routes
 from backend.api_deps import (  # noqa: F401 - re-exported: backend.app.X keeps working
@@ -101,6 +109,7 @@ from backend.errors import (
     Conflict,
     DownloadTooLarge,
     Forbidden,
+    LeftCompany,
     LiveBusy,
     LiveOff,
     NotFound,
@@ -569,6 +578,8 @@ def _add_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(AuthRequired, handler(401, lambda e: {"error": "unauthenticated"},
                                                     {"WWW-Authenticate": "Bearer"}))
     app.add_exception_handler(Forbidden, handler(403, lambda e: {"error": "forbidden"}))
+    app.add_exception_handler(LeftCompany, handler(403, lambda e: {"error": "left_company"}))
+    add_people_exception_handlers(app)  # PersonConflict, InitialsTaken, StalePerson, ...
     app.add_exception_handler(NotFound, handler(404, lambda e: {"error": "not_found"}))
     app.add_exception_handler(KindRefused, lambda request, e: JSONResponse(
         {"error": e.code}, status_code=e.status))
@@ -1041,14 +1052,16 @@ def _add_routes(app: FastAPI) -> None:
         st = request.app.state
         nonce = request.cookies.get(NONCE_COOKIE) or ""
         consumed = st.store.consume_oauth_state(state, nonce) if state and nonce else None
-        project_id, _admin_oid, admin_upn, admin_emails = consumed or (None, None, None, ())
+        project_id, admin_oid, admin_upn, admin_emails = consumed or (None, None, None, ())
         # the state's project is the only target; a state without a registered project (e.g.
         # one made for the legacy 'global' connection) is invalid
         project = (st.store.get_project(project_id)
                    if project_id and project_id != LEGACY_CONNECTION_ID else None)
-        # re-checked now: the initiating admin must still be an admin, the project not archived
+        # re-checked now: the initiating admin must still be an admin and not marked "Left
+        # NYA" on the firm list, the project not archived
         if (project is None or project["status"] == "archived"
-                or not _still_admin(st.settings, admin_upn, admin_emails)):
+                or not _still_admin(st.settings, admin_upn, admin_emails)
+                or st.store.firm_left(admin_oid or "", {admin_upn or "", *admin_emails})):
             return _html_error("This ACC sign-in link is invalid or has expired. "
                                "Start again from the app.")
 
@@ -1152,15 +1165,16 @@ def _add_routes(app: FastAPI) -> None:
     @app.post("/api/projects/{pid}/members")
     def add_member(request: Request, body: MemberBody,
                    ctx: ProjectCtx = Depends(project_access("manage_members"))):
-        """Assign someone on the NYA list by email (Task 3 bridge; Task 4 adds the directory
-        routes): not on the list -> 409 `not_in_firm_list`, unless an Admin adds them (a manual
-        firm person); left out / inactive NYA-wide / former -> 409 with that code."""
+        """Kept for the old bundle (the new one uses `/people`): assigns someone on the NYA
+        list by email: not on the list -> 409 `not_in_firm_list`, unless an Admin adds them (a
+        manual firm person); left out / inactive NYA-wide / former / inactive here -> 409 with
+        that code and `person: {label, status}`."""
         try:
             return request.app.state.store.upsert_member(
                 ctx.pid, body.email, body.role, ctx.user.upn, name=body.name,
                 create_firm_person=ctx.user.is_admin)
         except PersonConflict as e:
-            return _error(e.code)
+            return conflict_response(e)
         except ValueError as e:
             return _bad_request(str(e))
 
@@ -1175,7 +1189,7 @@ def _add_routes(app: FastAPI) -> None:
         except KeyError:
             raise NotFound() from None
         except PersonConflict as e:
-            return _error(e.code)
+            return conflict_response(e)
         except ValueError as e:
             if str(e) == INITIALS_TAKEN:
                 return _error(INITIALS_TAKEN)
@@ -1184,10 +1198,15 @@ def _add_routes(app: FastAPI) -> None:
     @app.delete("/api/projects/{pid}/members/{email}")
     def remove_member(request: Request, email: str,
                       ctx: ProjectCtx = Depends(project_access("manage_members"))):
-        """Marks the person inactive on the project (row, initials and history kept)."""
-        if not request.app.state.store.remove_member(ctx.pid, email, ctx.user.upn):
+        """Kept for the old bundle ("Remove member"): marks the person inactive on the project
+        (row, initials and history kept); never yourself unless an Admin (400
+        `cannot_mark_self`)."""
+        store = request.app.state.store
+        if not ctx.user.is_admin and member_is_caller(store, ctx.user, ctx.pid, email):
+            return _error("cannot_mark_self", 400)
+        if not store.remove_member(ctx.pid, email, ctx.user.upn):
             raise NotFound()
-        return {"removed": True}
+        return {"removed": True, "inactive": True}
 
     @app.get("/api/projects/{pid}/audit")
     def audit(request: Request, limit: int = Query(100, ge=1, le=500),
@@ -1305,6 +1324,7 @@ def _add_routes(app: FastAPI) -> None:
     add_highlight_routes(app)  # /highlight-rules (/highlight-rules/order first)
     add_internal_routes(app)  # NYA internal columns, values, log layouts
     add_live_routes(app)  # NYA cell edit locks, the live stream of a view
+    add_people_routes(app)  # /people (project directory), /api/firm/people (the NYA list)
 
     # ------------------------------------------------------------ sync / health
 

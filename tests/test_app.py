@@ -320,6 +320,24 @@ PROTECTED = [
     ("PUT", f"{BASE}/item-kinds", {"kinds": ["rfi"]}, "manage_project"),
     ("GET", f"{BASE}/submittals/find?number=1", None, "view"),
     ("GET", f"{BASE}/submittals/sub-x", None, "view"),
+    # people (backend/app_people.py): the directory is read by every viewer (pickers), the
+    # rest is manage_members; the NYA list is firm Admins only
+    ("GET", f"{BASE}/people", None, "view"),
+    ("GET", f"{BASE}/people/candidates?q=a", None, "manage_members"),
+    ("POST", f"{BASE}/people", {"kind": "company", "name": "HDR"}, "manage_members"),
+    ("PATCH", f"{BASE}/people/dp-x", {"version": 1, "name": "X"}, "manage_members"),
+    ("POST", f"{BASE}/people/dp-x/inactive", {"version": 1}, "manage_members"),
+    ("POST", f"{BASE}/people/dp-x/active", {"version": 1}, "manage_members"),
+    ("GET", "/api/firm/people", None, "firm_admin"),
+    ("GET", "/api/firm/people/refresh", None, "firm_admin"),
+    ("POST", "/api/firm/people/refresh", None, "firm_admin"),
+    ("POST", "/api/firm/people/import-csv", None, "firm_admin"),
+    ("POST", "/api/firm/people/review",
+     {"changes": [{"id": "fp-x", "state": "kept", "version": 1}]}, "firm_admin"),
+    ("POST", "/api/firm/people", {"email": "z@nya.com", "name": "Z"}, "firm_admin"),
+    ("PATCH", "/api/firm/people/fp-x", {"version": 1, "name": "Z"}, "firm_admin"),
+    ("POST", "/api/firm/people/fp-x/status", {"version": 1, "status": "left"}, "firm_admin"),
+    ("POST", "/api/firm/people/fp-x/link", {"version": 1, "decision": "same"}, "firm_admin"),
     ("GET", f"{BASE}/submittals/sub-x/attachments", None, "export"),
     ("POST", f"{BASE}/submittals/sub-x/attachments/zip", None, "export"),
     ("POST", f"{BASE}/submittals/sub-x/attachments/file", {"ref": "x"}, "export"),
@@ -339,7 +357,9 @@ def _template(path: str) -> str:
             .replace("fields/status", "fields/{key}")
             .replace("highlight-rules/hr_000001", "highlight-rules/{rule_id}")
             .replace("internal-columns/hot", "internal-columns/{col_id}")
-            .replace("sync-runs/1", "sync-runs/{run_id}"))
+            .replace("sync-runs/1", "sync-runs/{run_id}")
+            .replace("people/dp-x", "people/{person_id}")
+            .replace("people/fp-x", "people/{person_id}"))
 
 
 def test_requires_bearer_except_oauth_routes(env):
@@ -513,7 +533,7 @@ def _expect_forbidden(access, action: str) -> bool:
     from backend.access import Access, allowed
     if action == "user":
         return False
-    if action == "admin":  # firm Admins only (require_admin); none of ROLES is one
+    if action in ("admin", "firm_admin"):  # firm Admins only (require_admin); none of ROLES
         return True
     if action == "firm_viewer":  # firm Admins and Principals (require_firm_viewer)
         return access[0] != "principal"
@@ -1431,7 +1451,7 @@ def test_pm_adds_member_audited(env):
         assert r.status_code == 400 and r.json()["error"] == "bad_request", bad
         assert r.json()["detail"]
     r = env.http.delete(f"{BASE}/members/new.person%40nya.com", headers=PM_AUTH)
-    assert r.status_code == 200 and r.json() == {"removed": True}
+    assert r.status_code == 200 and r.json() == {"removed": True, "inactive": True}
     r = env.http.delete(f"{BASE}/members/nobody%40nya.com", headers=PM_AUTH)
     assert r.status_code == 404
     assert {x["email"]: x["projectStatus"] for x in env.store.list_members(P)}[

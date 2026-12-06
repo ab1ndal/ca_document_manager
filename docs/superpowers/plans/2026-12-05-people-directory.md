@@ -2088,6 +2088,57 @@ never shown):
   echo cell values beyond the preview's names.
 - *A long refresh blocking a request thread:* the route starts a daemon thread and returns 202.
 
+**As built (2026-12-06; binding for Tasks 7, 8, 8b, 9, 10):**
+- **Left check (R2.7, no `require_active_user`):** `api_deps.require_user` raises `LeftCompany`
+  (403 `{"error": "left_company"}`) when `store.firm_left(oid, emails)`, except on routes whose
+  template starts with `/api/projects/{pid}` (read from `request.scope["route"]`): there
+  `project_access` reads `(role, left) = member_access(...)` and answers 404 for a left caller
+  (env Admins / Principals too). `require_admin` and `app_admin.require_firm_viewer` build on
+  `require_user` unchanged. `/api/me`, `/api/projects`, `POST /api/projects`, `/api/client-events`,
+  every `/api/admin/*` and `/api/firm/*` route -> 403 `left_company`. The OAuth callback also
+  refuses a state whose Admin is left (`firm_left(state oid, state upn + emails)`). The live
+  stream's access re-check (`app_live._recheck`) uses `member_access` and closes on `left`.
+  Step 0 grep (switched): `require_user`, `require_admin`, `require_firm_viewer`,
+  `project_access`, `app_live._recheck`, the callback; `auth.admin_user` has no route.
+- **Inactive = no project role:** an inactive assignment or a person inactive at NYA gets the
+  non-member answer (403 `forbidden`, `resolve_access` unchanged), not 404; firm roles stay
+  (env Principal view / export, env Admin everything). Tests renamed
+  `test_inactive_member_refused_next_request`,
+  `test_firm_inactive_member_refused_but_env_principal_keeps_view`.
+- `backend/app_people.py`: `add_people_routes(app)` + `add_people_exception_handlers(app)`
+  (`PersonConflict` -> 409 `{error, person?: {label, status}}`; `InitialsTaken` -> 409
+  `{error: "initials_taken", holder, project?}`; `StalePerson` -> 409 `{error: "stale_person",
+  current}`; `PersonInputError` -> 400 `{error: code}`; a plain ValueError of a people write ->
+  400 `{error: "bad_request", detail}`; KeyError -> 404). Project routes: `GET /people`
+  (`{people, canSeeInactive, canManage}`, both flags = `manage_members`; viewers get
+  `{id, kind, name, initials, company, status}` with `firm_inactive` -> `inactive`),
+  `GET /people/candidates?q=` (`{kept, new, truncated}`; manual firm people start `kept`),
+  `POST /people` (`firmPersonId` missing -> 400 `firm_person_required`), `PATCH /people/{id}`,
+  `POST /people/{id}/inactive|active` (`cannot_mark_self` on inactive only). Firm routes as
+  listed plus `POST /api/firm/people/{id}/link` (R2.3). `POST /api/firm/people/{id}/status`
+  checks `cannot_mark_self` (400) then `last_admin` (409) only when the status changes to
+  `inactive` / `left`. The self match (`app_people._is_caller`): the firm row holding the
+  caller's object id, else an unlinked row with the caller's email (a link-blocked row counts:
+  the safe side).
+- CSV import: raw body, `Content-Type` `text/csv` / `application/vnd.ms-excel` (else 400
+  `not_csv`), declared or streamed over 5 MB -> 413 `too_large`; answers `run_csv`'s dict
+  (preview: `{status: "preview", preview: {counts, warnings, adds, disabled, skippedLines,
+  ignoredColumns}}`; confirm: `{status, preview, applied, warnings, error}`), `CsvFormatError`
+  -> 400 `{error, columns, found}`, a held lease -> 409 `refresh_running`.
+- Old routes: `POST /members` refusals carry `person`; `DELETE /members/{email}` ->
+  `{"removed": true, "inactive": true}` and refuses yourself (400 `cannot_mark_self`) unless an
+  Admin. `runtime._NO_PREWARM` gains `people(/.*)?|members(/.*)?`.
+- Candidates read `Store.firm_candidates(project_id)` (new, both stores + contract test
+  `test_firm_candidates`; one statement, no heal): `{firmPersonId, name, initials, upn, email,
+  jobTitle, reviewState, onProject}` of every firm person active at NYA, not left out, without
+  an active staff row in the project; the route filters by `q` and splits / caps the groups.
+  (`list_firm_people` builds the full firm view with suggestions and projects: ~40 ms at 2,000
+  people, too slow for a picker.)
+- Timing tests run on the real store (`pg`, `-m timing`, no `-n`) at 2,000 NYA people + 300
+  project people, after `ANALYZE` of the people tables (a freshly filled test table without
+  planner statistics gets sequential scans in `list_directory`'s per-row sub-selects: ~90 ms;
+  with them well under 50 ms; live databases have autovacuum statistics).
+
 #### Revision deltas for Task 5 (binding over the Task 5 text below)
 
 - Statuses checked by `assignable` / `set_internal_value(person_ids=...)` include `firm_inactive`

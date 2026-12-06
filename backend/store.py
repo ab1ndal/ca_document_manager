@@ -2893,6 +2893,14 @@ class Store(Protocol):
     def firm_person(self, person_id: str, *,
                     domains: frozenset[str] = frozenset()) -> dict | None: ...
 
+    def firm_candidates(self, project_id: str) -> list[dict]:
+        """The firm people a PM may assign to the project, one statement (the picker reads
+        2,000 people in well under 50 ms): active at NYA, not left out, without an active
+        staff row in the project; sorted by name. Each `{firmPersonId, name, initials, upn,
+        email, jobTitle, reviewState, onProject}` (`onProject` "inactive" for an inactive
+        assignment, else None). Read only (no heal)."""
+        ...
+
     def find_firm_person(self, *, oid: str = "", emails: Iterable[str] = ()) -> dict | None:
         """With `oid` (sign-in): the row with that object id; else an UPN / email match only
         among rows with no oid that are not left, excluded or link-blocked. Without (invites,

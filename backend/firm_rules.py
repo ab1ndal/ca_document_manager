@@ -105,6 +105,24 @@ def project_entry(project_id: str, name: str, role: str | None, inactive_at,
             "projectStatus": pd.status_of(inactive_at, firm_status)}
 
 
+# `firm_candidates`: the firm_people columns read (both stores)
+CANDIDATE_COLS = ("id", "upn", "email", "display_name", "given_name", "surname",
+                  "name_override", "initials", "job_title", "review_state")
+
+
+def candidate_view(r: Mapping, inactive_here: bool) -> dict:
+    """One `firm_candidates` entry (`r` = firm_people columns by name; no object id)."""
+    return {"firmPersonId": r["id"], "name": pd.firm_name(r), "initials": r.get("initials") or "",
+            "upn": r.get("upn") or "", "email": r.get("email") or "",
+            "jobTitle": r.get("job_title") or "", "reviewState": r["review_state"],
+            "onProject": "inactive" if inactive_here else None}
+
+
+def candidates_sorted(views: list[dict]) -> list[dict]:
+    return sorted(views, key=lambda v: (v["name"].casefold(), v["name"] == "",
+                                        v["firmPersonId"]))
+
+
 def sort_people(views: list[dict]) -> list[dict]:
     return sorted(views, key=lambda v: (v["name"].casefold(), v["name"] == "", v["id"]))
 
